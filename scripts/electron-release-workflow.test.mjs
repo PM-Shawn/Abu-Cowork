@@ -439,6 +439,7 @@ test('Electron build uses native runners for all three release targets', () => {
   assert.match(branchAcceptance.run, /npm run test:media-host/);
   assert.match(branchAcceptance.run, /node scripts\/media-performance\.cjs/);
   assert.match(branchAcceptance.run, /tests\/e2e\/multimedia-conversation\.spec\.ts tests\/e2e\/multimedia-branching\.spec\.ts/);
+  assert.match(branchAcceptance.run, /npm run test:e2e:electron -- [^\n]*tests\/e2e\/app-switch\.spec\.ts/);
   assert.match(branchAcceptance.run, /npx playwright test -c playwright\.media-performance\.config\.ts/);
   assert.match(branchAcceptance.run, /renderer-performance\.log/);
   assert.match(branchAcceptance.run, /npm run test:e2e:electron -- tests\/e2e\/smoke\.spec\.ts tests\/e2e\/conversation-branching\.spec\.ts tests\/e2e\/conversation-branch-history\.spec\.ts/);
@@ -453,6 +454,9 @@ test('Electron build uses native runners for all three release targets', () => {
   const installedMediaEvidence = build.jobs['build-windows'].steps.find(step => step.name === 'Upload Windows installed media evidence');
   assert.equal(installedMediaEvidence.with['if-no-files-found'], 'error');
   assert.match(installedMediaEvidence.with.path, /installed-media-package\.json/);
+  assert.match(installedMediaEvidence.with.path, /installed-process-confirmation\.json/);
+  const installedAcceptance = build.jobs['build-windows'].steps.find(step => step.name === 'Install, launch, migrate, and preserve Tauri rollback');
+  assert.equal(installedAcceptance.run, './scripts/electron-windows-installed-smoke.ps1 -HostedCandidateInteraction');
   assert.ok(
     windowsStepNames.indexOf('Require all Windows gates') <
       windowsStepNames.indexOf('Resolve Windows candidate configuration')
@@ -511,6 +515,19 @@ test('Electron build uses native runners for all three release targets', () => {
     /Tauri updater arguments did not relaunch the installed Electron app/
   );
   assert.match(installedSmoke, /updaterRelaunchVerified=\$updaterRelaunchVerified/);
+  assert.match(installedSmoke, /\$env:RUNNER_ENVIRONMENT -cne "github-hosted"/);
+  assert.match(installedSmoke, /\[string\]\$OutputDirectory = "release-electron"/);
+  assert.match(installedSmoke, /Updater-relaunched Electron app did not stop before migration smoke[\s\S]*?electron-windows-installer-processes\.ps1'\) `\s+-Installer \$installer\.FullName -CandidateInstalledExe \$installedPath[\s\S]*?Candidate installer interaction failed with exit code[\s\S]*?\$installedProcess = Start-Process/);
+  const processAcceptance = fs.readFileSync(
+    path.join(root, 'scripts', 'electron-windows-installer-processes.ps1'),
+    'utf8'
+  );
+  assert.match(processAcceptance, /\$env:CI -cne 'true'[\s\S]*?\$env:GITHUB_ACTIONS -cne 'true'[\s\S]*?\$env:RUNNER_ENVIRONMENT -cne 'github-hosted'/);
+  assert.match(processAcceptance, /-Name InstallLocation[\s\S]*?-Name DisplayVersion\) -cne \$candidateVersion/);
+  assert.match(processAcceptance, /\$originalHash -ne \$candidateHash/);
+  assert.match(processAcceptance, /foreach \(\$action in @\('cancel', 'close'\)\)/);
+  assert.match(processAcceptance, /Find-InstallerControl \$installerProcess \$controls\.warning/);
+  assert.match(processAcceptance, /installed-process-confirmation\.json/);
   assert.match(installedSmoke, /Tauri source did not win the migration conflict/);
   assert.match(installedSmoke, /AbuElectronTransitionHidden/);
   assert.match(

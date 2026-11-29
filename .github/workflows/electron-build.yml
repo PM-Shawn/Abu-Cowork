@@ -595,7 +595,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/media-performance.cjs 2>&1 | Tee-Object -FilePath "$evidenceDirectory/media-performance.log"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm run test:e2e:electron -- tests/e2e/smoke.spec.ts tests/e2e/conversation-branching.spec.ts tests/e2e/conversation-branch-history.spec.ts tests/e2e/multimedia-conversation.spec.ts tests/e2e/multimedia-branching.spec.ts 2>&1 |
+          npm run test:e2e:electron -- tests/e2e/smoke.spec.ts tests/e2e/conversation-branching.spec.ts tests/e2e/conversation-branch-history.spec.ts tests/e2e/multimedia-conversation.spec.ts tests/e2e/multimedia-branching.spec.ts tests/e2e/app-switch.spec.ts 2>&1 |
             Tee-Object -FilePath "$evidenceDirectory/electron.log"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npx playwright test -c playwright.media-performance.config.ts 2>&1 |
@@ -737,7 +737,7 @@ jobs:
         shell: pwsh
         env:
           ABU_EXPECT_TAURI_MIGRATION: ${{ inputs.transition_release || inputs.legacy_migration_support }}
-        run: ./scripts/electron-windows-installed-smoke.ps1
+        run: ./scripts/electron-windows-installed-smoke.ps1 -HostedCandidateInteraction
 
       - name: Packaged Windows smoke
         env:
@@ -750,7 +750,9 @@ jobs:
         with:
           name: windows-installed-media-package
           include-hidden-files: true
-          path: .agent/windows-branch-acceptance/installed-media-package.json
+          path: |
+            .agent/windows-branch-acceptance/installed-media-package.json
+            .agent/windows-branch-acceptance/installed-process-confirmation.json
           if-no-files-found: error
           retention-days: 7
 

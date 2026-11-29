@@ -7,12 +7,36 @@ import { launchAbuElectron, closeAbuElectron, createElectronDataRoot, removeElec
 import { startOpenAiMock, waitForApp, CHAT_PLACEHOLDER } from './openAiMock';
 import { persistedStoreVersion } from './storeVersions';
 
-async function changeImageModel(page: Page, model: string) {
+async function openModelSettings(page: Page) {
   const sidebar = page.getByRole('button', { name: '显示侧栏', exact: true });
   if (await sidebar.isVisible()) await sidebar.click();
   await page.getByRole('button', { name: /^(我|Me|登录 \/ 注册|Sign in \/ Sign up)$/ }).first().click();
   await page.getByRole('menuitem', { name: '设置', exact: true }).click();
-  await page.getByRole('button', { name: '模型', exact: true }).click();
+  const settings = page.getByRole('dialog', { name: '设置', exact: true });
+  await settings.getByRole('button', { name: '模型', exact: true }).click();
+  return settings;
+}
+
+async function addRegionImageBackend(page: Page) {
+  const settings = await openModelSettings(page);
+  const imageServices = settings.getByRole('group', { name: '图片生成', exact: true });
+  await imageServices.getByRole('button', { name: '添加', exact: true }).click();
+  const backend = page.getByRole('dialog', { name: '添加后端', exact: true });
+  await backend.getByLabel('名称', { exact: true }).fill('Region service');
+  await backend.getByRole('combobox', { name: '供应商', exact: true }).click();
+  await page.getByRole('option', { name: '火山引擎（Seedream）', exact: true }).click();
+  await backend.getByLabel('API 地址', { exact: true }).fill('https://ark.cn-beijing.volces.com/api/v3/images/generations');
+  await backend.getByLabel('API Key', { exact: true }).fill('abu-e2e-test-key-not-a-real-secret');
+  await backend.getByLabel('模型 ID', { exact: true }).fill('doubao-seedream-5.0-pro');
+  await backend.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(backend).toBeHidden();
+  await expect(imageServices.getByRole('button', { name: '已配置 1 个后端', exact: true })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(settings).toBeHidden();
+}
+
+async function changeImageModel(page: Page, model: string) {
+  const settings = await openModelSettings(page);
   const edit = page.getByRole('button', { name: '编辑后端', exact: true });
   if (!await edit.isVisible()) await page.getByRole('button', { name: '已配置 1 个后端', exact: true }).click();
   await edit.click();
@@ -21,7 +45,7 @@ async function changeImageModel(page: Page, model: string) {
   await page.getByRole('button', { name: '保存', exact: true }).click();
   await expect(field).toBeHidden();
   await page.keyboard.press('Escape');
-  await expect(page.getByRole('dialog', { name: '设置', exact: true })).toBeHidden();
+  await expect(settings).toBeHidden();
 }
 
 test('image editing preserves layers, uses the bottom toolbar and keeps one ratio line', async () => {
@@ -45,15 +69,10 @@ test('image editing preserves layers, uses the bottom toolbar and keeps one rati
       localStorage.setItem('abu-projects', JSON.stringify({ version, state: { projects: {
         'media-project': { id: 'media-project', name: '媒体检查', workspacePath: workspace, pinned: false, archived: false, createdAt: 1_800_000_000_000, updatedAt: 1_800_000_000_000, lastActiveAt: 1_800_000_000_000 },
       } } }));
-      const settings = JSON.parse(localStorage.getItem('abu-settings')!);
-      settings.state.imageGeneration = { defaultId: 'region-service', backends: [{
-        id: 'region-service', name: 'Region service', vendor: 'volcengine', model: 'doubao-seedream-5.0-pro',
-        baseUrl: 'https://ark.cn-beijing.volces.com/api/v3/images/generations', apiKey: 'abu-e2e-test-key-not-a-real-secret',
-      }] };
-      localStorage.setItem('abu-settings', JSON.stringify(settings));
     }, { workspace, version: persistedStoreVersion('abu-projects') });
     await dismissFirstRunOverlays(page);
     await configureLocalMockProvider(page, model.baseUrl, { supportsTools: true, permissionMode: 'standard' });
+    await addRegionImageBackend(page);
     await page.getByRole('button', { name: '媒体检查', exact: true }).locator('xpath=..').getByRole('button', { name: '新任务', exact: true }).click();
     const composer = page.getByPlaceholder(CHAT_PLACEHOLDER);
     await composer.fill('显示商品图片');
@@ -67,6 +86,7 @@ test('image editing preserves layers, uses the bottom toolbar and keeps one rati
     const preview = page.locator('[role="tabpanel"]:not([hidden])');
     await expect(preview.getByRole('button', { name: '宽高比', exact: true })).toBeVisible();
     await expect(preview.getByTestId('image-preview')).toBeVisible();
+    await expect(preview.getByRole('button', { name: '选择区域', exact: true })).toBeEnabled();
     await expect.poll(() => preview.getByRole('button', { name: '宽高比', exact: true }).evaluate(element => {
       const toolbar = element.getBoundingClientRect();
       const area = element.closest('[data-testid="image-preview"]')!.getBoundingClientRect();

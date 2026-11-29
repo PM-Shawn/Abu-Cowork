@@ -69,8 +69,8 @@ $tauriInstallRoot = Join-Path $env:LOCALAPPDATA "Abu"
 $tauriRollbackMarker = Join-Path $tauriInstallRoot "$upgradeFixtureName.rollback"
 $tauriLegacyExe = Join-Path $tauriInstallRoot "abu.exe"
 $tauriLegacyUninstaller = Join-Path $tauriInstallRoot "uninstall.exe"
-$tauriLegacyUninstallKey = `
-  "Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\Abu"
+$legacyUninstallRoot = 'Software\Microsoft\Windows\CurrentVersion\Uninstall'
+$tauriLegacyUninstallKey = "Registry::HKEY_CURRENT_USER\$legacyUninstallRoot\Abu"
 $tauriTransitionHiddenMarker = "AbuElectronTransitionHidden"
 $createdLegacyUninstallFixture = $false
 $createdTauriInstallRoot = $false
@@ -112,6 +112,10 @@ function Get-InstalledAbuProcesses([string]$path) {
 
 try {
   if ($expectMigration) {
+    # Open or create the shared parent without changing any existing entries.
+    $legacyUninstallParent = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($legacyUninstallRoot)
+    if ($null -eq $legacyUninstallParent) { throw 'Cannot prepare the current-user uninstall registry parent.' }
+    $legacyUninstallParent.Dispose()
     New-Item -ItemType Directory -Path (Split-Path $tauriFixture -Parent) -Force | Out-Null
     New-Item -ItemType Directory -Path $tauriFixture | Out-Null
     $createdTauriFixture = $true

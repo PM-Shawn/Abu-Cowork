@@ -162,7 +162,7 @@
     "fflate": "^0.8.3",
     "fs-extra": "10.1.0",
     "immer": "^11.1.15",
-    "katex": "^0.16.47",
+    "katex": "^0.18.2",
     "langfuse": "^3.38.20",
     "linkedom": "^0.18.13",
     "lucide-react": "^0.575.0",

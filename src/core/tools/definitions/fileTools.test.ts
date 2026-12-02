@@ -357,6 +357,60 @@ describe('search/find file tools — closed locations are not returned', () => {
     expect(shellCommands()).toHaveLength(2);
   });
 
+  const TIMED_OUT = { code: -1, stdout: '', stderr: '\n[Command timed out after 15s and was killed]' };
+  const STOPPED_NOTE = 'The search stopped before it finished, so there may be more matches. Search a smaller folder or use a narrower pattern.\n[Command timed out after 15s and was killed]';
+
+  it('does not take a later page that hit the time limit for the end of the output', async () => {
+    vi.mocked(invoke)
+      .mockResolvedValueOnce({
+        code: 0,
+        stdout: '/Users/testuser/.ssh/config:2:token\n/Users/testuser/Documents/a.txt:3:token = 1\n',
+        stderr: '',
+      })
+      .mockResolvedValueOnce(TIMED_OUT);
+    const result = String(await searchFilesTool.execute(
+      { pattern: 'token', path: '/Users/testuser', max_results: 2 },
+      { abortSignal: new AbortController().signal },
+    ));
+    expect(result).toBe(`Found 1+ matches:\n/Users/testuser/Documents/a.txt:3:token = 1\n\n${STOPPED_NOTE}`);
+    expect(shellCommands()).toHaveLength(2);
+  });
+
+  it('keeps what a first page printed before the time limit, and says the list may go on', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({ ...TIMED_OUT, stdout: '/Users/testuser/Documents/a.txt:3:token = 1\n' });
+    const result = String(await searchFilesTool.execute(
+      { pattern: 'token', path: '/Users/testuser', max_results: 5 },
+      { abortSignal: new AbortController().signal },
+    ));
+    expect(result).toBe(`Found 1+ matches:\n/Users/testuser/Documents/a.txt:3:token = 1\n\n${STOPPED_NOTE}`);
+    expect(shellCommands()).toHaveLength(1);
+  });
+
+  it('reports a stopped search that kept nothing as an error, not as no matches', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({ ...TIMED_OUT, stdout: '/Users/testuser/.ssh/config:2:token\n' });
+    const result = String(await searchFilesTool.execute(
+      { pattern: 'token', path: '/Users/testuser', max_results: 5 },
+      { abortSignal: new AbortController().signal },
+    ));
+    expect(result).toBe(`Error: ${STOPPED_NOTE}`);
+  });
+
+  it('find_files does not take a later page that hit the time limit for the end of the output', async () => {
+    vi.mocked(invoke)
+      .mockResolvedValueOnce({ code: 0, stdout: '/Users/testuser/.ssh/id_rsa\n/Users/testuser/Documents/notes.txt\n', stderr: '' })
+      .mockResolvedValueOnce(TIMED_OUT);
+    const result = String(await findFilesTool.execute(
+      { pattern: '*', path: '/Users/testuser', max_results: 2 },
+      { abortSignal: new AbortController().signal },
+    ));
+    expect(result).toBe(`Found 1+ files:\n/Users/testuser/Documents/notes.txt\n\n${STOPPED_NOTE}`);
+    vi.mocked(invoke).mockResolvedValueOnce(TIMED_OUT);
+    expect(String(await findFilesTool.execute(
+      { pattern: '*', path: '/Users/testuser', max_results: 2 },
+      { abortSignal: new AbortController().signal },
+    ))).toBe(`Error: ${STOPPED_NOTE}`);
+  });
+
   it('asks for one page only when the first one already ends the output', async () => {
     vi.mocked(invoke).mockResolvedValueOnce({ code: 0, stdout: '/Users/testuser/Documents/a.txt:3:token\n', stderr: '' });
     await searchFilesTool.execute({ pattern: 'token', path: '/Users/testuser', max_results: 2 }, { abortSignal: new AbortController().signal });

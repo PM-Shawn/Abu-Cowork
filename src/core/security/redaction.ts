@@ -10,8 +10,8 @@ const USER_FOLDERS = new Set(['Users', 'home']);
 const URL_PATTERN = /\b[a-zA-Z][a-zA-Z0-9+.-]+:\/\/[^\s"'`<>]*/g;
 /** A drive letter, also right after Chinese text (`已保存到C:\…`), not inside a word (`ABC:/`). */
 const WINDOWS_PATH_START = /(?<![A-Za-z0-9_])[A-Za-z]:[\\/]/g;
-/** `\\server\share`; a lone escaped backslash in JSON text (`\\n`) is no share. */
-const UNC_PATH_START = /\\\\[\p{L}\p{N}_.$?-]+\\/gu;
+/** `\\server\share`, also written `\\server/share`; a lone escaped backslash in JSON text (`\\n`) is no share. */
+const UNC_PATH_START = /\\\\[\p{L}\p{N}_.$?-]+[\\/]/gu;
 const ANGLE_PATH = /<((?:[\\/]|~[\\/]|[A-Za-z]:[\\/])[^<>\r\n]*)>/g;
 
 function redactBase64DataUrls(value: string): string {

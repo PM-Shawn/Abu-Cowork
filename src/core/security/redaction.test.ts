@@ -199,6 +199,7 @@ describe('redactSensitiveMediaText', () => {
 
     it.each([
       ['a UNC share', '\\\\fileserver\\share'],
+      ['a UNC share written with a slash after the host', '\\\\fileserver/share/a.png'],
       ['a non-ASCII path of two segments', '/客户资料/合同.pdf'],
       ['a non-ASCII volume', '/Volumes/客户资料'],
     ])('still redacts %s whole', (_label, text) => {

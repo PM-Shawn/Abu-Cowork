@@ -1022,8 +1022,8 @@ export interface TranslationDict {
     running: string;
     /** Shown in tool-call detail when the task was aborted mid-execution */
     cancelled: string;
-    /** Tool-row labels of background commands; {command} is the model's plain-language purpose for
-     *  runInBackground, the command text (or its id) for the other two */
+    /** Tool-row labels of background commands. {command} in runInBackground is the model's
+     *  plain-language purpose; the other two are fixed sentences with no placeholder */
     runInBackground: string;
     readBackgroundCommandOutput: string;
     stopBackgroundCommand: string;

@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { createRequire } from 'node:module';
 import { invoke } from '@tauri-apps/api/core';
-import { writeTextFile, readTextFile, exists, stat } from '@tauri-apps/plugin-fs';
+import { writeTextFile, readTextFile, readFile, exists, stat } from '@tauri-apps/plugin-fs';
 import { readFileTool, writeFileTool, deleteFileTool, editFileTool, searchFilesTool, findFilesTool, checkOpenDocumentTool } from './fileTools';
 import { registerBuiltinTools } from '../builtins';
 import { toolRegistry } from '../registry';
@@ -8,6 +9,7 @@ import { platform } from '@tauri-apps/plugin-os';
 import { initPlatform } from '../../../utils/platform';
 import { TOOL_NAMES } from '../toolNames';
 import { recordFileVersion } from '../fileReadRecords';
+import { PICTURE_ZOOM_NOTE } from '../fileRead/imageCaption';
 import { sha256Hex } from '@/core/session/turnUndoRecord';
 import type { ToolExecutionContext } from '@/types';
 
@@ -28,12 +30,13 @@ vi.mock('../../agent/defaultWorkspace', () => ({
   bindWorkspaceFromWrite: (...args: unknown[]) => bindWorkspaceFromWriteMock(...args),
 }));
 
-// Regression coverage for the shell-injection fixes in the PDF branch of
-// readFileTool. These tests prove the *interface contract* — the migrated
-// call sites must dispatch to `run_argv_command` with the raw filePath as
-// an argv element, never to `run_shell_command` with an interpolated
-// command string. If anyone regresses this (e.g. by going back to
-// `pdftotext "${filePath}" -`), these tests fail immediately.
+// Regression coverage for the shell-injection fixes in the way readFileTool
+// starts a program on a file (a PDF goes to the document reader, a program on
+// the bundled Python). These tests prove the *interface contract* — the call
+// sites must dispatch to `run_argv_command` with the raw filePath as an argv
+// element, never to `run_shell_command` with an interpolated command string.
+// If anyone regresses this (e.g. by building a command line such as
+// `python3 reader.py "${filePath}"`), these tests fail immediately.
 //
 // Verified-exploitable payloads (see T1 verification in the fix commit):
 //   - `/tmp/x"; touch /tmp/PWN; y=".pdf`  — double-quote breakout
@@ -60,6 +63,21 @@ afterEach(() => {
   }).__ABU_SHELL__;
 });
 
+/** A probe answer as the command host returns it. */
+function probeOutput(value: Record<string, unknown>) {
+  return { code: 0, stdout: JSON.stringify(value), stderr: '' };
+}
+
+/** A pdf-read answer for one page with an intact text layer. */
+function onePagePdf(text = 'page text') {
+  return probeOutput({
+    ok: true, pages: 1, unexamined_from: null, text_cut_at: null, seconds: 0.1,
+    list: [{ n: 1, w: 595, h: 842, chars: 900, garbled: false, ocr: false, images: 0, image_share: 0, paths: 2, text }],
+  });
+}
+
+const PYTHON_MISSING = { code: 127, stdout: '', stderr: 'python3: command not found' };
+
 describe('readFileTool — PDF shell injection regression', () => {
   beforeEach(() => {
     vi.mocked(invoke).mockReset();
@@ -70,27 +88,29 @@ describe('readFileTool — PDF shell injection regression', () => {
     vi.mocked(exists).mockResolvedValue(false);
   });
 
-  it('pdftotext strategy: dispatches run_argv_command with filePath as a raw argv element', async () => {
-    vi.mocked(invoke).mockResolvedValueOnce({
-      code: 0,
-      stdout: 'extracted text',
-      stderr: '',
-    });
+  it('document probe: dispatches run_argv_command with the file path as the last raw argv element', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(onePagePdf('extracted text'));
 
     const result = await readFileTool.execute({ path: EVIL_PDF_QUOTE });
 
-    expect(result).toBe('extracted text');
+    expect(String(result)).toContain('[PDF: 1 page]');
+    expect(String(result)).toContain('--- Page 1 ---\nextracted text');
     expect(invoke).toHaveBeenCalledTimes(1);
 
     const [cmdName, payload] = firstCall();
     expect(cmdName).toBe('run_argv_command');
-    expect(payload.program).toBe('pdftotext');
-    // Critical: the evil path is the first argv element, unescaped, untouched.
-    expect(payload.args).toEqual([EVIL_PDF_QUOTE, '-']);
+    expect(payload.program).toBe('python3');
+    expect(payload.args[0]).toBe('-c');
+    // The program text never carries the path; the operation and its options
+    // are separate elements; the path is the last element, unescaped.
+    expect(payload.args[1]).not.toContain(EVIL_PDF_QUOTE);
+    expect(payload.args[2]).toBe('pdf-read');
+    expect(JSON.parse(payload.args[3])).toMatchObject({ render: true });
+    expect(payload.args[4]).toBe(EVIL_PDF_QUOTE);
     expect(payload).not.toHaveProperty('commandId');
   });
 
-  it('routes task aborts to abort_command for the active PDF extractor process in Electron', async () => {
+  it('routes task aborts to abort_command for the active PDF reader process in Electron', async () => {
     const runtime = globalThis as typeof globalThis & {
       __ABU_SHELL__?: { mainSupervisesSidecar?: boolean };
     };
@@ -115,7 +135,7 @@ describe('readFileTool — PDF shell injection regression', () => {
     await vi.waitFor(() => {
       expect(invoke).toHaveBeenCalledWith(
         'run_argv_command',
-        expect.objectContaining({ program: 'pdftotext', commandId: expect.stringMatching(/^read-pdf-/) }),
+        expect.objectContaining({ program: 'python3', commandId: expect.stringMatching(/^read-pdf-/) }),
       );
     });
     const [, payload] = firstCall() as unknown as [string, InvokePayload & { commandId: string }];
@@ -128,41 +148,61 @@ describe('readFileTool — PDF shell injection regression', () => {
     resolveCommand({ code: -1, stdout: '', stderr: '[Command aborted]' });
     const result = await running;
     expect(String(result)).toContain('PDF extraction was aborted');
+    // An aborted read starts no fallback extractor.
+    expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'run_argv_command')).toHaveLength(1);
   });
 
-  it('falls back to pdfplumber when pdftotext fails — still argv, still verbatim', async () => {
-    // Strategy 1 (pdftotext) returns empty stdout → strategy 2 (pdfplumber) fires
-    vi.mocked(invoke)
-      .mockResolvedValueOnce({ code: 1, stdout: '', stderr: 'pdftotext not installed' })
-      .mockResolvedValueOnce({ code: 0, stdout: 'plumber text', stderr: '' });
+  it('reports a reader that cannot run as the error of the read and starts no other program for the PDF', async () => {
+    vi.mocked(invoke).mockResolvedValue(PYTHON_MISSING);
 
-    const result = await readFileTool.execute({ path: EVIL_PDF_DOLLAR });
+    const result = String(await readFileTool.execute({ path: EVIL_PDF_DOLLAR }));
 
-    expect(result).toBe('plumber text');
-    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(result).toBe('Error reading file: The document reader (the bundled Python) did not run to its end: Python was not found');
+    // One command, the reader: no second program is tried for the PDF.
+    expect(invoke).toHaveBeenCalledTimes(1);
+    const [cmd, payload] = nthCall(0);
+    expect(cmd).toBe('run_argv_command');
+    expect(payload.args[2]).toBe('pdf-read');
+    expect(payload.args[4]).toBe(EVIL_PDF_DOLLAR);
+  });
 
-    // First call: pdftotext with argv
-    const [cmd1, payload1] = firstCall();
-    expect(cmd1).toBe('run_argv_command');
-    expect(payload1.program).toBe('pdftotext');
-    expect(payload1.args).toEqual([EVIL_PDF_DOLLAR, '-']);
+  // The Electron host starts programs without a shell, so it never answers 127 for a missing
+  // interpreter: `resolveBundledProgram` refuses the command before anything is started.
+  describe('when the bundled interpreter is not on disk', () => {
+    const { resolveBundledProgram } = createRequire(import.meta.url)('../../../../electron/runtimeResolver.cjs') as {
+      resolveBundledProgram: (app: { isPackaged: boolean }, program: string, args: string[], options: { repoRoot: string }) => unknown;
+    };
+    const INSTALL = '/Users/zhangsan/Applications/abu-install-that-is-not-there';
+    function hostRefusal(): Error {
+      try {
+        resolveBundledProgram({ isPackaged: false }, 'python3', ['-c', 'pass'], { repoRoot: INSTALL });
+      } catch (err) {
+        return err as Error;
+      }
+      throw new Error('the host resolved an interpreter that is not there');
+    }
 
-    // Second call: python3 with pdfplumber, file path is sys.argv[1]
-    const [cmd2, payload2] = nthCall(1);
-    expect(cmd2).toBe('run_argv_command');
-    expect(payload2.program).toBe('python3');
-    expect(payload2.args[0]).toBe('-c');
-    // The Python source is the second element — it must NOT contain the
-    // file path (that would mean string interpolation is back)
-    expect(payload2.args[1]).not.toContain(EVIL_PDF_DOLLAR);
-    expect(payload2.args[1]).not.toContain('$(');
-    expect(payload2.args[1]).toContain('sys.argv[1]');
-    // File path must be passed as a separate argv element
-    expect(payload2.args[2]).toBe(EVIL_PDF_DOLLAR);
+    it.each([
+      ['as the host throws it', () => hostRefusal()],
+      ['as Electron relays it from the main process', () => new Error(`Error invoking remote method 'tauri-invoke': ${String(hostRefusal())}`)],
+      ['as a plain string', () => String(hostRefusal())],
+    ])('reports the host\'s refusal like every other reader fault, without the install path: %s', async (_form, refusal) => {
+      // The host's own words and the install path, written the platform's way (on Windows with a
+      // drive letter and backslashes), so the case below is the refusal a user really gets.
+      expect(String(refusal())).toMatch(/Bundled Python executable is missing: .*zhangsan.*abu-install-that-is-not-there/);
+      vi.mocked(invoke).mockRejectedValue(refusal());
+
+      const result = String(await readFileTool.execute({ path: EVIL_PDF_DOLLAR }));
+
+      expect(result).toBe('Error reading file: The document reader (the bundled Python) did not run to its end: Python was not found');
+      expect(result).not.toContain('zhangsan');
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(nthCall(0)[1].args[2]).toBe('pdf-read');
+    });
   });
 
   it('never dispatches run_shell_command when reading a PDF', async () => {
-    vi.mocked(invoke).mockResolvedValueOnce({ code: 0, stdout: 'x', stderr: '' });
+    vi.mocked(invoke).mockResolvedValueOnce(onePagePdf());
     await readFileTool.execute({ path: EVIL_PDF_BACKTICK });
 
     const shellCalls = vi
@@ -171,22 +211,40 @@ describe('readFileTool — PDF shell injection regression', () => {
     expect(shellCalls).toHaveLength(0);
   });
 
-  it('PDFPLUMBER_SCRIPT does not contain any shell metacharacter interpolation', async () => {
-    // Observe the script by triggering the fallback branch
-    vi.mocked(invoke)
-      .mockResolvedValueOnce({ code: 1, stdout: '', stderr: '' })
-      .mockResolvedValueOnce({ code: 0, stdout: 'ok', stderr: '' });
+  it('says to read fewer pages only when a limit stopped the reader; a crash is the error it is', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({ code: -1, stdout: '', stderr: '\n[Command timed out after 30s and was killed]' });
+    const slow = String(await readFileTool.execute({ path: '/tmp/a.pdf' }));
+    expect(slow).toBe('Error: The PDF reader was stopped before it finished (it ran for more than 30 seconds). Read fewer pages at a time, e.g. pages="1-10".');
 
-    await readFileTool.execute({ path: '/tmp/benign.pdf' });
+    vi.mocked(invoke).mockResolvedValueOnce({ code: 1, stdout: '', stderr: 'Segmentation fault' });
+    const crashed = String(await readFileTool.execute({ path: '/tmp/a.pdf' }));
+    expect(crashed).toBe('Error reading file: The document reader (the bundled Python) did not run to its end: Segmentation fault');
+    expect(crashed).not.toMatch(/fewer pages/);
+  });
 
-    const [, payload] = nthCall(1);
-    const script = payload.args[1];
-    // Defensive: script must not contain template-literal escape holes
-    expect(script).not.toContain('${');
-    expect(script).not.toContain('$(');
-    expect(script).not.toMatch(/`[^`]*`/);
-    // Script must actually read from argv
-    expect(script).toContain('sys.argv[1]');
+  it('reports a password-protected PDF as such', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(probeOutput({ ok: false, error: 'RuntimeError', message: 'password-protected' }));
+    const result = String(await readFileTool.execute({ path: '/tmp/locked.pdf' }));
+    expect(result).toMatch(/^Error: This PDF is password-protected/);
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes pages as ranges and refuses a malformed one before running anything', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(onePagePdf());
+    await readFileTool.execute({ path: '/tmp/a.pdf', pages: '3-7, 9, 12-' });
+    const [, payload] = vi.mocked(invoke).mock.calls.find(([cmd]) => cmd === 'run_argv_command') as [string, InvokePayload];
+    expect(JSON.parse(payload.args[3]).pages).toEqual([[3, 7], [9, 9], [12, null]]);
+
+    vi.mocked(invoke).mockReset();
+    const result = String(await readFileTool.execute({ path: '/tmp/a.pdf', pages: 'first page' }));
+    expect(result).toMatch(/^Error: pages could not be read/);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('attaches no page images and asks for none when the model cannot see them', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(onePagePdf());
+    await readFileTool.execute({ path: '/tmp/a.pdf' }, { supportsVision: false });
+    expect(JSON.parse(firstCall()[1].args[3]).render).toBe(false);
   });
 });
 
@@ -224,6 +282,52 @@ describe('readFileTool — non-vision model image gating', () => {
     // did NOT take the non-vision shortcut.
     const result = await readFileTool.execute({ path: '/tmp/图片.png' });
     expect(String(result)).not.toContain('no vision capability');
+  });
+});
+
+describe('readFileTool: a plain picture read labels the picture', () => {
+  /** A PNG header that declares its size. */
+  const png = (w: number, h: number) => {
+    const bytes = new Uint8Array(33);
+    bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+    new DataView(bytes.buffer).setUint32(16, w);
+    new DataView(bytes.buffer).setUint32(20, h);
+    return bytes;
+  };
+
+  it('puts one label block before the image: the file name, its pixel size and how to look closer', async () => {
+    vi.mocked(exists).mockResolvedValue(true);
+    vi.mocked(readFile).mockResolvedValueOnce(png(640, 480));
+    try {
+      const result = await readFileTool.execute({ path: '/tmp/work/photo.png' }, {});
+      expect(result).toEqual([
+        { type: 'text', text: `[Image: photo.png (640×480 px), shown at 640×480 px. ${PICTURE_ZOOM_NOTE}]` },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: expect.any(String) } },
+      ]);
+      expect(JSON.stringify(result)).not.toContain('/tmp/work');
+    } finally {
+      vi.mocked(exists).mockResolvedValue(false);
+    }
+  });
+
+  it('gives the size of the copy the model sees when the picture was scaled down', async () => {
+    vi.mocked(exists).mockResolvedValue(true);
+    // Over 2 MB, which read_file hands to the native resizer.
+    const original = new Uint8Array(3 * 1024 * 1024);
+    original.set(png(4000, 3000));
+    const processImage = vi.fn().mockResolvedValue(png(1280, 960));
+    const files = {
+      readFile: vi.fn().mockResolvedValue(original),
+      exists: vi.fn().mockResolvedValue(true),
+      stat: vi.fn().mockResolvedValue({ size: original.length, isFile: true, isDirectory: false }),
+      processImage,
+    } as unknown as ToolExecutionContext['files'];
+    try {
+      const result = await readFileTool.execute({ path: '/tmp/work/big.png' }, { files });
+      expect(Array.isArray(result) && result[0]).toEqual({ type: 'text', text: `[Image: big.png (4000×3000 px), shown at 1280×960 px. ${PICTURE_ZOOM_NOTE}]` });
+    } finally {
+      vi.mocked(exists).mockResolvedValue(false);
+    }
   });
 });
 
@@ -1177,11 +1281,23 @@ describe('file read outcome record', () => {
   });
 
   it('records a document for extracted PDF text', async () => {
-    vi.mocked(invoke).mockResolvedValueOnce({ code: 0, stdout: 'page text', stderr: '' });
+    vi.mocked(invoke).mockResolvedValueOnce(onePagePdf());
 
     const result = await readFileTool.execute({ path: '/docs/report.pdf' }, { reportMetadata });
 
-    expect(result).toBe('page text');
+    expect(String(result)).toContain('--- Page 1 ---\npage text');
+    expect(reportMetadata).toHaveBeenCalledWith({ fileReadOutcome: { kind: 'document' } });
+  });
+
+  it('records a document for a PDF read that attaches page images', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(probeOutput({
+      ok: true, pages: 1, unexamined_from: null, text_cut_at: null, seconds: 0.1,
+      list: [{ n: 1, w: 595, h: 842, chars: 0, garbled: false, ocr: false, images: 1, image_share: 1, paths: 0, text: '', img: { data: 'AAAA', w: 10, h: 14 } }],
+    }));
+
+    const result = await readFileTool.execute({ path: '/docs/scan.pdf' }, { reportMetadata });
+
+    expect(Array.isArray(result)).toBe(true);
     expect(reportMetadata).toHaveBeenCalledWith({ fileReadOutcome: { kind: 'document' } });
   });
 

@@ -4289,6 +4289,13 @@ const zhCN: TranslationDict = {
       updated: '性格设定已更新，下次新对话生效。',
       updateFailed: '更新失败: {error}',
     },
+    fileRead: {
+      pdfPasswordProtected: 'Error: 这份 PDF 设有打开密码，读不到它的页面。要读它，需要一份没有密码的版本。',
+      pdfDamaged: 'Error: 这份 PDF 打不开（{detail}），可能已损坏，或者并不是 PDF。',
+      pdfReaderFailed: 'Error: PDF 读取器在读这份文件时出错了（{detail}）。这是读取器自身的故障，不代表文件已损坏。',
+      tooLarge: 'Error: {name} 太大了（{size}，文档读取器最多处理 {limit}），读不了。小一些的版本可以读，比如少几页，或者扫描分辨率低一些。',
+      pictureUnopenable: 'Error: 这张图片打不开（{detail}）。',
+    },
     file: {
       imageSkipNoVision: '[图片文件 {path}（{mediaType}）：当前模型无视觉能力，未读取图像内容。如需分析图片，请切换到支持视觉的模型（如 Claude / GPT-4o）。]',
       errFileHeldByAnotherApp: 'Error: {path} 正被另一个程序打开并锁定，本次没有写入。这不是临时故障，重试不会成功——如果文件开在 Office/WPS 里，请让用户保存并关闭它；或者改为在那个程序里直接完成这次修改。',

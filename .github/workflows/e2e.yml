@@ -108,6 +108,18 @@ jobs:
           printf '%s\n' "$display_after" | grep -Fx 'Origin: (0,0) - main display'
           printf '%s\n' "$display_after" | grep -Fx 'Rotation: 0'
 
+      # read_file's document reader and its picture fit are Python programs (pypdfium2, Pillow).
+      # Their tests run them for real, and the Linux unit-test job has no such Python, so it skips
+      # them. This job has the bundled one. With OFFICE_SKILLS_PYTHON set the tests cannot skip: a
+      # runtime that lacks a library fails them. One shard is enough.
+      - name: read_file's document programs run on the bundled Python
+        if: ${{ matrix.shard == 1 }}
+        run: |
+          npm run setup:electron-runtimes
+          npx vitest run src/core/tools/fileRead/documentProbe.integration.test.ts src/core/tools/definitions/fileTools.imageFitBundledPython.test.ts
+        env:
+          OFFICE_SKILLS_PYTHON: ${{ github.workspace }}/electron/.runtime/python-runtime/bin/python3
+
       # Not covered by the suite's global-setup (which prepares runtimes,
       # sidecar, and renderer) but required by the tool-approval specs.
       - name: Build sandbox launcher

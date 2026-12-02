@@ -75,11 +75,16 @@ describe('pathSafety · credential locations are closed to reads', () => {
     expect((await checkReadPath(`${HOME}/LIBRARY/application support/google/CHROME/Default/Cookies`)).denialKind).toBe('blocked');
   });
 
-  it('keeps the copies made for sharing readable', async () => {
-    for (const name of ['.env.example', '.env.sample', '.env.template']) {
-      const result = await checkReadPath(`${HOME}/Documents/work/${name}`);
-      expect(result.denialKind).toBeUndefined();
-    }
+  it.each([
+    '.env.example', '.env.sample', '.env.template', '.env.dist', '.env.defaults', '.env.schema',
+    '.env.local.example', '.env.d.ts', '.ENV.DIST',
+  ])('keeps %s, a copy made for sharing or a type declaration, readable', async (name) => {
+    const result = await checkReadPath(`${HOME}/Documents/work/${name}`);
+    expect(result.allowed).toBe(true);
+  });
+
+  it.each(['.env', '.env.local', '.env.production', '.env.dev', '.env.ts', '.env.d'])('closes %s', async (name) => {
+    expect((await checkReadPath(`${HOME}/Documents/work/${name}`)).denialKind).toBe('blocked');
   });
 
   it('closes a .pem that holds a private key and leaves a certificate readable', async () => {

@@ -2,7 +2,6 @@ import type { ToolExecutionContext } from '@/types';
 import { isWindows } from '@/utils/platform';
 import { format, getI18n } from '@/i18n';
 import { redactSensitiveMediaText } from '@/core/security/redaction';
-import { FileOperationDenied } from '@/core/tools/fileOperation';
 import { invokeTaskCommand, isTaskCommandAbortedError } from '../helpers/scopedCommand';
 import type { CommandOutput } from '../helpers/toolHelpers';
 
@@ -709,9 +708,11 @@ export async function runDocumentProbe<T>(
         timeout: PROBE_TIMEOUT_SECONDS,
       }, context, { commandIdPrefix: COMMAND_PREFIX[operation] });
   } catch (err) {
-    if (err instanceof FileOperationDenied) throw err;
+    // A stopped task is the one rejection with an outcome of its own. A program that cannot
+    // start is not a rejection: the host answers it with an exit code and stderr, handled
+    // below. Anything else (a denied file, a host or transport failure) is the read's error.
     if (isTaskCommandAbortedError(err)) return { status: 'aborted' };
-    return { status: 'unavailable', detail: cleanProbeDetail(err instanceof Error ? err.message : String(err)) };
+    throw err;
   }
   if (context?.abortSignal?.aborted) return { status: 'aborted' };
   if (typeof output !== 'object' || output === null) return { status: 'crashed', detail: 'no output' };

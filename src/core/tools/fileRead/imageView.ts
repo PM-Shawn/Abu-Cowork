@@ -30,7 +30,9 @@ export async function readImageView(
     case 'crashed':
       return { kind: 'done', result: `Error: The picture viewer stopped before finishing (${outcome.detail}). Try a smaller region.` };
     case 'failed':
-      return { kind: 'done', result: format(getI18n().toolResult.fileRead.pictureUnopenable, { detail: outcome.message || outcome.error }) };
+      // Pillow reports a file it cannot read under many exception types, so the type travels
+      // with the message: a fault of the viewer itself stays recognisable as one.
+      return { kind: 'done', result: format(getI18n().toolResult.fileRead.pictureUnopenable, { detail: outcome.message ? `${outcome.error}: ${outcome.message}` : outcome.error }) };
     case 'tooLarge':
       return { kind: 'done', result: tooLargeError(getBaseName(filePath), outcome.bytes, outcome.limit) };
   }

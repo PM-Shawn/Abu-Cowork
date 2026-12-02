@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import type { ToolExecutionContext } from '@/types';
 import type { ToolFileAccess } from '@/core/tools/fileOperation';
+import { TaskCommandAbortedError } from '../helpers/scopedCommand';
 import { cleanProbeDetail, DOCUMENT_PROBE_SCRIPT, isDocumentProbeCommand, PROCESSOR_MAX_INPUT_BYTES, runDocumentProbe, tooLargeError } from './documentProbe';
 
 /** Electron's file processor validates every argument at this many characters. */
@@ -102,6 +103,24 @@ describe('runDocumentProbe', () => {
     expect(JSON.stringify(crashed)).not.toContain('zhangsan');
     vi.mocked(invoke).mockResolvedValueOnce(answer('{"ok":false,"error":"UnidentifiedImageError","message":"cannot identify image file \'C:\\\\Users\\\\张三\\\\a.png\'"}'));
     expect(JSON.stringify(await runDocumentProbe('C:\\Users\\张三\\a.png', 'image-view', {}, undefined))).not.toContain('张三');
+  });
+
+  it('lets a host failure through as the error it is, instead of calling Python unavailable', async () => {
+    const stat = vi.fn().mockResolvedValue({ size: 1024 });
+    const context = (runProcessor: unknown) => ({ files: { runProcessor, stat } as unknown as ToolFileAccess } as ToolExecutionContext);
+    await expect(runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, context(vi.fn().mockRejectedValue(new Error('transport closed')))))
+      .rejects.toThrow('transport closed');
+    vi.mocked(invoke).mockRejectedValueOnce(new TypeError('args is not iterable'));
+    await expect(runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, undefined)).rejects.toThrow(new TypeError('args is not iterable'));
+    const noStat = { files: { runProcessor: vi.fn(), stat: vi.fn().mockRejectedValue(new Error('EACCES: permission denied')) } as unknown as ToolFileAccess } as ToolExecutionContext;
+    await expect(runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, noStat)).rejects.toThrow('EACCES: permission denied');
+  });
+
+  it('reports a task stopped while the command was starting as aborted', async () => {
+    const stat = vi.fn().mockResolvedValue({ size: 1024 });
+    const runProcessor = vi.fn().mockRejectedValue(new TaskCommandAbortedError());
+    const context = { files: { runProcessor, stat } as unknown as ToolFileAccess } as ToolExecutionContext;
+    expect(await runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, context)).toEqual({ status: 'aborted' });
   });
 
   it('reports an abort that happened while the program ran', async () => {

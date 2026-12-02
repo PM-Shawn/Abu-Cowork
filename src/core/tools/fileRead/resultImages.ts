@@ -4,11 +4,11 @@ import type { ProbeImage } from './documentProbe';
 /**
  * One picture of a read_file result, introduced by its label.
  *
- * The label is a one-line text block placed right before the image. The
- * message normalizer takes the text block that precedes a tool-result image
- * as that image's label (`PreparedImage.label`), and the serializers that
- * re-send tool images in a separate message put it beside the image, so the
- * model knows which page or picture it is looking at.
+ * The label is a one-line text block placed right before the image. A tool
+ * result goes out as its text blocks joined into one text (`toolResultToString`)
+ * and then its images, on every route, so the model reads all the labels
+ * first and the images after them: label and image correspond by their order
+ * only, which is also why the manifest names the attached pages in order.
  */
 export function labeledImage(label: string, image: ProbeImage): ToolResultContent[] {
   return [

@@ -1,5 +1,5 @@
 {
-  "_doc": "Home-relative paths that hold credentials, read by src/core/tools/pathSafety.ts (tool checks), electron/commandHost.cjs (macOS sandbox read-deny list) and electron/previewServer.cjs (single-name entries become blocked path segments). The Rust sandbox (src-tauri, frozen) keeps its own older copy. `credentials` is closed to reads everywhere; `startupConfigs` is closed only to the tool checks, not to the sandbox, because commands such as git read .gitconfig. A tool's folder is listed whole only when all of it is credentials; for Docker and the GitHub CLI only the files that hold a token or a key are listed, so `docker` still runs inside the sandbox (`gh` does not: it refuses to start when it cannot read hosts.yml). `readExceptions` lists folders that stay readable inside a closed location.",
+  "_doc": "Home-relative paths that hold credentials, read by src/core/tools/pathSafety.ts (tool checks), electron/commandHost.cjs (macOS sandbox read-deny list) and electron/previewServer.cjs (blocked names and blocked home locations); the two Electron readers go through electron/sensitivePaths.cjs. The Rust sandbox (src-tauri, frozen) keeps its own older copy. `credentials` is closed to reads everywhere; `startupConfigs` is closed only to the tool checks, not to the sandbox, because commands such as git read .gitconfig. A tool's folder is listed whole only when all of it is credentials; for Docker and the GitHub CLI only the files that hold a token or a key are listed, so `docker` still runs inside the sandbox (`gh` does not: it refuses to start when it cannot read hosts.yml). `readExceptions` lists folders that stay readable inside a closed location; all three readers apply them.",
   "credentials": {
     "all": [
       ".ssh",
@@ -223,7 +223,7 @@
     ]
   },
   "readExceptions": {
-    "_doc": "Folders that stay readable inside a `credentials` entry (`within`), relative to home; `*` in `readable` stands for exactly one folder name. Reads only. The tool checks require the path as written and the path it resolves to to both be inside `readable`. WeChat 4.x for Mac saves the files received in chats under xwechat_files/<account folder>/msg/file in its container (confirmed on a signed-in Mac); the rest of the container (message databases, keys, msg/attach, msg/video) stays closed.",
+    "_doc": "Folders that stay readable inside a `credentials` entry (`within`), relative to home; `*` in `readable` stands for exactly one folder name. Reads only. The tool checks require the path as written and the path it resolves to to both be inside `readable`; the sandbox profile puts an allow rule after the deny of `within`; the preview server serves a file there. WeChat 4.x for Mac saves the files received in chats under xwechat_files/<account folder>/msg/file in its container (confirmed on a signed-in Mac); the rest of the container (message databases, keys, msg/attach, msg/video) stays closed.",
     "mac": [
       {
         "within": "Library/Containers/com.tencent.xinWeChat",

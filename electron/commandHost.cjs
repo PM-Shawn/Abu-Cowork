@@ -51,9 +51,13 @@ const { runtimeState } = require('./runtimeObservability.cjs');
  * the TS path checks and the preview server read. Shell rc files and
  * `.gitconfig` stay out (`startupConfigs`): commands read them. The frozen
  * Rust sandbox (sandbox.rs) keeps its own older copy.
+ *
+ * `SENSITIVE_READ_EXCEPTIONS` are the folders of that file that stay readable
+ * inside a closed location (the files received in WeChat for Mac).
  */
-const sensitivePaths = require('../src/core/tools/sensitivePaths.json');
-const SENSITIVE_READ_PATHS = [...sensitivePaths.credentials.all, ...sensitivePaths.credentials.mac];
+const { credentialPaths, readExceptions, readExceptionRegexSource } = require('./sensitivePaths.cjs');
+const SENSITIVE_READ_PATHS = credentialPaths('darwin');
+const SENSITIVE_READ_EXCEPTIONS = readExceptions('darwin');
 
 /** Escape special characters in path strings for SBPL (matches sandbox.rs's escape_sbpl_path). */
 function escapeSbplPath(p) {
@@ -150,6 +154,12 @@ function generateSeatbeltProfile(cwd, extraWritablePaths, homeDir, networkProxyP
     const fullPath = `${homeDir}/${sensitive}`;
     const escaped = escapeSbplPath(fullPath);
     profile += `(deny file-read* (subpath "${escaped}"))\n`;
+    // A later rule wins in SBPL: the readable folder inside this location is
+    // allowed right after the location is denied, and nothing else in it is.
+    for (const exception of SENSITIVE_READ_EXCEPTIONS) {
+      if (exception.within !== sensitive) continue;
+      profile += `(allow file-read* (regex #"${readExceptionRegexSource(homeDir, exception.readable)}"))\n`;
+    }
   }
   profile += '\n';
 
@@ -1293,6 +1303,7 @@ module.exports = {
   annotateSandboxViolations,
   isEnvVarAllowed,
   SENSITIVE_READ_PATHS,
+  SENSITIVE_READ_EXCEPTIONS,
   ENV_VAR_ALLOWED_PREFIXES,
   __resetCommandHostForTests,
   unixDescendantPids,

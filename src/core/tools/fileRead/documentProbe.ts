@@ -418,27 +418,40 @@ def pdf_view():
     emit({'ok': True, 'pages': n, 'page': s, 'region': reg, 'rotate': rot, 'rulers': [hx, vy], 'img': got, 'text': text[:limit], 'text_cut': len(text) > limit, 'text_chars': len(text), 'scan_zoom': zoom})
 
 
-def view(im, budget):
+class Unopenable(Exception):
+    pass
+
+
+# load() opens the picture. Pillow reports a file it cannot read under many exception types
+# (OSError, SyntaxError, ValueError, struct.error, EOFError, ...), so whatever it raises while the
+# picture is opened and decoded is the file's and is raised as Unopenable. Only Pillow's own calls
+# are inside that try: an exception anywhere else is a defect of this program and stays what it is.
+def view(load, budget):
     from PIL import Image, ImageOps
     reg, rot, side = norm_region(O.get('region')), int(O.get('rotate') or 0), O.get('side', 1600)
     x0, y0, x1, y1 = unturn(reg, rot)
-    if getattr(im, 'n_frames', 1) > 1:
-        im.seek(0)
-    # the picture's own size, upright: draft() decodes a JPEG at a fraction of it
-    W, H = im.size
-    if im.format == 'JPEG':
-        need = int(side / min(x1 - x0, y1 - y0))
-        im.draft('RGB', (need, need))
-    stored = im.size
-    im = ImageOps.exif_transpose(im)
-    if im.size != stored:
-        W, H = H, W
-    if im.mode in ('RGBA', 'LA', 'P', 'PA'):
-        im = im.convert('RGBA')
-        bg = Image.new('RGB', im.size, 'white')
-        bg.paste(im, mask=im.split()[-1])
-        im = bg
-    im = im.convert('RGB')
+    need = int(side / min(x1 - x0, y1 - y0))
+    try:
+        im = load()
+        fmt = im.format
+        if getattr(im, 'n_frames', 1) > 1:
+            im.seek(0)
+        # the picture's own size, upright: draft() decodes a JPEG at a fraction of it
+        W, H = im.size
+        if fmt == 'JPEG':
+            im.draft('RGB', (need, need))
+        stored = im.size
+        im = ImageOps.exif_transpose(im)
+        if im.size != stored:
+            W, H = H, W
+        if im.mode in ('RGBA', 'LA', 'P', 'PA'):
+            im = im.convert('RGBA')
+            bg = Image.new('RGB', im.size, 'white')
+            bg.paste(im, mask=im.split()[-1])
+            im = bg
+        im = im.convert('RGB')
+    except Exception as e:
+        raise Unopenable(('%s: %s' % (type(e).__name__, e)).rstrip(': '))
     w, h = im.size
     box = (int(x0 * w), int(y0 * h), max(int(x0 * w) + 1, round(x1 * w)), max(int(y0 * h) + 1, round(y1 * h)))
     im = im.crop(box)
@@ -446,15 +459,14 @@ def view(im, budget):
     if abs(k - 1) > 0.01:
         im = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
     hx, vy = ruled(reg)
-    return {'size': [W, H], 'region': reg, 'rotate': rot, 'rulers': [hx, vy], 'img': jpeg(rulers(turn(im, rot), hx, vy), budget), 'zoom': round(k, 1)}
+    return {'size': [W, H], 'format': fmt, 'region': reg, 'rotate': rot, 'rulers': [hx, vy], 'img': jpeg(rulers(turn(im, rot), hx, vy), budget), 'zoom': round(k, 1)}
 
 
 def image_view():
     from PIL import Image
     Image.MAX_IMAGE_PIXELS = 250000000
-    im = Image.open(SRC, formats=RASTER)
-    v = view(im, O.get('image_chars', 1300000))
-    v.update({'ok': True, 'format': im.format})
+    v = view(lambda: Image.open(SRC, formats=RASTER), O.get('image_chars', 1300000))
+    v['ok'] = True
     emit(v)
 
 
@@ -561,7 +573,11 @@ export type ProbeOperation = 'pdf-read' | 'pdf-view' | 'image-view';
 
 export type ProbeOutcome<T> =
   | { status: 'ok'; value: T }
-  /** The program ran and reported a problem with the file (`error` is the Python exception name). */
+  /**
+   * The program ran and reported an exception (`error` is its Python name). Which names say
+   * something about the file is the operation's to know (`PdfiumError`, `PICTURE_UNOPENABLE`);
+   * any other is a defect of the program (`readerDefect`).
+   */
   | { status: 'failed'; error: string; message: string }
   /**
    * A limit stopped the program before it answered: the host's time limit, or more output than a
@@ -614,6 +630,20 @@ const HOST_PYTHON_MISSING = /Bundled Python executable is missing/;
 /** The error for a reader that did not do its work: a fault of the installation or of the program, never of the file. */
 function readerError(what: string, cause?: unknown): Error {
   return new Error(`The document reader (the bundled Python) ${what}`, cause === undefined ? undefined : { cause });
+}
+
+/**
+ * The exception the program raises for a picture Pillow could not open or decode (`Unopenable`
+ * in the program); its message is the name and text of what Pillow raised.
+ */
+export const PICTURE_UNOPENABLE = 'Unopenable';
+
+/**
+ * The error for an exception the program reported that says nothing about the file: a defect
+ * of the reader, thrown like a reader that could not run, never told as a fault of the file.
+ */
+export function readerDefect(failure: { error: string; message: string }): Error {
+  return readerError(`failed: ${failure.message ? `${failure.error}: ${failure.message}` : failure.error}`);
 }
 
 /**

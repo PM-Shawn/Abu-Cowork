@@ -4,6 +4,10 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
+import type { ToolExecutionContext } from '@/types';
+import type { ToolFileAccess } from '@/core/tools/fileOperation';
+import { readImageView } from './imageView';
+import type { DocumentReadParams } from './readParams';
 import {
   DOCUMENT_PROBE_SCRIPT,
   type PdfReadProbe,
@@ -256,9 +260,44 @@ describe.skipIf(!hasLibraries)('the probe program on generated files', () => {
     expect(view.img?.w).toBe(80 + 44);
   });
 
+  describe('image-view when something goes wrong', () => {
+    /** read_file's picture view on the real program; `program` replaces the program for a planted defect. */
+    const viewWith = (file: string, program?: string) => {
+      const runProcessor = async (path: string, _python: string, args: readonly (string | null)[]) => {
+        const argv = args.map((arg, i) => (i === 1 && program ? program : arg ?? path));
+        const out = spawnSync(python, argv, { cwd: dir, encoding: 'utf8', timeout: 30_000 });
+        return { code: out.status ?? 1, stdout: out.stdout, stderr: out.stderr };
+      };
+      const files = { stat: async () => ({ size: 100 }), runProcessor } as unknown as ToolFileAccess;
+      return readImageView(file, { rotate: 90 } as DocumentReadParams, { files } as ToolExecutionContext);
+    };
+
+    it('says the picture could not be opened for a PNG cut off after its header, and for a file that is no picture', async () => {
+      writeFileSync(join(dir, 'cut.png'), samplePng().subarray(0, 60));
+      writeFileSync(join(dir, 'text.png'), 'not a picture at all');
+      expect(await viewWith(join(dir, 'cut.png'))).toEqual({ kind: 'done', result: expect.stringMatching(/^Error: The picture could not be opened \((OSError|SyntaxError|EOFError|ValueError)\b.*\)\.$/s) });
+      expect(await viewWith(join(dir, 'text.png'))).toEqual({ kind: 'done', result: expect.stringMatching(/^Error: The picture could not be opened \(UnidentifiedImageError: .*\)\.$/s) });
+    });
+
+    it('reports a defect in the viewer\'s own arithmetic as the exception it is, not as a picture that could not be opened', () => {
+      // A valid picture and an option of the wrong type: the division by `side` raises TypeError.
+      const answer = run<RasterViewProbe>('image-view', { side: 'wide' }, join(dir, 'input.png'));
+      expect(answer).toMatchObject({ ok: false, error: 'TypeError' });
+    });
+
+    it('throws for a defect past the opening of a valid picture, through read_file\'s picture view', async () => {
+      const program = DOCUMENT_PROBE_SCRIPT.replace(/\ntry:\n(?= +\{'pdf-read')/, "\ndef rulers(*a):\n    raise OSError('planted in the viewer, past the opening')\ntry:\n");
+      expect(program).not.toBe(DOCUMENT_PROBE_SCRIPT);
+      await expect(viewWith(join(dir, 'input.png'), program))
+        .rejects.toThrow('The document reader (the bundled Python) failed: OSError: planted in the viewer, past the opening');
+      // The same picture with the program as it is: a view.
+      expect(await viewWith(join(dir, 'input.png'))).toMatchObject({ kind: 'done', result: expect.arrayContaining([expect.objectContaining({ type: 'image' })]) });
+    });
+  });
+
   it('image-view: a file that is no picture gets Pillow\'s own answer', () => {
     writeFileSync(join(dir, 'text.png'), 'not a picture at all');
-    expect(run<RasterViewProbe>('image-view', {}, join(dir, 'text.png'))).toMatchObject({ ok: false, error: 'UnidentifiedImageError' });
+    expect(run<RasterViewProbe>('image-view', {}, join(dir, 'text.png'))).toMatchObject({ ok: false, error: 'Unopenable', message: expect.stringMatching(/^UnidentifiedImageError: /) });
   });
 
   it('image-view: the size of a JPEG is the file\'s own, upright, also when it is decoded at a fraction of it', () => {

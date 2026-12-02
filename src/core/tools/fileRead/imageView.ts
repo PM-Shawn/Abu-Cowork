@@ -1,7 +1,7 @@
 import type { ToolExecutionContext } from '@/types';
 import { getBaseName } from '@/utils/pathUtils';
 import { format, getI18n } from '@/i18n';
-import { runDocumentProbe, tooLargeError, type RasterViewProbe } from './documentProbe';
+import { PICTURE_UNOPENABLE, readerDefect, runDocumentProbe, tooLargeError, type RasterViewProbe } from './documentProbe';
 import type { DocumentReadOutcome } from './pdfRead';
 import { describeView, enlargedNote, viewRulerNote, type DocumentReadParams } from './readParams';
 import { labeledImage, withImages } from './resultImages';
@@ -29,9 +29,10 @@ export async function readImageView(
       // The time limit or the output limit stopped the viewer: a smaller region is less work and less output.
       return { kind: 'done', result: `Error: The picture viewer was stopped before it finished (${outcome.detail}). Try a smaller region.` };
     case 'failed':
-      // Pillow reports a file it cannot read under many exception types, so the type travels
-      // with the message: a fault of the viewer itself stays recognisable as one.
-      return { kind: 'done', result: format(getI18n().toolResult.fileRead.pictureUnopenable, { detail: outcome.message ? `${outcome.error}: ${outcome.message}` : outcome.error }) };
+      // The program names the one failure that is the file's: Pillow could not open or decode it.
+      // Any other exception is a defect of the viewer and is the read's error.
+      if (outcome.error !== PICTURE_UNOPENABLE) throw readerDefect(outcome);
+      return { kind: 'done', result: format(getI18n().toolResult.fileRead.pictureUnopenable, { detail: outcome.message }) };
     case 'tooLarge':
       return { kind: 'done', result: tooLargeError(getBaseName(filePath), outcome.bytes, outcome.limit) };
   }

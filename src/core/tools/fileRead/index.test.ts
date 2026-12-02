@@ -120,13 +120,24 @@ describe('withDocumentReading dispatch', () => {
     expect(Array.isArray(result) && result[0]).toEqual({ type: 'text', text: expect.stringContaining("\nThis view enlarges the picture's own pixels about 4 times") });
   });
 
-  it('reports a picture the viewer could not read with the type of what it raised', async () => {
-    const unreadable = files({ code: 0, stdout: '{"ok":false,"error":"UnidentifiedImageError","message":"cannot identify image file"}', stderr: '' });
+  it('reports a picture Pillow could not open or decode as that, with what Pillow raised', async () => {
+    const unreadable = files({ code: 0, stdout: '{"ok":false,"error":"Unopenable","message":"UnidentifiedImageError: cannot identify image file"}', stderr: '' });
     expect(await tool.execute({ path: '/d/scan.png', rotate: 90 }, { files: unreadable }))
       .toBe('Error: The picture could not be opened (UnidentifiedImageError: cannot identify image file).');
-    const noMessage = files({ code: 0, stdout: '{"ok":false,"error":"EOFError","message":""}', stderr: '' });
+    const noMessage = files({ code: 0, stdout: '{"ok":false,"error":"Unopenable","message":"EOFError"}', stderr: '' });
     expect(await tool.execute({ path: '/d/scan.png', rotate: 90 }, { files: noMessage }))
       .toBe('Error: The picture could not be opened (EOFError).');
+  });
+
+  it.each([
+    ['TypeError', "'>' not supported between instances of 'float' and 'str'"],
+    ['UnidentifiedImageError', 'raised outside the opening'],
+    ['ValueError', ''],
+  ])('reports any other exception of the viewer as the read\'s error, never as a picture that could not be opened: %s', async (error, message) => {
+    const defect = files({ code: 0, stdout: JSON.stringify({ ok: false, error, message }), stderr: '' });
+    const result = await tool.execute({ path: '/d/scan.png', rotate: 90 }, { files: defect });
+    expect(result).toBe(`Error reading file: The document reader (the bundled Python) failed: ${message ? `${error}: ${message}` : error}`);
+    expect(result).not.toContain('could not be opened');
   });
 
   it('reports a viewer that could not run as the read\'s error, and does not show the whole picture in place of the view', async () => {

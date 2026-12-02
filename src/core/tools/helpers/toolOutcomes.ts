@@ -62,19 +62,23 @@ export function parseHttpFetchOutcome(value: unknown): HttpFetchOutcome | undefi
 /**
  * The outcomes of a result that `boundToolResult` has cut. Their positions
  * were recorded in the whole text, so they no longer point into what is
- * stored: run_command's sections are dropped (the step view then shows the
- * stored text), http_fetch's body is everything after its status line.
+ * stored. run_command keeps how it ended (exit code, background) and loses its
+ * section positions; the step view then shows the stored text in one piece.
+ * http_fetch's body is everything after its status line.
  */
 export function outcomesAfterSpill<T extends { commandOutcome?: CommandOutcome; httpFetchOutcome?: HttpFetchOutcome }>(
   metadata: T | undefined,
   stored: string,
 ): T | undefined {
   if (!metadata) return metadata;
-  const { commandOutcome: _command, httpFetchOutcome, ...rest } = metadata;
-  return {
-    ...rest,
-    ...(httpFetchOutcome
-      ? { httpFetchOutcome: { ...httpFetchOutcome, body: [httpFetchOutcome.body[0], stored.length] as [number, number], truncated: true } }
-      : {}),
-  } as T;
+  const { commandOutcome, httpFetchOutcome, ...rest } = metadata;
+  const next: { commandOutcome?: CommandOutcome; httpFetchOutcome?: HttpFetchOutcome } = {};
+  if (commandOutcome) {
+    const { stdout: _stdout, stderr: _stderr, ...ending } = commandOutcome;
+    next.commandOutcome = ending;
+  }
+  if (httpFetchOutcome) {
+    next.httpFetchOutcome = { ...httpFetchOutcome, body: [httpFetchOutcome.body[0], stored.length], truncated: true };
+  }
+  return { ...rest, ...next } as T;
 }

@@ -77,12 +77,22 @@ describe('toolOutcomes', () => {
 });
 
 describe('outcomesAfterSpill', () => {
-  it('drops the command sections and widens the http body to the stored text', () => {
-    expect(outcomesAfterSpill({ commandOutcome: { exitCode: 0, stdout: [8, 900] } }, 'short')).toEqual({});
+  it('keeps how the command ended and drops only its section positions', () => {
+    expect(outcomesAfterSpill({ commandOutcome: { exitCode: 1, stdout: [8, 900], stderr: [910, 90000] } }, 'short'))
+      .toEqual({ commandOutcome: { exitCode: 1 } });
+    expect(outcomesAfterSpill({ commandOutcome: { exitCode: 0, background: true, stdout: [8, 90000] } }, 'short'))
+      .toEqual({ commandOutcome: { exitCode: 0, background: true } });
+  });
+
+  it('widens the http body to the stored text and marks it cut', () => {
     expect(outcomesAfterSpill(
       { httpFetchOutcome: { status: 200, statusText: 'OK', body: [13, 90000], truncated: false } },
       'x'.repeat(4000),
     )).toEqual({ httpFetchOutcome: { status: 200, statusText: 'OK', body: [13, 4000], truncated: true } });
+  });
+
+  it('leaves every other record as it is', () => {
+    expect(outcomesAfterSpill({ outputSnapshotsHandled: true }, 'x')).toEqual({ outputSnapshotsHandled: true });
     expect(outcomesAfterSpill(undefined, 'x')).toBeUndefined();
   });
 });

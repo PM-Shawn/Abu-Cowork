@@ -1,5 +1,6 @@
 import stripAnsi from 'strip-ansi';
 import type { CommandOutcome } from '@/types';
+import { isSpillNoteLine } from '@/core/context/toolResultSpill';
 import { DURABLE_RESULT_OMITTED_NOTE } from '@/core/session/durableToolResultContent';
 import { toResultRows, type ToolResultRow } from '@/utils/toolResultFold';
 
@@ -26,9 +27,14 @@ function sectionRows(text: string, range: [number, number] | undefined, kept: nu
   return toResultRows(stripAnsi(text.slice(start, Math.min(end, text.length))));
 }
 
-/** The output streams of a run_command result, read by the positions run_command recorded. */
+/**
+ * The output streams of a run_command result, read by the positions run_command
+ * recorded. A result `boundToolResult` cut (its last line is the spill note)
+ * has no positions left, so it is shown in one piece like a result without a record.
+ */
 export function commandOutputSections(text: string, outcome: CommandOutcome | undefined): CommandOutputSections {
-  if (!outcome) return { stdout: null, stderr: null, whole: toResultRows(stripAnsi(text)) };
+  const spilled = isSpillNoteLine(text.slice(text.lastIndexOf('\n') + 1));
+  if (!outcome || spilled) return { stdout: null, stderr: null, whole: toResultRows(stripAnsi(text)) };
   const kept = text.endsWith(DURABLE_RESULT_OMITTED_NOTE)
     ? Math.max(0, text.length - DURABLE_RESULT_OMITTED_NOTE.length - 2)
     : null;

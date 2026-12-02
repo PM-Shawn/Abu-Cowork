@@ -3,6 +3,8 @@ import type { CommandOutcome } from '@/types';
 import { linesOmittedMarker } from '@/core/context/truncation';
 import { DURABLE_RESULT_OMITTED_NOTE } from '@/core/session/durableToolResultContent';
 import { COMMAND_OUTPUT_CUT_NOTE, type ToolResultRow } from '@/utils/toolResultFold';
+import { boundToolResult } from '@/core/context/toolResultSpill';
+import { outcomesAfterSpill } from '@/core/tools/helpers/toolOutcomes';
 import { commandOutputSections } from './commandView';
 
 /** The result run_command returns, with the positions it records after joining. */
@@ -54,6 +56,25 @@ describe('commandOutputSections', () => {
   it('gives nothing for a silent command', () => {
     const sections = commandOutputSections('exit code: 0', { exitCode: 0 });
     expect(sections).toEqual({ stdout: null, stderr: null, whole: null });
+  });
+
+  it('shows the stored text of a result the one bound cut, whose section positions are gone', async () => {
+    const stdout = Array.from({ length: 12000 }, (_, i) => `out ${i + 1}`).join('\n');
+    const { text: full, outcome } = commandResult(stdout, 'build failed', 1);
+    const text = await boundToolResult({
+      toolCallId: 'tc', toolName: 'run_command', input: {}, result: full, writeFile: async () => '/data/results/tc.txt',
+    });
+    expect(text).not.toBe(full);
+    const stored = outcomesAfterSpill({ commandOutcome: outcome }, text)!.commandOutcome;
+    expect(stored).toEqual({ exitCode: 1 });
+
+    const sections = commandOutputSections(text, stored);
+    expect(sections.stdout).toBeNull();
+    expect(sections.stderr).toBeNull();
+    const whole = texts(sections.whole)!;
+    expect(whole.slice(0, 2)).toEqual(['stdout:', 'out 1']);
+    expect(whole).toContain('<charsNotRead>');
+    expect(whole.slice(-4)).toEqual(['stderr:', 'build failed', '', 'exit code: 1']);
   });
 
   it('keeps a stderr heading inside stdout in the stdout section', () => {

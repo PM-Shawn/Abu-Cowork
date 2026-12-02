@@ -5564,6 +5564,8 @@ export interface TranslationDict {
       blockAutostart: string;
       /** Taking an autostart entry away is asked about, not refused. */
       warnRemoveAutostart: string;
+      /** A command names an autostart place and writes somewhere its text does not give, so it is asked about. */
+      warnAutostartUnclear: string;
       // getDangerLevelLabel — danger level display labels
       levelBlock: string;
       levelDanger: string;

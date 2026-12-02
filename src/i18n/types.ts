@@ -5109,11 +5109,38 @@ export interface TranslationDict {
       sectionMemories: string;
       /** {count} */
       sectionTasks: string;
-      /** {title}, {count}, {time} */
+      /** {title}, {id}, {count}, {time} */
       convLine: string;
       untitled: string;
       /** {count} */
       sectionConversations: string;
+      /** {count} */
+      sectionConversationHits: string;
+      /** {title}, {id}, {time}, {snippet} (the match, plain text) */
+      convHitLine: string;
+      /** One page of a conversation: {title}, {id}, {from}, {to}, {total} (segments) */
+      convReadHeader: string;
+      convReadUser: string;
+      /** {role}: a later segment of a long message */
+      convReadContinued: string;
+      convReadAssistant: string;
+      /** {count}: characters of the message still to come */
+      convReadTruncated: string;
+      /** {id}, {offset}: how to ask for the next page */
+      convReadNext: string;
+      convReadEnd: string;
+      /** {id} */
+      convReadNotFound: string;
+      /** {title} */
+      convReadEmpty: string;
+      /** {offset}, {total} */
+      convReadOffsetBeyond: string;
+      /** IM run with a sender not in the channel's non-empty allowlist: a conversation is not read */
+      convReadNotAllowed: string;
+      /** Run of a trigger whose source is an IM channel: a conversation is not read, whoever sent the message */
+      convReadNotAllowedImTrigger: string;
+      /** Either case above: appended to a keyword search, which matched titles only */
+      convSearchTitlesOnly: string;
       /** {query} */
       noResultsQuery: string;
       noResultsEmpty: string;

@@ -423,7 +423,10 @@ class TriggerEngine {
         blockedTools: callbacks.blockedTools,
         allowedTools: callbacks.allowedTools,
         authorizationScopeId,
-        runPermissionCeiling: buildTriggerRunPermissionCeiling(actionWithWorkspace),
+        // The ceiling also says when a chat message started this run: `recall`
+        // then keeps past conversations closed, as for an IM sender the
+        // owner has not put in an allowlist.
+        runPermissionCeiling: buildTriggerRunPermissionCeiling(actionWithWorkspace, trigger.source.type),
         // F1 — the same target `resolveTriggerCallbacks` closes over, also
         // published as run context: the browser gate builds its own seam
         // request and never calls that callback, so without this a triggered

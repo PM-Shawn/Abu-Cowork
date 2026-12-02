@@ -234,6 +234,14 @@ export interface IMContext {
    * outbound tools like `send_file` know where to deliver. Absent for non-IM runs.
    */
   replyChatId?: string;
+  /**
+   * Whether the sender is in the channel's non-empty `allowedUsers` list
+   * (`resolveCapability` in `core/im/authGate.ts`). Set by channelRouter and
+   * carried to tools as `ToolExecutionContext.imSenderInAllowlist`. Absent
+   * counts as false: `recall` opens the text of past conversations in an IM
+   * run only when this is true.
+   */
+  senderInAllowlist?: boolean;
 }
 
 function buildIMCapabilityGuide(capability: import('../../types/imChannel').IMCapabilityLevel): string {

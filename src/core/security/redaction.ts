@@ -96,7 +96,7 @@ const FILE_NAME = /\.[A-Za-z0-9]{1,8}$/;
 const ASCII_NAME = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 
 /**
- * Whether a path that starts with `/`, `~/` or `../` names a place on this
+ * Whether a path that starts with `/`, `~/`, `./` or `../` names a place on this
  * machine, told by its shape and never by which folder it starts in (any
  * root, any case, any language): `~/x`, a path through a user's folder, a
  * path of two or more segments (`/a/b`), or a lone `/name` that is a file
@@ -166,10 +166,11 @@ function replacePaths(text: string, starts: RegExp, redact: (path: string, befor
 
 /**
  * POSIX paths: a `/` not inside a word, number or URL (a JSON-escaped `\/`
- * counts), `~/` not right after a letter (`元~/月` is a price), or `../`.
+ * counts), `~/` not right after a letter (`元~/月` is a price), or `./` and
+ * `../` (a relative path is redacted only when it goes through a user's folder).
  * Chinese text may run right up to a `/` path (`已保存到/Users/a.png`).
  */
-const POSIX_PATH_START = /(?<![A-Za-z0-9_\p{M}.~/<-])\/(?!\/)|(?<![\p{L}\p{N}\p{M}_.~/\\-])~(?=[\\/])|(?<![\p{L}\p{N}_.~/\\-])(?:\.\.[\\/])+/gu;
+const POSIX_PATH_START = /(?<![A-Za-z0-9_\p{M}.~/<-])\/(?!\/)|(?<![\p{L}\p{N}\p{M}_.~/\\-])~(?=[\\/])|(?<![\p{L}\p{N}_.~/\\-])(?:\.\.?[\\/])+/gu;
 
 function redactLocalPaths(text: string): string {
   const windows = replacePaths(text, WINDOWS_PATH_START, () => true);
@@ -195,9 +196,10 @@ function redactUrl(url: string): string {
  * `</div>` stay. A slash inside a word, a number or a URL (`https://host/Users/x`,
  * `元/年`, `and/or`, `2026/09/28`, `首页/Home`) starts no path.
  * Not redacted: a relative path that starts with `./` or `../` and passes
- * through no user's folder (`./secret/keys.txt`), a UNC host name without a
- * share (`\\fileserver`), and a lone path name that is neither a file name nor
- * a plain ASCII name (`/客户资料`).
+ * through no user's folder (`./secret/keys.txt`; `./Users/<name>/…` is
+ * redacted), a UNC host name without a share (`\\fileserver`),
+ * and a lone path name that is neither a file name nor a plain ASCII name
+ * (`/客户资料`; `/tmp` and `/合同.pdf` are redacted).
  */
 export function redactSensitiveMediaText(value: string): string {
   const text = redactInlineMediaPayloads(value).replace(ANGLE_PATH, (whole, inner: string) => (

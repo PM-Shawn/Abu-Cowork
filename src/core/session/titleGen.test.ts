@@ -2,7 +2,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { useChatStore } from '@/stores/chatStore';
 import { setLanguage } from '@/i18n';
-import { cleanTitle, MAX_TITLE_ATTEMPTS, resetTitleGenForTests, titleContextOf, TITLE_TIMEOUT_MS } from './titleGen';
+import { cleanTitle, MAX_TITLE_ATTEMPTS, requestConversationTitle, resetTitleGenForTests, titleContextOf, TITLE_TIMEOUT_MS } from './titleGen';
+import { LLMError } from '../llm/adapter';
 import type { Message } from '@/types';
 
 const llmCallMock = vi.fn();
@@ -176,8 +177,8 @@ describe('model-written conversation titles', () => {
     expect(title(id)).toBe('hello there');
   });
 
-  it('keeps the slice when the call fails, and does not retry by itself', async () => {
-    llmCallMock.mockRejectedValue(new Error('boom'));
+  it('keeps the slice when the provider fails, and does not retry by itself', async () => {
+    llmCallMock.mockRejectedValue(new LLMError('upstream is down', 'server_error'));
     const id = useChatStore.getState().createConversation();
     useChatStore.getState().addMessage(id, user('hello there'));
     endRun(id);
@@ -185,10 +186,12 @@ describe('model-written conversation titles', () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(title(id)).toBe('hello there');
     expect(llmCallMock).toHaveBeenCalledTimes(1);
+    // The run's end is not held up or failed by the title call.
+    expect(useChatStore.getState().conversations[id]?.status).toBe('completed');
   });
 
-  it('a failed call is not final: the next run\'s end asks again, and a title that comes back is used', async () => {
-    llmCallMock.mockRejectedValueOnce(new Error('boom')).mockResolvedValueOnce({ text: 'Greeting', toolCalls: [] });
+  it('a provider failure is not final: the next run\'s end asks again, and a title that comes back is used', async () => {
+    llmCallMock.mockRejectedValueOnce(new LLMError('rate limited', 'rate_limit')).mockResolvedValueOnce({ text: 'Greeting', toolCalls: [] });
     const id = useChatStore.getState().createConversation();
     useChatStore.getState().addMessage(id, user('hello there'));
     endRun(id);
@@ -197,6 +200,87 @@ describe('model-written conversation titles', () => {
     endRun(id, 'Hi!');
     await flush();
     expect(llmCallMock).toHaveBeenCalledTimes(2);
+    expect(title(id)).toBe('Greeting');
+  });
+
+  describe('errors that are neither a provider error nor an abort', () => {
+    it('reject out of requestConversationTitle, and leave no call marked as in flight', async () => {
+      llmCallMock.mockRejectedValueOnce(new TypeError('text is not a function'));
+      const id = useChatStore.getState().createConversation();
+      const message = user('hello there');
+      useChatStore.getState().addMessage(id, message);
+      await expect(requestConversationTitle(id, message, 'hello there')).rejects.toThrow('text is not a function');
+      expect(title(id)).toBe('hello there');
+      // The failed call is not left in flight: the next request goes out.
+      llmCallMock.mockResolvedValueOnce({ text: 'Greeting', toolCalls: [] });
+      await expect(requestConversationTitle(id, message, 'hello there')).resolves.toBe('done');
+      expect(title(id)).toBe('Greeting');
+    });
+
+    it('reject when the title cannot be written (a throw after the model answered)', async () => {
+      llmCallMock.mockResolvedValueOnce({ text: 'Greeting', toolCalls: [] });
+      const id = useChatStore.getState().createConversation();
+      const message = user('hello there');
+      useChatStore.getState().addMessage(id, message);
+      const rename = vi.spyOn(useChatStore.getState(), 'renameConversation').mockImplementation(() => { throw new Error('rename failed'); });
+      try {
+        await expect(requestConversationTitle(id, message, 'hello there')).rejects.toThrow('rename failed');
+      } finally {
+        rename.mockRestore();
+      }
+    });
+
+    it('surface from the store as an unhandled rejection, and the run still ends', async () => {
+      // Vitest fails a run on an unhandled rejection; this test stands in for its listeners to
+      // see the one the store is expected to let through.
+      const listeners = process.listeners('unhandledRejection');
+      process.removeAllListeners('unhandledRejection');
+      const unhandled: unknown[] = [];
+      const record = (reason: unknown) => { unhandled.push(reason); };
+      process.on('unhandledRejection', record);
+      try {
+        llmCallMock.mockRejectedValueOnce(new TypeError('text is not a function'));
+        const id = useChatStore.getState().createConversation();
+        useChatStore.getState().addMessage(id, user('hello there'));
+        endRun(id);
+        await flush();
+        // Node reports a rejection nobody handled after the microtask queue has drained.
+        vi.useRealTimers();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(unhandled).toHaveLength(1);
+        expect(unhandled[0]).toBeInstanceOf(TypeError);
+        expect((unhandled[0] as Error).message).toBe('text is not a function');
+        expect(useChatStore.getState().conversations[id]?.status).toBe('completed');
+        expect(title(id)).toBe('hello there');
+      } finally {
+        process.off('unhandledRejection', record);
+        for (const listener of listeners) process.on('unhandledRejection', listener);
+      }
+    });
+  });
+
+  it('an abort is not an error whatever shape the fetch layer gives it, and a reply cut short by it is not a title', async () => {
+    const id = useChatStore.getState().createConversation();
+    useChatStore.getState().addMessage(id, user('hello there'));
+    // The Electron fetch bridge rejects an aborted request with a plain Error (tauriFetch.ts).
+    llmCallMock.mockImplementationOnce((o: { signal: AbortSignal }) => new Promise((_r, reject) => o.signal.addEventListener('abort', () => reject(new Error('Request cancelled')))));
+    endRun(id);
+    await flush();
+    useChatStore.getState().setConversationStatus(id, 'running');
+    await flush();
+    expect(title(id)).toBe('hello there');
+    // The Anthropic adapter returns normally on an abort, with the text that had streamed in.
+    llmCallMock.mockImplementationOnce((o: { signal: AbortSignal }) => new Promise((resolve) => o.signal.addEventListener('abort', () => resolve({ text: 'Gree', toolCalls: [] }))));
+    useChatStore.getState().setConversationStatus(id, 'completed');
+    await flush();
+    useChatStore.getState().setConversationStatus(id, 'running');
+    await flush();
+    expect(title(id)).toBe('hello there');
+    // Neither aborted call counted against the attempts.
+    llmCallMock.mockResolvedValue({ text: 'Greeting', toolCalls: [] });
+    useChatStore.getState().setConversationStatus(id, 'completed');
+    await flush();
+    expect(llmCallMock).toHaveBeenCalledTimes(3);
     expect(title(id)).toBe('Greeting');
   });
 

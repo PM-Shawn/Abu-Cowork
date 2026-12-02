@@ -71,6 +71,8 @@ const UNIX_READ_ONLY: RegExp[] = [
   // Disk/system info
   /^diskutil\s+(list|info)\b/, /^system_profiler\b/,
   /^defaults\s+read\b/,
+  // Property lists: print or check only (`-convert`, `-insert`, `-replace` write the file)
+  /^plutil\s+(-p|-lint)\b/,
 ];
 
 /**
@@ -89,6 +91,7 @@ const WIN_READ_ONLY: RegExp[] = [
   /^Select-String\b/i, /^Measure-Object\b/i,
   /^Test-Path\b/i, /^Test-Connection\b/i,
   /^Format-List\b/i, /^Format-Table\b/i,
+  /^Select-Object\b/i, /^Sort-Object\b/i, /^Out-String\b/i,
 ];
 
 /**
@@ -141,8 +144,12 @@ function splitCommandSegments(command: string): string[] {
  * Analyzes the full command including pipes, chains, and subshells.
  * Returns true only if ALL segments are recognized read-only commands
  * and no write indicators are present.
+ *
+ * `anyPlatform`: recognize the Unix and the Windows commands whatever the
+ * current platform is, for rules that read a command by what it names (a
+ * registry key, a Startup folder) and not by where it runs.
  */
-export function isReadOnlyCommand(command: string): boolean {
+export function isReadOnlyCommand(command: string, options: { anyPlatform?: boolean } = {}): boolean {
   if (!command || !command.trim()) return true; // empty command is "safe"
 
   const trimmed = command.trim();
@@ -161,7 +168,7 @@ export function isReadOnlyCommand(command: string): boolean {
   const segments = splitCommandSegments(trimmed);
   if (segments.length === 0) return true;
 
-  const readOnlyPatterns = isWindows()
+  const readOnlyPatterns = isWindows() || options.anyPlatform
     ? [...UNIX_READ_ONLY, ...WIN_READ_ONLY]
     : UNIX_READ_ONLY;
 

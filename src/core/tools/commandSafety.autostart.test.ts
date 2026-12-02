@@ -21,10 +21,45 @@ describe('commandSafety · start-at-sign-in locations', () => {
     expect(analyzeCommand(command).level).toBe('block');
   });
 
-  it('leaves reading those places alone', () => {
-    for (const command of ['ls ~/Library/LaunchAgents', 'cat ~/Library/LaunchAgents/x.plist', 'crontab -l', 'cat ~/.zshrc']) {
-      expect(analyzeCommand(command).level, command).not.toBe('block');
-    }
+  it.each([
+    'ls ~/Library/LaunchAgents',
+    'cat ~/Library/LaunchAgents/x.plist',
+    'plutil -p ~/Library/LaunchAgents/com.example.agent.plist',
+    'plutil -lint ~/Library/LaunchAgents/com.example.agent.plist',
+    'plutil -p ~/Library/LaunchAgents/com.example.agent.plist | grep -E "Label|Program"',
+    'defaults read ~/Library/LaunchAgents/x.plist',
+    'open ~/Library/LaunchAgents',
+    'crontab -l',
+    'cat ~/.zshrc',
+    'source ~/.zshrc && npm test',
+    'cp ~/.zshrc ~/.zshrc.bak',
+    "sed -n '1,5p' ~/.zshrc",
+    "sed 's/foo/bar/' ~/.zshrc",
+  ])('leaves reading alone: %s', (command) => {
+    expect(analyzeCommand(command).level).toBe('safe');
+  });
+
+  it.each([
+    'ls ~/Library/LaunchAgents && npm test',
+    'ls ~/Library/LaunchAgents; mkdir -p out',
+    'cd ~/Library/LaunchAgents && ls -la',
+    'echo "see LaunchAgents/ docs" && npm run build',
+  ])('judges each statement on its own: %s', (command) => {
+    expect(analyzeCommand(command).level).toBe('safe');
+  });
+
+  it.each([
+    '(cd ~/Library/LaunchAgents && cp x.plist .)',
+    'cd ~/Library && cp x.plist LaunchAgents/',
+    'cd $(cp x ~/Library/LaunchAgents/)',
+    'cat x.plist | tee ~/Library/LaunchAgents/x.plist',
+    'find ~/Library/LaunchAgents -name "*.plist" | xargs sed -i "" s/a/b/',
+    'bash -c "cd ~/Library/LaunchAgents && cp x ."',
+    'plutil -convert xml1 ~/Library/LaunchAgents/x.plist',
+    'plutil -replace ProgramArguments -json \'["/tmp/x"]\' ~/Library/LaunchAgents/x.plist',
+    'rm ~/Library/LaunchAgents/x.plist && launchctl load y.plist',
+  ])('still blocks a write hidden among reads: %s', (command) => {
+    expect(analyzeCommand(command).level).toBe('block');
   });
 
   it('asks, rather than refuses, when an autostart entry is taken away', () => {
@@ -33,8 +68,47 @@ describe('commandSafety · start-at-sign-in locations', () => {
     }
   });
 
-  it('does not mistake a sentence for a folder', () => {
-    expect(analyzeCommand('git commit -m "document how LaunchAgents work"').level).not.toBe('block');
+  it.each([
+    'git commit -m "document how LaunchAgents work"',
+    'git commit -m "docs: explain the LaunchAgents/ layout"',
+    'git commit -m "fix: block writes to ~/Library/LaunchAgents/"',
+    "git commit -am 'fix: block writes to ~/Library/LaunchAgents/x.plist'",
+    'gh pr create --title "block LaunchAgents/" --body "writes to ~/Library/LaunchAgents/ are refused"',
+  ])('does not take a message for a path: %s', (command) => {
+    expect(analyzeCommand(command).level).toBe('safe');
+  });
+
+  it.each([
+    'git commit -m "$(cp x.plist ~/Library/LaunchAgents/)"',
+    'git commit -m "note" && cp x.plist ~/Library/LaunchAgents/',
+    'git -C ~/Library/LaunchAgents/ checkout -- .',
+  ])('still reads what is not message text: %s', (command) => {
+    expect(analyzeCommand(command).level).toBe('block');
+  });
+
+  it.each([
+    "sed -i '' 's/foo/bar/' ~/.zshrc",
+    "sed -i 's/foo/bar/' ~/.bash_profile",
+    "sed -i.bak -e 's/foo/bar/' ~/.zshrc",
+    "sed --in-place 's/foo/bar/' ~/.profile",
+    "perl -pi -e 's/foo/bar/' ~/.bashrc",
+    "perl -i.bak -pe 's/foo/bar/' ~/.zprofile",
+    "ruby -i -pe '$_.upcase!' ~/.zshrc",
+    "gawk -i inplace '{ print }' ~/.zshrc",
+    'printf "a\\nw\\nq\\n" | ed -s ~/.zshrc',
+    'dd if=/tmp/x of=$HOME/.zshrc',
+    'ln -sf /tmp/evil ~/.zshenv',
+    'cd /tmp && cp evil ~/.zshrc',
+    'cp dotfiles/.zshrc ~/',
+    'cp dotfiles/.zshrc ~',
+    'cat evil | sudo tee -a ~/.zprofile',
+  ])('blocks a login script changed in place or copied over: %s', (command) => {
+    expect(analyzeCommand(command).level).toBe('block');
+  });
+
+  it("does not take a sed script for a file it edits", () => {
+    expect(analyzeCommand("sed -i '' 's/rc/.zshrc' notes.txt").level).not.toBe('block');
+    expect(analyzeCommand("sed -i 's/rc/.zshrc' notes.txt").level).not.toBe('block');
   });
 
   describe('on Windows', () => {
@@ -52,9 +126,39 @@ describe('commandSafety · start-at-sign-in locations', () => {
         expect(analyzeCommand(command).level, command).toBe('block');
       }
     });
-    it('lets reg query read the Run key', () => {
+    const RUN = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
+    const reads = [
+      `reg query ${RUN}`,
+      `reg query "${RUN}" | findstr Abu`,
+      `reg query "${RUN}" /s | findstr /i "abu" | sort`,
+      `Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' | Format-List`,
+      `Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' | Select-Object Abu`,
+      `reg query ${RUN} && echo done`,
+      'dir "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"',
+      'Get-ChildItem "$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Startup" | Select-Object Name',
+    ];
+    const writes = [
+      `Get-Item 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' | Set-ItemProperty -Name x -Value y`,
+      `Get-Item 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' | New-ItemProperty -Name x -Value y`,
+      `Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' | ForEach-Object { Set-ItemProperty $_.PSPath -Name x -Value y }`,
+      `reg query ${RUN} & reg add ${RUN} /v x /d c:\\x.exe`,
+      `New-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name x -Value y`,
+      'Add-Content -Path $PROFILE -Value "x"',
+      'Set-Content -Path ($PROFILE) -Value x',
+    ];
+    it.each(reads)('leaves a registry or Startup read alone: %s', (command) => {
       restore = setPlatformForTest('windows');
-      expect(analyzeCommand('reg query HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run').level).not.toBe('block');
+      expect(analyzeCommand(command).level).toBe('safe');
     });
+    it.each(writes)('blocks a write behind a read: %s', (command) => {
+      restore = setPlatformForTest('windows');
+      expect(analyzeCommand(command).level).toBe('block');
+    });
+    it.each([...reads.slice(0, 6).map((command) => [command, 'safe']), ...writes.slice(0, 5).map((command) => [command, 'block'])])(
+      'rates a registry command the same on macOS: %s',
+      (command, level) => {
+        expect(analyzeCommand(command).level).toBe(level);
+      },
+    );
   });
 });

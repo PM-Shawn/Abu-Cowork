@@ -4502,6 +4502,7 @@ const zhCN: TranslationDict = {
       injWinCmdDel: '检测到 cmd /c 中的删除命令',
       blockAutostart: '禁止设置开机自启动',
       warnRemoveAutostart: '这会移除一个开机自启动项',
+      warnAutostartUnclear: '这条命令提到了开机自启动位置，但从命令文字看不出它会写到哪里',
       levelBlock: '已阻止',
       levelDanger: '危险操作',
       levelWarn: '需要确认',

@@ -4500,6 +4500,7 @@ const enUS: TranslationDict = {
       injWinCmdDel: 'Delete command inside cmd /c detected',
       blockAutostart: 'Making a program start automatically when you sign in is not allowed',
       warnRemoveAutostart: 'This removes a program that starts when you sign in',
+      warnAutostartUnclear: 'This command names a place a program starts from when you sign in, and what it writes cannot be told from its text',
       levelBlock: 'Blocked',
       levelDanger: 'Dangerous',
       levelWarn: 'Needs Confirmation',

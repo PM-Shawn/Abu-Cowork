@@ -73,14 +73,6 @@ const UNIX_READ_ONLY: RegExp[] = [
   // Disk/system info
   /^diskutil\s+(list|info)\b/, /^system_profiler\b/,
   /^defaults\s+read\b/,
-  // Property lists: print or check, with no other verb and no `-o <file>`.
-  // `-convert` and `-extract` write their result over the input unless `-o`
-  // names another place, so they only read with `-o -` (standard output).
-  /^plutil\s+(?:-p|-lint)(?:\s+(?:-s|--|[^\s-]\S*))*\s*$/,
-  /^plutil\s+(?:-convert\s+\S+|-extract\s+\S+\s+\S+)(?:\s+(?:-s|-r|--|[^\s-]\S*))*\s+-o\s+-(?:\s+(?:-s|-r|--|[^\s-]\S*))*\s*$/,
-  /^(?:\/usr\/libexec\/)?PlistBuddy(?:\s+-x)?(?:\s+-c\s+(?:"Print(?:\s[^"]*)?"|'Print(?:\s[^']*)?'|Print))+\s+[^\s-]\S*\s*$/,
-  // Conditions
-  /^test\s/, /^\[\s/, /^\[\[\s/,
 ];
 
 /**
@@ -92,6 +84,9 @@ const WIN_READ_ONLY: RegExp[] = [
   /^systeminfo\b/i, /^findstr\b/i, /^tree\b/i,
   /^more\b/i, /^fc\b/i, /^ver\b/i, /^path\b/i,
   /^tasklist\b/i, /^set(?![\w-])/i, /^cls\b/i,
+  // `Set-Location` and `Where-Object` were read-only through `set` / `where`
+  // above and stay so; a script block in them is judged by `powerShellCodeReadOnly`.
+  /^Set-Location\b/i, /^Where-Object\b/i,
   /^Get-Content\b/i, /^Get-ChildItem\b/i, /^Get-Item\b/i,
   /^Get-Process\b/i, /^Get-Service\b/i, /^Get-Date\b/i,
   /^Get-Location\b/i, /^Get-Command\b/i, /^Get-Help\b/i,
@@ -99,9 +94,6 @@ const WIN_READ_ONLY: RegExp[] = [
   /^Select-String\b/i, /^Measure-Object\b/i,
   /^Test-Path\b/i, /^Test-Connection\b/i,
   /^Format-List\b/i, /^Format-Table\b/i,
-  /^Select-Object\b/i, /^Sort-Object\b/i, /^Out-String\b/i,
-  /^(?:Get-ItemProperty|Get-ItemPropertyValue|gp|gpv|gi|gci|Get-FileHash|Get-Member|gm|ConvertTo-Json|Write-Output|Write-Host|Out-Null|sls|select|fl|ft|measure)(?![\w-])/i,
-  /^reg(?:\.exe)?\s+query(?![\w-])/i,
 ];
 
 /**
@@ -149,20 +141,53 @@ function splitCommandSegments(command: string): string[] {
 }
 
 /**
+ * PowerShell code inside a command line: a method call (`$k.SetValue(…)`,
+ * `[IO.File]::WriteAllText(…)`) can do anything, so a command with one is not
+ * read-only. A script block or subexpression (`{ … }`, `( … )`) counts as
+ * read-only only when it assigns nothing (`$x = …`, a hashtable's `key = …`)
+ * and every command in it is read-only itself: `{ $_.Name -like '*.txt' }` and
+ * `(Get-ChildItem)` are, `{ Stop-Computer }` is not.
+ */
+function powerShellCodeReadOnly(command: string): boolean {
+  const text = command.replace(/'[^']*'|"(?:[^"`]|`.)*"/g, '""');
+  if (/(?:\.|::)[A-Za-z_]\w*\s*\(/.test(text)) return false;
+  let depth = 0;
+  let start = -1;
+  for (let index = 0; index < text.length; index++) {
+    const ch = text[index];
+    if (ch === '{' || ch === '(') {
+      if (depth === 0) start = index + 1;
+      depth++;
+    } else if ((ch === '}' || ch === ')') && depth > 0 && --depth === 0) {
+      const body = text.slice(start, index);
+      if (/(?<![=!<>-])=(?!=)/.test(body)) return false;
+      for (const statement of body.split(/[;|\n]/)) {
+        const first = statement.trim();
+        // An expression (`$_.Name -gt 1`, `'text'`, `42`) runs no command of its own.
+        if (first === '' || /^[$'"\d([@!-]/.test(first)) {
+          if (!powerShellCodeReadOnly(first)) return false;
+        } else if (!isReadOnlyCommand(first)) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+/**
  * Check if a command string is read-only (no side effects).
  *
  * Analyzes the full command including pipes, chains, and subshells.
  * Returns true only if ALL segments are recognized read-only commands
  * and no write indicators are present.
- *
- * `anyPlatform`: recognize the Unix and the Windows commands whatever the
- * current platform is, for rules that read a command by what it names (a
- * registry key, a Startup folder) and not by where it runs.
  */
-export function isReadOnlyCommand(command: string, options: { anyPlatform?: boolean } = {}): boolean {
+export function isReadOnlyCommand(command: string): boolean {
   if (!command || !command.trim()) return true; // empty command is "safe"
 
   const trimmed = command.trim();
+
+  if (isWindows() && !powerShellCodeReadOnly(trimmed)) return false;
 
   // Quick check: if the entire command has write indicators, bail immediately
   for (const indicator of WRITE_INDICATORS) {
@@ -178,7 +203,7 @@ export function isReadOnlyCommand(command: string, options: { anyPlatform?: bool
   const segments = splitCommandSegments(trimmed);
   if (segments.length === 0) return true;
 
-  const readOnlyPatterns = isWindows() || options.anyPlatform
+  const readOnlyPatterns = isWindows()
     ? [...UNIX_READ_ONLY, ...WIN_READ_ONLY]
     : UNIX_READ_ONLY;
 

@@ -1283,7 +1283,10 @@ export async function checkToolApproval(
   if (name === TOOL_NAMES.RUN_COMMAND) {
     const command = input.command as string;
     if (command) {
-      const analysis = analyzeCommand(command);
+      // Relative paths in the command start from the folder it runs in
+      // (`commandTools.ts`: the given cwd, else the workspace).
+      const commandCwd = (input.cwd as string | undefined) || toolContext?.workspacePath || undefined;
+      const analysis = analyzeCommand(command, { cwd: commandCwd });
 
       // Block dangerous commands — always enforced regardless of permission mode
       if (analysis.level === 'block') {

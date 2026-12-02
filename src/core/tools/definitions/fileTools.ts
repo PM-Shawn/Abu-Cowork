@@ -651,9 +651,11 @@ async function dropClosedPaths(lines: string[], pathOf: (line: string) => string
  * some lines as "nothing more". `commandFor(skip, take)` builds the command
  * that prints `take` lines after the first `skip`; the page doubles each round.
  *
- * Returns the kept lines (possibly more than `maxResults`) and the last
- * command's output, whose exit code and stderr describe a search that printed
- * nothing.
+ * Returns the kept lines (possibly more than `maxResults`), the last command's
+ * output, whose exit code and stderr describe a search that printed nothing,
+ * and whether the search ran to its end. A page the host stopped at the time
+ * limit, or could not run, reports exit code -1 (`commandHost.cjs`): what it
+ * printed is not the end of the output, so the search stops there unfinished.
  */
 async function searchShellByPages(
   commandFor: (skip: number, take: number) => string,
@@ -661,7 +663,7 @@ async function searchShellByPages(
   context: Parameters<ToolDefinition['execute']>[1],
   pathOf: (line: string) => string | null,
   maxResults: number,
-): Promise<{ lines: string[]; output: CommandOutput }> {
+): Promise<{ lines: string[]; output: CommandOutput; finished: boolean }> {
   const lines: string[] = [];
   let skip = 0;
   let take = maxResults;
@@ -677,11 +679,18 @@ async function searchShellByPages(
     }, context, { commandIdPrefix });
     const page = output.stdout.trim() ? output.stdout.replace(/\r\n/g, '\n').trim().split('\n') : [];
     lines.push(...await dropClosedPaths(page, pathOf));
+    if (output.code === -1) return { lines, output, finished: false };
     // A page shorter than asked for is the end of the output.
-    if (lines.length >= maxResults || page.length < take) return { lines, output };
+    if (lines.length >= maxResults || page.length < take) return { lines, output, finished: true };
     skip += page.length;
     take *= 2;
   }
+}
+
+/** What a search that did not run to its end adds to its result: that more may exist, and the host's reason. */
+function searchStoppedNote(output: CommandOutput): string {
+  const reason = output.stderr.trim().split('\n').pop()?.trim();
+  return `${getI18n().toolResult.file.searchStopped}${reason ? `\n${reason}` : ''}`;
 }
 
 /** `path:12:text` (grep -n, or the Windows command's explicit format); the path may hold a drive colon. */
@@ -760,11 +769,13 @@ export const searchFilesTool: ToolDefinition = {
     try {
       // The shell walks every file under the folder; what the hard blocks
       // close to reads is dropped from what comes back.
-      const { lines, output } = await searchShellByPages(commandFor, 'search-files', context, grepLinePath, safeMaxResults);
+      const { lines, output, finished } = await searchShellByPages(commandFor, 'search-files', context, grepLinePath, safeMaxResults);
       if (lines.length > 0) {
         const shown = lines.slice(0, safeMaxResults);
-        return `Found ${shown.length}${lines.length >= safeMaxResults ? '+' : ''} matches:\n${shown.join('\n')}`;
+        const more = lines.length >= safeMaxResults || !finished ? '+' : '';
+        return `Found ${shown.length}${more} matches:\n${shown.join('\n')}${finished ? '' : `\n\n${searchStoppedNote(output)}`}`;
       }
+      if (!finished) return `Error: ${searchStoppedNote(output)}`;
       if (output.stdout.trim()) {
         return 'No matches found.';
       }
@@ -834,7 +845,7 @@ export const findFilesTool: ToolDefinition = {
     }
 
     try {
-      const { lines } = await searchShellByPages(commandFor, 'find-files', context, (line) => {
+      const { lines, output, finished } = await searchShellByPages(commandFor, 'find-files', context, (line) => {
         // Windows lists names relative to the folder searched.
         const name = line.trim();
         if (!name) return null;
@@ -842,8 +853,10 @@ export const findFilesTool: ToolDefinition = {
       }, safeMaxResults);
       if (lines.length > 0) {
         const shown = lines.slice(0, safeMaxResults);
-        return `Found ${shown.length}${lines.length >= safeMaxResults ? '+' : ''} files:\n${shown.join('\n')}`;
+        const more = lines.length >= safeMaxResults || !finished ? '+' : '';
+        return `Found ${shown.length}${more} files:\n${shown.join('\n')}${finished ? '' : `\n\n${searchStoppedNote(output)}`}`;
       }
+      if (!finished) return `Error: ${searchStoppedNote(output)}`;
       return 'No files found matching the pattern.';
     } catch (err) {
       return `Error finding files: ${err instanceof Error ? err.message : String(err)}`;

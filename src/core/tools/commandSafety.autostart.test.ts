@@ -65,6 +65,9 @@ describe('commandSafety · start-at-sign-in locations', () => {
     'cp ~/Library/LaunchAgents/a.plist ~/Library/LaunchAgents/b.plist',
     'cp ~/Library/LaunchAgents/a.plist /Library/LaunchDaemons',
     'cp -t ~/Library/LaunchAgents/ x.plist',
+    'cp ~/Library/LaunchAgents/a.plist $DEST',
+    'DEST=~/Library/LaunchAgents; cp ~/Library/LaunchAgents/a.plist "$DEST/b.plist"',
+    'cp ~/Library/LaunchAgents/a.plist ~/Library/Launch*/b.plist',
     'cp ~/Library/LaunchAgents/a.plist ~/Desktop/ > ~/Library/LaunchAgents/b.plist',
     'cd ~/Library/LaunchAgents && cp ~/Desktop/x.plist .',
   ])('still blocks a write hidden among reads: %s', (command) => {
@@ -145,6 +148,7 @@ describe('commandSafety · start-at-sign-in locations', () => {
       `Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' | Select-Object Abu`,
       `reg query ${RUN} && echo done`,
       'dir "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"',
+      `Copy-Item "$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\a.lnk" -Destination C:\\backup\\a.lnk`,
       'Get-ChildItem "$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Startup" | Select-Object Name',
     ];
     const writes = [
@@ -155,6 +159,8 @@ describe('commandSafety · start-at-sign-in locations', () => {
       `New-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name x -Value y`,
       'Add-Content -Path $PROFILE -Value "x"',
       'Set-Content -Path ($PROFILE) -Value x',
+      `Copy-Item x.lnk -Destination (Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs\\Startup')`,
+      `Copy-Item "$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\a.lnk" -Destination $target`,
     ];
     it.each(reads)('leaves a registry or Startup read alone: %s', (command) => {
       restore = setPlatformForTest('windows');

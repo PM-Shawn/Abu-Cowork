@@ -186,6 +186,17 @@ describe('redactSensitiveMediaText', () => {
     ])('still redacts %s whole', (_label, text) => {
       expect(redactSensitiveMediaText(text)).toBe('[REDACTED:path]');
     });
+
+    // A relative path is kept for what it does not say. One that goes through a
+    // user's folder names the user, whatever it starts with.
+    it.each([
+      ['./', 'see ./Users/alice/x.txt'],
+      ['../', 'see ../Users/alice/x.txt'],
+      ['./ under home', 'see ./home/bob/keys'],
+      ['.\\', 'see .\\Users\\alice\\x.txt'],
+    ])('still redacts a relative path through a user folder (%s)', (_label, text) => {
+      expect(redactSensitiveMediaText(text)).toBe('see [REDACTED:path]');
+    });
   });
 
   describe('text that only contains slashes', () => {

@@ -5411,6 +5411,8 @@ export interface TranslationDict {
       pdfPasswordProtected: string;
       /** The PDF reader could not open the file. {detail} */
       pdfDamaged: string;
+      /** The PDF reader itself raised an error that is not about the file. {detail} */
+      pdfReaderFailed: string;
       /** The file is over the document reader's input limit. {name}, {size}, {limit} */
       tooLarge: string;
       /** A picture file the viewer could not open. {detail} */

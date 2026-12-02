@@ -53128,6 +53128,7 @@ var zhCN = {
     fileRead: {
       pdfPasswordProtected: "Error: 这份 PDF 设有打开密码，读不到它的页面。要读它，需要一份没有密码的版本。",
       pdfDamaged: "Error: 这份 PDF 打不开（{detail}），可能已损坏，或者并不是 PDF。",
+      pdfReaderFailed: "Error: PDF 读取器在读这份文件时出错了（{detail}）。这是读取器自身的故障，不代表文件已损坏。",
       tooLarge: "Error: {name} 太大了（{size}，文档读取器最多处理 {limit}），读不了。小一些的版本可以读，比如少几页，或者扫描分辨率低一些。",
       pictureUnopenable: "Error: 这张图片打不开（{detail}）。"
     },
@@ -57706,6 +57707,7 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     fileRead: {
       pdfPasswordProtected: "Error: This PDF is password-protected, so its pages cannot be read. Reading it needs a copy without the password.",
       pdfDamaged: "Error: The PDF could not be opened ({detail}). It may be damaged or not a PDF.",
+      pdfReaderFailed: "Error: The PDF reader failed while reading this file ({detail}). This is a fault in the reader, not a sign that the file is damaged.",
       tooLarge: "Error: {name} is too large for the document reader ({size}; the limit is {limit}). A smaller copy can be read: fewer pages, or scanned at a lower resolution.",
       pictureUnopenable: "Error: The picture could not be opened ({detail})."
     },

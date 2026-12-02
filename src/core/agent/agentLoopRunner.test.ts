@@ -549,6 +549,7 @@ function makeSession(
     runPermissionCeiling: unknown;
     workspacePathSnapshot: string | null;
     imReplyTarget: { platform: string; chatId: string };
+    imContext: { platform: string; workspacePath: string | null; replyChatId?: string; senderInAllowlist?: boolean };
     interactionMode: 'foreground' | 'background';
     triggerId: string;
     scheduledTaskId: string;
@@ -588,6 +589,9 @@ function makeSession(
         : {}),
       ...(Object.prototype.hasOwnProperty.call(overrides, 'imReplyTarget')
         ? { imReplyTarget: overrides.imReplyTarget }
+        : {}),
+      ...(Object.prototype.hasOwnProperty.call(overrides, 'imContext')
+        ? { imContext: overrides.imContext }
         : {}),
     },
     shellAbortController: new AbortController(),
@@ -2169,6 +2173,46 @@ describe('agentLoopRunner', () => {
       expect(executeAnyToolMock.mock.calls.at(-1)?.[4]).toEqual(expect.objectContaining({
         imReplyTarget: undefined,
       }));
+    });
+
+    it.each([
+      ['a sender in the allowlist', true, true],
+      ['a sender outside it', false, false],
+      ['an IM context without the field', undefined, false],
+    ])('tool.invoke stamps the allowlist mark of %s from the shell session, not from the sidecar copy', async (_name, senderInAllowlist, expected) => {
+      const { ensureHandlersRegistered, registerRunSession } = await importFresh();
+      ensureHandlersRegistered();
+      registerRunSession('run-1', makeSession({
+        imReplyTarget: { platform: 'feishu', chatId: 'trusted-chat' },
+        imContext: {
+          platform: 'feishu',
+          workspacePath: null,
+          replyChatId: 'trusted-chat',
+          ...(senderInAllowlist === undefined ? {} : { senderInAllowlist }),
+        },
+      }));
+      const handler = handlerFor(onSidecarRequest, 'tool.invoke') as (p: unknown) => Promise<unknown>;
+
+      await handler({
+        runId: 'run-1',
+        toolName: 'recall',
+        input: { query: 'quote' },
+        // The sidecar's copy claims the opposite of what the shell holds.
+        context: { imSenderInAllowlist: !expected },
+      });
+
+      expect((executeAnyToolMock.mock.calls.at(-1)?.[4] as { imSenderInAllowlist?: boolean }).imSenderInAllowlist).toBe(expected);
+    });
+
+    it('tool.invoke leaves the allowlist mark off a non-IM shell session, whatever the sidecar copy says', async () => {
+      const { ensureHandlersRegistered, registerRunSession } = await importFresh();
+      ensureHandlersRegistered();
+      registerRunSession('run-1', makeSession());
+      const handler = handlerFor(onSidecarRequest, 'tool.invoke') as (p: unknown) => Promise<unknown>;
+
+      await handler({ runId: 'run-1', toolName: 'recall', input: { query: 'quote' }, context: { imSenderInAllowlist: false } });
+
+      expect((executeAnyToolMock.mock.calls.at(-1)?.[4] as { imSenderInAllowlist?: boolean }).imSenderInAllowlist).toBeUndefined();
     });
 
     it('tool.invoke overwrites a forged workspace with null when the shell session has no trusted workspace', async () => {

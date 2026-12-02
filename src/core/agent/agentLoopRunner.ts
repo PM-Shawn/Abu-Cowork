@@ -182,6 +182,7 @@ import { isPayloadTooLargeError } from '../ipc/payloadTooLarge';
 import { paramsBuildDisplayMessage } from './paramsBuildFailure';
 import { waitForConversationStarts } from './conversationStartHold';
 import { recordFileVersion, recordedFileVersion, type FileVersion } from '../tools/fileReadRecords';
+import { imSenderInAllowlistOf } from '../permissions/imSenderTrust';
 import {
   isInProcessAgentEnvironment,
   waitForSidecarVenue,
@@ -1688,6 +1689,10 @@ function contextForSession(
     imReplyTarget: session.options.imReplyTarget
       ? { ...session.options.imReplyTarget }
       : undefined,
+    // Security boundary: whether the IM sender is in the channel's allowlist
+    // decides whether `recall` opens the owner's past conversations. It is
+    // read from the shell session's IM context, never from the sidecar's copy.
+    imSenderInAllowlist: imSenderInAllowlistOf(session.options.imContext),
     // Security boundary: run identity decides WHOSE browser tabs a call may
     // list, drive and reclaim (N6 keys tab ownership on
     // {conversationId, runKey}), so it is shell-owned like everything above.

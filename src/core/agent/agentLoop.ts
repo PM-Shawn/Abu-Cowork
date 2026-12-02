@@ -285,6 +285,7 @@ import {
 } from './permissionBridge';
 import { clearPlanMode, setPlanMode, evaluatePlanGate, getPlanMode } from './planMode';
 import { drainCapabilitySetupRequests } from '../capabilityPlugins/setupBridge';
+import { imSenderInAllowlistOf } from '../permissions/imSenderTrust';
 
 /** Persist execution steps onto the last assistant message for the given loop, then evict from memory */
 export function persistExecutionSnapshot(conversationId: string, loopId: string): void {
@@ -1186,6 +1187,8 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
       options?.imContext?.replyChatId
         ? { platform: options.imContext.platform, chatId: options.imContext.replyChatId }
         : undefined,
+    // IM runs: whether the sender is in the channel's non-empty allowlist.
+    imSenderInAllowlist: imSenderInAllowlistOf(options?.imContext),
   };
   toolContext.skillCommandApproval = options?.skillCommandApprovalFactory?.(toolContext);
   // send_file only makes sense with an IM reply target; keep it off the roster

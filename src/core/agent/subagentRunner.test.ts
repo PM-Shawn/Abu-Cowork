@@ -1188,9 +1188,28 @@ describe('subagentRunner', () => {
           replyChatId: 'chat-trusted',
           workspacePath: '/srv/im-workspace',
           capability: 'safe_tools',
+          // The parent loop context carried no IM context: not in the allowlist.
+          senderInAllowlist: false,
         },
         parentLoopId: 'loop-im-parent',
       }));
+
+      // The delegated run answers the same sender as its parent run.
+      const imParent = (senderInAllowlist?: boolean) => getSubagentRunInheritance({
+        loopId: 'loop-im-parent',
+        conversationId: 'conv-im-parent',
+        runPermissionCeiling: { version: 1, source: 'im', capability: 'safe_tools' },
+        imReplyTarget: { platform: 'feishu', chatId: 'chat-trusted' },
+        imContext: {
+          platform: 'feishu',
+          workspacePath: '/srv/im-workspace',
+          replyChatId: 'chat-trusted',
+          ...(senderInAllowlist === undefined ? {} : { senderInAllowlist }),
+        },
+      } as never, 'scope-im', '/srv/im-workspace').imContext?.senderInAllowlist;
+      expect(imParent(true)).toBe(true);
+      expect(imParent(false)).toBe(false);
+      expect(imParent()).toBe(false);
 
       await runSubagent({ agent, task: 'do the thing', settingsReader: parentReader as never });
 
@@ -1526,6 +1545,65 @@ describe('subagentRunner', () => {
       expect(executeAnyToolMock.mock.calls.at(-1)?.[4]).toEqual(expect.objectContaining({
         imReplyTarget: { platform: 'feishu', chatId: 'trusted-chat' },
       }));
+      d.resolve({ text: 'done', toolCallCount: 1, turnCount: 1, tokenUsage: { input: 0, output: 0 }, duration: 1 });
+      await runPromise;
+    });
+
+    it.each([
+      ['a sender in the allowlist', true, true],
+      ['a sender outside it', false, false],
+      ['an IM context without the field', undefined, false],
+    ])('stamps the allowlist mark of %s from the parent-owned IM context, not from the sidecar copy', async (_name, senderInAllowlist, expected) => {
+      getSidecarStatus.mockReturnValue('running');
+      getAllToolsMock.mockReturnValue([
+        { name: 'recall', description: 'recall', inputSchema: { type: 'object', properties: {} }, execute: async () => '' },
+      ]);
+      const d = deferred<unknown>();
+      sidecarRequestMock.mockReturnValue(d.promise);
+      const { runSubagent } = await importFresh();
+
+      const runPromise = runSubagent({
+        agent,
+        task: 'look up what was agreed',
+        imContext: {
+          platform: 'feishu',
+          workspacePath: '/tmp/workspace',
+          replyChatId: 'trusted-chat',
+          ...(senderInAllowlist === undefined ? {} : { senderInAllowlist }),
+        },
+      });
+      const toolInvokeHandler = onSidecarRequest.mock.calls.find((c) => c[0] === 'tool.invoke')![1] as (p: unknown) => Promise<unknown>;
+      const runId = (sidecarRequestMock.mock.calls[0][1] as { runId: string }).runId;
+
+      await toolInvokeHandler({
+        runId,
+        toolName: 'recall',
+        input: { query: 'quote' },
+        // The sidecar's copy claims the opposite of what the shell holds.
+        context: { imSenderInAllowlist: !expected },
+      });
+
+      expect((executeAnyToolMock.mock.calls.at(-1)?.[4] as { imSenderInAllowlist?: boolean }).imSenderInAllowlist).toBe(expected);
+      d.resolve({ text: 'done', toolCallCount: 1, turnCount: 1, tokenUsage: { input: 0, output: 0 }, duration: 1 });
+      await runPromise;
+    });
+
+    it('leaves the allowlist mark off a delegated run that has no IM context, whatever the sidecar copy says', async () => {
+      getSidecarStatus.mockReturnValue('running');
+      getAllToolsMock.mockReturnValue([
+        { name: 'recall', description: 'recall', inputSchema: { type: 'object', properties: {} }, execute: async () => '' },
+      ]);
+      const d = deferred<unknown>();
+      sidecarRequestMock.mockReturnValue(d.promise);
+      const { runSubagent } = await importFresh();
+
+      const runPromise = runSubagent({ agent, task: 'look up what was agreed' });
+      const toolInvokeHandler = onSidecarRequest.mock.calls.find((c) => c[0] === 'tool.invoke')![1] as (p: unknown) => Promise<unknown>;
+      const runId = (sidecarRequestMock.mock.calls[0][1] as { runId: string }).runId;
+
+      await toolInvokeHandler({ runId, toolName: 'recall', input: { query: 'quote' }, context: { imSenderInAllowlist: false } });
+
+      expect((executeAnyToolMock.mock.calls.at(-1)?.[4] as { imSenderInAllowlist?: boolean }).imSenderInAllowlist).toBeUndefined();
       d.resolve({ text: 'done', toolCallCount: 1, turnCount: 1, tokenUsage: { input: 0, output: 0 }, duration: 1 });
       await runPromise;
     });

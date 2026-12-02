@@ -361,6 +361,61 @@ describe('readOnlyDetector', () => {
     });
   });
 
+  describe('Replace reads text and writes files (re-check 3, 12-02)', () => {
+    let cleanup: () => void;
+    afterEach(() => cleanup?.());
+
+    it('takes a Replace on a string for a read', () => {
+      for (const text of [
+        "$_.Name.Replace('.lnk', '')",
+        "$_.FullName.Replace($env:APPDATA, '%APPDATA%')",
+        "$_.BaseName.Trim().Replace('-', '')",
+        "'a-b'.Replace('-', '')",
+        '"C:\\x".Replace("\\", "/")',
+        "('a' + 'b').Replace('a', 'c')",
+        "(Get-Content $PROFILE -Raw).Replace('x', 'y')",
+        "(Join-Path $env:APPDATA 'x').Replace('\\', '/')",
+        "$env:PATH.Replace(';', ',')",
+        "$PROFILE.Replace('Microsoft.PowerShell_', '')",
+        "$x.ToString().Replace('a', 'b')",
+        "[regex]::Replace($s, 'a', 'b')",
+        "[System.Text.RegularExpressions.Regex]::Replace($s, 'a', 'b')",
+        "$s = $ws.CreateShortcut($_.FullName); $s.TargetPath",
+      ]) {
+        expect(callsPowerShellMethodThatMayWrite(text), text).toBe(false);
+      }
+    });
+
+    it('takes File.Replace, FileInfo.Replace and a Replace on a value it cannot tell from a string for a call that may write', () => {
+      for (const text of [
+        "[IO.File]::Replace('C:\\a', 'C:\\b', $null)",
+        "[System.IO.File]::Replace('C:\\a', $PROFILE, 'C:\\c')",
+        "(Get-Item C:\\a).Replace('C:\\b', $null)",
+        "$_.Replace('C:\\b', $null)",
+        "$f.Replace('C:\\b', $null)",
+        "$_.Replace('a', 'b').Replace('c', 'd')",
+        '$s.Save()',
+      ]) {
+        expect(callsPowerShellMethodThatMayWrite(text), text).toBe(true);
+      }
+    });
+
+    it.each([
+      "Get-ChildItem C:\\proj | Where-Object { $_.Name.Replace('-', '') -like '*app*' }",
+      "Get-ChildItem C:\\proj | Where-Object { $_.FullName.Replace('C:\\', '') -match 'x' }",
+    ])('[Windows] "%s" → read-only, as on dev', (command) => {
+      cleanup = setPlatformForTest('windows');
+      expect(isReadOnlyCommand(command)).toBe(true);
+    });
+
+    it('[Windows] answers for script blocks nested thousands deep, and does not take them for read-only', () => {
+      cleanup = setPlatformForTest('windows');
+      expect(isReadOnlyCommand('Get-ChildItem | Where-Object { ' + '('.repeat(6000) + '$_.Length' + ')'.repeat(6000) + ' -gt 1 }')).toBe(false);
+      expect(isReadOnlyCommand('Get-ChildItem | Where-Object { ' + '('.repeat(3) + '$_.Length' + ')'.repeat(3) + ' -gt 1 }')).toBe(true);
+      expect(() => isReadOnlyCommand('& { '.repeat(6000) + 'Get-Date' + ' }'.repeat(6000))).not.toThrow();
+    });
+  });
+
   describe('Where-Object and Set-Location stay read-only', () => {
     let cleanup: () => void;
     afterEach(() => cleanup?.());

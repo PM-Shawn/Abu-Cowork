@@ -1145,7 +1145,7 @@ const enUS: TranslationDict = {
     sandboxMacOSOnly: 'OS-level sandbox is not available on this platform.',
     sandboxAppLayerProtection: 'Application-layer protection is active: sensitive path blocking (credentials, keys, browser data) · dangerous command detection (format, registry delete, encoded execution, etc.) · command injection prevention.',
     sandboxProtectedPaths: 'Read blocked: keys (.ssh, .gnupg), cloud credentials (.aws, .azure, .kube), env vars (.env*), tokens (.npmrc, .netrc, .docker), shell configs (.zshrc, .bashrc, etc.), git credentials',
-    sandboxWritablePaths: 'Writable: the working directory (never the home folder as a whole), folders granted for writing, the temporary folders',
+    sandboxWritablePaths: 'Writable: the working directory (never the home folder as a whole), folders granted for writing, the temporary folders; never the places programs start from at sign-in or the login scripts (such as ~/Library/LaunchAgents and ~/.zshrc)',
     sandboxDisableWarning: 'Disabling the sandbox allows AI shell commands to access sensitive files (keys, credentials) and write to any directory without restriction. Are you sure?',
     sandboxDescriptionWindows: 'Run shell commands with reduced privileges, limiting the damage malicious commands can do; sensitive file access is blocked by application-layer protection.',
     sandboxProtectionDescriptionWindows: 'Run commands with reduced privileges: admin rights removed, PowerShell restricted; no file-path-level isolation',

@@ -32,8 +32,8 @@ from decimal import ROUND_HALF_UP, Decimal
 
 try:
     from openpyxl import load_workbook
-    from openpyxl.formula.tokenizer import Token, Tokenizer
-    from openpyxl.formula.translate import Translator
+    from openpyxl.formula.tokenizer import Token, Tokenizer, TokenizerError
+    from openpyxl.formula.translate import Translator, TranslatorError
     from openpyxl.utils import column_index_from_string, get_column_letter
     from openpyxl.utils.datetime import to_excel
 except ImportError as exc:  # pragma: no cover
@@ -228,11 +228,8 @@ class Engine:
         self.settling = False
         self.ast = {}
         self.names = {}
-        try:
-            for name, dn in wb.defined_names.items():
-                self.names[name.upper()] = dn.attr_text
-        except Exception:
-            pass
+        for name, dn in wb.defined_names.items():
+            self.names[name.upper()] = dn.attr_text
 
     # -- values --
     def value_of(self, key):
@@ -882,9 +879,11 @@ def cell_name(sheet, r, c):
 
 
 def translate(formula, origin, target):
+    """`formula` as it would read when moved from `origin` to `target`, or None when openpyxl cannot
+    parse it or a reference would leave the sheet (the callers then skip the pattern comparison)."""
     try:
         return re.sub(r"\s+", "", Translator(formula, origin=origin).translate_formula(target)).upper()
-    except Exception:
+    except (TokenizerError, TranslatorError):
         return None
 
 
@@ -944,10 +943,7 @@ def run_checks(path, want_values=False):
     except Exception as exc:
         print(f"[错误] 文件打不开: {exc}")
         return 1
-    try:
-        wbv = load_workbook(path, data_only=True)
-    except Exception:
-        wbv = None
+    wbv = load_workbook(path, data_only=True)    # the same file again, for the results saved in it
 
     names = wb.sheetnames
     with zipfile.ZipFile(path) as zf:
@@ -998,7 +994,7 @@ def run_checks(path, want_values=False):
                 if pr and pr[0].lower() not in eng.lower_sheets:
                     add("错误", where, f"公式引用了不存在的工作表「{pr[0]}」: {f}")
         v = computed.get(key)
-        cv = wbv[key[0]].cell(row=key[1], column=key[2]).value if wbv is not None else None
+        cv = wbv[key[0]].cell(row=key[1], column=key[2]).value
         if isinstance(cv, str) and cv in ERRORS:
             # a result saved by Excel/WPS/LibreOffice themselves: certain
             add("错误", where, f"文件里保存的计算结果是 {cv}: {f}")
@@ -1128,7 +1124,7 @@ def run_checks(path, want_values=False):
                 add("错误", name.split("/")[-1], f"图表的数据区域 {ref} 里是空的,图会是空白")
 
     # cached values missing
-    if n_formulas and wbv is not None:
+    if n_formulas:
         cached = [wbv[k[0]].cell(row=k[1], column=k[2]).value for k in eng.formulas]
         missing = sum(1 for v in cached if v is None)
         # xlsxwriter (and some other writers) store 0 for every formula: that is a placeholder, not a result

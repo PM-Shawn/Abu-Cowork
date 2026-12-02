@@ -41,10 +41,8 @@ def emit(o):
 
 def font(size):
     from PIL import ImageFont
-    try:
-        return ImageFont.load_default(size=size)
-    except Exception:
-        return ImageFont.load_default()
+    # The bundled Pillow (python-requirements.in) takes a size here; 10.1 was the first that did.
+    return ImageFont.load_default(size=size)
 
 
 def nice_step(span):
@@ -452,9 +450,11 @@ export async function runDocumentProbe<T>(
         timeout: PROBE_TIMEOUT_SECONDS,
       }, context, { commandIdPrefix: COMMAND_PREFIX[operation] });
   } catch (err) {
-    // A stopped task is the one rejection with an outcome of its own. A program that cannot
-    // start is not a rejection: the host answers it with an exit code and stderr, handled
-    // below. Anything else (a denied file, a host or transport failure) is the read's error.
+    // A stopped task is the one rejection with an outcome of its own. A program that fails
+    // to start or to import a library is not a rejection: the host answers it with an exit
+    // code and stderr, handled below. Anything else is the read's error: a denied file, a
+    // host or transport failure, or a package without its interpreter (the Electron host
+    // rejects with "Bundled Python executable is missing", runtimeResolver.cjs).
     if (isTaskCommandAbortedError(err)) return { status: 'aborted' };
     throw err;
   }

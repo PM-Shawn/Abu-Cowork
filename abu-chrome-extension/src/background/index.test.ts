@@ -85,6 +85,8 @@ const browserState: {
   updated: { tabId: number; props: Record<string, unknown> }[];
   reloaded: number[];
   removed: number[];
+  /** When set, the next `tabs.remove` rejects with this message and closes nothing. */
+  removeFailure?: string;
   injected: { tabId: number; files?: string[]; world?: string; args?: unknown[] }[];
   captured: number[];
   sessionStore: Record<string, number>;
@@ -198,6 +200,11 @@ function fakeChrome(): Record<string, unknown> {
         return tab;
       },
       remove: async (tabId: number) => {
+        if (browserState.removeFailure) {
+          const message = browserState.removeFailure;
+          browserState.removeFailure = undefined;
+          throw new Error(message);
+        }
         browserState.removed.push(tabId);
         browserState.tabs = browserState.tabs.filter((t) => t.id !== tabId);
         fire('tabs.onRemoved', tabId);
@@ -471,6 +478,27 @@ describe('tabs a task opens in the user\'s Chrome', () => {
     sockets[0].sent.length = 0;
 
     const closed = await request('close_tab', { tabId, ownerId: 'conv-A', runId: 'run-2' });
+    expect(closed.data).toMatchObject({ status: 'closed', tabId });
+    expect(browserState.removed).toEqual([tabId]);
+  });
+
+  it('reports a close that Chrome refused as a failure, never as closed', async () => {
+    twoTabWindow();
+    browserState.removed.length = 0;
+    const owner = { ownerId: 'conv-close-fails', runId: 'run-1' };
+    const opened = await request('create_tab', { url: 'https://canvas.example.edu/files', ...owner });
+    const tabId = (opened.data as { tabId: number }).tabId;
+
+    browserState.removeFailure = 'Tabs cannot be edited right now (user may be dragging a tab).';
+    const failed = await request('close_tab', { tabId, ...owner });
+    expect(failed.success).toBe(false);
+    expect(failed.error).toBe('Tabs cannot be edited right now (user may be dragging a tab).');
+    expect(failed.data).toBeUndefined();
+    expect(browserState.removed).toEqual([]);
+    expect(browserState.tabs.some((t) => t.id === tabId)).toBe(true);
+
+    // The tab is still this task's: the same request closes it once Chrome lets it.
+    const closed = await request('close_tab', { tabId, ...owner });
     expect(closed.data).toMatchObject({ status: 'closed', tabId });
     expect(browserState.removed).toEqual([tabId]);
   });

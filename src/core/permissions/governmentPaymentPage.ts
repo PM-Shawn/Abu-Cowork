@@ -23,8 +23,9 @@ const PAYMENT_PATH_CJK = /缴款|缴费|缴纳|缴税|支付|付款/u;
 function decode(text: string): string {
   try {
     return decodeURIComponent(text);
-  } catch {
-    // A lone `%`: matching on the raw text beats matching on nothing.
+  } catch (error) {
+    // A lone `%` (a URIError): matching on the raw text beats matching on nothing.
+    if (!(error instanceof URIError)) throw error;
     return text;
   }
 }
@@ -34,12 +35,9 @@ function decode(text: string): string {
  * of a single-page app (`#/pay/confirm`) and the query (`?action=pay`).
  */
 function decodedRoutes(url: string): string[] | null {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return null;
-  }
+  // Not an address: no page to name.
+  if (!URL.canParse(url)) return null;
+  const parsed = new URL(url);
   // The path, the fragment route, and the value of each query parameter that names an action or page.
   const queryRoutes = [...parsed.searchParams].filter(([key]) => ROUTE_PARAMS.has(key.toLowerCase())).map(([, value]) => `/${value}`);
   return [decode(parsed.pathname), decode(parsed.hash), ...queryRoutes];

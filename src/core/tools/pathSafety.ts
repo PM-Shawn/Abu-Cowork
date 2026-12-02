@@ -156,8 +156,16 @@ const CLOUD_CLI_CREDENTIAL_PATHS = [
 /**
  * Electron desktop apps keep the signed-in session (Cookies, Local Storage,
  * IndexedDB, saved tokens) in their data folder, the same as a browser does.
- * The whole folder is closed: none of them holds a file a person asks an
- * assistant to read.
+ * The whole folder is closed. An editor's folder holds none of the user's own
+ * work: its `User/settings.json` can carry a proxy credential and its
+ * `User/History` keeps copies of edited files under random names, so it stays
+ * closed with no exception.
+ *
+ * The one exception is WeChat for Mac: the files people receive in chats are
+ * saved inside its container, and handing one to the assistant is an ordinary
+ * request. The received-files folder alone is readable
+ * (`BLOCKED_PATH_READ_EXCEPTIONS`); the rest of the container (the message
+ * databases, the account's keys) stays closed.
  */
 const ELECTRON_APP_NAMES = [
   'Slack', 'discord', 'Discord', 'Code', 'Code - Insiders', 'VSCodium', 'Cursor', 'Windsurf',
@@ -170,6 +178,24 @@ const ELECTRON_APP_DATA_PATHS_MAC = [
   'Library/Containers/com.tencent.xinWeChat',
   'Library/Group Containers/5A4RE8SF68.com.tencent.xinWeChat',
 ];
+/**
+ * Folders that stay readable inside a closed location, relative to home; `*`
+ * stands for exactly one folder name. Reads and listings only, and only when
+ * the path as written and the path it resolves to are both inside the folder
+ * (`isBlockedPath`, `readExceptionRefusal`): a link placed among the received
+ * files must not open the rest of the container. Rules that go by a file's
+ * name (`.env`, private keys) still apply inside.
+ *
+ * WeChat 4.x for Mac saves received files under
+ * `xwechat_files/<account folder>/msg/file` in its container's Documents.
+ */
+const BLOCKED_PATH_READ_EXCEPTIONS: Array<{ blockedPath: string; readableFolder: string }> = [
+  {
+    blockedPath: 'Library/Containers/com.tencent.xinWeChat',
+    readableFolder: 'Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/*/msg/file',
+  },
+];
+
 const ELECTRON_APP_DATA_PATHS_WIN = [
   ...ELECTRON_APP_NAMES.flatMap((name) => [`AppData/Roaming/${name}`, `AppData/Local/${name}`]),
   'AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine',
@@ -220,14 +246,22 @@ const SSH_PRIVATE_KEY_NAME = new RegExp(`^id_${SSH_KEY_TYPE}(?:[_-][^.]*)?$|^[^.
 
 /**
  * `.env` and its variants (`.env.local`, `.env.production`, `.env.dev`) hold a
- * project's keys; the copies made to be shared hold none and stay readable.
+ * project's keys; the copies made to be shared (`.env.example`, `.env.dist`)
+ * hold none and stay readable.
  */
-const ENV_FILE_SHARED_SUFFIXES = new Set(['example', 'sample', 'template']);
+const ENV_FILE_SHARED_PARTS = new Set(['example', 'sample', 'template', 'dist', 'defaults', 'schema']);
 
+/**
+ * `filename` folded to lower case. A shared copy is told by any part of the
+ * name (`.env.example`, `.env.dist`, `.env.local.example`); `.env.d.ts` is a
+ * TypeScript declaration of the variables' types, not their values.
+ */
 function isEnvSecretFile(filename: string): boolean {
   if (filename === '.env') return true;
   if (!filename.startsWith('.env.')) return false;
-  return !ENV_FILE_SHARED_SUFFIXES.has(filename.slice('.env.'.length));
+  const rest = filename.slice('.env.'.length);
+  if (rest === 'd.ts') return false;
+  return !rest.split('.').some((part) => ENV_FILE_SHARED_PARTS.has(part));
 }
 
 /**
@@ -327,11 +361,11 @@ const BLOCKED_PATHS = [
   'Library/Application Support/Google/Chrome/Default/Login Data',
   'Library/Application Support/Firefox/Profiles',
   // Environment files: `isEnvSecretFile`.
-  // Reading a file never asks, so every place a signed-in session or a stored
-  // password lives has to be named here. A browser keeps its cookies, saved
-  // passwords, card data and the tokens sites put in local storage in every
-  // profile folder, so the whole data folder of each browser is closed, not
-  // one file of its default profile.
+  // A folder the user granted is read without asking again, so every place a
+  // signed-in session or a stored password lives has to be named here. A
+  // browser keeps its cookies, saved passwords, card data and the tokens sites
+  // put in local storage in every profile folder, so the whole data folder of
+  // each browser is closed, not one file of its default profile.
   ...BROWSER_DATA_PATHS_MAC,
   ...PASSWORD_MANAGER_PATHS_MAC,
   ...CLOUD_CLI_CREDENTIAL_PATHS,
@@ -470,11 +504,15 @@ interface AuthorizedWorkspaceGrant {
   /** Frozen when the grant is created; authority must not follow a retargeted link. */
   canonicalRoot: Promise<string | null>;
   /**
-   * Settles once a grant of the home folder (or a folder above it) has lost its
-   * write capability: home is never one unit of a write grant, whoever made the
-   * grant (a picked workspace, a remembered answer, a run's scope).
+   * Resolves once a grant of the home folder (or a folder above it) has lost
+   * its write capability: home is never one unit of a write grant, whoever made
+   * the grant (a picked workspace, a remembered answer, a run's scope). Awaited
+   * before the write capability is read (`matchAuthorizedWorkspaces`,
+   * `getAuthorizedWritablePaths`). It rejects when the home folder cannot be
+   * found, and the write check or the list that awaited it fails with it; the
+   * next call looks again.
    */
-  homeGuard: Promise<void>;
+  homeGuard: () => Promise<void>;
 }
 
 const authorizedWorkspaces: Map<string, AuthorizedWorkspaceGrant> = new Map();
@@ -551,7 +589,7 @@ function addAuthorizedWorkspace(
   const existing = target.get(normalized);
   if (existing) {
     for (const c of caps) existing.capabilities.add(c);
-    existing.homeGuard = dropWriteFromHomeGrant(existing, normalized);
+    existing.homeGuard = homeGuardFor(existing, normalized);
   } else {
     // Start resolution immediately. The promise captures the root at grant
     // time and is reused for the whole scope instead of following later
@@ -572,9 +610,9 @@ function addAuthorizedWorkspace(
     const grant: AuthorizedWorkspaceGrant = {
       capabilities: new Set(caps),
       canonicalRoot,
-      homeGuard: Promise.resolve(),
+      homeGuard: async () => {},
     };
-    grant.homeGuard = dropWriteFromHomeGrant(grant, normalized);
+    grant.homeGuard = homeGuardFor(grant, normalized);
     target.set(normalized, grant);
   }
 }
@@ -600,26 +638,38 @@ export async function isHomeOrAncestor(path: string): Promise<boolean> {
 /**
  * Take `write` off a grant whose root contains the home folder, so a grant that
  * a person picked (the folder picker offers `~`) or that was remembered as
- * "always" reads but never writes. Applied when the grant is made; the part
- * that needs the real home location finishes asynchronously, and every grant
- * match waits for it (`homeGuard`). Where home is already known the capability
- * goes at once, so the sandbox's writable list never holds it.
+ * "always" reads but never writes. Needs the real home location, so it is
+ * asynchronous; an error finding home (`getHomeDir`) is the caller's.
  */
-function dropWriteFromHomeGrant(grant: AuthorizedWorkspaceGrant, root: string): Promise<void> {
+async function dropWriteFromHomeGrant(grant: AuthorizedWorkspaceGrant, root: string): Promise<void> {
+  const home = await getHomeDir();
+  if (coversHome(root, normalizePath(home))) {
+    grant.capabilities.delete('write');
+    return;
+  }
+  const [canonicalRoot, canonicalHome] = await Promise.all([grant.canonicalRoot, canonicalizePolicyAnchor(home)]);
+  if (canonicalRoot && canonicalHome && coversHome(canonicalRoot, canonicalHome)) {
+    grant.capabilities.delete('write');
+  }
+}
+
+/**
+ * The `homeGuard` of a grant. Where home is already known the capability goes
+ * as the grant is made. The full check (`dropWriteFromHomeGrant`) runs when a
+ * reader of the write capability awaits the guard, and again on a later call
+ * if it failed: the write check and the writable list read `write` off a grant
+ * only after it has passed.
+ */
+function homeGuardFor(grant: AuthorizedWorkspaceGrant, root: string): () => Promise<void> {
   if (cachedHomeDir !== null && coversHome(root, normalizePath(cachedHomeDir))) {
     grant.capabilities.delete('write');
   }
-  return (async () => {
-    const home = await getHomeDir();
-    if (coversHome(root, normalizePath(home))) {
-      grant.capabilities.delete('write');
-      return;
-    }
-    const [canonicalRoot, canonicalHome] = await Promise.all([grant.canonicalRoot, canonicalizePolicyAnchor(home)]);
-    if (canonicalRoot && canonicalHome && coversHome(canonicalRoot, canonicalHome)) {
-      grant.capabilities.delete('write');
-    }
-  })().catch(() => undefined);
+  let passed = false;
+  return async () => {
+    if (passed) return;
+    await dropWriteFromHomeGrant(grant, root);
+    passed = true;
+  };
 }
 
 /**
@@ -648,13 +698,19 @@ export function scopedAuthorizeWorkspace(
  * Get all paths authorized for write access.
  * Used by commandTools to forward authorized paths to the OS-level sandbox (Seatbelt),
  * so child processes (cp, python, etc.) can write to user-authorized directories.
+ *
+ * Waits for each grant's home check (`homeGuard`) before reading its
+ * capability, so a grant of the home folder is never in the list. Rejects when
+ * the home folder cannot be found.
  */
-export function getAuthorizedWritablePaths(scopeId?: AuthorizationScopeId): string[] {
+export async function getAuthorizedWritablePaths(scopeId?: AuthorizationScopeId): Promise<string[]> {
   const target = getAuthorizationMap(scopeId);
   if (!target) return [];
   const paths: string[] = [];
-  for (const [workspace, grant] of target) {
+  // A copy: a grant made while a guard is awaited belongs to the next call.
+  for (const [workspace, grant] of [...target]) {
     if (isBlankWorkspaceGrant(workspace)) continue;
+    await grant.homeGuard();
     if (grant.capabilities.has('write')) paths.push(workspace);
   }
   return paths;
@@ -662,8 +718,8 @@ export function getAuthorizedWritablePaths(scopeId?: AuthorizationScopeId): stri
 
 /**
  * Get all authorized directory paths (read or write).
- * Used by the working-directory boundary (workingDirs.ts) to decide whether a
- * command operates inside the user's working set.
+ * Used by `allWorkingDirectories` (workingDirs.ts). Whether a command may write
+ * somewhere goes by `getAuthorizedWritablePaths`, not by this list.
  */
 export function getAuthorizedDirs(scopeId?: AuthorizationScopeId): string[] {
   const target = getAuthorizationMap(scopeId);
@@ -911,7 +967,17 @@ function relativePathResult(): PathCheckResult {
 /**
  * Check if a path matches any blocked pattern
  */
-async function isBlockedPath(path: string, homeOverride?: string): Promise<{ blocked: boolean; reason?: string }> {
+async function isBlockedPath(
+  path: string,
+  homeOverride?: string,
+  /**
+   * `read`: a path inside a readable folder of a closed location
+   * (`BLOCKED_PATH_READ_EXCEPTIONS`) is not blocked by that location, and the
+   * result says so (`readExceptionFor`) for the caller to hold against the
+   * other spelling of the same path (`readExceptionRefusal`).
+   */
+  purpose: 'read' | 'any' = 'any',
+): Promise<{ blocked: boolean; reason?: string; readExceptionFor?: string; readableFolder?: string }> {
   const home = homeOverride ?? await getHomeDir();
   // Folded on every platform: macOS and Windows open `~/.SSH/id_rsa` and
   // `~/.ssh/id_rsa` as the same file, so a case-sensitive test would hand a
@@ -932,11 +998,19 @@ async function isBlockedPath(path: string, homeOverride?: string): Promise<{ blo
   // Select blocked list based on platform
   const blockedPaths = isWindows() ? WIN_BLOCKED_PATHS : BLOCKED_PATHS;
   const filename = comparePath.split('/').pop() ?? '';
+  let readExceptionFor: string | undefined;
+  let readableFolder: string | undefined;
 
   // Check home-relative blocked paths
   for (const blockedPath of blockedPaths) {
     const fullBlockedPath = foldPath(`${home}/${blockedPath}`);
     if (comparePath === fullBlockedPath || comparePath.startsWith(fullBlockedPath + '/')) {
+      const readableDepth = purpose === 'read' ? readableFolderDepth(comparePath, home, blockedPath) : null;
+      if (readableDepth !== null) {
+        readExceptionFor = blockedPath;
+        readableFolder = normalizeForCompare(path).split('/').slice(0, readableDepth).join('/');
+        continue;
+      }
       return { blocked: true, reason: `访问敏感配置文件被禁止: ~/${blockedPath}` };
     }
     // Also check if path ends with blocked filename (e.g., any .env file)
@@ -952,7 +1026,40 @@ async function isBlockedPath(path: string, homeOverride?: string): Promise<{ blo
     return { blocked: true, reason: `访问敏感文件被禁止: ${filename}` };
   }
 
-  return { blocked: false };
+  return readExceptionFor ? { blocked: false, readExceptionFor, readableFolder } : { blocked: false };
+}
+
+/**
+ * When a folded path is a readable folder of `blockedPath` or inside one
+ * (`BLOCKED_PATH_READ_EXCEPTIONS`): how many of its components make up that
+ * folder. Otherwise null.
+ */
+function readableFolderDepth(comparePath: string, home: string, blockedPath: string): number | null {
+  const components = comparePath.split('/');
+  for (const exception of BLOCKED_PATH_READ_EXCEPTIONS) {
+    if (exception.blockedPath !== blockedPath) continue;
+    const pattern = foldPath(`${home}/${exception.readableFolder}`).split('/');
+    if (components.length >= pattern.length
+      && pattern.every((part, index) => (part === '*' ? components[index] !== '' : components[index] === part))) {
+      return pattern.length;
+    }
+  }
+  return null;
+}
+
+/**
+ * The refusal for a read that only one spelling of the path puts inside a
+ * readable folder of a closed location: the path as written is among the
+ * received files but resolves elsewhere in the closed location, or a link
+ * outside points in. Both spellings have to be inside the folder.
+ */
+function readExceptionRefusal(
+  lexical: { readExceptionFor?: string },
+  canonical: { readExceptionFor?: string },
+): PathCheckResult | null {
+  if (lexical.readExceptionFor === canonical.readExceptionFor) return null;
+  const blockedPath = lexical.readExceptionFor ?? canonical.readExceptionFor;
+  return { allowed: false, reason: `访问敏感配置文件被禁止: ~/${blockedPath}`, denialKind: 'blocked' };
 }
 
 /** A file closed by its name alone, wherever it sits (`filename` folded to lower case). */
@@ -1237,7 +1344,7 @@ async function matchAuthorizedWorkspaces(
   let lexical = false;
   let canonical = false;
   for (const [workspace, grant] of target) {
-    if (capability === 'write') await grant.homeGuard;
+    if (capability === 'write') await grant.homeGuard();
     if (isBlankWorkspaceGrant(workspace) || !grant.capabilities.has(capability)) continue;
     if (grantsWithin !== undefined && !isPathWithin(workspace, grantsWithin)) continue;
     if (isPathWithin(lexicalPath, workspace)) lexical = true;
@@ -1486,7 +1593,7 @@ export async function checkReadPath(path: string, scopeId?: AuthorizationScopeId
   const normalizedPath = normalizePath(path);
 
   // Check blocked paths first
-  const blockCheck = await isBlockedPath(normalizedPath);
+  const blockCheck = await isBlockedPath(normalizedPath, undefined, 'read');
   if (blockCheck.blocked) {
     return { allowed: false, reason: blockCheck.reason, denialKind: 'blocked' };
   }
@@ -1498,10 +1605,12 @@ export async function checkReadPath(path: string, scopeId?: AuthorizationScopeId
   const canonicalHome = await canonicalizePolicyAnchor(home);
   if (!canonicalHome) return { allowed: false, reason: '无法安全解析用户目录' };
 
-  const canonicalBlock = await isBlockedPath(resolved.canonicalPath, canonicalHome);
+  const canonicalBlock = await isBlockedPath(resolved.canonicalPath, canonicalHome, 'read');
   if (canonicalBlock.blocked) {
     return { allowed: false, reason: canonicalBlock.reason, denialKind: 'blocked' };
   }
+  const exceptionRefusal = readExceptionRefusal(blockCheck, canonicalBlock);
+  if (exceptionRefusal) return exceptionRefusal;
   if (await holdsPrivateKey(resolved.canonicalPath)) return privateKeyReadRefusal();
 
   // The app's own data folders hold the secret store, the settings and the
@@ -1756,9 +1865,9 @@ export async function checkWritePath(
 /**
  * The folder a write outside the home folder is granted as: the folder that
  * holds the target, so writing several files into `D:\工作\报表` asks once
- * rather than once per file. Never a filesystem or drive root, never the home
- * folder or a folder that contains it (that grant would reach `AppData` and
- * `Library`), and never a system folder. Returns null when no such folder
+ * rather than once per file. Never a filesystem, drive or volume root (`D:\`,
+ * `/Volumes/USB`), never the home folder or a folder that contains it (that
+ * grant would reach `AppData` and `Library`), and never a system folder. Returns null when no such folder
  * exists; the file itself is then the unit.
  */
 async function outsideHomeWriteFolder(
@@ -1782,12 +1891,19 @@ async function outsideHomeWriteFolder(
   return parent;
 }
 
-/** The folder holding `path`, or null for a filesystem or drive root. */
+/**
+ * The folder holding `path`, or null when that folder is the root of a
+ * filesystem or of a volume: `/`, a Windows drive (`D:`), and on macOS
+ * `/Volumes` and `/Volumes/<name>`, which is where an external drive or a
+ * network share is mounted and is to it what `D:\` is to a Windows drive.
+ */
 function parentFolder(path: string): string | null {
   const lastSlash = path.lastIndexOf('/');
   if (lastSlash <= 0) return null;
   const parent = path.slice(0, lastSlash);
-  return /^[a-zA-Z]:$/.test(parent) ? null : parent;
+  if (/^[a-zA-Z]:$/.test(parent)) return null;
+  // Folded: macOS opens `/volumes/USB` as `/Volumes/USB`.
+  return /^\/volumes(?:\/[^/]+)?$/i.test(parent) ? null : parent;
 }
 
 /**
@@ -1819,7 +1935,7 @@ export async function checkListPath(path: string, scopeId?: AuthorizationScopeId
   const normalizedPath = normalizePath(path);
 
   // Block sensitive directories from listing too
-  const blockCheck = await isBlockedPath(normalizedPath);
+  const blockCheck = await isBlockedPath(normalizedPath, undefined, 'read');
   if (blockCheck.blocked) {
     return { allowed: false, reason: blockCheck.reason, denialKind: 'blocked' };
   }
@@ -1831,17 +1947,19 @@ export async function checkListPath(path: string, scopeId?: AuthorizationScopeId
   const canonicalHome = await canonicalizePolicyAnchor(home);
   if (!canonicalHome) return { allowed: false, reason: '无法安全解析用户目录' };
 
-  const canonicalBlock = await isBlockedPath(resolved.canonicalPath, canonicalHome);
+  const canonicalBlock = await isBlockedPath(resolved.canonicalPath, canonicalHome, 'read');
   if (canonicalBlock.blocked) {
     return { allowed: false, reason: canonicalBlock.reason, denialKind: 'blocked' };
   }
+  const exceptionRefusal = readExceptionRefusal(blockCheck, canonicalBlock);
+  if (exceptionRefusal) return exceptionRefusal;
   if (await isAbuAppDataPath(resolved.lexicalPath, home) || await isAbuAppDataPath(resolved.canonicalPath, canonicalHome)) {
     return appDataReadRefusal();
   }
 
   // `~/Library`, `~/AppData` and the trash are not listed through a grant of
-  // a folder above them (reading never asks, so a read of home leaves home
-  // read-granted); a grant of a folder inside them (an iCloud Drive folder)
+  // a folder above them (an attended read does not ask, so a read of home
+  // leaves home read-granted); a grant of a folder inside them (an iCloud Drive folder)
   // still lists that folder.
   const listingClosedRoot = closedListingRoot(normalizedPath, home);
   const workspaceMatch = await matchAuthorizedWorkspaces(
@@ -1865,6 +1983,19 @@ export async function checkListPath(path: string, scopeId?: AuthorizationScopeId
     return { allowed: true, resolvedPath: resolved.canonicalPath };
   }
   if (scopeId !== undefined && implicitMatch.lexical) return canonicalScopeEscapeResult();
+  // A listing among the received files (`BLOCKED_PATH_READ_EXCEPTIONS`, under
+  // ~/Library) is asked about as the received-files folder, not refused with
+  // the rest of ~/Library below.
+  if (blockCheck.readableFolder) {
+    return {
+      allowed: false,
+      needsPermission: true,
+      permissionPath: blockCheck.readableFolder,
+      permissionIsFolder: true,
+      capability: 'read',
+    };
+  }
+
   // (The Windows temp folder, inside AppData, is an implicit root above.)
   if (listingClosedRoot) return { allowed: false, reason: `禁止列出目录: ~/${listingClosedRoot.name}` };
 
@@ -1925,7 +2056,7 @@ export async function checkListPath(path: string, scopeId?: AuthorizationScopeId
 export async function isReadClosed(path: string): Promise<boolean> {
   if (!isAbsolutePolicyPath(path) || isUNCPath(path)) return true;
   const normalized = normalizePath(path);
-  return (await isBlockedPath(normalized)).blocked
+  return (await isBlockedPath(normalized, undefined, 'read')).blocked
     || await isAbuAppDataPath(normalized)
     || await holdsPrivateKey(path);
 }

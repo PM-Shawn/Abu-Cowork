@@ -2523,6 +2523,7 @@ const enUS: TranslationDict = {
         'Create new files',
         'Modify existing file content',
         'Create necessary directories',
+        'Commands run in this folder can modify files too',
       ],
       warning: 'This action will modify your files. Abu will be careful, but please verify the path is correct.',
     },

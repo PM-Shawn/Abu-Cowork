@@ -46,10 +46,9 @@ const iconMap = {
  * Escape and the corner button deny as well; a press outside does nothing. Only a press on the
  * allowing button allows.
  *
- * A grant is remembered by default: the folder is asked about once, and the answer holds after
- * a restart. The one other choice keeps it until the app is quit. (Before 2026-11 the default
- * lasted until a restart, so the same folder was asked about again every day, and remembering
- * took a second press.)
+ * A grant lasts until the app is quit by default. One allow covers a whole folder, for reading,
+ * writing and the commands run in it, so the answer that still holds after a restart ("always")
+ * is the other choice and has to be picked.
  *
  * Another path or another kind of grant is another window: it starts from the default
  * duration, with the focus on Deny. An owner that shows one request after another for the
@@ -60,7 +59,7 @@ export default function PermissionDialog(props: PermissionDialogProps) {
 }
 
 function PermissionWindow({ request, onAllow, onDeny, onChooseFolder, onAuthorize, onFocusUnplaced }: PermissionDialogProps) {
-  const [selectedDuration, setSelectedDuration] = useState<PermissionDuration>('always');
+  const [selectedDuration, setSelectedDuration] = useState<PermissionDuration>('session');
   const { t } = useI18n();
 
   // Get the appropriate permission config from translations
@@ -81,11 +80,12 @@ function PermissionWindow({ request, onAllow, onDeny, onChooseFolder, onAuthoriz
 
   const config = getPermissionConfig();
 
-  // Two durations that differ: for good, and until the app is quit. ('once' lasted until a
-  // restart as well, and nobody chose '24h'; grants stored with either still load.)
+  // Two durations that differ: until the app is quit (the default, first), and for good.
+  // ('once' lasted until a restart as well, and nobody chose '24h'; grants stored with either
+  // still load.)
   const durationOptions: Array<{ value: PermissionDuration; label: string }> = [
-    { value: 'always', label: t.permission.durationAlways },
     { value: 'session', label: t.permission.durationSession },
+    { value: 'always', label: t.permission.durationAlways },
   ];
 
   const allowButtonText = selectedDuration === 'always'

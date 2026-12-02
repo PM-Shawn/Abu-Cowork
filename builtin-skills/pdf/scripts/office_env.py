@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import struct
 import sys
 import tempfile
 
@@ -58,8 +59,8 @@ def _font_dirs() -> list[str]:
         if appdata:
             dirs.append(os.path.join(appdata, "kingsoft", "office6", "fonts"))
     elif sys.platform == "darwin":
-        # Only folders any process may read. The fonts Microsoft Office installs are inside the Word app
-        # bundle (DFonts). The fonts Office downloads later sit in its group container
+        # Only folders outside other apps' containers. The fonts Microsoft Office installs are inside the Word
+        # app bundle (DFonts). The fonts Office downloads later sit in its group container
         # (~/Library/Group Containers/UBF8T346G9.Office): that is another app's data, and macOS holds a
         # process that opens it until the user answers a system prompt, so it is never scanned.
         dirs += ["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts",
@@ -92,10 +93,10 @@ def _names_in(path: str) -> list[tuple[str, int, int]]:
     rank 0 is the regular weight (or a full / PostScript name, which is exact), rank 1 any other
     weight, so a family name resolves to its Regular face and not to Black or Light.
 
-    The files are whatever the machine has, from any vendor and decade, and fontTools raises assorted
-    errors on the odd ones (TTLibError, struct.error, UnicodeDecodeError, ...). A file, face or name
-    record that cannot be read is left out; the other fonts are still found."""
-    from fontTools.ttLib import TTCollection, TTFont  # bundled with the Python runtime
+    The files are whatever the machine has, and some are damaged, cut short or not readable. Such a
+    file, face or name record is left out and the other fonts are still found; the catches below name
+    what fontTools raises for one (measured on damaged copies of real fonts), and any other error is raised."""
+    from fontTools.ttLib import TTCollection, TTFont, TTLibError  # bundled with the Python runtime
 
     out: list[tuple[str, int, int]] = []
     try:
@@ -103,26 +104,29 @@ def _names_in(path: str) -> list[tuple[str, int, int]]:
             faces = list(TTCollection(path, lazy=True).fonts)
         else:
             faces = [TTFont(path, lazy=True, fontNumber=0)]
-    except Exception:
+    # A file that is not a font or whose header is damaged: TTLibError, or struct.error / AssertionError
+    # from the header parser, or MemoryError when the damaged header announces an impossible size.
+    # OSError: the file cannot be opened (a link to nothing, no permission).
+    except (TTLibError, struct.error, AssertionError, MemoryError, OSError):
         return out
     for index, face in enumerate(faces):
         try:
             records = face["name"].names
-        except Exception:
+        except (TTLibError, struct.error, KeyError):    # the name table is damaged or cut short, or the font has none
             continue
         style = ""
         for rec in records:
             if rec.nameID in (2, 17):
                 try:
                     style = rec.toUnicode().lower()
-                except Exception:
+                except UnicodeDecodeError:    # the bytes are not text in the encoding the record declares
                     pass
         regular = style in ("", "regular", "normal", "book", "常规", "標準体")
         for rec in records:
             if rec.nameID in (1, 4, 6, 16):
                 try:
                     text = rec.toUnicode()
-                except Exception:
+                except UnicodeDecodeError:
                     continue
                 if text:
                     rank = 0 if (rec.nameID in (4, 6) or regular) else 1

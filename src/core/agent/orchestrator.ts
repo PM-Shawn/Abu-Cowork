@@ -633,7 +633,7 @@ Requests that need no files (casual chat, knowledge Q&A, search, writing, transl
 A Python runtime is built in. The following libraries can be imported directly:
 - python-pptx (PowerPoint), python-docx (Word), openpyxl and xlsxwriter (Excel): reading and writing
 - pandas (tables, grouping, reading and writing CSV/Excel including old .xls through xlrd), numpy
-- matplotlib (charts saved as PNG; Chinese labels need a Chinese font set in the script)
+- matplotlib (charts saved as PNG; look at the picture to check that Chinese labels are not drawn as boxes)
 - pypdfium2 (PDF rendering and text), pdfplumber (PDF text and tables), pypdf (PDF pages: split, merge, rotate, forms)
 - reportlab, fpdf2 (PDF generation)
 - Pillow (image processing)

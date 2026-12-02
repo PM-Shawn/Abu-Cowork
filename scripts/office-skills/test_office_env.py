@@ -66,7 +66,8 @@ class MacFontScan(unittest.TestCase):
 
     def scan(self, module, before=None):
         """Run the public font lookup as on macOS; returns (font folders, every path handed to the file system).
-        `before(temp folder)` prepares the temp folder the font cache goes to."""
+        `before(temp folder)` prepares the temp folder the font cache goes to; that folder, a new one for
+        every scan, is kept in self.temp_folder."""
         global _recording
         real_stat, real_lstat = os.stat, os.lstat
 
@@ -79,9 +80,10 @@ class MacFontScan(unittest.TestCase):
             return real_lstat(path, *args, **kwargs)
 
         del _touched[:]
+        self.temp_folder = tempfile.mkdtemp(dir=self._tmp.name)
         with mock.patch.object(sys, "platform", "darwin"), \
                 mock.patch.dict(os.environ, {"HOME": self.home, "USERPROFILE": self.home}), \
-                mock.patch.object(tempfile, "tempdir", tempfile.mkdtemp(dir=self._tmp.name)), \
+                mock.patch.object(tempfile, "tempdir", self.temp_folder), \
                 mock.patch.object(os, "stat", stat), mock.patch.object(os, "lstat", lstat), \
                 mock.patch.object(module, "_names_in", lambda path: []):   # no font file is parsed: fontTools is not needed
             if before:
@@ -132,7 +134,8 @@ class MacFontScan(unittest.TestCase):
                 for content in (None, b"{ not json", b"\xff\xfe\x00", b"[]", b'{"signature": 1}'):
                     dirs, _ = self.scan(_load(path), before=cache_holding(content) if content is not None else None)
                     self.assertIn(self.user_fonts, dirs)
-                    with open(os.path.join(tempfile.gettempdir(), "abu-work", "office-fonts-cache.json"), encoding="utf-8") as fh:
+                    # the folder this scan was given, not the machine's own temp folder
+                    with open(os.path.join(self.temp_folder, "abu-work", "office-fonts-cache.json"), encoding="utf-8") as fh:
                         self.assertIn('"fonts"', fh.read())      # the cache was written again
                 # a cache that cannot be read or written for any other reason is a fault of the machine
                 with self.assertRaises(OSError):

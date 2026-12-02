@@ -14,9 +14,12 @@ import { asksForView, parseDocumentReadParams } from './readParams';
  *
  * `withDocumentReading` wraps the existing read_file definition: PDFs, Word,
  * Excel and PowerPoint files, and region or rotated views of raster pictures,
- * are read here; every other read (a plain picture read included), and the text-only PDF fallback when the
- * bundled Python cannot run, stays read_file's own code. Keeping the logic
- * here leaves `fileTools.ts` as it was but for the wrapping call.
+ * are read here; every other read (a plain picture read included) stays
+ * read_file's own code. PDFs and views are read by the document reader (a
+ * program on the bundled Python) and by nothing else, and so are the pictures
+ * of an Office file. A reader that cannot run is the read's error: a package
+ * without its Python or its libraries is broken, and a second, weaker reader
+ * would hide that.
  */
 
 const RASTER_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp']);
@@ -74,17 +77,9 @@ export const DOCUMENT_READ_PROPERTIES: Record<string, ToolParameter> = {
 /** What the wrapper does with one call. */
 type Handling =
   | { kind: 'upstream' }
-  | { kind: 'done'; result: ToolResult }
-  | { kind: 'fallback'; note: string };
+  | { kind: 'done'; result: ToolResult };
 
 const VIEW_APPLIES_TO = 'region and rotate work on PDF pages, raster pictures (png, jpg, gif, webp, bmp) and pictures inside Word, Excel or PowerPoint files';
-
-/** Text put before the result of read_file's own code when the document reader could not run. */
-function fallbackNote(kind: FileKind, detail: string): string {
-  return kind === 'pdf'
-    ? `[Text only: the document reader (the bundled Python) could not run (${detail}), so this PDF's pictures, drawings and scanned pages were not examined, and pages, region and rotate were not applied. A page with little text here may hold content only visible as an image.]`
-    : `[The picture viewer (the bundled Python) could not run (${detail}), so region and rotate were not applied: this is the whole picture.]`;
-}
 
 async function versionOf(path: string, context?: ToolExecutionContext): Promise<string> {
   return sha256Hex(new Uint8Array(await (context?.files ? context.files.readFile(path) : readBinFile(path))));
@@ -122,7 +117,6 @@ async function handle(input: Record<string, unknown>, context?: ToolExecutionCon
   if (outcome.kind === 'aborted') {
     return { kind: 'done', result: kind === 'pdf' ? 'Error reading file: PDF extraction was aborted.' : 'Error reading file: the read was aborted.' };
   }
-  if (outcome.kind === 'fallback') return { kind: 'fallback', note: fallbackNote(kind, outcome.detail) };
   const result = outcome.result;
   if (typeof result === 'string' && isToolResultError(result)) return { kind: 'done', result };
   if (kind !== 'image') context?.reportMetadata?.({ fileReadOutcome: { kind: 'document' } });
@@ -131,12 +125,6 @@ async function handle(input: Record<string, unknown>, context?: ToolExecutionCon
   const versionAfter = await versionOf(filePath, context);
   if (versionAfter === versionBefore) await recordFileVersion(filePath, versionAfter, context);
   return { kind: 'done', result };
-}
-
-/** Put a note before a result of read_file's own code; an error stays as it is. */
-function withNote(note: string, result: ToolResult): ToolResult {
-  if (typeof result === 'string') return isToolResultError(result) ? result : `${note}\n\n${result}`;
-  return [{ type: 'text', text: note }, ...result];
 }
 
 /** read_file with documents and picture views read by this module. */
@@ -153,11 +141,11 @@ export function withDocumentReading(base: ToolDefinition): ToolDefinition {
       try {
         handling = await handle(input, context);
       } catch (err) {
+        // The tool's boundary: any error of the read, a reader that could not run among them,
+        // becomes the tool's error text with the error's own message, as in read_file's own code.
         return `Error reading file: ${err instanceof Error ? err.message : String(err)}`;
       }
-      if (handling.kind === 'done') return handling.result;
-      const result = await base.execute(input, context);
-      return handling.kind === 'fallback' ? withNote(handling.note, result) : result;
+      return handling.kind === 'done' ? handling.result : base.execute(input, context);
     },
   };
 }
@@ -169,9 +157,8 @@ function asksForPictureView(input: Record<string, unknown>): boolean {
 
 /**
  * Whether a read_file call must run in the shell rather than in the sidecar:
- * a PDF read (its text-only fallback runs pdftotext or pdfplumber, which the
- * sidecar cannot start) and a view of part of a picture (the viewer is a
- * Python program, which the sidecar cannot start either). An Office read runs
+ * a PDF read and a view of part of a picture (the document reader is a
+ * program, and the sidecar cannot start one). An Office read runs
  * in the sidecar, so its unzipping and its spreadsheet parsing stay off the
  * interface thread; only its picture renders go to the host, as the one
  * command the shell runs for the sidecar (`isDocumentProbeCommand`).

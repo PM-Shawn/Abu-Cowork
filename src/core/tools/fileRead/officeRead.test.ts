@@ -392,17 +392,25 @@ describe('readOffice', () => {
     expect(runProcessor).not.toHaveBeenCalled();
   });
 
-  it('says why the pictures could not be attached when the renderer cannot run, without the user\'s folders', async () => {
+  it('throws when the renderer cannot run, without the user\'s folders in the error', async () => {
     const ctx = contextFor(docx('two'));
-    vi.mocked(ctx.files!.runProcessor).mockResolvedValue({ code: 127, stdout: '', stderr: '/Users/zhangsan/Library/Application Support/阿布/python/bin/python3: No such file or directory' });
+    vi.mocked(ctx.files!.runProcessor).mockResolvedValueOnce({ code: 127, stdout: '', stderr: '/Users/zhangsan/Library/Application Support/阿布/python/bin/python3: No such file or directory' });
+    const failure = await readOffice('/d/report.docx', params(), ctx).then(() => null, (err: Error) => err);
+    expect(failure?.message).toBe('The document reader (the bundled Python) did not run to its end: Python was not found');
+  });
+
+  it('reads the text and says why the pictures are missing when a limit stopped the renderer', async () => {
+    const ctx = contextFor(docx('two'));
+    vi.mocked(ctx.files!.runProcessor).mockResolvedValueOnce({ code: -1, stdout: '', stderr: '\n[Command timed out after 30s and was killed]' });
     const outcome = await readOffice('/d/report.docx', params(), ctx);
     const text = outcome.kind === 'done' ? textOf(outcome.result) : '';
-    expect(text).toContain('The pictures could not be attached (the bundled Python could not run: Python was not found).');
-    expect(text).not.toContain('zhangsan');
+    expect(text).toContain('The pictures could not be attached (the picture renderer was stopped before it finished: it ran for more than 30 seconds).');
+    expect(text).toContain('[Image 1]');
   });
 
   it('gives a workbook\'s sheet sizes without trailing empty cells, the row cut, its chart and picture', async () => {
-    const { result } = await read(xlsx(520));
+    // The picture is not what this test is about: a model that cannot see gets none, and nothing is rendered.
+    const { result } = await read(xlsx(520), {}, { supportsVision: false });
     const text = textOf(result);
     expect(text).toMatch(/^\[Excel workbook: 2 sheets\]/);
     expect(text).toContain("Sheets: 'Data' 521 rows × 2 columns (only the first 500 rows are shown below, 21 more are left out; to read them, run a Python script with openpyxl); 'Old' (hidden) 1 row × 1 column.");

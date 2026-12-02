@@ -237,7 +237,7 @@ export function buildPptxResult(manifest: OfficeManifest, holdings: string[]): s
   return `${head.join('\n')}\n\n${boundedBody(body.join('\n'), 'pptx')}`;
 }
 
-/** Render pictures with the probe; the reason in words when it cannot. */
+/** Render pictures with the probe; the reason in words when a limit or the program's own report says they could not be drawn. */
 async function renderPictures(
   filePath: string,
   pictures: readonly OfficePicture[],
@@ -248,9 +248,10 @@ async function renderPictures(
   switch (outcome.status) {
     case 'ok': return { views: outcome.value.views };
     case 'aborted': return { aborted: true };
-    case 'unavailable': return { problem: `the bundled Python could not run: ${outcome.detail}` };
-    case 'crashed': return { problem: `the picture renderer stopped: ${outcome.detail}` };
-    case 'failed': return { problem: outcome.message || outcome.error };
+    // The outcomes below leave the document's text readable, so the read goes on and says why the
+    // pictures are missing. A renderer that cannot run at all is thrown by runDocumentProbe.
+    case 'limit': return { problem: `the picture renderer was stopped before it finished: ${outcome.detail}` };
+    case 'failed': return { problem: outcome.message ? `${outcome.error}: ${outcome.message}` : outcome.error };
     case 'tooLarge': return { problem: tooLargeError(getBaseName(filePath), outcome.bytes, outcome.limit).replace(/^Error: /, '') };
   }
 }

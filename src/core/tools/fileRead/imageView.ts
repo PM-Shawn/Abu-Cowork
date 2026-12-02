@@ -25,10 +25,9 @@ export async function readImageView(
   switch (outcome.status) {
     case 'aborted':
       return { kind: 'aborted' };
-    case 'unavailable':
-      return { kind: 'fallback', detail: outcome.detail };
-    case 'crashed':
-      return { kind: 'done', result: `Error: The picture viewer stopped before finishing (${outcome.detail}). Try a smaller region.` };
+    case 'limit':
+      // The time limit or the output limit stopped the viewer: a smaller region is less work and less output.
+      return { kind: 'done', result: `Error: The picture viewer was stopped before it finished (${outcome.detail}). Try a smaller region.` };
     case 'failed':
       // Pillow reports a file it cannot read under many exception types, so the type travels
       // with the message: a fault of the viewer itself stays recognisable as one.

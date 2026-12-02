@@ -7,8 +7,9 @@ import type { PromptVariant } from './types';
 /**
  * GPT family. Written after the way Codex briefs the same models: a plan is
  * reported once and then carried out, every edit to an existing file goes
- * through the patch tool when it is offered, and the reply leads with the
- * outcome in plain words.
+ * through the patch tool when it is offered, and the reply states what changed
+ * and what was verified. Leading with the result is not repeated here: the
+ * always-on "Writing for the user" rules say it for every family.
  */
 const GPT_PLANNING = `${PLANNING_SITUATIONS}
 ### Carrying out the plan

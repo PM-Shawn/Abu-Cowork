@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   catalogSearch: vi.fn(),
   catalogGetCount: vi.fn(),
   loadMessages: vi.fn(),
+  readTaskLog: vi.fn(),
 }));
 
 vi.mock('../../session/conversationStorage', () => ({
@@ -15,10 +16,16 @@ vi.mock('../../session/conversationStorage', () => ({
   loadMessages: mocks.loadMessages,
 }));
 vi.mock('../../memdir/scan', () => ({ scanMemoryFiles: async () => [], readMemoryFile: async () => null }));
-vi.mock('../../agent/taskLog', () => ({ readTaskLog: async () => [] }));
+vi.mock('../../agent/taskLog', () => ({ readTaskLog: mocks.readTaskLog }));
 
 import { recallTool } from './recallTool';
 import { useChatStore } from '../../../stores/chatStore';
+import type { ToolExecutionContext } from '../../../types';
+import type { IMChannel } from '../../../types/imChannel';
+import { getI18n } from '../../../i18n';
+import { resolveCapability } from '../../im/authGate';
+import { buildIMRunPermissionCeiling } from '../../permissions/runPermissionCeiling';
+import { imSenderInAllowlistOf } from '../../permissions/imSenderTrust';
 
 function meta(id: string, extra: Partial<ConversationMeta> = {}): ConversationMeta {
   return { id, title: `Title ${id}`, createdAt: 1, updatedAt: 1_700_000_000_000, messageCount: 4, ...extra };
@@ -42,6 +49,7 @@ beforeEach(() => {
   mocks.catalogGetCount.mockResolvedValue(null);
   mocks.catalogSearch.mockResolvedValue([]);
   mocks.loadMessages.mockResolvedValue([]);
+  mocks.readTaskLog.mockResolvedValue([]);
   useChatStore.setState({
     conversations: {},
     conversationIndex: {
@@ -107,10 +115,11 @@ describe('recall: searching past conversations', () => {
     expect(out.match(/\[id: c\d+\] \(/g)).toHaveLength(3);
   });
 
-  it('a failing catalog does not break the rest of recall', async () => {
+  it('a rejecting catalog search still returns the task records that match', async () => {
     mocks.catalogSearch.mockRejectedValue(new Error('db down'));
+    mocks.readTaskLog.mockResolvedValue([{ category: 'doc', summary: 'Title page drafted', success: true, timestamp: 1_700_000_000_000 }]);
     const out = await run({ query: 'Title' });
-    expect(typeof out).toBe('string');
+    expect(out).toContain('[doc] Title page drafted');
   });
 });
 
@@ -176,5 +185,152 @@ describe('recall: reading a found conversation', () => {
     mocks.loadMessages.mockResolvedValue(messages(2));
     await run({ conversation_id: 'mine', query: 'something else' });
     expect(mocks.catalogSearch).not.toHaveBeenCalled();
+  });
+});
+
+describe('recall in an IM run: past conversations open only for a sender in a non-empty allowlist', () => {
+  const SENDER = 'u1';
+
+  function channel(allowedUsers: string[]): IMChannel {
+    return {
+      id: 'ch1', platform: 'feishu', name: 'Test', enabled: true,
+      appId: 'a', appSecret: 's', capability: 'safe_tools',
+      responseMode: 'mention_only',
+      allowedUsers, workspacePaths: [], sessionTimeoutMinutes: 30,
+      maxRoundsPerSession: 50, status: 'connected',
+      createdAt: 1, updatedAt: 1,
+    };
+  }
+
+  /**
+   * The tool context of an IM run for SENDER on a channel with this allowlist,
+   * built from the same pieces the run uses: the channel's auth answer, the IM
+   * permission ceiling, the reply target and the allowlist mark. The router
+   * starts no run for a sender outside a non-empty allowlist
+   * (channelRouter.test.ts); the tool is still checked for that sender, with
+   * the unmarked context any run of theirs would have.
+   */
+  function imContext(allowedUsers: string[]): ToolExecutionContext {
+    const auth = resolveCapability(SENDER, channel(allowedUsers));
+    return {
+      conversationId: 'current',
+      imReplyTarget: { platform: 'feishu', chatId: 'chat1' },
+      runPermissionCeiling: buildIMRunPermissionCeiling(auth.allowed ? auth.capability : 'safe_tools'),
+      imSenderInAllowlist: imSenderInAllowlistOf({
+        platform: 'feishu',
+        workspacePath: null,
+        replyChatId: 'chat1',
+        senderInAllowlist: auth.allowed ? auth.senderInAllowlist : false,
+      }),
+    } as ToolExecutionContext;
+  }
+
+  const SECRET = 'the agreed price is 50k';
+
+  beforeEach(() => {
+    useChatStore.setState({
+      conversations: {
+        mine: { id: 'mine', messages: [{ id: 'm0', role: 'user', content: SECRET, timestamp: 0 }] } as never,
+      },
+      conversationIndex: {
+        mine: meta('mine'),
+        titled: meta('titled', { title: '报价讨论' }),
+        current: meta('current'),
+      },
+    });
+    mocks.catalogSearch.mockResolvedValue([hit('mine', `x \u0002${SECRET}\u0003 y`)]);
+    mocks.loadMessages.mockResolvedValue([{ id: 'd0', role: 'user', content: SECRET, timestamp: 0 } as Message]);
+  });
+
+  describe.each([
+    ['the allowlist is empty', [] as string[]],
+    ['the sender is not in the allowlist', ['u2']],
+  ])('%s', (_name, allowedUsers) => {
+    it('a keyword search matches titles only and does not query the catalog', async () => {
+      const out = await recallTool.execute({ query: '报价' }, imContext(allowedUsers)) as string;
+
+      expect(mocks.catalogSearch).not.toHaveBeenCalled();
+      expect(out).not.toContain(SECRET);
+      expect(out).not.toContain('[id: mine]');
+      expect(out).toContain('"报价讨论" [id: titled]');
+      expect(out).toContain(getI18n().toolResult.recall.convSearchTitlesOnly);
+    });
+
+    it('a keyword search with no title match says the text was not searched', async () => {
+      const out = await recallTool.execute({ query: 'price' }, imContext(allowedUsers)) as string;
+
+      expect(mocks.catalogSearch).not.toHaveBeenCalled();
+      expect(out).not.toContain(SECRET);
+      expect(out).toContain(getI18n().toolResult.recall.convSearchTitlesOnly);
+    });
+
+    it('reading by id returns the explanation and reads neither the open copy nor the disk', async () => {
+      for (const id of ['mine', 'titled', 'nope']) {
+        const out = await recallTool.execute({ conversation_id: id }, imContext(allowedUsers));
+        expect(out).toBe(getI18n().toolResult.recall.convReadNotAllowed);
+      }
+      expect(mocks.loadMessages).not.toHaveBeenCalled();
+    });
+
+    it('an empty query still lists recent conversation titles, with no note', async () => {
+      const out = await recallTool.execute({ query: '' }, imContext(allowedUsers)) as string;
+
+      expect(out).toContain('"Title mine"');
+      expect(out).not.toContain(getI18n().toolResult.recall.convSearchTitlesOnly);
+    });
+  });
+
+  describe('the sender is in the allowlist', () => {
+    const context = () => imContext([SENDER, 'u2']);
+
+    it('a keyword search covers the text of past conversations', async () => {
+      const out = await recallTool.execute({ query: '报价' }, context()) as string;
+
+      expect(mocks.catalogSearch).toHaveBeenCalled();
+      expect(out).toContain('"Title mine" [id: mine]');
+      expect(out).toContain(SECRET);
+      expect(out).not.toContain(getI18n().toolResult.recall.convSearchTitlesOnly);
+    });
+
+    it('reading by id returns the conversation', async () => {
+      const out = await recallTool.execute({ conversation_id: 'mine' }, context()) as string;
+      expect(out).toContain('segments 1-1 of 1');
+      expect(out).toContain(SECRET);
+
+      const fromDisk = await recallTool.execute({ conversation_id: 'titled' }, context()) as string;
+      expect(mocks.loadMessages).toHaveBeenCalledWith('titled');
+      expect(fromDisk).toContain(SECRET);
+    });
+  });
+
+  // The safe value when the mark is missing: an IM run is told by the marks the
+  // shell puts on every one of them, and without a true mark nothing is opened.
+  it.each([
+    ['the reply target', { imReplyTarget: { platform: 'feishu', chatId: 'chat1' } }],
+    ['the IM permission ceiling', { runPermissionCeiling: buildIMRunPermissionCeiling('full') }],
+  ])('an IM run known only by %s, with no allowlist mark, opens nothing', async (_name, marks) => {
+    const context = { conversationId: 'current', ...marks } as ToolExecutionContext;
+
+    expect(await recallTool.execute({ conversation_id: 'mine' }, context)).toBe(getI18n().toolResult.recall.convReadNotAllowed);
+    const out = await recallTool.execute({ query: '报价' }, context) as string;
+    expect(out).not.toContain(SECRET);
+    expect(mocks.catalogSearch).not.toHaveBeenCalled();
+    expect(mocks.loadMessages).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a desktop run', { conversationId: 'current' }],
+    ['a scheduled run', { conversationId: 'current', runPermissionCeiling: { version: 1, source: 'scheduler', capability: 'scheduled' } }],
+    ['a trigger run', { conversationId: 'current', runPermissionCeiling: { version: 1, source: 'trigger', capability: 'read_tools' } }],
+  ])('%s is not restricted', async (_name, context) => {
+    expect(imSenderInAllowlistOf(undefined)).toBeUndefined();
+
+    const found = await recallTool.execute({ query: '报价' }, context as ToolExecutionContext) as string;
+    expect(mocks.catalogSearch).toHaveBeenCalled();
+    expect(found).toContain(SECRET);
+    expect(found).not.toContain(getI18n().toolResult.recall.convSearchTitlesOnly);
+
+    const read = await recallTool.execute({ conversation_id: 'mine' }, context as ToolExecutionContext) as string;
+    expect(read).toContain(SECRET);
   });
 });

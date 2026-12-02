@@ -11,6 +11,7 @@ import {
 } from './recallConversations';
 import { TOOL_NAMES } from '../toolNames';
 import { getI18n, format } from '../../../i18n';
+import { mayOpenPastConversations } from '../../permissions/imSenderTrust';
 
 /**
  * Light TTL cache for the catalog's authoritative message_count, keyed by
@@ -157,9 +158,15 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
     const sections: string[] = [];
     const t = getI18n().toolResult.recall;
 
+    // In an IM run, the text of past conversations is opened only for a sender in the
+    // channel's non-empty allowlist; any other sender keeps memories, task records and
+    // conversation titles. Runs that did not come from an IM channel are not restricted.
+    const openConversations = mayOpenPastConversations(context);
+
     // --- Read mode: one past conversation, a page at a time ---
     const requestedId = typeof input.conversation_id === 'string' ? input.conversation_id.trim() : '';
     if (requestedId) {
+      if (!openConversations) return t.convReadNotAllowed;
       const meta = findConversation(useChatStore.getState().conversationIndex, requestedId);
       if (!meta) return format(t.convReadNotFound, { id: requestedId });
       // A conversation open in memory is the freshest copy; otherwise read it from disk.
@@ -250,7 +257,7 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
 
       // Full text: the catalog covers every conversation on disk.
       let contentHits: Array<{ meta: (typeof conversationIndex)[string]; hit: SearchHit }> = [];
-      if (queryTokens.length > 0) {
+      if (queryTokens.length > 0 && openConversations) {
         const phrases = [query, ...(queryTokens.length > 1 ? queryTokens.slice(0, 4) : [])];
         const results = await Promise.all(
           phrases.map((p) => searchConversationHits(p, conversationIndex, limit, context?.conversationId, catalogSearch)),
@@ -299,13 +306,17 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
       // Non-critical
     }
 
+    // A search that left the text of past conversations out says so, so the answer is not
+    // taken for "nothing was ever said about this".
+    const titlesOnlyNote = queryTokens.length > 0 && !openConversations ? `\n\n${t.convSearchTitlesOnly}` : '';
+
     if (sections.length === 0) {
-      return query
+      return (query
         ? format(t.noResultsQuery, { query })
-        : t.noResultsEmpty;
+        : t.noResultsEmpty) + titlesOnlyNote;
     }
 
-    return sections.join('\n\n');
+    return sections.join('\n\n') + titlesOnlyNote;
   },
   isConcurrencySafe: true,
 };

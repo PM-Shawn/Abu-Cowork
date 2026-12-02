@@ -1146,7 +1146,7 @@ const zhCN: TranslationDict = {
     sandboxMacOSOnly: '当前平台不支持 OS 级沙箱。',
     sandboxAppLayerProtection: '应用层保护已启用：敏感文件路径拦截（凭证、密钥、浏览器数据）· 危险命令检测（格式化、注册表删除、编码执行等）· 命令注入防护。',
     sandboxProtectedPaths: '禁止读取：密钥（.ssh、.gnupg）、云凭证（.aws、.azure、.kube）、环境变量（.env*）、Token（.npmrc、.netrc、.docker）、Shell 配置（.zshrc、.bashrc 等）、Git 凭证',
-    sandboxWritablePaths: '允许写入：当前工作目录、/tmp',
+    sandboxWritablePaths: '允许写入：当前工作目录、/tmp（开机自启动位置和登录脚本除外，如 ~/Library/LaunchAgents、~/.zshrc）',
     sandboxDisableWarning: '关闭沙箱后，AI 执行的 Shell 命令将不受文件系统限制，可能读取敏感文件（如密钥、凭证）或写入任意目录。确定要关闭吗？',
     sandboxDescriptionWindows: '以受限权限运行 Shell 命令，降低恶意命令的破坏力；敏感文件访问由应用层防护拦截。',
     sandboxProtectionDescriptionWindows: '以受限身份运行命令：移除管理员权限、限制 PowerShell；不做文件路径级隔离',

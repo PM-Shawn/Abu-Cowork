@@ -78,8 +78,8 @@ def inherited_size(shape, slide, level=0):
             el = master.find(f".//{qn('p:txStyles')}/{qn(style)}/{qn(lvl)}/{qn('a:defRPr')}")
             if el is not None and el.get("sz"):
                 return int(el.get("sz")) / 100
-        except Exception:
-            pass
+        except ValueError:
+            pass    # a size attribute that is not a number: use the default below
     return 18.0
 
 
@@ -140,7 +140,7 @@ def theme_ea_font(prs):
     try:
         master = prs.slide_masters[0]
         blob = master.part.part_related_by(RT.THEME).blob.decode("utf-8", "replace")
-    except Exception:
+    except KeyError:    # the master has no theme part
         return None
     minor = re.search(r"<a:minorFont>(.*?)</a:minorFont>", blob, re.S)
     if not minor:
@@ -196,10 +196,7 @@ def check(path):
         boxes = []
         for shape in walk(slide.shapes):
             name = shape.name or shape.shape_type
-            try:
-                l, t, w, h = shape.left, shape.top, shape.width, shape.height
-            except Exception:
-                continue
+            l, t, w, h = shape.left, shape.top, shape.width, shape.height
             if None in (l, t, w, h):
                 continue
             if shape.is_placeholder and shape.placeholder_format.type in (PP_PLACEHOLDER.TITLE, PP_PLACEHOLDER.CENTER_TITLE) and shape_text(shape).strip():

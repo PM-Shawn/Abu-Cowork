@@ -1210,5 +1210,16 @@ describe('commandSafety · start-at-sign-in locations', () => {
       on('macos');
       expect(level(command, '/Users/alice/proj')).toBe('block');
     });
+
+    it.each([
+      ['vim -R $PROFILE', null],
+      ['view +42 $PROFILE', null],
+      ['vim -R -c "set nu" $PROFILE', 'warn'],
+      ['vim -R -c "wq!" $PROFILE', 'block'],
+      ['vim $PROFILE', 'block'],
+    ] as const)('[Windows] reads vim the same way under PowerShell: %s', (command, expected) => {
+      on('windows');
+      expect(autostartCommand(command, { cwd: 'C:\\proj' })?.level ?? null).toBe(expected);
+    });
   });
 });

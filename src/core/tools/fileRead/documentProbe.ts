@@ -420,14 +420,11 @@ def pdf_view():
     emit({'ok': True, 'pages': n, 'page': s, 'region': reg, 'rotate': rot, 'rulers': [hx, vy], 'img': got, 'text': text[:limit], 'text_cut': len(text) > limit, 'text_chars': len(text), 'scan_zoom': zoom})
 
 
-class Unopenable(Exception):
-    pass
-
-
 # load() opens the picture. Pillow reports a file it cannot read under many exception types
 # (OSError, SyntaxError, ValueError, struct.error, EOFError, ...), so whatever it raises while the
-# picture is opened and decoded is the file's and is raised as Unopenable. Only Pillow's own calls
-# are inside that try: an exception anywhere else is a defect of this program and stays what it is.
+# picture is opened and decoded is the file's: the answer is then {'error': what Pillow raised}.
+# Only Pillow's own calls are inside that try (exif_transpose returns a decoded copy, so the
+# pixels are read there). An exception anywhere else is a defect of this program and stays one.
 def view(load, budget):
     from PIL import Image, ImageOps
     reg, rot, side = norm_region(O.get('region')), int(O.get('rotate') or 0), O.get('side', 1600)
@@ -444,16 +441,16 @@ def view(load, budget):
             im.draft('RGB', (need, need))
         stored = im.size
         im = ImageOps.exif_transpose(im)
-        if im.size != stored:
-            W, H = H, W
-        if im.mode in ('RGBA', 'LA', 'P', 'PA'):
-            im = im.convert('RGBA')
-            bg = Image.new('RGB', im.size, 'white')
-            bg.paste(im, mask=im.split()[-1])
-            im = bg
-        im = im.convert('RGB')
     except Exception as e:
-        raise Unopenable(('%s: %s' % (type(e).__name__, e)).rstrip(': '))
+        return {'error': ('%s: %s' % (type(e).__name__, e)).rstrip(': ')}
+    if im.size != stored:
+        W, H = H, W
+    if im.mode in ('RGBA', 'LA', 'P', 'PA'):
+        im = im.convert('RGBA')
+        bg = Image.new('RGB', im.size, 'white')
+        bg.paste(im, mask=im.split()[-1])
+        im = bg
+    im = im.convert('RGB')
     w, h = im.size
     box = (int(x0 * w), int(y0 * h), max(int(x0 * w) + 1, round(x1 * w)), max(int(y0 * h) + 1, round(y1 * h)))
     im = im.crop(box)
@@ -468,8 +465,7 @@ def image_view():
     from PIL import Image
     Image.MAX_IMAGE_PIXELS = 250000000
     v = view(lambda: Image.open(SRC, formats=RASTER), O.get('image_chars', 1300000))
-    v['ok'] = True
-    emit(v)
+    emit({'ok': False, 'error': 'Unopenable', 'message': v['error']} if 'error' in v else dict(v, ok=True))
 
 
 def office_image():
@@ -702,8 +698,8 @@ function readerError(what: string, cause?: unknown): Error {
 }
 
 /**
- * The exception the program raises for a picture Pillow could not open or decode (`Unopenable`
- * in the program); its message is the name and text of what Pillow raised.
+ * The error the program reports for a picture Pillow could not open or decode; its message is
+ * the name and text of what Pillow raised.
  */
 export const PICTURE_UNOPENABLE = 'Unopenable';
 

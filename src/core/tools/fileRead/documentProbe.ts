@@ -608,7 +608,7 @@ function pythonUnavailable(output: CommandOutput): boolean {
 export function cleanProbeDetail(detail: string): string {
   const library = /No module named '?([\w.]+)'?/.exec(detail)?.[1];
   if (library) return `the Python library "${library.split('.')[0]}" is missing`;
-  if (/python[\w.]*(?:\.exe)?['"]?:?\s*(?:command not found|No such file or directory)|is not recognized as an internal or external command|spawn\s+\S*python\S*\s+ENOENT/i.test(detail)) {
+  if (/python[\w.]*(?:\.exe)?['"]?:?\s*(?:command not found|No such file or directory)|is not recognized as an internal or external command|spawn\s+.*python[^\s/\\]*\s+ENOENT/i.test(detail)) {
     return 'Python was not found';
   }
   return redactSensitiveMediaText(detail);

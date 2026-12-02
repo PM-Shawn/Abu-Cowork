@@ -142,6 +142,9 @@ describe('cleanProbeDetail', () => {
     expect(cleanProbeDetail('/Users/zhangsan/Library/Application Support/阿布/python/bin/python3: No such file or directory')).toBe('Python was not found');
     expect(cleanProbeDetail("'python' is not recognized as an internal or external command,")).toBe('Python was not found');
     expect(cleanProbeDetail('spawn /Users/zhangsan/.abu/python3 ENOENT')).toBe('Python was not found');
+    // A folder name with a space in it must not leave its second half in the message.
+    expect(cleanProbeDetail('spawn /Users/zhang san/.abu/python3 ENOENT')).toBe('Python was not found');
+    expect(cleanProbeDetail('spawn C:\\Users\\Zhang San\\AppData\\Local\\Abu\\python.exe ENOENT')).toBe('Python was not found');
   });
 
   it('redacts the paths of any other message and keeps the rest', () => {

@@ -4,74 +4,86 @@
  * One rule in three tiers, judged over a whole command line:
  *
  * 1. Refused in every mode (`block`) when a statement, as parsed, writes into
- *    an autostart place or registers something to start: the target of a
- *    redirection, of a copy, move, link, `install`, `tee`, `dd of=`, `touch`,
- *    an archive or a download; a file an in-place editor rewrites (`sed -i`,
- *    `perl -i`, `ed`, `vim`, `patch`, `plutil` with an editing verb,
- *    `PlistBuddy` with a command other than `Print`, `defaults write` on a
- *    file); what `git` writes into `-C <dir>`; the path of the PowerShell
- *    writers (`Set-Content`, `Add-Content`, `Out-File`, `Tee-Object`,
- *    `New-Item`, `Copy-Item`, `Move-Item`, `Rename-Item`, `Expand-Archive`, …),
- *    also when it is piped from `Get-Item` / `Get-ChildItem`; a registry value
- *    that starts a program written by `reg add|copy|restore`,
- *    `Set-ItemProperty` or `New-ItemProperty`; and `launchctl
- *    load|bootstrap|enable|submit`, `crontab <file>` / `crontab -` /
- *    `crontab -e`, `schtasks /create|/change`, `Register-ScheduledTask` (any
- *    trigger, as for crontab), a login hook or a login item, whatever their
- *    target. Brace forms (`~/Library/{LaunchAgents,x}`) are expanded, a pattern
- *    counts where it can match an autostart place, and `(Join-Path …)`,
- *    `[Environment]::GetFolderPath('Startup')` and `('a' + 'b')` of quoted
- *    literals are read.
+ *    an autostart place or registers a start at sign-in: the target of a
+ *    redirection (zsh's `>!` / `>>!` / `>>|` included), of a copy, move,
+ *    link, `install`, `tee`, `dd of=`, `touch`, an archive, a download
+ *    (`curl -fsSLo`, `wget -qO`, `-P`, `curl -O` into the working folder), a
+ *    file an in-place editor rewrites (`sed -i`, sed's `w`, `perl -i`, `ed`,
+ *    `vim`, `patch`, `plutil` with an editing verb, `PlistBuddy` with a
+ *    command other than `Print`, `defaults write` on a file), the file of
+ *    `sort -o`, `uniq in out`, `find -fprint`, awk's `print > "file"`, what
+ *    `git` writes into its work tree (`-C`, `--work-tree`, `GIT_WORK_TREE`);
+ *    the path of the PowerShell writers (`Set-Content`, `Add-Content`,
+ *    `Out-File`, `Copy-Item`, `New-Item`, `Expand-Archive`,
+ *    `Start-BitsTransfer`, …), also piped from `Get-Item` / `Get-ChildItem`;
+ *    a registry value that starts a program (`reg add`, `Set-ItemProperty`,
+ *    `New-ItemProperty`, also relative to a `Set-Location HKCU:\…`);
+ *    `launchctl load|bootstrap|enable|submit`, a login hook or login item, a
+ *    crontab installed, `schtasks /create|/change`, `Register-ScheduledTask`
+ *    (any trigger, as for crontab). Run prefixes are unwrapped by base name
+ *    (`/usr/bin/env`, `timeout 5`,
+ *    `caffeinate`, `arch`, `noglob`, `command -p`, `launchctl asuser <uid>`,
+ *    …), `script` and `su -c` hand their command on, and brace forms are
+ *    expanded before arguments are counted (`cp ~/.zshrc{.new,}`).
  * 2. Asked (`warn`) when the line takes an entry away (`rm`, `Remove-Item`,
- *    moving it out of its folder, `launchctl unload|bootout`, `crontab -r`,
- *    `reg delete`, `Remove-ItemProperty`, `schtasks /delete`), and when the
- *    line names an autostart place and a statement writes to a place the text
- *    does not give, so it cannot be told whether it writes there: a target
- *    held in a variable or computed by a command substitution (a `for` /
- *    `select` / `while read` loop variable included), the paths `xargs`
- *    hands on, a program named by a variable, shell code built at run time
- *    (`eval "$x"`, `sh -c "$x"`, `iex $x`, `curl … | sh`), code in another
- *    language written into the line (`python3 -c`, a heredoc fed to `node`),
- *    a PowerShell method call, a link to an autostart place (`ln -s
- *    ~/Library/LaunchAgents ~/la`), files of names not given written into a
- *    folder that holds one (`rsync -a dotfiles/ ~/`, `tar x -C ~`). A relative
- *    path is resolved against the folder the command runs in when the caller
- *    gives it; when it does not, that folder may be the home folder, so
- *    `Library/LaunchAgents/x` and `.zshrc` are such places.
+ *    moving it out, `launchctl unload|bootout`, `crontab -r`, `reg delete`,
+ *    `schtasks /delete`), and when it names an autostart place and something
+ *    on it may write there that the analysis cannot read: a program it does not model given the place or a
+ *    value only the shell knows (`python3 x.py <place>`, `cpio`, `certutil`,
+ *    a prefix it does not unwrap), a target held in a variable or a
+ *    substitution, an argument that may become several words (`"$@"`, an
+ *    array, `$=x`, an unquoted variable, which bash splits, a PowerShell
+ *    splat `@p`), shell code built at run time or a script whose text is not
+ *    given (`bash <(curl …)`, `osascript file.scpt`), code in another
+ *    language that names the place, a PowerShell method that may write, a
+ *    link to the place, files of names not given written into a folder that
+ *    holds one (`rsync -a dotfiles/ ~/`, `tar x -C ~`).
  * 3. Anything else gets no verdict here, and `analyzeCommand` rates the
- *    command exactly as it would without this rule. A command that only reads
- *    an autostart place and writes elsewhere (`| tee /tmp/x`, `tar czf
- *    out.tgz ~/Library/LaunchAgents`, `> C:\Temp\x`) is such a command, and
- *    so is text that only mentions a place: heredoc and here-string bodies fed
- *    to a program that does not run them, the text of `git` / `gh` messages,
- *    search patterns, the arguments of a program that is not a writer.
+ *    command exactly as it would without this rule: a line that names no
+ *    autostart place, and one whose every program is read and writes nothing
+ *    there: a program that writes no file (`cat`, `grep`, `ls`, `Get-*`,
+ *    `Select-Object`, …), a modeled one whose targets all lie elsewhere
+ *    (`cp <place> /tmp/`, `| tee /tmp/x`, `tar czf out.tgz <place>`), or text
+ *    that only mentions the place (heredoc and here-string bodies fed to a
+ *    program that does not run them, `git` / `gh` message text, the text an
+ *    AppleScript dialog shows, a search pattern).
  *
- * The autostart places are the real ones (`autostartPlaces.ts`, shared with
- * the file tools): `~/Library/LaunchAgents`, `~/Library/LaunchDaemons`, the
- * login items store, `/Library/LaunchAgents`, `/Library/LaunchDaemons`, the
- * Windows Startup folders, the shell login and profile scripts in the home
- * folder, a PowerShell profile, the `Run` / `RunOnce` keys and the other
- * registry values `namesRunKey` lists. A project folder that mirrors them
- * (`~/proj/pkg/Library/LaunchAgents`) is not one.
+ * The autostart places are the real ones (`autostartPlaces.json`, shared with
+ * the file tools and the macOS sandbox): `~/Library/LaunchAgents`,
+ * `~/Library/LaunchDaemons`, the login items store, `/Library/LaunchAgents`,
+ * `/Library/LaunchDaemons`, the Windows Startup folders, the shell login and
+ * profile scripts in the home folder, a PowerShell profile, the `Run` /
+ * `RunOnce` keys and the other registry values `namesRunKey` lists. A project
+ * folder that mirrors them (`~/proj/pkg/Library/LaunchAgents`) is not one. A
+ * literal path is read after `.` and `..` are taken back and other names of
+ * the same folder are taken to one (`/System/Volumes/Data/…`,
+ * `/Volumes/Macintosh HD/…`, `/private/var`, `C:\Documents and Settings`,
+ * the profile's `Start Menu` / `Application Data` junctions, `\\?\C:\`).
  *
  * A line is read the way the shell that runs it reads it: zsh / bash on macOS
  * and Linux (`$SHELL -lc`, `electron/commandHost.cjs`), PowerShell on Windows
- * (`powershell -Command`). `sh -c`, `bash -s` with a heredoc, `cmd /c`,
- * `powershell -Command` (and `-EncodedCommand`) hand their script to the
- * reading of that shell, and command substitutions, subshells, groups and
- * script blocks are judged as commands of their own.
+ * (`powershell -Command`), with each one's comments, quotes (`$'…'`
+ * included), line continuations, arithmetic, `case` patterns and `[[ … ]]`
+ * tests, so none of them hides the rest of the line. `sh -c`, `bash -s` and
+ * a heredoc, `bash <(echo …)`, `source /dev/stdin`, `cmd /c`,
+ * `powershell -Command` / `-EncodedCommand`, `iex`, `Start-Process`,
+ * osascript's `do shell script` hand their script to the reading of that
+ * shell, and command substitutions, subshells, groups and script blocks are
+ * judged as commands of their own.
  *
- * This reads the command's text. A script file run by an interpreter, the
- * keys in a file `reg import` reads, a program that writes where its own
- * configuration says, an 8.3 short name of the Startup folder (`STARTM~1`) or
- * a key built at run time are not seen. On macOS the command sandbox (on by
- * default, in every mode) refuses writes outside the working folder, the
- * workspace, the folders granted for writing and the temporary folders,
- * whatever the text says.
+ * This reads the command's text. A script file run by an interpreter is not
+ * read (its arguments are, tier 2), nor the keys in a file `reg import` reads,
+ * a program that writes where its own configuration says (`brew services`,
+ * an installer, `~/.curlrc`), an 8.3 short name of the Startup folder
+ * (`STARTM~1`), or a key or path built at run time when the line names no
+ * place. On macOS the command sandbox (on by default, in every mode) denies
+ * writes to every macOS place of `autostartPlaces.json` whatever its other
+ * rules allow.
  */
 
 import { getI18n } from '../../i18n';
 import { isWindows } from '../../utils/platform';
+import { callsPowerShellMethodThatMayWrite, isReadingMethod } from './readOnlyDetector';
 import {
   AUTOSTART_PATHS_MAC,
   AUTOSTART_PATHS_WIN,
@@ -137,10 +149,18 @@ interface Stage {
   redirected: string[];
   /** Heredoc and here-string bodies it reads. */
   inputs: string[];
+  /** The heredoc bodies among them that the shell expands (unquoted delimiter): their `$(…)` runs. */
+  expandedInputs: string[];
+  /** `NAME=value` words in front of the program (`GIT_WORK_TREE=~ git …`), as values. */
+  assignments: string[];
   /** The program word is computed (`$cmd`, `$(…)`, `& $x`). */
   computedProgram: boolean;
+  /** A PowerShell expression, not a command (`[IO.File]::Exists(…)`, `$r.Abu`, `(Get-Item x).Length`). */
+  expression: boolean;
   /** Run by `xargs`, which appends what it reads. */
   viaXargs: boolean;
+  /** A word after the program may expand to several words or to none (`"$@"`, `$=x`, `@p`), so the place of each argument is not known. */
+  splits: boolean;
 }
 
 export interface AutostartCommandOptions {
@@ -182,14 +202,32 @@ function judgeLine(text: string, context: LineContext): void {
     context.findings.unclear = true;
     return;
   }
-  const source = context.reading === 'posix'
-    ? takeHeredocs(text, context.bodies)
-    : context.reading === 'powershell' ? takeHereStrings(text, context.bodies) : text;
+  const source = prepareLine(text, context.reading, context.bodies);
+  let caseDepth = 0;
   for (const raw of statements(source, context.reading)) {
-    const statement = withoutMessageText(withoutKeywords(raw));
+    let text = raw;
+    if (context.reading === 'posix') {
+      // `case WORD in PATTERN) …;; PATTERN) …;; esac`: the patterns are words, not commands.
+      const opened = /^case\s+(?:"[^"]*"|'[^']*'|\S+)\s+in(?:\s+|$)/.exec(text);
+      if (opened) {
+        caseDepth++;
+        text = text.slice(opened[0].length);
+      }
+      if (caseDepth > 0) {
+        if (/^esac\b/.test(text)) {
+          caseDepth--;
+          text = text.replace(/^esac\b\s*/, '');
+        }
+        text = text.replace(CASE_PATTERN, '');
+      }
+    }
+    const statement = withoutMessageText(withoutKeywords(text));
     if (statement) judgeStatement(statement, context);
   }
 }
+
+/** A `case` pattern in front of its commands: `*)`, `(a|b)`, `"x")`. */
+const CASE_PATTERN = /^\(?\s*(?:"[^"]*"|'[^']*'|[^\s()|;&"']+)(?:\s*\|\s*(?:"[^"]*"|'[^']*'|[^\s()|;&"']+))*\s*\)\s*/;
 
 /** A nested command: same reading, a copy of the working folder (a subshell's `cd` stays inside). */
 function nested(context: LineContext, reading: ShellReading = context.reading): LineContext {
@@ -205,10 +243,20 @@ function judgeStatement(statement: string, context: LineContext): void {
     noteMentions(shellWords(loop[1], 'posix'), context);
     return;
   }
-  // PowerShell `$name = …`: the right side may be a command.
-  const assignment = /^\$[\w:]+\s*[+\-*/]?=\s*([\s\S]+)$/.exec(statement);
-  if (assignment && context.reading === 'powershell') {
-    judgeStatement(assignment[1], context);
+  if (context.reading === 'powershell') {
+    // `${C:\path} = …` writes the file through the variable provider.
+    const providerFile = /^\$\{([A-Za-z]:[\\/][^}]*)\}\s*[+]?=/.exec(statement);
+    if (providerFile) writes(`'${providerFile[1].replace(/'/g, "''")}'`, context);
+    // `$name = …` (or a property): the right side may be a command.
+    const assignment = /^\$(?:\{[^}]*\}|[\w:]+)(?:\.[\w]+)*\s*[+\-*/]?=(?!=)\s*([\s\S]+)$/.exec(statement);
+    if (assignment) {
+      judgeStatement(assignment[1], context);
+      return;
+    }
+  }
+  // `[[ … ]]` tests: its `<` and `>` compare.
+  if (context.reading === 'posix' && /^\[\[\s/.test(statement)) {
+    noteMentions(shellWords(statement, 'posix'), context);
     return;
   }
 
@@ -219,6 +267,9 @@ function judgeStatement(statement: string, context: LineContext): void {
     for (const input of stage.inputs) {
       if (textNamesAutostart(input)) context.findings.mentions = true;
     }
+    for (const input of stage.expandedInputs) {
+      for (const body of nestedCommands(input, 'posix')) judgeLine(body, nested(context));
+    }
     judgeStage(stage, index, stages, context);
   });
 }
@@ -226,7 +277,12 @@ function judgeStatement(statement: string, context: LineContext): void {
 // ─── Places ─────────────────────────────────────────────────────────────────
 
 function isAbsolutePath(path: string): boolean {
-  return /^(?:\/|~|[A-Za-z]:\/|<home>|<programdata>)/.test(path);
+  return /^(?:\/|~|[A-Za-z]:\/|<home>|<programdata>)/.test(path) || isRegistryPath(path);
+}
+
+/** A PowerShell registry location (`HKCU:\…`, `Registry::HKEY_CURRENT_USER\…`), with `\` or `/`. */
+function isRegistryPath(path: string): boolean {
+  return /^(?:Registry::)?(?:HK(?:LM|CU|CR|U|CC):|HKEY_[A-Z_]+)(?:[\\/]|$)/i.test(path);
 }
 
 /** Folder roots a path may start with, and what they stand for. */
@@ -246,28 +302,80 @@ const ROOTS: Array<[RegExp, string]> = [
 ];
 
 /** A variable reference the shell expands; what is left after `ROOTS` is a part only the shell knows. */
-const VARIABLE_REFERENCE = /\$(?:\{[^}]*\}|env:\w+|[A-Za-z_]\w*|[@*#?$!0-9])|%\w+%/g;
+const VARIABLE_REFERENCE = /\$(?:\{[^}]*\}|env:\w+|[=~^]*[A-Za-z_]\w*|[@*#?$!0-9])|%\w+%/g;
+const HAS_VARIABLE_REFERENCE = new RegExp(VARIABLE_REFERENCE.source);
 
-/** Home-relative places, and the system-wide ones, as segment lists. */
-const AUTOSTART_PLACES: string[][] = [
-  ...[...AUTOSTART_PATHS_MAC, ...AUTOSTART_PATHS_WIN, ...LOGIN_SCRIPT_PATHS].map((place) => [HOME, ...place.split('/')]),
-  ...SYSTEM_AUTOSTART_PATHS.map((place) => segmentsOf(canonicalPath(place))),
+/**
+ * Other names of the same folders, taken back to one: the macOS data volume
+ * (`/System/Volumes/Data/Users/…`), the boot volume's link to `/` under its
+ * default name (`/Volumes/Macintosh HD/…`), `/private/var` / `/private/tmp`,
+ * and Windows' `C:\Documents and Settings` and `C:\Users\All Users`
+ * junctions. Applied to a literal absolute path before its root is read.
+ */
+const FOLDER_ALIASES: Array<[RegExp, string]> = [
+  [/^\/System\/Volumes\/Data(?=\/|$)/i, ''],
+  [/^\/Volumes\/Macintosh HD(?=\/|$)/i, ''],
+  [/^\/private\/(var|tmp|etc)(?=\/|$)/i, '/$1'],
+  [/^([A-Za-z]:)\/Documents and Settings(?=\/|$)/i, '$1/Users'],
+  [/^([A-Za-z]:)\/Users\/All Users(?=\/|$)/i, '$1/ProgramData'],
 ];
+
+/** The compatibility junctions inside a Windows profile and in ProgramData, after the root is read. */
+const PROFILE_JUNCTIONS: Array<[RegExp, string]> = [
+  [/^<home>\/Start Menu(?=\/|$)/i, `${HOME}/AppData/Roaming/Microsoft/Windows/Start Menu`],
+  [/^<home>\/Application Data(?=\/|$)/i, `${HOME}/AppData/Roaming`],
+  [/^<home>\/Local Settings\/Application Data(?=\/|$)/i, `${HOME}/AppData/Local`],
+  [/^<home>\/Local Settings(?=\/|$)/i, `${HOME}/AppData/Local`],
+  [/^<programdata>\/Start Menu(?=\/|$)/i, `${PROGRAM_DATA}/Microsoft/Windows/Start Menu`],
+  [/^<programdata>\/Application Data(?=\/|$)/i, PROGRAM_DATA],
+];
+
+/** A literal absolute path with `.` and `..` taken back; above the root is the root. */
+function collapseDots(path: string): string {
+  const drive = /^[A-Za-z]:(?=\/|$)/.exec(path)?.[0];
+  const parts: string[] = [];
+  for (const part of path.slice(drive ? drive.length : 0).split('/')) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') parts.pop();
+    else parts.push(part);
+  }
+  return `${drive ?? ''}/${parts.join('/')}`;
+}
 
 /**
  * A path with its root spelled one way (`<home>/…`, `<programdata>/…`, `/…`,
  * `c:/…`), `.` segments dropped and `..` taken back where the text allows.
+ * A literal absolute path is collapsed before its root is read, so
+ * `/Users/./alice` and `/Users/../Users/alice` are alice's home; Windows'
+ * `\\?\` and `\\.\` prefixes and `\\localhost\C$` name the drive.
  * `path` uses `/` and is a value (quotes gone).
  */
 function canonicalPath(path: string): string {
   if (!path) return '';
-  let value = path.replace(/\/{2,}/g, '/');
+  let value = path
+    .replace(/^\/\/[?.]\/(?:UNC\/(?:localhost|127\.0\.0\.1)\/([A-Za-z])\$|([A-Za-z]:))(?=\/|$)/i, (_m, share: string | undefined, drive: string | undefined) => (share ? `${share}:` : drive ?? ''))
+    .replace(/^\/\/(?:localhost|127\.0\.0\.1)\/([A-Za-z])\$(?=\/|$)/i, '$1:')
+    .replace(/\/{2,}/g, '/');
+  if (/^(?:\/|[A-Za-z]:(?:\/|$))/.test(value) && !HAS_VARIABLE_REFERENCE.test(value)) {
+    value = collapseDots(value);
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const [pattern, replacement] of FOLDER_ALIASES) {
+        const next = value.replace(pattern, replacement) || '/';
+        if (next !== value) {
+          value = next;
+          changed = true;
+        }
+      }
+    }
+  }
   for (const [pattern, root] of ROOTS) {
     if (pattern.test(value)) {
       value = value.replace(pattern, root);
       break;
     }
   }
+  for (const [pattern, replacement] of PROFILE_JUNCTIONS) value = value.replace(pattern, replacement);
   value = value.replace(VARIABLE_REFERENCE, COMPUTED);
   const absolute = value.startsWith('/');
   const parts: string[] = [];
@@ -295,6 +403,12 @@ function canonicalPath(path: string): string {
   return (absolute ? '/' : '') + (parts.join('/') || (absolute ? '' : '.'));
 }
 
+/** Home-relative places, and the system-wide ones, as segment lists. */
+const AUTOSTART_PLACES: string[][] = [
+  ...[...AUTOSTART_PATHS_MAC, ...AUTOSTART_PATHS_WIN, ...LOGIN_SCRIPT_PATHS].map((place) => [HOME, ...place.split('/')]),
+  ...SYSTEM_AUTOSTART_PATHS.map((place) => segmentsOf(canonicalPath(place))),
+];
+
 function isRootSegment(segment: string): boolean {
   return segment === HOME || segment === PROGRAM_DATA || /^[A-Za-z]:$/.test(segment);
 }
@@ -319,6 +433,23 @@ function patternMayBePowerShellProfile(segments: string[]): boolean {
   const parent = segments[segments.length - 2] ?? '';
   return (segmentMayBe(parent, 'PowerShell') || segmentMayBe(parent, 'WindowsPowerShell'))
     && (segmentMayBe(name, 'profile.ps1') || segmentMayBe(name, 'Microsoft.PowerShell_profile.ps1'));
+}
+
+/**
+ * Whether the segments after a part only the shell knows can lead into an
+ * autostart place: they are the rest of one from some folder on
+ * (`$D/LaunchAgents/x.plist`, `$D/Library/LaunchAgents`, `$D/.zshrc`,
+ * `$D/Startup`), whatever the computed part holds.
+ */
+function mayReachAutostartPlace(tail: string[]): boolean {
+  if (inAutostartPlace([HOME, ...tail])) return true;
+  return AUTOSTART_PLACES.some((place) => {
+    for (let from = 1; from < place.length; from++) {
+      const rest = place.slice(from);
+      if (rest.length <= tail.length && rest.every((part, index) => segmentMayBe(tail[index], part))) return true;
+    }
+    return false;
+  });
 }
 
 /** Whether a folder holds an autostart place: home, `~/Library`, `/Library`, `~/.config`, a drive root. */
@@ -381,7 +512,10 @@ function pathValue(word: string, reading: ShellReading): string {
       }
     }
   }
-  let value = shellValue(withoutNested(word, reading, COMPUTED), reading);
+  // zsh's glob qualifier (`~/Library/LaunchAgents(/)`) only filters what the pattern matches.
+  const qualifier = reading === 'posix' ? nestedSpans(word, reading).find(({ end, kind }) => kind === 'word' && end === word.length) : undefined;
+  const path = qualifier ? word.slice(0, qualifier.start) : word;
+  let value = shellValue(withoutNested(path, reading, COMPUTED), reading);
   if (reading !== 'posix') value = value.replace(/\\/g, '/');
   return canonicalPath(value);
 }
@@ -393,11 +527,21 @@ function locate(value: string, context: LineContext): { place: Place; segments: 
   const computed = segments.findIndex((part) => part.includes(COMPUTED));
   if (computed >= 0) {
     const known = segments.slice(0, computed);
-    if (isAbsolutePath(value) && known.length > 0 && inAutostartPlace(known)) return { place: 'autostart', segments: null };
+    const { folder } = context;
+    // The folder the computed part starts from, when the text gives it. A word that starts with
+    // the computed part may hold an absolute path, so the working folder is only a guess for it.
+    const absolute = isAbsolutePath(value);
+    const from = absolute ? known
+      : folder.kind === 'known' ? [...segmentsOf(folder.path), ...known]
+        : folder.kind === 'start' && known.length > 0 ? [HOME, ...segmentsOf(folder.rel), ...known] : null;
+    const certain = absolute || (folder.kind === 'known' && known.length > 0);
+    if (from && from.length > 0 && inAutostartPlace(from)) return { place: certain ? 'autostart' : 'maybe', segments: null };
+    // A part only the shell knows right under a folder that holds a place (`~/$x`, `~/Library/$X/`) may be that place.
+    if (from && from.length > 0 && holdsAutostartPlace(from)) return { place: 'maybe', segments: null };
     let last = segments.length - 1;
     while (!segments[last].includes(COMPUTED)) last--;
     const tail = segments.slice(last + 1);
-    return { place: tail.length > 0 && inAutostartPlace([HOME, ...tail]) ? 'maybe' : 'opaque', segments: null };
+    return { place: tail.length > 0 && mayReachAutostartPlace(tail) ? 'maybe' : 'opaque', segments: null };
   }
   if (isAbsolutePath(value)) return { place: inAutostartPlace(segments) ? 'autostart' : 'none', segments };
   const { folder } = context;
@@ -424,6 +568,9 @@ function namesRunKey(text: string): boolean {
     || (/[\\/]Explorer[\\/](?:User )?Shell Folders\b/i.test(text) && /\b(?:Common )?Startup\b/i.test(text));
 }
 
+/** A registry key as reg.exe (`HKCU\…`) or PowerShell (`HKCU:\…`, `Registry::…`) writes it. */
+const REGISTRY_KEY = /^(?:Registry::)?(?:HK(?:LM|CU|CR|U|CC)|HKEY_[A-Z_]+)(?::|\\|\/|$)/i;
+
 /** Keys where only some values start a program: Winlogon, `Windows NT\CurrentVersion\Windows`, the shell folders. */
 const KEY_WITH_STARTING_VALUES = /[\\/](?:Winlogon|Windows NT[\\/]CurrentVersion[\\/]Windows|Explorer[\\/](?:User )?Shell Folders)$/i;
 
@@ -433,10 +580,16 @@ const KEY_WITH_STARTING_VALUES = /[\\/](?:Winlogon|Windows NT[\\/]CurrentVersion
  * give, or a value whose name is not given), a key held in a variable (`$k`),
  * or another key. A file path is no key.
  */
-function registryPlace(word: string, reading: ShellReading, valueName?: string): Place {
-  const key = literalConcatenation(word, reading) ?? shellValue(withoutNested(word, reading, COMPUTED), reading);
+function registryPlace(word: string, context: LineContext, valueName?: string): Place {
+  const { reading, folder } = context;
+  let key = literalConcatenation(word, reading) ?? shellValue(withoutNested(word, reading, COMPUTED), reading);
+  if (reading === 'powershell' && !REGISTRY_KEY.test(key) && !/^(?:[A-Za-z]:|[\\/~$%])/.test(key) && !key.startsWith(COMPUTED)) {
+    // A key relative to the current location, which `Set-Location HKCU:\…` may have made a key.
+    if (folder.kind === 'unknown') return 'opaque';
+    if (folder.kind === 'known' && isRegistryPath(folder.path)) key = collapseDots(`/${folder.path}/${key.replace(/\\/g, '/')}`).slice(1);
+  }
   const name = valueName === undefined ? undefined : shellValue(withoutNested(valueName, reading, COMPUTED), reading);
-  const isKey = /^(?:Registry::)?(?:HK(?:LM|CU|CR|U|CC)|HKEY_[A-Z_]+)(?::|\\|\/|$)/i.test(key);
+  const isKey = REGISTRY_KEY.test(key);
   const computed = (text: string) => text.includes(COMPUTED) || /\$[\w{]|%\w+%/.test(text);
   const full = name === undefined ? key : `${key.replace(/[\\/]+$/, '')}\\${name}`;
   if (namesRunKey(full)) return isKey && !computed(full) ? 'autostart' : 'maybe';
@@ -455,7 +608,8 @@ function literalConcatenation(word: string, reading: ShellReading): string | nul
 /** Whether free text (a heredoc body, code in another language) names an autostart place. */
 function textNamesAutostart(text: string): boolean {
   if (namesRunKey(text) || /Start Menu[\\/]+Programs[\\/]+Startup\b|shell:(?:common\s*)?startup\b|GetFolderPath\([^)]*Startup\b/i.test(text)) return true;
-  return text.split(/[\s'"`(),;|&<>=]+/).some((token) => {
+  // A `:` after a name of two characters or more also ends a path (`~/Library/LaunchAgents:/x`, a `PATH` list).
+  return text.split(/[\s'"`(),;|&<>=]+|(?<=[^:\s]{2}):/).some((token) => {
     if (!token) return false;
     const value = canonicalPath(token.replace(/\\/g, '/'));
     return isAbsolutePath(value) && !value.includes(COMPUTED) && inAutostartPlace(segmentsOf(value));
@@ -466,7 +620,7 @@ function textNamesAutostart(text: string): boolean {
 function noteMentions(words: string[], context: LineContext): void {
   if (context.findings.mentions) return;
   for (const word of words) {
-    const body = /__ABU_(?:HEREDOC|HERESTRING)_(\d+)__/.exec(word);
+    const body = /__ABU_(?:HEREDOCX?|HERESTRING)_(\d+)__/.exec(word);
     const text = body ? (context.bodies[Number(body[1])] ?? '') : shellValue(withoutNested(word, context.reading, COMPUTED), context.reading);
     const { place } = body ? { place: 'none' as Place } : locate(pathValue(word, context.reading), context);
     if (place === 'autostart' || place === 'maybe' || textNamesAutostart(text)) {
@@ -529,14 +683,14 @@ function links(word: string, context: LineContext): void {
 }
 
 function writesKey(word: string, context: LineContext, valueName?: string): void {
-  const place = registryPlace(word, context.reading, valueName);
+  const place = registryPlace(word, context, valueName);
   if (place === 'autostart') context.findings.block = true;
   if (place === 'maybe' || place === 'opaque') context.findings.unclear = true;
   if (place === 'maybe') context.findings.mentions = true;
 }
 
 function removesKey(word: string, context: LineContext, valueName?: string): void {
-  const place = registryPlace(word, context.reading, valueName);
+  const place = registryPlace(word, context, valueName);
   if (place === 'autostart' || place === 'maybe') context.findings.removes = true;
   if (place === 'opaque') context.findings.unclear = true;
 }
@@ -556,7 +710,23 @@ function sameFile(value: string, source: string, context: LineContext): boolean 
   return resolved !== null && resolved.toLowerCase() === pathValue(source, context.reading).toLowerCase();
 }
 
-/** POSIX brace expansion of the unquoted `{a,b}` forms of a word; at most 64 words. */
+/** The words of a brace sequence (`1..3`, `a..e`, `1..9..2`), at most 64; `null` when `inner` is no sequence. */
+function braceSequence(inner: string): string[] | null {
+  const match = /^(-?\d+|[A-Za-z])\.\.(-?\d+|[A-Za-z])(?:\.\.(-?\d+))?$/.exec(inner);
+  if (!match || /\d/.test(match[1]) !== /\d/.test(match[2])) return null;
+  const numeric = /\d/.test(match[1]);
+  const from = numeric ? Number(match[1]) : match[1].charCodeAt(0);
+  const to = numeric ? Number(match[2]) : match[2].charCodeAt(0);
+  const step = Math.max(1, Math.abs(Number(match[3] ?? 1))) * (to < from ? -1 : 1);
+  const words: string[] = [];
+  for (let at = from; step > 0 ? at <= to : at >= to; at += step) {
+    words.push(numeric ? String(at) : String.fromCharCode(at));
+    if (words.length === 64) break;
+  }
+  return words;
+}
+
+/** POSIX brace expansion of the unquoted `{a,b}` and `{1..3}` forms of a word; at most 64 words. */
 function expandBraces(word: string): string[] {
   const bare = bareCharacters(word, 'posix');
   let open = -1;
@@ -574,8 +744,10 @@ function expandBraces(word: string): string[] {
     } else if (ch === ',' && depth === 1) {
       comma = true;
     } else if (ch === '}' && depth > 0 && --depth === 0) {
-      if (!comma) continue;
       const inner = word.slice(open + 1, index);
+      const sequence = comma ? null : braceSequence(inner);
+      if (sequence) return sequence.flatMap((part) => expandBraces(word.slice(0, open) + part + word.slice(index + 1))).slice(0, 64);
+      if (!comma) continue;
       const parts: string[] = [];
       let start = 0;
       let level = 0;
@@ -668,24 +840,40 @@ function withoutMessageText(statement: string): string {
 
 // ─── Stages ─────────────────────────────────────────────────────────────────
 
-/** Words that only say how a program is run, with their options that take a value. */
-const RUN_PREFIXES = new Map<string, Set<string>>([
-  ['sudo', new Set(['-u', '-g', '-U', '-C', '-h', '-p', '-r', '-t', '-D', '-R', '-T'])],
-  ['doas', new Set(['-u', '-C'])],
-  ['env', new Set(['-u', '-C', '-S', '--unset', '--chdir', '--split-string'])],
-  ['xargs', new Set(['-n', '-I', '-L', '-P', '-s', '-d', '-E', '-a', '-J', '-R', '-S'])],
-  ['nice', new Set(['-n'])],
-  ['nohup', new Set()],
-  ['time', new Set()],
-  ['command', new Set()],
-  ['builtin', new Set()],
-  ['exec', new Set(['-a'])],
-  ['busybox', new Set()],
+/**
+ * Words that only say how a program is run, looked up by base name
+ * (`/usr/bin/env` is `env`): their options that take a value, and how many
+ * plain words they take before the program (`timeout 5 cp …`). zsh's
+ * `noglob` / `nocorrect` and bash's `coproc` are such words too.
+ * `launchctl asuser|bsexec <id>`, `su -c`, `script` and the shells are read
+ * in `parseStage` and `judgeHandedScript`.
+ */
+const RUN_PREFIXES = new Map<string, { valued: string[]; before?: number }>([
+  ['sudo', { valued: ['-u', '-g', '-U', '-C', '-h', '-p', '-r', '-t', '-D', '-R', '-T', '--user', '--group', '--other-user', '--close-from', '--host', '--prompt', '--role', '--type', '--chdir', '--chroot', '--command-timeout'] }],
+  ['doas', { valued: ['-u', '-C'] }],
+  ['env', { valued: ['-u', '-C', '-P', '--unset', '--chdir'] }],
+  ['xargs', { valued: ['-n', '-I', '-L', '-P', '-s', '-d', '-E', '-a', '-J', '-R', '-S', '--max-args', '--max-lines', '--max-procs', '--max-chars', '--delimiter', '--eof', '--arg-file', '--process-slot-var'] }],
+  ['nice', { valued: ['-n', '--adjustment'] }],
+  ['nohup', { valued: [] }],
+  ['time', { valued: ['-f', '-o', '--format', '--output'] }],
+  ['command', { valued: [] }],
+  ['builtin', { valued: [] }],
+  ['exec', { valued: ['-a'] }],
+  ['busybox', { valued: [] }],
+  ['timeout', { valued: ['-s', '-k', '--signal', '--kill-after'], before: 1 }],
+  ['caffeinate', { valued: ['-t', '-w'] }],
+  ['arch', { valued: ['-arch', '-e', '-d'] }],
+  ['noglob', { valued: [] }],
+  ['nocorrect', { valued: [] }],
+  ['coproc', { valued: [] }],
+  ['stdbuf', { valued: ['-i', '-o', '-e', '--input', '--output', '--error'] }],
+  ['unbuffer', { valued: [] }],
+  ['sandbox-exec', { valued: ['-f', '-n', '-p', '-D'] }],
 ]);
-/** GNU tools as Homebrew installs them on macOS (`gcp`, `gsed`). */
-const GNU_PREFIXED = /^g(cp|mv|ln|install|tee|dd|touch|truncate|tar|sed|awk|rm|rmdir|unlink)$/;
+/** GNU tools as Homebrew installs them on macOS (`gcp`, `gsed`, `gtimeout`). */
+const GNU_PREFIXED = /^g(cp|mv|ln|install|tee|dd|touch|truncate|tar|sed|awk|rm|rmdir|unlink|timeout|env|nice|stdbuf|xargs|sort|uniq|base64|split|find)$/;
 
-/** PowerShell's built-in aliases of the commands below. */
+/** PowerShell's built-in aliases of the commands this rule reads. */
 const POWERSHELL_ALIASES: Record<string, string> = {
   cp: 'copy-item', copy: 'copy-item', cpi: 'copy-item',
   mv: 'move-item', move: 'move-item', mi: 'move-item',
@@ -695,42 +883,114 @@ const POWERSHELL_ALIASES: Record<string, string> = {
   rni: 'rename-item', ren: 'rename-item', rnp: 'rename-itemproperty', cpp: 'copy-itemproperty', mp: 'move-itemproperty',
   tee: 'tee-object', start: 'start-process', saps: 'start-process', iwr: 'invoke-webrequest', irm: 'invoke-restmethod', iex: 'invoke-expression', epcsv: 'export-csv',
   cd: 'set-location', chdir: 'set-location', sl: 'set-location', pushd: 'push-location', popd: 'pop-location',
+  ls: 'get-childitem', dir: 'get-childitem', gci: 'get-childitem', gi: 'get-item', gp: 'get-itemproperty', gpv: 'get-itempropertyvalue',
+  cat: 'get-content', type: 'get-content', gc: 'get-content', sls: 'select-string', select: 'select-object', where: 'where-object',
+  '?': 'where-object', '%': 'foreach-object', foreach: 'foreach-object', sort: 'sort-object', group: 'group-object',
+  measure: 'measure-object', ft: 'format-table', fl: 'format-list', fw: 'format-wide', gm: 'get-member', echo: 'write-output',
+  write: 'write-output', pwd: 'get-location', gl: 'get-location', compare: 'compare-object', diff: 'compare-object',
+  sleep: 'start-sleep', ii: 'invoke-item', rvpa: 'resolve-path', cvpa: 'convert-path', oh: 'out-host', gcm: 'get-command',
+  ps: 'get-process', gps: 'get-process', gsv: 'get-service', gv: 'get-variable', gal: 'get-alias', help: 'get-help', man: 'get-help',
+  cls: 'clear-host', clear: 'clear-host',
 };
 /** cmd's own commands, as the PowerShell cmdlets that do the same. */
 const CMD_COMMANDS: Record<string, string> = {
   copy: 'copy', xcopy: 'copy', move: 'move-item', del: 'remove-item', erase: 'remove-item',
   rd: 'remove-item', rmdir: 'remove-item', ren: 'rename-item', rename: 'rename-item', mklink: 'mklink',
-  cd: 'set-location', chdir: 'set-location', pushd: 'push-location', popd: 'pop-location',
+  cd: 'set-location', chdir: 'set-location', pushd: 'push-location', popd: 'pop-location', start: 'start-process',
 };
+
+/** A word with its brace forms expanded, in zsh / bash: `~/.zshrc{.new,}` is two words. */
+function expandWords(words: string[], reading: ShellReading): string[] {
+  return reading === 'posix' ? words.flatMap((word) => expandBraces(word)) : words;
+}
+
+/**
+ * Whether a word may become several words, or none, when the shell expands
+ * it, so the place of the words after it is not known: `"$@"`, `$*`, an array
+ * (`"${a[@]}"`), zsh's `$=x` / `${=x}`, a brace sequence (`{1..3}`) and, in
+ * zsh / bash, any unquoted variable or substitution (bash splits it at
+ * blanks); a PowerShell splat (`@p`); cmd's `%*`. The word `xargs` or
+ * `find -exec` fills in stands for one path.
+ */
+function mayExpandToSeveralWords(word: string, reading: ShellReading): boolean {
+  if (word.includes(FILLED_IN)) return false;
+  if (reading === 'powershell') return /^@[A-Za-z_]\w*$/.test(word);
+  if (reading === 'cmd') return word.includes('%*');
+  if (/\$(?:[@*=^~]|\{[@*=(^~]|\{[^}]*\[[@*]\]\})/.test(word)) return true;
+  let quote: string | null = null;
+  for (let index = 0; index < word.length; index++) {
+    const ch = word[index];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+    } else if (quote === "$'") {
+      if (ch === '\\') index++;
+      else if (ch === "'") quote = null;
+    } else if (ch === '\\') {
+      index++;
+    } else if (quote === '"') {
+      if (ch === '"') quote = null;
+    } else if (ch === '$' && word[index + 1] === "'") {
+      quote = "$'";
+      index++;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if ((ch === '$' && /[A-Za-z_{(@*#?!0-9]/.test(word[index + 1] ?? '')) || ch === '`') {
+      return true;
+    } else if (ch === '{' && /^\{[^{},\s]*\.\.[^{},\s]*\}/.test(word.slice(index))) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function parseStage(text: string, context: LineContext): Stage {
   const { reading } = context;
-  const { command, redirected, inputs } = takeRedirections(text, reading, context.bodies);
-  let words = shellWords(command, reading);
+  const { command, redirected, inputs, expanded } = takeRedirections(text, reading, context.bodies);
+  const allWords = expandWords(shellWords(command, reading), reading);
+  let words = allWords;
   let index = 0;
   let viaXargs = false;
   let replace: string | null = null;
-  while (index < words.length) {
+  const assignments: string[] = [];
+  while (reading === 'posix' && index < words.length) {
     const word = shellValue(words[index], reading);
-    if (reading !== 'powershell' && /^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) { // `NAME=value program`
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) { // `NAME=value program`
+      assignments.push(word);
       index++;
       continue;
     }
-    const valued = RUN_PREFIXES.get(word);
-    // `command -v x` looks a name up; it runs nothing.
-    if (!valued || reading === 'powershell' || (word === 'command' && words[index + 1]?.startsWith('-'))) break;
-    if (word === 'xargs') viaXargs = true;
+    const base = (word.split('/').pop() ?? word).replace(GNU_PREFIXED, '$1');
+    if (base === 'launchctl' && /^(?:asuser|bsexec)$/.test(shellValue(words[index + 1] ?? '', reading))) {
+      // `launchctl asuser <uid> <command…>` runs the command as that user.
+      index += 3;
+      continue;
+    }
+    const prefix = RUN_PREFIXES.get(base);
+    // A prefix with nothing after it is the program itself (`env`, `arch`, `exec 3>x`).
+    if (!prefix || index + 1 >= words.length) break;
+    // `command -v x` / `-V` looks a name up; it runs nothing.
+    if (base === 'command' && /^-[a-zA-Z]*[vV]/.test(shellValue(words[index + 1], reading))) break;
+    if (base === 'xargs') viaXargs = true;
     index++;
-    while (index < words.length && words[index].startsWith('-')) {
+    while (index < words.length && /^-./.test(shellValue(words[index], reading))) {
       const option = shellValue(words[index], reading);
       index++;
       if (option === '--') break;
-      if (word === 'xargs' && /^-I./.test(option)) replace = option.slice(2);
-      if (valued.has(option)) {
-        if (word === 'xargs' && option === '-I') replace = shellValue(words[index] ?? '', reading);
+      if (base === 'xargs' && /^-I./.test(option)) replace = option.slice(2);
+      if (base === 'xargs' && /^(?:-i|--replace)(?:=(.*))?$/.test(option)) replace = option.replace(/^(?:-i|--replace)=?/, '') || '{}';
+      const split = base === 'env' ? /^(?:-S|--split-string=?)([\s\S]*)$/.exec(option) : null;
+      if (split) {
+        // `env -S 'cp a b'` splits its value into the program and its arguments.
+        const value = split[1] || shellValue(words[index] ?? '', reading);
+        words = [...words.slice(0, index), ...expandWords(shellWords(value, reading), reading), ...words.slice(split[1] ? index : index + 1)];
+        break;
+      }
+      if (prefix.valued.includes(option)) {
+        if (base === 'xargs' && option === '-I') replace = shellValue(words[index] ?? '', reading);
         index++;
       }
     }
+    index += prefix.before ?? 0;
   }
   words = words.slice(index);
   if (viaXargs) {
@@ -740,20 +1000,26 @@ function parseStage(text: string, context: LineContext): Stage {
       : [...words, FILLED_IN];
   }
   let computedProgram = false;
+  let called = false;
   if (reading === 'powershell' && (words[0] === '&' || words[0] === '.')) {
     const callee = words[1] ?? '';
     computedProgram = callee.startsWith('(') || pathValue(callee, reading).includes(COMPUTED);
     words = words.slice(1);
+    called = true;
   }
   const first = words[0] ?? '';
+  // In PowerShell a stage that starts with a value, a variable, a type or a parenthesis is an expression.
+  const expression = reading === 'powershell' && !called && /^(?:[$(['"@!\d]|-(?:not|bnot)\b)/i.test(first);
   if (reading !== 'powershell' && (/^["']?\$/.test(first) || first.includes('`') || /^%\w+%/.test(first))) computedProgram = true;
   // `$(which crontab) file`: the program is computed, and its text names one that registers a start.
   if (computedProgram && /\b(?:crontab|launchctl|schtasks|osascript)\b/i.test(first)) context.findings.mentions = true;
-  let program = shellValue(first, reading).replace(/\\/g, '/').split('/').pop()?.toLowerCase().replace(/\.exe$/, '') ?? '';
+  let program = expression ? '' : shellValue(first, reading).replace(/\\/g, '/').split('/').pop()?.toLowerCase().replace(/\.exe$/, '') ?? '';
   program = program.replace(GNU_PREFIXED, '$1');
-  if (reading === 'powershell') program = POWERSHELL_ALIASES[program] ?? program;
+  // An alias stands for its cmdlet only as a bare name: `sort.exe` is the program sort.exe.
+  if (reading === 'powershell' && !/[\\/.]/.test(shellValue(first, reading))) program = POWERSHELL_ALIASES[program] ?? program;
   if (reading === 'cmd') program = CMD_COMMANDS[program] ?? program;
-  return { words, allWords: shellWords(command, reading), program, redirected, inputs, computedProgram, viaXargs };
+  const splits = words.slice(1).some((word) => mayExpandToSeveralWords(word, reading));
+  return { words, allWords, program, redirected, inputs, expandedInputs: expanded, assignments, computedProgram, expression, viaXargs, splits };
 }
 
 /** Values of a stage's words, without quotes and escapes. */
@@ -791,6 +1057,73 @@ function optionValue(words: string[], names: RegExp, reading: ShellReading, glue
     if (glued && value.startsWith(glued) && value.length > glued.length && !value.startsWith(`${glued}-`)) return value.slice(glued.length);
   }
   return undefined;
+}
+
+/** curl's and wget's short options that take a value (a bundle of flags ends at one: `-XPOST` holds no `-O`). */
+const CURL_VALUED = 'AbcCdDeEFHKmoPQrtTuUwxXyYz';
+const WGET_VALUED = 'aABDeiIloOPQRtTUwX';
+
+/** A word holding `text` as its value. */
+function quoteWord(text: string, reading: ShellReading): string {
+  if (reading === 'posix') return `'${text.replace(/'/g, `'\\''`)}'`;
+  return `'${text.replace(/'/g, "''")}'`;
+}
+
+/**
+ * The values given to the named options, as written: `-o x`, `--output x`,
+ * `--output=x`, and a short option glued to its value (`-ox`) or ending a
+ * bundle of flags (`-fsSLo x`). In a bundle, a letter of `valuedShort` that
+ * is not one of the names takes the rest of the word, so the bundle ends
+ * there.
+ */
+function optionValues(words: string[], names: string[], reading: ShellReading, valuedShort = ''): string[] {
+  const short = names.filter((name) => /^-[A-Za-z0-9]$/.test(name)).map((name) => name[1]);
+  const long = names.filter((name) => !/^-[A-Za-z0-9]$/.test(name));
+  const result: string[] = [];
+  /** The rest of word `index` after `prefix` characters of its value, as written when the word starts plainly. */
+  const rest = (index: number, value: string, prefix: number) => (words[index].startsWith(value.slice(0, prefix))
+    ? words[index].slice(prefix) : quoteWord(value.slice(prefix), reading));
+  for (let index = 0; index < words.length; index++) {
+    const value = shellValue(words[index], reading);
+    if (value === '--') break;
+    const equals = value.indexOf('=');
+    if (long.includes(value)) {
+      if (words[index + 1] !== undefined) result.push(words[++index]);
+    } else if (equals > 0 && long.includes(value.slice(0, equals))) {
+      result.push(rest(index, value, equals + 1));
+    } else if (/^-[A-Za-z0-9]/.test(value)) {
+      for (let at = 1; at < value.length; at++) {
+        const letter = value[at];
+        if (short.includes(letter)) {
+          if (at + 1 < value.length) result.push(rest(index, value, at + 1));
+          else if (words[index + 1] !== undefined) result.push(words[++index]);
+          break;
+        }
+        if (valuedShort.includes(letter)) {
+          if (at + 1 === value.length) index++;
+          break;
+        }
+      }
+    }
+  }
+  return result;
+}
+
+/** Whether a short flag is given, alone or in a bundle (`-sLO`), before any option in the bundle that takes a value. */
+function hasShortFlag(words: string[], letter: string, valuedShort: string, reading: ShellReading): boolean {
+  for (let index = 0; index < words.length; index++) {
+    const value = shellValue(words[index], reading);
+    if (value === '--') return false;
+    if (!/^-[A-Za-z0-9]/.test(value)) continue;
+    for (let at = 1; at < value.length; at++) {
+      if (value[at] === letter) return true;
+      if (valuedShort.includes(value[at])) {
+        if (at + 1 === value.length) index++;
+        break;
+      }
+    }
+  }
+  return false;
 }
 
 /** PowerShell parameters that take no value. */
@@ -833,20 +1166,87 @@ function powerShellPath(args: PowerShellArgs): string | undefined {
   return named(args, 'path', 'literalpath', 'filepath', 'pspath') ?? args.positional[0];
 }
 
-/** Interpreters whose inline code (`-c`, `-e`) is not read here. */
+/** Interpreters whose inline code (`-c`, `-e`) is code in another language, not read here. */
 const INTERPRETERS = new Map<string, RegExp>([
   ['python', /^-c$/], ['python3', /^-c$/], ['python2', /^-c$/], ['node', /^(?:-e|--eval|-p|--print)$/],
-  ['ruby', /^-e$/], ['perl', /^-[a-zA-Z]*[eE]$/], ['php', /^-r$/], ['osascript', /^-e$/], ['lua', /^-e$/],
+  ['ruby', /^-e$/], ['perl', /^-[a-zA-Z]*[eE]$/], ['php', /^-r$/], ['lua', /^-e$/],
   ['deno', /^eval$/], ['bun', /^(?:-e|--eval)$/], ['rscript', /^-e$/], ['swift', /^-e$/],
 ]);
 const SHELLS = /^(?:sh|bash|zsh|dash|ksh|fish)$/;
 
+/**
+ * Programs that write no file whatever they are given (redirections apart):
+ * they print, search, compare, look things up, or open a file for the user.
+ * `mkdir` makes an empty folder, which starts nothing. A program that writes
+ * through an option or an extra argument (`sort -o`, `uniq in out`, `xxd in
+ * out`, `find -fprint`, `sed w`, `awk print >`, `tree -o`) is not here: it is
+ * read in `judgeStage`.
+ */
+const NON_WRITERS_POSIX = new Set([
+  'ls', 'cat', 'head', 'tail', 'wc', 'file', 'stat', 'du', 'df', 'md5', 'md5sum', 'shasum', 'sha1sum', 'sha224sum',
+  'sha256sum', 'sha384sum', 'sha512sum', 'cksum', 'sum', 'hexdump', 'od', 'strings', 'readlink', 'realpath', 'basename',
+  'dirname', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'which', 'whereis', 'where', 'type', 'echo', 'printf', 'print',
+  'pwd', 'date', 'whoami', 'id', 'groups', 'uname', 'hostname', 'uptime', 'sw_vers', 'sysctl', 'printenv', 'locale', 'ps',
+  'pgrep', 'lsof', 'cut', 'tr', 'paste', 'comm', 'diff', 'cmp', 'column', 'fold', 'fmt', 'nl', 'rev', 'jq', 'bat',
+  'mdls', 'mdfind', 'xattr', 'test', '[', 'true', 'false', ':', 'mkdir', 'man', 'read', 'set', 'export', 'unset',
+  'local', 'declare', 'typeset', 'readonly', 'shift', 'return', 'exit', 'break', 'continue', 'wait', 'sleep', 'pbcopy',
+  'pbpaste', 'exec', 'alias', 'unalias', 'jobs', 'ulimit', 'umask', 'getconf', 'system_profiler', 'seq', 'yes', 'expr',
+  'tput', 'clear', 'nproc', 'command', 'builtin', 'env', 'arch', 'time', 'code',
+  // A function definition: its body is judged as a nested command.
+  'function',
+]);
+const NON_WRITERS_WINDOWS = new Set([
+  'write-output', 'write-host', 'write-verbose', 'write-warning', 'write-error', 'write-debug', 'write-information',
+  'write-progress', 'read-host', 'where-object', 'foreach-object', 'sort-object', 'group-object', 'measure-object',
+  'compare-object', 'select-object', 'select-string', 'select-xml', 'out-host', 'out-null', 'out-string', 'out-default',
+  'out-gridview', 'join-path', 'split-path', 'resolve-path', 'convert-path', 'test-path', 'test-connection', 'start-sleep',
+  'invoke-item', 'export-scheduledtask', 'new-scheduledtaskaction', 'new-scheduledtasksettingsset',
+  'new-scheduledtaskprincipal', 'new-timespan', 'new-guid', 'clear-host', 'set-location', 'push-location', 'pop-location',
+  'explorer', 'notepad', 'ipconfig', 'whoami', 'hostname', 'findstr', 'find', 'where', 'tasklist', 'systeminfo', 'more',
+  'fc', 'ver', 'echo', 'type', 'dir', 'set', 'title', 'cls', 'color', 'pause', 'timeout', 'comp', 'tree', 'vol', 'chcp',
+  'rem', 'exit', 'goto', 'ping', 'path', 'cd',
+  // PowerShell's statements: their blocks and conditions are judged as nested commands.
+  'if', 'elseif', 'else', 'switch', 'while', 'do', 'until', 'for', 'try', 'catch', 'finally', 'trap', 'function',
+  'filter', 'param', 'begin', 'process', 'end', 'return', 'throw', 'break', 'continue',
+]);
+/** Properties of the items PowerShell lists (files, keys, processes) that `ForEach-Object <name>` reads. */
+const ITEM_PROPERTIES = /^(?:Name|FullName|BaseName|Extension|Length|Mode|Attributes|Directory|DirectoryName|Parent|Root|Exists|LinkType|Target|LastWriteTime|LastWriteTimeUtc|LastAccessTime|CreationTime|CreationTimeUtc|VersionInfo|PSPath|PSParentPath|PSChildName|PSDrive|PSProvider|Property|Value|Count|Id|ProcessName|Path|Status|State|TaskName|TaskPath|Definition|Source|Version)$/i;
+
+/** PowerShell verbs that by convention change nothing: `Get-…`, `Test-…`, `Format-…`, `ConvertTo-…`. */
+const NON_WRITING_VERBS = /^(?:get|test|format|convertto|convertfrom|measure|find|show|wait|search)-/;
+
+/**
+ * Whether the stage's program writes no file whatever it is given. The
+ * POSIX names also count on Windows, where Git Bash and WSL run them.
+ */
+function writesNothing(stage: Stage, context: LineContext): boolean {
+  const { program, words } = stage;
+  if (program === 'foreach-object' && context.reading !== 'posix') {
+    // `ForEach-Object Delete` / `-MemberName Delete` calls a method of each item by name.
+    const ps = powerShellArgs(words.slice(1));
+    // (`foreach ($x in …) { … }` is the loop statement; its parts are judged as nested commands.)
+    const member = named(ps, 'membername') ?? ps.positional.find((word) => /^[A-Za-z_]\w*$/.test(word));
+    const name = member === undefined ? '' : shellValue(member, context.reading);
+    if (member !== undefined && !isReadingMethod(name) && !ITEM_PROPERTIES.test(name)) context.findings.unclear = true;
+    return true;
+  }
+  if (context.reading === 'posix') {
+    // `fd -x <command>` runs a command for every file it finds.
+    if (program === 'fd') return !words.slice(1).some((word) => /^(?:-x|-X|--exec(?:-batch)?)$/.test(shellValue(word, 'posix')));
+    return NON_WRITERS_POSIX.has(program);
+  }
+  return NON_WRITERS_WINDOWS.has(program) || NON_WRITING_VERBS.test(program) || NON_WRITERS_POSIX.has(program);
+}
+
 function judgeStage(stage: Stage, index: number, stages: Stage[], context: LineContext): void {
   const { reading, findings } = context;
   for (const target of stage.redirected) writes(target, context);
-  if (!stage.program && !stage.computedProgram) return;
   if (stage.computedProgram) findings.unclear = true;
-  if (reading === 'powershell' && callsMethod(stage.words.join(' '))) findings.unclear = true;
+  if (reading === 'powershell' && callsPowerShellMethodThatMayWrite(stage.words.join(' '))) findings.unclear = true;
+  if (!stage.program) return;
+  if (writesNothing(stage, context)) return;
+  // A word that may become several leaves the place of every argument open.
+  if (stage.splits) findings.unclear = true;
 
   if (judgeHandedScript(stage, index, stages, context)) return;
   if (judgeSignInProgram(stage, context)) return;
@@ -984,7 +1384,9 @@ function judgeStage(stage: Stage, index: number, stages: Stage[], context: LineC
       return;
     }
     case 'start-bitstransfer': {
-      const destination = named(powerShellArgs(args), 'destination');
+      // `Start-BitsTransfer [-Source] <url> [[-Destination] <path>]`.
+      const ps = powerShellArgs(args);
+      const destination = named(ps, 'destination') ?? ps.positional[named(ps, 'source') ? 0 : 1];
       if (destination) {
         writes(destination, context);
         writesInto(destination, context);
@@ -993,7 +1395,8 @@ function judgeStage(stage: Stage, index: number, stages: Stage[], context: LineC
     }
     case 'expand-archive': {
       const ps = powerShellArgs(args);
-      const destination = named(ps, 'destinationpath') ?? ps.positional[1];
+      // `Expand-Archive [-Path] <zip> [[-DestinationPath] <folder>]`.
+      const destination = named(ps, 'destinationpath') ?? ps.positional[named(ps, 'path', 'literalpath') ? 0 : 1];
       writesInto(destination ?? '.', context);
       return;
     }
@@ -1017,28 +1420,39 @@ function judgeStage(stage: Stage, index: number, stages: Stage[], context: LineC
       for (const file of positional(args, new Set(['-s', '-r', '--size', '--reference']), reading)) writes(file, context);
       return;
     case 'curl': {
-      const out = optionValue(args, /^(?:-o|--output|-[Oo]ut[Ff]ile)$/, reading, '-o');
-      if (out !== undefined && shellValue(out, reading) !== '-') writes(out, context);
-      if (vals.some((value, at) => at > 0 && ((/^-[a-zA-Z]*O[a-zA-Z]*$/.test(value) && !/^-outfile$/i.test(value)) || /^--remote-name(?:-all)?$/.test(value)))) {
-        writesInto(optionValue(args, /^--output-dir$/, reading) ?? '.', context);
+      // The files curl writes: the body (`-o`), the headers, cookies, traces; `-O` names the body after the address.
+      const files = optionValues(args, ['-o', '--output', '-D', '--dump-header', '-c', '--cookie-jar', '--trace', '--trace-ascii', '--stderr', '--etag-save', '--libcurl'], reading, CURL_VALUED);
+      // In Windows PowerShell 5.1, `curl` is `Invoke-WebRequest`.
+      const outFile = reading === 'powershell' ? named(powerShellArgs(args), 'outfile') : undefined;
+      for (const file of outFile ? [...files, outFile] : files) {
+        if (shellValue(file, reading) !== '-') writes(file, context);
+      }
+      // A config file (`-K`) can name output files of its own.
+      if (hasShortFlag(args, 'K', CURL_VALUED.replace('K', ''), reading) || vals.some((value) => /^--config(?:=|$)/.test(value))) findings.unclear = true;
+      if (hasShortFlag(args, 'O', CURL_VALUED, reading) || vals.some((value) => /^--remote-name(?:-all)?$/.test(value))) {
+        writesInto(optionValues(args, ['--output-dir'], reading)[0] ?? '.', context);
       }
       return;
     }
     case 'wget': {
-      const out = optionValue(args, /^(?:-O|--output-document|-[Oo]ut[Ff]ile)$/, reading, '-O');
-      if (out !== undefined) {
-        if (shellValue(out, reading) !== '-') writes(out, context);
-      } else {
-        writesInto(optionValue(args, /^(?:-P|--directory-prefix)$/, reading, '-P') ?? '.', context);
+      // `-O` the document, `-o` / `-a` the log; without `-O` the documents land in `-P` or the working folder.
+      const documents = optionValues(args, ['-O', '--output-document'], reading, WGET_VALUED);
+      for (const file of [...documents, ...optionValues(args, ['-o', '--output-file', '-a', '--append-output'], reading, WGET_VALUED)]) {
+        if (shellValue(file, reading) !== '-') writes(file, context);
       }
+      if (documents.length === 0) writesInto(optionValues(args, ['-P', '--directory-prefix'], reading, WGET_VALUED)[0] ?? '.', context);
+      // `-e output_document=…` runs a `.wgetrc` command, which can name the file.
+      if (optionValues(args, ['-e', '--execute'], reading, WGET_VALUED).length > 0) findings.unclear = true;
       return;
     }
-    case 'tar':
+    case 'tar': case 'bsdtar':
       judgeTar(args, context);
       return;
     case 'unzip': {
       if (vals.slice(1).some((value) => /^-[a-zA-Z]*[lptvZ]/.test(value))) return;
       writesInto(optionValue(args, /^-d$/, reading) ?? '.', context);
+      // `-:` keeps `../` in member names, which then land above the folder.
+      if (vals.includes('-:')) writesInto('/', context);
       return;
     }
     case 'zip': {
@@ -1081,10 +1495,120 @@ function judgeStage(stage: Stage, index: number, stages: Stage[], context: LineC
       judgeFind(args, context);
       return;
     case 'git':
-      judgeGit(args, context);
+      judgeGit(stage, context);
       return;
-    default:
-      for (const file of inPlaceEditTargets(stage.program, args, reading)) writes(file, context);
+    case 'gh': {
+      // gh writes files here only when it clones or downloads.
+      const plain = positional(args, new Set(['-R', '--repo', '-p', '--pattern', '-D', '--dir', '-O', '--output', '-n', '--name', '-A', '--archive']), reading);
+      const command = plain.slice(0, 2).map((word) => shellValue(word, reading)).join(' ');
+      if (/^(?:repo|gist) clone$/.test(command)) writesInto(plain[3] ?? '.', context);
+      if (/^(?:release|run) download$/.test(command)) {
+        const files = optionValues(args, ['-O', '--output'], reading);
+        for (const file of files) writes(file, context);
+        const folders = optionValues(args, ['-D', '--dir'], reading);
+        for (const folder of folders.length > 0 || files.length > 0 ? folders : ['.']) writesInto(folder, context);
+      }
+      return;
+    }
+    default: {
+      const output = OUTPUT_OPTIONS[stage.program];
+      if (output && reading === 'posix') {
+        for (const file of optionValues(args, output, reading)) writes(file, context);
+        return;
+      }
+      if (/^(?:uniq|xxd)$/.test(stage.program) && reading === 'posix') {
+        // `uniq [in [out]]`, `xxd [in [out]]`: a second file is written.
+        const out = positional(args, new Set(stage.program === 'xxd' ? ['-c', '-g', '-l', '-s', '-o', '-n', '-C'] : ['-f', '-s', '-w']), reading)[1];
+        if (out !== undefined && shellValue(out, reading) !== '-') writes(out, context);
+        return;
+      }
+      if (stage.program === 'sed' || stage.program === 'awk' || stage.program === 'gawk') {
+        judgeTextScript(stage, context);
+        return;
+      }
+      const edited = inPlaceEditTargets(stage.program, args, reading);
+      for (const file of edited) writes(file, context);
+      if (edited.length > 0 && !/^(?:perl|ruby)$/.test(stage.program)) return;
+      judgeArguments(args, context);
+    }
+  }
+}
+
+/**
+ * Programs that write a file only through an option (`sort -o out`,
+ * `tree -o out`, `base64 -o out`): the options' names. A short one may end
+ * a bundle (`-ro out`) or carry its value (`-oout`).
+ */
+const OUTPUT_OPTIONS: Record<string, string[]> = {
+  sort: ['-o', '--output'],
+  tree: ['-o'],
+  base64: ['-o', '--output'],
+  xmllint: ['--output'],
+  iconv: ['-o', '--output'],
+  less: ['-o', '-O', '--log-file', '--LOG-FILE'],
+  more: ['-o', '-O', '--log-file', '--LOG-FILE'],
+  say: ['-o', '--output-file'],
+  info: ['-o', '--output'],
+  // `open` starts an app for the user; `--stdout` / `--stderr` send its output to a file.
+  open: ['--stdout', '--stderr'],
+};
+
+/**
+ * What a program the rule does not model is given: it may write any of it. A
+ * word that names an autostart place, or that only the shell fills in, is a
+ * write whose place the text does not give; the line asks when it names a
+ * place. The program word itself is what runs, not something written.
+ */
+function judgeArguments(words: string[], context: LineContext): void {
+  const { reading, findings } = context;
+  for (const word of words) {
+    if (word.includes(FILLED_IN) || builtAtRunTime(word, reading) || mayExpandToSeveralWords(word, reading)) {
+      findings.unclear = true;
+      continue;
+    }
+    const { place } = locate(pathValue(word, reading), context);
+    if (place === 'autostart' || place === 'maybe' || textNamesAutostart(shellValue(word, reading))) {
+      findings.unclear = true;
+      findings.mentions = true;
+    } else if (place === 'opaque') {
+      findings.unclear = true;
+    }
+  }
+}
+
+/**
+ * `sed` and `awk` write files only where their script says: `sed -i`, sed's
+ * `w` command and `w` flag, awk's `print > "file"`; sed's `e` and awk's
+ * `system()` / `|` run commands, and awk's `>` to a computed name writes
+ * where the text does not say. A script that only prints is a read.
+ */
+function judgeTextScript(stage: Stage, context: LineContext): void {
+  const { reading, findings } = context;
+  const args = stage.words.slice(1);
+  for (const file of inPlaceEditTargets(stage.program, args, reading)) writes(file, context);
+  const vals = args.map((word) => shellValue(word, reading));
+  const fromFile = vals.some((value) => /^(?:-f|--file)(?:=|$)/.test(value) || (stage.program === 'sed' && /^-[a-zA-Z]*f$/.test(value)));
+  const scripts = args.filter((_, at) => /^(?:-e|--expression)$/.test(vals[at - 1] ?? ''));
+  if (scripts.length === 0 && !fromFile) {
+    const first = positional(args, new Set(stage.program === 'sed' ? ['-e', '-f', '--expression', '--file', '-l'] : ['-f', '-v', '-F', '-i', '--include']), reading)[0];
+    if (first !== undefined) scripts.push(first);
+  }
+  if (fromFile) findings.unclear = true;
+  for (const word of scripts) {
+    // `"{print $1}"`: a positional or special parameter of the line is empty or a number, not code.
+    if (builtAtRunTime(word.replace(/\$[0-9#?$!-]/g, ''), reading)) findings.unclear = true;
+    const script = shellValue(word, reading);
+    if (stage.program === 'sed') {
+      for (const match of script.matchAll(/(?:^|[;\n{}]|[\d$/!])\s*[wW]\s*([^\n]+)/g)) writes(`'${match[1].trim().replace(/'/g, '')}'`, context);
+      if (/(?:^|[;\n{}]|[\d$/!])\s*e(?:\s|$)|\/[gpiImM\d]*e[gpiImMw\d]*(?:\s|;|$)/.test(script)) findings.unclear = true;
+    } else {
+      for (const match of script.matchAll(/>>?\s*"([^"]+)"/g)) writes(`'${match[1].replace(/'/g, '')}'`, context);
+      if (/\bsystem\s*\(|\||>>?\s*[^\s"]/.test(script)) findings.unclear = true;
+    }
+    if (textNamesAutostart(script)) {
+      findings.unclear = true;
+      findings.mentions = true;
+    }
   }
 }
 
@@ -1097,17 +1621,6 @@ function pipedItem(stage: Stage, context: LineContext): string {
   if (/^(?:get-item|gi|get-itemproperty|gp)$/.test(stage.program)) return path;
   if (/^(?:get-childitem|gci|ls|dir)$/.test(stage.program)) return joinWord(path, '$_');
   return '$_';
-}
-
-/** A PowerShell method call that may change something: `$k.SetValue(…)`, `[IO.File]::Delete(…)`. Reading methods (`Get…`, `To…`, string methods) are left alone. */
-function callsMethod(text: string): boolean {
-  const unquoted = text.replace(/'[^']*'|"(?:[^"`]|`.)*"/g, '""');
-  for (const match of unquoted.matchAll(/(?:\.|::)([A-Za-z_]\w*)\s*\(/g)) {
-    if (!/^(?:Get|Read|To|Is|Has|Contains|StartsWith|EndsWith|Equals|CompareTo|Combine|Join|Split|Replace|Trim|Substring|IndexOf|LastIndexOf|PadLeft|PadRight|Format|Parse|TryParse|Where|ForEach|Normalize)/i.test(match[1])) {
-      return true;
-    }
-  }
-  return false;
 }
 
 /** The name a copied source keeps in its destination folder; `null` when the text does not give it (contents, a pattern, a variable). */
@@ -1187,6 +1700,8 @@ function judgeUnixCopy(stage: Stage, context: LineContext): void {
     else writes(joinWord(destination, name), context, [source]);
   }
   if (stage.program === 'mv') for (const source of sources) removes(source, context);
+  // rsync's log and batch files.
+  if (stage.program === 'rsync') for (const file of optionValues(args, ['--log-file', '--write-batch', '--only-write-batch'], reading)) writes(file, context);
 }
 
 /** `reg add|copy|restore|load|import|delete|export|save`. */
@@ -1225,7 +1740,11 @@ function judgeTar(args: string[], context: LineContext): void {
     if (withF >= 0) archive = args[withF + 1];
   }
   if (creates && archive !== undefined && shellValue(archive, reading) !== '-') writes(archive, context);
-  if (extracts) writesInto(optionValue(args, /^(?:-C|--directory)$/, reading) ?? '.', context);
+  if (!extracts) return;
+  writesInto(optionValue(args, /^(?:-C|--directory)$/, reading) ?? '.', context);
+  // `-P` / `--absolute-names` puts each member at the path it was archived under; `--to-command` runs a command.
+  if (/P/.test(flags) || vals.includes('--absolute-names')) writesInto('/', context);
+  if (vals.some((value) => /^--to-command(?:=|$)/.test(value))) context.findings.unclear = true;
 }
 
 /**
@@ -1291,6 +1810,10 @@ function judgeFind(args: string[], context: LineContext): void {
   const roots = (firstTest < 0 ? args : args.slice(0, firstTest));
   const under = (roots.length > 0 ? roots : ['.']).map((root) => `${root.replace(/[\\/]+$/, '')}/${FILLED_IN}`);
   if (vals.includes('-delete')) for (const path of under) removes(path, context);
+  // `-fprint FILE`, `-fprint0 FILE`, `-fprintf FILE FORMAT`, `-fls FILE` write the list to a file.
+  vals.forEach((value, at) => {
+    if (/^-(?:fprint0?|fprintf|fls)$/.test(value) && args[at + 1] !== undefined) writes(args[at + 1], context);
+  });
   for (let index = 0; index < vals.length; index++) {
     if (!/^-(?:exec|execdir|ok|okdir)$/.test(vals[index])) continue;
     let end = index + 1;
@@ -1307,32 +1830,63 @@ function judgeFind(args: string[], context: LineContext): void {
 
 /**
  * `git` commands that write files of a work tree (`checkout`, `restore`,
- * `reset --hard`, `pull`, `clone`, …): into `-C <dir>` (or the working folder)
- * under names from the repository, and the paths after `--` there.
+ * `reset --hard`, `pull`, `clone`, …): into the work tree (`--work-tree`,
+ * `GIT_WORK_TREE=`, else `-C <dir>` or the working folder) under names from
+ * the repository, and the paths after `--` there; `worktree add <path>` into
+ * that path; and the files `archive -o`, `format-patch -o`, `diff --output`,
+ * `bundle create` and `config --file` write.
  */
-function judgeGit(args: string[], context: LineContext): void {
+function judgeGit(stage: Stage, context: LineContext): void {
   const { reading } = context;
+  const args = stage.words.slice(1);
   const vals = args.map((word) => shellValue(word, reading));
   let index = 0;
   let folder = '.';
+  let workTree: string | undefined;
+  for (const assignment of stage.assignments) {
+    const match = /^GIT_WORK_TREE=([\s\S]*)$/.exec(assignment);
+    if (match) workTree = quoteWord(match[1], reading);
+  }
   while (index < vals.length && vals[index].startsWith('-')) {
-    if (vals[index] === '-C') folder = args[index + 1] ?? folder;
-    index += /^(?:-C|-c|--git-dir|--work-tree|--namespace)$/.test(vals[index]) ? 2 : 1;
+    const glued = /^--work-tree=([\s\S]*)$/.exec(vals[index]);
+    if (glued) workTree = args[index].startsWith('--work-tree=') ? args[index].slice('--work-tree='.length) : quoteWord(glued[1], reading);
+    if (vals[index] === '--work-tree') workTree = args[index + 1];
+    if (vals[index] === '-C' && args[index + 1] !== undefined) folder = folder === '.' ? args[index + 1] : joinWord(folder, shellValue(args[index + 1], reading));
+    index += /^(?:-C|-c|--git-dir|--work-tree|--namespace|--exec-path|--super-prefix|--config-env)$/.test(vals[index]) ? 2 : 1;
+  }
+  if (workTree !== undefined) {
+    const tree = pathValue(workTree, reading);
+    folder = isAbsolutePath(tree) || folder === '.' ? workTree : joinWord(folder, shellValue(workTree, reading));
   }
   const command = vals[index] ?? '';
+  const rest = args.slice(index + 1);
+  const into = (word: string) => (folder === '.' || isAbsolutePath(pathValue(word, reading)) ? word : joinWord(folder, shellValue(word, reading)));
   if (command === 'clone') {
-    const plain = positional(args.slice(index + 1), new Set(['-b', '--branch', '-o', '--origin', '--depth', '-c', '--config', '--reference', '--separate-git-dir', '-u', '--upload-pack', '--template', '-j', '--jobs']), reading);
+    const plain = positional(rest, new Set(['-b', '--branch', '-o', '--origin', '--depth', '-c', '--config', '--reference', '--separate-git-dir', '-u', '--upload-pack', '--template', '-j', '--jobs']), reading);
     writesInto(plain[1] ?? '.', context);
     return;
   }
-  if (!/^(?:checkout|restore|reset|pull|merge|rebase|stash|apply|am|switch|cherry-pick|revert|worktree|mv|rm)$/.test(command)) return;
+  if (command === 'worktree') {
+    const plain = positional(rest, new Set(['-b', '-B', '--reason']), reading);
+    if (shellValue(plain[0] ?? '', reading) === 'add' && plain[1] !== undefined) writesInto(into(plain[1]), context);
+    return;
+  }
+  if (/^(?:archive|diff|format-patch|bundle|config)$/.test(command)) {
+    for (const file of optionValues(rest, command === 'config' ? ['-f', '--file'] : command === 'format-patch' ? [] : ['-o', '--output'], reading)) {
+      if (command !== 'config' || positional(rest, new Set(['-f', '--file']), reading).length >= 2) writes(into(file), context);
+    }
+    if (command === 'format-patch') for (const dir of optionValues(rest, ['-o', '--output-directory'], reading)) writesInto(into(dir), context);
+    if (command === 'bundle' && shellValue(rest[0] ?? '', reading) === 'create' && rest[1] !== undefined) writes(into(rest[1]), context);
+    return;
+  }
+  if (!/^(?:checkout|restore|reset|pull|merge|rebase|stash|apply|am|switch|cherry-pick|revert|mv|rm)$/.test(command)) return;
   if (command === 'reset' && !vals.includes('--hard') && !vals.includes('--merge') && !vals.includes('--keep')) return;
   if (command === 'stash' && !/^(?:pop|apply)$/.test(vals[index + 1] ?? '')) return;
   const dashes = vals.indexOf('--', index);
   if (dashes >= 0) {
     for (const path of args.slice(dashes + 1)) {
-      if (command === 'rm') removes(folder === '.' ? path : joinWord(folder, shellValue(path, reading)), context);
-      else writes(folder === '.' ? path : joinWord(folder, shellValue(path, reading)), context);
+      if (command === 'rm') removes(into(path), context);
+      else writes(into(path), context);
     }
   } else if (command !== 'rm' && command !== 'mv') {
     writesInto(folder, context);
@@ -1368,8 +1922,10 @@ function inPlaceEditTargets(program: string, words: string[], reading: ShellRead
 }
 
 /**
- * Programs that start something at sign-in whatever their target, and the
- * commands that take such a registration away. Returns true when it decided.
+ * Programs that register a start whatever their target: `launchctl
+ * load|bootstrap|enable|submit`, a crontab installed, `schtasks
+ * /create|/change` and `Register-ScheduledTask` (any trigger, as for
+ * crontab); and the commands that take one away. Returns true when it decided.
  */
 function judgeSignInProgram(stage: Stage, context: LineContext): boolean {
   const { reading, findings } = context;
@@ -1382,7 +1938,7 @@ function judgeSignInProgram(stage: Stage, context: LineContext): boolean {
       return true;
     case 'crontab': {
       // `-u <user>` names whose table it is.
-      const own = vals.slice(1).filter((arg, index, all) => arg !== '-u' && all[index - 1] !== '-u');
+      const own = vals.slice(1).filter((arg, at, all) => arg !== '-u' && all[at - 1] !== '-u');
       if (own.length === 1 && own[0] === '-l') return true;
       if (own.length >= 1 && own.every((arg) => /^-[ir]+$/.test(arg)) && own.some((arg) => arg.includes('r'))) {
         findings.removes = true;
@@ -1396,7 +1952,7 @@ function judgeSignInProgram(stage: Stage, context: LineContext): boolean {
       if (vals.some((value) => /^\/(?:create|change)$/i.test(value))) findings.block = true;
       if (vals.some((value) => /^\/delete$/i.test(value))) findings.removes = true;
       return true;
-    case 'register-scheduledtask': case 'set-scheduledtask': case 'register-scheduledjob':
+    case 'register-scheduledtask': case 'set-scheduledtask': case 'register-scheduledjob': case 'set-scheduledjob':
       findings.block = true;
       return true;
     case 'unregister-scheduledtask': case 'unregister-scheduledjob':
@@ -1408,11 +1964,63 @@ function judgeSignInProgram(stage: Stage, context: LineContext): boolean {
 }
 
 /**
+ * The text a stage prints, when the text gives it: `echo` / `printf` of
+ * literal words, `cat` of a heredoc or here-string; `null` otherwise.
+ */
+function printedText(stage: Stage, context: LineContext): string | null {
+  const { reading } = context;
+  if (stage.inputs.length > 0 && /^(?:cat|tee)$/.test(stage.program)) {
+    return stage.expandedInputs.some((body) => builtAtRunTime(body, 'posix')) ? null : stage.inputs.join('\n');
+  }
+  // PowerShell: a stage that is one quoted value (a here-string included) prints it.
+  if (stage.expression && stage.words.length === 1 && /^'(?:[^']|'')*'$/.test(stage.words[0])) {
+    const value = shellValue(stage.words[0], reading);
+    const body = /^__ABU_HERESTRING_(\d+)__$/.exec(value);
+    return body ? context.bodies[Number(body[1])] ?? null : value;
+  }
+  if (!/^(?:echo|printf|print|write-output)$/.test(stage.program)) return null;
+  const args = stage.words.slice(1);
+  if (args.some((word) => builtAtRunTime(word, reading) || mayExpandToSeveralWords(word, reading))) return null;
+  const vals = args.map((word) => shellValue(word, reading));
+  if (stage.program === 'printf' && vals.length > 0) {
+    let rest = vals.slice(1);
+    const text = vals[0].replace(/%[sb]/g, () => {
+      const [next, ...others] = rest;
+      rest = others;
+      return next ?? '';
+    });
+    return [text, ...rest].join(' ').replace(/\\n/g, '\n');
+  }
+  while (/^-[neEr]+$/.test(vals[0] ?? '') || vals[0] === '--') vals.shift();
+  return vals.join(' ');
+}
+
+/**
+ * What a stage reads on its input, when the text gives it: its heredoc or
+ * here-string, what the stage before it prints (`printedText`), or what a
+ * group or subshell before it prints (`(crontab -l; echo '…') | crontab -`:
+ * the parts that are given). `null` when nothing of it can be read.
+ */
+function inputText(stage: Stage, index: number, stages: Stage[], context: LineContext): string | null {
+  if (stage.inputs.length > 0) return stage.inputs.join('\n');
+  const before = stages[index - 1];
+  if (!before) return null;
+  const printed = printedText(before, context);
+  if (printed !== null) return printed;
+  const group = before.words.length === 1 && /^[({]/.test(before.words[0]) ? nestedCommands(before.words[0], context.reading) : [];
+  const parts = group.flatMap((body) => statements(body, context.reading))
+    .map((part) => printedText(parseStage(part, context), context))
+    .filter((part): part is string => part !== null);
+  return parts.length > 0 ? parts.join('\n') : null;
+}
+
+/**
  * A script handed to a shell or an interpreter. Shell code the text gives is
  * judged as a line of that shell; shell code built at run time, and code in
  * another language, cannot be read: they are unclear when they name an
- * autostart place (another language) or always (built at run time). Returns
- * true when the stage is such a hand-over.
+ * autostart place (another language) or always (built at run time). A script
+ * file a shell runs is what it holds; the words after it are its arguments,
+ * which it may write. Returns true when the stage is such a hand-over.
  */
 function judgeHandedScript(stage: Stage, index: number, stages: Stage[], context: LineContext): boolean {
   const { reading, findings } = context;
@@ -1427,34 +2035,80 @@ function judgeHandedScript(stage: Stage, index: number, stages: Stage[], context
     if (word !== undefined && builtAtRunTime(word, reading)) findings.unclear = true;
     judgeLine(text, nested(context, as));
   };
+  /** Code read on the input: judged when the text gives it, unclear otherwise. */
   const fromInput = (as: ShellReading) => {
-    if (stage.inputs.length > 0) {
-      for (const input of stage.inputs) judgeLine(input, nested(context, as));
+    for (const input of stage.expandedInputs) {
+      if (builtAtRunTime(input, 'posix')) findings.unclear = true;
+    }
+    const text = inputText(stage, index, stages, context);
+    if (text === null) {
+      if (index > 0) findings.unclear = true;
       return;
     }
-    // Code read from the pipe: readable when an earlier stage prints a heredoc or literal text.
-    const before = stages[index - 1];
-    if (!before) return;
-    if (before.inputs.length > 0 && /^(?:cat|tee)$/.test(before.program)) {
-      for (const input of before.inputs) judgeLine(input, nested(context, as));
-    } else if (/^(?:echo|printf|write-output)$/.test(before.program) && !before.words.slice(1).some((word) => builtAtRunTime(word, reading))) {
-      judgeLine(before.words.slice(1).map((word) => shellValue(word, reading)).join(' '), nested(context, as));
-    } else {
-      findings.unclear = true;
-    }
+    judgeLine(text, nested(context, as));
   };
 
-  if (SHELLS.test(stage.program)) {
-    const flag = rest.findIndex((word) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(shellValue(word, reading)));
+  if (SHELLS.test(stage.program) || stage.program === 'source' || stage.program === '.') {
+    const shell = SHELLS.test(stage.program);
+    const flag = shell ? rest.findIndex((word) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(shellValue(word, reading))) : -1;
     if (flag >= 0) {
       if (rest[flag + 1] !== undefined) script(shellValue(rest[flag + 1], reading), rest[flag + 1], 'posix');
       return true;
     }
-    if (positional(rest, new Set(['-o', '-O']), reading).length === 0) {
+    const plain = shell ? positional(rest, new Set(['-o', '-O', '+O']), reading) : rest;
+    // `bash -s [args]` reads its script on the input; the words are its arguments.
+    if (shell && vals.some((value) => /^-[a-zA-Z]*s[a-zA-Z]*$/.test(value))) {
       fromInput('posix');
+      judgeArguments(plain, context);
       return true;
     }
-    return false;
+    const file = plain[0];
+    if (file === undefined) {
+      if (shell) fromInput('posix');
+      return true;
+    }
+    const fileValue = shellValue(file, reading);
+    if (/^(?:\/dev\/stdin|\/dev\/fd\/0|-)$/.test(fileValue)) {
+      fromInput('posix');
+    } else if (/^[<=]\(/.test(file) && file.endsWith(')')) {
+      // `bash <(echo '…')`, `source <(…)`: the script is what the command inside prints.
+      const inner = statements(file.slice(2, -1), 'posix');
+      const printed = inner.length === 1 ? printedText(parseStage(inner[0], context), context) : null;
+      if (printed === null) findings.unclear = true;
+      else judgeLine(printed, nested(context, 'posix'));
+    } else if (builtAtRunTime(file, reading)) {
+      findings.unclear = true;
+    }
+    judgeArguments(plain.slice(1), context);
+    return true;
+  }
+  if (stage.program === 'su') {
+    // `su [user] -c <command>`: the command runs in the user's shell.
+    const at = vals.findIndex((value) => /^(?:-c|--command(?:=.*)?)$/.test(value));
+    if (at < 0) return false;
+    const glued = /^--command=([\s\S]*)$/.exec(vals[at]);
+    const word = glued ? rest[at] : rest[at + 1];
+    if (word !== undefined) script(glued ? glued[1] : shellValue(word, reading), word, 'posix');
+    return true;
+  }
+  if (stage.program === 'script') {
+    // macOS `script [-adeFkpqr] [-t time] [file [command …]]`; util-linux `script [-c command] [file]`.
+    // The file is the record it writes.
+    let at = 0;
+    let command: string | undefined;
+    while (at < rest.length && /^-./.test(vals[at])) {
+      if (/^(?:-c|--command)$/.test(vals[at])) command = rest[++at];
+      else if (/^(?:-[tTIOBo]|--(?:log-\w+|logging-format|output-limit))$/.test(vals[at])) at++;
+      at++;
+    }
+    if (rest[at] !== undefined) writes(rest[at], context);
+    if (command !== undefined) {
+      script(shellValue(command, reading), command, 'posix');
+    } else if (rest.length > at + 1) {
+      const inner = parseStage(rest.slice(at + 1).join(' '), context);
+      judgeStage(inner, 0, [inner], context);
+    }
+    return true;
   }
   if (stage.program === 'wsl') {
     const flag = rest.findIndex((word) => /^(?:-e|--exec|--)$/.test(shellValue(word, reading)));
@@ -1510,28 +2164,128 @@ function judgeHandedScript(stage: Stage, index: number, stages: Stage[], context
     else script(vals.join(' '), rest.find((word) => builtAtRunTime(word, reading)), 'powershell');
     return true;
   }
+  if (stage.program === 'osascript') {
+    judgeOsascript(stage, index, stages, context);
+    return true;
+  }
   const codeFlag = INTERPRETERS.get(stage.program);
   if (codeFlag) {
+    // Code read on the input (`python3 - <<EOF`) is checked for the places it names, as inline code is.
     const flag = vals.findIndex((value) => codeFlag.test(value));
-    const code = flag >= 0 ? [rest[flag + 1] ?? ''] : vals.includes('-') || positional(rest, new Set(), reading).length === 0 ? stage.inputs : [];
-    for (const [at, text] of code.entries()) {
-      if (flag >= 0 && builtAtRunTime(rest[flag + 1] ?? '', reading)) findings.unclear = true;
-      const value = flag >= 0 && at === 0 ? shellValue(text, reading) : text;
-      if (stage.program === 'osascript' && /\blogin item\b/i.test(value) && /\b(?:make|add)\b/i.test(value)) findings.block = true;
-      if (textNamesAutostart(value)) {
-        findings.unclear = true;
-        findings.mentions = true;
+    if (flag < 0 && (vals.includes('-') || positional(rest, new Set(), reading).length === 0)) {
+      for (const text of stage.inputs) {
+        if (textNamesAutostart(text)) {
+          findings.unclear = true;
+          findings.mentions = true;
+        }
       }
     }
-    // The stage is still judged for what it writes (`perl -pi -e … file`).
+    // Inline code and the arguments are then judged as a program's arguments (`judgeArguments`),
+    // and the stage for what it writes in place (`perl -pi -e … file`).
     return false;
   }
   return false;
 }
 
+/**
+ * `osascript`: the code of every `-e`, else of the script file (unclear), else
+ * of the input (`echo '…' | osascript`). AppleScript: `make (new) login item`
+ * is a login item (refused), `delete … login item` takes one away, the script
+ * of `do shell script "…"` is a shell line, and a place named outside the text
+ * shown to the user (`display dialog "…"`, `say "…"`, `log "…"`) makes the
+ * line unclear, as other code does. JavaScript (`-l JavaScript`):
+ * `loginItems.push(…)` or `make({ new: 'loginItem' })` is a login item and
+ * `doShellScript('…')` a shell line. The words after the code are its
+ * arguments.
+ */
+function judgeOsascript(stage: Stage, index: number, stages: Stage[], context: LineContext): void {
+  const { reading, findings } = context;
+  const rest = stage.words.slice(1);
+  const vals = rest.map((word) => shellValue(word, reading));
+  const code: string[] = [];
+  let javascript = false;
+  let at = 0;
+  for (; at < rest.length; at++) {
+    if (vals[at] === '-e' && rest[at + 1] !== undefined) {
+      if (builtAtRunTime(rest[at + 1], reading)) findings.unclear = true;
+      code.push(vals[++at]);
+    } else if (vals[at] === '-l') {
+      javascript = /^javascript$/i.test(vals[++at] ?? '');
+    } else if (vals[at] === '-s') {
+      at++;
+    } else if (!/^-[is]/.test(vals[at]) || vals[at] === '-') {
+      break;
+    }
+  }
+  let args = rest.slice(at);
+  if (code.length === 0) {
+    if (args.length === 0 || vals[at] === '-') {
+      const text = inputText(stage, index, stages, context);
+      if (text === null) findings.unclear = true;
+      else code.push(text);
+    } else {
+      // A script file: what it does is not read.
+      findings.unclear = true;
+    }
+    args = args.slice(1);
+  }
+  for (const text of code) judgeScriptCode(text, javascript, context);
+  judgeArguments(args, context);
+}
+
+/** Text in AppleScript or JavaScript for Automation, judged as `judgeOsascript` says. */
+function judgeScriptCode(text: string, javascript: boolean, context: LineContext): void {
+  const { findings } = context;
+  // The string literals, each with what the code says right before it.
+  const literals: Array<{ value: string; before: string }> = [];
+  let skeleton = '';
+  const pattern = javascript
+    ? /\/\/[^\n]*|\/\*[\s\S]*?\*\/|'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"|`((?:[^`\\]|\\.)*)`/g
+    : /--[^\n]*|#[^\n]*|\(\*[\s\S]*?\*\)|"((?:[^"\\]|\\.)*)"/g;
+  let last = 0;
+  for (const match of text.matchAll(pattern)) {
+    skeleton += text.slice(last, match.index);
+    last = match.index + match[0].length;
+    const value = match[1] ?? match[2] ?? match[3];
+    if (value === undefined) continue; // a comment
+    literals.push({ value: value.replace(/\\(.)/g, '$1'), before: skeleton });
+    skeleton += '""';
+  }
+  skeleton += text.slice(last);
+  const loginItem = javascript
+    ? /\.loginItems\s*\.\s*push\s*\(/.test(skeleton)
+      || (/\bmake\s*\(\s*\{\s*new\s*:\s*""/.test(skeleton) && literals.some(({ value }) => /^login\s*item$/i.test(value)))
+    : /\bmake\s+(?:new\s+)?login\s+items?\b/i.test(skeleton);
+  if (loginItem) findings.block = true;
+  if (!javascript && /\bdelete\s+(?:every\s+)?login\s+items?\b/i.test(skeleton)) findings.removes = true;
+  for (const { value, before } of literals) {
+    if (javascript ? /\bdoShellScript\s*\(\s*$/.test(before) : /\bdo\s+shell\s+script\s*$/i.test(before)) {
+      judgeLine(value, nested(context, 'posix'));
+      continue;
+    }
+    // Text shown to the user is data.
+    if (!javascript && /\b(?:display\s+(?:dialog|notification|alert)|with\s+title|subtitle|message|say|log|default\s+answer|buttons\s*\{[^}]*)\s*,?\s*$/i.test(before)) continue;
+    // An HFS path (`Macintosh HD:Users:alice:Library:LaunchAgents:`) names a folder too.
+    const hfs = /^[^:/]+(?::[^:/]+)+:?$/.test(value) ? `/${value.split(':').slice(1).join('/')}` : value;
+    if (textNamesAutostart(value) || textNamesAutostart(hfs)) {
+      findings.unclear = true;
+      findings.mentions = true;
+    }
+  }
+  // Shell code built from parts, and places named in the code itself.
+  const builtScript = javascript
+    ? /\bdoShellScript\s*\(\s*(?!""\s*[,)])/
+    : /\bdo\s+shell\s+script\s+(?!""\s*(?:$|\)|with\b|without\b|as\b|user\b|password\b|altering\b))/im;
+  if (builtScript.test(skeleton)) findings.unclear = true;
+  if (textNamesAutostart(skeleton)) {
+    findings.unclear = true;
+    findings.mentions = true;
+  }
+}
+
 /** Whether a word holds something only the shell knows: a variable, a substitution. */
 function builtAtRunTime(word: string, reading: ShellReading): boolean {
-  if (nestedSpans(word, reading).length > 0) return true;
+  if (nestedSpans(word, reading).some(({ kind }) => kind === 'command' || kind === 'arithmetic')) return true;
   if (reading === 'posix') {
     // Single-quoted text is taken as written.
     return /\$[\w{@*#?$!]/.test(word.replace(/'[^']*'/g, ''));
@@ -1563,42 +2317,138 @@ function unquoteWhole(text: string): string {
 const ESCAPE_CHARACTER: Record<ShellReading, string> = { posix: '\\', powershell: '`', cmd: '^' };
 
 /**
- * Takes POSIX heredoc bodies out of a line: each `<<WORD` / `<<-WORD` becomes
- * `<<__ABU_HEREDOC_<n>__` and its body (the lines after the command line, up
- * to `WORD`) goes into `bodies`. A body is the input of its stage, not
- * commands of the line.
+ * A line made ready to be read in `reading`: comments dropped, continued
+ * lines joined, and heredoc / here-string bodies taken out into `bodies`
+ * (`preparePosix`, `preparePowerShell`). cmd has neither, and its lines are
+ * taken as they are.
  */
-function takeHeredocs(text: string, bodies: string[]): string {
-  let out = '';
-  let quote: string | null = null;
+function prepareLine(text: string, reading: ShellReading, bodies: string[]): string {
+  if (reading === 'posix') return preparePosix(text, bodies);
+  if (reading === 'powershell') return preparePowerShell(text, bodies);
+  return text;
+}
+
+/** Whether a `#` after `before` (the text kept so far) starts a word, which is what makes it start a comment. */
+function startsWord(before: string, operators: RegExp): boolean {
+  return before === '' || operators.test(before[before.length - 1]);
+}
+
+/**
+ * zsh and bash. Outside quotes and arithmetic: a `#` that starts a word starts
+ * a comment to the end of its line, a backslash before a line break joins the
+ * two lines, and `<<WORD` / `<<-WORD` takes the lines after the command line,
+ * up to `WORD`, out as a body (`<<__ABU_HEREDOC_<n>__` in the text; an
+ * unquoted `WORD` is marked `HEREDOCX`, because the shell expands `$(…)` in
+ * that body). Quotes (`'…'`, `"…"`, `$'…'`) and arithmetic (`$((…))`, `((…))`,
+ * `$[…]`) are read whole, so a `#` or `<<` in them is neither and a quote in a
+ * comment opens nothing; a command substitution inside double quotes is read
+ * as unquoted text again.
+ */
+function preparePosix(text: string, bodies: string[]): string {
+  type Frame = { kind: "'" | '"' | "$'" | '`' | 'sub' | 'arith'; depth: number };
+  const stack: Frame[] = [];
   const pending: Array<{ id: number; delimiter: string; stripTabs: boolean }> = [];
+  let out = '';
   let index = 0;
   while (index < text.length) {
     const ch = text[index];
-    if (quote === "'") {
-      if (ch === "'") quote = null;
+    const next = text[index + 1];
+    const frame = stack[stack.length - 1];
+    if (frame?.kind === "'") {
+      if (ch === "'") stack.pop();
       out += ch;
       index++;
       continue;
     }
-    if (ch === '\\' && index + 1 < text.length) {
-      out += ch + text[index + 1];
+    if (frame?.kind === "$'" || frame?.kind === '`') {
+      if (ch === '\\' && index + 1 < text.length) {
+        out += ch + next;
+        index += 2;
+        continue;
+      }
+      if ((frame.kind === "$'" && ch === "'") || (frame.kind === '`' && ch === '`')) stack.pop();
+      out += ch;
+      index++;
+      continue;
+    }
+    if (frame?.kind === 'arith') {
+      if (ch === '(' || ch === '[') frame.depth++;
+      else if ((ch === ')' || ch === ']') && --frame.depth === 0) stack.pop();
+      out += ch;
+      index++;
+      continue;
+    }
+    if (ch === '\\' && next === '\n') {
+      // A line continuation: the shell joins the two lines.
       index += 2;
       continue;
     }
-    if (quote === '"') {
-      if (ch === '"') quote = null;
+    if (ch === '\\' && index + 1 < text.length) {
+      out += ch + next;
+      index += 2;
+      continue;
+    }
+    if (frame?.kind === '"') {
+      if (ch === '"') {
+        stack.pop();
+      } else if (ch === '$' && next === '(' && text[index + 2] === '(') {
+        stack.push({ kind: 'arith', depth: 2 });
+        out += '$((';
+        index += 3;
+        continue;
+      } else if (ch === '$' && next === '(') {
+        stack.push({ kind: 'sub', depth: 1 });
+        out += '$(';
+        index += 2;
+        continue;
+      } else if (ch === '`') {
+        stack.push({ kind: '`', depth: 0 });
+      }
       out += ch;
       index++;
       continue;
     }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
+    // Unquoted: the line itself, or a command substitution.
+    if (ch === "'" || ch === '"' || ch === '`') {
+      stack.push({ kind: ch, depth: 0 });
       out += ch;
       index++;
       continue;
     }
-    if (ch === '<' && text[index + 1] === '<' && text[index + 2] !== '<' && text[index - 1] !== '<') {
+    if (ch === '$' && next === "'") {
+      stack.push({ kind: "$'", depth: 0 });
+      out += "$'";
+      index += 2;
+      continue;
+    }
+    if ((ch === '$' && next === '(' && text[index + 2] === '(') || (ch === '(' && next === '(' && !/[$<>=]/.test(text[index - 1] ?? ''))) {
+      stack.push({ kind: 'arith', depth: 2 });
+      const opener = ch === '$' ? '$((' : '((';
+      out += opener;
+      index += opener.length;
+      continue;
+    }
+    if (ch === '$' && next === '[') {
+      stack.push({ kind: 'arith', depth: 1 });
+      out += '$[';
+      index += 2;
+      continue;
+    }
+    if (ch === '$' && next === '(') {
+      stack.push({ kind: 'sub', depth: 1 });
+      out += '$(';
+      index += 2;
+      continue;
+    }
+    if (frame?.kind === 'sub') {
+      if (ch === '(') frame.depth++;
+      else if (ch === ')' && --frame.depth === 0) stack.pop();
+    }
+    if (ch === '#' && startsWord(out, /[\s;&|()]/)) {
+      while (index < text.length && text[index] !== '\n') index++;
+      continue;
+    }
+    if (ch === '<' && next === '<' && text[index + 2] !== '<' && text[index - 1] !== '<') {
       let at = index + 2;
       const stripTabs = text[at] === '-';
       if (stripTabs) at++;
@@ -1621,7 +2471,7 @@ function takeHeredocs(text: string, bodies: string[]): string {
         const id = bodies.length;
         bodies.push('');
         pending.push({ id, delimiter: shellValue(word, 'posix'), stripTabs });
-        out += `<<__ABU_HEREDOC_${id}__`;
+        out += `<<__ABU_${/["'\\]/.test(word) ? 'HEREDOC' : 'HEREDOCX'}_${id}__`;
         index = end;
         continue;
       }
@@ -1652,43 +2502,314 @@ function takeHeredocs(text: string, bodies: string[]): string {
   return out;
 }
 
-/** PowerShell here-strings (`@'…'@`, `@"…"@`) become `'__ABU_HERESTRING_<n>__'`; their text goes into `bodies`. */
-function takeHereStrings(text: string, bodies: string[]): string {
-  return text.replace(/@(["'])[ \t]*\r?\n([\s\S]*?)\r?\n\1@/g, (_whole, _quote: string, body: string) => {
-    bodies.push(body);
-    return `'__ABU_HERESTRING_${bodies.length - 1}__'`;
-  });
+/**
+ * PowerShell. Outside quotes: a `#` that starts a token starts a comment to the
+ * end of its line, `<# … #>` is a comment, and a backtick before a line break
+ * joins the two lines. A here-string (`@'` or `@"` ending its line, up to `'@`
+ * / `"@` starting a line) becomes `'__ABU_HERESTRING_<n>__'` and its text
+ * goes into `bodies`. Quotes are `'…'` (`''` inside) and `"…"` (backtick
+ * escapes, `""` inside); `$(…)` inside double quotes is read as code again.
+ */
+function preparePowerShell(text: string, bodies: string[]): string {
+  type Frame = { kind: "'" | '"' | 'sub'; depth: number };
+  const stack: Frame[] = [];
+  let out = '';
+  let index = 0;
+  while (index < text.length) {
+    const ch = text[index];
+    const next = text[index + 1];
+    const frame = stack[stack.length - 1];
+    if (frame?.kind === "'") {
+      if (ch === "'" && next === "'") {
+        out += "''";
+        index += 2;
+        continue;
+      }
+      if (ch === "'") stack.pop();
+      out += ch;
+      index++;
+      continue;
+    }
+    if (frame?.kind === '"') {
+      if (ch === '`' && index + 1 < text.length) {
+        out += ch + next;
+        index += 2;
+        continue;
+      }
+      if (ch === '"' && next === '"') {
+        out += '""';
+        index += 2;
+        continue;
+      }
+      if (ch === '"') {
+        stack.pop();
+      } else if (ch === '$' && next === '(') {
+        stack.push({ kind: 'sub', depth: 1 });
+        out += '$(';
+        index += 2;
+        continue;
+      }
+      out += ch;
+      index++;
+      continue;
+    }
+    if (ch === '`' && (next === '\n' || (next === '\r' && text[index + 2] === '\n'))) {
+      index += next === '\r' ? 3 : 2;
+      continue;
+    }
+    if (ch === '`' && index + 1 < text.length) {
+      out += ch + next;
+      index += 2;
+      continue;
+    }
+    const hereString = ch === '@' && (next === "'" || next === '"') ? /^[ \t]*\r?\n/.exec(text.slice(index + 2)) : null;
+    if (hereString) {
+      const start = index + 2 + hereString[0].length;
+      const closing = new RegExp(`\\r?\\n${next}@`).exec(text.slice(start - 1));
+      const end = closing ? start - 1 + closing.index : text.length;
+      bodies.push(text.slice(start, end));
+      out += `'__ABU_HERESTRING_${bodies.length - 1}__'`;
+      index = closing ? end + closing[0].length : text.length;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      stack.push({ kind: ch, depth: 0 });
+      out += ch;
+      index++;
+      continue;
+    }
+    if (ch === '<' && next === '#') {
+      const close = text.indexOf('#>', index + 2);
+      index = close < 0 ? text.length : close + 2;
+      out += ' ';
+      continue;
+    }
+    if (ch === '#' && startsWord(out, /[\s;|&(){}]/)) {
+      while (index < text.length && text[index] !== '\n') index++;
+      continue;
+    }
+    if (ch === '$' && next === '(') {
+      stack.push({ kind: 'sub', depth: 1 });
+      out += '$(';
+      index += 2;
+      continue;
+    }
+    if (frame?.kind === 'sub') {
+      if (ch === '(') frame.depth++;
+      else if (ch === ')' && --frame.depth === 0) stack.pop();
+    }
+    out += ch;
+    index++;
+  }
+  return out;
 }
 
 /**
- * For each character of `text`, whether the shell takes it as an operator:
- * outside quotes, not escaped, and not inside a nested command (`$(…)`, a
- * subshell or group, a script block, a backtick substitution). Separators,
- * pipes and redirections only count there.
+ * A nested part of a text: a command run on its own (`$(…)`, `(…)`, a `{ …; }`
+ * group, a backtick substitution, `<(…)`, a PowerShell script block or
+ * subexpression), arithmetic (`$((…))`, `((…))`, `$[…]`), a parenthesis glued
+ * to a word in zsh / bash (a glob qualifier `x(/)`, an array `a=(…)`, the `()`
+ * of a function), or a PowerShell hashtable (`@{…}`).
  */
-function bareCharacters(text: string, reading: ShellReading): boolean[] {
+interface Span { start: number; end: number; kind: 'command' | 'arithmetic' | 'word' | 'hashtable' }
+
+/**
+ * Reads `text` once: for each character, whether the shell takes it as an
+ * operator (outside quotes, not escaped, in no nested part: separators, pipes
+ * and redirections only count there), and where the outermost nested parts are
+ * (their `$`, `@`, `<`, `>`, `=` included). Quotes are followed inside nested
+ * parts too, so a `)` in a quoted string closes nothing. POSIX: a `{` opens a
+ * group only when a blank follows it (`{a,b}` and `{}` are words), and its `}`
+ * closes only after a blank or `;`; `${…}` is a variable in both shells.
+ */
+function scanText(text: string, reading: ShellReading): { bare: boolean[]; spans: Span[] } {
   const bare = new Array<boolean>(text.length).fill(false);
-  const nestedRanges = nestedSpans(text, reading);
+  const spans: Span[] = [];
   const escape = ESCAPE_CHARACTER[reading];
-  let quote: string | null = null;
-  let range = 0;
+  type Frame =
+    | { kind: 'quote'; quote: string }
+    | { kind: Span['kind'] | 'backtick' | 'test'; close: string; start: number; depth: number };
+  const stack: Frame[] = [];
+  let spanFrames = 0;
+  const open = (kind: Span['kind'] | 'backtick' | 'test', close: string, start: number, depth = 1) => {
+    stack.push({ kind, close, start, depth });
+    spanFrames++;
+  };
+  const close = () => {
+    const frame = stack.pop();
+    if (frame === undefined || frame.kind === 'quote') return;
+    spanFrames--;
+    return frame;
+  };
+  const record = (frame: Exclude<Frame, { kind: 'quote' }>, end: number) => {
+    if (spanFrames === 0) spans.push({ start: frame.start, end, kind: frame.kind === 'backtick' ? 'command' : frame.kind === 'test' ? 'word' : frame.kind });
+  };
   for (let index = 0; index < text.length; index++) {
-    while (range < nestedRanges.length && nestedRanges[range].end <= index) range++;
-    if (range < nestedRanges.length && nestedRanges[range].start <= index) continue;
     const ch = text[index];
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-    } else if (ch === escape && (quote === null || reading !== 'cmd')) {
-      index++; // the next character is taken as written
-    } else if (quote === '"') {
-      if (ch === '"') quote = null;
-    } else if (ch === '"' || (ch === "'" && reading !== 'cmd')) {
-      quote = ch;
-    } else {
-      bare[index] = true;
+    const next = text[index + 1];
+    const frame = stack[stack.length - 1];
+    if (frame?.kind === 'quote') {
+      if (frame.quote === "'") {
+        if (ch === "'" && reading === 'powershell' && next === "'") index++;
+        else if (ch === "'") stack.pop();
+      } else if (frame.quote === "$'") {
+        if (ch === '\\') index++;
+        else if (ch === "'") stack.pop();
+      } else if (ch === escape && reading !== 'cmd') {
+        index++;
+      } else if (ch === '"' && reading === 'powershell' && next === '"') {
+        index++;
+      } else if (ch === '"') {
+        stack.pop();
+      } else if (ch === '$' && next === '(' && reading !== 'cmd') {
+        if (reading === 'posix' && text[index + 2] === '(') {
+          open('arithmetic', ')', index, 2);
+          index += 2;
+        } else {
+          open('command', ')', index);
+          index++;
+        }
+      } else if (ch === '`' && reading === 'posix') {
+        open('backtick', '`', index, 0);
+      }
+      continue;
     }
+    if (frame?.kind === 'backtick') {
+      if (ch === '\\') {
+        index++;
+      } else if (ch === '`') {
+        const done = close();
+        if (done) record(done, index + 1);
+      }
+      continue;
+    }
+    if (frame?.kind === 'test') {
+      // `[[ … ]]`: its `&&`, `<` and `>` belong to the test; it ends at a `]]` after a blank.
+      if (ch === ']' && next === ']' && /\s/.test(text[index - 1] ?? '')) {
+        const done = close();
+        if (done) record(done, index + 2);
+        index++;
+        continue;
+      }
+      if (ch === '\\') {
+        index++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        stack.push({ kind: 'quote', quote: ch });
+        continue;
+      }
+      if (ch === '$' && next === '(') {
+        open('command', ')', index);
+        index++;
+      }
+      continue;
+    }
+    if (frame?.kind === 'arithmetic') {
+      if (ch === '(' || ch === '[') frame.depth++;
+      else if ((ch === ')' || ch === ']') && --frame.depth === 0) {
+        const done = close();
+        if (done) record(done, index + 1);
+      }
+      continue;
+    }
+    if (ch === escape) {
+      index++;
+      continue;
+    }
+    if (reading === 'posix' && ch === '$' && next === "'") {
+      stack.push({ kind: 'quote', quote: "$'" });
+      index++;
+      continue;
+    }
+    if (ch === '"' || (ch === "'" && reading !== 'cmd')) {
+      stack.push({ kind: 'quote', quote: ch });
+      continue;
+    }
+    if (reading === 'cmd') {
+      // cmd groups commands in parentheses (`if exist x (copy a b)`).
+      if (ch === '(') {
+        open('command', ')', index);
+      } else if (frame && ch === frame.close) {
+        const done = close();
+        if (done) record(done, index + 1);
+      } else if (stack.length === 0) {
+        bare[index] = true;
+      }
+      continue;
+    }
+    if (reading === 'posix' && ch === '`') {
+      open('backtick', '`', index, 0);
+      continue;
+    }
+    if (ch === '$' && next === '{') {
+      // `${name}` / `${env:APPDATA}`: a variable, read as a word.
+      const end = text.indexOf('}', index + 2);
+      if (end > 0) {
+        index = end;
+        continue;
+      }
+    }
+    const before = text[index - 1] ?? '';
+    if (reading === 'posix') {
+      if ((ch === '$' && next === '(' && text[index + 2] === '(') || (ch === '(' && next === '(' && !/[$<>=]/.test(before))) {
+        open('arithmetic', ')', index, 2);
+        index += ch === '$' ? 2 : 1;
+        continue;
+      }
+      if (ch === '$' && next === '[') {
+        open('arithmetic', ']', index, 1);
+        index++;
+        continue;
+      }
+      if (ch === '[' && next === '[' && /\s/.test(text[index + 2] ?? '') && /(?:^|[\s;&|(!])$/.test(text.slice(0, index))) {
+        open('test', ']]', index);
+        index++;
+        continue;
+      }
+      if (ch === '(') {
+        // `$(`, `<(`, `>(` and a word-starting `=(` run a command; a `(` glued to
+        // a word is part of it (glob qualifier, array, `f()`); a lone `(` is a subshell.
+        const substitution = /[$<>]/.test(before) || (before === '=' && /(?:^|[\s;&|(])$/.test(text.slice(0, index - 1)));
+        const glued = !substitution && before !== '' && !/[\s;&|(){}]/.test(before);
+        open(glued ? 'word' : 'command', ')', substitution ? index - 1 : index);
+        continue;
+      }
+      if (ch === '{' && /\s/.test(next ?? '')) {
+        open('command', '}', index);
+        continue;
+      }
+      if (frame && ch === frame.close && (ch === ')' || /[\s;&]/.test(before))) {
+        const done = close();
+        if (done) record(done, index + 1);
+        continue;
+      }
+    } else {
+      if (ch === '(') {
+        open('command', ')', /[$@]/.test(before) ? index - 1 : index);
+        continue;
+      }
+      if (ch === '{') {
+        if (before === '@') open('hashtable', '}', index - 1);
+        else open('command', '}', index);
+        continue;
+      }
+      if (frame && ch === frame.close) {
+        const done = close();
+        if (done) record(done, index + 1);
+        continue;
+      }
+    }
+    if (stack.length === 0) bare[index] = true;
   }
-  return bare;
+  // The `$`, `@`, `<`, `>` or `=` in front of a nested part belongs to it.
+  for (const { start, end } of spans) bare.fill(false, start, end);
+  return { bare, spans };
+}
+
+/** For each character of `text`, whether the shell takes it as an operator (`scanText`). */
+function bareCharacters(text: string, reading: ShellReading): boolean[] {
+  return scanText(text, reading).bare;
 }
 
 /** `text` cut where `cut` says, at operator characters only; `cut` returns the cut's length or 0. */
@@ -1733,19 +2854,36 @@ function shellWords(text: string, reading: ShellReading): string[] {
   return cutAtBare(text, reading, (index) => (/\s/.test(text[index]) ? 1 : 0));
 }
 
-/** The bodies of the outermost nested commands: `$(…)`, `(…)`, `{ …; }`, script blocks, and POSIX backticks. */
+/**
+ * The commands nested in a text, outermost first: the bodies of its command
+ * parts, and of the commands inside its word parts and hashtables
+ * (`a=($(cmd))`, `@{ e = { … } }`). Arithmetic runs no command.
+ */
 function nestedCommands(text: string, reading: ShellReading): string[] {
-  return nestedSpans(text, reading).map(({ start, end }) => {
+  const result: string[] = [];
+  for (const { start, end, kind } of nestedSpans(text, reading)) {
     const body = text.slice(start, end);
-    return body.replace(/^[$@<>]?[({`]/, '').replace(/[)}`]$/, '');
-  });
+    if (kind === 'command') {
+      result.push(body.replace(/^(?:[$@<>=]?[({]|`)/, '').replace(/[)}`]$/, ''));
+    } else if (kind === 'word' || kind === 'hashtable') {
+      // A glob qualifier, an array, `[[ … ]]` or a hashtable: the commands inside it.
+      const inner = body.replace(/^(?:@?[({]|\[\[)/, '').replace(/(?:[)}]|\]\])$/, '');
+      if (inner !== body) result.push(...nestedCommands(inner, reading));
+    }
+  }
+  return result;
 }
 
-/** `text` with each outermost nested command replaced by `marker`. */
+function nestedSpans(text: string, reading: ShellReading): Span[] {
+  return scanText(text, reading).spans;
+}
+
+/** `text` with each outermost command and arithmetic part replaced by `marker`; word parts and hashtables stay. */
 function withoutNested(text: string, reading: ShellReading, marker: string): string {
   let result = '';
   let last = 0;
-  for (const { start, end } of nestedSpans(text, reading)) {
+  for (const { start, end, kind } of nestedSpans(text, reading)) {
+    if (kind === 'word' || kind === 'hashtable') continue;
     result += `${text.slice(last, start)}${marker}`;
     last = end;
   }
@@ -1753,90 +2891,16 @@ function withoutNested(text: string, reading: ShellReading, marker: string): str
 }
 
 /**
- * Where the outermost nested commands start (their `$`, `@`, `<`, `>` included)
- * and end. POSIX: `(…)`, `$(…)`, `<(…)`, backticks, and a `{` group only when
- * a blank follows it (`{a,b}` and `{}` are words); `${…}` is a variable in both
- * shells. PowerShell: `(…)`, `$(…)`, `@(…)` and every `{…}` script block.
- */
-function nestedSpans(text: string, reading: ShellReading): Array<{ start: number; end: number }> {
-  const spans: Array<{ start: number; end: number }> = [];
-  const escape = ESCAPE_CHARACTER[reading];
-  let quote: string | null = null;
-  /** What each open nesting level closes with. */
-  const stack: string[] = [];
-  let start = -1;
-  let backtickStart = -1;
-  const open = (index: number, closer: string, from: number) => {
-    if (stack.length === 0) start = from;
-    stack.push(closer);
-    return index;
-  };
-  for (let index = 0; index < text.length; index++) {
-    const ch = text[index];
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      continue;
-    }
-    if (ch === escape && (quote === null || reading !== 'cmd')) {
-      index++;
-      continue;
-    }
-    if (reading === 'posix' && ch === '`' && stack.length === 0) {
-      if (backtickStart < 0) {
-        backtickStart = index;
-      } else {
-        spans.push({ start: backtickStart, end: index + 1 });
-        backtickStart = -1;
-      }
-      continue;
-    }
-    if (backtickStart >= 0) continue;
-    if (ch === '$' && text[index + 1] === '{' && reading !== 'cmd') {
-      // `${name}` / `${env:APPDATA}`: a variable, read as a word.
-      const close = text.indexOf('}', index + 2);
-      if (close > 0) {
-        index = close;
-        continue;
-      }
-    }
-    if (quote === '"') {
-      // `"$(…)"` runs a command in both shells.
-      if (ch === '"' && stack.length === 0) quote = null;
-      else if (ch === '$' && text[index + 1] === '(' && stack.length === 0) index = open(index + 1, ')', index);
-      else if (stack.length > 0 && ch === '(') stack.push(')');
-      else if (stack.length > 0 && ch === ')' && stack[stack.length - 1] === ')') {
-        stack.pop();
-        if (stack.length === 0) spans.push({ start, end: index + 1 });
-      }
-      continue;
-    }
-    if (ch === '"' || (ch === "'" && reading !== 'cmd')) {
-      if (stack.length === 0) quote = ch;
-      continue;
-    }
-    const prefix = index > 0 && /[$@<>]/.test(text[index - 1]) && !(reading === 'posix' && text[index - 1] === '>' && text[index - 2] === '>') ? index - 1 : index;
-    if (ch === '(') {
-      open(index, ')', prefix);
-    } else if (ch === '{' && reading !== 'cmd' && (reading === 'powershell' || /\s/.test(text[index + 1] ?? ''))) {
-      open(index, '}', prefix);
-    } else if (stack.length > 0 && ch === stack[stack.length - 1]
-      && (ch === ')' || reading === 'powershell' || /[\s;&]/.test(text[index - 1] ?? ''))) {
-      stack.pop();
-      if (stack.length === 0) spans.push({ start, end: index + 1 });
-    }
-  }
-  return spans;
-}
-
-/**
  * Takes the redirections out of a stage: the files they write as written
- * (null devices left out), the heredoc and here-string bodies it reads, and
- * the rest.
+ * (null devices left out), the heredoc and here-string bodies it reads (and
+ * those of them the shell expands, whose `$(…)` runs), and the rest. zsh's
+ * `>!`, `>>!`, `>>|`, `&>!` and `&>>!` write their file as `>` and `>>` do.
  */
-function takeRedirections(stage: string, reading: ShellReading, bodies: string[]): { command: string; redirected: string[]; inputs: string[] } {
+function takeRedirections(stage: string, reading: ShellReading, bodies: string[]): { command: string; redirected: string[]; inputs: string[]; expanded: string[] } {
   const bare = bareCharacters(stage, reading);
   const redirected: string[] = [];
   const inputs: string[] = [];
+  const expanded: string[] = [];
   let command = '';
   for (let index = 0; index < stage.length; index++) {
     const ch = stage[index];
@@ -1851,8 +2915,9 @@ function takeRedirections(stage: string, reading: ShellReading, bodies: string[]
     if (ch === '<') {
       while (stage[next] === '<') next++;
       hereString = next - index === 3;
-    } else if (stage[next] === '>' || stage[next] === '|') {
-      next++;
+    } else {
+      if (stage[next] === '>') next++;
+      if (stage[next] === '|' || (reading === 'posix' && stage[next] === '!')) next++;
     }
     if (stage[next] === '&') {
       // `>&2`, `2>&1`, `<&-`: a descriptor, not a file. `>& file` sends both streams to the file.
@@ -1869,33 +2934,73 @@ function takeRedirections(stage: string, reading: ShellReading, bodies: string[]
     while (end < stage.length && !(bare[end] && /[\s|&;<>]/.test(stage[end]))) end++;
     const target = stage.slice(next, end);
     const value = shellValue(target, reading);
-    const heredoc = /^__ABU_HEREDOC_(\d+)__$/.exec(value);
-    if (ch === '<' && heredoc) inputs.push(bodies[Number(heredoc[1])] ?? '');
-    else if (ch === '<' && hereString) inputs.push(value);
-    else if (ch === '>' && value && !/^(?:\/dev\/(?:null|stdout|stderr|tty|fd\/\d+)|nul:?|\$null)$/i.test(value)) redirected.push(target);
+    const heredoc = /^__ABU_HEREDOC(X?)_(\d+)__$/.exec(value);
+    if (ch === '<' && heredoc) {
+      const body = bodies[Number(heredoc[2])] ?? '';
+      inputs.push(body);
+      if (heredoc[1]) expanded.push(body);
+    } else if (ch === '<' && hereString) {
+      inputs.push(value);
+    } else if (ch === '>' && value && !/^(?:\/dev\/(?:null|stdout|stderr|tty|fd\/\d+)|nul:?|\$null)$/i.test(value)) {
+      redirected.push(target);
+    }
     command += ' ';
     index = end - 1;
   }
-  return { command: command.trim(), redirected, inputs };
+  return { command: command.trim(), redirected, inputs, expanded };
 }
 
-/** A word or text as the shell passes it on: quotes taken away, escapes applied, nothing expanded. */
+/** The character a `$'…'` escape stands for, and how many characters of `text` from `at` (the backslash) it takes. */
+function ansiEscape(text: string, at: number): [string, number] {
+  const rest = text.slice(at + 1);
+  const simple: Record<string, string> = { a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '\\': '\\', "'": "'", '"': '"', '?': '?' };
+  if (rest[0] !== undefined && simple[rest[0]] !== undefined) return [simple[rest[0]], 2];
+  const coded = /^(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|([0-7]{1,3}))/.exec(rest);
+  if (coded) {
+    const point = coded[4] !== undefined ? parseInt(coded[4], 8) : parseInt(coded[1] ?? coded[2] ?? coded[3], 16);
+    return [String.fromCodePoint(Math.min(point, 0x10ffff)), 1 + coded[0].length];
+  }
+  if (rest[0] === 'c' && rest[1] !== undefined) return [String.fromCharCode(rest.charCodeAt(1) & 0x1f), 3];
+  return ['\\', 1];
+}
+
+/**
+ * A word or text as the shell passes it on: quotes taken away, escapes
+ * applied (zsh / bash `$'…'` decoded, a backslash before a line break dropped
+ * with it), nothing expanded.
+ */
 function shellValue(text: string, reading: ShellReading): string {
   const escape = ESCAPE_CHARACTER[reading];
   let value = '';
   let quote: string | null = null;
   for (let index = 0; index < text.length; index++) {
     const ch = text[index];
+    const next = text[index + 1];
     if (quote === "'") {
-      if (ch === "'" && reading === 'powershell' && text[index + 1] === "'") value += text[++index];
+      if (ch === "'" && reading === 'powershell' && next === "'") value += text[++index];
       else if (ch === "'") quote = null;
       else value += ch;
-    } else if (ch === escape && (quote === null || reading === 'powershell' || (reading === 'posix' && /[$`"\\\n]/.test(text[index + 1] ?? ''))) && index + 1 < text.length) {
+    } else if (quote === "$'") {
+      if (ch === "'") {
+        quote = null;
+      } else if (ch === '\\') {
+        const [decoded, used] = ansiEscape(text, index);
+        value += decoded;
+        index += used - 1;
+      } else {
+        value += ch;
+      }
+    } else if (reading === 'posix' && ch === '\\' && next === '\n') {
+      index++;
+    } else if (ch === escape && (quote === null || reading === 'powershell' || (reading === 'posix' && /[$`"\\]/.test(next ?? ''))) && index + 1 < text.length) {
       value += text[++index];
     } else if (quote === '"') {
-      if (ch === '"' && reading === 'powershell' && text[index + 1] === '"') value += text[++index];
+      if (ch === '"' && reading === 'powershell' && next === '"') value += text[++index];
       else if (ch === '"') quote = null;
       else value += ch;
+    } else if (reading === 'posix' && ch === '$' && next === "'") {
+      quote = "$'";
+      index++;
     } else if (ch === '"' || (ch === "'" && reading !== 'cmd')) {
       quote = ch;
     } else {

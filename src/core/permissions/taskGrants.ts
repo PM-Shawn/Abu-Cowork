@@ -3,11 +3,14 @@
  *
  * Some asks are about a kind of action the user decides for the task in front
  * of them, not for each step: acting on a government site (the first click or
- * fill of a task asks; the rest of that task does not), or a connector tool that
- * sends messages (approved once, it sends the rest of the task's messages). A
- * grant here is keyed by the conversation, so it never reaches another task,
- * and lasts `TASK_GRANT_TTL_MS`, the same half hour the browser, plugin and
- * Computer Use task grants last. Kept in memory: a restart ends every task.
+ * fill of a task asks; the rest of that task does not), or a connector tool
+ * sending to or changing one target (approved once for that tool and that
+ * recipient, channel, file or record, the rest of the task's calls on the same
+ * target do not ask; another target asks again, and a call whose target cannot
+ * be told asks every time). A grant here is keyed by the conversation, so it
+ * never reaches another task, and lasts `TASK_GRANT_TTL_MS`, the same half hour
+ * the browser, plugin and Computer Use task grants last. Kept in memory: a
+ * restart ends every task.
  *
  * Team runs never mint one (the caller checks): a team member's approval is
  * scoped to that one retried step by `teamConfirmations.ts`.
@@ -25,7 +28,7 @@ function grantKey(kind: TaskGrantKind, conversationId: string, subject: string):
   return JSON.stringify([kind, conversationId, subject]);
 }
 
-/** Whether this task already approved `subject` (a site origin, a tool name). */
+/** Whether this task already approved `subject` (a site origin; a connector tool together with its target). */
 export function hasTaskGrant(
   kind: TaskGrantKind,
   conversationId: string | undefined,

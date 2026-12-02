@@ -83,7 +83,7 @@ describe('office skill scripts', () => {
   });
 
   const anyPython = findAnyPython();
-  it.skipIf(present.length === 0 || (!anyPython && !process.env.CI))('passes test_office_env.py: where the font scan looks on macOS, and its cache', () => {
+  it.skipIf(present.length === 0 || (!anyPython && !process.env.CI))('passes test_office_env.py: where the font scan looks on macOS, its cache, and the chart font', () => {
     expect(anyPython, 'no Python 3 on this machine: CI must run this test').not.toBeNull();
     const result = spawnSync(anyPython as string, [path.join(pythonTests, 'test_office_env.py')], { encoding: 'utf8', timeout: 60_000 });
     const output = `${result.stdout}${result.stderr}`;

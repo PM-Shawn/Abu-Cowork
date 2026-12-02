@@ -145,11 +145,51 @@ function splitCommandSegments(command: string): string[] {
 /**
  * .NET methods that only read or compute: the `Get…`, `Read…`, `To…`, `Is…`
  * and `Has…` families, string and path methods, `Exists`, date arithmetic
- * (`AddDays`, …), `ExpandEnvironmentVariables`, `ChangeExtension`. `OpenSubKey`
- * with one argument opens a registry key for reading (a second argument
- * `$true` opens it for writing).
+ * (`AddDays`, …), `ExpandEnvironmentVariables`, `ChangeExtension`, and
+ * `CreateShortcut`, which only loads a shortcut until `.Save()` writes it.
+ * `OpenSubKey` with one argument opens a registry key for reading (a second
+ * argument `$true` opens it for writing). `Replace` is not here: it is a read
+ * on a string and a write on a file (`[IO.File]::Replace`, `FileInfo.Replace`),
+ * see `replacesText`.
  */
-const READING_METHODS = /^(?:(?:Get|Read|To|Is|Has)\w*|Contains|StartsWith|EndsWith|Equals|CompareTo|Combine|Join|Split|Replace|Trim(?:Start|End)?|Substring|(?:Last)?IndexOf(?:Any)?|Pad(?:Left|Right)|Format|(?:Try)?Parse(?:Exact)?|Where|ForEach|Normalize|Match(?:es)?|Exists|ExpandEnvironmentVariables|ChangeExtension|OpenRead|Add(?:Ticks|Milliseconds|Seconds|Minutes|Hours|Days|Months|Years))$/i;
+const READING_METHODS = /^(?:(?:Get|Read|To|Is|Has)\w*|Contains|StartsWith|EndsWith|Equals|CompareTo|Combine|Join|Split|Trim(?:Start|End)?|Substring|(?:Last)?IndexOf(?:Any)?|Pad(?:Left|Right)|Format|(?:Try)?Parse(?:Exact)?|Where|ForEach|Normalize|Match(?:es)?|Exists|ExpandEnvironmentVariables|ChangeExtension|OpenRead|CreateShortcut|Add(?:Ticks|Milliseconds|Seconds|Minutes|Hours|Days|Months|Years))$/i;
+
+/** Members that hold or return a string, so a `.Replace(…)` on them replaces text. */
+const STRING_PROPERTIES = /\.(?:Name|FullName|BaseName|Extension|DirectoryName|PSChildName|PSPath|PSParentPath|Path|Line|Value|Filename|ProcessName|Definition|Source)\s*$/i;
+const STRING_METHODS = /^(?:ToString|Trim(?:Start|End)?|To(?:Lower|Upper)(?:Invariant)?|Substring|Replace|Pad(?:Left|Right)|Normalize|Format|Join|Combine|Get(?:FileName(?:WithoutExtension)?|Extension|DirectoryName|FullPath|TempPath|FolderPath|EnvironmentVariable)|ChangeExtension|ReadAllText|ExpandEnvironmentVariables)$/i;
+/** Commands whose output is text: a `( … )` of one of them is a string (or strings). */
+const STRING_COMMANDS = /^(?:Get-Content|gc|cat|type|Join-Path|Split-Path|Convert-Path)\b/i;
+
+/**
+ * Whether the `Replace` call that follows `before` replaces text: a static
+ * `[regex]::Replace`, or an instance call on a string (a quoted literal,
+ * `$env:X`, `$HOME`, `$PROFILE`, a member that holds a string such as
+ * `$_.Name` or `.FullName`, a string method's result such as `.Trim()`, or a
+ * `( … )` of literals or of `Get-Content` / `Join-Path` / `Split-Path`). Any
+ * other receiver may be a file (`[IO.File]::Replace`, `(Get-Item x).Replace`,
+ * `$_.Replace` after `Get-ChildItem`). `before` has its quoted text blanked.
+ */
+function replacesText(before: string, separator: string, depth = 0): boolean {
+  const text = before.trimEnd();
+  if (separator === '::') return /\[\s*(?:System\.)?(?:Text\.RegularExpressions\.)?Regex\s*\]\s*$/i.test(text);
+  if (/(?:""|'')$/.test(text) || /\$(?:env:\w+|HOME|PROFILE|PSScriptRoot|PSCommandPath)$/i.test(text) || STRING_PROPERTIES.test(text)) return true;
+  if (!text.endsWith(')') || depth > 8) return false;
+  let open = text.length - 1;
+  for (let level = 0; open >= 0; open--) {
+    if (text[open] === ')') level++;
+    else if (text[open] === '(' && --level === 0) break;
+  }
+  if (open < 0) return false;
+  const head = text.slice(0, open);
+  const call = /(\.|::)\s*([A-Za-z_]\w*)\s*$/.exec(head);
+  if (call) {
+    if (!STRING_METHODS.test(call[2])) return false;
+    // A string method returns a string; `Replace` only when it replaced text itself.
+    return !/^Replace$/i.test(call[2]) || replacesText(head.slice(0, call.index), call[1], depth + 1);
+  }
+  const inner = text.slice(open + 1, -1).trim();
+  return /^(?:(?:""|'')(?:\s*\+\s*(?:""|''))*|\[string\][\s\S]*)$/i.test(inner) || STRING_COMMANDS.test(inner);
+}
 
 /** Whether a .NET method of that name only reads or computes (`READING_METHODS`). */
 export function isReadingMethod(name: string): boolean {
@@ -159,14 +199,20 @@ export function isReadingMethod(name: string): boolean {
 /**
  * Whether PowerShell text calls a .NET method that may change something
  * (`$k.SetValue(…)`, `[IO.File]::WriteAllText(…)`, `$s.Save()`): any method
- * outside `READING_METHODS`, and `OpenSubKey` with more than one argument.
- * Quoted text is not code. The one rule for a method call, read by
- * `isReadOnlyCommand` and by the autostart rule (`autostartCommand.ts`).
+ * outside `READING_METHODS`, `OpenSubKey` with more than one argument, and
+ * `Replace` on anything but text (`replacesText`). Quoted text is not code.
+ * The one rule for a method call, read by `isReadOnlyCommand` and by the
+ * autostart rule (`autostartCommand.ts`).
  */
 export function callsPowerShellMethodThatMayWrite(command: string): boolean {
   const text = command.replace(/'[^']*'|"(?:[^"`]|`.)*"/g, '""');
-  for (const match of text.matchAll(/(?:\.|::)([A-Za-z_]\w*)\s*\(/g)) {
-    const name = match[1];
+  for (const match of text.matchAll(/(\.|::)([A-Za-z_]\w*)\s*\(/g)) {
+    const name = match[2];
+    if (/^Replace$/i.test(name)) {
+      // The receiver is read from the text right before the call (a longer one is not read: it may be a file).
+      if (replacesText(text.slice(Math.max(0, match.index - 4096), match.index), match[1])) continue;
+      return true;
+    }
     if (READING_METHODS.test(name)) continue;
     if (/^OpenSubKey$/i.test(name)) {
       // One argument: no comma at the top level of the call.
@@ -185,6 +231,9 @@ export function callsPowerShellMethodThatMayWrite(command: string): boolean {
   return false;
 }
 
+/** Script blocks and subexpressions nested deeper than this make a command not read-only (`powerShellCodeReadOnly`). */
+const MAX_CODE_DEPTH = 16;
+
 /** Cmdlets that only compute a path; they are read-only inside a subexpression, as a whole command they are not on the list. */
 const PATH_CMDLETS = /^(?:Join|Split|Resolve|Convert)-Path\b/i;
 
@@ -198,7 +247,9 @@ const PATH_CMDLETS = /^(?:Join|Split|Resolve|Convert)-Path\b/i;
  * `(Get-Date).AddDays(-30)`, `(Join-Path $env:USERPROFILE x)` and
  * `(Get-ChildItem)` are, `{ Stop-Computer }` is not.
  */
-function powerShellCodeReadOnly(command: string): boolean {
+function powerShellCodeReadOnly(command: string, nesting: number): boolean {
+  // Blocks nested past this are not read, so the command does not count as read-only.
+  if (nesting > MAX_CODE_DEPTH) return false;
   const text = command.replace(/'[^']*'|"(?:[^"`]|`.)*"/g, '""');
   if (callsPowerShellMethodThatMayWrite(text)) return false;
   let depth = 0;
@@ -215,8 +266,8 @@ function powerShellCodeReadOnly(command: string): boolean {
         const first = statement.trim();
         // An expression (`$_.Name -gt 1`, `'text'`, `42`) runs no command of its own.
         if (first === '' || /^[$'"\d([@!-]/.test(first)) {
-          if (!powerShellCodeReadOnly(first)) return false;
-        } else if (!isReadOnlyCommand(first) && !(PATH_CMDLETS.test(first) && powerShellCodeReadOnly(first))) {
+          if (!powerShellCodeReadOnly(first, nesting + 1)) return false;
+        } else if (!readOnlyAt(first, nesting + 1) && !(PATH_CMDLETS.test(first) && powerShellCodeReadOnly(first, nesting + 1))) {
           return false;
         }
       }
@@ -233,11 +284,16 @@ function powerShellCodeReadOnly(command: string): boolean {
  * and no write indicators are present.
  */
 export function isReadOnlyCommand(command: string): boolean {
+  return readOnlyAt(command, 0);
+}
+
+/** `isReadOnlyCommand` for a command found `depth` blocks deep in another. */
+function readOnlyAt(command: string, depth: number): boolean {
   if (!command || !command.trim()) return true; // empty command is "safe"
 
   const trimmed = command.trim();
 
-  if (isWindows() && !powerShellCodeReadOnly(trimmed)) return false;
+  if (isWindows() && !powerShellCodeReadOnly(trimmed, depth)) return false;
 
   // Quick check: if the entire command has write indicators, bail immediately
   for (const indicator of WRITE_INDICATORS) {

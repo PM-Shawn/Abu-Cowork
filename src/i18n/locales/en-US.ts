@@ -274,7 +274,7 @@ const enUS: TranslationDict = {
     inputPlaceholderBusy: 'Abu is working...',
     inputPlaceholderWithSkill: 'Enter parameters...',
     inputPlaceholderWithAgent: 'Enter task description...',
-    inputPlaceholderMidTask: 'Add instructions (Abu reads next turn)...',
+    inputPlaceholderMidTask: 'Add instructions (Abu reads it at the next step)...',
     sendTooltipEnterSends: 'Send (Enter) · New line (Shift + Enter)',
     sendTooltipModifierSends: 'Send ({modifier} + Enter) · New line (Enter)',
     start: 'Start',
@@ -1516,6 +1516,13 @@ const enUS: TranslationDict = {
     effortLow: 'Low',
     effortMedium: 'Medium',
     effortHigh: 'High',
+    capThinkingEffort: 'Thinking effort',
+    capThinkingEffortHint: "Default keeps Abu's built-in setting for this model. Only the levels this model takes on this endpoint are listed.",
+    thinkingEffortDefault: 'Default',
+    thinkingEffortDefaultIs: ' ({effort})',
+    thinkingEffortOff: 'Off',
+    thinkingEffortOn: 'On',
+    thinkingEffortMax: 'Max',
     capContextLength: 'Context length',
     capContextLengthHint: 'How much context Abu can use at once',
     capContextLengthDetected: 'Model supports {size}',
@@ -3430,10 +3437,19 @@ const enUS: TranslationDict = {
   },
 
   queueStrip: {
-    queuedHint: 'Queued · read next turn',
+    queuedHint: 'Sent as a new turn after the task ends',
     cancel: 'Cancel queued message',
     paused: 'Queue paused because you stopped the response',
     resume: 'Resume queue',
+    steerLabel: 'Joins next step',
+    steerHint: 'The task reads this message after its current step',
+    afterRunLabel: 'After the task',
+    sendAfterRun: 'Send after the task',
+    steerLabelTeam: 'For the lead',
+    steerHintTeam: 'The lead reads this after its current step; while it waits on a member, once the member is done',
+    pausedLabel: 'Paused',
+    pausedHint: 'Sent as a new turn when you resume the queue',
+    pausedWhileRunning: 'Queue paused; you can resume it once the current task ends',
   },
 
   reference: {
@@ -3451,6 +3467,7 @@ const enUS: TranslationDict = {
 
   userQuestion: {
     cardTitle: 'Please choose',
+    repliedInChatLabel: 'You replied in the chat',
     singleSelectHint: 'Single choice',
     multiSelectHint: 'Multiple choices allowed',
     otherOptionLabel: 'Other…',
@@ -4281,6 +4298,7 @@ const enUS: TranslationDict = {
       errNoToolCallId: 'Internal error: toolCallId was not injected; cannot suspend waiting for user answer.',
       cancelled: 'The user did not answer (cancelled or timed out). Please continue based on available information, or ask again more explicitly.',
       answersHeader: 'User answered:',
+      repliedInChat: 'The user did not choose on the card and replied in the chat instead:\n{text}\n\nThis may answer the questions above or be a new instruction; continue as it says.',
     },
     updateSoul: {
       errContentEmpty: 'Error: personality configuration content cannot be empty.',

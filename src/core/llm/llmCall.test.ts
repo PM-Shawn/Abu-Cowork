@@ -3,7 +3,7 @@ import { useSettingsStore } from '../../stores/settingsStore';
 import type { ProviderInstance } from '../../types/provider';
 import { getConversationReader, setConversationReader, type ConversationReader } from '../agent/ports/conversationReader';
 import { resolveEffectiveLlmCreds } from '../enterprise/llm-resolver';
-import { llmCall } from './llmCall';
+import { llmCall, llmCallModelIssue } from './llmCall';
 
 const mockChat = vi.fn();
 
@@ -113,6 +113,25 @@ describe('llmCall', () => {
     expect(mockProbeContextWindow).not.toHaveBeenCalled();
   });
 
+  it('asks a model that thinks by default not to think, and keeps the whole budget for the answer', async () => {
+    useSettingsStore.setState({
+      providers: [{
+        ...provider('ds'), source: 'builtin', baseUrl: 'https://api.deepseek.com',
+        models: [{ id: 'deepseek-flash', label: 'deepseek-flash', declaredCapabilities: { thinkingEffort: 'max' } }],
+      }],
+      activeModel: { providerId: 'ds', modelId: 'deepseek-flash' },
+    });
+
+    await llmCall({ messages: [{ role: 'user', content: 'hi' }], maxTokens: 300 });
+
+    expect(mockChat.mock.calls[0][1]).toMatchObject({
+      maxTokens: 300,
+      enableThinking: false,
+      // The user's own pick for their chats is not rewritten: the adapter reads the off request.
+      declaredCapabilities: { thinkingEffort: 'max' },
+    });
+  });
+
   it('does not mark a cloud provider as a local server', async () => {
     await llmCall({ messages: [{ role: 'user', content: 'hi' }] });
     const options = mockChat.mock.calls[0][1] as { localServer?: boolean; requestedContextLength?: number };
@@ -140,6 +159,22 @@ describe('llmCall', () => {
         expect.stringContaining('[llmCall]'),
         expect.objectContaining({ providerId: 'default', modelId: 'default-model' }),
       );
+      warn.mockRestore();
+    });
+
+    it('llmCallModelIssue gives the same reason without calling or warning, and null for a usable model', () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      useSettingsStore.setState({
+        providers: [{ ...provider('default'), enabled: false }],
+        activeModel: { providerId: 'default', modelId: 'default-model' },
+      });
+      expect(llmCallModelIssue()).toBe('provider-disabled');
+
+      useSettingsStore.setState({ providers: [provider('default')] });
+      expect(llmCallModelIssue()).toBeNull();
+
+      expect(mockChat).not.toHaveBeenCalled();
+      expect(warn).not.toHaveBeenCalled();
       warn.mockRestore();
     });
 

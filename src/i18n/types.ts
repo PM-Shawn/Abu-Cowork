@@ -2021,6 +2021,15 @@ export interface TranslationDict {
     effortLow: string;
     effortMedium: string;
     effortHigh: string;
+    capThinkingEffort: string;
+    capThinkingEffortHint: string;
+    thinkingEffortDefault: string;
+    /** Appended to 「默认」 when the model's default effort is known: 「（{effort}）」. {effort} */
+    thinkingEffortDefaultIs: string;
+    thinkingEffortOff: string;
+    /** The one "on" of a model whose thinking is a plain switch. */
+    thinkingEffortOn: string;
+    thinkingEffortMax: string;
     capContextLength: string;
     capContextLengthHint: string;
     /** Supported context length reported by the service. {size} */
@@ -4250,7 +4259,7 @@ export interface TranslationDict {
 
   // Mid-task queued-message staging strip above the composer
   queueStrip: {
-    /** Tooltip on a staged pill */
+    /** Tooltip of a pill that waits for the end of the task */
     queuedHint: string;
     /** aria-label / tooltip of the cancel button */
     cancel: string;
@@ -4258,6 +4267,24 @@ export interface TranslationDict {
     paused: string;
     /** Resumes the paused FIFO queue. */
     resume: string;
+    /** Pill label: the running task reads this message after its current step. */
+    steerLabel: string;
+    /** Tooltip of that pill. */
+    steerHint: string;
+    /** Pill label: the message becomes its own turn after the task. */
+    afterRunLabel: string;
+    /** Button on a steering pill: wait for the end of the task instead. */
+    sendAfterRun: string;
+    /** Pill label in a team conversation: the lead reads it, not a member. */
+    steerLabelTeam: string;
+    /** Tooltip of that pill. */
+    steerHintTeam: string;
+    /** Pill label while the queue is paused after a Stop. */
+    pausedLabel: string;
+    /** Tooltip of a paused pill. */
+    pausedHint: string;
+    /** Paused-queue line while another task runs. */
+    pausedWhileRunning: string;
   };
 
   reference: {
@@ -4280,6 +4307,8 @@ export interface TranslationDict {
   // ask_user_question — interactive choice card
   userQuestion: {
     cardTitle: string;
+    /** Header of a card the user answered by writing in the chat instead */
+    repliedInChatLabel: string;
     singleSelectHint: string;
     multiSelectHint: string;
     otherOptionLabel: string;
@@ -5395,6 +5424,8 @@ export interface TranslationDict {
       cancelled: string;
       /** Header line for the answers result. */
       answersHeader: string;
+      /** The user wrote in the chat instead of choosing; `{text}` is the message. */
+      repliedInChat: string;
     };
     // update_soul
     updateSoul: {

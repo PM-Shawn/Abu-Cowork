@@ -6,8 +6,8 @@ Copyright OpenAI, Apache License 2.0, see ../LICENSE.txt and ../NOTICE.md).
 Changes: vectorised with numpy (the original loops over pixels in Python),
 auto key-color sampling that ignores transparent border pixels, proper edge
 decontamination, an optional "border only" mode that keeps key-colored areas
-enclosed by the subject, tolerant input modes, and ASCII-only messages that
-are safe on a Windows console.
+enclosed by the subject, tolerant input modes, and output written as UTF-8
+whatever the console code page is (file names in messages stay readable).
 
 Needs only Pillow and numpy. Exit codes: 0 ok, 1 bad input or output problem,
 2 bad command line (argparse), 3 nothing to remove (the background is not the
@@ -527,10 +527,11 @@ def run(argv: list[str] | None = None) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(errors="replace")  # Windows consoles with a legacy code page
-        except (AttributeError, ValueError):
-            pass
+        # UTF-8 whatever the console code page is, as the office skill scripts
+        # write it: a file name in a message (a Chinese one on an English
+        # Windows) would otherwise come out as "?". Abu reads the output as UTF-8.
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     try:
         return run(argv)
     except ChromaError as exc:

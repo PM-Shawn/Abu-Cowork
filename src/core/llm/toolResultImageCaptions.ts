@@ -36,7 +36,7 @@ import type { ToolResultContent } from '../../types';
  *
  * One limit remains. The picture budget (imageBudget.ts) drops the oldest
  * images of an old result when a request holds too many, keeps their label
- * blocks, and adds one fixed note to the result that does not say which. On
+ * blocks, and adds one note to the result that does not say which images it dropped. On
  * the Claude route such a result then has more labels than images: the images
  * that remain are the last ones, so they belong to the last labels.
  *

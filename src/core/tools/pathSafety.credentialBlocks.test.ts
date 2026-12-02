@@ -157,6 +157,44 @@ describe('pathSafety · credential locations are closed to reads', () => {
   });
 });
 
+describe('pathSafety · Docker and the GitHub CLI: the credential files, not the whole folder', () => {
+  beforeEach(() => {
+    vi.mocked(canonicalizeElectronPathForPolicy).mockReset();
+    vi.mocked(canonicalizeElectronPathForPolicy).mockResolvedValue(null);
+    vi.mocked(lstat).mockReset();
+    vi.mocked(lstat).mockResolvedValue({ isSymlink: false } as never);
+    vi.mocked(stat).mockReset();
+    vi.mocked(stat).mockResolvedValue({ size: 0, isDirectory: false } as never);
+    vi.mocked(readFile).mockReset();
+    vi.mocked(readFile).mockResolvedValue(new Uint8Array());
+    authorizeWorkspace(HOME, ['read', 'write']);
+  });
+  afterEach(() => revokeWorkspace(HOME));
+
+  it.each([
+    '.docker/config.json',
+    '.docker/contexts/tls/3f2a9c/docker/key.pem',
+    '.docker/contexts/tls/3f2a9c/docker/ca.pem',
+    '.docker/machine/machines/default/id_rsa.pub',
+    '.docker/.token_seed',
+    '.config/gh/hosts.yml',
+  ])('keeps ~/%s closed to reads', async (relative) => {
+    const result = await checkReadPath(`${HOME}/${relative}`);
+    expect(result.denialKind).toBe('blocked');
+    // Closed as a listed location, not by a rule on the file's name or text.
+    expect(result.reason).toContain('~/.');
+  });
+
+  it.each([
+    '.docker/contexts/meta/3f2a9c/meta.json',
+    '.docker/cli-plugins/docker-compose',
+    '.docker/daemon.json',
+    '.config/gh/config.yml',
+  ])('reads ~/%s', async (relative) => {
+    expect((await checkReadPath(`${HOME}/${relative}`)).allowed).toBe(true);
+  });
+});
+
 describe('pathSafety · files received in WeChat for Mac', () => {
   const CONTAINER = `${HOME}/Library/Containers/com.tencent.xinWeChat`;
   const RECEIVED = `${CONTAINER}/Data/Documents/xwechat_files/wxid_abc123_1f2e/msg/file`;

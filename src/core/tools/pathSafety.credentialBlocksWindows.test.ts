@@ -40,6 +40,13 @@ describe('pathSafety · credential locations on Windows', () => {
   afterEach(() => revokeWorkspace(HOME));
 
   it.each([
+    `${HOME}\\AppData\\Roaming\\GitHub CLI\\config.yml`,
+    `${HOME}\\.docker\\contexts\\meta\\3f2a9c\\meta.json`,
+  ])('reads %s: only the credential files of Docker and the GitHub CLI are closed', async (path) => {
+    expect((await checkReadPath(path)).allowed).toBe(true);
+  });
+
+  it.each([
     `${HOME}\\AppData\\Local\\Google\\Chrome\\User Data\\Profile 1\\Network\\Cookies`,
     `${HOME}\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Login Data`,
     `${HOME}\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\x\\key4.db`,
@@ -54,6 +61,9 @@ describe('pathSafety · credential locations on Windows', () => {
     `${HOME}\\.bash_history`,
     `${HOME}\\.ssh\\id_rsa`,
     `${HOME}\\Documents\\keys\\server.ppk`,
+    `${HOME}\\AppData\\Roaming\\GitHub CLI\\hosts.yml`,
+    `${HOME}\\.docker\\config.json`,
+    `${HOME}\\.docker\\contexts\\tls\\3f2a9c\\docker\\key.pem`,
   ])('refuses %s', async (path) => {
     const result = await checkReadPath(path);
     expect(result.allowed).toBe(false);

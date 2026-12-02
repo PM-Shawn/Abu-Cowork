@@ -389,18 +389,16 @@ describe('the renderer cannot start: what the user\'s folders look like in the a
     'word/media/a.png': png(10, 10),
   });
 
-  // The command host answers a program that cannot start, or that fails on import, with an exit code and stderr.
+  // A renderer that cannot start, or that fails on import, is the read's error; the error names no folder of the user.
   it.each([
-    ['a missing library with a path', { code: 1, stdout: '', stderr: "Traceback (most recent call last):\n  File \"<string>\", line 1\nModuleNotFoundError: No module named 'PIL' (sys.path: /home/lisi/.local/lib/python3.12)" }, 'the bundled Python could not run: the Python library "PIL" is missing'],
-    ['a missing interpreter with a path', { code: -1, stdout: '', stderr: 'spawn /Users/zhang san/.abu/python3 ENOENT' }, 'the bundled Python could not run: Python was not found'],
+    ['a missing library with a path', { code: 1, stdout: '', stderr: "Traceback (most recent call last):\n  File \"<string>\", line 1\nModuleNotFoundError: No module named 'PIL' (sys.path: /home/lisi/.local/lib/python3.12)" }, 'the Python library "PIL" is missing'],
+    ['a missing interpreter with a path', { code: -1, stdout: '', stderr: 'spawn /Users/zhang san/.abu/python3 ENOENT' }, 'Python was not found'],
   ])('%s', async (_label, output, reason) => {
     vi.mocked(invoke).mockReset();
     vi.mocked(fsReadFile).mockResolvedValueOnce(bytes);
     vi.mocked(invoke).mockResolvedValueOnce(output);
-    const outcome = await readOffice('/Users/zhang san/报告.docx', params(), {});
-    const text = outcome.kind === 'done' ? textOf(outcome.result) : '';
-    expect(text).toContain(`The pictures could not be attached (${reason}).`);
-    for (const secret of ['zhang', 'san', '张', 'lisi']) expect(text, secret).not.toContain(secret);
+    const failure = await readOffice('/Users/zhang san/报告.docx', params(), {}).then(() => null, (err: Error) => err);
+    expect(failure?.message).toBe(`The document reader (the bundled Python) did not run to its end: ${reason}`);
   });
 
   it('a failure of the host itself is the read\'s error, not a missing renderer', async () => {

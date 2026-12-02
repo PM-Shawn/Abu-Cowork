@@ -71,8 +71,6 @@ const SOME_PATHS = 10;
 
 export type DocumentReadOutcome =
   | { kind: 'done'; result: string | ToolResultContent[] }
-  /** Python could not run: read_file falls back to text extraction alone. */
-  | { kind: 'fallback'; detail: string }
   | { kind: 'aborted' };
 
 /** Why a page needs a look; empty when its text says everything. */
@@ -263,15 +261,13 @@ function probeFailure(outcome: Exclude<ProbeOutcome<unknown>, { status: 'ok' }>,
   switch (outcome.status) {
     case 'aborted':
       return { kind: 'aborted' };
-    case 'unavailable':
-      return { kind: 'fallback', detail: outcome.detail };
     case 'tooLarge':
-      // read_file's own extractors would hit the same limit: no fallback.
       return { kind: 'done', result: tooLargeError(fileName, outcome.bytes, outcome.limit) };
-    case 'crashed':
+    case 'limit':
+      // The time limit or the output limit stopped the reader: fewer pages are less work and less output.
       return {
         kind: 'done',
-        result: `Error: The PDF reader stopped before finishing (${outcome.detail}). Read fewer pages at a time, e.g. pages="1-10".`,
+        result: `Error: The PDF reader was stopped before it finished (${outcome.detail}). Read fewer pages at a time, e.g. pages="1-10".`,
       };
     case 'failed':
       if (outcome.message === 'password-protected') return { kind: 'done', result: t.pdfPasswordProtected };
@@ -284,8 +280,8 @@ function probeFailure(outcome: Exclude<ProbeOutcome<unknown>, { status: 'ok' }>,
 }
 
 /**
- * Read a PDF with the document probe. `fallback` when Python cannot run, so
- * read_file can still offer the text that other extractors find.
+ * Read a PDF with the document probe. A reader that cannot run or fails is an
+ * error (`runDocumentProbe` throws it); there is no second way of reading a PDF.
  */
 export async function readPdf(
   filePath: string,

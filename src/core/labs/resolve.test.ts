@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { resolveLabsFlag, isLabsFlagOn } from './resolve';
-import { LABS_PET } from './registry';
+import { LABS_APPS, LABS_PET } from './registry';
 import { useSettingsStore } from '@/stores/settingsStore';
 
 // Uses LABS_PET as the sample registered experiment (todos-inbox is held back
@@ -18,6 +18,12 @@ describe('resolveLabsFlag', () => {
 
   it('honors an explicit user opt-out even if it matches the default', () => {
     expect(resolveLabsFlag(LABS_PET, { [LABS_PET]: false })).toBe(false);
+  });
+
+  it('enables Apps by default and honors both saved choices', () => {
+    expect(resolveLabsFlag(LABS_APPS, {})).toBe(true);
+    expect(resolveLabsFlag(LABS_APPS, { [LABS_APPS]: true })).toBe(true);
+    expect(resolveLabsFlag(LABS_APPS, { [LABS_APPS]: false })).toBe(false);
   });
 
   it('resolves unknown/orphan ids to false (graduated/held-back experiment left a stale key)', () => {

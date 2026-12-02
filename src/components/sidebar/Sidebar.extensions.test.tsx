@@ -218,9 +218,10 @@ describe('Sidebar — frame and navigation', () => {
     renderSidebar();
     const names = within(mainNav()).getAllByRole('button').map((button) => button.textContent);
     expect(names).toEqual(['新任务', '专家', '扩展', '自动化', 'ERP', '供应链']);
-    act(() => useSettingsStore.setState({ labs: {} }));
+    act(() => useSettingsStore.setState({ labs: { [LABS_APPS]: false } }));
     expect(within(mainNav()).getAllByRole('button').map((button) => button.textContent)).toEqual(['新任务', '专家', '扩展', '自动化']);
     useAppStore.setState({ addedApps: [], selectedAppId: GENERAL_APP_ID });
+    useSettingsStore.setState({ labs: {} });
   });
 
   it('keeps the entries, their names and their order', () => {

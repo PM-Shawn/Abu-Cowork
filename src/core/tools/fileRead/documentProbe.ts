@@ -601,6 +601,14 @@ const HOST_TIMEOUT_MARK = /\[Command timed out after \d+s and was killed\]\s*$/;
 /** What the command host puts at the end of output it cut at its size limit (commandHost.cjs). */
 const HOST_TRUNCATED_MARK = '[truncated: output too large]';
 
+/**
+ * How the Electron host refuses a command when the bundled interpreter is not on disk
+ * (`requireFile` in electron/runtimeResolver.cjs: "Bundled Python executable is missing: <path>").
+ * It refuses before it starts anything, so a missing interpreter reaches the reader as a
+ * rejection, not as an exit code.
+ */
+const HOST_PYTHON_MISSING = /Bundled Python executable is missing/;
+
 /** The error for a reader that did not do its work: a fault of the installation or of the program, never of the file. */
 function readerError(what: string, cause?: unknown): Error {
   return new Error(`The document reader (the bundled Python) ${what}`, cause === undefined ? undefined : { cause });
@@ -613,6 +621,8 @@ function readerError(what: string, cause?: unknown): Error {
 export function cleanProbeDetail(detail: string): string {
   const library = /No module named '?([\w.]+)'?/.exec(detail)?.[1];
   if (library) return `the Python library "${library.split('.')[0]}" is missing`;
+  // The host's message ends with the install path, which holds the user's name on Windows.
+  if (HOST_PYTHON_MISSING.test(detail)) return 'Python was not found';
   if (/python[\w.]*(?:\.exe)?['"]?:?\s*(?:command not found|No such file or directory)|is not recognized as an internal or external command|spawn\s+.*python[^\s/\\]*\s+ENOENT/i.test(detail)) {
     return 'Python was not found';
   }
@@ -626,7 +636,8 @@ export function cleanProbeDetail(detail: string): string {
  * The outcomes are about the file or about a limit. Everything else is an
  * error and is thrown, because it is a fault of the installation or of the
  * program, not of the file: the command was refused or could not be started
- * (the host's rejection), Python or one of its libraries is missing, the
+ * (the host's rejection, thrown as it is, except that a missing interpreter is
+ * worded like every other reader fault), Python or one of its libraries is missing, the
  * program ended with a non-zero exit code for any reason but the time limit,
  * or it printed something that is none of its answers. read_file reports a
  * thrown error as the read's error (`withDocumentReading`).
@@ -656,6 +667,10 @@ export async function runDocumentProbe<T>(
   } catch (err) {
     // A stopped task is the one rejection with an outcome of its own; any other is thrown.
     if (isTaskCommandAbortedError(err)) return { status: 'aborted' };
+    // A missing interpreter is the same fault whether the host refuses the command or a shell
+    // answers 127: the same error, without the install path.
+    const refusal = err instanceof Error ? err.message : String(err);
+    if (HOST_PYTHON_MISSING.test(refusal)) throw readerError(`did not run to its end: ${cleanProbeDetail(refusal)}`, err);
     throw err;
   }
   if (context?.abortSignal?.aborted) return { status: 'aborted' };

@@ -4055,12 +4055,9 @@ export interface TranslationDict {
 
   // Command Confirmation Dialog
   commandConfirm: {
-    /** Under a headline that is the model's own description of the step */
-    descriptionAiPurpose: string;
-    /** On a dangerous command: the model's sentence as a second, marked line; {purpose} */
+    /** A command's purpose in the model's own words, as a marked line above the command at every
+     *  level; {purpose} */
     purposeLine: string;
-    /** Heading of the disclosure that holds the exact command */
-    technicalDetails: string;
     title: string;
     titleDanger: string;
     titleBlock: string;

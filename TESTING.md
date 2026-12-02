@@ -572,7 +572,7 @@ CI skips them; run them locally before touching `builtin-skills/{docx,xlsx,pptx,
 
 `test_office_env.py` is the exception: it checks where the font scan of `office_env.py` looks (on macOS it
 must never touch `~/Library/Group Containers`, another app's data, which holds the process on a system
-prompt). It imports only the standard library and simulates macOS, so it runs with any Python 3, the
+prompt) and how it treats its cache. It imports only the standard library and simulates macOS, so it runs with any Python 3, the
 system one included, and CI runs it for every skill that carries a copy of `office_env.py`.
 
 ---

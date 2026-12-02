@@ -1,4 +1,4 @@
-"""Tests for office_env.py, the font helper every office skill carries a copy of: where it looks for fonts.
+"""Tests for office_env.py, the font helper every office skill carries a copy of: where it looks for fonts, and its cache.
 
 Run by scripts/officeSkills.test.ts. Needs only the standard library, so it runs with any Python 3
 (the bundled runtime or the system one) and on every machine: the macOS branch of the scan is
@@ -60,8 +60,9 @@ class MacFontScan(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def scan(self, module):
-        """Run the public font lookup as on macOS; returns (font folders, every path handed to the file system)."""
+    def scan(self, module, before=None):
+        """Run the public font lookup as on macOS; returns (font folders, every path handed to the file system).
+        `before(temp folder)` prepares the temp folder the font cache goes to."""
         global _recording
         real_stat, real_lstat = os.stat, os.lstat
 
@@ -76,10 +77,11 @@ class MacFontScan(unittest.TestCase):
         del _touched[:]
         with mock.patch.object(sys, "platform", "darwin"), \
                 mock.patch.dict(os.environ, {"HOME": self.home, "USERPROFILE": self.home}), \
-                mock.patch.object(tempfile, "tempdir", os.path.join(self._tmp.name, "tmp")), \
+                mock.patch.object(tempfile, "tempdir", tempfile.mkdtemp(dir=self._tmp.name)), \
                 mock.patch.object(os, "stat", stat), mock.patch.object(os, "lstat", lstat), \
                 mock.patch.object(module, "_names_in", lambda path: []):   # no font file is parsed: fontTools is not needed
-            os.makedirs(tempfile.tempdir, exist_ok=True)
+            if before:
+                before(tempfile.tempdir)
             _recording = True
             try:
                 dirs = module._font_dirs()
@@ -100,6 +102,25 @@ class MacFontScan(unittest.TestCase):
                 self.assertIn(self.user_fonts, touched)
                 self.assertEqual([d for d in dirs if "Group Containers" in d], [])
                 self.assertEqual([p for p in touched if "Group Containers" in p], [])
+
+    def test_a_damaged_cache_is_rebuilt_and_an_unwritable_temp_folder_is_reported(self):
+        if not COPIES:
+            self.skipTest("no office skill with scripts/office_env.py in this checkout")
+
+        def damaged_cache(tmp):
+            os.makedirs(os.path.join(tmp, "abu-work"))
+            with open(os.path.join(tmp, "abu-work", "office-fonts-cache.json"), "w") as fh:
+                fh.write("{ not json")
+
+        def blocked_cache_folder(tmp):
+            open(os.path.join(tmp, "abu-work"), "w").close()     # a file where the cache folder should be
+
+        for path in COPIES:
+            with self.subTest(copy=os.path.relpath(path, ROOT)):
+                dirs, _ = self.scan(_load(path), before=damaged_cache)
+                self.assertIn(self.user_fonts, dirs)
+                with self.assertRaises(OSError):
+                    self.scan(_load(path), before=blocked_cache_folder)
 
 
 if __name__ == "__main__":

@@ -63,11 +63,13 @@
  * ambient `agentRunContext` AsyncLocalStorage (the loop always runs inside
  * `agentRunContext.run(...)`, per-run — see that module's doc) via
  * `.getStore()` directly (NOT `getCurrentAgentRunContext()`, which THROWS
- * outside a run scope) — this shim must be defensive, not throw: a queue
- * drain/clear reached from outside a live run context (shouldn't happen in
- * practice, since `agentLoop.ts` only calls these from inside the loop,
+ * outside a run scope) — the consumed-notify must be defensive, not throw: a
+ * queue drain/clear reached from outside a live run context (shouldn't happen
+ * in practice, since `agentLoop.ts` only calls these from inside the loop,
  * which only ever executes inside `agentRunContext.run()`) simply skips the
- * notify rather than crashing the drain/clear itself.
+ * notify rather than crashing the drain/clear itself. The steering take is the
+ * exception: it has no work to do without a run, so it throws there (see
+ * `SHIM_THROW_KIND`).
  */
 import {
   enqueueUserInput as realEnqueueUserInput,

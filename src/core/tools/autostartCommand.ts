@@ -18,17 +18,20 @@
  *    `Start-BitsTransfer`, …), also piped from `Get-Item` / `Get-ChildItem`;
  *    a registry value that starts a program (`reg add`, `Set-ItemProperty`,
  *    `New-ItemProperty`, also relative to a `Set-Location HKCU:\…`);
- *    `launchctl load|bootstrap|enable|submit`, a login hook or login item, a
- *    crontab installed, `schtasks /create|/change`, `Register-ScheduledTask`
- *    (any trigger, as for crontab). Run prefixes are unwrapped by base name
- *    (`/usr/bin/env`, `timeout 5`,
+ *    `launchctl load|bootstrap|enable|submit`, a login hook or login item, and
+ *    a scheduled task or crontab whose text shows a sign-in or boot trigger
+ *    (`/sc onlogon|onstart`, `-AtLogOn`, `-AtStartup`, `@reboot`). Run
+ *    prefixes are unwrapped by base name (`/usr/bin/env`, `timeout 5`,
  *    `caffeinate`, `arch`, `noglob`, `command -p`, `launchctl asuser <uid>`,
  *    …), `script` and `su -c` hand their command on, and brace forms are
  *    expanded before arguments are counted (`cp ~/.zshrc{.new,}`).
  * 2. Asked (`warn`) when the line takes an entry away (`rm`, `Remove-Item`,
  *    moving it out, `launchctl unload|bootout`, `crontab -r`, `reg delete`,
- *    `schtasks /delete`), and when it names an autostart place and something
- *    on it may write there that the analysis cannot read: a program it does not model given the place or a
+ *    `schtasks /delete`), when it installs or changes a scheduled task or a
+ *    crontab whose trigger the text does not show to be a sign-in or a boot
+ *    (a daily task, `/xml`, `-Trigger $t`, a crontab file), and when it
+ *    names an autostart place and something on it may write there that the
+ *    analysis cannot read: a program it does not model given the place or a
  *    value only the shell knows (`python3 x.py <place>`, `cpio`, `certutil`,
  *    a prefix it does not unwrap), a target held in a variable or a
  *    substitution, an argument that may become several words (`"$@"`, an
@@ -123,6 +126,10 @@ interface Findings {
   unclear: boolean;
   /** The line names an autostart place. */
   mentions: boolean;
+  /** A scheduled task or a crontab is installed or changed. */
+  schedules: boolean;
+  /** The line builds a trigger that runs at sign-in or at boot (`New-ScheduledTaskTrigger -AtLogOn`). */
+  signInTrigger: boolean;
 }
 
 interface LineContext {
@@ -183,7 +190,7 @@ export function autostartCommand(
   options: AutostartCommandOptions = {},
 ): { level: 'block' | 'warn'; reason: string } | null {
   const reading: ShellReading = isWindows() ? 'powershell' : 'posix';
-  const findings: Findings = { block: false, removes: false, unclear: false, mentions: false };
+  const findings: Findings = { block: false, removes: false, unclear: false, mentions: false, schedules: false, signInTrigger: false };
   const folder: WorkingFolder = options.cwd && isAbsolutePath(options.cwd.replace(/\\/g, '/'))
     ? { kind: 'known', path: canonicalPath(options.cwd.replace(/\\/g, '/')) }
     : { kind: 'start', rel: '' };
@@ -191,8 +198,9 @@ export function autostartCommand(
   if (folder.kind === 'known' && inAutostartPlace(segmentsOf(folder.path))) findings.mentions = true;
   judgeLine(command, { reading, folder, previousFolder: { kind: 'unknown' }, folderStack: [], depth: 0, findings, bodies: [] });
   const t = getI18n().toolResult.commandSafety;
-  if (findings.block) return { level: 'block', reason: t.blockAutostart };
+  if (findings.block || (findings.schedules && findings.signInTrigger)) return { level: 'block', reason: t.blockAutostart };
   if (findings.removes) return { level: 'warn', reason: t.warnRemoveAutostart };
+  if (findings.schedules) return { level: 'warn', reason: t.warnScheduledTask };
   if (findings.unclear && findings.mentions) return { level: 'warn', reason: t.warnAutostartUnclear };
   return null;
 }
@@ -1249,7 +1257,7 @@ function judgeStage(stage: Stage, index: number, stages: Stage[], context: LineC
   if (stage.splits) findings.unclear = true;
 
   if (judgeHandedScript(stage, index, stages, context)) return;
-  if (judgeSignInProgram(stage, context)) return;
+  if (judgeSignInProgram(stage, index, stages, context)) return;
   const args = stage.words.slice(1);
   const vals = values(stage, reading);
   const pipelineBound = index > 0 && !stage.viaXargs;
@@ -1922,12 +1930,19 @@ function inPlaceEditTargets(program: string, words: string[], reading: ShellRead
 }
 
 /**
- * Programs that register a start whatever their target: `launchctl
- * load|bootstrap|enable|submit`, a crontab installed, `schtasks
- * /create|/change` and `Register-ScheduledTask` (any trigger, as for
- * crontab); and the commands that take one away. Returns true when it decided.
+ * Programs that register a start, and the commands that take one away.
+ * Returns true when it decided.
+ *
+ * `launchctl load|bootstrap|enable|submit` starts a job at sign-in whatever
+ * its file. A scheduled task (`schtasks /create|/change`,
+ * `Register-ScheduledTask`, `Set-ScheduledTask`, a crontab installed) is
+ * refused when the text shows a sign-in or boot trigger (`/sc onlogon|onstart`,
+ * `New-ScheduledTaskTrigger -AtLogOn|-AtStartup`, a crontab line starting
+ * `@reboot`), and asked about otherwise: a daily task is not a start at
+ * sign-in, and a trigger the text does not show (`/xml`, `-Trigger $t`, a
+ * crontab file) may be one.
  */
-function judgeSignInProgram(stage: Stage, context: LineContext): boolean {
+function judgeSignInProgram(stage: Stage, index: number, stages: Stage[], context: LineContext): boolean {
   const { reading, findings } = context;
   const vals = values(stage, reading);
   const verb = (vals[1] ?? '').toLowerCase();
@@ -1945,15 +1960,26 @@ function judgeSignInProgram(stage: Stage, context: LineContext): boolean {
         return true;
       }
       // A file, `-` (the input), `-e`, or nothing (the input too) installs a table.
-      findings.block = true;
+      findings.schedules = true;
+      const table = own.length === 0 || (own.length === 1 && own[0] === '-') ? inputText(stage, index, stages, context) : null;
+      if (table !== null && /^\s*@reboot\b/m.test(table)) findings.block = true;
       return true;
     }
-    case 'schtasks':
-      if (vals.some((value) => /^\/(?:create|change)$/i.test(value))) findings.block = true;
+    case 'schtasks': {
+      if (vals.some((value) => /^\/create$/i.test(value))) {
+        findings.schedules = true;
+        const at = vals.findIndex((value) => /^\/sc$/i.test(value));
+        if (at >= 0 && /^(?:onlogon|onstart)$/i.test(vals[at + 1] ?? '')) findings.block = true;
+      }
+      if (vals.some((value) => /^\/change$/i.test(value))) findings.schedules = true;
       if (vals.some((value) => /^\/delete$/i.test(value))) findings.removes = true;
       return true;
+    }
     case 'register-scheduledtask': case 'set-scheduledtask': case 'register-scheduledjob': case 'set-scheduledjob':
-      findings.block = true;
+      findings.schedules = true;
+      return true;
+    case 'new-scheduledtasktrigger': case 'new-jobtrigger':
+      if (vals.slice(1).some((value) => /^-At(?:LogOn|Startup)$/i.test(value))) findings.signInTrigger = true;
       return true;
     case 'unregister-scheduledtask': case 'unregister-scheduledjob':
       findings.removes = true;

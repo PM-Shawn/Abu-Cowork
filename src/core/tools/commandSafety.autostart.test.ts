@@ -84,8 +84,7 @@ describe('commandSafety · start-at-sign-in locations', () => {
       'git -C ~ checkout -- .zshrc',
       // registering a start
       'launchctl load x.plist',
-      'crontab /tmp/cron.txt',
-      "echo '* * * * * /tmp/x' | crontab -",
+      "echo '@reboot /tmp/x' | crontab -",
       'defaults write com.apple.loginwindow LoginHook /tmp/x.sh',
     ])('[macOS] %s', (command) => {
       on('macos');
@@ -112,7 +111,6 @@ describe('commandSafety · start-at-sign-in locations', () => {
       "Add-Content $PROFILE 'Set-Alias ll Get-ChildItem'",
       'Set-Content -Path ($PROFILE) -Value x',
       'schtasks /create /tn x /tr calc /sc onlogon',
-      'schtasks /create /tn x /tr calc /sc daily /st 09:00',
       'Register-ScheduledTask -TaskName x -Trigger (New-ScheduledTaskTrigger -AtLogOn) -Action (New-ScheduledTaskAction -Execute calc)',
     ])('[Windows] %s', (command) => {
       on('windows');
@@ -744,6 +742,46 @@ describe('commandSafety · start-at-sign-in locations', () => {
       on('windows');
       expect(level(`[IO.File]::WriteAllText("${STARTUP}\\x.bat", 'calc')`)).toBe('warn');
       expect(level("[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\\Microsoft\\Windows\\CurrentVersion\\Run', $true).SetValue('x', 'calc')")).toBe('warn');
+    });
+  });
+
+  describe('scheduled tasks and crontabs: refused for a sign-in or boot trigger, asked about otherwise', () => {
+    const scheduled = () => getI18n().toolResult.commandSafety.warnScheduledTask;
+    it.each([
+      ['windows', 'schtasks /create /tn app /tr C:\\tools\\a.exe /sc onlogon'],
+      ['windows', 'schtasks /Create /SC ONSTART /TN app /TR C:\\tools\\a.exe /RU SYSTEM'],
+      ['windows', 'Register-ScheduledTask -TaskName app -Action (New-ScheduledTaskAction -Execute C:\\tools\\a.exe) -Trigger (New-ScheduledTaskTrigger -AtLogOn)'],
+      ['windows', '$t = New-ScheduledTaskTrigger -AtStartup; Register-ScheduledTask -TaskName x -Trigger $t -Action $a'],
+      ['macos', "echo '@reboot ~/bin/x.sh' | crontab -"],
+      ['macos', 'cat <<EOF | crontab -\n@reboot /tmp/x\nEOF'],
+    ] as const)('[%s] refuses %s', (os, command) => {
+      on(os);
+      expect(level(command)).toBe('block');
+    });
+
+    it.each([
+      ['windows', 'schtasks /create /tn backup /tr C:\\tools\\backup.bat /sc daily /st 02:00'],
+      ['windows', 'Register-ScheduledTask -TaskName backup -Action (New-ScheduledTaskAction -Execute C:\\tools\\backup.bat) -Trigger (New-ScheduledTaskTrigger -Daily -At 2am)'],
+      ['windows', 'schtasks.exe /create /xml C:\\tools\\task.xml /tn app'],
+      ['windows', 'Register-ScheduledTask -Xml (Get-Content .\\task.xml | Out-String) -TaskName app'],
+      ['windows', '$t = New-ScheduledTaskTrigger -Daily -At 2am; Register-ScheduledTask -TaskName x -Trigger $t -Action $a'],
+      ['windows', 'schtasks /change /tn app /enable'],
+      ['macos', 'crontab /tmp/cron.txt'],
+      ['macos', "(crontab -l; echo '0 2 * * * ~/bin/backup.sh') | crontab -"],
+      ['macos', "echo '* * * * * /tmp/x' | crontab -"],
+      ['macos', 'crontab -e'],
+    ] as const)('[%s] asks about %s', (os, command) => {
+      on(os);
+      expect(analyzeCommand(command)).toMatchObject({ level: 'warn', reason: scheduled(), readOnly: false });
+    });
+
+    it('reads and runs a task as dev does', () => {
+      on('windows');
+      for (const command of ['schtasks /query /tn app /v', 'schtasks /run /tn app', 'New-ScheduledTaskTrigger -AtLogOn']) {
+        expect(level(command), command).toBe('safe');
+      }
+      on('macos');
+      expect(level("crontab -l | grep -v '^#'")).toBe('safe');
     });
   });
 });

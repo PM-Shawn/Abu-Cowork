@@ -7,24 +7,30 @@
  *    an autostart place or registers a start at sign-in: the target of a
  *    redirection (zsh's `>!` / `>>!` / `>>|` included), of a copy, move,
  *    link, `install`, `tee`, `dd of=`, `touch`, an archive, a download
- *    (`curl -fsSLo`, `wget -qO`, `-P`, `curl -O` into the working folder), a
+ *    (`curl -fsSLo`, `wget -qO`, `-P`, `curl -O` / `wget` under the name in
+ *    its address), a clone (into the folder named after the repository), a
  *    file an in-place editor rewrites (`sed -i`, sed's `w`, `perl -i`, `ed`,
- *    `vim`, `patch`, `plutil` with an editing verb, `PlistBuddy` with a
- *    command other than `Print`, `defaults write` on a file), the file of
- *    `sort -o`, `uniq in out`, `find -fprint`, awk's `print > "file"`, what
- *    `git` writes into its work tree (`-C`, `--work-tree`, `GIT_WORK_TREE`);
- *    the path of the PowerShell writers (`Set-Content`, `Add-Content`,
- *    `Out-File`, `Copy-Item`, `New-Item`, `Expand-Archive`,
- *    `Start-BitsTransfer`, …), also piped from `Get-Item` / `Get-ChildItem`;
+ *    `vim` unless `-R` and no command, `yq -i`, `codesign -s`, `patch`,
+ *    `plutil` with an editing verb, `PlistBuddy` with a command other than
+ *    `Print`, `defaults write` on a file), the file of `sort -o`, `sdiff -o`,
+ *    `uniq in out`, `find -fprint`, awk's `print > "file"`, what `git` writes
+ *    into its work tree (`-C`, `--work-tree`, `GIT_WORK_TREE`); the path of
+ *    the PowerShell writers (`Set-Content`, `Add-Content`, `Out-File`,
+ *    `Copy-Item`, `New-Item`, `Expand-Archive`, `Start-BitsTransfer`, …),
+ *    also piped from `Get-Item` / `Get-ChildItem`, and of the .NET file calls
+ *    (`[IO.File]::WriteAllText|Copy|Move|Replace|…`, `FileInfo.Replace|CopyTo|
+ *    MoveTo` on an item the text names, a `WScript.Shell` shortcut saved);
  *    a registry value that starts a program (`reg add`, `Set-ItemProperty`,
  *    `New-ItemProperty`, also relative to a `Set-Location HKCU:\…`);
  *    `launchctl load|bootstrap|enable|submit`, a login hook or login item, and
  *    a scheduled task or crontab whose text shows a sign-in or boot trigger
- *    (`/sc onlogon|onstart`, `-AtLogOn`, `-AtStartup`, `@reboot`). Run
- *    prefixes are unwrapped by base name (`/usr/bin/env`, `timeout 5`,
- *    `caffeinate`, `arch`, `noglob`, `command -p`, `launchctl asuser <uid>`,
- *    …), `script` and `su -c` hand their command on, and brace forms are
- *    expanded before arguments are counted (`cp ~/.zshrc{.new,}`).
+ *    (`/sc onlogon|onstart`, `-sc onlogon`, `-AtLogOn`, `-AtStartup`,
+ *    `@reboot`). Run prefixes are unwrapped by base name (`/usr/bin/env`,
+ *    `timeout 5`, `caffeinate`, `arch`, `noglob`, `command -p`,
+ *    `launchctl asuser <uid>`, …; `xargs -I` / `-J` put what they read where
+ *    their token is), `script` and `su -c` hand their command on, and brace
+ *    forms are expanded before arguments are counted, in the shell's word
+ *    order (`cp ~/.zshrc{.new,}`, `cp {/tmp/a,~/Library/LaunchAgents/}`).
  * 2. Asked (`warn`) when the line takes an entry away (`rm`, `Remove-Item`,
  *    moving it out, `launchctl unload|bootout`, `crontab -r`, `reg delete`,
  *    `schtasks /delete`), when it installs or changes a scheduled task or a
@@ -38,13 +44,19 @@
  *    array, `$=x`, an unquoted variable, which bash splits, a PowerShell
  *    splat `@p`), shell code built at run time or a script whose text is not
  *    given (`bash <(curl …)`, `osascript file.scpt`), code in another
- *    language that names the place, a PowerShell method that may write, a
- *    link to the place, files of names not given written into a folder that
- *    holds one (`rsync -a dotfiles/ ~/`, `tar x -C ~`).
+ *    language that names the place, a PowerShell method that may write (a
+ *    `.Replace(…)` on anything it cannot tell from a string), a link to the
+ *    place, files of names not given written into a folder that holds one,
+ *    given as a path or relative to a known working folder (`rsync -a
+ *    dotfiles/ ~/`, `tar x -C ~`, `cd ~ && unzip x.zip`, `git pull` in the
+ *    home folder), a line it does not read whole: brace forms that make more
+ *    than `MAX_BRACE_WORDS` words or nest past `MAX_BRACE_DEPTH`, commands
+ *    nested past `MAX_NESTING`, a shell it does not model.
  * 3. Anything else gets no verdict here, and `analyzeCommand` rates the
  *    command exactly as it would without this rule: a line that names no
  *    autostart place, and one whose every program is read and writes nothing
- *    there: a program that writes no file (`cat`, `grep`, `ls`, `Get-*`,
+ *    there: a program that writes no file (`cat`, `grep`, `ls`, `tac`,
+ *    `shellcheck`, `otool`, `codesign -dv`, `vim -R`, `Get-*`,
  *    `Select-Object`, …), a modeled one whose targets all lie elsewhere
  *    (`cp <place> /tmp/`, `| tee /tmp/x`, `tar czf out.tgz <place>`), or text
  *    that only mentions the place (heredoc and here-string bodies fed to a
@@ -72,7 +84,10 @@
  * `powershell -Command` / `-EncodedCommand`, `iex`, `Start-Process`,
  * osascript's `do shell script` hand their script to the reading of that
  * shell, and command substitutions, subshells, groups and script blocks are
- * judged as commands of their own.
+ * judged as commands of their own. When `$SHELL` is another shell (fish,
+ * `pwsh`, `getCommandShell()`), the line is not read as that shell reads it:
+ * it asks whenever it names a place. Expansion and nesting are bounded, so
+ * the work stays linear in the line's length and nothing throws.
  *
  * This reads the command's text. A script file run by an interpreter is not
  * read (its arguments are, tier 2), nor the keys in a file `reg import` reads,
@@ -81,10 +96,15 @@
  * (`STARTM~1`), or a key or path built at run time when the line names no
  * place. On macOS the command sandbox (on by default, in every mode) denies
  * writes to every macOS place of `autostartPlaces.json` whatever its other
- * rules allow.
+ * rules allow, so a change or a removal the user approves (tier 2) fails
+ * there too ("Operation not permitted"); it is done with the sandbox off.
+ * Seatbelt compares resolved paths: a login script that is a link
+ * (`~/.zshrc -> ~/dotfiles/zshrc`) is written at its target, which the
+ * sandbox allows when that target is in a writable folder.
  */
 
 import { getI18n } from '../../i18n';
+import { getCommandShell } from '../../utils/commandShell';
 import { isWindows } from '../../utils/platform';
 import { callsPowerShellMethodThatMayWrite, isReadingMethod } from './readOnlyDetector';
 import {
@@ -130,6 +150,9 @@ interface Findings {
   schedules: boolean;
   /** The line builds a trigger that runs at sign-in or at boot (`New-ScheduledTaskTrigger -AtLogOn`). */
   signInTrigger: boolean;
+  /** A `WScript.Shell` shortcut is made in an autostart place (`CreateShortcut`), and the line saves an object (`.Save()`). */
+  shortcutInPlace: boolean;
+  saves: boolean;
 }
 
 interface LineContext {
@@ -142,6 +165,8 @@ interface LineContext {
   findings: Findings;
   /** Bodies of the heredocs and PowerShell here-strings taken out of the text, by placeholder number. */
   bodies: string[];
+  /** What the line has left to spend; one record for the line and every command nested in it. */
+  budget: { braceWords: number };
 }
 
 /** A pipeline stage. */
@@ -175,8 +200,12 @@ export interface AutostartCommandOptions {
   cwd?: string;
 }
 
+/** Shells whose reading of a line is the one modeled here (`preparePosix`, `scanText`). */
+const MODELED_SHELLS = /^(?:zsh|bash|sh|dash|ksh)$/;
 /** Commands nested deeper than this are not read; the line is unclear. */
 const MAX_NESTING = 8;
+/** Marks the text that lies past `MAX_NESTING` (`nestedCommands`); `judgeLine` takes it for a line it cannot read. */
+const TOO_DEEP = '\u0000too deep';
 
 /** Stands for a part of a path only the shell knows (a variable, a substitution, what `xargs` reads). */
 const COMPUTED = '\u0000';
@@ -190,15 +219,22 @@ export function autostartCommand(
   options: AutostartCommandOptions = {},
 ): { level: 'block' | 'warn'; reason: string } | null {
   const reading: ShellReading = isWindows() ? 'powershell' : 'posix';
-  const findings: Findings = { block: false, removes: false, unclear: false, mentions: false, schedules: false, signInTrigger: false };
+  const findings: Findings = {
+    block: false, removes: false, unclear: false, mentions: false, schedules: false, signInTrigger: false, shortcutInPlace: false, saves: false,
+  };
   const folder: WorkingFolder = options.cwd && isAbsolutePath(options.cwd.replace(/\\/g, '/'))
     ? { kind: 'known', path: canonicalPath(options.cwd.replace(/\\/g, '/')) }
     : { kind: 'start', rel: '' };
   // A command that runs inside an autostart place names it.
   if (folder.kind === 'known' && inAutostartPlace(segmentsOf(folder.path))) findings.mentions = true;
-  judgeLine(command, { reading, folder, previousFolder: { kind: 'unknown' }, folderStack: [], depth: 0, findings, bodies: [] });
+  // The line is read as zsh / bash read it; another shell (fish, PowerShell as `$SHELL`) may read it otherwise.
+  const shell = reading === 'posix' ? getCommandShell() : null;
+  if (shell !== null && !MODELED_SHELLS.test(shell)) findings.unclear = true;
+  judgeLine(command, { reading, folder, previousFolder: { kind: 'unknown' }, folderStack: [], depth: 0, findings, bodies: [], budget: { braceWords: MAX_BRACE_WORDS } });
   const t = getI18n().toolResult.commandSafety;
-  if (findings.block || (findings.schedules && findings.signInTrigger)) return { level: 'block', reason: t.blockAutostart };
+  if (findings.block || (findings.schedules && findings.signInTrigger) || (findings.shortcutInPlace && findings.saves)) {
+    return { level: 'block', reason: t.blockAutostart };
+  }
   if (findings.removes) return { level: 'warn', reason: t.warnRemoveAutostart };
   if (findings.schedules) return { level: 'warn', reason: t.warnScheduledTask };
   if (findings.unclear && findings.mentions) return { level: 'warn', reason: t.warnAutostartUnclear };
@@ -206,8 +242,10 @@ export function autostartCommand(
 }
 
 function judgeLine(text: string, context: LineContext): void {
-  if (context.depth > MAX_NESTING) {
+  if (context.depth > MAX_NESTING || text.startsWith(TOO_DEEP)) {
+    // Not read: the line is unclear, and names a place when its text does.
     context.findings.unclear = true;
+    if (textNamesAutostart(text.startsWith(TOO_DEEP) ? text.slice(TOO_DEEP.length) : text)) context.findings.mentions = true;
     return;
   }
   const source = prepareLine(text, context.reading, context.bodies);
@@ -616,8 +654,9 @@ function literalConcatenation(word: string, reading: ShellReading): string | nul
 /** Whether free text (a heredoc body, code in another language) names an autostart place. */
 function textNamesAutostart(text: string): boolean {
   if (namesRunKey(text) || /Start Menu[\\/]+Programs[\\/]+Startup\b|shell:(?:common\s*)?startup\b|GetFolderPath\([^)]*Startup\b/i.test(text)) return true;
-  // A `:` after a name of two characters or more also ends a path (`~/Library/LaunchAgents:/x`, a `PATH` list).
-  return text.split(/[\s'"`(),;|&<>=]+|(?<=[^:\s]{2}):/).some((token) => {
+  // A `:` after a name of two characters or more also ends a path (`~/Library/LaunchAgents:/x`, a `PATH` list),
+  // and so do the braces of a brace group (`{/tmp/a,~/.zshrc}`), not those of a `${name}`.
+  return text.split(/[\s'"`(),;|&<>=]+|(?<!\$)\{|(?<!\$\{[^{}]*)\}|(?<=[^:\s]{2}):/).some((token) => {
     if (!token) return false;
     const value = canonicalPath(token.replace(/\\/g, '/'));
     return isAbsolutePath(value) && !value.includes(COMPUTED) && inAutostartPlace(segmentsOf(value));
@@ -655,12 +694,17 @@ function writes(word: string, context: LineContext, onSelf?: string[]): void {
   }
 }
 
-/** Files of names the text does not give, written into a folder (an archive unpacked, a folder's contents copied). */
+/**
+ * Files of names the text does not give, written into a folder (an archive
+ * unpacked, a folder's contents copied, a download named after its address,
+ * files of a git work tree). A folder that holds a place is asked about,
+ * given as a path or relative to a known working folder (`cd ~ && unzip x`).
+ */
 function writesInto(word: string, context: LineContext): void {
   for (const value of expanded(word, context)) {
     const { place, segments } = locate(value, context);
     if (place === 'autostart') context.findings.block = true;
-    else if (place === 'maybe' || (place === 'none' && segments && isAbsolutePath(value) && holdsAutostartPlace(segments))) {
+    else if (place === 'maybe' || (place === 'none' && segments && holdsAutostartPlace(segments))) {
       context.findings.unclear = true;
       context.findings.mentions = true;
     } else if (place === 'opaque') context.findings.unclear = true;
@@ -671,7 +715,7 @@ function writesInto(word: string, context: LineContext): void {
 function removes(word: string, context: LineContext): void {
   for (const value of expanded(word, context)) {
     const { place, segments } = locate(value, context);
-    if (place === 'autostart' || place === 'maybe' || (segments && isAbsolutePath(value) && holdsAutostartPlace(segments))) {
+    if (place === 'autostart' || place === 'maybe' || (segments && holdsAutostartPlace(segments))) {
       context.findings.removes = true;
     } else if (place === 'opaque') {
       context.findings.unclear = true;
@@ -705,7 +749,7 @@ function removesKey(word: string, context: LineContext, valueName?: string): voi
 
 /** The values of a word, braces expanded (`~/Library/{LaunchAgents,x}` is two paths). */
 function expanded(word: string, context: LineContext): string[] {
-  const words = context.reading === 'posix' ? expandBraces(word) : [word];
+  const words = context.reading === 'posix' ? expandBraces(word, context) : [word];
   return words.map((alternative) => pathValue(alternative, context.reading));
 }
 
@@ -718,62 +762,150 @@ function sameFile(value: string, source: string, context: LineContext): boolean 
   return resolved !== null && resolved.toLowerCase() === pathValue(source, context.reading).toLowerCase();
 }
 
-/** The words of a brace sequence (`1..3`, `a..e`, `1..9..2`), at most 64; `null` when `inner` is no sequence. */
-function braceSequence(inner: string): string[] | null {
+/**
+ * A brace sequence (`1..3`, `a..e`, `1..9..2`): its first value, step and
+ * number of words, without making them; `null` when `inner` is no sequence.
+ */
+function braceSequence(inner: string): { numeric: boolean; from: number; step: number; count: number } | null {
   const match = /^(-?\d+|[A-Za-z])\.\.(-?\d+|[A-Za-z])(?:\.\.(-?\d+))?$/.exec(inner);
   if (!match || /\d/.test(match[1]) !== /\d/.test(match[2])) return null;
   const numeric = /\d/.test(match[1]);
   const from = numeric ? Number(match[1]) : match[1].charCodeAt(0);
   const to = numeric ? Number(match[2]) : match[2].charCodeAt(0);
-  const step = Math.max(1, Math.abs(Number(match[3] ?? 1))) * (to < from ? -1 : 1);
-  const words: string[] = [];
-  for (let at = from; step > 0 ? at <= to : at >= to; at += step) {
-    words.push(numeric ? String(at) : String.fromCharCode(at));
-    if (words.length === 64) break;
+  const size = Math.max(1, Math.abs(Number(match[3] ?? 1)));
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || !Number.isSafeInteger(size)) return null;
+  return { numeric, from, step: size * (to < from ? -1 : 1), count: Math.floor(Math.abs(to - from) / size) + 1 };
+}
+
+/** A word cut at its brace groups: literal text, a `{a,b}` group of alternatives, a `{1..3}` sequence. */
+type BracePart =
+  | string
+  | { kind: 'alternatives'; alternatives: BracePart[][] }
+  | { kind: 'sequence'; numeric: boolean; from: number; step: number; count: number };
+
+/** Words brace expansion makes on one line, at most; a word that would go past it is not expanded and the line is unclear. */
+const MAX_BRACE_WORDS = 256;
+/** Groups nested deeper than this inside one word are not read; the line is unclear. */
+const MAX_BRACE_DEPTH = 16;
+
+/**
+ * The parts of `word` between `from` and `to`: a bare `{` with its bare `}`
+ * is a group when a bare `,` stands at its own level or its inside is a
+ * sequence; any other `{` and `}` are text, as in bash and zsh. `null` when
+ * groups are nested deeper than `MAX_BRACE_DEPTH`.
+ */
+function braceParts(word: string, from: number, to: number, closes: Map<number, number>, commas: Map<number, number[]>, depth: number): BracePart[] | null {
+  if (depth > MAX_BRACE_DEPTH) return null;
+  const parts: BracePart[] = [];
+  let text = '';
+  for (let index = from; index < to; index++) {
+    const close = closes.get(index);
+    if (close === undefined || close >= to) {
+      text += word[index];
+      continue;
+    }
+    const inner = commas.get(index) ?? [];
+    const sequence = inner.length === 0 ? braceSequence(word.slice(index + 1, close)) : null;
+    if (inner.length === 0 && !sequence) {
+      // `{x}` is text; groups inside it are still groups (`{a{b,c}}` is `{ab} {ac}`).
+      text += word[index];
+      continue;
+    }
+    if (text) parts.push(text);
+    text = '';
+    if (sequence) {
+      parts.push({ kind: 'sequence', ...sequence });
+    } else {
+      const alternatives: BracePart[][] = [];
+      let start = index + 1;
+      for (const comma of [...inner, close]) {
+        const alternative = braceParts(word, start, comma, closes, commas, depth + 1);
+        if (alternative === null) return null;
+        alternatives.push(alternative);
+        start = comma + 1;
+      }
+      parts.push({ kind: 'alternatives', alternatives });
+    }
+    index = close;
+  }
+  if (text) parts.push(text);
+  return parts;
+}
+
+/** How many words `parts` expand to, counted without making them, and at most `limit + 1`. */
+function braceCount(parts: BracePart[], limit: number): number {
+  let count = 1;
+  for (const part of parts) {
+    const options = typeof part === 'string' ? 1
+      : part.kind === 'sequence' ? part.count
+        : part.alternatives.reduce((sum, alternative) => Math.min(limit + 1, sum + braceCount(alternative, limit)), 0);
+    count = Math.min(limit + 1, count * options);
+  }
+  return count;
+}
+
+/** The words `parts` expand to, in the shell's order (the first group changes slowest). */
+function braceWords(parts: BracePart[]): string[] {
+  let words = [''];
+  for (const part of parts) {
+    let options: string[];
+    if (typeof part === 'string') {
+      options = [part];
+    } else if (part.kind === 'sequence') {
+      options = Array.from({ length: part.count }, (_, at) => {
+        const value = part.from + at * part.step;
+        return part.numeric ? String(value) : String.fromCharCode(value);
+      });
+    } else {
+      options = part.alternatives.flatMap((alternative) => braceWords(alternative));
+    }
+    words = words.flatMap((start) => options.map((option) => start + option));
   }
   return words;
 }
 
-/** POSIX brace expansion of the unquoted `{a,b}` and `{1..3}` forms of a word; at most 64 words. */
-function expandBraces(word: string): string[] {
+/**
+ * zsh / bash brace expansion of the unquoted `{a,b}` and `{1..3}` forms of a
+ * word, in the shell's word order, so the last word stays the last
+ * (`cp {/tmp/a,~/Library/LaunchAgents/}` copies into the folder). The words
+ * are counted before any is made: past what the line has left of
+ * `MAX_BRACE_WORDS`, or nested past `MAX_BRACE_DEPTH`, the word stays as it
+ * is and the line is unclear (it asks when it names a place). The work is
+ * linear in the word's length and in the words made.
+ */
+function expandBraces(word: string, context: LineContext): string[] {
+  if (!word.includes('{')) return [word];
   const bare = bareCharacters(word, 'posix');
-  let open = -1;
-  let depth = 0;
-  let comma = false;
+  const closes = new Map<number, number>();
+  const commas = new Map<number, number[]>();
+  const open: number[] = [];
   for (let index = 0; index < word.length; index++) {
     if (!bare[index]) continue;
     const ch = word[index];
-    if (ch === '{' && word[index - 1] !== '$') {
-      if (depth === 0) {
-        open = index;
-        comma = false;
-      }
-      depth++;
-    } else if (ch === ',' && depth === 1) {
-      comma = true;
-    } else if (ch === '}' && depth > 0 && --depth === 0) {
-      const inner = word.slice(open + 1, index);
-      const sequence = comma ? null : braceSequence(inner);
-      if (sequence) return sequence.flatMap((part) => expandBraces(word.slice(0, open) + part + word.slice(index + 1))).slice(0, 64);
-      if (!comma) continue;
-      const parts: string[] = [];
-      let start = 0;
-      let level = 0;
-      for (let at = 0; at < inner.length; at++) {
-        if (inner[at] === '{') level++;
-        else if (inner[at] === '}') level--;
-        else if (inner[at] === ',' && level === 0) {
-          parts.push(inner.slice(start, at));
-          start = at + 1;
-        }
-      }
-      parts.push(inner.slice(start));
-      const before = word.slice(0, open);
-      const after = word.slice(index + 1);
-      return parts.flatMap((part) => expandBraces(before + part + after)).slice(0, 64);
+    if (ch === '{') {
+      open.push(index);
+    } else if (ch === ',' && open.length > 0) {
+      const at = open[open.length - 1];
+      commas.set(at, [...(commas.get(at) ?? []), index]);
+    } else if (ch === '}' && open.length > 0) {
+      closes.set(open.pop() as number, index);
     }
   }
-  return [word];
+  if (closes.size === 0) return [word];
+  const parts = braceParts(word, 0, word.length, closes, commas, 0);
+  if (parts === null) {
+    context.findings.unclear = true;
+    return [word];
+  }
+  if (parts.every((part) => typeof part === 'string')) return [word];
+  const count = braceCount(parts, context.budget.braceWords);
+  if (count > context.budget.braceWords) {
+    context.budget.braceWords = 0;
+    context.findings.unclear = true;
+    return [word];
+  }
+  context.budget.braceWords -= count;
+  return braceWords(parts);
 }
 
 // ─── Statements ─────────────────────────────────────────────────────────────
@@ -908,8 +1040,8 @@ const CMD_COMMANDS: Record<string, string> = {
 };
 
 /** A word with its brace forms expanded, in zsh / bash: `~/.zshrc{.new,}` is two words. */
-function expandWords(words: string[], reading: ShellReading): string[] {
-  return reading === 'posix' ? words.flatMap((word) => expandBraces(word)) : words;
+function expandWords(words: string[], context: LineContext): string[] {
+  return context.reading === 'posix' ? words.flatMap((word) => expandBraces(word, context)) : words;
 }
 
 /**
@@ -954,7 +1086,7 @@ function mayExpandToSeveralWords(word: string, reading: ShellReading): boolean {
 function parseStage(text: string, context: LineContext): Stage {
   const { reading } = context;
   const { command, redirected, inputs, expanded } = takeRedirections(text, reading, context.bodies);
-  const allWords = expandWords(shellWords(command, reading), reading);
+  const allWords = expandWords(shellWords(command, reading), context);
   let words = allWords;
   let index = 0;
   let viaXargs = false;
@@ -984,17 +1116,18 @@ function parseStage(text: string, context: LineContext): Stage {
       const option = shellValue(words[index], reading);
       index++;
       if (option === '--') break;
-      if (base === 'xargs' && /^-I./.test(option)) replace = option.slice(2);
+      // `-I <token>` (and BSD `-J <token>`, macOS's own xargs) puts what xargs reads where the token is.
+      if (base === 'xargs' && /^-[IJ]./.test(option)) replace = option.slice(2);
       if (base === 'xargs' && /^(?:-i|--replace)(?:=(.*))?$/.test(option)) replace = option.replace(/^(?:-i|--replace)=?/, '') || '{}';
       const split = base === 'env' ? /^(?:-S|--split-string=?)([\s\S]*)$/.exec(option) : null;
       if (split) {
         // `env -S 'cp a b'` splits its value into the program and its arguments.
         const value = split[1] || shellValue(words[index] ?? '', reading);
-        words = [...words.slice(0, index), ...expandWords(shellWords(value, reading), reading), ...words.slice(split[1] ? index : index + 1)];
+        words = [...words.slice(0, index), ...expandWords(shellWords(value, reading), context), ...words.slice(split[1] ? index : index + 1)];
         break;
       }
       if (prefix.valued.includes(option)) {
-        if (base === 'xargs' && option === '-I') replace = shellValue(words[index] ?? '', reading);
+        if (base === 'xargs' && (option === '-I' || option === '-J')) replace = shellValue(words[index] ?? '', reading);
         index++;
       }
     }
@@ -1002,7 +1135,7 @@ function parseStage(text: string, context: LineContext): Stage {
   }
   words = words.slice(index);
   if (viaXargs) {
-    // `-I <token>` puts what xargs reads where the token is; without it, after the words.
+    // `-I <token>` / `-J <token>` puts what xargs reads where the token is; without them, after the words.
     words = replace
       ? words.map((word) => (word.includes(replace as string) ? word.split(replace as string).join(FILLED_IN) : word))
       : [...words, FILLED_IN];
@@ -1200,9 +1333,14 @@ const NON_WRITERS_POSIX = new Set([
   'local', 'declare', 'typeset', 'readonly', 'shift', 'return', 'exit', 'break', 'continue', 'wait', 'sleep', 'pbcopy',
   'pbpaste', 'exec', 'alias', 'unalias', 'jobs', 'ulimit', 'umask', 'getconf', 'system_profiler', 'seq', 'yes', 'expr',
   'tput', 'clear', 'nproc', 'command', 'builtin', 'env', 'arch', 'time', 'code',
+  // Printers and inspectors of files: what they read goes to the output only.
+  'tac', 'shellcheck', 'eza', 'exa', 'lsd', 'otool', 'nm', 'look', 'join', 'pr', 'unexpand', 'colordiff', 'getfileinfo',
+  'zcat', 'gzcat', 'bzcat', 'xzcat',
   // A function definition: its body is judged as a nested command.
   'function',
 ]);
+/** POSIX names that are other programs on Windows (`expand.exe` unpacks cabinet files), read only in zsh / bash. */
+const NON_WRITERS_POSIX_ONLY = new Set(['expand']);
 const NON_WRITERS_WINDOWS = new Set([
   'write-output', 'write-host', 'write-verbose', 'write-warning', 'write-error', 'write-debug', 'write-information',
   'write-progress', 'read-host', 'where-object', 'foreach-object', 'sort-object', 'group-object', 'measure-object',
@@ -1219,6 +1357,19 @@ const NON_WRITERS_WINDOWS = new Set([
 ]);
 /** Properties of the items PowerShell lists (files, keys, processes) that `ForEach-Object <name>` reads. */
 const ITEM_PROPERTIES = /^(?:Name|FullName|BaseName|Extension|Length|Mode|Attributes|Directory|DirectoryName|Parent|Root|Exists|LinkType|Target|LastWriteTime|LastWriteTimeUtc|LastAccessTime|CreationTime|CreationTimeUtc|VersionInfo|PSPath|PSParentPath|PSChildName|PSDrive|PSProvider|Property|Value|Count|Id|ProcessName|Path|Status|State|TaskName|TaskPath|Definition|Source|Version)$/i;
+
+/**
+ * vim opened read-only (`vim -R`, `nvim -R`, `view`, `rview`) with no command
+ * of its own: no `-c` / `--cmd` / `+cmd`, no script (`-s`, `-S`, `-u`), no
+ * recorded keys (`-w`, `-W`). With one, its files are read as an editor's
+ * (`inPlaceEditTargets`).
+ */
+function readOnlyEditor(program: string, words: string[]): boolean {
+  if (!/^(?:vim|vi|nvim|view|rview|nview)$/.test(program)) return false;
+  const vals = words.slice(1).map((word) => shellValue(word, 'posix'));
+  if (!/^(?:view|rview|nview)$/.test(program) && !vals.some((value) => /^-[a-zA-Z]*R[a-zA-Z]*$/.test(value))) return false;
+  return !vals.some((value) => /^(?:-[a-zA-Z]*[csSuwW][a-zA-Z]*|--cmd|\+.*)$/.test(value));
+}
 
 /** PowerShell verbs that by convention change nothing: `Get-…`, `Test-…`, `Format-…`, `ConvertTo-…`. */
 const NON_WRITING_VERBS = /^(?:get|test|format|convertto|convertfrom|measure|find|show|wait|search)-/;
@@ -1241,16 +1392,123 @@ function writesNothing(stage: Stage, context: LineContext): boolean {
   if (context.reading === 'posix') {
     // `fd -x <command>` runs a command for every file it finds.
     if (program === 'fd') return !words.slice(1).some((word) => /^(?:-x|-X|--exec(?:-batch)?)$/.test(shellValue(word, 'posix')));
-    return NON_WRITERS_POSIX.has(program);
+    return NON_WRITERS_POSIX.has(program) || NON_WRITERS_POSIX_ONLY.has(program) || readOnlyEditor(program, words);
   }
   return NON_WRITERS_WINDOWS.has(program) || NON_WRITING_VERBS.test(program) || NON_WRITERS_POSIX.has(program);
+}
+
+/** `text` with the inside of each PowerShell quoted string blanked, same length, so positions still match. */
+function blankQuotedText(text: string): string {
+  return text.replace(/'(?:[^']|'')*'|"(?:[^"`]|`.|"")*"/g, (quoted) => `${quoted[0]}${'_'.repeat(quoted.length - 2)}${quoted[quoted.length - 1]}`);
+}
+
+/** The arguments of the call whose `(` is at `open`, as written, split at its top-level commas; `null` when it does not close. */
+function callArguments(text: string, blanked: string, open: number): string[] | null {
+  const args: string[] = [];
+  let depth = 0;
+  let start = open + 1;
+  for (let index = open + 1; index < blanked.length; index++) {
+    const ch = blanked[index];
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth++;
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth-- > 0) continue;
+      if (ch !== ')') return null;
+      const last = text.slice(start, index).trim();
+      return last === '' && args.length === 0 ? [] : [...args, last];
+    } else if (ch === ',' && depth === 0) {
+      args.push(text.slice(start, index).trim());
+      start = index + 1;
+    }
+  }
+  return null;
+}
+
+/** What a .NET file call does with its paths: written, taken away, linked to. Indexes are argument positions; `-1` is the receiver. */
+const FILE_METHODS: Record<string, { writes?: number[]; removes?: number[]; links?: number[] }> = {
+  writealltext: { writes: [0] }, writealllines: { writes: [0] }, writeallbytes: { writes: [0] },
+  appendalltext: { writes: [0] }, appendalllines: { writes: [0] }, create: { writes: [0] }, createtext: { writes: [0] },
+  appendtext: { writes: [0] }, openwrite: { writes: [0] }, encrypt: { writes: [0] }, decrypt: { writes: [0] },
+  copy: { writes: [1] }, move: { writes: [1], removes: [0] }, replace: { writes: [1, 2], removes: [0] },
+  delete: { removes: [0] }, createsymboliclink: { writes: [0], links: [1] },
+};
+const DIRECTORY_METHODS: Record<string, { writes?: number[]; removes?: number[]; links?: number[] }> = {
+  delete: { removes: [0] }, move: { writes: [1], removes: [0] }, createsymboliclink: { writes: [0], links: [1] },
+};
+const FILE_INFO_METHODS: Record<string, { writes?: number[]; removes?: number[]; links?: number[] }> = {
+  replace: { writes: [0, 1], removes: [-1] }, copyto: { writes: [0] }, moveto: { writes: [0], removes: [-1] },
+  delete: { removes: [-1] }, create: { writes: [-1] }, createtext: { writes: [-1] }, appendtext: { writes: [-1] },
+  openwrite: { writes: [-1] }, encrypt: { writes: [-1] }, decrypt: { writes: [-1] }, createassymboliclink: { writes: [-1], links: [0] },
+};
+
+/**
+ * The .NET file calls PowerShell text makes, read like the cmdlets that do
+ * the same: `[IO.File]::WriteAllText|Copy|Move|Replace|…(…)`,
+ * `[IO.Directory]::Delete|Move(…)`, and the `FileInfo` methods (`Replace`,
+ * `CopyTo`, `MoveTo`, `Delete`, …) on an item the text names
+ * (`(Get-Item <path>)`, `(Get-ChildItem <path>)`, `([IO.FileInfo]<path>)`,
+ * `[IO.FileInfo]::new(<path>)`, `(New-Object IO.FileInfo <path>)`). A
+ * `WScript.Shell` shortcut made in an autostart place is a write there once the
+ * line saves an object (`.Save()`). Any other method that may write is
+ * unclear (`callsPowerShellMethodThatMayWrite`).
+ */
+function judgeDotNetCalls(text: string, context: LineContext): void {
+  const blanked = blankQuotedText(text);
+  const apply = (effects: { writes?: number[]; removes?: number[]; links?: number[] }, args: string[], receiver?: string) => {
+    const at = (position: number) => (position < 0 ? receiver : args[position]);
+    const usable = (word: string | undefined): word is string => word !== undefined && word !== '' && !/^\$null$/i.test(word);
+    for (const position of effects.writes ?? []) {
+      const word = at(position);
+      if (usable(word)) writes(word, context);
+    }
+    for (const position of effects.removes ?? []) {
+      const word = at(position);
+      if (usable(word)) removes(word, context);
+    }
+    for (const position of effects.links ?? []) {
+      const word = at(position);
+      if (usable(word)) links(word, context);
+    }
+  };
+  for (const match of blanked.matchAll(/\[\s*(?:System\.)?IO\.(File|Directory)\s*\]\s*::\s*([A-Za-z]\w*)\s*\(/gi)) {
+    const effects = (/^file$/i.test(match[1]) ? FILE_METHODS : DIRECTORY_METHODS)[match[2].toLowerCase()];
+    const args = effects ? callArguments(text, blanked, (match.index ?? 0) + match[0].length - 1) : null;
+    if (effects && args) apply(effects, args);
+  }
+  const receivers = [
+    /\(\s*(Get-Item|gi|Get-ChildItem|gci|ls|dir)\s+(?:-(?:Literal)?Path\s+)?('[^']*'|"[^"]*"|[^\s()'"]+)\s*\)\s*\.\s*([A-Za-z]\w*)\s*\(/gi,
+    /\(\s*\[\s*(?:System\.)?IO\.(FileInfo)\s*\]\s*('[^']*'|"[^"]*"|[^\s()'"]+)\s*\)\s*\.\s*([A-Za-z]\w*)\s*\(/gi,
+    /\[\s*(?:System\.)?IO\.(FileInfo)\s*\]\s*::\s*new\s*\(\s*('[^']*'|"[^"]*"|[^\s()'",]+)\s*\)\s*\.\s*([A-Za-z]\w*)\s*\(/gi,
+    /\(\s*New-Object\s+(?:-TypeName\s+)?(?:System\.)?IO\.(FileInfo)\s+(?:-ArgumentList\s+)?('[^']*'|"[^"]*"|[^\s()'"]+)\s*\)\s*\.\s*([A-Za-z]\w*)\s*\(/gi,
+  ];
+  for (const pattern of receivers) {
+    for (const match of blanked.matchAll(pattern)) {
+      const effects = FILE_INFO_METHODS[match[3].toLowerCase()];
+      if (!effects) continue;
+      const start = (match.index ?? 0) + match[0].indexOf(match[2], match[0].indexOf(match[1]) + match[1].length);
+      const path = text.slice(start, start + match[2].length);
+      // `(Get-ChildItem <folder>).Delete()` calls the method of every item in the folder.
+      const receiver = /^(?:Get-ChildItem|gci|ls|dir)$/i.test(match[1]) ? joinWord(path, '$_') : path;
+      const args = callArguments(text, blanked, (match.index ?? 0) + match[0].length - 1);
+      if (args) apply(effects, args, receiver);
+    }
+  }
+  for (const match of blanked.matchAll(/\.\s*CreateShortcut\s*\(/gi)) {
+    const args = callArguments(text, blanked, (match.index ?? 0) + match[0].length - 1);
+    if (args?.[0] && locate(pathValue(args[0], context.reading), context).place === 'autostart') context.findings.shortcutInPlace = true;
+  }
+  if (/\.\s*Save\s*\(/i.test(blanked)) context.findings.saves = true;
 }
 
 function judgeStage(stage: Stage, index: number, stages: Stage[], context: LineContext): void {
   const { reading, findings } = context;
   for (const target of stage.redirected) writes(target, context);
   if (stage.computedProgram) findings.unclear = true;
-  if (reading === 'powershell' && callsPowerShellMethodThatMayWrite(stage.words.join(' '))) findings.unclear = true;
+  if (reading === 'powershell') {
+    const text = stage.words.join(' ');
+    if (callsPowerShellMethodThatMayWrite(text)) findings.unclear = true;
+    judgeDotNetCalls(text, context);
+  }
   if (!stage.program) return;
   if (writesNothing(stage, context)) return;
   // A word that may become several leaves the place of every argument open.
@@ -1438,7 +1696,9 @@ function judgeStage(stage: Stage, index: number, stages: Stage[], context: LineC
       // A config file (`-K`) can name output files of its own.
       if (hasShortFlag(args, 'K', CURL_VALUED.replace('K', ''), reading) || vals.some((value) => /^--config(?:=|$)/.test(value))) findings.unclear = true;
       if (hasShortFlag(args, 'O', CURL_VALUED, reading) || vals.some((value) => /^--remote-name(?:-all)?$/.test(value))) {
-        writesInto(optionValues(args, ['--output-dir'], reading)[0] ?? '.', context);
+        // Named after the address; `-J` takes the name the server sends.
+        const serverNames = hasShortFlag(args, 'J', CURL_VALUED, reading) || vals.includes('--remote-header-name');
+        downloadsNamedAfterAddress(args, optionValues(args, ['--output-dir'], reading)[0] ?? '.', serverNames, context);
       }
       return;
     }
@@ -1448,7 +1708,12 @@ function judgeStage(stage: Stage, index: number, stages: Stage[], context: LineC
       for (const file of [...documents, ...optionValues(args, ['-o', '--output-file', '-a', '--append-output'], reading, WGET_VALUED)]) {
         if (shellValue(file, reading) !== '-') writes(file, context);
       }
-      if (documents.length === 0) writesInto(optionValues(args, ['-P', '--directory-prefix'], reading, WGET_VALUED)[0] ?? '.', context);
+      if (documents.length === 0) {
+        // Named after the address, unless it fetches more than it is given (`-r`, `-m`, `-p`, `-i`) or the server names it.
+        const more = ['r', 'm', 'p', 'i'].some((letter) => hasShortFlag(args, letter, WGET_VALUED.replace(letter, ''), reading))
+          || vals.some((value) => /^--(?:recursive|mirror|page-requisites|input-file|content-disposition|trust-server-names)(?:=|$)/.test(value));
+        downloadsNamedAfterAddress(args, optionValues(args, ['-P', '--directory-prefix'], reading, WGET_VALUED)[0] ?? '.', more, context);
+      }
       // `-e output_document=…` runs a `.wgetrc` command, which can name the file.
       if (optionValues(args, ['-e', '--execute'], reading, WGET_VALUED).length > 0) findings.unclear = true;
       return;
@@ -1505,6 +1770,26 @@ function judgeStage(stage: Stage, index: number, stages: Stage[], context: LineC
     case 'git':
       judgeGit(stage, context);
       return;
+    case 'yq': {
+      // yq prints unless `-i` rewrites its files (all words but the expression are files) or `-s` splits into new ones.
+      if (hasShortFlag(args, 'i', '', reading) || vals.includes('--inplace')) {
+        for (const file of positional(args, new Set(['-I', '--indent', '-o', '--output-format', '-p', '--input-format']), reading)) writes(file, context);
+      }
+      if (hasShortFlag(args, 's', '', reading) || vals.some((value) => /^--split-exp(?:=|$)/.test(value))) writesInto('.', context);
+      return;
+    }
+    case 'codesign': {
+      // `-d` / `-v` show and check a signature; `-s` / `--remove-signature` rewrite the files.
+      const signs = vals.slice(1).some((value) => /^(?:-[a-zA-Z]*s[a-zA-Z]*|--sign|--remove-signature)(?:=|$)/.test(value));
+      const valued = new Set(['-s', '--sign', '-i', '--identifier', '-r', '--requirements', '-o', '--options', '--entitlements', '--prefix', '--keychain']);
+      if (signs) for (const file of positional(args, valued, reading)) writes(file, context);
+      // Shown entitlements go to a file unless `-` / `:-`; `--extract-certificates` writes into the working folder.
+      if (!signs) {
+        for (const file of optionValues(args, ['--entitlements'], reading)) if (!/^:?-$/.test(shellValue(file, reading))) writes(file, context);
+      }
+      if (vals.some((value) => /^--extract-certificates(?:=|$)/.test(value))) writesInto('.', context);
+      return;
+    }
     case 'gh': {
       // gh writes files here only when it clones or downloads.
       const plain = positional(args, new Set(['-R', '--repo', '-p', '--pattern', '-D', '--dir', '-O', '--output', '-n', '--name', '-A', '--archive']), reading);
@@ -1559,6 +1844,9 @@ const OUTPUT_OPTIONS: Record<string, string[]> = {
   info: ['-o', '--output'],
   // `open` starts an app for the user; `--stdout` / `--stderr` send its output to a file.
   open: ['--stdout', '--stderr'],
+  sdiff: ['-o', '--output'],
+  pygmentize: ['-o'],
+  highlight: ['-o', '--output'],
 };
 
 /**
@@ -1710,6 +1998,26 @@ function judgeUnixCopy(stage: Stage, context: LineContext): void {
   if (stage.program === 'mv') for (const source of sources) removes(source, context);
   // rsync's log and batch files.
   if (stage.program === 'rsync') for (const file of optionValues(args, ['--log-file', '--write-batch', '--only-write-batch'], reading)) writes(file, context);
+}
+
+/**
+ * Downloads saved under the last part of their address's path, in `folder`:
+ * `curl -O https://x/a.plist` writes `./a.plist`. An address whose name the
+ * text does not give, or names the server picks (`unknown`), are files of
+ * names not given in the folder.
+ */
+function downloadsNamedAfterAddress(args: string[], folder: string, unknown: boolean, context: LineContext): void {
+  const addresses = args.filter((word) => /^[a-z][\w+.-]*:\/\//i.test(shellValue(word, context.reading)));
+  if (unknown || addresses.length === 0) {
+    writesInto(folder, context);
+    return;
+  }
+  for (const address of addresses) {
+    const value = shellValue(address, context.reading);
+    const name = /^[^?#]*\/([^/?#]+)(?:[?#]|$)/.exec(value.replace(/^[a-z][\w+.-]*:\/\/[^/]*/i, ''))?.[1];
+    if (builtAtRunTime(address, context.reading) || HAS_VARIABLE_REFERENCE.test(value) || name === undefined) writesInto(folder, context);
+    else writes(joinWord(folder, name), context);
+  }
 }
 
 /** `reg add|copy|restore|load|import|delete|export|save`. */
@@ -1871,7 +2179,12 @@ function judgeGit(stage: Stage, context: LineContext): void {
   const into = (word: string) => (folder === '.' || isAbsolutePath(pathValue(word, reading)) ? word : joinWord(folder, shellValue(word, reading)));
   if (command === 'clone') {
     const plain = positional(rest, new Set(['-b', '--branch', '-o', '--origin', '--depth', '-c', '--config', '--reference', '--separate-git-dir', '-u', '--upload-pack', '--template', '-j', '--jobs']), reading);
-    writesInto(plain[1] ?? '.', context);
+    // Without a folder, git makes one named after the repository (`…/repo.git` → `repo`).
+    const source = plain[0] === undefined ? '' : shellValue(plain[0], reading);
+    const named = /([^/:\\]+?)(?:\.git)?\/*$/.exec(source)?.[1];
+    const target = plain[1] !== undefined ? into(plain[1]) : (named && !HAS_VARIABLE_REFERENCE.test(source) && !builtAtRunTime(plain[0] ?? '', reading) ? into(quoteWord(named, reading)) : folder);
+    writes(target, context);
+    writesInto(target, context);
     return;
   }
   if (command === 'worktree') {
@@ -1888,6 +2201,10 @@ function judgeGit(stage: Stage, context: LineContext): void {
     return;
   }
   if (!/^(?:checkout|restore|reset|pull|merge|rebase|stash|apply|am|switch|cherry-pick|revert|mv|rm)$/.test(command)) return;
+  // `checkout -b <name>` / `switch -c <name>` with no start point make a branch at the current commit: no file changes.
+  if ((command === 'checkout' || command === 'switch')
+    && positional(rest, new Set(['-b', '-B', '-c', '-C', '--create', '--force-create', '--orphan']), reading).length === 0
+    && rest.some((word) => /^(?:-[bBcC]|--create|--force-create)$/.test(shellValue(word, reading)))) return;
   if (command === 'reset' && !vals.includes('--hard') && !vals.includes('--merge') && !vals.includes('--keep')) return;
   if (command === 'stash' && !/^(?:pop|apply)$/.test(vals[index + 1] ?? '')) return;
   const dashes = vals.indexOf('--', index);
@@ -1922,7 +2239,7 @@ function inPlaceEditTargets(program: string, words: string[], reading: ShellRead
       || args.includes('--include=inplace') ? filesWith(['-f', '-v', '-i']).slice(1) : [];
   }
   if (program === 'ed') return filesWith(['-p']);
-  if (/^(?:ex|vim|vi|nvim)$/.test(program)) {
+  if (/^(?:ex|vim|vi|nvim|view|rview|nview)$/.test(program)) {
     return filesWith(['-c', '-S', '-s', '-u', '-i', '-T', '-w', '-W', '--cmd']).filter((word) => !shellValue(word, reading).startsWith('+'));
   }
   if (program === 'emacs') return filesWith(['-l', '-f', '--eval', '--load', '--funcall']).filter((word) => !shellValue(word, reading).startsWith('+'));
@@ -1966,13 +2283,14 @@ function judgeSignInProgram(stage: Stage, index: number, stages: Stage[], contex
       return true;
     }
     case 'schtasks': {
-      if (vals.some((value) => /^\/create$/i.test(value))) {
+      // schtasks takes its switches with `/` or `-` (`/create`, `-Create`).
+      if (vals.some((value) => /^[/-]create$/i.test(value))) {
         findings.schedules = true;
-        const at = vals.findIndex((value) => /^\/sc$/i.test(value));
+        const at = vals.findIndex((value) => /^[/-]sc$/i.test(value));
         if (at >= 0 && /^(?:onlogon|onstart)$/i.test(vals[at + 1] ?? '')) findings.block = true;
       }
-      if (vals.some((value) => /^\/change$/i.test(value))) findings.schedules = true;
-      if (vals.some((value) => /^\/delete$/i.test(value))) findings.removes = true;
+      if (vals.some((value) => /^[/-]change$/i.test(value))) findings.schedules = true;
+      if (vals.some((value) => /^[/-]delete$/i.test(value))) findings.removes = true;
       return true;
     }
     case 'register-scheduledtask': case 'set-scheduledtask': case 'register-scheduledjob': case 'set-scheduledjob':
@@ -2885,7 +3203,9 @@ function shellWords(text: string, reading: ShellReading): string[] {
  * parts, and of the commands inside its word parts and hashtables
  * (`a=($(cmd))`, `@{ e = { … } }`). Arithmetic runs no command.
  */
-function nestedCommands(text: string, reading: ShellReading): string[] {
+function nestedCommands(text: string, reading: ShellReading, depth = 0): string[] {
+  // Word parts nested past the limit are not read: the line is unclear (`judgeLine`).
+  if (depth > MAX_NESTING) return [`${TOO_DEEP}${text}`];
   const result: string[] = [];
   for (const { start, end, kind } of nestedSpans(text, reading)) {
     const body = text.slice(start, end);
@@ -2894,7 +3214,7 @@ function nestedCommands(text: string, reading: ShellReading): string[] {
     } else if (kind === 'word' || kind === 'hashtable') {
       // A glob qualifier, an array, `[[ … ]]` or a hashtable: the commands inside it.
       const inner = body.replace(/^(?:@?[({]|\[\[)/, '').replace(/(?:[)}]|\]\])$/, '');
-      if (inner !== body) result.push(...nestedCommands(inner, reading));
+      if (inner !== body) result.push(...nestedCommands(inner, reading, depth + 1));
     }
   }
   return result;

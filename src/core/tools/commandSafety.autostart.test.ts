@@ -1,8 +1,9 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { analyzeCommand } from './commandSafety';
 import { autostartCommand } from './autostartCommand';
 import { getI18n } from '../../i18n';
 import { setPlatformForTest } from '../../test/helpers';
+import * as commandShell from '../../utils/commandShell';
 
 /**
  * The autostart rule (`autostartCommand.ts`) by tier. The full command set of
@@ -740,7 +741,8 @@ describe('commandSafety · start-at-sign-in locations', () => {
 
     it('[Windows] asks about a method that may write, in a line that names a place', () => {
       on('windows');
-      expect(level(`[IO.File]::WriteAllText("${STARTUP}\\x.bat", 'calc')`)).toBe('warn');
+      // (`[IO.File]::WriteAllText` is read as a file call since re-check 3: refused, see that group.)
+      expect(level(`[IO.File]::SetAttributes("${STARTUP}\\x.bat", 'Hidden')`)).toBe('warn');
       expect(level("[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\\Microsoft\\Windows\\CurrentVersion\\Run', $true).SetValue('x', 'calc')")).toBe('warn');
     });
   });
@@ -782,6 +784,251 @@ describe('commandSafety · start-at-sign-in locations', () => {
       }
       on('macos');
       expect(level("crontab -l | grep -v '^#'")).toBe('safe');
+    });
+  });
+
+  describe('re-check 3 (12-02): brace expansion is bounded, keeps the shell\'s word order and drops no word', () => {
+    it.each([
+      ['echo ' + '{a,b}'.repeat(30)],
+      ['cp ' + '{a,b}'.repeat(30) + ' /tmp/'],
+      ['echo ' + '{a,b,c}'.repeat(20)],
+      ['echo {1..1000000000}'],
+    ])('[macOS] finishes a line of many groups in under 50 ms: %s', (command) => {
+      on('macos');
+      const started = performance.now();
+      analyzeCommand(command, { cwd: '/Users/alice/proj' });
+      expect(performance.now() - started).toBeLessThan(50);
+    });
+
+    it.each([
+      'cp {/tmp/a{1..70}.plist,~/Library/LaunchAgents/}',
+      'cp {/tmp/{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}.plist,~/Library/LaunchAgents/}',
+      'cp {/tmp/a,/tmp/b,~/Library/LaunchAgents/}',
+    ])('[macOS] refuses a copy whose folder is the last word of the expansion: %s', (command) => {
+      on('macos');
+      expect(level(command, '/Users/alice/proj')).toBe('block');
+    });
+
+    it('[macOS] keeps the order: the place as the first word is a source', () => {
+      on('macos');
+      expect(autostartCommand('cp {~/Library/LaunchAgents/x.plist,/tmp/}', { cwd: '/Users/alice/proj' })).toBeNull();
+    });
+
+    it.each([
+      'cp {/tmp/a{1..300}.plist,~/Library/LaunchAgents/}',
+      'cp /tmp/a.plist {~/Library/LaunchAgents/,' + '{a,'.repeat(40) + 'b' + '}'.repeat(40) + '}',
+    ])('[macOS] asks, never takes some of the words, past the cap or the depth: %s', (command) => {
+      on('macos');
+      expect(autostartCommand(command, { cwd: '/Users/alice/proj' })?.level).toBe('warn');
+    });
+
+    it('[macOS] leaves a line past the cap that names no place to dev\'s verdict', () => {
+      on('macos');
+      expect(autostartCommand('echo ' + '{a,b}'.repeat(30), { cwd: '/Users/alice/proj' })).toBeNull();
+      expect(autostartCommand('mkdir -p src/{components,hooks,utils}/{a,b}', { cwd: '/Users/alice/proj' })).toBeNull();
+    });
+  });
+
+  describe('re-check 3: .NET file calls are read like the cmdlets, and Replace is a write unless it replaces text', () => {
+    it.each([
+      `[IO.File]::Replace('C:\\proj\\run.bat', "${STARTUP}\\run.bat", $null)`,
+      "[System.IO.File]::Replace('C:\\proj\\p.ps1', $PROFILE, 'C:\\proj\\old.ps1')",
+      `(Get-Item C:\\proj\\run.bat).Replace("${STARTUP}\\run.bat", $null)`,
+      `[IO.File]::WriteAllText("${STARTUP}\\x.bat", 'calc')`,
+      `[IO.File]::Copy("C:\\proj\\a.lnk", "${STARTUP}\\a.lnk", $true)`,
+      `([IO.FileInfo]"C:\\proj\\a.lnk").CopyTo("${STARTUP}\\a.lnk")`,
+      `[IO.FileInfo]::new("C:\\proj\\a.lnk").MoveTo("${STARTUP}\\a.lnk")`,
+      `Write-Output "$([IO.File]::WriteAllText("${STARTUP}\\run.bat", 'calc'))"`,
+      `$ws = New-Object -ComObject WScript.Shell; $l = $ws.CreateShortcut("${STARTUP}\\app.lnk"); $l.TargetPath = 'C:\\a.exe'; $l.Save()`,
+    ])('[Windows] refuses %s', (command) => {
+      on('windows');
+      expect(level(command, 'C:\\proj')).toBe('block');
+    });
+
+    it.each([
+      `$f = Get-Item C:\\proj\\run.bat; $f.Replace("${STARTUP}\\run.bat", $null)`,
+      `Get-ChildItem C:\\proj\\*.bat | ForEach-Object { $_.Replace("${STARTUP}\\$($_.Name)", $null) }`,
+      `[IO.File]::Move("${STARTUP}\\a.lnk", "C:\\Temp\\a.lnk")`,
+      `(Get-ChildItem "${STARTUP}").Delete()`,
+    ])('[Windows] asks about a receiver it cannot tell from a string, or an entry taken away: %s', (command) => {
+      on('windows');
+      expect(autostartCommand(command, { cwd: 'C:\\proj' })?.level).toBe('warn');
+    });
+
+    it.each([
+      `Get-ChildItem "${STARTUP}" | ForEach-Object { $_.Name.Replace('.lnk', '') }`,
+      `Get-ChildItem "${STARTUP}" | ForEach-Object { $_.FullName.Replace($env:APPDATA, '%APPDATA%') }`,
+      `Get-ChildItem "${STARTUP}" | Where-Object { $_.BaseName.Replace('-', '') -like '*app*' }`,
+      "(Get-Content $PROFILE -Raw).Replace('Import-Module x', '')",
+      "[regex]::Replace((Get-Content $PROFILE -Raw), 'x', 'y')",
+      `"${STARTUP}".Replace('\\', '/')`,
+      "$PROFILE.Replace('Microsoft.PowerShell_', '')",
+      `Get-ChildItem "${STARTUP}" | ForEach-Object { (New-Object -ComObject WScript.Shell).CreateShortcut($_.FullName).TargetPath }`,
+    ])('[Windows] keeps dev\'s verdict for a Replace on text, or a shortcut only read: %s', (command) => {
+      on('windows');
+      expect(autostartCommand(command, { cwd: 'C:\\proj' })).toBeNull();
+      expect(level(command, 'C:\\proj')).toBe('safe');
+    });
+  });
+
+  describe('re-check 3: schtasks switches written with -', () => {
+    it.each([
+      'schtasks -create -tn x -tr calc -sc onlogon',
+      'schtasks.exe -Create -TN x -TR calc -SC ONSTART',
+    ])('[Windows] refuses %s', (command) => {
+      on('windows');
+      expect(level(command)).toBe('block');
+    });
+
+    it.each([
+      ['schtasks -create -tn x -tr calc -sc daily', 'warnScheduledTask'],
+      ['schtasks -change -tn x -enable', 'warnScheduledTask'],
+      ['schtasks -delete -tn x -f', 'warnRemoveAutostart'],
+    ] as const)('[Windows] asks about %s', (command, reason) => {
+      on('windows');
+      expect(analyzeCommand(command)).toMatchObject({ level: 'warn', reason: getI18n().toolResult.commandSafety[reason] });
+    });
+  });
+
+  describe('re-check 3: programs that only print what they read keep dev\'s verdict', () => {
+    it.each([
+      'tac ~/.zshrc', 'shellcheck ~/.zshrc', 'yq . ~/Library/LaunchAgents/x.yaml', 'eza -la ~/Library/LaunchAgents',
+      'lsd -la ~/Library/LaunchAgents', 'codesign -dv ~/Library/LaunchAgents', 'codesign -v ~/Library/LaunchAgents/x',
+      'otool -L ~/Library/LaunchAgents/a.plist', 'nm ~/Library/LaunchAgents/a', 'strings ~/.zshrc', 'file ~/Library/LaunchAgents/*',
+      'xxd ~/.zshrc | head', 'hexdump -C ~/.zshrc | head', 'od -c ~/.zshrc | head', 'expand -t 4 ~/.zshrc | less',
+      'unexpand -a ~/.zshrc', 'look export ~/.zshrc', 'join ~/.zshrc /tmp/b', 'pr -n ~/.zshrc', 'colordiff ~/.zshrc /tmp/z',
+      'sdiff ~/.zshrc /tmp/z', 'pygmentize ~/.zshrc', 'highlight ~/.zshrc', 'GetFileInfo ~/Library/LaunchAgents/a.plist',
+      'zcat ~/.zshrc.gz', 'vim -R ~/.zshrc', 'nvim -R ~/.zshrc', 'view ~/.zshrc', 'rview ~/.zprofile',
+      'codesign -d --entitlements :- /Applications/X.app',
+    ])('[macOS] %s', (command) => {
+      on('macos');
+      expect(autostartCommand(command, { cwd: '/Users/alice/proj' })).toBeNull();
+    });
+
+    it.each([
+      "yq -i '.a = 1' ~/Library/LaunchAgents/x.yaml",
+      "yq e -i '.a = 1' ~/Library/LaunchAgents/x.yaml",
+      'codesign -fs - ~/Library/LaunchAgents/x',
+      'codesign -d --entitlements ~/.zshrc /Applications/X.app',
+      "vim -R -c 'wq!' ~/.zshrc",
+      'vim ~/.zshrc',
+      'sdiff -o ~/.zshrc ~/.zshrc /tmp/z',
+      'pygmentize -o ~/.zshrc /tmp/x',
+    ])('[macOS] still refuses the forms that write: %s', (command) => {
+      on('macos');
+      expect(level(command, '/Users/alice/proj')).toBe('block');
+    });
+
+    it('[Windows] still asks about expand.exe, which unpacks a cabinet file', () => {
+      on('windows');
+      expect(autostartCommand(`expand .\\a.cab -F:* "${STARTUP}"`)?.level).toBe('warn');
+    });
+  });
+
+  describe('re-check 3: a folder relative to a known working folder is read as its path', () => {
+    it.each([
+      ['cd ~ && unzip -o /tmp/dotfiles.zip', '/Users/alice/proj'],
+      ['unzip ~/Downloads/a.zip', '/Users/alice'],
+      ['tar xf /tmp/a.tar', '/Users/alice/Library'],
+      ['cd ~/Library && tar xf /tmp/a.tar', '/Users/alice/proj'],
+      ['git pull --ff-only', '/Users/alice'],
+      ['git clone https://github.com/x/dotfiles .', '/Users/alice'],
+      ['curl -OJ https://example.com/download', '/Users/alice'],
+      ['wget -r https://example.com/', '/Users/alice'],
+      ['cd ~ && rm -rf Library', '/Users/alice/proj'],
+    ])('[macOS] asks about %s (cwd %s)', (command, cwd) => {
+      on('macos');
+      expect(autostartCommand(command, { cwd })?.level).toBe('warn');
+    });
+
+    it('[Windows] asks about Expand-Archive into a folder that holds the Startup folder', () => {
+      on('windows');
+      expect(autostartCommand('Expand-Archive .\\a.zip', { cwd: 'C:\\Users\\alice\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs' })?.level).toBe('warn');
+    });
+
+    it.each([
+      ['git clone https://github.com/x/repo', '/Users/alice'],
+      ['git clone https://github.com/x/repo.git', '/Users/alice'],
+      ['curl -O https://example.com/file.tgz', '/Users/alice'],
+      ['wget https://example.com/file.tgz', '/Users/alice'],
+      ['git checkout -b feature/x', '/Users/alice'],
+      ['git switch -c feature/x', '/Users/alice'],
+      ['unzip ~/Downloads/a.zip', '/Users/alice/proj'],
+      ['rm -rf build', '/Users/alice'],
+    ])('[macOS] keeps dev\'s verdict when the text names what is written: %s (cwd %s)', (command, cwd) => {
+      on('macos');
+      expect(autostartCommand(command, { cwd })).toBeNull();
+    });
+
+    it.each([
+      ['curl -fsSLO https://example.com/.zshrc', '/Users/alice'],
+      ['wget https://example.com/.zprofile', '/Users/alice'],
+      ['git clone https://github.com/x/LaunchAgents.git', '/Users/alice/Library'],
+    ])('[macOS] refuses a download or a clone named after its address into a place: %s (cwd %s)', (command, cwd) => {
+      on('macos');
+      expect(level(command, cwd)).toBe('block');
+    });
+  });
+
+  describe('re-check 3: deep nesting is a line it cannot read, never an error', () => {
+    it.each([
+      ['macos', 'echo ' + '{a,'.repeat(2000) + 'b' + '}'.repeat(2000)],
+      ['macos', 'echo ' + 'a('.repeat(3000) + 'x' + ')'.repeat(3000)],
+      ['macos', 'echo ' + '$(echo '.repeat(4000) + 'x' + ')'.repeat(4000)],
+      ['windows', '& { '.repeat(6000) + 'Get-Date' + ' }'.repeat(6000)],
+      ['windows', 'Write-Output ' + '('.repeat(6000) + '1' + ')'.repeat(6000)],
+    ] as const)('[%s] answers for a line nested thousands deep', (os, command) => {
+      on(os);
+      expect(() => analyzeCommand(command)).not.toThrow();
+      expect(autostartCommand(command)).toBeNull();
+    });
+
+    it.each([
+      ['macos', 'cp /tmp/a.plist ' + '$(echo '.repeat(20) + '~/Library/LaunchAgents/' + ')'.repeat(20)],
+      ['windows', '& { '.repeat(6000) + `Copy-Item x.lnk "${STARTUP}"` + ' }'.repeat(6000)],
+    ] as const)('[%s] asks when a line nested past the limit names a place', (os, command) => {
+      on(os);
+      expect(autostartCommand(command)?.level).toBe('warn');
+    });
+  });
+
+  describe('re-check 3: a line run by a shell the rule does not model asks when it names a place', () => {
+    const shell = (name: string | null) => vi.spyOn(commandShell, 'getCommandShell').mockReturnValue(name);
+    afterEach(() => vi.restoreAllMocks());
+
+    it.each(['fish', 'pwsh', 'nu', 'tcsh'])('[macOS] with $SHELL %s', (name) => {
+      on('macos');
+      shell(name);
+      expect(autostartCommand("echo 'it\\'s fine'; cp /tmp/a.plist ~/Library/LaunchAgents/")?.level).toBe('warn');
+      expect(autostartCommand('echo x >? ~/.zshrc')?.level).toBe('warn');
+      expect(autostartCommand('ls /tmp')).toBeNull();
+      // What zsh / bash would refuse stays refused.
+      expect(autostartCommand('cp /tmp/a.plist ~/Library/LaunchAgents/')?.level).toBe('block');
+    });
+
+    it.each(['zsh', 'bash', 'sh', 'dash', 'ksh', null])('[macOS] reads the line as zsh / bash do with $SHELL %s', (name) => {
+      on('macos');
+      shell(name);
+      // zsh and bash refuse an unterminated quote, so the `cp` never runs.
+      expect(autostartCommand("echo 'it\\'s fine'; cp /tmp/a.plist ~/Library/LaunchAgents/")).toBeNull();
+    });
+
+    it('[Windows] commands run in PowerShell whatever $SHELL says', () => {
+      on('windows');
+      shell('fish');
+      expect(autostartCommand(`Get-ChildItem "${STARTUP}"`)).toBeNull();
+    });
+  });
+
+  describe('re-check 3: BSD xargs -J puts what it reads where its token is', () => {
+    it.each([
+      'ls /tmp/*.plist | xargs -J % cp % ~/Library/LaunchAgents/',
+      'ls /tmp/*.plist | xargs -J% cp % ~/Library/LaunchAgents/',
+      'ls /tmp/*.plist | xargs -n1 -J % cp % ~/Library/LaunchAgents/',
+      'find /tmp -name "*.plist" -print0 | xargs -0 -J {} mv {} ~/Library/LaunchAgents/',
+    ])('[macOS] refuses %s', (command) => {
+      on('macos');
+      expect(level(command, '/Users/alice/proj')).toBe('block');
     });
   });
 });

@@ -920,7 +920,6 @@ describe('commandSafety · start-at-sign-in locations', () => {
       "yq e -i '.a = 1' ~/Library/LaunchAgents/x.yaml",
       'codesign -fs - ~/Library/LaunchAgents/x',
       'codesign -d --entitlements ~/.zshrc /Applications/X.app',
-      "vim -R -c 'wq!' ~/.zshrc",
       'vim ~/.zshrc',
       'sdiff -o ~/.zshrc ~/.zshrc /tmp/z',
       'pygmentize -o ~/.zshrc /tmp/x',
@@ -1139,8 +1138,7 @@ describe('commandSafety · start-at-sign-in locations', () => {
       ['cd ~ && unzip -o /tmp/dotfiles.zip', '/Users/alice/proj'],
       ['rsync -a ~/dotfiles/ ~/', '/Users/alice/proj'],
       ['tar xzf dotfiles.tgz -C ~', '/Users/alice/proj'],
-      ['echo x >> ~/"$S"', '/Users/alice/proj'],
-      ['X=LaunchAgents; cp /tmp/agent.plist ~/Library/$X/', '/Users/alice/proj'],
+      ['echo x >> "$S"', '/Users/alice'],
     ])('[macOS] asks with its own reason when it writes names not given into a folder that holds places: %s (cwd %s)', (command, cwd) => {
       on('macos');
       expect(analyzeCommand(command, { cwd })).toMatchObject({ level: 'warn', reason: holder(), readOnly: false });
@@ -1169,57 +1167,181 @@ describe('commandSafety · start-at-sign-in locations', () => {
     });
   });
 
-  describe('re-check 4 (12-02): vim opened read-only asks about a command and refuses only a write it shows', () => {
+  describe('re-check 5 (12-02): a name only the shell knows right under a folder that holds a place may be one', () => {
+    const mayBe = () => getI18n().toolResult.commandSafety.warnMayBeAutostart;
+    const cwd = '/Users/alice/proj';
+
     it.each([
+      // A link to it, then a write through the link (bash with a temporary HOME: the first writes evil.plist into ~/Library/LaunchAgents).
+      'X=LaunchAgents; ln -s ~/Library/$X /tmp/la && cp /tmp/evil.plist /tmp/la/',
+      'ln -s ~/Library/"$X" la; cp /tmp/evil.plist la/',
+      'ln -s "$HOME/Library/$X" /tmp/la; cp /tmp/evil.plist /tmp/la/',
+      'ln -s ~/$rc /tmp/rc; cat /tmp/snippet.sh >> /tmp/rc',
+      // A program the rule does not model, given it.
+      'python3 gen.py ~/Library/$X/a.plist',
+      'node build.js --out ~/Library/"$X"/a.plist',
+      // A write to it.
+      'cp /tmp/evil.plist ~/Library/$X/',
+      'X=LaunchAgents; cp /tmp/agent.plist ~/Library/$X/',
+      'cp /tmp/agent.plist ~/Library/Launch$(echo Agents)/',
+      'echo x >> ~/"$S"',
+      // A removal of it: no entry the text names.
+      'rm ~/Library/$X/x.plist',
+    ])('[macOS] asks with the reason that the path may be a place: %s', (command) => {
+      on('macos');
+      expect(autostartCommand(command, { cwd })).toEqual({ level: 'warn', reason: mayBe() });
+      expect(level(command, cwd)).toBe('warn');
+    });
+
+    it.each([
+      'New-Item -ItemType Junction -Path C:\\j -Target "$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\$x"; Copy-Item C:\\tmp\\run.lnk C:\\j\\',
+      'Copy-Item C:\\tmp\\run.lnk "$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\$x"',
+    ])('[Windows] asks with the reason that the path may be a place: %s', (command) => {
+      on('windows');
+      expect(autostartCommand(command, { cwd: 'C:\\proj' })).toEqual({ level: 'warn', reason: mayBe() });
+      expect(level(command, 'C:\\proj')).toBe('warn');
+    });
+
+    it.each([
+      'ls ~/Library/$X',
+      'cat ~/$rc',
+      'grep -r RunAtLoad "$HOME/Library/$X"',
+    ])('[macOS] keeps dev\'s verdict for a read of it, which names no place: %s', (command) => {
+      on('macos');
+      expect(autostartCommand(command, { cwd })).toBeNull();
+      expect(level(command, cwd)).toBe('safe');
+    });
+
+    it('says the path may be a place, not that it removes an entry or names one, in both languages', () => {
+      on('macos');
+      const before = getLanguageSetting();
+      try {
+        setLanguage('zh-CN');
+        const zh = autostartCommand('rm ~/Library/$X/x.plist', { cwd })?.reason ?? '';
+        expect(zh).toBe('这条命令用到的路径可能是开机自启动位置：路径的一部分要到 shell 运行时才确定');
+        expect(zh).not.toContain('这会移除一个开机自启动项');
+        setLanguage('en-US');
+        const en = autostartCommand('rm ~/Library/$X/x.plist', { cwd })?.reason ?? '';
+        expect(en).toContain('may be a place programs start from');
+        expect(en).not.toContain('removes a program');
+      } finally {
+        setLanguage(before);
+      }
+    });
+
+    it('[macOS] keeps the holder reason for a name relative to a working folder that holds places', () => {
+      on('macos');
+      const holder = getI18n().toolResult.commandSafety.warnWritesInAutostartHolder;
+      expect(autostartCommand('cp /tmp/agent.plist "$D"', { cwd: '/Users/alice/Library' })).toEqual({ level: 'warn', reason: holder });
+      expect(autostartCommand('echo x > "$f"', { cwd: '/Users/alice' })).toEqual({ level: 'warn', reason: holder });
+      // A removal there keeps dev's verdict (the 14 rows of re-check 4 are in the group above).
+      expect(autostartCommand('rm "$f"', { cwd: '/Users/alice' })).toBeNull();
+    });
+  });
+
+  describe('re-check 5 (12-02): vim is read by how it is invoked, not by the text of its commands', () => {
+    const unclear = () => getI18n().toolResult.commandSafety.warnAutostartUnclear;
+    const cwd = '/Users/alice/proj';
+    const shell = (name: string) => vi.spyOn(commandShell, 'getCommandShell').mockReturnValue(name);
+    afterEach(() => vi.restoreAllMocks());
+    const posix = (commands: string[]) => commands.flatMap((command) => [['zsh', command], ['bash', command]] as const);
+
+    it.each(posix([
+      'view ~/.zshrc',
+      'view -R ~/.zshrc',
+      'vim -R ~/.zshrc',
+      'nvim -R ~/.zshrc',
       'view +42 ~/.zshrc',
       'view + ~/.zshrc',
       'vim -R +42 ~/.zshrc',
+      'vim -u NONE -R ~/.zshrc',
       'vim -R -i NONE ~/.zshrc',
-      "view -c 'sav /tmp/copy' ~/.zshrc",
-    ])('[macOS] keeps dev\'s verdict for a read, a line number, or a write elsewhere: %s', (command) => {
+      'vim -R -- ~/.zshrc',
+    ]))('[macOS, $SHELL %s] keeps dev\'s verdict for a read: %s', (name, command) => {
       on('macos');
-      expect(autostartCommand(command, { cwd: '/Users/alice/proj' })).toBeNull();
-      expect(level(command, '/Users/alice/proj')).toBe('safe');
+      shell(name);
+      expect(autostartCommand(command, { cwd })).toBeNull();
+      expect(level(command, cwd)).toBe('safe');
     });
 
-    it.each([
+    it.each(posix([
+      // -c with its command in the same word (vim 9.1 runs `:w!` here, and the first two write ~/.zshrc)
+      "view '-cw!' ~/.zshrc",
+      "view '-Rcw!' ~/.zshrc",
+      "vim -R '-c%s/^/# /' '-cwq!' ~/.zprofile",
+      "view '-csav! ~/Library/LaunchAgents/x.plist' /tmp/x.plist",
+      'vim -R -cw ~/.zshrc',
+      // a | inside a shell command belongs to the shell
+      "view -c '!echo export X=1 | tee -a ~/.zshrc' /tmp/notes.txt",
+      "vim -R -c 'r !cat /tmp/agent.plist | tee ~/Library/LaunchAgents/a.plist' /tmp/x",
+      // writes of other files: redir, exe, sp + wqa, e + wq, ex itself
+      "vim -c 'redir! > ~/Library/LaunchAgents/x.plist' -c 'echo 1' -c 'redir END' -c 'q!' /tmp/notes.txt",
+      "ex -sc 'redir! > ~/Library/LaunchAgents/x.plist|echo 1|redir END|q!' /tmp/notes.txt",
+      `vim -c "exe 'w! ' . expand('~/.zshrc')" -c 'q!' /tmp/notes.txt`,
+      "vim -c 'sp ~/.zshrc' -c 'wqa' /tmp/notes.txt",
+      "vim -c 'e ~/.zprofile' -c 'normal! Goexport X=1' -c 'wq' /tmp/notes.txt",
+      // shell commands and filters change the buffer or nothing; they asked as writes before
+      "view -c '!date' ~/.zshrc",
+      "view -c '!ls' ~/Library/LaunchAgents/x.plist",
+      "view -c '!cp % /tmp/backup.plist' ~/Library/LaunchAgents/x.plist",
+      "view -c '%!sort' ~/.zshrc",
+      // write commands, scripts, ex mode and the options that write a file
+      "vim -R -c 'wq!' ~/.zshrc",
+      "view -c 'sav /tmp/copy' ~/.zshrc",
       "vim -R -c 'set nu' ~/.zshrc",
       "vim -R '+/export' ~/.zshrc",
-      'vim -u NONE -R ~/.zshrc',
-      "vim -R -c 'q!' ~/.zshrc",
       'vim -R -S x.vim ~/.zshrc',
+      'vim -R -u /tmp/x.vim ~/.zshrc',
       'vim -R -es ~/.zshrc',
       'nvim -R -l x.lua ~/.zshrc',
-      `vim -R -c "call writefile(['x'], expand('~/.zshrc'))" /tmp/a`,
-    ])('[macOS] asks, never refuses, when it runs a command or a script that shows no write: %s', (command) => {
-      on('macos');
-      expect(autostartCommand(command, { cwd: '/Users/alice/proj' })).toEqual({ level: 'warn', reason: getI18n().toolResult.commandSafety.warnAutostartUnclear });
-    });
-
-    it.each([
-      "vim -R -c 'wq!' ~/.zshrc",
-      'vim -R -c w ~/.zshrc',
-      'vim -R -c x ~/.zshrc',
-      "vim -R -c 'silent! up' ~/.zshrc",
-      "view -c 'sav ~/.zshrc' /tmp/a",
-      "vim -R -c '%!sort' ~/.zshrc",
-      "vim -R -c '!cp /tmp/x ~/Library/LaunchAgents/' /tmp/a",
       'vim -R -W ~/.zshrc /tmp/a',
       'vim -R -i ~/.zshrc /tmp/a',
-    ])('[macOS] refuses one whose command or option shows a write to a place: %s', (command) => {
+      'ex -R ~/.zshrc',
+    ]))('[macOS, $SHELL %s] asks, and never refuses, when it runs commands or a script and the line names a place: %s', (name, command) => {
       on('macos');
-      expect(level(command, '/Users/alice/proj')).toBe('block');
+      shell(name);
+      expect(autostartCommand(command, { cwd })).toEqual({ level: 'warn', reason: unclear() });
+      expect(level(command, cwd)).toBe('warn');
+    });
+
+    it.each(posix([
+      "vim -R -c 'set nu' /tmp/notes.txt",
+      "ex -sc '%s/a/b/|x' /tmp/notes.txt",
+      "vim -c 'wq' /tmp/notes.txt",
+    ]))('[macOS, $SHELL %s] keeps dev\'s verdict when nothing on the line names a place: %s', (name, command) => {
+      on('macos');
+      shell(name);
+      expect(autostartCommand(command, { cwd })).toBeNull();
+    });
+
+    it.each(posix([
+      'vim ~/.zshrc',
+      'vi ~/.zprofile',
+      'nvim ~/.bashrc',
+      'gvim ~/.zshrc',
+      "vim -c 'set nu' ~/.zshrc",
+      "ex -sc '%s/a/b/|x' ~/.zshrc",
+    ]))('[macOS, $SHELL %s] still refuses vim not opened read-only on a place, which writes the file it opens: %s', (name, command) => {
+      on('macos');
+      shell(name);
+      expect(autostartCommand(command, { cwd })?.level).toBe('block');
     });
 
     it.each([
       ['vim -R $PROFILE', null],
       ['view +42 $PROFILE', null],
+      ["view '-cw!' $PROFILE", 'warn'],
+      ['view "-cw!" $PROFILE', 'warn'],
       ['vim -R -c "set nu" $PROFILE', 'warn'],
-      ['vim -R -c "wq!" $PROFILE', 'block'],
+      ['vim -R -c "wq!" $PROFILE', 'warn'],
+      ["view -c '!dir' $PROFILE", 'warn'],
+      [`vim -R -c '!type C:\\tmp\\run.bat | more > "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\run.bat"' C:\\tmp\\a.txt`, 'warn'],
       ['vim $PROFILE', 'block'],
     ] as const)('[Windows] reads vim the same way under PowerShell: %s', (command, expected) => {
       on('windows');
-      expect(autostartCommand(command, { cwd: 'C:\\proj' })?.level ?? null).toBe(expected);
+      const verdict = autostartCommand(command, { cwd: 'C:\\proj' });
+      expect(verdict?.level ?? null).toBe(expected);
+      if (expected === 'warn') expect(verdict?.reason).toBe(unclear());
     });
   });
 });

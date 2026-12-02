@@ -22,7 +22,10 @@ import { parseXml } from './officeXml';
  * a value, so a sheet whose data starts at row 600 is read from there. A cell
  * type the two would show differently is not given a rule here: an ISO 8601
  * date cell (`t="d"`), which SheetJS turns into its serial number, goes to
- * SheetJS with the rest of its workbook.
+ * SheetJS with the rest of its workbook. The cost: a workbook with such a cell
+ * in the rows a read keeps is parsed whole by SheetJS, as on dev, and gets
+ * none of this reader's speed. Converting the text here would need SheetJS's
+ * own date parsing and the workbook's 1904 setting, a second copy of that rule.
  *
  * The match covers cells written as the format defines them. For a workbook
  * that breaks it the two still differ: a number cell that holds no number is

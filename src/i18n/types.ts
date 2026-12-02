@@ -5417,6 +5417,8 @@ export interface TranslationDict {
       docCheckSameNameElsewhere: string;
       /** File locked by another agent. {path} */
       errFileLocked: string;
+      /** search_files / find_files: the shell search was stopped (time limit) or could not run, so the list may be incomplete. The host's reason follows on its own line. */
+      searchStopped: string;
       /** write_file refused to overwrite a file this agent has not read, or that changed since it read it. {path} */
       errWriteNeedsRead: string;
       /** delete_file succeeded — moved to OS Trash. {path} */

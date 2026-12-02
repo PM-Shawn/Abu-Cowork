@@ -84,6 +84,39 @@ function resolveTemporaryDirectory() {
   return directory;
 }
 
+/** Whether `candidate` is `parent` or lies inside it, compared without case as the macOS disk does. */
+function pathContains(parent, candidate) {
+  const relative = path.relative(parent.toLowerCase(), candidate.toLowerCase());
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+/** The path with its links resolved, or null when it does not exist (it is then compared as written). */
+function realPathIfPresent(p) {
+  try {
+    return fs.realpathSync.native(p);
+  } catch (error) {
+    if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return null;
+    throw error;
+  }
+}
+
+/**
+ * The places besides the temporary folders a command may write: the working
+ * directory and the writable paths it was given, less any that is the home
+ * folder or a folder above it, as written or with links resolved. A grant of
+ * home keeps `read` only (`pathSafety.ts` `dropWriteFromHomeGrant`); the
+ * working directory and the workspace are home when the user picked `~` as the
+ * workspace, and a command must not write all of home where `write_file` asks
+ * folder by folder. The folders granted inside home stay writable.
+ */
+function writableRoots(cwd, extraWritablePaths, homeDir) {
+  const homes = [path.resolve(homeDir), realPathIfPresent(homeDir)].filter(Boolean);
+  return [cwd, ...(extraWritablePaths || [])].filter(Boolean).filter((root) => {
+    const forms = [path.resolve(root), realPathIfPresent(root)].filter(Boolean);
+    return !forms.some((form) => homes.some((home) => pathContains(form, home)));
+  });
+}
+
 /**
  * Generate a Seatbelt Profile Language (SBPL) configuration string.
  * Uses a `(deny default)` base with explicit allowed paths, including the
@@ -171,18 +204,11 @@ function generateSeatbeltProfile(cwd, extraWritablePaths, homeDir, networkProxyP
   profile += '(allow file-write* (subpath "/private/var"))\n';
   profile += `(allow file-write* (subpath "${escapeSbplPath(resolveTemporaryDirectory())}"))\n`;
 
-  // CWD — the working directory is writable
-  if (cwd) {
-    const escaped = escapeSbplPath(cwd);
-    profile += `(allow file-write* (subpath "${escaped}"))\n`;
-  }
-
-  // Extra writable paths (e.g. process_image output directory)
-  for (const p of extraWritablePaths || []) {
-    if (p) {
-      const escaped = escapeSbplPath(p);
-      profile += `(allow file-write* (subpath "${escaped}"))\n`;
-    }
+  // The working directory and the extra writable paths (the workspace, the
+  // folders granted for writing, a process_image output directory), never the
+  // home folder or a folder above it (`writableRoots`).
+  for (const root of writableRoots(cwd, extraWritablePaths, homeDir)) {
+    profile += `(allow file-write* (subpath "${escapeSbplPath(root)}"))\n`;
   }
 
   // ── File ioctl (some programs need this) ──

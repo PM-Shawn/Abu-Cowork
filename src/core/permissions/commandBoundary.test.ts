@@ -3,7 +3,7 @@ import {
   analyzeCommandBoundary,
   resolveFullNoWorkspaceCommandWriteTargets,
 } from './commandBoundary';
-import { allWorkingDirectories } from './workingDirs';
+import { allWorkingDirectories, commandWritableDirectories } from './workingDirs';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
 import {
   authorizeWorkspace,
@@ -94,6 +94,26 @@ describe('commandBoundary', () => {
         expect(await analyzeCommandBoundary('echo draft > ~/Documents/notes.txt', WS, HOME)).toBe('inside');
       } finally {
         revokeWorkspace(READ_ONLY);
+      }
+    });
+
+    it('does not take the home folder, picked as the workspace, for a place a command may write', async () => {
+      // The test home (src/test/setup.ts).
+      const USER_HOME = '/Users/testuser';
+      useWorkspaceStore.setState({ currentPath: USER_HOME });
+      authorizeWorkspace(USER_HOME, ['read', 'write']);
+      try {
+        expect(await commandWritableDirectories()).not.toContain(USER_HOME);
+        expect(await analyzeCommandBoundary('echo x > ~/Documents/a.txt', USER_HOME, USER_HOME)).toBe('outside');
+        expect(await analyzeCommandBoundary('echo x > notes.txt', USER_HOME, USER_HOME)).toBe('outside');
+        useWorkspaceStore.setState({ currentPath: '/Users' });
+        expect(await analyzeCommandBoundary('echo x > /Users/testuser/notes.txt', USER_HOME, USER_HOME)).toBe('outside');
+        // A folder inside home granted for writing still is one.
+        authorizeWorkspace(`${USER_HOME}/Documents`, ['read', 'write']);
+        expect(await analyzeCommandBoundary('echo x > ~/Documents/a.txt', USER_HOME, USER_HOME)).toBe('inside');
+      } finally {
+        revokeWorkspace(USER_HOME);
+        revokeWorkspace(`${USER_HOME}/Documents`);
       }
     });
 

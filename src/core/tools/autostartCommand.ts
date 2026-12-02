@@ -1503,7 +1503,9 @@ const VIM_VALUED = 'cSsTuUiwWtq';
 function mayBeVimOption(word: string, reading: ShellReading): boolean {
   if (word.includes(FILLED_IN) || mayExpandToSeveralWords(word, reading)) return true;
   if (reading === 'powershell' && /^[@(]/.test(word)) return true;
-  return pathValue(word, reading).startsWith(COMPUTED);
+  // Read where the word starts as written: a path made canonical drops a leading `./` (`./"$f"`).
+  const start = shellValue(withoutNested(word, reading, COMPUTED), reading);
+  return start.startsWith(COMPUTED) || (start.startsWith('$') && pathValue(word, reading).startsWith(COMPUTED));
 }
 
 /**

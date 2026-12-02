@@ -1531,6 +1531,22 @@ describe('commandSafety · start-at-sign-in locations', () => {
     });
 
     it.each(posix([
+      ['view ./"$f" ~/.zshrc'],
+      ['view "./$f" ~/.zshrc'],
+      ['vim -R ../"$f" ~/.zshrc'],
+    ]))('[macOS, $SHELL %s] keeps dev\'s verdict for a word that starts as written, which cannot turn into an option: %s', (name, command) => {
+      on('macos');
+      shell(name);
+      expect(autostartCommand(command, { cwd })).toBeNull();
+      expect(level(command, cwd)).toBe('safe');
+    });
+
+    it('[Windows] keeps dev\'s verdict for a word that starts as written: view .\\$f $PROFILE', () => {
+      on('windows');
+      expect(autostartCommand('view .\\$f $PROFILE', { cwd: 'C:\\proj' })).toBeNull();
+    });
+
+    it.each(posix([
       ['view "-$o" ~/.zshrc'],
       ['vim -R "-R$o" ~/.zshrc'],
       ['view -`echo c`w! ~/.zshrc'],
@@ -1538,6 +1554,17 @@ describe('commandSafety · start-at-sign-in locations', () => {
       on('macos');
       shell(name);
       expect(autostartCommand(command, { cwd })).toEqual({ level: 'warn', reason: reasons().warnAutostartUnclear });
+    });
+
+    it.each(posix([
+      ['view "$f"'],
+      ['vim -R "$f"'],
+      ['ls | xargs -I{} view {}'],
+    ]))('[macOS, $SHELL %s] asks in the home folder about a name that may turn into an option (a cost), and keeps dev\'s verdict elsewhere: %s', (name, command) => {
+      on('macos');
+      shell(name);
+      expect(autostartCommand(command, { cwd: '/Users/alice' })).toEqual({ level: 'warn', reason: reasons().warnWritesInAutostartHolder });
+      expect(level(command, cwd)).toBe('safe');
     });
   });
 });

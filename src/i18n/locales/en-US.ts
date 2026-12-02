@@ -4498,7 +4498,7 @@ const enUS: TranslationDict = {
       warnRemoveAutostart: 'This removes a program that starts when you sign in',
       warnAutostartUnclear: 'This command names a place a program starts from when you sign in, and what it writes cannot be told from its text',
       warnWritesInAutostartHolder: 'This command writes into a folder that holds places programs start from when you sign in (such as your home folder), and its text does not say which files it writes',
-      warnMayBeAutostart: 'This command uses a path that may be a place programs start from when you sign in: part of the path is only known when the shell runs it',
+      warnMayBeAutostart: 'This command uses a path that may be a place programs start from when you sign in: part of the path is only known when the command runs (the shell, find or xargs fills it in)',
       warnScheduledTask: 'This installs or changes a scheduled task. Check what it runs and when',
       levelBlock: 'Blocked',
       levelDanger: 'Dangerous',

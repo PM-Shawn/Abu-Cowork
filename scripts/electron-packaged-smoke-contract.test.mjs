@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import {
   isValidNativeHelperIdentity,
@@ -7,6 +11,7 @@ import {
   requiredNativeHelperCommands,
   WINDOWS_DRAG_DELTA,
 } from './electron-packaged-smoke-contract.mjs';
+import { findPackagedResourceDifference } from './electron-packaged-smoke.mjs';
 
 function assertDraggable(plan, workArea) {
   assert.ok(plan.bounds.x >= workArea.x, 'fitted window starts left of the work area');
@@ -119,4 +124,86 @@ test('handshake still fails closed on protocol or process failure', () => {
   assert.equal(isValidNativeHelperIdentity(response, 1, 'win32'), false);
   response.result.protocol_version = 1;
   assert.equal(isValidNativeHelperIdentity(response, 0, 'win32'), false);
+});
+
+test('packaged resources permit re-signing only the two expected Sharp binaries', {
+  skip: process.platform !== 'darwin',
+}, (t) => {
+  const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+  const workRoot = path.join(repoRoot, '.agent');
+  fs.mkdirSync(workRoot, { recursive: true });
+  const root = fs.mkdtempSync(path.join(workRoot, 'packaged-sharp-signature-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const release = path.join(root, 'release');
+  const e2e = path.join(root, 'e2e');
+  const scope = path.join('app.asar.unpacked', 'node_modules', '@img');
+  const arch = process.arch;
+  const sharp = path.join(`sharp-darwin-${arch}`, 'lib', `sharp-darwin-${arch}-0.35.5.node`);
+  const vips = path.join(`sharp-libvips-darwin-${arch}`, 'lib', 'libvips-cpp.8.18.7.dylib');
+
+  const copyResource = (source, relativePath, destination) => {
+    const target = path.join(destination, relativePath);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.copyFileSync(source, target);
+    return target;
+  };
+
+  for (const file of [sharp, vips]) {
+    const original = path.join(repoRoot, 'node_modules', '@img', file);
+    const releaseCopy = copyResource(original, path.join(scope, file), release);
+    copyResource(original, path.join(scope, file), e2e);
+    execFileSync('/usr/bin/codesign', [
+      '--force', '--sign', '-', '--identifier', 'com.abu.packaged-smoke.signature-test', releaseCopy,
+    ], { stdio: 'pipe' });
+    execFileSync('/usr/bin/codesign', ['--verify', '--strict', releaseCopy], { stdio: 'pipe' });
+    assert.equal(fs.readFileSync(releaseCopy).equals(fs.readFileSync(original)), false, file);
+  }
+  assert.equal(findPackagedResourceDifference(release, e2e), null);
+
+  const unrelated = path.join(scope, path.dirname(sharp), 'other.node');
+  copyResource(path.join(release, scope, sharp), unrelated, release);
+  copyResource(path.join(e2e, scope, sharp), unrelated, e2e);
+  assert.deepEqual(findPackagedResourceDifference(release, e2e), {
+    path: unrelated, reason: 'file SHA-256 differs',
+  });
+  fs.unlinkSync(path.join(release, unrelated));
+  fs.unlinkSync(path.join(e2e, unrelated));
+
+  const otherArch = arch === 'arm64' ? 'x64' : 'arm64';
+  const wrongArch = path.join(scope, `sharp-darwin-${otherArch}`, 'lib', `sharp-darwin-${otherArch}-0.35.5.node`);
+  copyResource(path.join(release, scope, sharp), wrongArch, release);
+  copyResource(path.join(e2e, scope, sharp), wrongArch, e2e);
+  assert.deepEqual(findPackagedResourceDifference(release, e2e), {
+    path: wrongArch, reason: 'Mach-O differs beyond the allowed signature change',
+  });
+  fs.unlinkSync(path.join(release, wrongArch));
+  fs.unlinkSync(path.join(e2e, wrongArch));
+
+  const e2eSharp = path.join(e2e, scope, sharp);
+  const fatSharp = path.join(root, 'fat-sharp.node');
+  execFileSync('/usr/bin/lipo', ['-create', e2eSharp, '-output', fatSharp]);
+  assert.match(execFileSync('/usr/bin/lipo', ['-info', fatSharp], { encoding: 'utf8' }), /Architectures in the fat file/);
+  for (const target of [path.join(release, scope, sharp), e2eSharp]) {
+    const original = fs.readFileSync(target);
+    const originalMode = fs.statSync(target).mode & 0o777;
+    fs.copyFileSync(fatSharp, target);
+    fs.chmodSync(target, originalMode);
+    assert.deepEqual(findPackagedResourceDifference(release, e2e), {
+      path: path.join(scope, sharp), reason: 'Mach-O differs beyond the allowed signature change',
+    });
+    fs.writeFileSync(target, original);
+  }
+
+  const originalMode = fs.statSync(e2eSharp).mode & 0o777;
+  fs.chmodSync(e2eSharp, originalMode ^ 0o100);
+  assert.deepEqual(findPackagedResourceDifference(release, e2e), {
+    path: path.join(scope, sharp), reason: 'file mode differs',
+  });
+  fs.chmodSync(e2eSharp, originalMode);
+
+  fs.copyFileSync(path.join(e2e, scope, vips), e2eSharp);
+  fs.chmodSync(e2eSharp, originalMode);
+  assert.deepEqual(findPackagedResourceDifference(release, e2e), {
+    path: path.join(scope, sharp), reason: 'Mach-O differs beyond the allowed signature change',
+  });
 });

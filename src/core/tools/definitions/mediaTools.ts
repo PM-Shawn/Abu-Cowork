@@ -84,7 +84,7 @@ async function encodeReferenceImages(
 
 export const generateImageTool: ToolDefinition = {
   name: TOOL_NAMES.GENERATE_IMAGE,
-  description: 'Generate an image from a text description, using the default image-generation backend configured in Settings → Image Generation. Use when the user asks to generate photorealistic images, illustrations, logos, etc. Pass reference_images to edit, restyle, extend or combine existing images (image-to-image); reference images are only supported when the backend is Volcengine Seedream. For Seedream 5.0 the size should be one of 1K / 1.5K / 2K. For charts and data visualizations, output an HTML code block directly. Returns the saved image file path and displays the image inline.',
+  description: 'Generate an image from a text description, using the default image-generation backend configured in Settings → Image Generation. Use when the user asks to generate photorealistic images, illustrations, logos, etc. Pass reference_images to edit, restyle, extend or combine existing images (image-to-image); reference images are only supported when the backend is Volcengine Seedream. For Seedream 5.0 pro/flash the size can also be a tier: 1K, 1.5K or 2K. For charts and data visualizations, output an HTML code block directly. Returns the saved image file path and displays the image inline.',
   inputSchema: {
     type: 'object',
     properties: {

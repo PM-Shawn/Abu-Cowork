@@ -191,7 +191,8 @@ function generateToolId(index: number, msgIndex: number): string {
 
 /**
  * Extract images from ToolResultContent[]. With a route limit, a picture the
- * provider would reject is left out and its note returned instead.
+ * provider would reject is left out and its note returned instead; the note of
+ * a labeled picture says which label it is.
  */
 function extractImages(
   resultContent: ToolResultContent[] | undefined,
@@ -206,15 +207,17 @@ function extractImages(
     // empty `data:<mime>;base64,` makes providers reject the whole request.
     if (b.type === 'image' && b.source.data) {
       let mediaType = b.source.media_type as PreparedImage['mediaType'];
+      const label = imageLabel(resultContent[i - 1]);
       if (maxImageDimension !== undefined) {
         const verdict = judgeImage(b.source.media_type, b.source.data, maxImageDimension, maxImageBytes);
         if (verdict.kind === 'leave-out') {
-          notes.push(verdict.note);
+          // The label block of a left-out picture stays in the result's text. The note names it,
+          // so the labels that remain can still be matched to the pictures that remain.
+          notes.push(label ? `${verdict.note} [This is the picture labeled "${label}".]` : verdict.note);
           return;
         }
         mediaType = verdict.mediaType;
       }
-      const label = imageLabel(resultContent[i - 1]);
       images.push({ mediaType, data: b.source.data, ...(label ? { label } : {}) });
     }
   });

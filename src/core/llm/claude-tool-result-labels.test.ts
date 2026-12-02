@@ -58,4 +58,23 @@ describe('ClaudeAdapter: what a tool result with labeled images is sent as', () 
       { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgoAAAAN' } },
     ]);
   });
+
+  it('names the label of a picture it leaves out, so the labels that remain match the pictures that remain', async () => {
+    // A PNG header that says 9000×9000 px: over the 8000 px a side this route takes.
+    const header = new Uint8Array(33);
+    header.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+    new DataView(header.buffer).setUint32(16, 9000);
+    new DataView(header.buffer).setUint32(20, 9000);
+    const large = { ...png, data: btoa(String.fromCharCode(...header)) };
+    const content = await toolResultSent([
+      { type: 'text', text: 'manifest' },
+      imageLabelBlock('Page 3 of a.pdf, whole page'), { type: 'image', source: large },
+      imageLabelBlock('Page 4 of a.pdf, whole page'), { type: 'image', source: png },
+    ]);
+    expect(content.map((block) => block.type)).toEqual(['text', 'image']);
+    expect(content[1]).toEqual({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: png.data } });
+    const [labels, note] = (content[0].text ?? '').split('\n\n');
+    expect(labels).toBe('manifest\n[Page 3 of a.pdf, whole page]\n[Page 4 of a.pdf, whole page]');
+    expect(note).toMatch(/^\[A picture of 9000×9000 px was left out of this request: .*\] \[This is the picture labeled "Page 3 of a\.pdf, whole page"\.\]$/);
+  });
 });

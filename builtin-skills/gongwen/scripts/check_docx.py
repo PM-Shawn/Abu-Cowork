@@ -70,18 +70,15 @@ def theme_ea_font(doc):
     if key in _THEME_EA_MEMO:
         return _THEME_EA_MEMO[key]
     face = None
-    try:
-        for part in doc.part.package.iter_parts():
-            if str(part.partname).startswith("/word/theme/") and str(part.partname).endswith(".xml"):
-                blob = part.blob.decode("utf-8", "replace")
-                minor = re.search(r"<a:minorFont>(.*?)</a:minorFont>", blob, re.S)
-                if minor:
-                    hans = re.search(r'<a:font script="Hans" typeface="([^"]+)"', minor.group(1))
-                    ea = re.search(r'<a:ea typeface="([^"]+)"', minor.group(1))
-                    face = hans.group(1) if hans else (ea.group(1) if ea else None)
-                break
-    except Exception:
-        face = None
+    for part in doc.part.package.iter_parts():
+        if str(part.partname).startswith("/word/theme/") and str(part.partname).endswith(".xml"):
+            blob = part.blob.decode("utf-8", "replace")
+            minor = re.search(r"<a:minorFont>(.*?)</a:minorFont>", blob, re.S)
+            if minor:
+                hans = re.search(r'<a:font script="Hans" typeface="([^"]+)"', minor.group(1))
+                ea = re.search(r'<a:ea typeface="([^"]+)"', minor.group(1))
+                face = hans.group(1) if hans else (ea.group(1) if ea else None)
+            break
     _THEME_EA_MEMO[key] = face
     return face
 

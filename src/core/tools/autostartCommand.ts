@@ -655,8 +655,9 @@ function literalConcatenation(word: string, reading: ShellReading): string | nul
 function textNamesAutostart(text: string): boolean {
   if (namesRunKey(text) || /Start Menu[\\/]+Programs[\\/]+Startup\b|shell:(?:common\s*)?startup\b|GetFolderPath\([^)]*Startup\b/i.test(text)) return true;
   // A `:` after a name of two characters or more also ends a path (`~/Library/LaunchAgents:/x`, a `PATH` list),
-  // and so do the braces of a brace group (`{/tmp/a,~/.zshrc}`), not those of a `${name}`.
-  return text.split(/[\s'"`(),;|&<>=]+|(?<!\$)\{|(?<!\$\{[^{}]*)\}|(?<=[^:\s]{2}):/).some((token) => {
+  // and so do the braces of a brace group (`{/tmp/a,~/.zshrc}`), not those of a `${name}`. Each lookbehind
+  // follows its brace, so it is tried at a brace only and the split stays linear in the text's length.
+  return text.split(/[\s'"`(),;|&<>=]+|\{(?<!\$\{)|\}(?<!\$\{[^{}]*\})|(?<=[^:\s]{2}):/).some((token) => {
     if (!token) return false;
     const value = canonicalPath(token.replace(/\\/g, '/'));
     return isAbsolutePath(value) && !value.includes(COMPUTED) && inAutostartPlace(segmentsOf(value));
@@ -886,7 +887,9 @@ function expandBraces(word: string, context: LineContext): string[] {
       open.push(index);
     } else if (ch === ',' && open.length > 0) {
       const at = open[open.length - 1];
-      commas.set(at, [...(commas.get(at) ?? []), index]);
+      const list = commas.get(at);
+      if (list) list.push(index);
+      else commas.set(at, [index]);
     } else if (ch === '}' && open.length > 0) {
       closes.set(open.pop() as number, index);
     }
@@ -1424,6 +1427,19 @@ function callArguments(text: string, blanked: string, open: number): string[] | 
   return null;
 }
 
+/** For each position of `blanked`, how many `(`, `[` and `{` are open there (stray closers count as none). */
+function bracketDepths(blanked: string): Int32Array {
+  const depths = new Int32Array(blanked.length);
+  let depth = 0;
+  for (let index = 0; index < blanked.length; index++) {
+    depths[index] = depth;
+    const ch = blanked[index];
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if ((ch === ')' || ch === ']' || ch === '}') && depth > 0) depth--;
+  }
+  return depths;
+}
+
 /** What a .NET file call does with its paths: written, taken away, linked to. Indexes are argument positions; `-1` is the receiver. */
 const FILE_METHODS: Record<string, { writes?: number[]; removes?: number[]; links?: number[] }> = {
   writealltext: { writes: [0] }, writealllines: { writes: [0] }, writeallbytes: { writes: [0] },
@@ -1450,10 +1466,20 @@ const FILE_INFO_METHODS: Record<string, { writes?: number[]; removes?: number[];
  * `[IO.FileInfo]::new(<path>)`, `(New-Object IO.FileInfo <path>)`). A
  * `WScript.Shell` shortcut made in an autostart place is a write there once the
  * line saves an object (`.Save()`). Any other method that may write is
- * unclear (`callsPowerShellMethodThatMayWrite`).
+ * unclear (`callsPowerShellMethodThatMayWrite`). A call inside more than
+ * `MAX_NESTING` brackets is not read, so the work stays linear in the text's
+ * length: the line is unclear.
  */
 function judgeDotNetCalls(text: string, context: LineContext): void {
   const blanked = blankQuotedText(text);
+  const depths = bracketDepths(blanked);
+  const argumentsAt = (open: number): string[] | null => {
+    if (depths[open] > MAX_NESTING) {
+      context.findings.unclear = true;
+      return null;
+    }
+    return callArguments(text, blanked, open);
+  };
   const apply = (effects: { writes?: number[]; removes?: number[]; links?: number[] }, args: string[], receiver?: string) => {
     const at = (position: number) => (position < 0 ? receiver : args[position]);
     const usable = (word: string | undefined): word is string => word !== undefined && word !== '' && !/^\$null$/i.test(word);
@@ -1472,7 +1498,7 @@ function judgeDotNetCalls(text: string, context: LineContext): void {
   };
   for (const match of blanked.matchAll(/\[\s*(?:System\.)?IO\.(File|Directory)\s*\]\s*::\s*([A-Za-z]\w*)\s*\(/gi)) {
     const effects = (/^file$/i.test(match[1]) ? FILE_METHODS : DIRECTORY_METHODS)[match[2].toLowerCase()];
-    const args = effects ? callArguments(text, blanked, (match.index ?? 0) + match[0].length - 1) : null;
+    const args = effects ? argumentsAt((match.index ?? 0) + match[0].length - 1) : null;
     if (effects && args) apply(effects, args);
   }
   const receivers = [
@@ -1489,12 +1515,12 @@ function judgeDotNetCalls(text: string, context: LineContext): void {
       const path = text.slice(start, start + match[2].length);
       // `(Get-ChildItem <folder>).Delete()` calls the method of every item in the folder.
       const receiver = /^(?:Get-ChildItem|gci|ls|dir)$/i.test(match[1]) ? joinWord(path, '$_') : path;
-      const args = callArguments(text, blanked, (match.index ?? 0) + match[0].length - 1);
+      const args = argumentsAt((match.index ?? 0) + match[0].length - 1);
       if (args) apply(effects, args, receiver);
     }
   }
   for (const match of blanked.matchAll(/\.\s*CreateShortcut\s*\(/gi)) {
-    const args = callArguments(text, blanked, (match.index ?? 0) + match[0].length - 1);
+    const args = argumentsAt((match.index ?? 0) + match[0].length - 1);
     if (args?.[0] && locate(pathValue(args[0], context.reading), context).place === 'autostart') context.findings.shortcutInPlace = true;
   }
   if (/\.\s*Save\s*\(/i.test(blanked)) context.findings.saves = true;

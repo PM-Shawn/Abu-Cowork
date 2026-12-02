@@ -7,7 +7,11 @@ import { LLMError } from '../llm/adapter';
 import type { Message } from '@/types';
 
 const llmCallMock = vi.fn();
-vi.mock('../llm/llmCall', () => ({ llmCall: (...a: unknown[]) => llmCallMock(...a) }));
+const modelIssueMock = vi.fn<() => string | null>(() => null);
+vi.mock('../llm/llmCall', () => ({
+  llmCall: (...a: unknown[]) => llmCallMock(...a),
+  llmCallModelIssue: () => modelIssueMock(),
+}));
 
 vi.mock('./conversationStorage', async () => {
   const actual = await vi.importActual<typeof import('./conversationStorage')>('./conversationStorage');
@@ -41,6 +45,7 @@ function deferredCall() {
 beforeEach(() => {
   vi.useFakeTimers();
   llmCallMock.mockReset();
+  modelIssueMock.mockReset().mockReturnValue(null);
   resetTitleGenForTests();
   setLanguage('en-US');
 });
@@ -200,6 +205,25 @@ describe('model-written conversation titles', () => {
     endRun(id, 'Hi!');
     await flush();
     expect(llmCallMock).toHaveBeenCalledTimes(2);
+    expect(title(id)).toBe('Greeting');
+  });
+
+  it('a model that cannot be called is not asked and costs no attempt; the title is asked for once it can be', async () => {
+    modelIssueMock.mockReturnValue('provider-removed');
+    const id = useChatStore.getState().createConversation();
+    useChatStore.getState().addMessage(id, user('hello there'));
+    for (let run = 0; run < MAX_TITLE_ATTEMPTS + 1; run++) {
+      endRun(id);
+      await flush();
+    }
+    expect(llmCallMock).not.toHaveBeenCalled();
+    expect(title(id)).toBe('hello there');
+
+    modelIssueMock.mockReturnValue(null);
+    llmCallMock.mockResolvedValue({ text: 'Greeting', toolCalls: [] });
+    endRun(id);
+    await flush();
+    expect(llmCallMock).toHaveBeenCalledTimes(1);
     expect(title(id)).toBe('Greeting');
   });
 

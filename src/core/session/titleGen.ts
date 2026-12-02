@@ -11,7 +11,7 @@
  * calls in all. Any other error is a bug and is thrown.
  */
 import type { Message } from '@/types';
-import { llmCall } from '@/core/llm/llmCall';
+import { llmCall, llmCallModelIssue } from '@/core/llm/llmCall';
 import { LLMError } from '@/core/llm/adapter';
 import { useChatStore } from '@/stores/chatStore';
 import { getLocale } from '@/i18n';
@@ -166,6 +166,7 @@ export type TitleOutcome = 'done' | 'retry';
  * A call that brings no title back (the provider failed, it timed out or was aborted,
  * the answer is empty or not a title) does not settle the conversation: the caller is
  * told to ask again at the next run's end, at most MAX_TITLE_ATTEMPTS calls in all.
+ * A conversation whose model cannot be called at all is not asked and is tried again later.
  * Rejects with any error that is neither a provider error (`LLMError`) nor this call's
  * own abort.
  */
@@ -180,6 +181,11 @@ export async function requestConversationTitle(convId: string, message: Message,
 
   // Renamed (by the user) since the first message: nothing left to replace, so no call.
   if (conv.title !== autoTitle) return 'done';
+
+  // The conversation's model cannot be called right now (provider removed or turned off, model
+  // no longer listed), so llmCall would refuse. Nothing is sent and no attempt is spent; the
+  // next run's end asks again, by when the user may have picked a model that works.
+  if (llmCallModelIssue(convId)) return 'retry';
 
   const locale = getLocale();
   const attempt = (attempts.get(convId) ?? 0) + 1;

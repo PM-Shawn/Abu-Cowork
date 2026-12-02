@@ -1,7 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { existsSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
 import {
   parseSource,
   parseMarketplace,
@@ -234,12 +232,6 @@ describe('parseMarketplace', () => {
     });
   });
 
-  const realMarketplacePath = join(
-    homedir(),
-    '.claude/plugins/marketplaces/claude-plugins-official/.claude-plugin/marketplace.json',
-  );
-  const hasRealMarketplace = existsSync(realMarketplacePath);
-
   describe('app entries', () => {
     const market = (app: Record<string, unknown>) => ({ name: 'acme', apps: [{ name: 'shop-ops', source: './apps/shop-ops', ...app }] });
 
@@ -273,12 +265,29 @@ describe('parseMarketplace', () => {
     });
   });
 
-  (hasRealMarketplace ? it : it.skip)(
-    'parses the real claude-plugins-official marketplace.json end to end',
-    () => {
-      const raw = JSON.parse(readFileSync(realMarketplacePath, 'utf-8'));
+  describe('Claude official marketplace', () => {
+    const fixtureDir = new URL('../../../tests/fixtures/claude-marketplace/', import.meta.url);
+
+    it('parses all 315 entries in the official marketplace snapshot', () => {
+      const raw = JSON.parse(readFileSync(new URL('marketplace.json', fixtureDir), 'utf8'));
       const result = parseMarketplace(raw);
-      expect(result.plugins.length).toBeGreaterThan(200);
-    },
-  );
+      expect(result.name).toBe('claude-plugins-official');
+      expect(result.plugins).toHaveLength(315);
+      expect(new Set(result.plugins.map((entry) => entry.source.kind))).toEqual(
+        new Set(['relative', 'url', 'git-subdir']),
+      );
+    });
+
+    it('rejects a marketplace that lists the official Xcode command source', () => {
+      const xcode = JSON.parse(readFileSync(new URL('xcode.json', fixtureDir), 'utf8'));
+
+      expect(() => parseMarketplace({ name: 'claude-plugins-official', plugins: [xcode] })).toThrow(
+        expect.objectContaining({
+          constructor: MarketplaceParseError,
+          field: 'plugins.source',
+          message: expect.stringMatching(/plugin entry "xcode".*unknown source discriminant "command"/),
+        }),
+      );
+    });
+  });
 });

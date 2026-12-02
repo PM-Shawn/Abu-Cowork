@@ -185,7 +185,7 @@ Computer Use remains subject to sensitive-app blocking, dangerous-key intercepti
 
 ## Apps
 
-An app is Abu prepared for one line of work: its own home page, a few groups of scenes, who handles each scene (an expert team, an expert or a skill), and the web pages of the business systems that work uses. Apps are an experimental feature: turn on **Apps** under **Settings → Labs**, and the **app switcher** appears at the top of the sidebar. It reads **Discover apps** in the general shell and shows the app's name once you are inside one. Apps your company provides through the enterprise edition stay visible whatever this setting says.
+An app is Abu prepared for one line of work: its own home page, a few groups of scenes, who handles each scene (an expert team, an expert or a skill), and the web pages of the business systems that work uses. Apps are enabled by default. The **app switcher** at the top of the sidebar reads **Discover apps** in the general shell and shows the app's name once you are inside one. You can turn **Apps** on or off under **Settings → Labs**, and Abu remembers your choice when you restart or upgrade. Company-provided apps remain available from the switcher in the enterprise edition.
 
 ### Add an app and start working
 

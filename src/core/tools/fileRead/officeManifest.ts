@@ -84,6 +84,7 @@ const MAX_CACHED_POINTS = 24;
 
 const decoder = new TextDecoder();
 
+/** A part as `normalizeXml` writes it: one spelling, and no `mc:Fallback` content (officeXml.ts). */
 function xml(entries: ZipEntries, part: string): string {
   const bytes = entries[part];
   return bytes ? normalizeXml(decoder.decode(bytes)) : '';
@@ -132,11 +133,6 @@ function relationships(entries: ZipEntries, part: string): Map<string, Relations
     out.set(attrs.Id, { part: resolvePart(part, decodeXml(attrs.Target)), type: (attrs.Type ?? '').split('/').pop() ?? '' });
   }
   return out;
-}
-
-/** Office stores an alternate rendering in `mc:Fallback`; reading both would count everything twice. */
-function withoutFallbacks(text: string): string {
-  return text.replace(/<mc:Fallback\b[\s\S]*?<\/mc:Fallback>/g, '');
 }
 
 function u16be(b: Uint8Array, i: number): number { return (b[i] << 8) | b[i + 1]; }
@@ -331,7 +327,7 @@ function readDocx(entries: ZipEntries): OfficeManifest {
   const alternates = new Set<string>();
   svgAlternates(entries, part, rels, alternates);
   const lines: string[] = [];
-  for (const paragraph of withoutFallbacks(xml(entries, part)).split(/<w:p[\s>]/)) {
+  for (const paragraph of xml(entries, part).split(/<w:p[\s>]/)) {
     let line = '';
     for (const match of paragraph.matchAll(DOCX_TOKEN)) {
       const [token, text, blip, vml, chart] = match;
@@ -374,7 +370,7 @@ function readXlsx(entries: ZipEntries): OfficeManifest {
       if (drawing.type !== 'drawing') continue;
       const drawingRels = relationships(entries, drawing.part);
       svgAlternates(entries, drawing.part, drawingRels, alternates);
-      const anchors = withoutFallbacks(xml(entries, drawing.part))
+      const anchors = xml(entries, drawing.part)
         .matchAll(/<xdr:(twoCellAnchor|oneCellAnchor|absoluteAnchor)\b[\s\S]*?<\/xdr:\1>/g);
       for (const anchor of anchors) {
         const body = anchor[0];
@@ -411,7 +407,7 @@ function readPptx(entries: ZipEntries): OfficeManifest {
     if (!slidePart) return;
     const rels = relationships(entries, slidePart.part);
     svgAlternates(entries, slidePart.part, rels, alternates);
-    const body = withoutFallbacks(xml(entries, slidePart.part));
+    const body = xml(entries, slidePart.part);
     for (const paragraph of body.matchAll(/<a:p>([\s\S]*?)<\/a:p>/g)) {
       const line = decodeXml([...paragraph[1].matchAll(/<a:t(?:\s[^>]*)?>([^<]*)<\/a:t>|<a:br\b/g)].map((m) => m[1] ?? '\n').join(''));
       if (line.trim()) slide.lines.push(line);

@@ -230,6 +230,75 @@ describe('readOfficeManifest on XML written another valid way', () => {
   });
 });
 
+describe('readOfficeManifest and mc:Fallback', () => {
+  // Paragraph 2 carries the fallback under test, paragraph 3 the picture, paragraph 4 a usual fallback.
+  const word = (second: string) => zipSync({
+    'word/document.xml': strToU8(`<w:document><w:body>
+<w:p><w:r><w:t>Before</w:t></w:r></w:p>
+<w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:t>Choice text</w:t></mc:Choice>${second}</mc:AlternateContent></w:r></w:p>
+<w:p><w:r><w:t>Picture</w:t></w:r><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r></w:p>
+<w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:t>Second choice</w:t></mc:Choice><mc:Fallback><w:pict><w:t>Fallback text</w:t><v:imagedata r:id="rId1"/></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p>
+<w:p><w:r><w:t>After</w:t></w:r></w:p>
+</w:body></w:document>`),
+    'word/_rels/document.xml.rels': strToU8(rels([['rId1', 'image', 'media/image1.png']])),
+    'word/media/image1.png': png(40, 30),
+  });
+  const fiveLines = 'Before\nChoice text\nPicture[Image 1]\nSecond choice\nAfter';
+
+  it.each([
+    ['no mc:Fallback', ''],
+    ['an empty <mc:Fallback/>', '<mc:Fallback/>'],
+    ['an empty <mc:Fallback></mc:Fallback>', '<mc:Fallback></mc:Fallback>'],
+    ['a usual mc:Fallback', '<mc:Fallback><w:pict><w:t>Old text</w:t></w:pict></mc:Fallback>'],
+  ])('keeps all five lines of a Word body and its picture in the text when the second paragraph has %s', (_form, second) => {
+    const manifest = readOfficeManifest(unzipSync(word(second)))!;
+    expect(manifest.text).toBe(fiveLines);
+    expect(manifest.pictures).toHaveLength(1);
+    expect(manifest.pictures[0]).toMatchObject({ index: 1, part: 'word/media/image1.png', where: ['in the text'], inBody: true });
+  });
+
+  it.each([
+    ['<mc:Fallback/>'],
+    ['<mc:Fallback></mc:Fallback>'],
+  ])('keeps the anchors after an empty %s in an Excel drawing, each at its own cell', (empty) => {
+    const entries = unzipSync(xlsx(3));
+    entries['xl/drawings/drawing1.xml'] = strToU8(`<xdr:wsDr>
+<xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:row>0</xdr:row></xdr:from><mc:AlternateContent><mc:Choice Requires="cx1"><xdr:graphicFrame><a:graphic><a:graphicData><c:chart r:id="rIdC"/></a:graphicData></a:graphic></xdr:graphicFrame></mc:Choice>${empty}</mc:AlternateContent></xdr:twoCellAnchor>
+<xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:row>3</xdr:row></xdr:from><xdr:pic><xdr:blipFill><a:blip r:embed="rIdP"/></xdr:blipFill></xdr:pic></xdr:twoCellAnchor>
+<xdr:twoCellAnchor><xdr:from><xdr:col>5</xdr:col><xdr:row>8</xdr:row></xdr:from><mc:AlternateContent><mc:Choice Requires="a14"><xdr:pic><xdr:blipFill><a:blip r:embed="rIdQ"/></xdr:blipFill></xdr:pic></mc:Choice><mc:Fallback><xdr:pic><xdr:blipFill><a:blip r:embed="rIdF"/></xdr:blipFill></xdr:pic></mc:Fallback></mc:AlternateContent></xdr:twoCellAnchor>
+</xdr:wsDr>`);
+    entries['xl/drawings/_rels/drawing1.xml.rels'] = strToU8(rels([
+      ['rIdP', 'image', '../media/image1.png'], ['rIdQ', 'image', '../media/image2.png'], ['rIdF', 'image', '../media/fallback.png'], ['rIdC', 'chart', '../charts/chart1.xml'],
+    ]));
+    entries['xl/media/image2.png'] = png(20, 20);
+    entries['xl/media/fallback.png'] = png(20, 20);
+    const manifest = readOfficeManifest(entries)!;
+    expect(manifest.charts.map((chart) => chart.where)).toEqual(["sheet 'Data' at A1"]);
+    expect(manifest.pictures.map((picture) => [picture.part, picture.where, picture.inBody])).toEqual([
+      ['xl/media/image1.png', ["sheet 'Data' at B4"], true],
+      ['xl/media/image2.png', ["sheet 'Data' at F9"], true],
+      // Only the fallback uses it: listed, but not as placed on the sheet.
+      ['xl/media/fallback.png', ['linked but not placed'], false],
+    ]);
+  });
+
+  it.each([
+    ['<mc:Fallback/>'],
+    ['<mc:Fallback></mc:Fallback>'],
+  ])('keeps the text and the picture that follow an empty %s on a slide', (empty) => {
+    const entries = unzipSync(pptx());
+    entries['ppt/slides/slide1.xml'] = strToU8(`<p:sld>
+<mc:AlternateContent><mc:Choice Requires="p14"><p:sp><p:txBody><a:p><a:r><a:t>Choice title</a:t></a:r></a:p></p:txBody></p:sp></mc:Choice>${empty}</mc:AlternateContent>
+<p:sp><p:txBody><a:p><a:r><a:t>Body line</a:t></a:r></a:p></p:txBody></p:sp>
+<p:pic><p:blipFill><a:blip r:embed="rId1"/></p:blipFill></p:pic>
+<mc:AlternateContent><mc:Choice Requires="p14"><p:sp><p:txBody><a:p><a:r><a:t>Last choice</a:t></a:r></a:p></p:txBody></p:sp></mc:Choice><mc:Fallback><p:sp><p:txBody><a:p><a:r><a:t>Old rendering</a:t></a:r></a:p></p:txBody></p:sp></mc:Fallback></mc:AlternateContent>
+</p:sld>`);
+    const manifest = readOfficeManifest(entries)!;
+    expect(manifest.slides![0]).toEqual({ lines: ['Choice title', 'Body line', 'Last choice'], pictures: [1], charts: [] });
+    expect(manifest.pictures[0]).toMatchObject({ part: 'ppt/media/image1.png', where: ['slide 1'], inBody: true });
+  });
+});
+
 describe('readOffice', () => {
   beforeEach(() => vi.mocked(invoke).mockReset());
 

@@ -77,6 +77,28 @@ describe('commandOutputSections', () => {
     expect(whole.slice(-4)).toEqual(['stderr:', 'build failed', '', 'exit code: 1']);
   });
 
+  it('shows what is left of a result the one bound cut and the storage budget then cut again', async () => {
+    const stdout = Array.from({ length: 12000 }, (_, i) => `out ${i + 1}`).join('\n');
+    const { text: full, outcome } = commandResult(stdout, 'build failed', 2);
+    const spilled = await boundToolResult({
+      toolCallId: 'tc', toolName: 'run_command', input: {}, result: full, writeFile: async () => '/data/results/tc.txt',
+    });
+    const stored = outcomesAfterSpill({ commandOutcome: outcome }, spilled)!.commandOutcome;
+    // The storage budget keeps the start and appends its note: the spill note, the last line, is gone.
+    const text = `${spilled.slice(0, 200)}\n\n${DURABLE_RESULT_OMITTED_NOTE}`;
+
+    const sections = commandOutputSections(text, stored);
+    expect(sections.stdout).toBeNull();
+    expect(sections.stderr).toBeNull();
+    const whole = texts(sections.whole)!;
+    expect(whole.slice(0, 2)).toEqual(['stdout:', 'out 1']);
+    expect(whole[whole.length - 1]).toBe('<partNotSaved>');
+  });
+
+  it('still shows no output for a command that printed nothing', () => {
+    expect(commandOutputSections('exit code: 0', { exitCode: 0 })).toEqual({ stdout: null, stderr: null, whole: null });
+  });
+
   it('keeps a stderr heading inside stdout in the stdout section', () => {
     const { text, outcome } = commandResult('a\n\nstderr:\nb', 'c', 1);
     const sections = commandOutputSections(text, outcome);

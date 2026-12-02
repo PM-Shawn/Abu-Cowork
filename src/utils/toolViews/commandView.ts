@@ -29,15 +29,19 @@ function sectionRows(text: string, range: [number, number] | undefined, kept: nu
 
 /**
  * The output streams of a run_command result, read by the positions run_command
- * recorded. A result `boundToolResult` cut (its last line is the spill note)
- * has no positions left, so it is shown in one piece like a result without a record.
+ * recorded. A result `boundToolResult` cut has no positions left: it is shown in
+ * one piece, like a result without a record. It is known by its last line (the
+ * spill note), or, when the storage budget cut it once more and took that line
+ * with it, by the storage note at its end and a record without positions.
  */
 export function commandOutputSections(text: string, outcome: CommandOutcome | undefined): CommandOutputSections {
   const spilled = isSpillNoteLine(text.slice(text.lastIndexOf('\n') + 1));
-  if (!outcome || spilled) return { stdout: null, stderr: null, whole: toResultRows(stripAnsi(text)) };
   const kept = text.endsWith(DURABLE_RESULT_OMITTED_NOTE)
     ? Math.max(0, text.length - DURABLE_RESULT_OMITTED_NOTE.length - 2)
     : null;
+  if (!outcome || spilled || (kept !== null && !outcome.stdout && !outcome.stderr)) {
+    return { stdout: null, stderr: null, whole: toResultRows(stripAnsi(text)) };
+  }
   return {
     stdout: sectionRows(text, outcome.stdout, kept),
     stderr: sectionRows(text, outcome.stderr, kept),

@@ -52,7 +52,7 @@ beforeEach(() => {
   createAppDraft.mockClear();
   focusComposerAfterPageChange.mockClear();
   useAppStore.setState({ addedApps: [recruiting, weekly], managedApps: { enterprise: [shop, hr] }, recentAppIds: [], selectedAppId: shop.appId, appMarketOpen: false });
-  useSettingsStore.setState({ labs: { apps: true } });
+  useSettingsStore.setState({ labs: {} });
 });
 afterEach(() => {
   cleanup();
@@ -63,14 +63,14 @@ afterEach(() => {
 // Apps are a Labs experiment; organization apps stay whatever it says.
 describe('with the Apps experiment off', () => {
   it('is not on the page when the organization pushed no apps', () => {
-    useSettingsStore.setState({ labs: {} });
+    useSettingsStore.setState({ labs: { apps: false } });
     useAppStore.setState({ managedApps: {}, selectedAppId: '__general__' });
     render(<AppSwitcher />, { wrapper: DesignSystemProvider });
     expect(screen.queryByTestId('app-switcher')).toBeNull();
   });
 
   it('lists the organization\'s apps and none the user added', async () => {
-    useSettingsStore.setState({ labs: {} });
+    useSettingsStore.setState({ labs: { apps: false } });
     render(<AppSwitcher />, { wrapper: DesignSystemProvider });
     await userEvent.setup().click(screen.getByRole('button', { name: /切换应用/ }));
     const menu = screen.getByRole('menu');

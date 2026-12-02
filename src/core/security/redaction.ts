@@ -6,8 +6,12 @@ const PATH_STOP = /[\s"'`<>，。；：！？、）】」』》]/u;
 const TRAILING_PUNCTUATION = /[.,;:!?*]$/;
 /** A user's folder, wherever a path reaches it (`/System/Volumes/Data/Users/x`, `/c/Users/x`, `../Users/x`). */
 const USER_FOLDERS = new Set(['Users', 'home']);
-/** A URL other than file://: its path is the site's, never a local path. */
-const URL_PATTERN = /\b[a-zA-Z][a-zA-Z0-9+.-]+:\/\/[^\s"'`<>]*/g;
+/**
+ * A URL. Other than file://, its path is the site's, never a local path. No
+ * word boundary is required before it, so `file://` glued to a word
+ * (`9file:///a`) is still found.
+ */
+const URL_PATTERN = /[a-zA-Z][a-zA-Z0-9+.-]+:\/\/[^\s"'`<>]*/g;
 /** A drive letter, also right after Chinese text (`已保存到C:\…`), not inside a word (`ABC:/`). */
 const WINDOWS_PATH_START = /(?<![A-Za-z0-9_])[A-Za-z]:[\\/]/g;
 /** `\\server\share`, also written `\\server/share`; a lone escaped backslash in JSON text (`\\n`) is no share. */
@@ -197,11 +201,15 @@ function redactLocalPaths(text: string): string {
   return replacePaths(unc, POSIX_PATH_START, isLocalPosixPath);
 }
 
-/** A file:// URL keeps its scheme and loses its path; any other URL is kept whole. */
+/**
+ * A file:// URL keeps its scheme and loses its path, also when a word runs
+ * into the scheme (`xfile:///a`, `x.file:///a`); any other URL is kept whole.
+ */
 function redactUrl(url: string): string {
-  if (!/^file:\/\//i.test(url)) return url;
+  const scheme = /^[^:]*file:\/\//i.exec(url)?.[0];
+  if (scheme === undefined) return url;
   const end = pathEnd(url, 0);
-  return `${url.slice(0, 7)}[REDACTED:path]${url.slice(end)}`;
+  return `${scheme}[REDACTED:path]${url.slice(end)}`;
 }
 
 /**

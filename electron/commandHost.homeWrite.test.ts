@@ -18,9 +18,10 @@ const { generateSeatbeltProfile } = require_('./commandHost.cjs') as {
 
 const HOME = '/Users/tester';
 
+/** The folders the profile makes writable, as Seatbelt reads them: SBPL strings escape `\` and `"` with a `\`. */
 function writableFolders(profile: string): string[] {
   return profile.split('\n')
-    .map((line) => /^\(allow file-write\* \(subpath "(.*)"\)\)$/.exec(line)?.[1])
+    .map((line) => /^\(allow file-write\* \(subpath "(.*)"\)\)$/.exec(line)?.[1]?.replace(/\\(.)/g, '$1'))
     .filter((folder): folder is string => folder !== undefined);
 }
 
@@ -46,7 +47,9 @@ describe('Seatbelt profile · the home folder as a write unit', () => {
   });
 
   it('leaves out a link that leads to home', () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'abu-home-link-'));
+    // The real path, as `writableRoots` compares it: `os.tmpdir()` may name the folder otherwise
+    // (`/var/folders/…` for `/private/var/folders/…` on macOS, a `RUNNER~1` short name on Windows).
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'abu-home-link-')));
     try {
       const home = path.join(root, 'home');
       fs.mkdirSync(path.join(home, 'proj'), { recursive: true });

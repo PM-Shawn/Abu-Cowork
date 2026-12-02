@@ -1,4 +1,4 @@
-import { base64ToUint8Array, isInvalidBase64Error } from './base64';
+import { base64Start, base64ToUint8Array, isInvalidBase64Error } from './base64';
 
 /** Pixel size of a picture. */
 export interface PixelSize { w: number; h: number }
@@ -64,9 +64,9 @@ export function base64ImageHeaderSize(data: string): PixelSize | null {
   for (const chars of BASE64_HEADER_STEPS) {
     let size: PixelSize | null;
     try {
-      size = imageHeaderSize(base64ToUint8Array(data.slice(0, chars)));
+      size = imageHeaderSize(base64ToUint8Array(base64Start(data, chars)));
     } catch (err) {
-      // atob refuses data that is not Base64; anything else is a defect and surfaces.
+      // atob refuses data that is not Base64 (a caller that did not check it first); anything else is a defect and surfaces.
       if (!isInvalidBase64Error(err)) throw err;
       return null;
     }

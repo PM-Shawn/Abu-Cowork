@@ -94,10 +94,35 @@ describe('judgeImage', () => {
     expect(judgeImage('image/png', long, 3000, 5 * 1024 * 1024)).toEqual({ kind: 'send', mediaType: 'image/png' });
   });
 
-  it('takes Base64 written with line breaks, as atob does', () => {
-    const wrapped = png(640, 480).replace(/(.{20})/g, '$1\r\n');
+  /** A JPEG whose frame header comes after `metadata` bytes of EXIF-like segment, as in a camera photo. */
+  function jpegWithMetadata(w: number, h: number, metadata: number): string {
+    const b = new Uint8Array(4 + metadata + 19 + 600);
+    b.set([0xff, 0xd8, 0xff, 0xe1, (metadata + 2) >> 8, (metadata + 2) & 0xff]);
+    b.set([0xff, 0xc0, 0x00, 0x11, 0x08, h >> 8, h & 0xff, w >> 8, w & 0xff, 0x03], 6 + metadata);
+    let binary = '';
+    for (const byte of b) binary += String.fromCharCode(byte);
+    return btoa(binary);
+  }
+  const wrap = (data: string, columns: number, lineBreak: string) => data.replace(new RegExp(`(.{${columns}})`, 'g'), `$1${lineBreak}`);
+  const WRAPS = [7, 20, 60, 64, 76].flatMap((columns) => [[columns, '\n'], [columns, '\r\n']] as const);
+
+  it.each(WRAPS)('takes Base64 written with line breaks, as atob does: %i columns, %j', (columns, lineBreak) => {
+    const wrapped = wrap(png(640, 480), columns, lineBreak);
     expect(atob(wrapped)).toBe(atob(png(640, 480)));
     expect(judgeImage('image/png', wrapped, 3000)).toEqual({ kind: 'send', mediaType: 'image/png' });
+  });
+
+  it('takes Base64 with whitespace at odd places, where a cut of its start is no Base64 by itself', () => {
+    const spaced = png(640, 480).replace(/^(.{4})(.{4})/, '$1 \n $2');
+    expect(atob(spaced)).toBe(atob(png(640, 480)));
+    expect(judgeImage('image/png', spaced, 3000)).toEqual({ kind: 'send', mediaType: 'image/png' });
+  });
+
+  it.each(WRAPS)('keeps the size check of a large JPEG with metadata when its Base64 is wrapped: %i columns, %j', (columns, lineBreak) => {
+    const photo = jpegWithMetadata(9000, 9000, 3000);
+    const verdict = { kind: 'leave-out', note: oversizeNote(9000, 9000, 8000), size: { w: 9000, h: 9000 } };
+    expect(judgeImage('image/jpeg', photo, 8000)).toEqual(verdict);
+    expect(judgeImage('image/jpeg', wrap(photo, columns, lineBreak), 8000)).toEqual(verdict);
   });
 
   describe('an error that is not "invalid Base64" or "not UTF-8"', () => {

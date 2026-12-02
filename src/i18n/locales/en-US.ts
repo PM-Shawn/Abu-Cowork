@@ -3349,9 +3349,7 @@ const enUS: TranslationDict = {
   },
 
   commandConfirm: {
-    descriptionAiPurpose: 'The headline is the AI\'s own description of this step. The following command needs your confirmation:',
     purposeLine: 'What this step is for (as described by the AI): {purpose}',
-    technicalDetails: 'Technical details',
     title: 'Confirm Action',
     titleDanger: 'Dangerous Action',
     titleBlock: 'Action Blocked',

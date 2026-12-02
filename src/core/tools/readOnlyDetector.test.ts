@@ -221,12 +221,62 @@ describe('readOnlyDetector', () => {
       expect(isReadOnlyCommand(command)).toBe(false);
     });
 
+    it.each([
+      "Set-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name x -Value calc",
+      'set-itemproperty HKCU:\\Software\\x -Name y -Value z',
+      'Set-ExecutionPolicy Unrestricted -Scope CurrentUser',
+      'Where-Object { $_.Delete() }',
+      'export-csv -Path out.csv',
+    ])('[Windows] "%s" → NOT read-only: `set`, `where` and `export` are not the start of a cmdlet name', (command) => {
+      cleanup = setPlatformForTest('windows');
+      expect(isReadOnlyCommand(command)).toBe(false);
+    });
+
+    it('[Windows] `set` and `where` alone stay read-only', () => {
+      cleanup = setPlatformForTest('windows');
+      expect(isReadOnlyCommand('set')).toBe(true);
+      expect(isReadOnlyCommand('where node')).toBe(true);
+    });
+
     // Windows commands that should NOT be read-only
     it('[Windows] Windows read-only cmds are rejected on macOS', () => {
       cleanup = setPlatformForTest('macos');
       // dir is not a standard Unix command — should not be read-only on macOS
       expect(isReadOnlyCommand('Get-ChildItem')).toBe(false);
       expect(isReadOnlyCommand('systeminfo')).toBe(false);
+    });
+  });
+
+  describe('property lists', () => {
+    it.each([
+      'plutil -p a.plist',
+      'plutil -lint a.plist',
+      'plutil -lint -s a.plist b.plist',
+      'plutil -convert xml1 -o - a.plist',
+      'plutil -extract Label raw -o - a.plist',
+      '/usr/libexec/PlistBuddy -c Print a.plist',
+      '/usr/libexec/PlistBuddy -c "Print :Label" a.plist',
+    ])('"%s" → read-only', (command) => {
+      expect(isReadOnlyCommand(command)).toBe(true);
+    });
+
+    it.each([
+      'plutil -p -replace Key -string v ~/Documents/a.plist',
+      'plutil -lint -insert RunAtLoad -bool true a.plist',
+      'plutil -p x.plist -convert xml1 -o y.plist',
+      'plutil -convert xml1 a.plist',
+      'plutil -extract Label raw a.plist',
+      'plutil -convert xml1 -o b.plist a.plist',
+      '/usr/libexec/PlistBuddy -c "Set :Label x" a.plist',
+      '/usr/libexec/PlistBuddy -c Print -c "Delete :Label" a.plist',
+    ])('"%s" → NOT read-only: another verb, or a result written to a file', (command) => {
+      expect(isReadOnlyCommand(command)).toBe(false);
+    });
+  });
+
+  describe('conditions', () => {
+    it.each(['test -f a.txt', '[ -d src ]', '[[ -e a.txt ]]'])('"%s" → read-only', (command) => {
+      expect(isReadOnlyCommand(command)).toBe(true);
     });
   });
 

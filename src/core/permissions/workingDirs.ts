@@ -8,6 +8,7 @@
 import {
   getAuthorizedDirs,
   getAuthorizedWritablePaths,
+  isHomeOrAncestor,
   type AuthorizationScopeId,
 } from '../tools/pathSafety';
 import { useWorkspaceStore } from '../../stores/workspaceStore';
@@ -80,15 +81,23 @@ export function isInsideWorkingDirs(absPath: string, dirs: string[] = allWorking
  * its folder for reading without asking, and that must not let a command write
  * there unasked when `write_file` to the same place would ask.
  *
+ * A workspace that is the home folder or a folder above it is left out, as a
+ * grant of one is (`getAuthorizedWritablePaths`): `write_file` there asks for
+ * a top-level folder, and a command writing there asks too. The command
+ * sandbox leaves it out of its writable folders the same way
+ * (`electron/commandHost.cjs` `writableRoots`).
+ *
  * Scoped unattended runs do not inherit the ambient workspace.
  *
  * Asynchronous because the write grants are read only after each one's home
- * check has finished (`getAuthorizedWritablePaths`).
+ * check has finished (`getAuthorizedWritablePaths`), and the workspace after
+ * its own (`isHomeOrAncestor`); both reject when home cannot be found.
  */
 export async function commandWritableDirectories(scopeId?: AuthorizationScopeId): Promise<string[]> {
   const ws = useWorkspaceStore.getState().currentPath;
+  const workspace = scopeId === undefined && ws && !(await isHomeOrAncestor(ws)) ? [ws] : [];
   return [
-    ...(scopeId === undefined && ws ? [ws] : []),
+    ...workspace,
     ...await getAuthorizedWritablePaths(scopeId),
     ...ALWAYS_INSIDE,
   ].map(norm);

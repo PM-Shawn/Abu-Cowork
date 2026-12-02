@@ -247,4 +247,9 @@ describe('hasMoneyMovementPath', () => {
   ])('leaves %s alone', (url) => {
     expect(hasMoneyMovementPath(url)).toBe(false);
   });
+
+  it('reads a path that does not decode (a lone percent sign) as written, without throwing', () => {
+    expect(hasMoneyMovementPath('https://bank.example/100%/transfer')).toBe(true);
+    expect(hasMoneyMovementPath('https://bank.example/100%/news')).toBe(false);
+  });
 });

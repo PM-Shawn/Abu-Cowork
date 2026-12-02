@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """What this machine can do for office files: the installed Chinese fonts, and drawing Chinese text with matplotlib and reportlab.
 
-The same file sits in the scripts folder of every office skill that uses it (xlsx, docx, pptx,
-pdf, gongwen); the copies must stay identical (a unit test compares them), so change all of them together.
+The same file sits in the scripts folder of every office skill that uses it; the copies must
+stay identical (a unit test compares them), so change all of them together.
 
 Command line:
     python office_env.py              # JSON: Chinese fonts found, platform
@@ -138,14 +138,18 @@ def installed_fonts() -> dict[str, tuple[str, int]]:
     files = _font_files(_font_dirs())
     signature = [_CACHE_VERSION, [[f, int(os.path.getmtime(f))] for f in files if os.path.exists(f)]]
     cache_file = os.path.join(tempfile.gettempdir(), "abu-work", "office-fonts-cache.json")
+    cached = None
     try:
         with open(cache_file, encoding="utf-8") as fh:
             cached = json.load(fh)
-        if cached.get("signature") == signature:
-            _fonts_memo = {k: (v[0], v[1]) for k, v in cached["fonts"].items()}
-            return _fonts_memo
-    except Exception:
-        pass    # no cache yet, or a damaged or older one: the scan below builds the table again
+    except FileNotFoundError:
+        pass    # no cache yet
+    except ValueError:
+        pass    # a damaged cache (not JSON, or not UTF-8): the scan below writes it again
+    # the signature holds the cache version, so a cache with this signature has the shape written below
+    if isinstance(cached, dict) and cached.get("signature") == signature:
+        _fonts_memo = {k: (v[0], v[1]) for k, v in cached["fonts"].items()}
+        return _fonts_memo
     table: dict[str, tuple[str, int]] = {}
     ranks: dict[str, int] = {}
     for path in files:
@@ -199,6 +203,7 @@ def _single_face(path: str, index: int) -> str:
 def setup_matplotlib_cjk(role: str = "sans") -> str | None:
     """Make matplotlib draw Chinese. Returns the font family used, or None (then Chinese text shows as boxes)."""
     import matplotlib
+    from fontTools.ttLib import TTLibError
     from matplotlib import font_manager
 
     matplotlib.rcParams["axes.unicode_minus"] = False
@@ -210,8 +215,8 @@ def setup_matplotlib_cjk(role: str = "sans") -> str | None:
             path = _single_face(hit[0], hit[1])
             font_manager.fontManager.addfont(path)
             family = font_manager.FontProperties(fname=path).get_name()
-        except Exception:
-            continue
+        except (RuntimeError, TTLibError):
+            continue    # a font file matplotlib (RuntimeError from FreeType) or fontTools cannot load: try the next font
         matplotlib.rcParams["font.family"] = "sans-serif"
         matplotlib.rcParams["font.sans-serif"] = [family, "DejaVu Sans"]
         return family

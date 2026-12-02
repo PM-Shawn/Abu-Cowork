@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """What this machine can do for office files: the installed Chinese fonts, and drawing Chinese text with matplotlib and reportlab.
 
-The same file sits in the scripts folder of the xlsx, docx, pptx and pdf skills; the
-copies must stay identical (a unit test compares them), so change all of them together.
+The same file sits in the scripts folder of every office skill that uses it (xlsx, docx, pptx,
+pdf, gongwen); the copies must stay identical (a unit test compares them), so change all of them together.
 
 Command line:
     python office_env.py              # JSON: Chinese fonts found, platform

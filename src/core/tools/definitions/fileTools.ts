@@ -29,7 +29,7 @@ import { captureTurnFileBefore, snapshotBeforeAiEdit } from '@/utils/aiEditSnaps
 import { formatFileSize } from '@/utils/formatFileSize';
 import { fuzzyFindAndReplace } from '../../skill/fuzzyPatch';
 import { computeFileChange, MAX_COMPARABLE_TEXT_BYTES, type FileChange } from '@/core/files/fileChange';
-import { FileOperationDenied, type ToolFileAccess } from '@/core/tools/fileOperation';
+import type { ToolFileAccess } from '@/core/tools/fileOperation';
 import { Minimatch } from 'minimatch';
 import { isToolResultError } from '@/core/agent/toolResultErrors';
 import { recordFileVersion, recordedFileVersion } from '@/core/tools/fileReadRecords';
@@ -108,10 +108,12 @@ pdf.close()`;
  * The picture fitted by the one fitting rule (`planImageFit`: the long side at the
  * admission limit and the encoded size under the per-picture byte limit, a photo
  * kept a JPEG), as encoded bytes with their media type; null when it is inside both
- * limits, its size is unknown (svg, a damaged header), the encoder failed, or no
- * step brought it under the byte limit. In those cases the picture goes as it is and
- * the send-time check judges it against the route. The size comes from the header,
- * so a picture is fitted by its dimensions whatever its byte size.
+ * limits, its size is unknown (svg, a damaged header), the Python encoder could not
+ * open it as a picture (damaged data), or no step brought it under the byte limit. In
+ * those cases the picture goes as it is and the send-time check judges it against the
+ * route. An encoder that cannot run, fails, or returns no bytes is an error of the
+ * read and is thrown. The size comes from the header, so a picture is fitted by its
+ * dimensions whatever its byte size.
  *
  * The plan and the walk over its steps are here, once. Only the encoder of a step
  * depends on the build: the native `fit-width` operation where the host gives the
@@ -132,19 +134,15 @@ async function fitToAdmissionLimit(
     // The encoders write PNG unless asked for a JPEG; a JPEG source stays one.
     const jpeg = step.format === 'jpeg' || (step.format === 'same' && mediaType === 'image/jpeg');
     let fitted: Uint8Array | null;
-    try {
-      if (context?.files) {
-        const native = await context.files.processImage(path, null, 'fit-width',
-          jpeg ? { width: step.width, format: 'jpeg', quality: step.quality } : { width: step.width });
-        fitted = native instanceof Uint8Array && native.length <= limit ? native : null;
-      } else {
-        const python = await fitPictureWithPython(path, step, limit, context);
-        if (python.status === 'failed') return null;
-        fitted = python.status === 'ok' ? python.bytes : null;
-      }
-    } catch (err) {
-      if (isTaskCommandAbortedError(err) || err instanceof FileOperationDenied) throw err;
-      return null;
+    if (context?.files) {
+      const native = await context.files.processImage(path, null, 'fit-width',
+        jpeg ? { width: step.width, format: 'jpeg', quality: step.quality } : { width: step.width });
+      if (!(native instanceof Uint8Array)) throw new Error('Image processing returned no bytes');
+      fitted = native.length <= limit ? native : null;
+    } else {
+      const python = await fitPictureWithPython(path, step, limit, context);
+      if (python.status === 'failed') return null;
+      fitted = python.status === 'ok' ? python.bytes : null;
     }
     if (fitted) {
       // `longSide` is set only when the picture got smaller; otherwise it was re-encoded at its size.

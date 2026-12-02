@@ -61,9 +61,16 @@ describe('read_file fits a plain picture by its long side to the admission limit
     expect(JSON.stringify(result[0])).not.toContain('resized');
   });
 
-  it('sends the picture as it is when the fit fails, for the send-time check to judge', async () => {
+  it('reports a failure of the native encoder as the read\'s error instead of sending the picture unfitted', async () => {
     const { result } = await read(pngOf(20000, 100), new Error('refused'));
-    expect(result.some((block) => block.type === 'image')).toBe(true);
+    expect(result).toBe('Error reading file: refused');
+  });
+
+  it('reports a native encoder that returns no bytes as an error, not as "still over the limit"', async () => {
+    const { files, processImage } = access(pngOf(20000, 100));
+    processImage.mockResolvedValue(undefined as unknown as Uint8Array);
+    expect(await readFileTool.execute({ path: '/d/plan.png' }, { files } as ToolExecutionContext)).toBe('Error reading file: Image processing returned no bytes');
+    expect(processImage).toHaveBeenCalledTimes(1);
   });
 });
 

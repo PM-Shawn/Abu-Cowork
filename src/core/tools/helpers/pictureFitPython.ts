@@ -1,7 +1,8 @@
 import type { ToolExecutionContext } from '@/types';
 import type { FitStep } from '@/core/llm/imageFit';
 import { base64ToUint8Array } from '@/utils/base64';
-import { invokeTaskCommand, isTaskCommandAbortedError } from './scopedCommand';
+import { cleanProbeDetail } from '../fileRead/documentProbe';
+import { invokeTaskCommand } from './scopedCommand';
 import type { CommandOutput } from './toolHelpers';
 import { isWindows } from '@/utils/platform';
 
@@ -13,7 +14,9 @@ import { isWindows } from '@/utils/platform';
  * and picture views use, so macOS and Windows give the same pixels.
  *
  * The program holds no policy: it resizes to the given width, writes a JPEG or a
- * PNG, and says whether the result is within the given byte limit. The caller
+ * PNG, and says whether the result is within the given byte limit. It answers
+ * `ok: false` for one thing only, bytes Pillow cannot open as a raster picture;
+ * any other failure ends it with a traceback and a non-zero exit code. The caller
  * walks the steps. The fitted picture comes back as base64 on stdout, which a
  * command may fill to about 2 MB, so the limit passed in is also capped by what
  * fits there (`PYTHON_FIT_MAX_BYTES`): a step whose output is over that counts as
@@ -32,36 +35,37 @@ def emit(o):
     sys.stdout.flush()
 
 
+with open(path, 'rb') as f:
+    data = f.read()
 try:
-    im = Image.open(path)
-    if im.format not in ('PNG', 'JPEG', 'GIF', 'BMP', 'TIFF', 'WEBP'):
-        raise ValueError('not a raster picture')
+    im = Image.open(io.BytesIO(data), formats=['PNG', 'JPEG', 'GIF', 'BMP', 'TIFF', 'WEBP'])
     source = im.format
     im.load()
-    if width < im.width:
-        im = im.resize((width, max(1, round(im.height * width / im.width))), Image.LANCZOS)
-    jpeg = fmt == 'jpeg' or (fmt == 'same' and source == 'JPEG')
-    if jpeg and (im.mode in ('RGBA', 'LA') or (im.mode == 'P' and 'transparency' in im.info)):
-        im = im.convert('RGBA')
-        flat = Image.new('RGB', im.size, 'white')
-        flat.paste(im, mask=im.getchannel('A'))
-        im = flat
-    if jpeg:
-        im = im.convert('RGB')
-    elif im.mode not in ('RGB', 'RGBA', 'L', 'LA', 'P'):
-        im = im.convert('RGBA')
-    out = io.BytesIO()
-    if jpeg:
-        im.save(out, 'JPEG', quality=quality, optimize=True)
-    else:
-        im.save(out, 'PNG', optimize=True)
-    raw = out.getvalue()
-    if len(raw) > limit:
-        emit({'ok': True, 'over': len(raw)})
-    else:
-        emit({'ok': True, 'data': base64.b64encode(raw).decode('ascii')})
 except Exception as e:
     emit({'ok': False, 'error': type(e).__name__})
+    sys.exit(0)
+if width < im.width:
+    im = im.resize((width, max(1, round(im.height * width / im.width))), Image.LANCZOS)
+jpeg = fmt == 'jpeg' or (fmt == 'same' and source == 'JPEG')
+if jpeg and (im.mode in ('RGBA', 'LA') or (im.mode == 'P' and 'transparency' in im.info)):
+    im = im.convert('RGBA')
+    flat = Image.new('RGB', im.size, 'white')
+    flat.paste(im, mask=im.getchannel('A'))
+    im = flat
+if jpeg:
+    im = im.convert('RGB')
+elif im.mode not in ('RGB', 'RGBA', 'L', 'LA', 'P'):
+    im = im.convert('RGBA')
+out = io.BytesIO()
+if jpeg:
+    im.save(out, 'JPEG', quality=quality, optimize=True)
+else:
+    im.save(out, 'PNG', optimize=True)
+raw = out.getvalue()
+if len(raw) > limit:
+    emit({'ok': True, 'over': len(raw)})
+else:
+    emit({'ok': True, 'data': base64.b64encode(raw).decode('ascii')})
 `;
 
 /** About 1.4 MB: its base64 form, with the JSON around it, stays under the ~2 MB a command may print. */
@@ -71,12 +75,37 @@ export type PythonFitResult =
   | { status: 'ok'; bytes: Uint8Array }
   /** The picture came out over the byte limit. */
   | { status: 'over' }
-  /** Python could not run, a library is missing, or the file is no picture it opens. */
+  /** Pillow could not open the file's bytes as a picture: damaged or cut-off data, or no raster format. */
   | { status: 'failed' };
 
+/** What the encoder printed, once it is known to be one of its three answers. */
+type FitAnswer = { ok: false } | { ok: true; data: string } | { ok: true; over: number };
+
+function isFitAnswer(value: unknown): value is FitAnswer {
+  if (typeof value !== 'object' || value === null) return false;
+  const answer = value as { ok?: unknown; data?: unknown; over?: unknown };
+  if (answer.ok === false) return true;
+  return answer.ok === true && (typeof answer.data === 'string' || typeof answer.over === 'number');
+}
+
+/** The last lines of what a failed run printed, without the folders it names. */
+function failureDetail(output: CommandOutput): string {
+  const stderr = String(output.stderr ?? '').trim().split('\n').slice(-3).join('\n').slice(0, 500);
+  return stderr ? cleanProbeDetail(stderr) : `exit code ${output.code}`;
+}
+
 /**
- * One step of the fit plan on a picture file. A command that was aborted throws
- * (`isTaskCommandAbortedError`), exactly as the native encoder does.
+ * One step of the fit plan on a picture file.
+ *
+ * `failed` has one meaning: the program ran and Pillow could not open the file
+ * as a picture. The caller then sends the file as it is and the send-time
+ * check judges it. Everything else that goes wrong is an error and is thrown,
+ * because it is a fault of the installation or of this code, not of the
+ * picture: the command could not be started or was refused (the rejection of
+ * `invokeTaskCommand`, an abort among them, `isTaskCommandAbortedError`), the
+ * program ended with a non-zero exit code (Python or Pillow missing, an
+ * exception past the opening of the picture, a timeout), or it printed
+ * something that is none of its answers.
  */
 export async function fitPictureWithPython(
   path: string,
@@ -84,25 +113,26 @@ export async function fitPictureWithPython(
   maxBytes: number,
   context?: ToolExecutionContext,
 ): Promise<PythonFitResult> {
-  let output: CommandOutput;
+  const output = await invokeTaskCommand<CommandOutput>('run_argv_command', {
+    program: isWindows() ? 'python' : 'python3',
+    args: ['-c', FIT_SOURCE, path, String(step.width), step.format, String(step.quality), String(Math.min(maxBytes, PYTHON_FIT_MAX_BYTES))],
+    timeout: 30,
+  }, context, { commandIdPrefix: 'fit-image' });
+  if (typeof output !== 'object' || output === null) {
+    throw new Error('The picture encoder (the bundled Python) gave no answer.');
+  }
+  if (output.code !== 0) {
+    throw new Error(`The picture encoder (the bundled Python) did not run to its end: ${failureDetail(output)}`);
+  }
+  let parsed: unknown;
   try {
-    output = await invokeTaskCommand<CommandOutput>('run_argv_command', {
-      program: isWindows() ? 'python' : 'python3',
-      args: ['-c', FIT_SOURCE, path, String(step.width), step.format, String(step.quality), String(Math.min(maxBytes, PYTHON_FIT_MAX_BYTES))],
-      timeout: 30,
-    }, context, { commandIdPrefix: 'fit-image' });
+    parsed = JSON.parse(String(output.stdout));
   } catch (err) {
-    if (isTaskCommandAbortedError(err)) throw err;
-    return { status: 'failed' };
+    throw new Error('The picture encoder (the bundled Python) printed an answer that is not JSON.', { cause: err });
   }
-  if (typeof output !== 'object' || output === null || output.code !== 0) return { status: 'failed' };
-  try {
-    const parsed = JSON.parse(String(output.stdout)) as { ok?: boolean; data?: string; over?: number };
-    if (parsed.ok !== true) return { status: 'failed' };
-    if (typeof parsed.data === 'string') return { status: 'ok', bytes: base64ToUint8Array(parsed.data) };
-    if (typeof parsed.over === 'number') return { status: 'over' };
-  } catch {
-    /* unreadable output: as failed */
+  if (!isFitAnswer(parsed)) {
+    throw new Error('The picture encoder (the bundled Python) printed an answer of an unknown form.');
   }
-  return { status: 'failed' };
+  if (!parsed.ok) return { status: 'failed' };
+  return 'data' in parsed ? { status: 'ok', bytes: base64ToUint8Array(parsed.data) } : { status: 'over' };
 }

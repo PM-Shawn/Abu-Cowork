@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Message, ToolExecutionContext, ToolResultContent } from '@/types';
@@ -97,12 +97,44 @@ describe.skipIf(!hasPillow)('read_file with no file access (the open-source buil
     expect(base64ToUint8Array(image.source.data)).toEqual(new Uint8Array(readFileSync(file)));
   });
 
-  it('sends the picture as it is when Python cannot run, for the send-time check to judge', async () => {
-    commands.run.mockRejectedValue(new Error('spawn python3 ENOENT'));
-    const file = picture('nopy.png', 4000, 1000, false);
+  it('reports an encoder that cannot start as the read\'s error, with no picture sent unfitted', async () => {
+    // What the command host answers when the interpreter is not there.
+    commands.run.mockResolvedValue({ code: -1, stdout: '', stderr: 'spawn python3 ENOENT' });
+    const result = await read(picture('nopy.png', 4000, 1000, false));
+    expect(result).toBe('Error reading file: The picture encoder (the bundled Python) did not run to its end: Python was not found');
+  });
+
+  it('reports a missing Pillow as the read\'s error: the real interpreter, started without its libraries', async () => {
+    commands.run.mockImplementation(async (_cmd: string, args: { program: string; args: string[] }) => {
+      // -S -I: no site-packages, so the import of PIL fails as it does in a package built without it.
+      const out = spawnSync(args.program, ['-S', '-I', ...args.args], { encoding: 'utf8' });
+      return { code: out.status ?? 1, stdout: out.stdout, stderr: out.stderr };
+    });
+    const result = await read(picture('nopil.png', 4000, 1000, false));
+    expect(result).toBe('Error reading file: The picture encoder (the bundled Python) did not run to its end: the Python library "PIL" is missing');
+  });
+
+  it('sends a picture Pillow cannot open as it is, for the send-time check to judge: a real PNG cut off after its header', async () => {
+    commands.run.mockImplementation(spawnProgram);
+    const whole = readFileSync(picture('whole.png', 4000, 1000, true));
+    const file = join(dir, 'cut.png');
+    writeFileSync(file, whole.subarray(0, 4096));
     const result = await read(file) as ToolResultContent[];
-    expect(base64ToUint8Array(imageOf(result).source.data)).toEqual(new Uint8Array(readFileSync(file)));
+    expect(commands.run).toHaveBeenCalled();
+    expect(base64ToUint8Array(imageOf(result).source.data)).toEqual(new Uint8Array(whole.subarray(0, 4096)));
     expect(JSON.stringify(result[0])).not.toContain('resized');
+  });
+
+  it('reports a failure of the program itself as an error: the real program, given a quality that is no number', async () => {
+    commands.run.mockImplementation(async (cmd: string, args: { program: string; args: string[] }) => {
+      // The program fails on its own arguments, outside the opening of the picture.
+      const broken = [...args.args];
+      broken[5] = 'high';
+      return spawnProgram(cmd, { ...args, args: broken });
+    });
+    const result = await read(picture('badstep.png', 4000, 1000, false));
+    expect(result).toMatch(/^Error reading file: The picture encoder \(the bundled Python\) did not run to its end: /);
+    expect(result).toContain('ValueError');
   });
 
   // The model gets what the request carries, so the picture is followed to the request body.

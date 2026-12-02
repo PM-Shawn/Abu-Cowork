@@ -187,7 +187,9 @@ describe('readFileTool — PDF shell injection regression', () => {
       ['as Electron relays it from the main process', () => new Error(`Error invoking remote method 'tauri-invoke': ${String(hostRefusal())}`)],
       ['as a plain string', () => String(hostRefusal())],
     ])('reports the host\'s refusal like every other reader fault, without the install path: %s', async (_form, refusal) => {
-      expect(String(refusal())).toContain(`Bundled Python executable is missing: ${INSTALL}`);
+      // The host's own words and the install path, written the platform's way (on Windows with a
+      // drive letter and backslashes), so the case below is the refusal a user really gets.
+      expect(String(refusal())).toMatch(/Bundled Python executable is missing: .*zhangsan.*abu-install-that-is-not-there/);
       vi.mocked(invoke).mockRejectedValue(refusal());
 
       const result = String(await readFileTool.execute({ path: EVIL_PDF_DOLLAR }));

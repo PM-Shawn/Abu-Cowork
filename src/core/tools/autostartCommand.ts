@@ -86,8 +86,10 @@
  * shell, and command substitutions, subshells, groups and script blocks are
  * judged as commands of their own. When `$SHELL` is another shell (fish,
  * `pwsh`, `getCommandShell()`), the line is not read as that shell reads it:
- * it asks whenever it names a place. Expansion and nesting are bounded, so
- * the work stays linear in the line's length and nothing throws.
+ * it asks whenever it names a place. Expansion, nesting and the working
+ * folder are bounded (`MAX_BRACE_WORDS`, `MAX_BRACE_DEPTH`, `MAX_NESTING`,
+ * `MAX_FOLDER_DEPTH`, `MAX_FOLDER_LENGTH`), so the rule's own work grows
+ * linearly with the line's length and nothing throws.
  *
  * This reads the command's text. A script file run by an interpreter is not
  * read (its arguments are, tier 2), nor the keys in a file `reg import` reads,
@@ -129,14 +131,23 @@ type ShellReading = 'posix' | 'powershell' | 'cmd';
  */
 type Place = 'autostart' | 'maybe' | 'opaque' | 'none';
 
-/** The folder relative paths start from. */
+/**
+ * The folder relative paths start from. Its path is canonical (`canonicalPath`:
+ * `.` dropped, `..` taken back), so `cd a; cd ..` leaves it as it was, and it
+ * is held to `MAX_FOLDER_DEPTH` segments and `MAX_FOLDER_LENGTH` characters
+ * (`folderAt`): each word is located against it, so a folder that grew with
+ * the line would make the rule's work grow with the square of its length.
+ */
 type WorkingFolder =
   /** Known (a canonical path, see `canonicalPath`). */
   | { kind: 'known'; path: string }
   /** Where the command starts, not given: it may be the home folder. `rel` is where `cd` led from there. */
   | { kind: 'start'; rel: string }
-  /** A `cd` the text does not resolve. */
+  /** A `cd` the text does not resolve, or a folder past the bounds. */
   | { kind: 'unknown' };
+
+/** The `pushd` stack, the last folder first. A nested command shares it and never changes it in place. */
+type FolderStack = { folder: WorkingFolder; below: FolderStack } | null;
 
 /** What the line was found to do; one record for the line and every command nested in it. */
 interface Findings {
@@ -160,7 +171,7 @@ interface LineContext {
   folder: WorkingFolder;
   /** Where `cd -` leads, and the `pushd` stack. */
   previousFolder: WorkingFolder;
-  folderStack: WorkingFolder[];
+  folderStack: FolderStack;
   depth: number;
   findings: Findings;
   /** Bodies of the heredocs and PowerShell here-strings taken out of the text, by placeholder number. */
@@ -204,6 +215,13 @@ export interface AutostartCommandOptions {
 const MODELED_SHELLS = /^(?:zsh|bash|sh|dash|ksh)$/;
 /** Commands nested deeper than this are not read; the line is unclear. */
 const MAX_NESTING = 8;
+/**
+ * A working folder deeper than this many segments, or longer than this many
+ * characters (macOS's `PATH_MAX`), is unknown: a relative target is then read
+ * as after a `cd` the text does not resolve.
+ */
+const MAX_FOLDER_DEPTH = 64;
+const MAX_FOLDER_LENGTH = 1024;
 /** Marks the text that lies past `MAX_NESTING` (`nestedCommands`); `judgeLine` takes it for a line it cannot read. */
 const TOO_DEEP = '\u0000too deep';
 
@@ -223,14 +241,14 @@ export function autostartCommand(
     block: false, removes: false, unclear: false, mentions: false, schedules: false, signInTrigger: false, shortcutInPlace: false, saves: false,
   };
   const folder: WorkingFolder = options.cwd && isAbsolutePath(options.cwd.replace(/\\/g, '/'))
-    ? { kind: 'known', path: canonicalPath(options.cwd.replace(/\\/g, '/')) }
+    ? folderAt('known', canonicalPath(options.cwd.replace(/\\/g, '/')))
     : { kind: 'start', rel: '' };
   // A command that runs inside an autostart place names it.
   if (folder.kind === 'known' && inAutostartPlace(segmentsOf(folder.path))) findings.mentions = true;
   // The line is read as zsh / bash read it; another shell (fish, PowerShell as `$SHELL`) may read it otherwise.
   const shell = reading === 'posix' ? getCommandShell() : null;
   if (shell !== null && !MODELED_SHELLS.test(shell)) findings.unclear = true;
-  judgeLine(command, { reading, folder, previousFolder: { kind: 'unknown' }, folderStack: [], depth: 0, findings, bodies: [], budget: { braceWords: MAX_BRACE_WORDS } });
+  judgeLine(command, { reading, folder, previousFolder: { kind: 'unknown' }, folderStack: null, depth: 0, findings, bodies: [], budget: { braceWords: MAX_BRACE_WORDS } });
   const t = getI18n().toolResult.commandSafety;
   if (findings.block || (findings.schedules && findings.signInTrigger) || (findings.shortcutInPlace && findings.saves)) {
     return { level: 'block', reason: t.blockAutostart };
@@ -275,9 +293,9 @@ function judgeLine(text: string, context: LineContext): void {
 /** A `case` pattern in front of its commands: `*)`, `(a|b)`, `"x")`. */
 const CASE_PATTERN = /^\(?\s*(?:"[^"]*"|'[^']*'|[^\s()|;&"']+)(?:\s*\|\s*(?:"[^"]*"|'[^']*'|[^\s()|;&"']+))*\s*\)\s*/;
 
-/** A nested command: same reading, a copy of the working folder (a subshell's `cd` stays inside). */
+/** A nested command: same reading, its own working folder and stack (a subshell's `cd` stays inside). */
 function nested(context: LineContext, reading: ShellReading = context.reading): LineContext {
-  return { ...context, reading, folder: { ...context.folder }, folderStack: [...context.folderStack], depth: context.depth + 1 };
+  return { ...context, reading, depth: context.depth + 1 };
 }
 
 function judgeStatement(statement: string, context: LineContext): void {
@@ -922,10 +940,12 @@ function changesFolder(stage: Stage, context: LineContext): boolean {
     context.folder = next;
   };
   if (/^(?:popd|pop-location)$/.test(stage.program)) {
-    moveTo(context.folderStack.pop() ?? { kind: 'unknown' });
+    const top = context.folderStack;
+    context.folderStack = top?.below ?? null;
+    moveTo(top?.folder ?? { kind: 'unknown' });
     return true;
   }
-  if (/^(?:pushd|push-location)$/.test(stage.program)) context.folderStack.push(context.folder);
+  if (/^(?:pushd|push-location)$/.test(stage.program)) context.folderStack = { folder: context.folder, below: context.folderStack };
   const args = stage.words.slice(1);
   const pathOption = args.findIndex((word) => /^-(?:Literal)?Path$/i.test(word));
   const target = pathOption >= 0 ? args[pathOption + 1] : args.find((word) => !word.startsWith('-') || word === '-');
@@ -940,15 +960,21 @@ function changesFolder(stage: Stage, context: LineContext): boolean {
   } else if (value.includes(COMPUTED)) {
     moveTo({ kind: 'unknown' });
   } else if (isAbsolutePath(value)) {
-    moveTo({ kind: 'known', path: value });
+    moveTo(folderAt('known', value));
   } else if (folder.kind === 'known') {
-    moveTo({ kind: 'known', path: canonicalPath(`${folder.path}/${value}`) });
+    moveTo(folderAt('known', canonicalPath(`${folder.path}/${value}`)));
   } else if (folder.kind === 'start') {
-    moveTo({ kind: 'start', rel: canonicalPath(folder.rel ? `${folder.rel}/${value}` : value) });
+    moveTo(folderAt('start', canonicalPath(folder.rel ? `${folder.rel}/${value}` : value)));
   } else {
     moveTo({ kind: 'unknown' });
   }
   return true;
+}
+
+/** The working folder at a canonical path; unknown past `MAX_FOLDER_DEPTH` segments or `MAX_FOLDER_LENGTH` characters. */
+function folderAt(kind: 'known' | 'start', path: string): WorkingFolder {
+  if (path.length > MAX_FOLDER_LENGTH || segmentsOf(path).length > MAX_FOLDER_DEPTH) return { kind: 'unknown' };
+  return kind === 'known' ? { kind, path } : { kind, rel: path };
 }
 
 /** Shell keywords in front of a statement (`if`, `then`, `do`, …) and cmd's `if exist <path>`; a bare `fi` / `done` is nothing. */

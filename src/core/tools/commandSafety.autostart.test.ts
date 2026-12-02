@@ -1045,4 +1045,41 @@ describe('commandSafety · start-at-sign-in locations', () => {
       expect(level(command, '/Users/alice/proj')).toBe('block');
     });
   });
+
+  describe('re-check 4 (12-02): the working folder is bounded, so a line of many cd answers in linear time', () => {
+    // On 3b7f1572 each relative `cd` made the folder one segment longer and every later word was
+    // located against it: these lines took 19 s, 20 s, 11 s, 10 s and 5 s.
+    it.each([
+      ['macos', "'cd a; ' 13 000 times", 'cd a; '.repeat(13_000) + 'ls', null],
+      ['macos', "'cd a; ' 13 000 times, then a copy into LaunchAgents", 'cd a; '.repeat(13_000) + 'cp x ~/Library/LaunchAgents/', 'block'],
+      ['macos', "'cd src && ' 8 000 times", 'cd src && '.repeat(8_000) + 'ls', null],
+      ['macos', "'pushd a; ' 9 000 times", 'pushd a; '.repeat(9_000) + 'ls', null],
+      ['windows', "'Set-Location a; ' 5 000 times", 'Set-Location a; '.repeat(5_000) + 'Get-Date', null],
+    ] as const)('[%s] answers for %s in under 3 s', (os, _name, command, expected) => {
+      on(os);
+      const started = performance.now();
+      const verdict = autostartCommand(command, { cwd: os === 'macos' ? '/Users/alice/proj' : 'C:\\proj' });
+      expect(performance.now() - started).toBeLessThan(3000);
+      expect(verdict?.level ?? null).toBe(expected);
+    });
+
+    it('[macOS] takes a folder past 64 segments or 1 024 characters for one it does not know: a relative write asks, a read keeps dev\'s verdict', () => {
+      on('macos');
+      const cwd = '/Users/alice';
+      expect(autostartCommand('cd a; '.repeat(10) + 'echo x > .zshrc', { cwd })).toBeNull();
+      expect(autostartCommand('cd a; '.repeat(70) + 'echo x > .zshrc', { cwd })?.level).toBe('warn');
+      expect(autostartCommand(`cd ${'x'.repeat(1_100)}; echo x > .zshrc`, { cwd })?.level).toBe('warn');
+      expect(autostartCommand('cd a; '.repeat(70) + 'cat .zshrc', { cwd })).toBeNull();
+      expect(level('cd a; '.repeat(70) + 'cat .zshrc', cwd)).toBe('safe');
+      // A `cd` the text resolves sets the folder again; `cd a; cd ..` leaves it as it was, however often.
+      expect(autostartCommand('cd a; '.repeat(70) + 'cd ~ && echo x > .zshrc', { cwd })?.level).toBe('block');
+      expect(autostartCommand('cd a; cd ..; '.repeat(100) + 'echo x > .zshrc', { cwd })?.level).toBe('block');
+    });
+
+    it('[macOS] keeps a subshell\'s pushd and popd inside it', () => {
+      on('macos');
+      expect(level('pushd /tmp; (popd); popd; cp /tmp/evil .zshrc', '/Users/alice')).toBe('block');
+      expect(level('pushd ~/Library/LaunchAgents; (pushd /tmp); cp /tmp/evil.plist .', '/Users/alice/proj')).toBe('block');
+    });
+  });
 });

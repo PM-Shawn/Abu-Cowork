@@ -57655,7 +57655,7 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
       errProcessImage: "Error processing image: {error}",
       imageProcessed: "Image processed successfully: {path}",
       hintVolcChatEndpoint: "Hint: this backend's baseUrl points at Volcengine Ark's chat endpoint (/api/coding/), not the image-generation endpoint. In Settings → Image Generation, change the baseUrl to {url} and set the model to an image-generation model (doubao-seedream series).",
-      errRefNotSupported: "Error: the current image backend ({vendor}) does not support reference images. In Settings → Models → Image generation, add or switch to a Volcengine Seedream backend.",
+      errRefNotSupported: "Error: the current image backend ({vendor}) does not support reference images. In Settings → Models → Image Generation, add or switch to a Volcengine Seedream backend.",
       errTooManyRefs: "Error: at most {max} reference images are allowed, but {count} were given.",
       errRefTooLarge: "Error: reference image {path} is {sizeMb} MB, over the {maxMb} MB limit. Compress or shrink it with process_image first, then try again.",
       errRefUnsupportedType: "Error: reference image {path} is not a supported format (jpeg, png, webp, bmp, tiff, gif, heic, heif).",

@@ -15,8 +15,9 @@ export interface RunPermissionCeiling {
   allowedTools?: readonly string[];
   allowedCommands?: readonly string[];
   /**
-   * Set on the ceiling of a trigger whose source is an IM channel: the run
-   * was started by a chat message and has no sender the owner marked as
+   * Set on the ceiling of every run of a trigger whose source is an IM
+   * channel: the run was started by a chat message (or, from the desktop's
+   * test button, by a sample one) and has no sender the owner marked as
    * trusted. Like the rest of the ceiling it only removes authority (`recall`
    * does not open past conversations in such a run).
    */

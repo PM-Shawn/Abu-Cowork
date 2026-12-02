@@ -25,8 +25,9 @@ export function imSenderInAllowlistOf(imContext: IMContext | undefined): boolean
  * marks the shell puts on every one of them (the reply target, the `im`
  * permission ceiling), not by the allowlist field itself, so a context that
  * lost the field is refused. A trigger whose source is an IM channel is started
- * by a chat message too (its ceiling says so) and carries no allowlist mark, so
- * it is refused the same way, whoever sent the message.
+ * by a chat message too (its ceiling says so; the desktop's test button runs it
+ * the same way, with a sample message) and carries no allowlist mark, so it is
+ * refused the same way, whoever sent the message.
  */
 export function mayOpenPastConversations(context: ToolExecutionContext | undefined): boolean {
   const imRun = context?.imReplyTarget !== undefined

@@ -167,7 +167,11 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
     // --- Read mode: one past conversation, a page at a time ---
     const requestedId = typeof input.conversation_id === 'string' ? input.conversation_id.trim() : '';
     if (requestedId) {
-      if (!openConversations) return t.convReadNotAllowed;
+      if (!openConversations) {
+        // A trigger run with an IM source is refused whoever sent the message, so
+        // its explanation does not send the sender to the whitelist.
+        return context?.runPermissionCeiling?.eventSource === 'im' ? t.convReadNotAllowedImTrigger : t.convReadNotAllowed;
+      }
       const meta = findConversation(useChatStore.getState().conversationIndex, requestedId);
       if (!meta) return format(t.convReadNotFound, { id: requestedId });
       // A conversation open in memory is the freshest copy; otherwise read it from disk.

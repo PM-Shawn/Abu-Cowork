@@ -327,7 +327,8 @@ describe('recall in an IM run: past conversations open only for a sender in a no
       runPermissionCeiling: buildTriggerRunPermissionCeiling({ prompt: 'x', capability }, 'im'),
     } as ToolExecutionContext;
 
-    expect(await recallTool.execute({ conversation_id: 'mine' }, context)).toBe(getI18n().toolResult.recall.convReadNotAllowed);
+    // Its own explanation: the whitelist does not decide here, so it names none.
+    expect(await recallTool.execute({ conversation_id: 'mine' }, context)).toBe(getI18n().toolResult.recall.convReadNotAllowedImTrigger);
     const out = await recallTool.execute({ query: '报价' }, context) as string;
     expect(out).toContain('"报价讨论" [id: titled]');
     expect(out).not.toContain(SECRET);

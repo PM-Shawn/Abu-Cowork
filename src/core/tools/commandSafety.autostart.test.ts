@@ -1168,4 +1168,47 @@ describe('commandSafety · start-at-sign-in locations', () => {
       }
     });
   });
+
+  describe('re-check 4 (12-02): vim opened read-only asks about a command and refuses only a write it shows', () => {
+    it.each([
+      'view +42 ~/.zshrc',
+      'view + ~/.zshrc',
+      'vim -R +42 ~/.zshrc',
+      'vim -R -i NONE ~/.zshrc',
+      "view -c 'sav /tmp/copy' ~/.zshrc",
+    ])('[macOS] keeps dev\'s verdict for a read, a line number, or a write elsewhere: %s', (command) => {
+      on('macos');
+      expect(autostartCommand(command, { cwd: '/Users/alice/proj' })).toBeNull();
+      expect(level(command, '/Users/alice/proj')).toBe('safe');
+    });
+
+    it.each([
+      "vim -R -c 'set nu' ~/.zshrc",
+      "vim -R '+/export' ~/.zshrc",
+      'vim -u NONE -R ~/.zshrc',
+      "vim -R -c 'q!' ~/.zshrc",
+      'vim -R -S x.vim ~/.zshrc',
+      'vim -R -es ~/.zshrc',
+      'nvim -R -l x.lua ~/.zshrc',
+      `vim -R -c "call writefile(['x'], expand('~/.zshrc'))" /tmp/a`,
+    ])('[macOS] asks, never refuses, when it runs a command or a script that shows no write: %s', (command) => {
+      on('macos');
+      expect(autostartCommand(command, { cwd: '/Users/alice/proj' })).toEqual({ level: 'warn', reason: getI18n().toolResult.commandSafety.warnAutostartUnclear });
+    });
+
+    it.each([
+      "vim -R -c 'wq!' ~/.zshrc",
+      'vim -R -c w ~/.zshrc',
+      'vim -R -c x ~/.zshrc',
+      "vim -R -c 'silent! up' ~/.zshrc",
+      "view -c 'sav ~/.zshrc' /tmp/a",
+      "vim -R -c '%!sort' ~/.zshrc",
+      "vim -R -c '!cp /tmp/x ~/Library/LaunchAgents/' /tmp/a",
+      'vim -R -W ~/.zshrc /tmp/a',
+      'vim -R -i ~/.zshrc /tmp/a',
+    ])('[macOS] refuses one whose command or option shows a write to a place: %s', (command) => {
+      on('macos');
+      expect(level(command, '/Users/alice/proj')).toBe('block');
+    });
+  });
 });

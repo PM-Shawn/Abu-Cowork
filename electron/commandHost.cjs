@@ -59,6 +59,20 @@ const { credentialPaths, readExceptions, readExceptionRegexSource } = require('.
 const SENSITIVE_READ_PATHS = credentialPaths('darwin');
 const SENSITIVE_READ_EXCEPTIONS = readExceptions('darwin');
 
+/**
+ * The macOS places a program starts from at sign-in (`autostartPlaces.json`,
+ * the list the tool checks and the command rule read): no write there is
+ * allowed, whatever the working folder or a write grant covers.
+ */
+const AUTOSTART_PLACES = require('../src/core/tools/autostartPlaces.json');
+
+/** The autostart places of `homeDir` and the system-wide macOS ones, as absolute paths. */
+function autostartWriteDenyPaths(homeDir) {
+  const home = String(homeDir || '').replace(/\/+$/, '');
+  const inHome = home ? [...AUTOSTART_PLACES.homeMac, ...AUTOSTART_PLACES.loginScripts].map((place) => `${home}/${place}`) : [];
+  return [...inHome, ...AUTOSTART_PLACES.system.filter((place) => place.startsWith('/'))];
+}
+
 /** Escape special characters in path strings for SBPL (matches sandbox.rs's escape_sbpl_path). */
 function escapeSbplPath(p) {
   return p.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
@@ -209,6 +223,17 @@ function generateSeatbeltProfile(cwd, extraWritablePaths, homeDir, networkProxyP
   // home folder or a folder above it (`writableRoots`).
   for (const root of writableRoots(cwd, extraWritablePaths, homeDir)) {
     profile += `(allow file-write* (subpath "${escapeSbplPath(root)}"))\n`;
+  }
+
+  // ── Autostart places: never writable ──
+  // After the allows above, because a later rule wins in SBPL: a working
+  // folder or a write grant that holds one (`~/Library`, `~/.config`) still
+  // leaves it closed. The tool checks and the command rule refuse the same
+  // places (`autostartPlaces.json`); this is what stands when a command's
+  // text hides the write.
+  profile += ';; Autostart places: never writable\n';
+  for (const place of autostartWriteDenyPaths(homeDir)) {
+    profile += `(deny file-write* (subpath "${escapeSbplPath(place)}"))\n`;
   }
 
   // ── File ioctl (some programs need this) ──
@@ -1330,6 +1355,7 @@ module.exports = {
   isEnvVarAllowed,
   SENSITIVE_READ_PATHS,
   SENSITIVE_READ_EXCEPTIONS,
+  autostartWriteDenyPaths,
   ENV_VAR_ALLOWED_PREFIXES,
   __resetCommandHostForTests,
   unixDescendantPids,

@@ -15,6 +15,7 @@ import {
   REPO_ROOT,
   closeAbuElectron,
   configureLocalMockProvider,
+  createElectronDataRoot,
   dismissFirstRunOverlays,
   launchAbuElectron,
   pressWhenSettled,
@@ -127,6 +128,102 @@ async function openPlugins(page: Page): Promise<void> {
   await page.getByTestId('extensions-source-mine').click();
 }
 
+async function readSavedAppsChoice(page: Page): Promise<boolean | undefined> {
+  return page.evaluate(() => {
+    const raw = window.localStorage.getItem('abu-settings');
+    if (!raw) throw new Error('abu-settings was not initialized');
+    const saved = JSON.parse(raw) as { state: { labs?: Record<string, boolean> } };
+    return saved.state.labs?.apps;
+  });
+}
+
+async function seedSavedAppsChoice(page: Page, choice: boolean | null): Promise<void> {
+  await Promise.all([page.waitForEvent('load'), page.evaluate(async (choice) => {
+    await navigator.locks.request('abu-browser-permission-config-v2', () => {
+      const raw = window.localStorage.getItem('abu-settings');
+      if (!raw) throw new Error('abu-settings was not initialized');
+      const saved = JSON.parse(raw) as { state: { labs?: Record<string, boolean> }; version: number };
+      const labs = { ...saved.state.labs };
+      if (choice === null) delete labs.apps;
+      else labs.apps = choice;
+      saved.state.labs = labs;
+      window.localStorage.setItem('abu-settings', JSON.stringify(saved));
+      window.location.reload();
+    });
+  }, choice)]);
+}
+
+async function openAppsSetting(page: Page) {
+  await expect(page.getByLabel('Main navigation')).toBeVisible({ timeout: READY_TIMEOUT });
+  await page.getByRole('button', { name: /^(我|Me|登录 \/ 注册|Sign in \/ Sign up)$/ }).first().click();
+  await page.getByRole('menuitem', { name: /^(设置|Settings)$/ }).click();
+  const settings = page.locator('[data-abu-settings-dialog]');
+  await settings.getByRole('button', { name: /^(实验|Labs)$/ }).click();
+  return {
+    toggle: settings.getByRole('switch', { name: /^(应用|Apps)$/ }),
+    close: async () => {
+      await settings.locator('[data-abu-settings-close]').click();
+      await expect(settings).toBeHidden();
+    },
+  };
+}
+
+test('Apps respects saved profiles and keeps both choices across Electron restarts', async () => {
+  const dataRoot = createElectronDataRoot();
+  let app: ElectronApplication | undefined;
+  try {
+    const launch = async () => {
+      app = (await launchAbuElectron(dataRoot)).app;
+      return app.firstWindow({ timeout: READY_TIMEOUT });
+    };
+    let page = await launch();
+    await expect(page.getByLabel('Main navigation')).toBeVisible({ timeout: READY_TIMEOUT });
+    await dismissFirstRunOverlays(page);
+
+    const assertEntry = async (enabled: boolean) => {
+      const switcher = page.getByTestId('app-switcher-trigger');
+      if (enabled) await expect(switcher).toBeVisible();
+      else await expect(switcher).toHaveCount(0);
+    };
+
+    for (const saved of [null, true, false]) {
+      await test.step(`restore saved Apps choice: ${saved ?? 'missing'}`, async () => {
+        await seedSavedAppsChoice(page, saved);
+        const setting = await openAppsSetting(page);
+        await expect(setting.toggle).toHaveAttribute('aria-checked', String(saved ?? true));
+        await setting.close();
+        await assertEntry(saved ?? true);
+        expect(await readSavedAppsChoice(page)).toBe(saved ?? undefined);
+      });
+    }
+
+    for (const enabled of [true, false]) {
+      await test.step(`save Apps ${enabled ? 'on' : 'off'} and restart Electron`, async () => {
+        const setting = await openAppsSetting(page);
+        await expect(setting.toggle).toHaveAttribute('aria-checked', String(!enabled));
+        await setting.toggle.click();
+        await expect(setting.toggle).toHaveAttribute('aria-checked', String(enabled));
+        await setting.close();
+        await assertEntry(enabled);
+        await expect.poll(() => readSavedAppsChoice(page)).toBe(enabled);
+
+        if (!app) throw new Error('Electron was not launched');
+        await closeAbuElectron(app);
+        app = undefined;
+        page = await launch();
+        const reopened = await openAppsSetting(page);
+        await expect(reopened.toggle).toHaveAttribute('aria-checked', String(enabled));
+        await reopened.close();
+        await assertEntry(enabled);
+        expect(await readSavedAppsChoice(page)).toBe(enabled);
+      });
+    }
+  } finally {
+    if (app) await closeAbuElectron(app);
+    removeElectronDataRoot(dataRoot);
+  }
+});
+
 test.describe.serial('apps', () => {
   let dataRoot: ElectronDataRoot;
   let app: ElectronApplication;
@@ -144,7 +241,7 @@ test.describe.serial('apps', () => {
     app = launched.app;
     page = await app.firstWindow();
     await expect(page.getByLabel('Main navigation')).toBeVisible({ timeout: READY_TIMEOUT });
-    await dismissFirstRunOverlays(page, { apps: true });
+    await dismissFirstRunOverlays(page);
     await configureLocalMockProvider(page, llm.baseUrl, { supportsTools: true });
   });
 
@@ -157,6 +254,7 @@ test.describe.serial('apps', () => {
   });
 
   test('a fresh install keeps Abu\'s name and offers 发现应用 beside it', async () => {
+    expect(await readSavedAppsChoice(page)).toBeUndefined();
     await expect(page.getByTestId('app-switcher-current')).toHaveText(/发现应用|Discover apps/);
     await openSwitcher(page);
     await expect(page.getByTestId('app-switcher-item-__general__')).toHaveCount(0);

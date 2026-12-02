@@ -289,7 +289,8 @@ const MONEY_MOVEMENT_PATH_PATTERN = new RegExp(
 function decodedPath(pathname) {
   try {
     return decodeURIComponent(pathname);
-  } catch {
+  } catch (error) {
+    if (!(error instanceof URIError)) throw error;
     return pathname;
   }
 }
@@ -303,7 +304,9 @@ export function hasMoneyMovementPath(url) {
   let parsed;
   try {
     parsed = new URL(url);
-  } catch {
+  } catch (error) {
+    // Not an address at all (`new URL` throws a TypeError for it): no path to read.
+    if (!(error instanceof TypeError)) throw error;
     return false;
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;

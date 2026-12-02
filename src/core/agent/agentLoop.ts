@@ -368,8 +368,9 @@ export function skillBlockedTools(
 
 /**
  * The skills whose tools load this turn. A skill reached by `/name` is the
- * route and is not in activeSkills yet, so the tools it needs
- * (read_skill_file, its own tools) would otherwise wait for the next turn.
+ * route and is not in activeSkills yet, so the tools it brings (the built-in
+ * browser's, for one) would otherwise wait for the next turn. read_skill_file
+ * is a core tool and does not depend on this.
  */
 export function prefetchSkills(
   routedSkill: PrefetchContext['activeSkills'][number] | undefined,
@@ -3117,8 +3118,8 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
         }
 
         // Post-loop proposal signal — if this loop was "sink-worthy",
-        // stash a one-shot nudge so next turn's system prompt tells
-        // the agent to consider skill_manage(agent_proposed=true). This
+        // stash a one-shot nudge so the next run's volatile context tail
+        // tells the agent to consider skill_manage(agent_proposed=true). This
         // is the self-evolution activation mechanism — without it,
         // agent only proposes when user explicitly says "save this".
         //

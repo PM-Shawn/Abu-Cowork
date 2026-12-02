@@ -5135,9 +5135,9 @@ export interface TranslationDict {
       convReadEmpty: string;
       /** {offset}, {total} */
       convReadOffsetBeyond: string;
-      /** IM run, sender not in the channel's allowlist: a conversation is not read */
+      /** IM run with a sender not in the channel's allowlist, or a trigger run started by an IM message: a conversation is not read */
       convReadNotAllowed: string;
-      /** IM run, sender not in the channel's allowlist: appended to a keyword search, which matched titles only */
+      /** Same two cases: appended to a keyword search, which matched titles only */
       convSearchTitlesOnly: string;
       /** {query} */
       noResultsQuery: string;

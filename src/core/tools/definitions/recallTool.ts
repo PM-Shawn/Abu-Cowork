@@ -159,8 +159,9 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
     const t = getI18n().toolResult.recall;
 
     // In an IM run, the text of past conversations is opened only for a sender in the
-    // channel's non-empty allowlist; any other sender keeps memories, task records and
-    // conversation titles. Runs that did not come from an IM channel are not restricted.
+    // channel's non-empty allowlist; any other sender, and every run of a trigger whose
+    // source is an IM channel, keeps memories, task records and conversation titles.
+    // Runs that no chat message started are not restricted.
     const openConversations = mayOpenPastConversations(context);
 
     // --- Read mode: one past conversation, a page at a time ---

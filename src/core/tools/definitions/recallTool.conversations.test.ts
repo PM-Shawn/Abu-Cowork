@@ -24,7 +24,7 @@ import type { ToolExecutionContext } from '../../../types';
 import type { IMChannel } from '../../../types/imChannel';
 import { getI18n } from '../../../i18n';
 import { resolveCapability } from '../../im/authGate';
-import { buildIMRunPermissionCeiling } from '../../permissions/runPermissionCeiling';
+import { buildIMRunPermissionCeiling, buildTriggerRunPermissionCeiling } from '../../permissions/runPermissionCeiling';
 import { imSenderInAllowlistOf } from '../../permissions/imSenderTrust';
 
 function meta(id: string, extra: Partial<ConversationMeta> = {}): ConversationMeta {
@@ -316,6 +316,36 @@ describe('recall in an IM run: past conversations open only for a sender in a no
     expect(out).not.toContain(SECRET);
     expect(mocks.catalogSearch).not.toHaveBeenCalled();
     expect(mocks.loadMessages).not.toHaveBeenCalled();
+  });
+
+  // A trigger whose source is an IM channel is started by a chat message and carries no
+  // allowlist mark: it keeps titles only, whoever sent the message. The ceiling is the one
+  // the trigger engine builds for such a trigger.
+  it.each(['read_tools', 'safe_tools', 'full'] as const)('a %s run of a trigger with an IM source opens nothing', async (capability) => {
+    const context = {
+      conversationId: 'current',
+      runPermissionCeiling: buildTriggerRunPermissionCeiling({ prompt: 'x', capability }, 'im'),
+    } as ToolExecutionContext;
+
+    expect(await recallTool.execute({ conversation_id: 'mine' }, context)).toBe(getI18n().toolResult.recall.convReadNotAllowed);
+    const out = await recallTool.execute({ query: '报价' }, context) as string;
+    expect(out).toContain('"报价讨论" [id: titled]');
+    expect(out).not.toContain(SECRET);
+    expect(out).toContain(getI18n().toolResult.recall.convSearchTitlesOnly);
+    expect(mocks.catalogSearch).not.toHaveBeenCalled();
+    expect(mocks.loadMessages).not.toHaveBeenCalled();
+  });
+
+  it.each(['file', 'http', 'cron'] as const)('a run of a trigger with a %s source is not restricted', async (sourceType) => {
+    const context = {
+      conversationId: 'current',
+      runPermissionCeiling: buildTriggerRunPermissionCeiling({ prompt: 'x', capability: 'read_tools' }, sourceType),
+    } as ToolExecutionContext;
+
+    const found = await recallTool.execute({ query: '报价' }, context) as string;
+    expect(mocks.catalogSearch).toHaveBeenCalled();
+    expect(found).toContain(SECRET);
+    expect(await recallTool.execute({ conversation_id: 'mine' }, context)).toContain(SECRET);
   });
 
   it.each([

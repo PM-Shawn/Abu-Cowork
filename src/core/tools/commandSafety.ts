@@ -715,19 +715,20 @@ function analyzeSegment(segment: string): CommandAnalysis {
  * This prevents safe-pattern short-circuits from masking dangerous sub-commands
  * (e.g. `cd Desktop; Remove-Item * -Recurse -Force` must NOT be classified as safe).
  */
-export function analyzeCommand(command: string): CommandAnalysis {
+export function analyzeCommand(command: string, options: { cwd?: string } = {}): CommandAnalysis {
   const trimmedCommand = command.trim();
 
   // Compute read-only status for the full command upfront
   const readOnly = isReadOnlyCommand(trimmedCommand);
 
-  // Start-at-sign-in locations (`autostartCommand.ts`): a red line in every
-  // mode, ahead of the injection check (which would only rate the command
-  // 'danger').
-  const autostart = autostartCommand(trimmedCommand);
+  // Start-at-sign-in locations (`autostartCommand.ts`): a write there is a red
+  // line in every mode, ahead of the injection check (which would only rate
+  // the command 'danger'). `cwd` is the folder the command runs in, when known.
+  const autostart = autostartCommand(trimmedCommand, { cwd: options.cwd });
   if (autostart?.level === 'block') return { level: 'block', reason: autostart.reason, readOnly: false };
   const analysis = analyzeAllSegments(trimmedCommand, readOnly);
-  // Taking an autostart entry away asks at least as a warning.
+  // Taking an entry away, or a write the text does not place in a line that
+  // names an autostart place, asks at least as a warning.
   if (autostart && compareDanger(autostart.level, analysis.level) > 0) {
     return { level: autostart.level, reason: autostart.reason, readOnly: false };
   }

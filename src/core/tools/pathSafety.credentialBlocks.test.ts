@@ -78,12 +78,13 @@ describe('pathSafety · credential locations are closed to reads', () => {
   it.each([
     '.env.example', '.env.sample', '.env.template', '.env.dist', '.env.defaults', '.env.schema',
     '.env.local.example', '.env.d.ts', '.ENV.DIST',
+    '.env.d.mts', '.env.d.cts', '.env.default', '.env.tpl', '.env.tmpl',
   ])('keeps %s, a copy made for sharing or a type declaration, readable', async (name) => {
     const result = await checkReadPath(`${HOME}/Documents/work/${name}`);
     expect(result.allowed).toBe(true);
   });
 
-  it.each(['.env', '.env.local', '.env.production', '.env.dev', '.env.ts', '.env.d'])('closes %s', async (name) => {
+  it.each(['.env', '.env.local', '.env.production', '.env.dev', '.env.ts', '.env.d', '.env.test', '.env.d.mts.local'])('closes %s', async (name) => {
     expect((await checkReadPath(`${HOME}/Documents/work/${name}`)).denialKind).toBe('blocked');
   });
 

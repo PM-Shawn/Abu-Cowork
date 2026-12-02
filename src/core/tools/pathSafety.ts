@@ -249,18 +249,19 @@ const SSH_PRIVATE_KEY_NAME = new RegExp(`^id_${SSH_KEY_TYPE}(?:[_-][^.]*)?$|^[^.
  * project's keys; the copies made to be shared (`.env.example`, `.env.dist`)
  * hold none and stay readable.
  */
-const ENV_FILE_SHARED_PARTS = new Set(['example', 'sample', 'template', 'dist', 'defaults', 'schema']);
+const ENV_FILE_SHARED_PARTS = new Set(['example', 'sample', 'template', 'tpl', 'tmpl', 'dist', 'default', 'defaults', 'schema']);
 
 /**
  * `filename` folded to lower case. A shared copy is told by any part of the
- * name (`.env.example`, `.env.dist`, `.env.local.example`); `.env.d.ts` is a
- * TypeScript declaration of the variables' types, not their values.
+ * name (`.env.example`, `.env.dist`, `.env.local.example`); `.env.d.ts` (and
+ * `.d.mts`, `.d.cts`) is a TypeScript declaration of the variables' types, not
+ * their values.
  */
 function isEnvSecretFile(filename: string): boolean {
   if (filename === '.env') return true;
   if (!filename.startsWith('.env.')) return false;
   const rest = filename.slice('.env.'.length);
-  if (rest === 'd.ts') return false;
+  if (/^d\.[mc]?ts$/.test(rest)) return false;
   return !rest.split('.').some((part) => ENV_FILE_SHARED_PARTS.has(part));
 }
 

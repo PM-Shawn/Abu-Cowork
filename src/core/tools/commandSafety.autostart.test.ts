@@ -1,8 +1,9 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { analyzeCommand } from './commandSafety';
 import { autostartCommand } from './autostartCommand';
 import { getI18n } from '../../i18n';
 import { setPlatformForTest } from '../../test/helpers';
+import * as commandShell from '../../utils/commandShell';
 
 /**
  * The autostart rule (`autostartCommand.ts`) by tier. The full command set of
@@ -988,6 +989,34 @@ describe('commandSafety · start-at-sign-in locations', () => {
     ] as const)('[%s] asks when a line nested past the limit names a place', (os, command) => {
       on(os);
       expect(autostartCommand(command)?.level).toBe('warn');
+    });
+  });
+
+  describe('re-check 3: a line run by a shell the rule does not model asks when it names a place', () => {
+    const shell = (name: string | null) => vi.spyOn(commandShell, 'getCommandShell').mockReturnValue(name);
+    afterEach(() => vi.restoreAllMocks());
+
+    it.each(['fish', 'pwsh', 'nu', 'tcsh'])('[macOS] with $SHELL %s', (name) => {
+      on('macos');
+      shell(name);
+      expect(autostartCommand("echo 'it\\'s fine'; cp /tmp/a.plist ~/Library/LaunchAgents/")?.level).toBe('warn');
+      expect(autostartCommand('echo x >? ~/.zshrc')?.level).toBe('warn');
+      expect(autostartCommand('ls /tmp')).toBeNull();
+      // What zsh / bash would refuse stays refused.
+      expect(autostartCommand('cp /tmp/a.plist ~/Library/LaunchAgents/')?.level).toBe('block');
+    });
+
+    it.each(['zsh', 'bash', 'sh', 'dash', 'ksh', null])('[macOS] reads the line as zsh / bash do with $SHELL %s', (name) => {
+      on('macos');
+      shell(name);
+      // zsh and bash refuse an unterminated quote, so the `cp` never runs.
+      expect(autostartCommand("echo 'it\\'s fine'; cp /tmp/a.plist ~/Library/LaunchAgents/")).toBeNull();
+    });
+
+    it('[Windows] commands run in PowerShell whatever $SHELL says', () => {
+      on('windows');
+      shell('fish');
+      expect(autostartCommand(`Get-ChildItem "${STARTUP}"`)).toBeNull();
     });
   });
 

@@ -51,7 +51,7 @@
  *    dotfiles/ ~/`, `tar x -C ~`, `cd ~ && unzip x.zip`, `git pull` in the
  *    home folder), a line it does not read whole: brace forms that make more
  *    than `MAX_BRACE_WORDS` words or nest past `MAX_BRACE_DEPTH`, commands
- *    nested past `MAX_NESTING`.
+ *    nested past `MAX_NESTING`, a shell it does not model.
  * 3. Anything else gets no verdict here, and `analyzeCommand` rates the
  *    command exactly as it would without this rule: a line that names no
  *    autostart place, and one whose every program is read and writes nothing
@@ -84,7 +84,9 @@
  * `powershell -Command` / `-EncodedCommand`, `iex`, `Start-Process`,
  * osascript's `do shell script` hand their script to the reading of that
  * shell, and command substitutions, subshells, groups and script blocks are
- * judged as commands of their own. Expansion and nesting are bounded, so
+ * judged as commands of their own. When `$SHELL` is another shell (fish,
+ * `pwsh`, `getCommandShell()`), the line is not read as that shell reads it:
+ * it asks whenever it names a place. Expansion and nesting are bounded, so
  * the work stays linear in the line's length and nothing throws.
  *
  * This reads the command's text. A script file run by an interpreter is not
@@ -102,6 +104,7 @@
  */
 
 import { getI18n } from '../../i18n';
+import { getCommandShell } from '../../utils/commandShell';
 import { isWindows } from '../../utils/platform';
 import { callsPowerShellMethodThatMayWrite, isReadingMethod } from './readOnlyDetector';
 import {
@@ -197,6 +200,8 @@ export interface AutostartCommandOptions {
   cwd?: string;
 }
 
+/** Shells whose reading of a line is the one modeled here (`preparePosix`, `scanText`). */
+const MODELED_SHELLS = /^(?:zsh|bash|sh|dash|ksh)$/;
 /** Commands nested deeper than this are not read; the line is unclear. */
 const MAX_NESTING = 8;
 /** Marks the text that lies past `MAX_NESTING` (`nestedCommands`); `judgeLine` takes it for a line it cannot read. */
@@ -222,6 +227,9 @@ export function autostartCommand(
     : { kind: 'start', rel: '' };
   // A command that runs inside an autostart place names it.
   if (folder.kind === 'known' && inAutostartPlace(segmentsOf(folder.path))) findings.mentions = true;
+  // The line is read as zsh / bash read it; another shell (fish, PowerShell as `$SHELL`) may read it otherwise.
+  const shell = reading === 'posix' ? getCommandShell() : null;
+  if (shell !== null && !MODELED_SHELLS.test(shell)) findings.unclear = true;
   judgeLine(command, { reading, folder, previousFolder: { kind: 'unknown' }, folderStack: [], depth: 0, findings, bodies: [], budget: { braceWords: MAX_BRACE_WORDS } });
   const t = getI18n().toolResult.commandSafety;
   if (findings.block || (findings.schedules && findings.signInTrigger) || (findings.shortcutInPlace && findings.saves)) {

@@ -46,6 +46,7 @@ import { startBackgroundCommandSync } from '@/stores/backgroundCommandStore';
 import WindowTitleBar from '@/components/window/WindowTitleBar';
 import { registerBuiltinTools } from '@/core/tools/builtins';
 import { initPlatform } from '@/utils/platform';
+import { initCommandShell } from '@/utils/commandShell';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { useChatStore, useActiveConversation } from '@/stores/chatStore';
 import { initNetworkProxy } from '@/core/sandbox/config';
@@ -58,6 +59,11 @@ const platformInitialization = initPlatform().then((detectedPlatform) => {
   // Start network proxy after platform is detected (needs isMacOS())
   initNetworkProxy().catch((err) => {
     console.warn('[App] Network proxy init error:', err);
+  });
+  // The command safety rule reads commands as the shell that runs them reads
+  // them; until this is read (or if it cannot be), it takes zsh / bash.
+  initCommandShell().catch((err) => {
+    console.warn('[App] Command shell init error:', err);
   });
   // P1-0 sidecar skeleton: fire-and-forget, fail-soft. startSidecar() never
   // throws on its own (see src/core/sidecar/sidecarManager.ts), the .catch

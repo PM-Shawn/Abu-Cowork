@@ -2,6 +2,7 @@ import type { ToolExecutionContext, ToolResultContent } from '@/types';
 import { getBaseName } from '@/utils/pathUtils';
 import { format, getI18n } from '@/i18n';
 import {
+  cleanProbeDetail,
   runDocumentProbe,
   tooLargeError,
   type PdfPageFacts,
@@ -52,6 +53,8 @@ export const PDF_MAX_PAGE_IMAGES = 4;
 export const PDF_TEXT_BUDGET = 100_000;
 /** Long side of a whole-page image, before its rulers. */
 const PAGE_SIDE = 1400;
+/** How the probe marks a page whose render raised an error, before what was raised. */
+const RENDER_ERROR = 'error:';
 /** A page with this many vector paths is mentioned as holding lines or shapes. */
 const SOME_PATHS = 10;
 
@@ -154,7 +157,15 @@ export function buildPdfReadResult(
       lines.push(`Page images attached below, in this order: ${attached.length === 1 ? 'page' : 'pages'} ${attached.map((p) => p.n).join(', ')}. ${RULER_NOTE}`);
     }
     const shown = new Set(attached.map((p) => p.n));
-    const failed = pages.filter((p) => !shown.has(p.n) && p.skip && (options.explicitPages || needsLook(p))).map((p) => p.n);
+    const skipped = pages.filter((p) => !shown.has(p.n) && p.skip && (options.explicitPages || needsLook(p)));
+    const failed = skipped.map((p) => p.n);
+    // `skip` is "time", "size" or "error: <what the renderer raised>" (documentProbe.ts).
+    const overLimit = skipped.filter((p) => !p.skip!.startsWith(RENDER_ERROR)).map((p) => p.n);
+    const renderErrors = new Map<string, number[]>();
+    for (const p of skipped.filter((s) => s.skip!.startsWith(RENDER_ERROR))) {
+      const detail = cleanProbeDetail(p.skip!.slice(RENDER_ERROR.length).trim()) || 'no detail';
+      renderErrors.set(detail, [...(renderErrors.get(detail) ?? []), p.n]);
+    }
     const wanted = (options.explicitPages ? pages.map((p) => p.n) : look).filter((n) => !shown.has(n) && !failed.includes(n));
     if (wanted.length && options.explicitPages) {
       const next = wanted.slice(0, PDF_MAX_PAGE_IMAGES);
@@ -168,8 +179,11 @@ export function buildPdfReadResult(
       lines.push(`No page images come with a full read of a document of more than ${PDF_AUTO_IMAGE_MAX_PAGES} pages; the lines above say which pages hold content seen only in their images. `
         + `Look at the pages the answer needs, not at every page listed: pages="${first}" shows one page${range} (up to ${PDF_MAX_PAGE_IMAGES} page images per call).`);
     }
-    if (failed.length) {
-      lines.push(`Could not be rendered within the time or size limit: ${pagesText(failed)}. Ask for fewer pages at a time, e.g. pages="${failed[0]}".`);
+    if (overLimit.length) {
+      lines.push(`Could not be rendered within the time or size limit: ${pagesText(overLimit)}. Ask for fewer pages at a time, e.g. pages="${overLimit[0]}".`);
+    }
+    for (const [detail, numbers] of renderErrors) {
+      lines.push(`The renderer failed on ${pagesText(numbers)} (${detail}), so ${numbers.length === 1 ? 'its image is' : 'their images are'} not available; only the text below was read from ${numbers.length === 1 ? 'it' : 'them'}.`);
     }
     if (!look.length && !options.explicitPages) {
       lines.push('No page needs a look: the text layer carries the content. To see a page anyway, call read_file with pages.');
@@ -209,7 +223,10 @@ function probeFailure(outcome: Exclude<ProbeOutcome<unknown>, { status: 'ok' }>,
     case 'failed':
       if (outcome.message === 'password-protected') return { kind: 'done', result: t.pdfPasswordProtected };
       if (outcome.error === 'ValueError') return { kind: 'done', result: `Error: ${outcome.message}` };
-      return { kind: 'done', result: format(t.pdfDamaged, { detail: outcome.message || outcome.error }) };
+      // pdfium refusing the file is the one failure that says the file is damaged; any other
+      // exception is the reader's own and is reported as that, with its type.
+      if (outcome.error === 'PdfiumError') return { kind: 'done', result: format(t.pdfDamaged, { detail: outcome.message || outcome.error }) };
+      return { kind: 'done', result: format(t.pdfReaderFailed, { detail: outcome.message ? `${outcome.error}: ${outcome.message}` : outcome.error }) };
   }
 }
 

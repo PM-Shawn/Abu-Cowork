@@ -130,11 +130,24 @@ describe('buildPdfReadResult', () => {
       page(2, { text: 'cut', text_cut: true }),
       page(3, { text: undefined }),
     ], { pages: 40, text_cut_at: 2, unexamined_from: 4 }), { fileName, vision: true, explicitPages: false }));
-    expect(text).toContain('Could not be rendered within the time or size limit: page 1.');
+    expect(text).toContain('Could not be rendered within the time or size limit: page 1. Ask for fewer pages at a time, e.g. pages="1".');
     expect(text).toContain('The text stops at page 2 (about 100,000 characters per read). To read on, call read_file with pages="2-".');
     expect(text).toContain('Pages from 4 on were not examined in the time available. To read them, call read_file with pages="4-".');
     expect(text).toContain('--- Page 2 ---\ncut\n[... the text of this page is cut here');
     expect(text).not.toContain('--- Page 3 ---');
+  });
+
+  it('reports a page whose render raised an error as that error, not as a time or size limit', () => {
+    const text = textOf(buildPdfReadResult(pdf([
+      page(1, { chars: 0, image_share: 1, images: 1, skip: 'error: Failed to render page (bitmap allocation)' }),
+      page(2, { chars: 0, image_share: 1, images: 1, skip: 'size' }),
+      page(3, { chars: 0, image_share: 1, images: 1, skip: 'error: Failed to render page (bitmap allocation)' }),
+    ], { pages: 3 }), { fileName, vision: true, explicitPages: false }));
+    expect(text).toContain('Could not be rendered within the time or size limit: page 2. Ask for fewer pages at a time, e.g. pages="2".');
+    expect(text).toContain('The renderer failed on pages 1, 3 (Failed to render page (bitmap allocation)), so their images are not available; only the text below was read from them.');
+    expect(text).not.toMatch(/time or size limit: pages? 1/);
+    // Neither kind is offered again as "not attached".
+    expect(text).not.toContain('Not attached as images');
   });
 
   it('says where in a long page the text stopped, and how to read on from there with the later pages kept', () => {
@@ -194,5 +207,25 @@ describe('readPdf', () => {
 
     vi.mocked(invoke).mockResolvedValueOnce({ code: 0, stdout: '{"ok":false,"error":"RuntimeError","message":"password-protected"}', stderr: '' });
     expect(await readPdf('/d/a.pdf', params(), {})).toEqual({ kind: 'done', result: expect.stringMatching(/^Error: This PDF is password-protected/) });
+  });
+
+  it('calls a file damaged only when pdfium refused it; another exception is the reader\'s own fault, named with its type', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({ code: 0, stdout: '{"ok":false,"error":"PdfiumError","message":"Failed to load document (PDFium: Data format error)."}', stderr: '' });
+    expect(await readPdf('/d/a.pdf', params(), {})).toEqual({
+      kind: 'done',
+      result: 'Error: The PDF could not be opened (Failed to load document (PDFium: Data format error).). It may be damaged or not a PDF.',
+    });
+
+    vi.mocked(invoke).mockResolvedValueOnce({ code: 0, stdout: '{"ok":false,"error":"KeyError","message":"\'littleText\'"}', stderr: '' });
+    expect(await readPdf('/d/a.pdf', params(), {})).toEqual({
+      kind: 'done',
+      result: 'Error: The PDF reader failed while reading this file (KeyError: \'littleText\'). This is a fault in the reader, not a sign that the file is damaged.',
+    });
+
+    vi.mocked(invoke).mockResolvedValueOnce({ code: 0, stdout: '{"ok":false,"error":"AssertionError","message":""}', stderr: '' });
+    expect(await readPdf('/d/a.pdf', params(), {})).toEqual({
+      kind: 'done',
+      result: expect.stringContaining('The PDF reader failed while reading this file (AssertionError).'),
+    });
   });
 });

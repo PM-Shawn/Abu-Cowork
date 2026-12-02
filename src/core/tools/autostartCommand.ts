@@ -10,7 +10,8 @@
  *    (`curl -fsSLo`, `wget -qO`, `-P`, `curl -O` / `wget` under the name in
  *    its address), a clone (into the folder named after the repository), a
  *    file an in-place editor rewrites (`sed -i`, sed's `w`, `perl -i`, `ed`,
- *    `vim` and `ex` not opened read-only, `yq -i`, `codesign -s`, `patch`,
+ *    `vim` and `ex` not opened read-only and the files vim's `-W`, `-w`, `-i`
+ *    and `--startuptime` name, `yq -i`, `codesign -s`, `patch`,
  *    `plutil` with an editing verb, `PlistBuddy` with a command other than
  *    `Print`, `defaults write` on a file), the file of `sort -o`, `sdiff -o`,
  *    `uniq in out`, `find -fprint`, awk's `print > "file"`, what `git` writes
@@ -55,21 +56,25 @@
  *    `@p`), shell code built at run time or a script whose text is not given
  *    (`bash <(curl …)`, `osascript file.scpt`), code in another language that
  *    names the place, vim or `ex` running commands or a script (`-c` in any
- *    form, `--cmd`, `+cmd`, `-S`, `-e`, `-W`; `view +42` is a read), which the
- *    rule does not read for writes (the line names a place when a command's
- *    text does), a PowerShell method that may write (a `.Replace(…)` on
- *    anything it cannot tell from a string), a link to the place, a line it
- *    does not read whole: brace forms that make more than `MAX_BRACE_WORDS`
- *    words or nest past `MAX_BRACE_DEPTH`, commands nested past `MAX_NESTING`,
- *    a shell it does not model. A removal whose target only holds a place or
- *    only may lie in a folder that holds one (`rm -rf ~/Library`, `trash "$f"`
- *    or `find . -delete` in the home folder) takes no entry away by its text:
- *    it keeps dev's verdict unless the line names a place.
+ *    form, `--cmd`, `+cmd`, `-S`, `-e`; `view +42` and `vim -Rn` are reads) or
+ *    given a word that may turn into an option (`$o`, `$(…)`, a PowerShell
+ *    splat), which the rule does not read for writes (the line names a place
+ *    when a command's text does; the files it opens are checked as files it
+ *    may write: a computed name or one in a folder that holds a place asks
+ *    even when the line names no place), a PowerShell method that may write (a
+ *    `.Replace(…)` on anything it cannot tell from a string), a link to the
+ *    place, a line it does not read whole: brace forms that make more than
+ *    `MAX_BRACE_WORDS` words or nest past `MAX_BRACE_DEPTH`, commands nested
+ *    past `MAX_NESTING`, a shell it does not model. A removal whose target
+ *    only holds a place or only may lie in a folder that holds one (`rm -rf
+ *    ~/Library`, `trash "$f"` or `find . -delete` in the home folder) takes no
+ *    entry away by its text: it keeps dev's verdict unless the line names a
+ *    place.
  * 3. Anything else gets no verdict here, and `analyzeCommand` rates the
  *    command exactly as it would without this rule: a line that names no
  *    autostart place, and one whose every program is read and writes nothing
  *    there: a program that writes no file (`cat`, `grep`, `ls`, `tac`,
- *    `shellcheck`, `otool`, `codesign -dv`, `vim -R`, `view +42`, `Get-*`,
+ *    `shellcheck`, `otool`, `codesign -dv`, `vim -R`, `vim -M`, `view +42`, `Get-*`,
  *    `Select-Object`, …), a modeled one whose targets all lie elsewhere
  *    (`cp <place> /tmp/`, `| tee /tmp/x`, `tar czf out.tgz <place>`), or text
  *    that only mentions the place (heredoc and here-string bodies fed to a
@@ -815,6 +820,25 @@ function links(word: string, context: LineContext): void {
   }
 }
 
+/**
+ * A file a program may write through what the rule does not read (the
+ * commands of a read-only vim): a place, or a path that may be one, asks and
+ * is never refused; a name in a folder that holds a place asks with the
+ * holder reason, as a write there does.
+ */
+function mayWrite(word: string, context: LineContext): void {
+  for (const value of expanded(word, context)) {
+    const { place } = locate(value, context);
+    if (place === 'autostart' || place === 'maybe') {
+      context.findings.unclear = true;
+      context.findings.mentions = true;
+    }
+    if (place === 'computed') context.findings.mayBePlace = true;
+    if (place === 'holder') context.findings.writesInHolder = true;
+    if (place === 'opaque') context.findings.unclear = true;
+  }
+}
+
 function writesKey(word: string, context: LineContext, valueName?: string): void {
   const place = registryPlace(word, context, valueName);
   if (place === 'autostart') context.findings.block = true;
@@ -1449,57 +1473,129 @@ const NON_WRITERS_WINDOWS = new Set([
 /** Properties of the items PowerShell lists (files, keys, processes) that `ForEach-Object <name>` reads. */
 const ITEM_PROPERTIES = /^(?:Name|FullName|BaseName|Extension|Length|Mode|Attributes|Directory|DirectoryName|Parent|Root|Exists|LinkType|Target|LastWriteTime|LastWriteTimeUtc|LastAccessTime|CreationTime|CreationTimeUtc|VersionInfo|PSPath|PSParentPath|PSChildName|PSDrive|PSProvider|Property|Value|Count|Id|ProcessName|Path|Status|State|TaskName|TaskPath|Definition|Source|Version)$/i;
 
-/** vim and its other names (`vi`, `nvim`, `ex`, `gvim`, `mvim`, `rvim`, `evim`); `view`, `rview` and `nview` open their files read-only. */
-const VIM = /^(?:vim|vi|nvim|view|rview|nview|ex|gvim|mvim|rvim|evim)$/;
+/**
+ * vim and its other names (`vi`, `nvim`, `ex`, `gvim`, `mvim`, `rvim`, `evim`,
+ * `nvim-qt`); `view`, `rview`, `nview` and `gview` open their files
+ * read-only, `vimdiff` and `gvimdiff` are `vim -d`.
+ */
+const VIM = /^(?:vim|vi|nvim|view|rview|nview|gview|ex|gvim|mvim|rvim|evim|nvim-qt|vimdiff|gvimdiff)$/;
+/** vim's one-letter options that take a value: the rest of the word (`-cw!`, `-Rcw!`), else the next word. */
+const VIM_VALUED = 'cSsTuUiwWtq';
 
 /**
- * How vim is invoked: whether it opens its files read-only (`view`, `-R`,
- * also in a bundle of letters such as `-Rn`), and whether it runs anything
- * the rule does not read. Only a read-only vim given files, a line number
- * (`+42`, a bare `+`), `-u NONE` or `-i NONE` (no vimrc, no viminfo) runs
- * nothing. Any other option does or may: commands (`-c` in any form, `-ccmd`
- * and `-Rccmd` included, `--cmd`, `+cmd`), scripts (`-S`, `-s`, `-u` with a
- * file), ex mode (`-e`, `-E`, `-es`, `ex` itself), the files `-W`, `-w` and
- * `-i` write, and every option it does not list. The text of a command is
- * not read for what it writes: `:redir`, `:exe`, `:sp` with `:wqa`, a `|`
- * that goes on to a shell command all write where no simple reading looks.
+ * Whether a vim word may turn into an option when the line runs, which the
+ * rule cannot read: a word whose value starts with a part only the shell
+ * knows (`$o`, `"$o"`, `$(…)`, `` `…` ``, `"${VIMOPTS}"`), one that may
+ * become several words (an unquoted variable, which bash splits), a PowerShell
+ * splat, array or expression (`@a`, `@(…)`, `("-c" + "w!")`), or what `xargs`
+ * fills in. A word that starts with a written part or a known folder
+ * (`~/…`, `"$HOME/…"`, `$PROFILE`) and is not split cannot.
  */
-function vimInvocation(program: string, words: string[], reading: ShellReading): { readOnly: boolean; runs: boolean } {
-  const vals = words.slice(1).map((word) => shellValue(word, reading));
-  let readOnly = /^(?:view|rview|nview)$/.test(program);
-  let runs = program === 'ex';
-  for (let index = 0; index < vals.length; index++) {
-    const value = vals[index];
-    if (value === '--') break;
-    if (/^-[A-Za-z]*R[A-Za-z]*$/.test(value)) readOnly = true;
-    if ((value === '-u' || value === '-i') && vals[index + 1] === 'NONE') index++;
-    else if (value !== '-R' && !/^\+\d*$/.test(value) && /^[-+]./.test(value)) runs = true;
-  }
-  return { readOnly, runs };
+function mayBeVimOption(word: string, reading: ShellReading): boolean {
+  if (word.includes(FILLED_IN) || mayExpandToSeveralWords(word, reading)) return true;
+  if (reading === 'powershell' && /^[@(]/.test(word)) return true;
+  return pathValue(word, reading).startsWith(COMPUTED);
 }
 
-/** vim opened read-only and running nothing: a read (`writesNothing`). */
+/**
+ * How vim is invoked, its words read as vim reads them: one-letter options
+ * bundle (`-Rn`), and an option that takes a value (`VIM_VALUED`, `--cmd`,
+ * `--startuptime`) takes the rest of its word or else the next word, so in
+ * `vim -c -R f` and `vim -T -R f` the `-R` is a value and `f` is opened
+ * writable.
+ * - `readOnly`: the files are opened read-only (`view`, `-R`, `-M`).
+ * - `runs`: anything but a read: an option other than `-R`, `-M`, `-n`, a
+ *   line number (`+42`, a bare `+`), `-u NONE` and `-i NONE`; ex mode (`ex`,
+ *   `-e`), diff mode (`vimdiff`, `-d`); a word that may turn into an option
+ *   (`mayBeVimOption`). Commands (`-c`, `--cmd`, `+cmd`) and scripts are not
+ *   read for what they write.
+ * - `files`: what vim opens: words that are no option and no option's value,
+ *   the words after `--`, and every word that may turn into an option.
+ * - `written`: the files `-W` / `-w` (the keys typed), `-i` (viminfo, unless
+ *   NONE) and `--startuptime` name, which vim writes whatever it is given.
+ */
+function vimInvocation(program: string, words: string[], reading: ShellReading): { readOnly: boolean; runs: boolean; files: string[]; written: string[] } {
+  const args = words.slice(1);
+  const result = {
+    readOnly: /^(?:view|rview|nview|gview)$/.test(program),
+    runs: program === 'ex' || /diff$/.test(program),
+    files: [] as string[],
+    written: [] as string[],
+  };
+  let exMode = program === 'ex';
+  for (let index = 0; index < args.length; index++) {
+    const word = args[index];
+    const value = shellValue(word, reading);
+    if (value === '--') {
+      result.files.push(...args.slice(index + 1));
+      break;
+    }
+    if (mayBeVimOption(word, reading)) {
+      result.runs = true;
+      result.files.push(word);
+    } else if (/^\+\d*$/.test(value)) {
+      // A line number places the cursor.
+    } else if (value === '--cmd' || value === '--startuptime') {
+      result.runs = true;
+      if (value === '--startuptime' && index + 1 < args.length) result.written.push(args[index + 1]);
+      index++;
+    } else if (/^(?:\+|--)./.test(value)) {
+      result.runs = true;
+    } else if (!/^-./.test(value)) {
+      result.files.push(word);
+    } else {
+      for (let at = 1; at < value.length; at++) {
+        const letter = value[at];
+        // A digit or a sign is the value of the option before it (`-V20vim.log`, `-o2`).
+        if (!/[A-Za-z]/.test(letter)) break;
+        if (letter === 'R' || letter === 'M') {
+          result.readOnly = true;
+          continue;
+        }
+        if (letter === 'n') continue;
+        if (letter === 'e' || letter === 'E') exMode = true;
+        // `-w20` sets the window height; `-s` in ex mode is silent mode.
+        const valued = VIM_VALUED.includes(letter) && !(letter === 'w' && /\d/.test(value[at + 1] ?? '')) && !(letter === 's' && exMode);
+        if (!valued) {
+          result.runs = true;
+          continue;
+        }
+        const inWord = value.slice(at + 1);
+        const target = inWord ? quoteWord(inWord, reading) : args[index + 1];
+        if (!inWord) index++;
+        if (target === undefined || !((letter === 'u' || letter === 'i') && shellValue(target, reading) === 'NONE')) result.runs = true;
+        if (target !== undefined && /[wWi]/.test(letter) && shellValue(target, reading) !== 'NONE') result.written.push(target);
+        break;
+      }
+    }
+  }
+  return result;
+}
+
+/** vim opened read-only that runs nothing: a read (`writesNothing`). */
 function readOnlyEditor(program: string, words: string[], reading: ShellReading): boolean {
   if (!VIM.test(program)) return false;
-  const { readOnly, runs } = vimInvocation(program, words, reading);
-  return readOnly && !runs;
+  const { readOnly, runs, written } = vimInvocation(program, words, reading);
+  return readOnly && !runs && written.length === 0;
 }
 
 /**
- * vim, `ex` and their other names. Not opened read-only, vim writes the files
- * it opens, as before. An invocation that runs commands or a script
- * (`vimInvocation`) is unclear whether or not it is read-only, so the line
- * asks when it, or the text of a command, names a place (`noteMentions`), and
- * keeps dev's verdict otherwise. Read alike in zsh / bash and in PowerShell.
+ * vim and its other names. The files an option names (`-W`, `-i`) are
+ * written. Not opened read-only, vim writes the files it opens. Opened
+ * read-only and running something (`vimInvocation`), it may write them
+ * through what it runs, which the rule does not read: each gets the check of
+ * a file a program may write (`mayWrite`), and the line is unclear, so it
+ * asks when it or a command's text names a place. Read alike in zsh / bash
+ * and in PowerShell.
  */
 function judgeVim(stage: Stage, context: LineContext): void {
-  const { reading } = context;
-  const args = stage.words.slice(1);
-  const { readOnly, runs } = vimInvocation(stage.program, stage.words, reading);
+  const { readOnly, runs, files, written } = vimInvocation(stage.program, stage.words, context.reading);
+  for (const file of written) writes(file, context);
   if (!readOnly) {
-    const files = inPlaceEditTargets(stage.program, args, reading);
     for (const file of files) writes(file, context);
-    if (files.length === 0) judgeArguments(args, context);
+    if (files.length === 0) judgeArguments(stage.words.slice(1), context);
+  } else if (runs) {
+    for (const file of files) mayWrite(file, context);
   }
   if (runs) context.findings.unclear = true;
 }
@@ -2380,7 +2476,7 @@ function judgeGit(stage: Stage, context: LineContext): void {
   }
 }
 
-/** The files an in-place editor rewrites: `sed -i`, `perl -i`, `ruby -i`, `awk -i inplace`, `ed`, `ex`, `vim`, `emacs`. */
+/** The files an in-place editor rewrites: `sed -i`, `perl -i`, `ruby -i`, `awk -i inplace`, `ed`, `emacs` (vim: `vimInvocation`). */
 function inPlaceEditTargets(program: string, words: string[], reading: ShellReading): string[] {
   const args = words.map((word) => shellValue(word, reading));
   const flags = args.filter((arg) => arg.startsWith('-'));
@@ -2401,9 +2497,6 @@ function inPlaceEditTargets(program: string, words: string[], reading: ShellRead
       || args.includes('--include=inplace') ? filesWith(['-f', '-v', '-i']).slice(1) : [];
   }
   if (program === 'ed') return filesWith(['-p']);
-  if (VIM.test(program)) {
-    return filesWith(['-c', '-S', '-s', '-u', '-i', '-T', '-w', '-W', '--cmd']).filter((word) => !shellValue(word, reading).startsWith('+'));
-  }
   if (program === 'emacs') return filesWith(['-l', '-f', '--eval', '--load', '--funcall']).filter((word) => !shellValue(word, reading).startsWith('+'));
   return [];
 }

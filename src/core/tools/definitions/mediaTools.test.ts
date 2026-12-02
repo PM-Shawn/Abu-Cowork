@@ -363,6 +363,22 @@ describe('generateImageTool', () => {
       expect(await run()).toContain(tm().hintVolcSensitive);
     });
 
+    it('still reads the code from an error body that is not JSON, and adds nothing to one that names no code', async () => {
+      const textError = (status: number, body: string) => {
+        mockFetch.mockImplementation(async () => new Response(body, { status }));
+      };
+      textError(429, 'SetLimitExceeded: usage limit reached');
+      expect(await run()).toContain(tm().hintVolcLimit);
+
+      textError(502, '<html><body>Bad Gateway</body></html>');
+      const gateway = await run();
+      expect(gateway).toContain('502');
+      expect(gateway).toContain('Bad Gateway');
+      for (const hint of [tm().hintVolcLimit, tm().hintVolcBadKey, tm().hintCheckImageBackend]) {
+        expect(gateway).not.toContain(hint);
+      }
+    });
+
     it('adds nothing for an Ark code it does not know', async () => {
       arkError(500, 'InternalServiceError', 'boom');
       const result = await run();

@@ -63,7 +63,7 @@ export const LABS_EXPERIMENTS: readonly LabsExperiment[] = [
     title: () => getI18n().settings.labsExpAppsTitle,
     description: () => getI18n().settings.labsExpAppsDesc,
     locationHint: () => getI18n().settings.labsExpAppsWhere,
-    defaultEnabled: false,
+    defaultEnabled: true,
     expiresAfter: '2027-01-31',
   },
   {

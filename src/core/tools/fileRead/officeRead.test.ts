@@ -371,7 +371,7 @@ describe('readOffice', () => {
     expect(outcome.result.filter((block) => block.type === 'image')).toHaveLength(1);
   });
 
-  it('gives each picture\'s reason when none could be attached: an error, no room, no answer', async () => {
+  it('gives each picture\'s reason when none could be attached: an error, no room', async () => {
     const ctx = contextFor(docx('two'));
     vi.mocked(ctx.files!.runProcessor).mockResolvedValue(probeAnswer({
       ok: true, views: [{ error: 'UnidentifiedImageError: cannot identify image file' }, { ...view(1431, 205), img: null }],
@@ -380,10 +380,21 @@ describe('readOffice', () => {
     expect(text).toContain('Could not be attached: Image 1: UnidentifiedImageError: cannot identify image file; Image 2: too large to attach.');
     expect(text).not.toContain('Attached below');
     expect(text).not.toContain('Not attached (more than');
+  });
 
-    vi.mocked(ctx.files!.runProcessor).mockResolvedValue(probeAnswer({ ok: true, views: [view(970, 788)] }));
-    const short = await readOffice('/d/report.docx', params(), ctx);
-    expect(textOf((short as { result: ToolResultContent[] }).result)).toContain('Could not be attached: Image 2: the renderer gave no answer for it.');
+  it.each([
+    ['an exception of the renderer itself', { ok: false, error: 'TypeError', message: "'>' not supported between instances of 'float' and 'str'" },
+      "The document reader (the bundled Python) failed: TypeError: '>' not supported between instances of 'float' and 'str'"],
+    ['an exception with Pillow\'s name raised outside a picture\'s opening', { ok: false, error: 'UnidentifiedImageError', message: '' },
+      'The document reader (the bundled Python) failed: UnidentifiedImageError'],
+    ['fewer answers than pictures', { ok: true, views: [view(970, 788)] },
+      'The document reader (the bundled Python) failed: office-image: no answer for each of the 2 pictures asked for'],
+  ])('throws for %s, like a renderer that cannot run: the text is not returned with a note', async (_case, answer, message) => {
+    const ctx = contextFor(docx('two'));
+    vi.mocked(ctx.files!.runProcessor).mockResolvedValue(probeAnswer(answer));
+    await expect(readOffice('/d/report.docx', params(), ctx)).rejects.toThrow(new Error(message));
+    // The same for one picture asked for with image_index.
+    if (answer.ok === false) await expect(readOffice('/d/report.docx', params({ imageIndex: 1 }), ctx)).rejects.toThrow(new Error(message));
   });
 
   it('attaches nothing for a model that cannot see, and runs nothing', async () => {

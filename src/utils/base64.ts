@@ -48,3 +48,27 @@ export function isDecodableBase64(data: string): boolean {
   // With padding the padded length is a multiple of 4; without, only a remainder of 1 is impossible.
   return padding ? (length + padding.length) % 4 === 0 : length % 4 !== 1;
 }
+
+/**
+ * The start of Base64 `data`, about `chars` characters of it, in a form `atob` decodes by
+ * itself: whitespace removed (so a cut never depends on where the line breaks fall), padding
+ * left off, and one character dropped when the cut would end on the first character of a
+ * group of four. For data `isDecodableBase64` accepts, `atob` never refuses the result, and
+ * what it decodes to is a prefix of what the whole data decodes to.
+ */
+export function base64Start(data: string, chars: number): string {
+  let end = Math.min(chars, data.length);
+  let cut = data.slice(0, end);
+  if (BASE64_SPACE.test(cut)) {
+    cut = cut.replace(/[\t\n\f\r ]/g, '');
+    // Make up for the whitespace taken out, so a wrapped text is read as far as an unwrapped one.
+    while (cut.length < chars && end < data.length) {
+      const more = data.slice(end, end + chars - cut.length);
+      end += more.length;
+      cut += more.replace(/[\t\n\f\r ]/g, '');
+    }
+  }
+  const padding = cut.indexOf('=');
+  if (padding >= 0) cut = cut.slice(0, padding);
+  return cut.length % 4 === 1 ? cut.slice(0, -1) : cut;
+}

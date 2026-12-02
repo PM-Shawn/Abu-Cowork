@@ -4,8 +4,8 @@ import * as XLSX from 'xlsx';
 import type { ToolExecutionContext } from '@/types';
 import type { ToolFileAccess } from '@/core/tools/fileOperation';
 import { readOfficeManifest } from './officeManifest';
-import { readOffice, sheetJsRows } from './officeRead';
-import { readSheetRows } from './sheetRows';
+import { readOffice, readWorkbookSheets, sheetJsRows } from './officeRead';
+import { readSheetRows, SheetStructureError, SheetUnreadableError } from './sheetRows';
 
 // The XML reader is the real one unless a test makes it throw.
 vi.mock('./sheetRows', async (importOriginal) => {
@@ -88,6 +88,37 @@ describe('the two readers of a workbook show the same values', () => {
     const { xml, sheetJs } = await bothReaders(workbook(`${dimension}<sheetData>${data}</sheetData>`));
     expect(xml).toEqual([['', '', '1', 'TRUE'], [], ['', '', '', '#N/A']]);
     expect(sheetJs).toEqual(xml);
+  });
+});
+
+describe('readWorkbookSheets: which errors of the XML reader go to SheetJS', () => {
+  const bytes = workbook(`<sheetData>${REVIEW_ROW}</sheetData>`, ['alpha']);
+  const read = () => {
+    const entries = unzipSync(bytes);
+    return readWorkbookSheets(entries, readOfficeManifest(entries)!, bytes);
+  };
+  const line = '=== Sheet: S ===\n123\tTRUE\tFALSE\talpha\t#DIV/0!';
+
+  it('shows the same sheet text whether the XML reader or SheetJS read the workbook', async () => {
+    const fromXml = await read();
+    expect(fromXml.map((sheet) => sheet.text)).toEqual([line]);
+    vi.mocked(readSheetRows).mockImplementation(() => { throw new SheetStructureError('xl/worksheets/sheet1.xml', 'a cell of type "zz" has no rule here'); });
+    const fromSheetJs = await read();
+    expect(readSheetRows).toHaveBeenCalledTimes(2);
+    expect(fromSheetJs).toEqual(fromXml);
+  });
+
+  it('throws any other error instead of reading the workbook a second way', async () => {
+    vi.mocked(readSheetRows).mockImplementation(() => { throw new TypeError('rowCells.push is not a function'); });
+    await expect(read()).rejects.toThrow(new TypeError('rowCells.push is not a function'));
+    // readOffice does not turn it into a result of its own either.
+    await expect(readOffice('/d/book.xlsx', params, contextFor(bytes))).rejects.toThrow(new TypeError('rowCells.push is not a function'));
+  });
+
+  it('throws a sheet too large to build, which read_file reports in that error\'s words', async () => {
+    vi.mocked(readSheetRows).mockImplementation(() => { throw new SheetUnreadableError('S', 'it holds more cells than a read can build'); });
+    await expect(read()).rejects.toThrow(SheetUnreadableError);
+    expect(await textOfRead(bytes)).toBe('Error reading Excel file: The sheet "S" could not be read: it holds more cells than a read can build.');
   });
 });
 

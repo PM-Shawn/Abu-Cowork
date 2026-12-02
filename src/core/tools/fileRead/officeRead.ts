@@ -26,7 +26,7 @@ import {
 } from './readParams';
 import { OfficeTooLargeError, officeTooLargeNote, unpackOffice } from './officeUnpack';
 import { labeledImage, withImages } from './resultImages';
-import { readSheetRows, SheetUnreadableError } from './sheetRows';
+import { readSheetRows, SheetStructureError, SheetUnreadableError } from './sheetRows';
 
 /**
  * What read_file shows of a Word, Excel or PowerPoint file: a manifest of the
@@ -231,15 +231,18 @@ async function readSheets(data: Uint8Array | string): Promise<SheetText[]> {
 /**
  * The sheets of an .xlsx from its XML, first rows only (sheetRows.ts), so a
  * large workbook takes about a second, not the tens of seconds a full parse
- * would hold the process for. SheetJS reads a workbook this reader cannot.
+ * would hold the process for. SheetJS reads a workbook whose XML that reader
+ * does not recognise (`SheetStructureError`), and shows the same values for
+ * it. Every other error is thrown: a sheet too large to build
+ * (`SheetUnreadableError`), which SheetJS would build just the same, and any
+ * defect of the reader itself, which a second reader must not hide.
  */
 export async function readWorkbookSheets(entries: ZipEntries, manifest: OfficeManifest, bytes: Uint8Array): Promise<SheetText[]> {
   try {
     return readSheetRows(entries, manifest.sheets ?? [], manifest.sharedStrings, MAX_SHEET_ROWS)
       .map((sheet) => sheetText(sheet.name, sheet.rows, sheet.totalRows));
   } catch (err) {
-    // SheetJS would build the same oversized rows, so it is not asked.
-    if (err instanceof SheetUnreadableError) throw err;
+    if (!(err instanceof SheetStructureError)) throw err;
     return readSheets(bytes);
   }
 }
@@ -553,7 +556,9 @@ export async function readOffice(
     try {
       sheets = await readWorkbookSheets(entries, manifest, bytes);
     } catch (err) {
-      return { kind: 'done', result: `Error reading Excel file: ${err instanceof Error ? err.message : String(err)}` };
+      // A sheet too large to build has words of its own; any other error is reported by the caller, like every other error of the read.
+      if (!(err instanceof SheetUnreadableError)) throw err;
+      return { kind: 'done', result: `Error reading Excel file: ${err.message}` };
     }
     text = buildXlsxResult(manifest, sheets, holdings);
   } else {

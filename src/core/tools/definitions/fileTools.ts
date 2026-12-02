@@ -162,13 +162,11 @@ async function fitToAdmissionLimit(
 export async function readFileNeedsPictureFit(path: string, context?: ToolExecutionContext): Promise<boolean> {
   const ext = getFileExtension(path);
   if (context?.files || context?.supportsVision === false || !IMAGE_EXTENSIONS.has(ext) || ext === '.svg') return false;
-  try {
-    const bytes = new Uint8Array(await readBinFile(path));
-    const size = imageHeaderSize(bytes);
-    return Boolean(size) && planImageFit({ width: size!.w, height: size!.h, byteLength: bytes.length, mediaType: IMAGE_MEDIA_TYPES[ext] ?? 'image/png' }).length > 0;
-  } catch {
-    return false;
-  }
+  // A missing file is reported and recorded by read_file's own code; any other failure to read it is thrown.
+  if (!(await exists(path))) return false;
+  const bytes = new Uint8Array(await readBinFile(path));
+  const size = imageHeaderSize(bytes);
+  return size !== null && planImageFit({ width: size.w, height: size.h, byteLength: bytes.length, mediaType: IMAGE_MEDIA_TYPES[ext] ?? 'image/png' }).length > 0;
 }
 
 // fileRead/ wraps this definition: it reads the kinds of file it knows (its index.ts

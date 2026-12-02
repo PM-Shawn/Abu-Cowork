@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { base64ToUint8Array, uint8ArrayToBase64 } from './base64';
+import { base64ToUint8Array, isDecodableBase64, uint8ArrayToBase64 } from './base64';
 
 describe('base64', () => {
   it('converts small Uint8Array to base64', () => {
@@ -43,5 +43,30 @@ describe('base64', () => {
     const bytes = new Uint8Array([0, 1, 2, 127, 128, 254, 255]);
 
     expect(base64ToUint8Array(uint8ArrayToBase64(bytes))).toEqual(bytes);
+  });
+});
+
+describe('isDecodableBase64', () => {
+  const decodes = (data: string) => {
+    try {
+      atob(data);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  it.each([
+    '', 'QQ==', 'QUI=', 'QUJD', 'QQ', 'QUI', 'QUJDRA', 'QUJD\nRUZH', ' QUJD ', 'QQ=\n=', 'QQ == ', '+/+/',
+    'Q', 'QUJDR', 'QQ=', 'QQ===', 'QUI==', '=', '==', 'QUJD=', 'QQ==QUJD', 'QQ=A', 'QUJD!', '!!!invalid!!!', 'QU-D', 'QU_D', 'QUJD\u00a0', '张三',
+  ])('agrees with atob on %j', (data) => {
+    expect(isDecodableBase64(data)).toBe(decodes(data));
+  });
+
+  it('finds one bad character at the end of megabytes of valid data', () => {
+    const valid = 'QUJD'.repeat(1 << 20);
+    expect(isDecodableBase64(valid)).toBe(true);
+    expect(isDecodableBase64(`${valid}!`)).toBe(false);
+    expect(isDecodableBase64(`${valid}Q`)).toBe(false);
   });
 });

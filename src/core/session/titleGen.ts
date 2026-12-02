@@ -8,7 +8,8 @@
  * real title and swaps it in, provided nobody has renamed the conversation
  * meanwhile. When the provider fails, the call times out or the next run aborts it,
  * the slice stays and the next end of a run asks again, up to MAX_TITLE_ATTEMPTS
- * calls in all. Any other error is a bug and is thrown.
+ * calls in all; a call the next run aborts is not counted. Any other error is a bug
+ * and is thrown.
  */
 import type { Message } from '@/types';
 import { llmCall, llmCallModelIssue } from '@/core/llm/llmCall';
@@ -165,7 +166,8 @@ export type TitleOutcome = 'done' | 'retry';
  * given room for it, so the 60-token budget is spent on the title.
  * A call that brings no title back (the provider failed, it timed out or was aborted,
  * the answer is empty or not a title) does not settle the conversation: the caller is
- * told to ask again at the next run's end, at most MAX_TITLE_ATTEMPTS calls in all.
+ * told to ask again at the next run's end, at most MAX_TITLE_ATTEMPTS calls in all,
+ * not counting a call the next run aborted (the timeout does count).
  * A conversation whose model cannot be called at all is not asked and is tried again later.
  * Rejects with any error that is neither a provider error (`LLMError`) nor this call's
  * own abort.

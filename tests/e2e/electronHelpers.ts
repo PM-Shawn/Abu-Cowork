@@ -274,7 +274,7 @@ export async function pressWhenSettled(locator: Locator): Promise<void> {
 
 /**
  * Persist the common first-run acknowledgements used by Electron E2E journeys.
- * `apps` also turns on the Apps experiment (Settings → 实验功能), off by default.
+ * `apps` saves an explicit opt-in for the Apps experiment.
  */
 export async function dismissFirstRunOverlays(page: Page, options: { apps?: boolean } = {}): Promise<void> {
   // Settings writes are serialized now. Seed under the same lock and reload

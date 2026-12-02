@@ -128,7 +128,7 @@ const FOLLOWING_WORDS = /^(?: [^\s"'`<>，。；：！？、）】」』》]+)+/
 /** Most words a folder or file name may hold after the space that ends a segment. */
 const NAME_WORDS_MAX = 4;
 /** A word that begins a new path, so it is not the rest of this one. */
-const PATH_WORD_START = /^(?:[A-Za-z]:[\\/]|\\\\|[\\/]|~[\\/]|\.\.[\\/])/;
+const PATH_WORD_START = /^(?:[A-Za-z]:[\\/]|\\\\|[\\/]|~[\\/]|\.\.?[\\/])/;
 /** `and/or`, `TCP/IP`: a slash between two plain words. */
 const SLASHED_WORDS = /^[A-Za-z]+\/[A-Za-z]+$/;
 const FILE_NAME_WORD = /^[^\s\\/]+\.[A-Za-z0-9]{1,5}$/;

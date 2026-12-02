@@ -331,6 +331,9 @@ describe('redactSensitiveMediaText', () => {
       ['/Users/alice/Desktop and /Users/bob/My Great Folder/x.png ok', '[REDACTED:path] and [REDACTED:path] ok'],
       ['Error: spawn /Users/alice/bin/tool failed to start the process', 'Error: spawn [REDACTED:path] failed to start the process'],
       ['see /Users/alice/Documents for the files', 'see [REDACTED:path] for the files'],
+      // A relative path after a path under a user folder is a path of its own, whether it starts with ./ or ../.
+      ['cp /Users/alice/Documents/report ./out/report.txt', 'cp [REDACTED:path] ./out/report.txt'],
+      ['cp /Users/alice/Documents/report ../out/report.txt', 'cp [REDACTED:path] ../out/report.txt'],
       ['see ~/Documents/a.pdf and the rest', 'see [REDACTED:path] and the rest'],
       ['saved to ~/Documents/My Great Folder/a.pdf。请查看', 'saved to [REDACTED:path]。请查看'],
       ['saved to ~/Documents/My Great Folder/a.pdf, then close it', 'saved to [REDACTED:path], then close it'],

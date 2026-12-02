@@ -156,8 +156,16 @@ const CLOUD_CLI_CREDENTIAL_PATHS = [
 /**
  * Electron desktop apps keep the signed-in session (Cookies, Local Storage,
  * IndexedDB, saved tokens) in their data folder, the same as a browser does.
- * The whole folder is closed: none of them holds a file a person asks an
- * assistant to read.
+ * The whole folder is closed. An editor's folder holds none of the user's own
+ * work: its `User/settings.json` can carry a proxy credential and its
+ * `User/History` keeps copies of edited files under random names, so it stays
+ * closed with no exception.
+ *
+ * The one exception is WeChat for Mac: the files people receive in chats are
+ * saved inside its container, and handing one to the assistant is an ordinary
+ * request. The received-files folder alone is readable
+ * (`BLOCKED_PATH_READ_EXCEPTIONS`); the rest of the container (the message
+ * databases, the account's keys) stays closed.
  */
 const ELECTRON_APP_NAMES = [
   'Slack', 'discord', 'Discord', 'Code', 'Code - Insiders', 'VSCodium', 'Cursor', 'Windsurf',
@@ -170,6 +178,24 @@ const ELECTRON_APP_DATA_PATHS_MAC = [
   'Library/Containers/com.tencent.xinWeChat',
   'Library/Group Containers/5A4RE8SF68.com.tencent.xinWeChat',
 ];
+/**
+ * Folders that stay readable inside a closed location, relative to home; `*`
+ * stands for exactly one folder name. Reads and listings only, and only when
+ * the path as written and the path it resolves to are both inside the folder
+ * (`isBlockedPath`, `readExceptionRefusal`): a link placed among the received
+ * files must not open the rest of the container. Rules that go by a file's
+ * name (`.env`, private keys) still apply inside.
+ *
+ * WeChat 4.x for Mac saves received files under
+ * `xwechat_files/<account folder>/msg/file` in its container's Documents.
+ */
+const BLOCKED_PATH_READ_EXCEPTIONS: Array<{ blockedPath: string; readableFolder: string }> = [
+  {
+    blockedPath: 'Library/Containers/com.tencent.xinWeChat',
+    readableFolder: 'Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/*/msg/file',
+  },
+];
+
 const ELECTRON_APP_DATA_PATHS_WIN = [
   ...ELECTRON_APP_NAMES.flatMap((name) => [`AppData/Roaming/${name}`, `AppData/Local/${name}`]),
   'AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine',
@@ -220,14 +246,22 @@ const SSH_PRIVATE_KEY_NAME = new RegExp(`^id_${SSH_KEY_TYPE}(?:[_-][^.]*)?$|^[^.
 
 /**
  * `.env` and its variants (`.env.local`, `.env.production`, `.env.dev`) hold a
- * project's keys; the copies made to be shared hold none and stay readable.
+ * project's keys; the copies made to be shared (`.env.example`, `.env.dist`)
+ * hold none and stay readable.
  */
-const ENV_FILE_SHARED_SUFFIXES = new Set(['example', 'sample', 'template']);
+const ENV_FILE_SHARED_PARTS = new Set(['example', 'sample', 'template', 'dist', 'defaults', 'schema']);
 
+/**
+ * `filename` folded to lower case. A shared copy is told by any part of the
+ * name (`.env.example`, `.env.dist`, `.env.local.example`); `.env.d.ts` is a
+ * TypeScript declaration of the variables' types, not their values.
+ */
 function isEnvSecretFile(filename: string): boolean {
   if (filename === '.env') return true;
   if (!filename.startsWith('.env.')) return false;
-  return !ENV_FILE_SHARED_SUFFIXES.has(filename.slice('.env.'.length));
+  const rest = filename.slice('.env.'.length);
+  if (rest === 'd.ts') return false;
+  return !rest.split('.').some((part) => ENV_FILE_SHARED_PARTS.has(part));
 }
 
 /**
@@ -858,7 +892,17 @@ function relativePathResult(): PathCheckResult {
 /**
  * Check if a path matches any blocked pattern
  */
-async function isBlockedPath(path: string, homeOverride?: string): Promise<{ blocked: boolean; reason?: string }> {
+async function isBlockedPath(
+  path: string,
+  homeOverride?: string,
+  /**
+   * `read`: a path inside a readable folder of a closed location
+   * (`BLOCKED_PATH_READ_EXCEPTIONS`) is not blocked by that location, and the
+   * result says so (`readExceptionFor`) for the caller to hold against the
+   * other spelling of the same path (`readExceptionRefusal`).
+   */
+  purpose: 'read' | 'any' = 'any',
+): Promise<{ blocked: boolean; reason?: string; readExceptionFor?: string }> {
   const home = homeOverride ?? await getHomeDir();
   // Folded on every platform: macOS and Windows open `~/.SSH/id_rsa` and
   // `~/.ssh/id_rsa` as the same file, so a case-sensitive test would hand a
@@ -879,11 +923,16 @@ async function isBlockedPath(path: string, homeOverride?: string): Promise<{ blo
   // Select blocked list based on platform
   const blockedPaths = isWindows() ? WIN_BLOCKED_PATHS : BLOCKED_PATHS;
   const filename = comparePath.split('/').pop() ?? '';
+  let readExceptionFor: string | undefined;
 
   // Check home-relative blocked paths
   for (const blockedPath of blockedPaths) {
     const fullBlockedPath = foldPath(`${home}/${blockedPath}`);
     if (comparePath === fullBlockedPath || comparePath.startsWith(fullBlockedPath + '/')) {
+      if (purpose === 'read' && isInReadableFolder(comparePath, home, blockedPath)) {
+        readExceptionFor = blockedPath;
+        continue;
+      }
       return { blocked: true, reason: `访问敏感配置文件被禁止: ~/${blockedPath}` };
     }
     // Also check if path ends with blocked filename (e.g., any .env file)
@@ -899,7 +948,33 @@ async function isBlockedPath(path: string, homeOverride?: string): Promise<{ blo
     return { blocked: true, reason: `访问敏感文件被禁止: ${filename}` };
   }
 
-  return { blocked: false };
+  return readExceptionFor ? { blocked: false, readExceptionFor } : { blocked: false };
+}
+
+/** Whether a folded path is a readable folder of `blockedPath`, or inside one (`BLOCKED_PATH_READ_EXCEPTIONS`). */
+function isInReadableFolder(comparePath: string, home: string, blockedPath: string): boolean {
+  const components = comparePath.split('/');
+  return BLOCKED_PATH_READ_EXCEPTIONS.some((exception) => {
+    if (exception.blockedPath !== blockedPath) return false;
+    const pattern = foldPath(`${home}/${exception.readableFolder}`).split('/');
+    return components.length >= pattern.length
+      && pattern.every((part, index) => (part === '*' ? components[index] !== '' : components[index] === part));
+  });
+}
+
+/**
+ * The refusal for a read that only one spelling of the path puts inside a
+ * readable folder of a closed location: the path as written is among the
+ * received files but resolves elsewhere in the closed location, or a link
+ * outside points in. Both spellings have to be inside the folder.
+ */
+function readExceptionRefusal(
+  lexical: { readExceptionFor?: string },
+  canonical: { readExceptionFor?: string },
+): PathCheckResult | null {
+  if (lexical.readExceptionFor === canonical.readExceptionFor) return null;
+  const blockedPath = lexical.readExceptionFor ?? canonical.readExceptionFor;
+  return { allowed: false, reason: `访问敏感配置文件被禁止: ~/${blockedPath}`, denialKind: 'blocked' };
 }
 
 /** A file closed by its name alone, wherever it sits (`filename` folded to lower case). */
@@ -1389,7 +1464,7 @@ export async function checkReadPath(path: string, scopeId?: AuthorizationScopeId
   const normalizedPath = normalizePath(path);
 
   // Check blocked paths first
-  const blockCheck = await isBlockedPath(normalizedPath);
+  const blockCheck = await isBlockedPath(normalizedPath, undefined, 'read');
   if (blockCheck.blocked) {
     return { allowed: false, reason: blockCheck.reason, denialKind: 'blocked' };
   }
@@ -1401,10 +1476,12 @@ export async function checkReadPath(path: string, scopeId?: AuthorizationScopeId
   const canonicalHome = await canonicalizePolicyAnchor(home);
   if (!canonicalHome) return { allowed: false, reason: '无法安全解析用户目录' };
 
-  const canonicalBlock = await isBlockedPath(resolved.canonicalPath, canonicalHome);
+  const canonicalBlock = await isBlockedPath(resolved.canonicalPath, canonicalHome, 'read');
   if (canonicalBlock.blocked) {
     return { allowed: false, reason: canonicalBlock.reason, denialKind: 'blocked' };
   }
+  const exceptionRefusal = readExceptionRefusal(blockCheck, canonicalBlock);
+  if (exceptionRefusal) return exceptionRefusal;
   if (await holdsPrivateKey(resolved.canonicalPath)) return privateKeyReadRefusal();
 
   // The app's own data folders hold the secret store, the settings and the
@@ -1664,7 +1741,7 @@ export async function checkListPath(path: string, scopeId?: AuthorizationScopeId
   const normalizedPath = normalizePath(path);
 
   // Block sensitive directories from listing too
-  const blockCheck = await isBlockedPath(normalizedPath);
+  const blockCheck = await isBlockedPath(normalizedPath, undefined, 'read');
   if (blockCheck.blocked) {
     return { allowed: false, reason: blockCheck.reason, denialKind: 'blocked' };
   }
@@ -1676,10 +1753,12 @@ export async function checkListPath(path: string, scopeId?: AuthorizationScopeId
   const canonicalHome = await canonicalizePolicyAnchor(home);
   if (!canonicalHome) return { allowed: false, reason: '无法安全解析用户目录' };
 
-  const canonicalBlock = await isBlockedPath(resolved.canonicalPath, canonicalHome);
+  const canonicalBlock = await isBlockedPath(resolved.canonicalPath, canonicalHome, 'read');
   if (canonicalBlock.blocked) {
     return { allowed: false, reason: canonicalBlock.reason, denialKind: 'blocked' };
   }
+  const exceptionRefusal = readExceptionRefusal(blockCheck, canonicalBlock);
+  if (exceptionRefusal) return exceptionRefusal;
   if (await isAbuAppDataPath(resolved.lexicalPath, home) || await isAbuAppDataPath(resolved.canonicalPath, canonicalHome)) {
     return appDataReadRefusal();
   }

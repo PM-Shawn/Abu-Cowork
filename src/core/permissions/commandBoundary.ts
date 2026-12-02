@@ -9,7 +9,7 @@
  * commands is the OS sandbox, not this parser.
  */
 
-import { allWorkingDirectories, commandWritableDirectories, isInsideWorkingDirs } from './workingDirs';
+import { commandWritableDirectories, isInsideWorkingDirs } from './workingDirs';
 import type { AuthorizationScopeId } from '../tools/pathSafety';
 
 export type CmdBoundary = 'inside' | 'outside' | 'unknown';
@@ -94,17 +94,21 @@ function extractWriteTargets(command: string): string[] {
   return targets;
 }
 
-/**
- * The words a command writes to directly (output redirections, `cp` / `mv` /
- * `tee` destinations), unquoted and unresolved: for rules that go by a file's
- * name wherever it is put (`commandSafety.ts`).
- */
-export function commandWriteTargetWords(command: string): string[] {
-  return extractWriteTargets(command).map(unquote);
-}
-
 /** Split shell command segments without treating quoted control characters as operators. */
 function splitUnquotedCommandSegments(command: string): string[] {
+  return splitUnquoted(command, { pipes: true, newlines: false });
+}
+
+/**
+ * Split a command line into its statements: the parts between `&&`, `||`,
+ * `;`, `&` and line breaks, each pipeline kept whole. Quoted separators do not
+ * split.
+ */
+export function splitCommandStatements(command: string): string[] {
+  return splitUnquoted(command, { pipes: false, newlines: true });
+}
+
+function splitUnquoted(command: string, splitAt: { pipes: boolean; newlines: boolean }): string[] {
   const segments: string[] = [];
   let current = '';
   let quote: "'" | '"' | null = null;
@@ -138,9 +142,13 @@ function splitUnquotedCommandSegments(command: string): string[] {
       current += ch;
       continue;
     }
-    if (ch === ';' || ch === '|') {
+    if (ch === '|' && !splitAt.pipes && command[index + 1] !== '|') {
+      current += ch; // a pipe inside one statement
+      continue;
+    }
+    if (ch === ';' || ch === '|' || (ch === '\n' && splitAt.newlines)) {
       pushCurrent();
-      if (command[index + 1] === ch) index++;
+      if (ch !== '\n' && command[index + 1] === ch) index++;
       continue;
     }
     if (ch === '&' && current.endsWith('>')) {
@@ -184,6 +192,100 @@ function positionalArgs(args: string[]): string[] {
     }
     return afterDoubleDash || !arg.startsWith('-');
   });
+}
+
+/** Words that only say how a command is run; the program is the word after them. */
+const COMMAND_PREFIX_WORDS = new Set(['sudo', 'command', 'builtin', 'exec', 'nohup', 'time']);
+/** Commands that copy or move onto their last argument. */
+const COPY_COMMANDS = new Set(['cp', 'mv', 'install', 'ln', 'rsync', 'copy', 'move']);
+/**
+ * A destination that is the home folder or the fish config folder for certain:
+ * the copy keeps the source's name there, so `cp dotfiles/.zshrc ~/` writes
+ * `~/.zshrc`. Any other folder is left as written: `cp ~/.zshrc /tmp/` is a
+ * backup of the script, not a write to it.
+ */
+const LOGIN_FOLDER_WORD = /^(?:~|\$HOME|\$\{HOME\}|\$env:USERPROFILE|%USERPROFILE%)(?:[\\/]\.config[\\/]fish)?[\\/]?$/i;
+
+/** The files an in-place editor rewrites: `sed -i`, `perl -i`, `ruby -i`, `awk -i inplace`, `ed`, `ex`. */
+function inPlaceEditTargets(commandName: string, args: string[]): string[] {
+  const flags = args.filter((arg) => arg.startsWith('-'));
+  // BSD `sed -i ''` passes an empty backup suffix: not a file.
+  const positional = positionalArgs(args).map(unquote).filter(Boolean);
+  if (commandName === 'sed' || commandName === 'gsed') {
+    if (!flags.some((flag) => /^-[a-zA-Z]*i|^--in-place/.test(flag))) return [];
+    // The first word is the script unless `-e` / `-f` gave it.
+    const scriptGiven = flags.some((flag) => /^-[a-zA-Z]*[ef]|^--(?:expression|file)/.test(flag));
+    return scriptGiven ? positional : positional.slice(1);
+  }
+  if (commandName === 'perl' || commandName === 'ruby') {
+    return flags.some((flag) => /^-[a-zA-Z0-9]*i/.test(flag)) ? positional : [];
+  }
+  if (commandName === 'awk' || commandName === 'gawk') {
+    return args.some((arg, index) => unquote(arg) === 'inplace' && /^(?:-i|--include)$/.test(args[index - 1] ?? ''))
+      || args.some((arg) => /^--include=inplace$/.test(arg)) ? positional : [];
+  }
+  if (commandName === 'ed' || commandName === 'ex') return positional;
+  return [];
+}
+
+/**
+ * The words a command writes a file to, in every part of it: output
+ * redirections, the destinations of `cp` / `mv` / `install` / `ln` / `rsync`
+ * (and the file's own name there when the destination is the home folder), `tee`
+ * and `dd of=`, the files an in-place editor rewrites (`sed -i`, `perl -i`,
+ * `ruby -i`, `awk -i inplace`, `ed`, `ex`), and the PowerShell cmdlets that
+ * write (`Set-Content`, `Add-Content`, `Out-File`, `New-Item`, `Copy-Item`,
+ * `Move-Item`). Unquoted and unresolved: for rules that go by a file's name
+ * wherever it is put (`commandSafety.ts`).
+ *
+ * Read from the command's text, so it is best effort: a script handed to an
+ * interpreter (`python -c`, `sh -c`) or a name built from variables is not seen.
+ */
+export function commandWriteTargetWords(command: string): string[] {
+  const targets = extractWriteTargets(command);
+
+  for (const segment of splitUnquoted(command, { pipes: true, newlines: true })) {
+    const tokens = simpleTokens(segment.replace(/^[({\s]+/, ''));
+    while (tokens.length > 0 && (COMMAND_PREFIX_WORDS.has(tokens[0]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0]))) tokens.shift();
+    const commandName = unquote(tokens[0] ?? '').replace(/\\/g, '/').split('/').pop()?.toLowerCase();
+    if (!commandName) continue;
+    const args = tokens.slice(1);
+    const positional = positionalArgs(args);
+
+    if (COPY_COMMANDS.has(commandName) && positional.length >= 2) {
+      const destination = unquote(positional[positional.length - 1]);
+      targets.push(destination);
+      if (LOGIN_FOLDER_WORD.test(destination)) {
+        for (const source of positional.slice(0, -1)) {
+          const name = unquote(source).split(/[\\/]/).pop();
+          if (name) targets.push(`${destination.replace(/[\\/]$/, '')}/${name}`);
+        }
+      }
+      continue;
+    }
+    if (commandName === 'tee') {
+      targets.push(...positional);
+      continue;
+    }
+    if (commandName === 'dd') {
+      targets.push(...args.filter((arg) => arg.startsWith('of=')).map((arg) => arg.slice('of='.length)));
+      continue;
+    }
+    targets.push(...inPlaceEditTargets(commandName, args));
+
+    const pathOption = optionValue(args, ['-Path', '-LiteralPath', '-FilePath']);
+    if (['new-item', 'set-content', 'add-content', 'out-file'].includes(commandName)) {
+      const target = pathOption ?? positional[0];
+      if (target) targets.push(target);
+      continue;
+    }
+    if (['copy-item', 'move-item'].includes(commandName)) {
+      const target = optionValue(args, ['-Destination']) ?? positional[1];
+      if (target) targets.push(target);
+    }
+  }
+
+  return targets.map(unquote);
 }
 
 /**
@@ -298,7 +400,8 @@ export function resolveFullNoWorkspaceCommandWriteTargets(
 }
 
 /**
- * Decide whether a command writes outside the working directories.
+ * Decide whether a command writes outside the directories it may write to (the
+ * workspace, the folders granted for writing, the temp folders).
  * Conservative: returns 'unknown' unless write targets are confidently resolved.
  */
 export function analyzeCommandBoundary(
@@ -310,9 +413,9 @@ export function analyzeCommandBoundary(
   const targets = extractWriteTargets(command);
   if (targets.length === 0) return 'unknown';
 
-  const dirs = scopeId === undefined
-    ? allWorkingDirectories()
-    : commandWritableDirectories(scopeId);
+  // Write-capable grants only, with or without a scope: a folder granted for
+  // reading is outside for a command that writes.
+  const dirs = commandWritableDirectories(scopeId);
   let sawInside = false;
   for (const raw of targets) {
     const abs = resolvePath(raw, cwd, home);

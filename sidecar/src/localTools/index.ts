@@ -394,10 +394,10 @@ class LocalToolUnsupportedError extends Error {}
 /**
  * `true` iff `read_file`'s LOCAL execution of `filePath` would hit a branch
  * that depends on `invoke('run_argv_command', ...)` — not on the
- * `native.invoke` allowlist, so it would silently degrade to a misleading
- * "tool not installed" message rather than actually extracting the content
- * (see this module's doc's "PDF/PPTX/archive branches" section for the full
- * evidence trail). Mirrors `fileTools.ts`'s PDF check and
+ * `native.invoke` allowlist, so running it here would fail instead of
+ * extracting the content (see this module's doc's "PDF/PPTX/archive branches"
+ * section for the full evidence trail). Mirrors `fileRead/index.ts`'s
+ * `fileKind` (which sends a PDF to the document reader) and
  * `toolHelpers.ts`'s `extractOfficeText`/`listArchiveContents` branching —
  * a narrow, DELIBERATELY-DUPLICATED predicate (same discipline as this
  * file's own `validateRequiredFields`, which documents the same trade-off):

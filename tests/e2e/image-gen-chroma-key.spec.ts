@@ -3,9 +3,9 @@
  * command SKILL.md gives the model (`python "<skill dir>/scripts/remove_chroma_key.py" …`)
  * runs through run_command with the bundled Python and does what the skill
  * says it does. A green-screen picture comes out as a PNG whose background is
- * transparent and whose subject is untouched; an existing output is not
- * replaced (exit code 1); a picture that is not on a green or magenta screen is
- * refused and nothing is written (exit code 3).
+ * transparent and whose subject is untouched; a file that already has the output's
+ * name is not replaced (exit code 1); a picture that is not on a green or magenta
+ * screen is refused and nothing is written (exit code 3).
  *
  * A loopback model scripts the turn; the pictures are written into the project
  * folder by this spec, and the result is read back from disk and decoded here.
@@ -44,6 +44,8 @@ const REPLY_TIMEOUT = 120_000;
 const SCRIPT = path.join(process.cwd(), 'builtin-skills', 'image-gen', 'scripts', 'remove_chroma_key.py');
 const GREEN_SCREEN = '绿幕 图标.png';
 const CUTOUT = '图标 透明.png';
+/** In the folder before the turn, with bytes of its own: the second command names it as its output. */
+const TAKEN = '已有 文件.png';
 const NO_SCREEN = '白底 图标.png';
 const NO_SCREEN_OUT = '白底 透明.png';
 
@@ -191,7 +193,7 @@ function toolResults(body: unknown): string[] {
   return messages.filter((message) => message.role === 'tool').map(messageText);
 }
 
-/** Launch the app with a project whose folder holds the two pictures, and a new task open in it. */
+/** Launch the app with a project whose folder holds the three pictures, and a new task open in it. */
 async function launchInProject(plans: MockReplyPlan[]): Promise<{ page: Page; workspace: string }> {
   const root = createElectronDataRoot();
   dataRoot = root;
@@ -199,6 +201,7 @@ async function launchInProject(plans: MockReplyPlan[]): Promise<{ page: Page; wo
   fs.mkdirSync(workspace, { recursive: true });
   fs.writeFileSync(path.join(workspace, GREEN_SCREEN), pictureOn(GREEN));
   fs.writeFileSync(path.join(workspace, NO_SCREEN), pictureOn(WHITE));
+  fs.writeFileSync(path.join(workspace, TAKEN), pictureOn(WHITE));
   const startedMock = await startOpenAiMock(plans);
   mock = startedMock;
 
@@ -230,11 +233,11 @@ async function launchInProject(plans: MockReplyPlan[]): Promise<{ page: Page; wo
   return { page, workspace };
 }
 
-test('the skill\'s chroma-key command cuts a green screen to real transparency, keeps an existing output, and refuses a picture with no screen', async () => {
+test('the skill\'s chroma-key command cuts a green screen to real transparency, leaves a file with the output name alone, and refuses a picture with no screen', async () => {
   test.setTimeout(240_000);
   const { page, workspace } = await launchInProject([
     commandCall('call-cut', removeKey(GREEN_SCREEN, CUTOUT)),
-    commandCall('call-again', removeKey(GREEN_SCREEN, CUTOUT)),
+    commandCall('call-taken', removeKey(GREEN_SCREEN, TAKEN)),
     commandCall('call-no-screen', removeKey(NO_SCREEN, NO_SCREEN_OUT)),
     { kind: 'complete', responseText: FINAL_TEXT },
   ]);
@@ -262,11 +265,11 @@ test('the skill\'s chroma-key command cuts a green screen to real transparency, 
   // The original stays next to the cutout, unchanged.
   expect(fs.readFileSync(path.join(workspace, GREEN_SCREEN)).equals(pictureOn(GREEN))).toBe(true);
 
-  // 2. The same command again does not replace the file it wrote; the message names it.
-  const written = fs.readFileSync(cutout);
+  // 2. An output name that is taken: the file keeps the bytes it had before the turn (a cutout
+  // would be an RGBA picture with a red block), the run fails, and the message names the file.
+  expect(fs.readFileSync(path.join(workspace, TAKEN)).equals(pictureOn(WHITE))).toBe(true);
   expect(second).toContain('exit code: 1');
-  expect(second).toContain(`${CUTOUT} already exists`);
-  expect(fs.readFileSync(cutout).equals(written)).toBe(true);
+  expect(second).toContain(`${TAKEN} already exists`);
 
   // 3. A picture that is not on a green or magenta screen: exit code 3 and no output file.
   expect(third).toContain('exit code: 3');

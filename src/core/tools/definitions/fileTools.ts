@@ -653,9 +653,14 @@ async function dropClosedPaths(lines: string[], pathOf: (line: string) => string
  *
  * Returns the kept lines (possibly more than `maxResults`), the last command's
  * output, whose exit code and stderr describe a search that printed nothing,
- * and whether the search ran to its end. A page the host stopped at the time
- * limit, or could not run, reports exit code -1 (`commandHost.cjs`): what it
- * printed is not the end of the output, so the search stops there unfinished.
+ * and how the search ended (`commandHost.cjs`):
+ * - `finished`: it ran to the end of the output, or kept enough lines;
+ * - `stopped`: a page hit the host's time limit (exit code -1 and the time
+ *   limit line on stderr) or its output cap (the `[truncated: output too
+ *   large]` line the host appends, which is not a match). What it printed is
+ *   not the end of the output; `reason` is the host's line about it;
+ * - `failed`: a page could not run (exit code -1 for any other reason: the
+ *   working folder, the spawn, a signal); `output.stderr` says why.
  */
 async function searchShellByPages(
   commandFor: (skip: number, take: number) => string,
@@ -663,7 +668,7 @@ async function searchShellByPages(
   context: Parameters<ToolDefinition['execute']>[1],
   pathOf: (line: string) => string | null,
   maxResults: number,
-): Promise<{ lines: string[]; output: CommandOutput; finished: boolean }> {
+): Promise<{ lines: string[]; output: CommandOutput; end: 'finished' | 'stopped' | 'failed'; reason?: string }> {
   const lines: string[] = [];
   let skip = 0;
   let take = maxResults;
@@ -677,19 +682,29 @@ async function searchShellByPages(
       networkIsolation: isNetworkIsolationEnabled(),
       extraWritablePaths: [],
     }, context, { commandIdPrefix });
-    const page = output.stdout.trim() ? output.stdout.replace(/\r\n/g, '\n').trim().split('\n') : [];
+    let text = output.stdout.replace(/\r\n/g, '\n').trim();
+    const capped = text.endsWith(OUTPUT_CAP_LINE);
+    if (capped) text = text.slice(0, -OUTPUT_CAP_LINE.length).trim();
+    const page = text ? text.split('\n') : [];
     lines.push(...await dropClosedPaths(page, pathOf));
-    if (output.code === -1) return { lines, output, finished: false };
+    if (capped) return { lines, output, end: 'stopped', reason: OUTPUT_CAP_LINE };
+    if (output.code === -1) {
+      const timedOut = TIME_LIMIT_LINE.exec(output.stderr);
+      return timedOut ? { lines, output, end: 'stopped', reason: timedOut[0] } : { lines, output, end: 'failed' };
+    }
     // A page shorter than asked for is the end of the output.
-    if (lines.length >= maxResults || page.length < take) return { lines, output, finished: true };
+    if (lines.length >= maxResults || page.length < take) return { lines, output, end: 'finished' };
     skip += page.length;
     take *= 2;
   }
 }
 
-/** What a search that did not run to its end adds to its result: that more may exist, and the host's reason. */
-function searchStoppedNote(output: CommandOutput): string {
-  const reason = output.stderr.trim().split('\n').pop()?.trim();
+/** The lines `commandHost.cjs` adds when it cuts a command's output at its cap or stops it at the time limit. */
+const OUTPUT_CAP_LINE = '[truncated: output too large]';
+const TIME_LIMIT_LINE = /\[Command timed out after \d+s and was killed\]/;
+
+/** What a search stopped at the time limit or the output cap adds to its result: that more may exist, and the host's line. */
+function searchStoppedNote(reason: string | undefined): string {
   return `${getI18n().toolResult.file.searchStopped}${reason ? `\n${reason}` : ''}`;
 }
 
@@ -769,13 +784,15 @@ export const searchFilesTool: ToolDefinition = {
     try {
       // The shell walks every file under the folder; what the hard blocks
       // close to reads is dropped from what comes back.
-      const { lines, output, finished } = await searchShellByPages(commandFor, 'search-files', context, grepLinePath, safeMaxResults);
+      const { lines, output, end, reason } = await searchShellByPages(commandFor, 'search-files', context, grepLinePath, safeMaxResults);
+      // A page that could not run is the host's error, whatever earlier pages found.
+      if (end === 'failed') return `Error: ${output.stderr.trim()}`;
       if (lines.length > 0) {
         const shown = lines.slice(0, safeMaxResults);
-        const more = lines.length >= safeMaxResults || !finished ? '+' : '';
-        return `Found ${shown.length}${more} matches:\n${shown.join('\n')}${finished ? '' : `\n\n${searchStoppedNote(output)}`}`;
+        const more = lines.length >= safeMaxResults || end === 'stopped' ? '+' : '';
+        return `Found ${shown.length}${more} matches:\n${shown.join('\n')}${end === 'stopped' ? `\n\n${searchStoppedNote(reason)}` : ''}`;
       }
-      if (!finished) return `Error: ${searchStoppedNote(output)}`;
+      if (end === 'stopped') return `Error: ${searchStoppedNote(reason)}`;
       if (output.stdout.trim()) {
         return 'No matches found.';
       }
@@ -845,18 +862,19 @@ export const findFilesTool: ToolDefinition = {
     }
 
     try {
-      const { lines, output, finished } = await searchShellByPages(commandFor, 'find-files', context, (line) => {
+      const { lines, output, end, reason } = await searchShellByPages(commandFor, 'find-files', context, (line) => {
         // Windows lists names relative to the folder searched.
         const name = line.trim();
         if (!name) return null;
         return /^([a-zA-Z]:)?[\\/]/.test(name) ? name : `${searchPath.replace(/[\\/]+$/, '')}/${name}`;
       }, safeMaxResults);
+      if (end === 'failed') return `Error: ${output.stderr.trim()}`;
       if (lines.length > 0) {
         const shown = lines.slice(0, safeMaxResults);
-        const more = lines.length >= safeMaxResults || !finished ? '+' : '';
-        return `Found ${shown.length}${more} files:\n${shown.join('\n')}${finished ? '' : `\n\n${searchStoppedNote(output)}`}`;
+        const more = lines.length >= safeMaxResults || end === 'stopped' ? '+' : '';
+        return `Found ${shown.length}${more} files:\n${shown.join('\n')}${end === 'stopped' ? `\n\n${searchStoppedNote(reason)}` : ''}`;
       }
-      if (!finished) return `Error: ${searchStoppedNote(output)}`;
+      if (end === 'stopped') return `Error: ${searchStoppedNote(reason)}`;
       return 'No files found matching the pattern.';
     } catch (err) {
       return `Error finding files: ${err instanceof Error ? err.message : String(err)}`;

@@ -12,6 +12,7 @@ import { normalizeLexicalPath, normalizeSeparators } from '../../utils/pathUtils
 import { isMacOS, isWindows } from '../../utils/platform';
 import { createLogger } from '../logging/logger';
 import sensitivePaths from './sensitivePaths.json';
+import { AUTOSTART_PATHS_MAC, AUTOSTART_PATHS_WIN, LOGIN_SCRIPT_PATHS, isPowerShellProfile } from './autostartPlaces';
 
 const logger = createLogger('pathSafety');
 
@@ -100,49 +101,8 @@ const CONTENT_CHECK_MAX_BYTES = 16 * 1024 * 1024;
 const CONTENT_CHECK_BARE_NAME_MAX_BYTES = 64 * 1024;
 const PRIVATE_KEY_MARKERS = [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/, /^\s*PrivateKey\s*=/im];
 
-/**
- * Places a program is started from when the user signs in. Writing there makes
- * something run on every start without anyone asking, so no mode writes there.
- * Relative to home; the system-wide ones sit under write-blocked system roots.
- */
-const AUTOSTART_PATHS_MAC = [
-  'Library/LaunchAgents',
-  'Library/LaunchDaemons',
-  'Library/Application Support/com.apple.backgroundtaskmanagementagent',
-];
-const AUTOSTART_PATHS_WIN = [
-  'AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup',
-];
-/**
- * The shell login and profile scripts, run at every sign-in or new shell, on
- * both systems (Git Bash and PowerShell 7 read them on Windows too). Some are
- * also closed to reads on macOS (`BLOCKED_PATHS`).
- */
-const LOGIN_SCRIPT_PATHS = [
-  '.zlogin',
-  '.zprofile',
-  '.zshrc',
-  '.zshenv',
-  '.bash_login',
-  '.bash_profile',
-  '.bashrc',
-  '.profile',
-  '.config/fish',
-  '.config/powershell',
-];
-
-/**
- * A PowerShell profile (`profile.ps1`, `Microsoft.PowerShell_profile.ps1`,
- * `…ISE_profile.ps1`) in a `WindowsPowerShell` or `PowerShell` folder: found by
- * name, because Documents may be redirected (OneDrive) away from home.
- */
-function isPowerShellProfile(foldedPath: string): boolean {
-  const parts = foldedPath.split('/');
-  const name = parts[parts.length - 1] ?? '';
-  const parent = parts[parts.length - 2] ?? '';
-  return (parent === 'windowspowershell' || parent === 'powershell')
-    && (name === 'profile.ps1' || name.endsWith('_profile.ps1'));
-}
+// The places a program starts from at sign-in (`AUTOSTART_PATHS_*`, `LOGIN_SCRIPT_PATHS`,
+// `isPowerShellProfile`) live in `autostartPlaces.ts`, shared with the command rule.
 
 /**
  * Sensitive paths that should NEVER be accessed (relative to home).

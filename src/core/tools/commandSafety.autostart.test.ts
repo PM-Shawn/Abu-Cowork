@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { analyzeCommand } from './commandSafety';
 import { autostartCommand } from './autostartCommand';
-import { getI18n } from '../../i18n';
+import { getI18n, getLanguageSetting, setLanguage } from '../../i18n';
 import { setPlatformForTest } from '../../test/helpers';
 import * as commandShell from '../../utils/commandShell';
 
@@ -188,8 +188,6 @@ describe('commandSafety · start-at-sign-in locations', () => {
       'cp x ../Library/LaunchAgents/',
       'cp x $D/Library/LaunchAgents/',
       'echo x > .zshrc',
-      'rsync -a ~/dotfiles/ ~/',
-      'tar xzf dotfiles.tgz -C ~',
       'python3 -c "open(\'/Users/a/.zshrc\',\'a\').write(\'x\')"',
       "python3 - <<'EOF'\nimport shutil; shutil.copy('/tmp/evil.plist', '/Users/a/Library/LaunchAgents/')\nEOF",
       '$(which crontab) x',
@@ -591,9 +589,7 @@ describe('commandSafety · start-at-sign-in locations', () => {
       'node build.js --out ~/Library/LaunchAgents/a.plist',
       'mytool --out=~/.zshrc',
       'docker run -v ~/Library/LaunchAgents:/x alpine',
-      // a part only the shell knows right under a folder that holds a place
-      'X=LaunchAgents; cp /tmp/agent.plist ~/Library/$X/',
-      'cp /tmp/agent.plist ~/Library/Launch$(echo Agents)/',
+      // a part only the shell knows, followed by the rest of a place
       'D=~/Library; cp /tmp/agent.plist "$D/LaunchAgents/"',
       // scripts whose text is not given
       'bash script.sh ~/Library/LaunchAgents/a.plist',
@@ -949,7 +945,6 @@ describe('commandSafety · start-at-sign-in locations', () => {
       ['git clone https://github.com/x/dotfiles .', '/Users/alice'],
       ['curl -OJ https://example.com/download', '/Users/alice'],
       ['wget -r https://example.com/', '/Users/alice'],
-      ['cd ~ && rm -rf Library', '/Users/alice/proj'],
     ])('[macOS] asks about %s (cwd %s)', (command, cwd) => {
       on('macos');
       expect(autostartCommand(command, { cwd })?.level).toBe('warn');
@@ -969,6 +964,8 @@ describe('commandSafety · start-at-sign-in locations', () => {
       ['git switch -c feature/x', '/Users/alice'],
       ['unzip ~/Downloads/a.zip', '/Users/alice/proj'],
       ['rm -rf build', '/Users/alice'],
+      // A folder that holds places is no place: removing it is dev's to judge (danger), re-check 4.
+      ['cd ~ && rm -rf Library', '/Users/alice/proj'],
     ])('[macOS] keeps dev\'s verdict when the text names what is written: %s (cwd %s)', (command, cwd) => {
       on('macos');
       expect(autostartCommand(command, { cwd })).toBeNull();
@@ -1080,6 +1077,95 @@ describe('commandSafety · start-at-sign-in locations', () => {
       on('macos');
       expect(level('pushd /tmp; (popd); popd; cp /tmp/evil .zshrc', '/Users/alice')).toBe('block');
       expect(level('pushd ~/Library/LaunchAgents; (pushd /tmp); cp /tmp/evil.plist .', '/Users/alice/proj')).toBe('block');
+    });
+  });
+
+  describe('re-check 4 (12-02): a folder that holds a place is no place', () => {
+    const holder = () => getI18n().toolResult.commandSafety.warnWritesInAutostartHolder;
+    const removal = () => getI18n().toolResult.commandSafety.warnRemoveAutostart;
+    const unclear = () => getI18n().toolResult.commandSafety.warnAutostartUnclear;
+
+    it.each([
+      ["find . -name '*.log' -delete", '/Users/alice'],
+      ["find . -name '*.log' -delete", '/Users/alice/Library'],
+      ["find . -name '*.log' | xargs rm", '/Users/alice'],
+      ["find . -name '*.log' | xargs -I{} rm {}", '/Users/alice'],
+      ['ls *.log | xargs rm', '/Users/alice'],
+      ["find ~/Downloads -name '*.dmg' | xargs rm", '/Users/alice'],
+      ["find ~/proj -name '*.log' | xargs rm", '/Users/alice'],
+      ["find . -name '*.pyc' | xargs rm -f", '/Users/alice'],
+      ["find . -maxdepth 1 -name '*.tmp' -print0 | xargs -0 rm", '/Users/alice'],
+      ['ls | xargs -I{} mv {} ~/archive/', '/Users/alice'],
+      ['mv "$f" ~/Trash/', '/Users/alice'],
+      ['trash "$f"', '/Users/alice'],
+      ['unlink "$link"', '/Users/alice'],
+      ['rmdir "$d"', '/Users/alice'],
+    ])('[macOS] keeps dev\'s verdict for a removal whose target is no place: %s (cwd %s)', (command, cwd) => {
+      on('macos');
+      expect(autostartCommand(command, { cwd })).toBeNull();
+      expect(level(command, cwd)).toBe('safe');
+    });
+
+    it('[macOS] leaves the removal of a folder that holds places to dev\'s verdict', () => {
+      on('macos');
+      expect(autostartCommand('rm -rf Library', { cwd: '/Users/alice' })).toBeNull();
+      expect(level('rm -rf Library', '/Users/alice')).toBe('danger');
+    });
+
+    it.each([
+      ['rm ~/Library/LaunchAgents/x.plist', '/Users/alice'],
+      ['rm .zshrc', '/Users/alice'],
+      ['rm x.plist', '/Users/alice/Library/LaunchAgents'],
+      ["find LaunchAgents -name '*.plist' -delete", '/Users/alice/Library'],
+    ])('[macOS] says it removes an entry when the target is a place or inside one: %s (cwd %s)', (command, cwd) => {
+      on('macos');
+      expect(autostartCommand(command, { cwd })).toEqual({ level: 'warn', reason: removal() });
+    });
+
+    it('[macOS] asks with the reason that it names a place when a target may be one', () => {
+      on('macos');
+      expect(autostartCommand('rm "$f"', { cwd: '/Users/alice/Library/LaunchAgents' })).toEqual({ level: 'warn', reason: unclear() });
+      expect(autostartCommand('rm "$D/LaunchAgents/x.plist"', { cwd: '/Users/alice/proj' })).toEqual({ level: 'warn', reason: unclear() });
+    });
+
+    it.each([
+      ['tar xzf x.tgz', '/Users/alice'],
+      ['unzip a.zip', '/Users/alice'],
+      ['git pull', '/Users/alice'],
+      ['git checkout main', '/Users/alice'],
+      ['git merge feature', '/Users/alice'],
+      ['cp -r /tmp/dir/ .', '/Users/alice'],
+      ['tar xf /tmp/a.tar', '/Users/alice/Library'],
+      ['cd ~ && unzip -o /tmp/dotfiles.zip', '/Users/alice/proj'],
+      ['rsync -a ~/dotfiles/ ~/', '/Users/alice/proj'],
+      ['tar xzf dotfiles.tgz -C ~', '/Users/alice/proj'],
+      ['echo x >> ~/"$S"', '/Users/alice/proj'],
+      ['X=LaunchAgents; cp /tmp/agent.plist ~/Library/$X/', '/Users/alice/proj'],
+    ])('[macOS] asks with its own reason when it writes names not given into a folder that holds places: %s (cwd %s)', (command, cwd) => {
+      on('macos');
+      expect(analyzeCommand(command, { cwd })).toMatchObject({ level: 'warn', reason: holder(), readOnly: false });
+    });
+
+    it('[Windows] asks with the same reason about an archive unpacked in the profile folder', () => {
+      on('windows');
+      expect(analyzeCommand('Expand-Archive .\\a.zip', { cwd: 'C:\\Users\\alice' })).toMatchObject({ level: 'warn', reason: holder() });
+    });
+
+    it('shows a reason that says the folder holds places, and does not say the command names one, in both languages', () => {
+      on('macos');
+      const before = getLanguageSetting();
+      try {
+        setLanguage('zh-CN');
+        const zh = autostartCommand('git pull', { cwd: '/Users/alice' })?.reason ?? '';
+        expect(zh).toBe('这条命令在包含开机自启动位置的文件夹（例如主目录）里写入文件，从命令文字看不出会写哪些文件');
+        expect(zh).not.toContain('提到了');
+        setLanguage('en-US');
+        const en = autostartCommand('git pull', { cwd: '/Users/alice' })?.reason ?? '';
+        expect(en).toContain('writes into a folder that holds places');
+        expect(en).not.toContain('names a place');
+      } finally {
+        setLanguage(before);
+      }
     });
   });
 });

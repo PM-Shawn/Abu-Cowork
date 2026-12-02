@@ -208,15 +208,17 @@ def check(path):
             # pictures
             if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
                 try:
-                    iw, ih = shape.image.size
-                    cw = iw * (1 - shape.crop_left - shape.crop_right)
-                    ch = ih * (1 - shape.crop_top - shape.crop_bottom)
+                    size = shape.image.size
+                except Exception:    # python-pptx and Pillow raise assorted errors for a picture that is linked, missing or damaged
+                    size = None
+                    add("错误", where, f"图片「{name}」的文件缺失或损坏,放映时会显示红叉。")
+                if size:
+                    cw = size[0] * (1 - shape.crop_left - shape.crop_right)
+                    ch = size[1] * (1 - shape.crop_top - shape.crop_bottom)
                     if cw > 0 and ch > 0 and h > 0:
                         diff = abs((w / h) / (cw / ch) - 1)
                         if diff > 0.08:
                             add("注意", where, f"图片「{name}」被拉伸变形(显示比例 {w / h:.2f},原图 {cw / ch:.2f});按原比例只设宽或只设高。")
-                except Exception:
-                    add("错误", where, f"图片「{name}」的文件缺失或损坏,放映时会显示红叉。")
             # placeholders
             if shape.is_placeholder and shape.placeholder_format.type not in SKIP_PLACEHOLDERS:
                 # a filled picture/chart/table placeholder is a p:pic / p:graphicFrame; only an unfilled one is a p:sp

@@ -4497,6 +4497,7 @@ const enUS: TranslationDict = {
       blockAutostart: 'Making a program start automatically when you sign in is not allowed',
       warnRemoveAutostart: 'This removes a program that starts when you sign in',
       warnAutostartUnclear: 'This command names a place a program starts from when you sign in, and what it writes cannot be told from its text',
+      warnWritesInAutostartHolder: 'This command writes into a folder that holds places programs start from when you sign in (such as your home folder), and its text does not say which files it writes',
       warnScheduledTask: 'This installs or changes a scheduled task. Check what it runs and when',
       levelBlock: 'Blocked',
       levelDanger: 'Dangerous',

@@ -38,7 +38,7 @@ def describe_fields(reader, geoms):
             if idx is None and w.get("/P") is not None:
                 try:
                     idx = next((i for i, p in enumerate(reader.pages) if p.indirect_reference == w["/P"].indirect_reference), None)
-                except Exception:
+                except AttributeError:    # /P is not an object pypdf can compare with a page
                     idx = None
             rect = w.get("/Rect")
             if idx is None or rect is None:

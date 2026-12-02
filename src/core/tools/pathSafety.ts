@@ -902,7 +902,7 @@ async function isBlockedPath(
    * other spelling of the same path (`readExceptionRefusal`).
    */
   purpose: 'read' | 'any' = 'any',
-): Promise<{ blocked: boolean; reason?: string; readExceptionFor?: string }> {
+): Promise<{ blocked: boolean; reason?: string; readExceptionFor?: string; readableFolder?: string }> {
   const home = homeOverride ?? await getHomeDir();
   // Folded on every platform: macOS and Windows open `~/.SSH/id_rsa` and
   // `~/.ssh/id_rsa` as the same file, so a case-sensitive test would hand a
@@ -924,13 +924,16 @@ async function isBlockedPath(
   const blockedPaths = isWindows() ? WIN_BLOCKED_PATHS : BLOCKED_PATHS;
   const filename = comparePath.split('/').pop() ?? '';
   let readExceptionFor: string | undefined;
+  let readableFolder: string | undefined;
 
   // Check home-relative blocked paths
   for (const blockedPath of blockedPaths) {
     const fullBlockedPath = foldPath(`${home}/${blockedPath}`);
     if (comparePath === fullBlockedPath || comparePath.startsWith(fullBlockedPath + '/')) {
-      if (purpose === 'read' && isInReadableFolder(comparePath, home, blockedPath)) {
+      const readableDepth = purpose === 'read' ? readableFolderDepth(comparePath, home, blockedPath) : null;
+      if (readableDepth !== null) {
         readExceptionFor = blockedPath;
+        readableFolder = normalizeForCompare(path).split('/').slice(0, readableDepth).join('/');
         continue;
       }
       return { blocked: true, reason: `访问敏感配置文件被禁止: ~/${blockedPath}` };
@@ -948,18 +951,25 @@ async function isBlockedPath(
     return { blocked: true, reason: `访问敏感文件被禁止: ${filename}` };
   }
 
-  return readExceptionFor ? { blocked: false, readExceptionFor } : { blocked: false };
+  return readExceptionFor ? { blocked: false, readExceptionFor, readableFolder } : { blocked: false };
 }
 
-/** Whether a folded path is a readable folder of `blockedPath`, or inside one (`BLOCKED_PATH_READ_EXCEPTIONS`). */
-function isInReadableFolder(comparePath: string, home: string, blockedPath: string): boolean {
+/**
+ * When a folded path is a readable folder of `blockedPath` or inside one
+ * (`BLOCKED_PATH_READ_EXCEPTIONS`): how many of its components make up that
+ * folder. Otherwise null.
+ */
+function readableFolderDepth(comparePath: string, home: string, blockedPath: string): number | null {
   const components = comparePath.split('/');
-  return BLOCKED_PATH_READ_EXCEPTIONS.some((exception) => {
-    if (exception.blockedPath !== blockedPath) return false;
+  for (const exception of BLOCKED_PATH_READ_EXCEPTIONS) {
+    if (exception.blockedPath !== blockedPath) continue;
     const pattern = foldPath(`${home}/${exception.readableFolder}`).split('/');
-    return components.length >= pattern.length
-      && pattern.every((part, index) => (part === '*' ? components[index] !== '' : components[index] === part));
-  });
+    if (components.length >= pattern.length
+      && pattern.every((part, index) => (part === '*' ? components[index] !== '' : components[index] === part))) {
+      return pattern.length;
+    }
+  }
+  return null;
 }
 
 /**
@@ -1789,6 +1799,19 @@ export async function checkListPath(path: string, scopeId?: AuthorizationScopeId
     return { allowed: true, resolvedPath: resolved.canonicalPath };
   }
   if (scopeId !== undefined && implicitMatch.lexical) return canonicalScopeEscapeResult();
+  // A listing among the received files (`BLOCKED_PATH_READ_EXCEPTIONS`, under
+  // ~/Library) is asked about as the received-files folder, not refused with
+  // the rest of ~/Library below.
+  if (blockCheck.readableFolder) {
+    return {
+      allowed: false,
+      needsPermission: true,
+      permissionPath: blockCheck.readableFolder,
+      permissionIsFolder: true,
+      capability: 'read',
+    };
+  }
+
   // (The Windows temp folder, inside AppData, is an implicit root above.)
   if (listingClosedRoot) return { allowed: false, reason: `禁止列出目录: ~/${listingClosedRoot.name}` };
 

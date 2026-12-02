@@ -182,8 +182,35 @@ describe('pathSafety · files received in WeChat for Mac', () => {
   it('reads a received file and lists the received-files folder', async () => {
     expect((await checkReadPath(`${RECEIVED}/2026-11/contract.pdf`)).allowed).toBe(true);
     expect((await checkReadPath(`${RECEIVED}/report.xlsx`)).allowed).toBe(true);
-    expect((await checkListPath(RECEIVED)).allowed).toBe(true);
-    expect((await checkListPath(`${RECEIVED}/2026-11`)).allowed).toBe(true);
+    // ~/Library is not listed through the grant of home: the listing asks for the folder itself.
+    expect(await checkListPath(`${RECEIVED}/2026-11`)).toMatchObject({ needsPermission: true, permissionPath: RECEIVED });
+    authorizeWorkspace(RECEIVED, ['read']);
+    try {
+      expect((await checkListPath(RECEIVED)).allowed).toBe(true);
+      expect((await checkListPath(`${RECEIVED}/2026-11`)).allowed).toBe(true);
+    } finally {
+      revokeWorkspace(RECEIVED);
+    }
+  });
+
+  it('asks for the file or for the received-files folder when nothing above it is granted', async () => {
+    revokeWorkspace(HOME);
+    const read = await checkReadPath(`${RECEIVED}/2026-11/contract.pdf`);
+    expect(read).toMatchObject({ allowed: false, needsPermission: true, permissionPath: `${RECEIVED}/2026-11/contract.pdf` });
+    const list = await checkListPath(`${RECEIVED}/2026-11`);
+    expect(list).toMatchObject({ allowed: false, needsPermission: true, permissionPath: RECEIVED, permissionIsFolder: true });
+
+    authorizeWorkspace(RECEIVED, ['read']);
+    try {
+      expect((await checkListPath(`${RECEIVED}/2026-11`)).allowed).toBe(true);
+      expect((await checkReadPath(`${RECEIVED}/2026-11/contract.pdf`)).allowed).toBe(true);
+      // The rest of ~/Library is still not listed, and the grant opens nothing else in the container.
+      expect((await checkListPath(`${HOME}/Library/Preferences`)).allowed).toBe(false);
+      expect((await checkListPath(`${HOME}/Library/Preferences`)).needsPermission).toBeUndefined();
+      expect((await checkReadPath(`${CONTAINER}/Data/Documents/xwechat_files/wxid_abc123_1f2e/msg/attach/a.dat`)).denialKind).toBe('blocked');
+    } finally {
+      revokeWorkspace(RECEIVED);
+    }
   });
 
   it.each([

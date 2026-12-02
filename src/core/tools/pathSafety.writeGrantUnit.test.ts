@@ -36,6 +36,29 @@ describe('pathSafety · what a write grant covers', () => {
     }
   });
 
+  it.each([
+    '/Volumes/USB/report.xlsx',
+    '/Volumes/share/合同.docx',
+    '/volumes/USB/report.xlsx',
+    '/Volumes/report.xlsx',
+  ])('asks for the file alone at the root of a mounted volume, never for the whole volume: %s', async (target) => {
+    const result = await checkWritePath(target);
+    expect(result).toMatchObject({ allowed: false, needsPermission: true, permissionPath: target, capability: 'write' });
+    expect(result.permissionIsFolder).toBeUndefined();
+  });
+
+  it('a grant of one file at a volume root opens nothing else on the volume', async () => {
+    const first = await checkWritePath('/Volumes/USB/report.xlsx');
+    authorizeWorkspace(first.permissionPath!, ['read', 'write']);
+    try {
+      expect((await checkWritePath('/Volumes/USB/report.xlsx')).allowed).toBe(true);
+      expect((await checkWritePath('/Volumes/USB/other.xlsx')).allowed).toBe(false);
+      expect((await checkWritePath('/Volumes/USB/folder/other.xlsx')).allowed).toBe(false);
+    } finally {
+      revokeWorkspace(first.permissionPath!);
+    }
+  });
+
   it('keeps the file as the unit where no safe folder exists', async () => {
     const result = await checkWritePath('/solo.txt');
     expect(result.needsPermission).toBe(true);

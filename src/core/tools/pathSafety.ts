@@ -1843,9 +1843,9 @@ export async function checkWritePath(
 /**
  * The folder a write outside the home folder is granted as: the folder that
  * holds the target, so writing several files into `D:\工作\报表` asks once
- * rather than once per file. Never a filesystem or drive root, never the home
- * folder or a folder that contains it (that grant would reach `AppData` and
- * `Library`), and never a system folder. Returns null when no such folder
+ * rather than once per file. Never a filesystem, drive or volume root (`D:\`,
+ * `/Volumes/USB`), never the home folder or a folder that contains it (that
+ * grant would reach `AppData` and `Library`), and never a system folder. Returns null when no such folder
  * exists; the file itself is then the unit.
  */
 async function outsideHomeWriteFolder(
@@ -1869,12 +1869,19 @@ async function outsideHomeWriteFolder(
   return parent;
 }
 
-/** The folder holding `path`, or null for a filesystem or drive root. */
+/**
+ * The folder holding `path`, or null when that folder is the root of a
+ * filesystem or of a volume: `/`, a Windows drive (`D:`), and on macOS
+ * `/Volumes` and `/Volumes/<name>`, which is where an external drive or a
+ * network share is mounted and is to it what `D:\` is to a Windows drive.
+ */
 function parentFolder(path: string): string | null {
   const lastSlash = path.lastIndexOf('/');
   if (lastSlash <= 0) return null;
   const parent = path.slice(0, lastSlash);
-  return /^[a-zA-Z]:$/.test(parent) ? null : parent;
+  if (/^[a-zA-Z]:$/.test(parent)) return null;
+  // Folded: macOS opens `/volumes/USB` as `/Volumes/USB`.
+  return /^\/volumes(?:\/[^/]+)?$/i.test(parent) ? null : parent;
 }
 
 /**

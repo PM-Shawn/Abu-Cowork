@@ -14,8 +14,9 @@ import { fileURLToPath } from 'node:url';
  * - The Python tests run with the bundled runtime: OFFICE_SKILLS_PYTHON when set, else the runtime that
  *   `npm run setup:electron-dev` prepares (electron/.runtime/python-runtime, the folder the app itself uses
  *   in development). A checkout that has not prepared it has no such Python and the Python tests are
- *   skipped (see TESTING.md, "Office skill scripts"); the .github workflows do not install the runtime today,
- *   so run them locally with `npm run setup:electron-dev` first.
+ *   skipped (see TESTING.md, "Office skill scripts"). CI runs them in the macOS Electron job of
+ *   .github/workflows/e2e.yml, which prepares the runtime and sets OFFICE_SKILLS_PYTHON; when that variable
+ *   is set, a Python that is missing or lacks a library fails the tests instead of skipping them.
  * - test_office_env.py (where the font scan looks) imports only the standard library, so it runs with any
  *   Python 3, the system one included, and CI runs it: on CI a missing Python fails the test instead of skipping it.
  */
@@ -93,8 +94,10 @@ describe('office skill scripts', () => {
   }, 90_000);
 
   const python = findOfficeSkillsPython();
-  const runnable = !!python;
+  // Skipped only when nobody asked for a Python: a set OFFICE_SKILLS_PYTHON that cannot be used fails below.
+  const runnable = !!python || !!process.env.OFFICE_SKILLS_PYTHON;
   it.skipIf(!runnable).each(pythonTestFiles)('passes %s with the bundled libraries', (file) => {
+    expect(python, `OFFICE_SKILLS_PYTHON=${process.env.OFFICE_SKILLS_PYTHON} is missing or cannot import the bundled libraries`).not.toBeNull();
     const result = spawnSync(python as string, [path.join(pythonTests, file)], {
       encoding: 'utf8',
       timeout: 240_000,

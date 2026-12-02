@@ -6,10 +6,12 @@ import type { ProbeImage } from './documentProbe';
  * One picture of a read_file result, introduced by its label.
  *
  * The label is the one-line text block `imageLabelBlock` writes, placed right
- * before the image (core/llm/toolResultImageCaptions.ts holds the convention:
- * the message normalizer reads it back as `PreparedImage.label`, and the
- * serializers that re-send tool images in a separate message put it beside
- * the image, so the model knows which page or picture it is looking at).
+ * before the image in the result (core/llm/toolResultImageCaptions.ts holds
+ * the convention and says what each route sends: the message normalizer reads
+ * the block back as `PreparedImage.label`; the OpenAI-compatible and Ollama
+ * serializers, which re-send tool images in a separate message, write it into
+ * the caption of its image; on the Claude route the labels reach the model in
+ * the result's text, ahead of all its images, and match them by order only).
  */
 export function labeledImage(label: string, image: ProbeImage): ToolResultContent[] {
   return [

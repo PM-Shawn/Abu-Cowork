@@ -284,6 +284,22 @@ describe('executeLocalTool — read_file PDF/PPTX/archive escalation (P1-3d-4)',
     vi.mocked(readFile).mockReset();
   });
 
+  it('leaves a missing picture to read_file\'s own "File not found", and lets any other failure to read it surface', async () => {
+    vi.mocked(exists).mockResolvedValue(false);
+    await expect(executeLocalTool('read_file', { path: '/tmp/gone.png' }, { supportsVision: true }))
+      .resolves.toBe('Error reading file: File not found: /tmp/gone.png');
+    expect(readFile).not.toHaveBeenCalled();
+
+    vi.mocked(exists).mockResolvedValue(true);
+    vi.mocked(readFile).mockRejectedValueOnce(new Error('EACCES: permission denied'));
+    const denied = await executeLocalTool('read_file', { path: '/tmp/locked.png' }, { supportsVision: true });
+    // The pre-check's own read failed: the error is reported, not turned into "needs no fit".
+    expect(denied).toContain('EACCES: permission denied');
+    expect(readFile).toHaveBeenCalledTimes(1);
+    vi.mocked(readFile).mockReset();
+    vi.mocked(exists).mockReset();
+  });
+
   it('does NOT escalate a .7z path — listArchiveContents has no run_argv_command branch for it, so it returns its normal "not supported" string locally (identical to what the reverse/shell path would return, no invoke call either way)', async () => {
     const result = await executeLocalTool('read_file', { path: '/tmp/archive.7z' }, undefined);
     expect(result).toBe('Archive listing not supported for .7z. Use run_command to extract.');

@@ -1,4 +1,4 @@
-import { base64ToUint8Array } from './base64';
+import { base64ToUint8Array, isInvalidBase64Error } from './base64';
 
 /** Pixel size of a picture. */
 export interface PixelSize { w: number; h: number }
@@ -44,12 +44,9 @@ function rawSize(b: Uint8Array): { width: number; height: number } | null {
 
 /** Pixel size from a PNG, JPEG, GIF, BMP or WebP header; null for other formats or a header that is cut off or not positive. */
 export function imageHeaderSize(bytes: Uint8Array): PixelSize | null {
-  try {
-    const size = rawSize(bytes);
-    return size && size.width > 0 && size.height > 0 ? { w: size.width, h: size.height } : null;
-  } catch {
-    return null;
-  }
+  // A read past the end of a cut-off header gives undefined, hence NaN, never an error.
+  const size = rawSize(bytes);
+  return size && size.width > 0 && size.height > 0 ? { w: size.width, h: size.height } : null;
 }
 
 /**
@@ -68,7 +65,9 @@ export function base64ImageHeaderSize(data: string): PixelSize | null {
     let size: PixelSize | null;
     try {
       size = imageHeaderSize(base64ToUint8Array(data.slice(0, chars)));
-    } catch {
+    } catch (err) {
+      // atob refuses data that is not Base64; anything else is a defect and surfaces.
+      if (!isInvalidBase64Error(err)) throw err;
       return null;
     }
     if (size || data.length <= chars) return size;

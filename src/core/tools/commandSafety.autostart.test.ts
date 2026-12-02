@@ -800,6 +800,20 @@ describe('commandSafety · start-at-sign-in locations', () => {
       expect(performance.now() - started).toBeLessThan(50);
     });
 
+    // Each of these took seconds and grew with the square of the length: commas copied per group,
+    // a lookbehind tried at every character of free text, a nested call's arguments read at every level.
+    it.each([
+      ['macos', 'a brace group of 80 000 alternatives', 'cp /tmp/x {' + 'a,'.repeat(80_000) + '~/Library/LaunchAgents/}', 'warn'],
+      ['macos', 'a heredoc body of 160 KB', "cat <<'EOF'\n" + 'word '.repeat(32_000) + '~/.zshrc\nEOF', null],
+      ['windows', '.NET calls nested 4 000 deep', '[IO.File]::Copy('.repeat(4_000) + `"${STARTUP}\\a"` + ', "b")'.repeat(4_000), 'warn'],
+    ] as const)('[%s] answers for %s in under 3 s', (os, _name, command, expected) => {
+      on(os);
+      const started = performance.now();
+      const verdict = autostartCommand(command, { cwd: os === 'macos' ? '/Users/alice/proj' : 'C:\\proj' });
+      expect(performance.now() - started).toBeLessThan(3000);
+      expect(verdict?.level ?? null).toBe(expected);
+    });
+
     it.each([
       'cp {/tmp/a{1..70}.plist,~/Library/LaunchAgents/}',
       'cp {/tmp/{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}.plist,~/Library/LaunchAgents/}',

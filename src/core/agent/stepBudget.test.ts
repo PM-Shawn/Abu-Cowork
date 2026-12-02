@@ -7,7 +7,7 @@ const shownOn = (maxTurns: number) => {
   return steps;
 };
 const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
-const LAST = '[This is the last model request in this run. You can still call the save tool in this one, but you will not get another request to summarise. Save every file the user asked for now, in a usable state.]';
+const LAST = '[This is the last model request in this run. You can still call tools in this one to save files, but you will not get another request to summarise. Save every file the user asked for now, in a usable state.]';
 const left = (n: number) => `[Only ${n} steps are left in this run. Make sure every file the user asked for is saved now in a usable state, before any further polishing.]`;
 
 describe('stepBudgetThreshold', () => {
@@ -53,7 +53,9 @@ describe('stepBudgetNote', () => {
 
   it('says tool calls still run on the last request, since the loop stops only on the next one', () => {
     const note = stepBudgetNote(200, 200)!;
-    expect(note).toMatch(/can still call the save tool/);
+    expect(note).toMatch(/can still call tools in this one to save files/);
+    // No tool is called "save": the note must not read as if one were.
+    expect(note).not.toMatch(/the save tool/);
     expect(note).not.toMatch(/nothing can be saved/);
   });
 

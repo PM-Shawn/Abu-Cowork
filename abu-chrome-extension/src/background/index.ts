@@ -776,7 +776,9 @@ async function handleRequest(request: BridgeRequest): Promise<BridgeResponse> {
             data: { status: 'requires_user_action', reason: 'This tab was not opened by this task. Leave it open for the user to close.' },
           };
         }
-        await chrome.tabs.remove(target).catch(() => {});
+        // No catch: a close that fails is reported as the failure it is, and the
+        // tab stays this task's to close.
+        await chrome.tabs.remove(target);
         tabClaims.releaseTab(target);
         return { id, success: true, data: { status: 'closed', tabId: target } };
       }

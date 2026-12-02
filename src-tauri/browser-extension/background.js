@@ -1264,8 +1264,7 @@
               data: { status: "requires_user_action", reason: "This tab was not opened by this task. Leave it open for the user to close." }
             };
           }
-          await chrome.tabs.remove(target).catch(() => {
-          });
+          await chrome.tabs.remove(target);
           tabClaims.releaseTab(target);
           return { id, success: true, data: { status: "closed", tabId: target } };
         }

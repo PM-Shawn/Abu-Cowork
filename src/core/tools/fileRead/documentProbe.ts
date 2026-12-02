@@ -119,7 +119,9 @@ def turn(im, rot):
 
 
 # raster formats only: Pillow also opens EPS/PS (Ghostscript) and other vector or odd formats from untrusted documents
-RASTER = ['PNG', 'JPEG', 'GIF', 'BMP', 'TIFF', 'WEBP', 'ICO', 'MPO']
+# (a multi-picture MPO photo is opened by the JPEG opener; Pillow registers no opener named MPO,
+# and naming one here made every file that is no picture end in KeyError instead of Pillow's own answer)
+RASTER = ['PNG', 'JPEG', 'GIF', 'BMP', 'TIFF', 'WEBP', 'ICO']
 
 
 def jbytes(t):

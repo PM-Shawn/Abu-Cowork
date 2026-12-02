@@ -256,6 +256,11 @@ describe.skipIf(!hasLibraries)('the probe program on generated files', () => {
     expect(view.img?.w).toBe(80 + 44);
   });
 
+  it('image-view: a file that is no picture gets Pillow\'s own answer', () => {
+    writeFileSync(join(dir, 'text.png'), 'not a picture at all');
+    expect(run<RasterViewProbe>('image-view', {}, join(dir, 'text.png'))).toMatchObject({ ok: false, error: 'UnidentifiedImageError' });
+  });
+
   it('image-view: the size of a JPEG is the file\'s own, upright, also when it is decoded at a fraction of it', () => {
     // 400×300; turned.jpg is stored the same way with EXIF orientation 6 (shown turned a quarter clockwise).
     const made = spawnSync(python, ['-c', [
@@ -268,6 +273,15 @@ describe.skipIf(!hasLibraries)('the probe program on generated files', () => {
     expect(run<RasterViewProbe>('image-view', { side: 80 }, join(dir, 'photo.jpg')).size).toEqual([400, 300]);
     expect(run<RasterViewProbe>('image-view', { side: 80 }, join(dir, 'turned.jpg')).size).toEqual([300, 400]);
     expect(run<RasterViewProbe>('image-view', { region: [0, 0, 0.25, 0.25], side: 80 }, join(dir, 'turned.jpg')).size).toEqual([300, 400]);
+  });
+
+  it('image-view: opens a multi-picture MPO photo, which Pillow reads with its JPEG opener', () => {
+    const made = spawnSync(python, ['-c', [
+      'import sys', 'from PIL import Image', "im = Image.new('RGB', (64, 48), 'white')",
+      "im.save(sys.argv[1] + '/pair.mpo', save_all=True, append_images=[Image.new('RGB', (64, 48), 'black')])",
+    ].join('\n'), dir], { encoding: 'utf8' });
+    expect(made.status).toBe(0);
+    expect(run<RasterViewProbe>('image-view', { side: 64 }, join(dir, 'pair.mpo'))).toMatchObject({ ok: true, format: 'MPO', size: [64, 48] });
   });
 
   it('pdf-read: a page longer than the text budget is continued inside that page, and later pages stay reachable', () => {

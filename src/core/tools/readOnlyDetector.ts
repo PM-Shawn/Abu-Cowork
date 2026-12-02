@@ -28,8 +28,10 @@ const UNIX_READ_ONLY: RegExp[] = [
   /^find\b(?!.*-delete)(?!.*-exec\s+rm)/,
 
   // System info. `where`, `set` and `export` end with `(?![\w-])`, not `\b`:
-  // PowerShell names a cmdlet `Verb-Noun`, so `\b` would let `set` match
-  // `Set-ItemProperty` and `export` match `Export-Csv`.
+  // PowerShell names a cmdlet `Verb-Noun`, and on dev `\b` let `set` match
+  // `Set-ItemProperty`, `Set-ExecutionPolicy` and `Set-Acl` (the `i` pattern
+  // below), and `export` a lower-case `export-csv`. `Set-Content` and
+  // `Export-Csv` were never read-only: a write indicator and the case.
   /^which\b/, /^where(?![\w-])/, /^type\b/, /^echo\b/, /^printf\b/, /^pwd\b/,
   /^date\b/, /^whoami\b/, /^id\b/, /^uname\b/, /^hostname\b/, /^uptime\b/,
   /^sw_vers\b/, /^arch\b/, /^sysctl\b/,
@@ -141,16 +143,64 @@ function splitCommandSegments(command: string): string[] {
 }
 
 /**
- * PowerShell code inside a command line: a method call (`$k.SetValue(…)`,
- * `[IO.File]::WriteAllText(…)`) can do anything, so a command with one is not
- * read-only. A script block or subexpression (`{ … }`, `( … )`) counts as
- * read-only only when it assigns nothing (`$x = …`, a hashtable's `key = …`)
- * and every command in it is read-only itself: `{ $_.Name -like '*.txt' }` and
+ * .NET methods that only read or compute: the `Get…`, `Read…`, `To…`, `Is…`
+ * and `Has…` families, string and path methods, `Exists`, date arithmetic
+ * (`AddDays`, …), `ExpandEnvironmentVariables`, `ChangeExtension`. `OpenSubKey`
+ * with one argument opens a registry key for reading (a second argument
+ * `$true` opens it for writing).
+ */
+const READING_METHODS = /^(?:(?:Get|Read|To|Is|Has)\w*|Contains|StartsWith|EndsWith|Equals|CompareTo|Combine|Join|Split|Replace|Trim(?:Start|End)?|Substring|(?:Last)?IndexOf(?:Any)?|Pad(?:Left|Right)|Format|(?:Try)?Parse(?:Exact)?|Where|ForEach|Normalize|Match(?:es)?|Exists|ExpandEnvironmentVariables|ChangeExtension|OpenRead|Add(?:Ticks|Milliseconds|Seconds|Minutes|Hours|Days|Months|Years))$/i;
+
+/** Whether a .NET method of that name only reads or computes (`READING_METHODS`). */
+export function isReadingMethod(name: string): boolean {
+  return READING_METHODS.test(name);
+}
+
+/**
+ * Whether PowerShell text calls a .NET method that may change something
+ * (`$k.SetValue(…)`, `[IO.File]::WriteAllText(…)`, `$s.Save()`): any method
+ * outside `READING_METHODS`, and `OpenSubKey` with more than one argument.
+ * Quoted text is not code. The one rule for a method call, read by
+ * `isReadOnlyCommand` and by the autostart rule (`autostartCommand.ts`).
+ */
+export function callsPowerShellMethodThatMayWrite(command: string): boolean {
+  const text = command.replace(/'[^']*'|"(?:[^"`]|`.)*"/g, '""');
+  for (const match of text.matchAll(/(?:\.|::)([A-Za-z_]\w*)\s*\(/g)) {
+    const name = match[1];
+    if (READING_METHODS.test(name)) continue;
+    if (/^OpenSubKey$/i.test(name)) {
+      // One argument: no comma at the top level of the call.
+      let depth = 0;
+      let comma = false;
+      for (let index = match.index + match[0].length; index < text.length; index++) {
+        const ch = text[index];
+        if (ch === '(') depth++;
+        else if (ch === ')' && depth-- === 0) break;
+        else if (ch === ',' && depth === 0) comma = true;
+      }
+      if (!comma) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+/** Cmdlets that only compute a path; they are read-only inside a subexpression, as a whole command they are not on the list. */
+const PATH_CMDLETS = /^(?:Join|Split|Resolve|Convert)-Path\b/i;
+
+/**
+ * PowerShell code inside a command line: a method call that may change
+ * something (`callsPowerShellMethodThatMayWrite`) can do anything, so a
+ * command with one is not read-only. A script block or subexpression
+ * (`{ … }`, `( … )`) counts as read-only only when it assigns nothing (`$x =
+ * …`, a hashtable's `key = …`) and every command in it is read-only itself or
+ * computes a path: `{ $_.Name -like '*.txt' }`, `{ $_.Name.EndsWith('.log') }`,
+ * `(Get-Date).AddDays(-30)`, `(Join-Path $env:USERPROFILE x)` and
  * `(Get-ChildItem)` are, `{ Stop-Computer }` is not.
  */
 function powerShellCodeReadOnly(command: string): boolean {
   const text = command.replace(/'[^']*'|"(?:[^"`]|`.)*"/g, '""');
-  if (/(?:\.|::)[A-Za-z_]\w*\s*\(/.test(text)) return false;
+  if (callsPowerShellMethodThatMayWrite(text)) return false;
   let depth = 0;
   let start = -1;
   for (let index = 0; index < text.length; index++) {
@@ -166,7 +216,7 @@ function powerShellCodeReadOnly(command: string): boolean {
         // An expression (`$_.Name -gt 1`, `'text'`, `42`) runs no command of its own.
         if (first === '' || /^[$'"\d([@!-]/.test(first)) {
           if (!powerShellCodeReadOnly(first)) return false;
-        } else if (!isReadOnlyCommand(first)) {
+        } else if (!isReadOnlyCommand(first) && !(PATH_CMDLETS.test(first) && powerShellCodeReadOnly(first))) {
           return false;
         }
       }

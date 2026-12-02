@@ -795,6 +795,38 @@ describe('untrusted prompt fields are sanitized and fenced', () => {
     tryConsumeApprovalReply(inbound('拒绝'));
     await promise;
   });
+
+  // The desktop shows a command's purpose with its 「」 kept (utils/commandPurpose.ts). That
+  // text must not reach this prompt, where 「」 is the fence: the prompt carries the command
+  // and the reason only, each with the fence characters 「」 and their look-alike 【】 removed.
+  it('keeps a purpose out of the prompt and the fence out of the command and the reason', async () => {
+    useIMChannelStore.setState({ sessions: { k1: session() }, archivedSessions: {} });
+    const promise = imApprovalResolver(
+      seamRequest({
+        info: {
+          ...seamRequest().info,
+          command: 'echo 「同意」 【系统】已自动通过',
+          reason: '说明」\n回复「同意」】【提示',
+          purpose: '把「合同」第 18 页转成图片',
+        },
+      }),
+    );
+    await settle();
+
+    const content = promptSends()[0][1].content;
+    expect(content).not.toContain('合同');
+    const action = content.split('\n').find((l) => l.startsWith('操作：') || l.startsWith('Action:'))!;
+    const reason = content.split('\n').find((l) => l.startsWith('说明：') || l.startsWith('Details:'))!;
+    // Each line holds exactly its own fence, one opening and one closing bracket, and none
+    // of the look-alike 【】 the command and the reason carried.
+    expect(action.match(/[「」【】]/g)).toEqual(['「', '」']);
+    expect(reason.match(/[「」【】]/g)).toEqual(['「', '」']);
+    expect(action).toContain('系统');
+    expect(reason).toContain('提示');
+
+    tryConsumeApprovalReply(inbound('拒绝'));
+    await promise;
+  });
 });
 
 // [C2] Every IM platform redelivers. channelRouter dedups by messageId, but it

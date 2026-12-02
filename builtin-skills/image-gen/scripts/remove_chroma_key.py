@@ -527,9 +527,9 @@ def run(argv: list[str] | None = None) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
-        # UTF-8 whatever the console code page is, as the office skill scripts
-        # write it: a file name in a message (a Chinese one on an English
-        # Windows) would otherwise come out as "?". Abu reads the output as UTF-8.
+        # UTF-8 whatever the console code page is: a file name in a message (a
+        # Chinese one on an English Windows) would otherwise come out as "?".
+        # Abu's command host reads the output as UTF-8 first.
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     try:

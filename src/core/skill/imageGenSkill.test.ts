@@ -53,10 +53,9 @@ describe('builtin image-gen skill files', () => {
     expect(skill!.content).toMatch(/Do not redraw a user's own photo onto green/);
   });
 
-  // Fixed (found by re-tester): SKILL.md used to say "Add `--key-color magenta` for a magenta screen". Auto mode
-  // already finds a magenta screen, and the named key pins the key to pure #FF00FF, so a slightly off screen such as
-  // (225,35,210) exits 3 ("no pixel matched") where auto succeeds, and the skill then has the model pay for a new
-  // picture. See test_auto_handles_an_off_key_magenta_screen_that_an_explicit_pure_key_misses in tests/imagegen.
+  // Auto mode already finds a magenta screen. A named key pins the key to pure #FF00FF, so on a slightly off screen
+  // such as (225,35,210) `--key-color magenta` exits 3 ("no pixel matched") where auto succeeds, and the skill would
+  // then have the model pay for a new picture.
   it('does not tell the model to pin the key color for a magenta screen (auto finds it), nor to use --border-only, and asks for a longer command timeout', () => {
     expect(skill!.content).not.toMatch(/Add `--key-color magenta`/);
     expect(skill!.content).not.toContain('--border-only');

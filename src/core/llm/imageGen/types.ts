@@ -4,11 +4,11 @@ export type { ImageGenVendor };
 
 /**
  * Vendor-agnostic input to `buildImageRequest` — the subset of
- * `generate_image`'s tool arguments that vendor mappers need. Kept small
- * (P3 scope): vendor-only extras (watermark, seed, guidance_scale, ...) are
- * out of scope, see design doc §10. Reference images (img2img) are carried
- * here but only the Volcengine mapper puts them on the wire; the tool refuses
- * them for every other vendor before a request is built.
+ * `generate_image`'s tool arguments that vendor mappers need, plus the
+ * watermark setting. Kept small (P3 scope): other vendor-only extras (seed,
+ * guidance_scale, ...) are out of scope, see design doc §10. Reference images
+ * (img2img) are carried here but only the Volcengine mapper puts them on the
+ * wire; the tool refuses them for every other vendor before a request is built.
  */
 export interface ImageGenRequestParams {
   model: string;

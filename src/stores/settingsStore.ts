@@ -2947,12 +2947,6 @@ export const useSettingsStore = create<SettingsStore>()(
         // V55: apply these models' published image capabilities once. Declarations
         // saved from V55 onward remain authoritative. Other models keep their
         // shared provider declarations.
-        // V56: the image-generation watermark became a setting; it was the API default (on) before.
-        if (version < 56) {
-          const ig = state.imageGeneration as { watermark?: boolean } | undefined;
-          if (ig && typeof ig === 'object' && ig.watermark === undefined) ig.watermark = true;
-        }
-
         if (version < 55 && Array.isArray(state.providers)) {
           for (const provider of state.providers as ProviderInstance[]) {
             if (!provider || !Array.isArray(provider.models)) continue;
@@ -2966,6 +2960,13 @@ export const useSettingsStore = create<SettingsStore>()(
               model.declaredCapabilities = { ...model.declaredCapabilities, supportsImages: vision };
             }
           }
+        }
+
+        // V56: the image-generation watermark became a setting; it was the API default (on) before.
+        // Only an unset value is filled in, so a choice saved from V56 onward is kept.
+        if (version < 56) {
+          const ig = state.imageGeneration as { watermark?: boolean } | undefined;
+          if (ig && typeof ig === 'object' && ig.watermark === undefined) ig.watermark = true;
         }
         return state;
       },

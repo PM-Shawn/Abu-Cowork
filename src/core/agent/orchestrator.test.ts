@@ -136,6 +136,10 @@ describe('buildSystemPromptSections - python-runtime section', () => {
     expect(text).toContain('it names a check script when it has one');
     expect(text).toContain('run the check script the skill names, if any');
     expect(text).not.toMatch(/the xlsx skill shows how|run that script/);
+    // The chart line says what to check and names no font: a font named here would replace the list the app
+    // itself configures for matplotlib, and a font one system has is missing on the other.
+    expect(text).toContain('look at the picture to check that Chinese labels are not drawn as boxes');
+    expect(text).not.toMatch(/font/i);
   });
 
   it('is left out without an embedded Python', async () => {

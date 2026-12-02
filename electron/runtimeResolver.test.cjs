@@ -355,25 +355,73 @@ test('withBundledRuntimeEnv throws when the matplotlib config folder cannot be p
   );
 });
 
-// Needs a Python with matplotlib (the bundled runtime): set OFFICE_SKILLS_PYTHON, as scripts/officeSkills.test.ts does.
-const realPython = process.env.OFFICE_SKILLS_PYTHON;
-test('the matplotlib folder reaches the bundled Python even when the home folder cannot be written', { skip: !realPython && 'OFFICE_SKILLS_PYTHON not set' }, () => {
+// The one check of what a chart looks like: the bundled Python draws Chinese text with the rc file of the
+// platform it runs on, and reports the font file matplotlib took for each character.
+// The interpreter is OFFICE_SKILLS_PYTHON when set (CI sets it, see .github/workflows/e2e.yml, so a missing
+// runtime fails there instead of skipping), else the runtime `npm run setup:electron-runtimes` prepares.
+function bundledPythonForTest() {
+  if (process.env.OFFICE_SKILLS_PYTHON) return process.env.OFFICE_SKILLS_PYTHON;
+  const root = path.join(__dirname, '.runtime', 'python-runtime');
+  return [path.join(root, 'bin', 'python3'), path.join(root, 'python.exe')].find((candidate) => fs.existsSync(candidate)) || null;
+}
+
+const CHART_TEXT = '销售额';
+const CHART_PROBE = [
+  'import json, os, matplotlib',
+  'matplotlib.use("Agg")',
+  'import matplotlib.pyplot as plt',
+  'from matplotlib import font_manager',
+  `text = ${JSON.stringify(CHART_TEXT)}`,
+  'plt.figure(); plt.title(text)',
+  'plt.savefig(os.path.join(matplotlib.get_configdir(), "t.png"))',
+  // the fonts matplotlib falls back through for the default family, and the one it takes for each character
+  'font = font_manager.get_font(font_manager.fontManager._find_fonts_by_props(font_manager.FontProperties()))',
+  'picked = {ch: f.fname for ch, f in font._get_fontmap(text).items()}',
+  'drawn = {ch: bool(font_manager.get_font(picked[ch]).get_char_index(ord(ch))) for ch in text}',
+  'print(json.dumps({"configdir": matplotlib.get_configdir(), "families": matplotlib.rcParams["font.sans-serif"],',
+  '                  "unicode_minus": matplotlib.rcParams["axes.unicode_minus"], "picked": picked, "drawn": drawn}))',
+].join('\n');
+
+/** Draws the chart twice with `platform`'s rc file; returns what each run printed and its stderr. */
+function drawChineseChart(python, platform) {
   const { spawnSync } = require('node:child_process');
-  const tree = makeTree('darwin', false);
+  const tree = makeTree(platform, false);
   const configDir = path.join(tmpDir(), 'mpl config');
   const env = withBundledRuntimeEnv(
     { isPackaged: false },
     { PATH: process.env.PATH, HOME: '/proc/self/no-such-home', USERPROFILE: '/proc/self/no-such-home' },
-    { repoRoot: tree.repoRoot, platform: 'darwin', matplotlibConfigDir: configDir },
+    { repoRoot: tree.repoRoot, platform, matplotlibConfigDir: configDir },
   );
-  const probe = 'import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt; ' +
-    'print(matplotlib.get_configdir()); print(matplotlib.rcParams["font.sans-serif"][0]); print(matplotlib.rcParams["axes.unicode_minus"]); ' +
-    'plt.figure(); plt.title("销售额"); plt.savefig(__import__("os").path.join(matplotlib.get_configdir(), "t.png"))';
+  const runs = [];
   for (let run = 0; run < 2; run++) {
-    const result = spawnSync(realPython, ['-c', probe], { env, encoding: 'utf8', timeout: 120_000 });
-    assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(result.stdout.trim().split(/\r?\n/), [configDir, 'PingFang SC', 'False']);
-    assert.doesNotMatch(result.stderr, /temporary cache directory/);
+    const result = spawnSync(python, ['-c', CHART_PROBE], { env, encoding: 'utf8', timeout: 180_000 });
+    assert.equal(result.status, 0, `${result.error || ''}${result.stderr}`);
+    runs.push({ report: JSON.parse(result.stdout), stderr: result.stderr });
+  }
+  return { configDir, runs };
+}
+
+/** Fails unless every character of the chart text was drawn with an installed Chinese font. */
+function assertChineseWasDrawn({ report, stderr }, platform) {
+  const configured = matplotlibRc(platform).match(/^font\.sans-serif: (.*)$/m)[1].split(', ');
+  assert.deepEqual(report.families, configured);
+  assert.equal(report.unicode_minus, false);
+  for (const ch of CHART_TEXT) {
+    const file = report.picked[ch];
+    assert.ok(file && fs.existsSync(file), `no font file for ${ch}: ${file}`);
+    assert.doesNotMatch(path.basename(file), /DejaVu/i, `${ch} fell through to DejaVu Sans, which has no Chinese: none of ${configured.join(', ')} is installed`);
+    assert.equal(report.drawn[ch], true, `${file} has no glyph for ${ch}`);
+  }
+  assert.doesNotMatch(stderr, /Glyph \d+ .*missing from font/);
+}
+
+const realPython = bundledPythonForTest();
+test('the bundled Python draws Chinese text with an installed font, from a config folder outside the home folder', { skip: !realPython && 'no bundled Python: run npm run setup:electron-runtimes or set OFFICE_SKILLS_PYTHON' }, () => {
+  const { configDir, runs } = drawChineseChart(realPython, process.platform);
+  for (const run of runs) {
+    assert.equal(run.report.configdir, configDir);
+    assertChineseWasDrawn(run, process.platform);
+    assert.doesNotMatch(run.stderr, /temporary cache directory/);
   }
   // the font cache is kept in that folder, so the second run does not rebuild it
   assert.ok(fs.readdirSync(configDir).some((name) => /^fontlist-v[\d.]+\.json$/.test(name)));

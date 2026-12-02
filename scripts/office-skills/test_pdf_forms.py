@@ -467,6 +467,39 @@ class Placed(Tmp):
         self.assertEqual(code, 0, text)
 
 
+class WidgetWithoutAPage(Tmp):
+    def test_a_widget_whose_page_entry_is_not_a_reference_is_listed_without_a_page(self):
+        """A widget that is in no page's /Annots and whose /P is a dictionary written in place, not a
+        reference to a page: pypdf gives such an object no indirect_reference (AttributeError)."""
+        from pypdf import PdfReader, PdfWriter
+        from pypdf.generic import ArrayObject, DictionaryObject, NameObject
+        import pdf_form_common
+        import pdf_form_inspect
+
+        source = self.p("form.pdf")
+        make_form(source)
+        writer = PdfWriter(clone_from=PdfReader(source))
+        page = writer.pages[0]
+        kept = ArrayObject()
+        for ref in page["/Annots"]:
+            widget = ref.get_object()
+            if widget.get("/T") == "full_name":
+                widget[NameObject("/P")] = DictionaryObject({NameObject("/Type"): NameObject("/Page")})
+            else:
+                kept.append(ref)
+        page[NameObject("/Annots")] = kept
+        odd = self.p("odd.pdf")
+        with open(odd, "wb") as fh:
+            writer.write(fh)
+
+        reader = pdf_form_common.open_reader(odd, None)
+        fields, _ = pdf_form_inspect.describe_fields(reader, [pdf_form_common.PageGeometry(p) for p in reader.pages])
+        by_id = {entry["id"]: entry for entry in fields}
+        self.assertIsNone(by_id["full_name"]["page"])
+        self.assertIsNone(by_id["full_name"]["rect"])
+        self.assertEqual(by_id["zip"]["page"], 1)          # the other fields are still placed
+
+
 class Geometry(unittest.TestCase):
     def test_a_rotation_that_is_not_a_number_counts_as_none(self):
         from pypdf import PdfWriter

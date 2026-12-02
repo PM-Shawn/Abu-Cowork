@@ -133,6 +133,47 @@ class PdfRenderEdge(Tmp):
         self.assertNotIn("Traceback", out)
 
 
+class RenderFormLayer(Tmp):
+    """render_pdf.py when pdfium cannot set up the form layer. No PDF we can build makes pdfium refuse, so
+    init_forms is replaced by a stand-in that raises; the rest runs for real."""
+
+    def render_with(self, error):
+        import contextlib
+        from unittest import mock
+        import pypdfium2
+        from reportlab.pdfgen import canvas
+        source = self.p("one-page.pdf")
+        page = canvas.Canvas(source)
+        page.drawString(72, 720, "one page")
+        page.save()
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, os.path.join(ROOT, "pdf", "scripts"))
+        self.addCleanup(sys.path.remove, sys.path[0])
+        import render_pdf
+
+        def init_forms(document, *args, **kwargs):
+            raise error
+
+        out_dir = self.p("pages")
+        printed = io.StringIO()
+        with mock.patch.object(pypdfium2.PdfDocument, "init_forms", init_forms), \
+                mock.patch.object(sys, "argv", ["render_pdf.py", source, out_dir]), \
+                contextlib.redirect_stdout(printed):
+            code = render_pdf.main()
+        return code, printed.getvalue(), out_dir
+
+    def test_a_form_layer_pdfium_cannot_set_up_is_reported_and_the_pages_are_still_rendered(self):
+        import pypdfium2
+        code, out, out_dir = self.render_with(pypdfium2.PdfiumError("Failed to initialize form env"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("表单域画不出来", out)
+        self.assertTrue([name for name in os.listdir(out_dir) if name.endswith(".png")], out)
+
+    def test_any_other_error_from_the_form_layer_is_raised(self):
+        with self.assertRaises(ZeroDivisionError):
+            self.render_with(ZeroDivisionError("a code error"))
+
+
 class PdfSkillText(Tmp):
     def test_skill_does_not_tell_the_model_to_ask(self):
         pdf = open(os.path.join(ROOT, "pdf", "SKILL.md"), encoding="utf-8").read()

@@ -970,8 +970,6 @@ def run_checks(path, want_values=False):
                 computed[key] = eng.value_of(key)
             except Unsupported as exc:
                 unverified[key] = str(exc)
-            except Exception as exc:  # engine bug: never let it hide the other checks
-                unverified[key] = f"engine: {exc.__class__.__name__}"
     else:
         for key in eng.formulas:
             unverified[key] = "too large"

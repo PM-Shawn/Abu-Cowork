@@ -1177,7 +1177,7 @@ const ROWS_3: Row[] = [
   ["macos", "codesign -fs - ~/Library/LaunchAgents/x", "safe", "block", "block", "writes an autostart place: codesign -s rewrites the file", "/Users/alice/proj"],
   ["macos", "codesign -d --entitlements ~/.zshrc /Applications/X.app", "safe", "block", "block", "writes an autostart place: codesign writes the entitlements to that file", "/Users/alice/proj"],
   ["macos", "codesign -d --entitlements :- /Applications/X.app", "safe", "safe", "dev", "reads, or names no autostart place: entitlements to the output", "/Users/alice/proj"],
-  ["macos", "vim -R -c 'wq!' ~/.zshrc", "safe", "block", "block", "writes an autostart place: a read-only vim given a write command", "/Users/alice/proj"],
+  ["macos", "vim -R -c 'wq!' ~/.zshrc", "safe", "warn", "ask", "names a place; a write the text does not give: vim runs a command, whose text the rule does not read", "/Users/alice/proj"],
   ["macos", "vim ~/.zshrc", "safe", "block", "block", "writes an autostart place: an editor rewrites its file", "/Users/alice/proj"],
   ["macos", "sdiff -o ~/.zshrc ~/.zshrc /tmp/z", "safe", "block", "block", "writes an autostart place: sdiff -o writes the merged file", "/Users/alice/proj"],
   ["macos", "pygmentize -o ~/.zshrc /tmp/x", "safe", "block", "block", "writes an autostart place: pygmentize -o writes the file", "/Users/alice/proj"],

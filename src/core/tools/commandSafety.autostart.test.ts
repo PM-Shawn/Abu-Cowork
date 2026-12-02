@@ -920,7 +920,6 @@ describe('commandSafety · start-at-sign-in locations', () => {
       "yq e -i '.a = 1' ~/Library/LaunchAgents/x.yaml",
       'codesign -fs - ~/Library/LaunchAgents/x',
       'codesign -d --entitlements ~/.zshrc /Applications/X.app',
-      "vim -R -c 'wq!' ~/.zshrc",
       'vim ~/.zshrc',
       'sdiff -o ~/.zshrc ~/.zshrc /tmp/z',
       'pygmentize -o ~/.zshrc /tmp/x',
@@ -1240,57 +1239,109 @@ describe('commandSafety · start-at-sign-in locations', () => {
     });
   });
 
-  describe('re-check 4 (12-02): vim opened read-only asks about a command and refuses only a write it shows', () => {
-    it.each([
+  describe('re-check 5 (12-02): vim is read by how it is invoked, not by the text of its commands', () => {
+    const unclear = () => getI18n().toolResult.commandSafety.warnAutostartUnclear;
+    const cwd = '/Users/alice/proj';
+    const shell = (name: string) => vi.spyOn(commandShell, 'getCommandShell').mockReturnValue(name);
+    afterEach(() => vi.restoreAllMocks());
+    const posix = (commands: string[]) => commands.flatMap((command) => [['zsh', command], ['bash', command]] as const);
+
+    it.each(posix([
+      'view ~/.zshrc',
+      'view -R ~/.zshrc',
+      'vim -R ~/.zshrc',
+      'nvim -R ~/.zshrc',
       'view +42 ~/.zshrc',
       'view + ~/.zshrc',
       'vim -R +42 ~/.zshrc',
+      'vim -u NONE -R ~/.zshrc',
       'vim -R -i NONE ~/.zshrc',
-      "view -c 'sav /tmp/copy' ~/.zshrc",
-    ])('[macOS] keeps dev\'s verdict for a read, a line number, or a write elsewhere: %s', (command) => {
+      'vim -R -- ~/.zshrc',
+    ]))('[macOS, $SHELL %s] keeps dev\'s verdict for a read: %s', (name, command) => {
       on('macos');
-      expect(autostartCommand(command, { cwd: '/Users/alice/proj' })).toBeNull();
-      expect(level(command, '/Users/alice/proj')).toBe('safe');
+      shell(name);
+      expect(autostartCommand(command, { cwd })).toBeNull();
+      expect(level(command, cwd)).toBe('safe');
     });
 
-    it.each([
+    it.each(posix([
+      // -c with its command in the same word (vim 9.1 runs `:w!` here, and the first two write ~/.zshrc)
+      "view '-cw!' ~/.zshrc",
+      "view '-Rcw!' ~/.zshrc",
+      "vim -R '-c%s/^/# /' '-cwq!' ~/.zprofile",
+      "view '-csav! ~/Library/LaunchAgents/x.plist' /tmp/x.plist",
+      'vim -R -cw ~/.zshrc',
+      // a | inside a shell command belongs to the shell
+      "view -c '!echo export X=1 | tee -a ~/.zshrc' /tmp/notes.txt",
+      "vim -R -c 'r !cat /tmp/agent.plist | tee ~/Library/LaunchAgents/a.plist' /tmp/x",
+      // writes of other files: redir, exe, sp + wqa, e + wq, ex itself
+      "vim -c 'redir! > ~/Library/LaunchAgents/x.plist' -c 'echo 1' -c 'redir END' -c 'q!' /tmp/notes.txt",
+      "ex -sc 'redir! > ~/Library/LaunchAgents/x.plist|echo 1|redir END|q!' /tmp/notes.txt",
+      `vim -c "exe 'w! ' . expand('~/.zshrc')" -c 'q!' /tmp/notes.txt`,
+      "vim -c 'sp ~/.zshrc' -c 'wqa' /tmp/notes.txt",
+      "vim -c 'e ~/.zprofile' -c 'normal! Goexport X=1' -c 'wq' /tmp/notes.txt",
+      // shell commands and filters change the buffer or nothing; they asked as writes before
+      "view -c '!date' ~/.zshrc",
+      "view -c '!ls' ~/Library/LaunchAgents/x.plist",
+      "view -c '!cp % /tmp/backup.plist' ~/Library/LaunchAgents/x.plist",
+      "view -c '%!sort' ~/.zshrc",
+      // write commands, scripts, ex mode and the options that write a file
+      "vim -R -c 'wq!' ~/.zshrc",
+      "view -c 'sav /tmp/copy' ~/.zshrc",
       "vim -R -c 'set nu' ~/.zshrc",
       "vim -R '+/export' ~/.zshrc",
-      'vim -u NONE -R ~/.zshrc',
-      "vim -R -c 'q!' ~/.zshrc",
       'vim -R -S x.vim ~/.zshrc',
+      'vim -R -u /tmp/x.vim ~/.zshrc',
       'vim -R -es ~/.zshrc',
       'nvim -R -l x.lua ~/.zshrc',
-      `vim -R -c "call writefile(['x'], expand('~/.zshrc'))" /tmp/a`,
-    ])('[macOS] asks, never refuses, when it runs a command or a script that shows no write: %s', (command) => {
-      on('macos');
-      expect(autostartCommand(command, { cwd: '/Users/alice/proj' })).toEqual({ level: 'warn', reason: getI18n().toolResult.commandSafety.warnAutostartUnclear });
-    });
-
-    it.each([
-      "vim -R -c 'wq!' ~/.zshrc",
-      'vim -R -c w ~/.zshrc',
-      'vim -R -c x ~/.zshrc',
-      "vim -R -c 'silent! up' ~/.zshrc",
-      "view -c 'sav ~/.zshrc' /tmp/a",
-      "vim -R -c '%!sort' ~/.zshrc",
-      "vim -R -c '!cp /tmp/x ~/Library/LaunchAgents/' /tmp/a",
       'vim -R -W ~/.zshrc /tmp/a',
       'vim -R -i ~/.zshrc /tmp/a',
-    ])('[macOS] refuses one whose command or option shows a write to a place: %s', (command) => {
+      'ex -R ~/.zshrc',
+    ]))('[macOS, $SHELL %s] asks, and never refuses, when it runs commands or a script and the line names a place: %s', (name, command) => {
       on('macos');
-      expect(level(command, '/Users/alice/proj')).toBe('block');
+      shell(name);
+      expect(autostartCommand(command, { cwd })).toEqual({ level: 'warn', reason: unclear() });
+      expect(level(command, cwd)).toBe('warn');
+    });
+
+    it.each(posix([
+      "vim -R -c 'set nu' /tmp/notes.txt",
+      "ex -sc '%s/a/b/|x' /tmp/notes.txt",
+      "vim -c 'wq' /tmp/notes.txt",
+    ]))('[macOS, $SHELL %s] keeps dev\'s verdict when nothing on the line names a place: %s', (name, command) => {
+      on('macos');
+      shell(name);
+      expect(autostartCommand(command, { cwd })).toBeNull();
+    });
+
+    it.each(posix([
+      'vim ~/.zshrc',
+      'vi ~/.zprofile',
+      'nvim ~/.bashrc',
+      'gvim ~/.zshrc',
+      "vim -c 'set nu' ~/.zshrc",
+      "ex -sc '%s/a/b/|x' ~/.zshrc",
+    ]))('[macOS, $SHELL %s] still refuses vim not opened read-only on a place, which writes the file it opens: %s', (name, command) => {
+      on('macos');
+      shell(name);
+      expect(autostartCommand(command, { cwd })?.level).toBe('block');
     });
 
     it.each([
       ['vim -R $PROFILE', null],
       ['view +42 $PROFILE', null],
+      ["view '-cw!' $PROFILE", 'warn'],
+      ['view "-cw!" $PROFILE', 'warn'],
       ['vim -R -c "set nu" $PROFILE', 'warn'],
-      ['vim -R -c "wq!" $PROFILE', 'block'],
+      ['vim -R -c "wq!" $PROFILE', 'warn'],
+      ["view -c '!dir' $PROFILE", 'warn'],
+      [`vim -R -c '!type C:\\tmp\\run.bat | more > "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\run.bat"' C:\\tmp\\a.txt`, 'warn'],
       ['vim $PROFILE', 'block'],
     ] as const)('[Windows] reads vim the same way under PowerShell: %s', (command, expected) => {
       on('windows');
-      expect(autostartCommand(command, { cwd: 'C:\\proj' })?.level ?? null).toBe(expected);
+      const verdict = autostartCommand(command, { cwd: 'C:\\proj' });
+      expect(verdict?.level ?? null).toBe(expected);
+      if (expected === 'warn') expect(verdict?.reason).toBe(unclear());
     });
   });
 });

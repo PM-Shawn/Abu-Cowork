@@ -79,6 +79,24 @@ describe('internal call request bodies', () => {
     expect(body.max_tokens).toBe(60 + INTERNAL_REASONING_HEADROOM);
   });
 
+  // A dated snapshot id is the same model as its alias (thinkingControl.ts drops the date stamp).
+  // Read as a budget model, Opus 5 would get max_tokens 60 with no field turning its default-on
+  // thinking off, and the answer would come back empty.
+  it.each(['claude-opus-5-20261001', 'claude-sonnet-5-20261001'])('%s (dated id): thinking disabled, max_tokens 60', async (modelId) => {
+    const body = await internalBody('anthropic', 'https://api.anthropic.com', modelId, 60);
+    expect(body.model).toBe(modelId);
+    expect(body.max_tokens).toBe(60);
+    expect(body.thinking).toEqual({ type: 'disabled' });
+    expect(body.output_config).toBeUndefined();
+  });
+
+  it.each(['claude-fable-5-20261001', 'claude-opus-5-5-20261001'])('%s (dated id, cannot be turned off): no off field, room for thinking plus the answer', async (modelId) => {
+    const body = await internalBody('anthropic', 'https://api.anthropic.com', modelId, 60);
+    expect(body.model).toBe(modelId);
+    expect(body.thinking).toBeUndefined();
+    expect(body.max_tokens).toBe(60 + INTERNAL_REASONING_HEADROOM);
+  });
+
   it('claude-sonnet-4-5 (thinks only when asked): no thinking field, answer budget', async () => {
     const body = await internalBody('anthropic', 'https://api.anthropic.com', 'claude-sonnet-4-5', 60);
     expect(body.thinking).toBeUndefined();

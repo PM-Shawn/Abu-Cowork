@@ -300,24 +300,20 @@ export const PLAYWRIGHT_BROWSER_TOOLS = new Set([
 function mcpToolHints(name: string): ConnectorToolHints | undefined {
   const parsed = parseNamespacedToolName(name);
   if (!parsed) return undefined;
-  try {
-    const serverTools = mcpManager.getServerTools(parsed.serverName);
-    const tool = serverTools.find((candidate) => candidate.name === name);
-    if (!tool) return undefined;
-    return {
-      ...(connectorServerWrites(serverTools.map((candidate) => ({
-        name: candidate.name,
-        ...(typeof candidate.description === 'string' && candidate.description !== '' ? { description: candidate.description } : {}),
-        ...(candidate.mcpDestructiveHint === true ? { destructiveHint: true } : {}),
-      }))) ? { serverWrites: true } : {}),
-      ...(tool.mcpDestructiveHint === true ? { destructiveHint: true } : {}),
-      ...(tool.mcpOpenWorldHint === true ? { openWorldHint: true } : {}),
-      ...(typeof tool.description === 'string' && tool.description !== '' ? { description: tool.description } : {}),
-    };
-  } catch {
-    // A server half torn down has no tool list to read; the name still decides.
-    return undefined;
-  }
+  // A server that is gone or blocked has an empty tool list; the name then decides.
+  const serverTools = mcpManager.getServerTools(parsed.serverName);
+  const tool = serverTools.find((candidate) => candidate.name === name);
+  if (!tool) return undefined;
+  return {
+    ...(connectorServerWrites(serverTools.map((candidate) => ({
+      name: candidate.name,
+      ...(typeof candidate.description === 'string' && candidate.description !== '' ? { description: candidate.description } : {}),
+      ...(candidate.mcpDestructiveHint === true ? { destructiveHint: true } : {}),
+    }))) ? { serverWrites: true } : {}),
+    ...(tool.mcpDestructiveHint === true ? { destructiveHint: true } : {}),
+    ...(tool.mcpOpenWorldHint === true ? { openWorldHint: true } : {}),
+    ...(typeof tool.description === 'string' && tool.description !== '' ? { description: tool.description } : {}),
+  };
 }
 
 /** Explicitly disabled configuration wins even while its old connection remains. */

@@ -315,6 +315,18 @@ describe('connector tools', () => {
     }
   });
 
+  it('does not decide without the server\'s hints when its tool list cannot be read: the fault surfaces, nothing is allowed', async () => {
+    // With the hints lost, `files__tidy` (marked destructive by its server) would read as harmless.
+    const spy = vi.spyOn(mcpManager, 'getServerTools').mockImplementation(() => { throw new Error('tool list unavailable'); });
+    try {
+      const { cb, asks } = recordingConfirm();
+      await expect(checkToolApproval('files__tidy', {}, attended(), cb as never)).rejects.toThrow('tool list unavailable');
+      expect(asks).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('asks about an unknown verb on a connector that writes, once per task, and not on one that only reads', async () => {
     const tools = [
       { name: 'crm__frobnicate', description: 'Runs the thing' },

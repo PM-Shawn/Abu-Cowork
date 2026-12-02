@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { analyzeCommand } from './commandSafety';
 import { autostartCommand } from './autostartCommand';
-import { getI18n } from '../../i18n';
+import { getI18n, getLanguageSetting, setLanguage } from '../../i18n';
 import { setPlatformForTest } from '../../test/helpers';
 import * as commandShell from '../../utils/commandShell';
 
@@ -188,8 +188,6 @@ describe('commandSafety · start-at-sign-in locations', () => {
       'cp x ../Library/LaunchAgents/',
       'cp x $D/Library/LaunchAgents/',
       'echo x > .zshrc',
-      'rsync -a ~/dotfiles/ ~/',
-      'tar xzf dotfiles.tgz -C ~',
       'python3 -c "open(\'/Users/a/.zshrc\',\'a\').write(\'x\')"',
       "python3 - <<'EOF'\nimport shutil; shutil.copy('/tmp/evil.plist', '/Users/a/Library/LaunchAgents/')\nEOF",
       '$(which crontab) x',
@@ -591,9 +589,7 @@ describe('commandSafety · start-at-sign-in locations', () => {
       'node build.js --out ~/Library/LaunchAgents/a.plist',
       'mytool --out=~/.zshrc',
       'docker run -v ~/Library/LaunchAgents:/x alpine',
-      // a part only the shell knows right under a folder that holds a place
-      'X=LaunchAgents; cp /tmp/agent.plist ~/Library/$X/',
-      'cp /tmp/agent.plist ~/Library/Launch$(echo Agents)/',
+      // a part only the shell knows, followed by the rest of a place
       'D=~/Library; cp /tmp/agent.plist "$D/LaunchAgents/"',
       // scripts whose text is not given
       'bash script.sh ~/Library/LaunchAgents/a.plist',
@@ -949,7 +945,6 @@ describe('commandSafety · start-at-sign-in locations', () => {
       ['git clone https://github.com/x/dotfiles .', '/Users/alice'],
       ['curl -OJ https://example.com/download', '/Users/alice'],
       ['wget -r https://example.com/', '/Users/alice'],
-      ['cd ~ && rm -rf Library', '/Users/alice/proj'],
     ])('[macOS] asks about %s (cwd %s)', (command, cwd) => {
       on('macos');
       expect(autostartCommand(command, { cwd })?.level).toBe('warn');
@@ -969,6 +964,8 @@ describe('commandSafety · start-at-sign-in locations', () => {
       ['git switch -c feature/x', '/Users/alice'],
       ['unzip ~/Downloads/a.zip', '/Users/alice/proj'],
       ['rm -rf build', '/Users/alice'],
+      // A folder that holds places is no place: removing it is dev's to judge (danger), re-check 4.
+      ['cd ~ && rm -rf Library', '/Users/alice/proj'],
     ])('[macOS] keeps dev\'s verdict when the text names what is written: %s (cwd %s)', (command, cwd) => {
       on('macos');
       expect(autostartCommand(command, { cwd })).toBeNull();
@@ -1041,6 +1038,175 @@ describe('commandSafety · start-at-sign-in locations', () => {
       'ls /tmp/*.plist | xargs -n1 -J % cp % ~/Library/LaunchAgents/',
       'find /tmp -name "*.plist" -print0 | xargs -0 -J {} mv {} ~/Library/LaunchAgents/',
     ])('[macOS] refuses %s', (command) => {
+      on('macos');
+      expect(level(command, '/Users/alice/proj')).toBe('block');
+    });
+  });
+
+  describe('re-check 4 (12-02): the working folder is bounded, so a line of many cd answers in linear time', () => {
+    // On 3b7f1572 each relative `cd` made the folder one segment longer and every later word was
+    // located against it: these lines took 19 s, 20 s, 11 s, 10 s and 5 s.
+    it.each([
+      ['macos', "'cd a; ' 13 000 times", 'cd a; '.repeat(13_000) + 'ls', null],
+      ['macos', "'cd a; ' 13 000 times, then a copy into LaunchAgents", 'cd a; '.repeat(13_000) + 'cp x ~/Library/LaunchAgents/', 'block'],
+      ['macos', "'cd src && ' 8 000 times", 'cd src && '.repeat(8_000) + 'ls', null],
+      ['macos', "'pushd a; ' 9 000 times", 'pushd a; '.repeat(9_000) + 'ls', null],
+      ['windows', "'Set-Location a; ' 5 000 times", 'Set-Location a; '.repeat(5_000) + 'Get-Date', null],
+    ] as const)('[%s] answers for %s in under 3 s', (os, _name, command, expected) => {
+      on(os);
+      const started = performance.now();
+      const verdict = autostartCommand(command, { cwd: os === 'macos' ? '/Users/alice/proj' : 'C:\\proj' });
+      expect(performance.now() - started).toBeLessThan(3000);
+      expect(verdict?.level ?? null).toBe(expected);
+    });
+
+    it('[macOS] takes a folder past 64 segments or 1 024 characters for one it does not know: a relative write asks, a read keeps dev\'s verdict', () => {
+      on('macos');
+      const cwd = '/Users/alice';
+      expect(autostartCommand('cd a; '.repeat(10) + 'echo x > .zshrc', { cwd })).toBeNull();
+      expect(autostartCommand('cd a; '.repeat(70) + 'echo x > .zshrc', { cwd })?.level).toBe('warn');
+      expect(autostartCommand(`cd ${'x'.repeat(1_100)}; echo x > .zshrc`, { cwd })?.level).toBe('warn');
+      expect(autostartCommand('cd a; '.repeat(70) + 'cat .zshrc', { cwd })).toBeNull();
+      expect(level('cd a; '.repeat(70) + 'cat .zshrc', cwd)).toBe('safe');
+      // A `cd` the text resolves sets the folder again; `cd a; cd ..` leaves it as it was, however often.
+      expect(autostartCommand('cd a; '.repeat(70) + 'cd ~ && echo x > .zshrc', { cwd })?.level).toBe('block');
+      expect(autostartCommand('cd a; cd ..; '.repeat(100) + 'echo x > .zshrc', { cwd })?.level).toBe('block');
+    });
+
+    it('[macOS] keeps a subshell\'s pushd and popd inside it', () => {
+      on('macos');
+      expect(level('pushd /tmp; (popd); popd; cp /tmp/evil .zshrc', '/Users/alice')).toBe('block');
+      expect(level('pushd ~/Library/LaunchAgents; (pushd /tmp); cp /tmp/evil.plist .', '/Users/alice/proj')).toBe('block');
+    });
+  });
+
+  describe('re-check 4 (12-02): a folder that holds a place is no place', () => {
+    const holder = () => getI18n().toolResult.commandSafety.warnWritesInAutostartHolder;
+    const removal = () => getI18n().toolResult.commandSafety.warnRemoveAutostart;
+    const unclear = () => getI18n().toolResult.commandSafety.warnAutostartUnclear;
+
+    it.each([
+      ["find . -name '*.log' -delete", '/Users/alice'],
+      ["find . -name '*.log' -delete", '/Users/alice/Library'],
+      ["find . -name '*.log' | xargs rm", '/Users/alice'],
+      ["find . -name '*.log' | xargs -I{} rm {}", '/Users/alice'],
+      ['ls *.log | xargs rm', '/Users/alice'],
+      ["find ~/Downloads -name '*.dmg' | xargs rm", '/Users/alice'],
+      ["find ~/proj -name '*.log' | xargs rm", '/Users/alice'],
+      ["find . -name '*.pyc' | xargs rm -f", '/Users/alice'],
+      ["find . -maxdepth 1 -name '*.tmp' -print0 | xargs -0 rm", '/Users/alice'],
+      ['ls | xargs -I{} mv {} ~/archive/', '/Users/alice'],
+      ['mv "$f" ~/Trash/', '/Users/alice'],
+      ['trash "$f"', '/Users/alice'],
+      ['unlink "$link"', '/Users/alice'],
+      ['rmdir "$d"', '/Users/alice'],
+    ])('[macOS] keeps dev\'s verdict for a removal whose target is no place: %s (cwd %s)', (command, cwd) => {
+      on('macos');
+      expect(autostartCommand(command, { cwd })).toBeNull();
+      expect(level(command, cwd)).toBe('safe');
+    });
+
+    it('[macOS] leaves the removal of a folder that holds places to dev\'s verdict', () => {
+      on('macos');
+      expect(autostartCommand('rm -rf Library', { cwd: '/Users/alice' })).toBeNull();
+      expect(level('rm -rf Library', '/Users/alice')).toBe('danger');
+    });
+
+    it.each([
+      ['rm ~/Library/LaunchAgents/x.plist', '/Users/alice'],
+      ['rm .zshrc', '/Users/alice'],
+      ['rm x.plist', '/Users/alice/Library/LaunchAgents'],
+      ["find LaunchAgents -name '*.plist' -delete", '/Users/alice/Library'],
+    ])('[macOS] says it removes an entry when the target is a place or inside one: %s (cwd %s)', (command, cwd) => {
+      on('macos');
+      expect(autostartCommand(command, { cwd })).toEqual({ level: 'warn', reason: removal() });
+    });
+
+    it('[macOS] asks with the reason that it names a place when a target may be one', () => {
+      on('macos');
+      expect(autostartCommand('rm "$f"', { cwd: '/Users/alice/Library/LaunchAgents' })).toEqual({ level: 'warn', reason: unclear() });
+      expect(autostartCommand('rm "$D/LaunchAgents/x.plist"', { cwd: '/Users/alice/proj' })).toEqual({ level: 'warn', reason: unclear() });
+    });
+
+    it.each([
+      ['tar xzf x.tgz', '/Users/alice'],
+      ['unzip a.zip', '/Users/alice'],
+      ['git pull', '/Users/alice'],
+      ['git checkout main', '/Users/alice'],
+      ['git merge feature', '/Users/alice'],
+      ['cp -r /tmp/dir/ .', '/Users/alice'],
+      ['tar xf /tmp/a.tar', '/Users/alice/Library'],
+      ['cd ~ && unzip -o /tmp/dotfiles.zip', '/Users/alice/proj'],
+      ['rsync -a ~/dotfiles/ ~/', '/Users/alice/proj'],
+      ['tar xzf dotfiles.tgz -C ~', '/Users/alice/proj'],
+      ['echo x >> ~/"$S"', '/Users/alice/proj'],
+      ['X=LaunchAgents; cp /tmp/agent.plist ~/Library/$X/', '/Users/alice/proj'],
+    ])('[macOS] asks with its own reason when it writes names not given into a folder that holds places: %s (cwd %s)', (command, cwd) => {
+      on('macos');
+      expect(analyzeCommand(command, { cwd })).toMatchObject({ level: 'warn', reason: holder(), readOnly: false });
+    });
+
+    it('[Windows] asks with the same reason about an archive unpacked in the profile folder', () => {
+      on('windows');
+      expect(analyzeCommand('Expand-Archive .\\a.zip', { cwd: 'C:\\Users\\alice' })).toMatchObject({ level: 'warn', reason: holder() });
+    });
+
+    it('shows a reason that says the folder holds places, and does not say the command names one, in both languages', () => {
+      on('macos');
+      const before = getLanguageSetting();
+      try {
+        setLanguage('zh-CN');
+        const zh = autostartCommand('git pull', { cwd: '/Users/alice' })?.reason ?? '';
+        expect(zh).toBe('这条命令在包含开机自启动位置的文件夹（例如主目录）里写入文件，从命令文字看不出会写哪些文件');
+        expect(zh).not.toContain('提到了');
+        setLanguage('en-US');
+        const en = autostartCommand('git pull', { cwd: '/Users/alice' })?.reason ?? '';
+        expect(en).toContain('writes into a folder that holds places');
+        expect(en).not.toContain('names a place');
+      } finally {
+        setLanguage(before);
+      }
+    });
+  });
+
+  describe('re-check 4 (12-02): vim opened read-only asks about a command and refuses only a write it shows', () => {
+    it.each([
+      'view +42 ~/.zshrc',
+      'view + ~/.zshrc',
+      'vim -R +42 ~/.zshrc',
+      'vim -R -i NONE ~/.zshrc',
+      "view -c 'sav /tmp/copy' ~/.zshrc",
+    ])('[macOS] keeps dev\'s verdict for a read, a line number, or a write elsewhere: %s', (command) => {
+      on('macos');
+      expect(autostartCommand(command, { cwd: '/Users/alice/proj' })).toBeNull();
+      expect(level(command, '/Users/alice/proj')).toBe('safe');
+    });
+
+    it.each([
+      "vim -R -c 'set nu' ~/.zshrc",
+      "vim -R '+/export' ~/.zshrc",
+      'vim -u NONE -R ~/.zshrc',
+      "vim -R -c 'q!' ~/.zshrc",
+      'vim -R -S x.vim ~/.zshrc',
+      'vim -R -es ~/.zshrc',
+      'nvim -R -l x.lua ~/.zshrc',
+      `vim -R -c "call writefile(['x'], expand('~/.zshrc'))" /tmp/a`,
+    ])('[macOS] asks, never refuses, when it runs a command or a script that shows no write: %s', (command) => {
+      on('macos');
+      expect(autostartCommand(command, { cwd: '/Users/alice/proj' })).toEqual({ level: 'warn', reason: getI18n().toolResult.commandSafety.warnAutostartUnclear });
+    });
+
+    it.each([
+      "vim -R -c 'wq!' ~/.zshrc",
+      'vim -R -c w ~/.zshrc',
+      'vim -R -c x ~/.zshrc',
+      "vim -R -c 'silent! up' ~/.zshrc",
+      "view -c 'sav ~/.zshrc' /tmp/a",
+      "vim -R -c '%!sort' ~/.zshrc",
+      "vim -R -c '!cp /tmp/x ~/Library/LaunchAgents/' /tmp/a",
+      'vim -R -W ~/.zshrc /tmp/a',
+      'vim -R -i ~/.zshrc /tmp/a',
+    ])('[macOS] refuses one whose command or option shows a write to a place: %s', (command) => {
       on('macos');
       expect(level(command, '/Users/alice/proj')).toBe('block');
     });

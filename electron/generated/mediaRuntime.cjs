@@ -52290,7 +52290,7 @@ var zhCN = {
     scopedRunNoWorkspaceCommand: "Error: 当前无人值守任务没有可写授权工作目录，因此不能运行写入命令。请选择完全自主档、为此任务配置工作区路径，或传入已授权目录内的绝对 `cwd`。"
   },
   queueStrip: {
-    queuedHint: "已排队 · 阿布会在下轮读取",
+    queuedHint: "任务结束后作为新的一轮发送",
     cancel: "取消排队",
     paused: "当前回复已停止，队列已暂停",
     resume: "继续队列",
@@ -56880,7 +56880,7 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     scopedRunNoWorkspaceCommand: "Error: this unattended run has no write-authorized working directory, so no writing command can run. Choose Full Autonomy, configure a workspace path for this task, or pass an absolute `cwd` inside an authorized directory."
   },
   queueStrip: {
-    queuedHint: "Queued · read next turn",
+    queuedHint: "Sent as a new turn after the task ends",
     cancel: "Cancel queued message",
     paused: "Queue paused because you stopped the response",
     resume: "Resume queue",

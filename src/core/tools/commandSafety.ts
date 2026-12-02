@@ -482,15 +482,18 @@ function autostartFolderUse(command: string): 'write' | 'remove' | null {
 /**
  * `cp ~/Library/LaunchAgents/x.plist ~/Desktop/`: a copy that names a folder
  * only as its source reads it. The destination is the last word (or
- * `-Destination`), and it must not mention a launch or Startup folder in any
- * spelling; `-t <folder>` names the destination first, so it is not read here.
+ * `-Destination`). It has to be a plain path that mentions no launch or
+ * Startup folder in any spelling: a destination built from a variable or an
+ * expression (`$DEST`, `%DEST%`, `(Join-Path …)`) could be the folder, so the
+ * copy is then not taken as a read. `-t <folder>` names the destination
+ * first, so it is not read here either.
  */
 function copiesOutOfAutostartFolder(statement: string): boolean {
-  if (!/^(?:cp|copy|Copy-Item)\s/i.test(statement) || /[`<>|]|\$\(/.test(statement)) return false;
+  if (!/^(?:cp|copy|Copy-Item)\s/i.test(statement) || /[`<>|(){}]/.test(statement)) return false;
   if (/\s(?:-[a-zA-Z]*t|--target-directory)\b/.test(statement)) return false;
   const destinations = commandWriteTargetWords(statement);
   return destinations.length > 0
-    && !destinations.some((word) => /Launch(?:Agents|Daemons)|Startup/i.test(word));
+    && destinations.every((word) => !/[$%*?]/.test(word) && !/Launch(?:Agents|Daemons)|Startup/i.test(word));
 }
 
 /** `open <path>` / `open -R <path>` shows a folder or file in Finder and writes nothing. */

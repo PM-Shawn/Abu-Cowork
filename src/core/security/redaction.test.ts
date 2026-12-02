@@ -138,7 +138,8 @@ describe('redactSensitiveMediaText', () => {
       expect(sanitized).toContain('[REDACTED:path]');
     });
 
-    // Every path shape upstream/dev redacted (any root, any case) is still redacted.
+    // Absolute paths of any root and any case are still redacted, as on upstream/dev.
+    // The shapes that are no longer redacted are listed under 'what is no longer redacted'.
     it.each([
       ['/etc/hosts', '/etc/hosts'],
       ['cat /proc/1/status', '/proc/1'],
@@ -163,6 +164,27 @@ describe('redactSensitiveMediaText', () => {
     it('ends a path at Chinese punctuation, so the sentence after it stays', () => {
       expect(redactSensitiveMediaText('截图已保存到/Users/alice/a.png，请查看。')).toBe('截图已保存到[REDACTED:path]，请查看。');
       expect(redactSensitiveMediaText('文件（D:\\合同\\a.pdf）已读')).toBe('文件（[REDACTED:path]）已读');
+    });
+  });
+
+  // The narrowing against upstream/dev: these shapes name no place on this
+  // machine by themselves, and the model reads them in tool results.
+  describe('what is no longer redacted', () => {
+    it.each([
+      ['a relative path from the current folder', 'see ./secret/keys.txt'],
+      ['a relative path from the parent folder', 'see ../secret/keys.txt'],
+      ['a UNC host name without a share', 'open \\\\fileserver now'],
+      ['a lone non-ASCII path name', '/客户资料'],
+    ])('keeps %s', (_label, text) => {
+      expect(redactSensitiveMediaText(text)).toBe(text);
+    });
+
+    it.each([
+      ['a UNC share', '\\\\fileserver\\share'],
+      ['a non-ASCII path of two segments', '/客户资料/合同.pdf'],
+      ['a non-ASCII volume', '/Volumes/客户资料'],
+    ])('still redacts %s whole', (_label, text) => {
+      expect(redactSensitiveMediaText(text)).toBe('[REDACTED:path]');
     });
   });
 

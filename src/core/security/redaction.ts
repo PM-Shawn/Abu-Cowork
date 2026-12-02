@@ -194,6 +194,10 @@ function redactUrl(url: string): string {
  * path may hold spaces (`</Users/a b.png>`) while HTML closing tags such as
  * `</div>` stay. A slash inside a word, a number or a URL (`https://host/Users/x`,
  * `元/年`, `and/or`, `2026/09/28`, `首页/Home`) starts no path.
+ * Not redacted: a relative path that starts with `./` or `../` and passes
+ * through no user's folder (`./secret/keys.txt`), a UNC host name without a
+ * share (`\\fileserver`), and a lone path name that is neither a file name nor
+ * a plain ASCII name (`/客户资料`).
  */
 export function redactSensitiveMediaText(value: string): string {
   const text = redactInlineMediaPayloads(value).replace(ANGLE_PATH, (whole, inner: string) => (

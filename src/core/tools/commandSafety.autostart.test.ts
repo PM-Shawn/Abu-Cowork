@@ -1436,12 +1436,12 @@ describe('commandSafety · start-at-sign-in locations', () => {
       // vimdiff is vim -d
       ['vimdiff ~/.zshrc /tmp/zshrc.new'],
       ['vim -d ~/.zshrc /tmp/zshrc.new'],
-      // the file -W, -w, -i or --startuptime names is written (vim 9.1 leaves a -W file empty)
+      // the file -W, -w or --startuptime names is written (vim 9.1 leaves a -W file empty), and the -i
+      // file when it is missing or empty; nobody needs any of them aimed at a place
       ['vim -R -W ~/.zshrc /tmp/notes.txt'],
       ['vim -R -w ~/.zshrc /tmp/notes.txt'],
       ['vim -R -i ~/.zshrc /tmp/notes.txt'],
       ['vim -R --startuptime ~/.zshrc /tmp/notes.txt'],
-      ['view -W~/.zshrc /tmp/notes.txt'],
     ]))('[macOS, $SHELL %s] refuses: %s', (name, command) => {
       on('macos');
       shell(name);
@@ -1466,6 +1466,105 @@ describe('commandSafety · start-at-sign-in locations', () => {
       on('macos');
       expect(autostartCommand(command, { cwd: where })).toEqual({ level: 'warn', reason: reasons().warnMayBeAutostart });
       expect(reasons().warnMayBeAutostart).toContain('find or xargs');
+    });
+  });
+  describe('re-check 7 (12-02): the files vim logs to are written, and a vim word is read as it is written', () => {
+    const reasons = () => getI18n().toolResult.commandSafety;
+    const cwd = '/Users/alice/proj';
+    const shell = (name: string) => vi.spyOn(commandShell, 'getCommandShell').mockReturnValue(name);
+    afterEach(() => vi.restoreAllMocks());
+    const posix = <T extends unknown[]>(rows: T[]) => rows.flatMap((row) => [['zsh', ...row], ['bash', ...row]]);
+
+    it.each(posix([
+      ['vim -V20/Users/alice/.zshrc /tmp/x'],
+      ['vim -R -V20/Users/alice/.zshrc /tmp/x'],
+      ['view -V1/Users/alice/Library/LaunchAgents/x.plist /tmp/x'],
+      ['vim -RV0/Users/alice/.zprofile /tmp/x'],
+      ['vim -R -V20$HOME/.zshrc /tmp/x'],
+      ['view "-V20$HOME/.zshrc" /tmp/x'],
+      ['vim -R --log ~/.zshrc /tmp/x'],
+      ['view --log "$HOME/Library/LaunchAgents/x.plist" /tmp/x'],
+    ]))('[macOS, $SHELL %s] refuses a place named as the file -V<N> or --log logs to, which vim appends to: %s', (name, command) => {
+      on('macos');
+      shell(name);
+      expect(autostartCommand(command, { cwd })?.level).toBe('block');
+    });
+
+    it.each([
+      'vim -R -V20$PROFILE C:\\tmp\\x.txt',
+      'vim -R --log $PROFILE C:\\tmp\\x.txt',
+      `view -V1"${STARTUP}\\run.bat" C:\\tmp\\x.txt`,
+    ])('[Windows] refuses a place named as the file -V<N> or --log logs to: %s', (command) => {
+      on('windows');
+      expect(autostartCommand(command, { cwd: 'C:\\proj' })?.level).toBe('block');
+    });
+
+    it.each(posix([
+      ['vim -R -V20$HOME/$rc /tmp/x', cwd, 'warnMayBeAutostart'],
+      ['vim -R --log ~/$rc /tmp/x', cwd, 'warnMayBeAutostart'],
+      ['vim -R --log "$f" /tmp/x', '/Users/alice', 'warnWritesInAutostartHolder'],
+      ['view -V1"$f" /tmp/x', '/Users/alice', 'warnWritesInAutostartHolder'],
+    ] as const))('[macOS, $SHELL %s] gives a log file the check of any file vim writes: %s (cwd %s)', (name, command, where, reason) => {
+      on('macos');
+      shell(name);
+      expect(autostartCommand(command, { cwd: where })).toEqual({ level: 'warn', reason: reasons()[reason] });
+    });
+
+    it.each(posix([
+      ['vim -R -V20/tmp/vim.log /tmp/notes.txt', null],
+      ['vim -R --log /tmp/vim.log /tmp/notes.txt', null],
+      // -V with no file only prints; the line still runs what the rule does not read
+      ['vim -R -V20 ~/.zshrc', 'warn'],
+    ] as const))('[macOS, $SHELL %s] keeps its verdict for a log file elsewhere: %s', (name, command, expected) => {
+      on('macos');
+      shell(name);
+      expect(autostartCommand(command, { cwd })?.level ?? null).toBe(expected);
+    });
+
+    it.each(posix([
+      ['view -W~/.zshrc /tmp/notes.txt'],
+      ['vim -R -i~/.zlogin /tmp/notes.txt'],
+    ]))('[macOS, $SHELL %s] reads a value glued to -W or -i as theirs and its ~ as the home folder, though vim takes a glued value only for -c, -t and -q (stricter only on a line vim will not run): %s', (name, command) => {
+      on('macos');
+      shell(name);
+      expect(autostartCommand(command, { cwd })?.level).toBe('block');
+    });
+
+    it.each(posix([
+      ['view ./"$f" ~/.zshrc'],
+      ['view "./$f" ~/.zshrc'],
+      ['vim -R ../"$f" ~/.zshrc'],
+    ]))('[macOS, $SHELL %s] keeps dev\'s verdict for a word that starts as written, which cannot turn into an option: %s', (name, command) => {
+      on('macos');
+      shell(name);
+      expect(autostartCommand(command, { cwd })).toBeNull();
+      expect(level(command, cwd)).toBe('safe');
+    });
+
+    it('[Windows] keeps dev\'s verdict for a word that starts as written: view .\\$f $PROFILE', () => {
+      on('windows');
+      expect(autostartCommand('view .\\$f $PROFILE', { cwd: 'C:\\proj' })).toBeNull();
+    });
+
+    it.each(posix([
+      ['view "-$o" ~/.zshrc'],
+      ['vim -R "-R$o" ~/.zshrc'],
+      ['view -`echo c`w! ~/.zshrc'],
+    ]))('[macOS, $SHELL %s] takes an option word with a part only the shell knows for no read: %s', (name, command) => {
+      on('macos');
+      shell(name);
+      expect(autostartCommand(command, { cwd })).toEqual({ level: 'warn', reason: reasons().warnAutostartUnclear });
+    });
+
+    it.each(posix([
+      ['view "$f"'],
+      ['vim -R "$f"'],
+      ['ls | xargs -I{} view {}'],
+    ]))('[macOS, $SHELL %s] asks in the home folder about a name that may turn into an option (a cost), and keeps dev\'s verdict elsewhere: %s', (name, command) => {
+      on('macos');
+      shell(name);
+      expect(autostartCommand(command, { cwd: '/Users/alice' })).toEqual({ level: 'warn', reason: reasons().warnWritesInAutostartHolder });
+      expect(level(command, cwd)).toBe('safe');
     });
   });
 });

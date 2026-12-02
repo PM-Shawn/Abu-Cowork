@@ -1,6 +1,20 @@
-param([Parameter(Mandatory = $true)][string]$Installer, [switch]$SkipSilent)
+﻿[CmdletBinding(DefaultParameterSetName = 'Isolated')]
+param(
+  [Parameter(Mandatory = $true)][string]$Installer,
+  [Parameter(ParameterSetName = 'Isolated')][switch]$SkipSilent,
+  [Parameter(Mandatory = $true, ParameterSetName = 'HostedCandidate')][string]$CandidateInstalledExe
+)
 
 $ErrorActionPreference = 'Stop'
+$hostedCandidate = $PSCmdlet.ParameterSetName -eq 'HostedCandidate'
+if ($hostedCandidate -and (
+    $env:CI -cne 'true' -or
+    $env:GITHUB_ACTIONS -cne 'true' -or
+    $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+    $env:RUNNER_OS -cne 'Windows'
+)) {
+  throw 'Candidate installer interaction requires a GitHub-hosted Windows runner.'
+}
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type @'
@@ -14,19 +28,59 @@ public static class AbuProcessUi {
   public static extern bool SetKernelObjectSecurity(IntPtr handle, uint information, byte[] descriptor);
 }
 '@
-$env:TEMP = Join-Path (Resolve-Path .agent).Path 'build-temp'
-$env:TMP = $env:TEMP
-$location = (Get-ItemProperty 'HKCU:\Software\89f944a7-c4f6-5020-b650-13bcfb65019c').InstallLocation
-$expected = Join-Path (Resolve-Path .agent).Path "acceptance\阿布 O'Brien Install"
-if ($location -ne $expected) { throw 'Unexpected test installation location.' }
-if ([IO.Path]::GetFileName($Installer) -ne 'AbuInstallerTest-0.60.0-windows-x64-setup.exe') {
-  throw 'Use the isolated AbuInstallerTest installer.'
+$repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if ($hostedCandidate) {
+  $candidateVersion = $env:ABU_ELECTRON_VERSION
+  if ($candidateVersion -cnotmatch '^\d+\.\d+\.\d+([+-][0-9A-Za-z.-]+)?$') {
+    throw 'The resolved candidate version is missing or invalid.'
+  }
+  if ($env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$') { throw 'The candidate checkout SHA is missing.' }
+  $candidateRoot = Join-Path $repositoryRoot 'release-electron'
+  $expectedInstaller = Join-Path $candidateRoot "Abu-$candidateVersion-windows-x64-setup.exe"
+  $Installer = (Resolve-Path -LiteralPath $Installer).Path
+  if ($Installer -ne $expectedInstaller) { throw 'The installer does not match the current candidate artifact.' }
+
+  # electron-builder derives the official NSIS GUID from appId com.abu.app.
+  $appGuid = '1745b824-591d-57ff-905f-ead8016076b3'
+  $installKey = "HKCU:\Software\$appGuid"
+  $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$appGuid"
+  $location = [IO.Path]::GetFullPath((Get-ItemPropertyValue -LiteralPath $installKey -Name InstallLocation))
+  $programsRoot = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Programs')).TrimEnd('\') + '\'
+  $expectedExe = Join-Path $location 'Abu.exe'
+  if (-not $location.StartsWith($programsRoot, [StringComparison]::OrdinalIgnoreCase) -or
+      (Resolve-Path -LiteralPath $CandidateInstalledExe).Path -ne $expectedExe -or
+      (Get-ItemPropertyValue -LiteralPath $uninstallKey -Name DisplayVersion) -cne $candidateVersion) {
+    throw 'The current-user registration does not match the installed candidate.'
+  }
+  $installTree = $location.TrimEnd('\') + '\'
+  if (Get-CimInstance Win32_Process -OperationTimeoutSec 5 | Where-Object {
+    $_.ExecutablePath -and $_.ExecutablePath.StartsWith($installTree, [StringComparison]::OrdinalIgnoreCase)
+  }) {
+    throw 'Processes from the candidate installation are still running before the interaction test.'
+  }
+  $packagedAsar = Join-Path $candidateRoot 'win-unpacked\resources\app.asar'
+  $candidateHash = (Get-FileHash -LiteralPath $packagedAsar -Algorithm SHA256).Hash
+  $candidateInstallerHash = (Get-FileHash -LiteralPath $Installer -Algorithm SHA256).Hash
+  $runId = [Guid]::NewGuid().ToString('N')
+  $sibling = "${location}.abu-process-acceptance-$runId"
+  $runTemp = Join-Path $repositoryRoot ".agent\windows-installer-processes-$runId"
+  $fixtureName = "AbuBackgroundAcceptance-$runId.exe"
+} else {
+  $env:TEMP = Join-Path (Resolve-Path .agent).Path 'build-temp'
+  $env:TMP = $env:TEMP
+  $location = (Get-ItemProperty 'HKCU:\Software\89f944a7-c4f6-5020-b650-13bcfb65019c').InstallLocation
+  $expected = Join-Path (Resolve-Path .agent).Path "acceptance\阿布 O'Brien Install"
+  if ($location -ne $expected) { throw 'Unexpected test installation location.' }
+  if ([IO.Path]::GetFileName($Installer) -ne 'AbuInstallerTest-0.60.0-windows-x64-setup.exe') {
+    throw 'Use the isolated AbuInstallerTest installer.'
+  }
+  $sibling = "${location}Sibling"
+  New-Item -ItemType Directory -Path $sibling -Force | Out-Null
+  $command = Join-Path $sibling 'cmd.exe'
+  Copy-Item -LiteralPath (Join-Path $env:WINDIR 'System32\cmd.exe') -Destination $command
+  $fixtureName = 'AbuBackgroundAcceptance.exe'
 }
-$sibling = "${location}Sibling"
-New-Item -ItemType Directory -Path $sibling -Force | Out-Null
-$command = Join-Path $sibling 'cmd.exe'
-Copy-Item -LiteralPath (Join-Path $env:WINDIR 'System32\cmd.exe') -Destination $command
-if (-not $SkipSilent) {
+if (-not $hostedCandidate -and -not $SkipSilent) {
 $siblingProcess = Start-Process -FilePath $command -ArgumentList '/c', 'ping -n 180 127.0.0.1 >nul' -WindowStyle Hidden -PassThru
 try {
   $update = Start-Process -FilePath $Installer -ArgumentList '--updated' -PassThru -Wait
@@ -58,54 +112,143 @@ try {
 
 }
 
-function Find-InstallerControl($process, [string]$name, [int]$seconds = 90) {
+function Find-InstallerControl($process, [string[]]$names, [int]$seconds = 90) {
   $deadline = [DateTime]::UtcNow.AddSeconds($seconds)
   do {
     $process.Refresh()
-    if ($process.HasExited) { throw "Installer exited with $($process.ExitCode) while waiting for $name." }
+    if ($process.HasExited) { throw "Installer exited with $($process.ExitCode) while waiting for $($names -join ' / ')." }
     if ($process.MainWindowHandle -ne 0) {
       $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
-      $condition = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, $name)
-      $control = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
-      if ($control -and -not $control.Current.IsOffscreen) { return $control }
+      foreach ($name in $names) {
+        $condition = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, $name)
+        $control = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+        if ($control -and -not $control.Current.IsOffscreen) { return $control }
+      }
     }
     Start-Sleep -Milliseconds 150
   } while ([DateTime]::UtcNow -lt $deadline)
-  throw "Installer control not found: $name"
+  throw "Installer control not found: $($names -join ' / ')"
 }
 
-function Press-InstallerControl($process, [string]$name) {
-  $control = Find-InstallerControl $process $name
+function Press-InstallerControl($process, [string[]]$names) {
+  $control = Find-InstallerControl $process $names
   $null = [AbuProcessUi]::PostMessage([IntPtr]$control.Current.NativeWindowHandle, 0xF5, [IntPtr]::Zero, [IntPtr]::Zero)
 }
 
-$node = (Resolve-Path 'electron\.runtime\node-runtime\node.exe').Path
-$backgroundExe = Join-Path $location 'AbuBackgroundAcceptance.exe'
-$unrelatedExe = Join-Path $sibling 'AbuBackgroundAcceptance.exe'
-Copy-Item -LiteralPath $node -Destination $backgroundExe
-Copy-Item -LiteralPath $node -Destination $unrelatedExe
-$background = Start-Process -FilePath $backgroundExe -ArgumentList '-e', 'setInterval(()=>{},1000)' -WindowStyle Hidden -PassThru
-$unrelated = Start-Process -FilePath $unrelatedExe -ArgumentList '-e', 'setInterval(()=>{},1000)' -WindowStyle Hidden -PassThru
+$controls = @{
+  update = @('立即更新', 'Update now')
+  confirmation = @('更新需要关闭阿布', 'Close Abu to update')
+  warning = @(
+    '阿布仍在后台运行。继续将结束相关进程，正在执行的任务会中断，未保存的内容可能丢失。'
+    'Abu is still running in the background. Continuing will end its processes. Running tasks will stop and unsaved changes may be lost.'
+  )
+  cancel = @('取消更新', 'Cancel update')
+  confirm = @('关闭并更新', 'Close and update')
+  close = @('关闭安装程序', 'Close installer')
+  completed = @('更新完成', 'Update complete')
+}
+$nodePath = if ($hostedCandidate) {
+  Join-Path $location 'resources\node-runtime\node.exe'
+} else {
+  Join-Path $repositoryRoot 'electron\.runtime\node-runtime\node.exe'
+}
+$node = (Resolve-Path -LiteralPath $nodePath).Path
+$backgroundExe = Join-Path $location $fixtureName
+$unrelatedExe = Join-Path $sibling $fixtureName
+$installedAsar = Join-Path $location 'resources\app.asar'
+$originalHash = (Get-FileHash -LiteralPath $installedAsar -Algorithm SHA256).Hash
+if ($hostedCandidate -and $originalHash -ne $candidateHash) {
+  throw 'The installed app.asar does not match the current candidate package.'
+}
+$previousTemp = $env:TEMP
+$previousTmp = $env:TMP
+$previousTmpDir = $env:TMPDIR
+$createdTemp = $false
+$createdSibling = $false
+$copiedBackground = $false
+$background = $null
+$unrelated = $null
 $installerProcess = $null
-$originalHash = (Get-FileHash -LiteralPath (Join-Path $location 'resources\app.asar')).Hash
 try {
-  foreach ($cancel in @('取消更新', '关闭安装程序')) {
+  if ($hostedCandidate) {
+    if (Test-Path -LiteralPath $backgroundExe) { throw 'The candidate process fixture already exists.' }
+    New-Item -ItemType Directory -Path $runTemp | Out-Null
+    $createdTemp = $true
+    New-Item -ItemType Directory -Path $sibling | Out-Null
+    $createdSibling = $true
+    $env:TEMP = $runTemp
+    $env:TMP = $runTemp
+    $env:TMPDIR = $runTemp
+  }
+  Copy-Item -LiteralPath $node -Destination $backgroundExe
+  $copiedBackground = $true
+  Copy-Item -LiteralPath $node -Destination $unrelatedExe
+  $background = Start-Process -FilePath $backgroundExe -ArgumentList '-e', 'setInterval(()=>{},1000)' -WindowStyle Hidden -PassThru
+  $unrelated = Start-Process -FilePath $unrelatedExe -ArgumentList '-e', 'setInterval(()=>{},1000)' -WindowStyle Hidden -PassThru
+  $cancellations = @()
+  foreach ($action in @('cancel', 'close')) {
     $installerProcess = Start-Process -FilePath $Installer -PassThru
-    Press-InstallerControl $installerProcess '立即更新'
-    $null = Find-InstallerControl $installerProcess '更新需要关闭阿布'
-    $cancelButton = Find-InstallerControl $installerProcess '取消更新'
-    $confirmButton = Find-InstallerControl $installerProcess '关闭并更新'
+    Press-InstallerControl $installerProcess $controls.update
+    $null = Find-InstallerControl $installerProcess $controls.confirmation
+    if ($hostedCandidate) { $null = Find-InstallerControl $installerProcess $controls.warning }
+    $cancelButton = Find-InstallerControl $installerProcess $controls.cancel
+    $confirmButton = Find-InstallerControl $installerProcess $controls.confirm
     $scale = [AbuProcessUi]::GetDpiForWindow($installerProcess.MainWindowHandle) / 96
     if ([Math]::Abs(($confirmButton.Current.BoundingRectangle.Left - $cancelButton.Current.BoundingRectangle.Right) - 8 * $scale) -gt 1) {
       throw 'The confirmation actions are not grouped with an 8px gap.'
     }
     if (-not $cancelButton.Current.HasKeyboardFocus) { throw 'Cancellation is not initially focused.' }
-    Press-InstallerControl $installerProcess $cancel
+    Press-InstallerControl $installerProcess ($controls[$action])
     if (-not $installerProcess.WaitForExit(10000) -or $installerProcess.ExitCode -ne 1) { throw 'Cancel did not exit with code 1.' }
     $background.Refresh()
+    $unrelated.Refresh()
     if ($background.HasExited) { throw 'Cancel terminated the background app.' }
-    if ((Get-FileHash -LiteralPath (Join-Path $location 'resources\app.asar')).Hash -ne $originalHash) { throw 'Cancel changed the application.' }
-    Write-Output "Confirmed $cancel preserves the running app and installed files."
+    if ($unrelated.HasExited) { throw 'Cancel terminated the unrelated same-name process.' }
+    $cancelHash = (Get-FileHash -LiteralPath $installedAsar -Algorithm SHA256).Hash
+    if ($cancelHash -ne $originalHash) { throw 'Cancel changed the application.' }
+    $cancellations += @{
+      control = $action; installerExitCode = $installerProcess.ExitCode
+      backgroundRunning = -not $background.HasExited; siblingRunning = -not $unrelated.HasExited
+      appAsarSha256 = $cancelHash
+    }
+    $installerProcess.Dispose()
+    $installerProcess = $null
+    Write-Output "Confirmed $action preserves the running processes and installed files."
+  }
+  if ($hostedCandidate) {
+    $installerProcess = Start-Process -FilePath $Installer -PassThru
+    Press-InstallerControl $installerProcess $controls.update
+    $null = Find-InstallerControl $installerProcess $controls.confirmation
+    if ($background.HasExited) { throw 'The background process exited before confirmation.' }
+    Press-InstallerControl $installerProcess $controls.confirm
+    $null = Find-InstallerControl $installerProcess $controls.completed 180
+    if (-not $background.WaitForExit(1000)) { throw 'The confirmed background process is still running.' }
+    Press-InstallerControl $installerProcess $controls.close
+    if (-not $installerProcess.WaitForExit(10000) -or $installerProcess.ExitCode -ne 0) { throw 'Confirmed update did not finish successfully.' }
+    $unrelated.Refresh()
+    if ($unrelated.HasExited) { throw 'The unrelated same-name process was terminated.' }
+    $confirmedHash = (Get-FileHash -LiteralPath $installedAsar -Algorithm SHA256).Hash
+    if ($confirmedHash -ne $candidateHash -or -not (Test-Path -LiteralPath $expectedExe -PathType Leaf) -or
+        (Get-ItemPropertyValue -LiteralPath $installKey -Name InstallLocation) -ne $location -or
+        (Get-ItemPropertyValue -LiteralPath $uninstallKey -Name DisplayVersion) -cne $candidateVersion) {
+      throw 'Confirmed update did not preserve the candidate installation and registration.'
+    }
+    $evidenceRoot = Join-Path $repositoryRoot '.agent\windows-branch-acceptance'
+    @{
+      commit = $env:GITHUB_SHA; version = $candidateVersion
+      installer = [IO.Path]::GetFileName($Installer); installerSha256 = $candidateInstallerHash
+      installLocation = $location; packagedAppAsarSha256 = $candidateHash
+      processFixture = 'Real Node process running inside the candidate installation directory'
+      warningObserved = $true
+      cancellations = $cancellations
+      confirmation = @{
+        installerExitCode = $installerProcess.ExitCode; backgroundExited = $background.HasExited
+        siblingRunning = -not $unrelated.HasExited; appAsarSha256 = $confirmedHash
+      }
+    } | ConvertTo-Json -Depth 4 |
+      Out-File (Join-Path $evidenceRoot 'installed-process-confirmation.json') -Encoding utf8
+    Write-Output 'Candidate UI confirmed both cancellation paths and an update that closed the installed background process.'
+    return
   }
   $knownHelpers = @(Get-ChildItem -LiteralPath $env:TEMP -Filter 'abu-installer-processes.ps1' -Recurse | ForEach-Object FullName)
   $installerProcess = Start-Process -FilePath $Installer -PassThru
@@ -206,5 +349,13 @@ try {
       if (-not $owned.HasExited) { $owned.Kill(); $null = $owned.WaitForExit(5000) }
       $owned.Dispose()
     }
+  }
+  if ($hostedCandidate) {
+    $env:TEMP = $previousTemp
+    $env:TMP = $previousTmp
+    $env:TMPDIR = $previousTmpDir
+    if ($copiedBackground -and (Test-Path -LiteralPath $backgroundExe)) { Remove-Item -LiteralPath $backgroundExe }
+    if ($createdSibling) { Remove-Item -LiteralPath $sibling -Recurse }
+    if ($createdTemp) { Remove-Item -LiteralPath $runTemp -Recurse }
   }
 }

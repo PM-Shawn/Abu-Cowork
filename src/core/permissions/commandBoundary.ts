@@ -198,8 +198,13 @@ function positionalArgs(args: string[]): string[] {
 const COMMAND_PREFIX_WORDS = new Set(['sudo', 'command', 'builtin', 'exec', 'nohup', 'time']);
 /** Commands that copy or move onto their last argument. */
 const COPY_COMMANDS = new Set(['cp', 'mv', 'install', 'ln', 'rsync', 'copy', 'move']);
-/** A destination that is a folder for certain: the copy keeps the source's name there. */
-const FOLDER_WORD = /[\\/]$|^(?:~|\.{1,2}|\$HOME|\$\{HOME\}|\$env:USERPROFILE|%USERPROFILE%)$/i;
+/**
+ * A destination that is the home folder or the fish config folder for certain:
+ * the copy keeps the source's name there, so `cp dotfiles/.zshrc ~/` writes
+ * `~/.zshrc`. Any other folder is left as written: `cp ~/.zshrc /tmp/` is a
+ * backup of the script, not a write to it.
+ */
+const LOGIN_FOLDER_WORD = /^(?:~|\$HOME|\$\{HOME\}|\$env:USERPROFILE|%USERPROFILE%)(?:[\\/]\.config[\\/]fish)?[\\/]?$/i;
 
 /** The files an in-place editor rewrites: `sed -i`, `perl -i`, `ruby -i`, `awk -i inplace`, `ed`, `ex`. */
 function inPlaceEditTargets(commandName: string, args: string[]): string[] {
@@ -226,7 +231,7 @@ function inPlaceEditTargets(commandName: string, args: string[]): string[] {
 /**
  * The words a command writes a file to, in every part of it: output
  * redirections, the destinations of `cp` / `mv` / `install` / `ln` / `rsync`
- * (and of the file's own name when the destination is plainly a folder), `tee`
+ * (and the file's own name there when the destination is the home folder), `tee`
  * and `dd of=`, the files an in-place editor rewrites (`sed -i`, `perl -i`,
  * `ruby -i`, `awk -i inplace`, `ed`, `ex`), and the PowerShell cmdlets that
  * write (`Set-Content`, `Add-Content`, `Out-File`, `New-Item`, `Copy-Item`,
@@ -250,7 +255,7 @@ export function commandWriteTargetWords(command: string): string[] {
     if (COPY_COMMANDS.has(commandName) && positional.length >= 2) {
       const destination = unquote(positional[positional.length - 1]);
       targets.push(destination);
-      if (FOLDER_WORD.test(destination)) {
+      if (LOGIN_FOLDER_WORD.test(destination)) {
         for (const source of positional.slice(0, -1)) {
           const name = unquote(source).split(/[\\/]/).pop();
           if (name) targets.push(`${destination.replace(/[\\/]$/, '')}/${name}`);

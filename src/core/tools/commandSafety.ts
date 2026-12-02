@@ -409,7 +409,8 @@ const DANGER_ORDER: DangerLevel[] = ['safe', 'warn', 'danger', 'block'];
  * The folders and the registry keys are judged one statement at a time (a
  * pipeline is one statement). A statement that names one of them and only
  * reads (`ls`, `cat`, `plutil -p`, `reg query … | findstr`, `Get-ItemProperty
- * … | Format-List`) is left alone, and so are the statements around it;
+ * … | Format-List`, a `cp` out of the folder) is left alone, and so are the
+ * statements around it;
  * anything else that names it is refused. `cd` into a launch folder carries
  * over to the statements after it: `cd ~/Library/LaunchAgents && cp x.plist .`
  * names the folder in one statement and writes in the next. Taking an entry
@@ -463,10 +464,25 @@ function autostartFolderUse(command: string): 'write' | 'remove' | null {
     }
     if (!names && !insideFolder) continue;
     if (readsOnly(statement) || OPENS_IN_FINDER.test(statement)) continue;
+    if (!insideFolder && copiesOutOfAutostartFolder(statement)) continue;
     if (!removesAutostartEntries(statement)) return 'write';
     removes = true;
   }
   return removes ? 'remove' : null;
+}
+
+/**
+ * `cp ~/Library/LaunchAgents/x.plist ~/Desktop/`: a copy that names a folder
+ * only as its source reads it. The destination is the last word (or
+ * `-Destination`), and it must not mention a launch or Startup folder in any
+ * spelling; `-t <folder>` names the destination first, so it is not read here.
+ */
+function copiesOutOfAutostartFolder(statement: string): boolean {
+  if (!/^(?:cp|copy|Copy-Item)\s/i.test(statement) || /[`<>|]|\$\(/.test(statement)) return false;
+  if (/\s(?:-[a-zA-Z]*t|--target-directory)\b/.test(statement)) return false;
+  const destinations = commandWriteTargetWords(statement);
+  return destinations.length > 0
+    && !destinations.some((word) => /Launch(?:Agents|Daemons)|Startup/i.test(word));
 }
 
 /** `open <path>` / `open -R <path>` shows a folder or file in Finder and writes nothing. */

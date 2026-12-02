@@ -35,6 +35,10 @@ describe('commandSafety · start-at-sign-in locations', () => {
     'cp ~/.zshrc ~/.zshrc.bak',
     "sed -n '1,5p' ~/.zshrc",
     "sed 's/foo/bar/' ~/.zshrc",
+    'cp ~/.zshrc ~/backup/',
+    'cp ~/.zshrc /tmp/',
+    'cp ~/Library/LaunchAgents/x.plist ~/Desktop/',
+    'cp -R ~/Library/LaunchAgents ~/Desktop/agents-backup',
   ])('leaves reading alone: %s', (command) => {
     expect(analyzeCommand(command).level).toBe('safe');
   });
@@ -58,6 +62,11 @@ describe('commandSafety · start-at-sign-in locations', () => {
     'plutil -convert xml1 ~/Library/LaunchAgents/x.plist',
     'plutil -replace ProgramArguments -json \'["/tmp/x"]\' ~/Library/LaunchAgents/x.plist',
     'rm ~/Library/LaunchAgents/x.plist && launchctl load y.plist',
+    'cp ~/Library/LaunchAgents/a.plist ~/Library/LaunchAgents/b.plist',
+    'cp ~/Library/LaunchAgents/a.plist /Library/LaunchDaemons',
+    'cp -t ~/Library/LaunchAgents/ x.plist',
+    'cp ~/Library/LaunchAgents/a.plist ~/Desktop/ > ~/Library/LaunchAgents/b.plist',
+    'cd ~/Library/LaunchAgents && cp ~/Desktop/x.plist .',
   ])('still blocks a write hidden among reads: %s', (command) => {
     expect(analyzeCommand(command).level).toBe('block');
   });
@@ -101,6 +110,7 @@ describe('commandSafety · start-at-sign-in locations', () => {
     'cd /tmp && cp evil ~/.zshrc',
     'cp dotfiles/.zshrc ~/',
     'cp dotfiles/.zshrc ~',
+    'cp dotfiles/config.fish ~/.config/fish/',
     'cat evil | sudo tee -a ~/.zprofile',
   ])('blocks a login script changed in place or copied over: %s', (command) => {
     expect(analyzeCommand(command).level).toBe('block');

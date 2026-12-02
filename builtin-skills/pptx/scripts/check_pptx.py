@@ -209,7 +209,9 @@ def check(path):
             if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
                 try:
                     size = shape.image.size
-                except Exception:    # python-pptx and Pillow raise assorted errors for a picture that is linked, missing or damaged
+                # KeyError: the picture file is not in the package. ValueError: the picture is linked, not embedded.
+                # OSError: Pillow cannot read the file (UnidentifiedImageError is an OSError).
+                except (KeyError, ValueError, OSError):
                     size = None
                     add("错误", where, f"图片「{name}」的文件缺失或损坏,放映时会显示红叉。")
                 if size:

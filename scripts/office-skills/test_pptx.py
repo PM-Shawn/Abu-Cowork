@@ -166,6 +166,71 @@ class PptxEdge(Tmp):
         self.assertIn("9 磅", out)
         self.assertIn("没有指定中文字体", out)
 
+    def picture_deck(self):
+        from pptx.util import Inches
+        from PIL import Image
+        img = self.p("i.png")
+        Image.new("RGB", (40, 40), (255, 0, 0)).save(img)
+        prs = self.deck()
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        picture = slide.shapes.add_picture(img, Inches(1), Inches(1), Inches(2), Inches(2))
+        return prs, picture
+
+    def test_a_linked_picture_and_a_damaged_picture_are_reported(self):
+        # linked, not embedded: python-pptx raises ValueError
+        prs, picture = self.picture_deck()
+        blip = picture._element.blipFill.blip
+        del blip.attrib["{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"]
+        code, out = run("pptx", "check_pptx.py", self.save(prs))
+        self.assertEqual(code, 0, out)
+        self.assertIn("文件缺失或损坏", out)
+        # the file is there and is no picture: Pillow raises UnidentifiedImageError, an OSError
+        prs, _ = self.picture_deck()
+        path = self.save(prs)
+        damaged = self.p("damaged.pptx")
+        with zipfile.ZipFile(path) as zin, zipfile.ZipFile(damaged, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                zout.writestr(item, b"not a picture" if item.filename.startswith("ppt/media/") else zin.read(item.filename))
+        code, out = run("pptx", "check_pptx.py", damaged)
+        self.assertEqual(code, 0, out)
+        self.assertIn("文件缺失或损坏", out)
+        # an intact picture is not reported
+        prs, _ = self.picture_deck()
+        code, out = run("pptx", "check_pptx.py", self.save(prs))
+        self.assertNotIn("文件缺失或损坏", out)
+
+    def check_module(self):
+        sys.path.insert(0, os.path.join(ROOT, "pptx", "scripts"))
+        self.addCleanup(sys.path.remove, sys.path[0])
+        sys.dont_write_bytecode = True
+        import check_pptx
+        return check_pptx
+
+    def test_a_font_size_that_is_not_a_number_falls_back_to_the_default_size(self):
+        from pptx.oxml.ns import qn
+        check_pptx = self.check_module()
+        prs = self.deck()
+        slide = prs.slides.add_slide(prs.slide_layouts[0])
+        title = slide.shapes.title
+        master = slide.slide_layout.slide_master._element
+        size = master.find(f".//{qn('p:txStyles')}/{qn('p:titleStyle')}/{qn('a:lvl1pPr')}/{qn('a:defRPr')}")
+        self.assertIsNotNone(size)
+        self.assertNotEqual(check_pptx.inherited_size(title, slide), 18.0)     # the master's own title size
+        size.set("sz", "large")
+        for layout_size in slide.slide_layout._element.iter(qn("a:defRPr")):
+            layout_size.attrib.pop("sz", None)
+        self.assertEqual(check_pptx.inherited_size(title, slide), 18.0)
+
+    def test_a_master_without_a_theme_part_has_no_theme_font(self):
+        from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+        check_pptx = self.check_module()
+        prs = self.deck()
+        self.assertEqual(check_pptx.theme_ea_font(prs), "宋体")      # the default template's theme
+        rels = prs.slide_masters[0].part.rels
+        for rel_id in [rel_id for rel_id, rel in rels.items() if rel.reltype == RT.THEME]:
+            rels.pop(rel_id)
+        self.assertIsNone(check_pptx.theme_ea_font(prs))
+
     def test_groups_charts_tables_notes_and_empty_slides_do_not_crash(self):
         from pptx.chart.data import CategoryChartData
         from pptx.enum.chart import XL_CHART_TYPE

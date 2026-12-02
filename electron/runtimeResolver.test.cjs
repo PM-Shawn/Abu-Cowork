@@ -430,7 +430,8 @@ test('the bundled Python draws Chinese text with an installed font, from a confi
   const configured = matplotlibRc(process.platform).match(/^font\.sans-serif: (.*)$/m)[1].split(', ');
   const { configDir, runs } = drawChineseChart(realPython, process.platform);
   for (const run of runs) {
-    assert.equal(run.report.configdir, configDir);
+    // macOS reports the real path of a temp folder (/private/var/...) while os.tmpdir() gives /var/...
+    assert.equal(fs.realpathSync(run.report.configdir), fs.realpathSync(configDir));
     assert.deepEqual(run.report.families, configured);
     assert.equal(run.report.unicode_minus, false);
     assertEveryCharacterHasAFont(run.report);

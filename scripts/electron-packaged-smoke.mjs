@@ -72,6 +72,19 @@ const SIGNATURE_VARIANT_RESOURCE_ROOTS = [
   'speech-runtime',
   path.join('app.asar.unpacked', 'node_modules', 'node-pty'),
 ];
+const SHARP_SIGNATURE_VARIANT_CPU_TYPES = new Map(
+  [['arm64', 0x0100000c], ['x64', 0x01000007]].flatMap(([arch, cpuType]) => {
+    const scope = path.join('app.asar.unpacked', 'node_modules', '@img');
+    const sharpPackage = `sharp-darwin-${arch}`;
+    // Sharp and its libvips dependency ship these two native binaries with
+    // the versions pinned in package-lock.json. The outer signing pass can
+    // re-sign them after the E2E copy is made.
+    return [
+      [path.join(scope, sharpPackage, 'lib', `${sharpPackage}-0.35.5.node`), cpuType],
+      [path.join(scope, `sharp-libvips-darwin-${arch}`, 'lib', 'libvips-cpp.8.18.7.dylib'), cpuType],
+    ];
+  }),
+);
 
 function createNativeHelperClient(binary) {
   const child = spawn(binary, [], { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -522,9 +535,15 @@ function readMachOSemantics(filePath) {
   return slices;
 }
 
-function signatureVariantFilesMatch(leftPath, rightPath) {
-  const leftSlices = readMachOSemantics(leftPath);
-  const rightSlices = readMachOSemantics(rightPath);
+function readSignatureVariantSlices(filePath, expectedCpuType) {
+  if (expectedCpuType === undefined) return readMachOSemantics(filePath);
+  const thin = readThinMachOSemantics(fs.readFileSync(filePath), filePath);
+  return thin?.architecture.startsWith(`${expectedCpuType}:`) ? [thin] : null;
+}
+
+function signatureVariantFilesMatch(leftPath, rightPath, expectedCpuType) {
+  const leftSlices = readSignatureVariantSlices(leftPath, expectedCpuType);
+  const rightSlices = readSignatureVariantSlices(rightPath, expectedCpuType);
   if (!leftSlices || !rightSlices || leftSlices.length !== rightSlices.length) return false;
 
   return leftSlices.every((left, index) => {
@@ -556,63 +575,60 @@ function isSignatureVariantResource(relativePath) {
   ));
 }
 
-function directoryTreesMatch(leftRoot, rightRoot) {
+/** Return the first difference between the release resources and their E2E copy. */
+export function findPackagedResourceDifference(leftRoot, rightRoot) {
+  const entriesByName = (directory) => new Map(
+    fs.readdirSync(directory, { withFileTypes: true }).map((entry) => [entry.name, entry]),
+  );
   const visit = (leftDirectory, rightDirectory, relativeDirectory) => {
-    const leftEntries = fs.readdirSync(leftDirectory, { withFileTypes: true })
-      .sort((left, right) => left.name.localeCompare(right.name, 'en'));
-    const rightEntries = fs.readdirSync(rightDirectory, { withFileTypes: true })
-      .sort((left, right) => left.name.localeCompare(right.name, 'en'));
-    if (
-      leftEntries.length !== rightEntries.length ||
-      leftEntries.some((entry, index) => entry.name !== rightEntries[index].name)
-    ) {
-      return false;
-    }
+    const leftEntries = entriesByName(leftDirectory);
+    const rightEntries = entriesByName(rightDirectory);
+    const names = [...new Set([...leftEntries.keys(), ...rightEntries.keys()])].sort();
+    for (const name of names) {
+      const leftEntry = leftEntries.get(name);
+      const rightEntry = rightEntries.get(name);
+      const relativePath = path.join(relativeDirectory, name);
+      if (!leftEntry) return { path: relativePath, reason: 'missing from release resources' };
+      if (!rightEntry) return { path: relativePath, reason: 'missing from E2E resources' };
 
-    for (let index = 0; index < leftEntries.length; index += 1) {
-      const leftEntry = leftEntries[index];
-      const rightEntry = rightEntries[index];
-      const leftPath = path.join(leftDirectory, leftEntry.name);
-      const rightPath = path.join(rightDirectory, rightEntry.name);
-      const relativePath = path.join(relativeDirectory, leftEntry.name);
+      const leftPath = path.join(leftDirectory, name);
+      const rightPath = path.join(rightDirectory, name);
       const leftStat = fs.lstatSync(leftPath);
       const rightStat = fs.lstatSync(rightPath);
+      const modesMatch = (leftStat.mode & 0o777) === (rightStat.mode & 0o777);
 
       if (leftEntry.isDirectory() && rightEntry.isDirectory()) {
-        if (
-          (leftStat.mode & 0o777) !== (rightStat.mode & 0o777) ||
-          !visit(leftPath, rightPath, relativePath)
-        ) {
-          return false;
-        }
+        if (!modesMatch) return { path: relativePath, reason: 'directory mode differs' };
+        const difference = visit(leftPath, rightPath, relativePath);
+        if (difference) return difference;
       } else if (leftEntry.isSymbolicLink() && rightEntry.isSymbolicLink()) {
         // Symlink mode bits are not portable or operationally meaningful; the
         // target entry's mode is compared separately.
-        if (fs.readlinkSync(leftPath) !== fs.readlinkSync(rightPath)) return false;
+        if (fs.readlinkSync(leftPath) !== fs.readlinkSync(rightPath)) {
+          return { path: relativePath, reason: 'symlink target differs' };
+        }
       } else if (leftEntry.isFile() && rightEntry.isFile()) {
-        if ((leftStat.mode & 0o777) !== (rightStat.mode & 0o777)) return false;
+        if (!modesMatch) return { path: relativePath, reason: 'file mode differs' };
         if (leftStat.size === rightStat.size && hashFile(leftPath) === hashFile(rightPath)) {
           continue;
         }
-        if (
-          process.platform !== 'darwin' ||
-          !isSignatureVariantResource(relativePath) ||
-          !signatureVariantFilesMatch(leftPath, rightPath)
-        ) {
-          return false;
+        const expectedCpuType = SHARP_SIGNATURE_VARIANT_CPU_TYPES.get(relativePath);
+        if (process.platform !== 'darwin' || (
+          expectedCpuType === undefined && !isSignatureVariantResource(relativePath)
+        )) {
+          return { path: relativePath, reason: 'file SHA-256 differs' };
+        }
+        if (!signatureVariantFilesMatch(leftPath, rightPath, expectedCpuType)) {
+          return { path: relativePath, reason: 'Mach-O differs beyond the allowed signature change' };
         }
       } else {
-        return false;
+        return { path: relativePath, reason: 'entry type differs or is unsupported' };
       }
     }
-    return true;
+    return null;
   };
 
   return visit(leftRoot, rightRoot, '');
-}
-
-function e2eCloneMatchesRelease(releasePackage, e2ePackage) {
-  return directoryTreesMatch(releasePackage.resources, e2ePackage.resources);
 }
 
 function findUniversalMachO(root) {
@@ -1950,6 +1966,35 @@ function verifyPackagedBranchHost(found, runtimeTrap) {
   if (result.status !== 0) throw new Error(`Packaged conversation branch Host failed to load: ${result.stderr}`);
 }
 
+function verifyPackagedSharp(found, runtimeTrap, directory) {
+  const probe = `
+    const assert = require('node:assert/strict');
+    const path = require('node:path');
+    const { createRequire } = require('node:module');
+    const archive = process.argv[1];
+    const filename = process.argv[2];
+    const hostRequire = createRequire(path.join(archive, 'electron', 'imageEditHost.cjs'));
+    const resolved = hostRequire.resolve('sharp');
+    assert.ok(resolved.startsWith(archive + path.sep), 'Sharp must resolve from the packaged archive');
+    const sharp = hostRequire('sharp');
+    (async () => {
+      await sharp({ create: { width: 32, height: 24, channels: 3, background: '#123456' } }).png().toFile(filename);
+      const { data, info } = await sharp(filename).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+      assert.equal(info.width, 32);
+      assert.equal(info.height, 24);
+      assert.deepEqual([...data.subarray(0, 3)], [18, 52, 86]);
+      console.log(JSON.stringify({ resolved, width: info.width, height: info.height, libvips: sharp.versions.vips }));
+    })();
+  `;
+  const result = spawnSync(found.bin, ['-e', probe, path.resolve(found.resources, 'app.asar'), path.join(directory, 'sharp.png')], {
+    env: { ...cleanPackagedEnvironment(runtimeTrap), ELECTRON_RUN_AS_NODE: '1' },
+    encoding: 'utf8', timeout: 30_000,
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`Packaged Sharp read/write failed: ${result.stderr}`);
+  console.log(`[packaged-smoke] Sharp read/write: ${result.stdout.trim()}`);
+}
+
 function launchPackagedApp(found, userDataDir, appDataDir, runtimeTrap, expectMigration = false) {
   fs.mkdirSync(userDataDir, { recursive: true });
   fs.mkdirSync(appDataDir, { recursive: true });
@@ -2031,10 +2076,12 @@ async function main() {
   checks.packagedNodeInjectionFusesDisabled =
     releaseFuseWire[FuseV1Options.EnableNodeOptionsEnvironmentVariable] === FUSE_DISABLED &&
     releaseFuseWire[FuseV1Options.EnableNodeCliInspectArguments] === FUSE_DISABLED;
-  checks.packagedE2ECloneMatchesRelease =
+  checks.packagedE2ENodeInjectionFusesEnabled =
     e2eFuseWire[FuseV1Options.EnableNodeOptionsEnvironmentVariable] === FUSE_ENABLED &&
-    e2eFuseWire[FuseV1Options.EnableNodeCliInspectArguments] === FUSE_ENABLED &&
-    e2eCloneMatchesRelease(releasePackage, found);
+    e2eFuseWire[FuseV1Options.EnableNodeCliInspectArguments] === FUSE_ENABLED;
+  const resourceDifference = findPackagedResourceDifference(releasePackage.resources, found.resources);
+  checks.packagedE2ECloneMatchesRelease = resourceDifference === null;
+  if (resourceDifference) errors.packagedE2ECloneMatchesRelease = resourceDifference;
   const runtimeTrap = createHostRuntimeTrap(testRoot);
   const previewFixtureDir = path.join(testRoot, 'preview');
   const userDataDir = path.join(testRoot, 'user-data');
@@ -2172,6 +2219,8 @@ async function main() {
   let appProcess;
   try {
     verifyPackagedBranchHost(found, runtimeTrap);
+    verifyPackagedSharp(found, runtimeTrap, runtimeArtifactsDir);
+    checks.packagedSharpReadWrite = true;
     checks.packagedBranchHostLoads = true;
     app = await launchPackagedApp(
       found,
@@ -3597,7 +3646,9 @@ print(json.dumps({"executable": sys.executable, "files": [str(p) for p in [docx_
   process.exit(passed ? 0 : 1);
 }
 
-main().catch((err) => {
-  console.error('[packaged-smoke] fatal', err);
-  process.exit(1);
-});
+if (import.meta.main) {
+  main().catch((err) => {
+    console.error('[packaged-smoke] fatal', err);
+    process.exit(1);
+  });
+}

@@ -9,9 +9,11 @@
  * need that isolation.
  */
 import { describe, it, expect, expectTypeOf, vi, beforeAll, beforeEach } from 'vitest';
-import type { SubagentDefinition } from '../../types';
+import type { SubagentDefinition, ToolExecutionContext } from '../../types';
 import type { SubagentLoopOptions } from './subagentLoop';
 import type { SubagentRunParams } from './subagentRunner';
+import { buildTriggerRunPermissionCeiling, isRunPermissionCeiling } from '../permissions/runPermissionCeiling';
+import { mayOpenPastConversations } from '../permissions/imSenderTrust';
 
 // ── Mocked dependencies (thin forwarding factories over stable outer
 // vi.fn() proxies — survives vi.resetModules() per-test re-import, same
@@ -1114,6 +1116,40 @@ describe('subagentRunner', () => {
       } as never, 'scope-im', '/srv/im-workspace');
 
       expect(inherited.imContext?.senderInAllowlist).toBe(expected);
+    });
+
+    // The run of a trigger whose source is an IM channel has no IM context; the
+    // mark that keeps recall closed is on its ceiling, and a delegated run must
+    // keep it, in process and on the wire to the sidecar.
+    it('a delegated run of a trigger with an IM source keeps the IM mark of its ceiling', async () => {
+      getSidecarStatus.mockReturnValue('running');
+      sidecarRequestMock.mockResolvedValue({
+        text: 'sidecar result',
+        toolCallCount: 0,
+        turnCount: 1,
+        tokenUsage: { input: 1, output: 1 },
+        duration: 1,
+      });
+      const { getSubagentRunInheritance, runSubagent } = await importFresh();
+
+      const inherited = getSubagentRunInheritance({
+        loopId: 'loop-trigger-parent',
+        conversationId: 'conv-trigger-parent',
+        triggerId: 'trigger-im',
+        runPermissionCeiling: buildTriggerRunPermissionCeiling({ prompt: 'x', capability: 'read_tools' }, 'im'),
+      } as never, 'scope-trigger', '/srv/trigger-workspace');
+
+      expect(inherited.imContext).toBeUndefined();
+      expect(inherited.runPermissionCeiling?.eventSource).toBe('im');
+      expect(mayOpenPastConversations({ runPermissionCeiling: inherited.runPermissionCeiling } as ToolExecutionContext)).toBe(false);
+
+      await runSubagent({ agent, task: 'bounded work', runPermissionCeiling: inherited.runPermissionCeiling });
+
+      const sent = (sidecarRequestMock.mock.calls[0][1] as { runPermissionCeiling?: unknown }).runPermissionCeiling;
+      const wire: unknown = JSON.parse(JSON.stringify(sent));
+      expect(isRunPermissionCeiling(wire)).toBe(true);
+      expect(wire).toMatchObject({ source: 'trigger', eventSource: 'im' });
+      expect(mayOpenPastConversations({ runPermissionCeiling: wire } as ToolExecutionContext)).toBe(false);
     });
 
     it('uses the parent run settings snapshot for both subagent credentials and sidecar model selection', async () => {

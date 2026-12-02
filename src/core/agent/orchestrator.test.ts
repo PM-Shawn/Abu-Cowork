@@ -484,7 +484,7 @@ describe('buildSystemPromptSections - app context', () => {
   it('leaves out an added app\'s context while the Apps experiment is off, never an organization app\'s', async () => {
     const { useChatStore } = await import('@/stores/chatStore');
     const settings = useSettingsStore.getState();
-    vi.mocked(useSettingsStore.getState).mockReturnValue({ ...settings, labs: {} } as never);
+    vi.mocked(useSettingsStore.getState).mockReturnValue({ ...settings, labs: { apps: false } } as never);
     const conversation = (id: string, origin: 'market' | 'enterprise') => ({
       id, title: id, messages: [], createdAt: 0, updatedAt: 0, status: 'idle' as const, appBinding: { ...binding, origin },
     });

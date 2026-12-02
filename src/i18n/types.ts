@@ -5405,7 +5405,7 @@ export interface TranslationDict {
       /** Update failed. {error} */
       updateFailed: string;
     };
-    // read_file's reading of PDFs and views of pictures
+    // read_file's document reading (core/tools/fileRead)
     fileRead: {
       /** The PDF needs a password to open. */
       pdfPasswordProtected: string;

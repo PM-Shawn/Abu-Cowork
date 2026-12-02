@@ -1,5 +1,6 @@
 param(
-  [string]$OutputDirectory = "release-electron"
+  [string]$OutputDirectory = "release-electron",
+  [switch]$HostedCandidateInteraction
 )
 
 $ErrorActionPreference = "Stop"
@@ -7,14 +8,36 @@ $ErrorActionPreference = "Stop"
 if ($env:CI -ne "true") {
   throw "This installer smoke mutates the current user's installed applications and is CI-only."
 }
+if ($HostedCandidateInteraction -and (
+    $env:GITHUB_ACTIONS -cne "true" -or $env:RUNNER_ENVIRONMENT -cne "github-hosted" -or $env:RUNNER_OS -cne "Windows"
+)) {
+  throw "Installed smoke requires a GitHub-hosted Windows runner."
+}
 
 $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $outputRoot = Join-Path $repositoryRoot $OutputDirectory
-$installer = Get-ChildItem -Path $outputRoot -Filter "Abu-*-windows-x64-setup.exe" -File |
-  Sort-Object LastWriteTimeUtc -Descending |
-  Select-Object -First 1
-if (-not $installer) {
-  throw "Windows x64 NSIS installer not found under $outputRoot"
+if ($HostedCandidateInteraction) {
+  $candidateVersion = $env:ABU_ELECTRON_VERSION
+  if ($candidateVersion -cnotmatch '^\d+\.\d+\.\d+([+-][0-9A-Za-z.-]+)?$') {
+    throw "The resolved candidate version is missing or invalid."
+  }
+  if ([IO.Path]::GetFullPath($outputRoot) -ne (Join-Path $repositoryRoot 'release-electron')) {
+    throw "Candidate interaction requires the candidate output directory."
+  }
+  $installer = Get-Item -LiteralPath (Join-Path $outputRoot "Abu-$candidateVersion-windows-x64-setup.exe")
+} else {
+  $installer = Get-ChildItem -Path $outputRoot -Filter "Abu-*-windows-x64-setup.exe" -File |
+    Sort-Object LastWriteTimeUtc -Descending |
+    Select-Object -First 1
+  if (-not $installer) {
+    throw "Windows x64 NSIS installer not found under $outputRoot"
+  }
+}
+$appGuid = '1745b824-591d-57ff-905f-ead8016076b3'
+$candidateInstallKey = "HKCU:\Software\$appGuid"
+$candidateUninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$appGuid"
+if ((Test-Path -LiteralPath $candidateInstallKey) -or (Test-Path -LiteralPath $candidateUninstallKey)) {
+  throw "The runner already has an Electron Abu registration."
 }
 
 $signature = Get-AuthenticodeSignature -FilePath $installer.FullName
@@ -23,6 +46,10 @@ if ($signature.Status -ne [System.Management.Automation.SignatureStatus]::NotSig
 }
 
 $programsRoot = [System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "Programs"))
+$candidateInstallRoot = Join-Path $programsRoot 'Abu'
+if (Test-Path -LiteralPath $candidateInstallRoot) {
+  throw "The candidate installation directory already exists: $candidateInstallRoot"
+}
 $beforePids = @(Get-Process -Name "Abu" -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
 $installerProcess = $null
 $installedExe = $null
@@ -30,42 +57,88 @@ $installedProcess = $null
 $installedProcesses = @()
 $uninstaller = $null
 $updaterRelaunchVerified = $false
-$upgradeFixtureName = "ci-electron-transition-$PID"
+$upgradeFixtureName = "ci-electron-transition-$([Guid]::NewGuid().ToString('N'))"
 $tauriFixture = Join-Path $env:APPDATA "com.abu.app\conversations\$upgradeFixtureName"
 $electronFixture = Join-Path $env:APPDATA "com.abu.app.electron\conversations\$upgradeFixtureName"
 $migrationBackupRoot = Join-Path $env:APPDATA "com.abu.app.electron-backups"
-$migrationDiagnostics = Join-Path $env:RUNNER_TEMP `
+$mediaEvidence = Join-Path $repositoryRoot '.agent/windows-branch-acceptance'
+$migrationDiagnostics = Join-Path $mediaEvidence `
   "abu-electron-migration-$upgradeFixtureName.json"
 $expectMigration = $env:ABU_EXPECT_TAURI_MIGRATION -eq "true"
 $tauriInstallRoot = Join-Path $env:LOCALAPPDATA "Abu"
 $tauriRollbackMarker = Join-Path $tauriInstallRoot "$upgradeFixtureName.rollback"
 $tauriLegacyExe = Join-Path $tauriInstallRoot "abu.exe"
 $tauriLegacyUninstaller = Join-Path $tauriInstallRoot "uninstall.exe"
-$tauriLegacyUninstallKey = `
-  "Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\Abu"
+$legacyUninstallRoot = 'Software\Microsoft\Windows\CurrentVersion\Uninstall'
+$tauriLegacyUninstallKey = "Registry::HKEY_CURRENT_USER\$legacyUninstallRoot\Abu"
 $tauriTransitionHiddenMarker = "AbuElectronTransitionHidden"
 $createdLegacyUninstallFixture = $false
+$createdTauriInstallRoot = $false
+$createdTauriFixture = $false
+$createdElectronFixture = $false
+$createdLegacyFiles = [Collections.Generic.List[string]]::new()
+$startedFixtureMigration = $false
 $primaryFailure = $null
 $cleanupFailure = $null
 
+if ($expectMigration) {
+  foreach ($path in @(
+    $tauriLegacyUninstallKey, $tauriLegacyExe, $tauriLegacyUninstaller, $tauriRollbackMarker,
+    $tauriFixture, $electronFixture, $migrationDiagnostics
+  )) {
+    if (Test-Path -LiteralPath $path) { throw "The migration fixture path is already occupied: $path" }
+  }
+  if (Test-Path -LiteralPath $tauriInstallRoot) {
+    $legacyDirectory = Get-Item -LiteralPath $tauriInstallRoot -Force
+    if (-not $legacyDirectory.PSIsContainer -or
+        ($legacyDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        (Get-ChildItem -LiteralPath $tauriInstallRoot -Force | Select-Object -First 1)) {
+      throw "The existing Tauri directory cannot be used for migration fixtures."
+    }
+  }
+}
+
+function Get-InstalledAbuProcesses([string]$path) {
+  Get-Process -Name 'Abu' -ErrorAction SilentlyContinue | Where-Object {
+    try {
+      $beforePids -notcontains $_.Id -and $_.Path -and
+        [IO.Path]::GetFullPath($_.Path).Equals($path, [StringComparison]::OrdinalIgnoreCase)
+    } catch {
+      # A process can exit before its path is read.
+      $false
+    }
+  }
+}
+
 try {
   if ($expectMigration) {
-    if (Test-Path $tauriLegacyUninstallKey) {
-      throw "CI runner already has a legacy Abu uninstall entry; refusing to overwrite it"
-    }
-    New-Item -ItemType Directory -Path $tauriFixture -Force | Out-Null
+    # Open or create the shared parent without changing any existing entries.
+    $legacyUninstallParent = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($legacyUninstallRoot)
+    if ($null -eq $legacyUninstallParent) { throw 'Cannot prepare the current-user uninstall registry parent.' }
+    $legacyUninstallParent.Dispose()
+    New-Item -ItemType Directory -Path (Split-Path $tauriFixture -Parent) -Force | Out-Null
+    New-Item -ItemType Directory -Path $tauriFixture | Out-Null
+    $createdTauriFixture = $true
     Set-Content -Path (Join-Path $tauriFixture "messages.jsonl") `
       -Value '{"role":"user","content":"upgrade-fixture"}' -NoNewline
-    New-Item -ItemType Directory -Path $electronFixture -Force | Out-Null
+    New-Item -ItemType Directory -Path (Split-Path $electronFixture -Parent) -Force | Out-Null
+    New-Item -ItemType Directory -Path $electronFixture | Out-Null
+    $createdElectronFixture = $true
     Set-Content -Path (Join-Path $electronFixture "messages.jsonl") `
       -Value '{"role":"user","content":"preexisting-electron-fixture"}' -NoNewline
     Set-Content -Path (Join-Path $electronFixture "electron-only.txt") `
       -Value "electron-only" -NoNewline
-    New-Item -ItemType Directory -Path $tauriInstallRoot -Force | Out-Null
-    Set-Content -Path $tauriRollbackMarker -Value "tauri-rollback" -NoNewline
-    Set-Content -Path $tauriLegacyExe -Value "ci-tauri-exe-fixture" -NoNewline
-    Set-Content -Path $tauriLegacyUninstaller -Value "ci-tauri-uninstaller-fixture" -NoNewline
-    New-Item -Path $tauriLegacyUninstallKey -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $tauriInstallRoot)) {
+      New-Item -ItemType Directory -Path $tauriInstallRoot | Out-Null
+      $createdTauriInstallRoot = $true
+    }
+    New-Item -ItemType File -Path $tauriRollbackMarker -Value 'tauri-rollback' | Out-Null
+    $createdLegacyFiles.Add($tauriRollbackMarker)
+    New-Item -ItemType File -Path $tauriLegacyExe -Value 'ci-tauri-exe-fixture' | Out-Null
+    $createdLegacyFiles.Add($tauriLegacyExe)
+    New-Item -ItemType File -Path $tauriLegacyUninstaller -Value 'ci-tauri-uninstaller-fixture' | Out-Null
+    $createdLegacyFiles.Add($tauriLegacyUninstaller)
+    New-Item -Path $tauriLegacyUninstallKey | Out-Null
     $createdLegacyUninstallFixture = $true
     New-ItemProperty -Path $tauriLegacyUninstallKey -Name "DisplayName" `
       -Value "Abu" -PropertyType String | Out-Null
@@ -80,7 +153,9 @@ try {
     # exact code path without weakening normal packaged launches.
     $env:ABU_PACKAGED_E2E = "1"
     $env:ABU_E2E_AUTO_CONFIRM_TRANSITION = "1"
+    New-Item -ItemType Directory -Path $mediaEvidence -Force | Out-Null
     $env:ABU_E2E_MIGRATION_DIAGNOSTICS_PATH = $migrationDiagnostics
+    $startedFixtureMigration = $true
   }
 
   $installerArguments = if ($expectMigration) {
@@ -99,17 +174,46 @@ try {
     throw "NSIS installer exited with $($installerProcess.ExitCode)"
   }
 
-  $installedExe = Get-ChildItem -Path $programsRoot -Filter "Abu.exe" -File -Recurse |
-    Where-Object { $_.FullName -notlike "*\release-electron\*" } |
-    Sort-Object LastWriteTimeUtc -Descending |
-    Select-Object -First 1
-  if (-not $installedExe) {
-    throw "Installed Abu.exe was not found under the current user's Programs directory"
+  $registeredLocation = Get-ItemPropertyValue -LiteralPath $candidateInstallKey -Name InstallLocation
+  if ($registeredLocation -ne $candidateInstallRoot) {
+    throw "The registered installation location does not match the new candidate directory: $registeredLocation"
   }
-  $installedPath = [System.IO.Path]::GetFullPath($installedExe.FullName)
-  if (-not $installedPath.StartsWith($programsRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
-    throw "Installer escaped the current-user Programs directory: $installedPath"
+  $installedExe = Get-Item -LiteralPath (Join-Path $candidateInstallRoot 'Abu.exe')
+  if ($installedExe.PSIsContainer) { throw 'The candidate executable path is a directory.' }
+  $installedPath = $installedExe.FullName
+  $installedResources = Join-Path (Split-Path $installedPath) 'resources'
+  $packagedResources = Join-Path $outputRoot 'win-unpacked/resources'
+  $packagedUnpacked = Join-Path $packagedResources 'app.asar.unpacked'
+  $installedUnpacked = Join-Path $installedResources 'app.asar.unpacked'
+  foreach ($module in @('sharp', '@img')) {
+    if (-not (Test-Path (Join-Path $installedUnpacked "node_modules/$module"))) {
+      throw "Installed media module is missing: $module"
+    }
   }
+  $packagedFiles = @('app.asar') + @(
+    Get-ChildItem $packagedUnpacked -Recurse -File |
+      ForEach-Object { [System.IO.Path]::GetRelativePath($packagedResources, $_.FullName) }
+  )
+  $installedFiles = @('app.asar') + @(
+    Get-ChildItem $installedUnpacked -Recurse -File |
+      ForEach-Object { [System.IO.Path]::GetRelativePath($installedResources, $_.FullName) }
+  )
+  if (Compare-Object ($packagedFiles | Sort-Object) ($installedFiles | Sort-Object)) {
+    throw 'Installed archive and unpacked module inventory differs from the packaged build'
+  }
+  $mediaPackageProof = @(
+    foreach ($relative in $packagedFiles) {
+      $expectedHash = (Get-FileHash (Join-Path $packagedResources $relative) -Algorithm SHA256).Hash
+      $installedHash = (Get-FileHash (Join-Path $installedResources $relative) -Algorithm SHA256).Hash
+      if ($installedHash -ne $expectedHash) {
+        throw "Installed archive or unpacked module content differs: $relative"
+      }
+      [PSCustomObject]@{ path = $relative; sha256 = $installedHash }
+    }
+  )
+  New-Item -ItemType Directory -Force $mediaEvidence | Out-Null
+  $mediaPackageProof | ConvertTo-Json -Depth 4 |
+    Out-File (Join-Path $mediaEvidence 'installed-media-package.json') -Encoding utf8
   if ($expectMigration -and -not (Test-Path $tauriRollbackMarker)) {
     throw "Transition installer modified the old Tauri install; rollback marker is missing"
   }
@@ -134,24 +238,7 @@ try {
     $updaterLaunchDeadline = [DateTime]::UtcNow.AddSeconds(45)
     while ([DateTime]::UtcNow -lt $updaterLaunchDeadline) {
       Start-Sleep -Milliseconds 500
-      $installedProcesses = @(
-        Get-Process -Name "Abu" -ErrorAction SilentlyContinue |
-          Where-Object {
-            try {
-              $beforePids -notcontains $_.Id -and
-              $_.Path -and
-              [System.IO.Path]::GetFullPath($_.Path).Equals(
-                $installedPath,
-                [System.StringComparison]::OrdinalIgnoreCase
-              )
-            } catch {
-              # A process exiting mid-shutdown can expose an empty/unreadable
-              # Path; treat it as not-a-match instead of crashing the smoke
-              # (mirrors the try/catch already guarding the Un_* scan below).
-              $false
-            }
-          }
-      )
+      $installedProcesses = @(Get-InstalledAbuProcesses $installedPath)
       if ($installedProcesses | Where-Object { $_.MainWindowHandle -ne 0 }) {
         $updaterRelaunchVerified = $true
         break
@@ -168,27 +255,19 @@ try {
     $shutdownDeadline = [DateTime]::UtcNow.AddSeconds(15)
     do {
       Start-Sleep -Milliseconds 250
-      $installedProcesses = @(
-        Get-Process -Name "Abu" -ErrorAction SilentlyContinue |
-          Where-Object {
-            try {
-              $beforePids -notcontains $_.Id -and
-              $_.Path -and
-              [System.IO.Path]::GetFullPath($_.Path).Equals(
-                $installedPath,
-                [System.StringComparison]::OrdinalIgnoreCase
-              )
-            } catch {
-              # A process exiting mid-shutdown can expose an empty/unreadable
-              # Path; treat it as not-a-match instead of crashing the smoke
-              # (mirrors the try/catch already guarding the Un_* scan below).
-              $false
-            }
-          }
-      )
+      $installedProcesses = @(Get-InstalledAbuProcesses $installedPath)
     } while ($installedProcesses.Count -gt 0 -and [DateTime]::UtcNow -lt $shutdownDeadline)
     if ($installedProcesses.Count -gt 0) {
       throw "Updater-relaunched Electron app did not stop before migration smoke"
+    }
+  }
+  if ($HostedCandidateInteraction) {
+    $windowsPowerShell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    & $windowsPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass `
+      -File (Join-Path $PSScriptRoot 'electron-windows-installer-processes.ps1') `
+      -Installer $installer.FullName -CandidateInstalledExe $installedPath
+    if ($LASTEXITCODE -ne 0) {
+      throw "Candidate installer interaction failed with exit code $LASTEXITCODE"
     }
   }
   $installedProcess = Start-Process -FilePath $installedPath -PassThru
@@ -196,10 +275,7 @@ try {
   $windowReady = $false
   while ([DateTime]::UtcNow -lt $deadline) {
     Start-Sleep -Milliseconds 500
-    $installedProcesses = @(
-      Get-Process -Name "Abu" -ErrorAction SilentlyContinue |
-        Where-Object { $beforePids -notcontains $_.Id }
-    )
+    $installedProcesses = @(Get-InstalledAbuProcesses $installedPath)
     if ($installedProcesses | Where-Object { $_.MainWindowHandle -ne 0 }) {
       $windowReady = $true
       break
@@ -316,23 +392,7 @@ finally {
     $appShutdownDeadline = [DateTime]::UtcNow.AddSeconds(30)
     $remainingInstalledProcesses = @()
     do {
-      $remainingInstalledProcesses = @(
-        Get-Process -Name "Abu" -ErrorAction SilentlyContinue |
-          Where-Object {
-            try {
-              $_.Path -and
-              [System.IO.Path]::GetFullPath($_.Path).Equals(
-                $installedPath,
-                [System.StringComparison]::OrdinalIgnoreCase
-              )
-            } catch {
-              # A process exiting mid-shutdown can expose an empty/unreadable
-              # Path; treat it as not-a-match instead of crashing the smoke
-              # (mirrors the try/catch already guarding the Un_* scan below).
-              $false
-            }
-          }
-      )
+      $remainingInstalledProcesses = @(Get-InstalledAbuProcesses $installedPath)
       foreach ($process in $remainingInstalledProcesses) {
         Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
       }
@@ -465,25 +525,30 @@ finally {
       throw "Electron uninstall removed a preserved Tauri rollback executable"
     }
   }
-  Remove-Item $tauriFixture -Recurse -Force -ErrorAction SilentlyContinue
-  Remove-Item $electronFixture -Recurse -Force -ErrorAction SilentlyContinue
-  if ($expectMigration -and (Test-Path $migrationBackupRoot)) {
-    Get-ChildItem -Path $migrationBackupRoot -Directory -ErrorAction SilentlyContinue |
-      Where-Object {
-        Test-Path (Join-Path $_.FullName "conversations\$upgradeFixtureName")
-      } |
-      Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+  if ($createdTauriFixture) { Remove-Item -LiteralPath $tauriFixture -Recurse -Force }
+  if ($createdElectronFixture) { Remove-Item -LiteralPath $electronFixture -Recurse -Force }
+  if ($startedFixtureMigration -and (Test-Path -LiteralPath $migrationBackupRoot)) {
+    foreach ($backup in Get-ChildItem -LiteralPath $migrationBackupRoot -Directory) {
+      $backupFixture = Join-Path $backup.FullName "conversations\$upgradeFixtureName"
+      if (Test-Path -LiteralPath $backupFixture) { Remove-Item -LiteralPath $backupFixture -Recurse -Force }
+    }
   }
-  Remove-Item $tauriRollbackMarker -Force -ErrorAction SilentlyContinue
-  Remove-Item $tauriLegacyExe -Force -ErrorAction SilentlyContinue
-  Remove-Item $tauriLegacyUninstaller -Force -ErrorAction SilentlyContinue
+  foreach ($path in $createdLegacyFiles) {
+    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+  }
   if ($createdLegacyUninstallFixture) {
-    Remove-Item $tauriLegacyUninstallKey -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $tauriLegacyUninstallKey) {
+      Remove-Item -LiteralPath $tauriLegacyUninstallKey -Recurse -Force
+    }
   }
-  Remove-Item Env:ABU_E2E_AUTO_CONFIRM_TRANSITION -ErrorAction SilentlyContinue
-  Remove-Item Env:ABU_E2E_MIGRATION_DIAGNOSTICS_PATH -ErrorAction SilentlyContinue
-  Remove-Item Env:ABU_PACKAGED_E2E -ErrorAction SilentlyContinue
-  Remove-Item $migrationDiagnostics -Force -ErrorAction SilentlyContinue
+  if ($createdTauriInstallRoot -and -not (Get-ChildItem -LiteralPath $tauriInstallRoot -Force | Select-Object -First 1)) {
+    Remove-Item -LiteralPath $tauriInstallRoot
+  }
+  if ($startedFixtureMigration) {
+    Remove-Item Env:ABU_E2E_AUTO_CONFIRM_TRANSITION -ErrorAction SilentlyContinue
+    Remove-Item Env:ABU_E2E_MIGRATION_DIAGNOSTICS_PATH -ErrorAction SilentlyContinue
+    Remove-Item Env:ABU_PACKAGED_E2E -ErrorAction SilentlyContinue
+  }
   }
   catch {
     $cleanupFailure = $_

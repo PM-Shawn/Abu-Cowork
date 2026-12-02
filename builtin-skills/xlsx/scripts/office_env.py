@@ -112,7 +112,9 @@ def _names_in(path: str) -> list[tuple[str, int, int]]:
     for index, face in enumerate(faces):
         try:
             records = face["name"].names
-        except (TTLibError, struct.error, KeyError):    # the name table is damaged or cut short, or the font has none
+        # The name table is damaged or cut short (TTLibError or struct.error; AssertionError from the table
+        # loader of older fontTools, the pinned 4.63 included), or the font has none (KeyError).
+        except (TTLibError, struct.error, AssertionError, KeyError):
             continue
         style = ""
         for rec in records:

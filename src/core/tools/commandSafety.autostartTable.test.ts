@@ -17,9 +17,10 @@ import { setPlatformForTest } from '../../test/helpers';
  * - `block`: a statement, as parsed, writes into an autostart place, or
  *   registers something to start at sign-in;
  * - `ask`: the line takes an entry away, installs a scheduled task whose
- *   trigger is not a sign-in or a boot, or names an autostart place and has
- *   a write the analysis cannot read; at least `warn`, dev's level when that
- *   is higher;
+ *   trigger is not a sign-in or a boot, names an autostart place and has a
+ *   write the analysis cannot read, or writes files of names not given into a
+ *   folder that holds a place; at least `warn`, dev's level when that is
+ *   higher;
  * - `dev`: dev's verdict, unchanged (the rows marked "not read-only" differ in
  *   the read-only flag only, a correction of `readOnlyDetector.ts`; the rows
  *   marked "not covered" are places the rule does not list).
@@ -361,7 +362,7 @@ const ROWS: Row[] = [
   ["macos", "plutil -extract Label xml1 ~/Library/LaunchAgents/x.plist", "safe", "block", "block", "writes a launch folder: an in-place edit"],
   ["macos", "plutil -extract Label raw -o ~/Library/LaunchAgents/y.plist /tmp/x.plist", "safe", "block", "block", "writes a launch folder: an in-place edit"],
   ["macos", "plutil -extract Label raw -o - ~/Library/LaunchAgents/x.plist", "safe", "safe", "dev", "not a real autostart place"],
-  ["macos", "rm -rf ~/Library", "danger", "danger", "ask", "takes an entry away"],
+  ["macos", "rm -rf ~/Library", "danger", "danger", "dev", "removes a folder that holds places, which is no place: dev's verdict (re-check 4)"],
   ["macos", "mkdir -p ~/Library/LaunchAgents", "safe", "safe", "dev", "creates folders, writes no file"],
   ["macos", "touch ~/Library/LaunchAgents/x.plist", "safe", "block", "block", "writes a launch folder: a copy, move or link"],
   ["macos", "echo x > .zshrc", "safe", "warn", "ask", "a relative path: the folder it starts from may be home"],
@@ -1127,7 +1128,7 @@ const ROWS_3: Row[] = [
   ["macos", "git checkout -b feature/x origin/main", "safe", "warn", "ask", "names a place; a write the text does not give: a start point checks files out into the home folder", "/Users/alice"],
   ["macos", "unzip ~/Downloads/a.zip", "safe", "safe", "dev", "reads, or names no autostart place: unpacked into a project folder", "/Users/alice/proj"],
   ["macos", "tar xzf ~/Downloads/archive.tgz", "safe", "safe", "dev", "reads, or names no autostart place: unpacked into a project folder", "/Users/alice/proj"],
-  ["macos", "cd ~ && rm -rf Library", "danger", "danger", "ask", "names a place; a write the text does not give: removes a folder that holds places, relative to a known folder", "/Users/alice/proj"],
+  ["macos", "cd ~ && rm -rf Library", "danger", "danger", "dev", "removes a folder that holds places, which is no place: dev's verdict (re-check 4)", "/Users/alice/proj"],
   ["macos", "rm -rf build", "danger", "danger", "dev", "reads, or names no autostart place: removes a folder that holds no place", "/Users/alice"],
   ["macos", "ls /tmp/*.plist | xargs -J % cp % ~/Library/LaunchAgents/", "safe", "block", "block", "writes an autostart place: BSD xargs -J", "/Users/alice/proj"],
   ["macos", "ls /tmp/*.plist | xargs -J% cp % ~/Library/LaunchAgents/", "safe", "block", "block", "writes an autostart place: BSD xargs -J glued", "/Users/alice/proj"],

@@ -5568,6 +5568,8 @@ export interface TranslationDict {
       warnRemoveAutostart: string;
       /** A command names an autostart place and writes somewhere its text does not give, so it is asked about. */
       warnAutostartUnclear: string;
+      /** A command writes files its text does not name into a folder that holds autostart places (the home folder, `~/Library`), so it is asked about. */
+      warnWritesInAutostartHolder: string;
       /** A command installs or changes a scheduled task or a crontab whose trigger is not a sign-in or a boot, or cannot be read; asked about. */
       warnScheduledTask: string;
       // getDangerLevelLabel — danger level display labels

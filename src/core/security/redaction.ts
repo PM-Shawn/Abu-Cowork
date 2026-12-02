@@ -94,20 +94,29 @@ const DIVISOR_BEFORE = /[)\]）】%]/;
 /** A file name with an extension (`/a.png`), or a plain ASCII name (`/tmp`, `/etc`). */
 const FILE_NAME = /\.[A-Za-z0-9]{1,8}$/;
 const ASCII_NAME = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+/** A letter or digit outside ASCII right before a `/`: the slash sits inside running text. */
+const NON_ASCII_WORD_BEFORE = /^(?!\p{ASCII})[\p{L}\p{N}]$/u;
 
 /**
  * Whether a path that starts with `/`, `~/`, `./` or `../` names a place on this
  * machine, told by its shape and never by which folder it starts in (any
- * root, any case, any language): `~/x`, a path through a user's folder, a
- * path of two or more segments (`/a/b`), or a lone `/name` that is a file
- * name or a plain ASCII name (`/tmp`) and does not follow a closing bracket
- * or percent sign (inside `<…>` a lone name is a closing tag, as in `</div>`). A lone `/年` or `/个` is a divisor in prose, not a path.
+ * root, any case, any language): `~/x`; a path through a user's folder
+ * (`Users/<name>`, `home/<name>`, spelled so), whatever it starts with or
+ * follows; and, for a path that starts with `/` and does not follow a letter
+ * or digit outside ASCII, one of two or more segments (`/a/b`) or a lone
+ * `/name` that is a file name (an extension of 1-8 ASCII letters or digits) or
+ * a plain ASCII name (`/tmp`: starts with a letter or `_`, then letters,
+ * digits, `_`, `-`) and does not follow a closing bracket or percent sign
+ * (inside `<…>` a lone name is a closing tag, as in `</div>`). A lone `/年` or
+ * `/个` is a divisor in prose, and `客户资料/合同.pdf` is text, not a path.
  */
 function isLocalPosixPath(path: string, before = '', loneNameCounts = true): boolean {
   const segments = segmentsOf(path);
   if (segments[0] === '~') return segments.length > 1 && segments[1] !== '';
   if (segments.some((segment, i) => USER_FOLDERS.has(segment) && (segments[i + 1] ?? '') !== '')) return true;
-  if (segments[0] !== '') return false;
+  // `./x`, `../x`, and a `/` right after a word of another script (`客户资料/合同.pdf`,
+  // `已保存到/tmp/a.png`): text, unless it went through a user's folder above.
+  if (segments[0] !== '' || NON_ASCII_WORD_BEFORE.test(before)) return false;
   const names = segments.slice(1).filter(Boolean);
   if (names.length >= 2) return true;
   if (names.length === 0) return false;
@@ -167,10 +176,11 @@ function replacePaths(text: string, starts: RegExp, redact: (path: string, befor
 /**
  * POSIX paths: a `/` not inside a word, number or URL (a JSON-escaped `\/`
  * counts), `~/` not right after a letter (`元~/月` is a price), or `./` and
- * `../` (a relative path is redacted only when it goes through a user's folder).
- * Chinese text may run right up to a `/` path (`已保存到/Users/a.png`).
+ * `../` not right after an ASCII word or a dot (`file./x`). Chinese text may
+ * run right up to any of them (`已保存到/Users/a.png`, `已保存到./Users/a.png`);
+ * `isLocalPosixPath` then redacts only a path through a user's folder.
  */
-const POSIX_PATH_START = /(?<![A-Za-z0-9_\p{M}.~/<-])\/(?!\/)|(?<![\p{L}\p{N}\p{M}_.~/\\-])~(?=[\\/])|(?<![\p{L}\p{N}_.~/\\-])(?:\.\.?[\\/])+/gu;
+const POSIX_PATH_START = /(?<![A-Za-z0-9_\p{M}.~/<-])\/(?!\/)|(?<![\p{L}\p{N}\p{M}_.~/\\-])~(?=[\\/])|(?<![A-Za-z0-9_\p{M}.~/\\-])(?:\.\.?[\\/])+/gu;
 
 function redactLocalPaths(text: string): string {
   const windows = replacePaths(text, WINDOWS_PATH_START, () => true);
@@ -195,11 +205,14 @@ function redactUrl(url: string): string {
  * path may hold spaces (`</Users/a b.png>`) while HTML closing tags such as
  * `</div>` stay. A slash inside a word, a number or a URL (`https://host/Users/x`,
  * `元/年`, `and/or`, `2026/09/28`, `首页/Home`) starts no path.
- * Not redacted: a relative path that starts with `./` or `../` and passes
- * through no user's folder (`./secret/keys.txt`; `./Users/<name>/…` is
- * redacted), a UNC host name without a share (`\\fileserver`),
- * and a lone path name that is neither a file name nor a plain ASCII name
- * (`/客户资料`; `/tmp` and `/合同.pdf` are redacted).
+ * Not redacted: a path that passes through no user's folder and either starts
+ * with `./` or `../` (`./secret/keys.txt`) or follows a letter or digit
+ * outside ASCII (`客户资料/合同.pdf`, `已保存到/tmp/a.png`); a UNC host name
+ * without a share (`\\fileserver`); and a lone path name that is neither a
+ * file name nor a plain ASCII name (`/客户资料`, `/123`; `/tmp` and `/合同.pdf`
+ * are redacted). A path through `Users/<name>` or `home/<name>` is redacted
+ * whole in every one of these forms, which also takes a project folder named
+ * `home` for a user's folder (`./src/pages/home/index.tsx`).
  */
 export function redactSensitiveMediaText(value: string): string {
   const text = redactInlineMediaPayloads(value).replace(ANGLE_PATH, (whole, inner: string) => (

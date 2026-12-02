@@ -6,10 +6,15 @@
  * list and in the approval window, so it is shown only when it reads like a
  * sentence: single line, bounded length, and not the command or a file path
  * pasted back. Anything else counts as missing and the caller falls back to a
- * generic label. The raw command always stays available behind the details.
+ * generic label. The raw command is always shown with it: in the opened step,
+ * and in the approval window right under the purpose line.
+ *
+ * Desktop only. The IM approval prompt (`core/im/pendingApprovals.ts`) does not
+ * carry the purpose; text that goes into that prompt is cleaned with
+ * `sanitizeUntrustedPromptField`, which also removes the prompt's fence characters.
  */
 
-import { sanitizeUntrustedPromptField } from '@/utils/untrustedText';
+import { flattenUntrustedText } from '@/utils/untrustedText';
 
 /** Longest purpose shown, in characters (not UTF-16 units). */
 export const MAX_PURPOSE_CHARS = 60;
@@ -58,7 +63,8 @@ const SHELL_SYNTAX = new RegExp(
 export function cleanPurpose(raw: unknown, command?: string): string | undefined {
   if (typeof raw !== 'string') return undefined;
   // Invisible and direction-changing characters become spaces, so a purpose made only of them is empty.
-  const oneLine = sanitizeUntrustedPromptField(raw, Number.MAX_SAFE_INTEGER);
+  // Quotation brackets (「合同」, 【重要】) stay: they fence nothing on the desktop.
+  const oneLine = flattenUntrustedText(raw);
   if (oneLine === '') return undefined;
   if (command !== undefined && oneLine === command.replace(/\s+/g, ' ').trim()) return undefined;
   if (PATH_OR_CODE.some((re) => re.test(oneLine)) || SHELL_SYNTAX.test(oneLine)) return undefined;

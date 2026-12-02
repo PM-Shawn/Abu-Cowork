@@ -4528,7 +4528,7 @@ const zhCN: TranslationDict = {
       warnRemoveAutostart: '这会移除一个开机自启动项',
       warnAutostartUnclear: '这条命令提到了开机自启动位置，但从命令文字看不出它会写到哪里',
       warnWritesInAutostartHolder: '这条命令在包含开机自启动位置的文件夹（例如主目录）里写入文件，从命令文字看不出会写哪些文件',
-      warnMayBeAutostart: '这条命令用到的路径可能是开机自启动位置：路径的一部分要到 shell 运行时才确定',
+      warnMayBeAutostart: '这条命令用到的路径可能是开机自启动位置：路径的一部分要到运行时才确定（由 shell、find 或 xargs 填入）',
       warnScheduledTask: '这会安装或修改定时任务，请确认它运行什么、什么时候运行',
       levelBlock: '已阻止',
       levelDanger: '危险操作',

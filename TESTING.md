@@ -572,6 +572,9 @@ library **fails** them instead. CI runs them on macOS only: shard 1 of the `e2e-
 `.github/workflows/e2e.yml` prepares the runtime and sets the variable. No workflow runs them on Windows, so
 run them there by hand before touching `builtin-skills/{docx,xlsx,pptx,pdf}`.
 
+`test_runtime_libs.py` also runs the font helper on real font files it builds with fontTools: a damaged, cut-short
+or unreadable font file is left out, the good one is found, and an error that is not about the file is raised.
+
 `test_office_env.py` is the exception: it checks where the font scan of `office_env.py` looks (on macOS it
 must never touch `~/Library/Group Containers`, another app's data, which holds the process on a system
 prompt), how it treats its cache, and that only a font file that cannot be loaded is passed over when a chart

@@ -10,8 +10,8 @@
  *    (`curl -fsSLo`, `wget -qO`, `-P`, `curl -O` / `wget` under the name in
  *    its address), a clone (into the folder named after the repository), a
  *    file an in-place editor rewrites (`sed -i`, sed's `w`, `perl -i`, `ed`,
- *    `vim` and `ex` not opened read-only and the files vim's `-W`, `-w`, `-i`
- *    and `--startuptime` name, `yq -i`, `codesign -s`, `patch`,
+ *    `vim` and `ex` not opened read-only and the files vim's `-W`, `-w`, `-i`,
+ *    `-V<N>`, `--log` and `--startuptime` name, `yq -i`, `codesign -s`, `patch`,
  *    `plutil` with an editing verb, `PlistBuddy` with a command other than
  *    `Print`, `defaults write` on a file), the file of `sort -o`, `sdiff -o`,
  *    `uniq in out`, `find -fprint`, awk's `print > "file"`, what `git` writes
@@ -1482,7 +1482,13 @@ const ITEM_PROPERTIES = /^(?:Name|FullName|BaseName|Extension|Length|Mode|Attrib
  * read-only, `vimdiff` and `gvimdiff` are `vim -d`.
  */
 const VIM = /^(?:vim|vi|nvim|view|rview|nview|gview|ex|gvim|mvim|rvim|evim|nvim-qt|vimdiff|gvimdiff)$/;
-/** vim's one-letter options that take a value: the rest of the word (`-cw!`, `-Rcw!`), else the next word. */
+/**
+ * vim's one-letter options that take a value: the next word, or for `-c`,
+ * `-t` and `-q` the rest of their word (`-cw!`, `-Rcw!`). vim refuses a value
+ * glued to any other of them ("Garbage after option argument"); the rule
+ * reads one as the value all the same, which makes it stricter only on lines
+ * vim will not run.
+ */
 const VIM_VALUED = 'cSsTuUiwWtq';
 
 /**
@@ -1497,15 +1503,33 @@ const VIM_VALUED = 'cSsTuUiwWtq';
 function mayBeVimOption(word: string, reading: ShellReading): boolean {
   if (word.includes(FILLED_IN) || mayExpandToSeveralWords(word, reading)) return true;
   if (reading === 'powershell' && /^[@(]/.test(word)) return true;
-  return pathValue(word, reading).startsWith(COMPUTED);
+  // Read where the word starts as written: a path made canonical drops a leading `./` (`./"$f"`).
+  const start = shellValue(withoutNested(word, reading, COMPUTED), reading);
+  return start.startsWith(COMPUTED) || (start.startsWith('$') && pathValue(word, reading).startsWith(COMPUTED));
+}
+
+/**
+ * The rest of a vim word after the first `length` characters of its value,
+ * as a word: written as it stands when the word spells those characters
+ * plainly, also inside an opening quote (`"-V20$HOME/x"` → `"$HOME/x"`), and
+ * otherwise quoted.
+ */
+function vimWordRest(word: string, value: string, length: number, reading: ShellReading): string {
+  const head = value.slice(0, length);
+  if (word.startsWith(head)) return word.slice(length);
+  if (/^["']/.test(word) && word.slice(1).startsWith(head)) return word[0] + word.slice(1 + length);
+  return quoteWord(value.slice(length), reading);
 }
 
 /**
  * How vim is invoked, its words read as vim reads them: one-letter options
- * bundle (`-Rn`), and an option that takes a value (`VIM_VALUED`, `--cmd`,
- * `--startuptime`) takes the rest of its word or else the next word, so in
- * `vim -c -R f` and `vim -T -R f` the `-R` is a value and `f` is opened
- * writable.
+ * bundle (`-Rn`), an option that takes a value (`VIM_VALUED`, `--cmd`,
+ * `--startuptime`, `--log`) takes the next word (or, see `VIM_VALUED`, the
+ * rest of its word), so in `vim -c -R f` and `vim -T -R f` the `-R` is a value
+ * and `f` is opened writable, and `-V` takes the digits of a level and then
+ * the rest of its word as the file it logs to (`-V20/tmp/v.log`). An option
+ * word with a part only the shell knows (`"-$o"`, an unquoted variable, which
+ * bash may split into more words) runs what the rule cannot read.
  * - `readOnly`: the files are opened read-only (`view`, `-R`, `-M`).
  * - `runs`: anything but a read: an option other than `-R`, `-M`, `-n`, a
  *   line number (`+42`, a bare `+`), `-u NONE` and `-i NONE`; ex mode (`ex`,
@@ -1514,8 +1538,12 @@ function mayBeVimOption(word: string, reading: ShellReading): boolean {
  *   read for what they write.
  * - `files`: what vim opens: words that are no option and no option's value,
  *   the words after `--`, and every word that may turn into an option.
- * - `written`: the files `-W` / `-w` (the keys typed), `-i` (viminfo, unless
- *   NONE) and `--startuptime` name, which vim writes whatever it is given.
+ * - `written`: the files vim may write whatever else it is given, none of
+ *   which anybody needs aimed at a place: `-W` / `-w` (the keys typed, `-W`
+ *   empties its file), `-V<N><file>`, `--log` and `--startuptime` (logs vim
+ *   appends to), and `-i` (viminfo, unless NONE; vim creates the file when it
+ *   is missing and rewrites it when it is empty, and leaves alone a file that
+ *   holds no viminfo).
  */
 function vimInvocation(program: string, words: string[], reading: ShellReading): { readOnly: boolean; runs: boolean; files: string[]; written: string[] } {
   const args = words.slice(1);
@@ -1533,14 +1561,19 @@ function vimInvocation(program: string, words: string[], reading: ShellReading):
       result.files.push(...args.slice(index + 1));
       break;
     }
-    if (mayBeVimOption(word, reading)) {
+    const option = /^-./.test(value);
+    if (option && (word.includes(FILLED_IN) || mayExpandToSeveralWords(word, reading))) {
+      // Read as written, but the shell may split it into more words.
+      result.runs = true;
+    }
+    if (!option && mayBeVimOption(word, reading)) {
       result.runs = true;
       result.files.push(word);
     } else if (/^\+\d*$/.test(value)) {
       // A line number places the cursor.
-    } else if (value === '--cmd' || value === '--startuptime') {
+    } else if (value === '--cmd' || value === '--startuptime' || value === '--log') {
       result.runs = true;
-      if (value === '--startuptime' && index + 1 < args.length) result.written.push(args[index + 1]);
+      if (value !== '--cmd' && index + 1 < args.length) result.written.push(args[index + 1]);
       index++;
     } else if (/^(?:\+|--)./.test(value)) {
       result.runs = true;
@@ -1549,8 +1582,20 @@ function vimInvocation(program: string, words: string[], reading: ShellReading):
     } else {
       for (let at = 1; at < value.length; at++) {
         const letter = value[at];
-        // A digit or a sign is the value of the option before it (`-V20vim.log`, `-o2`).
-        if (!/[A-Za-z]/.test(letter)) break;
+        if (letter === 'V') {
+          // `-V` is verbose: a level in digits, then the file it logs to (`-V20/tmp/v.log`, `-Vv.log`).
+          result.runs = true;
+          let end = at + 1;
+          while (/\d/.test(value[end] ?? '')) end++;
+          if (end < value.length) result.written.push(vimWordRest(word, value, end, reading));
+          break;
+        }
+        if (!/[A-Za-z]/.test(letter)) {
+          // A part only the shell knows may be any option (`"-$o"`); a digit
+          // or a sign is the value of the option before it (`-o2`, `-w20`).
+          if (/[$`]/.test(letter)) result.runs = true;
+          break;
+        }
         if (letter === 'R' || letter === 'M') {
           result.readOnly = true;
           continue;
@@ -1583,13 +1628,13 @@ function readOnlyEditor(program: string, words: string[], reading: ShellReading)
 }
 
 /**
- * vim and its other names. The files an option names (`-W`, `-i`) are
- * written. Not opened read-only, vim writes the files it opens. Opened
- * read-only and running something (`vimInvocation`), it may write them
- * through what it runs, which the rule does not read: each gets the check of
- * a file a program may write (`mayWrite`), and the line is unclear, so it
- * asks when it or a command's text names a place. Read alike in zsh / bash
- * and in PowerShell.
+ * vim and its other names. The files an option names (`-W`, `-i`, `-V`,
+ * `--log`) are written. Not opened read-only, vim writes the files it opens.
+ * Opened read-only and running something (`vimInvocation`), it may write
+ * them through what it runs, which the rule does not read: each gets the
+ * check of a file a program may write (`mayWrite`), and the line is unclear,
+ * so it asks when it or a command's text names a place. Read alike in zsh /
+ * bash and in PowerShell.
  */
 function judgeVim(stage: Stage, context: LineContext): void {
   const { readOnly, runs, files, written } = vimInvocation(stage.program, stage.words, context.reading);

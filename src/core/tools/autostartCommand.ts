@@ -1431,8 +1431,8 @@ const VIM = /^(?:vim|vi|nvim|view|rview|nview)$/;
  * `-E` reading standard input, nvim's `-l`), and the files its options write
  * (`-W` / `-w` record the keys typed, `-i` the viminfo file, `--startuptime`).
  */
-function vimOptions(program: string, words: string[]): { readOnly: boolean; commands: string[]; scripted: boolean; written: string[] } {
-  const vals = words.slice(1).map((word) => shellValue(word, 'posix'));
+function vimOptions(program: string, words: string[], reading: ShellReading): { readOnly: boolean; commands: string[]; scripted: boolean; written: string[] } {
+  const vals = words.slice(1).map((word) => shellValue(word, reading));
   const result = { readOnly: /^(?:view|rview|nview)$/.test(program), commands: [] as string[], scripted: false, written: [] as string[] };
   for (let index = 0; index < vals.length; index++) {
     const value = vals[index];
@@ -1462,9 +1462,9 @@ function vimOptions(program: string, words: string[]): { readOnly: boolean; comm
 }
 
 /** vim opened read-only with no command, no script and no option that writes a file: a read (`writesNothing`). */
-function readOnlyEditor(program: string, words: string[]): boolean {
+function readOnlyEditor(program: string, words: string[], reading: ShellReading): boolean {
   if (!VIM.test(program)) return false;
-  const { readOnly, commands, scripted, written } = vimOptions(program, words);
+  const { readOnly, commands, scripted, written } = vimOptions(program, words, reading);
   return readOnly && commands.length === 0 && !scripted && written.length === 0;
 }
 
@@ -1503,12 +1503,13 @@ function exWrites(text: string): { writes: Array<string | null>; shells: string[
  * shows a write or a shell (`exWrites`) writes them, or the file it names; any
  * other command or a script (`-c 'set nu'`, `+/pattern`, `-S x.vim`, `-u
  * NONE`) may, so the line is unclear and asks when it names a place. A file an
- * option writes (`-W`, `-i`) is written either way.
+ * option writes (`-W`, `-i`) is written either way. Read alike in zsh / bash
+ * and in PowerShell; vim runs its shell commands with `cmd.exe` on Windows.
  */
 function judgeVim(stage: Stage, context: LineContext): void {
   const { reading } = context;
   const args = stage.words.slice(1);
-  const { readOnly, commands, scripted, written } = vimOptions(stage.program, stage.words);
+  const { readOnly, commands, scripted, written } = vimOptions(stage.program, stage.words, reading);
   for (const file of written) writes(file, context);
   const files = inPlaceEditTargets(stage.program, args, reading);
   if (!readOnly) {
@@ -1521,10 +1522,10 @@ function judgeVim(stage: Stage, context: LineContext): void {
     const { writes: targets, shells, opaque } = exWrites(command);
     if (opaque || (readOnly && targets.length === 0)) context.findings.unclear = true;
     for (const target of targets) {
-      if (target !== null) writes(quoteWord(target, 'posix'), context);
+      if (target !== null) writes(quoteWord(target, reading), context);
       else if (readOnly) for (const file of files) writes(file, context);
     }
-    for (const shell of shells) judgeLine(shell, nested(context, 'posix'));
+    for (const shell of shells) judgeLine(shell, nested(context, reading === 'posix' ? 'posix' : 'cmd'));
   }
 }
 
@@ -1549,9 +1550,9 @@ function writesNothing(stage: Stage, context: LineContext): boolean {
   if (context.reading === 'posix') {
     // `fd -x <command>` runs a command for every file it finds.
     if (program === 'fd') return !words.slice(1).some((word) => /^(?:-x|-X|--exec(?:-batch)?)$/.test(shellValue(word, 'posix')));
-    return NON_WRITERS_POSIX.has(program) || NON_WRITERS_POSIX_ONLY.has(program) || readOnlyEditor(program, words);
+    return NON_WRITERS_POSIX.has(program) || NON_WRITERS_POSIX_ONLY.has(program) || readOnlyEditor(program, words, 'posix');
   }
-  return NON_WRITERS_WINDOWS.has(program) || NON_WRITING_VERBS.test(program) || NON_WRITERS_POSIX.has(program);
+  return NON_WRITERS_WINDOWS.has(program) || NON_WRITING_VERBS.test(program) || NON_WRITERS_POSIX.has(program) || readOnlyEditor(program, words, context.reading);
 }
 
 /** `text` with the inside of each PowerShell quoted string blanked, same length, so positions still match. */
@@ -1999,7 +2000,7 @@ function judgeStage(stage: Stage, index: number, stages: Stage[], context: LineC
         judgeTextScript(stage, context);
         return;
       }
-      if (VIM.test(stage.program) && reading === 'posix') {
+      if (VIM.test(stage.program)) {
         judgeVim(stage, context);
         return;
       }

@@ -12,8 +12,8 @@ import { TextField } from '@/components/ds/text-field';
 import { getI18n, initLanguage } from '@/i18n';
 import { passSettleInterval } from '@/test/dsWindows';
 
-// The grant window for a path or a folder: a grant lets Abu read or write there for good (the
-// default since permissions batch 1, 2026-11) or until the app is quit. These cases pin what each control answers; the stores that record a
+// The grant window for a path or a folder: a grant lets Abu read or write there until the app is
+// quit (the default) or for good. These cases pin what each control answers; the stores that record a
 // grant are exercised where the window is mounted (ChatView, ChatInput, WorkspaceFilesSection).
 //
 // The window takes no pointer press for a moment after it appears; the keyboard is never held.
@@ -37,7 +37,7 @@ const button = (name: string) => screen.getByRole('button', { name });
 const buttonNames = () => screen.getAllByRole('button').map((element) => element.textContent).filter((name) => name !== '');
 // One of the two durations.
 const duration = (name: string) => screen.getByRole('radio', { name });
-// The allowing button. With 「始终允许」 chosen it carries the same words as that duration.
+// The allowing button: 「允许到关闭应用」 by default; with 「始终允许」 chosen it carries the same words as that duration.
 const allow = (name: string) => screen.getByRole('button', { name });
 // The corner button is the one button without words.
 const cornerButton = () => {
@@ -69,32 +69,30 @@ describe('path and folder grants: what each control answers', () => {
       expect(calls.onDeny).not.toHaveBeenCalled();
     });
 
-    it('offers a grant for good by default: one press on 「始终允许」 allows for good, once', async () => {
+    it('offers a grant until the app is quit by default: one press on 「允许」 grants that, once', async () => {
       const calls = open(request);
-      await userEvent.setup().click(allow('始终允许'));
-      expect(calls.onAllow.mock.calls).toEqual([['always']]);
+      await userEvent.setup().click(allow('允许到关闭应用'));
+      expect(calls.onAllow.mock.calls).toEqual([['session']]);
       expect(calls.onDeny).not.toHaveBeenCalled();
-      // No second question: the folder is asked about once and remembered.
-      expect(screen.queryByText('确定始终允许？这将永久记住此授权。')).toBeNull();
     });
 
-    it('allows until the app is quit when that is chosen', async () => {
+    it('allows for good when that is chosen, with no second question', async () => {
       const user = userEvent.setup();
       const calls = open(request);
-      await user.click(duration('直到关闭应用'));
+      await user.click(duration('始终允许'));
       expect(calls.onAllow).not.toHaveBeenCalled();
-      await user.click(allow('允许到关闭应用'));
-      expect(calls.onAllow.mock.calls).toEqual([['session']]);
+      await user.click(allow('始终允许'));
+      expect(calls.onAllow.mock.calls).toEqual([['always']]);
       expect(calls.onDeny).not.toHaveBeenCalled();
     });
 
     it('grants the duration chosen last', async () => {
       const user = userEvent.setup();
       const calls = open(request);
-      await user.click(duration('直到关闭应用'));
       await user.click(duration('始终允许'));
-      await user.click(allow('始终允许'));
-      expect(calls.onAllow.mock.calls).toEqual([['always']]);
+      await user.click(duration('直到关闭应用'));
+      await user.click(allow('允许到关闭应用'));
+      expect(calls.onAllow.mock.calls).toEqual([['session']]);
     });
 
     it('denies from 「拒绝」, once', async () => {
@@ -157,11 +155,11 @@ describe('path and folder grants: what each control answers', () => {
       expect(screen.getByText(FOLDER)).toBeInTheDocument();
     });
 
-    it('allows for good from its default and denies from 「拒绝」', async () => {
+    it('allows until the app is quit from its default and denies from 「拒绝」', async () => {
       const user = userEvent.setup();
       const calls = open({ type, path: FOLDER });
-      await user.click(allow('始终允许'));
-      expect(calls.onAllow.mock.calls).toEqual([['always']]);
+      await user.click(allow('允许到关闭应用'));
+      expect(calls.onAllow.mock.calls).toEqual([['session']]);
       await user.click(button('拒绝'));
       expect(calls.onDeny).toHaveBeenCalledTimes(1);
     });
@@ -365,17 +363,17 @@ describe('path and folder grants as an approval layer', () => {
       seen.push(document.activeElement?.textContent || document.activeElement?.getAttribute('aria-label') || null);
     }
     // From 「拒绝」: the allowing button, the corner button, the chosen duration, and round again.
-    expect(seen).toEqual(['始终允许', '关闭', '始终允许', '拒绝', '始终允许']);
+    expect(seen).toEqual(['允许到关闭应用', '关闭', '直到关闭应用', '拒绝', '允许到关闭应用']);
   });
 
   describe('the duration', () => {
-    it('is two radio buttons under the name of the choice, with the grant for good chosen', () => {
+    it('is two radio buttons under the name of the choice, with the grant until the app is quit first and chosen', () => {
       open(fileWrite);
       const group = screen.getByRole('group', { name: '授权时效' });
       expect(Array.from(group.querySelectorAll('[role="radio"]')).map((item) => item.textContent))
-        .toEqual(['始终允许', '直到关闭应用']);
+        .toEqual(['直到关闭应用', '始终允许']);
       expect(screen.getByText('授权时效')).toBeInTheDocument();
-      expect(checked()).toEqual(['始终允许']);
+      expect(checked()).toEqual(['直到关闭应用']);
     });
 
     it('fills the width of the window, each duration on one line', () => {
@@ -400,20 +398,20 @@ describe('path and folder grants as an approval layer', () => {
       const calls = open(fileWrite);
       // Shift+Tab from 「拒绝」 reaches the chosen duration.
       await user.tab({ shift: true });
-      expect(radio('始终允许')).toHaveFocus();
+      expect(radio('直到关闭应用')).toHaveFocus();
 
       await user.keyboard('{ArrowRight}');
-      expect(radio('直到关闭应用')).toHaveFocus();
-      await user.keyboard('{ArrowLeft}{End}{Home}');
       expect(radio('始终允许')).toHaveFocus();
+      await user.keyboard('{ArrowLeft}{End}{Home}');
+      expect(radio('直到关闭应用')).toHaveFocus();
 
-      expect(checked()).toEqual(['始终允许']);
+      expect(checked()).toEqual(['直到关闭应用']);
       expect(granted(calls)).toEqual([]);
       expect(calls.onDeny).not.toHaveBeenCalled();
 
       // The allowing button still grants what was chosen before the arrow keys.
-      await user.click(allow('始终允许'));
-      expect(calls.onAllow.mock.calls).toEqual([['always']]);
+      await user.click(allow('允许到关闭应用'));
+      expect(calls.onAllow.mock.calls).toEqual([['session']]);
     });
 
     it.each([['Space', ' '], ['Enter', '{Enter}']] as const)('chooses the focused duration on %s, which grants nothing', async (_name, key) => {
@@ -422,30 +420,30 @@ describe('path and folder grants as an approval layer', () => {
       await user.tab({ shift: true });
       await user.keyboard('{ArrowRight}');
       await user.keyboard(key);
-      expect(checked()).toEqual(['直到关闭应用']);
-      expect(allow('允许到关闭应用')).toBeInTheDocument();
+      expect(checked()).toEqual(['始终允许']);
+      expect(allow('始终允许')).toBeInTheDocument();
       expect(granted(calls)).toEqual([]);
       expect(calls.onDeny).not.toHaveBeenCalled();
 
       // Pressing the chosen one again leaves it chosen.
       await user.keyboard(key);
-      expect(checked()).toEqual(['直到关闭应用']);
+      expect(checked()).toEqual(['始终允许']);
       expect(granted(calls)).toEqual([]);
     });
   });
 
-  describe('a grant for good', () => {
+  describe('the allowing button', () => {
     it('takes no pointer press made while the window was still settling, and takes one made after', () => {
       const calls = { onAllow: vi.fn(), onDeny: vi.fn() };
       renderBare(<PermissionDialog request={fileWrite} {...calls} />, { wrapper: DesignSystemProvider });
-      fireEvent.pointerDown(allow('始终允许'));
-      fireEvent.click(allow('始终允许'), { detail: 1 });
+      fireEvent.pointerDown(allow('允许到关闭应用'));
+      fireEvent.click(allow('允许到关闭应用'), { detail: 1 });
       expect(calls.onAllow).not.toHaveBeenCalled();
 
       passSettleInterval();
-      fireEvent.pointerDown(allow('始终允许'));
-      fireEvent.click(allow('始终允许'), { detail: 1 });
-      expect(calls.onAllow.mock.calls).toEqual([['always']]);
+      fireEvent.pointerDown(allow('允许到关闭应用'));
+      fireEvent.click(allow('允许到关闭应用'), { detail: 1 });
+      expect(calls.onAllow.mock.calls).toEqual([['session']]);
       expect(calls.onDeny).not.toHaveBeenCalled();
     });
 
@@ -462,12 +460,12 @@ describe('path and folder grants as an approval layer', () => {
     it('starts again for another path: the default duration and the focus on 「拒绝」', async () => {
       const user = userEvent.setup();
       const calls = open(fileWrite);
-      await user.click(radio('直到关闭应用'));
-      allow('允许到关闭应用').focus();
+      await user.click(radio('始终允许'));
+      allow('始终允许').focus();
 
       calls.view.rerender(<PermissionDialog request={{ type: 'file-write', path: '/fake/elsewhere/report.txt' }} {...calls} />);
       expect(screen.getByText('/fake/elsewhere/report.txt')).toBeInTheDocument();
-      expect(checked()).toEqual(['始终允许']);
+      expect(checked()).toEqual(['直到关闭应用']);
       expect(button('拒绝')).toHaveFocus();
 
       await user.keyboard('{Enter}');
@@ -478,11 +476,11 @@ describe('path and folder grants as an approval layer', () => {
     it('starts again for another kind of grant on the same path', async () => {
       const user = userEvent.setup();
       const calls = open({ type: 'file-read', path: FOLDER });
-      await user.click(radio('直到关闭应用'));
-      allow('允许到关闭应用').focus();
+      await user.click(radio('始终允许'));
+      allow('始终允许').focus();
 
       calls.view.rerender(<PermissionDialog request={{ type: 'file-write', path: FOLDER }} {...calls} />);
-      expect(checked()).toEqual(['始终允许']);
+      expect(checked()).toEqual(['直到关闭应用']);
       expect(button('拒绝')).toHaveFocus();
       expect(granted(calls)).toEqual([]);
     });
@@ -490,9 +488,9 @@ describe('path and folder grants as an approval layer', () => {
     it('keeps its state while the same request is rendered again', async () => {
       const user = userEvent.setup();
       const calls = open(fileWrite);
-      await user.click(radio('直到关闭应用'));
+      await user.click(radio('始终允许'));
       calls.view.rerender(<PermissionDialog request={{ type: 'file-write', path: FILE }} {...calls} />);
-      expect(checked()).toEqual(['直到关闭应用']);
+      expect(checked()).toEqual(['始终允许']);
     });
   });
 
@@ -518,7 +516,7 @@ describe('path and folder grants as an approval layer', () => {
     });
 
     it.each([
-      ['a file write grant', fileWrite, '始终允许'],
+      ['a file write grant', fileWrite, '允许到关闭应用'],
       ['a workspace request that names a folder', namedFolder, '允许访问'],
       ['a workspace request that names no folder', noFolder, '选择文件夹'],
     ] as const)('has one filled button: %s', (_name, request, name) => {

@@ -176,37 +176,38 @@ describe('userInputQueueRun shim', () => {
       expect(getQueuedInputs(CONV).map((item) => item.text)).toEqual(['local only']);
     });
 
-    it('outside a run context takes nothing and sends nothing', async () => {
+    it('outside a run context throws and sends nothing: the loop only takes inside a run', async () => {
       const spy = vi.spyOn(rpcClient, 'sendRequest');
-      await expect(takeSteeringInputs(CONV, 'run-1')).resolves.toEqual([]);
+      await expect(takeSteeringInputs(CONV, 'run-1')).rejects.toThrow('outside an agent run');
       expect(spy).not.toHaveBeenCalled();
     });
 
-    it('a failed request takes nothing instead of failing the step', async () => {
-      vi.spyOn(rpcClient, 'sendRequest').mockRejectedValue(new Error('Shell request "input.takeSteering" timed out'));
-      const taken = await agentRunContext.run(makeAgentCtx({ conversationId: CONV }), () => takeSteeringInputs(CONV, 'run-1'));
-      expect(taken).toEqual([]);
+    it('a failed request rejects with the transport error: a broken channel to the shell is not "no messages"', async () => {
+      const failure = new Error('Shell request "input.takeSteering" timed out');
+      vi.spyOn(rpcClient, 'sendRequest').mockRejectedValue(failure);
+      const taking = agentRunContext.run(makeAgentCtx({ conversationId: CONV }), () => takeSteeringInputs(CONV, 'run-1'));
+      await expect(taking).rejects.toBe(failure);
     });
 
-    it('drops malformed items and malformed replies', async () => {
-      const spy = vi.spyOn(rpcClient, 'sendRequest');
-      spy.mockResolvedValueOnce({
-        items: [
-          { id: 'ok', text: 'keep', timestamp: 1 },
-          { id: '', text: 'no id', timestamp: 1 },
-          { id: 'blank', text: '   ', timestamp: 1 },
-          { id: 'no-time', text: 'x' },
-          'not an object',
-          null,
-        ],
-      });
-      spy.mockResolvedValueOnce(null);
-      spy.mockResolvedValueOnce({ items: 'nope' });
-      const run = () => agentRunContext.run(makeAgentCtx({ conversationId: CONV }), () => takeSteeringInputs(CONV, 'run-1'));
+    it.each([
+      ['null', null],
+      ['no items field', {}],
+      ['items that is not a list', { items: 'nope' }],
+      ['an item without an id', { items: [{ id: 'ok', text: 'keep', timestamp: 1 }, { id: '', text: 'no id', timestamp: 1 }] }],
+      ['an item with blank text', { items: [{ id: 'blank', text: '   ', timestamp: 1 }] }],
+      ['an item without a timestamp', { items: [{ id: 'no-time', text: 'x' }] }],
+      ['an item that is not an object', { items: ['not an object'] }],
+      ['a null item', { items: [null] }],
+    ])('a malformed reply (%s) throws a protocol error instead of taking part of it', async (_name, reply) => {
+      vi.spyOn(rpcClient, 'sendRequest').mockResolvedValue(reply);
+      const taking = agentRunContext.run(makeAgentCtx({ conversationId: CONV }), () => takeSteeringInputs(CONV, 'run-1'));
+      await expect(taking).rejects.toThrow('Malformed input.takeSteering reply');
+    });
 
-      expect((await run()).map((item) => item.id)).toEqual(['ok']);
-      expect(await run()).toEqual([]);
-      expect(await run()).toEqual([]);
+    it('an empty list is a well-formed answer: nothing was typed', async () => {
+      vi.spyOn(rpcClient, 'sendRequest').mockResolvedValue({ items: [] });
+      const taken = await agentRunContext.run(makeAgentCtx({ conversationId: CONV }), () => takeSteeringInputs(CONV, 'run-1'));
+      expect(taken).toEqual([]);
     });
 
     it('restoreSteeringInputs is a no-op here (the shell restores what never arrived)', () => {

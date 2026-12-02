@@ -4212,9 +4212,40 @@ describe('agentLoopRunner', () => {
         await running.catch(() => undefined);
 
         expect(restoreSteeringInputsMock).toHaveBeenCalledExactlyOnceWith('conv-1', [taken]);
-        if (pauseUserInputQueueMock.mock.calls.length > 0) {
-          expect(restoreSteeringInputsMock.mock.invocationCallOrder[0])
-            .toBeLessThan(pauseUserInputQueueMock.mock.invocationCallOrder[0]);
+        expect(pauseUserInputQueueMock).toHaveBeenCalledWith('conv-1');
+        expect(restoreSteeringInputsMock.mock.invocationCallOrder[0])
+          .toBeLessThan(pauseUserInputQueueMock.mock.invocationCallOrder[0]);
+      });
+
+      // The sidecar's take throws on a failed request or a malformed answer
+      // (sidecar/src/shims/userInputQueueRun.ts), which fails the run after the
+      // shell already handed the entries out. Against the real queue: the
+      // typed message is back as a chip for after the task, bound to no run.
+      it('a run that fails right after its take leaves the typed message in the queue, for after the task', async () => {
+        const real = await useRealQueue();
+        const { runAgentLoopDispatched } = await importFresh();
+        const d = deferred<unknown>();
+        sidecarRequestMock.mockReturnValue(d.promise);
+        const running = runAgentLoopDispatched('conv-1', 'hello');
+        try {
+          await waitForCall(sidecarRequestMock);
+          const runId = (sidecarRequestMock.mock.calls[0][1] as { runId: string }).runId;
+          const typed = real.enqueueUserInput('conv-1', '改成蓝色')!;
+          expect([typed.delivery, typed.runId]).toEqual(['steer', runId]);
+
+          const reply = await handlerFor(onSidecarRequest, 'input.takeSteering')({ runId });
+          expect(reply).toEqual({ items: [{ id: typed.id, text: '改成蓝色', timestamp: typed.timestamp }] });
+          expect(real.getQueuedInputs('conv-1')).toEqual([]);
+          getConversationMock.mockReturnValue({ id: 'conv-1', title: 't', status: 'running', messages: [] });
+
+          d.reject(new Error('Malformed input.takeSteering reply from the shell'));
+          await running.catch(() => undefined);
+
+          const queued = real.getQueuedInputs('conv-1');
+          expect(queued.map((item) => [item.id, item.text, item.delivery, item.runId]))
+            .toEqual([[typed.id, '改成蓝色', undefined, undefined]]);
+        } finally {
+          real.clearInputQueue('conv-1');
         }
       });
 

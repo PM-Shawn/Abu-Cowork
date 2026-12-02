@@ -9,7 +9,7 @@
  * commands is the OS sandbox, not this parser.
  */
 
-import { allWorkingDirectories, commandWritableDirectories, isInsideWorkingDirs } from './workingDirs';
+import { commandWritableDirectories, isInsideWorkingDirs } from './workingDirs';
 import type { AuthorizationScopeId } from '../tools/pathSafety';
 
 export type CmdBoundary = 'inside' | 'outside' | 'unknown';
@@ -395,7 +395,8 @@ export function resolveFullNoWorkspaceCommandWriteTargets(
 }
 
 /**
- * Decide whether a command writes outside the working directories.
+ * Decide whether a command writes outside the directories it may write to (the
+ * workspace, the folders granted for writing, the temp folders).
  * Conservative: returns 'unknown' unless write targets are confidently resolved.
  */
 export function analyzeCommandBoundary(
@@ -407,9 +408,9 @@ export function analyzeCommandBoundary(
   const targets = extractWriteTargets(command);
   if (targets.length === 0) return 'unknown';
 
-  const dirs = scopeId === undefined
-    ? allWorkingDirectories()
-    : commandWritableDirectories(scopeId);
+  // Write-capable grants only, with or without a scope: a folder granted for
+  // reading is outside for a command that writes.
+  const dirs = commandWritableDirectories(scopeId);
   let sawInside = false;
   for (const raw of targets) {
     const abs = resolvePath(raw, cwd, home);

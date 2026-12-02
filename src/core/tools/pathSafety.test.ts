@@ -526,12 +526,12 @@ describe('pathSafety', () => {
         expect((await checkWritePath(`${wsA}/a.txt`, scopeA)).allowed).toBe(false);
         expect((await checkWritePath(`${wsA}/a.txt`, scopeB)).allowed).toBe(false);
         expect((await checkWritePath(`${wsB}/b.txt`, scopeB)).allowed).toBe(true);
-        expect(getAuthorizedWritablePaths(scopeB)).toEqual([wsB]);
+        expect(await getAuthorizedWritablePaths(scopeB)).toEqual([wsB]);
 
         disposeAuthorizationScope(scopeA);
 
         expect((await checkReadPath(`${wsA}/a.txt`, scopeA)).allowed).toBe(false);
-        expect(getAuthorizedWritablePaths(scopeA)).toEqual([]);
+        expect(await getAuthorizedWritablePaths(scopeA)).toEqual([]);
         expect((await checkWritePath(`${globalWs}/g.txt`)).allowed).toBe(true);
         expect((await checkWritePath(`${wsB}/b.txt`, scopeB)).allowed).toBe(true);
       } finally {
@@ -569,7 +569,7 @@ describe('pathSafety', () => {
         expect((await checkReadPath(`${ws}/notes.md`)).allowed).toBe(false);
         expect((await checkWritePath(`${ws}/out.md`)).allowed).toBe(false);
         expect((await checkWritePath(`${ws}/out.md`, '')).allowed).toBe(false);
-        expect(getAuthorizedWritablePaths('')).toEqual([]);
+        expect(await getAuthorizedWritablePaths('')).toEqual([]);
       } finally {
         revokeWorkspace(ws);
       }
@@ -610,7 +610,7 @@ describe('pathSafety', () => {
 
         expect(write.allowed).toBe(false);
         expect(write.needsPermission).toBe(true);
-        expect(getAuthorizedWritablePaths(scopeId)).toEqual([]);
+        expect(await getAuthorizedWritablePaths(scopeId)).toEqual([]);
       } finally {
         disposeAuthorizationScope(scopeId);
       }

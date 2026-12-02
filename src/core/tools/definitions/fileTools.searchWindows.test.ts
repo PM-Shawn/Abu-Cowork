@@ -55,6 +55,21 @@ describe('search_files on Windows — hits keep an explicit absolute path', () =
     expect(result).not.toContain('.ssh');
   });
 
+  it('skips the lines already seen when the first page came wholly from closed files', async () => {
+    vi.mocked(invoke)
+      .mockResolvedValueOnce({
+        code: 0,
+        stdout: 'C:\\Users\\testuser\\.ssh\\config:2:REVIEW_ONLY\r\nC:\\Users\\testuser\\.aws\\credentials:1:REVIEW_ONLY\r\n',
+        stderr: '',
+      })
+      .mockResolvedValueOnce({ code: 0, stdout: 'C:\\Users\\testuser\\Documents\\a.txt:1:REVIEW_ONLY\r\n', stderr: '' });
+    const result = String(await searchFilesTool.execute({ pattern: 'REVIEW_ONLY', path: 'C:\\Users\\testuser', max_results: 2 }, abort));
+    expect(result).toBe('Found 1 matches:\nC:\\Users\\testuser\\Documents\\a.txt:1:REVIEW_ONLY');
+    const commands = vi.mocked(invoke).mock.calls.filter(([name]) => name === 'run_shell_command').map(([, args]) => String((args as { command: string }).command));
+    expect(commands[0]).toContain('Select-Object -First 2 |');
+    expect(commands[1]).toContain('Select-Object -Skip 2 -First 4 |');
+  });
+
   it('still fails closed on a line whose path is not absolute', async () => {
     vi.mocked(invoke).mockResolvedValueOnce({
       code: 0,

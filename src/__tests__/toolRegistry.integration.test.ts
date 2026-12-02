@@ -1085,6 +1085,46 @@ describe('toolRegistry integration', () => {
       }
     });
 
+    it('still asks before a command writes into a folder that reading a file granted', async () => {
+      const previousMode = useSettingsStore.getState().permissionMode;
+      toolRegistry.register({
+        name: 'read_file',
+        description: 'Read file',
+        inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'path' } } },
+        execute: vi.fn().mockResolvedValue('contract text'),
+      });
+      const runCommand = vi.fn().mockResolvedValue('done');
+      toolRegistry.register({
+        name: 'run_command',
+        description: 'Run shell command',
+        inputSchema: { type: 'object', properties: { command: { type: 'string', description: 'cmd' } } },
+        execute: runCommand,
+      });
+      const onConfirm = vi.fn().mockResolvedValue(false);
+      const onFilePermission = vi.fn().mockResolvedValue(false);
+      const command = 'echo draft > ~/Documents/notes.txt';
+
+      try {
+        useSettingsStore.setState({ permissionMode: 'standard' });
+        await executeAnyTool('run_command', { command }, onConfirm, onFilePermission);
+        expect(onConfirm).toHaveBeenCalledTimes(1);
+
+        await expect(executeAnyTool(
+          'read_file', { path: '/Users/testuser/Documents/contract.pdf' }, onConfirm, onFilePermission,
+        )).resolves.toBe('contract text');
+        expect(onFilePermission).not.toHaveBeenCalled();
+        expect((await checkReadPath('/Users/testuser/Documents/other.pdf')).allowed).toBe(true);
+
+        // The read left ~/Documents granted for reading. The same command asks again.
+        await executeAnyTool('run_command', { command }, onConfirm, onFilePermission);
+        expect(onConfirm).toHaveBeenCalledTimes(2);
+        expect(runCommand).not.toHaveBeenCalled();
+      } finally {
+        useSettingsStore.setState({ permissionMode: previousMode });
+        revokeWorkspace('/Users/testuser/Documents');
+      }
+    });
+
     it('requests file permission when a write needs authorization', async () => {
       const executeFn = vi.fn().mockResolvedValue('written');
       toolRegistry.register({

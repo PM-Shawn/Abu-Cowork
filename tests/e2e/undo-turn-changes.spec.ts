@@ -446,9 +446,9 @@ test.describe('story 2: seeing beforehand which files change and which do not', 
       (async () => {
         const permission = page.getByRole('alertdialog', { name: '文件写入权限' });
         await expect(permission).toBeVisible({ timeout: READY_TIMEOUT });
-        // The window asks for the folder, and offers the grant for good (the default) or until the app quits.
+        // The window asks for the folder. Its default lasts until the app quits; for good is the other choice.
         await expect(permission).toContainText(path.dirname(memoPath).split(path.sep).join('/'));
-        await pressWhenSettled(permission.getByRole('radio', { name: '直到关闭应用' }));
+        await expect(permission.getByRole('radio', { name: '直到关闭应用' })).toBeChecked();
         await pressWhenSettled(permission.getByRole('button', { name: '允许到关闭应用', exact: true }));
         await expect(permission).toBeHidden();
       })(),

@@ -8,7 +8,8 @@ import type { PromptVariant } from './types';
  * persona. Abu keeps its planning rules and adds those operational rules, plus
  * the one habit the tool-selection eval showed for this family: a detour
  * through get_system_info / find_files / list_directory before the tool that
- * does the work.
+ * does the work. Read-before-edit is not repeated here: the edit_file
+ * description states it for every family.
  */
 const DEEPSEEK_FAMILY_NOTES = `
 ## Working notes for this model

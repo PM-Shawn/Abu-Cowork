@@ -247,35 +247,81 @@ describe('readOnlyDetector', () => {
     });
   });
 
-  describe('property lists', () => {
+  describe('the lists are dev\'s: nothing is added for every caller', () => {
+    let cleanup: () => void;
+    afterEach(() => cleanup?.());
+
     it.each([
       'plutil -p a.plist',
       'plutil -lint a.plist',
-      'plutil -lint -s a.plist b.plist',
-      'plutil -convert xml1 -o - a.plist',
-      'plutil -extract Label raw -o - a.plist',
       '/usr/libexec/PlistBuddy -c Print a.plist',
-      '/usr/libexec/PlistBuddy -c "Print :Label" a.plist',
-    ])('"%s" → read-only', (command) => {
-      expect(isReadOnlyCommand(command)).toBe(true);
+      'test -f a.txt',
+      '[ -d src ]',
+    ])('"%s" → NOT read-only, as on dev', (command) => {
+      expect(isReadOnlyCommand(command)).toBe(false);
     });
 
     it.each([
-      'plutil -p -replace Key -string v ~/Documents/a.plist',
-      'plutil -lint -insert RunAtLoad -bool true a.plist',
-      'plutil -p x.plist -convert xml1 -o y.plist',
-      'plutil -convert xml1 a.plist',
-      'plutil -extract Label raw a.plist',
-      'plutil -convert xml1 -o b.plist a.plist',
-      '/usr/libexec/PlistBuddy -c "Set :Label x" a.plist',
-      '/usr/libexec/PlistBuddy -c Print -c "Delete :Label" a.plist',
-    ])('"%s" → NOT read-only: another verb, or a result written to a file', (command) => {
+      'Get-ChildItem | Select-Object Name',
+      'Get-ChildItem | Sort-Object Name',
+      'Get-ChildItem | Out-String',
+      "Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'",
+      'Get-ChildItem | ConvertTo-Json',
+      'Write-Output x',
+      'gci | select Name',
+      'reg query HKCU\\Software',
+    ])('[Windows] "%s" → NOT read-only, as on dev', (command) => {
+      cleanup = setPlatformForTest('windows');
       expect(isReadOnlyCommand(command)).toBe(false);
     });
   });
 
-  describe('conditions', () => {
-    it.each(['test -f a.txt', '[ -d src ]', '[[ -e a.txt ]]'])('"%s" → read-only', (command) => {
+  describe('PowerShell code inside a command', () => {
+    let cleanup: () => void;
+    afterEach(() => cleanup?.());
+
+    it.each([
+      // Read-only on dev, through Format-Table and echo.
+      "Get-ChildItem | Format-Table { [IO.File]::Delete('C:\\x') }",
+      "echo ([IO.File]::WriteAllText('C:\\x','y'))",
+      'Get-ChildItem | Format-Table { Stop-Computer -Force }',
+      'echo (Remove-Item C:\\x)',
+      // Read-only on dev through `where`.
+      'Get-ChildItem | Where-Object { $_.Delete() }',
+      'Get-ChildItem | Where-Object { $script:n = 1 }',
+      // Never read-only on dev; the head of the previous round made them so.
+      "Get-ChildItem | Sort-Object { [IO.File]::Delete('C:\\x') }",
+      'Get-ChildItem | Select-Object @{e={ Stop-Computer -Force }}',
+      "Write-Output ([IO.File]::WriteAllText('C:\\x','y'))",
+      'ConvertTo-Json -InputObject (Stop-Computer -Force)',
+      "$k.SetValue('Abu', 'calc')",
+    ])('[Windows] "%s" → NOT read-only: a method call, an assignment or a command that writes', (command) => {
+      cleanup = setPlatformForTest('windows');
+      expect(isReadOnlyCommand(command)).toBe(false);
+    });
+
+    it.each([
+      "Get-ChildItem | Where-Object { $_.Name -like '*.txt' }",
+      'Get-ChildItem | Format-Table Name, Length',
+      'Get-ChildItem (Get-Location)',
+      'echo (Get-Date)',
+    ])('[Windows] "%s" → read-only: the block only reads', (command) => {
+      cleanup = setPlatformForTest('windows');
+      expect(isReadOnlyCommand(command)).toBe(true);
+    });
+  });
+
+  describe('Where-Object and Set-Location stay read-only', () => {
+    let cleanup: () => void;
+    afterEach(() => cleanup?.());
+
+    it.each([
+      `Get-ChildItem "$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\Startup" | Where-Object Name -like '*.lnk'`,
+      'Get-Process | Where-Object CPU -gt 100',
+      'Get-ChildItem | where Name -eq x',
+      'Set-Location C:\\proj; Get-ChildItem',
+    ])('[Windows] "%s" → read-only, as on dev', (command) => {
+      cleanup = setPlatformForTest('windows');
       expect(isReadOnlyCommand(command)).toBe(true);
     });
   });

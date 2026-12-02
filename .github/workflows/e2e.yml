@@ -108,15 +108,15 @@ jobs:
           printf '%s\n' "$display_after" | grep -Fx 'Origin: (0,0) - main display'
           printf '%s\n' "$display_after" | grep -Fx 'Rotation: 0'
 
-      # read_file's document reader is a Python program (pypdfium2, Pillow). Its tests run it for
-      # real, and the Linux unit-test job has no such Python, so it skips them. This job has the
-      # bundled one. With OFFICE_SKILLS_PYTHON set the tests cannot skip: a runtime that lacks a
-      # library fails them. One shard is enough.
+      # read_file's document reader and its picture fit are Python programs (pypdfium2, Pillow).
+      # Their tests run them for real, and the Linux unit-test job has no such Python, so it skips
+      # them. This job has the bundled one. With OFFICE_SKILLS_PYTHON set the tests cannot skip: a
+      # runtime that lacks a library fails them. One shard is enough.
       - name: read_file's document programs run on the bundled Python
         if: ${{ matrix.shard == 1 }}
         run: |
           npm run setup:electron-runtimes
-          npx vitest run src/core/tools/fileRead/documentProbe.integration.test.ts
+          npx vitest run src/core/tools/fileRead/documentProbe.integration.test.ts src/core/tools/definitions/fileTools.imageFitBundledPython.test.ts
         env:
           OFFICE_SKILLS_PYTHON: ${{ github.workspace }}/electron/.runtime/python-runtime/bin/python3
 

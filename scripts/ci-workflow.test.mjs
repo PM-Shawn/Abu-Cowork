@@ -120,6 +120,7 @@ test("the macOS Electron job runs read_file's Python programs on the bundled Pyt
   assert.match(step.run, /^npm run setup:electron-runtimes\nnpx vitest run /);
   assert.deepEqual(step.run.trim().split('\n')[1].split(/\s+/).slice(3), [
     'src/core/tools/fileRead/documentProbe.integration.test.ts',
+    'src/core/tools/definitions/fileTools.imageFitBundledPython.test.ts',
   ]);
   // without this variable the tests skip where Python has no pypdfium2 or Pillow
   assert.match(step.env?.OFFICE_SKILLS_PYTHON ?? '', /electron\/\.runtime\/python-runtime\/bin\/python3$/);

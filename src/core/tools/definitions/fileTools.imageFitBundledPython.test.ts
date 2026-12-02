@@ -10,11 +10,17 @@ import { normalizeMessages } from '@/core/llm/messageNormalizer';
 import { imageHeaderSize } from '@/utils/imageHeaderSize';
 import { base64ToUint8Array } from '@/utils/base64';
 
-const python = process.platform === 'win32' ? 'python' : 'python3';
-const hasPillow = spawnSync(python, ['-c', 'import PIL'], { encoding: 'utf8' }).status === 0;
+// The interpreter that stands in for the host's bundled Python: OFFICE_SKILLS_PYTHON when set (CI
+// sets it to the bundled one in the macOS Electron job, .github/workflows/e2e.yml, and then nothing
+// is skipped, so a runtime without Pillow fails), else this machine's Python, with the tests
+// skipped where that has no Pillow (the Linux unit-test job, for one).
+const bundledPython = process.env.OFFICE_SKILLS_PYTHON;
+const python = bundledPython || (process.platform === 'win32' ? 'python' : 'python3');
+const hasPillow = Boolean(bundledPython) || spawnSync(python, ['-c', 'import PIL'], { encoding: 'utf8' }).status === 0;
 
 // The build with no authorization provider hands read_file no `files`: the picture is read by
-// fsBridge and fitted by the bundled Python, which this test replaces with this machine's Python.
+// fsBridge and fitted by the bundled Python, which the host resolves from the program name; here
+// the name is resolved to the interpreter above.
 vi.mock('../fsBridge', async () => {
   const fs = await import('node:fs');
   return {
@@ -34,7 +40,8 @@ vi.mock('../helpers/scopedCommand', async (importOriginal) => ({
 import { readFileTool } from './fileTools';
 
 const spawnProgram = async (_cmd: string, args: { program: string; args: string[] }) => {
-  const out = spawnSync(args.program, args.args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  expect(args.program).toBe(process.platform === 'win32' ? 'python' : 'python3');
+  const out = spawnSync(python, args.args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
   return { code: out.status ?? 1, stdout: out.stdout, stderr: out.stderr };
 };
 
@@ -107,7 +114,7 @@ describe.skipIf(!hasPillow)('read_file with no file access (the open-source buil
   it('reports a missing Pillow as the read\'s error: the real interpreter, started without its libraries', async () => {
     commands.run.mockImplementation(async (_cmd: string, args: { program: string; args: string[] }) => {
       // -S -I: no site-packages, so the import of PIL fails as it does in a package built without it.
-      const out = spawnSync(args.program, ['-S', '-I', ...args.args], { encoding: 'utf8' });
+      const out = spawnSync(python, ['-S', '-I', ...args.args], { encoding: 'utf8' });
       return { code: out.status ?? 1, stdout: out.stdout, stderr: out.stderr };
     });
     const result = await read(picture('nopil.png', 4000, 1000, false));

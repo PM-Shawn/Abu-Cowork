@@ -44,7 +44,7 @@ function rawSize(b: Uint8Array): { width: number; height: number } | null {
 
 /** Pixel size from a PNG, JPEG, GIF, BMP or WebP header; null for other formats or a header that is cut off or not positive. */
 export function imageHeaderSize(bytes: Uint8Array): PixelSize | null {
-  // A read past the end of a cut-off header gives undefined, hence NaN, never an error.
+  // No catch: every read in rawSize sits behind a length check, and a typed-array read never throws.
   const size = rawSize(bytes);
   return size && size.width > 0 && size.height > 0 ? { w: size.width, h: size.height } : null;
 }

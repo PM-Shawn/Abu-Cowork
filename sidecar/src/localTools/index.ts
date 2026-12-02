@@ -181,29 +181,31 @@
  *     — and `lstat` (`pathSafety.ts`'s `isCatastrophicDeleteTarget`, used
  *     only by `deleteFileTool`) — added to `shims/pluginFsRun.ts`.
  *
- * ── `read_file`'s PDF/PPTX/archive branches — NOT bundle-unsafe, but
+ * ── `read_file`'s PDF/archive branches — NOT bundle-unsafe, but
  * FUNCTIONALLY unsupported locally (see `READ_FILE_UNSUPPORTED_LOCALLY`) ──
  * `read_file`'s PDF reader (`fileRead/documentProbe.ts`, a program on the
- * bundled Python), `toolHelpers.ts`'s
- * `extractPptxViaPython` (pptx via `extractOfficeText`), and
+ * bundled Python) and
  * `listArchiveContents`'s non-Windows `.zip`/`.tar`/`.tar.gz`/`.tgz`/`.gz`
  * branches all call `invoke('run_argv_command', ...)` — a command NOT on
  * `agentLoopRunner.ts`'s `NATIVE_INVOKE_ALLOWLIST` (deliberately: it runs an
  * arbitrary argv program, unlike the fixed `run_shell_command`/`atomic_write_text`
  * already allowlisted — the design doc §5's "3d-4" row leans against adding
  * it without a specific safety case, and this batch found none strong enough
- * to justify one). Reached locally, `native.invoke` rejects with "not
- * allowlisted". The PDF reader does not catch that rejection: `read_file`
- * would answer `Error reading file: …not allowlisted` for a PDF the shell
- * can read. The `.pptx` and archive call sites each have their OWN internal
- * `try/catch` around the `invoke()` call (existing behavior, there to
- * degrade gracefully when `python3`/`unzip`/`tar` aren't
+ * to justify one). The one form of it the sidecar may send is the document
+ * probe rendering an Office file's pictures (`isSidecarDocumentProbe`):
+ * `.docx`/`.xlsx`/`.pptx` are read here in JavaScript, and only those renders
+ * go to the shell. Reached locally, `native.invoke` rejects any other
+ * `run_argv_command` with "not allowlisted". The PDF reader does not catch
+ * that rejection: `read_file` would answer `Error reading file: …not
+ * allowlisted` for a PDF the shell can read. The archive call sites each
+ * have their OWN internal `try/catch` around the `invoke()` call (existing
+ * behavior, there to degrade gracefully when `unzip`/`tar` aren't
  * installed on the shell's machine) that SWALLOWS that rejection and returns
- * a normal string `ToolResult` (a misleading "Python3
- * not available" hint) — it does NOT throw past `read_file`'s own outer
+ * a normal string `ToolResult` (a misleading "Could not list archive
+ * contents") — it does NOT throw past `read_file`'s own outer
  * `try/catch` either. So a plain `entry.tool.execute()` call for these
  * extensions would return an error (PDF) or silently succeed with a WRONG,
- * misleading result (`.pptx`, archives) instead
+ * misleading result (archives) instead
  * of naturally falling back — verified by reading the actual catch/return
  * structure, not assumed from the design doc's framing (which describes this
  * as "PDF 分支自然回退" — that does not hold as written; see the report).
@@ -397,9 +399,9 @@ class LocalToolUnsupportedError extends Error {}
  * that depends on `invoke('run_argv_command', ...)` — not on the
  * `native.invoke` allowlist, so it would silently degrade to a misleading
  * "tool not installed" message rather than actually extracting the content
- * (see this module's doc's "PDF/PPTX/archive branches" section for the full
+ * (see this module's doc's "PDF/archive branches" section for the full
  * evidence trail). Mirrors `fileTools.ts`'s PDF check and
- * `toolHelpers.ts`'s `extractOfficeText`/`listArchiveContents` branching —
+ * `toolHelpers.ts`'s `listArchiveContents` branching —
  * a narrow, DELIBERATELY-DUPLICATED predicate (same discipline as this
  * file's own `validateRequiredFields`, which documents the same trade-off):
  * this is NOT a security decision (a mismatch just costs one extra
@@ -430,8 +432,8 @@ function readFileUnsupportedLocally(filePath: string): boolean {
  * NOT modified — see this module's doc). Same `name`/`description`/
  * `inputSchema` (so approval/validation/logging see an identical tool
  * shape); `execute` pre-checks the path extension and escalates via
- * `LocalToolUnsupportedError` for the PDF/PPTX/some-archive cases described
- * above, BEFORE doing any work — cleaner than letting the real tool attempt
+ * `LocalToolUnsupportedError` for the PDF/some-archive cases described
+ * above and the reads `readFileNeedsHostProcess` names, BEFORE doing any work — cleaner than letting the real tool attempt
  * and silently return a wrong answer, and safe to escalate pre-work since
  * `read_file` is read-only/idempotent either way.
  */

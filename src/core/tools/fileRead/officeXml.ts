@@ -8,9 +8,21 @@ import { Parser } from 'htmlparser2';
  * an empty element as `<a/>` or `<a></a>`, any prefix (or the default
  * namespace) for a namespace. Producers differ in all of these, and a pattern
  * written against one writer's output reads another's as empty. So nothing
- * outside this file matches XML text: the parser reads it, namespaces are
- * resolved, and the callers get names and attribute values.
+ * outside this file reads a part as its producer wrote it: the parser reads
+ * it, namespaces are resolved, and the callers get either names and attribute
+ * values (`parseXml`) or the part written one plain way (`normalizeXml`).
+ *
+ * One element is left out as it is read: `mc:Fallback`. Office writes content
+ * a newer feature draws as an `mc:AlternateContent` holding the content twice,
+ * once in `mc:Choice` and once, as an older rendering of the same thing, in
+ * `mc:Fallback`. Reading both would count every text and picture in it twice,
+ * so the element and everything inside it are never reported. Where it ends is
+ * the parser's knowledge, so an empty one (`<mc:Fallback/>` or
+ * `<mc:Fallback></mc:Fallback>`) and one inside another end where they should.
  */
+
+/** The element whose content is an alternate rendering of what `mc:Choice` holds; canonical name. */
+const ALTERNATE_RENDERING = 'mc:Fallback';
 
 /**
  * The prefix callers use for each namespace. Producers choose their own
@@ -44,7 +56,7 @@ const CANONICAL_PREFIX: Record<string, string> = {
 };
 
 export interface XmlHandler {
-  /** An element opens. `attributes` are decoded, under their canonical names; namespace declarations are left out. */
+  /** An element opens. `attributes` are decoded, under their canonical names; namespace declarations are left out. Never called for `mc:Fallback` or anything inside one, nor are `text` and `close`. */
   open?(name: string, attributes: Readonly<Record<string, string>>): void;
   /** Character data, entities decoded, CDATA included. It may arrive in several pieces. */
   text?(text: string): void;
@@ -66,11 +78,16 @@ function canonicalName(scope: Scope, qualified: string, isAttribute: boolean): s
   return canonical ? `${canonical}:${local}` : local;
 }
 
-/** Read `text` as XML and tell `handler` what it holds, in document order. Malformed markup is read as far as it goes. */
+/**
+ * Read `text` as XML and tell `handler` what it holds, in document order, without
+ * `mc:Fallback` elements and their content. Malformed markup is read as far as it goes.
+ */
 export function parseXml(text: string, handler: XmlHandler): void {
   let scope: Scope = new Map();
-  // Per open element: the scope outside it and its canonical name.
-  const open: Array<{ outer: Scope; name: string }> = [];
+  // Per open element: the scope outside it, its canonical name, and whether it is an mc:Fallback or inside one.
+  const open: Array<{ outer: Scope; name: string; skipped: boolean }> = [];
+  // Open elements that are an mc:Fallback or inside one.
+  let skipping = 0;
   const parser = new Parser({
     onopentag(qualified, raw) {
       const outer = scope;
@@ -80,7 +97,12 @@ export function parseXml(text: string, handler: XmlHandler): void {
         scope.set(key === 'xmlns' ? '' : key.slice(6), raw[key]);
       }
       const name = canonicalName(scope, qualified, false);
-      open.push({ outer, name });
+      const skipped = skipping > 0 || name === ALTERNATE_RENDERING;
+      open.push({ outer, name, skipped });
+      if (skipped) {
+        skipping += 1;
+        return;
+      }
       const attributes: Record<string, string> = {};
       for (const key of Object.keys(raw)) {
         if (key !== 'xmlns' && !key.startsWith('xmlns:')) attributes[canonicalName(scope, key, true)] = raw[key];
@@ -88,12 +110,16 @@ export function parseXml(text: string, handler: XmlHandler): void {
       handler.open?.(name, attributes);
     },
     ontext(data) {
-      handler.text?.(data);
+      if (!skipping) handler.text?.(data);
     },
     onclosetag() {
       const element = open.pop();
       if (!element) return;
       scope = element.outer;
+      if (element.skipped) {
+        skipping -= 1;
+        return;
+      }
       handler.close?.(element.name);
     },
   }, { xmlMode: true });
@@ -107,8 +133,9 @@ const escapeAttribute = (text: string) => escapeText(text).replace(/"/g, '&quot;
 /**
  * The XML of a part written one plain way: canonical prefixes, double-quoted
  * attributes, text as escaped character data, empty elements as `<a/>`,
- * no comments, processing instructions or namespace declarations. For readers
- * that look for text in it; it carries what `parseXml` reads and nothing else.
+ * no comments, processing instructions, namespace declarations or
+ * `mc:Fallback` elements. For readers that look for text in it; it carries
+ * what `parseXml` reads and nothing else.
  */
 export function normalizeXml(text: string): string {
   let out = '';

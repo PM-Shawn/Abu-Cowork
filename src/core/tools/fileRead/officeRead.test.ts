@@ -230,6 +230,75 @@ describe('readOfficeManifest on XML written another valid way', () => {
   });
 });
 
+describe('readOfficeManifest and mc:Fallback', () => {
+  // Paragraph 2 carries the fallback under test, paragraph 3 the picture, paragraph 4 a usual fallback.
+  const word = (second: string) => zipSync({
+    'word/document.xml': strToU8(`<w:document><w:body>
+<w:p><w:r><w:t>Before</w:t></w:r></w:p>
+<w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:t>Choice text</w:t></mc:Choice>${second}</mc:AlternateContent></w:r></w:p>
+<w:p><w:r><w:t>Picture</w:t></w:r><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r></w:p>
+<w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:t>Second choice</w:t></mc:Choice><mc:Fallback><w:pict><w:t>Fallback text</w:t><v:imagedata r:id="rId1"/></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p>
+<w:p><w:r><w:t>After</w:t></w:r></w:p>
+</w:body></w:document>`),
+    'word/_rels/document.xml.rels': strToU8(rels([['rId1', 'image', 'media/image1.png']])),
+    'word/media/image1.png': png(40, 30),
+  });
+  const fiveLines = 'Before\nChoice text\nPicture[Image 1]\nSecond choice\nAfter';
+
+  it.each([
+    ['no mc:Fallback', ''],
+    ['an empty <mc:Fallback/>', '<mc:Fallback/>'],
+    ['an empty <mc:Fallback></mc:Fallback>', '<mc:Fallback></mc:Fallback>'],
+    ['a usual mc:Fallback', '<mc:Fallback><w:pict><w:t>Old text</w:t></w:pict></mc:Fallback>'],
+  ])('keeps all five lines of a Word body and its picture in the text when the second paragraph has %s', (_form, second) => {
+    const manifest = readOfficeManifest(unzipSync(word(second)))!;
+    expect(manifest.text).toBe(fiveLines);
+    expect(manifest.pictures).toHaveLength(1);
+    expect(manifest.pictures[0]).toMatchObject({ index: 1, part: 'word/media/image1.png', where: ['in the text'], inBody: true });
+  });
+
+  it.each([
+    ['<mc:Fallback/>'],
+    ['<mc:Fallback></mc:Fallback>'],
+  ])('keeps the anchors after an empty %s in an Excel drawing, each at its own cell', (empty) => {
+    const entries = unzipSync(xlsx(3));
+    entries['xl/drawings/drawing1.xml'] = strToU8(`<xdr:wsDr>
+<xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:row>0</xdr:row></xdr:from><mc:AlternateContent><mc:Choice Requires="cx1"><xdr:graphicFrame><a:graphic><a:graphicData><c:chart r:id="rIdC"/></a:graphicData></a:graphic></xdr:graphicFrame></mc:Choice>${empty}</mc:AlternateContent></xdr:twoCellAnchor>
+<xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:row>3</xdr:row></xdr:from><xdr:pic><xdr:blipFill><a:blip r:embed="rIdP"/></xdr:blipFill></xdr:pic></xdr:twoCellAnchor>
+<xdr:twoCellAnchor><xdr:from><xdr:col>5</xdr:col><xdr:row>8</xdr:row></xdr:from><mc:AlternateContent><mc:Choice Requires="a14"><xdr:pic><xdr:blipFill><a:blip r:embed="rIdQ"/></xdr:blipFill></xdr:pic></mc:Choice><mc:Fallback><xdr:pic><xdr:blipFill><a:blip r:embed="rIdF"/></xdr:blipFill></xdr:pic></mc:Fallback></mc:AlternateContent></xdr:twoCellAnchor>
+</xdr:wsDr>`);
+    entries['xl/drawings/_rels/drawing1.xml.rels'] = strToU8(rels([
+      ['rIdP', 'image', '../media/image1.png'], ['rIdQ', 'image', '../media/image2.png'], ['rIdF', 'image', '../media/fallback.png'], ['rIdC', 'chart', '../charts/chart1.xml'],
+    ]));
+    entries['xl/media/image2.png'] = png(20, 20);
+    entries['xl/media/fallback.png'] = png(20, 20);
+    const manifest = readOfficeManifest(entries)!;
+    expect(manifest.charts.map((chart) => chart.where)).toEqual(["sheet 'Data' at A1"]);
+    expect(manifest.pictures.map((picture) => [picture.part, picture.where, picture.inBody])).toEqual([
+      ['xl/media/image1.png', ["sheet 'Data' at B4"], true],
+      ['xl/media/image2.png', ["sheet 'Data' at F9"], true],
+      // Only the fallback uses it: listed, but not as placed on the sheet.
+      ['xl/media/fallback.png', ['linked but not placed'], false],
+    ]);
+  });
+
+  it.each([
+    ['<mc:Fallback/>'],
+    ['<mc:Fallback></mc:Fallback>'],
+  ])('keeps the text and the picture that follow an empty %s on a slide', (empty) => {
+    const entries = unzipSync(pptx());
+    entries['ppt/slides/slide1.xml'] = strToU8(`<p:sld>
+<mc:AlternateContent><mc:Choice Requires="p14"><p:sp><p:txBody><a:p><a:r><a:t>Choice title</a:t></a:r></a:p></p:txBody></p:sp></mc:Choice>${empty}</mc:AlternateContent>
+<p:sp><p:txBody><a:p><a:r><a:t>Body line</a:t></a:r></a:p></p:txBody></p:sp>
+<p:pic><p:blipFill><a:blip r:embed="rId1"/></p:blipFill></p:pic>
+<mc:AlternateContent><mc:Choice Requires="p14"><p:sp><p:txBody><a:p><a:r><a:t>Last choice</a:t></a:r></a:p></p:txBody></p:sp></mc:Choice><mc:Fallback><p:sp><p:txBody><a:p><a:r><a:t>Old rendering</a:t></a:r></a:p></p:txBody></p:sp></mc:Fallback></mc:AlternateContent>
+</p:sld>`);
+    const manifest = readOfficeManifest(entries)!;
+    expect(manifest.slides![0]).toEqual({ lines: ['Choice title', 'Body line', 'Last choice'], pictures: [1], charts: [] });
+    expect(manifest.pictures[0]).toMatchObject({ part: 'ppt/media/image1.png', where: ['slide 1'], inBody: true });
+  });
+});
+
 describe('readOffice', () => {
   beforeEach(() => vi.mocked(invoke).mockReset());
 
@@ -287,6 +356,34 @@ describe('readOffice', () => {
       '[Image 1 of report.docx, whole picture, 1400×700 px]', 'IMAGE',
       '[Image 2 of report.docx, whole picture, 1400×700 px]', 'IMAGE',
     ]);
+  });
+
+  it('says which picture could not be attached and why, and attaches the other', async () => {
+    const ctx = contextFor(docx('two'));
+    vi.mocked(ctx.files!.runProcessor).mockResolvedValue(probeAnswer({
+      ok: true, views: [{ error: 'OSError: image file is truncated (12 bytes not processed)' }, view(1431, 205)],
+    }));
+    const outcome = await readOffice('/d/report.docx', params(), ctx);
+    if (outcome.kind !== 'done' || typeof outcome.result === 'string') throw new Error('expected blocks');
+    const text = textOf(outcome.result);
+    expect(text).toContain('Attached below, in this order: Image 2. The other pictures are not attached.');
+    expect(text).toContain('Could not be attached: Image 1: OSError: image file is truncated (12 bytes not processed).');
+    expect(outcome.result.filter((block) => block.type === 'image')).toHaveLength(1);
+  });
+
+  it('gives each picture\'s reason when none could be attached: an error, no room, no answer', async () => {
+    const ctx = contextFor(docx('two'));
+    vi.mocked(ctx.files!.runProcessor).mockResolvedValue(probeAnswer({
+      ok: true, views: [{ error: 'UnidentifiedImageError: cannot identify image file' }, { ...view(1431, 205), img: null }],
+    }));
+    const text = textOf((await readOffice('/d/report.docx', params(), ctx) as { result: string }).result);
+    expect(text).toContain('Could not be attached: Image 1: UnidentifiedImageError: cannot identify image file; Image 2: too large to attach.');
+    expect(text).not.toContain('Attached below');
+    expect(text).not.toContain('Not attached (more than');
+
+    vi.mocked(ctx.files!.runProcessor).mockResolvedValue(probeAnswer({ ok: true, views: [view(970, 788)] }));
+    const short = await readOffice('/d/report.docx', params(), ctx);
+    expect(textOf((short as { result: ToolResultContent[] }).result)).toContain('Could not be attached: Image 2: the renderer gave no answer for it.');
   });
 
   it('attaches nothing for a model that cannot see, and runs nothing', async () => {
@@ -403,6 +500,27 @@ describe('readOffice on files named .xlsx, .docx or .pptx that are no zip contai
     expect(utf8).toContain('this file holds plain text such as CSV, read as a spreadsheet');
     expect(utf8).toContain('姓名\t金额\n张三\t100');
     expect(await readAt('/d/b.xlsx', gbkCsv)).toContain('姓名\t金额\n张三\t100');
+  });
+
+  it('lets an error of the text decoding that is not about the bytes or the encoding through', async () => {
+    const Real = globalThis.TextDecoder;
+    vi.stubGlobal('TextDecoder', class {
+      constructor(encoding: string, options?: TextDecoderOptions) {
+        if (options?.fatal) throw new EvalError('decoder defect');
+        return new Real(encoding, options);
+      }
+    });
+    try {
+      await expect(readOffice('/d/notes.docx', params(), contextFor(strToU8('plain words, no zip')))).rejects.toThrow(new EvalError('decoder defect'));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('lets a failed read of the file out as the read\'s error', async () => {
+    const ctx = contextFor(docx('two'));
+    vi.mocked(ctx.files!.readFile).mockRejectedValue(new Error('EACCES: permission denied'));
+    await expect(readOffice('/d/a.docx', params(), ctx)).rejects.toThrow('EACCES: permission denied');
   });
 
   it('still says a damaged zip is damaged', async () => {

@@ -4292,6 +4292,7 @@ const zhCN: TranslationDict = {
     fileRead: {
       pdfPasswordProtected: 'Error: 这份 PDF 设有打开密码，读不到它的页面。要读它，需要一份没有密码的版本。',
       pdfDamaged: 'Error: 这份 PDF 打不开（{detail}），可能已损坏，或者并不是 PDF。',
+      pdfReaderFailed: 'Error: PDF 读取器在读这份文件时出错了（{detail}）。这是读取器自身的故障，不代表文件已损坏。',
       tooLarge: 'Error: {name} 太大了（{size}，文档读取器最多处理 {limit}），读不了。小一些的版本可以读，比如少几页，或者扫描分辨率低一些。',
       pictureUnopenable: 'Error: 这张图片打不开（{detail}）。',
       officeDamaged: 'Error: 这份文件无法作为 Office 文档打开（{detail}），可能已损坏、设有密码，或者是改了扩展名的旧版 .doc/.xls/.ppt 文件。',

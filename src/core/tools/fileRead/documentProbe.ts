@@ -2,7 +2,6 @@ import type { ToolExecutionContext } from '@/types';
 import { isWindows } from '@/utils/platform';
 import { format, getI18n } from '@/i18n';
 import { redactSensitiveMediaText } from '@/core/security/redaction';
-import { FileOperationDenied } from '@/core/tools/fileOperation';
 import { invokeTaskCommand, isTaskCommandAbortedError } from '../helpers/scopedCommand';
 import type { CommandOutput } from '../helpers/toolHelpers';
 
@@ -657,7 +656,9 @@ export function isDocumentProbeCommand(args: unknown, operations: readonly Probe
   try {
     const parsed: unknown = JSON.parse(options);
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return false;
-  } catch {
+  } catch (err) {
+    // Options that are not JSON are not the probe's; nothing else is expected from the parse.
+    if (!(err instanceof SyntaxError)) throw err;
     return false;
   }
   return path.length > 0 && !path.startsWith('-');
@@ -676,7 +677,7 @@ function pythonUnavailable(output: CommandOutput): boolean {
 export function cleanProbeDetail(detail: string): string {
   const library = /No module named '?([\w.]+)'?/.exec(detail)?.[1];
   if (library) return `the Python library "${library.split('.')[0]}" is missing`;
-  if (/python[\w.]*(?:\.exe)?['"]?:?\s*(?:command not found|No such file or directory)|is not recognized as an internal or external command|spawn\s+\S*python\S*\s+ENOENT/i.test(detail)) {
+  if (/python[\w.]*(?:\.exe)?['"]?:?\s*(?:command not found|No such file or directory)|is not recognized as an internal or external command|spawn\s+.*python[^\s/\\]*\s+ENOENT/i.test(detail)) {
     return 'Python was not found';
   }
   return redactSensitiveMediaText(detail);
@@ -709,9 +710,11 @@ export async function runDocumentProbe<T>(
         timeout: PROBE_TIMEOUT_SECONDS,
       }, context, { commandIdPrefix: COMMAND_PREFIX[operation] });
   } catch (err) {
-    if (err instanceof FileOperationDenied) throw err;
+    // A stopped task is the one rejection with an outcome of its own. A program that cannot
+    // start is not a rejection: the host answers it with an exit code and stderr, handled
+    // below. Anything else (a denied file, a host or transport failure) is the read's error.
     if (isTaskCommandAbortedError(err)) return { status: 'aborted' };
-    return { status: 'unavailable', detail: cleanProbeDetail(err instanceof Error ? err.message : String(err)) };
+    throw err;
   }
   if (context?.abortSignal?.aborted) return { status: 'aborted' };
   if (typeof output !== 'object' || output === null) return { status: 'crashed', detail: 'no output' };

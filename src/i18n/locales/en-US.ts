@@ -4290,6 +4290,7 @@ const enUS: TranslationDict = {
     fileRead: {
       pdfPasswordProtected: 'Error: This PDF is password-protected, so its pages cannot be read. Reading it needs a copy without the password.',
       pdfDamaged: 'Error: The PDF could not be opened ({detail}). It may be damaged or not a PDF.',
+      pdfReaderFailed: 'Error: The PDF reader failed while reading this file ({detail}). This is a fault in the reader, not a sign that the file is damaged.',
       tooLarge: 'Error: {name} is too large for the document reader ({size}; the limit is {limit}). A smaller copy can be read: fewer pages, or scanned at a lower resolution.',
       pictureUnopenable: 'Error: The picture could not be opened ({detail}).',
       officeDamaged: 'Error: The file could not be opened as an Office document ({detail}). It may be damaged, password-protected, or an older .doc/.xls/.ppt file renamed.',

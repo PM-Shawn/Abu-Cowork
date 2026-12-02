@@ -41,25 +41,29 @@
  *    does not give into a folder that holds a place (the home folder,
  *    `~/Library`, `~/.config`), given as a path or relative to a known working
  *    folder (`rsync -a dotfiles/ ~/`, `tar x -C ~`, `cd ~ && unzip x.zip`,
- *    `git pull` in the home folder, `echo x > ~/$f`), with a reason of its
- *    own, as the line need not name a place; and when it names an autostart
- *    place and something on it may write there that the analysis cannot read:
- *    a program it does not model given the place or a value only the shell
- *    knows (`python3 x.py <place>`, `cpio`, `certutil`, a prefix it does not
- *    unwrap), a target held in a variable or a substitution, an argument that
- *    may become several words (`"$@"`, an array, `$=x`, an unquoted variable,
- *    which bash splits, a PowerShell splat `@p`), shell code built at run time
- *    or a script whose text is not given (`bash <(curl …)`, `osascript
- *    file.scpt`), code in another language that names the place, `vim -R`
- *    with a command or a script that shows no write, a PowerShell method that
- *    may write (a `.Replace(…)` on anything it cannot tell from a string), a
- *    link to the place, a line it does not read whole: brace forms that make
- *    more than `MAX_BRACE_WORDS` words or nest past `MAX_BRACE_DEPTH`,
- *    commands nested past `MAX_NESTING`, a shell it does not model. A
- *    removal whose target only holds a place or only may lie in a folder that
- *    holds one (`rm -rf ~/Library`, `trash "$f"` or `find . -delete` in the
- *    home folder) takes no entry away by its text: it keeps dev's verdict
- *    unless the line names a place.
+ *    `git pull` or `echo x > "$f"` in the home folder), with a reason of its
+ *    own, as the line need not name a place; when a stage that is not a read
+ *    (a write, a link, a removal, a program it does not model) is given a path
+ *    that may be a place, a name only the shell knows right under a folder
+ *    that holds one in a path the text roots (`~/Library/$X`, `"$HOME/$rc"`,
+ *    `…\Start Menu\Programs\$x`), with a reason that says so; and when it
+ *    names an autostart place and something on it may write there that the
+ *    analysis cannot read: a program it does not model given the place or a
+ *    value only the shell knows (`python3 x.py <place>`, `cpio`, `certutil`, a
+ *    prefix it does not unwrap), a target held in a variable or a
+ *    substitution, an argument that may become several words (`"$@"`, an
+ *    array, `$=x`, an unquoted variable, which bash splits, a PowerShell splat
+ *    `@p`), shell code built at run time or a script whose text is not given
+ *    (`bash <(curl …)`, `osascript file.scpt`), code in another language that
+ *    names the place, `vim -R` with a command or a script that shows no write,
+ *    a PowerShell method that may write (a `.Replace(…)` on anything it cannot
+ *    tell from a string), a link to the place, a line it does not read whole:
+ *    brace forms that make more than `MAX_BRACE_WORDS` words or nest past
+ *    `MAX_BRACE_DEPTH`, commands nested past `MAX_NESTING`, a shell it does
+ *    not model. A removal whose target only holds a place or only may lie in a
+ *    folder that holds one (`rm -rf ~/Library`, `trash "$f"` or `find .
+ *    -delete` in the home folder) takes no entry away by its text: it keeps
+ *    dev's verdict unless the line names a place.
  * 3. Anything else gets no verdict here, and `analyzeCommand` rates the
  *    command exactly as it would without this rule: a line that names no
  *    autostart place, and one whose every program is read and writes nothing
@@ -133,14 +137,18 @@ type ShellReading = 'posix' | 'powershell' | 'cmd';
  * - `autostart`: into an autostart place;
  * - `maybe`: into one if the folder it starts from is the home folder or a
  *   variable holds the right value (`Library/LaunchAgents/x`, `$D/.zshrc`);
- * - `holder`: a name only the shell knows right inside a folder that holds a
- *   place (`~/$x`, `~/Library/$X`, `"$f"` with the home folder as the working
- *   folder): it may be one, but the text names none;
+ * - `computed`: into one if a name only the shell knows, right under a folder
+ *   that holds a place in a path the text roots, is that place (`~/$rc`,
+ *   `~/Library/$X`, `"$HOME/Library/$X"`, `…\Start Menu\Programs\$x`): the
+ *   text names no place, but every stage that is not a read asks about it;
+ * - `holder`: a name only the shell knows, relative to a working folder that
+ *   holds a place (`"$f"`, what `xargs` reads, with the home folder as the
+ *   working folder);
  * - `opaque`: somewhere the text does not give (`"$f"`, `$(…)`, a relative
  *   path after `cd "$d"`);
  * - `none`: somewhere else.
  */
-type Place = 'autostart' | 'maybe' | 'holder' | 'opaque' | 'none';
+type Place = 'autostart' | 'maybe' | 'computed' | 'holder' | 'opaque' | 'none';
 
 /**
  * The folder relative paths start from. Its path is canonical (`canonicalPath`:
@@ -168,7 +176,9 @@ interface Findings {
   unclear: boolean;
   /** The line names an autostart place. */
   mentions: boolean;
-  /** Files of names the text does not give are written into a folder that holds an autostart place (`cd ~ && unzip x.zip`, `echo x > ~/$f`). */
+  /** A stage that is not a read is given a path that may be an autostart place, part of which only the shell knows (`~/Library/$X`, a `computed` place). */
+  mayBePlace: boolean;
+  /** Files of names the text does not give are written into a folder that holds an autostart place (`cd ~ && unzip x.zip`, `echo x > "$f"` in the home folder). */
   writesInHolder: boolean;
   /** A scheduled task or a crontab is installed or changed. */
   schedules: boolean;
@@ -255,7 +265,7 @@ export function autostartCommand(
 ): { level: 'block' | 'warn'; reason: string } | null {
   const reading: ShellReading = isWindows() ? 'powershell' : 'posix';
   const findings: Findings = {
-    block: false, removes: false, unclear: false, mentions: false, writesInHolder: false, schedules: false, signInTrigger: false, shortcutInPlace: false, saves: false,
+    block: false, removes: false, unclear: false, mentions: false, mayBePlace: false, writesInHolder: false, schedules: false, signInTrigger: false, shortcutInPlace: false, saves: false,
   };
   const folder: WorkingFolder = options.cwd && isAbsolutePath(options.cwd.replace(/\\/g, '/'))
     ? folderAt('known', canonicalPath(options.cwd.replace(/\\/g, '/')))
@@ -274,6 +284,7 @@ export function autostartCommand(
   if (findings.removes) return { level: 'warn', reason: t.warnRemoveAutostart };
   if (findings.schedules) return { level: 'warn', reason: t.warnScheduledTask };
   if (findings.unclear && findings.mentions) return { level: 'warn', reason: t.warnAutostartUnclear };
+  if (findings.mayBePlace) return { level: 'warn', reason: t.warnMayBeAutostart };
   if (findings.writesInHolder) return { level: 'warn', reason: t.warnWritesInAutostartHolder };
   return null;
 }
@@ -619,8 +630,9 @@ function locate(value: string, context: LineContext): { place: Place; segments: 
         : folder.kind === 'start' && known.length > 0 ? [HOME, ...segmentsOf(folder.rel), ...known] : null;
     const certain = absolute || (folder.kind === 'known' && known.length > 0);
     if (from && from.length > 0 && inAutostartPlace(from)) return { place: certain ? 'autostart' : 'maybe', segments: null };
-    // A part only the shell knows right under a folder that holds a place (`~/$x`, `~/Library/$X/`) may be that place.
-    if (from && from.length > 0 && holdsAutostartPlace(from)) return { place: 'holder', segments: null };
+    // A part only the shell knows right under a folder that holds a place may be that place: `computed` in a path
+    // the text roots (`~/$x`, `~/Library/$X/`), `holder` relative to the working folder (`"$f"` in the home folder).
+    if (from && from.length > 0 && holdsAutostartPlace(from)) return { place: absolute ? 'computed' : 'holder', segments: null };
     let last = segments.length - 1;
     while (!segments[last].includes(COMPUTED)) last--;
     const tail = segments.slice(last + 1);
@@ -728,6 +740,7 @@ function writes(word: string, context: LineContext, onSelf?: string[]): void {
       context.findings.unclear = true;
       context.findings.mentions = true;
     }
+    if (place === 'computed') context.findings.mayBePlace = true;
     if (place === 'holder') context.findings.writesInHolder = true;
     if (place === 'opaque') context.findings.unclear = true;
   }
@@ -747,6 +760,8 @@ function writesInto(word: string, context: LineContext): void {
     else if (place === 'maybe') {
       context.findings.unclear = true;
       context.findings.mentions = true;
+    } else if (place === 'computed') {
+      context.findings.mayBePlace = true;
     } else if (place === 'holder' || (place === 'none' && segments && holdsAutostartPlace(segments))) {
       context.findings.writesInHolder = true;
     } else if (place === 'opaque') context.findings.unclear = true;
@@ -755,12 +770,14 @@ function writesInto(word: string, context: LineContext): void {
 
 /**
  * A file or folder the stage takes away. Only an autostart place or a path
- * inside one is the removal of an entry. Another target that is or may hold
- * one is unclear, as a write there is (it asks when the line names a place): a
- * path that may be a place (the line then names it), a name only the shell
- * knows in a folder that holds one (`trash "$f"`, `… | xargs rm` and
- * `find . -delete` with the home folder as the working folder), a folder that
- * holds one (`rm -rf ~/Library`).
+ * inside one is the removal of an entry. A path that may be one asks with the
+ * reason that says what the text lacks: a `maybe` path names a place, a
+ * `computed` one has a part only the shell knows (`rm ~/Library/$X/x.plist`,
+ * `find ~ -delete`). A name only the shell knows relative to a working folder
+ * that holds a place (`trash "$f"`, `… | xargs rm`, `find . -delete` in the
+ * home folder), a folder that holds one (`rm -rf ~/Library`) and a target the
+ * text does not give are unclear: the removal asks only when the line names a
+ * place, where a write into such a folder asks by itself (`writesInHolder`).
  */
 function removes(word: string, context: LineContext): void {
   for (const value of expanded(word, context)) {
@@ -770,13 +787,18 @@ function removes(word: string, context: LineContext): void {
     } else if (place === 'maybe') {
       context.findings.unclear = true;
       context.findings.mentions = true;
+    } else if (place === 'computed') {
+      context.findings.mayBePlace = true;
     } else if (place === 'holder' || place === 'opaque' || (segments && holdsAutostartPlace(segments))) {
       context.findings.unclear = true;
     }
   }
 }
 
-/** The source of a link: a link to an autostart place is a second name for it, through which later writes are not seen. */
+/**
+ * The source of a link: a link to an autostart place, or to a path that may be
+ * one, is a second name for it, through which later writes are not seen.
+ */
 function links(word: string, context: LineContext): void {
   for (const value of expanded(word, context)) {
     const { place } = locate(value, context);
@@ -784,6 +806,7 @@ function links(word: string, context: LineContext): void {
       context.findings.unclear = true;
       context.findings.mentions = true;
     }
+    if (place === 'computed') context.findings.mayBePlace = true;
   }
 }
 
@@ -2038,16 +2061,18 @@ const OUTPUT_OPTIONS: Record<string, string[]> = {
  * What a program the rule does not model is given: it may write any of it. A
  * word that names an autostart place, or that only the shell fills in, is a
  * write whose place the text does not give; the line asks when it names a
- * place. The program word itself is what runs, not something written.
+ * place. A path that may be a place (`computed`: `~/Library/$X/a.plist`) asks
+ * by itself. The program word itself is what runs, not something written.
  */
 function judgeArguments(words: string[], context: LineContext): void {
   const { reading, findings } = context;
   for (const word of words) {
+    const { place } = locate(pathValue(word, reading), context);
+    if (place === 'computed') findings.mayBePlace = true;
     if (word.includes(FILLED_IN) || builtAtRunTime(word, reading) || mayExpandToSeveralWords(word, reading)) {
       findings.unclear = true;
       continue;
     }
-    const { place } = locate(pathValue(word, reading), context);
     if (place === 'autostart' || place === 'maybe' || textNamesAutostart(shellValue(word, reading))) {
       findings.unclear = true;
       findings.mentions = true;

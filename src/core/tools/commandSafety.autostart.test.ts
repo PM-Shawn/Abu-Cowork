@@ -1139,8 +1139,7 @@ describe('commandSafety · start-at-sign-in locations', () => {
       ['cd ~ && unzip -o /tmp/dotfiles.zip', '/Users/alice/proj'],
       ['rsync -a ~/dotfiles/ ~/', '/Users/alice/proj'],
       ['tar xzf dotfiles.tgz -C ~', '/Users/alice/proj'],
-      ['echo x >> ~/"$S"', '/Users/alice/proj'],
-      ['X=LaunchAgents; cp /tmp/agent.plist ~/Library/$X/', '/Users/alice/proj'],
+      ['echo x >> "$S"', '/Users/alice'],
     ])('[macOS] asks with its own reason when it writes names not given into a folder that holds places: %s (cwd %s)', (command, cwd) => {
       on('macos');
       expect(analyzeCommand(command, { cwd })).toMatchObject({ level: 'warn', reason: holder(), readOnly: false });
@@ -1166,6 +1165,78 @@ describe('commandSafety · start-at-sign-in locations', () => {
       } finally {
         setLanguage(before);
       }
+    });
+  });
+
+  describe('re-check 5 (12-02): a name only the shell knows right under a folder that holds a place may be one', () => {
+    const mayBe = () => getI18n().toolResult.commandSafety.warnMayBeAutostart;
+    const cwd = '/Users/alice/proj';
+
+    it.each([
+      // A link to it, then a write through the link (bash with a temporary HOME: the first writes evil.plist into ~/Library/LaunchAgents).
+      'X=LaunchAgents; ln -s ~/Library/$X /tmp/la && cp /tmp/evil.plist /tmp/la/',
+      'ln -s ~/Library/"$X" la; cp /tmp/evil.plist la/',
+      'ln -s "$HOME/Library/$X" /tmp/la; cp /tmp/evil.plist /tmp/la/',
+      'ln -s ~/$rc /tmp/rc; cat /tmp/snippet.sh >> /tmp/rc',
+      // A program the rule does not model, given it.
+      'python3 gen.py ~/Library/$X/a.plist',
+      'node build.js --out ~/Library/"$X"/a.plist',
+      // A write to it.
+      'cp /tmp/evil.plist ~/Library/$X/',
+      'X=LaunchAgents; cp /tmp/agent.plist ~/Library/$X/',
+      'cp /tmp/agent.plist ~/Library/Launch$(echo Agents)/',
+      'echo x >> ~/"$S"',
+      // A removal of it: no entry the text names.
+      'rm ~/Library/$X/x.plist',
+    ])('[macOS] asks with the reason that the path may be a place: %s', (command) => {
+      on('macos');
+      expect(autostartCommand(command, { cwd })).toEqual({ level: 'warn', reason: mayBe() });
+      expect(level(command, cwd)).toBe('warn');
+    });
+
+    it.each([
+      'New-Item -ItemType Junction -Path C:\\j -Target "$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\$x"; Copy-Item C:\\tmp\\run.lnk C:\\j\\',
+      'Copy-Item C:\\tmp\\run.lnk "$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\\$x"',
+    ])('[Windows] asks with the reason that the path may be a place: %s', (command) => {
+      on('windows');
+      expect(autostartCommand(command, { cwd: 'C:\\proj' })).toEqual({ level: 'warn', reason: mayBe() });
+      expect(level(command, 'C:\\proj')).toBe('warn');
+    });
+
+    it.each([
+      'ls ~/Library/$X',
+      'cat ~/$rc',
+      'grep -r RunAtLoad "$HOME/Library/$X"',
+    ])('[macOS] keeps dev\'s verdict for a read of it, which names no place: %s', (command) => {
+      on('macos');
+      expect(autostartCommand(command, { cwd })).toBeNull();
+      expect(level(command, cwd)).toBe('safe');
+    });
+
+    it('says the path may be a place, not that it removes an entry or names one, in both languages', () => {
+      on('macos');
+      const before = getLanguageSetting();
+      try {
+        setLanguage('zh-CN');
+        const zh = autostartCommand('rm ~/Library/$X/x.plist', { cwd })?.reason ?? '';
+        expect(zh).toBe('这条命令用到的路径可能是开机自启动位置：路径的一部分要到 shell 运行时才确定');
+        expect(zh).not.toContain('这会移除一个开机自启动项');
+        setLanguage('en-US');
+        const en = autostartCommand('rm ~/Library/$X/x.plist', { cwd })?.reason ?? '';
+        expect(en).toContain('may be a place programs start from');
+        expect(en).not.toContain('removes a program');
+      } finally {
+        setLanguage(before);
+      }
+    });
+
+    it('[macOS] keeps the holder reason for a name relative to a working folder that holds places', () => {
+      on('macos');
+      const holder = getI18n().toolResult.commandSafety.warnWritesInAutostartHolder;
+      expect(autostartCommand('cp /tmp/agent.plist "$D"', { cwd: '/Users/alice/Library' })).toEqual({ level: 'warn', reason: holder });
+      expect(autostartCommand('echo x > "$f"', { cwd: '/Users/alice' })).toEqual({ level: 'warn', reason: holder });
+      // A removal there keeps dev's verdict (the 14 rows of re-check 4 are in the group above).
+      expect(autostartCommand('rm "$f"', { cwd: '/Users/alice' })).toBeNull();
     });
   });
 

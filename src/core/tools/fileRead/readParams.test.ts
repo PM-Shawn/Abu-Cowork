@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   describeView,
   formatPageList,
@@ -42,6 +42,16 @@ describe('parseRegion', () => {
     expect(parseRegion({ x0: 0.5, y0: 0, x1: 0.5, y1: 1 })).toEqual({ error: expect.stringMatching(/empty/) });
     expect(parseRegion('lower right')).toHaveProperty('error');
     expect(parseRegion(7)).toHaveProperty('error');
+  });
+
+  it('answers text that is not JSON with the form to use, and lets any other error through', () => {
+    expect(parseRegion('{x0: 0.1')).toEqual({ error: expect.stringMatching(/^region must be \{"x0"/) });
+    const parse = vi.spyOn(JSON, 'parse').mockImplementation(() => { throw new RangeError('parser defect'); });
+    try {
+      expect(() => parseRegion('[0,0,1,1]')).toThrow(new RangeError('parser defect'));
+    } finally {
+      parse.mockRestore();
+    }
   });
 });
 

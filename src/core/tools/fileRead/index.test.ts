@@ -116,6 +116,15 @@ describe('withDocumentReading dispatch', () => {
     expect(Array.isArray(result) && result[0]).toEqual({ type: 'text', text: expect.stringContaining("\nThis view enlarges the picture's own pixels about 4 times") });
   });
 
+  it('reports a picture the viewer could not read with the type of what it raised', async () => {
+    const unreadable = files({ code: 0, stdout: '{"ok":false,"error":"UnidentifiedImageError","message":"cannot identify image file"}', stderr: '' });
+    expect(await tool.execute({ path: '/d/scan.png', rotate: 90 }, { files: unreadable }))
+      .toBe('Error: The picture could not be opened (UnidentifiedImageError: cannot identify image file).');
+    const noMessage = files({ code: 0, stdout: '{"ok":false,"error":"EOFError","message":""}', stderr: '' });
+    expect(await tool.execute({ path: '/d/scan.png', rotate: 90 }, { files: noMessage }))
+      .toBe('Error: The picture could not be opened (EOFError).');
+  });
+
   it('falls back to the whole picture, saying so, when Python cannot run', async () => {
     upstream.mockResolvedValueOnce([{ type: 'text', text: 'Image: /d/scan.png' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'X' } }]);
     const access = files({ code: 127, stdout: '', stderr: 'python3: command not found' });

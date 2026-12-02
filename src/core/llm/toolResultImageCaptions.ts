@@ -30,14 +30,15 @@ import type { ToolResultContent } from '../../types';
  *
  * A picture the route does not take is left out at the request boundary
  * (`extractImages`, messageNormalizer.ts) while its label block stays in the
- * text. Its note then names the label, on every route, so that on the Claude
- * route the remaining labels still match the remaining images in order.
+ * text. Its note then names that label, on every route, so that on the Claude
+ * route the labels no note names still match the images that were sent, in
+ * order.
  *
  * One limit remains. The picture budget (imageBudget.ts) drops the oldest
  * images of an old result when a request holds too many, keeps their label
- * blocks, and adds one fixed note to the result that does not say which. On the Claude
- * route such a result then has more labels than images: the images that remain
- * are the last ones, so they belong to the last labels.
+ * blocks, and adds one fixed note to the result that does not say which. On
+ * the Claude route such a result then has more labels than images: the images
+ * that remain are the last ones, so they belong to the last labels.
  *
  * The label block is part of the stored result, so a conversation opened again
  * sends the same text and the same labels with no extra bookkeeping.

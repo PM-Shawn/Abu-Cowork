@@ -361,11 +361,11 @@ const BLOCKED_PATHS = [
   'Library/Application Support/Google/Chrome/Default/Login Data',
   'Library/Application Support/Firefox/Profiles',
   // Environment files: `isEnvSecretFile`.
-  // Reading a file never asks, so every place a signed-in session or a stored
-  // password lives has to be named here. A browser keeps its cookies, saved
-  // passwords, card data and the tokens sites put in local storage in every
-  // profile folder, so the whole data folder of each browser is closed, not
-  // one file of its default profile.
+  // A folder the user granted is read without asking again, so every place a
+  // signed-in session or a stored password lives has to be named here. A
+  // browser keeps its cookies, saved passwords, card data and the tokens sites
+  // put in local storage in every profile folder, so the whole data folder of
+  // each browser is closed, not one file of its default profile.
   ...BROWSER_DATA_PATHS_MAC,
   ...PASSWORD_MANAGER_PATHS_MAC,
   ...CLOUD_CLI_CREDENTIAL_PATHS,

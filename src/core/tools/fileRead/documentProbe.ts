@@ -224,7 +224,7 @@ def render_page(page, scale, crop=(0, 0, 0, 0)):
 
 
 def pdf_read():
-    import pypdfium2.raw as c, ctypes as ct
+    import pypdfium2 as pdfium, pypdfium2.raw as c, ctypes as ct
     doc = pdf_open()
     n = len(doc)
     req = []
@@ -302,8 +302,10 @@ def pdf_read():
                 left -= len(got['data'])
             else:
                 s['skip'] = 'size'
-        except Exception as e:
-            s['skip'] = 'error: %s' % e
+        except (pdfium.PdfiumError, MemoryError) as e:
+            # pdfium could not load or draw this page, or there was no memory for its picture: the
+            # other pages are still read. Any other exception is a defect and ends the read.
+            s['skip'] = 'error: %s' % (str(e) or type(e).__name__)
     emit({'ok': True, 'pages': n, 'unexamined_from': late, 'text_cut_at': cut, 'text_cut_from': cut_from, 'list': pages, 'seconds': round(time.time() - T0, 2)})
 
 
@@ -349,7 +351,7 @@ export interface PdfPageProbe extends PdfPageFacts {
   /** Where in the page's text this read starts (the page was read on from there). */
   text_from?: number;
   img?: ProbeImage;
-  /** Why a page chosen for rendering came back without an image: `size`, `time`, `error: …`. */
+  /** Why a page chosen for rendering came back without an image: `size`, `time`, or `error: …` (pdfium could not load or draw it, or memory ran out). */
   skip?: string;
 }
 
@@ -372,10 +374,11 @@ export type ProbeOutcome<T> =
   | { status: 'ok'; value: T }
   /** The program ran and reported a problem with the file (`error` is the Python exception name). */
   | { status: 'failed'; error: string; message: string }
-  /** Python or its libraries could not be started. */
-  | { status: 'unavailable'; detail: string }
-  /** Python started but ended without an answer (crash, timeout, output cut off). */
-  | { status: 'crashed'; detail: string }
+  /**
+   * A limit stopped the program before it answered: the host's time limit, or more output than a
+   * command may print. A smaller request (fewer pages, a smaller region) can succeed.
+   */
+  | { status: 'limit'; detail: string }
   /** The file is larger than the host's file processor takes; nothing ran. */
   | { status: 'tooLarge'; bytes: number; limit: number }
   | { status: 'aborted' };
@@ -404,10 +407,14 @@ function probePython(): string {
   return isWindows() ? 'python' : 'python3';
 }
 
-/** The interpreter could not start, or one of its libraries is missing. */
-function pythonUnavailable(output: CommandOutput): boolean {
-  if (output.code === 127 || output.code === 9009) return true;
-  return /ModuleNotFoundError|No module named|ImportError|command not found|is not recognized|ENOENT/i.test(String(output.stderr ?? ''));
+/** What both command hosts append to stderr when they kill a program at its time limit (commandHost.cjs, lib.rs). */
+const HOST_TIMEOUT_MARK = /\[Command timed out after \d+s and was killed\]\s*$/;
+/** What the command host puts at the end of output it cut at its size limit (commandHost.cjs). */
+const HOST_TRUNCATED_MARK = '[truncated: output too large]';
+
+/** The error for a reader that did not do its work: a fault of the installation or of the program, never of the file. */
+function readerError(what: string, cause?: unknown): Error {
+  return new Error(`The document reader (the bundled Python) ${what}`, cause === undefined ? undefined : { cause });
 }
 
 /**
@@ -426,6 +433,14 @@ export function cleanProbeDetail(detail: string): string {
 /**
  * Run one probe operation on a file. The path travels as the last argv
  * element and the options as JSON, never inside the program text.
+ *
+ * The outcomes are about the file or about a limit. Everything else is an
+ * error and is thrown, because it is a fault of the installation or of the
+ * program, not of the file: the command was refused or could not be started
+ * (the host's rejection), Python or one of its libraries is missing, the
+ * program ended with a non-zero exit code for any reason but the time limit,
+ * or it printed something that is none of its answers. read_file reports a
+ * thrown error as the read's error (`withDocumentReading`).
  */
 export async function runDocumentProbe<T>(
   filePath: string,
@@ -450,33 +465,34 @@ export async function runDocumentProbe<T>(
         timeout: PROBE_TIMEOUT_SECONDS,
       }, context, { commandIdPrefix: COMMAND_PREFIX[operation] });
   } catch (err) {
-    // A stopped task is the one rejection with an outcome of its own. A program that fails
-    // to start or to import a library is not a rejection: the host answers it with an exit
-    // code and stderr, handled below. Anything else is the read's error: a denied file, a
-    // host or transport failure, or a package without its interpreter (the Electron host
-    // rejects with "Bundled Python executable is missing", runtimeResolver.cjs).
+    // A stopped task is the one rejection with an outcome of its own; any other is thrown.
     if (isTaskCommandAbortedError(err)) return { status: 'aborted' };
     throw err;
   }
   if (context?.abortSignal?.aborted) return { status: 'aborted' };
-  if (typeof output !== 'object' || output === null) return { status: 'crashed', detail: 'no output' };
+  if (typeof output !== 'object' || output === null) throw readerError('gave no answer.');
+  const stderr = String(output.stderr ?? '');
   if (output.code !== 0) {
-    const detail = cleanProbeDetail(String(output.stderr ?? '').trim().split('\n').slice(-3).join('\n').slice(0, 500) || `exit code ${output.code}`);
-    return pythonUnavailable(output) ? { status: 'unavailable', detail } : { status: 'crashed', detail };
+    if (HOST_TIMEOUT_MARK.test(stderr)) return { status: 'limit', detail: `it ran for more than ${PROBE_TIMEOUT_SECONDS} seconds` };
+    const detail = cleanProbeDetail(stderr.trim().split('\n').slice(-3).join('\n').slice(0, 500) || `exit code ${output.code}`);
+    throw readerError(`did not run to its end: ${detail}`);
   }
+  const stdout = String(output.stdout);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(String(output.stdout));
-  } catch {
-    return { status: 'crashed', detail: String(output.stdout).endsWith('[truncated: output too large]') ? 'output too large' : 'unreadable output' };
+    parsed = JSON.parse(stdout);
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    if (stdout.endsWith(HOST_TRUNCATED_MARK)) return { status: 'limit', detail: 'its answer was larger than a command may print' };
+    throw readerError('printed an answer that is not JSON.', err);
   }
-  if (typeof parsed !== 'object' || parsed === null) return { status: 'crashed', detail: 'unreadable output' };
+  if (typeof parsed !== 'object' || parsed === null) throw readerError('printed an answer of an unknown form.');
   const record = parsed as Record<string, unknown>;
   if (record.ok === true) return { status: 'ok', value: parsed as T };
   const error = typeof record.error === 'string' ? record.error : 'Error';
   const message = typeof record.message === 'string' ? cleanProbeDetail(record.message) : '';
-  // The program reports its own import failures: a library is missing.
-  if (error === 'ModuleNotFoundError' || error === 'ImportError') return { status: 'unavailable', detail: message };
+  // The program imports its libraries as it needs them and reports a failed import like any exception.
+  if (error === 'ModuleNotFoundError' || error === 'ImportError') throw readerError(`did not run to its end: ${message || error}`);
   return { status: 'failed', error, message };
 }
 

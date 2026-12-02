@@ -11,9 +11,10 @@ import { parseDocumentReadParams } from './readParams';
  * read_file's reading of PDFs.
  *
  * `withDocumentReading` wraps the existing read_file definition: PDFs are read
- * here; every other read, and the text-only PDF fallback when the bundled
- * Python cannot run, stays read_file's own code. Keeping the logic
- * here leaves `fileTools.ts` as it was but for the wrapping call.
+ * here, by the document reader (a program on the bundled Python) and by nothing
+ * else; every other read stays read_file's own code. A reader that cannot run
+ * is the read's error: a package without its Python or its libraries is broken,
+ * and a second, weaker reader would hide that.
  */
 
 const DOCUMENT_PARAMETERS = ['pages', 'text_offset'] as const;
@@ -48,13 +49,7 @@ export const DOCUMENT_READ_PROPERTIES: Record<string, ToolParameter> = {
 /** What the wrapper does with one call. */
 type Handling =
   | { kind: 'upstream' }
-  | { kind: 'done'; result: ToolResult }
-  | { kind: 'fallback'; note: string };
-
-/** Text put before the result of read_file's own code when the document reader could not run. */
-function fallbackNote(detail: string): string {
-  return `[Text only: the document reader (the bundled Python) could not run (${detail}), so this PDF's pictures, drawings and scanned pages were not examined, and pages was not applied. A page with little text here may hold content only visible as an image.]`;
-}
+  | { kind: 'done'; result: ToolResult };
 
 async function versionOf(path: string, context?: ToolExecutionContext): Promise<string> {
   return sha256Hex(new Uint8Array(await (context?.files ? context.files.readFile(path) : readBinFile(path))));
@@ -76,7 +71,6 @@ async function handle(input: Record<string, unknown>, context?: ToolExecutionCon
   const versionBefore = await versionOf(filePath, context);
   const outcome: DocumentReadOutcome = await readPdf(filePath, params, context);
   if (outcome.kind === 'aborted') return { kind: 'done', result: 'Error reading file: PDF extraction was aborted.' };
-  if (outcome.kind === 'fallback') return { kind: 'fallback', note: fallbackNote(outcome.detail) };
   const result = outcome.result;
   if (typeof result === 'string' && isToolResultError(result)) return { kind: 'done', result };
   context?.reportMetadata?.({ fileReadOutcome: { kind: 'document' } });
@@ -85,12 +79,6 @@ async function handle(input: Record<string, unknown>, context?: ToolExecutionCon
   const versionAfter = await versionOf(filePath, context);
   if (versionAfter === versionBefore) await recordFileVersion(filePath, versionAfter, context);
   return { kind: 'done', result };
-}
-
-/** Put a note before a result of read_file's own code; an error stays as it is. */
-function withNote(note: string, result: ToolResult): ToolResult {
-  if (typeof result === 'string') return isToolResultError(result) ? result : `${note}\n\n${result}`;
-  return [{ type: 'text', text: note }, ...result];
 }
 
 /** read_file with PDFs read by this module. */
@@ -107,19 +95,18 @@ export function withDocumentReading(base: ToolDefinition): ToolDefinition {
       try {
         handling = await handle(input, context);
       } catch (err) {
+        // The tool's boundary: any error of the read, a reader that could not run among them,
+        // becomes the tool's error text with the error's own message, as in read_file's own code.
         return `Error reading file: ${err instanceof Error ? err.message : String(err)}`;
       }
-      if (handling.kind === 'done') return handling.result;
-      const result = await base.execute(input, context);
-      return handling.kind === 'fallback' ? withNote(handling.note, result) : result;
+      return handling.kind === 'done' ? handling.result : base.execute(input, context);
     },
   };
 }
 
 /**
  * Whether a read_file call must run in the shell rather than in the sidecar: a
- * PDF read (the document reader, and the text-only fallback that runs pdftotext
- * or pdfplumber, are programs the sidecar cannot start).
+ * PDF read (the document reader is a program, and the sidecar cannot start one).
  */
 export function readFileNeedsHostProcess(path: string): boolean {
   return fileKind(path) === 'pdf';

@@ -69,20 +69,49 @@ describe('runDocumentProbe', () => {
       .toEqual({ status: 'failed', error: 'ValueError', message: 'page 9 does not exist' });
   });
 
-  it('tells a missing interpreter or library apart from a crash', async () => {
-    vi.mocked(invoke).mockResolvedValueOnce(answer('', 127, 'python3: command not found'));
-    expect((await runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, undefined)).status).toBe('unavailable');
+  it.each([
+    ['Python is not there', answer('', 127, 'python3: command not found'), 'Python was not found'],
+    ['Python is not there, said by a Chinese Windows shell', answer('', 9009, "'python' 不是内部或外部命令，也不是可运行的程序\r\n或批处理文件。"), "'python' 不是内部或外部命令"],
+    ['a library is not there', answer('', 1, "Traceback (most recent call last):\n  File \"<string>\", line 2, in <module>\nModuleNotFoundError: No module named 'pypdfium2'"), 'the Python library "pypdfium2" is missing'],
+    ['the program crashed', answer('', -11, 'Segmentation fault'), 'Segmentation fault'],
+    ['the program raised outside its own handling', answer('', 1, 'Traceback (most recent call last):\n  File "<string>", line 9, in <module>\nImportError: cannot import name emit'), 'ImportError: cannot import name emit'],
+    ['the program was killed, with nothing on stderr', answer('', -1, ''), 'exit code -1'],
+  ])('throws when the exit code is not 0: %s', async (_label, output, detail) => {
+    vi.mocked(invoke).mockResolvedValueOnce(output);
+    const failure = await runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, undefined).then(() => null, (err: Error) => err);
+    expect(failure?.message).toContain('The document reader (the bundled Python) did not run to its end: ');
+    expect(failure?.message).toContain(detail);
+  });
 
-    vi.mocked(invoke).mockResolvedValueOnce(answer('{"ok":false,"error":"ModuleNotFoundError","message":"No module named pypdfium2"}'));
-    expect((await runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, undefined)).status).toBe('unavailable');
+  it('throws when the program reports that a library could not be imported', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(answer('{"ok":false,"error":"ModuleNotFoundError","message":"No module named \'pypdfium2\'"}'));
+    await expect(runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, undefined))
+      .rejects.toThrow('The document reader (the bundled Python) did not run to its end: the Python library "pypdfium2" is missing');
+  });
 
-    vi.mocked(invoke).mockResolvedValueOnce(answer('', -1, 'Segmentation fault'));
+  it.each([
+    ['text that is not JSON', 'Read 3 pages', 'printed an answer that is not JSON'],
+    ['output cut off without the host\'s mark', '{"ok":true,"list":[', 'printed an answer that is not JSON'],
+    ['nothing', '', 'printed an answer that is not JSON'],
+    ['JSON that is no object', '7', 'printed an answer of an unknown form'],
+  ])('throws when the output cannot be read: %s', async (_label, stdout, message) => {
+    vi.mocked(invoke).mockResolvedValueOnce(answer(stdout));
+    await expect(runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, undefined)).rejects.toThrow(message);
+  });
+
+  it('throws when the command gives no output record', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(null);
+    await expect(runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, undefined)).rejects.toThrow('gave no answer');
+  });
+
+  it('answers "limit" for the two limits a smaller request stays under: the host\'s time limit and its output limit', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(answer('', -1, 'partial\n[Command timed out after 30s and was killed]'));
     expect(await runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, undefined))
-      .toEqual({ status: 'crashed', detail: 'Segmentation fault' });
+      .toEqual({ status: 'limit', detail: 'it ran for more than 30 seconds' });
 
     vi.mocked(invoke).mockResolvedValueOnce(answer('{"ok":true,"list":[\n[truncated: output too large]'));
     expect(await runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, undefined))
-      .toEqual({ status: 'crashed', detail: 'output too large' });
+      .toEqual({ status: 'limit', detail: 'its answer was larger than a command may print' });
   });
 
   it('says a file over the processor\'s input limit is too large, before starting anything', async () => {
@@ -98,14 +127,14 @@ describe('runDocumentProbe', () => {
 
   it('keeps the user\'s folders out of what it says went wrong', async () => {
     vi.mocked(invoke).mockResolvedValueOnce(answer('', 1, 'Traceback (most recent call last):\n  File "/Users/zhangsan/Library/阿布/python/lib/site.py", line 3\nRuntimeError: boom in /Users/zhangsan/Desktop/a.pdf'));
-    const crashed = await runDocumentProbe('/Users/zhangsan/Desktop/a.pdf', 'pdf-read', {}, undefined);
-    expect(crashed.status).toBe('crashed');
-    expect(JSON.stringify(crashed)).not.toContain('zhangsan');
+    const crashed = await runDocumentProbe('/Users/zhangsan/Desktop/a.pdf', 'pdf-read', {}, undefined).then(() => null, (err: Error) => err);
+    expect(crashed?.message).toContain('RuntimeError: boom in');
+    expect(crashed?.message).not.toContain('zhangsan');
     vi.mocked(invoke).mockResolvedValueOnce(answer('{"ok":false,"error":"UnidentifiedImageError","message":"cannot identify image file \'C:\\\\Users\\\\张三\\\\a.png\'"}'));
     expect(JSON.stringify(await runDocumentProbe('C:\\Users\\张三\\a.png', 'pdf-read', {}, undefined))).not.toContain('张三');
   });
 
-  it('lets a host failure through as the error it is, instead of calling Python unavailable', async () => {
+  it('lets a host failure through as the error it is', async () => {
     const stat = vi.fn().mockResolvedValue({ size: 1024 });
     const context = (runProcessor: unknown) => ({ files: { runProcessor, stat } as unknown as ToolFileAccess } as ToolExecutionContext);
     await expect(runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, context(vi.fn().mockRejectedValue(new Error('transport closed')))))

@@ -61,12 +61,16 @@ describe('withDocumentReading dispatch', () => {
     expect(access.runProcessor).not.toHaveBeenCalled();
   });
 
-  it('falls back to read_file\'s own text extraction, saying so, when Python cannot run', async () => {
-    upstream.mockResolvedValueOnce('plumber text');
-    const access = files({ code: 127, stdout: '', stderr: 'python3: command not found' });
+  it.each([
+    ['Python is not there', { code: 127, stdout: '', stderr: 'python3: command not found' }, 'Python was not found'],
+    ['a library is not there', { code: 1, stdout: '', stderr: "ModuleNotFoundError: No module named 'pypdfium2'" }, 'the Python library "pypdfium2" is missing'],
+    ['the reader crashed', { code: 1, stdout: '', stderr: 'Segmentation fault' }, 'Segmentation fault'],
+  ])('reports a reader that could not run as the read\'s error and reads the PDF no other way: %s', async (_label, output, detail) => {
+    upstream.mockClear();
+    const access = files(output);
     const result = await tool.execute({ path: '/d/a.pdf' }, { files: access });
-    expect(result).toMatch(/^\[Text only: the document reader \(the bundled Python\) could not run \(Python was not found\)/);
-    expect(String(result).endsWith('plumber text')).toBe(true);
+    expect(result).toBe(`Error reading file: The document reader (the bundled Python) did not run to its end: ${detail}`);
+    expect(upstream).not.toHaveBeenCalled();
   });
 
   it('records the read and the outcome of a PDF it read', async () => {

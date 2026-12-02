@@ -405,7 +405,7 @@ class LocalToolUnsupportedError extends Error {}
  */
 function readFileUnsupportedLocally(filePath: string): boolean {
   const ext = getFileExtension(filePath);
-  if (ext === '.pdf') return true; // fileTools.ts:111,125 — always run_argv_command, no platform branch
+  if (ext === '.pdf') return true; // fileRead/'s document reader (documentProbe.ts) — always run_argv_command, no platform branch
   if (ext === '.pptx') return true; // toolHelpers.ts's extractPptxViaPython — always run_argv_command
   const isArchive = ARCHIVE_EXTENSIONS.has(ext) || filePath.endsWith('.tar.gz');
   if (!isArchive) return false;

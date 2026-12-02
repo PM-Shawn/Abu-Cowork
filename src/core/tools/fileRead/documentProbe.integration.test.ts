@@ -10,12 +10,16 @@ import {
 } from './documentProbe';
 
 /**
- * The probe program itself, run by the Python of this machine on files the
- * test writes to a temporary folder. Skipped where Python, pypdfium2 or
- * Pillow is missing; the bundled runtime has all three.
+ * The probe program itself, run on files the test writes to a temporary
+ * folder. The interpreter is OFFICE_SKILLS_PYTHON when set: CI sets it to the
+ * bundled Python in the macOS Electron job (.github/workflows/e2e.yml), and
+ * then nothing is skipped, so a runtime without pypdfium2 or Pillow fails.
+ * Without the variable it is this machine's Python, and the tests are skipped
+ * where that has no pypdfium2 or Pillow (the Linux unit-test job, for one).
  */
-const python = process.platform === 'win32' ? 'python' : 'python3';
-const hasLibraries = spawnSync(python, ['-c', 'import pypdfium2, PIL'], { encoding: 'utf8' }).status === 0;
+const bundledPython = process.env.OFFICE_SKILLS_PYTHON;
+const python = bundledPython || (process.platform === 'win32' ? 'python' : 'python3');
+const hasLibraries = Boolean(bundledPython) || spawnSync(python, ['-c', 'import pypdfium2, PIL'], { encoding: 'utf8' }).status === 0;
 
 /**
  * A one-page 600×800 PDF from a content stream. With `scan`, a page-sized

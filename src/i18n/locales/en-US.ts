@@ -1144,7 +1144,7 @@ const enUS: TranslationDict = {
     sandboxProtectionDescription: 'Restrict shell command file access, block reading keys and credentials',
     sandboxMacOSOnly: 'OS-level sandbox is not available on this platform.',
     sandboxAppLayerProtection: 'Application-layer protection is active: sensitive path blocking (credentials, keys, browser data) · dangerous command detection (format, registry delete, encoded execution, etc.) · command injection prevention.',
-    sandboxProtectedPaths: 'Read blocked: keys (.ssh, .gnupg), cloud credentials (.aws, .azure, .kube), env vars (.env*), tokens (.npmrc, .netrc, .docker), shell configs (.zshrc, .bashrc, etc.), git credentials',
+    sandboxProtectedPaths: 'Read blocked: keys (.ssh, .gnupg), cloud credentials (.aws, .azure, .kube, .config/gcloud and more), .env files in the home folder, tokens (.npmrc, .netrc, .docker/config.json, .config/gh/hosts.yml and more), git credentials, shell history, the keychain, browser and password manager data, chat and other app data (files received in WeChat stay readable)',
     sandboxWritablePaths: 'Writable: the working directory (never the home folder as a whole), folders granted for writing, the temporary folders',
     sandboxDisableWarning: 'Disabling the sandbox allows AI shell commands to access sensitive files (keys, credentials) and write to any directory without restriction. Are you sure?',
     sandboxDescriptionWindows: 'Run shell commands with reduced privileges, limiting the damage malicious commands can do; sensitive file access is blocked by application-layer protection.',

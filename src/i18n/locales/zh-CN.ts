@@ -1145,7 +1145,7 @@ const zhCN: TranslationDict = {
     sandboxProtectionDescription: '限制 Shell 命令的文件读写范围，阻止访问密钥和凭证',
     sandboxMacOSOnly: '当前平台不支持 OS 级沙箱。',
     sandboxAppLayerProtection: '应用层保护已启用：敏感文件路径拦截（凭证、密钥、浏览器数据）· 危险命令检测（格式化、注册表删除、编码执行等）· 命令注入防护。',
-    sandboxProtectedPaths: '禁止读取：密钥（.ssh、.gnupg）、云凭证（.aws、.azure、.kube）、环境变量（.env*）、Token（.npmrc、.netrc、.docker）、Shell 配置（.zshrc、.bashrc 等）、Git 凭证',
+    sandboxProtectedPaths: '禁止读取：密钥（.ssh、.gnupg）、云服务凭证（.aws、.azure、.kube、.config/gcloud 等）、主目录下的 .env 文件、Token（.npmrc、.netrc、.docker/config.json、.config/gh/hosts.yml 等）、Git 凭证、命令历史、钥匙串、浏览器和密码管理器的数据、聊天等应用的数据（微信收到的文件可以读取）',
     sandboxWritablePaths: '允许写入：当前工作目录（不包括整个主目录）、授权写入的文件夹、临时文件夹',
     sandboxDisableWarning: '关闭沙箱后，AI 执行的 Shell 命令将不受文件系统限制，可能读取敏感文件（如密钥、凭证）或写入任意目录。确定要关闭吗？',
     sandboxDescriptionWindows: '以受限权限运行 Shell 命令，降低恶意命令的破坏力；敏感文件访问由应用层防护拦截。',

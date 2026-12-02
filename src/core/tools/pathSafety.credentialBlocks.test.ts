@@ -186,6 +186,26 @@ describe('pathSafety · files received in WeChat for Mac', () => {
     expect((await checkListPath(`${RECEIVED}/2026-11`)).allowed).toBe(true);
   });
 
+  it('asks for the file or for the received-files folder when nothing above it is granted', async () => {
+    revokeWorkspace(HOME);
+    const read = await checkReadPath(`${RECEIVED}/2026-11/contract.pdf`);
+    expect(read).toMatchObject({ allowed: false, needsPermission: true, permissionPath: `${RECEIVED}/2026-11/contract.pdf` });
+    const list = await checkListPath(`${RECEIVED}/2026-11`);
+    expect(list).toMatchObject({ allowed: false, needsPermission: true, permissionPath: RECEIVED, permissionIsFolder: true });
+
+    authorizeWorkspace(RECEIVED, ['read']);
+    try {
+      expect((await checkListPath(`${RECEIVED}/2026-11`)).allowed).toBe(true);
+      expect((await checkReadPath(`${RECEIVED}/2026-11/contract.pdf`)).allowed).toBe(true);
+      // The rest of ~/Library is still not listed, and the grant opens nothing else in the container.
+      expect((await checkListPath(`${HOME}/Library/Preferences`)).allowed).toBe(false);
+      expect((await checkListPath(`${HOME}/Library/Preferences`)).needsPermission).toBeUndefined();
+      expect((await checkReadPath(`${CONTAINER}/Data/Documents/xwechat_files/wxid_abc123_1f2e/msg/attach/a.dat`)).denialKind).toBe('blocked');
+    } finally {
+      revokeWorkspace(RECEIVED);
+    }
+  });
+
   it.each([
     `${CONTAINER}/Data/Documents/xwechat_files/wxid_abc123_1f2e/db_storage/message/message_0.db`,
     `${CONTAINER}/Data/Documents/xwechat_files/wxid_abc123_1f2e/msg/attach/a.dat`,

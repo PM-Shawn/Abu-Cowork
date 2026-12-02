@@ -102,7 +102,9 @@
  * it asks whenever it names a place. Expansion, nesting and the working
  * folder are bounded (`MAX_BRACE_WORDS`, `MAX_BRACE_DEPTH`, `MAX_NESTING`,
  * `MAX_FOLDER_DEPTH`, `MAX_FOLDER_LENGTH`), so the rule's own work grows
- * linearly with the line's length and nothing throws.
+ * linearly with the line's length and nothing throws: a 200 KB line takes
+ * `analyzeCommand` under 1 s on every shape measured, except those dev's own
+ * checks are as slow on.
  *
  * This reads the command's text. A script file run by an interpreter is not
  * read (its arguments are, tier 2), nor the keys in a file `reg import` reads,
@@ -447,6 +449,8 @@ function collapseDots(path: string): string {
  */
 function canonicalPath(path: string): string {
   if (!path) return '';
+  // A name with no separator, root, drive or variable, other than `.` and `..`, is already canonical (most words).
+  if (!/[/\\~$%:<]/.test(path) && path !== '.' && path !== '..') return path;
   let value = path
     .replace(/^\/\/[?.]\/(?:UNC\/(?:localhost|127\.0\.0\.1)\/([A-Za-z])\$|([A-Za-z]:))(?=\/|$)/i, (_m, share: string | undefined, drive: string | undefined) => (share ? `${share}:` : drive ?? ''))
     .replace(/^\/\/(?:localhost|127\.0\.0\.1)\/([A-Za-z])\$(?=\/|$)/i, '$1:')

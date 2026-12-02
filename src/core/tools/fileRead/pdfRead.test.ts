@@ -256,12 +256,25 @@ describe('readPdf', () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
-  it('falls back when Python cannot run, and reports a crash or a refusal as an error', async () => {
+  it('throws when Python cannot run or the reader fails: there is no second way of reading a PDF', async () => {
     vi.mocked(invoke).mockResolvedValueOnce({ code: 127, stdout: '', stderr: 'python3: command not found' });
-    expect(await readPdf('/d/a.pdf', params(), {})).toEqual({ kind: 'fallback', detail: 'Python was not found' });
+    await expect(readPdf('/d/a.pdf', params(), {})).rejects.toThrow('The document reader (the bundled Python) did not run to its end: Python was not found');
+    vi.mocked(invoke).mockResolvedValueOnce({ code: 1, stdout: '', stderr: 'Segmentation fault' });
+    await expect(readPdf('/d/a.pdf', params(), {})).rejects.toThrow('did not run to its end: Segmentation fault');
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
 
+  it('advises fewer pages only when a limit stopped the reader, and reports a refusal as an error', async () => {
     vi.mocked(invoke).mockResolvedValueOnce({ code: 0, stdout: '{"ok":true,"list":[\n[truncated: output too large]', stderr: '' });
-    expect(await readPdf('/d/a.pdf', params(), {})).toEqual({ kind: 'done', result: expect.stringMatching(/^Error: The PDF reader stopped before finishing \(output too large\)/) });
+    expect(await readPdf('/d/a.pdf', params(), {})).toEqual({
+      kind: 'done',
+      result: 'Error: The PDF reader was stopped before it finished (its answer was larger than a command may print). Read fewer pages at a time, e.g. pages="1-10".',
+    });
+    vi.mocked(invoke).mockResolvedValueOnce({ code: -1, stdout: '', stderr: '\n[Command timed out after 30s and was killed]' });
+    expect(await readPdf('/d/a.pdf', params(), {})).toEqual({
+      kind: 'done',
+      result: 'Error: The PDF reader was stopped before it finished (it ran for more than 30 seconds). Read fewer pages at a time, e.g. pages="1-10".',
+    });
 
     vi.mocked(invoke).mockResolvedValueOnce({ code: 0, stdout: '{"ok":false,"error":"ValueError","message":"page 30 does not exist; the document has 23 pages"}', stderr: '' });
     expect(await readPdf('/d/a.pdf', params({ pages: [[30, 30]], region: [0, 0, 1, 0.5] }), {}))

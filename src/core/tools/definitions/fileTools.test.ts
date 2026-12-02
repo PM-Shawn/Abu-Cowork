@@ -411,6 +411,54 @@ describe('search/find file tools — closed locations are not returned', () => {
     ))).toBe(`Error: ${STOPPED_NOTE}`);
   });
 
+  const CAPPED_NOTE = 'The search stopped before it finished, so there may be more matches. Search a smaller folder or use a narrower pattern.\n[truncated: output too large]';
+
+  it('does not count the output-cap line for a match, and says the list may go on', async () => {
+    vi.mocked(invoke)
+      .mockResolvedValueOnce({
+        code: 0,
+        stdout: '/Users/testuser/.ssh/a:1:token\n/Users/testuser/.ssh/b:1:token\n/Users/testuser/.ssh/c:1:token\n',
+        stderr: '',
+      })
+      .mockResolvedValueOnce({ code: 0, stdout: '/Users/testuser/Documents/a.txt:3:token\n[truncated: output too large]', stderr: '' });
+    const result = String(await searchFilesTool.execute(
+      { pattern: 'token', path: '/Users/testuser', max_results: 3 },
+      { abortSignal: new AbortController().signal },
+    ));
+    expect(result).toBe(`Found 1+ matches:\n/Users/testuser/Documents/a.txt:3:token\n\n${CAPPED_NOTE}`);
+    expect(shellCommands()).toHaveLength(2);
+  });
+
+  it('find_files does not count the output-cap line for a file', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({ code: 0, stdout: '/Users/testuser/Documents/notes.txt\n[truncated: output too large]', stderr: '' });
+    const result = String(await findFilesTool.execute(
+      { pattern: '*', path: '/Users/testuser', max_results: 5 },
+      { abortSignal: new AbortController().signal },
+    ));
+    expect(result).toBe(`Found 1+ files:\n/Users/testuser/Documents/notes.txt\n\n${CAPPED_NOTE}`);
+  });
+
+  it('reports a page the host could not run with its error, and gives no advice about the folder', async () => {
+    const FAILED = { code: -1, stdout: '', stderr: 'Failed to spawn command: spawn /bin/zsh ENOENT' };
+    vi.mocked(invoke).mockResolvedValueOnce(FAILED);
+    expect(String(await searchFilesTool.execute(
+      { pattern: 'token', path: '/Users/testuser', max_results: 5 },
+      { abortSignal: new AbortController().signal },
+    ))).toBe('Error: Failed to spawn command: spawn /bin/zsh ENOENT');
+    vi.mocked(invoke)
+      .mockResolvedValueOnce({ code: 0, stdout: '/Users/testuser/.ssh/config:2:token\n/Users/testuser/Documents/a.txt:3:token\n', stderr: '' })
+      .mockResolvedValueOnce(FAILED);
+    expect(String(await searchFilesTool.execute(
+      { pattern: 'token', path: '/Users/testuser', max_results: 2 },
+      { abortSignal: new AbortController().signal },
+    ))).toBe('Error: Failed to spawn command: spawn /bin/zsh ENOENT');
+    vi.mocked(invoke).mockResolvedValueOnce(FAILED);
+    expect(String(await findFilesTool.execute(
+      { pattern: '*', path: '/Users/testuser', max_results: 2 },
+      { abortSignal: new AbortController().signal },
+    ))).toBe('Error: Failed to spawn command: spawn /bin/zsh ENOENT');
+  });
+
   it('asks for one page only when the first one already ends the output', async () => {
     vi.mocked(invoke).mockResolvedValueOnce({ code: 0, stdout: '/Users/testuser/Documents/a.txt:3:token\n', stderr: '' });
     await searchFilesTool.execute({ pattern: 'token', path: '/Users/testuser', max_results: 2 }, { abortSignal: new AbortController().signal });

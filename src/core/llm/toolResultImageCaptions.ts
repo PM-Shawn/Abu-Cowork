@@ -12,11 +12,24 @@ import type { ToolResultContent } from '../../types';
  *
  * The label convention, written and read only here: a tool labels an image
  * with one text block, a single line in square brackets, placed right before
- * the image in its result (`[Page 18 of contract.pdf, region …]`). The block is
- * part of the result, so the Claude route, which keeps results as they are,
- * and a conversation opened again, which keeps the stored result, both show
- * the model the same label with no extra bookkeeping. A text block of any
- * other shape before an image is not a label: nothing is guessed from it.
+ * the image in its result (`[Page 18 of contract.pdf, region …]`). A text block
+ * of any other shape before an image is not a label: nothing is guessed from it.
+ *
+ * What each route sends:
+ * - OpenAI-compatible and Ollama: the tool message carries the result's text,
+ *   labels included; the follow-up user message carries each image after its
+ *   caption (OpenAI-compatible), or all captions in the image order followed
+ *   by the image list (Ollama, whose messages take images as one list).
+ * - Claude: the result is not sent block by block. Its text blocks are joined
+ *   into one text (`toolResultToString`) and `serializeToolResult` (claude.ts)
+ *   sends that text and then all the result's images. A result with several
+ *   images therefore reaches the model as one text holding every label, in
+ *   order, followed by the images in the same order: a label is not next to
+ *   its image and the two correspond by position only. The images are inside
+ *   the tool result of their own call, so which call they came from is known.
+ *
+ * The label block is part of the stored result, so a conversation opened again
+ * sends the same text and the same labels with no extra bookkeeping.
  */
 
 /** The text block that labels the image placed right after it. */

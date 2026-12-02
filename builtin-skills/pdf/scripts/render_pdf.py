@@ -57,8 +57,8 @@ def main():
         return 1
     try:
         doc.init_forms()    # without this, form fields (filled or not) are not drawn
-    except Exception:
-        pass
+    except pdfium.PdfiumError as exc:
+        print(f"[注意] 表单域画不出来,图片里看不到表单里填的内容: {exc}")
     total = len(doc)
     try:
         pages = parse_pages(a.pages, total)

@@ -67,14 +67,15 @@ class PageGeometry:
         self.left, self.bottom = left, bottom
         self.media = media
         self.w, self.h = right - left, top - bottom              # visible size before rotation
+        # a /Rotate that is not a number counts as no rotation, which is how PDF readers show the page
         try:
             rotation = int(page.get("/Rotate", 0) or 0)
-        except Exception:
+        except (TypeError, ValueError):
             rotation = 0
         try:
             inherited = int(page.rotation)
             rotation = inherited
-        except Exception:
+        except (TypeError, ValueError):
             pass
         self.rotation = rotation % 360
         if self.rotation not in (0, 90, 180, 270):

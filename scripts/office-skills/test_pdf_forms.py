@@ -467,5 +467,21 @@ class Placed(Tmp):
         self.assertEqual(code, 0, text)
 
 
+class Geometry(unittest.TestCase):
+    def test_a_rotation_that_is_not_a_number_counts_as_none(self):
+        from pypdf import PdfWriter
+        from pypdf.generic import NameObject, NullObject, NumberObject, TextStringObject
+        import pdf_form_common
+
+        def rotation(value):
+            page = PdfWriter().add_blank_page(200, 300)
+            page[NameObject("/Rotate")] = value
+            return pdf_form_common.PageGeometry(page).rotation
+
+        self.assertEqual(rotation(NumberObject(90)), 90)
+        for bad in (NullObject(), NameObject("/Up"), TextStringObject("ninety")):
+            self.assertEqual(rotation(bad), 0, type(bad).__name__)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

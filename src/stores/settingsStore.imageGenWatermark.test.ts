@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { createBrowserPermissionConfig } from '@/core/permissions/browserPermissionConfig';
 import { useSettingsStore } from './settingsStore';
 
 async function migrate(state: Record<string, unknown>, version: number) {
@@ -19,6 +20,44 @@ describe('V56 image-generation watermark setting', () => {
   it('does not invent image settings that were never saved', async () => {
     const migrated = await migrate({}, 55);
     expect(migrated.imageGeneration).toBeUndefined();
+  });
+
+  it('writes a V55 store back at version 56 with the watermark on, and keeps a later choice to turn it off', async () => {
+    // The settings store saves under a web lock; run each save as soon as it is asked for.
+    let queue: Promise<unknown> = Promise.resolve();
+    vi.stubGlobal('navigator', {
+      locks: {
+        request: (_name: string, callback: () => unknown) => {
+          queue = queue.then(callback);
+          return queue;
+        },
+      },
+    });
+    try {
+      localStorage.setItem('abu-settings', JSON.stringify({
+        version: 55,
+        state: { imageGeneration: { backends: [] }, browserPermissionConfigV2: createBrowserPermissionConfig() },
+      }));
+      await useSettingsStore.persist.rehydrate();
+      await queue;
+      const upgraded = JSON.parse(localStorage.getItem('abu-settings')!);
+      expect(upgraded.version).toBe(56);
+      expect(upgraded.state.imageGeneration).toEqual({ backends: [], watermark: true });
+
+      useSettingsStore.getState().setImageGenWatermark(false);
+      await queue;
+      await useSettingsStore.persist.rehydrate();
+      await queue;
+      const reopened = JSON.parse(localStorage.getItem('abu-settings')!);
+      expect(reopened.version).toBe(56);
+      expect(reopened.state.imageGeneration.watermark).toBe(false);
+      expect(useSettingsStore.getState().imageGeneration.watermark).toBe(false);
+    } finally {
+      useSettingsStore.getState().setImageGenWatermark(true);
+      await queue;
+      vi.unstubAllGlobals();
+      localStorage.removeItem('abu-settings');
+    }
   });
 
   it('defaults on and is changed by setImageGenWatermark', () => {

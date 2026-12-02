@@ -73,6 +73,26 @@ describe('generate_image reference images go through the file read check', () =>
     expect(permission).not.toHaveBeenCalled();
   });
 
+  it('hands the tool the canonical path the check approved, not the path the model wrote', async () => {
+    const link = `${ws}/link.png`;
+    const real = `${ws}/photos/real.png`;
+    vi.mocked(canonicalizeElectronPathForPolicy).mockImplementation(async (candidate) => (
+      String(candidate) === link ? real : String(candidate)
+    ));
+
+    const decision = await checkToolApproval(
+      'generate_image',
+      { prompt: 'restyle', reference_images: [link, 'https://example.com/b.png'], save_path: `${ws}/out.png` },
+      {},
+      undefined,
+      vi.fn(async () => false),
+    );
+
+    expect(decision.decision).toBe('allow');
+    expect(decision.decision === 'allow' && decision.executionInput?.reference_images)
+      .toEqual([real, 'https://example.com/b.png']);
+  });
+
   it('does not treat URLs or inline data as local files', async () => {
     const permission = vi.fn(async () => false);
     const decision = await checkToolApproval(

@@ -116,7 +116,12 @@ describe('normalizeSeedreamSize for Seedream 5.0 pro/flash', () => {
       for (const h of sides) {
         const requested = `${w}x${h}`;
         const out = normalizeSeedreamSize(requested, PRO);
-        // A request that was legal comes back untouched; anything else is fitted.
+        // Every answer is inside the range; a fitted one is on the grid too
+        // (a request that was already legal comes back untouched, off the grid or not).
+        const [ow, oh] = out.split('x').map(Number);
+        expect(ow * oh, requested).toBeGreaterThanOrEqual(MIN);
+        expect(ow * oh, requested).toBeLessThanOrEqual(MAX);
+        expect(Math.max(ow / oh, oh / ow), requested).toBeLessThanOrEqual(16);
         if (out !== requested) expectLegal(out);
       }
     }

@@ -187,6 +187,60 @@ describe('redactSensitiveMediaText', () => {
       expect(redactSensitiveMediaText(text)).toBe('[REDACTED:path]');
     });
 
+    // A path written without a root, or right after Chinese text, is ordinary
+    // text unless it goes through a user's folder: upstream/dev keeps these too.
+    it.each([
+      '客户资料/合同.pdf',
+      '图片/a.png',
+      '收入/支出.xlsx',
+      'docs/客户/合同.pdf',
+      '图片/2026/a.png',
+      './客户资料/合同.pdf',
+      '../项目/报告.docx',
+      '已保存到/tmp/a.png',
+    ])('keeps %s whole', (text) => {
+      expect(redactSensitiveMediaText(text)).toBe(text);
+    });
+
+    it.each([
+      ['已保存到/Users/alice/a.png', '已保存到[REDACTED:path]'],
+      ['已保存到./Users/alice/x.txt', '已保存到[REDACTED:path]'],
+      ['保存在../Users/alice/x.txt', '保存在[REDACTED:path]'],
+      ['已保存到 /tmp/a.png', '已保存到 [REDACTED:path]'],
+      ['已保存到：/tmp/a.png', '已保存到：[REDACTED:path]'],
+    ])('still redacts the path in %s', (text, expected) => {
+      expect(redactSensitiveMediaText(text)).toBe(expected);
+    });
+
+    // A relative path stays relative to something the text does not name, but
+    // not after an ASCII word or a dot: `file./x` and `v1./x` are no path starts.
+    it.each(['file./Users/alice/x.txt', 'v1../Users/alice/x.txt'])('starts no relative path inside %s', (text) => {
+      expect(redactSensitiveMediaText(text)).not.toBe('[REDACTED:path]');
+      expect(redactSensitiveMediaText(text).startsWith(text.slice(0, 2))).toBe(true);
+    });
+
+    // The cost of redacting every path through `Users/<name>` or `home/<name>`:
+    // a project folder called `home` is taken for a user's folder.
+    it.each([
+      ['see ./src/pages/home/index.tsx', 'see [REDACTED:path]'],
+      ['see ../src/pages/home/index.tsx', 'see [REDACTED:path]'],
+    ])('redacts %s, a relative path with a folder named home', (text, expected) => {
+      expect(redactSensitiveMediaText(text)).toBe(expected);
+    });
+
+    // The folder names are matched as written: `Users` and `home`.
+    it.each(['see ./users/alice/x.txt', 'see ./src/pages/Home/index.tsx'])('keeps %s (another spelling of the folder)', (text) => {
+      expect(redactSensitiveMediaText(text)).toBe(text);
+    });
+
+    // Which lone names count: a file name, or a plain ASCII name that starts with a letter.
+    it.each(['/123', '/2026', '/3d-models', '/Données', '(a)/b', '50%/year'])('keeps the lone name in %s', (text) => {
+      expect(redactSensitiveMediaText(text)).toBe(text);
+    });
+    it.each(['/tmp', '/secret', '/合同.pdf', '/a.png'])('still redacts the lone name %s', (text) => {
+      expect(redactSensitiveMediaText(text)).toBe('[REDACTED:path]');
+    });
+
     // A relative path is kept for what it does not say. One that goes through a
     // user's folder names the user, whatever it starts with.
     it.each([

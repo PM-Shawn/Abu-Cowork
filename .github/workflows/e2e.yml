@@ -113,6 +113,18 @@ jobs:
       - name: Build sandbox launcher
         run: npm run build:sandbox-launcher
 
+      # The only check of what a chart with Chinese text looks like needs the bundled
+      # Python and a Mac's own fonts, and this is the job that has both. With
+      # OFFICE_SKILLS_PYTHON set the test cannot skip: a missing runtime fails it.
+      # One shard is enough.
+      - name: Bundled Python draws Chinese text in a chart
+        if: ${{ matrix.shard == 1 }}
+        run: |
+          npm run setup:electron-runtimes
+          node --test electron/runtimeResolver.test.cjs
+        env:
+          OFFICE_SKILLS_PYTHON: ${{ github.workspace }}/electron/.runtime/python-runtime/bin/python3
+
       - name: Run Electron E2E tests
         run: npm run test:e2e:electron -- --shard=${{ matrix.shard }}/3
         env:

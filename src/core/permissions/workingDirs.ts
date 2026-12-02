@@ -81,12 +81,15 @@ export function isInsideWorkingDirs(absPath: string, dirs: string[] = allWorking
  * there unasked when `write_file` to the same place would ask.
  *
  * Scoped unattended runs do not inherit the ambient workspace.
+ *
+ * Asynchronous because the write grants are read only after each one's home
+ * check has finished (`getAuthorizedWritablePaths`).
  */
-export function commandWritableDirectories(scopeId?: AuthorizationScopeId): string[] {
+export async function commandWritableDirectories(scopeId?: AuthorizationScopeId): Promise<string[]> {
   const ws = useWorkspaceStore.getState().currentPath;
   return [
     ...(scopeId === undefined && ws ? [ws] : []),
-    ...getAuthorizedWritablePaths(scopeId),
+    ...await getAuthorizedWritablePaths(scopeId),
     ...ALWAYS_INSIDE,
   ].map(norm);
 }

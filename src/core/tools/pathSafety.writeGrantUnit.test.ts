@@ -109,7 +109,7 @@ describe('pathSafety · what a write grant covers', () => {
       expect((await checkWritePath(`${HOME}/.config/git/hooks/pre-commit`)).allowed).toBe(false);
       const documents = await checkWritePath(`${HOME}/Documents/a.txt`);
       expect(documents).toMatchObject({ allowed: false, needsPermission: true, permissionPath: `${HOME}/Documents` });
-      expect(getAuthorizedWritablePaths()).not.toContain(root);
+      expect(await getAuthorizedWritablePaths()).not.toContain(root);
     } finally {
       revokeWorkspace(root);
     }

@@ -504,11 +504,15 @@ interface AuthorizedWorkspaceGrant {
   /** Frozen when the grant is created; authority must not follow a retargeted link. */
   canonicalRoot: Promise<string | null>;
   /**
-   * Settles once a grant of the home folder (or a folder above it) has lost its
-   * write capability: home is never one unit of a write grant, whoever made the
-   * grant (a picked workspace, a remembered answer, a run's scope).
+   * Resolves once a grant of the home folder (or a folder above it) has lost
+   * its write capability: home is never one unit of a write grant, whoever made
+   * the grant (a picked workspace, a remembered answer, a run's scope). Awaited
+   * before the write capability is read (`matchAuthorizedWorkspaces`,
+   * `getAuthorizedWritablePaths`). It rejects when the home folder cannot be
+   * found, and the write check or the list that awaited it fails with it; the
+   * next call looks again.
    */
-  homeGuard: Promise<void>;
+  homeGuard: () => Promise<void>;
 }
 
 const authorizedWorkspaces: Map<string, AuthorizedWorkspaceGrant> = new Map();
@@ -585,7 +589,7 @@ function addAuthorizedWorkspace(
   const existing = target.get(normalized);
   if (existing) {
     for (const c of caps) existing.capabilities.add(c);
-    existing.homeGuard = dropWriteFromHomeGrant(existing, normalized);
+    existing.homeGuard = homeGuardFor(existing, normalized);
   } else {
     // Start resolution immediately. The promise captures the root at grant
     // time and is reused for the whole scope instead of following later
@@ -606,9 +610,9 @@ function addAuthorizedWorkspace(
     const grant: AuthorizedWorkspaceGrant = {
       capabilities: new Set(caps),
       canonicalRoot,
-      homeGuard: Promise.resolve(),
+      homeGuard: async () => {},
     };
-    grant.homeGuard = dropWriteFromHomeGrant(grant, normalized);
+    grant.homeGuard = homeGuardFor(grant, normalized);
     target.set(normalized, grant);
   }
 }
@@ -634,26 +638,38 @@ export async function isHomeOrAncestor(path: string): Promise<boolean> {
 /**
  * Take `write` off a grant whose root contains the home folder, so a grant that
  * a person picked (the folder picker offers `~`) or that was remembered as
- * "always" reads but never writes. Applied when the grant is made; the part
- * that needs the real home location finishes asynchronously, and every grant
- * match waits for it (`homeGuard`). Where home is already known the capability
- * goes at once, so the sandbox's writable list never holds it.
+ * "always" reads but never writes. Needs the real home location, so it is
+ * asynchronous; an error finding home (`getHomeDir`) is the caller's.
  */
-function dropWriteFromHomeGrant(grant: AuthorizedWorkspaceGrant, root: string): Promise<void> {
+async function dropWriteFromHomeGrant(grant: AuthorizedWorkspaceGrant, root: string): Promise<void> {
+  const home = await getHomeDir();
+  if (coversHome(root, normalizePath(home))) {
+    grant.capabilities.delete('write');
+    return;
+  }
+  const [canonicalRoot, canonicalHome] = await Promise.all([grant.canonicalRoot, canonicalizePolicyAnchor(home)]);
+  if (canonicalRoot && canonicalHome && coversHome(canonicalRoot, canonicalHome)) {
+    grant.capabilities.delete('write');
+  }
+}
+
+/**
+ * The `homeGuard` of a grant. Where home is already known the capability goes
+ * as the grant is made. The full check (`dropWriteFromHomeGrant`) runs when a
+ * reader of the write capability awaits the guard, and again on a later call
+ * if it failed: the write check and the writable list read `write` off a grant
+ * only after it has passed.
+ */
+function homeGuardFor(grant: AuthorizedWorkspaceGrant, root: string): () => Promise<void> {
   if (cachedHomeDir !== null && coversHome(root, normalizePath(cachedHomeDir))) {
     grant.capabilities.delete('write');
   }
-  return (async () => {
-    const home = await getHomeDir();
-    if (coversHome(root, normalizePath(home))) {
-      grant.capabilities.delete('write');
-      return;
-    }
-    const [canonicalRoot, canonicalHome] = await Promise.all([grant.canonicalRoot, canonicalizePolicyAnchor(home)]);
-    if (canonicalRoot && canonicalHome && coversHome(canonicalRoot, canonicalHome)) {
-      grant.capabilities.delete('write');
-    }
-  })().catch(() => undefined);
+  let passed = false;
+  return async () => {
+    if (passed) return;
+    await dropWriteFromHomeGrant(grant, root);
+    passed = true;
+  };
 }
 
 /**
@@ -682,13 +698,19 @@ export function scopedAuthorizeWorkspace(
  * Get all paths authorized for write access.
  * Used by commandTools to forward authorized paths to the OS-level sandbox (Seatbelt),
  * so child processes (cp, python, etc.) can write to user-authorized directories.
+ *
+ * Waits for each grant's home check (`homeGuard`) before reading its
+ * capability, so a grant of the home folder is never in the list. Rejects when
+ * the home folder cannot be found.
  */
-export function getAuthorizedWritablePaths(scopeId?: AuthorizationScopeId): string[] {
+export async function getAuthorizedWritablePaths(scopeId?: AuthorizationScopeId): Promise<string[]> {
   const target = getAuthorizationMap(scopeId);
   if (!target) return [];
   const paths: string[] = [];
-  for (const [workspace, grant] of target) {
+  // A copy: a grant made while a guard is awaited belongs to the next call.
+  for (const [workspace, grant] of [...target]) {
     if (isBlankWorkspaceGrant(workspace)) continue;
+    await grant.homeGuard();
     if (grant.capabilities.has('write')) paths.push(workspace);
   }
   return paths;
@@ -1322,7 +1344,7 @@ async function matchAuthorizedWorkspaces(
   let lexical = false;
   let canonical = false;
   for (const [workspace, grant] of target) {
-    if (capability === 'write') await grant.homeGuard;
+    if (capability === 'write') await grant.homeGuard();
     if (isBlankWorkspaceGrant(workspace) || !grant.capabilities.has(capability)) continue;
     if (grantsWithin !== undefined && !isPathWithin(workspace, grantsWithin)) continue;
     if (isPathWithin(lexicalPath, workspace)) lexical = true;

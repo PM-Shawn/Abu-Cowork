@@ -404,18 +404,18 @@ export function resolveFullNoWorkspaceCommandWriteTargets(
  * workspace, the folders granted for writing, the temp folders).
  * Conservative: returns 'unknown' unless write targets are confidently resolved.
  */
-export function analyzeCommandBoundary(
+export async function analyzeCommandBoundary(
   command: string,
   cwd: string | undefined,
   home: string,
   scopeId?: AuthorizationScopeId,
-): CmdBoundary {
+): Promise<CmdBoundary> {
   const targets = extractWriteTargets(command);
   if (targets.length === 0) return 'unknown';
 
   // Write-capable grants only, with or without a scope: a folder granted for
   // reading is outside for a command that writes.
-  const dirs = commandWritableDirectories(scopeId);
+  const dirs = await commandWritableDirectories(scopeId);
   let sawInside = false;
   for (const raw of targets) {
     const abs = resolvePath(raw, cwd, home);

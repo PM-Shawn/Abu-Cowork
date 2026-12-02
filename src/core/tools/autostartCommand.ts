@@ -10,8 +10,7 @@
  *    (`curl -fsSLo`, `wget -qO`, `-P`, `curl -O` / `wget` under the name in
  *    its address), a clone (into the folder named after the repository), a
  *    file an in-place editor rewrites (`sed -i`, sed's `w`, `perl -i`, `ed`,
- *    `vim`; `vim -R` / `view` when a command shows a write: `-c 'wq!'`,
- *    `+w`, `sav`, `!`, `-W`; `yq -i`, `codesign -s`, `patch`,
+ *    `vim` and `ex` not opened read-only, `yq -i`, `codesign -s`, `patch`,
  *    `plutil` with an editing verb, `PlistBuddy` with a command other than
  *    `Print`, `defaults write` on a file), the file of `sort -o`, `sdiff -o`,
  *    `uniq in out`, `find -fprint`, awk's `print > "file"`, what `git` writes
@@ -41,25 +40,31 @@
  *    does not give into a folder that holds a place (the home folder,
  *    `~/Library`, `~/.config`), given as a path or relative to a known working
  *    folder (`rsync -a dotfiles/ ~/`, `tar x -C ~`, `cd ~ && unzip x.zip`,
- *    `git pull` in the home folder, `echo x > ~/$f`), with a reason of its
- *    own, as the line need not name a place; and when it names an autostart
- *    place and something on it may write there that the analysis cannot read:
- *    a program it does not model given the place or a value only the shell
- *    knows (`python3 x.py <place>`, `cpio`, `certutil`, a prefix it does not
- *    unwrap), a target held in a variable or a substitution, an argument that
- *    may become several words (`"$@"`, an array, `$=x`, an unquoted variable,
- *    which bash splits, a PowerShell splat `@p`), shell code built at run time
- *    or a script whose text is not given (`bash <(curl …)`, `osascript
- *    file.scpt`), code in another language that names the place, `vim -R`
- *    with a command or a script that shows no write, a PowerShell method that
- *    may write (a `.Replace(…)` on anything it cannot tell from a string), a
- *    link to the place, a line it does not read whole: brace forms that make
- *    more than `MAX_BRACE_WORDS` words or nest past `MAX_BRACE_DEPTH`,
- *    commands nested past `MAX_NESTING`, a shell it does not model. A
- *    removal whose target only holds a place or only may lie in a folder that
- *    holds one (`rm -rf ~/Library`, `trash "$f"` or `find . -delete` in the
- *    home folder) takes no entry away by its text: it keeps dev's verdict
- *    unless the line names a place.
+ *    `git pull` or `echo x > "$f"` in the home folder), with a reason of its
+ *    own, as the line need not name a place; when a stage that is not a read
+ *    (a write, a link, a removal, a program it does not model) is given a path
+ *    that may be a place, a name only the shell knows right under a folder
+ *    that holds one in a path the text roots (`~/Library/$X`, `"$HOME/$rc"`,
+ *    `…\Start Menu\Programs\$x`), with a reason that says so; and when it
+ *    names an autostart place and something on it may write there that the
+ *    analysis cannot read: a program it does not model given the place or a
+ *    value only the shell knows (`python3 x.py <place>`, `cpio`, `certutil`, a
+ *    prefix it does not unwrap), a target held in a variable or a
+ *    substitution, an argument that may become several words (`"$@"`, an
+ *    array, `$=x`, an unquoted variable, which bash splits, a PowerShell splat
+ *    `@p`), shell code built at run time or a script whose text is not given
+ *    (`bash <(curl …)`, `osascript file.scpt`), code in another language that
+ *    names the place, vim or `ex` running commands or a script (`-c` in any
+ *    form, `--cmd`, `+cmd`, `-S`, `-e`, `-W`; `view +42` is a read), which the
+ *    rule does not read for writes (the line names a place when a command's
+ *    text does), a PowerShell method that may write (a `.Replace(…)` on
+ *    anything it cannot tell from a string), a link to the place, a line it
+ *    does not read whole: brace forms that make more than `MAX_BRACE_WORDS`
+ *    words or nest past `MAX_BRACE_DEPTH`, commands nested past `MAX_NESTING`,
+ *    a shell it does not model. A removal whose target only holds a place or
+ *    only may lie in a folder that holds one (`rm -rf ~/Library`, `trash "$f"`
+ *    or `find . -delete` in the home folder) takes no entry away by its text:
+ *    it keeps dev's verdict unless the line names a place.
  * 3. Anything else gets no verdict here, and `analyzeCommand` rates the
  *    command exactly as it would without this rule: a line that names no
  *    autostart place, and one whose every program is read and writes nothing
@@ -97,7 +102,9 @@
  * it asks whenever it names a place. Expansion, nesting and the working
  * folder are bounded (`MAX_BRACE_WORDS`, `MAX_BRACE_DEPTH`, `MAX_NESTING`,
  * `MAX_FOLDER_DEPTH`, `MAX_FOLDER_LENGTH`), so the rule's own work grows
- * linearly with the line's length and nothing throws.
+ * linearly with the line's length and nothing throws: a 200 KB line takes
+ * `analyzeCommand` under 1 s on every shape measured, except those dev's own
+ * checks are as slow on.
  *
  * This reads the command's text. A script file run by an interpreter is not
  * read (its arguments are, tier 2), nor the keys in a file `reg import` reads,
@@ -133,14 +140,18 @@ type ShellReading = 'posix' | 'powershell' | 'cmd';
  * - `autostart`: into an autostart place;
  * - `maybe`: into one if the folder it starts from is the home folder or a
  *   variable holds the right value (`Library/LaunchAgents/x`, `$D/.zshrc`);
- * - `holder`: a name only the shell knows right inside a folder that holds a
- *   place (`~/$x`, `~/Library/$X`, `"$f"` with the home folder as the working
- *   folder): it may be one, but the text names none;
+ * - `computed`: into one if a name only the shell knows, right under a folder
+ *   that holds a place in a path the text roots, is that place (`~/$rc`,
+ *   `~/Library/$X`, `"$HOME/Library/$X"`, `…\Start Menu\Programs\$x`): the
+ *   text names no place, but every stage that is not a read asks about it;
+ * - `holder`: a name only the shell knows, relative to a working folder that
+ *   holds a place (`"$f"`, what `xargs` reads, with the home folder as the
+ *   working folder);
  * - `opaque`: somewhere the text does not give (`"$f"`, `$(…)`, a relative
  *   path after `cd "$d"`);
  * - `none`: somewhere else.
  */
-type Place = 'autostart' | 'maybe' | 'holder' | 'opaque' | 'none';
+type Place = 'autostart' | 'maybe' | 'computed' | 'holder' | 'opaque' | 'none';
 
 /**
  * The folder relative paths start from. Its path is canonical (`canonicalPath`:
@@ -168,7 +179,9 @@ interface Findings {
   unclear: boolean;
   /** The line names an autostart place. */
   mentions: boolean;
-  /** Files of names the text does not give are written into a folder that holds an autostart place (`cd ~ && unzip x.zip`, `echo x > ~/$f`). */
+  /** A stage that is not a read is given a path that may be an autostart place, part of which only the shell knows (`~/Library/$X`, a `computed` place). */
+  mayBePlace: boolean;
+  /** Files of names the text does not give are written into a folder that holds an autostart place (`cd ~ && unzip x.zip`, `echo x > "$f"` in the home folder). */
   writesInHolder: boolean;
   /** A scheduled task or a crontab is installed or changed. */
   schedules: boolean;
@@ -255,7 +268,7 @@ export function autostartCommand(
 ): { level: 'block' | 'warn'; reason: string } | null {
   const reading: ShellReading = isWindows() ? 'powershell' : 'posix';
   const findings: Findings = {
-    block: false, removes: false, unclear: false, mentions: false, writesInHolder: false, schedules: false, signInTrigger: false, shortcutInPlace: false, saves: false,
+    block: false, removes: false, unclear: false, mentions: false, mayBePlace: false, writesInHolder: false, schedules: false, signInTrigger: false, shortcutInPlace: false, saves: false,
   };
   const folder: WorkingFolder = options.cwd && isAbsolutePath(options.cwd.replace(/\\/g, '/'))
     ? folderAt('known', canonicalPath(options.cwd.replace(/\\/g, '/')))
@@ -274,6 +287,7 @@ export function autostartCommand(
   if (findings.removes) return { level: 'warn', reason: t.warnRemoveAutostart };
   if (findings.schedules) return { level: 'warn', reason: t.warnScheduledTask };
   if (findings.unclear && findings.mentions) return { level: 'warn', reason: t.warnAutostartUnclear };
+  if (findings.mayBePlace) return { level: 'warn', reason: t.warnMayBeAutostart };
   if (findings.writesInHolder) return { level: 'warn', reason: t.warnWritesInAutostartHolder };
   return null;
 }
@@ -435,6 +449,8 @@ function collapseDots(path: string): string {
  */
 function canonicalPath(path: string): string {
   if (!path) return '';
+  // A name with no separator, root, drive or variable, other than `.` and `..`, is already canonical (most words).
+  if (!/[/\\~$%:<]/.test(path) && path !== '.' && path !== '..') return path;
   let value = path
     .replace(/^\/\/[?.]\/(?:UNC\/(?:localhost|127\.0\.0\.1)\/([A-Za-z])\$|([A-Za-z]:))(?=\/|$)/i, (_m, share: string | undefined, drive: string | undefined) => (share ? `${share}:` : drive ?? ''))
     .replace(/^\/\/(?:localhost|127\.0\.0\.1)\/([A-Za-z])\$(?=\/|$)/i, '$1:')
@@ -619,8 +635,9 @@ function locate(value: string, context: LineContext): { place: Place; segments: 
         : folder.kind === 'start' && known.length > 0 ? [HOME, ...segmentsOf(folder.rel), ...known] : null;
     const certain = absolute || (folder.kind === 'known' && known.length > 0);
     if (from && from.length > 0 && inAutostartPlace(from)) return { place: certain ? 'autostart' : 'maybe', segments: null };
-    // A part only the shell knows right under a folder that holds a place (`~/$x`, `~/Library/$X/`) may be that place.
-    if (from && from.length > 0 && holdsAutostartPlace(from)) return { place: 'holder', segments: null };
+    // A part only the shell knows right under a folder that holds a place may be that place: `computed` in a path
+    // the text roots (`~/$x`, `~/Library/$X/`), `holder` relative to the working folder (`"$f"` in the home folder).
+    if (from && from.length > 0 && holdsAutostartPlace(from)) return { place: absolute ? 'computed' : 'holder', segments: null };
     let last = segments.length - 1;
     while (!segments[last].includes(COMPUTED)) last--;
     const tail = segments.slice(last + 1);
@@ -728,6 +745,7 @@ function writes(word: string, context: LineContext, onSelf?: string[]): void {
       context.findings.unclear = true;
       context.findings.mentions = true;
     }
+    if (place === 'computed') context.findings.mayBePlace = true;
     if (place === 'holder') context.findings.writesInHolder = true;
     if (place === 'opaque') context.findings.unclear = true;
   }
@@ -747,6 +765,8 @@ function writesInto(word: string, context: LineContext): void {
     else if (place === 'maybe') {
       context.findings.unclear = true;
       context.findings.mentions = true;
+    } else if (place === 'computed') {
+      context.findings.mayBePlace = true;
     } else if (place === 'holder' || (place === 'none' && segments && holdsAutostartPlace(segments))) {
       context.findings.writesInHolder = true;
     } else if (place === 'opaque') context.findings.unclear = true;
@@ -755,12 +775,14 @@ function writesInto(word: string, context: LineContext): void {
 
 /**
  * A file or folder the stage takes away. Only an autostart place or a path
- * inside one is the removal of an entry. Another target that is or may hold
- * one is unclear, as a write there is (it asks when the line names a place): a
- * path that may be a place (the line then names it), a name only the shell
- * knows in a folder that holds one (`trash "$f"`, `… | xargs rm` and
- * `find . -delete` with the home folder as the working folder), a folder that
- * holds one (`rm -rf ~/Library`).
+ * inside one is the removal of an entry. A path that may be one asks with the
+ * reason that says what the text lacks: a `maybe` path names a place, a
+ * `computed` one has a part only the shell knows (`rm ~/Library/$X/x.plist`,
+ * `find ~ -delete`). A name only the shell knows relative to a working folder
+ * that holds a place (`trash "$f"`, `… | xargs rm`, `find . -delete` in the
+ * home folder), a folder that holds one (`rm -rf ~/Library`) and a target the
+ * text does not give are unclear: the removal asks only when the line names a
+ * place, where a write into such a folder asks by itself (`writesInHolder`).
  */
 function removes(word: string, context: LineContext): void {
   for (const value of expanded(word, context)) {
@@ -770,13 +792,18 @@ function removes(word: string, context: LineContext): void {
     } else if (place === 'maybe') {
       context.findings.unclear = true;
       context.findings.mentions = true;
+    } else if (place === 'computed') {
+      context.findings.mayBePlace = true;
     } else if (place === 'holder' || place === 'opaque' || (segments && holdsAutostartPlace(segments))) {
       context.findings.unclear = true;
     }
   }
 }
 
-/** The source of a link: a link to an autostart place is a second name for it, through which later writes are not seen. */
+/**
+ * The source of a link: a link to an autostart place, or to a path that may be
+ * one, is a second name for it, through which later writes are not seen.
+ */
 function links(word: string, context: LineContext): void {
   for (const value of expanded(word, context)) {
     const { place } = locate(value, context);
@@ -784,6 +811,7 @@ function links(word: string, context: LineContext): void {
       context.findings.unclear = true;
       context.findings.mentions = true;
     }
+    if (place === 'computed') context.findings.mayBePlace = true;
   }
 }
 
@@ -1421,112 +1449,59 @@ const NON_WRITERS_WINDOWS = new Set([
 /** Properties of the items PowerShell lists (files, keys, processes) that `ForEach-Object <name>` reads. */
 const ITEM_PROPERTIES = /^(?:Name|FullName|BaseName|Extension|Length|Mode|Attributes|Directory|DirectoryName|Parent|Root|Exists|LinkType|Target|LastWriteTime|LastWriteTimeUtc|LastAccessTime|CreationTime|CreationTimeUtc|VersionInfo|PSPath|PSParentPath|PSChildName|PSDrive|PSProvider|Property|Value|Count|Id|ProcessName|Path|Status|State|TaskName|TaskPath|Definition|Source|Version)$/i;
 
-const VIM = /^(?:vim|vi|nvim|view|rview|nview)$/;
+/** vim and its other names (`vi`, `nvim`, `ex`, `gvim`, `mvim`, `rvim`, `evim`); `view`, `rview` and `nview` open their files read-only. */
+const VIM = /^(?:vim|vi|nvim|view|rview|nview|ex|gvim|mvim|rvim|evim)$/;
 
 /**
- * What vim's words say beyond the files it opens: whether it opens them
- * read-only (`-R`, `view`, `rview`), the commands it runs (`-c`, `--cmd`,
- * `+cmd`; a bare `+` or `+42` only places the cursor), whether it runs a
- * script or commands the text does not give (`-S`, `-s`, `-u`, ex mode `-e` /
- * `-E` reading standard input, nvim's `-l`), and the files its options write
- * (`-W` / `-w` record the keys typed, `-i` the viminfo file, `--startuptime`).
+ * How vim is invoked: whether it opens its files read-only (`view`, `-R`,
+ * also in a bundle of letters such as `-Rn`), and whether it runs anything
+ * the rule does not read. Only a read-only vim given files, a line number
+ * (`+42`, a bare `+`), `-u NONE` or `-i NONE` (no vimrc, no viminfo) runs
+ * nothing. Any other option does or may: commands (`-c` in any form, `-ccmd`
+ * and `-Rccmd` included, `--cmd`, `+cmd`), scripts (`-S`, `-s`, `-u` with a
+ * file), ex mode (`-e`, `-E`, `-es`, `ex` itself), the files `-W`, `-w` and
+ * `-i` write, and every option it does not list. The text of a command is
+ * not read for what it writes: `:redir`, `:exe`, `:sp` with `:wqa`, a `|`
+ * that goes on to a shell command all write where no simple reading looks.
  */
-function vimOptions(program: string, words: string[], reading: ShellReading): { readOnly: boolean; commands: string[]; scripted: boolean; written: string[] } {
+function vimInvocation(program: string, words: string[], reading: ShellReading): { readOnly: boolean; runs: boolean } {
   const vals = words.slice(1).map((word) => shellValue(word, reading));
-  const result = { readOnly: /^(?:view|rview|nview)$/.test(program), commands: [] as string[], scripted: false, written: [] as string[] };
+  let readOnly = /^(?:view|rview|nview)$/.test(program);
+  let runs = program === 'ex';
   for (let index = 0; index < vals.length; index++) {
     const value = vals[index];
     if (value === '--') break;
-    if ((value === '--cmd' || value === '--startuptime') && index + 1 < vals.length) {
-      if (value === '--cmd') result.commands.push(vals[index + 1]);
-      else result.written.push(words[index + 2]);
-      index++;
-    } else if (value.startsWith('+')) {
-      if (!/^\+\d*$/.test(value)) result.commands.push(value.slice(1));
-    } else if (/^-[a-zA-Z]+$/.test(value)) {
-      const flags = value.slice(1);
-      if (flags.includes('R')) result.readOnly = true;
-      if (/[sSuUeE]/.test(flags) || (program === 'nvim' && flags.includes('l'))) result.scripted = true;
-      // A letter that takes a value ends the bundle; its value is the next word.
-      const last = flags[flags.length - 1];
-      if ((program === 'nvim' ? /[cSsuUiTWwtql]/ : /[cSsuUiTWwtq]/).test(last) && index + 1 < vals.length) {
-        if (last === 'c') result.commands.push(vals[index + 1]);
-        if (/[Ww]/.test(last) || (last === 'i' && vals[index + 1] !== 'NONE')) result.written.push(words[index + 2]);
-        index++;
-      } else if (flags.includes('c')) {
-        result.scripted = true;
-      }
-    }
+    if (/^-[A-Za-z]*R[A-Za-z]*$/.test(value)) readOnly = true;
+    if ((value === '-u' || value === '-i') && vals[index + 1] === 'NONE') index++;
+    else if (value !== '-R' && !/^\+\d*$/.test(value) && /^[-+]./.test(value)) runs = true;
   }
-  return result;
+  return { readOnly, runs };
 }
 
-/** vim opened read-only with no command, no script and no option that writes a file: a read (`writesNothing`). */
+/** vim opened read-only and running nothing: a read (`writesNothing`). */
 function readOnlyEditor(program: string, words: string[], reading: ShellReading): boolean {
   if (!VIM.test(program)) return false;
-  const { readOnly, commands, scripted, written } = vimOptions(program, words, reading);
-  return readOnly && commands.length === 0 && !scripted && written.length === 0;
+  const { readOnly, runs } = vimInvocation(program, words, reading);
+  return readOnly && !runs;
 }
 
 /**
- * What an ex command line shows it writes: the file of a write command (`w`,
- * `wq`, `wa`, `x`, `xa`, `sav`, `up`, `wn`, …, after a range and the
- * modifiers `silent`, `noautocmd`, `keepalt`, …): the one it names
- * (`w /tmp/x`, `sav ~/.zshrc`), else `null`, the files vim has open; the
- * files vim has open again for a shell command (`!cmd`, `{range}!filter`,
- * `r !cmd`, `w !cmd`, `system()`), whose `%` names them, with its text; and
- * `opaque` for `writefile()` and `system()`, whose targets the analysis does
- * not read. `q!` and `normal!` are no writes.
- */
-function exWrites(text: string): { writes: Array<string | null>; shells: string[]; opaque: boolean } {
-  const result = { writes: [] as Array<string | null>, shells: [] as string[], opaque: /\b(?:writefile|system|systemlist)\s*\(/.test(text) };
-  if (/\b(?:system|systemlist)\s*\(/.test(text)) result.writes.push(null);
-  for (const piece of text.split('|')) {
-    const command = piece
-      .replace(/^[\s:]*(?:[%.$]|\d+|'[^\s]|\/(?:[^/\\]|\\.)*\/|\?(?:[^?\\]|\\.)*\?|[+-]|[,;])*\s*/, '')
-      .replace(/^(?:(?:sil(?:ent)?!?|uns(?:ilent)?|noa(?:utocmd)?|keep(?:alt|jumps|marks|patterns)|loc(?:kmarks)?|nos(?:wapfile)?|conf(?:irm)?|\d*verb(?:ose)?|bro(?:wse)?|sandbox)\s+)*/, '');
-    const shell = /^(?:r(?:e(?:a(?:d)?)?)?\s*|w(?:r(?:i(?:t(?:e)?)?)?)?\s+)?!([\s\S]*)$/.exec(command);
-    if (shell) {
-      result.shells.push(shell[1]);
-      result.writes.push(null);
-      continue;
-    }
-    const write = /^(?:w(?:r(?:i(?:t(?:e)?)?)?)?|wq|wqa(?:ll)?|wa(?:ll)?|wn(?:ext)?|wN(?:ext)?|wp(?:revious)?|x(?:i(?:t)?)?|xa(?:ll)?|exi(?:t)?|sav(?:e(?:a(?:s)?)?)?|up(?:d(?:a(?:t(?:e)?)?)?)?)(?![A-Za-z])!?\s*(?:>>\s*)?([\s\S]*)$/.exec(command);
-    if (write) result.writes.push(write[1].trim() || null);
-  }
-  return result;
-}
-
-/**
- * vim and its read-only forms. `vim` writes the files it opens. Opened
- * read-only, it writes them only through a command: a command whose text
- * shows a write or a shell (`exWrites`) writes them, or the file it names; any
- * other command or a script (`-c 'set nu'`, `+/pattern`, `-S x.vim`, `-u
- * NONE`) may, so the line is unclear and asks when it names a place. A file an
- * option writes (`-W`, `-i`) is written either way. Read alike in zsh / bash
- * and in PowerShell; vim runs its shell commands with `cmd.exe` on Windows.
+ * vim, `ex` and their other names. Not opened read-only, vim writes the files
+ * it opens, as before. An invocation that runs commands or a script
+ * (`vimInvocation`) is unclear whether or not it is read-only, so the line
+ * asks when it, or the text of a command, names a place (`noteMentions`), and
+ * keeps dev's verdict otherwise. Read alike in zsh / bash and in PowerShell.
  */
 function judgeVim(stage: Stage, context: LineContext): void {
   const { reading } = context;
   const args = stage.words.slice(1);
-  const { readOnly, commands, scripted, written } = vimOptions(stage.program, stage.words, reading);
-  for (const file of written) writes(file, context);
-  const files = inPlaceEditTargets(stage.program, args, reading);
+  const { readOnly, runs } = vimInvocation(stage.program, stage.words, reading);
   if (!readOnly) {
+    const files = inPlaceEditTargets(stage.program, args, reading);
     for (const file of files) writes(file, context);
     if (files.length === 0) judgeArguments(args, context);
-  } else if (scripted) {
-    context.findings.unclear = true;
   }
-  for (const command of commands) {
-    const { writes: targets, shells, opaque } = exWrites(command);
-    if (opaque || (readOnly && targets.length === 0)) context.findings.unclear = true;
-    for (const target of targets) {
-      if (target !== null) writes(quoteWord(target, reading), context);
-      else if (readOnly) for (const file of files) writes(file, context);
-    }
-    for (const shell of shells) judgeLine(shell, nested(context, reading === 'posix' ? 'posix' : 'cmd'));
-  }
+  if (runs) context.findings.unclear = true;
 }
 
 /** PowerShell verbs that by convention change nothing: `Get-…`, `Test-…`, `Format-…`, `ConvertTo-…`. */
@@ -2038,16 +2013,18 @@ const OUTPUT_OPTIONS: Record<string, string[]> = {
  * What a program the rule does not model is given: it may write any of it. A
  * word that names an autostart place, or that only the shell fills in, is a
  * write whose place the text does not give; the line asks when it names a
- * place. The program word itself is what runs, not something written.
+ * place. A path that may be a place (`computed`: `~/Library/$X/a.plist`) asks
+ * by itself. The program word itself is what runs, not something written.
  */
 function judgeArguments(words: string[], context: LineContext): void {
   const { reading, findings } = context;
   for (const word of words) {
+    const { place } = locate(pathValue(word, reading), context);
+    if (place === 'computed') findings.mayBePlace = true;
     if (word.includes(FILLED_IN) || builtAtRunTime(word, reading) || mayExpandToSeveralWords(word, reading)) {
       findings.unclear = true;
       continue;
     }
-    const { place } = locate(pathValue(word, reading), context);
     if (place === 'autostart' || place === 'maybe' || textNamesAutostart(shellValue(word, reading))) {
       findings.unclear = true;
       findings.mentions = true;
@@ -2424,7 +2401,7 @@ function inPlaceEditTargets(program: string, words: string[], reading: ShellRead
       || args.includes('--include=inplace') ? filesWith(['-f', '-v', '-i']).slice(1) : [];
   }
   if (program === 'ed') return filesWith(['-p']);
-  if (/^(?:ex|vim|vi|nvim|view|rview|nview)$/.test(program)) {
+  if (VIM.test(program)) {
     return filesWith(['-c', '-S', '-s', '-u', '-i', '-T', '-w', '-W', '--cmd']).filter((word) => !shellValue(word, reading).startsWith('+'));
   }
   if (program === 'emacs') return filesWith(['-l', '-f', '--eval', '--load', '--funcall']).filter((word) => !shellValue(word, reading).startsWith('+'));

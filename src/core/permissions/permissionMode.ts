@@ -1,12 +1,15 @@
 /**
  * Permission Mode System — controls tool execution confirmation behavior.
  *
- * Reading a file never asks, in any mode: a command can already read nearly
- * everything (the sandbox only closes a short list of paths), so a dialog on
- * `read_file` protected little while being the commonest prompt there was.
- * What has to stay closed to reads is closed by the hard-block lists in
- * `pathSafety.ts` (credential stores, browser profiles, the app's own data),
- * which apply before any mode is consulted.
+ * In a run someone is present for, reading a file does not ask in any mode: a
+ * command can already read nearly everything (the sandbox only closes a short
+ * list of paths), so a dialog on `read_file` protected little while being the
+ * commonest prompt there was. The folder grant such a read leaves lasts until
+ * the app restarts. An unattended run (scheduler, trigger, IM, background)
+ * still asks for a read outside its scope, through its run tier's callback
+ * (`decideFileAccess`). What has to stay closed to reads is closed by the
+ * hard-block lists in `pathSafety.ts` (credential stores, browser profiles,
+ * the app's own data), which apply before any mode is consulted.
  *
  * Three tiers along a single autonomy axis (the workspace is the boundary):
  * - standard:   Inside the workspace, read/write/commands run freely. Escalations

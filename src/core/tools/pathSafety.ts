@@ -1774,8 +1774,8 @@ export async function checkListPath(path: string, scopeId?: AuthorizationScopeId
   }
 
   // `~/Library`, `~/AppData` and the trash are not listed through a grant of
-  // a folder above them (reading never asks, so a read of home leaves home
-  // read-granted); a grant of a folder inside them (an iCloud Drive folder)
+  // a folder above them (an attended read does not ask, so a read of home
+  // leaves home read-granted); a grant of a folder inside them (an iCloud Drive folder)
   // still lists that folder.
   const listingClosedRoot = closedListingRoot(normalizedPath, home);
   const workspaceMatch = await matchAuthorizedWorkspaces(

@@ -91,6 +91,18 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # The Python tests of the office skill scripts need the bundled Python (pandas,
+      # python-docx, pypdfium2, ...), and this is the job that prepares it. With
+      # OFFICE_SKILLS_PYTHON set, a runtime that is missing or lacks a library fails
+      # the run instead of skipping the tests. One shard is enough.
+      - name: Office skill scripts with the bundled Python
+        if: ${{ matrix.shard == 1 }}
+        run: |
+          npm run setup:electron-runtimes
+          npx vitest run scripts/officeSkills.test.ts
+        env:
+          OFFICE_SKILLS_PYTHON: ${{ github.workspace }}/electron/.runtime/python-runtime/bin/python3
+
       - name: Configure desktop display
         shell: bash
         run: |

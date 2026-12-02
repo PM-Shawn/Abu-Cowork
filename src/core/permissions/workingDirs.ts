@@ -48,7 +48,11 @@ function norm(raw: string): string {
   return isWindows() ? normalized.toLowerCase() : normalized;
 }
 
-/** All directories the agent may operate in without escalation. */
+/**
+ * Every directory the agent has been given, for reading or for writing. Not the
+ * set a command may write to: a read-only grant is in here
+ * (`commandWritableDirectories`).
+ */
 export function allWorkingDirectories(scopeId?: AuthorizationScopeId): string[] {
   const ws = useWorkspaceStore.getState().currentPath;
   const dirs = [
@@ -69,16 +73,23 @@ export function isInsideWorkingDirs(absPath: string, dirs: string[] = allWorking
 }
 
 /**
- * Directories a scoped command may use as an implicit write location.
+ * Directories a command may write to without that counting as leaving the
+ * working set: the workspace, the folders granted for writing, and the temp
+ * folders. A read-only grant lets commands inspect a tree, but never makes it
+ * a write target (or, for a scoped run, a writable cwd): reading a file grants
+ * its folder for reading without asking, and that must not let a command write
+ * there unasked when `write_file` to the same place would ask.
  *
- * Unscoped interactive command approval keeps the historical "working dirs"
- * behavior. Scoped unattended runs are stricter: read-only grants let commands
- * inspect a tree, but never make that tree a writable cwd or write target.
+ * Scoped unattended runs do not inherit the ambient workspace.
+ *
+ * Asynchronous because the write grants are read only after each one's home
+ * check has finished (`getAuthorizedWritablePaths`).
  */
-export function commandWritableDirectories(scopeId?: AuthorizationScopeId): string[] {
-  if (scopeId === undefined) return allWorkingDirectories();
+export async function commandWritableDirectories(scopeId?: AuthorizationScopeId): Promise<string[]> {
+  const ws = useWorkspaceStore.getState().currentPath;
   return [
-    ...getAuthorizedWritablePaths(scopeId),
+    ...(scopeId === undefined && ws ? [ws] : []),
+    ...await getAuthorizedWritablePaths(scopeId),
     ...ALWAYS_INSIDE,
   ].map(norm);
 }

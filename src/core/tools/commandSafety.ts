@@ -6,7 +6,7 @@
 import { getI18n } from '../../i18n';
 import { isWindows } from '../../utils/platform';
 import { isReadOnlyCommand } from './readOnlyDetector';
-import { commandWriteTargetWords } from '../permissions/commandBoundary';
+import { commandWriteTargetWords, splitCommandStatements } from '../permissions/commandBoundary';
 import type { BrowserOperationClass } from '../permissions/browserToolPolicy';
 
 export type DangerLevel = 'safe' | 'warn' | 'danger' | 'block';
@@ -410,43 +410,155 @@ const DANGER_ORDER: DangerLevel[] = ['safe', 'warn', 'danger', 'block'];
  * a scheduled task that runs at logon or boot.
  *
  * Refused in every mode (`block`): the file tools cannot write there either
- * (`pathSafety.ts`), and a command must not be the way around that. Read over
- * the WHOLE command line, before the safe list and before the injection check:
- * `cp` is on the safe list, and `cd ~/Library/LaunchAgents && cp x.plist .`
- * names the folder in one part and writes in another. Only reading those
- * places (`ls`, `cat`, `reg query`, `crontab -l`) is left alone, and taking an
- * entry away (`rm` of a launch agent, `launchctl unload`, `crontab -r`) asks
+ * (`pathSafety.ts`), and a command must not be the way around that. Checked
+ * before the safe list and before the injection check: `cp` is on the safe
+ * list.
+ *
+ * The folders and the registry keys are judged one statement at a time (a
+ * pipeline is one statement). A statement that names one of them and only
+ * reads (`ls`, `cat`, `plutil -p`, `reg query … | findstr`, `Get-ItemProperty
+ * … | Format-List`, a `cp` out of the folder) is left alone, and so are the
+ * statements around it;
+ * anything else that names it is refused. `cd` into a launch folder carries
+ * over to the statements after it: `cd ~/Library/LaunchAgents && cp x.plist .`
+ * names the folder in one statement and writes in the next. Taking an entry
+ * away (`rm` of a launch agent, `launchctl unload`, `crontab -r`) asks
  * (`warn`) instead: that undoes an automatic start, it does not add one.
  *
- * The launch folders count where they are named as a folder of a path
- * (`~/Library/LaunchAgents/x.plist`, `LaunchAgents/`), not as a word in a
- * sentence: a commit message about LaunchAgents writes nothing there.
+ * The text of a `git` / `gh` message option is not a path: a commit message
+ * that mentions `~/Library/LaunchAgents/` writes nothing there.
+ *
+ * Login scripts are judged by what the command writes to
+ * (`commandWriteTargetWords`): reading, sourcing or backing one up is not a
+ * write to it. All of this reads the command's text and is best effort; on
+ * macOS the command sandbox denies writes outside the granted folders whatever
+ * the text says.
  */
 function autostartCommand(command: string): { level: 'block' | 'warn'; reason: string } | null {
   const t = getI18n().toolResult.commandSafety;
   const block = { level: 'block' as const, reason: t.blockAutostart };
-  const readOnly = isReadOnlyCommand(command);
-  const mentionsLaunchFolder = /(?:[\\/]Launch(?:Agents|Daemons)(?=[\\/\s'"`;&|)]|$)|\bLaunch(?:Agents|Daemons)[\\/])/i.test(command);
-  const mentionsStartupFolder = /Start Menu[\\/]+Programs[\\/]+Startup\b/i.test(command)
-    || /shell:(common\s+)?startup\b/i.test(command);
-  if ((mentionsLaunchFolder || mentionsStartupFolder) && !readOnly) {
-    return removesAutostartEntries(command) ? { level: 'warn', reason: t.warnRemoveAutostart } : block;
-  }
+  const folderUse = autostartFolderUse(command);
+  if (folderUse === 'write') return block;
   if (/\blaunchctl\s+(load|bootstrap|submit|enable)\b/i.test(command)) return block;
   if (/osascript[\s\S]*\blogin item\b/i.test(command) && /\b(make|add)\b/i.test(command)) return block;
   if (/\bdefaults\s+write\b[\s\S]*\b(LoginHook|AutoLaunchedApplicationDictionary)\b/i.test(command)) return block;
   const crontab = crontabUse(command);
   if (crontab === 'install') return block;
   if (commandWriteTargetWords(command).some(isLoginScriptPath)) return block;
-  const onlyReadsRegistry = /^\s*(reg(\.exe)?\s+query|Get-ItemProperty|Get-Item|Get-ChildItem|gp|gi|gci)\b/i.test(command)
-    && !/[;&|]/.test(command);
-  if (/[\\/](CurrentVersion|Explorer)[\\/]Run(Once|Services|ServicesOnce)?\b/i.test(command) && !onlyReadsRegistry) return block;
-  if (/[\\/]Winlogon\b/i.test(command) && /\b(Shell|Userinit)\b/i.test(command) && !onlyReadsRegistry) return block;
-  if (/\bUserInitMprLogonScript\b/i.test(command) && !onlyReadsRegistry) return block;
+  if (splitCommandStatements(command).some((statement) => namesAutostartRegistry(statement) && !onlyReadsRegistry(statement))) return block;
   if (/\bschtasks(\.exe)?\b[\s\S]*\/create\b[\s\S]*\/sc\s+(onlogon|onstart)\b/i.test(command)) return block;
   if (/\bNew-ScheduledTaskTrigger\b[\s\S]*-At(LogOn|Startup)\b/i.test(command)) return block;
-  if (crontab === 'remove') return { level: 'warn', reason: t.warnRemoveAutostart };
+  if (folderUse === 'remove' || crontab === 'remove') return { level: 'warn', reason: t.warnRemoveAutostart };
   return null;
+}
+
+/**
+ * What a command does to the launch folders and the Windows Startup folder,
+ * statement by statement: `write` as soon as one statement that names a folder
+ * (or runs after a `cd` into one) is neither a read nor a removal, `remove`
+ * when the only such statements take entries away, `null` when it only reads
+ * or names none.
+ */
+function autostartFolderUse(command: string): 'write' | 'remove' | null {
+  let insideFolder = false;
+  let removes = false;
+  for (const rawStatement of splitCommandStatements(command)) {
+    const statement = rawStatement.replace(/^[({\s]+/, '');
+    const names = namesAutostartFolder(statement);
+    // A plain `cd`: a substitution, a pipe or a redirection in it is judged as a statement.
+    if (/^(?:cd|pushd|chdir|Set-Location|sl)\b/i.test(statement) && !/[`|<>]|\$\(/.test(statement)) {
+      if (names) insideFolder = true;
+      continue;
+    }
+    if (!names && !insideFolder) continue;
+    if (readsOnly(statement) || OPENS_IN_FINDER.test(statement)) continue;
+    if (!insideFolder && copiesOutOfAutostartFolder(statement)) continue;
+    if (!removesAutostartEntries(statement)) return 'write';
+    removes = true;
+  }
+  return removes ? 'remove' : null;
+}
+
+/**
+ * `cp ~/Library/LaunchAgents/x.plist ~/Desktop/`: a copy that names a folder
+ * only as its source reads it. The destination is the last word (or
+ * `-Destination`), and it must not mention a launch or Startup folder in any
+ * spelling; `-t <folder>` names the destination first, so it is not read here.
+ */
+function copiesOutOfAutostartFolder(statement: string): boolean {
+  if (!/^(?:cp|copy|Copy-Item)\s/i.test(statement) || /[`<>|]|\$\(/.test(statement)) return false;
+  if (/\s(?:-[a-zA-Z]*t|--target-directory)\b/.test(statement)) return false;
+  const destinations = commandWriteTargetWords(statement);
+  return destinations.length > 0
+    && !destinations.some((word) => /Launch(?:Agents|Daemons)|Startup/i.test(word));
+}
+
+/** `open <path>` / `open -R <path>` shows a folder or file in Finder and writes nothing. */
+const OPENS_IN_FINDER = /^open(?:\s+-R)?\s+(?:"[^"`$]*"|'[^']*'|[^\s-][^\s;&|<>`$]*)\s*$/;
+
+/**
+ * The launch folders count where they are named as a folder of a path
+ * (`~/Library/LaunchAgents/x.plist`, `LaunchAgents/`), not as a bare word.
+ */
+function namesAutostartFolder(statement: string): boolean {
+  const text = withoutMessageText(statement);
+  return /(?:[\\/]Launch(?:Agents|Daemons)(?=[\\/\s'"`;&|)]|$)|\bLaunch(?:Agents|Daemons)[\\/])/i.test(text)
+    || /Start Menu[\\/]+Programs[\\/]+Startup\b/i.test(text)
+    || /shell:(common\s+)?startup\b/i.test(text);
+}
+
+/**
+ * A `git` or `gh` statement without the text of its message options
+ * (`-m` / `--message`; `--title` / `--body` / `-t` / `-b`). Only a quoted text
+ * the shell leaves as it is: single quotes, or double quotes with no `$` and no
+ * backtick in them, so a command substitution inside a message is still read.
+ */
+function withoutMessageText(statement: string): string {
+  const quotedText = `(?:"(?:[^"\\\\\`$]|\\\\[^\`$])*"|'[^']*')`;
+  if (/^git\b/.test(statement)) {
+    return statement.replace(new RegExp(`(\\s(?:-[a-zA-Z]*m|--message)(?:=|\\s*))${quotedText}`, 'g'), '$1""');
+  }
+  if (/^gh\b/.test(statement)) {
+    return statement.replace(new RegExp(`(\\s(?:-[tb]|--title|--body)(?:=|\\s*))${quotedText}`, 'g'), '$1""');
+  }
+  return statement;
+}
+
+/**
+ * Whether a statement only reads, on either platform. The read-only detector
+ * splits on every `|`, `;` and `&`; the ones inside quotes (`grep -E "a|b"`)
+ * are hidden from it first. Everything else stays as written, so a `>` or a
+ * `$(…)` anywhere still counts as a write.
+ */
+function readsOnly(statement: string): boolean {
+  const withoutQuotedSeparators = statement.replace(/"[^"]*"|'[^']*'/g, (quoted) => quoted.replace(/[|;&]/g, '_'));
+  return isReadOnlyCommand(withoutQuotedSeparators, { anyPlatform: true });
+}
+
+/** A statement that names a `Run` / `RunOnce` key, the Winlogon `Shell` / `Userinit` values or the logon script value. */
+function namesAutostartRegistry(statement: string): boolean {
+  return /[\\/](CurrentVersion|Explorer)[\\/]Run(Once|Services|ServicesOnce)?\b/i.test(statement)
+    || (/[\\/]Winlogon\b/i.test(statement) && /\b(Shell|Userinit)\b/i.test(statement))
+    || /\bUserInitMprLogonScript\b/i.test(statement);
+}
+
+/** What a registry read may be piped into: commands that filter or lay out text and take no script block. */
+const REGISTRY_OUTPUT_FILTER = /^(?:findstr|find|sort|more|grep|Select-String|sls|Select-Object|select|Sort-Object|Format-List|fl|Format-Table|ft|Out-String|Measure-Object)(?![\w-])/i;
+
+/**
+ * A statement that reads the registry and changes nothing: `reg query` or a
+ * `Get-Item*` cmdlet, alone or piped into output filters (`findstr`,
+ * `Format-List`, `Select-Object`), or `reg export` to a file. The filters are
+ * listed here by name: a cmdlet such as `Set-ItemProperty` takes the key from
+ * the pipe and writes it. A script block, a redirection or a substitution
+ * could hold a write, so a statement with one is not taken as a read.
+ */
+function onlyReadsRegistry(statement: string): boolean {
+  if (/[{}<>`]|\$\(/.test(statement)) return false;
+  if (/^reg(\.exe)?\s+export\b[^|]*$/i.test(statement)) return true;
+  const [first, ...rest] = statement.split('|').map((stage) => stage.trim());
+  return /^(reg(\.exe)?\s+query|Get-ItemProperty|Get-ItemPropertyValue|Get-Item|Get-ChildItem|gp|gpv|gi|gci)(?![\w-])/i.test(first)
+    && rest.every((stage) => REGISTRY_OUTPUT_FILTER.test(stage));
 }
 
 /**

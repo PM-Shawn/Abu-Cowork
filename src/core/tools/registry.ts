@@ -1174,7 +1174,7 @@ async function scopedCommandCwdDenial(
   if (!effectiveCwd) {
     return hasFullShellAuthorizationScope(scopeId) ? 'full-no-cwd' : 'no-cwd';
   }
-  if (!isInsideWorkingDirs(effectiveCwd, commandWritableDirectories(scopeId))) {
+  if (!isInsideWorkingDirs(effectiveCwd, await commandWritableDirectories(scopeId))) {
     return 'not-writable';
   }
   return (await checkWritePath(effectiveCwd, scopeId)).allowed ? null : 'not-writable';
@@ -1369,7 +1369,7 @@ export async function checkToolApproval(
         (permissionMode !== 'autonomous' || runPermissionCeiling !== null)
       ) {
         const cwd = (input.cwd as string | undefined) || toolContext?.workspacePath || undefined;
-        boundary = analyzeCommandBoundary(command, cwd, await getCachedHomeDir(), toolContext?.authorizationScopeId);
+        boundary = await analyzeCommandBoundary(command, cwd, await getCachedHomeDir(), toolContext?.authorizationScopeId);
       }
 
       const commandCeilingDecision = decideCommandUnderRunPermissionCeiling(

@@ -129,7 +129,12 @@ describe.skipIf(!hasLibraries)('the probe program on generated files', () => {
   };
 
   beforeAll(() => {
+    // The first start of a freshly unpacked interpreter and the first load of its libraries are
+    // slow: paid here, under the hook's time limit, and a missing library fails with its name.
+    const warm = spawnSync(python, ['-c', 'import pypdfium2, PIL'], { encoding: 'utf8' });
+    if (warm.status !== 0) throw new Error(`${python} cannot import pypdfium2 and PIL: ${warm.stderr || warm.error?.message}`);
     dir = mkdtempSync(join(tmpdir(), 'probe-'));
+    writeFileSync(join(dir, 'two-pages.pdf'), pagesPdf(['BT /F1 12 Tf 50 700 Td (page one) Tj ET\n', 'BT /F1 12 Tf 50 700 Td (page two) Tj ET\n']));
     writeFileSync(join(dir, 'input.pdf'), samplePdf());
     writeFileSync(join(dir, 'input.png'), samplePng());
     writeFileSync(join(dir, 'ocr.pdf'), clausesPdf(true));
@@ -141,6 +146,36 @@ describe.skipIf(!hasLibraries)('the probe program on generated files', () => {
   });
 
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  describe('pdf-read when the render of one page raises', () => {
+    /** The program with its page renderer replaced by one that raises `raised` on its second call. */
+    const withFailingRender = (raised: string) => DOCUMENT_PROBE_SCRIPT.replace(
+      /\ntry:\n(?= +\{'pdf-read')/,
+      `\n_render, _calls = render_page, []\ndef render_page(*a, **k):\n    _calls.append(1)\n    if len(_calls) == 2:\n        raise ${raised}\n    return _render(*a, **k)\ntry:\n`,
+    );
+    const read = (program: string) => {
+      const out = spawnSync(python, ['-c', program, 'pdf-read', JSON.stringify({ pages: [[1, 2]], render: true, side: 300 }), join(dir, 'two-pages.pdf')], { cwd: dir, encoding: 'utf8', timeout: 30_000 });
+      expect(out.status).toBe(0);
+      return JSON.parse(out.stdout) as PdfReadProbe & { ok: boolean; error?: string; message?: string };
+    };
+
+    it('lists the page with pdfium\'s error and still reads and renders the other page', () => {
+      const program = withFailingRender("__import__('pypdfium2').PdfiumError('Failed to render page.')");
+      expect(program).not.toBe(DOCUMENT_PROBE_SCRIPT);
+      const result = read(program);
+      expect(result.ok).toBe(true);
+      expect(result.list.map((page) => page.text)).toEqual(['page one', 'page two']);
+      expect(result.list[0].img?.data.length).toBeGreaterThan(100);
+      expect(result.list[0].skip).toBeUndefined();
+      expect(result.list[1].img).toBeUndefined();
+      expect(result.list[1].skip).toBe('error: Failed to render page.');
+    });
+
+    it('fails the whole read for any other exception: a defect of the program is no fact about one page', () => {
+      const result = read(withFailingRender("TypeError('unsupported operand')"));
+      expect(result).toEqual({ ok: false, error: 'TypeError', message: 'unsupported operand' });
+    });
+  });
 
   it('pdf-read: the page facts, its text and a render with rulers', () => {
     const read = run<PdfReadProbe>('pdf-read', { render: true, render_all_at_most: 3, side: 400 }, join(dir, 'input.pdf'));

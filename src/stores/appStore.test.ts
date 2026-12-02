@@ -22,7 +22,7 @@ function reset() {
     selectedAppId: GENERAL_APP_ID, recentAppIds: [], selectedModeIdByApp: {}, addedApps: [], managedApps: {},
     suspendedManagedAppId: null, seenAppIds: {}, activeAppPage: null, dismissedConnectorHintByApp: {}, expandedSceneIdByApp: {}, pendingEnterAppId: null,
   });
-  useSettingsStore.setState({ viewMode: 'chat', labs: { [LABS_APPS]: true } });
+  useSettingsStore.setState({ viewMode: 'chat', labs: {} });
 }
 
 describe('appStore', () => {
@@ -46,7 +46,7 @@ describe('appStore', () => {
 
   it('shows no apps at all with the experiment off and no organization apps', () => {
     useAppStore.getState().setAddedApps([make('a')]);
-    useSettingsStore.setState({ labs: {} });
+    useSettingsStore.setState({ labs: { [LABS_APPS]: false } });
     expect(appsVisible()).toBe(false);
     expect(visibleApps(useAppStore.getState()).map((app) => app.appId)).toEqual([GENERAL_APP_ID]);
   });

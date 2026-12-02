@@ -6,7 +6,7 @@ import * as XLSX from 'xlsx';
 import type { ToolExecutionContext, ToolResultContent } from '@/types';
 import type { ToolFileAccess } from '@/core/tools/fileOperation';
 import { readOfficeManifest } from './officeManifest';
-import { readOffice } from './officeRead';
+import { readOffice, sheetJsRows } from './officeRead';
 import { readSheetRows, SheetStructureError } from './sheetRows';
 import type { DocumentReadParams } from './readParams';
 
@@ -203,29 +203,13 @@ describe('pictures: the body, headers, masters and videos', () => {
 });
 
 describe('the XML sheet reader against SheetJS on odd workbooks', () => {
-  function sheetjsRows(bytes: Uint8Array) {
-    const wb = XLSX.read(bytes, { type: 'array' });
-    return wb.SheetNames.map((name) => {
-      const raw = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets[name], { header: 1, defval: '' }) as unknown[][];
-      const rows = raw.map((row) => {
-        const cells = row.map((cell) => String(cell ?? ''));
-        let end = cells.length;
-        while (end > 0 && cells[end - 1] === '') end--;
-        return cells.slice(0, end);
-      });
-      while (rows.length && rows[rows.length - 1].length === 0) rows.pop();
-      return { name, rows };
-    });
-  }
   function mineRows(bytes: Uint8Array, max = 500) {
     const entries = unzipSync(bytes);
     const manifest = readOfficeManifest(entries)!;
     return readSheetRows(entries, manifest.sheets ?? [], manifest.sharedStrings, max);
   }
-  /** SheetJS prints booleans in lower case; the reader prints Excel's TRUE/FALSE. */
-  const normal = (rows: string[][]) => rows.map((row) => row.map((cell) => (cell === 'true' ? 'TRUE' : cell === 'false' ? 'FALSE' : cell)));
 
-  it('agrees on dates, booleans, merged cells, hidden and empty sheets, CJK and awkward strings', () => {
+  it('agrees on dates, booleans, merged cells, hidden and empty sheets, CJK and awkward strings', async () => {
     const book = XLSX.utils.book_new();
     const sheet = XLSX.utils.aoa_to_sheet([
       ['名称', '日期', '金额', '确认'],
@@ -241,10 +225,13 @@ describe('the XML sheet reader against SheetJS on odd workbooks', () => {
     XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([]), 'empty');
     book.Workbook = { Sheets: [{ Hidden: 0 }, { Hidden: 1 }, { Hidden: 0 }] };
     const bytes = new Uint8Array(XLSX.write(book, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer);
-    const expected = sheetjsRows(bytes);
+    // The other reader of the same workbook, as read_file uses it.
+    const expected = await sheetJsRows(bytes);
     const actual = mineRows(bytes);
-    expect(actual.map((s) => s.name)).toEqual(expected.map((s) => s.name));
-    for (let i = 0; i < expected.length; i++) expect(actual[i].rows).toEqual(normal(expected[i].rows));
+    expect(actual.map((s) => ({ name: s.name, rows: s.rows }))).toEqual(expected);
+    // The date is a serial number, written by SheetJS in the machine's time zone, so only its form is checked.
+    expect(actual[0].rows[1]).toEqual(['  leading and trailing  ', expect.stringMatching(/^4535\d(\.\d+)?$/), String(0.1 + 0.2), 'TRUE']);
+    expect(actual[0].rows[2][3]).toBe('FALSE');
     expect(actual[2]).toMatchObject({ rows: [], totalRows: 0 });
   });
 

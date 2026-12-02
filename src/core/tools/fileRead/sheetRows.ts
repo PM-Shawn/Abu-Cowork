@@ -15,11 +15,19 @@ import { parseXml } from './officeXml';
  * has no rule for) throws `SheetStructureError`; the caller hands the
  * workbook to SheetJS instead of showing a partial read.
  *
- * Values are as SheetJS gives them with `raw`: numbers as stored (dates as
- * their serial numbers), strings, `TRUE`/`FALSE`, error codes. Columns count
- * from A, rows count from the first one that holds a value, so
- * a sheet whose data starts at row 600 is read from there, where SheetJS's
- * `!ref` would start at A1 for a dimension of A1:... and show only blank rows.
+ * Values are shown the way the SheetJS path shows them (`sheetJsRows` in
+ * officeRead.ts, which is written to match this reader): numbers as stored
+ * (dates as their serial numbers), strings, `TRUE`/`FALSE`, error codes such
+ * as `#DIV/0!`. Columns count from A, rows count from the first one that holds
+ * a value, so a sheet whose data starts at row 600 is read from there. A cell
+ * type the two would show differently is not given a rule here: an ISO 8601
+ * date cell (`t="d"`), which SheetJS turns into its serial number, goes to
+ * SheetJS with the rest of its workbook.
+ *
+ * The match covers cells written as the format defines them. For a workbook
+ * that breaks it the two still differ: a number cell that holds no number is
+ * its text here and `NaN` there, and a shared-string index past the table is
+ * an empty cell here while SheetJS fails on the sheet (reported as an error).
  */
 
 export interface SheetRows {
@@ -105,13 +113,16 @@ function readSharedStrings(bytes: Uint8Array | undefined, part: string): string[
   return strings;
 }
 
-/** What one cell of a worksheet shows, as SheetJS gives it with `raw`. */
+/** What one cell of a worksheet shows: the same text `sheetJsRows` (officeRead.ts) gives for it. */
 function cellValue(type: string | undefined, v: string | undefined, inline: string | undefined, strings: readonly string[], part: string): string {
   switch (type) {
     case 'inlineStr': return inline === undefined ? '' : unescapeOoxml(inline);
     case 's': return v === undefined ? '' : (strings[Number(v)] ?? '');
-    case 'b': return v === undefined ? '' : v === '1' ? 'TRUE' : 'FALSE';
-    case 'str': case 'e': case 'd': return v === undefined ? '' : unescapeOoxml(v);
+    // SheetJS takes `1`, `true` and `TRUE` for true.
+    case 'b': return v === undefined ? '' : v === '1' || v === 'true' || v === 'TRUE' ? 'TRUE' : 'FALSE';
+    case 'str': case 'e': return v === undefined ? '' : unescapeOoxml(v);
+    // An ISO 8601 date: SheetJS shows its serial number, like every other date cell. Converting it here would be a second copy of that rule.
+    case 'd': throw new SheetStructureError(part, 'a date cell written as ISO 8601 text (t="d") is read by SheetJS');
     case undefined: case 'n': {
       if (v === undefined) return '';
       const number = Number(v);

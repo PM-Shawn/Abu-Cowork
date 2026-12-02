@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { strToU8, unzipSync } from 'fflate';
 import * as XLSX from 'xlsx';
 import { readOfficeManifest } from './officeManifest';
+import { sheetJsRows } from './officeRead';
 import { readSheetRows, SheetStructureError } from './sheetRows';
 import { zipSync } from 'fflate';
 
@@ -93,7 +94,7 @@ describe('readSheetRows', () => {
     expect(readSheetRows({}, [{ name: 'Chart1' }], undefined, 500)).toEqual([{ name: 'Chart1', rows: [], totalRows: 0 }]);
   });
 
-  it('matches SheetJS on a workbook SheetJS wrote, shared strings and all', () => {
+  it('matches SheetJS on a workbook SheetJS wrote, shared strings and all', async () => {
     const data = [['名称', '数量', '单价', '备注'], ['甲', 3, 1.5, ''], ['乙', 0, -2, '退货'], [], ['丙', 1e21, 0.1 + 0.2, 'x']];
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(data), '表');
@@ -102,13 +103,9 @@ describe('readSheetRows', () => {
       const entries = unzipSync(bytes);
       const manifest = readOfficeManifest(entries)!;
       const [ours] = readSheetRows(entries, manifest.sheets!, manifest.sharedStrings, 500);
-      const theirs = (XLSX.utils.sheet_to_json<unknown[]>(XLSX.read(bytes, { type: 'array' }).Sheets['表'], { header: 1, defval: '' }) as unknown[][])
-        .map((row) => {
-          const cells = row.map((cell) => String(cell ?? ''));
-          while (cells.length && cells[cells.length - 1] === '') cells.pop();
-          return cells;
-        });
-      expect(ours.rows).toEqual(theirs);
+      const [theirs] = await sheetJsRows(bytes);
+      expect(ours.rows).toEqual(theirs.rows);
+      expect(ours.rows).toEqual([['名称', '数量', '单价', '备注'], ['甲', '3', '1.5'], ['乙', '0', '-2', '退货'], [], ['丙', '1e+21', String(0.1 + 0.2), 'x']]);
       expect(ours.totalRows).toBe(5);
     }
   });
@@ -146,6 +143,10 @@ describe('readSheetRows on a workbook SheetJS wrote, with its XML rewritten anot
 
   it('refuses, for another reader to take over, a cell type it has no rule for', () => {
     expect(() => rowsAfter((xml) => xml.replace(' t="b"', ' t="zz"'))).toThrow(SheetStructureError);
+  });
+
+  it('leaves an ISO 8601 date cell (t="d") to SheetJS, which shows its serial number like any other date', () => {
+    expect(() => rowsAfter((xml) => xml.replace('</row>', '<c r="D1" t="d"><v>2024-01-15T00:00:00Z</v></c></row>'))).toThrow(SheetStructureError);
   });
 
   it('refuses a part that is no worksheet', () => {

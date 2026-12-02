@@ -170,15 +170,47 @@ function sheetText(name: string, shown: readonly string[][], totalRows: number):
   return { name, rows: totalRows, columns: rows.reduce((max, row) => Math.max(max, row.length), 0), text: lines.join('\n') };
 }
 
-/** Each sheet's values with SheetJS, which reads every row; a string is read as text (HTML, CSV). */
-async function readSheets(data: Uint8Array | string): Promise<SheetText[]> {
+/** Excel's text for the codes SheetJS keeps in an error cell (BIFF error codes), for a cell that came without its text. */
+const ERROR_TEXT: Readonly<Record<number, string>> = {
+  0x00: '#NULL!', 0x07: '#DIV/0!', 0x0f: '#VALUE!', 0x17: '#REF!', 0x1d: '#NAME?', 0x24: '#NUM!', 0x2a: '#N/A', 0x2b: '#GETTING_DATA',
+};
+
+/**
+ * Each sheet's rows with SheetJS, which parses the whole workbook; a string is
+ * read as text (HTML, CSV). The rows are what the XML reader (sheetRows.ts)
+ * shows for the same sheet, so a workbook reads the same whichever of the two
+ * read it:
+ *
+ * - a boolean is `TRUE` or `FALSE` and an error cell is its code (`#DIV/0!`),
+ *   as Excel shows them (`sheet_to_json` alone gives `true`/`false` and
+ *   leaves an error cell empty);
+ * - columns count from A, whatever column the sheet's range starts at;
+ * - rows count from the first one that holds a value, and trailing empty cells
+ *   and rows are left out: a sheet's declared range often runs far past its
+ *   data, and they would fill the read with tabs and count in the size the
+ *   manifest gives.
+ *
+ * A sheet SheetJS lists but could not parse (it drops such a sheet without an
+ * error) is an error here, not an empty sheet.
+ */
+export async function sheetJsRows(data: Uint8Array | string): Promise<Array<{ name: string; rows: string[][] }>> {
   const XLSX = await import('xlsx');
   const workbook = XLSX.read(data, { type: typeof data === 'string' ? 'string' : 'array' });
   return workbook.SheetNames.map((name) => {
-    const raw = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[name], { header: 1, defval: '' }) as unknown[][];
-    // A sheet's declared range often runs far past its data: trailing empty
-    // cells and rows are left out, so they neither fill the read with tabs nor
-    // count in the size the manifest gives.
+    const sheet = workbook.Sheets[name];
+    if (!sheet) throw new Error(`The sheet "${name}" could not be read: the spreadsheet parser failed on its contents.`);
+    for (const address of Object.keys(sheet)) {
+      if (address.startsWith('!')) continue;
+      const cell = sheet[address] as { t?: string; v?: unknown; w?: string };
+      if (cell.t === 'b') sheet[address] = { t: 's', v: cell.v ? 'TRUE' : 'FALSE' };
+      else if (cell.t === 'e') sheet[address] = { t: 's', v: cell.w ?? ERROR_TEXT[Number(cell.v)] ?? '' };
+    }
+    const ref = sheet['!ref'];
+    if (!ref) return { name, rows: [] };
+    const range = XLSX.utils.decode_range(ref);
+    const raw = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+      header: 1, defval: '', range: { s: { r: range.s.r, c: 0 }, e: range.e },
+    }) as unknown[][];
     const rows = raw.map((row) => {
       const cells = row.map((cell) => String(cell ?? ''));
       let end = cells.length;
@@ -186,8 +218,14 @@ async function readSheets(data: Uint8Array | string): Promise<SheetText[]> {
       return cells.slice(0, end);
     });
     while (rows.length && rows[rows.length - 1].length === 0) rows.pop();
-    return sheetText(name, rows, rows.length);
+    let first = 0;
+    while (first < rows.length && rows[first].length === 0) first++;
+    return { name, rows: rows.slice(first) };
   });
+}
+
+async function readSheets(data: Uint8Array | string): Promise<SheetText[]> {
+  return (await sheetJsRows(data)).map((sheet) => sheetText(sheet.name, sheet.rows, sheet.rows.length));
 }
 
 /**
@@ -195,7 +233,7 @@ async function readSheets(data: Uint8Array | string): Promise<SheetText[]> {
  * large workbook takes about a second, not the tens of seconds a full parse
  * would hold the process for. SheetJS reads a workbook this reader cannot.
  */
-async function readWorkbookSheets(entries: ZipEntries, manifest: OfficeManifest, bytes: Uint8Array): Promise<SheetText[]> {
+export async function readWorkbookSheets(entries: ZipEntries, manifest: OfficeManifest, bytes: Uint8Array): Promise<SheetText[]> {
   try {
     return readSheetRows(entries, manifest.sheets ?? [], manifest.sharedStrings, MAX_SHEET_ROWS)
       .map((sheet) => sheetText(sheet.name, sheet.rows, sheet.totalRows));

@@ -643,8 +643,8 @@ export function getAuthorizedWritablePaths(scopeId?: AuthorizationScopeId): stri
 
 /**
  * Get all authorized directory paths (read or write).
- * Used by the working-directory boundary (workingDirs.ts) to decide whether a
- * command operates inside the user's working set.
+ * Used by `allWorkingDirectories` (workingDirs.ts). Whether a command may write
+ * somewhere goes by `getAuthorizedWritablePaths`, not by this list.
  */
 export function getAuthorizedDirs(scopeId?: AuthorizationScopeId): string[] {
   const target = getAuthorizationMap(scopeId);
@@ -1849,7 +1849,7 @@ export async function checkListPath(path: string, scopeId?: AuthorizationScopeId
 export async function isReadClosed(path: string): Promise<boolean> {
   if (!isAbsolutePolicyPath(path) || isUNCPath(path)) return true;
   const normalized = normalizePath(path);
-  return (await isBlockedPath(normalized)).blocked
+  return (await isBlockedPath(normalized, undefined, 'read')).blocked
     || await isAbuAppDataPath(normalized)
     || await holdsPrivateKey(path);
 }

@@ -601,8 +601,10 @@ export type ProbeOutcome<T> =
   | { status: 'ok'; value: T }
   /**
    * The program ran and reported an exception (`error` is its Python name). Which names say
-   * something about the file is the operation's to know (`PdfiumError`, `PICTURE_UNOPENABLE`);
-   * any other is a defect of the program (`readerDefect`).
+   * something about the file or the request is the operation's to know (the PDF reader:
+   * `PdfiumError`, `ValueError`, a password; the picture view: `PICTURE_UNOPENABLE`). Any other
+   * is a defect of the program and fails the read: the PDF reader says so in its own result
+   * (`pdfReaderFailed`), every other operation throws it (`readerDefect`).
    */
   | { status: 'failed'; error: string; message: string }
   /**

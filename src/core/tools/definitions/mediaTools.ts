@@ -33,7 +33,8 @@ function sniffImageMime(bytes: Uint8Array): string | null {
   if (at(0, 0xff, 0xd8, 0xff)) return 'image/jpeg';
   if (at(0, 0x47, 0x49, 0x46, 0x38)) return 'image/gif'; // "GIF8"
   if (at(0, 0x52, 0x49, 0x46, 0x46) && at(8, 0x57, 0x45, 0x42, 0x50)) return 'image/webp'; // "RIFF"....."WEBP"
-  if (at(0, 0x42, 0x4d)) return 'image/bmp'; // "BM"
+  // "BM", then the file size, then four reserved zero bytes: two letters alone would also match a text file.
+  if (at(0, 0x42, 0x4d) && at(6, 0, 0, 0, 0)) return 'image/bmp';
   if (at(0, 0x49, 0x49, 0x2a, 0x00) || at(0, 0x4d, 0x4d, 0x00, 0x2a)) return 'image/tiff';
   // ISO base media: "ftyp" at byte 4, the brand right after it.
   if (at(4, 0x66, 0x74, 0x79, 0x70)) {

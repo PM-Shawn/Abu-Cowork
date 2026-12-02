@@ -433,7 +433,7 @@ describe('generateImageTool', () => {
       ['jpeg', new Uint8Array([0xff, 0xd8, 0xff, 0xdb, 0]), 'image/jpeg'],
       ['webp', new Uint8Array([0x52, 0x49, 0x46, 0x46, 9, 9, 9, 9, 0x57, 0x45, 0x42, 0x50, 0]), 'image/webp'],
       ['gif', new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0]), 'image/gif'],
-      ['bmp', new Uint8Array([0x42, 0x4d, 0, 0, 0]), 'image/bmp'],
+      ['bmp', new Uint8Array([0x42, 0x4d, 0x46, 0, 0, 0, 0, 0, 0, 0, 0x36, 0, 0, 0]), 'image/bmp'],
       ['tiff (little endian)', new Uint8Array([0x49, 0x49, 0x2a, 0x00, 0]), 'image/tiff'],
       ['tiff (big endian)', new Uint8Array([0x4d, 0x4d, 0x00, 0x2a, 0]), 'image/tiff'],
       ['heic (brand heic)', new Uint8Array([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63, 0]), 'image/heic'],
@@ -456,6 +456,15 @@ describe('generateImageTool', () => {
       const result = await generateImageTool.execute({ prompt: 'x', reference_images: [path], save_path: '/tmp/abu-test/out.png' });
 
       expect(result as string).toContain(path);
+      expect(result as string).toContain('not a supported format');
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('refuses a text file that happens to start with the two BMP letters', async () => {
+      mockReadFile.mockResolvedValue(new TextEncoder().encode('BMW quarterly figures, internal'));
+
+      const result = await generateImageTool.execute({ prompt: 'x', reference_images: ['/w/notes.bmp'], save_path: '/tmp/abu-test/out.png' });
+
       expect(result as string).toContain('not a supported format');
       expect(mockFetch).not.toHaveBeenCalled();
     });

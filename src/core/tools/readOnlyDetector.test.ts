@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { isReadOnlyCommand } from './readOnlyDetector';
+import { callsPowerShellMethodThatMayWrite, isReadOnlyCommand } from './readOnlyDetector';
 import { setPlatformForTest } from '../../test/helpers';
 
 describe('readOnlyDetector', () => {
@@ -308,6 +308,56 @@ describe('readOnlyDetector', () => {
     ])('[Windows] "%s" → read-only: the block only reads', (command) => {
       cleanup = setPlatformForTest('windows');
       expect(isReadOnlyCommand(command)).toBe(true);
+    });
+  });
+
+  describe('one rule for a PowerShell method call (re-check 2, 12-02)', () => {
+    let cleanup: () => void;
+    afterEach(() => cleanup?.());
+
+    it.each([
+      'Get-ChildItem C:\\logs | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-30) }',
+      "Get-ChildItem C:\\proj | Where-Object { $_.Name.EndsWith('.log') }",
+      "Get-Content C:\\proj\\a.txt | Where-Object { $_.Trim() -ne '' }",
+      "Test-Path (Join-Path $env:USERPROFILE 'Documents')",
+    ])('[Windows] "%s" → read-only, as on dev: a reading method, or a path computed in a subexpression', (command) => {
+      cleanup = setPlatformForTest('windows');
+      expect(isReadOnlyCommand(command)).toBe(true);
+    });
+
+    it.each([
+      "Test-Path (Join-Path (Stop-Computer -Force) 'x')",
+      "Get-ChildItem | Where-Object { $_.MoveTo('C:\\x') }",
+      "Get-ChildItem | Where-Object { $_.Name.Replace('a', 'b') -and $_.Delete() }",
+    ])('[Windows] "%s" → NOT read-only: a command or a method that writes, wherever it sits', (command) => {
+      cleanup = setPlatformForTest('windows');
+      expect(isReadOnlyCommand(command)).toBe(false);
+    });
+
+    it('takes the reading methods for reads, and any other method for one that may write', () => {
+      for (const text of [
+        '(Get-Date).AddDays(-7)',
+        '[datetime]::Now.AddHours(-1)',
+        '[IO.File]::Exists("C:\\x")',
+        "[Environment]::ExpandEnvironmentVariables('%APPDATA%')",
+        "[IO.Path]::ChangeExtension($PROFILE, '.bak')",
+        "$r.OpenSubKey('Software\\x').GetValueNames()",
+        "$_.Name.EndsWith('.log')",
+        "$env:PATH.Split(';')",
+        "'it.Delete()'",
+      ]) {
+        expect(callsPowerShellMethodThatMayWrite(text), text).toBe(false);
+      }
+      for (const text of [
+        "$k.SetValue('x', 'y')",
+        "[IO.File]::WriteAllText('C:\\x', 'y')",
+        '$s.Save()',
+        "$r.OpenSubKey('Software\\x', $true)",
+        '$list.Add(1)',
+        "(New-Object Net.WebClient).DownloadFile('u', 'C:\\x')",
+      ]) {
+        expect(callsPowerShellMethodThatMayWrite(text), text).toBe(true);
+      }
     });
   });
 

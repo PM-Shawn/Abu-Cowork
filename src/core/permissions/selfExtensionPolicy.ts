@@ -89,21 +89,21 @@ function withDetail(summary: string, detail: string): string {
 }
 
 /**
- * Where an MCP service lives, as a reader should weigh it: the real host and
- * path. Credentials in the address and query strings (often tokens) are left
- * out, and a host hidden behind `trusted.example@evil.example` shows as the
- * host it is.
+ * Where an MCP service lives, as a reader should weigh it: for an http(s)
+ * address the real host and path. Credentials in the address and query
+ * strings (often tokens) are left out, and a host hidden behind
+ * `trusted.example@evil.example` shows as the host it is. Anything else (not
+ * an address, or another scheme) is shown as it was given, so the user still
+ * sees where it points.
  */
 function describeUrl(value: unknown): string {
   if (typeof value !== 'string') return '';
   const raw = value.trim();
-  try {
+  if (URL.canParse(raw)) {
     const url = new URL(raw);
     if (url.protocol === 'http:' || url.protocol === 'https:') {
       return oneLine(`${url.origin}${url.pathname === '/' ? '' : url.pathname}`, MAX_DETAIL_CHARS);
     }
-  } catch {
-    // Not an address: show what was given, so the user still sees where it points.
   }
   return oneLine(raw, MAX_DETAIL_CHARS);
 }

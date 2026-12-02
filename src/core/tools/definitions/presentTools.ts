@@ -30,7 +30,8 @@ function isAbsolutePath(file: string): boolean {
  *
  * The check is the registry's own: the conversation's tool results, then
  * `checkReadPath` under the run's scope. A path that check only holds for a
- * grant (a folder of the user's) is readable too, because a read never asks;
+ * grant (a folder of the user's) is readable too, because a read in a run
+ * someone is present for does not ask;
  * `read_file` would grant that folder at this point, and this check grants
  * nothing and asks nobody. A run that may not prompt (the files a compaction
  * re-reads) and a run with a scope of its own are held to what is already

@@ -3437,7 +3437,7 @@ const enUS: TranslationDict = {
   },
 
   queueStrip: {
-    queuedHint: 'Queued · read next turn',
+    queuedHint: 'Sent as a new turn after the task ends',
     cancel: 'Cancel queued message',
     paused: 'Queue paused because you stopped the response',
     resume: 'Resume queue',

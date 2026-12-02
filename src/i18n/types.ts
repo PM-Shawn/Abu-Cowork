@@ -4259,7 +4259,7 @@ export interface TranslationDict {
 
   // Mid-task queued-message staging strip above the composer
   queueStrip: {
-    /** Tooltip on a staged pill */
+    /** Tooltip of a pill that waits for the end of the task */
     queuedHint: string;
     /** aria-label / tooltip of the cancel button */
     cancel: string;

@@ -153,6 +153,7 @@ test('the queue strip says where each message goes, and its clock button sends o
   await laterPill.getByRole('button', { name: '任务结束后再发', exact: true }).click();
   await expect(laterPill).toHaveAttribute('data-delivery', 'after-run');
   await expect(laterPill).toContainText('结束后发送');
+  await expect(laterPill).toHaveAttribute('title', '任务结束后作为新的一轮发送');
   await expect(laterPill).not.toContainText('下一步加入');
   await expect(laterPill.getByRole('button', { name: '任务结束后再发', exact: true })).toHaveCount(0);
   await expect(laterPill.getByRole('button', { name: '取消排队', exact: true })).toBeVisible();

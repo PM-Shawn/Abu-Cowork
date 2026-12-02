@@ -33,27 +33,11 @@ vi.mock('@/core/agent/agentLoopRunner', () => ({
   runAgentLoopDispatched: (...args: unknown[]) => runAgentLoopDispatchedMock(...args),
 }));
 
-vi.mock('@/i18n', () => ({
-  useI18n: () => ({
-    t: {
-      queueStrip: {
-        queuedHint: '已排队',
-        cancel: '取消排队',
-        paused: '当前回复已停止，队列已暂停',
-        resume: '继续队列',
-        steerLabel: '下一步加入',
-        steerHint: '任务做完当前这一步后会读到这条消息',
-        afterRunLabel: '结束后发送',
-        sendAfterRun: '任务结束后再发',
-        steerLabelTeam: '交给队长',
-        steerHintTeam: '队长做完手头这一步后会读到这条消息',
-        pausedLabel: '已暂停',
-        pausedHint: '点「继续队列」后作为新的一轮发送',
-        pausedWhileRunning: '队列已暂停，当前任务结束后可以继续',
-      },
-    },
-  }),
-}));
+// The strip's real zh-CN strings, so a label or title asserted below is the one the user sees.
+vi.mock('@/i18n', async () => {
+  const { default: zhCN } = await vi.importActual<typeof import('@/i18n/locales/zh-CN')>('@/i18n/locales/zh-CN');
+  return { useI18n: () => ({ t: { queueStrip: zhCN.queueStrip } }) };
+});
 
 const iconButtonRenders = vi.hoisted(() => vi.fn());
 
@@ -283,7 +267,7 @@ describe('QueuedMessagesStrip', () => {
       expect(pill).toHaveAttribute('data-delivery', 'steer');
       expect(pill).toHaveTextContent('交给队长');
       expect(pill).not.toHaveTextContent('下一步加入');
-      expect(pill).toHaveAttribute('title', '队长做完手头这一步后会读到这条消息');
+      expect(pill).toHaveAttribute('title', '队长做完手头这一步后会读到这条消息；它正在等成员干活时，要等成员做完');
     });
 
     it('"send after the task" turns the pill into one for after the run', async () => {
@@ -297,6 +281,7 @@ describe('QueuedMessagesStrip', () => {
       const pill = screen.getByRole('button', { name: '取消排队' }).parentElement!;
       expect(pill).toHaveAttribute('data-delivery', 'after-run');
       expect(pill).toHaveTextContent('结束后发送');
+      expect(pill).toHaveAttribute('title', '任务结束后作为新的一轮发送');
       expect(screen.queryByRole('button', { name: '任务结束后再发' })).not.toBeInTheDocument();
       expect(getQueuedInputs(CONV).some(isSteeringInput)).toBe(false);
       expect(takeSteeringInputsNow(CONV, RUN)).toEqual([]);

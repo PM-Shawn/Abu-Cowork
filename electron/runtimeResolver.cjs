@@ -196,22 +196,22 @@ function matplotlibRc(platform) {
 /**
  * A writable folder for matplotlib's configuration and font cache, holding the rc file above. Under the
  * macOS sandbox the default (~/.matplotlib) is not writable, so matplotlib would rebuild its font cache
- * on every run (seconds each time); the temp folder is writable on every platform. Returns null when the
- * folder cannot be prepared: matplotlib then falls back to its own default.
+ * on every run (seconds each time); the temp folder is writable on every platform. A folder that cannot
+ * be prepared is a fault of the machine and throws: the caller reports it like a missing runtime.
  */
 function prepareMatplotlibConfigDir(platform, options = {}) {
   const dir = options.matplotlibConfigDir || path.join(os.tmpdir(), 'abu-matplotlib');
+  fs.mkdirSync(dir, { recursive: true });
+  const rc = path.join(dir, 'matplotlibrc');
+  const wanted = matplotlibRc(platform);
+  let current = null;
   try {
-    fs.mkdirSync(dir, { recursive: true });
-    const rc = path.join(dir, 'matplotlibrc');
-    const wanted = matplotlibRc(platform);
-    let current = null;
-    try { current = fs.readFileSync(rc, 'utf8'); } catch { /* not there yet */ }
-    if (current !== wanted) fs.writeFileSync(rc, wanted);
-    return dir;
-  } catch {
-    return null;
+    current = fs.readFileSync(rc, 'utf8');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error; // not written yet
   }
+  if (current !== wanted) fs.writeFileSync(rc, wanted);
+  return dir;
 }
 
 function withBundledRuntimeEnv(app, baseEnv = process.env, options = {}) {
@@ -242,9 +242,7 @@ function withBundledRuntimeEnv(app, baseEnv = process.env, options = {}) {
   env.PYTHONUTF8 = '1';
   env.PYTHONPATH = '';
   env.PYTHONHOME = '';
-  const matplotlibDir = prepareMatplotlibConfigDir(platform, options);
-  if (matplotlibDir) env.MPLCONFIGDIR = matplotlibDir;
-  else delete env.MPLCONFIGDIR;
+  env.MPLCONFIGDIR = prepareMatplotlibConfigDir(platform, options);
   return env;
 }
 

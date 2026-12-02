@@ -326,14 +326,33 @@ test('withBundledRuntimeEnv gives the bundled Python a writable matplotlib confi
   assert.match(rc, /axes\.unicode_minus: False/);
   const windowsRc = matplotlibRc('win32');
   assert.match(windowsRc, /font\.sans-serif: Microsoft YaHei, SimHei/);
-  // a second call leaves the file alone and an unusable folder falls back to matplotlib's default
+  // a second call leaves the file alone
   const before = fs.statSync(path.join(configDir, 'matplotlibrc')).mtimeMs;
   withBundledRuntimeEnv({ isPackaged: false }, { PATH: '/usr/bin' }, { repoRoot: tree.repoRoot, platform: 'darwin', matplotlibConfigDir: configDir });
   assert.equal(fs.statSync(path.join(configDir, 'matplotlibrc')).mtimeMs, before);
-  const blocked = path.join(configDir, 'matplotlibrc', 'inside-a-file');
-  const fallback = withBundledRuntimeEnv({ isPackaged: false }, { PATH: '/usr/bin', MPLCONFIGDIR: '/x' }, { repoRoot: tree.repoRoot, platform: 'darwin', matplotlibConfigDir: blocked });
-  assert.equal(Object.hasOwn(fallback, 'MPLCONFIGDIR'), false);
   fs.rmSync(configDir, { recursive: true, force: true });
+});
+
+test('withBundledRuntimeEnv throws when the matplotlib config folder cannot be prepared', () => {
+  const tree = makeTree('darwin', false);
+  const options = (matplotlibConfigDir) => ({ repoRoot: tree.repoRoot, platform: 'darwin', matplotlibConfigDir });
+  const base = tmpDir();
+
+  // the folder cannot be created: its parent is a file
+  const file = path.join(base, 'a-file');
+  fs.writeFileSync(file, '');
+  assert.throws(
+    () => withBundledRuntimeEnv({ isPackaged: false }, { PATH: '/usr/bin' }, options(path.join(file, 'inside-a-file'))),
+    (error) => error.code === 'ENOTDIR' || error.code === 'EEXIST' || error.code === 'ENOENT',
+  );
+
+  // the rc file is there and cannot be read: only a missing rc file (ENOENT) is ignored
+  const unreadable = path.join(base, 'rc-is-a-folder');
+  fs.mkdirSync(path.join(unreadable, 'matplotlibrc'), { recursive: true });
+  assert.throws(
+    () => withBundledRuntimeEnv({ isPackaged: false }, { PATH: '/usr/bin' }, options(unreadable)),
+    (error) => error.code === 'EISDIR',
+  );
 });
 
 // Needs a Python with matplotlib (the bundled runtime): set OFFICE_SKILLS_PYTHON, as scripts/officeSkills.test.ts does.

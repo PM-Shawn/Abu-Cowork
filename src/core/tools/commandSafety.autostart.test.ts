@@ -1218,7 +1218,7 @@ describe('commandSafety · start-at-sign-in locations', () => {
       try {
         setLanguage('zh-CN');
         const zh = autostartCommand('rm ~/Library/$X/x.plist', { cwd })?.reason ?? '';
-        expect(zh).toBe('这条命令用到的路径可能是开机自启动位置：路径的一部分要到 shell 运行时才确定');
+        expect(zh).toBe('这条命令用到的路径可能是开机自启动位置：路径的一部分要到运行时才确定（由 shell、find 或 xargs 填入）');
         expect(zh).not.toContain('这会移除一个开机自启动项');
         setLanguage('en-US');
         const en = autostartCommand('rm ~/Library/$X/x.plist', { cwd })?.reason ?? '';
@@ -1455,6 +1455,17 @@ describe('commandSafety · start-at-sign-in locations', () => {
       on('macos');
       shell(name);
       expect(autostartCommand(command, { cwd })).toEqual({ level: 'warn', reason: reasons().warnAutostartUnclear });
+    });
+
+    it.each([
+      ['find ~ -name .DS_Store -delete', '/Users/alice'],
+      ["find ~ -name '*.pyc' -delete", '/Users/alice'],
+      ['python3 -m venv ~/$venv', cwd],
+      ['docker run -v "$HOME/$p:/app" img', cwd],
+    ])('[macOS] asks with the reason that find, xargs or the shell fill part of the path in: %s', (command, where) => {
+      on('macos');
+      expect(autostartCommand(command, { cwd: where })).toEqual({ level: 'warn', reason: reasons().warnMayBeAutostart });
+      expect(reasons().warnMayBeAutostart).toContain('find or xargs');
     });
   });
 });

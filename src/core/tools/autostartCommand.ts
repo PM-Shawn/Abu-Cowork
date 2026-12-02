@@ -44,32 +44,32 @@
  *    `git pull` or `echo x > "$f"` in the home folder), with a reason of its
  *    own, as the line need not name a place; when a stage that is not a read
  *    (a write, a link, a removal, a program it does not model) is given a path
- *    that may be a place, a name only the shell knows right under a folder
- *    that holds one in a path the text roots (`~/Library/$X`, `"$HOME/$rc"`,
- *    `…\Start Menu\Programs\$x`), with a reason that says so; and when it
- *    names an autostart place and something on it may write there that the
- *    analysis cannot read: a program it does not model given the place or a
- *    value only the shell knows (`python3 x.py <place>`, `cpio`, `certutil`, a
- *    prefix it does not unwrap), a target held in a variable or a
- *    substitution, an argument that may become several words (`"$@"`, an
- *    array, `$=x`, an unquoted variable, which bash splits, a PowerShell splat
- *    `@p`), shell code built at run time or a script whose text is not given
- *    (`bash <(curl …)`, `osascript file.scpt`), code in another language that
- *    names the place, vim or `ex` running commands or a script (`-c` in any
- *    form, `--cmd`, `+cmd`, `-S`, `-e`; `view +42` and `vim -Rn` are reads) or
- *    given a word that may turn into an option (`$o`, `$(…)`, a PowerShell
- *    splat), which the rule does not read for writes (the line names a place
- *    when a command's text does; the files it opens are checked as files it
- *    may write: a computed name or one in a folder that holds a place asks
- *    even when the line names no place), a PowerShell method that may write (a
- *    `.Replace(…)` on anything it cannot tell from a string), a link to the
- *    place, a line it does not read whole: brace forms that make more than
- *    `MAX_BRACE_WORDS` words or nest past `MAX_BRACE_DEPTH`, commands nested
- *    past `MAX_NESTING`, a shell it does not model. A removal whose target
- *    only holds a place or only may lie in a folder that holds one (`rm -rf
- *    ~/Library`, `trash "$f"` or `find . -delete` in the home folder) takes no
- *    entry away by its text: it keeps dev's verdict unless the line names a
- *    place.
+ *    that may be a place, a name only the shell knows, or that `find` or
+ *    `xargs` fill in, right under a folder that holds one in a path the text
+ *    roots (`~/Library/$X`, `"$HOME/$rc"`, `…\Start Menu\Programs\$x`, `find ~
+ *    -delete`), with a reason that says so; and when it names an autostart
+ *    place and something on it may write there that the analysis cannot read:
+ *    a program it does not model given the place or a value only the shell
+ *    knows (`python3 x.py <place>`, `cpio`, `certutil`, a prefix it does not
+ *    unwrap), a target held in a variable or a substitution, an argument that
+ *    may become several words (`"$@"`, an array, `$=x`, an unquoted variable,
+ *    which bash splits, a PowerShell splat `@p`), shell code built at run time
+ *    or a script whose text is not given (`bash <(curl …)`, `osascript
+ *    file.scpt`), code in another language that names the place, vim or `ex`
+ *    running commands or a script (`-c` in any form, `--cmd`, `+cmd`, `-S`,
+ *    `-e`; `view +42` and `vim -Rn` are reads) or given a word that may turn
+ *    into an option (`$o`, `$(…)`, a PowerShell splat), which the rule does
+ *    not read for writes (the line names a place when a command's text does;
+ *    the files it opens are checked as files it may write: a computed name or
+ *    one in a folder that holds a place asks even when the line names no
+ *    place), a PowerShell method that may write (a `.Replace(…)` on anything
+ *    it cannot tell from a string), a link to the place, a line it does not
+ *    read whole: brace forms that make more than `MAX_BRACE_WORDS` words or
+ *    nest past `MAX_BRACE_DEPTH`, commands nested past `MAX_NESTING`, a shell
+ *    it does not model. A removal whose target only holds a place or only may
+ *    lie in a folder that holds one (`rm -rf ~/Library`, `trash "$f"` or `find
+ *    . -delete` in the home folder) takes no entry away by its text: it keeps
+ *    dev's verdict unless the line names a place.
  * 3. Anything else gets no verdict here, and `analyzeCommand` rates the
  *    command exactly as it would without this rule: a line that names no
  *    autostart place, and one whose every program is read and writes nothing
@@ -111,18 +111,21 @@
  * `analyzeCommand` under 1 s on every shape measured, except those dev's own
  * checks are as slow on.
  *
- * This reads the command's text. A script file run by an interpreter is not
- * read (its arguments are, tier 2), nor the keys in a file `reg import` reads,
- * a program that writes where its own configuration says (`brew services`,
- * an installer, `~/.curlrc`), an 8.3 short name of the Startup folder
- * (`STARTM~1`), or a key or path built at run time when the line names no
- * place. On macOS the command sandbox (on by default, in every mode) denies
- * writes to every macOS place of `autostartPlaces.json` whatever its other
- * rules allow, so a change or a removal the user approves (tier 2) fails
- * there too ("Operation not permitted"); it is done with the sandbox off.
- * Seatbelt compares resolved paths: a login script that is a link
- * (`~/.zshrc -> ~/dotfiles/zshrc`) is written at its target, which the
- * sandbox allows when that target is in a writable folder.
+ * This is a static reading of the command's text: what it cannot read it asks
+ * about, but it is no proof that a line cannot reach a place, and on macOS the
+ * sandbox's write deny (below) is the backstop. A script file run by an
+ * interpreter is not read (its arguments are, tier 2), nor the keys in a file
+ * `reg import` reads, a program that writes where its own configuration says
+ * (`brew services`, an installer, `~/.curlrc`), an 8.3 short name of the
+ * Startup folder (`STARTM~1`), or a key or path built at run time when the
+ * line names no place (other than a computed name right under a folder that
+ * holds one, tier 2). On macOS the command sandbox (on by default, in every
+ * mode) denies writes to every macOS place of `autostartPlaces.json` whatever
+ * its other rules allow, so a change or a removal the user approves (tier 2)
+ * fails there too ("Operation not permitted"); it is done with the sandbox
+ * off. Seatbelt compares resolved paths: a login script that is a link
+ * (`~/.zshrc -> ~/dotfiles/zshrc`) is written at its target, which the sandbox
+ * allows when that target is in a writable folder.
  */
 
 import { getI18n } from '../../i18n';

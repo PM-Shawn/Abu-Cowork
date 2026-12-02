@@ -567,8 +567,10 @@ injected by CI (`src/test/quarantineAsOf.ts`); locally a committed fallback appl
 present) against the bundled Python runtime. The interpreter is `OFFICE_SKILLS_PYTHON` when set, else
 `electron/.runtime/python-runtime` (prepared by `npm run setup:electron-dev`). If neither has the
 libraries (pandas, matplotlib, openpyxl, python-docx, python-pptx, pypdfium2, xlrd, fontTools, lxml) the
-Python tests are **skipped**, not failed. The `.github` workflows do not install the runtime today, so
-CI skips them; run them locally before touching `builtin-skills/{docx,xlsx,pptx,pdf}`.
+Python tests are **skipped**, not failed. With `OFFICE_SKILLS_PYTHON` set, a Python that is missing or lacks a
+library **fails** them instead. CI runs them on macOS only: shard 1 of the `e2e-electron-shard` job in
+`.github/workflows/e2e.yml` prepares the runtime and sets the variable. No workflow runs them on Windows, so
+run them there by hand before touching `builtin-skills/{docx,xlsx,pptx,pdf}`.
 
 `test_office_env.py` is the exception: it checks where the font scan of `office_env.py` looks (on macOS it
 must never touch `~/Library/Group Containers`, another app's data, which holds the process on a system

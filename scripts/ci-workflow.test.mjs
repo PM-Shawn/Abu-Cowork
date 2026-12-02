@@ -111,6 +111,23 @@ test('e2e-electron fans out across shards behind a facade job that fails loud', 
   assert.match(facadeRun, /exit 1/, 'facade must fail when a shard did not succeed');
 });
 
+test("the macOS Electron job runs read_file's Python programs on the bundled Python, and cannot skip them", () => {
+  const steps = YAML.parse(e2e).jobs?.['e2e-electron-shard']?.steps ?? [];
+  const index = steps.findIndex((step) => step.name === "read_file's document programs run on the bundled Python");
+  assert.ok(index >= 0, 'document program step missing');
+  const step = steps[index];
+  // the runtime is prepared first, and every test file that starts the real program is named
+  assert.match(step.run, /^npm run setup:electron-runtimes\nnpx vitest run /);
+  assert.deepEqual(step.run.trim().split('\n')[1].split(/\s+/).slice(3), [
+    'src/core/tools/fileRead/documentProbe.integration.test.ts',
+    'src/core/tools/definitions/fileTools.imageFitBundledPython.test.ts',
+  ]);
+  // without this variable the tests skip where Python has no pypdfium2 or Pillow
+  assert.match(step.env?.OFFICE_SKILLS_PYTHON ?? '', /electron\/\.runtime\/python-runtime\/bin\/python3$/);
+  assert.equal(step['continue-on-error'], undefined);
+  assert.ok(index < steps.findIndex((candidate) => candidate.name === 'Run Electron E2E tests'));
+});
+
 test('release CI explicitly skips the local-only branch-protection read', () => {
   assert.match(
     packageJson.scripts['release:check'],

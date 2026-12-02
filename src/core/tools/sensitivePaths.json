@@ -1,5 +1,5 @@
 {
-  "_doc": "Home-relative paths that hold credentials, read by src/core/tools/pathSafety.ts (tool checks), electron/commandHost.cjs (macOS sandbox read-deny list) and electron/previewServer.cjs (single-name entries become blocked path segments). The Rust sandbox (src-tauri, frozen) keeps its own older copy. `credentials` is closed to reads everywhere; `startupConfigs` is closed only to the tool checks, not to the sandbox, because commands such as git read .gitconfig.",
+  "_doc": "Home-relative paths that hold credentials, read by src/core/tools/pathSafety.ts (tool checks), electron/commandHost.cjs (macOS sandbox read-deny list) and electron/previewServer.cjs (single-name entries become blocked path segments). The Rust sandbox (src-tauri, frozen) keeps its own older copy. `credentials` is closed to reads everywhere; `startupConfigs` is closed only to the tool checks, not to the sandbox, because commands such as git read .gitconfig. `readExceptions` lists folders that stay readable inside a closed location.",
   "credentials": {
     "all": [
       ".ssh",
@@ -218,6 +218,16 @@
       "AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine",
       "AppData/Roaming/1Password"
     ]
+  },
+  "readExceptions": {
+    "_doc": "Folders that stay readable inside a `credentials` entry (`within`), relative to home; `*` in `readable` stands for exactly one folder name. Reads only. The tool checks require the path as written and the path it resolves to to both be inside `readable`. WeChat 4.x for Mac saves the files received in chats under xwechat_files/<account folder>/msg/file in its container (confirmed on a signed-in Mac); the rest of the container (message databases, keys, msg/attach, msg/video) stays closed.",
+    "mac": [
+      {
+        "within": "Library/Containers/com.tencent.xinWeChat",
+        "readable": "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/*/msg/file"
+      }
+    ],
+    "win": []
   },
   "startupConfigs": {
     "all": [

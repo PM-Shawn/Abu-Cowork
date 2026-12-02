@@ -75,11 +75,16 @@ describe('pathSafety · credential locations are closed to reads', () => {
     expect((await checkReadPath(`${HOME}/LIBRARY/application support/google/CHROME/Default/Cookies`)).denialKind).toBe('blocked');
   });
 
-  it('keeps the copies made for sharing readable', async () => {
-    for (const name of ['.env.example', '.env.sample', '.env.template']) {
-      const result = await checkReadPath(`${HOME}/Documents/work/${name}`);
-      expect(result.denialKind).toBeUndefined();
-    }
+  it.each([
+    '.env.example', '.env.sample', '.env.template', '.env.dist', '.env.defaults', '.env.schema',
+    '.env.local.example', '.env.d.ts', '.ENV.DIST',
+  ])('keeps %s, a copy made for sharing or a type declaration, readable', async (name) => {
+    const result = await checkReadPath(`${HOME}/Documents/work/${name}`);
+    expect(result.allowed).toBe(true);
+  });
+
+  it.each(['.env', '.env.local', '.env.production', '.env.dev', '.env.ts', '.env.d'])('closes %s', async (name) => {
+    expect((await checkReadPath(`${HOME}/Documents/work/${name}`)).denialKind).toBe('blocked');
   });
 
   it('closes a .pem that holds a private key and leaves a certificate readable', async () => {
@@ -149,6 +154,137 @@ describe('pathSafety · credential locations are closed to reads', () => {
   it('keeps ordinary files readable', async () => {
     expect((await checkReadPath(`${HOME}/Documents/report.docx`)).allowed).toBe(true);
     expect((await checkReadPath(`${HOME}/Documents/keynotes.txt`)).allowed).toBe(true);
+  });
+});
+
+describe('pathSafety · files received in WeChat for Mac', () => {
+  const CONTAINER = `${HOME}/Library/Containers/com.tencent.xinWeChat`;
+  const RECEIVED = `${CONTAINER}/Data/Documents/xwechat_files/wxid_abc123_1f2e/msg/file`;
+
+  beforeEach(() => {
+    vi.mocked(canonicalizeElectronPathForPolicy).mockReset();
+    vi.mocked(canonicalizeElectronPathForPolicy).mockResolvedValue(null);
+    vi.mocked(lstat).mockReset();
+    vi.mocked(lstat).mockResolvedValue({ isSymlink: false } as never);
+    vi.mocked(stat).mockReset();
+    vi.mocked(stat).mockResolvedValue({ size: 0, isDirectory: false } as never);
+    vi.mocked(readFile).mockReset();
+    vi.mocked(readFile).mockResolvedValue(new Uint8Array());
+    authorizeWorkspace(HOME, ['read', 'write']);
+  });
+  afterEach(() => revokeWorkspace(HOME));
+
+  /** Make `from` a link that resolves to `to`; every other path resolves to itself. */
+  const link = (from: string, to: string) => {
+    vi.mocked(canonicalizeElectronPathForPolicy).mockImplementation(async (path) => (path === from ? to : null));
+  };
+
+  it('reads a received file and lists the received-files folder', async () => {
+    expect((await checkReadPath(`${RECEIVED}/2026-11/contract.pdf`)).allowed).toBe(true);
+    expect((await checkReadPath(`${RECEIVED}/report.xlsx`)).allowed).toBe(true);
+    // ~/Library is not listed through the grant of home: the listing asks for the folder itself.
+    expect(await checkListPath(`${RECEIVED}/2026-11`)).toMatchObject({ needsPermission: true, permissionPath: RECEIVED });
+    authorizeWorkspace(RECEIVED, ['read']);
+    try {
+      expect((await checkListPath(RECEIVED)).allowed).toBe(true);
+      expect((await checkListPath(`${RECEIVED}/2026-11`)).allowed).toBe(true);
+    } finally {
+      revokeWorkspace(RECEIVED);
+    }
+  });
+
+  it('asks for the file or for the received-files folder when nothing above it is granted', async () => {
+    revokeWorkspace(HOME);
+    const read = await checkReadPath(`${RECEIVED}/2026-11/contract.pdf`);
+    expect(read).toMatchObject({ allowed: false, needsPermission: true, permissionPath: `${RECEIVED}/2026-11/contract.pdf` });
+    const list = await checkListPath(`${RECEIVED}/2026-11`);
+    expect(list).toMatchObject({ allowed: false, needsPermission: true, permissionPath: RECEIVED, permissionIsFolder: true });
+
+    authorizeWorkspace(RECEIVED, ['read']);
+    try {
+      expect((await checkListPath(`${RECEIVED}/2026-11`)).allowed).toBe(true);
+      expect((await checkReadPath(`${RECEIVED}/2026-11/contract.pdf`)).allowed).toBe(true);
+      // The rest of ~/Library is still not listed, and the grant opens nothing else in the container.
+      expect((await checkListPath(`${HOME}/Library/Preferences`)).allowed).toBe(false);
+      expect((await checkListPath(`${HOME}/Library/Preferences`)).needsPermission).toBeUndefined();
+      expect((await checkReadPath(`${CONTAINER}/Data/Documents/xwechat_files/wxid_abc123_1f2e/msg/attach/a.dat`)).denialKind).toBe('blocked');
+    } finally {
+      revokeWorkspace(RECEIVED);
+    }
+  });
+
+  it.each([
+    `${CONTAINER}/Data/Documents/xwechat_files/wxid_abc123_1f2e/db_storage/message/message_0.db`,
+    `${CONTAINER}/Data/Documents/xwechat_files/wxid_abc123_1f2e/msg/attach/a.dat`,
+    `${CONTAINER}/Data/Documents/xwechat_files/wxid_abc123_1f2e/msg`,
+    `${CONTAINER}/Data/Documents/xwechat_files/wxid_abc123_1f2e/msg/video/2026-11/a.mp4`,
+    `${CONTAINER}/Data/Documents/xwechat_files/wxid_abc123_1f2e/msg/migrate/x`,
+    `${CONTAINER}/Data/Documents/xwechat_files/wxid_abc123_1f2e/config/x`,
+    `${CONTAINER}/Data/Documents/xwechat_files/wxid_abc123_1f2e/cache/x`,
+    `${CONTAINER}/Data/Documents/xwechat_files/Backup/x`,
+    `${CONTAINER}/Data/Documents/xwechat_files`,
+    `${CONTAINER}/Data/Documents/xwechat_files/all_users/config/global_config`,
+    `${CONTAINER}/Data/Documents/xwechat_files/msg/file/x.pdf`,
+    `${CONTAINER}/Data/Documents/xwechat_files/a/b/msg/file/x.pdf`,
+    `${CONTAINER}/Data/Library/Application Support/com.tencent.xinWeChat/key`,
+    `${RECEIVED}/../../db_storage/message/message_0.db`,
+    `${CONTAINER}`,
+    `${HOME}/Library/Group Containers/5A4RE8SF68.com.tencent.xinWeChat/x`,
+  ])('keeps %s closed to reads and listings', async (path) => {
+    expect((await checkReadPath(path)).denialKind).toBe('blocked');
+    expect((await checkListPath(path)).denialKind).toBe('blocked');
+  });
+
+  it('refuses a link among the received files that points elsewhere in the container', async () => {
+    const database = `${CONTAINER}/Data/Documents/xwechat_files/wxid_abc123_1f2e/db_storage/message/message_0.db`;
+    link(`${RECEIVED}/notes.txt`, database);
+    expect((await checkReadPath(`${RECEIVED}/notes.txt`)).denialKind).toBe('blocked');
+    link(`${RECEIVED}/folder`, `${CONTAINER}/Data/Documents/xwechat_files/wxid_abc123_1f2e/db_storage`);
+    expect((await checkListPath(`${RECEIVED}/folder`)).denialKind).toBe('blocked');
+  });
+
+  it('refuses a link among the received files that points at another closed location', async () => {
+    link(`${RECEIVED}/notes.txt`, `${HOME}/.ssh/config`);
+    expect((await checkReadPath(`${RECEIVED}/notes.txt`)).denialKind).toBe('blocked');
+  });
+
+  it('refuses a link that leaves the received files for an ordinary folder', async () => {
+    link(`${RECEIVED}/notes.txt`, `${HOME}/Documents/notes.txt`);
+    expect((await checkReadPath(`${RECEIVED}/notes.txt`)).denialKind).toBe('blocked');
+  });
+
+  it('reads a received file through a link that stays among the received files', async () => {
+    link(`${RECEIVED}/latest.pdf`, `${RECEIVED}/2026-11/contract.pdf`);
+    expect((await checkReadPath(`${RECEIVED}/latest.pdf`)).allowed).toBe(true);
+  });
+
+  it('refuses a link outside the container that points at a received file', async () => {
+    link(`${HOME}/Documents/shortcut.pdf`, `${RECEIVED}/contract.pdf`);
+    expect((await checkReadPath(`${HOME}/Documents/shortcut.pdf`)).denialKind).toBe('blocked');
+  });
+
+  it('still closes a received file that is a secret by its name or its text', async () => {
+    expect((await checkReadPath(`${RECEIVED}/.env`)).denialKind).toBe('blocked');
+    expect((await checkReadPath(`${RECEIVED}/id_rsa`)).denialKind).toBe('blocked');
+    vi.mocked(readFile).mockResolvedValueOnce(new TextEncoder().encode('-----BEGIN PRIVATE KEY-----\nabc\n'));
+    expect((await checkReadPath(`${RECEIVED}/server.pem`)).denialKind).toBe('blocked');
+  });
+
+  it('does not open the received files to writes or deletes', async () => {
+    expect((await checkWritePath(`${RECEIVED}/contract.pdf`)).denialKind).toBe('blocked');
+    expect((await checkWritePath(`${RECEIVED}/contract.pdf`, undefined, { purpose: 'delete' })).denialKind).toBe('blocked');
+  });
+
+  it.each([
+    'Library/Application Support/Code/User/settings.json',
+    'Library/Application Support/Code/User/History/-1a2b3c/Xy9z.env',
+    'Library/Application Support/Cursor/User/settings.json',
+    'Library/Application Support/Windsurf/User/settings.json',
+    'Library/Application Support/VSCodium/User/settings.json',
+    'Library/Application Support/Code - Insiders/User/settings.json',
+  ])('keeps the editor data folder closed: %s', async (relative) => {
+    expect((await checkReadPath(`${HOME}/${relative}`)).denialKind).toBe('blocked');
+    expect((await checkListPath(`${HOME}/${relative}`)).denialKind).toBe('blocked');
   });
 });
 

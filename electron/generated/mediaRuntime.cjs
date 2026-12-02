@@ -51392,7 +51392,8 @@ var zhCN = {
       capabilities: [
         "创建新文件",
         "修改现有文件内容",
-        "创建必要的目录"
+        "创建必要的目录",
+        "在这个文件夹里运行的命令也可以修改文件"
       ],
       warning: "此操作将修改你的文件。阿布会谨慎操作，但请确认路径正确。"
     },
@@ -55959,7 +55960,8 @@ var enUS = {
       capabilities: [
         "Create new files",
         "Modify existing file content",
-        "Create necessary directories"
+        "Create necessary directories",
+        "Commands run in this folder can modify files too"
       ],
       warning: "This action will modify your files. Abu will be careful, but please verify the path is correct."
     },

@@ -29,7 +29,7 @@ const grants = () => {
 };
 const NO_GRANTS = { persisted: {}, session: {} };
 const title = () => screen.queryByRole('heading', { name: t().permission.workspace.title });
-// One of the four durations.
+// One of the two durations.
 const duration = (name: string) => screen.getByRole('radio', { name });
 // The allowing button. With the grant for good chosen, the duration carries nearly the same words.
 const allow = (name: string) => screen.getByRole('button', { name });
@@ -79,28 +79,28 @@ describe('ChatInput: access to the folder picked on the welcome page', () => {
     expect(folderControl('project')).toBeNull();
   });
 
-  it('records a grant for good and takes the folder on Always Allow: the default, one press', async () => {
+  it('records a grant until the app is quit and takes the folder on the allowing button: the default, one press', async () => {
     const user = userEvent.setup();
     await pickFolder(user);
 
-    await user.click(allow(t().permission.allowAlwaysButton));
-    expect(grants().session).toEqual({});
-    expect(grants().persisted).toEqual({
-      [FOLDER]: expect.objectContaining({ path: FOLDER, capabilities: ['read', 'write', 'execute'], duration: 'always', expiresAt: null }),
+    await user.click(allow(t().permission.allowSessionButton));
+    expect(grants().persisted).toEqual({});
+    expect(grants().session).toEqual({
+      [FOLDER]: expect.objectContaining({ path: FOLDER, capabilities: ['read', 'write', 'execute'], duration: 'session', expiresAt: null }),
     });
     expect(title()).toBeNull();
     expect(folderControl('project')).toBeInTheDocument();
   });
 
-  it('records a grant until the app is quit when that is chosen', async () => {
+  it('records a grant for good when that is chosen', async () => {
     const user = userEvent.setup();
     await pickFolder(user);
 
-    await user.click(duration(t().permission.durationSession));
-    await user.click(allow(t().permission.allowSessionButton));
-    expect(grants().persisted).toEqual({});
-    expect(grants().session[FOLDER]).toEqual(expect.objectContaining({
-      capabilities: ['read', 'write', 'execute'], duration: 'session', expiresAt: null,
+    await user.click(duration(t().permission.durationAlways));
+    await user.click(allow(t().permission.allowAlwaysButton));
+    expect(grants().session).toEqual({});
+    expect(grants().persisted[FOLDER]).toEqual(expect.objectContaining({
+      capabilities: ['read', 'write', 'execute'], duration: 'always', expiresAt: null,
     }));
     expect(folderControl('project')).toBeInTheDocument();
   });

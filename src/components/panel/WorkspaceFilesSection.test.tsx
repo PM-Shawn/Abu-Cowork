@@ -112,7 +112,7 @@ describe('WorkspaceFilesSection', () => {
     expect(useWorkspaceStore.getState().currentPath).toBeNull();
 
     await passSettleInterval();
-    await user.click(screen.getByRole('button', { name: 'Always Allow' }));
+    await user.click(screen.getByRole('button', { name: 'Allow Until I Quit' }));
 
     expect(await screen.findByRole('button', { name: 'notes.txt' })).toBeInTheDocument();
     expect(useWorkspaceStore.getState().currentPath).toBe(BETA);
@@ -208,7 +208,7 @@ describe('WorkspaceFilesSection', () => {
       expect(screen.getByRole('button', { name: 'Deny' })).toHaveFocus();
     });
 
-    it('records a grant for good and lists the folder on Always Allow, the default', async () => {
+    it('records a grant until the app is quit and lists the folder on the allowing button, the default', async () => {
       const user = userEvent.setup();
       renderSection();
       await openChangeList(user);
@@ -216,12 +216,12 @@ describe('WorkspaceFilesSection', () => {
       await screen.findByRole('heading', { name: PERMISSION_TITLE });
       await passSettleInterval();
 
-      await user.click(screen.getByRole('button', { name: 'Always Allow' }));
+      await user.click(screen.getByRole('button', { name: 'Allow Until I Quit' }));
 
-      expect(grants().persisted[GAMMA]).toEqual(expect.objectContaining({
-        path: GAMMA, capabilities: ['read', 'write', 'execute'], duration: 'always', expiresAt: null,
+      expect(grants().session[GAMMA]).toEqual(expect.objectContaining({
+        path: GAMMA, capabilities: ['read', 'write', 'execute'], duration: 'session', expiresAt: null,
       }));
-      expect(Object.keys(grants().session)).toEqual([BETA]);
+      expect(grants().persisted).toEqual({});
       expect(useWorkspaceStore.getState().currentPath).toBe(GAMMA);
       expect(await screen.findByRole('button', { name: 'gamma.md' })).toBeInTheDocument();
     });
@@ -260,10 +260,11 @@ describe('WorkspaceFilesSection', () => {
       expect(useWorkspaceStore.getState().currentPath).toBe(ALPHA);
 
       await passSettleInterval();
-      await user.click(screen.getByRole('radio', { name: 'Until I quit' }));
-      await user.click(screen.getByRole('button', { name: 'Allow Until I Quit' }));
+      await user.click(screen.getByRole('radio', { name: 'Always allow' }));
+      await user.click(screen.getByRole('button', { name: 'Always Allow' }));
       expect(useWorkspaceStore.getState().currentPath).toBe(GAMMA);
-      expect(Object.keys(grants().session)).toEqual([BETA, GAMMA]);
+      expect(Object.keys(grants().session)).toEqual([BETA]);
+      expect(Object.keys(grants().persisted)).toEqual([GAMMA]);
     });
   });
 });

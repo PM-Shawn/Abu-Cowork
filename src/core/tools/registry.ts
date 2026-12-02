@@ -309,17 +309,13 @@ function disabledMcpToolReason(name: string): string | undefined {
  * call; no match (or no store) just means the approval names no target.
  */
 function storedAutomationName(name: string, input: Record<string, unknown>): string | undefined {
-  try {
-    if (name === TOOL_NAMES.MANAGE_SCHEDULED_TASK && typeof input.task_id === 'string') {
-      const tasks = useScheduleStore.getState().tasks;
-      return Object.hasOwn(tasks, input.task_id) ? tasks[input.task_id].name : undefined;
-    }
-    if (name === TOOL_NAMES.MANAGE_TRIGGER && typeof input.trigger_id === 'string') {
-      const triggers = useTriggerStore.getState().triggers;
-      return Object.hasOwn(triggers, input.trigger_id) ? triggers[input.trigger_id].name : undefined;
-    }
-  } catch {
-    // A store that cannot be read must not stop the approval from being asked.
+  if (name === TOOL_NAMES.MANAGE_SCHEDULED_TASK && typeof input.task_id === 'string') {
+    const tasks = useScheduleStore.getState().tasks;
+    return Object.hasOwn(tasks, input.task_id) ? tasks[input.task_id].name : undefined;
+  }
+  if (name === TOOL_NAMES.MANAGE_TRIGGER && typeof input.trigger_id === 'string') {
+    const triggers = useTriggerStore.getState().triggers;
+    return Object.hasOwn(triggers, input.trigger_id) ? triggers[input.trigger_id].name : undefined;
   }
   return undefined;
 }

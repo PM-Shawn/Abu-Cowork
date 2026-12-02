@@ -162,12 +162,14 @@ describe('redactSensitiveMediaText', () => {
     });
 
     // Drive paths, UNC shares and file:// URLs are redacted as on upstream/dev,
-    // right after Chinese text as well.
+    // right after other text as well.
     it.each([
       ['已保存到C:\\tmp\\a.png', '已保存到[REDACTED:path]'],
       ['已保存到\\\\server\\share\\a.png', '已保存到[REDACTED:path]'],
       ['见file:///tmp/a.png', '见file://[REDACTED:path]'],
-    ])('redacts a drive, UNC or file path right after Chinese text: %s', (text, expected) => {
+      ['9file:///Users/alice/x.txt', '9file://[REDACTED:path]'],
+      ['x.file:///Users/alice/x.txt', 'x.file://[REDACTED:path]'],
+    ])('redacts a drive, UNC or file path right after other text: %s', (text, expected) => {
       expect(redactSensitiveMediaText(text)).toBe(expected);
     });
 
@@ -199,6 +201,7 @@ describe('redactSensitiveMediaText', () => {
 
     it.each([
       ['a UNC share', '\\\\fileserver\\share'],
+      ['a UNC share written with a slash after the host', '\\\\fileserver/share/a.png'],
       ['a non-ASCII path of two segments', '/客户资料/合同.pdf'],
       ['a non-ASCII volume', '/Volumes/客户资料'],
     ])('still redacts %s whole', (_label, text) => {

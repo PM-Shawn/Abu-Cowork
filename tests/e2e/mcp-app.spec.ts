@@ -136,12 +136,8 @@ async function startOpenAiMock(replyPlans: readonly MockReplyPlan[]): Promise<Op
       return;
     }
 
-    try {
-      // The title call that follows a first reply is not a scripted turn (src/core/session/titleGen.ts).
-      if (answerTitleRequest(JSON.parse(rawBody), res)) return;
-    } catch {
-      // Not JSON: handled as a scripted turn, like before.
-    }
+    // The title call that follows a first reply is not a scripted turn (src/core/session/titleGen.ts).
+    if (answerTitleRequest(JSON.parse(rawBody), res)) return;
     const replyPlan = replyPlans[served];
     served += 1;
     if (!replyPlan) {

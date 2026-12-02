@@ -6,11 +6,13 @@
  * that, so the call can never compete with the reply for a one-request-at-a-time
  * server or key), one short side call asks the conversation's own model for a
  * real title and swaps it in, provided nobody has renamed the conversation
- * meanwhile. On any failure the slice stays, silently, and the next end of a run asks
- * again, up to MAX_TITLE_ATTEMPTS calls in all.
+ * meanwhile. When the provider fails, the call times out or the next run aborts it,
+ * the slice stays and the next end of a run asks again, up to MAX_TITLE_ATTEMPTS
+ * calls in all. Any other error is a bug and is thrown.
  */
 import type { Message } from '@/types';
-import { llmCall } from '@/core/llm/llmCall';
+import { llmCall, llmCallModelIssue } from '@/core/llm/llmCall';
+import { LLMError } from '@/core/llm/adapter';
 import { useChatStore } from '@/stores/chatStore';
 import { getLocale } from '@/i18n';
 import { getBaseName } from '@/utils/pathUtils';
@@ -161,71 +163,80 @@ export type TitleOutcome = 'done' | 'retry';
  * The call goes through `llmCall`, which sends the app's own short-call options
  * (`internalCallOptions`): a model that thinks by default is asked not to, or is
  * given room for it, so the 60-token budget is spent on the title.
- * A call that brings no title back (failed, timed out, empty, not a title) does not
- * settle the conversation: the caller is told to ask again at the next run's end, at
- * most MAX_TITLE_ATTEMPTS calls in all.
- * Resolves when done; never throws.
+ * A call that brings no title back (the provider failed, it timed out or was aborted,
+ * the answer is empty or not a title) does not settle the conversation: the caller is
+ * told to ask again at the next run's end, at most MAX_TITLE_ATTEMPTS calls in all.
+ * A conversation whose model cannot be called at all is not asked and is tried again later.
+ * Rejects with any error that is neither a provider error (`LLMError`) nor this call's
+ * own abort.
  */
 export async function requestConversationTitle(convId: string, message: Message, autoTitle: string): Promise<TitleOutcome> {
-  try {
-    const store = useChatStore.getState();
-    const conv = store.conversations[convId];
-    if (!conv || settled.has(convId) || inflight.has(convId) || excludedKind(conv)) return 'done';
-    if (message.role !== 'user' || message.isSystem) return 'done';
+  const store = useChatStore.getState();
+  const conv = store.conversations[convId];
+  if (!conv || settled.has(convId) || inflight.has(convId) || excludedKind(conv)) return 'done';
+  if (message.role !== 'user' || message.isSystem) return 'done';
 
-    const ctx = titleContextOf(message);
-    if (!ctx.text && ctx.attachments.length === 0) return 'done';
+  const ctx = titleContextOf(message);
+  if (!ctx.text && ctx.attachments.length === 0) return 'done';
 
-    // Renamed (by the user) since the first message: nothing left to replace, so no call.
-    if (conv.title !== autoTitle) return 'done';
+  // Renamed (by the user) since the first message: nothing left to replace, so no call.
+  if (conv.title !== autoTitle) return 'done';
 
-    const locale = getLocale();
-    const attempt = (attempts.get(convId) ?? 0) + 1;
-    attempts.set(convId, attempt);
-    const controller = new AbortController();
-    inflight.set(convId, controller);
-    let timedOut = false;
-    const noTitle = (): TitleOutcome => {
-      if (controller.signal.aborted && !timedOut) {
-        // The next run sent the call out of its way: that says nothing about the model.
-        attempts.set(convId, attempt - 1);
-        return 'retry';
-      }
-      if (attempt < MAX_TITLE_ATTEMPTS) return 'retry';
-      settled.add(convId);
-      return 'done';
-    };
+  // The conversation's model cannot be called right now (provider removed or turned off, model
+  // no longer listed), so llmCall would refuse. Nothing is sent and no attempt is spent; the
+  // next run's end asks again, by when the user may have picked a model that works.
+  if (llmCallModelIssue(convId)) return 'retry';
 
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<null>((resolve) => {
-      timer = setTimeout(() => { timedOut = true; controller.abort(); resolve(null); }, TITLE_TIMEOUT_MS);
-    });
-    try {
-      const call = llmCall({
-        system: SYSTEM_PROMPT(locale),
-        messages: [{ role: 'user', content: userPrompt(ctx, replyStartOf(conv.messages, message)) }],
-        maxTokens: 60,
-        signal: controller.signal,
-        conversationId: convId,
-      }).then((r) => r.text, () => null);
-      const raw = await Promise.race([call, timeout]);
-      if (raw == null) return noTitle();
-      const title = cleanTitle(raw, locale);
-      if (!title) return noTitle();
-
-      settled.add(convId);
-      // Still the same conversation, and still the title we started from.
-      const now = useChatStore.getState();
-      const live = now.conversations[convId] ?? now.conversationIndex[convId];
-      if (!live || live.title !== autoTitle || title === autoTitle) return 'done';
-      now.renameConversation(convId, title);
-      return 'done';
-    } finally {
-      clearTimeout(timer);
-      if (inflight.get(convId) === controller) inflight.delete(convId);
+  const locale = getLocale();
+  const attempt = (attempts.get(convId) ?? 0) + 1;
+  attempts.set(convId, attempt);
+  const controller = new AbortController();
+  inflight.set(convId, controller);
+  let timedOut = false;
+  const noTitle = (): TitleOutcome => {
+    if (controller.signal.aborted && !timedOut) {
+      // The next run sent the call out of its way: that says nothing about the model.
+      attempts.set(convId, attempt - 1);
+      return 'retry';
     }
-  } catch {
-    // The slice stays.
+    if (attempt < MAX_TITLE_ATTEMPTS) return 'retry';
+    settled.add(convId);
     return 'done';
+  };
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => { timedOut = true; controller.abort(); resolve(null); }, TITLE_TIMEOUT_MS);
+  });
+  try {
+    const call = llmCall({
+      system: SYSTEM_PROMPT(locale),
+      messages: [{ role: 'user', content: userPrompt(ctx, replyStartOf(conv.messages, message)) }],
+      maxTokens: 60,
+      signal: controller.signal,
+      conversationId: convId,
+    }).then((r) => r.text, (err: unknown) => {
+      // Two expected ways for the call to fail: the provider did (every adapter reports that as
+      // an LLMError), or this call was aborted by the timeout or the next run. The fetch layers
+      // report an abort in different shapes, so the signal is what says it.
+      if (err instanceof LLMError || controller.signal.aborted) return null;
+      throw err;
+    });
+    const raw = await Promise.race([call, timeout]);
+    // An adapter that stops on the abort resolves with whatever had streamed in: not a title.
+    if (raw == null || controller.signal.aborted) return noTitle();
+    const title = cleanTitle(raw, locale);
+    if (!title) return noTitle();
+
+    settled.add(convId);
+    // Still the same conversation, and still the title we started from.
+    const now = useChatStore.getState();
+    const live = now.conversations[convId] ?? now.conversationIndex[convId];
+    if (!live || live.title !== autoTitle || title === autoTitle) return 'done';
+    now.renameConversation(convId, title);
+    return 'done';
+  } finally {
+    clearTimeout(timer);
+    if (inflight.get(convId) === controller) inflight.delete(convId);
   }
 }

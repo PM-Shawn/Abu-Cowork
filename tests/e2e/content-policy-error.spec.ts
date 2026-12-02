@@ -44,12 +44,8 @@ async function startContentPolicyMock(): Promise<ContentPolicyMock> {
       res.end(JSON.stringify({ error: 'unexpected E2E route' }));
       return;
     }
-    try {
-      // The title call is not the failing request under test (src/core/session/titleGen.ts).
-      if (answerTitleRequest(JSON.parse(raw), res)) return;
-    } catch {
-      // Not JSON: answered with the error, like before.
-    }
+    // The title call is not the failing request under test (src/core/session/titleGen.ts).
+    if (answerTitleRequest(JSON.parse(raw), res)) return;
     requests += 1;
     res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({

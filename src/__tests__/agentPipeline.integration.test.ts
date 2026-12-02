@@ -1715,6 +1715,23 @@ describe('Agent Pipeline Integration', () => {
       expect(useChatStore.getState().conversations[convId].messages.some((m) => m.steered)).toBe(false);
     });
 
+    // In the sidecar the take is a request to the shell (userInputQueueRun.ts). A request that
+    // fails or an answer of the wrong shape is thrown there; the loop must not turn it into
+    // "nothing was typed" and carry on. The shell puts the entries back when the run settles
+    // (agentLoopRunner.test.ts, 'entries taken by the run but never delivered').
+    it('a take that fails ends the run with that error: no further model request, no steered message', async () => {
+      const { takeSteeringInputs } = await import('../core/agent/userInputQueue');
+      toolStepThenAnswer();
+      const convId = useChatStore.getState().createConversation();
+      const failure = new Error('Shell request "input.takeSteering" timed out');
+      vi.mocked(takeSteeringInputs).mockRejectedValueOnce(failure);
+
+      await expect(runAgentLoop(convId, '做一张图表')).rejects.toBe(failure);
+
+      expect(mockClaudeChat).toHaveBeenCalledTimes(1);
+      expect(useChatStore.getState().conversations[convId].messages.some((m) => m.steered)).toBe(false);
+    });
+
     it('Stop during the take gives the messages back instead of showing them', async () => {
       const { takeSteeringInputs, restoreSteeringInputs, pauseUserInputQueue, endSteeringRun } = await import('../core/agent/userInputQueue');
       toolStepThenAnswer();

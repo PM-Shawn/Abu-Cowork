@@ -35,12 +35,9 @@ async function startMock() {
     // The request body is read to its end before the reply is written.
     let raw = '';
     for await (const part of req) raw += String(part);
-    try {
-      // The title call that follows a first reply is not the scripted reply (src/core/session/titleGen.ts).
-      if (answerTitleRequest(JSON.parse(raw), res)) return;
-    } catch {
-      // Not JSON: answered with the reply, like before.
-    }
+    // The title call that follows a first reply is not the scripted reply (src/core/session/titleGen.ts).
+    // This mock answers every route; a request without a body is not a model call.
+    if (raw && answerTitleRequest(JSON.parse(raw), res)) return;
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.write(chunk({ role: 'assistant', content: REPLY }, null));
     res.write(chunk({}, 'stop'));

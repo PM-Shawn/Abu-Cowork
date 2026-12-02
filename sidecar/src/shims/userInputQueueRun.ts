@@ -40,10 +40,13 @@
  * `agentLoopRunner.ts`'s `handleTakeSteering`). The shell removes the entries
  * and answers with them in one synchronous step, so a chip's × or its "send
  * after the task" and the take can never both win, and nothing is forwarded
- * ahead of time that could later go stale in this process. A failed or
- * malformed answer takes nothing. `restoreSteeringInputs` is a no-op here:
- * the shell remembers what it handed out and, when it finalizes the run,
- * puts back every entry whose message never reached it.
+ * ahead of time that could later go stale in this process. A request that
+ * fails (the channel to the shell is broken) or an answer of the wrong shape
+ * (a protocol error) is thrown and ends the run with that error; nothing is
+ * lost by it, because the shell remembers what it handed out and, when it
+ * finalizes the run, puts back every entry whose message never reached it
+ * (`closeRunSteering`). For the same reason `restoreSteeringInputs` is a
+ * no-op here.
  *
  * Which run a typed message is bound to is decided in the shell as well: it
  * opens a run the user is watching for steering when it registers the run.
@@ -96,8 +99,18 @@ import {
 } from '@/core/agent/userInputQueue';
 import { sendNotification, sendRequest } from '../rpcClient';
 import { agentRunContext } from '../agentRunContext';
+import type { ShimThrowKind } from './shimThrowKind';
 
 export type { QueuedInput };
+
+/**
+ * This file is a complete implementation; both throws are in `takeSteeringInputs`.
+ * It refuses an answer from the shell that is not a list of well-formed entries
+ * (a protocol error; the agent loop's step fails and the run ends with it), and
+ * it refuses to run outside an agent run, which a correctly wired sidecar never
+ * does. A failed request rejects with the transport's own error.
+ */
+export const SHIM_THROW_KIND: ShimThrowKind = 'input-check';
 
 // Straight pass-throughs — real behavior, unchanged. `agentLoop.ts` reads/
 // writes the SAME underlying (sidecar-local) Map via these; only
@@ -163,23 +176,22 @@ function isTakenItem(value: unknown): value is { id: string; text: string; times
 }
 
 /**
- * The step-boundary take, answered by the shell (see the module doc). Never
- * rejects: outside a run, on a transport failure or on a malformed answer it
- * takes nothing, and whatever the shell did hand out comes back as a chip when
- * the shell finalizes the run.
+ * The step-boundary take, answered by the shell (see the module doc). The loop
+ * only takes inside a run, so a missing run context is a bug and throws. A
+ * failed request rejects with the transport's error, and an answer that is not
+ * `{ items: [{ id, text, timestamp }] }` throws as a protocol error: in both
+ * cases the run ends with the error, and the shell puts back what it had
+ * handed out when it finalizes the run.
  */
 export async function takeSteeringInputs(_conversationId: string, _runId: string): Promise<QueuedInput[]> {
   const runId = agentRunContext.getStore()?.runId;
-  if (!runId) return [];
-  let reply: unknown;
-  try {
-    reply = await sendRequest('input.takeSteering', { runId });
-  } catch {
-    return [];
-  }
+  if (!runId) throw new Error('takeSteeringInputs was called outside an agent run');
+  const reply = await sendRequest('input.takeSteering', { runId });
   const items = (reply as { items?: unknown } | null)?.items;
-  if (!Array.isArray(items)) return [];
-  return items.filter(isTakenItem).map((item) => ({
+  if (!Array.isArray(items) || !items.every(isTakenItem)) {
+    throw new Error('Malformed input.takeSteering reply from the shell: expected { items: [{ id, text, timestamp }] }');
+  }
+  return items.map((item) => ({
     id: item.id,
     text: item.text,
     timestamp: item.timestamp,

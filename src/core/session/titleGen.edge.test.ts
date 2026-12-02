@@ -8,7 +8,7 @@ import { resetTitleGenForTests } from './titleGen';
 import type { Message } from '@/types';
 
 const llmCallMock = vi.fn();
-vi.mock('../llm/llmCall', () => ({ llmCall: (...a: unknown[]) => llmCallMock(...a) }));
+vi.mock('../llm/llmCall', () => ({ llmCall: (...a: unknown[]) => llmCallMock(...a), llmCallModelIssue: () => null }));
 
 const { updateIndexEntryMock } = vi.hoisted(() => ({ updateIndexEntryMock: vi.fn(async () => undefined) }));
 vi.mock('./conversationStorage', async () => {

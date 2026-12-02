@@ -62,7 +62,10 @@ const SWITCH_FORMATS: ReadonlySet<ThinkingFormat> = new Set<ThinkingFormat>([
 
 /** The Claude control for an id, or null when the id is not a Claude model that thinks. */
 function claudeControl(bareId: string, protocol: ThinkingProtocol): ThinkingControl | null {
-  const id = bareId.replace(/\./g, '-');
+  // A dated snapshot id (`claude-opus-5-20261001`, Bedrock's `...-20261001-v1:0`) is the same
+  // model as its alias. The date stamp starts with "-digit" exactly like the minor version the
+  // rules below tell apart (Opus 5 / Opus 5.5), so it is dropped before any rule reads the id.
+  const id = bareId.replace(/\./g, '-').replace(/-\d{8}(?!\d)/, '');
   const adaptive = (off: AnthropicOffSwitch): ThinkingControl => ({ kind: 'anthropic-adaptive', off });
   if (/claude-(fable|mythos)-5(?!-preview)/.test(id)) return adaptive(null);
   if (/claude-opus-5-5/.test(id)) return adaptive(null);

@@ -36,6 +36,11 @@ describe('internalCallOptions', () => {
       expect(options(claude('claude-sonnet-5'), 'claude-sonnet-5')).toEqual({ maxTokens: 300, enableThinking: false });
       expect(options(claude('claude-haiku-5-5'), 'claude-haiku-5-5')).toEqual({ maxTokens: 300, enableThinking: false });
     });
+    // The dated snapshot id is the same model: a date stamp that sent it to the budget class
+    // would leave the default-on thinking running under the answer's 60 tokens.
+    it.each(['claude-opus-5-20261001', 'claude-sonnet-5-20261001', 'claude-haiku-5-5-20261001'])('%s, a dated id', (modelId) => {
+      expect(options(claude(modelId), modelId, 60)).toEqual({ maxTokens: 60, enableThinking: false });
+    });
     it('a Claude model that thinks only when asked', () => {
       expect(options(claude('claude-opus-4-5'), 'claude-opus-4-5')).toEqual({ maxTokens: 300, enableThinking: false });
       expect(options(claude('claude-opus-4-8'), 'claude-opus-4-8')).toEqual({ maxTokens: 300, enableThinking: false });
@@ -47,7 +52,9 @@ describe('internalCallOptions', () => {
   });
 
   describe('models that always think: room for the reasoning on top of the answer', () => {
-    it.each(['claude-fable-5', 'claude-opus-5-5'])('%s cannot be turned off', (modelId) => {
+    it.each([
+      'claude-fable-5', 'claude-opus-5-5', 'claude-fable-5-20261001', 'claude-opus-5-5-20261001',
+    ])('%s cannot be turned off', (modelId) => {
       expect(options(claude(modelId), modelId, 60)).toEqual({ maxTokens: 60 + INTERNAL_REASONING_HEADROOM });
     });
     it('an OpenAI model without a none level, at the lowest effort', () => {

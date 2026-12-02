@@ -233,15 +233,24 @@ describe('the renderer cannot start: what the user\'s folders look like in the a
     'word/media/a.png': png(10, 10),
   });
 
+  // The command host answers a program that cannot start, or that fails on import, with an exit code and stderr.
   it.each([
-    ['a missing library with a path', new Error("ModuleNotFoundError: No module named 'PIL' (sys.path: /home/lisi/.local/lib/python3.12)")],
-  ])('%s', async (_label, error) => {
+    ['a missing library with a path', { code: 1, stdout: '', stderr: "Traceback (most recent call last):\n  File \"<string>\", line 1\nModuleNotFoundError: No module named 'PIL' (sys.path: /home/lisi/.local/lib/python3.12)" }, 'the bundled Python could not run: the Python library "PIL" is missing'],
+    ['a missing interpreter with a path', { code: -1, stdout: '', stderr: 'spawn /Users/zhang san/.abu/python3 ENOENT' }, 'the bundled Python could not run: Python was not found'],
+  ])('%s', async (_label, output, reason) => {
     vi.mocked(invoke).mockReset();
     vi.mocked(fsReadFile).mockResolvedValueOnce(bytes);
-    vi.mocked(invoke).mockRejectedValueOnce(error);
+    vi.mocked(invoke).mockResolvedValueOnce(output);
     const outcome = await readOffice('/Users/zhang san/报告.docx', params(), {});
     const text = outcome.kind === 'done' ? textOf(outcome.result) : '';
-    expect(text).toContain('could not be attached');
+    expect(text).toContain(`The pictures could not be attached (${reason}).`);
     for (const secret of ['zhang', 'san', '张', 'lisi']) expect(text, secret).not.toContain(secret);
+  });
+
+  it('a failure of the host itself is the read\'s error, not a missing renderer', async () => {
+    vi.mocked(invoke).mockReset();
+    vi.mocked(fsReadFile).mockResolvedValueOnce(bytes);
+    vi.mocked(invoke).mockRejectedValueOnce(new Error('native.invoke: "run_argv_command" is not allowlisted'));
+    await expect(readOffice('/d/报告.docx', params(), {})).rejects.toThrow('native.invoke: "run_argv_command" is not allowlisted');
   });
 });

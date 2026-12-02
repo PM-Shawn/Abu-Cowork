@@ -74,12 +74,16 @@ describe('withDocumentReading dispatch', () => {
     expect(access.runProcessor).not.toHaveBeenCalled();
   });
 
-  it('falls back to read_file\'s own text extraction, saying so, when Python cannot run', async () => {
-    upstream.mockResolvedValueOnce('plumber text');
-    const access = files({ code: 127, stdout: '', stderr: 'python3: command not found' });
+  it.each([
+    ['Python is not there', { code: 127, stdout: '', stderr: 'python3: command not found' }, 'Python was not found'],
+    ['a library is not there', { code: 1, stdout: '', stderr: "ModuleNotFoundError: No module named 'pypdfium2'" }, 'the Python library "pypdfium2" is missing'],
+    ['the reader crashed', { code: 1, stdout: '', stderr: 'Segmentation fault' }, 'Segmentation fault'],
+  ])('reports a reader that could not run as the read\'s error and reads the PDF no other way: %s', async (_label, output, detail) => {
+    upstream.mockClear();
+    const access = files(output);
     const result = await tool.execute({ path: '/d/a.pdf' }, { files: access });
-    expect(result).toMatch(/^\[Text only: the document reader \(the bundled Python\) could not run \(Python was not found\)/);
-    expect(String(result).endsWith('plumber text')).toBe(true);
+    expect(result).toBe(`Error reading file: The document reader (the bundled Python) did not run to its end: ${detail}`);
+    expect(upstream).not.toHaveBeenCalled();
   });
 
   it('records the read and the outcome of a PDF it read', async () => {
@@ -126,13 +130,21 @@ describe('withDocumentReading dispatch', () => {
       .toBe('Error: The picture could not be opened (EOFError).');
   });
 
-  it('falls back to the whole picture, saying so, when Python cannot run', async () => {
-    upstream.mockResolvedValueOnce([{ type: 'text', text: 'Image: /d/scan.png' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'X' } }]);
+  it('reports a viewer that could not run as the read\'s error, and does not show the whole picture in place of the view', async () => {
+    upstream.mockClear();
     const access = files({ code: 127, stdout: '', stderr: 'python3: command not found' });
     const result = await tool.execute({ path: '/d/scan.png', rotate: 90 }, { files: access });
-    expect(Array.isArray(result) && result[0]).toEqual({
-      type: 'text', text: '[The picture viewer (the bundled Python) could not run (Python was not found), so region and rotate were not applied: this is the whole picture.]',
-    });
+    expect(result).toBe('Error reading file: The document reader (the bundled Python) did not run to its end: Python was not found');
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it('advises a smaller region only when a limit stopped the viewer', async () => {
+    const slow = files({ code: -1, stdout: '', stderr: '\n[Command timed out after 30s and was killed]' });
+    expect(await tool.execute({ path: '/d/scan.png', region: { x0: 0, y0: 0, x1: 1, y1: 1 } }, { files: slow }))
+      .toBe('Error: The picture viewer was stopped before it finished (it ran for more than 30 seconds). Try a smaller region.');
+    const crashed = files({ code: 1, stdout: '', stderr: 'Segmentation fault' });
+    expect(await tool.execute({ path: '/d/scan.png', region: { x0: 0, y0: 0, x1: 1, y1: 1 } }, { files: crashed }))
+      .toBe('Error reading file: The document reader (the bundled Python) did not run to its end: Segmentation fault');
   });
 });
 

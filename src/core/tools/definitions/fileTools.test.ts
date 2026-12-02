@@ -150,32 +150,18 @@ describe('readFileTool — PDF shell injection regression', () => {
     expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'run_argv_command')).toHaveLength(1);
   });
 
-  it('falls back to pdftotext, then pdfplumber, only when Python cannot run — still argv, still verbatim', async () => {
-    vi.mocked(invoke)
-      .mockResolvedValueOnce(PYTHON_MISSING)
-      .mockResolvedValueOnce({ code: 1, stdout: '', stderr: 'pdftotext not installed' })
-      .mockResolvedValueOnce({ code: 0, stdout: 'plumber text', stderr: '' });
+  it('reports a reader that cannot run as the error of the read and starts no other program for the PDF', async () => {
+    vi.mocked(invoke).mockResolvedValue(PYTHON_MISSING);
 
     const result = String(await readFileTool.execute({ path: EVIL_PDF_DOLLAR }));
 
-    // The fallback says what was not examined.
-    expect(result).toMatch(/^\[Text only: the document reader \(the bundled Python\) could not run/);
-    expect(result.endsWith('plumber text')).toBe(true);
-    expect(invoke).toHaveBeenCalledTimes(3);
-
-    const [cmd1, payload1] = nthCall(1);
-    expect(cmd1).toBe('run_argv_command');
-    expect(payload1.program).toBe('pdftotext');
-    expect(payload1.args).toEqual([EVIL_PDF_DOLLAR, '-']);
-
-    const [cmd2, payload2] = nthCall(2);
-    expect(cmd2).toBe('run_argv_command');
-    expect(payload2.program).toBe('python3');
-    expect(payload2.args[0]).toBe('-c');
-    expect(payload2.args[1]).not.toContain(EVIL_PDF_DOLLAR);
-    expect(payload2.args[1]).not.toContain('$(');
-    expect(payload2.args[1]).toContain('sys.argv[1]');
-    expect(payload2.args[2]).toBe(EVIL_PDF_DOLLAR);
+    expect(result).toBe('Error reading file: The document reader (the bundled Python) did not run to its end: Python was not found');
+    // One command, the reader: no pdftotext, no second Python program.
+    expect(invoke).toHaveBeenCalledTimes(1);
+    const [cmd, payload] = nthCall(0);
+    expect(cmd).toBe('run_argv_command');
+    expect(payload.args[2]).toBe('pdf-read');
+    expect(payload.args[4]).toBe(EVIL_PDF_DOLLAR);
   });
 
   it('never dispatches run_shell_command when reading a PDF', async () => {
@@ -188,37 +174,18 @@ describe('readFileTool — PDF shell injection regression', () => {
     expect(shellCalls).toHaveLength(0);
   });
 
-  it('PDFPLUMBER_SCRIPT does not contain any shell metacharacter interpolation', async () => {
-    // Observe the script by triggering the last fallback
-    vi.mocked(invoke)
-      .mockResolvedValueOnce(PYTHON_MISSING)
-      .mockResolvedValueOnce({ code: 1, stdout: '', stderr: '' })
-      .mockResolvedValueOnce({ code: 0, stdout: 'ok', stderr: '' });
+  it('says to read fewer pages only when a limit stopped the reader; a crash is the error it is', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({ code: -1, stdout: '', stderr: '\n[Command timed out after 30s and was killed]' });
+    const slow = String(await readFileTool.execute({ path: '/tmp/a.pdf' }));
+    expect(slow).toBe('Error: The PDF reader was stopped before it finished (it ran for more than 30 seconds). Read fewer pages at a time, e.g. pages="1-10".');
 
-    await readFileTool.execute({ path: '/tmp/benign.pdf' });
-
-    const [, payload] = nthCall(2);
-    const script = payload.args[1];
-    expect(script).not.toContain('${');
-    expect(script).not.toContain('$(');
-    expect(script).not.toMatch(/`[^`]*`/);
-    expect(script).toContain('sys.argv[1]');
-  });
-
-  it('gives the install hint only when Python could not run', async () => {
-    vi.mocked(invoke).mockResolvedValue({ code: 127, stdout: '', stderr: 'python3: command not found' });
-    const missing = String(await readFileTool.execute({ path: '/tmp/a.pdf' }));
-    expect(missing).toMatch(/Install|install/);
-
-    vi.mocked(invoke).mockReset()
-      .mockResolvedValueOnce({ code: 1, stdout: '', stderr: 'Segmentation fault' })
-      .mockResolvedValue({ code: 1, stdout: '', stderr: '' });
+    vi.mocked(invoke).mockResolvedValueOnce({ code: 1, stdout: '', stderr: 'Segmentation fault' });
     const crashed = String(await readFileTool.execute({ path: '/tmp/a.pdf' }));
-    expect(crashed).toMatch(/^Error: The PDF reader stopped before finishing \(Segmentation fault\)/);
-    expect(crashed).not.toMatch(/install/i);
+    expect(crashed).toBe('Error reading file: The document reader (the bundled Python) did not run to its end: Segmentation fault');
+    expect(crashed).not.toMatch(/fewer pages/);
   });
 
-  it('reports a password-protected PDF as such, without a fallback', async () => {
+  it('reports a password-protected PDF as such', async () => {
     vi.mocked(invoke).mockResolvedValueOnce(probeOutput({ ok: false, error: 'RuntimeError', message: 'password-protected' }));
     const result = String(await readFileTool.execute({ path: '/tmp/locked.pdf' }));
     expect(result).toMatch(/^Error: This PDF is password-protected/);

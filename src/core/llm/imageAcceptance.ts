@@ -33,7 +33,7 @@
  * LLM-facing text → English.
  */
 
-import { isDecodableBase64, isInvalidBase64Error } from '../../utils/base64';
+import { base64Start, isDecodableBase64 } from '../../utils/base64';
 import { base64ImageHeaderSize } from '../../utils/imageHeaderSize';
 import { sniffImageMediaType, SUPPORTED_IMAGE_TYPES } from '../../utils/imageUtils';
 
@@ -54,17 +54,12 @@ const SNIFF_CHARS = 24;
 const NOT_BASE64 = 'data that is not valid Base64';
 
 /**
- * The first bytes of a picture's data, or null when they cannot be decoded. The whole data is
- * checked before this (`isDecodableBase64`); a cut through data written with line breaks can
- * still leave a start that does not decode by itself.
+ * The first bytes of a picture's data. The whole data is checked before this
+ * (`isDecodableBase64`), and `base64Start` gives a start that decodes by itself wherever the
+ * data's line breaks fall, so nothing here can fail for data that passed the check.
  */
-function head(data: string): Uint8Array | null {
-  try {
-    return Uint8Array.from(atob(data.slice(0, SNIFF_CHARS)), (c) => c.charCodeAt(0));
-  } catch (err) {
-    if (!isInvalidBase64Error(err)) throw err;
-    return null;
-  }
+function head(data: string): Uint8Array {
+  return Uint8Array.from(atob(base64Start(data, SNIFF_CHARS)), (c) => c.charCodeAt(0));
 }
 
 function startsWith(bytes: Uint8Array, signature: readonly number[], offset = 0): boolean {
@@ -154,8 +149,8 @@ export function judgeImage(declaredMediaType: string, data: string, maxDimension
   // Not Base64 from its first character to its last: no provider decodes it, so it would fail every
   // later request of the conversation. The whole text is checked, not only the header that is read
   // below: a picture header followed by a broken tail is refused by the provider just the same.
-  const bytes = isDecodableBase64(data) ? head(data) : null;
-  if (bytes === null) return { kind: 'leave-out', note: notPictureNote(NOT_BASE64), notPicture: NOT_BASE64 };
+  if (!isDecodableBase64(data)) return { kind: 'leave-out', note: notPictureNote(NOT_BASE64), notPicture: NOT_BASE64 };
+  const bytes = head(data);
   const sniffed = sniff(bytes);
   if (sniffed !== null && !SENDABLE.has(sniffed)) {
     return { kind: 'leave-out', note: formatNote(sniffed), format: formatName(sniffed) };

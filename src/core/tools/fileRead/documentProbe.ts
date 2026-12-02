@@ -121,7 +121,9 @@ def turn(im, rot):
 
 
 # raster formats only: Pillow also opens EPS/PS (Ghostscript) and other vector or odd formats from untrusted documents
-RASTER = ['PNG', 'JPEG', 'GIF', 'BMP', 'TIFF', 'WEBP', 'ICO', 'MPO']
+# (a multi-picture MPO photo is opened by the JPEG opener; Pillow registers no opener named MPO,
+# and naming one here made every file that is no picture end in KeyError instead of Pillow's own answer)
+RASTER = ['PNG', 'JPEG', 'GIF', 'BMP', 'TIFF', 'WEBP', 'ICO']
 
 
 def jbytes(t):
@@ -418,27 +420,40 @@ def pdf_view():
     emit({'ok': True, 'pages': n, 'page': s, 'region': reg, 'rotate': rot, 'rulers': [hx, vy], 'img': got, 'text': text[:limit], 'text_cut': len(text) > limit, 'text_chars': len(text), 'scan_zoom': zoom})
 
 
-def view(im, budget):
+class Unopenable(Exception):
+    pass
+
+
+# load() opens the picture. Pillow reports a file it cannot read under many exception types
+# (OSError, SyntaxError, ValueError, struct.error, EOFError, ...), so whatever it raises while the
+# picture is opened and decoded is the file's and is raised as Unopenable. Only Pillow's own calls
+# are inside that try: an exception anywhere else is a defect of this program and stays what it is.
+def view(load, budget):
     from PIL import Image, ImageOps
     reg, rot, side = norm_region(O.get('region')), int(O.get('rotate') or 0), O.get('side', 1600)
     x0, y0, x1, y1 = unturn(reg, rot)
-    if getattr(im, 'n_frames', 1) > 1:
-        im.seek(0)
-    # the picture's own size, upright: draft() decodes a JPEG at a fraction of it
-    W, H = im.size
-    if im.format == 'JPEG':
-        need = int(side / min(x1 - x0, y1 - y0))
-        im.draft('RGB', (need, need))
-    stored = im.size
-    im = ImageOps.exif_transpose(im)
-    if im.size != stored:
-        W, H = H, W
-    if im.mode in ('RGBA', 'LA', 'P', 'PA'):
-        im = im.convert('RGBA')
-        bg = Image.new('RGB', im.size, 'white')
-        bg.paste(im, mask=im.split()[-1])
-        im = bg
-    im = im.convert('RGB')
+    need = int(side / min(x1 - x0, y1 - y0))
+    try:
+        im = load()
+        fmt = im.format
+        if getattr(im, 'n_frames', 1) > 1:
+            im.seek(0)
+        # the picture's own size, upright: draft() decodes a JPEG at a fraction of it
+        W, H = im.size
+        if fmt == 'JPEG':
+            im.draft('RGB', (need, need))
+        stored = im.size
+        im = ImageOps.exif_transpose(im)
+        if im.size != stored:
+            W, H = H, W
+        if im.mode in ('RGBA', 'LA', 'P', 'PA'):
+            im = im.convert('RGBA')
+            bg = Image.new('RGB', im.size, 'white')
+            bg.paste(im, mask=im.split()[-1])
+            im = bg
+        im = im.convert('RGB')
+    except Exception as e:
+        raise Unopenable(('%s: %s' % (type(e).__name__, e)).rstrip(': '))
     w, h = im.size
     box = (int(x0 * w), int(y0 * h), max(int(x0 * w) + 1, round(x1 * w)), max(int(y0 * h) + 1, round(y1 * h)))
     im = im.crop(box)
@@ -446,15 +461,14 @@ def view(im, budget):
     if abs(k - 1) > 0.01:
         im = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
     hx, vy = ruled(reg)
-    return {'size': [W, H], 'region': reg, 'rotate': rot, 'rulers': [hx, vy], 'img': jpeg(rulers(turn(im, rot), hx, vy), budget), 'zoom': round(k, 1)}
+    return {'size': [W, H], 'format': fmt, 'region': reg, 'rotate': rot, 'rulers': [hx, vy], 'img': jpeg(rulers(turn(im, rot), hx, vy), budget), 'zoom': round(k, 1)}
 
 
 def image_view():
     from PIL import Image
     Image.MAX_IMAGE_PIXELS = 250000000
-    im = Image.open(SRC, formats=RASTER)
-    v = view(im, O.get('image_chars', 1300000))
-    v.update({'ok': True, 'format': im.format})
+    v = view(lambda: Image.open(SRC, formats=RASTER), O.get('image_chars', 1300000))
+    v['ok'] = True
     emit(v)
 
 
@@ -587,7 +601,11 @@ export type ProbeOperation = 'pdf-read' | 'pdf-view' | 'image-view' | 'office-im
 
 export type ProbeOutcome<T> =
   | { status: 'ok'; value: T }
-  /** The program ran and reported a problem with the file (`error` is the Python exception name). */
+  /**
+   * The program ran and reported an exception (`error` is its Python name). Which names say
+   * something about the file is the operation's to know (`PdfiumError`, `PICTURE_UNOPENABLE`);
+   * any other is a defect of the program (`readerDefect`).
+   */
   | { status: 'failed'; error: string; message: string }
   /**
    * A limit stopped the program before it answered: the host's time limit, or more output than a
@@ -670,9 +688,31 @@ const HOST_TIMEOUT_MARK = /\[Command timed out after \d+s and was killed\]\s*$/;
 /** What the command host puts at the end of output it cut at its size limit (commandHost.cjs). */
 const HOST_TRUNCATED_MARK = '[truncated: output too large]';
 
+/**
+ * How the Electron host refuses a command when the bundled interpreter is not on disk
+ * (`requireFile` in electron/runtimeResolver.cjs: "Bundled Python executable is missing: <path>").
+ * It refuses before it starts anything, so a missing interpreter reaches the reader as a
+ * rejection, not as an exit code.
+ */
+const HOST_PYTHON_MISSING = /Bundled Python executable is missing/;
+
 /** The error for a reader that did not do its work: a fault of the installation or of the program, never of the file. */
 function readerError(what: string, cause?: unknown): Error {
   return new Error(`The document reader (the bundled Python) ${what}`, cause === undefined ? undefined : { cause });
+}
+
+/**
+ * The exception the program raises for a picture Pillow could not open or decode (`Unopenable`
+ * in the program); its message is the name and text of what Pillow raised.
+ */
+export const PICTURE_UNOPENABLE = 'Unopenable';
+
+/**
+ * The error for an exception the program reported that says nothing about the file: a defect
+ * of the reader, thrown like a reader that could not run, never told as a fault of the file.
+ */
+export function readerDefect(failure: { error: string; message: string }): Error {
+  return readerError(`failed: ${failure.message ? `${failure.error}: ${failure.message}` : failure.error}`);
 }
 
 /**
@@ -682,6 +722,8 @@ function readerError(what: string, cause?: unknown): Error {
 export function cleanProbeDetail(detail: string): string {
   const library = /No module named '?([\w.]+)'?/.exec(detail)?.[1];
   if (library) return `the Python library "${library.split('.')[0]}" is missing`;
+  // The host's message ends with the install path, which holds the user's name on Windows.
+  if (HOST_PYTHON_MISSING.test(detail)) return 'Python was not found';
   if (/python[\w.]*(?:\.exe)?['"]?:?\s*(?:command not found|No such file or directory)|is not recognized as an internal or external command|spawn\s+.*python[^\s/\\]*\s+ENOENT/i.test(detail)) {
     return 'Python was not found';
   }
@@ -695,7 +737,8 @@ export function cleanProbeDetail(detail: string): string {
  * The outcomes are about the file or about a limit. Everything else is an
  * error and is thrown, because it is a fault of the installation or of the
  * program, not of the file: the command was refused or could not be started
- * (the host's rejection), Python or one of its libraries is missing, the
+ * (the host's rejection, thrown as it is, except that a missing interpreter is
+ * worded like every other reader fault), Python or one of its libraries is missing, the
  * program ended with a non-zero exit code for any reason but the time limit,
  * or it printed something that is none of its answers. read_file reports a
  * thrown error as the read's error (`withDocumentReading`).
@@ -725,6 +768,10 @@ export async function runDocumentProbe<T>(
   } catch (err) {
     // A stopped task is the one rejection with an outcome of its own; any other is thrown.
     if (isTaskCommandAbortedError(err)) return { status: 'aborted' };
+    // A missing interpreter is the same fault whether the host refuses the command or a shell
+    // answers 127: the same error, without the install path.
+    const refusal = err instanceof Error ? err.message : String(err);
+    if (HOST_PYTHON_MISSING.test(refusal)) throw readerError(`did not run to its end: ${cleanProbeDetail(refusal)}`, err);
     throw err;
   }
   if (context?.abortSignal?.aborted) return { status: 'aborted' };

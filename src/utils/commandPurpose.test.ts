@@ -50,6 +50,17 @@ describe('cleanPurpose', () => {
   it('turns line breaks into spaces', () => {
     expect(cleanPurpose('第一行\n\n第二行')).toBe('第一行 第二行');
   });
+
+  // 「」 and 【】 are boundaries only in the IM approval prompt, which never carries a purpose.
+  it('keeps the quotation brackets a sentence is written with', () => {
+    expect(cleanPurpose('把「合同」第 18 页转成图片')).toBe('把「合同」第 18 页转成图片');
+    expect(cleanPurpose('整理【重要】文件夹里的发票')).toBe('整理【重要】文件夹里的发票');
+  });
+
+  it('still rejects a path or the command itself written inside brackets', () => {
+    expect(cleanPurpose('转换「/tmp/work/a.pdf」')).toBeUndefined();
+    expect(cleanPurpose('echo 「合同」', 'echo  「合同」')).toBeUndefined();
+  });
 });
 
 describe('commandPurpose', () => {

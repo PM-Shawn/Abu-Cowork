@@ -255,9 +255,11 @@ function resolveStepLabel(
 ): string {
   if (!toolName) return fallback;
   // A persisted snapshot carries the label but not the input it was derived
-  // from (executionSnapshot.ts strips toolInput); recomputing from an empty
-  // input degrades "执行 sleep 180" to the generic "执行命令". Keep the label.
-  // A background-command step is named by the command its tool call recorded.
+  // from (executionSnapshot.ts keeps only a command's purpose and background
+  // flag); recomputing from an empty input would lose the file name or the
+  // query the label was built with. Keep the label.
+  // A background-command step is rebuilt as well: its saved label may be an
+  // old one that shows the command, which its title no longer does.
   // Exception: a command or connector step's saved label may be an old one that shows the command
   // or the tool's id ("执行 python3 …", "[gh] list", "调用 manage_goal"), and a tool whose title needs
   // only its name is always rebuilt. A command title is rebuilt from what the snapshot kept (the

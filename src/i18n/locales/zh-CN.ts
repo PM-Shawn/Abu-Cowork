@@ -3351,9 +3351,7 @@ const zhCN: TranslationDict = {
   },
 
   commandConfirm: {
-    descriptionAiPurpose: '标题为 AI 自述的用途。以下命令需要你的确认才能执行：',
     purposeLine: '这一步要做的事（AI 自述）：{purpose}',
-    technicalDetails: '技术细节',
     title: '操作确认',
     titleDanger: '危险操作确认',
     titleBlock: '操作已阻止',

@@ -1022,8 +1022,8 @@ export interface TranslationDict {
     running: string;
     /** Shown in tool-call detail when the task was aborted mid-execution */
     cancelled: string;
-    /** Tool-row labels of background commands; {command} is the model's plain-language purpose for
-     *  runInBackground, the command text (or its id) for the other two */
+    /** Tool-row labels of background commands. {command} in runInBackground is the model's
+     *  plain-language purpose; the other two are fixed sentences with no placeholder */
     runInBackground: string;
     readBackgroundCommandOutput: string;
     stopBackgroundCommand: string;
@@ -4055,12 +4055,9 @@ export interface TranslationDict {
 
   // Command Confirmation Dialog
   commandConfirm: {
-    /** Under a headline that is the model's own description of the step */
-    descriptionAiPurpose: string;
-    /** On a dangerous command: the model's sentence as a second, marked line; {purpose} */
+    /** A command's purpose in the model's own words, as a marked line above the command at every
+     *  level; {purpose} */
     purposeLine: string;
-    /** Heading of the disclosure that holds the exact command */
-    technicalDetails: string;
     title: string;
     titleDanger: string;
     titleBlock: string;

@@ -9,6 +9,7 @@ describe('getToolLabel: plain titles', () => {
   it.each([
     ['a command-like phrase in Chinese', '运行 python 脚本'],
     ['a Chinese-folder sentence', '整理“项目资料”文件夹里的合同'],
+    ['corner and lenticular brackets', '把「合同」第 18 页和【附件】转成图片'],
     ['a web address', '下载 https://example.com/a.pdf'],
     ['markdown', '**合并** 表格'],
     ['an emoji', '做成 PPT 🎉'],

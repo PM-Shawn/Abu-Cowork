@@ -358,6 +358,34 @@ describe('readOffice', () => {
     ]);
   });
 
+  it('says which picture could not be attached and why, and attaches the other', async () => {
+    const ctx = contextFor(docx('two'));
+    vi.mocked(ctx.files!.runProcessor).mockResolvedValue(probeAnswer({
+      ok: true, views: [{ error: 'OSError: image file is truncated (12 bytes not processed)' }, view(1431, 205)],
+    }));
+    const outcome = await readOffice('/d/report.docx', params(), ctx);
+    if (outcome.kind !== 'done' || typeof outcome.result === 'string') throw new Error('expected blocks');
+    const text = textOf(outcome.result);
+    expect(text).toContain('Attached below, in this order: Image 2. The other pictures are not attached.');
+    expect(text).toContain('Could not be attached: Image 1: OSError: image file is truncated (12 bytes not processed).');
+    expect(outcome.result.filter((block) => block.type === 'image')).toHaveLength(1);
+  });
+
+  it('gives each picture\'s reason when none could be attached: an error, no room, no answer', async () => {
+    const ctx = contextFor(docx('two'));
+    vi.mocked(ctx.files!.runProcessor).mockResolvedValue(probeAnswer({
+      ok: true, views: [{ error: 'UnidentifiedImageError: cannot identify image file' }, { ...view(1431, 205), img: null }],
+    }));
+    const text = textOf((await readOffice('/d/report.docx', params(), ctx) as { result: string }).result);
+    expect(text).toContain('Could not be attached: Image 1: UnidentifiedImageError: cannot identify image file; Image 2: too large to attach.');
+    expect(text).not.toContain('Attached below');
+    expect(text).not.toContain('Not attached (more than');
+
+    vi.mocked(ctx.files!.runProcessor).mockResolvedValue(probeAnswer({ ok: true, views: [view(970, 788)] }));
+    const short = await readOffice('/d/report.docx', params(), ctx);
+    expect(textOf((short as { result: ToolResultContent[] }).result)).toContain('Could not be attached: Image 2: the renderer gave no answer for it.');
+  });
+
   it('attaches nothing for a model that cannot see, and runs nothing', async () => {
     const { result, runProcessor } = await read(docx('two'), {}, { supportsVision: false });
     expect(textOf(result)).toContain('This model cannot see images, so the pictures are not shown');
@@ -472,6 +500,27 @@ describe('readOffice on files named .xlsx, .docx or .pptx that are no zip contai
     expect(utf8).toContain('this file holds plain text such as CSV, read as a spreadsheet');
     expect(utf8).toContain('姓名\t金额\n张三\t100');
     expect(await readAt('/d/b.xlsx', gbkCsv)).toContain('姓名\t金额\n张三\t100');
+  });
+
+  it('lets an error of the text decoding that is not about the bytes or the encoding through', async () => {
+    const Real = globalThis.TextDecoder;
+    vi.stubGlobal('TextDecoder', class {
+      constructor(encoding: string, options?: TextDecoderOptions) {
+        if (options?.fatal) throw new EvalError('decoder defect');
+        return new Real(encoding, options);
+      }
+    });
+    try {
+      await expect(readOffice('/d/notes.docx', params(), contextFor(strToU8('plain words, no zip')))).rejects.toThrow(new EvalError('decoder defect'));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('lets a failed read of the file out as the read\'s error', async () => {
+    const ctx = contextFor(docx('two'));
+    vi.mocked(ctx.files!.readFile).mockRejectedValue(new Error('EACCES: permission denied'));
+    await expect(readOffice('/d/a.docx', params(), ctx)).rejects.toThrow('EACCES: permission denied');
   });
 
   it('still says a damaged zip is damaged', async () => {

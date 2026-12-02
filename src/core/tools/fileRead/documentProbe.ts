@@ -656,7 +656,9 @@ export function isDocumentProbeCommand(args: unknown, operations: readonly Probe
   try {
     const parsed: unknown = JSON.parse(options);
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return false;
-  } catch {
+  } catch (err) {
+    // Options that are not JSON are not the probe's; nothing else is expected from the parse.
+    if (!(err instanceof SyntaxError)) throw err;
     return false;
   }
   return path.length > 0 && !path.startsWith('-');

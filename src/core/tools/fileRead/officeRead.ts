@@ -1,10 +1,9 @@
 import type { ToolExecutionContext, ToolResultContent } from '@/types';
 import { getBaseName } from '@/utils/pathUtils';
 import { getI18n, format } from '@/i18n';
-import { FileOperationDenied } from '@/core/tools/fileOperation';
 import { readFile as readBinFile } from '../fsBridge';
 import { getFileExtension } from '../helpers/toolHelpers';
-import { runDocumentProbe, tooLargeError, type ImageViewProbe, type OfficeImageProbe } from './documentProbe';
+import { cleanProbeDetail, runDocumentProbe, tooLargeError, type ImageViewProbe, type OfficeImageProbe } from './documentProbe';
 import {
   readOfficeManifest,
   type ChartSeries,
@@ -116,7 +115,7 @@ function chartLine(chart: OfficeChart, kind: OfficeKind): string {
 /** The manifest lines shared by the three kinds: pictures, what is attached, charts, embedded objects. */
 function holdingsLines(
   manifest: OfficeManifest,
-  attached: { shown: OfficePicture[]; problem?: string },
+  attached: { shown: OfficePicture[]; problem?: string; failed?: string[] },
   vision: boolean,
 ): string[] {
   const lines: string[] = [];
@@ -139,11 +138,12 @@ function holdingsLines(
       lines.push(`Attached below, in this order: ${attached.shown.map((p) => `Image ${p.index}`).join(', ')}.${rest} Rulers on their top and left edges mark fractions of the picture in tenths. To look closer, call read_file with image_index and ${ZOOM_HINT}`);
     } else if (attached.problem) {
       lines.push(`The pictures could not be attached (${attached.problem}).`);
-    } else {
+    } else if (!attached.failed?.length) {
       lines.push(body.filter((picture) => picture.renderable).length > OFFICE_AUTO_IMAGE_MAX
         ? `Not attached (more than ${OFFICE_AUTO_IMAGE_MAX} pictures). To look at one, call read_file with image_index=N; ${ZOOM_HINT}`
         : `Pictures outside the ${BODY_NAME[kind]} are not attached. To look at one, call read_file with image_index=N; ${ZOOM_HINT}`);
     }
+    if (vision && attached.failed?.length) lines.push(`Could not be attached: ${attached.failed.join('; ')}.`);
   }
   if (charts.length) {
     lines.push(kind === 'xlsx'
@@ -303,7 +303,7 @@ async function attachPictures(
   manifest: OfficeManifest,
   vision: boolean,
   context?: ToolExecutionContext,
-): Promise<{ shown: OfficePicture[]; blocks: ToolResultContent[]; problem?: string } | { aborted: true }> {
+): Promise<{ shown: OfficePicture[]; blocks: ToolResultContent[]; problem?: string; failed?: string[] } | { aborted: true }> {
   const drawable = bodyPictures(manifest).filter((p) => p.renderable);
   if (!vision || drawable.length === 0 || drawable.length > OFFICE_AUTO_IMAGE_MAX) return { shown: [], blocks: [] };
   const rendered = await renderPictures(filePath, drawable, { side: ATTACH_SIDE }, context);
@@ -312,13 +312,19 @@ async function attachPictures(
   const fileName = getBaseName(filePath);
   const shown: OfficePicture[] = [];
   const blocks: ToolResultContent[] = [];
+  // Why each picture that was asked for is missing, in the renderer's words.
+  const failed: string[] = [];
   drawable.forEach((picture, i) => {
     const view = rendered.views[i];
-    if (!view || !isView(view) || !view.img) return;
-    shown.push(picture);
-    blocks.push(...labeledImage(`Image ${picture.index} of ${fileName}, whole picture, ${view.img.w}×${view.img.h} px`, view.img));
+    if (!view) failed.push(`Image ${picture.index}: the renderer gave no answer for it`);
+    else if (!isView(view)) failed.push(`Image ${picture.index}: ${cleanProbeDetail(view.error)}`);
+    else if (!view.img) failed.push(`Image ${picture.index}: too large to attach`);
+    else {
+      shown.push(picture);
+      blocks.push(...labeledImage(`Image ${picture.index} of ${fileName}, whole picture, ${view.img.w}×${view.img.h} px`, view.img));
+    }
   });
-  return shown.length ? { shown, blocks } : { shown, blocks, problem: 'the renderer returned no picture' };
+  return { shown, blocks, ...(failed.length ? { failed } : {}) };
 }
 
 // ── Files named .docx, .xlsx or .pptx that hold something else ─────────────────
@@ -350,7 +356,9 @@ function decodeText(bytes: Uint8Array): string | null {
   const decode = (encoding: string, from: number, fatal = false): string | null => {
     try {
       return new TextDecoder(encoding, { fatal }).decode(bytes.subarray(from));
-    } catch {
+    } catch (err) {
+      // TypeError: the bytes are not in this encoding (fatal). RangeError: this runtime has no such decoder.
+      if (!(err instanceof TypeError) && !(err instanceof RangeError)) throw err;
       return null;
     }
   };
@@ -435,6 +443,11 @@ async function spreadsheetOf(data: Uint8Array | string, what: string): Promise<s
   return buildXlsxResult(manifest, sheets, [`Not an .xlsx inside: this file holds ${what}, read as a spreadsheet. Pictures and charts are not listed.`]);
 }
 
+/** An error fflate throws for zip data it cannot read (its `FlateError`: an Error with a numeric `code`). */
+function isZipDataError(err: unknown): err is Error {
+  return err instanceof Error && typeof (err as { code?: unknown }).code === 'number';
+}
+
 /**
  * Read a .docx, .xlsx or .pptx: its manifest and text, or, with image_index,
  * one of its pictures.
@@ -453,14 +466,9 @@ export async function readOffice(
   if (asksForView(params) && params.imageIndex === null) {
     return { kind: 'done', result: 'Error: region and rotate apply to one picture of this document: pass image_index with the number read_file lists as [Image N].' };
   }
-  let bytes: Uint8Array;
+  // A read that fails is reported by the caller (index.ts), like every other error of the read.
+  const bytes = new Uint8Array(await (context?.files?.readFile(filePath) ?? readBinFile(filePath)));
   let entries: ZipEntries;
-  try {
-    bytes = new Uint8Array(await (context?.files?.readFile(filePath) ?? readBinFile(filePath)));
-  } catch (err) {
-    if (err instanceof FileOperationDenied) throw err;
-    return { kind: 'done', result: `Error reading file: ${err instanceof Error ? err.message : String(err)}` };
-  }
   // The bytes say what the file is, not its name.
   if (!isZip(bytes)) {
     if (params.imageIndex !== null) {
@@ -472,7 +480,9 @@ export async function readOffice(
     entries = await unpackOffice(bytes);
   } catch (err) {
     if (err instanceof OfficeTooLargeError) return { kind: 'done', result: officeTooLargeNote(err) };
-    return { kind: 'done', result: format(getI18n().toolResult.fileRead.officeDamaged, { detail: err instanceof Error ? err.message : String(err) }) };
+    // fflate marks what it throws for bytes that are no readable zip with a numeric `code`.
+    if (!isZipDataError(err)) throw err;
+    return { kind: 'done', result: format(getI18n().toolResult.fileRead.officeDamaged, { detail: err.message }) };
   }
   const manifest = readOfficeManifest(entries);
   if (!manifest) return { kind: 'done', result: 'Error: This file is not a Word, Excel or PowerPoint document (no document part inside).' };

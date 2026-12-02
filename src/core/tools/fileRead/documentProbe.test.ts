@@ -176,6 +176,7 @@ describe('isDocumentProbeCommand', () => {
     ['extra writable paths', probe({ extraWritablePaths: ['/'] })],
     ['a longer timeout', probe({ timeout: 300 })],
     ['options that are no JSON object', probe({}, ['-c', DOCUMENT_PROBE_SCRIPT, 'office-image', '[]', '/a.docx'])],
+    ['options that are no JSON', probe({}, ['-c', DOCUMENT_PROBE_SCRIPT, 'office-image', '{parts', '/a.docx'])],
     ['a flag for a path', probe({}, ['-c', DOCUMENT_PROBE_SCRIPT, 'office-image', '{}', '-i'])],
     ['an extra argument', probe({}, ['-c', DOCUMENT_PROBE_SCRIPT, 'office-image', '{}', '/a.docx', '/b'])],
     ['no record', 'python3'],

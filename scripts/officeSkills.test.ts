@@ -16,6 +16,8 @@ import { fileURLToPath } from 'node:url';
  *   in development). A checkout that has not prepared it has no such Python and the Python tests are
  *   skipped (see TESTING.md, "Office skill scripts"); the .github workflows do not install the runtime today,
  *   so run them locally with `npm run setup:electron-dev` first.
+ * - test_office_env.py (where the font scan looks) imports only the standard library, so it runs with any
+ *   Python 3, the system one included, and CI runs it: on CI a missing Python fails the test instead of skipping it.
  */
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const skills = path.join(repoRoot, 'builtin-skills');
@@ -45,6 +47,16 @@ function findOfficeSkillsPython(): string | null {
   return null;
 }
 
+/** Any Python 3.8+ for the test that needs no library: the one above, else the system `python3` / `python`. */
+function findAnyPython(): string | null {
+  for (const candidate of [findOfficeSkillsPython(), 'python3', 'python']) {
+    if (!candidate) continue;
+    const probe = spawnSync(candidate, ['-c', 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)'], { encoding: 'utf8', timeout: 60_000 });
+    if (probe.status === 0) return candidate;
+  }
+  return null;
+}
+
 describe('office skill scripts', () => {
   it('keeps office_env.py identical in every skill that carries it', () => {
     if (present.length === 0) return;
@@ -69,6 +81,16 @@ describe('office skill scripts', () => {
       expect(text, skill).not.toMatch(/python \$\{ABU_SKILL_DIR\}/);   // a folder with a space or a Chinese user name needs the quotes
     }
   });
+
+  const anyPython = findAnyPython();
+  it.skipIf(present.length === 0 || (!anyPython && !process.env.CI))('passes test_office_env.py: the font scan never touches another app\'s group container on macOS', () => {
+    expect(anyPython, 'no Python 3 on this machine: CI must run this test').not.toBeNull();
+    const result = spawnSync(anyPython as string, [path.join(pythonTests, 'test_office_env.py')], { encoding: 'utf8', timeout: 60_000 });
+    const output = `${result.stdout}${result.stderr}`;
+    expect(output).toMatch(/Ran 1 test/);
+    expect(output).not.toMatch(/skipped/);
+    expect(result.status, output).toBe(0);
+  }, 90_000);
 
   const python = findOfficeSkillsPython();
   const runnable = !!python;

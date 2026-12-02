@@ -337,6 +337,11 @@ describe('commandSafety · start-at-sign-in locations', () => {
       on('windows');
       expect(level(command)).toBe('safe');
     });
+
+    it('[Windows] keeps the read-only flag of a plain Where-Object filter', () => {
+      on('windows');
+      expect(analyzeCommand(`Get-ChildItem "${STARTUP}" | Where-Object Name -like '*.lnk'`)).toMatchObject({ level: 'safe', readOnly: true });
+    });
   });
 
   describe('plutil', () => {

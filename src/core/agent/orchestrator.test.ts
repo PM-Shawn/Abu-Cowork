@@ -127,6 +127,17 @@ describe('buildSystemPromptSections - python-runtime section', () => {
     expect(text.match(/Before you tell the user a file is done/g)).toHaveLength(1);
   });
 
+  // This section is sent whether or not the skills are present, enabled, or carry a check script (the user can
+  // turn a skill off, and an older skill has no such script), so it must not promise any of the three.
+  it('does not promise a skill or a check script that may not be there', async () => {
+    pythonMocks.hasEmbeddedPython.mockResolvedValue(true);
+    const text = (await pythonText()) ?? '';
+    expect(text).toContain('when it is in your list of skills');
+    expect(text).toContain('it names a check script when it has one');
+    expect(text).toContain('run the check script the skill names, if any');
+    expect(text).not.toMatch(/the xlsx skill shows how|run that script/);
+  });
+
   it('is left out without an embedded Python', async () => {
     expect(await pythonText()).toBeUndefined();
   });

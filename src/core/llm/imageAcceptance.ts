@@ -25,15 +25,15 @@
  * only, so this costs a few bytes of base64 decoding per picture; data whose
  * header is in no format this knows and that could still be a picture is
  * sent under its label (the provider decides), so nothing is lost on a guess;
- * data that is not Base64 at all cannot be decoded by any provider and is left
- * out with the same kind of note.
+ * data that is not Base64 over its whole length (checked without decoding it)
+ * cannot be decoded by any provider and is left out with the same kind of note.
  *
  * The verdict is a pure function of the bytes and the route, so a replayed
  * history builds the same request body (prompt cache, deterministic replays).
  * LLM-facing text → English.
  */
 
-import { isInvalidBase64Error } from '../../utils/base64';
+import { isDecodableBase64, isInvalidBase64Error } from '../../utils/base64';
 import { base64ImageHeaderSize } from '../../utils/imageHeaderSize';
 import { sniffImageMediaType, SUPPORTED_IMAGE_TYPES } from '../../utils/imageUtils';
 
@@ -53,7 +53,11 @@ const SNIFF_CHARS = 24;
 /** What the note says about data that cannot be decoded as Base64 (distinct from data that decodes to a header in no known format). */
 const NOT_BASE64 = 'data that is not valid Base64';
 
-/** The first bytes of a picture's data, or null when the data is not base64. */
+/**
+ * The first bytes of a picture's data, or null when they cannot be decoded. The whole data is
+ * checked before this (`isDecodableBase64`); a cut through data written with line breaks can
+ * still leave a start that does not decode by itself.
+ */
 function head(data: string): Uint8Array | null {
   try {
     return Uint8Array.from(atob(data.slice(0, SNIFF_CHARS)), (c) => c.charCodeAt(0));
@@ -147,8 +151,10 @@ export function formatNote(mediaType: string): string {
  * not the smaller size pictures are fitted to at entry), and under which media type.
  */
 export function judgeImage(declaredMediaType: string, data: string, maxDimension: number, maxBytes?: number): ImageVerdict {
-  const bytes = head(data);
-  // Not base64 at all: no provider decodes it, so it would fail every later request of the conversation.
+  // Not Base64 from its first character to its last: no provider decodes it, so it would fail every
+  // later request of the conversation. The whole text is checked, not only the header that is read
+  // below: a picture header followed by a broken tail is refused by the provider just the same.
+  const bytes = isDecodableBase64(data) ? head(data) : null;
   if (bytes === null) return { kind: 'leave-out', note: notPictureNote(NOT_BASE64), notPicture: NOT_BASE64 };
   const sniffed = sniff(bytes);
   if (sniffed !== null && !SENDABLE.has(sniffed)) {

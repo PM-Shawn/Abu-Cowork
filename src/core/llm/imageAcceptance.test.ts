@@ -79,6 +79,27 @@ describe('judgeImage', () => {
     }
   });
 
+  it('leaves out data that starts as a picture and stops being Base64 further on, however far', () => {
+    const note = notPictureNote(NOT_BASE64);
+    const verdict = { kind: 'leave-out', note, notPicture: NOT_BASE64 };
+    // A whole picture header, then: characters outside the alphabet at once, after 4 KB of valid data, a length no Base64 has, data after the padding.
+    const head = png(640, 480).replace(/=+$/, '');
+    const long = head + 'A'.repeat(4096 - head.length % 4);
+    for (const data of [`${head}!!!`, `${long}!!!`, `${long}A`, `${long.slice(0, -2)}==AAAA`, `${long}=`]) {
+      expect(judgeImage('image/png', data, 3000, 5 * 1024 * 1024), data.slice(-8)).toEqual(verdict);
+    }
+    const photo = jpeg(640, 480).replace(/=+$/, '');
+    expect(judgeImage('image/jpeg', `${photo}!!!`, 3000, 5 * 1024 * 1024)).toEqual(verdict);
+    // The same data without the broken tail is sent.
+    expect(judgeImage('image/png', long, 3000, 5 * 1024 * 1024)).toEqual({ kind: 'send', mediaType: 'image/png' });
+  });
+
+  it('takes Base64 written with line breaks, as atob does', () => {
+    const wrapped = png(640, 480).replace(/(.{20})/g, '$1\r\n');
+    expect(atob(wrapped)).toBe(atob(png(640, 480)));
+    expect(judgeImage('image/png', wrapped, 3000)).toEqual({ kind: 'send', mediaType: 'image/png' });
+  });
+
   describe('an error that is not "invalid Base64" or "not UTF-8"', () => {
     afterEach(() => vi.unstubAllGlobals());
 
@@ -190,6 +211,25 @@ describe('normalizeMessages with a route limit', () => {
     const call = callOf(withTool('!!!invalid!!!'), 3000);
     expect(call.resultImages.map((i) => i.data)).toEqual([png(640, 480)]);
     expect(call.result).toBe(`Captured.\n\n${notPictureNote(NOT_BASE64)}`);
+  });
+
+  it.each([
+    ['image/png', () => `${png(640, 480).replace(/=+$/, '')}!!!`],
+    ['image/jpeg', () => `${jpeg(640, 480).replace(/=+$/, '')}!!!`],
+  ])('leaves out a %s picture with a valid header and a tail that is not Base64, as a tool result and as an attachment', (mediaType, make) => {
+    const data = make();
+    const call = callOf(withTool(data, mediaType), 3000);
+    expect(call.resultImages.map((i) => i.data)).toEqual([png(640, 480)]);
+    expect(call.result).toBe(`Captured.\n\n${notPictureNote(NOT_BASE64)}`);
+    const messages: Message[] = [{
+      id: 'u', role: 'user', timestamp: TS,
+      content: [{ type: 'image', source: { type: 'base64', media_type: mediaType, data } }, { type: 'text', text: 'what is this' }],
+    } as Message];
+    const [turn] = normalizeMessages(messages, { supportsVision: true, maxImageDimension: 3000, maxImageBytes: 5 * 1024 * 1024 });
+    expect(turn.kind === 'user' && turn.content).toEqual([
+      { type: 'text', text: notPictureNote(NOT_BASE64) },
+      { type: 'text', text: 'what is this' },
+    ]);
   });
 
   it('replaces a user attachment whose data is not Base64 with its note', () => {

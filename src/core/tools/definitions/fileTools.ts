@@ -173,8 +173,8 @@ export async function readFileNeedsPictureFit(path: string, context?: ToolExecut
   }
 }
 
-// PDFs and views of part of a picture are read by fileRead/, which also sets the
-// description and adds pages/region/rotate.
+// fileRead/ wraps this definition: it reads the kinds of file it knows (its index.ts
+// lists them), sets the description and adds its own parameters.
 export const readFileTool: ToolDefinition = withDocumentReading({
   name: TOOL_NAMES.READ_FILE,
   description: 'Read file contents. Supports text files, images (png/jpg/gif/webp — returns visual content), PDFs (text extraction), Office documents (.docx/.xlsx/.pptx — text extraction), and archives (.zip/.tar.gz — lists contents). Text files support offset (start line) and limit (line count) parameters for paginated reading.',

@@ -55,11 +55,15 @@ export function parseRegion(raw: unknown): Parsed<Region | null> {
   if (raw === undefined || raw === null || raw === '') return null;
   let values: unknown[];
   if (typeof raw === 'string') {
+    let parsed: unknown;
     try {
-      return parseRegion(JSON.parse(raw));
-    } catch {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      // Text that is not JSON; nothing else is expected here.
+      if (!(err instanceof SyntaxError)) throw err;
       return { error: REGION_FORM };
     }
+    return parseRegion(parsed);
   }
   if (Array.isArray(raw)) values = raw;
   else if (typeof raw === 'object') {

@@ -79,6 +79,13 @@ describe('the two readers of a workbook show the same values', () => {
     expect(sheetJs).toEqual(xml);
   });
 
+  it('for a boolean cell holding each spelling: only `1` and `true` are true to both, `TRUE` (no xsd:boolean) is false', async () => {
+    const cells = ['true', '1', 'TRUE', 'True', 'false', '0', 'FALSE'].map((v, i) => `<c r="${'ABCDEFG'[i]}1" t="b"><v>${v}</v></c>`);
+    const { xml, sheetJs } = await bothReaders(workbook(`<sheetData><row r="1">${cells.join('')}</row></sheetData>`));
+    expect(xml).toEqual([['TRUE', 'TRUE', 'FALSE', 'FALSE', 'FALSE', 'FALSE', 'FALSE']]);
+    expect(sheetJs).toEqual(xml);
+  });
+
   it.each([
     ['its true range', '<dimension ref="C3:D5"/>'],
     ['a range from A1', '<dimension ref="A1:D5"/>'],

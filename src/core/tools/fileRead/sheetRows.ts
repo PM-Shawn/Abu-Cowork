@@ -118,8 +118,8 @@ function cellValue(type: string | undefined, v: string | undefined, inline: stri
   switch (type) {
     case 'inlineStr': return inline === undefined ? '' : unescapeOoxml(inline);
     case 's': return v === undefined ? '' : (strings[Number(v)] ?? '');
-    // SheetJS takes `1`, `true` and `TRUE` for true.
-    case 'b': return v === undefined ? '' : v === '1' || v === 'true' || v === 'TRUE' ? 'TRUE' : 'FALSE';
+    // The two values xsd:boolean has for true, which are also the two SheetJS takes (`parsexmlbool`); anything else is false to both.
+    case 'b': return v === undefined ? '' : v === '1' || v === 'true' ? 'TRUE' : 'FALSE';
     case 'str': case 'e': return v === undefined ? '' : unescapeOoxml(v);
     // An ISO 8601 date: SheetJS shows its serial number, like every other date cell. Converting it here would be a second copy of that rule.
     case 'd': throw new SheetStructureError(part, 'a date cell written as ISO 8601 text (t="d") is read by SheetJS');

@@ -34,15 +34,21 @@ const pythonTestFiles = [
   ...present.flatMap((skill) => [`test_${skill}.py`, ...(skill === 'pdf' ? ['test_pdf_forms.py'] : [])]),
 ].filter((file) => existsSync(path.join(pythonTests, file)));
 
-/** A Python that has every library the scripts import: the env variable, else the app's dev runtime. */
+/**
+ * A Python that has every library the scripts import. When OFFICE_SKILLS_PYTHON is set it is the only
+ * candidate, so a wrong value is not covered up by a dev runtime that happens to exist; otherwise the app's
+ * dev runtime. The runtime ships no bytecode, so the first import compiles every library: hence the long limit.
+ */
 function findOfficeSkillsPython(): string | null {
-  const candidates = [
-    process.env.OFFICE_SKILLS_PYTHON,
-    path.join(repoRoot, 'electron', '.runtime', 'python-runtime', 'bin', 'python3'),
-    path.join(repoRoot, 'electron', '.runtime', 'python-runtime', 'python.exe'),
-  ].filter((candidate): candidate is string => !!candidate && existsSync(candidate));
+  const candidates = (process.env.OFFICE_SKILLS_PYTHON
+    ? [process.env.OFFICE_SKILLS_PYTHON]
+    : [
+        path.join(repoRoot, 'electron', '.runtime', 'python-runtime', 'bin', 'python3'),
+        path.join(repoRoot, 'electron', '.runtime', 'python-runtime', 'python.exe'),
+      ]
+  ).filter((candidate) => existsSync(candidate));
   for (const candidate of candidates) {
-    const probe = spawnSync(candidate, ['-I', '-c', 'import pandas, matplotlib, openpyxl, docx, pptx, pypdfium2, xlrd, fontTools, lxml'], { encoding: 'utf8', timeout: 60_000 });
+    const probe = spawnSync(candidate, ['-I', '-c', 'import pandas, matplotlib, openpyxl, docx, pptx, pypdfium2, xlrd, fontTools, lxml'], { encoding: 'utf8', timeout: 180_000 });
     if (probe.status === 0) return candidate;
   }
   return null;

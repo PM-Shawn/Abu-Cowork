@@ -50,7 +50,7 @@ describe('thinking control: what a pick can do per model and wire', () => {
 
     // A dated snapshot id is the same model as its alias. The date stamp starts with "-digit"
     // like a minor version, which is what the Opus 5 / Opus 5.5 rules tell apart. The protocol is
-    // the one the capabilities resolve for the id (`false` for a Sonnet outside the model table).
+    // the one the capabilities resolve for the id (`false` for an id the model table does not list).
     it.each([
       ['claude-opus-5-20261001', 'claude-opus-5', 'anthropic', disabled],
       ['claude-sonnet-5-20261001', 'claude-sonnet-5', false, disabled],
@@ -58,8 +58,8 @@ describe('thinking control: what a pick can do per model and wire', () => {
       ['claude-opus-5.5-20261001', 'claude-opus-5-5', 'anthropic', alwaysOn],
       ['claude-sonnet-5-5-20261001', 'claude-sonnet-5-5', false, betweenTools],
       ['claude-haiku-5-5-20261001', 'claude-haiku-5-5', false, disabled],
-      ['claude-fable-5-20261001', 'claude-fable-5', 'anthropic', alwaysOn],
-      ['claude-fable-5-2-20261001', 'claude-fable-5-2', 'anthropic', alwaysOn],
+      ['claude-fable-5-20261001', 'claude-fable-5', false, alwaysOn],
+      ['claude-fable-5-2-20261001', 'claude-fable-5-2', false, alwaysOn],
       ['claude-opus-4-8-20260601', 'claude-opus-4-8', 'anthropic', omit],
       ['claude-opus-4-1-20250805', 'claude-opus-4-1', 'anthropic', budget],
       ['claude-opus-4-20250514', 'claude-opus-4', 'anthropic', budget],

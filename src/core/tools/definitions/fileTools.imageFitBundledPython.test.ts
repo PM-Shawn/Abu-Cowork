@@ -60,7 +60,13 @@ function picture(name: string, width: number, height: number, noise: boolean): s
 const imageOf = (result: unknown) => (result as ToolResultContent[]).find((b): b is Extract<ToolResultContent, { type: 'image' }> => b.type === 'image')!;
 
 describe.skipIf(!hasPillow)('read_file with no file access (the open-source build) fits a plain picture by its long side and byte limit', () => {
-  beforeAll(() => { dir = mkdtempSync(join(tmpdir(), 'fit-')); });
+  beforeAll(() => {
+    // The first start of a freshly unpacked interpreter and the first load of Pillow are slow:
+    // paid here, under the hook's time limit, and a missing library fails with its name.
+    const warm = spawnSync(python, ['-c', 'import PIL'], { encoding: 'utf8' });
+    if (warm.status !== 0) throw new Error(`${python} cannot import PIL: ${warm.stderr || warm.error?.message}`);
+    dir = mkdtempSync(join(tmpdir(), 'fit-'));
+  });
   afterAll(() => { rmSync(dir, { recursive: true, force: true }); });
 
   const read = (file: string) => readFileTool.execute({ path: file }, { supportsVision: true } as ToolExecutionContext);

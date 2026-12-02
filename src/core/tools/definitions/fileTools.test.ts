@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { createRequire } from 'node:module';
 import { invoke } from '@tauri-apps/api/core';
 import { writeTextFile, readTextFile, readFile, exists, stat } from '@tauri-apps/plugin-fs';
 import { readFileTool, writeFileTool, deleteFileTool, editFileTool, searchFilesTool, findFilesTool, checkOpenDocumentTool } from './fileTools';
@@ -29,12 +30,13 @@ vi.mock('../../agent/defaultWorkspace', () => ({
   bindWorkspaceFromWrite: (...args: unknown[]) => bindWorkspaceFromWriteMock(...args),
 }));
 
-// Regression coverage for the shell-injection fixes in the PDF branch of
-// readFileTool. These tests prove the *interface contract* — the migrated
-// call sites must dispatch to `run_argv_command` with the raw filePath as
-// an argv element, never to `run_shell_command` with an interpolated
-// command string. If anyone regresses this (e.g. by going back to
-// `pdftotext "${filePath}" -`), these tests fail immediately.
+// Regression coverage for the shell-injection fixes in the way readFileTool
+// starts a program on a file (a PDF goes to the document reader, a program on
+// the bundled Python). These tests prove the *interface contract* — the call
+// sites must dispatch to `run_argv_command` with the raw filePath as an argv
+// element, never to `run_shell_command` with an interpolated command string.
+// If anyone regresses this (e.g. by building a command line such as
+// `python3 reader.py "${filePath}"`), these tests fail immediately.
 //
 // Verified-exploitable payloads (see T1 verification in the fix commit):
 //   - `/tmp/x"; touch /tmp/PWN; y=".pdf`  — double-quote breakout
@@ -156,12 +158,45 @@ describe('readFileTool — PDF shell injection regression', () => {
     const result = String(await readFileTool.execute({ path: EVIL_PDF_DOLLAR }));
 
     expect(result).toBe('Error reading file: The document reader (the bundled Python) did not run to its end: Python was not found');
-    // One command, the reader: no pdftotext, no second Python program.
+    // One command, the reader: no second program is tried for the PDF.
     expect(invoke).toHaveBeenCalledTimes(1);
     const [cmd, payload] = nthCall(0);
     expect(cmd).toBe('run_argv_command');
     expect(payload.args[2]).toBe('pdf-read');
     expect(payload.args[4]).toBe(EVIL_PDF_DOLLAR);
+  });
+
+  // The Electron host starts programs without a shell, so it never answers 127 for a missing
+  // interpreter: `resolveBundledProgram` refuses the command before anything is started.
+  describe('when the bundled interpreter is not on disk', () => {
+    const { resolveBundledProgram } = createRequire(import.meta.url)('../../../../electron/runtimeResolver.cjs') as {
+      resolveBundledProgram: (app: { isPackaged: boolean }, program: string, args: string[], options: { repoRoot: string }) => unknown;
+    };
+    const INSTALL = '/Users/zhangsan/Applications/abu-install-that-is-not-there';
+    function hostRefusal(): Error {
+      try {
+        resolveBundledProgram({ isPackaged: false }, 'python3', ['-c', 'pass'], { repoRoot: INSTALL });
+      } catch (err) {
+        return err as Error;
+      }
+      throw new Error('the host resolved an interpreter that is not there');
+    }
+
+    it.each([
+      ['as the host throws it', () => hostRefusal()],
+      ['as Electron relays it from the main process', () => new Error(`Error invoking remote method 'tauri-invoke': ${String(hostRefusal())}`)],
+      ['as a plain string', () => String(hostRefusal())],
+    ])('reports the host\'s refusal like every other reader fault, without the install path: %s', async (_form, refusal) => {
+      expect(String(refusal())).toContain(`Bundled Python executable is missing: ${INSTALL}`);
+      vi.mocked(invoke).mockRejectedValue(refusal());
+
+      const result = String(await readFileTool.execute({ path: EVIL_PDF_DOLLAR }));
+
+      expect(result).toBe('Error reading file: The document reader (the bundled Python) did not run to its end: Python was not found');
+      expect(result).not.toContain('zhangsan');
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(nthCall(0)[1].args[2]).toBe('pdf-read');
+    });
   });
 
   it('never dispatches run_shell_command when reading a PDF', async () => {

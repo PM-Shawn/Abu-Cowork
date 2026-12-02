@@ -183,7 +183,8 @@
  *
  * ── `read_file`'s PDF/PPTX/archive branches — NOT bundle-unsafe, but
  * FUNCTIONALLY unsupported locally (see `READ_FILE_UNSUPPORTED_LOCALLY`) ──
- * `read_file`'s PDF branch (`fileTools.ts:111,125`), `toolHelpers.ts`'s
+ * `read_file`'s PDF reader (`fileRead/documentProbe.ts`, a program on the
+ * bundled Python), `toolHelpers.ts`'s
  * `extractPptxViaPython` (pptx via `extractOfficeText`), and
  * `listArchiveContents`'s non-Windows `.zip`/`.tar`/`.tar.gz`/`.tgz`/`.gz`
  * branches all call `invoke('run_argv_command', ...)` — a command NOT on
@@ -192,14 +193,17 @@
  * already allowlisted — the design doc §5's "3d-4" row leans against adding
  * it without a specific safety case, and this batch found none strong enough
  * to justify one). Reached locally, `native.invoke` rejects with "not
- * allowlisted" — but EACH of these call sites already has its OWN internal
+ * allowlisted". The PDF reader does not catch that rejection: `read_file`
+ * would answer `Error reading file: …not allowlisted` for a PDF the shell
+ * can read. The `.pptx` and archive call sites each have their OWN internal
  * `try/catch` around the `invoke()` call (existing behavior, there to
- * degrade gracefully when `pdftotext`/`python3`/`unzip`/`tar` aren't
+ * degrade gracefully when `python3`/`unzip`/`tar` aren't
  * installed on the shell's machine) that SWALLOWS that rejection and returns
- * a normal string `ToolResult` (a misleading "install pdftotext" / "Python3
+ * a normal string `ToolResult` (a misleading "Python3
  * not available" hint) — it does NOT throw past `read_file`'s own outer
  * `try/catch` either. So a plain `entry.tool.execute()` call for these
- * extensions would silently succeed with a WRONG, misleading result instead
+ * extensions would return an error (PDF) or silently succeed with a WRONG,
+ * misleading result (`.pptx`, archives) instead
  * of naturally falling back — verified by reading the actual catch/return
  * structure, not assumed from the design doc's framing (which describes this
  * as "PDF 分支自然回退" — that does not hold as written; see the report).
@@ -438,7 +442,7 @@ const readFileLocalTool: ToolDefinition = {
     // A PDF read, a view of part of a picture and the fit of a picture over the limits run Python in the shell, which the sidecar cannot start.
     if (readFileUnsupportedLocally(path) || readFileNeedsHostProcess(path, input) || await readFileNeedsPictureFit(path, context)) {
       throw new LocalToolUnsupportedError(
-        `read_file: "${path}" needs run_argv_command (pdftotext/python3/unzip/tar), which is not on the sidecar's native.invoke allowlist — falling back to the reverse tool.invoke path, where the shell can run it directly.`,
+        `read_file: "${path}" needs run_argv_command (python3/unzip/tar), which is not on the sidecar's native.invoke allowlist — falling back to the reverse tool.invoke path, where the shell can run it directly.`,
       );
     }
     return readFileTool.execute(input, context);

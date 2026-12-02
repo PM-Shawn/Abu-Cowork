@@ -27,13 +27,15 @@ const UNIX_READ_ONLY: RegExp[] = [
   /^grep\b/, /^egrep\b/, /^fgrep\b/, /^rg\b/, /^ag\b/, /^fd\b/,
   /^find\b(?!.*-delete)(?!.*-exec\s+rm)/,
 
-  // System info
-  /^which\b/, /^where\b/, /^type\b/, /^echo\b/, /^printf\b/, /^pwd\b/,
+  // System info. `where`, `set` and `export` end with `(?![\w-])`, not `\b`:
+  // PowerShell names a cmdlet `Verb-Noun`, so `\b` would let `set` match
+  // `Set-ItemProperty` and `export` match `Export-Csv`.
+  /^which\b/, /^where(?![\w-])/, /^type\b/, /^echo\b/, /^printf\b/, /^pwd\b/,
   /^date\b/, /^whoami\b/, /^id\b/, /^uname\b/, /^hostname\b/, /^uptime\b/,
   /^sw_vers\b/, /^arch\b/, /^sysctl\b/,
 
   // Environment
-  /^env\b/, /^printenv\b/, /^set\b/, /^export\b/,
+  /^env\b/, /^printenv\b/, /^set(?![\w-])/, /^export(?![\w-])/,
   /^locale\b/, /^ulimit\b/,
 
   // Process inspection
@@ -71,19 +73,25 @@ const UNIX_READ_ONLY: RegExp[] = [
   // Disk/system info
   /^diskutil\s+(list|info)\b/, /^system_profiler\b/,
   /^defaults\s+read\b/,
-  // Property lists: print or check only (`-convert`, `-insert`, `-replace` write the file)
-  /^plutil\s+(-p|-lint)\b/,
+  // Property lists: print or check, with no other verb and no `-o <file>`.
+  // `-convert` and `-extract` write their result over the input unless `-o`
+  // names another place, so they only read with `-o -` (standard output).
+  /^plutil\s+(?:-p|-lint)(?:\s+(?:-s|--|[^\s-]\S*))*\s*$/,
+  /^plutil\s+(?:-convert\s+\S+|-extract\s+\S+\s+\S+)(?:\s+(?:-s|-r|--|[^\s-]\S*))*\s+-o\s+-(?:\s+(?:-s|-r|--|[^\s-]\S*))*\s*$/,
+  /^(?:\/usr\/libexec\/)?PlistBuddy(?:\s+-x)?(?:\s+-c\s+(?:"Print(?:\s[^"]*)?"|'Print(?:\s[^']*)?'|Print))+\s+[^\s-]\S*\s*$/,
+  // Conditions
+  /^test\s/, /^\[\s/, /^\[\[\s/,
 ];
 
 /**
  * Windows/PowerShell commands that only read data.
  */
 const WIN_READ_ONLY: RegExp[] = [
-  /^dir\b/i, /^type\b/i, /^where\b/i, /^echo\b/i,
+  /^dir\b/i, /^type\b/i, /^where(?![\w-])/i, /^echo\b/i,
   /^hostname\b/i, /^ipconfig\b/i, /^whoami\b/i,
   /^systeminfo\b/i, /^findstr\b/i, /^tree\b/i,
   /^more\b/i, /^fc\b/i, /^ver\b/i, /^path\b/i,
-  /^tasklist\b/i, /^set\b/i, /^cls\b/i,
+  /^tasklist\b/i, /^set(?![\w-])/i, /^cls\b/i,
   /^Get-Content\b/i, /^Get-ChildItem\b/i, /^Get-Item\b/i,
   /^Get-Process\b/i, /^Get-Service\b/i, /^Get-Date\b/i,
   /^Get-Location\b/i, /^Get-Command\b/i, /^Get-Help\b/i,
@@ -92,6 +100,8 @@ const WIN_READ_ONLY: RegExp[] = [
   /^Test-Path\b/i, /^Test-Connection\b/i,
   /^Format-List\b/i, /^Format-Table\b/i,
   /^Select-Object\b/i, /^Sort-Object\b/i, /^Out-String\b/i,
+  /^(?:Get-ItemProperty|Get-ItemPropertyValue|gp|gpv|gi|gci|Get-FileHash|Get-Member|gm|ConvertTo-Json|Write-Output|Write-Host|Out-Null|sls|select|fl|ft|measure)(?![\w-])/i,
+  /^reg(?:\.exe)?\s+query(?![\w-])/i,
 ];
 
 /**

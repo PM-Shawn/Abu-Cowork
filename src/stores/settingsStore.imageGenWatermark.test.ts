@@ -17,6 +17,13 @@ describe('V56 image-generation watermark setting', () => {
     expect(migrated.imageGeneration).toEqual({ backends: [], watermark: false });
   });
 
+  // An older build that opens a V56 store writes it back under 55, so the step runs again
+  // on the next start of this build: it must not turn a saved "off" back on.
+  it('keeps a watermark that was turned off when a store written back by an older build is migrated again', async () => {
+    const migrated = await migrate({ imageGeneration: { backends: [], watermark: false } }, 55);
+    expect(migrated.imageGeneration).toEqual({ backends: [], watermark: false });
+  });
+
   it('does not invent image settings that were never saved', async () => {
     const migrated = await migrate({}, 55);
     expect(migrated.imageGeneration).toBeUndefined();

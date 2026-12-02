@@ -161,6 +161,24 @@ describe('redactSensitiveMediaText', () => {
       expect(sanitized).toContain('[REDACTED:path]');
     });
 
+    // Drive paths, UNC shares and file:// URLs are redacted as on upstream/dev,
+    // right after Chinese text as well.
+    it.each([
+      ['已保存到C:\\tmp\\a.png', '已保存到[REDACTED:path]'],
+      ['已保存到\\\\server\\share\\a.png', '已保存到[REDACTED:path]'],
+      ['见file:///tmp/a.png', '见file://[REDACTED:path]'],
+    ])('redacts a drive, UNC or file path right after Chinese text: %s', (text, expected) => {
+      expect(redactSensitiveMediaText(text)).toBe(expected);
+    });
+
+    // `~/` is redacted whatever follows it, one segment too.
+    it.each([
+      ['see ~/客户资料', 'see [REDACTED:path]'],
+      ['see ~/123', 'see [REDACTED:path]'],
+    ])('redacts every ~/ path: %s', (text, expected) => {
+      expect(redactSensitiveMediaText(text)).toBe(expected);
+    });
+
     it('ends a path at Chinese punctuation, so the sentence after it stays', () => {
       expect(redactSensitiveMediaText('截图已保存到/Users/alice/a.png，请查看。')).toBe('截图已保存到[REDACTED:path]，请查看。');
       expect(redactSensitiveMediaText('文件（D:\\合同\\a.pdf）已读')).toBe('文件（[REDACTED:path]）已读');
@@ -187,8 +205,10 @@ describe('redactSensitiveMediaText', () => {
       expect(redactSensitiveMediaText(text)).toBe('[REDACTED:path]');
     });
 
-    // A path written without a root, or right after Chinese text, is ordinary
-    // text unless it goes through a user's folder: upstream/dev keeps these too.
+    // A path written without a root, from `./` or `../`, or right after Chinese
+    // text is ordinary text unless it goes through a user's folder. upstream/dev
+    // keeps the five rows without a root and 已保存到/tmp/a.png whole, and cuts
+    // the ./ and ../ rows after the dot.
     it.each([
       '客户资料/合同.pdf',
       '图片/a.png',
@@ -212,19 +232,42 @@ describe('redactSensitiveMediaText', () => {
       expect(redactSensitiveMediaText(text)).toBe(expected);
     });
 
-    // A relative path stays relative to something the text does not name, but
-    // not after an ASCII word or a dot: `file./x` and `v1./x` are no path starts.
-    it.each(['file./Users/alice/x.txt', 'v1../Users/alice/x.txt'])('starts no relative path inside %s', (text) => {
-      expect(redactSensitiveMediaText(text)).not.toBe('[REDACTED:path]');
-      expect(redactSensitiveMediaText(text).startsWith(text.slice(0, 2))).toBe(true);
+    // `./` and `../` start no path right after an ASCII word or a dot, nor `~`
+    // right after a letter or digit, but the `/` after them still does. A path
+    // through a user's folder is redacted from that `/`, as on upstream/dev.
+    it.each([
+      ['file./Users/alice/x.txt', 'file.[REDACTED:path]'],
+      ['v1../Users/alice/x.txt', 'v1..[REDACTED:path]'],
+      ['src/../Users/alice/x.txt', 'src/..[REDACTED:path]'],
+      ['foo-/Users/alice/x.txt', 'foo-[REDACTED:path]'],
+      ['已保存到~/Users/alice', '已保存到~[REDACTED:path]'],
+    ])('redacts the user folder in %s from its slash', (text, expected) => {
+      expect(redactSensitiveMediaText(text)).toBe(expected);
+    });
+
+    // Without a user's folder, a `/` right after a dot or a hyphen is text, as
+    // one right after Chinese text is (upstream/dev redacts these from the `/`).
+    it.each(['file./secret/keys.txt', 'v1../x', 'e.g./tmp/x', 'pre-/post-processing'])('keeps %s whole after a dot or a hyphen', (text) => {
+      expect(redactSensitiveMediaText(text)).toBe(text);
+    });
+
+    // A `/` right after a `~` that starts no path counts like any other `/`, as on upstream/dev.
+    it.each([
+      ['已保存到~/Desktop/报告.docx', '已保存到~[REDACTED:path]'],
+      ['已保存到~/a.png', '已保存到~[REDACTED:path]'],
+    ])('redacts the path after the ~ in %s', (text, expected) => {
+      expect(redactSensitiveMediaText(text)).toBe(expected);
     });
 
     // The cost of redacting every path through `Users/<name>` or `home/<name>`:
-    // a project folder called `home` is taken for a user's folder.
+    // a project folder called `home` is taken for a user's folder, also right
+    // after Chinese text, where upstream/dev keeps the path.
     it.each([
       ['see ./src/pages/home/index.tsx', 'see [REDACTED:path]'],
       ['see ../src/pages/home/index.tsx', 'see [REDACTED:path]'],
-    ])('redacts %s, a relative path with a folder named home', (text, expected) => {
+      ['首页/home/index.tsx', '首页[REDACTED:path]'],
+      ['路由是/home/index', '路由是[REDACTED:path]'],
+    ])('redacts %s, a path with a folder named home', (text, expected) => {
       expect(redactSensitiveMediaText(text)).toBe(expected);
     });
 
@@ -234,7 +277,7 @@ describe('redactSensitiveMediaText', () => {
     });
 
     // Which lone names count: a file name, or a plain ASCII name that starts with a letter.
-    it.each(['/123', '/2026', '/3d-models', '/Données', '(a)/b', '50%/year'])('keeps the lone name in %s', (text) => {
+    it.each(['/123', '/2026', '/3d-models', '/Données', '(a)/b', '50%/year', '元~/月'])('keeps the lone name in %s', (text) => {
       expect(redactSensitiveMediaText(text)).toBe(text);
     });
     it.each(['/tmp', '/secret', '/合同.pdf', '/a.png'])('still redacts the lone name %s', (text) => {

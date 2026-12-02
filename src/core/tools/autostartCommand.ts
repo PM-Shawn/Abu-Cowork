@@ -242,8 +242,12 @@ const TOO_DEEP = '\u0000too deep';
 const COMPUTED = '\u0000';
 const HOME = '<home>';
 const PROGRAM_DATA = '<programdata>';
-/** A word `xargs` or `find -exec` fills in; a variable to every reading, so it is a part only the shell knows. */
-const FILLED_IN = '$__abu_filled_in';
+/**
+ * A word `xargs` or `find -exec` fills in; a variable to every reading, so it
+ * is a part only the shell knows. Braced, so no other name starts with it, and
+ * short: it stands for every `{}` of a word.
+ */
+const FILLED_IN = '${__abu}';
 
 export function autostartCommand(
   command: string,
@@ -262,6 +266,7 @@ export function autostartCommand(
   const shell = reading === 'posix' ? getCommandShell() : null;
   if (shell !== null && !MODELED_SHELLS.test(shell)) findings.unclear = true;
   judgeLine(command, { reading, folder, previousFolder: { kind: 'unknown' }, folderStack: null, depth: 0, findings, bodies: [], budget: { braceWords: MAX_BRACE_WORDS } });
+  for (const scanned of Object.values(SCANNED)) scanned.clear();
   const t = getI18n().toolResult.commandSafety;
   if (findings.block || (findings.schedules && findings.signInTrigger) || (findings.shortcutInPlace && findings.saves)) {
     return { level: 'block', reason: t.blockAutostart };
@@ -3145,8 +3150,10 @@ interface Span { start: number; end: number; kind: 'command' | 'arithmetic' | 'w
  * group only when a blank follows it (`{a,b}` and `{}` are words), and its `}`
  * closes only after a blank or `;`; `${…}` is a variable in both shells.
  */
-function scanText(text: string, reading: ShellReading): { bare: boolean[]; spans: Span[] } {
-  const bare = new Array<boolean>(text.length).fill(false);
+function scanText(text: string, reading: ShellReading): { bare: Uint8Array; spans: Span[] } {
+  const known = SCANNED[reading].get(text);
+  if (known) return known;
+  const bare = new Uint8Array(text.length);
   const spans: Span[] = [];
   const escape = ESCAPE_CHARACTER[reading];
   type Frame =
@@ -3257,7 +3264,7 @@ function scanText(text: string, reading: ShellReading): { bare: boolean[]; spans
         const done = close();
         if (done) record(done, index + 1);
       } else if (stack.length === 0) {
-        bare[index] = true;
+        bare[index] = 1;
       }
       continue;
     }
@@ -3323,15 +3330,27 @@ function scanText(text: string, reading: ShellReading): { bare: boolean[]; spans
         continue;
       }
     }
-    if (stack.length === 0) bare[index] = true;
+    if (stack.length === 0) bare[index] = 1;
   }
   // The `$`, `@`, `<`, `>` or `=` in front of a nested part belongs to it.
-  for (const { start, end } of spans) bare.fill(false, start, end);
-  return { bare, spans };
+  for (const { start, end } of spans) bare.fill(0, start, end);
+  const scanned = { bare, spans };
+  const cache = SCANNED[reading];
+  if (cache.size >= SCANNED_KEEP) cache.delete(cache.keys().next().value as string);
+  cache.set(text, scanned);
+  return scanned;
 }
 
-/** For each character of `text`, whether the shell takes it as an operator (`scanText`). */
-function bareCharacters(text: string, reading: ShellReading): boolean[] {
+/**
+ * The texts `scanText` read last, by reading. A statement, its stages and its
+ * words are often the same string, which is then read once; `autostartCommand`
+ * empties them when it has judged a line. What is kept is never changed.
+ */
+const SCANNED: Record<ShellReading, Map<string, { bare: Uint8Array; spans: Span[] }>> = { posix: new Map(), powershell: new Map(), cmd: new Map() };
+const SCANNED_KEEP = 16;
+
+/** For each character of `text`, whether the shell takes it as an operator (`scanText`): 1 when it does. */
+function bareCharacters(text: string, reading: ShellReading): Uint8Array {
   return scanText(text, reading).bare;
 }
 

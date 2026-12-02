@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
@@ -8,6 +8,7 @@ import { zipSync } from 'fflate';
 import type { ToolExecutionContext } from '@/types';
 import type { ToolFileAccess } from '@/core/tools/fileOperation';
 import { readImageView } from './imageView';
+import { readOffice } from './officeRead';
 import type { DocumentReadParams } from './readParams';
 import {
   DOCUMENT_PROBE_SCRIPT,
@@ -267,6 +268,60 @@ describe.skipIf(!hasLibraries)('the probe program on generated files', () => {
     expect((first as ImageViewProbe).size).toEqual([40, 20]);
     expect((first as ImageViewProbe).img?.h).toBe(40 + 26);
     expect(second).toEqual({ error: expect.stringMatching(/^KeyError/) });
+  });
+
+  describe('office-image when something goes wrong', () => {
+    const rels = '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+      + [1, 2].map((n) => `<Relationship Id="rId${n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image${n}.png"/>`).join('')
+      + '</Relationships>';
+    const body = '<w:document><w:body><w:p><w:r><w:t>Body text</w:t></w:r><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r>'
+      + '<w:r><w:drawing><a:blip r:embed="rId2"/></w:drawing></w:r></w:p></w:body></w:document>';
+    /** A Word file with two pictures in its text; the second is a real picture or bytes that are none. */
+    const writeDocx = (name: string, second: Uint8Array) => {
+      const text = (value: string) => new TextEncoder().encode(value);
+      writeFileSync(join(dir, name), zipSync({
+        'word/document.xml': text(body), 'word/_rels/document.xml.rels': text(rels),
+        'word/media/image1.png': new Uint8Array(samplePng()), 'word/media/image2.png': second,
+      }));
+      return join(dir, name);
+    };
+    /** read_file's Office read on the real program; `program` replaces the program for a planted defect. */
+    const readWith = (file: string, program?: string) => {
+      const runProcessor = async (path: string, _python: string, args: readonly (string | null)[]) => {
+        const out = spawnSync(python, args.map((arg, i) => (i === 1 && program ? program : arg ?? path)), { cwd: dir, encoding: 'utf8', timeout: 30_000 });
+        return { code: out.status ?? 1, stdout: out.stdout, stderr: out.stderr };
+      };
+      const bytes = new Uint8Array(readFileSync(file));
+      const files = { readFile: async () => bytes, stat: async () => ({ size: bytes.length, isFile: true, isDirectory: false }), runProcessor } as unknown as ToolFileAccess;
+      return readOffice(file, { pages: null, region: null, rotate: 0, imageIndex: null, textOffset: 0 }, { files } as ToolExecutionContext);
+    };
+    const manifestOf = (outcome: Awaited<ReturnType<typeof readOffice>>) => {
+      if (outcome.kind !== 'done' || typeof outcome.result === 'string') throw new Error('expected text and pictures');
+      return { text: (outcome.result[0] as { text: string }).text, images: outcome.result.filter((block) => block.type === 'image').length };
+    };
+
+    it('keeps the text and the other picture, and names the picture whose data is no picture', async () => {
+      const read = manifestOf(await readWith(writeDocx('one-bad.docx', new TextEncoder().encode('not a picture at all'))));
+      expect(read.text).toContain('Body text');
+      expect(read.text).toContain('Attached below, in this order: Image 1.');
+      expect(read.text).toMatch(/Could not be attached: Image 2: UnidentifiedImageError: /);
+      expect(read.images).toBe(1);
+    });
+
+    it('fails the read for a defect of the renderer past a picture\'s opening, where the same file reads with the program as it is', async () => {
+      const file = writeDocx('two-good.docx', new Uint8Array(samplePng()));
+      expect(manifestOf(await readWith(file))).toMatchObject({ images: 2, text: expect.stringContaining('Attached below, in this order: Image 1, Image 2.') });
+      const program = DOCUMENT_PROBE_SCRIPT.replace(/\ntry:\n(?= +\{'pdf-read')/, "\ndef rulers(*a):\n    raise OSError('planted in the renderer, past the opening')\ntry:\n");
+      expect(program).not.toBe(DOCUMENT_PROBE_SCRIPT);
+      await expect(readWith(file, program)).rejects.toThrow('The document reader (the bundled Python) failed: OSError: planted in the renderer, past the opening');
+    });
+
+    it.each([
+      ['an option of the wrong type for one picture', { parts: ['word/media/image1.png'], side: 'wide' }],
+      ['options of the wrong type for the whole run', { parts: 'x', side: 1, render_seconds: 'a' }],
+    ])('answers with the exception itself, not with a picture that could not be attached: %s', (_case, options) => {
+      expect(run<OfficeImageProbe>('office-image', options, join(dir, 'input.docx'))).toMatchObject({ ok: false, error: 'TypeError' });
+    });
   });
 
   describe('image-view when something goes wrong', () => {

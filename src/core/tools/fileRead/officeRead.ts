@@ -3,7 +3,7 @@ import { getBaseName } from '@/utils/pathUtils';
 import { getI18n, format } from '@/i18n';
 import { readFile as readBinFile } from '../fsBridge';
 import { getFileExtension } from '../helpers/toolHelpers';
-import { cleanProbeDetail, runDocumentProbe, tooLargeError, type ImageViewProbe, type OfficeImageProbe } from './documentProbe';
+import { cleanProbeDetail, readerDefect, runDocumentProbe, tooLargeError, type ImageViewProbe, type OfficeImageProbe } from './documentProbe';
 import {
   readOfficeManifest,
   type ChartSeries,
@@ -237,7 +237,14 @@ export function buildPptxResult(manifest: OfficeManifest, holdings: string[]): s
   return `${head.join('\n')}\n\n${boundedBody(body.join('\n'), 'pptx')}`;
 }
 
-/** Render pictures with the probe; the reason in words when a limit or the program's own report says they could not be drawn. */
+/**
+ * Render pictures with the probe. A limit that stopped the renderer leaves the document's text
+ * readable, so the read goes on and says in words why the pictures are missing; a picture whose
+ * own data cannot be opened is reported in its place among the views. A renderer that cannot
+ * run is thrown by runDocumentProbe, and an exception the renderer reports is thrown here: by
+ * then the file is unpacked and each picture's own data is judged one by one, so nothing is
+ * left that such an exception could say about the file.
+ */
 async function renderPictures(
   filePath: string,
   pictures: readonly OfficePicture[],
@@ -246,12 +253,16 @@ async function renderPictures(
 ): Promise<{ views: OfficeImageProbe['views'] } | { problem: string } | { aborted: true }> {
   const outcome = await runDocumentProbe<OfficeImageProbe>(filePath, 'office-image', { ...options, parts: pictures.map((p) => p.part) }, context);
   switch (outcome.status) {
-    case 'ok': return { views: outcome.value.views };
+    case 'ok': {
+      const views: unknown = outcome.value.views;
+      if (!Array.isArray(views) || views.length !== pictures.length) {
+        throw readerDefect({ error: 'office-image', message: `no answer for each of the ${pictures.length} pictures asked for` });
+      }
+      return { views: outcome.value.views };
+    }
     case 'aborted': return { aborted: true };
-    // The outcomes below leave the document's text readable, so the read goes on and says why the
-    // pictures are missing. A renderer that cannot run at all is thrown by runDocumentProbe.
     case 'limit': return { problem: `the picture renderer was stopped before it finished: ${outcome.detail}` };
-    case 'failed': return { problem: outcome.message ? `${outcome.error}: ${outcome.message}` : outcome.error };
+    case 'failed': throw readerDefect(outcome);
     case 'tooLarge': return { problem: tooLargeError(getBaseName(filePath), outcome.bytes, outcome.limit).replace(/^Error: /, '') };
   }
 }
@@ -288,7 +299,7 @@ async function showPicture(
   if ('aborted' in rendered) return { kind: 'aborted' };
   if ('problem' in rendered) return { kind: 'done', result: `Error: Image ${picture.index} could not be shown (${rendered.problem}).` };
   const view = rendered.views[0];
-  if (!view || !isView(view)) return { kind: 'done', result: `Error: Image ${picture.index} could not be shown (${view && 'error' in view ? view.error : 'no answer'}).` };
+  if (!isView(view)) return { kind: 'done', result: `Error: Image ${picture.index} could not be shown (${view.error}).` };
   if (!view.img) return { kind: 'done', result: `Error: Image ${picture.index} came out too large to return; ask for a smaller region.` };
   const where = describeView(view.region, view.rotate, 'whole picture');
   const places = picture.where.join(', ');
@@ -317,8 +328,7 @@ async function attachPictures(
   const failed: string[] = [];
   drawable.forEach((picture, i) => {
     const view = rendered.views[i];
-    if (!view) failed.push(`Image ${picture.index}: the renderer gave no answer for it`);
-    else if (!isView(view)) failed.push(`Image ${picture.index}: ${cleanProbeDetail(view.error)}`);
+    if (!isView(view)) failed.push(`Image ${picture.index}: ${cleanProbeDetail(view.error)}`);
     else if (!view.img) failed.push(`Image ${picture.index}: too large to attach`);
     else {
       shown.push(picture);

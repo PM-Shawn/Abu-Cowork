@@ -479,11 +479,10 @@ def office_image():
         if time.time() - T0 > O.get('render_seconds', 22):
             out.append({'error': 'not rendered in the time available'})
             continue
-        try:
-            v = view(Image.open(io.BytesIO(z.read(part)), formats=RASTER), left // (len(parts) - k))
-            left -= len(v['img']['data']) if v['img'] else 0
-        except Exception as e:
-            v = {'error': '%s: %s' % (type(e).__name__, str(e)[:200])}
+        # reading the part is part of opening the picture, so a part that is not in the file is
+        # that picture's error too; the other pictures are still drawn
+        v = view(lambda: Image.open(io.BytesIO(z.read(part)), formats=RASTER), left // (len(parts) - k))
+        left -= len(v['img']['data']) if v.get('img') else 0
         out.append(v)
     emit({'ok': True, 'views': out})
 
@@ -589,7 +588,10 @@ export interface RasterViewProbe extends ImageViewProbe {
 
 export interface OfficeImageProbe {
   ok: true;
-  /** One entry per requested part, in order. */
+  /**
+   * One entry per requested part, in order. `error` says why that one picture is missing: what
+   * Pillow raised while opening or decoding it, or that the time ran out before its turn.
+   */
   views: Array<ImageViewProbe | { error: string }>;
 }
 

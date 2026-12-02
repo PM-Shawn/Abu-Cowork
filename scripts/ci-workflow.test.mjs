@@ -398,3 +398,14 @@ test('CI and Electron Build cancel superseded pull request runs without serialis
     );
   }
 });
+
+test('the macOS Electron job runs the office skill Python tests with the bundled Python, and cannot skip them', () => {
+  const steps = YAML.parse(e2e).jobs?.['e2e-electron-shard']?.steps ?? [];
+  const step = steps.find((candidate) => candidate.name === 'Office skill scripts with the bundled Python');
+  assert.ok(step, 'office skill scripts step missing');
+  // the runtime is prepared before the tests run
+  assert.match(step.run, /npm run setup:electron-runtimes\n\s*npx vitest run scripts\/officeSkills\.test\.ts/);
+  // with this variable set, officeSkills.test.ts fails instead of skipping when the Python is not usable
+  assert.match(step.env?.OFFICE_SKILLS_PYTHON ?? '', /electron\/\.runtime\/python-runtime\/bin\/python3$/);
+  assert.equal(step['continue-on-error'], undefined);
+});

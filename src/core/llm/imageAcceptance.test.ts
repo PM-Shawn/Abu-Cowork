@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import type { Message } from '../../types';
 import { formatNote, judgeImage, notPictureNote, oversizeNote, oversizeBytesNote } from './imageAcceptance';
 import { normalizeMessages, type PreparedToolCall } from './messageNormalizer';
@@ -77,6 +77,21 @@ describe('judgeImage', () => {
       expect(judgeImage('image/png', data, 3000, 5 * 1024 * 1024)).toEqual({ kind: 'leave-out', note, notPicture: NOT_BASE64 });
       expect(judgeImage('image/jpg', data, 2000)).toEqual({ kind: 'leave-out', note, notPicture: NOT_BASE64 });
     }
+  });
+
+  describe('an error that is not "invalid Base64" or "not UTF-8"', () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    it('surfaces from the Base64 decode instead of reading as "not a picture"', () => {
+      vi.stubGlobal('atob', () => { throw new RangeError('decoder defect'); });
+      expect(() => judgeImage('image/png', 'AAAA', 2000)).toThrow(new RangeError('decoder defect'));
+    });
+
+    it('surfaces from the text check instead of reading as "could still be a picture"', () => {
+      vi.stubGlobal('TextDecoder', class { decode(): string { throw new RangeError('decoder defect'); } });
+      // Printable bytes in no picture format reach the text check.
+      expect(() => judgeImage('image/png', btoa('plain text, no picture'), 2000)).toThrow(new RangeError('decoder defect'));
+    });
   });
 
   const text = (value: string) => b64(new TextEncoder().encode(value));

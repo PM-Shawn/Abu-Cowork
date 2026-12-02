@@ -1093,6 +1093,29 @@ describe('subagentRunner', () => {
       expect(params.workspacePathSnapshot).toBeNull();
     });
 
+    it.each([
+      ['in the allowlist', true, true],
+      ['not in the allowlist', false, false],
+      ['without the mark', undefined, false],
+    ])('a delegated IM run inherits the allowlist mark of its parent run: sender %s', async (_name, senderInAllowlist, expected) => {
+      const { getSubagentRunInheritance } = await importFresh();
+
+      const inherited = getSubagentRunInheritance({
+        loopId: 'loop-im-parent',
+        conversationId: 'conv-im-parent',
+        runPermissionCeiling: { version: 1, source: 'im', capability: 'safe_tools' },
+        imReplyTarget: { platform: 'feishu', chatId: 'chat-trusted' },
+        imContext: {
+          platform: 'feishu',
+          workspacePath: '/srv/im-workspace',
+          replyChatId: 'chat-trusted',
+          ...(senderInAllowlist === undefined ? {} : { senderInAllowlist }),
+        },
+      } as never, 'scope-im', '/srv/im-workspace');
+
+      expect(inherited.imContext?.senderInAllowlist).toBe(expected);
+    });
+
     it('uses the parent run settings snapshot for both subagent credentials and sidecar model selection', async () => {
       getSidecarStatus.mockReturnValue('running');
       sidecarRequestMock.mockResolvedValue({
@@ -1193,23 +1216,6 @@ describe('subagentRunner', () => {
         },
         parentLoopId: 'loop-im-parent',
       }));
-
-      // The delegated run answers the same sender as its parent run.
-      const imParent = (senderInAllowlist?: boolean) => getSubagentRunInheritance({
-        loopId: 'loop-im-parent',
-        conversationId: 'conv-im-parent',
-        runPermissionCeiling: { version: 1, source: 'im', capability: 'safe_tools' },
-        imReplyTarget: { platform: 'feishu', chatId: 'chat-trusted' },
-        imContext: {
-          platform: 'feishu',
-          workspacePath: '/srv/im-workspace',
-          replyChatId: 'chat-trusted',
-          ...(senderInAllowlist === undefined ? {} : { senderInAllowlist }),
-        },
-      } as never, 'scope-im', '/srv/im-workspace').imContext?.senderInAllowlist;
-      expect(imParent(true)).toBe(true);
-      expect(imParent(false)).toBe(false);
-      expect(imParent()).toBe(false);
 
       await runSubagent({ agent, task: 'do the thing', settingsReader: parentReader as never });
 

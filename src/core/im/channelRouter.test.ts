@@ -1399,6 +1399,10 @@ describe('sender allowlist mark in the IM context', () => {
 
   afterEach(() => {
     vi.mocked(resolveCapability).mockImplementation(() => ({ allowed: true, capability: 'safe_tools' }) as never);
+    const internal = getInternal();
+    internal.runningCount = 0;
+    internal.activeSessions.clear();
+    internal.sessionQueues.clear();
     for (const k of Object.keys(mockChannels)) delete mockChannels[k];
   });
 
@@ -1445,6 +1449,30 @@ describe('sender allowlist mark in the IM context', () => {
     await vi.waitFor(() => expect(mockRunAgentLoop).toHaveBeenCalledOnce());
     expect(mockRunAgentLoop.mock.calls[0][2].imContext.senderInAllowlist).toBe(true);
     await vi.waitFor(() => expect(internal.activeSessions.size).toBe(0));
+  });
+
+  it.each([
+    ['a sender in the allowlist', ['u1'], true],
+    ['an empty allowlist', [] as string[], false],
+  ])('a message moved from the global queue into its busy session\'s queue carries the mark: %s', async (_name, allowedUsers, expected) => {
+    const internal = getInternal();
+    const sessionKey = 'test:chat1:window';
+    const channel = makeChannel({ responseMode: 'all_messages', allowedUsers });
+    mockChannels[channel.id] = channel;
+    internal.runningCount = 3;
+    internal.activeSessions.add(sessionKey);
+    internal.queuedMessages.push({
+      message: makeMessage({ senderId: 'u1', isDirect: true, text: 'queued twice' }),
+      channelId: channel.id,
+      sessionKey,
+    });
+
+    internal.processQueue();
+
+    expect(mockRunAgentLoop).not.toHaveBeenCalled();
+    expect(internal.sessionQueues.get(sessionKey)).toEqual([
+      expect.objectContaining({ senderInAllowlist: expected }),
+    ]);
   });
 
   it('a message that waited behind a running turn of its session keeps the mark of its own sender', async () => {

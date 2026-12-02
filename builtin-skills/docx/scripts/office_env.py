@@ -58,10 +58,13 @@ def _font_dirs() -> list[str]:
         if appdata:
             dirs.append(os.path.join(appdata, "kingsoft", "office6", "fonts"))
     elif sys.platform == "darwin":
+        # Only folders any process may read. The fonts Microsoft Office installs are inside the Word app
+        # bundle (DFonts). The fonts Office downloads later sit in its group container
+        # (~/Library/Group Containers/UBF8T346G9.Office): that is another app's data, and macOS holds a
+        # process that opens it until the user answers a system prompt, so it is never scanned.
         dirs += ["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts",
                  os.path.join(home, "Library", "Fonts"),
-                 "/Applications/Microsoft Word.app/Contents/Resources/DFonts",
-                 os.path.join(home, "Library", "Group Containers", "UBF8T346G9.Office", "FontCache")]
+                 "/Applications/Microsoft Word.app/Contents/Resources/DFonts"]
         # PingFang and other downloadable system fonts live in asset folders
         dirs += glob.glob("/System/Library/AssetsV2/com_apple_MobileAsset_Font*/*/AssetData")
         dirs += glob.glob("/System/Library/AssetsV2/com_apple_MobileAsset_Font*/*.asset/AssetData")
@@ -87,7 +90,11 @@ def _names_in(path: str) -> list[tuple[str, int, int]]:
     """(normalised name, face index, rank) for every family / full / PostScript name in a font file.
 
     rank 0 is the regular weight (or a full / PostScript name, which is exact), rank 1 any other
-    weight, so a family name resolves to its Regular face and not to Black or Light."""
+    weight, so a family name resolves to its Regular face and not to Black or Light.
+
+    The files are whatever the machine has, from any vendor and decade, and fontTools raises assorted
+    errors on the odd ones (TTLibError, struct.error, UnicodeDecodeError, ...). A file, face or name
+    record that cannot be read is left out; the other fonts are still found."""
     from fontTools.ttLib import TTCollection, TTFont  # bundled with the Python runtime
 
     out: list[tuple[str, int, int]] = []
@@ -138,7 +145,7 @@ def installed_fonts() -> dict[str, tuple[str, int]]:
             _fonts_memo = {k: (v[0], v[1]) for k, v in cached["fonts"].items()}
             return _fonts_memo
     except Exception:
-        pass
+        pass    # no cache yet, or a damaged or older one: the scan below builds the table again
     table: dict[str, tuple[str, int]] = {}
     ranks: dict[str, int] = {}
     for path in files:
@@ -147,12 +154,10 @@ def installed_fonts() -> dict[str, tuple[str, int]]:
                 table[key] = (path, index)
                 ranks[key] = rank
     _fonts_memo = table
-    try:
-        os.makedirs(os.path.dirname(cache_file), exist_ok=True)
-        with open(cache_file, "w", encoding="utf-8") as fh:
-            json.dump({"signature": signature, "fonts": {k: list(v) for k, v in table.items()}}, fh)
-    except Exception:
-        pass
+    # A temp folder that cannot be written is a fault of the machine: the error is raised, not hidden.
+    os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+    with open(cache_file, "w", encoding="utf-8") as fh:
+        json.dump({"signature": signature, "fonts": {k: list(v) for k, v in table.items()}}, fh)
     return table
 
 

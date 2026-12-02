@@ -19,22 +19,56 @@ const offered = (...args: Parameters<typeof control>) => offeredThinkingEfforts(
 
 describe('thinking control: what a pick can do per model and wire', () => {
   describe('Claude (Anthropic wire)', () => {
+    const alwaysOn: ThinkingControl = { kind: 'anthropic-adaptive', off: null };
+    const disabled: ThinkingControl = { kind: 'anthropic-adaptive', off: 'disabled' };
+    const betweenTools: ThinkingControl = { kind: 'anthropic-adaptive', off: 'between_tools' };
+    const omit: ThinkingControl = { kind: 'anthropic-adaptive', off: 'omit' };
+    const budget: ThinkingControl = { kind: 'anthropic-budget' };
+    const withOff = ['off', 'low', 'high', 'max'];
+    const withoutOff = ['low', 'high', 'max'];
+
+    // The control is asserted next to the levels: the budget control and the adaptive ones that
+    // can be turned off offer the same four levels, so the levels alone do not show the class.
     it.each([
-      ['claude-fable-5', ['low', 'high', 'max']],
-      ['claude-fable-5-2', ['low', 'high', 'max']],
-      ['claude-mythos-5', ['low', 'high', 'max']],
-      ['claude-opus-5-5', ['low', 'high', 'max']],
-      ['claude-opus-5.5', ['low', 'high', 'max']],
-      ['claude-opus-5', ['off', 'low', 'high', 'max']],
-      ['claude-opus-5-20261001', ['off', 'low', 'high', 'max']],
-      ['claude-sonnet-5', ['off', 'low', 'high', 'max']],
-      ['claude-sonnet-5-5', ['off', 'low', 'high', 'max']],
-      ['claude-haiku-5-5', ['off', 'low', 'high', 'max']],
-      ['claude-opus-4-8', ['off', 'low', 'high', 'max']],
-      ['claude-opus-4-6', ['off', 'low', 'high', 'max']],
-      ['claude-sonnet-4-5', ['off', 'low', 'high', 'max']],
-    ])('%s offers %j', (id, levels) => {
+      ['claude-fable-5', alwaysOn, withoutOff],
+      ['claude-fable-5-2', alwaysOn, withoutOff],
+      ['claude-mythos-5', alwaysOn, withoutOff],
+      ['claude-opus-5-5', alwaysOn, withoutOff],
+      ['claude-opus-5.5', alwaysOn, withoutOff],
+      ['claude-opus-5', disabled, withOff],
+      ['claude-sonnet-5', disabled, withOff],
+      ['claude-sonnet-5-5', betweenTools, withOff],
+      ['claude-haiku-5-5', disabled, withOff],
+      ['claude-opus-4-7', omit, withOff],
+      ['claude-opus-4-8', omit, withOff],
+      ['claude-opus-4-6', budget, withOff],
+      ['claude-sonnet-4-5', budget, withOff],
+    ])('%s is steered by %j and offers %j', (id, expected, levels) => {
+      expect(control(id, 'anthropic', { adapter: 'claude' })).toEqual(expected);
       expect(offered(id, 'anthropic', { adapter: 'claude' })).toEqual(levels);
+    });
+
+    // A dated snapshot id is the same model as its alias. The date stamp starts with "-digit"
+    // like a minor version, which is what the Opus 5 / Opus 5.5 rules tell apart. The protocol is
+    // the one the capabilities resolve for the id (`false` for a Sonnet outside the model table).
+    it.each([
+      ['claude-opus-5-20261001', 'claude-opus-5', 'anthropic', disabled],
+      ['claude-sonnet-5-20261001', 'claude-sonnet-5', false, disabled],
+      ['claude-opus-5-5-20261001', 'claude-opus-5-5', 'anthropic', alwaysOn],
+      ['claude-opus-5.5-20261001', 'claude-opus-5-5', 'anthropic', alwaysOn],
+      ['claude-sonnet-5-5-20261001', 'claude-sonnet-5-5', false, betweenTools],
+      ['claude-haiku-5-5-20261001', 'claude-haiku-5-5', false, disabled],
+      ['claude-fable-5-20261001', 'claude-fable-5', 'anthropic', alwaysOn],
+      ['claude-fable-5-2-20261001', 'claude-fable-5-2', 'anthropic', alwaysOn],
+      ['claude-opus-4-8-20260601', 'claude-opus-4-8', 'anthropic', omit],
+      ['claude-opus-4-1-20250805', 'claude-opus-4-1', 'anthropic', budget],
+      ['claude-opus-4-20250514', 'claude-opus-4', 'anthropic', budget],
+      ['claude-sonnet-4-5-20250929', 'claude-sonnet-4-5', 'anthropic', budget],
+      // The stamp is not always last: Bedrock appends a revision to it.
+      ['claude-opus-5-20261001-v1:0', 'claude-opus-5', 'anthropic', disabled],
+    ] as const)('dated id %s is classified like %s', (dated, alias, protocol, expected) => {
+      expect(control(dated, protocol, { adapter: 'claude' })).toEqual(expected);
+      expect(control(dated, protocol, { adapter: 'claude' })).toEqual(control(alias, protocol, { adapter: 'claude' }));
     });
 
     it('says how each model is steered and what turns it off', () => {

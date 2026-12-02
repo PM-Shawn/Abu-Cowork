@@ -2724,22 +2724,23 @@ export const useChatStore = create<ChatStore>()(
         });
         // A title call still out must not make the next run wait (one-slot local server, one-request key).
         if (status === 'running' && titleSent.delete(convId)) {
-          import('../core/session/titleGen').then(({ abortConversationTitle }) => abortConversationTitle(convId)).catch(() => {});
+          void import('../core/session/titleGen').then(({ abortConversationTitle }) => abortConversationTitle(convId));
         }
         // The first reply is over (finished, failed or stopped): now the title side call may go out.
         const pendingTitle = runEnded ? titlePending.get(convId) : undefined;
         if (pendingTitle) {
           titlePending.delete(convId);
           titleSent.add(convId);
-          import('../core/session/titleGen')
+          // Not awaited: the run's end does not wait for the title. A provider error or an abort comes
+          // back as an outcome; anything this chain rejects with is a bug and stays unhandled.
+          void import('../core/session/titleGen')
             .then(({ requestConversationTitle }) => requestConversationTitle(convId, pendingTitle.message, pendingTitle.autoTitle))
             .then((outcome) => {
               // No title came back: ask again when the next run ends (titleGen bounds the attempts),
               // unless the conversation went away or a newer first message is already waiting.
               const stillThere = get().conversations[convId] ?? get().conversationIndex[convId];
               if (outcome === 'retry' && stillThere && !titlePending.has(convId)) titlePending.set(convId, pendingTitle);
-            })
-            .catch(() => {});
+            });
         }
         // Live-freshness write-through (message-storage hybrid P2): turn-end
         // is the moment a conversation's messages are settled for this round,

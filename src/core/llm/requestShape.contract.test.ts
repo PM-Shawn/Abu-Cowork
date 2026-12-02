@@ -30,10 +30,11 @@ import { OpenAICompatibleAdapter } from './openai-compatible';
 import { ClaudeAdapter } from './claude';
 import { recordCapabilityRejection, resetRejectionMemory } from './rejectionMemory';
 import { computeReasoningParams, resolveCapabilities } from './modelCapabilities';
-import { resolveThinkingPick } from './modelProfile';
+import { offeredThinkingEffortsFor, resolveThinkingPick } from './modelProfile';
 import type { AdapterKind } from './adapter';
 import type { DeclaredCapabilities } from '../../types/provider';
 import { resolveModelDeclared } from './resolveModelDeclared';
+import { internalCallOptions } from './internalCall';
 
 const FIXED_TIMESTAMP = 1_700_000_000_000;
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
@@ -455,6 +456,71 @@ describe('request shapes by model family', () => {
       });
       it('opus 4.8 (thinks only when asked), off: no thinking field at all', async () => {
         await expect(await claudeBody('claude-opus-4-8', 'off')).toMatchFileSnapshot(fixture('claude-opus-4-8-effort-off'));
+      });
+
+      // A dated snapshot id is what the API reports and what people paste into a custom model
+      // list. Its date stamp must not push it into the budget class: Opus 5 answers
+      // `enabled` + `budget_tokens` with a 400, and "off" without a field leaves it thinking.
+      describe.each([
+        ['claude-opus-5-20261001', 'claude-opus-5'],
+        ['claude-sonnet-5-20261001', 'claude-sonnet-5'],
+      ])('dated id %s', (dated, alias) => {
+        const parsed = async (model: string, effort: 'off' | 'low') => {
+          const { body } = JSON.parse(await claudeBody(model, effort)) as { body: Record<string, unknown> };
+          mockFetch.mockClear();
+          return body;
+        };
+
+        it('is steered as the adaptive model that `disabled` turns off, and the pick is kept', () => {
+          // What the settings form lists for the id.
+          expect(offeredThinkingEffortsFor({ modelId: dated, adapter: 'claude' })).toEqual(['off', 'low', 'high', 'max']);
+          for (const effort of ['off', 'low'] as const) {
+            expect(resolveThinkingPick({ modelId: dated, adapter: 'claude', declared: { supportsReasoning: true, thinkingEffort: effort } }))
+              .toEqual({ effort, control: { kind: 'anthropic-adaptive', off: 'disabled' } });
+          }
+        });
+
+        it('low: adaptive thinking with output_config.effort low and no budget', async () => {
+          const body = await parsed(dated, 'low');
+          expect(body.model).toBe(dated);
+          expect(body.thinking).toEqual({ type: 'adaptive' });
+          expect(body.output_config).toEqual({ effort: 'low' });
+          expect(body.temperature).toBe(1);
+          expect(body).toEqual({ ...(await parsed(alias, 'low')), model: dated });
+        });
+
+        it('off: thinking disabled', async () => {
+          const body = await parsed(dated, 'off');
+          expect(body.model).toBe(dated);
+          expect(body.thinking).toEqual({ type: 'disabled' });
+          expect(body).not.toHaveProperty('output_config');
+          expect(body).not.toHaveProperty('temperature');
+          expect(body).toEqual({ ...(await parsed(alias, 'off')), model: dated });
+        });
+      });
+    });
+
+    // The app's own one-shot calls (internalCall.ts) read the same thinking control as the
+    // user's pick. Opus 5 and Sonnet 5 think unless told not to, and thinking counts as output:
+    // under a title's 60 tokens the answer would come back empty.
+    describe('internal one-shot call: thinking disabled under the answer budget', () => {
+      const anthropic = (modelId: string): ProviderInstance => ({
+        id: 'anthropic', source: 'builtin', name: 'Anthropic', enabled: true, apiFormat: 'anthropic',
+        baseUrl: 'https://api.anthropic.com', apiKey: 'k', status: 'unchecked', sortOrder: 0,
+        models: [{ id: modelId, label: modelId }],
+      });
+
+      it.each([
+        'claude-opus-5', 'claude-opus-5-20261001', 'claude-sonnet-5', 'claude-sonnet-5-20261001',
+      ])('%s', async (model) => {
+        const { body } = JSON.parse(await recordClaude([user('m1', 'Name this conversation')], {
+          model, apiKey: 'k', systemPrompt: 'You write titles.',
+          ...internalCallOptions({ provider: anthropic(model), modelId: model, answerTokens: 60 }),
+        })) as { body: Record<string, unknown> };
+        expect(body.model).toBe(model);
+        expect(body.max_tokens).toBe(60);
+        expect(body.thinking).toEqual({ type: 'disabled' });
+        expect(body).not.toHaveProperty('output_config');
       });
     });
 

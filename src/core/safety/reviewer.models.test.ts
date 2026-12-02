@@ -51,8 +51,9 @@ const sentBody = () => JSON.parse((mockFetch.mock.calls[0] as [string, { body: s
 describe('reviewAction on models with different thinking controls', () => {
   beforeEach(() => mockFetch.mockReset());
 
-  it('a model whose thinking is turned off: disabled on the wire, the verdict is read from the text', async () => {
-    useClaude('claude-opus-5');
+  // The dated snapshot id is the same model as the alias and gets the same request.
+  it.each(['claude-opus-5', 'claude-opus-5-20261001'])('%s, a model whose thinking is turned off: disabled on the wire, the verdict is read from the text', async (modelId) => {
+    useClaude(modelId);
     mockFetch.mockResolvedValueOnce(stream([{ type: 'text', text: VERDICT }], 'end_turn'));
     const verdict = await reviewAction(ctx);
     expect(sentBody()).toMatchObject({ max_tokens: 200, thinking: { type: 'disabled' } });

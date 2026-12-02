@@ -33,6 +33,7 @@
  * LLM-facing text → English.
  */
 
+import { isInvalidBase64Error } from '../../utils/base64';
 import { base64ImageHeaderSize } from '../../utils/imageHeaderSize';
 import { sniffImageMediaType, SUPPORTED_IMAGE_TYPES } from '../../utils/imageUtils';
 
@@ -56,7 +57,8 @@ const NOT_BASE64 = 'data that is not valid Base64';
 function head(data: string): Uint8Array | null {
   try {
     return Uint8Array.from(atob(data.slice(0, SNIFF_CHARS)), (c) => c.charCodeAt(0));
-  } catch {
+  } catch (err) {
+    if (!isInvalidBase64Error(err)) throw err;
     return null;
   }
 }
@@ -94,7 +96,9 @@ function isText(bytes: Uint8Array): boolean {
     // `stream` lets the last character be cut off where the head ends.
     new TextDecoder('utf-8', { fatal: true }).decode(bytes, { stream: true });
     return true;
-  } catch {
+  } catch (err) {
+    // A fatal decoder throws TypeError for bytes that are not UTF-8.
+    if (!(err instanceof TypeError)) throw err;
     return false;
   }
 }

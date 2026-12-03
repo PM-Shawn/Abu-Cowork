@@ -5,12 +5,13 @@
 
 import { appDataDir, homeDir, tempDir } from '@tauri-apps/api/path';
 import { createConversationPaths } from '../session/conversationPaths';
-import { lstat } from '@tauri-apps/plugin-fs';
+import { lstat, readFile, stat } from '@tauri-apps/plugin-fs';
 import { canonicalizeElectronPathForPolicy } from '../../utils/electronHost';
 import { isMissingPathError } from '../../utils/fsErrors';
 import { normalizeLexicalPath, normalizeSeparators } from '../../utils/pathUtils';
 import { isMacOS, isWindows } from '../../utils/platform';
 import { createLogger } from '../logging/logger';
+import { AUTOSTART_PATHS_MAC, AUTOSTART_PATHS_WIN, LOGIN_SCRIPT_PATHS, isPowerShellProfile } from './autostartPlaces';
 
 const logger = createLogger('pathSafety');
 
@@ -37,6 +38,256 @@ async function getHomeDir(): Promise<string> {
   }
   return cachedHomeDir;
 }
+
+/**
+ * The data folders of the browsers people use on macOS, relative to home.
+ * Each holds every profile's cookies, saved passwords and site storage.
+ */
+const BROWSER_DATA_PATHS_MAC = [
+  'Library/Application Support/Google/Chrome',
+  'Library/Application Support/Google/Chrome Beta',
+  'Library/Application Support/Google/Chrome Canary',
+  'Library/Application Support/Google/Chrome Dev',
+  'Library/Application Support/Chromium',
+  'Library/Application Support/Microsoft Edge',
+  'Library/Application Support/Microsoft Edge Beta',
+  'Library/Application Support/Microsoft Edge Dev',
+  'Library/Application Support/Microsoft Edge Canary',
+  'Library/Application Support/BraveSoftware',
+  'Library/Application Support/Firefox',
+  'Library/Application Support/Arc',
+  'Library/Application Support/Vivaldi',
+  'Library/Application Support/com.operasoftware.Opera',
+  'Library/Safari',
+  'Library/Cookies',
+  'Library/Containers/com.apple.Safari',
+];
+
+/** The same folders on Windows, relative to the user profile. */
+const BROWSER_DATA_PATHS_WIN = [
+  'AppData/Local/Google/Chrome/User Data',
+  'AppData/Local/Google/Chrome Beta/User Data',
+  'AppData/Local/Google/Chrome SxS/User Data',
+  'AppData/Local/Google/Chrome Dev/User Data',
+  'AppData/Local/Chromium/User Data',
+  'AppData/Local/Microsoft/Edge/User Data',
+  'AppData/Local/Microsoft/Edge Beta/User Data',
+  'AppData/Local/Microsoft/Edge Dev/User Data',
+  'AppData/Local/Microsoft/Edge SxS/User Data',
+  'AppData/Local/BraveSoftware/Brave-Browser/User Data',
+  'AppData/Roaming/Mozilla/Firefox',
+  'AppData/Roaming/Opera Software',
+  'AppData/Local/Vivaldi/User Data',
+  // Browsers common in China, each a Chromium build with its own data folder.
+  'AppData/Local/360Chrome/Chrome/User Data',
+  'AppData/Roaming/360se6/User Data',
+  'AppData/Local/Tencent/QQBrowser/User Data',
+  'AppData/Roaming/SogouExplorer',
+  'AppData/Local/2345Explorer/User Data',
+  'AppData/Local/liebao/User Data',
+  'AppData/Local/CentBrowser/User Data',
+];
+
+const PASSWORD_MANAGER_PATHS_MAC = [
+  'Library/Application Support/1Password',
+  'Library/Group Containers/2BUA8C4S2C.com.1password',
+  'Library/Application Support/Bitwarden',
+  'Library/Application Support/KeePassXC',
+];
+
+const PASSWORD_MANAGER_PATHS_WIN = [
+  'AppData/Local/1Password',
+  'AppData/Roaming/Bitwarden',
+  'AppData/Roaming/KeePass',
+  'AppData/Roaming/KeePassXC',
+];
+
+/**
+ * Where command-line tools keep their access keys and tokens, on both systems:
+ * cloud CLIs, sync and database clients, the AI coding CLIs, proxy clients
+ * whose configs hold subscription secrets, and SSH/FTP clients' saved sessions.
+ * The single-name entries (`.s3cfg`, `.pgpass`) are closed wherever they sit.
+ */
+const CLOUD_CLI_CREDENTIAL_PATHS = [
+  '.config/gh',
+  '.aliyun',
+  '.tccli',
+  '.ossutilconfig',
+  '.cos.conf',
+  '.hcloud',
+  '.volcengine',
+  '.terraform.d/credentials.tfrc.json',
+  '.config/git/credentials',
+  '.config/rclone',
+  '.s3cfg',
+  '.pgpass',
+  '.cache/huggingface/token',
+  '.cache/huggingface/stored_tokens',
+  '.huggingface/token',
+  '.codex/auth.json',
+  '.claude/.credentials.json',
+  '.gemini/oauth_creds.json',
+  '.config/clash',
+  '.config/clash.meta',
+  '.config/mihomo',
+  '.config/filezilla',
+  // 1Password and DigitalOcean CLIs, Vault, Stripe, Fly.io: session tokens.
+  '.config/op',
+  '.op',
+  '.config/doctl',
+  '.vault-token',
+  '.config/stripe',
+  '.config/flyctl',
+  // Shell and REPL histories hold typed passwords, tokens and connection strings.
+  '.bash_history',
+  '.zsh_history',
+  '.zhistory',
+  '.sh_history',
+  '.history',
+  '.zsh_sessions',
+  '.python_history',
+  '.psql_history',
+  '.mysql_history',
+  '.sqlite_history',
+  '.node_repl_history',
+  '.rediscli_history',
+  '.local/share/fish/fish_history',
+];
+
+/**
+ * Electron desktop apps keep the signed-in session (Cookies, Local Storage,
+ * IndexedDB, saved tokens) in their data folder, the same as a browser does.
+ * The whole folder is closed. An editor's folder holds none of the user's own
+ * work: its `User/settings.json` can carry a proxy credential and its
+ * `User/History` keeps copies of edited files under random names, so it stays
+ * closed with no exception.
+ *
+ * The one exception is WeChat for Mac: the files people receive in chats are
+ * saved inside its container, and handing one to the assistant is an ordinary
+ * request. The received-files folder alone is readable
+ * (`BLOCKED_PATH_READ_EXCEPTIONS`); the rest of the container (the message
+ * databases, the account's keys) stays closed.
+ */
+const ELECTRON_APP_NAMES = [
+  'Slack', 'discord', 'Discord', 'Code', 'Code - Insiders', 'VSCodium', 'Cursor', 'Windsurf',
+  'Microsoft Teams', 'Notion', 'Signal', 'Telegram Desktop', 'Element', 'Obsidian',
+  'Lark', 'Feishu', 'DingTalk', 'WeChat', 'Tencent', 'QQ', 'WhatsApp', 'Figma', 'Postman',
+  'GitHub Desktop', 'Spotify', 'Zoom', 'zoom.us',
+];
+const ELECTRON_APP_DATA_PATHS_MAC = [
+  ...ELECTRON_APP_NAMES.map((name) => `Library/Application Support/${name}`),
+  'Library/Containers/com.tencent.xinWeChat',
+  'Library/Group Containers/5A4RE8SF68.com.tencent.xinWeChat',
+];
+/**
+ * Folders that stay readable inside a closed location, relative to home; `*`
+ * stands for exactly one folder name. Reads and listings only, and only when
+ * the path as written and the path it resolves to are both inside the folder
+ * (`isBlockedPath`, `readExceptionRefusal`): a link placed among the received
+ * files must not open the rest of the container. Rules that go by a file's
+ * name (`.env`, private keys) still apply inside.
+ *
+ * WeChat 4.x for Mac saves received files under
+ * `xwechat_files/<account folder>/msg/file` in its container's Documents.
+ */
+const BLOCKED_PATH_READ_EXCEPTIONS: Array<{ blockedPath: string; readableFolder: string }> = [
+  {
+    blockedPath: 'Library/Containers/com.tencent.xinWeChat',
+    readableFolder: 'Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/*/msg/file',
+  },
+];
+
+const ELECTRON_APP_DATA_PATHS_WIN = [
+  ...ELECTRON_APP_NAMES.flatMap((name) => [`AppData/Roaming/${name}`, `AppData/Local/${name}`]),
+  'AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine',
+  'AppData/Roaming/1Password',
+];
+
+/** The same kind of store in the macOS application folders. */
+const CLIENT_CREDENTIAL_PATHS_MAC = [
+  'Library/Application Support/io.github.clash-verge-rev.clash-verge-rev',
+  'Library/Application Support/mihomo-party',
+  'Library/Application Support/VanDyke',
+  'Library/Application Support/Tunnelblick',
+];
+
+/** And on Windows. */
+const CLIENT_CREDENTIAL_PATHS_WIN = [
+  'AppData/Roaming/rclone',
+  'AppData/Roaming/postgresql/pgpass.conf',
+  'AppData/Roaming/io.github.clash-verge-rev.clash-verge-rev',
+  'AppData/Roaming/mihomo-party',
+  'AppData/Roaming/FileZilla',
+  'AppData/Roaming/VanDyke',
+  'AppData/Roaming/NetSarang',
+  'Documents/NetSarang Computer',
+  'AppData/Local/WireGuard',
+  'OpenVPN/config',
+];
+
+/**
+ * File names that are a private key or a password database wherever they sit.
+ * Compared without case, by the last path component. `.pfx` / `.p12` always
+ * carry a private key; `.ovpn` and `.mobileconfig` profiles carry VPN keys,
+ * passwords and certificates.
+ */
+const BLOCKED_FILE_NAMES = new Set(['id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519']);
+const BLOCKED_FILE_EXTENSIONS = [
+  '.kdbx', '.ppk', '.keychain', '.keychain-db', '.pfx', '.p12', '.ovpn', '.mobileconfig',
+  '.jks', '.keystore', '.p8',
+];
+
+/**
+ * An SSH private key saved under a name of its own: `id_rsa_work`,
+ * `id_ed25519_sk`, `deploy_ed25519`. Never a `.pub` file, and never a name with
+ * an extension other than the key type itself (`id_card.png`, `rsa notes.txt`).
+ */
+const SSH_KEY_TYPE = '(?:rsa|dsa|ecdsa|ed25519)(?:[_-]sk)?';
+const SSH_PRIVATE_KEY_NAME = new RegExp(`^id_${SSH_KEY_TYPE}(?:[_-][^.]*)?$|^[^.]*[_-]${SSH_KEY_TYPE}$`);
+
+/**
+ * `.env` and its variants (`.env.local`, `.env.production`, `.env.dev`) hold a
+ * project's keys; the copies made to be shared (`.env.example`, `.env.dist`)
+ * hold none and stay readable.
+ */
+const ENV_FILE_SHARED_PARTS = new Set(['example', 'sample', 'template', 'tpl', 'tmpl', 'dist', 'default', 'defaults', 'schema']);
+
+/**
+ * `filename` folded to lower case. A shared copy is told by any part of the
+ * name (`.env.example`, `.env.dist`, `.env.local.example`); `.env.d.ts` (and
+ * `.d.mts`, `.d.cts`) is a TypeScript declaration of the variables' types, not
+ * their values.
+ */
+function isEnvSecretFile(filename: string): boolean {
+  if (filename === '.env') return true;
+  if (!filename.startsWith('.env.')) return false;
+  const rest = filename.slice('.env.'.length);
+  if (/^d\.[mc]?ts$/.test(rest)) return false;
+  return !rest.split('.').some((part) => ENV_FILE_SHARED_PARTS.has(part));
+}
+
+/**
+ * Files whose extension alone does not say whether they hold a secret: a
+ * `.pem` / `.key` may be a public certificate or a Keynote deck, a `.conf` is
+ * any configuration. They are closed when their text says so: a PEM private
+ * key, or a WireGuard `[Interface]` with its `PrivateKey`. Read only when
+ * small; a key file is a few kilobytes.
+ */
+const CONTENT_CHECKED_EXTENSIONS = ['.pem', '.key', '.conf'];
+/**
+ * A key bundle is a few kilobytes, but a chain file can be larger and carry its
+ * key after the certificates, so the whole file is scanned up to this size. The
+ * host reads whole files only, so the bound keeps the check cheap. A `.pem`
+ * above it is closed unread (no certificate is that large); a `.key` or `.conf`
+ * above it is a deck or a log, not a key.
+ */
+const CONTENT_CHECK_MAX_BYTES = 16 * 1024 * 1024;
+/** Extension-less files are sniffed only when small: a key saved as `deploy_key`. */
+const CONTENT_CHECK_BARE_NAME_MAX_BYTES = 64 * 1024;
+const PRIVATE_KEY_MARKERS = [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/, /^\s*PrivateKey\s*=/im];
+
+// The places a program starts from at sign-in (`AUTOSTART_PATHS_*`, `LOGIN_SCRIPT_PATHS`,
+// `isPowerShellProfile`) live in `autostartPlaces.ts`, shared with the command rule.
 
 /**
  * Sensitive paths that should NEVER be accessed (relative to home or absolute)
@@ -70,10 +321,17 @@ const BLOCKED_PATHS = [
   'Library/Keychains',
   'Library/Application Support/Google/Chrome/Default/Login Data',
   'Library/Application Support/Firefox/Profiles',
-  // Environment files that may contain secrets
-  '.env',
-  '.env.local',
-  '.env.production',
+  // Environment files: `isEnvSecretFile`.
+  // A folder the user granted is read without asking again, so every place a
+  // signed-in session or a stored password lives has to be named here. A
+  // browser keeps its cookies, saved passwords, card data and the tokens sites
+  // put in local storage in every profile folder, so the whole data folder of
+  // each browser is closed, not one file of its default profile.
+  ...BROWSER_DATA_PATHS_MAC,
+  ...PASSWORD_MANAGER_PATHS_MAC,
+  ...CLOUD_CLI_CREDENTIAL_PATHS,
+  ...CLIENT_CREDENTIAL_PATHS_MAC,
+  ...ELECTRON_APP_DATA_PATHS_MAC,
 ];
 
 /**
@@ -99,6 +357,7 @@ const SYSTEM_PATHS_READ_BLOCKED = [
   '/etc/master.passwd',
   '/private/etc/shadow',
   '/private/etc/master.passwd',
+  '/Library/Keychains',
 ];
 
 const WIN_SYSTEM_PATHS_READ_BLOCKED = [
@@ -166,9 +425,16 @@ const WIN_BLOCKED_PATHS = [
   '.docker/config.json',
   '.git-credentials',
   '.gitconfig',
-  '.env',
-  '.env.local',
-  '.env.production',
+  // Windows' own key store for the files DPAPI protects.
+  'AppData/Roaming/Microsoft/Crypto',
+  // See BLOCKED_PATHS: every store of sessions and passwords is closed by name.
+  ...BROWSER_DATA_PATHS_WIN,
+  ...PASSWORD_MANAGER_PATHS_WIN,
+  ...CLOUD_CLI_CREDENTIAL_PATHS,
+  ...CLIENT_CREDENTIAL_PATHS_WIN,
+  ...ELECTRON_APP_DATA_PATHS_WIN,
+  'AppData/Roaming/gcloud',
+  'AppData/Roaming/GitHub CLI',
 ];
 
 const WIN_SYSTEM_PATHS_WRITE_BLOCKED = [
@@ -338,8 +604,8 @@ export function getAuthorizedWritablePaths(scopeId?: AuthorizationScopeId): stri
 
 /**
  * Get all authorized directory paths (read or write).
- * Used by the working-directory boundary (workingDirs.ts) to decide whether a
- * command operates inside the user's working set.
+ * Used by `allWorkingDirectories` (workingDirs.ts). Whether a command may write
+ * somewhere goes by `getAuthorizedWritablePaths`, not by this list.
  */
 export function getAuthorizedDirs(scopeId?: AuthorizationScopeId): string[] {
   const target = getAuthorizationMap(scopeId);
@@ -400,9 +666,20 @@ export function isInScopedAuthorizedWorkspace(
  * prefix test lets the self-protection red line be stepped over by changing
  * one letter. Folded on every platform on purpose — over-matching a
  * differently-cased `~/.ABU` fails closed, under-matching fails open.
+ *
+ * On Windows the fold also drops what Win32 drops when it opens a name: dots
+ * and spaces at the end of a component (`id_rsa.`, `id_rsa `) and a stream
+ * suffix (`x.pem::$DATA`). The host's canonicalizer does this too, but when it
+ * is absent or fails the name checks would see the raw spelling.
  */
 function foldPath(path: string): string {
-  return normalizeForCompare(path).toLowerCase();
+  const folded = normalizeForCompare(path).toLowerCase();
+  if (!isWindows()) return folded;
+  return folded.split('/').map((component, index) => {
+    if (component === '' || component === '.' || component === '..' || component === '?' || (index === 0 && /^[a-z]:$/.test(component))) return component;
+    const name = component.replace(/:.*$/, '').replace(/[. ]+$/, '');
+    return name === '' ? component : name;
+  }).join('/');
 }
 
 /**
@@ -576,16 +853,29 @@ function relativePathResult(): PathCheckResult {
 /**
  * Check if a path matches any blocked pattern
  */
-async function isBlockedPath(path: string, homeOverride?: string): Promise<{ blocked: boolean; reason?: string }> {
+async function isBlockedPath(
+  path: string,
+  homeOverride?: string,
+  /**
+   * `read`: a path inside a readable folder of a closed location
+   * (`BLOCKED_PATH_READ_EXCEPTIONS`) is not blocked by that location, and the
+   * result says so (`readExceptionFor`) for the caller to hold against the
+   * other spelling of the same path (`readExceptionRefusal`).
+   */
+  purpose: 'read' | 'any' = 'any',
+): Promise<{ blocked: boolean; reason?: string; readExceptionFor?: string; readableFolder?: string }> {
   const home = homeOverride ?? await getHomeDir();
-  const comparePath = normalizeForCompare(path);
+  // Folded on every platform: macOS and Windows open `~/.SSH/id_rsa` and
+  // `~/.ssh/id_rsa` as the same file, so a case-sensitive test would hand a
+  // red line away for one capital letter (see `foldPath`).
+  const comparePath = foldPath(path);
 
   // Check absolute blocked paths for read
   const readBlocked = isWindows()
     ? [...SYSTEM_PATHS_READ_BLOCKED, ...WIN_SYSTEM_PATHS_READ_BLOCKED]
     : SYSTEM_PATHS_READ_BLOCKED;
   for (const blockedPath of readBlocked) {
-    const compareBlocked = normalizeForCompare(blockedPath);
+    const compareBlocked = foldPath(blockedPath);
     if (comparePath === compareBlocked || comparePath.startsWith(compareBlocked + '/')) {
       return { blocked: true, reason: `访问系统敏感文件被禁止: ${blockedPath}` };
     }
@@ -593,24 +883,159 @@ async function isBlockedPath(path: string, homeOverride?: string): Promise<{ blo
 
   // Select blocked list based on platform
   const blockedPaths = isWindows() ? WIN_BLOCKED_PATHS : BLOCKED_PATHS;
+  const filename = comparePath.split('/').pop() ?? '';
+  let readExceptionFor: string | undefined;
+  let readableFolder: string | undefined;
 
   // Check home-relative blocked paths
   for (const blockedPath of blockedPaths) {
-    const fullBlockedPath = normalizeForCompare(`${home}/${blockedPath}`);
+    const fullBlockedPath = foldPath(`${home}/${blockedPath}`);
     if (comparePath === fullBlockedPath || comparePath.startsWith(fullBlockedPath + '/')) {
+      const readableDepth = purpose === 'read' ? readableFolderDepth(comparePath, home, blockedPath) : null;
+      if (readableDepth !== null) {
+        readExceptionFor = blockedPath;
+        readableFolder = normalizeForCompare(path).split('/').slice(0, readableDepth).join('/');
+        continue;
+      }
       return { blocked: true, reason: `访问敏感配置文件被禁止: ~/${blockedPath}` };
     }
     // Also check if path ends with blocked filename (e.g., any .env file)
     if (blockedPath.startsWith('.') && !blockedPath.includes('/')) {
-      const filename = comparePath.split('/').pop();
-      const compareBlockedName = isWindows() ? blockedPath.toLowerCase() : blockedPath;
-      if (filename === compareBlockedName) {
+      if (filename === blockedPath.toLowerCase()) {
         return { blocked: true, reason: `访问敏感文件被禁止: ${blockedPath}` };
       }
     }
   }
 
-  return { blocked: false };
+  // A private key or a password database is one wherever it was saved.
+  if (isBlockedFileName(filename)) {
+    return { blocked: true, reason: `访问敏感文件被禁止: ${filename}` };
+  }
+
+  return readExceptionFor ? { blocked: false, readExceptionFor, readableFolder } : { blocked: false };
+}
+
+/**
+ * When a folded path is a readable folder of `blockedPath` or inside one
+ * (`BLOCKED_PATH_READ_EXCEPTIONS`): how many of its components make up that
+ * folder. Otherwise null.
+ */
+function readableFolderDepth(comparePath: string, home: string, blockedPath: string): number | null {
+  const components = comparePath.split('/');
+  for (const exception of BLOCKED_PATH_READ_EXCEPTIONS) {
+    if (exception.blockedPath !== blockedPath) continue;
+    const pattern = foldPath(`${home}/${exception.readableFolder}`).split('/');
+    if (components.length >= pattern.length
+      && pattern.every((part, index) => (part === '*' ? components[index] !== '' : components[index] === part))) {
+      return pattern.length;
+    }
+  }
+  return null;
+}
+
+/**
+ * The refusal for a read that only one spelling of the path puts inside a
+ * readable folder of a closed location: the path as written is among the
+ * received files but resolves elsewhere in the closed location, or a link
+ * outside points in. Both spellings have to be inside the folder.
+ */
+function readExceptionRefusal(
+  lexical: { readExceptionFor?: string },
+  canonical: { readExceptionFor?: string },
+): PathCheckResult | null {
+  if (lexical.readExceptionFor === canonical.readExceptionFor) return null;
+  const blockedPath = lexical.readExceptionFor ?? canonical.readExceptionFor;
+  return { allowed: false, reason: `访问敏感配置文件被禁止: ~/${blockedPath}`, denialKind: 'blocked' };
+}
+
+/** A file closed by its name alone, wherever it sits (`filename` folded to lower case). */
+function isBlockedFileName(filename: string): boolean {
+  return BLOCKED_FILE_NAMES.has(filename)
+    || SSH_PRIVATE_KEY_NAME.test(filename)
+    || BLOCKED_FILE_EXTENSIONS.some((ext) => filename.endsWith(ext))
+    || isEnvSecretFile(filename);
+}
+
+/**
+ * Whether a file of a `CONTENT_CHECKED_EXTENSIONS` kind, or a small file with
+ * no extension, holds a private key. A folder (a Keynote package) and a missing
+ * file are not one; a key-like file that cannot be read to tell is treated as one.
+ */
+async function holdsPrivateKey(path: string): Promise<boolean> {
+  const filename = foldPath(path).split('/').pop() ?? '';
+  const checkedExtension = CONTENT_CHECKED_EXTENSIONS.find((ext) => filename.endsWith(ext));
+  const bareName = !filename.includes('.');
+  if (!checkedExtension && !bareName) return false;
+  try {
+    const info = await stat(path);
+    if (info.isDirectory) return false;
+    const size = typeof info.size === 'number' ? info.size : 0;
+    if (checkedExtension) {
+      if (size > CONTENT_CHECK_MAX_BYTES) return checkedExtension === '.pem';
+    } else if (size > CONTENT_CHECK_BARE_NAME_MAX_BYTES) {
+      return false;
+    }
+    const bytes = await readFile(path);
+    const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(0, CONTENT_CHECK_MAX_BYTES));
+    return PRIVATE_KEY_MARKERS.some((marker) => marker.test(text));
+  } catch (error) {
+    return !isMissingPathError(error) && checkedExtension !== undefined;
+  }
+}
+
+/**
+ * Whether a path lies in one of the places a program is started from at sign-in
+ * (`AUTOSTART_PATHS_*`). Writes there are refused in every mode.
+ */
+async function isAutostartPath(path: string, homeOverride?: string): Promise<string | null> {
+  const home = homeOverride ?? await getHomeDir();
+  const comparePath = foldPath(path);
+  const roots = [...(isWindows() ? AUTOSTART_PATHS_WIN : AUTOSTART_PATHS_MAC), ...LOGIN_SCRIPT_PATHS];
+  for (const root of roots) {
+    const full = foldPath(`${home}/${root}`);
+    if (comparePath === full || comparePath.startsWith(`${full}/`)) return `~/${root}`;
+  }
+  if (isPowerShellProfile(comparePath)) return comparePath.split('/').slice(-2).join('/');
+  return null;
+}
+
+
+/**
+ * Whether a path lies in the app's own data folders (the Electron user data and
+ * the `com.abu.*` app data). They hold the secret store, the persisted
+ * settings, the signed-in sessions of the built-in browser and the message
+ * ledgers. Reading them is refused like a credential store; the files of a
+ * conversation that tools hand back (`checkConversationResultRead`) are checked
+ * before this and are the carve-out.
+ */
+async function isAbuAppDataPath(path: string, homeOverride?: string): Promise<boolean> {
+  const home = homeOverride ?? await getHomeDir();
+  const comparePath = foldPath(path);
+  const roots = isWindows()
+    ? [`${home}/AppData/Roaming`, `${home}/AppData/Local`]
+    : [`${home}/Library/Application Support`];
+  for (const root of roots) {
+    const foldedRoot = foldPath(root);
+    if (!comparePath.startsWith(`${foldedRoot}/`)) continue;
+    const segment = comparePath.slice(foldedRoot.length + 1).split('/')[0];
+    if (isAbuAppDataSegment(segment)) return true;
+  }
+  return false;
+}
+
+/** The refusal for a write into a start-at-sign-in location (`isAutostartPath`). */
+function autostartWriteRefusal(location: string): PathCheckResult {
+  return { allowed: false, reason: `禁止写入开机自启动位置: ${location}`, denialKind: 'blocked' };
+}
+
+/** The refusal for a read of a file whose text is a private key (`holdsPrivateKey`). */
+function privateKeyReadRefusal(): PathCheckResult {
+  return { allowed: false, reason: '禁止读取私钥文件', denialKind: 'blocked' };
+}
+
+/** The refusal for a read of the app's own data folders (`isAbuAppDataPath`). */
+function appDataReadRefusal(): PathCheckResult {
+  return { allowed: false, reason: '禁止读取本应用自身的数据目录（密钥、设置和登录状态）', denialKind: 'blocked' };
 }
 
 function pathComponentPrefixes(path: string, trustedRoot?: string): string[] {
@@ -716,7 +1141,17 @@ async function canonicalizePolicyAnchor(path: string): Promise<string | null> {
 
 type ResolvedPolicyPath =
   | { ok: true; lexicalPath: string; canonicalPath: string }
-  | { ok: false; reason: string };
+  /** `blocked`: refused as a closed location would be (a short name nobody can expand). */
+  | { ok: false; reason: string; blocked?: true };
+
+function unresolvedPathResult(resolved: { reason: string; blocked?: true }): PathCheckResult {
+  return { allowed: false, reason: resolved.reason, ...(resolved.blocked ? { denialKind: 'blocked' as const } : {}) };
+}
+
+/** A Windows 8.3 short name among the components: `PROGRA~1`, `USERDA~1`. */
+function hasShortNameComponent(path: string): boolean {
+  return path.split('/').some((component) => /^[^~]{1,6}~\d+(?:\.[^.]{0,3})?$/.test(component));
+}
 
 async function resolvePathForPolicy(
   path: string,
@@ -746,6 +1181,14 @@ async function resolvePathForPolicy(
   // Legacy Tauri/Web has no canonicalization bridge. Retain the old
   // fail-closed behavior there; the dynamic temp root keeps macOS /var's own
   // symlink from being mistaken for a user-controlled descendant link.
+  //
+  // Without the host's resolver nothing expands a Windows 8.3 short name
+  // (`USERDA~1`, `TESTUS~1`), so the lexical checks cannot tell whether it
+  // names a closed store or home itself: such a path is refused, as a link
+  // nobody can resolve is.
+  if (isWindows() && hasShortNameComponent(lexicalPath)) {
+    return { ok: false, reason: '无法核实短文件名指向的位置，请使用完整路径。', blocked: true };
+  }
   if (await isSymlinkBypass(path, followFinalSymlink)) {
     return { ok: false, reason: '检测到无法安全解析的符号链接路径，请使用实际路径。' };
   }
@@ -779,6 +1222,8 @@ async function matchAuthorizedWorkspaces(
   canonicalPath: string,
   capability: 'read' | 'write',
   scopeId?: AuthorizationScopeId,
+  /** Count only the grants of folders inside this one (a grant of the folder itself included). */
+  grantsWithin?: string,
 ): Promise<CanonicalMatch> {
   const target = getAuthorizationMap(scopeId);
   if (!target) return { lexical: false, canonical: false };
@@ -786,6 +1231,7 @@ async function matchAuthorizedWorkspaces(
   let canonical = false;
   for (const [workspace, grant] of target) {
     if (isBlankWorkspaceGrant(workspace) || !grant.capabilities.has(capability)) continue;
+    if (grantsWithin !== undefined && !isPathWithin(workspace, grantsWithin)) continue;
     if (isPathWithin(lexicalPath, workspace)) lexical = true;
     const canonicalRoot = await grant.canonicalRoot;
     if (canonicalRoot && isPathWithin(canonicalPath, canonicalRoot)) {
@@ -912,9 +1358,13 @@ async function canRequestPermission(normalizedPath: string): Promise<string | nu
     return null;
   }
 
-  // Block platform-sensitive directories
+  // Block platform-sensitive directories. Compared without case: on Windows
+  // `normalizePath` has already lowercased `firstDir`, so a literal `'AppData'`
+  // never matched and the whole AppData folder was offered (and, where
+  // permission is granted automatically, granted) as one unit; macOS opens
+  // `~/library` as `~/Library` too.
   const sensitiveDirs = isWindows() ? SENSITIVE_HOME_DIRS_WIN : SENSITIVE_HOME_DIRS_MAC;
-  if (sensitiveDirs.includes(firstDir)) {
+  if (sensitiveDirs.some((dir) => dir.toLowerCase() === firstDir.toLowerCase())) {
     return null;
   }
 
@@ -965,7 +1415,7 @@ export async function checkConversationResultRead(path: string, conversationId: 
   const root = createConversationPaths(appData).resultsDir(conversationId);
   if (!isPathWithin(normalizePath(path), normalizePath(root))) return null;
   const resolved = await resolvePathForPolicy(path);
-  if (!resolved.ok) return { allowed: false, reason: resolved.reason };
+  if (!resolved.ok) return unresolvedPathResult(resolved);
   const canonicalAppData = await canonicalizePolicyAnchor(appData);
   if (!canonicalAppData) return { allowed: false, reason: '无法安全解析会话目录' };
   const expectedRoot = createConversationPaths(canonicalAppData).resultsDir(conversationId);
@@ -985,21 +1435,30 @@ export async function checkReadPath(path: string, scopeId?: AuthorizationScopeId
   const normalizedPath = normalizePath(path);
 
   // Check blocked paths first
-  const blockCheck = await isBlockedPath(normalizedPath);
+  const blockCheck = await isBlockedPath(normalizedPath, undefined, 'read');
   if (blockCheck.blocked) {
     return { allowed: false, reason: blockCheck.reason, denialKind: 'blocked' };
   }
 
   const resolved = await resolvePathForPolicy(path);
-  if (!resolved.ok) return { allowed: false, reason: resolved.reason };
+  if (!resolved.ok) return unresolvedPathResult(resolved);
 
   const home = await getHomeDir();
   const canonicalHome = await canonicalizePolicyAnchor(home);
   if (!canonicalHome) return { allowed: false, reason: '无法安全解析用户目录' };
 
-  const canonicalBlock = await isBlockedPath(resolved.canonicalPath, canonicalHome);
+  const canonicalBlock = await isBlockedPath(resolved.canonicalPath, canonicalHome, 'read');
   if (canonicalBlock.blocked) {
     return { allowed: false, reason: canonicalBlock.reason, denialKind: 'blocked' };
+  }
+  const exceptionRefusal = readExceptionRefusal(blockCheck, canonicalBlock);
+  if (exceptionRefusal) return exceptionRefusal;
+  if (await holdsPrivateKey(resolved.canonicalPath)) return privateKeyReadRefusal();
+
+  // The app's own data folders hold the secret store, the settings and the
+  // built-in browser's signed-in sessions: closed to reads ahead of every grant.
+  if (await isAbuAppDataPath(resolved.lexicalPath, home) || await isAbuAppDataPath(resolved.canonicalPath, canonicalHome)) {
+    return appDataReadRefusal();
   }
 
   // A lexical grant is only valid when the resolved target is also contained
@@ -1084,7 +1543,12 @@ export async function checkReadPath(path: string, scopeId?: AuthorizationScopeId
 export async function checkWritePath(
   path: string,
   scopeId?: AuthorizationScopeId,
-  options: { followFinalSymlink?: boolean } = {},
+  /**
+   * `purpose: 'delete'`: the write takes the file away. Removing an entry
+   * from an autostart folder undoes an automatic start, so it is asked about
+   * like any other write there instead of being refused.
+   */
+  options: { followFinalSymlink?: boolean; purpose?: 'write' | 'delete' } = {},
 ): Promise<PathCheckResult> {
   // Block UNC network paths
   if (isUNCPath(path)) {
@@ -1108,8 +1572,13 @@ export async function checkWritePath(
     return { allowed: false, reason: '禁止写入阿布自身的配置与状态目录' };
   }
 
+  // Start-at-sign-in locations: no mode and no grant writes there.
+  const deletes = options.purpose === 'delete';
+  const autostart = deletes ? null : await isAutostartPath(normalizedPath);
+  if (autostart) return autostartWriteRefusal(autostart);
+
   const resolved = await resolvePathForPolicy(path, options);
-  if (!resolved.ok) return { allowed: false, reason: resolved.reason };
+  if (!resolved.ok) return unresolvedPathResult(resolved);
 
   const home = await getHomeDir();
   const canonicalHome = await canonicalizePolicyAnchor(home);
@@ -1122,6 +1591,8 @@ export async function checkWritePath(
   if (await isAbuSelfManagedPath(resolved.canonicalPath, canonicalHome)) {
     return { allowed: false, reason: '禁止写入阿布自身的配置与状态目录' };
   }
+  const canonicalAutostart = deletes ? null : await isAutostartPath(resolved.canonicalPath, canonicalHome);
+  if (canonicalAutostart) return autostartWriteRefusal(canonicalAutostart);
 
   const runtimeTemp = await getRuntimeTempDir();
   const safeRuntimeTemp = await isTrustedMacRuntimeTempWrite(
@@ -1213,6 +1684,22 @@ export async function checkWritePath(
 }
 
 /**
+ * The system-ish folder of home a listing of `path` lies in (`~/Library`,
+ * `~/.Trash`; `~/AppData`, `~/$Recycle.Bin`), or null. Folded: macOS lists
+ * `~/library` as `~/Library`.
+ */
+function closedListingRoot(path: string, home: string): { root: string; name: string } | null {
+  const names = isWindows() ? ['$Recycle.Bin', 'AppData'] : ['.Trash', 'Library'];
+  const folded = foldPath(path);
+  for (const name of names) {
+    const root = `${home}/${name}`;
+    const foldedRoot = foldPath(root);
+    if (folded === foldedRoot || folded.startsWith(`${foldedRoot}/`)) return { root: normalizePath(root), name };
+  }
+  return null;
+}
+
+/**
  * Check if a path is safe for listing (more permissive than read/write)
  */
 export async function checkListPath(path: string, scopeId?: AuthorizationScopeId, options: { followFinalSymlink?: boolean } = {}): Promise<PathCheckResult> {
@@ -1225,28 +1712,39 @@ export async function checkListPath(path: string, scopeId?: AuthorizationScopeId
   const normalizedPath = normalizePath(path);
 
   // Block sensitive directories from listing too
-  const blockCheck = await isBlockedPath(normalizedPath);
+  const blockCheck = await isBlockedPath(normalizedPath, undefined, 'read');
   if (blockCheck.blocked) {
     return { allowed: false, reason: blockCheck.reason, denialKind: 'blocked' };
   }
 
   const resolved = await resolvePathForPolicy(path, options);
-  if (!resolved.ok) return { allowed: false, reason: resolved.reason };
+  if (!resolved.ok) return unresolvedPathResult(resolved);
 
   const home = await getHomeDir();
   const canonicalHome = await canonicalizePolicyAnchor(home);
   if (!canonicalHome) return { allowed: false, reason: '无法安全解析用户目录' };
 
-  const canonicalBlock = await isBlockedPath(resolved.canonicalPath, canonicalHome);
+  const canonicalBlock = await isBlockedPath(resolved.canonicalPath, canonicalHome, 'read');
   if (canonicalBlock.blocked) {
     return { allowed: false, reason: canonicalBlock.reason, denialKind: 'blocked' };
   }
+  const exceptionRefusal = readExceptionRefusal(blockCheck, canonicalBlock);
+  if (exceptionRefusal) return exceptionRefusal;
+  if (await isAbuAppDataPath(resolved.lexicalPath, home) || await isAbuAppDataPath(resolved.canonicalPath, canonicalHome)) {
+    return appDataReadRefusal();
+  }
 
+  // `~/Library`, `~/AppData` and the trash are not listed through a grant of
+  // a folder above them (an attended read does not ask, so a read of home
+  // leaves home read-granted); a grant of a folder inside them (an iCloud Drive folder)
+  // still lists that folder.
+  const listingClosedRoot = closedListingRoot(normalizedPath, home);
   const workspaceMatch = await matchAuthorizedWorkspaces(
     resolved.lexicalPath,
     resolved.canonicalPath,
     'read',
     scopeId,
+    listingClosedRoot?.root,
   );
   if (isAuthorizedWorkspaceMatch(workspaceMatch, scopeId)) {
     return { allowed: true, resolvedPath: resolved.canonicalPath };
@@ -1262,6 +1760,21 @@ export async function checkListPath(path: string, scopeId?: AuthorizationScopeId
     return { allowed: true, resolvedPath: resolved.canonicalPath };
   }
   if (scopeId !== undefined && implicitMatch.lexical) return canonicalScopeEscapeResult();
+  // A listing among the received files (`BLOCKED_PATH_READ_EXCEPTIONS`, under
+  // ~/Library) is asked about as the received-files folder, not refused with
+  // the rest of ~/Library below.
+  if (blockCheck.readableFolder) {
+    return {
+      allowed: false,
+      needsPermission: true,
+      permissionPath: blockCheck.readableFolder,
+      permissionIsFolder: true,
+      capability: 'read',
+    };
+  }
+
+  // (The Windows temp folder, inside AppData, is an implicit root above.)
+  if (listingClosedRoot) return { allowed: false, reason: `禁止列出目录: ~/${listingClosedRoot.name}` };
 
   if (scopeId === undefined && (workspaceMatch.lexical || implicitMatch.lexical)) {
     return {
@@ -1274,19 +1787,9 @@ export async function checkListPath(path: string, scopeId?: AuthorizationScopeId
     };
   }
 
-  // For listing under home, require permission (but still block system-ish paths)
+  // For listing under home, require permission (system-ish paths are closed above)
   const normalizedHome = normalizePath(home);
   if (normalizedPath.startsWith(normalizedHome)) {
-    // Block system-ish paths under home
-    const blockedHomePaths = isWindows()
-      ? ['$Recycle.Bin', 'AppData']
-      : ['.Trash', 'Library'];
-    for (const blocked of blockedHomePaths) {
-      const fullBlocked = normalizePath(`${home}/${blocked}`);
-      if (normalizedPath.startsWith(fullBlocked)) {
-        return { allowed: false, reason: `禁止列出目录: ~/${blocked}` };
-      }
-    }
 
     // Home directory itself — need permission
     const permDir = getPermissionDirectory(normalizedPath, normalizedHome);
@@ -1319,4 +1822,18 @@ export async function checkListPath(path: string, scopeId?: AuthorizationScopeId
     permissionIsFolder: true,
     capability: 'read',
   };
+}
+
+/**
+ * Whether the hard blocks close `path` to reads (credential stores, private
+ * keys, the app's own data), judged on the spelling alone. A recursive search
+ * path-checks the folder it starts in and then meets every file below it; it
+ * asks this of each one, so the search reads exactly what `read_file` would.
+ */
+export async function isReadClosed(path: string): Promise<boolean> {
+  if (!isAbsolutePolicyPath(path) || isUNCPath(path)) return true;
+  const normalized = normalizePath(path);
+  return (await isBlockedPath(normalized, undefined, 'read')).blocked
+    || await isAbuAppDataPath(normalized)
+    || await holdsPrivateKey(path);
 }

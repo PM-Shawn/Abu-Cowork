@@ -82,6 +82,27 @@ describe('commandBoundary', () => {
       }
     });
 
+    it('does not treat a folder granted for reading as a place a command may write', () => {
+      const READ_ONLY = '/Users/test/Documents';
+      authorizeWorkspace(READ_ONLY, ['read']);
+      try {
+        expect(analyzeCommandBoundary('echo draft > ~/Documents/notes.txt', WS, HOME)).toBe('outside');
+        expect(analyzeCommandBoundary('cp report.pdf ~/Documents/report.pdf', WS, HOME)).toBe('outside');
+        // A relative target with the read-only folder as the cwd is outside too.
+        expect(analyzeCommandBoundary('echo draft > notes.txt', READ_ONLY, HOME)).toBe('outside');
+        authorizeWorkspace(READ_ONLY, ['read', 'write']);
+        expect(analyzeCommandBoundary('echo draft > ~/Documents/notes.txt', WS, HOME)).toBe('inside');
+      } finally {
+        revokeWorkspace(READ_ONLY);
+      }
+    });
+
+    it('keeps the selected workspace a place a command may write', () => {
+      const SELECTED = '/Users/test/selected';
+      useWorkspaceStore.setState({ currentPath: SELECTED });
+      expect(analyzeCommandBoundary('echo hi > out.txt', SELECTED, HOME)).toBe('inside');
+    });
+
     it('scoped write detection does not treat read-only scope directories as writable', () => {
       const scopeId = createAuthorizationScope();
       scopedAuthorizeWorkspace(scopeId, WS, ['read']);

@@ -1131,7 +1131,7 @@ async function scopedCommandCwdDenial(
   if (!effectiveCwd) {
     return hasFullShellAuthorizationScope(scopeId) ? 'full-no-cwd' : 'no-cwd';
   }
-  if (!isInsideWorkingDirs(effectiveCwd, commandWritableDirectories(scopeId))) {
+  if (!isInsideWorkingDirs(effectiveCwd, await commandWritableDirectories(scopeId))) {
     return 'not-writable';
   }
   return (await checkWritePath(effectiveCwd, scopeId)).allowed ? null : 'not-writable';
@@ -1283,7 +1283,10 @@ export async function checkToolApproval(
   if (name === TOOL_NAMES.RUN_COMMAND) {
     const command = input.command as string;
     if (command) {
-      const analysis = analyzeCommand(command);
+      // Relative paths in the command start from the folder it runs in
+      // (`commandTools.ts`: the given cwd, else the workspace).
+      const commandCwd = (input.cwd as string | undefined) || toolContext?.workspacePath || undefined;
+      const analysis = analyzeCommand(command, { cwd: commandCwd });
 
       // Block dangerous commands — always enforced regardless of permission mode
       if (analysis.level === 'block') {
@@ -1326,7 +1329,7 @@ export async function checkToolApproval(
         (permissionMode !== 'autonomous' || runPermissionCeiling !== null)
       ) {
         const cwd = (input.cwd as string | undefined) || toolContext?.workspacePath || undefined;
-        boundary = analyzeCommandBoundary(command, cwd, await getCachedHomeDir(), toolContext?.authorizationScopeId);
+        boundary = await analyzeCommandBoundary(command, cwd, await getCachedHomeDir(), toolContext?.authorizationScopeId);
       }
 
       const commandCeilingDecision = decideCommandUnderRunPermissionCeiling(
@@ -1391,8 +1394,14 @@ export async function checkToolApproval(
     capability: target.purpose === 'write' || target.purpose === 'delete' ? 'write' as const : 'read' as const,
     listing: target.purpose === 'list' || target.purpose === 'traverse',
     followFinalSymlink: target.followFinalSymlink,
+    deletes: target.purpose === 'delete',
   })) : [pathExtractor?.(input) ?? null].flat().filter((target): target is FileToolPathTarget => target != null)
-    .map(target => ({ ...target, listing: name === TOOL_NAMES.LIST_DIRECTORY, followFinalSymlink: name !== TOOL_NAMES.DELETE_FILE }));
+    .map(target => ({
+      ...target,
+      listing: name === TOOL_NAMES.LIST_DIRECTORY,
+      followFinalSymlink: name !== TOOL_NAMES.DELETE_FILE,
+      deletes: name === TOOL_NAMES.DELETE_FILE,
+    }));
   for (const pathInfo of plannedPaths) {
     if (pathInfo) {
       // Use the appropriate check function based on capability
@@ -1400,7 +1409,7 @@ export async function checkToolApproval(
         ? (candidate: string, id?: AuthorizationScopeId) => checkWritePath(
           candidate,
           id,
-          { followFinalSymlink: pathInfo.followFinalSymlink },
+          { followFinalSymlink: pathInfo.followFinalSymlink, purpose: pathInfo.deletes ? 'delete' : 'write' },
         )
         : async (candidate: string, id?: AuthorizationScopeId) => (
           await checkConversationResultRead(candidate, conversation ? toolContext?.conversationId : undefined)
@@ -1428,7 +1437,7 @@ export async function checkToolApproval(
           }
           // Decide gating based on permission mode.
           const cap = pathCheck.capability || pathInfo.capability;
-          let fileDecision = strategy.decideFileAccess(cap, true);
+          let fileDecision = strategy.decideFileAccess(cap, true, browserRunMode(toolContext) === 'unattended');
           // smart tier → AI reviewer resolves to allow / confirm / deny.
           if (fileDecision === 'review') {
             const verdict = await reviewAction(

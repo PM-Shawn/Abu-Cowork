@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 /// <reference types="@testing-library/jest-dom" />
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
-import { act, render, screen, cleanup, within } from '@testing-library/react';
+import { act, render, screen, cleanup, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Dialog } from '@/components/ds/dialog';
 import { DesignSystemProvider } from '@/components/ds/provider';
@@ -292,9 +292,9 @@ describe('SandboxSection protection behaviour', () => {
     });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     cleanup();
-    for (const path of getAuthorizedWritablePaths()) mocks.revokeWorkspace(path);
+    for (const path of await getAuthorizedWritablePaths()) mocks.revokeWorkspace(path);
     useSettingsStore.setState({ ...realActions });
   });
 
@@ -546,14 +546,16 @@ describe('SandboxSection protection behaviour', () => {
       const user = userEvent.setup();
       renderSection();
 
+      // The list arrives after the grants' home check.
+      await screen.findByText(FOLDER_A);
       await user.click(within(rowOf(FOLDER_A)).getByRole('button'));
 
       expect(mocks.revokeWorkspace).toHaveBeenCalledOnce();
       expect(mocks.revokeWorkspace).toHaveBeenCalledWith(FOLDER_A);
       expect(confirmButton()).not.toBeInTheDocument();
-      expect(screen.queryByText(FOLDER_A)).not.toBeInTheDocument();
+      await waitFor(() => expect(screen.queryByText(FOLDER_A)).not.toBeInTheDocument());
       expect(screen.getByText(FOLDER_B)).toBeInTheDocument();
-      expect(getAuthorizedWritablePaths()).toEqual([FOLDER_B]);
+      expect(await getAuthorizedWritablePaths()).toEqual([FOLDER_B]);
     });
 
     it('says so when no folder is authorized', () => {
@@ -652,9 +654,10 @@ describe('SandboxSection protection behaviour', () => {
       expect(screen.getByRole('switch', { name: t().settings.contentGuardTitle })).toHaveAttribute('id', 'setting-content-guard');
     });
 
-    it('names every icon-only button', () => {
+    it('names every icon-only button', async () => {
       authorizeWorkspace(FOLDER_A);
       renderSection();
+      await screen.findByText(FOLDER_A);
       expect(within(rowOf('a.example.com')).getByRole('button', { name: t().common.delete })).toBeInTheDocument();
       expect(within(rowOf('b.example.com')).getByRole('button', { name: t().common.delete })).toBeInTheDocument();
       expect(within(domainInput().parentElement!).getByRole('button', { name: t().settings.add })).toBeInTheDocument();

@@ -32,6 +32,8 @@ vi.mock('../mcp/client', () => ({
     isConnected: mocks.isConnected,
     callTool: mocks.callTool,
     listTools: () => [],
+    // The connector gate reads a server's tool list for its hints.
+    getServerTools: () => [],
   },
 }));
 

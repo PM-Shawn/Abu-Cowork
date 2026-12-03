@@ -6,6 +6,7 @@
 import { getI18n } from '../../i18n';
 import { isWindows } from '../../utils/platform';
 import { isReadOnlyCommand } from './readOnlyDetector';
+import { autostartCommand } from './autostartCommand';
 import type { BrowserOperationClass } from '../permissions/browserToolPolicy';
 
 export type DangerLevel = 'safe' | 'warn' | 'danger' | 'block';
@@ -37,6 +38,14 @@ export interface ConfirmationInfo {
    * 「确认执行」 (acceptance F5).
    */
   kind?: 'command' | 'browser' | 'browser-upload' | 'self-extension';
+  /**
+   * An action the product stops for in every mode: a connector tool that
+   * sends to other people, deletes in a connected service or moves money
+   * (`connectorActionPolicy.ts`). A capability tier that approves on its own
+   * (the IM and trigger `full` tiers) still hands it to a person — the run's
+   * approval channel, or a refusal when it has none.
+   */
+  alwaysAsks?: true;
   /**
    * Upload confirmations only: how many files this call would send. The
    * dialog puts it in the question ("上传 2 个文件到 …"), which is the part a
@@ -706,11 +715,27 @@ function analyzeSegment(segment: string): CommandAnalysis {
  * This prevents safe-pattern short-circuits from masking dangerous sub-commands
  * (e.g. `cd Desktop; Remove-Item * -Recurse -Force` must NOT be classified as safe).
  */
-export function analyzeCommand(command: string): CommandAnalysis {
+export function analyzeCommand(command: string, options: { cwd?: string } = {}): CommandAnalysis {
   const trimmedCommand = command.trim();
 
   // Compute read-only status for the full command upfront
   const readOnly = isReadOnlyCommand(trimmedCommand);
+
+  // Start-at-sign-in locations (`autostartCommand.ts`): a write there is a red
+  // line in every mode, ahead of the injection check (which would only rate
+  // the command 'danger'). `cwd` is the folder the command runs in, when known.
+  const autostart = autostartCommand(trimmedCommand, { cwd: options.cwd });
+  if (autostart?.level === 'block') return { level: 'block', reason: autostart.reason, readOnly: false };
+  const analysis = analyzeAllSegments(trimmedCommand, readOnly);
+  // Taking an entry away, or a write the text does not place in a line that
+  // names an autostart place, asks at least as a warning.
+  if (autostart && compareDanger(autostart.level, analysis.level) > 0) {
+    return { level: autostart.level, reason: autostart.reason, readOnly: false };
+  }
+  return analysis;
+}
+
+function analyzeAllSegments(trimmedCommand: string, readOnly: boolean): CommandAnalysis {
 
   // Injection check runs on the full command before any splitting
   const injectionCheck = hasCommandInjection(trimmedCommand);

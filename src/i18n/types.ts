@@ -1674,7 +1674,7 @@ export interface TranslationDict {
     /* ── S12 生效权限预览 ─────────────────────────────────────────────
      * A row inside the operation-permission card that answers "what can Abu
      * do on this site right now?" with NO side effects. The verdict comes
-     * from `evaluateBrowserGate`, the same function the real gate uses, and
+     * from `evaluateBrowserPermissionGate`, the function the real gate uses, and
      * the refusal wording is reused verbatim from `browserRunReport.reason`
      * so the pane and the morning card never disagree.
      */
@@ -3169,17 +3169,46 @@ export interface TranslationDict {
     rememberChoiceDescription: string;
     forgetAfterSession: string;
     // Duration options
-    durationOnce: string;
     durationSession: string;
-    duration24h: string;
     durationAlways: string;
-    durationAlwaysConfirm: string;
     // Button labels per duration
     durationLabel: string;
-    allowOnceButton: string;
     allowSessionButton: string;
-    allow24hButton: string;
     allowAlwaysButton: string;
+    /** Sentences the approval dialog shows for the actions that ask in every mode. */
+    rules: {
+      /** Asked before the first click or fill of a task on a government site. */
+      governmentReason: string;
+      /**
+       * Summary of a connector action, in plain words: `{connector}` is
+       * `connectorNamed` (with the connector's name) or `connectorUnnamed`.
+       */
+      connectorSendAction: string;
+      /** A send whose recipients the call names: `{recipients}` is the list, joined by `connectorRecipientSeparator`. */
+      connectorSendToAction: string;
+      connectorRecipientSeparator: string;
+      /** Appended to the list when more recipients than it shows are named. */
+      connectorRecipientsMore: string;
+      /** Appended to the summary: the start of what is sent, `{preview}`. */
+      connectorContentPreview: string;
+      /** Appended to the reason when the same answer also lets the tool's plugin run for the conversation. */
+      connectorPluginGrantNote: string;
+      connectorDestructiveAction: string;
+      connectorChangeAction: string;
+      connectorMoneyAction: string;
+      connectorNamed: string;
+      connectorUnnamed: string;
+      connectorSendReason: string;
+      connectorDestructiveReason: string;
+      connectorChangeReason: string;
+      /** Appended to the send reason only when the answer is kept as a grant for the task (a named target). */
+      connectorSendGrantNote: string;
+      /** Appended to the change reason only when the answer is kept as a grant for the task (a named target). */
+      connectorChangeGrantNote: string;
+      connectorMoneyReason: string;
+      /** Refusal when no one can be asked (an unattended run with no approval channel). */
+      connectorDenied: string;
+    };
   };
 
   // Panels
@@ -5422,6 +5451,8 @@ export interface TranslationDict {
       docCheckSameNameElsewhere: string;
       /** File locked by another agent. {path} */
       errFileLocked: string;
+      /** search_files / find_files: the shell search was stopped (time limit) or could not run, so the list may be incomplete. The host's reason follows on its own line. */
+      searchStopped: string;
       /** write_file refused to overwrite a file this agent has not read, or that changed since it read it. {path} */
       errWriteNeedsRead: string;
       /** delete_file succeeded — moved to OS Trash. {path} */
@@ -5560,6 +5591,18 @@ export interface TranslationDict {
       injWinPsHidden: string;
       injWinPsNoProfile: string;
       injWinCmdDel: string;
+      /** Writing to a place a program starts from at sign-in (autostart) is refused in every mode. */
+      blockAutostart: string;
+      /** Taking an autostart entry away is asked about, not refused. */
+      warnRemoveAutostart: string;
+      /** A command names an autostart place and writes somewhere its text does not give, so it is asked about. */
+      warnAutostartUnclear: string;
+      /** A command writes files its text does not name into a folder that holds autostart places (the home folder, `~/Library`), so it is asked about. */
+      warnWritesInAutostartHolder: string;
+      /** A command writes, links, removes or hands to a program the rule does not model a path that may be an autostart place, part of which is filled in when it runs, by the shell, `find` or `xargs` (`~/Library/$X`, `find ~ -delete`), so it is asked about. */
+      warnMayBeAutostart: string;
+      /** A command installs or changes a scheduled task or a crontab whose trigger is not a sign-in or a boot, or cannot be read; asked about. */
+      warnScheduledTask: string;
       // getDangerLevelLabel — danger level display labels
       levelBlock: string;
       levelDanger: string;

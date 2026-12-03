@@ -50009,8 +50009,8 @@ var zhCN = {
     sandboxProtectionDescription: "限制 Shell 命令的文件读写范围，阻止访问密钥和凭证",
     sandboxMacOSOnly: "当前平台不支持 OS 级沙箱。",
     sandboxAppLayerProtection: "应用层保护已启用：敏感文件路径拦截（凭证、密钥、浏览器数据）· 危险命令检测（格式化、注册表删除、编码执行等）· 命令注入防护。",
-    sandboxProtectedPaths: "禁止读取：密钥（.ssh、.gnupg）、云凭证（.aws、.azure、.kube）、环境变量（.env*）、Token（.npmrc、.netrc、.docker）、Shell 配置（.zshrc、.bashrc 等）、Git 凭证",
-    sandboxWritablePaths: "允许写入：当前工作目录、/tmp",
+    sandboxProtectedPaths: "禁止读取：密钥（.ssh、.gnupg）、云服务凭证（.aws、.azure、.kube、.config/gcloud 等）、主目录里的 .env、.env.local、.env.production、Token（.npmrc、.netrc、.docker/config.json、.config/gh/hosts.yml 等）、Git 凭证、命令历史、钥匙串、浏览器和密码管理器的数据、聊天等应用的数据（微信收到的文件可以读取）",
+    sandboxWritablePaths: "允许写入：当前工作目录（不包括整个主目录）、授权写入的文件夹、临时文件夹；开机自启动位置和登录脚本（如 ~/Library/LaunchAgents、~/.zshrc）在任何情况下都不可写",
     sandboxDisableWarning: "关闭沙箱后，AI 执行的 Shell 命令将不受文件系统限制，可能读取敏感文件（如密钥、凭证）或写入任意目录。确定要关闭吗？",
     sandboxDescriptionWindows: "以受限权限运行 Shell 命令，降低恶意命令的破坏力；敏感文件访问由应用层防护拦截。",
     sandboxProtectionDescriptionWindows: "以受限身份运行命令：移除管理员权限、限制 PowerShell；不做文件路径级隔离",
@@ -51392,7 +51392,8 @@ var zhCN = {
       capabilities: [
         "创建新文件",
         "修改现有文件内容",
-        "创建必要的目录"
+        "创建必要的目录",
+        "在这个文件夹里运行的命令也可以修改文件"
       ],
       warning: "此操作将修改你的文件。阿布会谨慎操作，但请确认路径正确。"
     },
@@ -51430,15 +51431,10 @@ var zhCN = {
     rememberChoiceDescription: "阿布将记住此授权，下次不再询问",
     forgetAfterSession: "仅本次会话有效，关闭应用后需重新授权",
     // Duration options
-    durationOnce: "仅本次",
-    durationSession: "本次会话",
-    duration24h: "24小时内",
+    durationSession: "直到关闭应用",
     durationAlways: "始终允许",
-    durationAlwaysConfirm: "确定始终允许？这将永久记住此授权。",
     durationLabel: "授权时效",
-    allowOnceButton: "允许本次",
-    allowSessionButton: "允许本次会话",
-    allow24hButton: "允许24小时",
+    allowSessionButton: "允许到关闭应用",
     allowAlwaysButton: "始终允许"
   },
   media: {
@@ -53144,6 +53140,7 @@ var zhCN = {
       docCheckOpenSaved: "{name} 正开在 {app} 里（没有未保存的修改）。{app} 仍然锁着这个文件，直接写入会失败。告诉用户，并问是要他们关掉它、还是改在 {app} 窗口里做。",
       docCheckSameNameElsewhere: "{app} 里开着一个同名文件 {name}，但它的路径是 {otherPath}，和你要写的不是同一个文件。本次写入不受影响。",
       errFileLocked: "Error: {path} 正在被其他专家编辑，请稍后重试。",
+      searchStopped: "搜索没有完成就停止了，可能还有更多结果。请缩小要搜索的文件夹，或换一个更具体的模式。",
       errWriteNeedsRead: "Error: 没有写入 {path}。这份文件已经存在，你还没有读取过它，或者读取之后它又被改过。先用 read_file 读取它的当前内容，再用 write_file 写入。",
       movedToTrash: "已移入废纸篓（一般可恢复）：{path}",
       trashFailed: "Error: 移入废纸篓失败：{error}（未删除，也未永久删除）",
@@ -53335,6 +53332,12 @@ var zhCN = {
       injWinPsHidden: "检测到 PowerShell 隐藏窗口执行",
       injWinPsNoProfile: "检测到 PowerShell NoProfile 模式，可能绕过安全策略",
       injWinCmdDel: "检测到 cmd /c 中的删除命令",
+      blockAutostart: "禁止设置开机自启动",
+      warnRemoveAutostart: "这会移除一个开机自启动项",
+      warnAutostartUnclear: "这条命令提到了开机自启动位置，但从命令文字看不出它会写到哪里",
+      warnWritesInAutostartHolder: "这条命令在包含开机自启动位置的文件夹（例如主目录）里写入文件，从命令文字看不出会写哪些文件",
+      warnMayBeAutostart: "这条命令用到的路径可能是开机自启动位置：路径的一部分要到运行时才确定（由 shell、find 或 xargs 填入）",
+      warnScheduledTask: "这会安装或修改定时任务，请确认它运行什么、什么时候运行",
       levelBlock: "已阻止",
       levelDanger: "危险操作",
       levelWarn: "需要确认",
@@ -54580,8 +54583,8 @@ var enUS = {
     sandboxProtectionDescription: "Restrict shell command file access, block reading keys and credentials",
     sandboxMacOSOnly: "OS-level sandbox is not available on this platform.",
     sandboxAppLayerProtection: "Application-layer protection is active: sensitive path blocking (credentials, keys, browser data) · dangerous command detection (format, registry delete, encoded execution, etc.) · command injection prevention.",
-    sandboxProtectedPaths: "Read blocked: keys (.ssh, .gnupg), cloud credentials (.aws, .azure, .kube), env vars (.env*), tokens (.npmrc, .netrc, .docker), shell configs (.zshrc, .bashrc, etc.), git credentials",
-    sandboxWritablePaths: "Writable: current working directory, /tmp",
+    sandboxProtectedPaths: "Read blocked: keys (.ssh, .gnupg), cloud credentials (.aws, .azure, .kube, .config/gcloud and more), .env, .env.local and .env.production in the home folder, tokens (.npmrc, .netrc, .docker/config.json, .config/gh/hosts.yml and more), git credentials, shell history, the keychain, browser and password manager data, chat and other app data (files received in WeChat stay readable)",
+    sandboxWritablePaths: "Writable: the working directory (never the home folder as a whole), folders granted for writing, the temporary folders; never the places programs start from at sign-in or the login scripts (such as ~/Library/LaunchAgents and ~/.zshrc)",
     sandboxDisableWarning: "Disabling the sandbox allows AI shell commands to access sensitive files (keys, credentials) and write to any directory without restriction. Are you sure?",
     sandboxDescriptionWindows: "Run shell commands with reduced privileges, limiting the damage malicious commands can do; sensitive file access is blocked by application-layer protection.",
     sandboxProtectionDescriptionWindows: "Run commands with reduced privileges: admin rights removed, PowerShell restricted; no file-path-level isolation",
@@ -55962,7 +55965,8 @@ var enUS = {
       capabilities: [
         "Create new files",
         "Modify existing file content",
-        "Create necessary directories"
+        "Create necessary directories",
+        "Commands run in this folder can modify files too"
       ],
       warning: "This action will modify your files. Abu will be careful, but please verify the path is correct."
     },
@@ -56000,15 +56004,10 @@ var enUS = {
     rememberChoiceDescription: "Abu will remember this and not ask again",
     forgetAfterSession: "Only for this session, will ask again after restart",
     // Duration options
-    durationOnce: "Just this time",
-    durationSession: "This session",
-    duration24h: "For 24 hours",
+    durationSession: "Until I quit",
     durationAlways: "Always allow",
-    durationAlwaysConfirm: "Always allow? This will permanently remember this authorization.",
     durationLabel: "Duration",
-    allowOnceButton: "Allow Once",
-    allowSessionButton: "Allow for Session",
-    allow24hButton: "Allow for 24h",
+    allowSessionButton: "Allow Until I Quit",
     allowAlwaysButton: "Always Allow"
   },
   media: {
@@ -57716,6 +57715,7 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
       docCheckOpenSaved: "{name} is open in {app} (nothing unsaved). {app} still holds a lock on the file, so writing it will fail. Tell the user and ask whether to have them close it or to make the change in the {app} window instead.",
       docCheckSameNameElsewhere: "{app} has a file called {name} open, but from {otherPath} — a different file from the one you are writing. This write is unaffected.",
       errFileLocked: "Error: {path} is being edited by another expert — please retry later.",
+      searchStopped: "The search stopped before it finished, so there may be more matches. Search a smaller folder or use a narrower pattern.",
       errWriteNeedsRead: "Error: {path} was not written. The file already exists, and you have not read it yet or it changed after you read it. Read its current content with read_file, then write it with write_file.",
       movedToTrash: "Moved to Trash (usually recoverable): {path}",
       trashFailed: "Error: could not move to Trash: {error} (nothing was deleted)",
@@ -57907,6 +57907,12 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
       injWinPsHidden: "PowerShell hidden-window execution detected",
       injWinPsNoProfile: "PowerShell NoProfile mode detected — may bypass security policies",
       injWinCmdDel: "Delete command inside cmd /c detected",
+      blockAutostart: "Making a program start automatically when you sign in is not allowed",
+      warnRemoveAutostart: "This removes a program that starts when you sign in",
+      warnAutostartUnclear: "This command names a place a program starts from when you sign in, and what it writes cannot be told from its text",
+      warnWritesInAutostartHolder: "This command writes into a folder that holds places programs start from when you sign in (such as your home folder), and its text does not say which files it writes",
+      warnMayBeAutostart: "This command uses a path that may be a place programs start from when you sign in: part of the path is only known when the command runs (the shell, find or xargs fills it in)",
+      warnScheduledTask: "This installs or changes a scheduled task. Check what it runs and when",
       levelBlock: "Blocked",
       levelDanger: "Dangerous",
       levelWarn: "Needs Confirmation",

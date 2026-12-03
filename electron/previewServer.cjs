@@ -34,9 +34,13 @@
  *   is strictly narrower than Rust (never blocks a real file — `/` cannot
  *   appear in a filename on any target OS) and avoids Node `path.join`
  *   silently reinterpreting an embedded separator as extra path components.
- * - Same hard-coded blocklist (dirs: .ssh/.aws/.gnupg/.kube/.docker; file
- *   prefixes: .env/id_rsa/id_dsa/id_ed25519/id_ecdsa; extensions: pem/key/
- *   p12/pfx) checked against the path SEGMENT ONLY under the resolved root.
+ * - Blocklist. Directory names come from the shared credential list
+ *   (`src/core/tools/sensitivePaths.json`): its single-name entries (.ssh,
+ *   .aws, .gnupg, .kube, …) are checked against the path SEGMENT ONLY under
+ *   the resolved root, and every entry is blocked where it lies under the
+ *   user's home folder, whatever the root (the Rust server has the first
+ *   check only, with a list of its own). File prefixes (.env/id_rsa/id_dsa/
+ *   id_ed25519/id_ecdsa) and extensions (pem/key/p12/pfx) are hard-coded.
  * - Response headers: Content-Type (small hand-rolled ext→mime table — no new
  *   npm dep), charset=utf-8 appended for text/* without one, `Cache-Control:
  *   no-store`, `X-Content-Type-Options: nosniff`, and the same permissive-but-
@@ -78,6 +82,7 @@
 const http = require('node:http');
 const path = require('node:path');
 const fs = require('node:fs');
+const os = require('node:os');
 const crypto = require('node:crypto');
 
 /** Sentinel returned when `cmd` isn't a preview-server command. */
@@ -90,7 +95,13 @@ const MAX_ROOTS = 16;
 const MAX_HTML_INJECT_BYTES = 16 * 1024 * 1024;
 
 // ─── Blocklist (mirrors preview_server.rs's BLOCKED_* consts) ─────────────
-const BLOCKED_PATH_SEGMENTS = ['.ssh', '.aws', '.gnupg', '.kube', '.docker'];
+// The shared credential list (`sensitivePaths.json`), read in two ways. A
+// single-name entry of every platform (`.ssh`, `.aws`) is blocked as a path
+// segment anywhere under the served root. Every entry, the multi-segment and
+// the platform ones included, is blocked where it lies under the user's home
+// folder, except inside the folders the list keeps readable (`isBlockedHomeLocation`).
+const { sharedCredentialPaths, credentialPaths, readExceptions, readExceptionRegexSource } = require('./sensitivePaths.cjs');
+const BLOCKED_PATH_SEGMENTS = sharedCredentialPaths().filter((p) => !p.includes('/'));
 const BLOCKED_FILE_PREFIXES = ['.env', 'id_rsa', 'id_dsa', 'id_ed25519', 'id_ecdsa'];
 const BLOCKED_FILE_EXTS = new Set(['pem', 'key', 'p12', 'pfx']);
 
@@ -306,9 +317,11 @@ function resolvePath(root, relPath) {
 /**
  * Blocklist check on the CANONICAL path, restricted to the portion under
  * `root` (an ancestor directory named `.ssh` above the root is irrelevant —
- * mirrors is_blocked's comment).
+ * mirrors is_blocked's comment). The credential locations of the user's home
+ * folder are blocked wherever the root is (`isBlockedHomeLocation`).
  */
-function isBlocked(target, root) {
+function isBlocked(target, root, home = fs.realpathSync.native(os.homedir()), platform = process.platform) {
+  if (isBlockedHomeLocation(target, home, platform)) return true;
   const rel = path.relative(root, target);
   const segments = rel.split(path.sep).filter((s) => s.length > 0);
   for (const seg of segments) {
@@ -319,6 +332,29 @@ function isBlocked(target, root) {
   const ext = path.extname(target).slice(1).toLowerCase();
   if (BLOCKED_FILE_EXTS.has(ext)) return true;
   return false;
+}
+
+/**
+ * Whether the canonical `target` lies in a credential location of the shared
+ * list under `home` (`~/.docker/config.json`, `~/Library/Keychains`, a
+ * browser's data folder) and not in a folder the list keeps readable there
+ * (the files received in WeChat for Mac). The same deny-then-allow the
+ * sandbox profile writes, so a preview serves what a command may read.
+ * Compared without case on macOS and Windows, as those open a file.
+ */
+function isBlockedHomeLocation(target, home, platform = process.platform) {
+  const fold = (value) => (platform === 'linux' ? value : value.toLowerCase());
+  const slashed = (value) => value.split(path.sep).join('/');
+  const candidate = fold(slashed(target));
+  const base = fold(slashed(home)).replace(/\/+$/, '');
+  const closed = credentialPaths(platform).some((entry) => {
+    const location = `${base}/${fold(entry)}`;
+    return candidate === location || candidate.startsWith(`${location}/`);
+  });
+  if (!closed) return false;
+  return !readExceptions(platform).some((exception) => (
+    new RegExp(readExceptionRegexSource(base, fold(exception.readable))).test(candidate)
+  ));
 }
 
 // ─── HTML picker-script injection (mirrors inject_picker_script et al.) ───
@@ -574,6 +610,8 @@ module.exports = {
   PREVIEW_MISS,
   // Exported for the headless verify harness (electron/spike/f13Verify.cjs).
   startServer,
+  isBlocked,
+  isBlockedHomeLocation,
   registerRoot,
   unregisterRoot,
 };

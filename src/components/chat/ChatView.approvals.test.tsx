@@ -83,7 +83,6 @@ const FOLDER = '/fake/project';
 const FILE = `${FOLDER}/notes.txt`;
 const SECOND_FILE = '/fake/elsewhere/report.txt';
 const OTHER_FOLDER = '/fake/other';
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 function conversation(skipActivate = false, workspacePath: string | null = null): string {
   const store = useChatStore.getState();
@@ -133,7 +132,7 @@ const view = (id: string) => act(() => { useChatStore.setState({ activeConversat
 const heading = (name: string) => screen.queryByRole('heading', { name });
 const headings = () => screen.queryAllByRole('heading').map((element) => element.textContent);
 const press = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
-// One of the four durations of a file grant.
+// One of the two durations of a file grant.
 const duration = (name: string) => screen.getByRole('radio', { name });
 // The allowing button of a file grant. With the grant for good chosen, the duration carries
 // nearly the same words.
@@ -484,7 +483,7 @@ describe('ChatView approvals', () => {
       expect(grants()).toEqual(NO_GRANTS);
     });
 
-    it('records a grant for the session, with read, write and execute, for a write request', async () => {
+    it('records a grant that lasts until the app is quit, with read, write and execute, for a write request: the default, one press', async () => {
       const id = conversation();
       render(<ChatView />);
       const answers = askFile(id);
@@ -515,52 +514,14 @@ describe('ChatView approvals', () => {
       expect(usePermissionStore.getState().hasPermission(FILE, 'write')).toBe(false);
     });
 
-    it('records a grant for this time as one that ends with the session', async () => {
+    it('records a grant for good, kept after a restart, only when that duration is chosen', async () => {
       const id = conversation();
       render(<ChatView />);
       const answers = askFile(id);
-      await settle();
-
-      fireEvent.click(duration(t().permission.durationOnce));
-      pressAllow(t().permission.allowOnceButton);
-      await settle();
-      expect(answers).toEqual([true]);
-      expect(grants().persisted).toEqual({});
-      expect(grants().session[FILE]).toEqual(expect.objectContaining({ duration: 'once', expiresAt: null }));
-    });
-
-    it('records a grant for 24 hours as one that is kept and ends a day later', async () => {
-      const id = conversation();
-      render(<ChatView />);
-      const answers = askFile(id);
-      await settle();
-
-      fireEvent.click(duration(t().permission.duration24h));
-      pressAllow(t().permission.allow24hButton);
-      await settle();
-      expect(answers).toEqual([true]);
-      expect(grants().session).toEqual({});
-      const grant = grants().persisted[FILE];
-      expect(grant).toEqual(expect.objectContaining({ duration: '24h', capabilities: ['read', 'write', 'execute'] }));
-      expect((grant.expiresAt ?? 0) - grant.grantedAt).toBe(DAY_MS);
-    });
-
-    it('records a grant for good only after the second press', async () => {
-      const id = conversation();
-      render(<ChatView />);
-      const answers = askFile(id);
-      const pending = getPendingFilePermission();
       await settle();
 
       fireEvent.click(duration(t().permission.durationAlways));
       pressAllow(t().permission.allowAlwaysButton);
-      await settle();
-      expect(answers).toEqual([]);
-      expect(grants()).toEqual(NO_GRANTS);
-      expect(getPendingFilePermission()).toBe(pending);
-      expect(screen.getByText(t().permission.durationAlwaysConfirm)).toBeInTheDocument();
-
-      press(t().common.confirm);
       await settle();
       expect(answers).toEqual([true]);
       expect(grants().session).toEqual({});
@@ -897,7 +858,7 @@ describe('ChatView approvals', () => {
   // the next.
   describe('file grants and workspace requests: a new window per request', () => {
     const deny = () => screen.getByRole('button', { name: t().permission.deny });
-    const allowSession = () => screen.getByRole('button', { name: t().permission.allowSessionButton });
+    const allowDefault = () => screen.getByRole('button', { name: t().permission.allowSessionButton });
 
     it('opens a file grant with the focus on Deny: Enter pressed as it appears denies and records nothing', async () => {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
@@ -924,7 +885,7 @@ describe('ChatView approvals', () => {
 
       // The press leaves the focus on the allowing button of the first grant.
       readable();
-      await user.click(allowSession());
+      await user.click(allowDefault());
       await settle();
       expect(first).toEqual([true]);
       expect(screen.getByText(SECOND_FILE)).toBeInTheDocument();
@@ -937,7 +898,7 @@ describe('ChatView approvals', () => {
       expect(usePermissionStore.getState().hasPermission(SECOND_FILE, 'write')).toBe(false);
     });
 
-    it('starts the next file grant from the default: a grant for good given to the first asks nothing of the second in advance', async () => {
+    it('starts the next file grant from the default: a duration chosen for the first is not carried to the second', async () => {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
       const id = conversation();
       render(<ChatView />);
@@ -948,23 +909,18 @@ describe('ChatView approvals', () => {
       readable();
       await user.click(screen.getByRole('radio', { name: t().permission.durationAlways }));
       await user.click(screen.getByRole('button', { name: t().permission.allowAlwaysButton }));
-      // The allowing button now reads Confirm: the window holds pointer presses again for a moment.
-      readable();
-      await user.click(screen.getByRole('button', { name: t().common.confirm }));
       await settle();
       expect(first).toEqual([true]);
 
       expect(screen.getByText(SECOND_FILE)).toBeInTheDocument();
-      expect(screen.queryByText(t().permission.durationAlwaysConfirm)).toBeNull();
-      expect(screen.queryByRole('button', { name: t().common.confirm })).toBeNull();
       expect(screen.getByRole('radio', { name: t().permission.durationSession })).toHaveAttribute('aria-checked', 'true');
-      expect(allowSession()).toBeInTheDocument();
+      expect(allowDefault()).toBeInTheDocument();
       expect(deny()).toHaveFocus();
       expect(second).toEqual([]);
       expect(Object.keys(grants().persisted)).toEqual([FILE]);
     });
 
-    it('starts a second request for the same path from the default too: the question about a grant for good is not left open for it', async () => {
+    it('starts a second request for the same path from the default too', async () => {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
       const id = conversation();
       render(<ChatView />);
@@ -974,17 +930,13 @@ describe('ChatView approvals', () => {
 
       readable();
       await user.click(screen.getByRole('radio', { name: t().permission.durationAlways }));
-      await user.click(screen.getByRole('button', { name: t().permission.allowAlwaysButton }));
-      expect(screen.getByText(t().permission.durationAlwaysConfirm)).toBeInTheDocument();
-      await user.tab();
-      expect(screen.getByRole('button', { name: t().common.confirm })).toHaveFocus();
+      expect(screen.getByRole('radio', { name: t().permission.durationAlways })).toHaveAttribute('aria-checked', 'true');
 
       // The first is denied from the keyboard; the second, for the same path, takes its place.
       await user.keyboard('{Escape}');
       await settle();
       expect(first).toEqual([false]);
       expect(heading(t().permission.fileWrite.title)).toBeInTheDocument();
-      expect(screen.queryByText(t().permission.durationAlwaysConfirm)).toBeNull();
       expect(screen.getByRole('radio', { name: t().permission.durationSession })).toHaveAttribute('aria-checked', 'true');
       expect(deny()).toHaveFocus();
 
@@ -1046,8 +998,6 @@ describe('ChatView approvals', () => {
       await settle();
       readable();
       await user.click(screen.getByRole('radio', { name: t().permission.durationAlways }));
-      await user.click(screen.getByRole('button', { name: t().permission.allowAlwaysButton }));
-      expect(screen.getByText(t().permission.durationAlwaysConfirm)).toBeInTheDocument();
 
       const workspace = askWorkspace(id);
       await settle();
@@ -1059,7 +1009,6 @@ describe('ChatView approvals', () => {
       await settle();
       expect(workspace).toEqual([null]);
       expect(headings()).toEqual([t().permission.fileWrite.title]);
-      expect(screen.queryByText(t().permission.durationAlwaysConfirm)).toBeNull();
       expect(screen.getByRole('radio', { name: t().permission.durationSession })).toHaveAttribute('aria-checked', 'true');
       expect(deny()).toHaveFocus();
       expect(file).toEqual([]);
@@ -1094,15 +1043,13 @@ describe('ChatView approvals', () => {
       await settle();
       readable();
       await user.click(screen.getByRole('radio', { name: t().permission.durationAlways }));
-      await user.click(screen.getByRole('button', { name: t().permission.allowAlwaysButton }));
-      expect(screen.getByText(t().permission.durationAlwaysConfirm)).toBeInTheDocument();
 
       view(other);
       await settle();
       view(id);
       await settle();
       expect(heading(t().permission.fileWrite.title)).toBeInTheDocument();
-      expect(screen.queryByText(t().permission.durationAlwaysConfirm)).toBeNull();
+      expect(screen.getByRole('radio', { name: t().permission.durationSession })).toHaveAttribute('aria-checked', 'true');
       expect(deny()).toHaveFocus();
 
       await user.keyboard('{Enter}');

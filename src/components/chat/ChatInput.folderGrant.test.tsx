@@ -29,7 +29,7 @@ const grants = () => {
 };
 const NO_GRANTS = { persisted: {}, session: {} };
 const title = () => screen.queryByRole('heading', { name: t().permission.workspace.title });
-// One of the four durations.
+// One of the two durations.
 const duration = (name: string) => screen.getByRole('radio', { name });
 // The allowing button. With the grant for good chosen, the duration carries nearly the same words.
 const allow = (name: string) => screen.getByRole('button', { name });
@@ -79,7 +79,7 @@ describe('ChatInput: access to the folder picked on the welcome page', () => {
     expect(folderControl('project')).toBeNull();
   });
 
-  it('records a grant for the session and takes the folder on Allow for Session', async () => {
+  it('records a grant until the app is quit and takes the folder on the allowing button: the default, one press', async () => {
     const user = userEvent.setup();
     await pickFolder(user);
 
@@ -92,19 +92,12 @@ describe('ChatInput: access to the folder picked on the welcome page', () => {
     expect(folderControl('project')).toBeInTheDocument();
   });
 
-  it('records a grant for good only after the second press', async () => {
+  it('records a grant for good when that is chosen', async () => {
     const user = userEvent.setup();
     await pickFolder(user);
 
     await user.click(duration(t().permission.durationAlways));
     await user.click(allow(t().permission.allowAlwaysButton));
-    expect(grants()).toEqual(NO_GRANTS);
-    expect(title()).toBeInTheDocument();
-    expect(folderControl('project')).toBeNull();
-
-    // Confirm is where the allowing button was: the window holds pointer presses again for a moment.
-    passSettleInterval();
-    await user.click(screen.getByRole('button', { name: t().common.confirm }));
     expect(grants().session).toEqual({});
     expect(grants().persisted[FOLDER]).toEqual(expect.objectContaining({
       capabilities: ['read', 'write', 'execute'], duration: 'always', expiresAt: null,

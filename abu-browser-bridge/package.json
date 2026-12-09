@@ -33,7 +33,7 @@
     "@modelcontextprotocol/sdk": "1.32.1",
     "linkedom": "0.18.13",
     "ses": "2.3.0",
-    "ws": "^8.21.0"
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

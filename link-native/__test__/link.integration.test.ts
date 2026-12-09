@@ -60,11 +60,11 @@ it('authenticates both endpoint IDs and transfers 16 MiB in each direction on lo
 })
 
 it('rejects a handshake with an unregistered ALPN', async () => {
-  const server = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey(), bindPort: 27810 })
+  const server = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey(), bindPort: 27811 })
   const client = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey() })
   try {
     const outcomes = await Promise.allSettled([
-      client.connect(server.endpointId, 'unregistered', { directAddrs }), server.accept(),
+      client.connect(server.endpointId, 'unregistered', { directAddrs: ['127.0.0.1:27811'] }), server.accept(),
     ])
     expect(outcomes.map(result => result.status)).toEqual(['rejected', 'rejected'])
   } finally {

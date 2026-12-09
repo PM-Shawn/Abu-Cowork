@@ -16,6 +16,9 @@ import {
 } from './goalService';
 import { getGoalActivation, isGoalArmed, resetGoalActivationsForTest } from './goalActivation';
 import { goalRef, type GoalState } from './goalTypes';
+import { installDesktopGoalPorts } from './desktopPorts';
+import { getConversationReader, setConversationReader } from '@/core/agent/ports/conversationReader';
+import { installGoalConversationPort } from './goalConversationPort';
 
 function conversation(over: Partial<Conversation> = {}): Conversation {
   return { id: 'c1', title: 't', createdAt: 1, updatedAt: 1, status: 'idle', messages: [], ...over };
@@ -36,8 +39,34 @@ function mustCreate(objective = 'extract all contracts'): GoalState {
 
 describe('goalService', () => {
   beforeEach(() => {
+    installDesktopGoalPorts();
     resetGoalActivationsForTest();
     seed();
+  });
+
+  it('reads, updates and clears a conversation goal through the host ports', () => {
+    let record = conversation();
+    const originalReader = getConversationReader();
+    setConversationReader({ ...originalReader, getConversation: () => record });
+    installGoalConversationPort({
+      setGoal: (id, goal) => {
+        expect(id).toBe(record.id);
+        record = { ...record, goal };
+      },
+      cancelRun: () => { throw new Error('Unexpected cancellation in goal persistence test'); },
+    });
+    try {
+      const result = createConversationGoal('c1', { objective: 'Extract contracts', now: 100 });
+      if (!result.ok) throw new Error(result.error);
+      const created = result.goal;
+      expect(record.goal).toEqual(created);
+      expect(getGoal(record.id)).toEqual(created);
+      expect(clearConversationGoal(record.id, goalRef(created)).ok).toBe(true);
+      expect(record.goal).toBeUndefined();
+    } finally {
+      setConversationReader(originalReader);
+      installDesktopGoalPorts();
+    }
   });
 
   describe('round budget', () => {

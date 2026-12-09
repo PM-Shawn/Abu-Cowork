@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { toolRegistry, FILE_TOOL_PATH_MAP, executeAnyTool } from './registry';
+import { registerBuiltinTools } from './builtins';
 import { FILE_TOOL_NAMES } from './osPermissionGuide';
 import type { ToolDefinition } from '../../types';
 
@@ -33,6 +34,82 @@ const noRequiredTool: ToolDefinition = {
   },
   execute: async () => 'info result',
 };
+
+describe('builtin tool annotations', () => {
+  it('declares the external effect of each registered builtin', () => {
+    const existing = toolRegistry.getAll();
+    for (const tool of existing) toolRegistry.remove(tool.name);
+    try {
+      registerBuiltinTools();
+      const tools = toolRegistry.getAll();
+      const shellTool = tools.find((tool) => tool.name === 'run_command')!;
+      expect(Object.getOwnPropertyDescriptor(shellTool, 'description')?.get).toBeTypeOf('function');
+      const effects = tools.map(tool => `${tool.name} ${tool.externalEffect}`).sort().join('\n');
+      expect(effects).toMatchInlineSnapshot(`
+        "app_prepare none
+        apply_patch none
+        ask_user_question none
+        background_command_output none
+        capability_snapshot none
+        check_open_document none
+        clipboard_read none
+        clipboard_write none
+        computer always
+        create_todo none
+        delegate_to_agent none
+        delete_file none
+        edit_file none
+        edit_image none
+        find_files none
+        generate_image none
+        get_system_info none
+        http_fetch always
+        improve_skill_description none
+        list_directory none
+        log_task_completion none
+        manage_file_watch none
+        manage_goal none
+        manage_mcp_server none
+        manage_scheduled_task none
+        manage_trigger none
+        plugin_prepare none
+        present_files none
+        process_image none
+        read_file none
+        read_me none
+        read_memory none
+        read_skill_file none
+        recall none
+        report_plan none
+        request_workspace none
+        run_agent_batch none
+        run_command none
+        save_agent none
+        save_team none
+        search_files none
+        send_file always
+        show_widget none
+        skill_manage none
+        skill_view none
+        stop_background_command none
+        system_notify none
+        test_skill_trigger none
+        tool_search none
+        update_memory none
+        update_soul none
+        use_skill none
+        web_search none
+        write_file none"
+      `);
+      expect(tools.filter(tool => tool.location === 'device').map(tool => tool.name).sort()).toEqual([
+        'check_open_document', 'clipboard_read', 'clipboard_write', 'computer', 'system_notify',
+      ]);
+    } finally {
+      for (const tool of toolRegistry.getAll()) toolRegistry.remove(tool.name);
+      for (const tool of existing) toolRegistry.register(tool);
+    }
+  });
+});
 
 describe('ToolRegistry', () => {
   beforeEach(() => {

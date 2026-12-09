@@ -8,6 +8,7 @@ import { assertPluginMcpEnabled, assertPluginMcpEpoch, isPluginMcpAllowed, plugi
 // HTTP transports (StreamableHTTP, SSE) use the MCP SDK directly.
 
 import type { ToolDefinition, ToolExecutionContext, ToolParameter, ToolResult, ToolResultContent } from '../../types';
+import type { ListToolsResult } from '@modelcontextprotocol/sdk/types.js';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { resolvePluginConfiguration } from '@/core/plugin/configuration';
@@ -560,6 +561,20 @@ export function resetRawAppResults(): void {
 
 export class MCPClientManager {
   private servers: Map<string, ConnectedServer> = new Map();
+
+  private toToolDefinition(serverName: string, tool: ListToolsResult['tools'][number]): ToolDefinition {
+    const ui = parseToolUiMetadata(tool._meta);
+    const properties = buildToolProperties(tool.inputSchema as Parameters<typeof buildToolProperties>[0]);
+    return {
+      name: `${serverName}__${tool.name}`,
+      description: tool.description ?? '',
+      externalEffect: tool.annotations?.readOnlyHint === true ? 'none' : 'always',
+      inputSchema: { type: 'object', properties, required: tool.inputSchema.required },
+      execute: async (input, context) => this.callTool(serverName, tool.name, input, toCallToolOpts(context)),
+      ...(ui ? { ui } : {}),
+    };
+  }
+
   private isServerBlocked(name: string): boolean {
     return isEnterpriseServerBlocked(name) || this.servers.get(name)?.config.isAvailable?.() === false;
   }
@@ -690,34 +705,13 @@ export class MCPClientManager {
       const appTools = new Map<string, ToolDefinition>();
 
       for (const tool of toolsResponse.tools) {
-        const inputSchema = tool.inputSchema as {
-          type: 'object';
-          properties?: Record<string, Record<string, unknown>>;
-          required?: string[];
-        };
-
-        const properties = buildToolProperties(inputSchema);
-        const ui = parseToolUiMetadata(tool._meta);
-
-        const toolDef: ToolDefinition = {
-          name: `${config.name}__${tool.name}`,
-          description: tool.description ?? '',
-          inputSchema: {
-            type: 'object',
-            properties,
-            required: inputSchema.required,
-          },
-          execute: async (input, context) => {
-            return this.callTool(config.name, tool.name, input, toCallToolOpts(context));
-          },
-          ...(ui ? { ui } : {}),
-        };
+        const toolDef = this.toToolDefinition(config.name, tool);
 
         // App-only tools stay out of the model's tool table (spec §4.1).
         // `execute` above deliberately takes the model path, so calling an
         // app-only definition that way rejects; the app bridge must call
         // `callTool(server, tool, args, { viaAppBridge: true })` instead.
-        if (isAppOnlyTool(ui)) {
+        if (isAppOnlyTool(toolDef.ui)) {
           appTools.set(tool.name, toolDef);
         } else {
           tools.set(tool.name, toolDef);
@@ -1188,41 +1182,19 @@ export class MCPClientManager {
     if (!server) return -1;
 
     try {
-      const client = server.client as { listTools: () => Promise<{ tools: Array<{ name: string; description?: string; inputSchema: Record<string, unknown>; _meta?: Record<string, unknown> }> }> };
+      const client = server.client as { listTools: () => Promise<ListToolsResult> };
       const toolsResponse = await client.listTools();
       const tools = new Map<string, ToolDefinition>();
       const appTools = new Map<string, ToolDefinition>();
 
       for (const tool of toolsResponse.tools) {
-        const inputSchema = tool.inputSchema as {
-          type: 'object';
-          properties?: Record<string, Record<string, unknown>>;
-          required?: string[];
-        };
-
-        const properties = buildToolProperties(inputSchema);
-        const ui = parseToolUiMetadata(tool._meta);
-
-        const config = server.config;
-        const toolDef: ToolDefinition = {
-          name: `${config.name}__${tool.name}`,
-          description: tool.description ?? '',
-          inputSchema: {
-            type: 'object',
-            properties,
-            required: inputSchema.required,
-          },
-          execute: async (input, context) => {
-            return this.callTool(config.name, tool.name, input, toCallToolOpts(context));
-          },
-          ...(ui ? { ui } : {}),
-        };
+        const toolDef = this.toToolDefinition(server.config.name, tool);
 
         // App-only tools stay out of the model's tool table (spec §4.1).
         // `execute` above deliberately takes the model path, so calling an
         // app-only definition that way rejects; the app bridge must call
         // `callTool(server, tool, args, { viaAppBridge: true })` instead.
-        if (isAppOnlyTool(ui)) {
+        if (isAppOnlyTool(toolDef.ui)) {
           appTools.set(tool.name, toolDef);
         } else {
           tools.set(tool.name, toolDef);

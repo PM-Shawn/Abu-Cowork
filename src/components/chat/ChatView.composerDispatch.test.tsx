@@ -18,6 +18,7 @@ import { agentRegistry } from '@/core/agent/registry';
 import { getI18n, getLanguageSetting, setLanguage } from '@/i18n';
 import type { SubagentDefinition } from '@/types';
 import { AgentLoopDispatchError } from '@/core/agent/agentLoopDispatchError';
+import { installDesktopGoalPorts } from '@/core/goal/desktopPorts';
 import { passSettleInterval } from '@/test/dsWindows';
 import { teamIdentity, expertIdentity } from '@/core/team/expertContact';
 import {
@@ -102,6 +103,7 @@ async function submitWelcome(text: string): Promise<HTMLTextAreaElement> {
 
 describe('ChatView welcome composer dispatch ownership', () => {
   beforeEach(() => {
+    installDesktopGoalPorts();
     useWorkspaceStore.setState({ currentPath: null });
     clearAllComposerDrafts();
     dispatchMock.mockReset();

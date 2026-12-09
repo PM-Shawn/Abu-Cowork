@@ -1,7 +1,8 @@
-import { useChatStore } from '@/stores/chatStore';
+import { getConversationReader } from '@/core/agent/ports/conversationReader';
 import { getI18n, format } from '@/i18n';
 import { isGoalEligibleConversation } from './goalAuthority';
 import { kickGoalDriver } from './goalDriver';
+import { getGoalConversationPort } from './goalConversationPort';
 import {
   clearConversationGoal,
   createConversationGoal,
@@ -88,7 +89,7 @@ export function checkGoalCreatable(conversationId: string | undefined, objective
   const t = getI18n().chat.goal;
   if (!objective.trim()) return { ok: false, message: t.emptyObjective };
   if (!conversationId) return { ok: true, message: '' };
-  const conversation = useChatStore.getState().conversations[conversationId];
+  const conversation = getConversationReader().getConversation(conversationId);
   if (conversation && !isGoalEligibleConversation(conversation)) return { ok: false, message: t.notAvailable };
   const goal = conversation?.goal;
   if (goal && goal.phase !== 'complete') {
@@ -147,8 +148,8 @@ export function applyGoalCommand(conversationId: string | undefined, command: Ex
       result = pauseConversationGoal(conversationId, goalRef(goal));
       if (!result.ok) return { ok: false, message: describeTransitionFailure(result) };
       // A human pause stops the round in flight, like DSH's host pause.
-      const conversation = useChatStore.getState().conversations[conversationId];
-      if (conversation?.status === 'running') useChatStore.getState().cancelStreaming(conversationId);
+      const conversation = getConversationReader().getConversation(conversationId);
+      if (conversation?.status === 'running') getGoalConversationPort().cancelRun(conversationId);
       return { ok: true, message: t.paused };
     }
     case 'resume':

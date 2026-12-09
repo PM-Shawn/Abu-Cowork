@@ -102,6 +102,35 @@ describe('conversationId threading into MCP _meta', () => {
   });
 });
 
+describe('MCP tool discovery', () => {
+  it('marks only tools with an explicit read-only hint as free of external effects', async () => {
+    const manager = new MCPClientManager();
+    const inputSchema = { type: 'object', properties: {} };
+    const server: FakeConnectedServer = {
+      config: { name: 'connector' },
+      client: Object.assign({ callTool: vi.fn() }, {
+        listTools: vi.fn().mockResolvedValue({ tools: [
+          { name: 'query', inputSchema, annotations: { readOnlyHint: true } },
+          { name: 'update', inputSchema, annotations: { readOnlyHint: false } },
+          { name: 'other', inputSchema },
+          { name: 'invalid', inputSchema, annotations: { readOnlyHint: 'true' } },
+        ] }),
+      }),
+      transport: {},
+      appTools: new Map(),
+      tools: new Map(),
+    };
+    (manager as unknown as { servers: Map<string, FakeConnectedServer> }).servers.set('connector', server);
+    await expect(manager.refreshServerTools('connector')).resolves.toBe(4);
+    expect(manager.getServerTools('connector').map(tool => [tool.name, tool.externalEffect])).toEqual([
+      ['connector__query', 'none'],
+      ['connector__update', 'always'],
+      ['connector__other', 'always'],
+      ['connector__invalid', 'always'],
+    ]);
+  });
+});
+
 // toCallToolOpts() is the exact mapping the execute() closure built during
 // tool discovery (connectServer/refreshServerTools) uses to turn a tool's
 // runtime ToolExecutionContext into callTool() opts — see toCallToolOpts's

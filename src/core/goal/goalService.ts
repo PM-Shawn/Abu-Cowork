@@ -1,4 +1,5 @@
-import { useChatStore } from '@/stores/chatStore';
+import { getConversationReader } from '@/core/agent/ports/conversationReader';
+import { getGoalConversationPort } from './goalConversationPort';
 import {
   armGoal,
   clearGoalActivation,
@@ -40,9 +41,6 @@ import {
  *
  * Every write also moves the working time counted since the goal was armed
  * into the goal's `elapsedMs`, so at most one round of it is lost to a crash.
- *
- * Shell-side only: it writes chatStore. The sidecar sees the result through
- * the conversation snapshot and `state.convPatch`.
  */
 
 function generateGoalId(): string {
@@ -50,14 +48,15 @@ function generateGoalId(): string {
 }
 
 export function getGoal(conversationId: string): GoalState | undefined {
-  return useChatStore.getState().conversations[conversationId]?.goal;
+  return getConversationReader().getConversation(conversationId)?.goal;
 }
 
 function commit(conversationId: string, result: GoalTransitionResult, now: number): GoalTransitionResult {
   if (!result.ok) return result;
+  const port = getGoalConversationPort();
   const elapsed = takeArmedElapsed(conversationId, result.goal.id, now);
   const goal = elapsed > 0 ? { ...result.goal, elapsedMs: result.goal.elapsedMs + elapsed } : result.goal;
-  useChatStore.getState().setConversationGoal(conversationId, goal);
+  port.setGoal(conversationId, goal);
   return { ok: true, goal };
 }
 
@@ -142,7 +141,7 @@ export function clearConversationGoal(conversationId: string, ref: GoalRef): Goa
   const current = getGoal(conversationId);
   if (!current) return { ok: false, error: 'no-goal' };
   if (current.id !== ref.id || current.revision !== ref.revision) return { ok: false, error: 'stale-revision' };
-  useChatStore.getState().setConversationGoal(conversationId, undefined);
+  getGoalConversationPort().setGoal(conversationId, undefined);
   clearGoalActivation(conversationId);
   return { ok: true, goal: current };
 }
@@ -181,7 +180,7 @@ function settleElapsed(conversationId: string, current: GoalState): void {
   const elapsed = takeArmedElapsed(conversationId, current.id, now);
   if (elapsed <= 0) return;
   const result = addGoalElapsed(current, goalRef(current), { elapsedMs: elapsed, now });
-  if (result.ok) useChatStore.getState().setConversationGoal(conversationId, result.goal);
+  if (result.ok) getGoalConversationPort().setGoal(conversationId, result.goal);
 }
 
 /** Stop automatic rounds without changing the durable phase (DSH semantics for errors / user stop). */

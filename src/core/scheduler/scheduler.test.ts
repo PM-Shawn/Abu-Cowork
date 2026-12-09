@@ -15,7 +15,7 @@ import { useScheduleStore } from '../../stores/scheduleStore';
 import { useChatStore } from '../../stores/chatStore';
 import type { ScheduledTask } from '../../types/schedule';
 import type { ConfirmationInfo } from '../tools/registry';
-import { getI18n, initLanguage } from '../../i18n';
+import { getI18n, getLanguageSetting, initLanguage } from '../../i18n';
 import { checkWritePath, hasFullShellAuthorizationScope, revokeWorkspace } from '../tools/pathSafety';
 import { checkToolApproval } from '../tools/registry';
 import { useIMChannelStore } from '../../stores/imChannelStore';
@@ -69,12 +69,9 @@ vi.mock('../browser/builtinBrowserRuntime', () => ({
   cleanupBuiltinBrowserRuntime: vi.fn(async () => {}),
 }));
 
-// Mock agentLoop — control the exit reason. isIncompleteReason is a trivial pure
-// fn (tested in agentLoop.test.ts); duplicate it here to avoid importing the real
-// heavy module and its dependency tree.
+// Mock agentLoop to control the exit reason.
 vi.mock('../agent/agentLoop', () => ({
   runAgentLoop: vi.fn(),
-  isIncompleteReason: (r: string) => r === 'max_turns' || r === 'no_progress',
   // Scheduled runs are background entry points, not interactive desktop turns.
   isInteractiveDesktop: () => false,
 }));
@@ -99,6 +96,14 @@ vi.mock('../../utils/notifications', () => ({
 
 // Import after mocks
 import { countLeadingErrorRuns, schedulerEngine } from './scheduler';
+import { installSchedulerDesktopPorts } from './desktopPorts';
+import { installScheduleStore } from './scheduleStorePort';
+import { getSchedulerHost, installSchedulerHost } from './schedulerHostPort';
+import { installTeamReader } from './teamReaderPort';
+import { installDesktopRunPorts } from '@/core/ports/desktopPorts';
+import { installRunLauncher } from '@/core/ports/runLauncher';
+import { installNotifier } from '@/core/ports/notifier';
+import { applyCatchup } from './nextRun';
 import { runAgentLoop } from '../agent/agentLoop';
 import { notifyScheduledTaskCompleted } from '../../utils/notifications';
 import { outputSender } from '../im/outputSender';
@@ -170,6 +175,100 @@ function latestRunStatus(taskId: string): string | undefined {
   const runs = useScheduleStore.getState().tasks[taskId]?.runs ?? [];
   return runs[runs.length - 1]?.status;
 }
+
+beforeEach(() => {
+  installSchedulerDesktopPorts();
+  installDesktopRunPorts();
+});
+
+describe('SchedulerEngine ports', () => {
+  it('creates the conversation, logs the run and delivers the outcome through installed ports', async () => {
+    const task = makeTask({ outputChannelId: undefined, outputChatIds: undefined, teamId: 'team-1' });
+    const store = {
+      list: vi.fn(() => [task]),
+      get: vi.fn(() => task),
+      upsert: vi.fn(),
+      remove: vi.fn(),
+      appendRun: vi.fn(),
+      updateRun: vi.fn(),
+    };
+    const host = {
+      ...getSchedulerHost(),
+      createConversation: vi.fn(() => 'memory-conversation'),
+      notifyTaskError: vi.fn(),
+      notifyTeamRunUnconfirmed: vi.fn(),
+      showToast: vi.fn(),
+    };
+    const teamReader = { get: vi.fn(() => ({ name: 'Team in memory', requirePlanApproval: true })) };
+    const launcher = { startRun: vi.fn(async () => ({ reason: 'completed' as const })) };
+    const notifier = { notify: vi.fn() };
+    installScheduleStore(store);
+    installSchedulerHost(host);
+    installTeamReader(teamReader);
+    installRunLauncher(launcher);
+    installNotifier(notifier);
+
+    await schedulerEngine.runNow(task.id);
+
+    expect(store.get).toHaveBeenCalledWith(task.id);
+    expect(host.createConversation).toHaveBeenCalledWith(task, expect.stringContaining(task.name));
+    expect(store.appendRun).toHaveBeenCalledWith(expect.objectContaining({
+      scheduledTaskId: task.id, conversationId: 'memory-conversation', status: 'running',
+    }));
+    expect(launcher.startRun).toHaveBeenCalledExactlyOnceWith({
+      conversationId: 'memory-conversation', message: task.prompt, hidden: false, source: 'schedule',
+    });
+    expect(store.updateRun).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ status: 'completed' }));
+    expect(teamReader.get).toHaveBeenCalledWith('team-1');
+    expect(notifier.notify).toHaveBeenCalledWith({ kind: 'scheduleDone', conversationId: 'memory-conversation', text: task.name });
+  });
+
+  it('marks only the automatic restart run as catchup in desktop history', async () => {
+    vi.useFakeTimers();
+    const now = Date.parse('2026-01-15T14:00:00Z');
+    vi.setSystemTime(now);
+    const task = makeTask({ lastRunAt: Date.parse('2026-01-12T09:00:00Z'), outputChannelId: undefined, timezone: 'UTC' });
+    const [pending] = applyCatchup([task], now);
+    useScheduleStore.setState({ tasks: { [task.id]: pending } });
+    vi.mocked(runAgentLoop).mockResolvedValue({ reason: 'completed' });
+    const previousLanguage = getLanguageSetting();
+    initLanguage('zh-CN');
+
+    try {
+      schedulerEngine.start();
+      await vi.waitFor(() => expect(useScheduleStore.getState().tasks[task.id].runs[0]?.status).toBe('completed'));
+      expect(useScheduleStore.getState().tasks[task.id].runs).toMatchObject([{ catchup: true }]);
+      expect(useScheduleStore.getState().tasks[task.id].catchupPending).toBeUndefined();
+      expect(notifyScheduledTaskCompleted).toHaveBeenCalledWith(`${task.name}（补跑）`);
+      await schedulerEngine.runNow(task.id);
+      expect(useScheduleStore.getState().tasks[task.id].runs.map((run) => run.catchup)).toEqual([undefined, true]);
+    } finally {
+      schedulerEngine.stop();
+      initLanguage(previousLanguage);
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a queued run in progress across subsequent ticks', async () => {
+    vi.useFakeTimers();
+    const now = Date.parse('2026-01-15T14:00:00Z');
+    vi.setSystemTime(now);
+    const task = makeTask({ nextRunAt: now, outputChannelId: undefined });
+    useScheduleStore.setState({ tasks: { [task.id]: task } });
+    const launcher = { startRun: vi.fn(async () => ({ reason: 'queued' as const })) };
+    installRunLauncher(launcher);
+
+    try {
+      schedulerEngine.start();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(launcher.startRun).toHaveBeenCalledTimes(1);
+      expect(useScheduleStore.getState().tasks[task.id].runs).toMatchObject([{ status: 'running' }]);
+    } finally {
+      schedulerEngine.stop();
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe('SchedulerEngine output delivery by exit reason', () => {
   beforeEach(() => {

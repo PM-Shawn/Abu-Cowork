@@ -10,6 +10,7 @@ import { applyGoalCommand, checkGoalCreatable, clearGoalForReplacement, createGo
 import { disarmGoal, isGoalArmed, resetGoalActivationsForTest } from './goalActivation';
 import { completeConversationGoal, getGoal, startConversationGoalRound } from './goalService';
 import { goalRef } from './goalTypes';
+import { installDesktopGoalPorts } from './desktopPorts';
 
 const cancelStreaming = vi.fn();
 
@@ -22,6 +23,8 @@ function seed(over: Partial<Conversation> = {}): void {
 }
 
 describe('goalCommand', () => {
+  beforeEach(() => installDesktopGoalPorts());
+
   describe('parseGoalCommand', () => {
     it('ignores anything that is not /goal', () => {
       expect(parseGoalCommand('hello')).toBeNull();

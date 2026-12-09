@@ -5,6 +5,7 @@ import type { Conversation, Message, ToolExecutionContext } from '@/types';
 import { manageGoalTool } from './goalTools';
 import { getGoal } from '../../goal/goalService';
 import { disarmGoal, isGoalArmed, resetGoalActivationsForTest } from '../../goal/goalActivation';
+import { installDesktopGoalPorts } from '@/core/goal/desktopPorts';
 
 const humanMessage: Message = { id: 'u1', role: 'user', content: '把 300 份合同全部提取完再停', timestamp: 1, loopId: 'L1' };
 const roundMessage: Message = {
@@ -34,6 +35,7 @@ describe('manage_goal tool', () => {
   let previousLanguage: ReturnType<typeof getLanguageSetting>;
 
   beforeEach(() => {
+    installDesktopGoalPorts();
     previousLanguage = getLanguageSetting();
     initLanguage('zh-CN');
     resetGoalActivationsForTest();

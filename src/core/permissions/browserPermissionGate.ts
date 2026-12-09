@@ -10,7 +10,7 @@ export type BrowserPermissionGateFacts = Omit<BrowserGateFacts, 'policy' | 'site
   scriptInEmbeddedRegion: boolean;
 };
 
-/** Shared configuration; context chooses the confirmation channel only. */
+/** Shared configuration with caller-selected confirmation and payment handling. */
 export function evaluateBrowserPermissionGate(facts: BrowserPermissionGateFacts): BrowserGateEvaluation {
   const { configured, opClass, runMode, highRisk } = facts;
   const stateChanging = opClass !== 'read-only';
@@ -28,8 +28,11 @@ export function evaluateBrowserPermissionGate(facts: BrowserPermissionGateFacts)
   }
   if (facts.toolTargetsPage && !facts.originResolved) return deny('origin-unverified');
   if (runMode === 'unattended' && stateChanging && facts.loginRequired) return deny('login-required');
-  // Preserve the existing high-risk restriction for unattended operations.
-  if (runMode === 'unattended' && highRisk) return deny('high-risk-site');
+  if (runMode === 'unattended' && highRisk) {
+    return facts.highRiskDisposition === 'pauseForPayment'
+      ? { ...result, outcome: 'pauseForPayment' }
+      : deny('high-risk-site');
+  }
   const explicitlyAllowed = configured.decision === 'allow' && !highRisk;
   const modeDecision = getPermissionStrategy(facts.permissionMode).decideOtherTool(
     stateChanging ? 'state-changing' : 'read-only', explicitlyAllowed,

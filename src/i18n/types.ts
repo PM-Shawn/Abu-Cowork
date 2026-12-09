@@ -931,6 +931,7 @@ export interface TranslationDict {
       roundFailed: string;
       /** OS notification when the round driver stops a goal. {objective} */
       notifyBlockedTitle: string;
+      notifyRetrying: string;
       /** Shown on the max-turns card instead of Continue while goal mode drives the rounds. */
       maxTurnsAutoContinue: string;
     };
@@ -3569,6 +3570,7 @@ export interface TranslationDict {
     status: string;
     totalRuns: string;
     taskCompleted: string;
+    catchupTaskName: string;
     taskError: string;
     onlyRunWhileAwake: string;
     askAbuToCreate: string;

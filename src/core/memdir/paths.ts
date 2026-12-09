@@ -2,7 +2,7 @@
  * Memdir Paths — memory directory resolution.
  *
  * Resolution (aligned with Claude Code):
- *   With workspace:  ~/.abu/projects/<sanitized-workspace-path>/memory/
+ *   With project:    ~/.abu/projects/<project-key>/memory/
  *   Without:         ~/.abu/memory/                    (global fallback)
  *
  * sanitizePath replaces non-alphanumeric chars with hyphens, truncates + hashes
@@ -12,8 +12,9 @@
 import { homeDir } from '@tauri-apps/api/path';
 import { joinPath, normalizeSeparators } from '../../utils/pathUtils';
 import { MEMORY_INDEX_FILENAME } from './types';
+import { resolveProjectKey } from './projectKey';
 
-const MAX_SANITIZED_LENGTH = 200;
+export { sanitizePath } from './projectKey';
 
 // ── Cached home dir (avoid repeated IPC) ──
 
@@ -24,47 +25,15 @@ async function getCachedHome(): Promise<string> {
   return cachedHome;
 }
 
-// ── Path sanitization (ported from CC's sanitizePath) ──
-
-/**
- * DJB2 hash — deterministic, fast, no crypto dependency.
- * Used as a collision-resistant suffix when the sanitized path is too long.
- */
-function djb2Hash(s: string): number {
-  let hash = 5381;
-  for (let i = 0; i < s.length; i++) {
-    hash = ((hash << 5) + hash + s.charCodeAt(i)) | 0;
-  }
-  return hash;
-}
-
-/**
- * Make a path safe for use as a directory name.
- * Replaces all non-alphanumeric characters with hyphens.
- * Truncates + appends hash if exceeding MAX_SANITIZED_LENGTH.
- *
- * Example: "/Users/didi/Documents/my-project" → "-Users-didi-Documents-my-project"
- */
-export function sanitizePath(name: string): string {
-  const sanitized = name.replace(/[^a-zA-Z0-9]/g, '-');
-  if (sanitized.length <= MAX_SANITIZED_LENGTH) {
-    return sanitized;
-  }
-  const hash = Math.abs(djb2Hash(name)).toString(36);
-  return `${sanitized.slice(0, MAX_SANITIZED_LENGTH)}-${hash}`;
-}
-
 // ── Memory directory paths ──
 
 /**
- * Get the memory directory for a given workspace.
- * If workspacePath is null/undefined, returns the global memory directory.
+ * Get the memory directory for the project key, workspace or global scope.
  */
-export async function getMemoryDir(workspacePath?: string | null): Promise<string> {
+export async function getMemoryDir(workspacePath?: string | null, projectKey?: string): Promise<string> {
+  const key = resolveProjectKey(workspacePath, projectKey);
   const home = await getCachedHome();
-  if (workspacePath) {
-    const normalized = normalizeSeparators(workspacePath);
-    const key = sanitizePath(normalized);
+  if (key !== undefined) {
     return joinPath(home, '.abu', 'projects', key, 'memory');
   }
   return joinPath(home, '.abu', 'memory');
@@ -73,8 +42,8 @@ export async function getMemoryDir(workspacePath?: string | null): Promise<strin
 /**
  * Get the MEMORY.md entrypoint path for a given workspace.
  */
-export async function getMemoryEntrypoint(workspacePath?: string | null): Promise<string> {
-  const dir = await getMemoryDir(workspacePath);
+export async function getMemoryEntrypoint(workspacePath?: string | null, projectKey?: string): Promise<string> {
+  const dir = await getMemoryDir(workspacePath, projectKey);
   return joinPath(dir, MEMORY_INDEX_FILENAME);
 }
 

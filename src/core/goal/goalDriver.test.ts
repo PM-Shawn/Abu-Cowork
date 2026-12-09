@@ -24,14 +24,18 @@ import { useChatStore } from '@/stores/chatStore';
 import {
   decideAfterSettle,
   handleDispatchSettled,
-  installGoalDriver,
   kickGoalDriver,
   resetGoalDriverForTest,
+  startPendingGoalRetry,
   summarizeRoundMessages,
 } from './goalDriver';
 import { disarmGoal, getGoalActivation, isGoalArmed, resetGoalActivationsForTest } from './goalActivation';
 import { createConversationGoal, getGoal, pauseConversationGoal, resumeConversationGoal } from './goalService';
 import { GOAL_TEAM_MAX_DISPATCHES, goalRef, type GoalState } from './goalTypes';
+import { installRunLauncher } from '@/core/ports/runLauncher';
+import { installNotifier } from '@/core/ports/notifier';
+import { installDesktopRunPorts } from '@/core/ports/desktopPorts';
+import { installDesktopGoalPorts, installGoalDriver, uninstallGoalDriver } from './desktopPorts';
 
 function goal(over: Partial<GoalState> = {}): GoalState {
   return {
@@ -95,6 +99,8 @@ describe('goalDriver', () => {
     it('maps the other run outcomes the DSH way: stop pauses, waiting waits, enqueued is ignored', () => {
       expect(decideAfterSettle({ ...base, reason: 'aborted' })).toEqual({ kind: 'pause' });
       expect(decideAfterSettle({ ...base, reason: 'awaiting_user' })).toEqual({ kind: 'wait' });
+      expect(decideAfterSettle({ ...base, reason: 'suspended' })).toEqual({ kind: 'wait' });
+      expect(decideAfterSettle({ ...base, reason: 'stoppedForHandoff' })).toEqual({ kind: 'wait' });
       expect(decideAfterSettle({ ...base, reason: 'enqueued' })).toEqual({ kind: 'ignore' });
     });
 
@@ -133,6 +139,8 @@ describe('goalDriver', () => {
       vi.clearAllMocks();
       resetGoalActivationsForTest();
       resetGoalDriverForTest();
+      installDesktopGoalPorts();
+      installDesktopRunPorts();
       seed();
     });
 
@@ -227,6 +235,47 @@ describe('goalDriver', () => {
       await vi.advanceTimersByTimeAsync(60 * 60_000);
       expect(runAgentLoopDispatched).not.toHaveBeenCalled();
       expect(getGoalActivation('c1', created.id)?.retry).toBeUndefined();
+    });
+
+    it('launches retries through the port and sends one notice when 15-minute retries begin', async () => {
+      vi.setSystemTime(1_000_000);
+      const startRun = vi.fn(async () => ({ reason: 'queued' as const }));
+      const notify = vi.fn();
+      installRunLauncher({ startRun });
+      installNotifier({ notify });
+      const created = createArmed(10);
+
+      const delays = [60_000, 300_000, 900_000, 900_000, 900_000];
+      for (const [index, delay] of delays.entries()) {
+        handleDispatchSettled('c1', { reason: 'error', messageTaken: true }, 'every15Min');
+        expect(getGoalActivation('c1', created.id)?.retry?.attempt).toBe(index + 1);
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(startRun).toHaveBeenCalledTimes(index);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(startRun).toHaveBeenCalledTimes(index + 1);
+        expect(notify).toHaveBeenCalledTimes(index >= 3 ? 1 : 0);
+      }
+      expect(notify).toHaveBeenCalledWith({ kind: 'retrying', conversationId: 'c1', text: expect.any(String) });
+      expect(startRun).toHaveBeenCalledWith({
+        conversationId: 'c1', message: expect.stringContaining('<goal_round'), hidden: true, source: 'goal',
+      });
+    });
+
+    it('lets the host start a saved retry once it becomes due', async () => {
+      vi.setSystemTime(1_000_000);
+      const startRun = vi.fn(async () => ({ reason: 'queued' as const }));
+      installRunLauncher({ startRun });
+      const created = createArmed();
+
+      handleDispatchSettled('c1', { reason: 'error', messageTaken: true }, 'every15Min', true);
+      expect(getGoalActivation('c1', created.id)?.retry).toEqual({ attempt: 1, at: 1_060_000 });
+      await startPendingGoalRetry('c1', created.id, 1, 1_060_000);
+      expect(startRun).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(startRun).not.toHaveBeenCalled();
+      await startPendingGoalRetry('c1', created.id, 1, 1_060_000);
+      await startPendingGoalRetry('c1', created.id, 1, 1_060_000);
+      expect(startRun).toHaveBeenCalledOnce();
     });
 
     it('starts the retry count over once the goal was paused and resumed, however it was resumed', async () => {
@@ -346,6 +395,7 @@ describe('goalDriver', () => {
       vi.clearAllMocks();
       resetGoalDriverForTest();
     });
+    afterEach(() => uninstallGoalDriver());
 
     it('registers on the dispatch-settled seam exactly once', () => {
       installGoalDriver();

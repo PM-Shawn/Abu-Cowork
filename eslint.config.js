@@ -260,6 +260,25 @@ export default defineConfig([
       'no-restricted-imports': ['error', DESIGN_IMPORT_RESTRICTION],
     },
   },
+  {
+    files: [
+      'src/core/{goal,scheduler,trigger}/**/*.{ts,tsx}',
+      'src/core/safety/reviewer.ts',
+    ],
+    ignores: ['**/desktopPorts.ts', '**/*.test.{ts,tsx}'],
+    rules: {
+      'no-restricted-imports': ['error', {
+        ...DESIGN_IMPORT_RESTRICTION,
+        patterns: [
+          ...DESIGN_IMPORT_RESTRICTION.patterns,
+          {
+            group: ['@/stores', '@/stores/**', '@/components', '@/components/**', '**/stores/**', '**/components/**'],
+            message: 'Background runtime code must use host ports for stores and UI.',
+          },
+        ],
+      }],
+    },
+  },
   // Interface code: the size, value and structure groups.
   {
     files: DESIGN_SYSTEM_SCOPE,

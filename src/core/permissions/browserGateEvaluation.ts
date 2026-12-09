@@ -94,8 +94,9 @@ export interface BrowserGateEvaluation {
    * 「每次询问」 on a site with no standing grant asks a human and is refused
    * anyway (see `evaluateBrowserGate`'s unattended branch) — so a caller that
    * only reads `outcome` still gets the right answer.
+   * `'pauseForPayment'` leaves the browser action pending for human handling.
    */
-  outcome: 'allow' | 'deny';
+  outcome: 'allow' | 'deny' | 'pauseForPayment';
   /** Set exactly when `outcome === 'deny'`. */
   denialReason: BrowserDenialReasonCode | null;
   /** Set when a human is asked before `outcome` is reached. */
@@ -119,6 +120,8 @@ export interface BrowserGateFacts {
   opClass: BrowserOperationClass;
   /** The execution context, not a second policy axis (see `DecideBrowserOperationInput`). */
   runMode: 'attended' | 'unattended';
+  /** Caller handling for an unattended high-risk site. Defaults to refusal. */
+  highRiskDisposition?: 'deny' | 'pauseForPayment';
   policy: BrowserOperationPolicy;
   /** `allowUnattendedBrowser` — the global switch for automatic browser use. */
   masterSwitchUnattended: boolean;
@@ -260,13 +263,15 @@ export function evaluateBrowserGate(facts: BrowserGateFacts): BrowserGateEvaluat
     ? siteVerdict
     : siteVerdict === 'denied' ? 'denied' : 'default';
   const highRisk = effectiveSiteVerdict === 'high-risk';
+  const paymentPause = highRisk && runMode === 'unattended' && facts.highRiskDisposition === 'pauseForPayment';
 
+  // Check the configured policy and ceiling before handing payment to the user.
   const policyVerdict = decideBrowserOperation({
     opClass,
     runMode,
     policy,
     masterSwitchUnattended,
-    siteVerdict: effectiveSiteVerdict,
+    siteVerdict: paymentPause ? 'allowed' : effectiveSiteVerdict,
   });
 
   /**
@@ -278,7 +283,7 @@ export function evaluateBrowserGate(facts: BrowserGateFacts): BrowserGateEvaluat
   const unattendedDenialCode = (): BrowserDenialReasonCode => {
     if (!masterSwitchUnattended) return 'master-switch-off';
     if (effectiveSiteVerdict === 'denied') return 'site-denied';
-    if (highRisk) return 'high-risk-site';
+    if (highRisk && !paymentPause) return 'high-risk-site';
     if (
       policyVerdict === 'deny'
       && effectiveSiteVerdict !== 'allowed'
@@ -343,6 +348,10 @@ export function evaluateBrowserGate(facts: BrowserGateFacts): BrowserGateEvaluat
     //     learns to hand back.
     if (loginRequired && stateChanging) {
       return denied('login-required', NO_INTERMEDIATES);
+    }
+
+    if (paymentPause) {
+      return { outcome: 'pauseForPayment', denialReason: null, ask: null, ceilingDecision: null, intermediates: NO_INTERMEDIATES };
     }
 
     const ask: BrowserGateAsk | null = policyVerdict === 'ask'
@@ -416,13 +425,11 @@ export type BrowserGatePreviewVerdict = 'allow' | 'ask' | 'deny';
 /**
  * Collapse an evaluation into the three words a person reads.
  *
- * `deny` wins over `ask`: an evaluation that asks and then refuses anyway is a
- * refusal, and telling the user 「会询问」 there would promise a road that does
- * not exist.
+ * Only evaluations that can authorize the action are shown as `ask` or `allow`.
  */
 export function browserGatePreviewVerdict(
   evaluation: BrowserGateEvaluation,
 ): BrowserGatePreviewVerdict {
-  if (evaluation.outcome === 'deny') return 'deny';
+  if (evaluation.outcome !== 'allow') return 'deny';
   return evaluation.ask === null ? 'allow' : 'ask';
 }

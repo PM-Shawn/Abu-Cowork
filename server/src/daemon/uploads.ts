@@ -8,6 +8,7 @@ import type { MethodRouter } from '../link/session';
 import { RpcFailure } from '../link/rpcFailure';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
+import { digestFile } from './results';
 import { workspaceDirectory } from './workspaces';
 
 /** Files are sent in chunks of 4 MiB, each named by its sha256 (tech plan §11.1). */
@@ -194,9 +195,10 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       }
       const [only] = file.chunks;
       if (file.chunks.length === 1 && uses.get(only) === 1) {
-        // The chunk's digest was checked when it arrived.
+        // The chunk file is read again: it may have changed on disk since its digest was checked.
         if (only !== file.sha256) invalid(`The content of ${file.path} does not match its digest`);
         if ((await stat(join(chunks, only))).size !== file.size) invalid(`The content of ${file.path} does not have its length`);
+        if ((await digestFile(join(chunks, only))) !== file.sha256) invalid(`The content of ${file.path} does not match its digest`);
         await rename(join(chunks, only), target);
       } else {
         const hash = createHash('sha256');

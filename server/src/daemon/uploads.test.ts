@@ -162,6 +162,15 @@ describe('uploads', () => {
     expect(readFileSync(join(workspace(workspaceId), 'notes.txt'), 'utf8')).toBe('notes');
   });
 
+  it('checks the content of a one-chunk file at commit, and publishes nothing when its chunk changed on disk', async () => {
+    const bytes = Buffer.from('notes');
+    const started = await begin([fileEntry('notes.txt', bytes)]);
+    await uploadAll(started.uploadId, [{ bytes }], started.missing);
+    writeFileSync(join(fixture.store.dataDir, 'uploads', started.uploadId, 'chunks', sha(bytes)), 'votes');
+    await expect(commit(started.uploadId)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams, message: expect.stringContaining('notes.txt') });
+    expect(existsSync(workspace(started.uploadId))).toBe(false);
+  });
+
   it('checks the digest of each whole file at commit', async () => {
     const bytes = Buffer.from('report');
     const wrong = { ...fileEntry('report.md', bytes), sha256: sha('other') };

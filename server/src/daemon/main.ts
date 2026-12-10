@@ -1,6 +1,7 @@
 import { mkdirSync, rmSync } from 'node:fs';
 import { availableParallelism, totalmem } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { PAIR_TCP_PORT } from '@abu/protocol';
 import { listDevices } from '../store/devices';
 import { createServerIdentity, setPrimaryRelay, type ServerIdentity } from '../store/identity';
@@ -203,7 +204,13 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   };
 }
 
-export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: string; adminSocket?: string; adminGroup?: string; port?: string }, serverVersion: string, workerPath: string): DaemonOptions {
+/** The worker bundle sits beside the server bundle, and the program directory above `bin/` is the workers' resource directory. */
+export function programPaths(entryUrl: string): { workerPath: string; resourceDir: string } {
+  const entry = fileURLToPath(entryUrl);
+  return { workerPath: join(dirname(entry), 'worker.mjs'), resourceDir: dirname(dirname(entry)) };
+}
+
+export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: string; adminSocket?: string; adminGroup?: string; port?: string }, serverVersion: string, program: { workerPath: string; resourceDir: string }): DaemonOptions {
   const port = Number(args.port ?? env.ABU_PORT ?? PAIR_TCP_PORT);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`Invalid port ${String(args.port ?? env.ABU_PORT)}`);
   const required = (name: string): string => {
@@ -219,9 +226,10 @@ export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: stri
     versions: defaultVersions(serverVersion),
     runs: {
       envDriver: selectEnvDriver,
-      imageVersion: required('ABU_ENV_IMAGE_VERSION'),
-      workerPath,
-      resourceDir: required('ABU_RESOURCE_DIR'),
+      // The installer (systemd unit and image.env) and compose.yaml give the daemon this name.
+      imageVersion: required('ABU_IMAGE_VERSION'),
+      workerPath: program.workerPath,
+      resourceDir: program.resourceDir,
       settings: () => {
         // The model and tool settings a worker runs with come from the desktop's library sync (W9).
         throw new Error('No desktop has synced its settings to this server yet');

@@ -30,7 +30,7 @@ jobs:
       - name: Build OCI images and export the task filesystem
         run: |
           mkdir -p .agent/images
-          docker buildx create --driver docker-container --use
+          docker buildx create --driver docker-container --driver-opt image=moby/buildkit@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c --use
           docker buildx build -f server/image/task.Dockerfile -t "abu-task:$GITHUB_SHA" \
             --output type=oci,dest=.agent/images/task.oci.tar \
             --output type=tar,dest=.agent/images/task-rootfs.tar .

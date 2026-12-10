@@ -80,9 +80,9 @@ fn pump<W: Write>(mut reader: impl Read, out: &Output<W>, channel: u8, id: u32, 
 }
 
 // A sender waits for the written acknowledgement before sending its next chunk.
-fn input_stream<W: Write + Send + 'static>(mut writer: impl Write + Send + 'static, out: Output<W>, id: u32) -> SyncSender<Vec<u8>> {
+fn input_stream<W: Write + Send + 'static>(mut writer: impl Write + Send + 'static, out: Output<W>, id: u32) -> io::Result<SyncSender<Vec<u8>>> {
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(2);
-    thread::spawn(move || -> io::Result<()> {
+    thread::Builder::new().spawn(move || -> io::Result<()> {
         for bytes in rx {
             if let Err(error) = writer.write_all(&bytes) {
                 return control(&out, id, json!({"error":error.to_string()}));
@@ -90,8 +90,8 @@ fn input_stream<W: Write + Send + 'static>(mut writer: impl Write + Send + 'stat
             control(&out, id, json!({"written":bytes.len()}))?;
         }
         Ok(())
-    });
-    tx
+    })?;
+    Ok(tx)
 }
 
 pub struct Agent<W> {
@@ -222,7 +222,14 @@ impl<W: Write + Send + 'static> Agent<W> {
             Some((read, write)) => (Some(write.into()), Some(read), 5),
             None => (child.stdin.take().map(Into::into), None, 3),
         };
-        let sender = input.map(|fd| input_stream(std::fs::File::from(fd), self.out.clone(), id));
+        let sender = match input.map(|fd| input_stream(std::fs::File::from(fd), self.out.clone(), id)).transpose() {
+            Ok(sender) => sender,
+            Err(error) => {
+                child.kill()?;
+                child.wait()?;
+                return Err(error);
+            }
+        };
         processes.insert(id, Process { pid: child.id() as i32, input: sender, channel: input_channel });
         drop(processes);
         let out = self.out.clone();
@@ -274,36 +281,53 @@ impl<W: Write + Send + 'static> Agent<W> {
         let out = self.out.clone();
         let flow = self.flow.clone();
         thread::spawn(move || -> io::Result<()> {
-            let mut next = 0x8000_0000u32;
-            for stream in listener.incoming() {
-                let stream = match stream {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        if retry_accept(&out, &error, || thread::sleep(std::time::Duration::from_millis(100)))? { continue; }
-                        return Ok(());
-                    }
-                };
-                let id = next;
-                next = next.checked_add(1).ok_or_else(|| io::Error::other("Egress ID exhausted"))?;
+            let admit = |id| admit_tunnel(&out, id, tunnels.lock().unwrap().len());
+            accept_egress(listener.incoming(), &out, admit, TcpStream::try_clone, |id, stream, writer, socket| {
                 let mut active = tunnels.lock().unwrap();
-                if !admit_tunnel(&out, id, active.len())? { continue; }
-                let input = input_stream(stream.try_clone()?, out.clone(), id);
-                active.insert(id, Tunnel { socket: stream.try_clone()?, input });
-                let ack = flow.lock().unwrap().register(id, 6);
-                drop(active);
-                control(&out, id, json!({"event":"egressOpen"}))?;
-                let out = out.clone();
-                thread::spawn(move || -> io::Result<()> {
-                    let event = match pump(stream, &out, 6, id, ack) {
+                let input = input_stream(writer, out.clone(), id)?;
+                let (start, ready) = mpsc::channel();
+                let output = out.clone();
+                thread::Builder::new().spawn(move || -> io::Result<()> {
+                    let Ok(ack) = ready.recv() else { return Ok(()); };
+                    let event = match pump(stream, &output, 6, id, ack) {
                         Ok(()) => json!({"event":"egressEnd"}),
                         Err(error) => json!({"event":"egressEnd","error":error.to_string()}),
                     };
-                    control(&out, id, event)
-                });
-            }
-            Ok(())
+                    control(&output, id, event)
+                })?;
+                active.insert(id, Tunnel { socket, input });
+                control(&out, id, json!({"event":"egressOpen"}))?;
+                start.send(flow.lock().unwrap().register(id, 6))
+                    .map_err(|_| io::Error::other("Egress reader exited during setup"))?;
+                Ok(())
+            }, || thread::sleep(std::time::Duration::from_millis(100)))
         });
     }
+}
+
+fn accept_egress<S, W: Write>(
+    incoming: impl Iterator<Item = io::Result<S>>, out: &Output<W>, mut admit: impl FnMut(u32) -> io::Result<bool>,
+    mut clone: impl FnMut(&S) -> io::Result<S>,
+    mut opened: impl FnMut(u32, S, S, S) -> io::Result<()>, mut delay: impl FnMut(),
+) -> io::Result<()> {
+    let mut next = 0x8000_0000u32;
+    for accepted in incoming {
+        let stream = match accepted {
+            Ok(stream) => stream,
+            Err(error) => {
+                if retry_egress(out, 0, &error, &mut delay)? { continue; }
+                break;
+            }
+        };
+        let id = next;
+        next = next.checked_add(1).ok_or_else(|| io::Error::other("Egress ID exhausted"))?;
+        if !admit(id)? { continue; }
+        let pair = clone(&stream).and_then(|writer| Ok((writer, clone(&stream)?)));
+        if let Err(error) = pair.and_then(|(writer, socket)| opened(id, stream, writer, socket)) {
+            retry_egress(out, id, &error, &mut delay)?;
+        }
+    }
+    Ok(())
 }
 
 fn admit_tunnel<W: Write>(out: &Output<W>, id: u32, active: usize) -> io::Result<bool> {
@@ -312,15 +336,16 @@ fn admit_tunnel<W: Write>(out: &Output<W>, id: u32, active: usize) -> io::Result
     Ok(false)
 }
 
-fn retry_accept<W: Write>(out: &Output<W>, error: &io::Error, delay: impl FnOnce()) -> io::Result<bool> {
-    match error.raw_os_error() {
-        Some(libc::ECONNABORTED | libc::EINTR) => Ok(true),
-        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM) => { delay(); Ok(true) }
-        _ => {
-            control(out, 0, json!({"event":"egressListenerError","error":error.to_string()}))?;
-            Ok(false)
-        },
-    }
+fn retry_egress<W: Write>(out: &Output<W>, id: u32, error: &io::Error, delay: impl FnOnce()) -> io::Result<bool> {
+    let (event, wait, retry) = match error.raw_os_error() {
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM | libc::EAGAIN) => ("egressResourceWait", true, true),
+        _ if id != 0 => ("egressConnectionError", false, true),
+        Some(libc::ECONNABORTED | libc::EINTR) => ("egressAcceptRetry", false, true),
+        _ => ("egressListenerError", false, false),
+    };
+    control(out, id, json!({"event":event,"error":error.to_string()}))?;
+    if wait { delay(); }
+    Ok(retry)
 }
 
 fn wait_exited(child: &Child) -> io::Result<()> {
@@ -340,21 +365,66 @@ mod tests {
         let out = Arc::new(Mutex::new(Vec::new()));
         for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
             let mut waited = false;
-            assert!(retry_accept(&out, &io::Error::from_raw_os_error(code), || waited = true).unwrap());
+            assert!(retry_egress(&out, 0, &io::Error::from_raw_os_error(code), || waited = true).unwrap());
             assert!(waited);
         }
-        assert!(retry_accept(&out, &io::Error::from_raw_os_error(libc::ECONNABORTED), || panic!()).unwrap());
-        assert!(!retry_accept(&out, &io::Error::from_raw_os_error(libc::EBADF), || panic!()).unwrap());
+        assert!(retry_egress(&out, 0, &io::Error::from_raw_os_error(libc::ECONNABORTED), || panic!()).unwrap());
+        assert!(!retry_egress(&out, 0, &io::Error::from_raw_os_error(libc::EBADF), || panic!()).unwrap());
         assert!(admit_tunnel(&out, 41, 127).unwrap());
         assert!(!admit_tunnel(&out, 42, 128).unwrap());
         let bytes = out.lock().unwrap();
         let mut input = &bytes[..];
-        for (id, event) in [(0, "egressListenerError"), (42, "egressRejected")] {
+        for (id, event) in [(0, "egressResourceWait"); 4].into_iter().chain([
+            (0, "egressAcceptRetry"), (0, "egressListenerError"), (42, "egressRejected")
+        ]) {
             let frame = Frame::read(&mut input).unwrap().unwrap();
             assert_eq!((frame.channel, frame.id), (0, id));
             assert_eq!(serde_json::from_slice::<Value>(&frame.bytes).unwrap()["event"], event);
         }
         assert!(input.is_empty());
+    }
+
+    #[test]
+    fn connection_clone_and_accept_errors_leave_the_next_connection_available() {
+        use std::cell::Cell;
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let incoming = [
+            Err(io::Error::from_raw_os_error(libc::EINTR)),
+            Err(io::Error::from_raw_os_error(libc::ENOBUFS)), Ok(1), Ok(2), Ok(3), Ok(4),
+        ];
+        let clones = Cell::new(0);
+        let mut opened = Vec::new();
+        let mut waits = Vec::new();
+        accept_egress(incoming.into_iter(), &out, |_| Ok(true), |stream| {
+            clones.set(clones.get() + 1);
+            match (stream, clones.get()) {
+                (1, 1) => Err(io::Error::from_raw_os_error(libc::EMFILE)),
+                (2, 3) => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+                _ => Ok(*stream),
+            }
+        }, |id, stream, _, _| {
+            if stream == 3 { return Err(io::Error::from_raw_os_error(libc::EAGAIN)); }
+            opened.push((id, stream));
+            Ok(())
+        }, || {
+            waits.push(out.lock().unwrap().len());
+        }).unwrap();
+        assert_eq!(opened, [(0x8000_0003, 4)]);
+        let bytes = out.lock().unwrap();
+        let mut input = &bytes[..];
+        let mut expected_waits = Vec::new();
+        for (event, id, waited) in [
+            ("egressAcceptRetry", 0, false), ("egressResourceWait", 0, true),
+            ("egressResourceWait", 0x8000_0000, true), ("egressConnectionError", 0x8000_0001, false),
+            ("egressResourceWait", 0x8000_0002, true),
+        ] {
+            let frame = Frame::read(&mut input).unwrap().unwrap();
+            assert_eq!((frame.channel, frame.id), (0, id));
+            assert_eq!(serde_json::from_slice::<Value>(&frame.bytes).unwrap()["event"], event);
+            if waited { expected_waits.push(bytes.len() - input.len()); }
+        }
+        assert!(input.is_empty());
+        assert_eq!(waits, expected_waits);
     }
 
     #[test]

@@ -38,10 +38,11 @@ interface Network {
 }
 
 function hostNetwork(): Network {
-  const subnets = Object.values(networkInterfaces()).flatMap(entries => (entries ?? []).flatMap(entry => entry.cidr ? [entry.cidr] : []));
-  subnets.push(...(process.env.ABU_HOST_SUBNETS?.split(',') ?? []));
   return {
-    subnets,
+    get subnets() {
+      const interfaces = Object.values(networkInterfaces()).flatMap(entries => (entries ?? []).flatMap(entry => entry.cidr ? [entry.cidr] : []));
+      return interfaces.concat(process.env.ABU_HOST_SUBNETS?.split(',') ?? []);
+    },
     resolve: async host => (await lookup(host, { all: true })).map(record => record.address),
     connect: async (address, port) => {
       const socket = connect({ host: address, port });

@@ -28,7 +28,27 @@ it('requires the configured runtime from the Docker daemon', () => {
   expect(() => selectEnvDriver()).toThrow('unavailable');
   vi.mocked(execFileSync).mockReturnValue(JSON.stringify({ Runtimes: { runsc: {} }, MemTotal: 8 * 2 ** 30, CgroupVersion: '2' }));
   vi.stubEnv('ABU_HOST_SUBNETS', undefined);
-  expect(() => selectEnvDriver()).toThrow('ABU_HOST_SUBNETS');
+  vi.stubEnv('ABU_DATA_VOLUME', 'abu-data');
+  expect(selectEnvDriver()).toBeInstanceOf(DockerDriver);
   vi.stubEnv('ABU_HOST_SUBNETS', '10.42.0.0/16');
   expect(selectEnvDriver()).toBeInstanceOf(DockerDriver);
+});
+
+it('discovers the server data volume mounted by the documented Docker command', () => {
+  vi.mocked(statSync).mockReturnValue(undefined as unknown as ReturnType<typeof statSync>);
+  vi.stubEnv('ABU_TASK_RUNTIME', 'runsc');
+  vi.stubEnv('ABU_DATA_VOLUME', undefined);
+  vi.stubEnv('ABU_HOST_DATA_DIR', undefined);
+  vi.stubEnv('ABU_HOST_SUBNETS', undefined);
+  const info = JSON.stringify({ Runtimes: { runsc: {} }, MemTotal: 8 * 2 ** 30, CgroupVersion: '2' });
+  const mounts = [{ Type: 'volume', Name: 'abu-data', Destination: '/var/lib/abu', RW: true }];
+  for (const subpath of [undefined, 'servers/one']) {
+    const configured = subpath ? [{ Target: '/var/lib/abu', VolumeOptions: { Subpath: subpath } }] : null;
+    vi.mocked(execFileSync).mockReturnValueOnce(info).mockReturnValueOnce(JSON.stringify({ mounts, configured }));
+    expect(selectEnvDriver()).toMatchObject({ mount: { volume: 'abu-data', subpath } });
+  }
+  vi.mocked(execFileSync).mockReturnValueOnce(info).mockReturnValueOnce(JSON.stringify({
+    mounts: [...mounts, { Type: 'bind', Destination: '/var/lib/abu/workspaces', Source: '/srv/files', RW: true }],
+  }));
+  expect(() => selectEnvDriver()).toThrow('Nested Docker data mount');
 });

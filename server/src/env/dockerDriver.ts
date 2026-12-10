@@ -1,7 +1,7 @@
 import { acquireEnvironment, environmentId, environmentLimits, proxyEnvironment, validateLimits, type EnvDriver, type EnvHandle, type Workspace } from './driver';
 import { posix } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
-import { promisify } from 'node:util';
+import { parseArgs, promisify } from 'node:util';
 import { get } from 'node:http';
 import { duplexPair } from 'node:stream';
 import { json } from 'node:stream/consumers';
@@ -14,12 +14,16 @@ export function taskRuntime(configured: string | undefined, installed: readonly 
   return configured;
 }
 
-type DataMount = { volume: string } | { hostDirectory: string };
+type DataMount = { volume: string; subpath?: string } | { hostDirectory: string };
 
 function mountSource(data: DataMount, subpath: string): string {
   if ('volume' in data) {
     if (!/^[a-zA-Z0-9]/u.test(data.volume) || /[^a-zA-Z0-9_.-]/u.test(data.volume)) throw new Error('Invalid Docker volume name');
-    return `type=volume,src=${data.volume},volume-subpath=${subpath}`;
+    const prefix = data.subpath;
+    if (prefix && (prefix.split('/').some(part => !part || part === '.' || part === '..') || /[,"\r\n\0]/u.test(prefix))) {
+      throw new Error('Invalid Docker data volume subpath');
+    }
+    return `type=volume,src=${data.volume},volume-subpath=${prefix ? prefix + '/' : ''}${subpath}`;
   }
   const dir = data.hostDirectory;
   if (!posix.isAbsolute(dir) || dir === '/' || posix.normalize(dir) !== dir || /[,"\r\n\0]/u.test(dir)) throw new Error('Invalid host data directory');
@@ -49,10 +53,59 @@ const dockerExec = promisify(execFile);
 const taskLabel = 'org.abu.environment';
 const bindingLabel = 'org.abu.binding';
 const handles = new Map<string, Promise<EnvHandle>>();
+const containerIds = new WeakMap<Promise<EnvHandle>, string>();
+interface ConfiguredMount {
+  Type: 'bind' | 'volume'; Source: string; Target: string; ReadOnly?: boolean; VolumeOptions?: { Subpath?: string };
+}
 interface Container {
   Id: string;
   State: { Status: string };
   Config: { Labels: Record<string, string> };
+  HostConfig: {
+    Runtime: string; Privileged: boolean; CapDrop: string[] | null; CapAdd: string[] | null; SecurityOpt: string[] | null;
+    NetworkMode: string; Memory: number; MemorySwap: number; NanoCpus: number; PidsLimit: number;
+    StorageOpt?: Record<string, string> | null; Mounts: ConfiguredMount[];
+  };
+  Mounts: { Type: string; Source: string; Name?: string; Destination: string; RW: boolean }[];
+  NetworkSettings: { Networks: Record<string, unknown> };
+}
+
+function verifyConfig(container: Container, runtime: string) {
+  const args = JSON.parse(container.Config.Labels[bindingLabel]);
+  if (!Array.isArray(args) || !args.every(arg => typeof arg === 'string')) throw new Error('Invalid Docker binding');
+  const { values } = parseArgs({ args, strict: false, allowPositionals: true, options: {
+    mount: { type: 'string', multiple: true }, env: { type: 'string', multiple: true }, name: { type: 'string' },
+  } });
+  function check(field: string, matches: boolean) {
+    if (!matches) throw new Error('Docker configuration mismatch: ' + field);
+  }
+  const host = container.HostConfig;
+  check('HostConfig', !!host);
+  check('Runtime', host.Runtime === runtime && host.Runtime === values.runtime);
+  check('Privileged', host.Privileged === false);
+  check('CapDrop', host.CapDrop?.length === 1 && ['ALL', 'CAP_ALL'].includes(host.CapDrop[0]));
+  check('CapAdd', !host.CapAdd?.length);
+  check('SecurityOpt', host.SecurityOpt?.length === 1 && ['no-new-privileges', 'no-new-privileges:true'].includes(host.SecurityOpt[0]));
+  check('NetworkMode', host.NetworkMode === 'none');
+  const networks = Object.keys(container.NetworkSettings.Networks ?? {});
+  check('Networks', networks.every(name => name === 'none') &&
+    (!['running', 'paused'].includes(container.State.Status) || networks.length === 1));
+  check('Memory', host.Memory > 0 && String(host.Memory) === values.memory);
+  check('MemorySwap', host.MemorySwap === host.Memory && String(host.MemorySwap) === values['memory-swap']);
+  check('NanoCpus', host.NanoCpus === 2e9 && values.cpus === '2');
+  check('PidsLimit', host.PidsLimit === 1024 && values['pids-limit'] === '1024');
+  const storage = Object.entries(host.StorageOpt ?? {});
+  check('StorageOpt', values['storage-opt'] === undefined ? !storage.length :
+    storage.length === 1 && storage[0].join('=') === values['storage-opt']);
+  const expected = new Set(values.mount);
+  check('Mounts', expected.size === 2 && container.Mounts?.length === 2 && host.Mounts?.length === 2);
+  for (const spec of host.Mounts) {
+    const effective = container.Mounts.find(m => m.Destination === spec.Target);
+    const source = spec.Type === 'volume' ? effective?.Name : effective?.Source;
+    const subpath = spec.Type === 'volume' ? ',volume-subpath=' + spec.VolumeOptions?.Subpath : '';
+    const serialized = 'type=' + spec.Type + ',src=' + spec.Source + subpath + ',dst=' + spec.Target + (spec.ReadOnly ? ',readonly' : '');
+    check('Mounts', effective?.Type === spec.Type && effective.RW === !spec.ReadOnly && source === spec.Source && expected.delete(serialized));
+  }
 }
 
 export class DockerDriver implements EnvDriver {
@@ -74,11 +127,14 @@ export class DockerDriver implements EnvDriver {
     return (await dockerExec('docker', ['--host', 'unix://' + this.socket, ...args])).stdout.trim();
   }
 
-  private async inspect(id: string): Promise<Container> {
+  private async inspect(id: string, expectedId?: string, expectedBinding?: string): Promise<Container> {
     const [container]: Container[] = JSON.parse(await this.docker('container', 'inspect', environmentId(id)));
     if (!container || container.Config.Labels?.[taskLabel] !== id || !/^[0-9a-f]{64}$/u.test(container.Id)) {
       throw new Error('Unexpected Docker container');
     }
+    if (expectedId && container.Id !== expectedId) throw new Error('Docker container ID changed');
+    if (expectedBinding && container.Config.Labels[bindingLabel] !== expectedBinding) throw new Error('Environment binding changed');
+    verifyConfig(container, this.runtime);
     return container;
   }
 
@@ -103,8 +159,8 @@ export class DockerDriver implements EnvDriver {
     const existing = await this.docker('container', 'ls', '--all', '--quiet', '--filter', 'name=^/' + id + '$');
     let containerId: string;
     if (existing) {
-      const container = await this.inspect(id);
-      if (container.Config.Labels[bindingLabel] !== binding || !['created', 'exited'].includes(container.State.Status)) {
+      const container = await this.inspect(id, undefined, binding);
+      if (!['created', 'exited'].includes(container.State.Status)) {
         throw new Error('Environment already exists or binding changed');
       }
       containerId = container.Id;
@@ -113,8 +169,9 @@ export class DockerDriver implements EnvDriver {
     }
     let ready = false;
     try {
+      if (!existing) await this.inspect(id, containerId, binding);
       await this.docker('start', containerId);
-      const handle = await this.attach(id);
+      const handle = await this.attach(id, containerId);
       ready = true;
       return handle;
     } finally {
@@ -136,12 +193,17 @@ export class DockerDriver implements EnvDriver {
     return memory_stats.usage;
   }
 
-  open(id: string) {
-    return handles.get(this.socket + '/' + id) ?? this.remember(id, () => this.attach(id));
+  async open(id: string) {
+    const cached = handles.get(this.socket + '/' + id);
+    if (!cached) return this.remember(id, () => this.attach(id));
+    const handle = await cached;
+    const container = await this.inspect(id, containerIds.get(cached));
+    if (!['running', 'paused'].includes(container.State.Status)) throw new Error('Environment is stopped');
+    return handle;
   }
 
-  private async attach(id: string) {
-    const { Id: containerId, State } = await this.inspect(id);
+  private async attach(id: string, expectedId?: string) {
+    const { Id: containerId, State } = await this.inspect(id, expectedId);
     if (!['running', 'paused'].includes(State.Status)) throw new Error('Environment is stopped');
     const [wire, transport] = duplexPair();
     const attach = () => {
@@ -157,7 +219,8 @@ export class DockerDriver implements EnvDriver {
       child.stdout.pipe(transport);
     };
     const key = this.socket + '/' + id;
-    const owner = handles.get(key);
+    const owner = handles.get(key)!;
+    containerIds.set(owner, containerId);
     const forget = () => { if (handles.get(key) === owner) handles.delete(key); };
     wire.once('close', forget);
     let attached = State.Status === 'running';
@@ -166,6 +229,7 @@ export class DockerDriver implements EnvDriver {
       memoryCurrent: () => this.memory(containerId),
       pause: () => action('pause'),
       resume: async () => {
+        await this.inspect(id, containerId);
         await action('unpause');
         if (!attached) { attach(); attached = true; }
         await ready;

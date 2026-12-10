@@ -1,8 +1,27 @@
 import { createServer } from 'node:http';
 import { duplexPair } from 'node:stream';
 import { text } from 'node:stream/consumers';
+import { networkInterfaces } from 'node:os';
 import { expect, it, vi } from 'vitest';
 import { EgressProxy, takeEgressDomains } from './egressProxy';
+
+vi.mock('node:os', async original => ({ ...await original<typeof import('node:os')>(), networkInterfaces: vi.fn() }));
+vi.mock('node:net', async original => ({
+  ...await original<typeof import('node:net')>(), connect: () => { throw new Error('Unexpected external connection'); },
+}));
+
+it('checks newly attached interface subnets on the next connection', async () => {
+  vi.mocked(networkInterfaces).mockReturnValue({});
+  const proxy = new EgressProxy('interfaces');
+  for (const address of ['11.22.33.4', '12.33.44.5']) {
+    vi.mocked(networkInterfaces).mockReturnValue({ lan: [{ address, cidr: address + '/24', family: 'IPv4',
+      netmask: '255.255.255.0', internal: false, mac: '00:00:00:00:00:00' }] });
+    const [input, socket] = duplexPair();
+    proxy.accept(socket);
+    input.write('CONNECT ' + address + ':443 HTTP/1.1\r\nHost: ' + address + '\r\n\r\n');
+    expect(await text(input)).toMatch(/^HTTP\/1\.1 403 /u);
+  }
+});
 
 it.each(['CONNECT example.org:443', 'GET http://example.org/private'])('returns 403 for denied answers to %s', async line => {
   const [input, server] = duplexPair();

@@ -42,6 +42,33 @@ it('rejects pending operations when envd disconnects', async () => {
   await expect(result).rejects.toThrow();
 });
 
+it.each(['open first', 'ack first'])('keeps the environment connected at the tunnel limit (%s)', async order => {
+  const proxy = new EgressProxy('limit');
+  const streams: import('node:stream').Duplex[] = [];
+  vi.spyOn(proxy, 'accept').mockImplementation(stream => { streams.push(stream); });
+  const { env, requests, send, waitFor, fromGuest } = fixture(proxy);
+  const first = 0x80000000;
+  for (let n = 0; n < 128; n++) send(0, first + n, '{"event":"egressOpen"}');
+  async function probe() {
+    const count = requests.length;
+    const result = env.file.read({ root: 'workspace', path: 'note' });
+    await waitFor(count + 1);
+    send(4, requests[count].id, 'available');
+    expect(Buffer.from(await result).toString()).toBe('available');
+  }
+  await probe();
+  expect(streams).toHaveLength(128);
+  streams[0].destroy();
+  await waitFor(2);
+  expect(JSON.parse(requests[1].payload.toString()).op).toBe('closeEgress');
+  if (order === 'ack first') send(0, first, '{"result":null}');
+  send(0, first + 128, '{"event":"egressOpen"}');
+  if (order === 'open first') send(0, first, '{"result":null}');
+  await probe();
+  expect(streams).toHaveLength(129);
+  fromGuest.end();
+});
+
 it('streams acknowledged stdin and CDP using the assigned request IDs', async () => {
   const { env, requests, send, waitFor } = fixture();
   const job = env.exec(['cat'], { cwd: '/', env: {}, stdin: true });

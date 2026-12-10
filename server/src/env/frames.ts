@@ -52,6 +52,7 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
   const writeAcks = new Map<number, { length: number; done: Done }>();
   const controls = new Map<number, Done[]>();
   const tunnels = new Map<number, Duplex>();
+  const closingTunnels = new Map<number, Duplex>();
   const pendingReads = new Map<Duplex, () => void>();
   const pendingOutput = new Set<string>();
   let acknowledgedOutput = false;
@@ -88,6 +89,16 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
     function closeGuest(done: Done) {
       if (closing || closed || (!requests.has(id) && !tunnels.has(id))) { done(); return; }
       closing = true;
+      if (channel === 6) {
+        tunnels.delete(id);
+        closingTunnels.set(id, stream);
+        command(id, close, error => {
+          closingTunnels.delete(id);
+          stream.push(null);
+          done(error);
+        });
+        return;
+      }
       command(id, close, done);
     }
     const stream = new Duplex({
@@ -116,6 +127,7 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
     for (const receiver of requests.values()) receiver.fail(error);
     requests.clear();
     for (const tunnel of tunnels.values()) tunnel.destroy();
+    for (const tunnel of closingTunnels.values()) tunnel.destroy();
     tunnels.clear();
     for (const id of [...writeAcks.keys(), ...controls.keys()]) release(id, error);
     wire.destroy();
@@ -133,10 +145,9 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
       const msg: Control = JSON.parse(payload.toString());
       if (!msg || typeof msg !== 'object' || Array.isArray(msg)) throw new Error('Invalid environment control message');
       if (msg.event === 'egressOpen') {
-        if (id < 0x80000000 || tunnels.has(id) || tunnels.size >= 128) throw new Error('Invalid egress stream');
+        if (id < 0x80000000 || tunnels.has(id) || closingTunnels.has(id) || tunnels.size >= 128) throw new Error('Invalid egress stream');
         const tunnel = duplex(id, 6, 'closeEgress');
         tunnels.set(id, tunnel);
-        tunnel.once('close', () => tunnels.delete(id));
         proxy.accept(tunnel);
         return;
       }

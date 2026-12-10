@@ -4,13 +4,29 @@ use std::{fs, os::unix::fs::symlink, path::Path};
 #[test]
 fn writes_preserve_executable_permissions_and_create_readable_files() {
     use std::os::unix::fs::PermissionsExt;
+    const MASK: &str = "ABU_TEST_CHILD_UMASK";
+    let Some(mask) = std::env::var_os(MASK) else {
+        for mask in ["0022", "0077"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "writes_preserve_executable_permissions_and_create_readable_files"])
+                .env(MASK, mask).status().unwrap();
+            assert!(status.success(), "umask {mask}");
+        }
+        return;
+    };
+    let (mask, expected) = match mask.to_str().unwrap() {
+        "0022" => (0o022, 0o644),
+        "0077" => (0o077, 0o600),
+        value => panic!("Unexpected fixture umask {value}"),
+    };
+    unsafe { libc::umask(mask); }
     let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent");
     fs::create_dir_all(&scratch).unwrap();
     let fixture = tempfile::tempdir_in(scratch).unwrap();
     let root = FileRoot::open(fixture.path()).unwrap();
     let path = fixture.path().join("program");
     root.write("program", b"first").unwrap();
-    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o644);
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, expected);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     root.write("program", b"second").unwrap();
     assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o755);

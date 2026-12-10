@@ -34,6 +34,12 @@ describe('environment limits and launch arguments', () => {
     expect(proxyEnvironment.http_proxy).toBe('http://127.0.0.1:3128');
     expect(proxyEnvironment.NODE_USE_ENV_PROXY).toBe('1');
   });
+  it('keeps the server volume subpath for both task mounts', () => {
+    const args = dockerCreateArgs('task', 'runsc', 'v1', { kind: 'upload', id: 'files' }, 3 * gib, false,
+      { volume: 'abu-data', subpath: 'servers/one' });
+    expect(args).toContain('type=volume,src=abu-data,volume-subpath=servers/one/workspaces/files,dst=/workspace');
+    expect(args).toContain('type=volume,src=abu-data,volume-subpath=servers/one/envs/task/skills,dst=/opt/abu-skills,readonly');
+  });
   it('refuses changed CPU, PID, memory and upper directory limits', () => {
     const limits = environmentLimits(3 * gib);
     for (const changes of [{ cpus: 1 }, { pids: 4 }, { memoryBytes: 1 }, { upperBytes: 64 * 2 ** 20 - 1 },
@@ -47,7 +53,8 @@ describe('environment limits and launch arguments', () => {
   });
   it('refuses invalid Docker mount sources and identifiers', () => {
     const workspace = { kind: 'upload' as const, id: 'files' };
-    for (const mount of [{ volume: '-outside' }, { volume: 'x,dst=/etc' }, { hostDirectory: '/' },
+    for (const mount of [{ volume: '-outside' }, { volume: 'x,dst=/etc' }, { volume: 'data', subpath: '../outside' },
+      { volume: 'data', subpath: 'a,dst=/etc' }, { hostDirectory: '/' },
       { hostDirectory: 'relative' }, { hostDirectory: '/base/../etc' }, { hostDirectory: '/base,other' }]) {
       expect(() => dockerCreateArgs('task', 'runc', 'v1', workspace, 8 * gib, false, mount)).toThrow();
     }
@@ -84,6 +91,10 @@ describe('egress address selection', () => {
 });
 
 describe('environment image recipes', () => {
+  it('pins the BuildKit builder image by digest', () => {
+    const workflow = readFileSync(new URL('../../../.github/workflows/cloud-environment.yml', import.meta.url), 'utf8');
+    expect(workflow).toMatch(/docker buildx create [^\n]*--driver-opt image=moby\/buildkit@sha256:[0-9a-f]{64}\b/u);
+  });
   it.each(['task', 'connector'])('runs %s as the environment user and sets every proxy', name => {
     const recipe = readFileSync(new URL(`../../image/${name}.Dockerfile`, import.meta.url), 'utf8');
     expect(recipe).toContain('USER abu');

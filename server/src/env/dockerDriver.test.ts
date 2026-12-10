@@ -18,6 +18,18 @@ function fixture(rejectAttach = false) {
   const opts = { workspace: { kind: 'empty' as const, id: 'files' }, imageVersion: 'v1', limits: environmentLimits(8 * 2 ** 30) };
   const container = 'a'.repeat(64);
   const labels: Record<string, string> = {};
+  const host = {
+    Runtime: 'runsc', Privileged: false, CapDrop: ['CAP_ALL'], CapAdd: null, SecurityOpt: ['no-new-privileges'],
+    NetworkMode: 'none', NanoCpus: 2e9, Memory: opts.limits.memoryBytes, MemorySwap: opts.limits.memoryBytes,
+    PidsLimit: 1024, StorageOpt: { size: '20g' },
+    Mounts: [
+      { Type: 'volume', Source: 'data', Target: '/workspace', VolumeOptions: { Subpath: 'workspaces/files' } },
+      { Type: 'volume', Source: 'data', Target: '/opt/abu-skills', ReadOnly: true, VolumeOptions: { Subpath: 'envs/example/skills' } },
+    ],
+  };
+  const mounts = host.Mounts.map(m => ({ Type: 'volume', Name: 'data', Source: '/var/lib/docker/volumes/data/_data',
+    Destination: m.Target, RW: !m.ReadOnly }));
+  const networks = { none: {} };
   let status = '';
   const commands: string[] = [];
   boundary.cli.mockImplementation(async (exe: string, argv: string[]) => {
@@ -25,7 +37,8 @@ function fixture(rejectAttach = false) {
     const args = argv.slice(2);
     commands.push(args[0]);
     if (args[0] === 'container' && args[1] === 'ls') return { stdout: status ? container : '' };
-    if (args[0] === 'container' && args[1] === 'inspect') return { stdout: JSON.stringify([{ Id: container, State: { Status: status }, Config: { Labels: labels } }]) };
+    if (args[0] === 'container' && args[1] === 'inspect') return { stdout: JSON.stringify([{ Id: container, State: { Status: status },
+      Config: { Labels: labels }, HostConfig: host, Mounts: mounts, NetworkSettings: { Networks: networks } }]) };
     if (args[0] === 'create') {
       args.forEach((arg, index) => {
         if (arg !== '--label') return;
@@ -33,6 +46,7 @@ function fixture(rejectAttach = false) {
         labels[label.slice(0, separator)] = label.slice(separator + 1);
       });
       status = 'created';
+      host.Mounts[1].VolumeOptions.Subpath = 'envs/' + labels['org.abu.environment'] + '/skills';
       return { stdout: container };
     }
     expect(args.at(-1)).toBe(container);
@@ -53,8 +67,54 @@ function fixture(rejectAttach = false) {
     });
     return child;
   });
-  return { driver, opts, commands, labels };
+  return { driver, opts, commands, labels, host, mounts, networks, setStatus(value: string) { status = value; } };
 }
+
+it.each([
+  ['Runtime', 'runc'], ['CapDrop', []], ['CapAdd', ['CAP_NET_ADMIN']], ['Privileged', true], ['SecurityOpt', []],
+  ['NetworkMode', 'bridge'], ['Memory', 8192], ['MemorySwap', -1], ['NanoCpus', 0], ['PidsLimit', -1],
+  ['StorageOpt', { size: '40g' }],
+] as const)('refuses changed %s before starting or reopening a container', async (field, value) => {
+  const f = fixture();
+  const id = 'drift-' + field;
+  const saved = f.host[field];
+  Object.assign(f.host, { [field]: value });
+  await expect(f.driver.create(id, f.opts)).rejects.toThrow(field);
+  expect(f.commands).not.toContain('start');
+  Object.assign(f.host, { [field]: saved });
+  const env = await f.driver.create(id, f.opts);
+  Object.assign(f.host, { [field]: value });
+  await expect(f.driver.open(id)).rejects.toThrow(field);
+  await env.destroy();
+});
+
+it('checks mounted subpaths, effective access and attached networks on open', async () => {
+  const f = fixture();
+  const env = await f.driver.create('mounts', f.opts);
+  f.host.Mounts[0].VolumeOptions.Subpath = 'workspaces/other';
+  await expect(f.driver.open('mounts')).rejects.toThrow('Mounts');
+  f.host.Mounts[0].VolumeOptions.Subpath = 'workspaces/files';
+  f.mounts[1].RW = true;
+  await expect(f.driver.open('mounts')).rejects.toThrow('Mounts');
+  f.mounts[1].RW = false;
+  Object.assign(f.networks, { bridge: {} });
+  await expect(f.driver.open('mounts')).rejects.toThrow('Network');
+  await env.destroy();
+});
+
+it('checks a paused container before establishing a new attachment', async () => {
+  const f = fixture();
+  const first = await f.driver.create('reconnect', f.opts);
+  await first.reclaim();
+  f.setStatus('paused');
+  f.host.Memory = 8192;
+  await expect(f.driver.open('reconnect')).rejects.toThrow('Memory');
+  f.host.Memory = f.opts.limits.memoryBytes;
+  const restored = await f.driver.open('reconnect');
+  await restored.resume();
+  expect(await restored.file.list({ root: 'home', path: '.' })).toEqual([]);
+  await restored.destroy();
+});
 
 it('attaches, pauses and reuses the same writable container after reclaim', async () => {
   const { driver, opts, commands } = fixture();

@@ -27,7 +27,10 @@ afterEach(() => {
   directory = undefined;
 });
 
-const op = { runId: 'r1', conversationId: 'c1', toolUseId: 'call-send', toolName: 'http_fetch', inputDigest: 'a'.repeat(64), userText: 'POST https://mail.example/send' };
+const op = {
+  runId: 'r1', conversationId: 'c1', toolUseId: 'call-send', toolName: 'http_fetch', inputDigest: 'a'.repeat(64), userText: 'POST https://mail.example/send',
+  confirmedText: 'CONFIRMED',
+};
 
 /** `ops.begin` that must tell the worker to run the operation; returns its id. */
 function execute(db: Store): string {
@@ -94,9 +97,10 @@ describe('waits', () => {
       const [item] = pendingItems(db, 'r1');
       expect(item).toMatchObject({ kind: 'outcome', id: opId, summary: 'POST https://mail.example/send' });
 
-      resolveOutcome(db, { opId, revision: item.revision, choice: 'completed', confirmedText: 'CONFIRMED' });
+      resolveOutcome(db, { opId, revision: item.revision, choice: 'completed' });
       expect(beginOperation(db, op)).toEqual({ kind: 'completed', result: 'CONFIRMED' });
-      expect(() => resolveOutcome(db, { opId, revision: item.revision, choice: 'retry', confirmedText: 'x' }))
+      expect(beginOperation(db, { ...op, confirmedText: 'CONFIRMED_IN_ANOTHER_LANGUAGE' })).toEqual({ kind: 'completed', result: 'CONFIRMED_IN_ANOTHER_LANGUAGE' });
+      expect(() => resolveOutcome(db, { opId, revision: item.revision, choice: 'retry' }))
         .toThrow(expect.objectContaining({ code: RpcErrorCode.alreadyHandled }));
     });
 
@@ -104,7 +108,7 @@ describe('waits', () => {
       const db = setup();
       const opId = execute(db);
       markUncertain(db, opId);
-      resolveOutcome(db, { opId, revision: pendingItems(db, 'r1')[0].revision, choice: 'retry', confirmedText: 'x' });
+      resolveOutcome(db, { opId, revision: pendingItems(db, 'r1')[0].revision, choice: 'retry' });
       expect(beginOperation(db, op)).toEqual({ kind: 'execute', opId });
       completeOperation(db, { runId: 'r1', opId, result: 'SENT_AGAIN' });
       expect(beginOperation(db, op)).toEqual({ kind: 'completed', result: 'SENT_AGAIN' });

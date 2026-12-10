@@ -109,4 +109,16 @@ describe('server library', () => {
     });
     expect(library.pull('desktop-b', before.cursor).changes).toMatchObject([{ path, deleted: true }]);
   });
+
+  it('fails a change stamped more than an hour after the server time and keeps the file', () => {
+    writeMemory('preferences.md');
+    library.scan();
+    const path = 'memory/preferences.md';
+    const now = fixture.clock();
+    const result = library.apply('desktop-a', { path, deleted: true, hlc: { time: now + 60 * 60 * 1000 + 1, counter: 0, deviceId: 'desktop-a' } });
+    expect(result).toEqual({ status: 'failed', reason: expect.stringMatching(/^clockAhead: /) });
+    expect(readFileSync(join(fixture.store.dataDir, 'home', '.abu', path), 'utf8')).toContain('cloud worker');
+    expect(library.apply('desktop-a', { path, deleted: true, hlc: { time: now + 60 * 60 * 1000, counter: 0, deviceId: 'desktop-a' } }))
+      .toEqual({ status: 'applied' });
+  });
 });

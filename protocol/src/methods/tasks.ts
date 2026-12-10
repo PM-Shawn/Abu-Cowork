@@ -92,7 +92,11 @@ export const taskMethods = {
 // with the revision that method expects and what the card shows.
 const pendingItem = z.strictObject({ id, revision: uint, detail: jsonObject });
 export const notifyKind = z.enum(['done', 'action', 'failed', 'scheduleDone', 'retrying', 'goalStopped']);
-/** Why a run did not start; the desktop words each reason in its interface language. */
+/**
+ * Why a run failed or an automation occurrence did not start: the reason of a failed `run.state`
+ * and the error of a refused schedule or trigger run. The desktop words each reason in its
+ * interface language (`runFailureText`).
+ */
 export const runFailureReason = z.enum([
   'settingsNotSynced', 'noModelConfigured',
   'eventTooLarge', 'eventQueueFull', 'watchPermissionDenied', 'watchLimitReached', 'watchTooLarge',
@@ -105,11 +109,13 @@ export const taskEvents = {
     queuePosition: uint.optional(),
     waitingFor: waitingFor.optional(),
     pending: pendingItem.optional(),
-  }).refine(({ state, queuePosition, waitingFor, pending }) =>
+    reason: runFailureReason.optional(),
+  }).refine(({ state, queuePosition, waitingFor, pending, reason }) =>
     (state === 'queued') === (queuePosition !== undefined) &&
     (state === 'waiting') === (waitingFor !== undefined) &&
-    (state === 'waiting') === (pending !== undefined), {
-    message: 'Queued runs carry a queue position and waiting runs carry a reason and the item they wait on',
+    (state === 'waiting') === (pending !== undefined) &&
+    (reason === undefined || state === 'failed'), {
+    message: 'Queued runs carry a queue position, waiting runs carry a reason and the item they wait on, and only failed runs carry a failure reason',
   }),
   'conversation.lines': z.strictObject({ conversationId: id, fromLine: uint, lines }),
   notification: z.strictObject({

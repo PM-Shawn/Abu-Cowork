@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { runFailureReason } from '@abu/protocol';
 import { z } from 'zod';
 import { computeTaskNextRunAt, applyCatchup } from '@/core/scheduler/nextRun';
 import { installScheduleStore } from '@/core/scheduler/scheduleStorePort';
@@ -10,7 +9,7 @@ import { matchesEventFilter, withinQuietHours } from '@/core/trigger/eventFilter
 import { buildTriggerRunPermissionCeiling, type RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
 import type { ScheduledTask } from '@/types/schedule';
 import type { Trigger, TriggerRun } from '@/types/trigger';
-import type { RunService } from '../daemon/runs';
+import { SETTINGS_NOT_SYNCED, type RunFailureReason, type RunService } from '../daemon/runs';
 import type { EventLog } from '../link/events';
 import type { Store } from '../store/store';
 import { SqliteSchedules, SqliteTriggers } from './stores';
@@ -19,11 +18,8 @@ import { TriggerSources } from './triggers';
 const modelSelection = z.object({ providerId: z.string().min(1), modelId: z.string().min(1) });
 const permissionMode = z.enum(['standard', 'smart', 'autonomous']);
 
-type RunFailureReason = z.output<typeof runFailureReason>;
 type RunStart = { settings: Record<string, unknown>; model: z.output<typeof modelSelection> };
 
-/** No desktop has synced its settings to this server yet. */
-const SETTINGS_NOT_SYNCED: RunFailureReason = 'settingsNotSynced';
 /** The synced settings name no model to run with. */
 const NO_MODEL_CONFIGURED: RunFailureReason = 'noModelConfigured';
 

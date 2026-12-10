@@ -115,6 +115,14 @@ describe('RPC validation', () => {
       expect([triggerRuns([{ ...trigger, ...changed }]), scheduleRuns([{ ...schedule, ...changed }])]).toEqual([false, false]);
     }
   });
+
+  it('accepts a failure reason on a failed run only', () => {
+    const failed = { conversationId: 'c1', state: 'failed', reason: 'settingsNotSynced' };
+    expect(events['run.state'].parse(failed)).toEqual(failed);
+    expect(events['run.state'].safeParse({ ...failed, state: 'finished' }).success).toBe(false);
+    expect(events['run.state'].safeParse({ ...failed, reason: 'somethingElse' }).success).toBe(false);
+  });
+
   it.each([
     '{',
     '[]',

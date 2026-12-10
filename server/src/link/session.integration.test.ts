@@ -250,6 +250,41 @@ describe('server sessions', () => {
       expect(received.map((event) => (event.payload as { deviceId: string }).deviceId)).toEqual(['m2', 'm3']);
     });
 
+    it('closes only the session whose device dropped while its events were being sent', async () => {
+      const office = pair('Office');
+      const laptop = pair('Laptop');
+      const dropping = await connected(office);
+      const staying = await connected(laptop);
+      await dropping.subscribe(null, () => {});
+      const received: string[] = [];
+      await staying.subscribe(null, (event) => { received.push((event.payload as { deviceId: string }).deviceId); });
+      const officeSessions = () => services.registry.sessions().filter((session) => session.device.deviceId === office.device.deviceId);
+      const unhandled: unknown[] = [];
+      const record = (reason: unknown) => { unhandled.push(reason); };
+      process.on('unhandledRejection', record);
+      try {
+        dropping.close();
+        // Events keep coming while the server learns that the office desktop is gone.
+        let sent = 0;
+        while (officeSessions().length > 0) {
+          services.events.publishEvent('pair.mobileRegistered', null, { deviceId: `m${sent++}`, name: 'Phone', model: 'iPhone' });
+          await new Promise((resolve) => setTimeout(resolve, 1));
+        }
+        services.events.publishEvent('pair.mobileRegistered', null, { deviceId: 'last', name: 'Phone', model: 'iPhone' });
+        await within(new Promise<void>((resolve) => {
+          const check = () => (received.includes('last') ? resolve() : setTimeout(check, 5));
+          check();
+        }), 5000, 'the last event');
+        // A rejection is reported on the turn after the promise settles.
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      } finally {
+        process.off('unhandledRejection', record);
+      }
+      expect(unhandled).toEqual([]);
+      expect(received.at(-1)).toBe('last');
+      expect(await staying.call('devices.list', {})).toMatchObject({ items: expect.any(Array) });
+    });
+
     it('refuses a position older than seven days, and the client starts from now and reads the lists again', async () => {
       const office = pair();
       services.events.publishEvent('pair.mobileRegistered', null, { deviceId: 'old', name: 'Phone', model: 'iPhone' });

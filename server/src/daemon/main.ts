@@ -14,14 +14,15 @@ import { pruneRequestResults } from '../link/idempotency';
 import { PairingService, type PairEntry } from '../link/pairing';
 import { defaultVersions, startLinkServices, type LinkServices } from '../link/services';
 import type { ServerVersions } from '../link/session';
-import type { DeviceToolDefinition } from '@abu/protocol/worker';
 import type { EnvDriver } from '../env/driver';
 import { EgressProxy } from '../env/egressProxy';
 import { selectEnvDriver } from '../env/select';
 import { AdminError, prepareAdminDirectory, startAdminSocket, type AdminHandler, type AdminSocket } from './adminSocket';
-import { registerRunMethods, RunService, type WorkerSettings } from './runs';
+import { listDeviceTools } from './connectors';
+import { registerRunMethods, RunService } from './runs';
 import { registerMigrationMethods } from './migration';
 import { libraryStagingDirectory } from './library';
+import { readWorkerSettings } from './workerSettings';
 import { AutomationService } from '../scheduler/timer';
 import { registerAutomationMethods } from '../scheduler/schedules';
 import { WebhookTls } from '../scheduler/tls';
@@ -55,8 +56,6 @@ export interface RunsConfig {
   imageVersion: string;
   workerPath: string;
   resourceDir: string;
-  settings: () => WorkerSettings | undefined;
-  deviceTools: () => DeviceToolDefinition[];
 }
 
 export interface DaemonServices {
@@ -129,8 +128,10 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     runs = await RunService.start({
       store, events: () => link.events, envDriver: options.runs.envDriver(), imageVersion: options.runs.imageVersion,
       cpus: availableParallelism(), totalMemoryBytes: totalmem(),
-      workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir, settings: options.runs.settings,
-      deviceTools: options.runs.deviceTools, egress: (envId) => new EgressProxy(envId),
+      workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir,
+      // What the paired desktops synced, read again for each run.
+      settings: () => readWorkerSettings(store), deviceTools: () => listDeviceTools(store),
+      egress: (envId) => new EgressProxy(envId),
     });
     automation = new AutomationService(store, runs, () => link.events);
     registerAutomations(link, automation);
@@ -140,7 +141,8 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       await once(localWebhook, 'listening');
     }
   }
-  let scanLibrary = registerMigrationMethods(store, link);
+  const settingsSynced = () => runs?.settingsSynced();
+  let scanLibrary = registerMigrationMethods(store, link, settingsSynced);
   const librarySweep = setInterval(() => scanLibrary(), 1_000);
   librarySweep.unref();
   const entry: PairEntry = await pairing.startEntry(options.port, undefined, store.now);
@@ -232,7 +234,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
         // The endpoint is bound with its relay list, so it is bound again with the new one.
         await link.stop();
         link = await startLink();
-        scanLibrary = registerMigrationMethods(store, link);
+        scanLibrary = registerMigrationMethods(store, link, settingsSynced);
         await options.extend?.(services());
         return { relay: config.relayUrl };
       }
@@ -284,10 +286,6 @@ export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: stri
       imageVersion: required('ABU_ENV_IMAGE_VERSION'),
       workerPath,
       resourceDir: required('ABU_RESOURCE_DIR'),
-      // The model and tool settings a worker runs with come from the desktop's library sync (W9).
-      settings: () => undefined,
-      // The computer-only tool definitions arrive with the desktop's migration (W9 `listDeviceTools`).
-      deviceTools: () => [],
     },
   };
 }

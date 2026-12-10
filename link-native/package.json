@@ -1,0 +1,17 @@
+{
+  "name": "@abu/link-native",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./index.cjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.cjs"
+    }
+  },
+  "files": ["index.cjs", "index.d.ts", "*.node"],
+  "scripts": {
+    "build": "node build.mjs"
+  }
+}

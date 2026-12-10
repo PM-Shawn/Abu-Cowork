@@ -1,0 +1,31 @@
+[package]
+name = "abu-link-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+chacha20poly1305 = "0.10.1"
+hkdf = "0.12"
+hmac = "0.12"
+iroh = { version = "=1.6.0", default-features = false, features = ["tls-ring"] }
+napi = { version = "3", features = ["napi8", "tokio_rt"] }
+napi-derive = "3"
+rand_core = { version = "0.6", features = ["getrandom"] }
+sha2 = "0.10"
+spake2 = "=0.4.0"
+tokio = { version = "1", features = ["net", "sync", "time"] }
+zeroize = "1"
+
+[build-dependencies]
+napi-build = "2"
+
+[dev-dependencies]
+hex = "0.4"
+tokio = { version = "1", features = ["macros", "test-util"] }
+
+[profile.dev]
+debug = 0

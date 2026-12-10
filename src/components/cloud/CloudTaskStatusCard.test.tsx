@@ -139,7 +139,7 @@ describe('CloudTaskStatus', () => {
   it('tells which files were saved beside a changed file and which were kept', () => {
     useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1');
     useCloudTaskStore.getState().addWriteBackTurn(LOCAL_ID, {
-      loopId: '',
+      loopId: null,
       asideNames: { 'report.md': 'report（云端）.md' },
       keptFiles: ['notes.txt'],
     });

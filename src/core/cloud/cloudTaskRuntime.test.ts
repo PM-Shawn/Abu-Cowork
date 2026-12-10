@@ -223,6 +223,27 @@ describe('cloud task runtime', () => {
       stop();
     });
 
+    it('takes the queue place and the waiting reason from the list, for a computer that missed run.state', async () => {
+      installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
+      const { connection } = fakeConnection(async (method) => {
+        if (method === 'conversations.list') {
+          return {
+            items: [
+              { id: 'cloud-1', title: '周报', location: 'cloud', status: 'queued', queuePosition: 2, updatedAt: 1, workspaceKind: 'empty', origin: { deviceId: 'd1' } },
+              { id: 'cloud-2', title: '订机票', location: 'cloud', status: 'waiting', waitingFor: 'login', updatedAt: 2, workspaceKind: 'empty', origin: { deviceId: 'd1' } },
+            ],
+          };
+        }
+        if (method === 'cloudFolders.list') return { items: [] };
+        throw new Error(`unexpected ${method}`);
+      });
+
+      const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
+      await vi.waitFor(() => expect(useCloudTaskStore.getState().conversations['cloud-2']).toMatchObject({ status: 'waiting', waitingFor: 'login' }));
+      expect(useCloudTaskStore.getState().conversations['cloud-1']).toMatchObject({ status: 'queued', queuePosition: 2 });
+      stop();
+    });
+
     it('writes back a finished task as a turn of the local conversation', async () => {
       useCloudTaskStore.getState().link('local-1', 'cloud-1');
       const saved: unknown[] = [];

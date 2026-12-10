@@ -2296,7 +2296,6 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
             localFolderPath={localWorkspace}
             hasCloudFolder={selectedCloudFolder !== null}
             permissionMode={effectivePermissionMode}
-            model={effModel}
             canSend={hasContent && !disabled}
             onSpaceBlockedChange={setCloudSpaceBlocked}
             onLocalOnlyChange={setCloudHasLocalOnly}

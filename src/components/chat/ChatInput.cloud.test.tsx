@@ -102,47 +102,36 @@ describe('ChatInput cloud workspace bar', () => {
 
   it('blocks sending and shows both sizes when the chosen local folder exceeds server free space', async () => {
     const user = userEvent.setup();
-    const scanRecord = {
-      kind: 'upload',
-      clientRequestId: '00000000-0000-4000-8000-000000000001',
-      serverId: 's1',
-      scan: {
-        root: '/Users/demo/big-folder',
-        totalBytes: 20 * 1024 * 1024,
-        files: [
-          {
-            path: 'large.bin',
-            localPath: '/Users/demo/big-folder/large.bin',
-            kind: 'file',
-            size: 20 * 1024 * 1024,
-            sha256: 'a'.repeat(64),
-            mtime: 1_796_860_800_000,
-            executable: false,
-            chunks: ['a'.repeat(64), 'b'.repeat(64), 'c'.repeat(64), 'd'.repeat(64), 'e'.repeat(64)],
-          },
-        ],
-        excluded: [],
-      },
-      task: { message: 'scan', permissionMode: 'smart', model: { providerId: 'p', modelId: 'm' } },
-      commitRequestId: '00000000-0000-4000-8000-000000000002',
-      createRequestId: '00000000-0000-4000-8000-000000000003',
-      putRequestIds: {},
-      uploadId: null,
-      confirmed: [],
-      state: 'uploading',
+    const scan = {
+      root: '/Users/demo/big-folder',
+      totalBytes: 20 * 1024 * 1024,
+      files: [
+        {
+          path: 'large.bin',
+          localPath: '/Users/demo/big-folder/large.bin',
+          kind: 'file',
+          size: 20 * 1024 * 1024,
+          sha256: 'a'.repeat(64),
+          mtime: 1_796_860_800_000,
+          executable: false,
+          chunks: ['a'.repeat(64), 'b'.repeat(64), 'c'.repeat(64), 'd'.repeat(64), 'e'.repeat(64)],
+        },
+      ],
+      excluded: [],
     };
     const hostMock = vi.fn(async (action: string) => {
-      if (action === 'upload.prepare') return { ok: true, value: scanRecord };
-      if (action === 'upload.forget') return { ok: true, value: null };
-      return { ok: true, value: null };
+      if (action === 'upload.scan') return { ok: true, value: scan };
+      if (action === 'upload.speed') return { ok: true, value: 4 * 1024 * 1024 };
+      throw new Error(`unexpected host action ${action}`);
     });
     (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: hostMock };
-    const connection = connectedCloud(async (method) => {
-      if (method === 'uploads.begin') {
-        return { uploadId: 'u1', missing: [], freeBytes: 5 * 1024 * 1024, capacityKind: 'disk' };
+    const connection = connectedCloud(async (method, params) => {
+      if (method === 'uploads.estimate') {
+        expect(params).toEqual({ speedTest: false });
+        return { freeBytes: 5 * 1024 * 1024, capacityKind: 'disk' };
       }
       if (method === 'cloudFolders.list') return { items: [] };
-      return { ok: true };
+      throw new Error(`unexpected ${method}`);
     });
 
     useRunLocationStore.setState({ lastRunLocation: 'cloud' });
@@ -157,6 +146,10 @@ describe('ChatInput cloud workspace bar', () => {
     const noSpace = await screen.findByTestId('cloud-no-space-notice');
     expect(noSpace).toHaveTextContent('20.0 MB');
     expect(noSpace).toHaveTextContent('5.0 MB');
+    // The estimate uses the speed measured to this server before: 20 MB at 4 MB/s.
+    expect(screen.getByText(/预计时间/)).toHaveTextContent('约 5 秒');
+    // The preview keeps nothing for the main process to resume.
+    expect(hostMock.mock.calls.map(([action]) => action).sort()).toEqual(['upload.scan', 'upload.speed']);
 
     // Type a message and verify Send is disabled and does not fire onSend.
     const textbox = screen.getByRole('textbox');

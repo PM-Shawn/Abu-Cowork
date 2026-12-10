@@ -23,7 +23,6 @@ import { CloudDisconnectedError, type CloudEvent, type PairedServer } from './cl
 import { listCloudFolders } from './cloudFolders';
 import { localOnlyConnectorIds } from './migrationManifest';
 import {
-  describeScan,
   forgetUpload,
   prepareCloudTask,
   sendCloudTask,
@@ -31,7 +30,7 @@ import {
   unfinishedUploads,
   type CloudTaskDeps,
 } from './uploadPlan';
-import type { CloudTaskRequest, FileChange, FolderScan, UploadRecord } from './uploadRecords';
+import type { FileChange, UploadRecord } from './uploadRecords';
 import {
   saveResultFile,
   turnRecorder,
@@ -47,17 +46,6 @@ export interface LocalOnlyConnector {
   id: string;
   name: string;
 }
-
-export interface CloudFolderPreview {
-  scan: FolderScan;
-  fileCount: number;
-  totalBytes: number;
-  excluded: FolderScan['excluded'];
-  freeBytes: number;
-}
-
-/** Upload speed for the estimate while no speed to this server has been measured. */
-export const DEFAULT_UPLOAD_BYTES_PER_SECOND = 2 * 1024 * 1024;
 
 /** A byte count as the upload size, the free space and the size of a file are shown. */
 export function formatCloudBytes(bytes: number): string {
@@ -128,16 +116,14 @@ export function createCloudTaskDeps(connection: CloudConnection): CloudTaskDeps 
 
 /**
  * Records a write-back as a turn of the conversation of this computer that shows the task, so
- * the changed-files card and its undo belong to that conversation. A task with no conversation
- * here (its record was cleared) keeps the turn under the server's id.
+ * the changed-files card and its undo belong to that conversation: the server names the task by
+ * its own conversation id. A task with no conversation here (its record was cleared) keeps the
+ * turn under the server's id.
  */
-function localTurnRecorder(recorder: WriteBackRecorder, loopIds: Map<string, string>): WriteBackRecorder {
+function localTurnRecorder(recorder: WriteBackRecorder): WriteBackRecorder {
   const localId = (cloudId: string) => localIdForCloud(useCloudTaskStore.getState().links, cloudId) ?? cloudId;
   return {
-    begin: async (conversationId, loopId, root) => {
-      loopIds.set(conversationId, loopId);
-      await recorder.begin(localId(conversationId), loopId, root);
-    },
+    begin: (conversationId, loopId, root) => recorder.begin(localId(conversationId), loopId, root),
     capture: (conversationId, loopId, absolutePath) => recorder.capture(localId(conversationId), loopId, absolutePath),
     end: (loopId, root) => recorder.end(loopId, root),
   };
@@ -152,18 +138,17 @@ export async function writeBackToConversation(
 ): Promise<WriteBackResult | null> {
   const base = createCloudTaskDeps(connection);
   if (!base) return null;
-  const loopIds = new Map<string, string>();
   const deps: WriteBackDeps = {
     ...base,
-    recorder: localTurnRecorder(recorder, loopIds),
+    recorder: localTurnRecorder(recorder),
     join: (folder, relative) => joinPath(folder, relative),
   };
   const result = await writeBack(deps, cloudId, root);
-  showWriteBackResult(result, loopIds.get(cloudId));
+  showWriteBackResult(result);
   return result;
 }
 
-function showWriteBackResult(result: WriteBackResult, loopId: string | undefined): void {
+function showWriteBackResult(result: WriteBackResult): void {
   const store = useCloudTaskStore.getState();
   const localId = localIdForCloud(store.links, result.conversationId);
   if (!localId) return;
@@ -173,21 +158,9 @@ function showWriteBackResult(result: WriteBackResult, loopId: string | undefined
   }
   store.setNeedsFolder(localId, false);
   const keptFiles = result.applied.filter((entry) => entry.outcome === 'skipped').map((entry) => entry.path);
-  if (loopId || keptFiles.length > 0 || Object.keys(result.asideNames).length > 0) {
-    store.addWriteBackTurn(localId, { loopId: loopId ?? '', asideNames: result.asideNames, keptFiles });
+  if (result.loopId !== null || keptFiles.length > 0 || Object.keys(result.asideNames).length > 0) {
+    store.addWriteBackTurn(localId, { loopId: result.loopId, asideNames: result.asideNames, keptFiles });
   }
-}
-
-/**
- * Scans a folder of this computer for what is shown before sending: size, estimated time,
- * left-out files, and whether it fits in the server's free space. The scan's record is
- * forgotten at once, so a preview that was never sent is never resumed.
- */
-export async function previewCloudFolderUpload(deps: CloudTaskDeps, root: string, task: CloudTaskRequest): Promise<CloudFolderPreview> {
-  const prepared = await prepareCloudTask(deps, { root, task });
-  await forgetUpload(deps, prepared);
-  const { freeBytes } = await deps.call('uploads.begin', { files: [], clientRequestId: deps.newRequestId() });
-  return { scan: prepared.scan, ...describeScan(prepared.scan), freeBytes };
 }
 
 function sendFailure(error: unknown): CloudSendFailure {
@@ -325,10 +298,9 @@ export function startCloudTaskWatch(
       if (item?.workspaceKind === 'empty' && item.status === 'finished') await loadResultFiles(deps, localId, cloudId);
     }
 
-    const loopIds = new Map<string, string>();
     const writeDeps: WriteBackDeps = {
       ...deps,
-      recorder: localTurnRecorder(recorder, loopIds),
+      recorder: localTurnRecorder(recorder),
       join: (folder, relative) => joinPath(folder, relative),
     };
     // Uploads that stopped (the computer slept, the app quit, the connection dropped) go on from
@@ -356,7 +328,7 @@ export function startCloudTaskWatch(
       if (phase === 'preparing' || phase === 'uploading') continue;
       await runSend(deps, localId, request, record);
     }
-    for (const result of await writeBackPending(writeDeps)) showWriteBackResult(result, loopIds.get(result.conversationId));
+    for (const result of await writeBackPending(writeDeps)) showWriteBackResult(result);
   };
 
   const handleEvent = (event: CloudEvent) => {

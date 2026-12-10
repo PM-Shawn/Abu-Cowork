@@ -77,7 +77,8 @@ export interface CloudUploadRequest {
 
 /** One write-back shown in a conversation: its turn of changes and what was kept aside. */
 export interface CloudWriteBackTurn {
-  loopId: string;
+  /** The turn of changes it recorded for undo; null when this pass had no file left to write. */
+  loopId: string | null;
   /** Relative path → name of the cloud version saved beside it. */
   asideNames: Record<string, string>;
   /** Files the cloud task deleted that were kept because they changed here. */
@@ -156,12 +157,12 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       setConversations: (items) => set((state) => {
         const next: Record<string, CloudConversationState> = {};
         for (const item of items) {
+          // The list carries the queue place and the waiting reason; what a wait is about
+          // (the site to sign in to) comes with `run.state` only, and stays while the wait lasts.
           const existing = state.conversations[item.id];
           next[item.id] = {
             ...item,
-            waitingFor: item.status === 'waiting' ? (item.waitingFor ?? existing?.waitingFor) : undefined,
-            queuePosition: item.status === 'queued' ? (item.queuePosition ?? existing?.queuePosition) : undefined,
-            pendingDetail: item.status === 'waiting' ? (item.pendingDetail ?? existing?.pendingDetail) : undefined,
+            pendingDetail: item.status === 'waiting' && existing?.waitingFor === item.waitingFor ? existing?.pendingDetail : undefined,
           };
         }
         return { conversations: next };

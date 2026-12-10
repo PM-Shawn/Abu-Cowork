@@ -6,14 +6,19 @@ import { Disclosure } from '@/components/ds/disclosure';
 import { InlineMessage } from '@/components/ds/inline-message';
 import { Spinner } from '@/components/ds/spinner';
 import type { PermissionMode } from '@/core/permissions/permissionMode';
-import { checkSpace, describeScan, estimateUploadSeconds } from '@/core/cloud/uploadPlan';
+import {
+  checkSpace,
+  describeScan,
+  estimateUpload,
+  estimateUploadSeconds,
+  scanFolder,
+  type UploadEstimate,
+} from '@/core/cloud/uploadPlan';
 import type { FolderScan } from '@/core/cloud/uploadRecords';
 import {
   createCloudTaskDeps,
-  DEFAULT_UPLOAD_BYTES_PER_SECOND,
   formatCloudBytes,
   formatCloudDuration,
-  previewCloudFolderUpload,
   readLocalOnlyConnectors,
   type LocalOnlyConnector,
 } from '@/core/cloud/cloudTaskRuntime';
@@ -29,7 +34,7 @@ export interface CloudPreSendBarProps {
   scan: FolderScan | null;
   scanning: ScanProgressInfo | null;
   freeBytes: number | null;
-  bytesPerSecond: number;
+  bytesPerSecond: number | null;
   permissionMode: PermissionMode;
   localOnlyConnectors: LocalOnlyConnector[];
   canSend: boolean;
@@ -58,11 +63,9 @@ export default function CloudPreSendBar({
   const { t } = useI18n();
   const summary = scan ? describeScan(scan) : null;
   const space = summary && freeBytes !== null ? checkSpace(summary.totalBytes, freeBytes) : { fits: true as const };
-  const estimatedSeconds = summary && summary.totalBytes > 0
+  const estimatedSeconds = summary && bytesPerSecond !== null
     ? estimateUploadSeconds(summary.totalBytes, bytesPerSecond)
-    : summary
-      ? 1
-      : null;
+    : null;
 
   const hasContent = Boolean(
     scanning
@@ -155,7 +158,6 @@ export function ConnectedCloudPreSend({
   localFolderPath,
   hasCloudFolder,
   permissionMode,
-  model,
   canSend,
   onSpaceBlockedChange,
   onLocalOnlyChange,
@@ -165,7 +167,6 @@ export function ConnectedCloudPreSend({
   localFolderPath: string | null;
   hasCloudFolder: boolean;
   permissionMode: PermissionMode;
-  model: { providerId: string; modelId: string };
   canSend: boolean;
   onSpaceBlockedChange: (blocked: boolean) => void;
   onLocalOnlyChange: (hasLocalOnly: boolean) => void;
@@ -174,7 +175,7 @@ export function ConnectedCloudPreSend({
 }) {
   const { connection, snapshot } = useCloudConnection();
   const [scan, setScan] = useState<FolderScan | null>(null);
-  const [freeBytes, setFreeBytes] = useState<number | null>(null);
+  const [estimate, setEstimate] = useState<UploadEstimate | null>(null);
   const [scanning, setScanning] = useState<ScanProgressInfo | null>(null);
 
   const localOnlyConnectors = useMemo(
@@ -191,7 +192,7 @@ export function ConnectedCloudPreSend({
   useEffect(() => {
     if (!shouldScan || !localFolderPath) {
       setScan(null);
-      setFreeBytes(null);
+      setEstimate(null);
       setScanning(null);
       onSpaceBlockedChange(false);
       return;
@@ -211,23 +212,21 @@ export function ConnectedCloudPreSend({
 
     const deps = createCloudTaskDeps(connection);
     if (!deps) throw new Error('No cloud server is paired');
-    void previewCloudFolderUpload(deps, localFolderPath, {
-      message: 'preview',
-      permissionMode,
-      model: { providerId: model.providerId, modelId: model.modelId },
-    }).then((preview) => {
+    // The scan and the server's free space and speed (a 2 second test the first time) run
+    // together; the scanning line stays until both are known.
+    void Promise.all([scanFolder(deps, localFolderPath), estimateUpload(deps)]).then(([folder, upload]) => {
       if (cancelled) return;
       setScanning(null);
-      setScan(preview.scan);
-      setFreeBytes(preview.freeBytes);
-      onSpaceBlockedChange(!checkSpace(preview.totalBytes, preview.freeBytes).fits);
+      setScan(folder);
+      setEstimate(upload);
+      onSpaceBlockedChange(!checkSpace(folder.totalBytes, upload.freeBytes).fits);
     });
 
     return () => {
       cancelled = true;
       unlisten?.();
     };
-  }, [shouldScan, localFolderPath, connection, permissionMode, model.providerId, model.modelId, onSpaceBlockedChange]);
+  }, [shouldScan, localFolderPath, connection, onSpaceBlockedChange]);
 
   if (snapshot.status !== 'connected' || !snapshot.server) return null;
 
@@ -235,8 +234,8 @@ export function ConnectedCloudPreSend({
     <CloudPreSendBar
       scan={scan}
       scanning={scanning}
-      freeBytes={freeBytes}
-      bytesPerSecond={DEFAULT_UPLOAD_BYTES_PER_SECOND}
+      freeBytes={estimate?.freeBytes ?? null}
+      bytesPerSecond={estimate?.bytesPerSecond ?? null}
       permissionMode={permissionMode}
       localOnlyConnectors={localOnlyConnectors}
       canSend={canSend}

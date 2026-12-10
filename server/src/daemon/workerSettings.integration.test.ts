@@ -13,7 +13,11 @@ import { createMigration } from './migration';
 import { REMINDER_DELAY_MS } from './reminders';
 import { pendingItems } from './waits';
 import { readWorkerSettings } from './workerSettings';
-import { heldAnswer, runOf, runsOf, runStates, script, startRunFixture, stateIs, until, type RunFixture } from './testing/runFixture';
+import type { EnvDriver, EnvHandle } from '../env/driver';
+import { LocalEnvDriver } from './testing/localEnvDriver';
+import {
+  heldAnswer, runOf, runsOf, runStates, script, startRunFixture, stateIs, until, type RunFixture,
+} from './testing/runFixture';
 
 // Runs read their settings and computer-only tools from what the desktops synced through
 // the real `migration.apply`, at the moment each run starts, with real worker processes
@@ -44,8 +48,11 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-async function open(tasks: Parameters<typeof script>[0]): Promise<RunFixture> {
-  const fixture = await startRunFixture({ workerPath, scratch, answer: script(tasks), synced: true });
+async function open(
+  tasks: Parameters<typeof script>[0],
+  options: Omit<Parameters<typeof startRunFixture>[0], 'workerPath' | 'scratch' | 'answer' | 'synced'> = {},
+): Promise<RunFixture> {
+  const fixture = await startRunFixture({ workerPath, scratch, answer: script(tasks), synced: true, ...options });
   fixtures.push(fixture);
   return fixture;
 }
@@ -112,7 +119,7 @@ async function unhandledDuring(body: () => Promise<void>): Promise<string[]> {
 }
 
 function notificationKinds(fixture: RunFixture, conversationId: string): string[] {
-  return (fixture.store.db.prepare('SELECT kind FROM notifications WHERE conversation_id = ? ORDER BY rowid').all(conversationId) as Array<{ kind: string }>)
+  return (fixture.store.db.prepare("SELECT kind FROM notifications WHERE conversation_id = ? AND state = 'sent' ORDER BY rowid").all(conversationId) as Array<{ kind: string }>)
     .map((row) => row.kind);
 }
 
@@ -307,5 +314,47 @@ describe('notices and goal retries while no desktop has synced its settings', ()
     await until(fixture, () => notificationKinds(fixture, 'g').length > 0);
     expect(notificationKinds(fixture, 'g')).toEqual(['goalStopped']);
     expect(fixture.model.authorizations).toEqual(['Bearer synced-key-1']);
+  }, 60_000);
+
+  it('ends a run that settled while the server stopped with no desktop left, and sends its notice once a desktop syncs', async () => {
+    const gate = heldAnswer();
+    const pausing: { started: boolean; driver?: EnvDriver } = { started: false };
+    const fixture = await open({ TASK_A: ['A done.'] }, {
+      driver: { imageVersion: 'test-image', envDriver: { create: (envId, opts) => pausing.driver!.create(envId, opts), open: (envId) => pausing.driver!.open(envId) } },
+    });
+    const local = new LocalEnvDriver(path.join(fixture.root, 'own-env'));
+    // The run's environment pauses only after the server has begun to stop.
+    const wrap = (handle: EnvHandle): EnvHandle => ({ ...handle, pause: async () => {
+      pausing.started = true;
+      await gate.promise;
+      await handle.pause();
+    } });
+    pausing.driver = { create: async (envId) => wrap(await local.create(envId)), open: async (envId) => wrap(await local.open(envId)) };
+    const laptop = desktop(fixture, 'laptop');
+    await laptop.provider('synced-key-1');
+    await laptop.preferences(preferences());
+    fixture.createConversation('a');
+    fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+    const deadline = performance.now() + 30_000;
+    while (!pausing.started && performance.now() < deadline) await new Promise((resolve) => setImmediate(resolve));
+    expect(pausing.started).toBe(true);
+
+    removeDevices(fixture.store, [laptop.deviceId]);
+    const halting = fixture.service.halt();
+    gate.release('go');
+    await halting;
+    expect(runOf(fixture, 'a').state).toBe('running');
+    await fixture.restart();
+    await until(fixture, stateIs(fixture, 'a', 'finished'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(notificationKinds(fixture, 'a')).toEqual([]);
+
+    const office = desktop(fixture, 'office');
+    await office.provider('synced-key-2');
+    await office.preferences(preferences());
+    fixture.service.settingsSynced();
+    fixture.service.settingsSynced();
+    expect(notificationKinds(fixture, 'a')).toEqual(['done']);
+    expect(fixture.published.filter((event) => event.type === 'notification').at(-1)?.payload).toMatchObject({ kind: 'done', runId: runOf(fixture, 'a').id });
   }, 60_000);
 });

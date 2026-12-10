@@ -14,7 +14,7 @@ import type { EgressProxy } from '../env/egressProxy';
 import type { EventLog } from '../link/events';
 import { RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter } from '../link/session';
-import { NotifyRouter } from '../notify/router';
+import { NotifyRouter, type NotifyKind } from '../notify/router';
 import type { Store } from '../store/store';
 import { CommandLog, readCommandLog } from './commandLog';
 import { answerFileRequest } from './envFiles';
@@ -146,6 +146,10 @@ export class RunService {
   private readonly work = new Set<Promise<void>>();
   /** Outcome waits whose first notice waits for synced settings (they have no `reminded_at`). */
   private readonly heldOutcomes = new Set<string>();
+  /** Interrupted runs whose restart decision waits for synced settings; they stay `running` meanwhile. */
+  private readonly heldRecoveries = new Set<string>();
+  /** The recovery of those runs once a desktop synced its settings. */
+  private recovery: Promise<void> = Promise.resolve();
   private halted = false;
 
   private constructor(options: RunServiceOptions) {
@@ -232,11 +236,12 @@ export class RunService {
   }
 
   /**
-   * A desktop synced its settings: the wait notices and the goal work held while none
-   * were synced go on now.
+   * A desktop synced its settings: the notices, the restart decisions and the goal work
+   * held while none were synced go on now.
    */
   settingsSynced(): void {
     if (this.halted || !this.options.settings()) return;
+    this.notifications.deliverHeld(['done', 'failed'], ({ kind, conversationId }) => this.endText(kind, conversationId));
     const waiting = this.store.db.prepare("SELECT id FROM runs WHERE state = 'waiting'").all() as Array<{ id: string }>;
     for (const item of waiting.flatMap((run) => pendingItems(this.store, run.id))) {
       if (item.kind === 'outcome' ? this.heldOutcomes.has(item.id) : item.remindedAt === null) this.announceWait(item);
@@ -244,6 +249,19 @@ export class RunService {
     this.heldOutcomes.clear();
     this.reminders.scheduleAll();
     this.goals.resumeHeld();
+    const held = new Set(this.heldRecoveries);
+    this.heldRecoveries.clear();
+    if (held.size) this.recoverHeld(held);
+  }
+
+  /** Recovers held runs one recovery after another, so a run is never recovered twice. */
+  private recoverHeld(runIds: ReadonlySet<string>): void {
+    this.recovery = this.recovery.then(async () => {
+      if (this.halted) return;
+      await this.recover(runIds);
+      this.pump();
+    });
+    this.track(this.recovery);
   }
 
   /** Runs `listener` after every change of a run's state; returns the unsubscribe. */
@@ -599,7 +617,7 @@ export class RunService {
   /** Ends the run: its continuation state goes, the files it made stay in the environment. */
   private async end(runId: string, state: RunState, error?: string): Promise<void> {
     const run = this.recordEnd(runId, state, error);
-    await this.afterEnd(run, state);
+    await this.afterEnd(run, state, error);
   }
 
   /** The SQLite part of `end`. */
@@ -616,7 +634,7 @@ export class RunService {
   }
 
   /** What follows an ended run's record: its files go, and the person is told. */
-  private async afterEnd(run: RunRow, state: RunState): Promise<void> {
+  private async afterEnd(run: RunRow, state: RunState, error?: string): Promise<void> {
     const { id: runId, conversation_id: conversationId } = run;
     await this.runStates.discardFile(conversationId, runId);
     if (this.halted) return;
@@ -625,12 +643,23 @@ export class RunService {
     this.publishRunState(runId);
     this.publishQueue();
     if (run.source === 'goal') return;
-    // Notices are worded in the language of the synced settings; without them the desktop
-    // words the run's end from `run.state`.
-    if (!this.options.settings()) return;
+    const kind = state === 'finished' ? 'done' : state === 'failed' ? 'failed' : undefined;
+    // A run refused for lack of synced settings has no notice: the desktop words it from `run.state`.
+    if (!kind || error === SETTINGS_NOT_SYNCED) return;
+    // Notices are worded in the language of the synced settings; without them this one
+    // waits for `settingsSynced`.
+    if (!this.options.settings()) {
+      this.notifications.hold({ kind, conversationId, runId });
+      return;
+    }
+    this.notifications.notify({ kind, conversationId, runId, text: this.endText(kind, conversationId) });
+  }
+
+  private endText(kind: NotifyKind, conversationId: string): string {
     const title = (this.store.db.prepare('SELECT title FROM conversations WHERE id = ?').get(conversationId) as { title: string }).title;
-    if (state === 'finished') this.notifications.notify({ kind: 'done', conversationId, runId, text: format(this.texts().notifyDone, { title }) });
-    if (state === 'failed') this.notifications.notify({ kind: 'failed', conversationId, runId, text: format(this.texts().notifyFailed, { title }) });
+    if (kind === 'done') return format(this.texts().notifyDone, { title });
+    if (kind === 'failed') return format(this.texts().notifyFailed, { title });
+    throw new Error(`A run's end has no ${kind} notice`);
   }
 
   // ── Worker requests ────────────────────────────────────────────────────
@@ -776,7 +805,11 @@ export class RunService {
     if (run.state === 'running') {
       this.store.db.prepare('UPDATE runs SET stop_at_step_boundary = 1 WHERE id = ?').run(runId);
       const attempt = this.attempts.get(runId);
-      if (!attempt) return;
+      if (!attempt) {
+        // A run whose restart decision waits for synced settings ends as stopped now.
+        if (this.heldRecoveries.delete(runId)) this.recoverHeld(new Set([runId]));
+        return;
+      }
       attempt.stopRequested = true;
       // Before `worker.start` is answered, `startAttempt` sends the abort once it is.
       if (attempt.started) this.track(this.abort(attempt));
@@ -797,8 +830,10 @@ export class RunService {
    * Runs the previous daemon left running resume from their saved state after the restart
    * decision; one that never saved its state starts over from its message.
    */
-  private async recover(): Promise<void> {
-    const interrupted = this.store.db.prepare("SELECT * FROM runs WHERE state = 'running' ORDER BY started_at").all() as unknown as RunRow[];
+  private async recover(only?: ReadonlySet<string>): Promise<void> {
+    // At start every running run; later the ones whose restart decision waited for synced settings.
+    const interrupted = (this.store.db.prepare("SELECT * FROM runs WHERE state = 'running' ORDER BY started_at").all() as unknown as RunRow[])
+      .filter((run) => !only || only.has(run.id));
     for (const run of interrupted) {
       if (run.stop_at_step_boundary) {
         // The person stopped the run before the restart.
@@ -820,6 +855,12 @@ export class RunService {
       if (status === 'suspended' && pendingItems(this.store, run.id).length > 0) {
         await this.pauseEnvironment(run.id, run.conversation_id);
         this.suspend(run.id);
+        continue;
+      }
+      // The restart decision writes its results into the conversation in the synced
+      // language; without synced settings the run stays as it is until `settingsSynced`.
+      if (!this.options.settings()) {
+        this.heldRecoveries.add(run.id);
         continue;
       }
       await this.applyRestartDecision(run);

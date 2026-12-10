@@ -17,7 +17,7 @@ import { startFakeModel } from '../worker/testing/fakeModelServer';
 import { mayAdminister, prepareAdminDirectory, startAdminSocket } from './adminSocket';
 import { startDaemon, type Daemon } from './main';
 import { LocalEnvDriver } from './testing/localEnvDriver';
-import { script } from './testing/runFixture';
+import { heldAnswer, script } from './testing/runFixture';
 
 describe('admin socket', () => {
   const servers: Server[] = [];
@@ -185,4 +185,95 @@ describe('daemon runs', () => {
       dir.remove();
     }
   }, 120_000);
+
+  it('starts again over a task left running when every desktop was removed, and goes on once a desktop syncs', async () => {
+    const dir = testDir();
+    const port = 27951;
+    const workerPath = join(dir.path, 'worker.mjs');
+    const resourceDir = join(dir.path, 'resources');
+    mkdirSync(join(resourceDir, 'builtin-skills'), { recursive: true });
+    await buildWorker({ outfile: workerPath });
+    const cut = heldAnswer();
+    const model = await startFakeModel(script({ TASK_A: [() => cut.promise, 'A done.'] }));
+    const socket = join(dir.path, 'admin.sock');
+    // The task environments outlive the daemon, as the containers of a real server do.
+    const env = new LocalEnvDriver(join(dir.path, 'env'));
+    const start = () => startDaemon({
+      dataDir: join(dir.path, 'data'), adminSocket: socket, adminGroup: execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim(),
+      port, versions: defaultVersions('0.63.0'),
+      runs: { envDriver: () => env, imageVersion: 'test-image', workerPath, resourceDir },
+    });
+    /** A paired desktop, connected and subscribed, that syncs its settings with `migration.apply`. */
+    const connectDesktop = async (daemon: Daemon, name: string) => {
+      const { store, identity } = daemon.services();
+      const device = pairTestDevice(store, identity, port, name);
+      const session = new CloudClient({
+        transport: device.transport, server: device.server, appVersion: '0.63.0', platform: 'darwin', cursor: memoryCursor(), onReset: () => {},
+      });
+      expect(await session.connect()).toBe('connected');
+      const events: CloudEvent[] = [];
+      await session.subscribe(null, (event) => events.push(event));
+      const deviceId = device.device.deviceId;
+      const hlc = (counter: number) => ({ time: 1_796_803_200_000, counter, deviceId });
+      const sync = (apiKey: string) => session.call('migration.apply', {
+        clientRequestId: crypto.randomUUID(),
+        providers: [{
+          id: 'test-provider', hlc: hlc(0), secrets: { apiKey },
+          config: {
+            id: 'test-provider', source: 'custom', name: 'Test provider', enabled: true, apiFormat: 'openai-compatible',
+            baseUrl: model.baseUrl, status: 'verified', sortOrder: 0,
+            models: [{ id: 'test-model', name: 'Test model', capabilities: ['tool_use'], contextWindow: 64000 }],
+            declaredCapabilities: { supportsTools: true, supportsImages: false },
+          },
+        }],
+        preferences: { hlc: hlc(1), values: readTaskPreferences({ ...useSettingsStore.getState(), language: 'en-US' }) },
+      });
+      const close = async () => {
+        session.close();
+        await device.host.closeAll();
+      };
+      return { deviceId, events, sync, close };
+    };
+
+    const first = await start();
+    let running: Daemon | undefined = first;
+    const laptop = await connectDesktop(first, 'laptop');
+    let office: Awaited<ReturnType<typeof connectDesktop>> | undefined;
+    try {
+      await laptop.sync('laptop-key');
+      const { store } = first.services();
+      store.db.prepare(`INSERT INTO conversations (id, title, location, workspace_kind, permission_mode, model, status, created_at, updated_at)
+        VALUES ('a', 'Report', 'cloud', 'empty', 'standard', ?, 'idle', ?, ?)`)
+        .run(JSON.stringify({ providerId: 'test-provider', modelId: 'test-model' }), store.now(), store.now());
+      first.services().runs!.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await vi.waitFor(() => expect(model.calls).toHaveLength(1), { timeout: 30_000 });
+
+      // The laptop is removed while its task runs, then the server restarts.
+      await adminCall(socket, 'devices.remove', { deviceId: laptop.deviceId });
+      await laptop.close();
+      running = undefined;
+      await first.stop();
+      const daemon = await start();
+      running = daemon;
+      const restarted = daemon.services();
+      expect(await adminCall(socket, 'status')).toMatchObject({ serverId: restarted.identity.serverId });
+      const runRow = () => restarted.store.db.prepare("SELECT state FROM runs WHERE conversation_id = 'a'").get() as { state: string };
+      expect(runRow().state).toBe('running');
+      expect(restarted.store.db.prepare('SELECT count(*) AS count FROM notifications').get()).toEqual({ count: 0 });
+
+      office = await connectDesktop(daemon, 'office');
+      await office.sync('office-key');
+      const events = office.events;
+      await vi.waitFor(() => expect(events.some((event) => event.type === 'notification' && event.conversationId === 'a')).toBe(true), { timeout: 60_000 });
+      expect(runRow().state).toBe('finished');
+      expect(model.authorizations).toEqual(['Bearer laptop-key', 'Bearer office-key']);
+      expect(restarted.store.db.prepare('SELECT kind FROM notifications ORDER BY rowid').all()).toEqual([{ kind: 'done' }]);
+    } finally {
+      cut.release('Cut off.');
+      await office?.close();
+      await running?.stop();
+      await model.close();
+      dir.remove();
+    }
+  }, 180_000);
 });

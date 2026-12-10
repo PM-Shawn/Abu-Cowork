@@ -514,6 +514,7 @@ vi.mock('../../i18n', () => ({
       sidecarNotReady: '后台服务没有启动成功，这条消息还没有发出。可点重试。',
       gatewayUnreachable: '无法连接企业 AI 网关。',
     },
+    cloudRun: { localDispatchUnavailable: '此对话正在切换运行位置，或只能在云端运行。' },
   }),
   getLocale: () => 'zh-CN',
 }));
@@ -3939,6 +3940,73 @@ describe('agentLoopRunner', () => {
       getConversationMock.mockReturnValue({ id: 'conv-1', title: 't', messages: [], status: 'idle' });
       getIndexEntryMock.mockReturnValue(undefined);
       getSettingsSnapshotMock.mockReturnValue(dispatchSettingsSnapshot());
+    });
+
+    it('preserves a send to a read-only conversation that is only in the index', async () => {
+      const { runAgentLoopDispatched } = await importFresh();
+      getConversationMock.mockReturnValue(undefined);
+      getIndexEntryMock.mockReturnValue({ id: 'conv-1', readOnly: true });
+      const onMessageTaken = vi.fn();
+
+      await expect(runAgentLoopDispatched('conv-1', 'continue', { onMessageTaken })).resolves.toMatchObject({
+        reason: 'error',
+        messageTaken: false,
+      });
+
+      expect(onMessageTaken).not.toHaveBeenCalled();
+      expect(chatStoreAddMessageMock).not.toHaveBeenCalled();
+      expect(runAgentLoopMock).not.toHaveBeenCalled();
+      expect(agentStartRequestMock).not.toHaveBeenCalled();
+    });
+
+    it('holds new local sends during handoff and waits for an earlier send to start and settle', async () => {
+      const { runAgentLoopDispatched, findRunSessionForConversation } = await importFresh();
+      const { beginConversationHandoff } = await import('@/core/cloud/localDispatchHandoff');
+      const orchestration = deferred<{
+        route: { type: 'general'; name: string; cleanInput: string };
+        systemPromptSections: never[];
+      }>();
+      const running = deferred<{ reason: 'completed' }>();
+      precomputeOrchestrationMock.mockReturnValueOnce(orchestration.promise);
+      sidecarRequestMock.mockReturnValueOnce(running.promise);
+      const earlier = runAgentLoopDispatched('conv-1', 'earlier');
+      await waitForCall(precomputeOrchestrationMock);
+      expect(precomputeOrchestrationMock).toHaveBeenCalledTimes(1);
+      expect(findRunSessionForConversation('conv-1')).toBeUndefined();
+      getConversationMock.mockReturnValue({ id: 'conv-1', title: 't', messages: [], status: 'running' });
+      hasAbortControllerMock.mockReturnValue(true);
+
+      const handoff = beginConversationHandoff('conv-1');
+      let prepared = false;
+      let settled = false;
+      void handoff.prepared.then(() => { prepared = true; });
+      void handoff.settled.then(() => { settled = true; });
+      try {
+        await expect(runAgentLoopDispatched('conv-1', 'later')).resolves.toMatchObject({
+          reason: 'error',
+          messageTaken: false,
+        });
+        expect(prepared).toBe(false);
+        expect(settled).toBe(false);
+        expect(chatStoreAddMessageMock).toHaveBeenCalledTimes(1);
+        expect(enqueueUserInputMock).not.toHaveBeenCalled();
+
+        orchestration.resolve({ route: { type: 'general', name: 'general', cleanInput: 'earlier' }, systemPromptSections: [] });
+        await handoff.prepared;
+        expect(findRunSessionForConversation('conv-1')).toBeDefined();
+        expect(sidecarRequestMock).toHaveBeenCalledWith('agent.run', expect.anything(), 0, expect.any(AbortSignal));
+        expect(settled).toBe(false);
+
+        running.resolve({ reason: 'completed' });
+        await handoff.settled;
+        expect(findRunSessionForConversation('conv-1')).toBeUndefined();
+        await expect(earlier).resolves.toEqual({ reason: 'completed' });
+      } finally {
+        orchestration.resolve({ route: { type: 'general', name: 'general', cleanInput: 'earlier' }, systemPromptSections: [] });
+        running.resolve({ reason: 'completed' });
+        await earlier;
+        handoff.release();
+      }
     });
 
     it('freezes the turn target before an in-process model run and reuses the same loop ID', async () => {

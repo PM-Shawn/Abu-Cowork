@@ -23,6 +23,10 @@ import { registerMigrationMethods } from './migration';
 import { libraryStagingDirectory } from './library';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
 import { createResults, registerResultMethods } from './results';
+import { registerMirrorMethods } from './mirrors';
+import { registerHandoffMethods } from './handoff';
+import { registerRemoteMethods } from './remote';
+import { listDeviceTools } from './connectors';
 import { createUploads, registerUploadMethods } from './uploads';
 import { createTasks, markWriteBackPending, registerTaskMethods } from './workspaces';
 
@@ -93,11 +97,15 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const startLink = async () => {
     const started = await startLinkServices({ store, identity, versions: options.versions, bindPort: options.port, gate: () => gate });
     registerUploadMethods(started.router, createUploads(store, started.transfers));
-    registerResultMethods(started.router, createResults(store, started.transfers));
+    registerMirrorMethods(started.router, store, started.events);
+    registerRemoteMethods(started.router, store, started.registry);
+    const results = createResults(store, started.transfers);
+    registerResultMethods(started.router, results);
     registerCloudFolderMethods(started.router, createCloudFolders(store, started.transfers));
     if (options.runs) {
+      registerHandoffMethods(started.router, store, () => runs!, started.events, results.changes);
       registerRunMethods(started.router, () => runs!);
-      registerTaskMethods(started.router, createTasks(store, () => runs!));
+      registerTaskMethods(started.router, createTasks(store, () => runs!, started.registry));
     }
     return started;
   };
@@ -107,7 +115,8 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       store, events: () => link.events, envDriver: options.runs.envDriver(), imageVersion: options.runs.imageVersion,
       cpus: availableParallelism(), totalMemoryBytes: totalmem(),
       workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir, settings: options.runs.settings,
-      deviceTools: options.runs.deviceTools, egress: (envId) => new EgressProxy(envId),
+      deviceTools: () => [...new Map([...listDeviceTools(store), ...options.runs!.deviceTools()].map(tool => [tool.name, tool])).values()],
+      deviceSessions: () => link.registry, egress: (envId) => new EgressProxy(envId),
       onRunEnded: (conversationId) => markWriteBackPending(store, conversationId),
     });
   }

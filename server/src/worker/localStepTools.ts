@@ -2,7 +2,7 @@ import type { ToolDefinition, ToolResult } from '@/types';
 import { Validator } from '@cfworker/json-schema';
 import { daemonMethods, type DeviceToolDefinition } from '@abu/protocol/worker';
 import type { DaemonChannel } from './daemonChannel';
-import { runExternalOperation } from './externalOps';
+import { externalInputDigest, runExternalOperation } from './externalOps';
 import { enterWait } from './waits';
 
 function reasonFrom(input: Record<string, unknown>, tool: string): string {
@@ -38,13 +38,20 @@ function createLocalStepTool(daemon: Pick<DaemonChannel, 'request'>, definition:
       if (!toolUseId) throw new Error(`${definition.name} requires its tool call identity`);
       const params = daemonMethods['localStep.invoke'].params.safeParse({
         deviceId: definition.deviceId, tool: definition.name, input, reason: reasonFrom(input, definition.name),
+        toolUseId, argsSha256: externalInputDigest(input),
       });
       if (!params.success) return `Error: Invalid device request: ${params.error.issues[0].message}`;
       const checked = validator.validate(params.data.input);
       if (!checked.valid) return `Error: Invalid arguments for ${definition.name}: ${checked.errors[0].error}`;
       const invoke = async () => {
-        const reply = await daemon.request('localStep.invoke', params.data);
+        const { deviceId, tool, argsSha256 } = params.data;
+        const answer = await daemon.request('approvals.lookup', { toolUseId, device: { deviceId, tool, argsSha256 } });
+        const reply = await daemon.request('localStep.invoke', { ...params.data,
+          ...(answer?.decision === 'allow' && { approved: { toolUseId, argsSha256 } }) });
         if ('result' in reply) return asToolResult(reply.result);
+        if ('approvalRequired' in reply) return enterWait(daemon, 'approval', toolUseId, {
+          ...reply.approvalRequired, deviceId: definition.deviceId, argsSha256: params.data.argsSha256,
+        });
         return enterWait(daemon, 'localStep', toolUseId, params.data);
       };
       if (definition.externalEffect === 'always' || definition.externalEffect === 'perCall') {

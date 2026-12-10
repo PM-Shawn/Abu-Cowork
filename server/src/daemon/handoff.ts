@@ -1,0 +1,212 @@
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { getI18n } from '@/i18n';
+import { join } from 'node:path';
+import { methods, RpcErrorCode } from '@abu/protocol';
+import { z } from 'zod';
+import { sanitizeGoalState } from '@/core/goal/goalTypes';
+import { getGoalConversationPort } from '@/core/goal/goalConversationPort';
+import { projectLedger } from '@/core/session/ledgerReader';
+import { lastUserMessageAt } from '@/core/session/conversationActivity';
+import type { RuntimeLoopState } from '@/core/agent/runtimeContinuation';
+import type { EventLog } from '../link/events';
+import { RpcFailure } from '../link/rpcFailure';
+import type { MethodRouter } from '../link/session';
+import type { Store } from '../store/store';
+import type { RunService } from './runs';
+import { conversationDirectory, RUN_STATE_FILENAME } from './runState';
+import { conversationEntry, writeConversationFile } from './mirrors';
+import { workspaceDirectory } from './workspaces';
+
+type Bundle = z.output<typeof methods['handoff.toCloud']['params']>['package'];
+type Changes = z.output<typeof methods['results.changes']['result']>['changes'];
+const continuation = 'The conversation has moved. Continue from the last completed step without repeating completed work.';
+const key = (id: string) => 'handoff:pending:' + id;
+const readyKey = (id: string) => 'handoff:ready:' + id;
+const revisionKey = (id: string) => 'handoff:revision:' + id;
+
+export function locationRevision(store: Store, id: string): number {
+  return Number(store.db.prepare('SELECT value FROM settings WHERE key=?').get(revisionKey(id))?.value ?? 0);
+}
+
+function increaseRevision(store: Store, id: string, deviceId: string) {
+  store.db.prepare(`INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,?,?,?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at,updated_by_device_id=excluded.updated_by_device_id`)
+    .run(revisionKey(id), String(locationRevision(store, id) + 1), store.now(), deviceId);
+}
+
+function read(directory: string, name: string): string | null {
+  const file = join(directory, name);
+  return existsSync(file) ? readFileSync(file, 'utf8') : null;
+}
+
+export function pendingHandoff(store: Store, id: string) {
+  const row = store.db.prepare('SELECT value,updated_by_device_id FROM settings WHERE key=?').get(key(id));
+  return row && { id: String(row.value), deviceId: String(row.updated_by_device_id) };
+}
+
+function alreadyHandled(): never {
+  throw new RpcFailure(RpcErrorCode.alreadyHandled, 'The conversation location has already changed');
+}
+
+/** Saves the portable parts before the daemon deletes the run continuation. */
+export function finishHandoffStep(store: Store, id: string): void {
+  const dir = conversationDirectory(store.dataDir, id);
+  const saved = read(dir, RUN_STATE_FILENAME);
+  if (!saved) return;
+  const loop = (JSON.parse(saved) as { state: { loop?: RuntimeLoopState } }).state.loop;
+  if (!loop) return;
+  const plannedSteps = loop.execution.plannedSteps;
+  const turn = loop.turn;
+  let ledger = read(dir, 'messages.jsonl') ?? '';
+  if (turn) {
+    const message = loop.conversation.messages.find(item => item.id === turn.assistantMessageId);
+    if (!message) throw new Error('Missing the assistant message of the waiting step');
+    const toolCalls = turn.calls.map(call => ({
+      ...call, isExecuting: false, result: turn.records[call.id]?.result?.result ?? getI18n().cloudRun.stepNotExecuted,
+      ...(turn.records[call.id]?.result?.resultContent && { resultContent: turn.records[call.id].result!.resultContent }),
+    }));
+    ledger += JSON.stringify({ ...message, isStreaming: false, toolCalls, toolCallsForContext: toolCalls }) + '\n';
+    writeConversationFile(dir, 'messages.jsonl', ledger);
+  }
+  writeConversationFile(dir, 'handoff-plan.json', JSON.stringify({ todos: plannedSteps, plannedSteps, ledgerChars: ledger.length }));
+}
+
+export function registerHandoffMethods(router: MethodRouter, store: Store, service: () => RunService, events: EventLog,
+  changes: (id: string) => Promise<Changes>) {
+  function bundle(id: string): Bundle {
+    const dir = conversationDirectory(store.dataDir, id);
+    const meta = service().goals.reader.getIndexEntry(id);
+    if (!meta) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
+    const jsonFile = (name: string) => JSON.parse(read(dir, name) ?? 'null');
+    const ledger = read(dir, 'messages.jsonl') ?? '';
+    const snapshot = read(dir, 'stream-snapshot.json');
+    const { messages } = projectLedger({ ledgerText: ledger, snapshotText: snapshot });
+    const storedIndex = jsonFile('index.json');
+    const entry = { ...(storedIndex && conversationEntry(id, storedIndex)), ...meta,
+      messageCount: messages.length, lastUserMessageAt: lastUserMessageAt(messages) ?? null };
+    const savedPlan = jsonFile('handoff-plan.json');
+    const laterMessages = savedPlan?.ledgerChars > 0 && savedPlan.ledgerChars <= ledger.length
+      ? projectLedger({ ledgerText: ledger.slice(savedPlan.ledgerChars) }).messages : messages;
+    const latestSteps = laterMessages.findLast(message => Array.isArray(message.plannedSteps))?.plannedSteps;
+    const plan = latestSteps ? { todos: latestSteps, plannedSteps: latestSteps } : savedPlan ?? { todos: [], plannedSteps: [] };
+    return methods['handoff.toCloud'].params.shape.package.parse({
+      formatVersion: 1, files: { 'index.json': { version: 1, entries: { [id]: entry } }, 'messages.jsonl': ledger,
+        'checkpoint.json': jsonFile('checkpoint.json'), 'stream-snapshot.json': snapshot && JSON.parse(snapshot) },
+      goal: meta.goal ? { state: meta.goal, armed: service().goals.activations.get(id)?.armed === true } : null,
+      todos: plan.todos, plannedSteps: plan.plannedSteps, permissionMode: meta.permissionMode,
+    });
+  }
+
+  router.register('handoff.readCopy', ({ conversationId: id }, { device }) => {
+    const owned = store.db.prepare("SELECT id FROM conversations WHERE id=? AND location='cloud' AND origin_device_id=? AND deleted_at IS NULL").get(id, device.deviceId);
+    if (!owned) throw new RpcFailure(RpcErrorCode.notFound, 'This computer has no cloud copy of the conversation');
+    return bundle(id).files;
+  });
+
+  router.register('handoff.toCloud', (params, { device }) => {
+    const { conversationId: id, package: packet, origin, uploadId } = params;
+    const meta = conversationEntry(id, packet.files['index.json']);
+    if (locationRevision(store, id) !== params.locationRevision) alreadyHandled();
+    const row = store.db.prepare('SELECT id, location, device_id, deleted_at FROM conversations WHERE id=? COLLATE NOCASE').get(id);
+    if (row && (row.id !== id || row.location !== 'device' || row.device_id !== device.deviceId || row.deleted_at !== null)) alreadyHandled();
+    if (origin.deviceId !== device.deviceId || device.type !== 'desktop') throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid sending computer');
+    const model = service().handoffModel(meta.model);
+    const goal = packet.goal && sanitizeGoalState(packet.goal.state);
+    if (packet.goal && !goal) throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid conversation goal');
+    const ledger = packet.files['messages.jsonl'];
+    if (projectLedger({ ledgerText: ledger, snapshotText: null }).corruptCount) throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid conversation ledger');
+    if (uploadId) {
+      const claim = store.db.prepare("UPDATE uploads SET target_id=? WHERE id=? AND device_id=? AND state='committed' AND target_id IS NULL")
+        .run(id, uploadId, device.deviceId);
+      if (!claim.changes) throw new RpcFailure(RpcErrorCode.invalidParams, 'Upload unavailable');
+    } else mkdirSync(workspaceDirectory(store.dataDir, 'empty', id), { recursive: true });
+    const dir = conversationDirectory(store.dataDir, id);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    for (const [name, contents] of Object.entries(packet.files)) {
+      writeConversationFile(dir, name, typeof contents === 'string' || contents === null ? contents : JSON.stringify(contents));
+    }
+    const locationNote = { id: randomUUID(), role: 'system', content: getI18n().cloudRun.movedToCloud, timestamp: store.now(), plannedSteps: packet.plannedSteps };
+    const previous = ledger.trimEnd();
+    const transferredLedger = (previous ? previous + '\n' : '') + JSON.stringify(locationNote) + '\n';
+    writeConversationFile(dir, 'messages.jsonl', transferredLedger);
+    writeConversationFile(dir, 'handoff-plan.json', JSON.stringify({ todos: packet.todos, plannedSteps: packet.plannedSteps, ledgerChars: transferredLedger.length }));
+    store.db.prepare(`INSERT INTO conversations (id,title,location,origin_device_id,origin_path,workspace_kind,workspace_id,permission_mode,model,status,created_at,updated_at)
+      VALUES (?,?,'cloud',?,?,?,?,?,?,'queued',?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,location='cloud',device_id=NULL,
+      origin_device_id=excluded.origin_device_id,origin_path=excluded.origin_path,workspace_kind=excluded.workspace_kind,workspace_id=excluded.workspace_id,
+      permission_mode=excluded.permission_mode,model=excluded.model,updated_at=excluded.updated_at`)
+      .run(id, meta.title, device.deviceId, origin.path ?? null, uploadId ? 'upload' : 'empty', uploadId ?? id, packet.permissionMode, JSON.stringify(model), meta.createdAt, store.now());
+    store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
+    increaseRevision(store, id, device.deviceId);
+    getGoalConversationPort().setGoal(id, goal || undefined);
+    if (goal) service().goals.activations.set(id, { goalId: goal.id, armed: packet.goal!.armed });
+    service().enqueue({ conversationId: id, source: 'handoff', message: continuation, hidden: true, createdByDeviceId: device.deviceId });
+    return { ok: true };
+  });
+
+  async function ready(id: string, requestId: string) {
+    if (pendingHandoff(store, id)?.id !== requestId) return;
+    const files = await changes(id);
+    const pending = pendingHandoff(store, id);
+    if (pending?.id !== requestId) return;
+    const payload = { conversationId: id, deviceId: pending.deviceId, requestId, package: bundle(id), changes: files };
+    store.transaction(() => {
+      store.db.prepare('INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,?,?,?)')
+        .run(readyKey(id), JSON.stringify(payload), store.now(), pending.deviceId);
+      events.publishEvent('handoff.ready', id, payload);
+    });
+  }
+
+  const preparations = new Map<string, Promise<void>>();
+  function prepare(id: string, requestId: string) {
+    if (!preparations.has(requestId)) {
+      const work = service().stopForHandoff(id).then(() => ready(id, requestId)).finally(() => preparations.delete(requestId));
+      preparations.set(requestId, work);
+    }
+    return preparations.get(requestId)!;
+  }
+
+  router.register('handoff.pending', (_params, { device, afterReply }) => {
+    const prefix = key('');
+    const rows = store.db.prepare("SELECT key,value FROM settings WHERE substr(key,1,?)=? AND updated_by_device_id=?")
+      .all(prefix.length, prefix, device.deviceId);
+    return { items: rows.map(row => {
+      const conversationId = String(row.key).slice(prefix.length);
+      const requestId = String(row.value);
+      const saved = store.db.prepare('SELECT value FROM settings WHERE key=?').get(readyKey(conversationId));
+      if (!saved) afterReply(() => { void prepare(conversationId, requestId); });
+      return { conversationId, requestId, ready: saved ? JSON.parse(String(saved.value)) : null };
+    }) };
+  });
+
+  router.register('handoff.toDevice.request', ({ conversationId: id, deviceId, clientRequestId, locationRevision: expected }, context) => {
+    const row = store.db.prepare('SELECT location,workspace_kind FROM conversations WHERE id=? AND deleted_at IS NULL').get(id);
+    if (!row || row.location !== 'cloud' || pendingHandoff(store, id) || expected !== locationRevision(store, id)) alreadyHandled();
+    if (row.workspace_kind === 'cloudFolder') throw new RpcFailure(RpcErrorCode.invalidParams, 'A cloud folder stays on the server');
+    if (deviceId !== context.device.deviceId || context.device.type !== 'desktop') throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid receiving computer');
+    const uncertain = store.db.prepare("SELECT id FROM external_ops WHERE conversation_id=? AND state='uncertain'").get(id);
+    if (uncertain) throw new RpcFailure(RpcErrorCode.invalidParams, 'Resolve the pending operation before moving the conversation');
+    store.db.prepare('INSERT INTO settings (key,value,updated_by_device_id,updated_at) VALUES (?,?,?,?)').run(key(id), clientRequestId, deviceId, store.now());
+    context.afterReply(() => { void prepare(id, clientRequestId); });
+    return { ok: true };
+  });
+  router.register('handoff.cancel', ({ conversationId: id }, context) => {
+    if (pendingHandoff(store, id)?.deviceId !== context.device.deviceId) alreadyHandled();
+    if (store.db.prepare('SELECT value FROM settings WHERE key=?').get(readyKey(id))) alreadyHandled();
+    store.db.prepare('DELETE FROM settings WHERE key=?').run(key(id));
+    service().cancelHandoff(id);
+    return { ok: true };
+  });
+  router.register('handoff.toDevice.complete', ({ conversationId: id, requestId }, { device }) => {
+    const pending = pendingHandoff(store, id);
+    const ready = store.db.prepare('SELECT value FROM settings WHERE key=?').get(readyKey(id));
+    if (!pending || pending.deviceId !== device.deviceId || pending.id !== requestId || !ready || service().activeRun(id)) alreadyHandled();
+    service().goals.activations.delete(id);
+    store.db.prepare("UPDATE conversations SET location='device',device_id=?,status='stopped',updated_at=? WHERE id=?").run(device.deviceId, store.now(), id);
+    store.db.prepare('DELETE FROM settings WHERE key IN (?,?)').run(key(id), readyKey(id));
+    increaseRevision(store, id, device.deviceId);
+    const ledger = read(conversationDirectory(store.dataDir, id), 'messages.jsonl') ?? '';
+    store.db.prepare('INSERT OR REPLACE INTO conversation_mirrors VALUES (?,?,?,?)').run(id, device.deviceId, ledger.split('\n').filter(Boolean).length, store.now());
+    return { ok: true };
+  });
+}

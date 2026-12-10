@@ -10,6 +10,7 @@ import { getI18n } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
 
 export type CloudAction =
+  | 'interruptions.list' | 'interruptions.dismiss' | 'mirror.watch'
   | 'device.describe' | 'server.get' | 'server.forget' | 'pair.register'
   | 'link.open' | 'link.send' | 'link.read' | 'link.close' | 'bulk.download' | 'bulk.upload'
   | 'library.snapshot' | 'library.apply' | 'migration.read' | 'migration.save'

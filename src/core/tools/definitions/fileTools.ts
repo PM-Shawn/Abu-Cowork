@@ -145,6 +145,10 @@ export const readFileTool: ToolDefinition = {
         return `Error reading file: File not found: ${filePath}`;
       }
 
+      if (context?.remoteDeviceRead && (await io.stat(filePath)).size > 50 * 1024 * 1024) {
+        return `Error: ${getI18n().cloudRun.deviceFileTooLarge}`;
+      }
+
       // --- Image files: return as vision content ---
       if (IMAGE_EXTENSIONS.has(ext)) {
         const mediaType = IMAGE_MEDIA_TYPES[ext] || 'image/png';

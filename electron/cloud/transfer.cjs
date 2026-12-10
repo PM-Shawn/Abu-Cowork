@@ -526,6 +526,7 @@ function createTransferHost(options) {
         const scanned = await scanRoot(root);
         return records.put(uploadRecordSchema.parse({
           kind: 'upload', clientRequestId: randomUUID(), serverId: server.serverId, scan: scanned, task,
+          ...(request.handoffConversationId !== undefined && { handoffConversationId: request.handoffConversationId }),
           commitRequestId: randomUUID(), createRequestId: randomUUID(), putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
         }));
       }

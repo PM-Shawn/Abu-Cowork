@@ -557,6 +557,8 @@ function deactivateAllSkills(conversationId: string, loopId: string): void {
 }
 
 export interface AgentLoopOptions {
+  handoffRequested?: () => boolean;
+  hiddenHandoffMessage?: boolean;
   imageEditRequest?: import('@/types/media').ImageEditRequest;
   modelIdentity?: RuntimeModelIdentity;
   /** Trusted persistent host; never supplied through ordinary run JSON. */
@@ -759,12 +761,13 @@ export function mapSubagentStopReason(reason: SubagentStopReason): Extract<Agent
 /** Build the context row used to close an in-flight tool call after user Stop. */
 export function buildInterruptedToolCallContext(
   toolCall: Pick<ToolCall, 'id' | 'name' | 'input'>,
+  result = '[Tool execution interrupted by user]',
 ): ToolCallContext {
   return {
     id: toolCall.id,
     name: toolCall.name,
     input: toolCall.input,
-    result: '[Tool execution interrupted by user]',
+    result,
   };
 }
 
@@ -3258,7 +3261,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
       }
 
       // The step's tool results are recorded; a handoff request sends no further model request.
-      const stoppedForHandoff = handoff.requested;
+      const stoppedForHandoff = handoff.requested || options?.handoffRequested?.() === true;
       if (stoppedForHandoff) continueLoop = false;
 
       if (!continueLoop) {
@@ -3424,12 +3427,13 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
             ?.messages.find((m) => m.id === assistantMsgId)
             ?.toolCalls?.find((t) => t.id === tc.id);
           if (existing && existing.result === undefined) {
+            const context = buildInterruptedToolCallContext(tc, options?.handoffRequested?.() ? getI18n().cloudRun.stepNotExecuted : undefined);
             chatDelta.updateToolCall(conversationId, assistantMsgId, tc.id,
-              '[Tool execution interrupted by user]', undefined, true);
+              context.result, undefined, true);
             chatDelta.appendToolCallContext(
               conversationId,
               loopId,
-              buildInterruptedToolCallContext(tc),
+              context,
             );
           }
         }

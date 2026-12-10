@@ -287,6 +287,7 @@ function createCloudHost(options) {
   let registering = false;
   let transfers;
   let transferRecords;
+  let mirrorWatcher;
   function transferHost() {
     if (!transfers) {
       const { createNativePublisher, createTransferHost } = require('./transfer.cjs');
@@ -402,7 +403,20 @@ function createCloudHost(options) {
         return links().upload(server, header, () => library.openForUpload(request.path));
       }
       case 'library.snapshot': return library.snapshot();
+      case 'mirror.watch': {
+        if (readServer()?.serverId !== request.serverId) throw hostError('invalid', 'Unknown paired server');
+        if (!mirrorWatcher) {
+          const root = path.join(path.dirname(dataDir), 'conversations');
+          fs.mkdirSync(root, { recursive: true });
+          mirrorWatcher = fs.watch(root, { recursive: true }, (_event, file) => {
+            if (!file || ['index.json', 'checkpoint.json', 'messages.jsonl'].includes(path.basename(file))) options.onConversationChanged();
+          });
+        }
+        return null;
+      }
       case 'library.apply': return library.apply(request.path, request.bytes, request.sha256, request.expectedSha256);
+      case 'interruptions.list': return options.interruptions.list();
+      case 'interruptions.dismiss': options.interruptions.dismiss(request.conversationId); return null;
       case 'migration.read':
       case 'migration.save': {
         const server = readServer();
@@ -430,6 +444,7 @@ function createCloudHost(options) {
   }
 
   async function dispose() {
+    mirrorWatcher?.close();
     pairing?.disposeAll();
     await transfers?.dispose();
     transferRecords?.close();

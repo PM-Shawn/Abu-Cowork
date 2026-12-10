@@ -6,6 +6,7 @@
  */
 import { channelGroup, type CompatibilityResult, type methods } from '@abu/protocol';
 import type { z } from 'zod';
+import { watchRemoteControl } from './remoteControl';
 import { APP_VERSION } from '@/utils/version';
 import { getPlatform } from '@/utils/platform';
 import {
@@ -74,6 +75,7 @@ export { OFFICIAL_ZONES };
 export const RECONNECT_DELAYS_MS = [1_000, 2_000, 5_000, 10_000, 30_000] as const;
 
 export interface CloudConnectionDeps {
+  onConnected?(client: CloudClient, server: PairedServer): () => void;
   register: typeof registerServer;
   loadServer(): Promise<PairedServer | null>;
   forgetServer(): Promise<null>;
@@ -181,15 +183,25 @@ export class CloudConnection {
       return;
     }
     this.attempts = 0;
+    const stopDevice = this.deps.onConnected?.(client, server);
     client.onStateChange((next) => {
+      if (next === 'disconnected') stopDevice?.();
       if (next === 'disconnected' && this.client === client) this.ended(client);
     });
     this.update({ status: 'connected' });
     this.bumpRevision();
     try {
       await client.subscribe(null, (event) => {
+        if (event.type === 'handoff.ready' && this.deps.onConnected) {
+          void import('./handoff').then(({ receiveHandoffReady }) => receiveHandoffReady(event.payload));
+        }
+        if (event.type === 'conversation.lines' && event.conversationId && this.deps.onConnected) {
+          const id = event.conversationId;
+          void import('./handoff').then(({ refreshCloudCopy }) => refreshCloudCopy(id));
+        }
         for (const listener of this.eventListeners) listener(event);
       });
+      if (this.deps.onConnected) await (await import('./handoff')).resumePendingHandoffs();
     } catch (error) {
       // The state listener above already handles a connection that ended meanwhile.
       if (!isConnectionLoss(error)) throw error;
@@ -319,6 +331,12 @@ function hostPlatform(): Platform {
 }
 
 export const cloudConnection = new CloudConnection({
+  onConnected: (client, server) => {
+    const stopRemote = watchRemoteControl(client, server.deviceId);
+    const controller = new AbortController();
+    void import('./conversationMirror').then(({ watchConversationMirrors }) => watchConversationMirrors(client, server, controller.signal));
+    return () => { controller.abort(); stopRemote(); };
+  },
   register: registerServer,
   loadServer: loadPairedServer,
   forgetServer: forgetPairedServer,

@@ -8,6 +8,7 @@ import {
   checkCompatibility,
   decodeLine,
   encodeLine,
+  events,
   methods,
   MIN_SERVER_PROTOCOL,
   PROTOCOL_VERSION,
@@ -82,7 +83,9 @@ export class CloudDisconnectedError extends Error {
 
 type Params<M extends RpcMethod> = z.input<(typeof methods)[M]['params']>;
 type Result<M extends RpcMethod> = z.output<(typeof methods)[M]['result']>;
+type DeviceDenial = z.output<typeof events['localStep.denied']>;
 export type HelloResult = Result<'session.hello'>;
+export type DeviceRequest = 'localStep.run' | Extract<RpcMethod, `remote.${string}`>;
 
 /** Subscribes "from now": the server answers a position past its last event with no backlog. */
 const FROM_NOW = Number.MAX_SAFE_INTEGER;
@@ -117,7 +120,10 @@ export class CloudClient {
   private link: CloudLink | null = null;
   private nextId = 1;
   private readonly pending = new Map<number, Pending>();
+  private readonly handlers = new Map<DeviceRequest, (params: never) => Promise<unknown>>();
   private readonly stateListeners = new Set<(state: CloudState) => void>();
+  private readonly deviceRunFinished = new Set<(runId: string) => void>();
+  private readonly deviceStepDenied = new Set<(denial: DeviceDenial) => void>();
   private eventListener: ((event: CloudEvent) => void) | null = null;
   private since: number | null = null;
 
@@ -128,6 +134,16 @@ export class CloudClient {
   onStateChange(listener: (state: CloudState) => void): () => void {
     this.stateListeners.add(listener);
     return () => this.stateListeners.delete(listener);
+  }
+
+  onDeviceRunFinished(listener: (runId: string) => void): () => void {
+    this.deviceRunFinished.add(listener);
+    return () => this.deviceRunFinished.delete(listener);
+  }
+
+  onDeviceStepDenied(listener: (denial: DeviceDenial) => void): () => void {
+    this.deviceStepDenied.add(listener);
+    return () => this.deviceStepDenied.delete(listener);
   }
 
   private setState(state: CloudState): void {
@@ -200,6 +216,16 @@ export class CloudClient {
     return this.request(method, params);
   }
 
+  onDeviceRequest<M extends DeviceRequest>(method: M, handler: (params: Params<M>) => Promise<Result<M>>): () => void {
+    this.handlers.set(method, handler);
+    return () => { if (this.handlers.get(method) === handler) this.handlers.delete(method); };
+  }
+
+  async sendPresence(allowRemoteControl: boolean, computerTool?: Params<'session.presence'>['computerTool']): Promise<void> {
+    if (!this.link || this.state !== 'connected') throw new CloudDisconnectedError();
+    await this.link.send(encodeLine({ jsonrpc: '2.0', method: 'session.presence', params: { active: true, allowRemoteControl, ...(computerTool && { computerTool }) } }));
+  }
+
   /**
    * Receives every event after `since` and then new ones. Without a position, or when the
    * position is too old, it starts from now and calls `onReset` so lists are read again.
@@ -266,7 +292,7 @@ export class CloudClient {
         if (this.link === link) this.closeCode = lines.closeCode;
         break;
       }
-      for (const line of lines) this.handle(line);
+      for (const line of lines) await this.handle(link, line);
     }
     if (this.link === link) {
       this.link = null;
@@ -275,9 +301,25 @@ export class CloudClient {
     }
   }
 
-  private handle(line: string): void {
+  private async handle(link: CloudLink, line: string): Promise<void> {
     const message = decodeLine(line);
     if ('method' in message) {
+      if ('id' in message) {
+        const method = message.method as DeviceRequest;
+        const handler = this.handlers.get(method);
+        if (!handler || this.state !== 'connected') {
+          await link.send(encodeLine({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Device method unavailable' } }));
+          return;
+        }
+        // A device operation can call back into this same session (for example, a handoff).
+        // Its reply must remain readable while the device operation is in progress.
+        const answer = Promise.resolve().then(() => handler(methods[method].params.parse(message.params) as never))
+          .then(value => methods[method].result.parse(value))
+          .then(value => ({ jsonrpc: '2.0' as const, id: message.id, result: value as never }),
+            (error: Error) => ({ jsonrpc: '2.0' as const, id: message.id, error: { code: RpcErrorCode.invalidParams, message: error.message } }));
+        void answer.then(reply => { if (this.link === link) return link.send(encodeLine(reply)); });
+        return;
+      }
       if (message.method !== 'event') return;
       const event = message.params as CloudEvent;
       if (event.type === 'library.changed' || event.type === 'settings.changed') {
@@ -287,6 +329,18 @@ export class CloudClient {
       if (this.since !== null && event.seq <= this.since) return;
       this.since = event.seq;
       this.saveCursor();
+      if (event.type === 'localStep.denied') {
+        const denied = events['localStep.denied'].parse(event.payload);
+        if (denied.deviceId === this.options.server.deviceId) {
+          for (const listener of this.deviceStepDenied) listener(denied);
+        }
+      }
+      if (event.type === 'run.state') {
+        const { runId, state } = events['run.state'].parse(event.payload);
+        if (runId && (state === 'finished' || state === 'failed' || state === 'stopped')) {
+          for (const listener of this.deviceRunFinished) listener(runId);
+        }
+      }
       this.eventListener?.(event);
       return;
     }

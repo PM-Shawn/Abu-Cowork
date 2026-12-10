@@ -3,7 +3,7 @@ import { lstatSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
-import type { MethodRouter } from '../link/session';
+import type { MethodRouter, SessionRegistry } from '../link/session';
 import { RpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
 import { environmentId, type Workspace } from '../env/driver';
@@ -50,7 +50,7 @@ function titleOf(message: string): string {
   return [...line].slice(0, 60).join('');
 }
 
-export function createTasks(store: Store, runs: () => RunService) {
+export function createTasks(store: Store, runs: () => RunService, sessions?: SessionRegistry) {
   function workspaceFor(deviceId: string, conversationId: string, workspace: CreateParams['workspace']): { kind: WorkspaceKind; id: string } {
     if (workspace.kind === 'upload') {
       const upload = store.db.prepare('SELECT device_id, state, target_id FROM uploads WHERE id = ?').get(workspace.uploadId) as
@@ -93,18 +93,24 @@ export function createTasks(store: Store, runs: () => RunService) {
     },
 
     list(): ConversationItem[] {
-      const rows = store.db.prepare(`SELECT id, title, location, device_id, status, updated_at, workspace_kind, origin_device_id,
-        origin_path, write_back_pending FROM conversations WHERE deleted_at IS NULL ORDER BY updated_at DESC, id`).all() as Array<{
+      const rows = store.db.prepare(`SELECT c.*,revision.value AS location_revision,d.name AS device_name,m.received_lines
+        FROM conversations c LEFT JOIN settings revision ON revision.key='handoff:revision:' || c.id
+        LEFT JOIN devices d ON d.id=c.device_id LEFT JOIN conversation_mirrors m ON m.conversation_id=c.id AND m.device_id=c.device_id
+        WHERE c.deleted_at IS NULL ORDER BY c.updated_at DESC,c.id`).all() as Array<{
         id: string; title: string; location: 'cloud' | 'device'; device_id: string | null; status: string; updated_at: number;
         workspace_kind: WorkspaceKind | null; origin_device_id: string | null; origin_path: string | null; write_back_pending: number;
+        location_revision: string | null; device_name: string | null; received_lines: number | null;
       }>;
       const positions = new Map(queuePositions(store).map((entry) => [entry.conversationId, entry.position]));
       const waitingRun = store.db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND state = 'waiting'");
       return rows.map((row) => ({
         id: row.id,
         title: row.title,
+        ...(row.location_revision !== null && { locationRevision: Number(row.location_revision) }),
         location: row.location,
-        ...(row.device_id ? { deviceId: row.device_id } : {}),
+        ...(row.device_id && { deviceId: row.device_id, remoteControl: sessions?.controlState(row.device_id) ?? 'offline' }),
+        ...(row.device_name && { deviceName: row.device_name }),
+        ...(row.received_lines !== null && { receivedLines: row.received_lines }),
         status: (row.status === 'stoppedForHandoff' ? 'stopped' : row.status) as ConversationItem['status'],
         updatedAt: row.updated_at,
         // The same values as the `run.state` event of the run.

@@ -12,6 +12,8 @@ import { startFakeModel, type FakeModel, type ModelAnswer, type ModelCall } from
 import { RunService } from '../runs';
 import { markWriteBackPending } from '../workspaces';
 import { LocalEnvDriver } from './localEnvDriver';
+import { listDeviceTools } from '../connectors';
+import type { SessionRegistry } from '../../link/session';
 
 // One server for daemon tests: a SQLite store and data directory, the real RunService
 // with real worker processes, a local task environment and a loopback model. A
@@ -24,6 +26,7 @@ export const PAGE_URL = 'http://pages.example/page';
 const PAGE_HOST_ADDRESS = '93.184.215.14';
 
 export interface RunFixtureOptions {
+  sessions?: SessionRegistry;
   workerPath: string;
   scratch: string;
   answer(call: ModelCall, index: number): ModelAnswer | Promise<ModelAnswer>;
@@ -120,7 +123,8 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
     cpus: options.cpus ?? 2, totalMemoryBytes: options.totalMemoryBytes ?? 4 * GIB,
     workerPath: options.workerPath, resourceDir,
     settings: () => ({ revision: 1, settings }),
-    deviceTools: () => [],
+    deviceTools: () => listDeviceTools(store),
+    deviceSessions: options.sessions && (() => options.sessions!),
     onRunEnded: (conversationId) => markWriteBackPending(store, conversationId),
     egress: (envId) => new EgressProxy(envId, {
       subnets: [],

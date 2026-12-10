@@ -37,7 +37,7 @@ function text(value: unknown): string | undefined {
 export function waitSummary(kind: WaitKind, detail: Record<string, unknown>): string {
   switch (kind) {
     case 'approval':
-      return text(detail.command) ?? text(detail.toolName) ?? kind;
+      return text(detail.summary) ?? text(detail.command) ?? text(detail.toolName) ?? kind;
     case 'question': {
       const questions = (detail.payload as { questions?: Array<{ question?: unknown }> } | undefined)?.questions ?? [];
       return questions.map((item) => text(item.question)).filter(Boolean).join(' / ') || kind;
@@ -85,7 +85,7 @@ export function enterWait(store: Store, input: { runId: string; conversationId: 
           VALUES (?, ?, ?, ?, ?, 0, 'pending', ?)`).run(randomUUID(), input.runId, input.conversationId, input.toolUseId, JSON.stringify(input.detail), now);
       }
     } else {
-      if (input.kind === 'localStep') {
+      if (input.kind === 'localStep' || (input.kind === 'approval' && input.detail.deviceId && input.detail.argsSha256)) {
         store.db.prepare("DELETE FROM external_ops WHERE run_id = ? AND tool_use_id = ? AND state = 'started'").run(input.runId, input.toolUseId);
       }
       const existing = store.db.prepare("SELECT id FROM approvals WHERE run_id = ? AND tool_use_id = ? AND state = 'pending'").get(input.runId, input.toolUseId);

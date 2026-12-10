@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { finished } from 'node:stream/promises';
-import { RpcErrorCode } from '@abu/protocol';
+import { methods, RpcErrorCode } from '@abu/protocol';
 import type { DaemonMethod, DeviceToolDefinition } from '@abu/protocol/worker';
 import { format, getI18n, setLanguage } from '@/i18n';
 import type { LanguageSetting } from '@/i18n/types';
@@ -19,6 +19,9 @@ import { CommandLog, readCommandLog } from './commandLog';
 import { answerFileRequest } from './envFiles';
 import { ServerGoals, LEDGER_FILENAME } from './goals';
 import { JobRecords } from './jobRecords';
+import { builtinDeviceTools, invokeLocalStep, lookupDeviceApproval, publishDeviceStepDenied } from './localStep';
+import { finishHandoffStep, pendingHandoff } from './handoff';
+import type { SessionRegistry } from '../link/session';
 import { dequeue, enqueue, queueHead, queuePositions, slotCount } from './queue';
 import { reclaimForStart, type PausedEnvironment } from './reclaim';
 import { commandOutputDirectory, commandOutputPath, decideInterruptedTurn, type RecoveryTexts } from './recovery';
@@ -59,6 +62,7 @@ export interface RunServiceOptions {
    * itself, brought to the server as definitions by `migration.apply` (W9 `listDeviceTools`).
    */
   deviceTools: () => DeviceToolDefinition[];
+  deviceSessions?: () => SessionRegistry;
   /** The egress of an environment, for the worker's `env.fetch`. */
   egress: (envId: string) => EgressProxy;
   /** Runs inside the transaction that records a run's end (results to write back, §11.2). */
@@ -75,6 +79,7 @@ export interface EnqueueRequest {
 }
 
 interface StartFile {
+  deviceTools?: DeviceToolDefinition[];
   message: string;
   hidden: boolean;
   goal?: { goalId: string; revision: number; round: number };
@@ -93,6 +98,7 @@ interface Settled {
 }
 
 interface Attempt {
+  deviceTools?: DeviceToolDefinition[];
   runId: string;
   conversationId: string;
   source: RunSource;
@@ -209,6 +215,40 @@ export class RunService {
       .get(conversationId) as unknown as RunRow | undefined;
   }
 
+  handoffModel(model: unknown) {
+    this.texts();
+    return methods['tasks.create'].params.shape.model.parse(model ?? this.options.settings().settings.activeModel);
+  }
+
+  async stopForHandoff(id: string): Promise<void> {
+    const run = this.activeRun(id);
+    if (!run) return;
+    if (run.state === 'queued' || run.state === 'waiting') {
+      await this.end(run.id, 'stoppedForHandoff');
+      return;
+    }
+    const attempt = this.attempts.get(run.id);
+    const stopped = new Promise<void>(resolve => {
+      const off = this.onChange(() => {
+        if (this.activeRun(id)?.state === 'running' && pendingHandoff(this.store, id)) return;
+        off();
+        resolve();
+      });
+    });
+    if (attempt?.started && attempt.worker?.running()) await attempt.worker.request('worker.stopAtStepBoundary', { runId: run.id });
+    await stopped;
+    if (pendingHandoff(this.store, id) && this.activeRun(id)?.state === 'waiting') await this.stopForHandoff(id);
+  }
+
+  cancelHandoff(id: string): void {
+    const run = this.activeRun(id);
+    const attempt = run && this.attempts.get(run.id);
+    if (attempt?.started && attempt.worker?.running()) {
+      this.track(attempt.worker.request('worker.cancelStopAtStepBoundary', { runId: attempt.runId }).then(() => {}));
+    }
+    this.changed();
+  }
+
   private setConversationStatus(conversationId: string, status: RunState): void {
     this.store.db.prepare('UPDATE conversations SET status = ?, updated_at = ? WHERE id = ?').run(status, this.store.now(), conversationId);
   }
@@ -227,7 +267,8 @@ export class RunService {
       this.queuedPositions.set(runId, position);
       this.options.events().publishEvent('run.state', run.conversation_id, { conversationId: run.conversation_id, state, queuePosition: position });
     } else {
-      this.options.events().publishEvent('run.state', run.conversation_id, { conversationId: run.conversation_id, state });
+      const terminal = state === 'finished' || state === 'failed' || state === 'stopped';
+      this.options.events().publishEvent('run.state', run.conversation_id, { conversationId: run.conversation_id, state, ...(terminal && { runId }) });
     }
     this.changed();
   }
@@ -249,13 +290,15 @@ export class RunService {
 
   /** Queues a new run of the conversation; it starts when a slot is free. */
   enqueue(request: EnqueueRequest): string {
-    const conversation = this.store.db.prepare('SELECT id FROM conversations WHERE id = ? AND deleted_at IS NULL').get(request.conversationId);
+    const conversation = this.store.db.prepare("SELECT id FROM conversations WHERE id = ? AND location = 'cloud' AND deleted_at IS NULL").get(request.conversationId);
     if (!conversation) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
+    if (pendingHandoff(this.store, request.conversationId)) throw new RpcFailure(RpcErrorCode.alreadyHandled, 'This conversation is moving');
     if (this.activeRun(request.conversationId)) throw new RpcFailure(RpcErrorCode.invalidParams, 'The conversation already has a run');
     const runId = randomUUID();
     const path = startFilePath(this.store.dataDir, request.conversationId, runId);
     mkdirSync(dirname(path), { recursive: true });
-    const start: StartFile = { message: request.message, hidden: request.hidden, ...(request.goal ? { goal: request.goal } : {}) };
+    const start: StartFile = { message: request.message, hidden: request.hidden, ...(request.goal ? { goal: request.goal } : {}),
+      deviceTools: this.toolsForConversation(request.conversationId) };
     writeFileSync(path, JSON.stringify(start), { mode: 0o600 });
     this.store.transaction(() => {
       this.store.db.prepare(`INSERT INTO runs (id, conversation_id, source, state, env_state, created_by_device_id)
@@ -397,6 +440,10 @@ export class RunService {
     return attempt;
   }
 
+  private toolsForConversation(id: string): DeviceToolDefinition[] {
+    return [...this.options.deviceTools(), ...builtinDeviceTools(this.store, id, this.options.deviceSessions?.())];
+  }
+
   private async startAttempt(attempt: Attempt): Promise<void> {
     const { runId, conversationId } = attempt;
     // The run's own paused environment resumes for it: it is counted as running, and its
@@ -414,6 +461,7 @@ export class RunService {
     if (!conversation.permission_mode || !conversation.model) throw new Error(`Conversation ${conversationId} has no permission mode or model`);
     const resume = this.runStates.revision(runId) > 0;
     const start = JSON.parse(readFileSync(startFilePath(this.store.dataDir, conversationId, runId), 'utf8')) as StartFile;
+    attempt.deviceTools = start.deviceTools ?? this.toolsForConversation(conversationId);
     const worker = spawnWorker({
       workerPath: this.options.workerPath, dataDir: this.store.dataDir, resourceDir: this.options.resourceDir,
       handler: {
@@ -437,9 +485,10 @@ export class RunService {
       model: JSON.parse(conversation.model) as { providerId: string; modelId: string },
       ...(start.goal ? { goal: start.goal } : {}),
       envId: conversationId,
-      deviceTools: this.options.deviceTools(),
+      deviceTools: attempt.deviceTools,
     });
     attempt.started = true;
+    if (pendingHandoff(this.store, conversationId) && worker.running()) await worker.request('worker.stopAtStepBoundary', { runId });
     // A stop that came while the worker was starting.
     if (attempt.stopRequested) await this.abort(attempt);
   }
@@ -510,7 +559,7 @@ export class RunService {
       if (settled) await this.end(runId, TERMINAL_BY_REASON[settled.stopReason] ?? 'finished', settled.error);
       else await this.end(runId, 'failed', `The worker exited with code ${code}${this.stderrTail(attempt)}`);
       if (this.halted) return;
-      this.goals.onRunSettled(conversationId, settled ? settled.stopReason : 'error');
+      if (!pendingHandoff(this.store, conversationId)) this.goals.onRunSettled(conversationId, settled ? settled.stopReason : 'error');
     }
     if (this.halted) return;
     this.changed();
@@ -545,6 +594,7 @@ export class RunService {
   /** The SQLite part of `end`. */
   private recordEnd(runId: string, state: RunState, error?: string): RunRow {
     const run = this.run(runId);
+    if (pendingHandoff(this.store, run.conversation_id)) finishHandoffStep(this.store, run.conversation_id);
     this.store.transaction(() => {
       this.store.db.prepare('UPDATE runs SET state = ?, waiting_for = NULL, ended_at = ?, error = ? WHERE id = ?').run(state, this.store.now(), error ?? null, runId);
       dequeue(this.store, runId);
@@ -585,6 +635,7 @@ export class RunService {
         return { revision, stopRequested: attempt.stopRequested };
       }
       case 'approvals.lookup':
+        if (params.device) return lookupDeviceApproval(this.store, runId, params.toolUseId as string, params.device as Parameters<typeof lookupDeviceApproval>[3]);
         return lookupApproval(this.store, conversationId, params.toolUseId as string);
       case 'questions.lookup':
         return lookupAnswers(this.store, conversationId, params.toolUseId as string);
@@ -609,13 +660,22 @@ export class RunService {
         completeOperation(this.store, { runId, opId: params.opId as string, result: params.result });
         return { ok: true };
       case 'wait.enter':
+        if (params.kind === 'localStep') {
+          const detail = params.detail as Record<string, unknown>;
+          const device = this.store.db.prepare('SELECT name FROM devices WHERE id=?').get(String(detail.deviceId));
+          if (device) detail.deviceName = device.name;
+        }
         enterWait(this.store, {
           runId, conversationId, kind: params.kind as never, toolUseId: params.toolUseId as string, detail: params.detail as Record<string, unknown>,
         });
         return { ok: true };
       case 'localStep.invoke':
-        // Running a step on a computer belongs to the device link (W14); until then the step waits.
-        return { deferred: true };
+        if (!attempt.deviceTools?.some(tool => tool.name === params.tool && tool.deviceId === params.deviceId)) {
+          throw new WorkerRequestFailure(-32602, 'This device tool was not offered to the run');
+        }
+        return this.options.deviceSessions
+          ? invokeLocalStep(this.store, this.options.deviceSessions(), conversationId, params, runId)
+          : { deferred: true };
       case 'run.settled':
         attempt.settled = params as unknown as Settled;
         return { ok: true };
@@ -676,6 +736,7 @@ export class RunService {
 
   decideApproval(input: { approvalId: string; revision: number; allow: boolean; deviceId: string | null }): void {
     const { runId } = decideApproval(this.store, input);
+    if (!input.allow) publishDeviceStepDenied(this.store, this.options.events(), input.approvalId);
     this.afterAnswer(runId);
   }
 

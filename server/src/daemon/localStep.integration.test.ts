@@ -1,0 +1,55 @@
+import { expect, it } from 'vitest';
+import { SessionRegistry } from '../link/session';
+import { testStore } from '../testing/fixtures';
+import { openFileSession } from './testing/fileServer';
+import { builtinDeviceTools, invokeLocalStep } from './localStep';
+import { externalInputDigest } from '../worker/externalOps';
+
+it('requires current consent and routes a device tool only to its own computer', async () => {
+  const { store, dispose, clock } = testStore();
+  const registry = new SessionRegistry();
+  const first = await openFileSession(store, { name: 'Office', registry });
+  const second = await openFileSession(store, { name: 'Laptop', registry });
+  const received: string[] = [];
+  for (const session of [first, second]) {
+    session.client.onDeviceRequest('localStep.run', async () => {
+      received.push(session.device.name);
+      return { result: 'contents' };
+    });
+  }
+  const input = { path: '/Documents/note' };
+  const params = { deviceId: first.device.deviceId, tool: 'read_device_file', input,
+    reason: 'Read the note', toolUseId: 'read-1', argsSha256: externalInputDigest(input) };
+  const invoke = () => invokeLocalStep(store, registry, 'conversation-1', params);
+  try {
+    store.db.prepare("INSERT INTO conversations(id,title,location,origin_device_id,status,created_at,updated_at) VALUES('conversation-1','Notes','cloud',?,'finished',1,1)").run(first.device.deviceId);
+    expect(builtinDeviceTools(store, 'conversation-1', registry)).toContainEqual(expect.objectContaining({ name: 'read_device_file', deviceId: first.device.deviceId }));
+    await second.client.sendPresence(true);
+    await second.client.call('session.hello', { deviceId: second.device.deviceId, appVersion: '1', platform: 'darwin',
+      protocolVersion: 1, minServerProtocol: 1, capabilities: [] });
+    expect(await invoke()).toMatchObject({ deferred: true });
+    await first.client.sendPresence(true);
+    await first.client.call('session.hello', { deviceId: first.device.deviceId, appVersion: '1', platform: 'darwin',
+      protocolVersion: 1, minServerProtocol: 1, capabilities: [] });
+    expect(await invoke()).toMatchObject({ result: expect.stringContaining('Office') });
+    expect(received).toEqual(['Office']);
+    clock.advance(60_001);
+    expect(await invoke()).toMatchObject({ deferred: true });
+    await first.close();
+    expect(await invoke()).toMatchObject({ deferred: true });
+    expect(received).toEqual(['Office']);
+    store.db.prepare('UPDATE devices SET removed_at=? WHERE id=?').run(clock(), first.device.deviceId);
+    await second.client.sendPresence(true);
+    await second.client.call('session.hello', { deviceId: second.device.deviceId, appVersion: '1', platform: 'darwin',
+      protocolVersion: 1, minServerProtocol: 1, capabilities: [] });
+    expect(builtinDeviceTools(store, 'conversation-1', registry).find(tool => tool.name === 'read_device_file')?.deviceId)
+      .toBe(first.device.deviceId);
+    await second.close();
+    expect(builtinDeviceTools(store, 'scheduled-with-no-origin', registry).find(tool => tool.name === 'read_device_file')?.deviceId)
+      .toBe(second.device.deviceId);
+  } finally {
+    await first.close();
+    await second.close();
+    dispose();
+  }
+});

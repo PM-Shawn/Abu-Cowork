@@ -133,6 +133,12 @@ function savedState(server: PairedServer): MigrationState | null {
   return value ? JSON.parse(value) as MigrationState : null;
 }
 
+export function deviceOnlyConnectors(server: PairedServer): { id: string; name: string }[] {
+  const ids = savedState(server)?.ledger.localOnly ?? [];
+  const { servers } = useMCPStore.getState();
+  return ids.filter(id => Object.hasOwn(servers, id)).map(id => ({ id, name: servers[id].config.name }));
+}
+
 export function migrationRequired(connection: CloudConnection): boolean {
   const { server } = connection.getSnapshot();
   return !!server && !savedState(server);

@@ -55,6 +55,7 @@ export const uploadRecordSchema = z.strictObject({
   clientRequestId: requestId,
   serverId: z.string().min(1),
   scan: folderScanSchema,
+  handoffConversationId: z.string().min(1).optional(),
   task: cloudTaskRequestSchema,
   commitRequestId: requestId,
   createRequestId: requestId,

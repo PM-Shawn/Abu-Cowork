@@ -7,6 +7,7 @@ import type { Store } from '../store/store';
 import type { ServerIdentity } from '../store/identity';
 import type { EventLog, EventRecord } from './events';
 import { IdempotencyCache } from './idempotency';
+import { WORKER_ERROR_CODES } from '@abu/protocol/worker';
 import { LineReader, LineWriter } from './lines';
 import { RpcFailure } from './rpcFailure';
 import { TransferRegistry } from './transfers';
@@ -48,6 +49,13 @@ type MethodPreparation = (params: never, context: MethodContext) => Promise<unkn
 
 /** Methods a session answers after `session.hello`; later work packages register theirs here. */
 export class MethodRouter {
+  private readonly forwards = new Map<string, (params: never, context: MethodContext) => Promise<unknown>>();
+
+  registerForward<M extends Extract<RpcMethod, `remote.${string}`>>(method: M, handler: (params: Params<M>, context: MethodContext) => Promise<Result<M>>): void {
+    this.forwards.set(method, handler);
+  }
+
+  forward(method: string) { return this.forwards.get(method); }
   private readonly handlers = new Map<string, MethodHandler<RpcMethod>>();
   private readonly preparations = new Map<string, MethodPreparation>();
 
@@ -116,6 +124,15 @@ export class SessionRegistry {
     return [...this.byDevice.values()].flatMap((sessions) => [...sessions]);
   }
 
+  remoteSession(deviceId: string): Session | undefined {
+    return [...this.byDevice.get(deviceId) ?? []].findLast(session => session.acceptsRemoteControl());
+  }
+
+  controlState(deviceId: string): 'allowed' | 'disabled' | 'offline' {
+    if (this.remoteSession(deviceId)) return 'allowed';
+    return [...this.byDevice.get(deviceId) ?? []].some(session => session.hasCurrentPresence()) ? 'disabled' : 'offline';
+  }
+
   connectedDeviceIds(): Set<string> {
     return new Set([...this.byDevice.keys(), ...this.bulk.keys()]);
   }
@@ -159,6 +176,34 @@ export class Session {
   private unsubscribe: (() => void) | undefined;
   private closed = false;
   private ending = false;
+  private presenceAt: number | null = null;
+  private requestSequence = 0;
+  private readonly requests = new Map<string, { resolve(value: unknown): void; reject(reason: Error): void }>();
+
+  acceptsRemoteControl(): boolean {
+    return this.hasCurrentPresence() && this.presence.allowRemoteControl;
+  }
+
+  hasCurrentPresence(): boolean {
+    return this.device.type === 'desktop' && this.greeted && !this.closed && !this.ending &&
+      this.presenceAt !== null && this.deps.store.now() - this.presenceAt < 60_000;
+  }
+
+  async requestDevice<M extends 'localStep.run' | Extract<RpcMethod, `remote.${string}`>>(method: M, params: Params<M>): Promise<Result<M>> {
+    if (!this.acceptsRemoteControl()) throw new RpcFailure(RpcErrorCode.invalidParams, 'This computer is unavailable');
+    const id = `device-${++this.requestSequence}`;
+    const response = Promise.withResolvers<unknown>();
+    this.requests.set(id, response);
+    try {
+      const [, result] = await Promise.all([
+        this.write(encodeLine({ jsonrpc: '2.0', id, method, params: methods[method].params.parse(params) as never })),
+        response.promise,
+      ]);
+      return methods[method].result.parse(result) as Result<M>;
+    } finally {
+      this.requests.delete(id);
+    }
+  }
 
   beginRemoval(): void {
     this.ending = true;
@@ -207,6 +252,7 @@ export class Session {
   }
 
   dispose(): void {
+    for (const request of this.requests.values()) request.reject(Object.assign(new Error('Computer disconnected before answering'), { code: WORKER_ERROR_CODES.outcomeUnknown }));
     if (this.greeted) touchDevice(this.deps.store, this.device.deviceId, true);
     this.unsubscribe?.();
     this.closed = true;
@@ -228,11 +274,22 @@ export class Session {
       this.close(CloseCode.protocol, 'protocol violation');
       return;
     }
-    if (!('method' in message)) return;
+    if (!('method' in message)) {
+      const pending = typeof message.id === 'string' ? this.requests.get(message.id) : undefined;
+      if (pending && 'error' in message) pending.reject(new Error(message.error.message));
+      else if (pending && 'result' in message) pending.resolve(message.result);
+      return;
+    }
     if (this.greeted) touchDevice(this.deps.store, this.device.deviceId);
     if (message.method === 'session.presence' && !('id' in message)) {
       if (!this.greeted) return;
       const params = methods['session.presence'].params.parse(message.params);
+      if (this.device.type === 'desktop' && params.computerTool) {
+        this.deps.store.db.prepare(`INSERT INTO settings(key,value,updated_by_device_id,updated_at) VALUES(?,?,?,?)
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`)
+          .run('computer-tool:' + this.device.deviceId, JSON.stringify(params.computerTool), this.device.deviceId, this.deps.store.now());
+      }
+      this.presenceAt = this.deps.store.now();
       this.presence = {
         active: params.active,
         foregroundConversationId: params.foregroundConversationId ?? null,
@@ -263,7 +320,8 @@ export class Session {
     if (!this.greeted) throw new RpcFailure(RpcErrorCode.helloRequired, 'Send session.hello first');
     if (method === 'events.subscribe') return this.subscribe(rawParams, deferred);
     const handler = this.deps.router.get(method);
-    if (!handler) throw new RpcFailure(RpcErrorCode.methodNotFound, `${method} is not available on this server`);
+    const forward = this.deps.router.forward(method);
+    if (!handler && !forward) throw new RpcFailure(RpcErrorCode.methodNotFound, `${method} is not available on this server`);
     const schemas = methods[method as RpcMethod];
     const params = schemas.params.parse(rawParams) as Record<string, unknown>;
     const currentDevice = () => {
@@ -275,6 +333,7 @@ export class Session {
       return device;
     };
     const context: MethodContext = { device: currentDevice(), session: this, afterReply: (work) => deferred.push(work) };
+    if (forward) return this.deps.idempotency.forward(context.device.deviceId, method, params, () => forward(params as never, context));
     const prepare = this.deps.router.preparation(method);
     if (prepare) {
       context.prepared = await prepare(params as never, context);
@@ -283,7 +342,7 @@ export class Session {
     }
     const { device } = context;
     return this.deps.idempotency.run(device.deviceId, method, params, () => {
-      const result = handler(params as never, context);
+      const result = handler!(params as never, context);
       return result instanceof Promise ? result.then(value => schemas.result.parse(value)) : schemas.result.parse(result);
     });
   }
@@ -329,6 +388,7 @@ export class Session {
       }
       if (event.seq <= lastSent) return;
       lastSent = event.seq;
+      if (event.type === 'localStep.denied' && (event.payload as { deviceId: string }).deviceId !== this.device.deviceId) return;
       void this.write(eventLine(event));
     };
     const stop = this.deps.events.listen((event) => (live ? send(event) : queued.push(event)));

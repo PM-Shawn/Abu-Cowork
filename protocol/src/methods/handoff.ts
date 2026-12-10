@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ack, id, jsonObject, jsonValue, mutation } from './common.ts';
+import { ack, empty, id, jsonObject, jsonValue, mutation, sha256, uint } from './common.ts';
 import { fileChanges } from './files.ts';
 import { permissionMode, taskMethods, taskOrigin } from './tasks.ts';
 
@@ -17,29 +17,43 @@ const handoffPackage = z.strictObject({
   permissionMode,
 });
 const conversationMutation = mutation({ conversationId: id });
+const ready = z.strictObject({ conversationId: id, deviceId: id, requestId: id, package: handoffPackage, changes: fileChanges });
+export const localStepIdentity = { toolUseId: id, argsSha256: sha256 };
+export const localStepFields = {
+  ...localStepIdentity, deviceId: id, tool: id, input: jsonObject, reason: z.string().min(1),
+  approved: z.strictObject(localStepIdentity).optional(),
+};
+export const localStepResult = z.union([
+  z.strictObject({ result: jsonValue }), z.strictObject({ deferred: z.literal(true) }),
+  z.strictObject({ approvalRequired: z.strictObject({ toolName: id, summary: z.string().min(1) }) }),
+]);
 
 export const handoffMethods = {
   'handoff.toCloud': {
-    params: mutation({ conversationId: id, package: handoffPackage, uploadId: id.optional(), origin: taskOrigin }),
+    params: mutation({ conversationId: id, locationRevision: uint.default(0), package: handoffPackage, uploadId: id.optional(), origin: taskOrigin }),
     result: ack,
   },
-  'handoff.toDevice.request': { params: mutation({ conversationId: id, deviceId: id }), result: ack },
-  'handoff.toDevice.complete': { params: conversationMutation, result: ack },
+  'handoff.toDevice.request': { params: mutation({ conversationId: id, deviceId: id, locationRevision: uint.default(0) }), result: ack },
+  'handoff.toDevice.complete': { params: mutation({ conversationId: id, requestId: id }), result: ack },
   'handoff.cancel': { params: conversationMutation, result: ack },
+  'handoff.readCopy': { params: z.strictObject({ conversationId: id }), result: handoffPackage.shape.files },
+  'handoff.pending': { params: empty, result: z.strictObject({ items: z.array(z.strictObject({
+    conversationId: id, requestId: id, ready: ready.nullable(),
+  })) }) },
   'localStep.run': {
     params: mutation({
-      stepId: id, conversationId: id, deviceId: id, tool: id,
-      input: jsonObject, reason: z.string().min(1),
+      stepId: id, conversationId: id, runId: id.optional(), ...localStepFields,
     }),
-    result: z.strictObject({ result: jsonValue }),
+    result: localStepResult,
   },
   'remote.task.create': taskMethods['tasks.create'],
   'remote.task.send': taskMethods['tasks.send'],
   'remote.task.stop': taskMethods['tasks.stop'],
-  'remote.approval.decide': taskMethods['approvals.decide'],
+  'remote.approval.decide': { params: taskMethods['approvals.decide'].params.extend({ conversationId: id }), result: ack },
   'remote.handoff': { params: conversationMutation, result: ack },
 };
 
 export const handoffEvents = {
-  'handoff.ready': z.strictObject({ conversationId: id, package: handoffPackage, changes: fileChanges }),
+  'handoff.ready': ready,
+  'localStep.denied': z.strictObject({ conversationId: id, runId: id, deviceId: id, toolName: id, ...localStepIdentity }),
 };

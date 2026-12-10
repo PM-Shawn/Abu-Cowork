@@ -39,9 +39,42 @@ const ASKED_AGAIN = new Set(['library.files.put', 'uploads.begin', 'uploads.put'
  */
 export class IdempotencyCache {
   private readonly store: Store;
+  private readonly forwarding = new Map<string, { digest: string; reply: Promise<unknown> }>();
 
   constructor(store: Store) {
     this.store = store;
+  }
+
+  async forward(deviceId: string, method: string, params: Record<string, unknown>, send: () => Promise<unknown>): Promise<unknown> {
+    const requestId = String(params.clientRequestId);
+    const key = JSON.stringify([deviceId, requestId]);
+    const digest = digestOf(method, params);
+    const conflict = () => new RpcFailure(RpcErrorCode.requestConflict, 'Request content changed');
+    const inFlight = this.forwarding.get(key);
+    if (inFlight) {
+      if (inFlight.digest !== digest) throw conflict();
+      return inFlight.reply;
+    }
+    const { db } = this.store;
+    pruneRequestResults(this.store);
+    const existing = db.prepare('SELECT digest,result FROM request_results WHERE device_id=? AND request_id=?').get(deviceId, requestId);
+    if (existing) {
+      if (existing.digest !== digest) throw conflict();
+      const outcome: Outcome = JSON.parse(String(existing.result));
+      if ('error' in outcome) throw new RpcFailure(outcome.error.code, outcome.error.message);
+      return outcome.result;
+    }
+    // A daemon restart after delivery cannot safely repeat an operation on another computer.
+    const uncertain = { error: { code: RpcErrorCode.internalError, message: 'The remote computer did not confirm the outcome' } };
+    db.prepare('INSERT INTO request_results VALUES (?,?,?,?,?)').run(deviceId, requestId, digest, JSON.stringify(uncertain), this.store.now());
+    const save = (outcome: Outcome) => db.prepare('UPDATE request_results SET result=? WHERE device_id=? AND request_id=?')
+      .run(JSON.stringify(outcome), deviceId, requestId);
+    const reply = Promise.resolve().then(send).then(result => { save({ result }); return result; }, (error: unknown) => {
+      if (error instanceof RpcFailure) save({ error: { code: error.code, message: error.message } });
+      throw error;
+    });
+    this.forwarding.set(key, { digest, reply });
+    try { return await reply; } finally { this.forwarding.delete(key); }
   }
 
   run(deviceId: string, method: string, params: Record<string, unknown>, work: () => unknown): unknown {

@@ -106,7 +106,7 @@ function chunkSizes(scan: FolderScan): Map<string, number> {
  * failure, a restart or the computer waking up), it asks the server what is still missing and
  * sends only that.
  */
-export async function sendCloudTask(deps: CloudTaskDeps, prepared: UploadRecord, onProgress: (progress: UploadProgress) => void = () => {}): Promise<SendResult> {
+export async function uploadPreparedFolder(deps: CloudTaskDeps, prepared: UploadRecord, onProgress: (progress: UploadProgress) => void) {
   let record = prepared;
   const update = async (patch: UploadPatch) => {
     record = await deps.host<UploadRecord>('upload.update', { serverId: deps.serverId, clientRequestId: record.clientRequestId, patch });
@@ -120,7 +120,7 @@ export async function sendCloudTask(deps: CloudTaskDeps, prepared: UploadRecord,
   const space = checkSpace(scan.totalBytes, begun.freeBytes);
   if (!space.fits) {
     await update({ uploadId: begun.uploadId, state: 'noSpace', space: { neededBytes: space.neededBytes, freeBytes: space.freeBytes } });
-    return { status: 'noSpace', neededBytes: space.neededBytes, freeBytes: space.freeBytes };
+    return { status: 'noSpace' as const, neededBytes: space.neededBytes, freeBytes: space.freeBytes };
   }
   const missing = new Set(begun.missing);
   await update({ uploadId: begun.uploadId, state: 'uploading', confirmed: [...sizes.keys()].filter((digest) => !missing.has(digest)) });
@@ -153,6 +153,13 @@ export async function sendCloudTask(deps: CloudTaskDeps, prepared: UploadRecord,
 
   onProgress({ phase: 'committing', sentBytes: scan.totalBytes, totalBytes: scan.totalBytes });
   await deps.call('uploads.commit', { uploadId: begun.uploadId, clientRequestId: record.commitRequestId });
+  return { status: 'committed' as const, uploadId: begun.uploadId };
+}
+
+export async function sendCloudTask(deps: CloudTaskDeps, record: UploadRecord, onProgress: (progress: UploadProgress) => void = () => {}): Promise<SendResult> {
+  const begun = await uploadPreparedFolder(deps, record, onProgress);
+  if (begun.status === 'noSpace') return begun;
+  const { scan } = record;
   onProgress({ phase: 'creating', sentBytes: scan.totalBytes, totalBytes: scan.totalBytes });
   const created = await deps.call('tasks.create', {
     ...record.task,
@@ -176,7 +183,7 @@ export function unfinishedUploads(deps: CloudTaskDeps): Promise<UploadRecord[]> 
 export async function resumeCloudTasks(deps: CloudTaskDeps, onProgress: (record: UploadRecord, progress: UploadProgress) => void = () => {}) {
   const results: Array<{ record: UploadRecord; result: SendResult }> = [];
   for (const record of await unfinishedUploads(deps)) {
-    if (record.state !== 'uploading') continue;
+    if (record.state !== 'uploading' || record.handoffConversationId) continue;
     results.push({ record, result: await sendCloudTask(deps, record, (progress) => onProgress(record, progress)) });
   }
   return results;

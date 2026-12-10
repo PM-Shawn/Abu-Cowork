@@ -1,17 +1,24 @@
-import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import { existsSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RpcErrorCode } from '@abu/protocol';
+import { getI18n } from '@/i18n';
 import { createConversationGoal } from '@/core/goal/goalService';
 import { kickGoalDriver, resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import type { EnvDriver, EnvHandle } from '../env/driver';
-import { MethodRouter } from '../link/session';
+import { MethodRouter, SessionRegistry } from '../link/session';
+import { createLocalStepExecutor } from '@/core/cloud/localStepExecutor';
+import { listDeviceTools, replaceDeviceTools } from './connectors';
+import { openFileSession } from './testing/fileServer';
+import { registerHandoffMethods } from './handoff';
+import { newRequestId } from '../testing/linkFixture';
+import cloudPackage from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import { RECOVERED_OUTPUT_BYTES } from './commandLog';
 import { REMINDER_DELAY_MS } from './reminders';
 import { registerRunMethods } from './runs';
+import * as workerProcess from './workerProcess';
 import { LocalEnvDriver } from './testing/localEnvDriver';
 import { completeOperation, pendingItems } from './waits';
 import {
@@ -63,6 +70,162 @@ const RM = { id: 'call-rm', name: 'run_command', input: { command: 'rm -f note.t
 const WRITE = (content: string, file = 'note.txt') => ({ id: `call-write-${content}`, name: 'write_file', input: { path: file, content } });
 
 describe('RunService', () => {
+  it('waits for move back before a computer tool can run, even with remote control enabled', async () => {
+    const sessions = new SessionRegistry();
+    const input = { action: 'list_windows' };
+    const fixture = await open({ sessions, answer: script({ INSPECT_WINDOWS: [
+      { calls: [{ id: 'call-computer', name: 'computer', input }] }, 'Done.',
+    ] }) });
+    const router = new MethodRouter();
+    registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+    const office = await openFileSession(fixture.store, { name: 'Office', router, registry: sessions, events: fixture.events });
+    const remoteStep = vi.fn(async () => ({ result: 'Remote windows' }));
+    office.client.onDeviceRequest('localStep.run', remoteStep);
+    const ready = Promise.withResolvers<unknown>();
+    const off = fixture.events.listen(event => { if (event.type === 'handoff.ready') ready.resolve(event.payload); });
+    try {
+      await office.client.sendPresence(true, { description: 'Inspect a window', inputSchema: {
+        type: 'object', properties: { action: { type: 'string' } }, required: ['action'],
+      } });
+      await office.client.call('session.hello', { deviceId: office.device.deviceId, appVersion: '1', platform: 'darwin',
+        protocolVersion: 1, minServerProtocol: 1, capabilities: [] });
+      expect(sessions.remoteSession(office.device.deviceId)).toBeDefined();
+      const conversationId = 'inspect-windows';
+      fixture.createConversation(conversationId);
+      fixture.service.enqueue({ conversationId, source: 'user', message: 'INSPECT_WINDOWS', hidden: false });
+      await until(fixture, stateIs(fixture, conversationId, 'waiting', 'finished', 'failed'));
+      expect(remoteStep).not.toHaveBeenCalled();
+      expect(runStates(fixture.published, conversationId).at(-1)).toMatchObject({ state: 'waiting', waitingFor: 'localStep',
+        pending: { detail: { tool: 'computer', input, deviceId: office.device.deviceId, deviceName: 'Office' } } });
+      const run = runOf(fixture, conversationId);
+      expect(fixture.published).toContainEqual(expect.objectContaining({ type: 'notification', payload: expect.objectContaining({
+        runId: run.id, kind: 'action', text: getI18n().cloudRun.notifyLocalStep.replace('{summary}', 'Run computer on the computer'),
+      }) }));
+      expect(fixture.store.db.prepare('SELECT state FROM external_ops WHERE run_id=?').all(run.id)).toEqual([]);
+      const requestId = newRequestId();
+      await office.client.call('handoff.toDevice.request', { conversationId, deviceId: office.device.deviceId, clientRequestId: requestId });
+      expect(await ready.promise).toMatchObject({ conversationId, requestId, package: { files: {
+        'messages.jsonl': expect.stringContaining(getI18n().cloudRun.stepNotExecuted),
+      } } });
+      await office.client.call('handoff.toDevice.complete', { conversationId, requestId, clientRequestId: newRequestId() });
+      expect(fixture.store.db.prepare('SELECT location, device_id FROM conversations WHERE id=?').get(conversationId))
+        .toEqual({ location: 'device', device_id: office.device.deviceId });
+      expect(pendingItems(fixture.store, run.id)).toEqual([]);
+      expect(remoteStep).not.toHaveBeenCalled();
+    } finally {
+      off();
+      await office.close();
+    }
+  }, 60_000);
+
+  it.each([true, false])('resumes a device approval answered on a second computer (allow=%s)', async allow => {
+    const sessions = new SessionRegistry();
+    const fixture = await open({ sessions, answer: (_call, index) => index ? 'Done.' :
+      { calls: [{ id: 'call-office', name: toolName, input: { note: 'Review' } }] } });
+    const router = new MethodRouter();
+    registerRunMethods(router, () => fixture.service);
+    const office = await openFileSession(fixture.store, { name: 'Office', router, registry: sessions, events: fixture.events });
+    const laptop = await openFileSession(fixture.store, { name: 'Laptop', router, registry: sessions, events: fixture.events });
+    const writes: string[] = [];
+    const closed: string[] = [];
+    const denials: string[] = [];
+    const ended = Promise.withResolvers<string>();
+    replaceDeviceTools(fixture.store, office.device.deviceId, [{ connectorId: 'office', name: 'Office', reason: 'localOnly',
+      tools: [{ name: 'notes__write', description: 'Write a note', inputSchema: { type: 'object', properties: { note: { type: 'string' } } } }] }]);
+    const toolName = listDeviceTools(fixture.store)[0].name;
+    const handler = createLocalStepExecutor({ deviceId: office.device.deviceId, allowed: () => true,
+      execute: async (params, confirm, signal) => {
+        signal.addEventListener('abort', () => closed.push(params.toolUseId));
+        if (!await confirm('Write this note?')) return 'Declined';
+        writes.push(String(params.input.note));
+        return 'Note written';
+      },
+    });
+    office.client.onDeviceRequest('localStep.run', handler.invoke);
+    try {
+      office.client.onDeviceStepDenied(params => { denials.push('Office'); return handler.deny(params); });
+      laptop.client.onDeviceStepDenied(() => { denials.push('Laptop'); });
+      office.client.onDeviceRunFinished(runId => { handler.releaseRun(runId); ended.resolve(runId); });
+      await office.client.subscribe(null, () => {});
+      await laptop.client.subscribe(null, () => {});
+      await office.client.sendPresence(true);
+      await office.client.call('session.hello', { deviceId: office.device.deviceId, appVersion: '1', platform: 'darwin', protocolVersion: 1, minServerProtocol: 1, capabilities: [] });
+      fixture.createConversation('notes');
+      fixture.service.enqueue({ conversationId: 'notes', source: 'user', message: 'Write the note', hidden: false });
+      await until(fixture, stateIs(fixture, 'notes', 'waiting', 'failed'));
+      const [item] = pendingItems(fixture.store, runOf(fixture, 'notes').id);
+      expect(item).toMatchObject({ kind: 'approval', summary: 'Write this note?' });
+      expect(writes).toEqual([]);
+      await laptop.client.call('approvals.decide', { clientRequestId: newRequestId(), approvalId: item.id, revision: item.revision, allow });
+      await until(fixture, stateIs(fixture, 'notes', 'finished', 'failed', 'waiting'));
+      expect(runOf(fixture, 'notes').state).toBe('finished');
+      expect(await ended.promise).toBe(runOf(fixture, 'notes').id);
+      expect(denials).toEqual(allow ? [] : ['Office']);
+      expect(closed).toEqual(['call-office']);
+      expect(writes).toEqual(allow ? ['Review'] : []);
+      expect(toolResults(fixture.model.calls[1])[toolName]).toContain(allow ? 'Office' : 'cancelled');
+    } finally {
+      handler.dispose();
+      await laptop.close();
+      await office.close();
+    }
+  }, 60_000);
+  it('moves a waiting approval once, closes its card and carries the unfinished tool result', async () => {
+    const fixture = await open({ answer: script({ TASK_A: [{ calls: [RM] }] }) });
+    fixture.createConversation('a');
+    const router = new MethodRouter();
+    registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+    const first = await openFileSession(fixture.store, { router, events: fixture.events, name: 'Office' });
+    const second = await openFileSession(fixture.store, { router, events: fixture.events, name: 'Laptop' });
+    const ready = Promise.withResolvers<Record<string, unknown>>();
+    const off = fixture.events.listen(event => { if (event.type === 'handoff.ready') ready.resolve(event.payload as Record<string, unknown>); });
+    try {
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, stateIs(fixture, 'a', 'waiting'));
+      const requestId = newRequestId();
+      await first.client.call('handoff.toDevice.request', { conversationId: 'a', deviceId: first.device.deviceId, clientRequestId: requestId });
+      await expect(second.client.call('handoff.toDevice.request', { conversationId: 'a', deviceId: second.device.deviceId, clientRequestId: newRequestId() }))
+        .rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
+      const payload = await ready.promise;
+      expect(payload).toMatchObject({ requestId, deviceId: first.device.deviceId });
+      expect(JSON.stringify(payload.package)).toContain(getI18n().cloudRun.stepNotExecuted);
+      expect(pendingItems(fixture.store, runOf(fixture, 'a').id)).toEqual([]);
+      await expect(second.client.call('handoff.toDevice.complete', { conversationId: 'a', requestId, clientRequestId: newRequestId() }))
+        .rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
+      await first.client.call('handoff.toDevice.complete', { conversationId: 'a', requestId, clientRequestId: newRequestId() });
+      expect(fixture.store.db.prepare("SELECT location, device_id FROM conversations WHERE id='a'").get()).toMatchObject({ location: 'device', device_id: first.device.deviceId });
+    } finally { off(); await first.close(); await second.close(); }
+  }, 60_000);
+  it('continues a transferred ledger with a hidden message and cancels a move back during a step', async () => {
+    const first = heldAnswer();
+    const fixture = await open({ answer: script({ 'Collect the project notes.': [() => first.promise, 'Done.'] }) });
+    const router = new MethodRouter();
+    registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+    const session = await openFileSession(fixture.store, { router, events: fixture.events });
+    const { conversationId, package: bundle } = cloudPackage.params;
+    const transfer = { ...structuredClone(bundle), formatVersion: 1 as const, goal: null, permissionMode: 'standard' as const };
+    const entry = transfer.files['index.json'].entries['conversation-2'];
+    Object.assign(entry, { model: { providerId: 'test-provider', modelId: 'test-model' } });
+    const args = () => ({ conversationId, clientRequestId: newRequestId() });
+    try {
+      await session.client.call('handoff.toCloud', { ...args(), package: transfer, origin: { deviceId: session.device.deviceId } });
+      await until(fixture, () => fixture.model.calls.length === 1);
+      expect(fixture.model.calls[0].messages.some(message => message.content === 'Collect the project notes.')).toBe(true);
+      await expect(session.client.call('handoff.toCloud', { ...args(), package: transfer, origin: { deviceId: session.device.deviceId } }))
+        .rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
+      await expect(session.client.call('handoff.toDevice.request', { ...args(), deviceId: session.device.deviceId, locationRevision: 0 }))
+        .rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
+      await session.client.call('handoff.toDevice.request', { ...args(), deviceId: session.device.deviceId, locationRevision: 1 });
+      await session.client.call('handoff.cancel', args());
+      first.release({ calls: [{ id: 'list', name: 'list_directory', input: { path: '/workspace' } }] });
+      await until(fixture, stateIs(fixture, conversationId, 'finished', 'stoppedForHandoff', 'failed'));
+      expect(runsOf(fixture.store, conversationId)).toMatchObject([{ state: 'finished', source: 'handoff' }]);
+      expect(fixture.published.some(event => event.type === 'handoff.ready')).toBe(false);
+    } finally {
+      first.release('Done.');
+      await session.close();
+    }
+  }, 60_000);
   describe('queue', () => {
     it('runs one task at a time on 2 cores 4 GB, pushes queue positions as they change, and starts the next run while one waits', async () => {
       const first = heldAnswer();
@@ -88,7 +251,7 @@ describe('RunService', () => {
         { conversationId: 'c', state: 'queued', queuePosition: 1 },
         { conversationId: 'c', state: 'queued', queuePosition: 0 },
         { conversationId: 'c', state: 'running' },
-        { conversationId: 'c', state: 'finished' },
+        { conversationId: 'c', runId: runOf(fixture, 'c').id, state: 'finished' },
       ]);
     }, 60_000);
 
@@ -175,7 +338,7 @@ describe('RunService', () => {
       expect(existsSync(fixture.runState('a'))).toBe(false);
       expect(pendingItems(fixture.store, runOf(fixture, 'a').id)).toEqual([]);
       expect(await fs.readFile(path.join(workspaceOf(fixture, 'a'), 'note.txt'), 'utf8')).toBe('KEPT_MARKER');
-      expect(runStates(fixture.published, 'a').at(-1)).toEqual({ conversationId: 'a', state: 'stopped' });
+      expect(runStates(fixture.published, 'a').at(-1)).toEqual({ conversationId: 'a', runId: runOf(fixture, 'a').id, state: 'stopped' });
     }, 60_000);
 
     it('stops a running run at its next step boundary and keeps the file it already wrote', async () => {
@@ -540,6 +703,7 @@ describe('RunService', () => {
     }, 60_000);
 
     it('waits for the person when the worker dies with an external operation in flight, and goes on with the answer', async () => {
+      using workers = vi.spyOn(workerProcess, 'spawnWorker');
       const pageBody = heldAnswer();
       const fixture = await open({
         answer: script({ TASK_A: [{ calls: [{ id: 'call-fetch', name: 'http_fetch', input: { url: `${PAGE_URL}/orders`, extract: 'raw' } }] }, 'Done.'] }),
@@ -548,7 +712,8 @@ describe('RunService', () => {
       fixture.createConversation('a', 'Orders');
       fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
       await until(fixture, () => fixture.model.pages.length === 1);
-      killWorker();
+      expect(workers).toHaveBeenCalledTimes(1);
+      await workers.mock.results[0].value.kill();
       await until(fixture, stateIs(fixture, 'a', 'waiting', 'failed'));
       const run = runOf(fixture, 'a');
       expect(run).toMatchObject({ state: 'waiting', waiting_for: 'outcome', error: null });
@@ -564,12 +729,14 @@ describe('RunService', () => {
     }, 60_000);
 
     it('ends a run whose worker dies with no external operation in flight as failed with the exit code', async () => {
+      using workers = vi.spyOn(workerProcess, 'spawnWorker');
       const held = heldAnswer();
       const fixture = await open({ answer: script({ TASK_A: [() => held.promise] }) });
       fixture.createConversation('a');
       fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
       await until(fixture, () => fixture.model.calls.length === 1);
-      killWorker();
+      expect(workers).toHaveBeenCalledTimes(1);
+      await workers.mock.results[0].value.kill();
       await until(fixture, stateIs(fixture, 'a', 'failed', 'waiting'));
       expect(runOf(fixture, 'a').error).toMatch(/^The worker exited with code -1/);
       held.release('Too late.');
@@ -670,10 +837,3 @@ describe('RunService', () => {
 });
 
 const STOP_REQUEST = '00000000-0000-4000-8000-000000000001';
-
-/** Kills the one worker process of the test, as the kernel would. */
-function killWorker(): void {
-  const pids = execFileSync('pgrep', ['-f', workerPath], { encoding: 'utf8' }).trim().split('\n').map(Number);
-  expect(pids).toHaveLength(1);
-  process.kill(pids[0], 'SIGKILL');
-}

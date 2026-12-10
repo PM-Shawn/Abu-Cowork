@@ -11,6 +11,10 @@ const conversationItem = z.strictObject({
   title: z.string(),
   location: z.enum(['cloud', 'device']),
   deviceId: id.optional(),
+  deviceName: id.optional(),
+  remoteControl: z.enum(['allowed', 'disabled', 'offline']).optional(),
+  receivedLines: uint.optional(),
+  locationRevision: uint.optional(),
   status: runState,
   updatedAt: timestamp,
   // A queued or waiting cloud task: its place in the queue, or what it waits for, as `run.state`
@@ -109,6 +113,7 @@ export const notifyKind = z.enum(['done', 'action', 'failed', 'scheduleDone', 'r
 export const taskEvents = {
   'run.state': z.strictObject({
     conversationId: id,
+    runId: id.optional(),
     state: runState,
     queuePosition: uint.optional(),
     waitingFor: waitingFor.optional(),

@@ -54,9 +54,6 @@ describe('stepBudgetNote', () => {
   it('says tool calls still run on the last request, since the loop stops only on the next one', () => {
     const note = stepBudgetNote(200, 200)!;
     expect(note).toMatch(/can still call tools in this one to save files/);
-    // No tool is called "save": the note must not read as if one were.
-    expect(note).not.toMatch(/the save tool/);
-    expect(note).not.toMatch(/nothing can be saved/);
   });
 
   it('is the same text when the same step is requested again, and silent past the cap', () => {

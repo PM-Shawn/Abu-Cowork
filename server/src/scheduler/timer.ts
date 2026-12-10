@@ -20,6 +20,12 @@ const modelSelection = z.object({ providerId: z.string().min(1), modelId: z.stri
 const permissionMode = z.enum(['standard', 'smart', 'autonomous']);
 
 type RunFailureReason = z.output<typeof runFailureReason>;
+type RunStart = { settings: Record<string, unknown>; model: z.output<typeof modelSelection> };
+
+/** No desktop has synced its settings to this server yet. */
+const SETTINGS_NOT_SYNCED: RunFailureReason = 'settingsNotSynced';
+/** The synced settings name no model to run with. */
+const NO_MODEL_CONFIGURED: RunFailureReason = 'noModelConfigured';
 
 /**
  * The most characters of event data a run's prompt takes for `$EVENT_DATA`, as written there
@@ -122,12 +128,29 @@ export class AutomationService {
       const first = Number(row.next_run_at);
       const caught = startup && applyCatchup([task], now)[0].catchupPending === true;
       const scheduledFor = caught ? latestDue(task, first, now) : first;
+      const start = this.runStart();
+      if (typeof start === 'string') {
+        // The occurrence is recorded as failed, which also moves the schedule to its next time.
+        this.schedules.appendRun({
+          id: randomUUID(), scheduledTaskId: task.id, conversationId: '', startedAt: now, completedAt: now, status: 'error', error: start, catchup: caught,
+        }, scheduledFor);
+        this.events().publishEvent('automation.failed', null, { kind: 'schedule', automationId: task.id, name: task.name, reason: start });
+        continue;
+      }
       const conversationId = randomUUID();
-      this.enqueue({
+      this.enqueue(start, {
         conversationId, name: task.name, source: 'schedule', prompt: task.skillName ? '/' + task.skillName + ' ' + task.prompt : task.prompt,
         cloudFolderId: task.cloudFolderId, mode: task.permissionMode, ceiling: this.runs.scheduledPermissionCeiling(), catchup: caught,
       }, runId => this.schedules.appendRun({ id: runId, scheduledTaskId: task.id, conversationId, startedAt: now, status: 'running', catchup: caught }, scheduledFor));
     }
+  }
+
+  /** The synced settings and model a run starts with, or why no run can start. */
+  private runStart(): RunStart | RunFailureReason {
+    const settings = this.runs.automationSettings();
+    if (!settings) return SETTINGS_NOT_SYNCED;
+    const model = modelSelection.safeParse(settings.activeModel);
+    return model.success ? { settings, model: model.data } : NO_MODEL_CONFIGURED;
   }
 
   dispatch(id: string, data: unknown) {
@@ -172,10 +195,12 @@ export class AutomationService {
       this.waiting.set(id, timers);
       return;
     }
+    const start = this.runStart();
+    if (typeof start === 'string') return this.refuseTrigger(trigger, start, text.compact);
     const conversationId = randomUUID();
     const action = trigger.action;
     const message = action.prompt.replaceAll('$EVENT_DATA', () => text.indented);
-    this.enqueue({
+    this.enqueue(start, {
       conversationId, name: trigger.name, source: 'trigger', prompt: action.skillName ? '/' + action.skillName + ' ' + message : message,
       cloudFolderId: action.cloudFolderId ?? (trigger.source.type === 'file' ? trigger.source.cloudFolderId : undefined),
       ceiling: buildTriggerRunPermissionCeiling(action),
@@ -192,12 +217,10 @@ export class AutomationService {
     this.events().publishEvent('automation.failed', null, { kind: 'trigger', automationId: trigger.id, name: trigger.name, reason });
   }
 
-  private enqueue(input: {
+  private enqueue({ settings, model }: RunStart, input: {
     conversationId: string; name: string; source: 'schedule' | 'trigger'; prompt: string; cloudFolderId?: string;
     mode?: string; ceiling: RunPermissionCeiling; catchup?: boolean;
   }, record: (id: string) => void) {
-    const settings = this.runs.automationSettings();
-    const model = modelSelection.parse(settings.activeModel);
     const mode = permissionMode.parse(input.mode ?? settings.permissionMode);
     const now = this.store.now();
     this.runs.enqueue({

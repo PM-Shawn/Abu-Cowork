@@ -4705,6 +4705,8 @@ export interface TranslationDict {
     removeOthersConfirmTitle: string;
     removeOthersConfirmMessage: string;
     devicesUnavailable: string;
+    runFailedSettingsNotSynced: string;
+    runFailedNoModelConfigured: string;
     runFailedEventTooLarge: string;
     runFailedEventQueueFull: string;
     runFailedWatchPermissionDenied: string;

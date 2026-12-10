@@ -55,7 +55,8 @@ export interface RunServiceOptions {
   totalMemoryBytes: number;
   workerPath: string;
   resourceDir: string;
-  settings: () => WorkerSettings;
+  /** What the paired desktops synced; `undefined` until one has. */
+  settings: () => WorkerSettings | undefined;
   /**
    * Tools that only run on a computer (tech plan §16): connectors the desktop keeps to
    * itself, brought to the server as definitions by `migration.apply` (W9 `listDeviceTools`).
@@ -167,7 +168,9 @@ export class RunService {
 
   /** Texts in the language of the synced settings. */
   private texts() {
-    setLanguage(this.options.settings().settings.language as LanguageSetting);
+    const settings = this.options.settings();
+    if (!settings) throw new Error('No desktop has synced its settings to this server');
+    setLanguage(settings.settings.language as LanguageSetting);
     return getI18n().cloudRun;
   }
 
@@ -280,8 +283,9 @@ export class RunService {
     return runId;
   }
 
-  automationSettings() {
-    return this.options.settings().settings;
+  /** The settings automations start runs with; `undefined` until a desktop synced them. */
+  automationSettings(): Record<string, unknown> | undefined {
+    return this.options.settings()?.settings;
   }
 
   scheduledPermissionCeiling() {
@@ -457,6 +461,7 @@ export class RunService {
     attempt.worker = worker;
     void worker.exited.then((code) => this.track(this.finishAttempt(attempt, code)));
     const settings = this.options.settings();
+    if (!settings) throw new Error('No desktop has synced its settings to this server yet');
     await worker.request('worker.settings', { revision: settings.revision, settings: settings.settings });
     await worker.request('worker.start', {
       runId, conversationId,

@@ -9,7 +9,7 @@ import { EgressProxy } from '../../env/egressProxy';
 import { createEventLog, type EventLog, type EventRecord } from '../../link/events';
 import { openStore, type Store } from '../../store/store';
 import { startFakeModel, type FakeModel, type ModelAnswer, type ModelCall } from '../../worker/testing/fakeModelServer';
-import { RunService } from '../runs';
+import { RunService, type WorkerSettings } from '../runs';
 import { LocalEnvDriver } from './localEnvDriver';
 
 // One server for daemon tests: a SQLite store and data directory, the real RunService
@@ -34,6 +34,8 @@ export interface RunFixtureOptions {
   environmentMemory?: number;
   /** A real task environment driver in place of the local one (the Linux acceptance). */
   driver?: { envDriver: EnvDriver; imageVersion: string };
+  /** What the desktops synced, from the fixed test settings; `undefined` when no desktop synced yet. */
+  settings?: (synced: WorkerSettings) => WorkerSettings | undefined;
 }
 
 /** The driver, with `onExec` run after each command starts. */
@@ -115,7 +117,7 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
     store, events: () => events, envDriver, imageVersion: options.driver?.imageVersion ?? 'test-image',
     cpus: options.cpus ?? 2, totalMemoryBytes: options.totalMemoryBytes ?? 4 * GIB,
     workerPath: options.workerPath, resourceDir,
-    settings: () => ({ revision: 1, settings }),
+    settings: () => (options.settings ?? (synced => synced))({ revision: 1, settings }),
     deviceTools: () => [],
     egress: (envId) => new EgressProxy(envId, {
       subnets: [],

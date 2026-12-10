@@ -6,6 +6,8 @@ import type { TranslationDict } from '@/i18n/types';
 export type RunFailureReason = z.output<typeof runFailureReason>;
 
 const texts: Record<RunFailureReason, (t: TranslationDict['cloud']) => string> = {
+  settingsNotSynced: t => t.runFailedSettingsNotSynced,
+  noModelConfigured: t => t.runFailedNoModelConfigured,
   eventTooLarge: t => t.runFailedEventTooLarge,
   eventQueueFull: t => t.runFailedEventQueueFull,
   watchPermissionDenied: t => t.runFailedWatchPermissionDenied,

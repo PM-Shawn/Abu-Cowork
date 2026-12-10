@@ -161,6 +161,37 @@ it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
     expect(service.schedules.require(task.id).runs[0]?.status).toBe('running');
   }, 60_000);
 
+it('records due occurrences as failed without a conversation while no desktop synced its settings or no model is chosen, and goes on', async () => {
+  let state: 'notSynced' | 'noModel' | 'ready' = 'notSynced';
+  fixture = await startRunFixture({
+    workerPath, scratch, answer: () => 'Ready',
+    settings: synced => state === 'notSynced' ? undefined : state === 'ready' ? synced
+      : { ...synced, settings: { ...synced.settings, activeModel: { providerId: 'test-provider', modelId: '' } } },
+  });
+  connect();
+  service.schedules.upsert(task);
+  service.triggers.upsert({ ...trigger, debounce: { enabled: false, windowSeconds: 0 } });
+  service.start();
+  await vi.advanceTimersByTimeAsync(30_000);
+  service.dispatch(trigger.id, { message: 'Alarm' });
+  state = 'noModel';
+  service.dispatch(trigger.id, { message: 'Alarm' });
+  const refused = (reason: string) => expect.objectContaining({ status: 'error', error: reason, conversationId: '' });
+  expect(service.schedules.require(task.id).runs).toEqual([refused('settingsNotSynced')]);
+  expect(service.schedules.require(task.id).nextRunAt).toBe(Date.parse('2026-03-06T01:00:00Z'));
+  expect(service.triggers.require(trigger.id).runs).toEqual([refused('noModelConfigured'), refused('settingsNotSynced')]);
+  expect(failures()).toEqual([
+    { kind: 'schedule', automationId: task.id, name: task.name, reason: 'settingsNotSynced' },
+    { kind: 'trigger', automationId: trigger.id, name: trigger.name, reason: 'settingsNotSynced' },
+    { kind: 'trigger', automationId: trigger.id, name: trigger.name, reason: 'noModelConfigured' },
+  ]);
+  expect(fixture.store.db.prepare('SELECT count(*) AS count FROM conversations').get()?.count).toBe(0);
+
+  state = 'ready';
+  service.dispatch(trigger.id, { message: 'Alarm' });
+  await until(fixture, () => service.triggers.require(trigger.id).runs[0].status === 'completed');
+}, 60_000);
+
 it('runs on Shanghai time and coalesces three missed days into one labelled catch-up conversation', async () => {
   fixture = await startRunFixture({ workerPath, scratch, answer: () => 'Ready' });
   connect();

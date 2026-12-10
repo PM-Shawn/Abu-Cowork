@@ -55,7 +55,7 @@ export interface RunsConfig {
   imageVersion: string;
   workerPath: string;
   resourceDir: string;
-  settings: () => WorkerSettings;
+  settings: () => WorkerSettings | undefined;
   deviceTools: () => DeviceToolDefinition[];
 }
 
@@ -284,10 +284,8 @@ export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: stri
       imageVersion: required('ABU_ENV_IMAGE_VERSION'),
       workerPath,
       resourceDir: required('ABU_RESOURCE_DIR'),
-      settings: () => {
-        // The model and tool settings a worker runs with come from the desktop's library sync (W9).
-        throw new Error('No desktop has synced its settings to this server yet');
-      },
+      // The model and tool settings a worker runs with come from the desktop's library sync (W9).
+      settings: () => undefined,
       // The computer-only tool definitions arrive with the desktop's migration (W9 `listDeviceTools`).
       deviceTools: () => [],
     },

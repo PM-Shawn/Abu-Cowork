@@ -1,0 +1,22 @@
+name: Abu gate
+on:
+  push:
+    paths: ['relay/**']
+  pull_request:
+    paths: ['relay/**']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: relay/abu-gate
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.97.1 --component clippy
+      - run: rustup default 1.97.1
+      - run: cargo test --locked -- --include-ignored
+      - run: cargo clippy --locked --all-targets -- -D warnings

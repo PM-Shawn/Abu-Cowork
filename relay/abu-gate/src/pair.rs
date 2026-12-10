@@ -6,7 +6,7 @@ use iroh::EndpointId;
 use rand::Rng;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::net::IpAddr;
@@ -23,6 +23,7 @@ const DAY: i64 = 86400;
 const MAX_FRAME: usize = 16 * 1024;
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECTION_LIMIT: usize = 1024;
+const FAILURE_RETENTION: i64 = 7200;
 static PAIR_BASE64: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\A(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?\z").unwrap()
 });
@@ -118,7 +119,8 @@ async fn forward<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 ) -> Result<bool> {
     let mut sent_sealed = false;
     while let Some(bytes) = read_frame(input).await? {
-        let exchange: Exchange = serde_json::from_slice(&bytes)?;
+        let exchange: Exchange = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalidPairExchange"))?;
         exchange.validate()?;
         write_frame(output, &bytes).await?;
         sent_sealed |= matches!(exchange, Exchange::Sealed { .. });
@@ -133,6 +135,7 @@ type Stream = Box<dyn PairStream>;
 type ServerSlot = oneshot::Sender<oneshot::Sender<(Stream, Registration)>>;
 
 struct Waiting {
+    owner: EndpointId,
     registered_at: i64,
     slot: Option<ServerSlot>,
     active: Option<watch::Sender<bool>>,
@@ -180,11 +183,22 @@ impl History {
 struct SourceLimit {
     attempts: VecDeque<i64>,
     failures: u8,
+    failure_expires_at: i64,
     blocked_until: i64,
+    active: usize,
+    expires_at: i64,
 }
 
 impl SourceLimit {
+    fn expire_failures(&mut self, now: i64) {
+        if now >= self.failure_expires_at {
+            self.failures = 0;
+            self.failure_expires_at = 0;
+        }
+    }
+
     fn admit(&mut self, now: i64) -> bool {
+        self.expire_failures(now);
         if now < self.blocked_until {
             return false;
         }
@@ -199,7 +213,9 @@ impl SourceLimit {
     }
 
     fn failed(&mut self, now: i64) {
+        self.expire_failures(now);
         self.failures = self.failures.saturating_add(1);
+        self.failure_expires_at = now.saturating_add(FAILURE_RETENTION);
         if self.failures >= 5 {
             let delay = (60_i64 << (self.failures - 5).min(6)).min(3600);
             self.blocked_until = now + delay;
@@ -207,21 +223,53 @@ impl SourceLimit {
     }
 }
 
-#[derive(Default)]
 struct Limits {
     sources: HashMap<IpAddr, SourceLimit>,
-    next_cleanup: i64,
+    capacity: usize,
+    expires: BTreeSet<(i64, IpAddr)>,
 }
 
 impl Limits {
-    fn admit(&mut self, source: IpAddr, now: i64) -> bool {
-        if now >= self.next_cleanup {
-            self.sources.retain(|_, value| {
-                value.attempts.back().is_some_and(|last| *last + 7200 > now)
-            });
-            self.next_cleanup = now + 60;
+    fn new(capacity: usize) -> Self {
+        Self { capacity, sources: HashMap::new(), expires: BTreeSet::new() }
+    }
+
+    fn admit(&mut self, source: IpAddr, now: i64) -> Result<bool> {
+        while let Some(&(expiry, ip)) = self.expires.first() {
+            if expiry > now { break; }
+            self.expires.pop_first();
+            self.sources.remove(&ip);
         }
-        self.sources.entry(source).or_default().admit(now)
+        ensure!(self.sources.contains_key(&source) || self.sources.len() < self.capacity, "pairSourceTableFull");
+        let limit = self.sources.entry(source).or_default();
+        if !limit.admit(now) { return Ok(false); }
+        self.expires.remove(&(limit.expires_at, source));
+        limit.active += 1;
+        Ok(true)
+    }
+
+    fn finish(&mut self, source: IpAddr, now: i64, failed: bool) {
+        let limit = self.sources.get_mut(&source).expect("admitted source");
+        if failed { limit.failed(now); }
+        limit.active -= 1;
+        if limit.active == 0 {
+            let last_attempt = limit.attempts.back().expect("admitted attempt");
+            limit.expires_at = last_attempt.saturating_add(60)
+                .max(limit.failure_expires_at).max(limit.blocked_until);
+            self.expires.insert((limit.expires_at, source));
+        }
+    }
+}
+
+struct Attempt<'a> {
+    service: &'a PairService,
+    source: IpAddr,
+    failed: bool,
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        self.service.0.limits.lock().unwrap().finish(self.source, (self.service.0.clock)(), self.failed);
     }
 }
 
@@ -243,13 +291,18 @@ struct Inner {
 pub struct PairService(Arc<Inner>);
 
 impl PairService {
-    pub fn open(group: Group, dir: &Path, registry: Arc<Registry>) -> Result<Self> {
-        Self::with_clock(group, dir, registry, Arc::new(|| {
+    pub fn open(group: Group, dir: &Path, registry: Arc<Registry>, source_limit: usize) -> Result<Self> {
+        Self::with_capacity(group, dir, registry, Arc::new(|| {
             SystemTime::now().duration_since(UNIX_EPOCH).expect("invalid system clock").as_secs() as i64
-        }))
+        }), source_limit)
     }
 
+    #[cfg(test)]
     fn with_clock(group: Group, dir: &Path, registry: Arc<Registry>, clock: Clock) -> Result<Self> {
+        Self::with_capacity(group, dir, registry, clock, 65536)
+    }
+
+    fn with_capacity(group: Group, dir: &Path, registry: Arc<Registry>, clock: Clock, capacity: usize) -> Result<Self> {
         let history = dir.join("pair-channels");
         fs::create_dir_all(&history)?;
         let lock = File::options().create(true).truncate(false).read(true).write(true)
@@ -257,7 +310,7 @@ impl PairService {
         lock.try_lock_exclusive().context("pair history already in use")?;
         Ok(Self(Arc::new(Inner {
             group, clock, registry, history, _lock: lock,
-            waiting: Mutex::default(), limits: Mutex::default(),
+            waiting: Mutex::default(), limits: Mutex::new(Limits::new(capacity)),
             openings: Semaphore::new(CONNECTION_LIMIT),
             registrations: Semaphore::new(CONNECTION_LIMIT),
             revocations: Semaphore::new(CONNECTION_LIMIT),
@@ -272,6 +325,9 @@ impl PairService {
     fn allocate_from(&self, start: u32, now: i64, owner: EndpointId, slot: ServerSlot) -> Result<String> {
         let mut waiting = self.0.waiting.lock().unwrap();
         let count = self.0.group.count();
+        let pending = waiting.values().filter(|w| w.owner == owner && w.registered_at + TTL > now
+            && w.slot.as_ref().is_some_and(|slot| !slot.is_closed()));
+        ensure!(pending.count() < 4, "signerChannelCapacityReached");
         for offset in 0..count {
             let channel = self.0.group.channel((start + offset) % count);
             let path = self.path(&channel);
@@ -280,7 +336,7 @@ impl PairService {
             }
             fs::create_dir_all(path.parent().unwrap())?;
             History { owner: Some(owner), registered_at: now, used_at: None }.write(&path)?;
-            waiting.insert(channel.clone(), Waiting { registered_at: now, slot: Some(slot), active: None });
+            waiting.insert(channel.clone(), Waiting { owner, registered_at: now, slot: Some(slot), active: None });
             return Ok(channel);
         }
         bail!("no pairing channels available");
@@ -346,7 +402,7 @@ impl PairService {
         let Some(bytes) = timeout(FIRST_FRAME_TIMEOUT, read_frame(&mut stream)).await?? else {
             return Ok(());
         };
-        match serde_json::from_slice(&bytes)? {
+        match serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalidPairOpening"))? {
             Opening::Join { channel } => {
                 let mut stream: Stream = Box::new(stream);
                 let Ok(_join) = self.0.joins.try_acquire() else {
@@ -416,20 +472,15 @@ impl PairService {
 
     async fn join(&self, mut stream: Stream, source: IpAddr, channel: String) -> Result<()> {
         let now = (self.0.clock)();
-        if !self.0.limits.lock().unwrap().admit(source, now) {
+        let admitted = self.0.limits.lock().unwrap().admit(source, now);
+        if !matches!(admitted, Ok(true)) {
             write_status(&mut stream, "unavailable").await?;
             stream.shutdown().await?;
-            return Ok(());
+            return admitted.map(|_| ());
         }
+        let mut attempt = Attempt { service: self, source, failed: true };
         let result = self.join_admitted(stream, channel).await;
-        let mut limits = self.0.limits.lock().unwrap();
-        if let Some(limit) = limits.sources.get_mut(&source) {
-            if matches!(result, Ok(true)) {
-                limit.failures = 0;
-            } else {
-                limit.failed((self.0.clock)());
-            }
-        }
+        attempt.failed = !matches!(result, Ok(true));
         result.map(|_| ())
     }
 
@@ -608,24 +659,175 @@ mod tests {
         }
     }
 
-    async fn send(stream: &mut DuplexStream, message: &Value) {
+    async fn send(stream: &mut (impl AsyncWrite + Unpin), message: &Value) {
         let bytes = serde_json::to_vec(message).unwrap();
         stream.write_u32(bytes.len() as u32).await.unwrap();
         stream.write_all(&bytes).await.unwrap();
     }
 
-    async fn bytes(stream: &mut DuplexStream) -> Vec<u8> {
+    async fn bytes(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
         let mut bytes = vec![0; stream.read_u32().await.unwrap() as usize];
         stream.read_exact(&mut bytes).await.unwrap();
         bytes
     }
 
-    async fn receive(stream: &mut DuplexStream) -> Value {
+    async fn receive(stream: &mut (impl AsyncRead + Unpin)) -> Value {
         serde_json::from_slice(&bytes(stream).await).unwrap()
     }
 
     async fn eof(stream: &mut DuplexStream) {
         assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn malformed_opening_and_exchange_log_only_fixed_codes() {
+        let f = Fixture::new(Group::Global);
+        let (mut stream, task) = f.open(1);
+        send(&mut stream, &json!({"t":"OPENING_MARKER"})).await;
+        let error = task.await.unwrap().unwrap_err();
+        let mut log = Vec::new();
+        crate::log_connection_error(&mut log, &error).unwrap();
+        let (channel, _server, _) = f.register(1).await;
+        let (mut desktop, task) = f.open(2);
+        send(&mut desktop, &json!({"t":"join","channel":channel})).await;
+        assert_eq!(receive(&mut desktop).await["state"], "waiting");
+        send(&mut desktop, &json!({"t":"confirm","EXCHANGE_MARKER":"AA=="})).await;
+        let error = task.await.unwrap().unwrap_err();
+        crate::log_connection_error(&mut log, &error).unwrap();
+        let log = String::from_utf8(log).unwrap();
+        assert!(!log.contains("OPENING_MARKER"));
+        assert!(!log.contains("EXCHANGE_MARKER"));
+        assert_eq!(log, "Connection ended: invalidPairOpening\nConnection ended: invalidPairExchange\n");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn signer_can_have_four_waiting_channels() {
+        let f = Fixture::new(Group::Global);
+        let mut waiting = Vec::new();
+        for nonce in 1..=4 {
+            waiting.push(f.register(nonce).await);
+        }
+        let (mut stream, task) = f.open(2);
+        send(&mut stream, &f.request(5)).await;
+        let mut byte = [0];
+        assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+        assert_eq!(task.await.unwrap().unwrap_err().to_string(), "signerChannelCapacityReached");
+        let (_, server, task) = waiting.pop().unwrap();
+        drop(server);
+        task.await.unwrap().unwrap();
+        f.register(6).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sealed_frames_preserve_previous_failures() {
+        let f = Fixture::new(Group::Global);
+        let (mut missing, task) = f.open(2);
+        send(&mut missing, &json!({"t":"join","channel":"0000"})).await;
+        assert_eq!(receive(&mut missing).await["state"], "unavailable");
+        task.await.unwrap().unwrap();
+        let (channel, mut server, _) = f.register(1).await;
+        let (mut desktop, task) = f.open(2);
+        send(&mut desktop, &json!({"t":"join","channel":channel})).await;
+        assert_eq!(receive(&mut desktop).await["state"], "waiting");
+        let frame = json!({"t":"sealed","nonce":"AA==","ciphertext":"AQ=="});
+        for stream in [&mut desktop, &mut server] {
+            send(stream, &frame).await;
+            stream.shutdown().await.unwrap();
+        }
+        task.await.unwrap().unwrap();
+        let source = IpAddr::from([192, 0, 2, 2]);
+        assert_eq!(f.gate.0.limits.lock().unwrap().sources[&source].failures, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn source_table_retains_restricted_records_until_expiry() {
+        let f = Fixture::new(Group::Global);
+        f.gate.0.limits.lock().unwrap().capacity = 1;
+        for _ in 0..5 {
+            eof(&mut f.join("0000", 1, "unavailable").await).await;
+        }
+        let (mut client, task) = f.open(2);
+        send(&mut client, &json!({"t":"join","channel":"0000"})).await;
+        assert_eq!(receive(&mut client).await["state"], "unavailable");
+        assert_eq!(task.await.unwrap().unwrap_err().to_string(), "pairSourceTableFull");
+        assert!(f.gate.0.limits.lock().unwrap().sources.contains_key(&[192,0,2,1].into()));
+        tokio::time::advance(Duration::from_secs(7200)).await;
+        let (channel, _server, _) = f.register(1).await;
+        f.join(&channel, 2, "waiting").await;
+        assert_eq!(f.gate.0.limits.lock().unwrap().sources.len(), 1);
+    }
+
+    #[test]
+    fn source_table_reclaims_earliest_expiry_and_keeps_active_joins() {
+        let mut limits = Limits::new(3);
+        let [running, restricted, recent, newcomer] = [1, 2, 3, 4].map(|ip| [192, 0, 2, ip].into());
+        assert!(limits.admit(running, NOW).unwrap());
+        assert!(limits.admit(restricted, NOW).unwrap());
+        limits.finish(restricted, NOW, true);
+        assert!(limits.admit(recent, NOW + 10).unwrap());
+        limits.finish(recent, NOW + 10, false);
+        assert!(limits.admit(newcomer, NOW + 69).is_err());
+        assert!(limits.admit(newcomer, NOW + 70).unwrap());
+        assert!(!limits.sources.contains_key(&recent));
+        assert_eq!(limits.sources[&restricted].failures, 1);
+        assert_eq!(limits.sources[&running].active, 1);
+        assert!(limits.admit(restricted, NOW + 7200).unwrap());
+        assert_eq!(limits.sources[&restricted].failures, 0);
+    }
+
+    #[test]
+    fn neutral_exchanges_do_not_extend_failure_cooldown() {
+        let source = [192, 0, 2, 1].into();
+        let mut limits = Limits::new(1);
+        assert!(limits.admit(source, NOW).unwrap());
+        limits.finish(source, NOW, true);
+        assert!(limits.admit(source, NOW + 7199).unwrap());
+        limits.finish(source, NOW + 7199, false);
+        assert_eq!(limits.sources[&source].failures, 1);
+        assert!(limits.admit(source, NOW + 7200).unwrap());
+        assert_eq!(limits.sources[&source].failures, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_source_completes_client_hello_registration_and_join() {
+        let f = Fixture::new(Group::Global);
+        let admission = crate::admission::Admission::new(4, 2);
+        let limits = Arc::new(crate::PublicLimits::new(4));
+        let busy = IpAddr::from([192, 0, 2, 1]);
+        let other = IpAddr::from([192, 0, 2, 2]);
+        let _first = admission.accept(duplex(16).0, busy).unwrap();
+        let _second = admission.accept(duplex(16).0, busy).unwrap();
+        assert!(admission.accept(duplex(16).0, busy).is_err());
+
+        let (acceptor, connector) = crate::forward::tests::tls();
+        let connect = async || {
+            let (client, socket) = duplex(65536);
+            let socket = admission.accept(socket, other).unwrap();
+            let gate = f.gate.clone();
+            let limits = limits.clone();
+            let acceptor = acceptor.clone();
+            let task = tokio::spawn(async move {
+                let (label, stream, permit) = limits.classify(socket, "forward.test").await?;
+                assert_eq!(label, "pair");
+                let stream = acceptor.accept(stream).await?;
+                drop(permit);
+                gate.serve(stream, other).await
+            });
+            let stream = connector.connect("pair.forward.test".try_into().unwrap(), client).await.unwrap();
+            (stream, task)
+        };
+        let (mut server, registration) = connect().await;
+        send(&mut server, &f.request(1)).await;
+        let registered = receive(&mut server).await;
+        assert_eq!(registered["t"], "registered");
+        let (mut client, _joining) = connect().await;
+        send(&mut client, &json!({"t":"join","channel":registered["channel"]})).await;
+        assert_eq!(receive(&mut client).await["state"], "waiting");
+        registration.await.unwrap().unwrap();
+        assert!(admission.accept((), other).is_err());
+        let frame = json!({"t":"confirm","confirmation":"AQ=="});
+        send(&mut server, &frame).await;
+        assert_eq!(receive(&mut client).await, frame);
     }
 
     #[tokio::test(start_paused = true)]

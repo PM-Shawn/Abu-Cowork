@@ -7,7 +7,7 @@ use hyper::{Method, Request, Response, body::Incoming, server::conn::http1, serv
 use hyper_util::rt::{TokioIo, TokioTimer};
 use iroh::EndpointId;
 use serde_json::{Value, json};
-use tokio::{io::{AsyncRead, AsyncWrite, AsyncWriteExt}, process::Command, time::timeout};
+use tokio::{io::{AsyncRead, AsyncWrite, AsyncWriteExt}, process::Command, sync::{mpsc, oneshot}, time::timeout};
 
 use crate::registry::{ActionKind, Applied, Registry, SignedRequest};
 
@@ -30,7 +30,7 @@ fn update_script(server: &str, zone: &str, name: &str, value: &str, remove: bool
 impl DnsUpdate {
     async fn submit(&self, name: &str, value: &str, remove: bool) -> Result<()> {
         let mut child = Command::new("nsupdate")
-            .args(["-v", "-k"])
+            .args(["-v", "-t", "15", "-k"])
             .arg(&self.key_file)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -77,7 +77,7 @@ async fn acl<B>(req: Request<B>, registry: Arc<Registry>) -> Reply {
     }
 }
 
-async fn manage(req: Request<Incoming>, registry: Arc<Registry>, dns: &DnsUpdate) -> Reply {
+async fn manage(req: Request<Incoming>, registry: Arc<Registry>, dns: Arc<DnsUpdate>) -> Reply {
     let kind = match (req.method(), req.uri().path()) {
         (&Method::POST, "/v1/servers") => ActionKind::RegisterServer,
         (&Method::POST, "/v1/devices/add") => ActionKind::AddDevice,
@@ -93,42 +93,79 @@ async fn manage(req: Request<Incoming>, registry: Arc<Registry>, dns: &DnsUpdate
     let Ok(request) = serde_json::from_slice::<SignedRequest>(&bytes.to_bytes()) else {
         return reply(400, json!({"error":"invalid signed request"}));
     };
-    let applied = tokio::task::spawn_blocking(move || registry.apply(&request, kind))
+    execute(registry, request, kind, async |name, value, remove| {
+        dns.submit(&name, &value, remove).await
+    }).await
+}
+
+pub(crate) async fn execute(
+    registry: Arc<Registry>, request: SignedRequest, kind: ActionKind,
+    update: impl AsyncFnOnce(String, String, bool) -> Result<()>,
+) -> Reply {
+    let verifier = registry.clone();
+    let verified = tokio::task::spawn_blocking(move || verifier.verify(&request, kind))
+        .await.expect("verification worker panicked");
+    let verified = match verified {
+        Ok(verified) => verified,
+        Err(error) => return reply(error.status(), json!({"error":error.to_string()})),
+    };
+    let operations = verified.host().map(|host| registry.host_operations(host));
+    let _host = match &operations {
+        Some(host) => Some(host.enter(kind).await),
+        None => None,
+    };
+    let applied = tokio::task::spawn_blocking(move || registry.apply_verified(verified))
         .await.expect("registry worker panicked");
     match applied {
         Ok(Applied::Ok) => reply(200, json!({})),
         Ok(Applied::Channel { .. } | Applied::Revoke { .. }) => {
             unreachable!("pair operations use the pairing listener")
         }
-        Ok(Applied::Domain { gate_endpoint_id }) => reply(200, json!({"gateEndpointId":gate_endpoint_id})),
+        Ok(Applied::Domain { gate_endpoint_id, previous }) => {
+            if let Some(previous) = previous { previous.closed().await; }
+            reply(200, json!({"gateEndpointId":gate_endpoint_id}))
+        }
         Ok(Applied::Dns { name, value, remove }) => {
-            match timeout(Duration::from_secs(15), dns.submit(&name, &value, remove)).await {
-                Ok(Ok(())) => reply(200, json!({})),
-                _ => reply(502, json!({"error":"authoritative DNS update failed"})),
+            match update(name, value, remove).await {
+                Ok(()) => reply(200, json!({})),
+                Err(_) => reply(502, json!({"error":"authoritative DNS update failed"})),
             }
         }
         Err(error) => reply(error.status(), json!({"error":error.to_string()})),
     }
 }
 
-pub async fn serve<S>(stream: S, registry: Arc<Registry>, dns: Option<Arc<DnsUpdate>>) -> Result<()>
+pub async fn serve<S>(mut stream: S, registry: Arc<Registry>, dns: Option<Arc<DnsUpdate>>) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let service = service_fn(|req| async {
-        let response = match &dns {
-            Some(config) => manage(req, registry.clone(), config).await,
-            None => acl(req, registry.clone()).await,
-        };
-        Ok::<_, Infallible>(response)
+    // Keep the admitted stream and its operation alive together, including after a disconnect.
+    let (requests, mut pending) = mpsc::channel::<(Request<Incoming>, oneshot::Sender<Reply>)>(1);
+    let service = service_fn(move |req| {
+        let requests = requests.clone();
+        async move {
+            let (reply, response) = oneshot::channel();
+            requests.send((req, reply)).await.expect("request handler is active");
+            Ok::<_, Infallible>(response.await.expect("request handler returned a reply"))
+        }
     });
-    http1::Builder::new()
+    let handle = async move {
+        if let Some((req, reply)) = pending.recv().await {
+            let response = match dns {
+                Some(config) => manage(req, registry, config).await,
+                None => acl(req, registry).await,
+            };
+            let _ = reply.send(response);
+        };
+    };
+    let connection = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(10))
         .max_buf_size(16384)
         .keep_alive(false)
-        .serve_connection(TokioIo::new(stream), service)
-        .await?;
+        .serve_connection(TokioIo::new(&mut stream), service);
+    let (connection, ()) = tokio::join!(connection, handle);
+    connection?;
     Ok(())
 }
 
@@ -157,9 +194,15 @@ mod tests {
         assert_eq!(command, "server 192.0.2.1\nzone gate.example.\nupdate delete _acme-challenge.host.gate.example. TXT \"abc\"\nsend\n");
     }
 
-    async fn post(registry: Arc<Registry>, dns: Option<Arc<DnsUpdate>>, path: &str, key: EndpointId, body: Value) -> (u16, Value) {
+    async fn post(admission: &crate::Admission, registry: Arc<Registry>, dns: Option<Arc<DnsUpdate>>, path: &str, key: EndpointId, body: Value) -> (u16, Value) {
         let (client, server) = tokio::io::duplex(4096);
-        let serving = tokio::spawn(serve(server, registry, dns));
+        let serving = match dns {
+            Some(config) => {
+                let admitted = admission.accept(server, [192, 0, 2, 2].into()).unwrap();
+                tokio::spawn(serve(admitted, registry, Some(config)))
+            }
+            None => tokio::spawn(serve(server, registry, None)),
+        };
         let (mut sender, connection) = handshake(TokioIo::new(client)).await.unwrap();
         let driving = tokio::spawn(connection);
         let request = Request::post(path).header("host", "gate.example")
@@ -184,7 +227,11 @@ mod tests {
         let zone = "link.example";
         let registry = Arc::new(Registry::open(dir.path(), zone, gate, Arc::new(|| 42)).unwrap());
         let dns = Arc::new(DnsUpdate { server: "192.0.2.1".parse().unwrap(), zone: zone.into(), key_file: dir.path().join("tsig") });
-        let query = || post(registry.clone(), None, "/relay-auth", device, Value::Null);
+        let admission = crate::Admission::new(2, 1);
+        let busy = [192, 0, 2, 1].into();
+        let _first = admission.accept((), busy).unwrap();
+        assert!(admission.accept((), busy).is_err());
+        let query = || post(&admission, registry.clone(), None, "/relay-auth", device, Value::Null);
         assert_eq!(query().await, (200, json!(false)));
         for (nonce, path, action, allowed) in [
             (1, "/v1/servers", json!({"type":"registerServer"}), false),
@@ -192,10 +239,98 @@ mod tests {
             (3, "/v1/devices/remove", json!({"type":"removeDevice","endpointId":device.to_z32()}), false),
         ] {
             let body = json!(signed(&owner, zone, 42, nonce, action));
-            assert_eq!(post(registry.clone(), None, path, device, body.clone()).await.0, 404);
-            assert_eq!(post(registry.clone(), Some(dns.clone()), path, device, body).await.0, 200);
+            assert_eq!(post(&admission, registry.clone(), None, path, device, body.clone()).await.0, 404);
+            assert_eq!(post(&admission, registry.clone(), Some(dns.clone()), path, device, body).await.0, 200);
             assert_eq!(query().await, (200, json!(allowed)));
         }
-        assert_eq!(post(registry, Some(dns), "/relay-auth", device, Value::Null).await.0, 404);
+        assert_eq!(post(&admission, registry, Some(dns), "/relay-auth", device, Value::Null).await.0, 404);
+    }
+
+    struct Host {
+        _dir: tempfile::TempDir,
+        registry: Arc<Registry>,
+        key: SecretKey,
+        host: String,
+    }
+
+    impl Host {
+        fn new() -> Self {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent");
+            std::fs::create_dir_all(&root).unwrap();
+            let dir = tempfile::tempdir_in(root).unwrap();
+            let key = SecretKey::from_bytes(&[1; 32]);
+            let registry = Arc::new(Registry::open(dir.path(), "example.test", key.public(), Arc::new(|| 42)).unwrap());
+            let host = crate::registry::domain_for(&key.public(), "example.test");
+            Self { _dir: dir, registry, key, host }
+        }
+
+        async fn register(&self, generation: u8) -> Reply {
+            let id = SecretKey::from_bytes(&[generation; 32]).public();
+            let action = json!({"type":"registerDomain","endpointId":id.to_z32(),"host":self.host,"generation":generation});
+            execute(self.registry.clone(), signed(&self.key, "example.test", 42, generation, action),
+                ActionKind::RegisterDomain, async |_, _, _| unreachable!()).await
+        }
+
+        fn dns(&self, nonce: u8) -> SignedRequest {
+            signed(&self.key, "example.test", 42, nonce, json!({"type":"acme","generation":1,
+                "host":self.host,"value":data_encoding::BASE64URL_NOPAD.encode(&[1;32]),"remove":false}))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn generation_ack_waits_for_parked_writer() {
+        use tokio::io::AsyncReadExt;
+        let host = Host::new();
+        assert_eq!(host.register(1).await.status(), 200);
+        let old = host.registry.watch_route(&host.host).unwrap().unwrap();
+        let mut observer = old.clone();
+        let (mut sink, mut reader) = tokio::io::duplex(1);
+        let mut write = Box::pin(crate::forward::while_current(old, async move {
+            sink.write_all(b"ab").await?;
+            Ok(())
+        }));
+        let mut byte = [0];
+        tokio::select! {
+            biased;
+            _ = &mut write => panic!("writer should be waiting"),
+            result = reader.read_exact(&mut byte) => { result.unwrap(); }
+        }
+        assert_eq!(&byte, b"a");
+        let mut change = Box::pin(host.register(2));
+        tokio::select! {
+            biased;
+            _ = &mut change => panic!("acknowledged before the parked writer stopped"),
+            result = observer.changed() => { result.unwrap(); }
+        }
+        drop(observer);
+        assert_eq!(host.registry.watch_route(&host.host).unwrap().unwrap().borrow().generation, 2);
+        assert!(timeout(Duration::from_secs(1), &mut change).await.is_err());
+        assert_eq!(write.await.unwrap_err().to_string(), "registered route changed");
+        assert_eq!(reader.read(&mut byte).await.unwrap(), 0);
+        assert_eq!(change.await.status(), 200);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn generation_waits_for_dns_and_rejects_queued_old_update() {
+        let host = Host::new();
+        assert_eq!(host.register(1).await.status(), 200);
+        let (started, mut running) = tokio::sync::oneshot::channel();
+        let (finish, release) = tokio::sync::oneshot::channel();
+        let mut dns = Box::pin(execute(host.registry.clone(), host.dns(10), ActionKind::Acme,
+            async move |_, _, _| { started.send(()).unwrap(); release.await.unwrap(); Ok(()) }));
+        tokio::select! {
+            _ = &mut dns => panic!("DNS update should be waiting"),
+            result = &mut running => { result.unwrap(); }
+        }
+        let mut stale = Box::pin(execute(host.registry.clone(), host.dns(11), ActionKind::Acme,
+            async |_, _, _| panic!("stale DNS update started")));
+        assert!(timeout(Duration::from_secs(1), &mut stale).await.is_err());
+        let mut change = Box::pin(host.register(2));
+        assert!(timeout(Duration::from_secs(1), &mut change).await.is_err());
+        finish.send(()).unwrap();
+        let (dns, change, stale) = tokio::join!(dns, change, stale);
+        assert_eq!(dns.status(), 200);
+        assert_eq!(change.status(), 200);
+        assert_eq!(stale.status(), 409);
     }
 }

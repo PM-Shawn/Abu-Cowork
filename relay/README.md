@@ -1,6 +1,6 @@
 # 自己部署阿布连接服务
 
-以下命令在 Linux 主机的 `relay/` 目录运行，需要 Docker Engine、支持 `dockerfile_inline` 的 Compose v2.17 或更新版本、OpenSSL，以及支持 RFC 2136 和 TSIG 的权威 DNS 主服务器。每个频道组运行一个有持久存储的 abu-gate。Compose 从 crates.io 构建 `iroh-relay` 和 `iroh-dns-server` 的 1.6.0 发布版本。
+以下命令在 Linux 主机的 `relay/` 目录运行，需要 Docker Engine、支持 `dockerfile_inline` 的 Compose v2.17 或更新版本、OpenSSL、`dig`，以及支持 RFC 2136 和 TSIG 的权威 DNS 主服务器。每个频道组运行一个有持久存储的 abu-gate。Compose 从 crates.io 构建 `iroh-relay` 和 `iroh-dns-server` 的 1.6.0 发布版本。
 
 ## 准备域名和端口
 
@@ -26,6 +26,12 @@ cp deploy/iroh-dns-server/config.toml "$ABU_CONFIG_DIR/dns.toml"
 ```
 
 在复制出的两个 TOML 中将 `link.example` 替换为实际区域。中继的 `relay_urls` 必须和客户端使用的 HTTPS 地址一致。部署配置使用每条中继连接 16 MiB/s 的接收上限，允许突发 32 MiB。
+
+每台服务器最多授权 64 台设备。环境变量 `ABU_DEVICE_LIMIT` 指定节点允许的授权记录总数，默认 100000。同一设备经两台服务器授权时计为两条记录。达到上限时仍可删除授权，重复添加已有授权不占用名额。首次启动新版时，abu-gate 在一个 SQLite 事务内导入已有的 `registry.json`。允许名单查询通过独立的只读连接读取最近提交的授权。
+
+TLS 和明文配对入口合计最多接受 4096 个连接，每个来源 IP 最多占用 64 个。IPv4 地址与其 IPv4 映射 IPv6 地址共用名额。每个签名者可以同时保留四个等待配对的频道。
+
+`ABU_PAIR_SOURCE_LIMIT` 指定配对来源地址表的容量，默认 65536。每个来源每分钟最多加入五次。连续失败五次后等待一分钟，此后每次失败的等待时间加倍，最长一小时。失败次数在最后一次失败两小时后清零。来源表已满时，新来源收到 `unavailable`，服务日志记录 `pairSourceTableFull`。
 
 将 TLS 证书链、TLS 私钥、与 DNS 主服务器对应的 BIND 格式 TSIG 密钥分别存为 `tls-chain.pem`、`tls-key.pem`、`acme.key`。首次部署生成一次 abu-gate 的 Ed25519 身份种子。以下命令会在身份文件已存在时停止。
 

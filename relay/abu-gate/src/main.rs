@@ -1,4 +1,5 @@
 mod forward;
+mod admission;
 mod http;
 mod pair;
 mod registry;
@@ -12,9 +13,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use admission::Admission;
 use iroh::{Endpoint, RelayMode, RelayUrl, SecretKey, endpoint::presets};
 use tokio::{
-    io::copy_bidirectional,
+    io::{AsyncRead, AsyncWrite, copy_bidirectional},
     net::{TcpListener, TcpStream},
     sync::{Semaphore, SemaphorePermit},
     task::JoinSet,
@@ -30,6 +32,14 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn setting(name: &str) -> Result<String> {
     env::var(name).with_context(|| format!("required setting {name}"))
+}
+
+fn capacity(name: &str, default: usize) -> Result<usize> {
+    match env::var(name) {
+        Ok(value) => Ok(value.parse::<std::num::NonZeroUsize>()?.get()),
+        Err(env::VarError::NotPresent) => Ok(default),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn acl_address(address: &str) -> Result<SocketAddr> {
@@ -88,17 +98,22 @@ impl PublicLimits {
         };
         Ok(capacity.try_acquire()?)
     }
+
+    async fn classify<S: AsyncRead + AsyncWrite + Unpin>(
+        &self, socket: S, zone: &str,
+    ) -> Result<(String, impl AsyncRead + AsyncWrite + Unpin + use<S>, SemaphorePermit<'_>)> {
+        let _hello = self.hello.try_acquire()?;
+        let (name, visitor) = forward::sniff(socket).await?;
+        let label = name.strip_suffix(&format!(".{zone}")).context("unknown SNI zone")?;
+        let permit = self.reserve(label)?;
+        Ok((label.to_owned(), visitor, permit))
+    }
 }
 
 impl Gate {
-    async fn public(&self, socket: TcpStream, peer: SocketAddr) -> Result<()> {
-        let hello = self.limits.hello.try_acquire()?;
-        let (name, mut visitor) = forward::sniff(socket).await?;
-        let label = name.strip_suffix(&format!(".{}", self.zone))
-            .context("unknown SNI zone")?;
-        let permit = self.limits.reserve(label)?;
-        drop(hello);
-        match label {
+    async fn public(&self, socket: impl AsyncRead + AsyncWrite + Unpin + Send + 'static, peer: SocketAddr) -> Result<()> {
+        let (label, mut visitor, permit) = self.limits.classify(socket, &self.zone).await?;
+        match label.as_str() {
             "relay" => {
                 let mut upstream = TcpStream::connect("127.0.0.1:9334").await?;
                 copy_bidirectional(&mut visitor, &mut upstream).await?;
@@ -113,6 +128,7 @@ impl Gate {
                 }
             }
             _ => {
+                let name = format!("{label}.{}", self.zone);
                 let registry = self.registry.clone();
                 let route = tokio::task::spawn_blocking(move || registry.watch_route(&name))
                     .await??
@@ -126,7 +142,7 @@ impl Gate {
 
 async fn listen<F, Fut>(listener: TcpListener, handler: F) -> Result<()>
 where
-    F: Fn(TcpStream, SocketAddr) -> Fut,
+    F: Fn(TcpStream, SocketAddr) -> Result<Fut>,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
     let mut clients = JoinSet::new();
@@ -135,11 +151,14 @@ where
             biased;
             Some(client) = clients.join_next() => {
                 if let Err(error) = client? {
-                    eprintln!("Connection ended: {error}");
+                    log_connection_error(std::io::stderr().lock(), &error)?;
                 }
             }
             accepted = listener.accept() => match accepted {
-                Ok((socket, peer)) => { clients.spawn(handler(socket, peer)); }
+                Ok((socket, peer)) => match handler(socket, peer) {
+                    Ok(client) => { clients.spawn(client); }
+                    Err(error) => eprintln!("Connection refused: {error}"),
+                },
                 Err(error) if error.kind() == std::io::ErrorKind::ConnectionAborted => {
                     eprintln!("Incoming connection aborted: {error}");
                 }
@@ -147,6 +166,10 @@ where
             }
         }
     }
+}
+
+fn log_connection_error(mut output: impl std::io::Write, error: &anyhow::Error) -> std::io::Result<()> {
+    writeln!(output, "Connection ended: {error}")
 }
 
 #[tokio::main]
@@ -164,13 +187,14 @@ async fn main() -> Result<()> {
         .try_into()
         .map_err(|_| anyhow::anyhow!("expected a 32-byte gate identity"))?;
     let key = SecretKey::from_bytes(&key);
-    let registry = Arc::new(Registry::open(&dir, &zone, key.public(), Arc::new(|| {
+    let device_limit = capacity("ABU_DEVICE_LIMIT", registry::DEFAULT_DEVICE_LIMIT)?;
+    let registry = Arc::new(Registry::open_with_device_limit(&dir, &zone, key.public(), Arc::new(|| {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock predates epoch")
             .as_secs() as i64
-    }))?);
-    let pair = PairService::open(pairing, &dir, registry.clone())?;
+    }), device_limit)?);
+    let pair = PairService::open(pairing, &dir, registry.clone(), capacity("ABU_PAIR_SOURCE_LIMIT", 65536)?)?;
     let relay: RelayUrl = format!("https://relay.{zone}/").parse()?;
     let dns = Arc::new(DnsUpdate {
         server: setting("ABU_DNS_UPDATE_SERVER")?.parse()?,
@@ -194,24 +218,27 @@ async fn main() -> Result<()> {
         zone, tls, pair, endpoint, relay, registry: registry.clone(), dns,
         limits: PublicLimits::new(1024),
     });
+    let admission = Admission::new(4096, 64);
     let serve_public = listen(public, |socket, peer| {
         let gate = gate.clone();
-        async move { gate.public(socket, peer).await }
+        let socket = admission.accept(socket, peer.ip())?;
+        Ok(async move { gate.public(socket, peer).await })
     });
     let acl_limit = Arc::new(Semaphore::new(256));
     let serve_acl = listen(acl, |socket, _| {
         let registry = registry.clone();
         let limit = acl_limit.clone();
-        async move {
+        Ok(async move {
             let _permit = limit.try_acquire()?;
             http::serve(socket, registry, None).await
-        }
+        })
     });
     let serve_pair = async {
         if let Some(listener) = raw {
             listen(listener, |socket, peer| {
                 let gate = gate.clone();
-                async move { gate.pair.serve(socket, source_ip(peer.ip())).await }
+                let socket = admission.accept(socket, peer.ip())?;
+                Ok(async move { gate.pair.serve(socket, source_ip(peer.ip())).await })
             }).await
         } else {
             std::future::pending().await

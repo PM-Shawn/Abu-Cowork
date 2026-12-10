@@ -53,29 +53,35 @@ pub async fn forward<S>(
     mut visitor: S,
     peer: SocketAddr,
     endpoint: &Endpoint,
-    mut route: watch::Receiver<Route>,
+    route: watch::Receiver<Route>,
     relay: Option<&RelayUrl>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let current = *route.borrow_and_update();
+    let current = *route.borrow();
     let mut target = EndpointAddr::new(current.endpoint_id);
     if let Some(url) = relay {
         target = target.with_relay_url(url.clone());
     }
 
+    while_current(route, async {
+        let connection = endpoint.connect(target, HTTP_ALPN).await?;
+        let (mut send, recv) = connection.open_bi().await?;
+        let mut tunnel = io::join(recv, &mut send);
+        transfer(&mut visitor, peer, &mut tunnel).await?;
+        ensure!(send.stopped().await?.is_none(), "server stopped the visitor stream");
+        Ok(())
+    }).await
+}
+
+pub(crate) async fn while_current(
+    mut route: watch::Receiver<Route>, transfer: impl Future<Output = Result<()>>,
+) -> Result<()> {
     tokio::select! {
         biased;
         _ = route.changed() => bail!("registered route changed"),
-        result = async {
-            let connection = endpoint.connect(target, HTTP_ALPN).await?;
-            let (mut send, recv) = connection.open_bi().await?;
-            let mut tunnel = io::join(recv, &mut send);
-            transfer(&mut visitor, peer, &mut tunnel).await?;
-            ensure!(send.stopped().await?.is_none(), "server stopped the visitor stream");
-            Ok(())
-        } => result,
+        result = transfer => result,
     }
 }
 
@@ -92,7 +98,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::registry::{ActionKind, Registry, domain_for, test_support::signed};
     use iroh::{EndpointId, SecretKey, address_lookup::memory::MemoryLookup, endpoint::presets};
@@ -139,7 +145,7 @@ aV4AQFEGGhlsVH6KCBboytw83ke39PBHNBCV2T1dGRTfTVH7i0msI2DZ
         }
     }
 
-    fn tls() -> (TlsAcceptor, TlsConnector) {
+    pub(crate) fn tls() -> (TlsAcceptor, TlsConnector) {
         let cert = CertificateDer::from_pem_slice(CERT).unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(cert.clone()).unwrap();
@@ -283,20 +289,23 @@ aV4AQFEGGhlsVH6KCBboytw83ke39PBHNBCV2T1dGRTfTVH7i0msI2DZ
         let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent");
         std::fs::create_dir_all(&scratch)?;
         let directory = tempfile::tempdir_in(scratch)?;
-        let registry = Registry::open(directory.path(), ZONE, gate.id(), Arc::new(|| 100))?;
+        let registry = Arc::new(Registry::open(directory.path(), ZONE, gate.id(), Arc::new(|| 100))?);
         let address_key = SecretKey::from_bytes(&[4; 32]);
         let host = domain_for(&address_key.public(), ZONE);
-        let register = |id: EndpointId, generation: u8| -> Result<()> {
+        let register = async |id: EndpointId, generation: u8| -> Result<()> {
             let action = serde_json::json!({
                 "type": "registerDomain", "host": host, "endpointId": id.to_z32(), "generation": generation
             });
-            registry.apply(
-                &signed(&address_key, ZONE, 100, generation, action),
+            let response = crate::http::execute(
+                registry.clone(),
+                signed(&address_key, ZONE, 100, generation, action),
                 ActionKind::RegisterDomain,
-            )?;
+                async |_, _, _| unreachable!(),
+            ).await;
+            ensure!(response.status().is_success(), "domain registration failed");
             Ok(())
         };
-        register(old.id(), 1)?;
+        register(old.id(), 1).await?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let (acceptor, connector) = tls();
         let gateway = async || -> Result<()> {
@@ -346,7 +355,7 @@ aV4AQFEGGhlsVH6KCBboytw83ke39PBHNBCV2T1dGRTfTVH7i0msI2DZ
                 stream.read_exact(&mut response).await?;
                 assert_eq!(response, [reply]);
                 if moving {
-                    register(new.id(), 2)?;
+                    register(new.id(), 2).await?;
                     let _ = stream.write_all(b"after move").await;
                 } else {
                     stream.shutdown().await?;

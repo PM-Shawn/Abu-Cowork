@@ -20,6 +20,8 @@ services:
       ABU_TLS_KEY: /run/keys/tls-key.pem
       ABU_TSIG_FILE: /run/keys/acme.key
       ABU_STATE_DIR: /var/lib/abu
+      ABU_DEVICE_LIMIT: ${ABU_DEVICE_LIMIT:-100000}
+      ABU_PAIR_SOURCE_LIMIT: ${ABU_PAIR_SOURCE_LIMIT:-65536}
     ports:
       - "443:8443/tcp"
       - "7810:7810/tcp"
@@ -38,9 +40,9 @@ services:
     build:
       context: ./deploy/iroh-relay
       dockerfile_inline: |
-        FROM rust:1.97.1-bookworm AS build
+        FROM rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 AS build
         RUN cargo install --locked --version '=1.6.0' --features server iroh-relay
-        FROM debian:bookworm-slim
+        FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
         RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
         COPY --from=build /usr/local/cargo/bin/iroh-relay /usr/local/bin/
         USER 10001:10001
@@ -48,6 +50,7 @@ services:
     network_mode: service:abu-gate
     depends_on: [abu-gate]
     restart: unless-stopped
+    security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
     command: ["--config-path", "/etc/iroh.toml"]
     volumes:
@@ -59,9 +62,9 @@ services:
     build:
       context: ./deploy/iroh-dns-server
       dockerfile_inline: |
-        FROM rust:1.97.1-bookworm AS build
+        FROM rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 AS build
         RUN cargo install --locked --version '=1.6.0' iroh-dns-server
-        FROM debian:bookworm-slim
+        FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
         RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* && install -d -o 10001 -g 10001 /var/lib/iroh-dns
         COPY --from=build /usr/local/cargo/bin/iroh-dns-server /usr/local/bin/
         USER 10001:10001
@@ -69,6 +72,7 @@ services:
     network_mode: service:abu-gate
     depends_on: [abu-gate]
     restart: unless-stopped
+    security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
     command: ["--config", "/etc/iroh.toml"]
     volumes:

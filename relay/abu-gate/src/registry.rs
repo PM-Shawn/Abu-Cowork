@@ -1,20 +1,21 @@
-use atomic_write_file::AtomicWriteFile;
 use data_encoding::{BASE32_NOPAD, BASE64URL_NOPAD};
 use fs2::FileExt;
 use iroh::{EndpointId, Signature};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::{BufWriter, ErrorKind, Write},
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    io::ErrorKind,
+    path::Path,
+    sync::{Arc, Mutex, Weak},
 };
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio_rustls::rustls::pki_types::DnsName;
 
 const SIGNATURE_WINDOW: i64 = 300;
+pub const DEFAULT_DEVICE_LIMIT: usize = 100_000;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -75,7 +76,7 @@ pub enum Applied {
     Ok,
     Channel { owner: EndpointId },
     Revoke { owner: EndpointId, channel: String },
-    Domain { gate_endpoint_id: String },
+    Domain { gate_endpoint_id: String, previous: Option<watch::Sender<Route>> },
     Dns { name: String, value: String, remove: bool },
 }
 
@@ -89,6 +90,12 @@ pub enum RegistryError {
     Replay,
     #[error("addressMoved")]
     Moved,
+    #[error("serverDeviceCapacityReached")]
+    ServerFull,
+    #[error("nodeDeviceCapacityReached")]
+    NodeFull,
+    #[error("registryStorageError")]
+    Database(#[from] rusqlite::Error),
     #[error("registryUnavailable")]
     Unavailable,
     #[error("registryStorageError")]
@@ -103,7 +110,8 @@ impl RegistryError {
             Self::Invalid => 400,
             Self::Forbidden => 403,
             Self::Replay | Self::Moved => 409,
-            Self::Unavailable | Self::Storage(_) | Self::StoredData(_) => 500,
+            Self::ServerFull | Self::NodeFull => 429,
+            Self::Unavailable | Self::Storage(_) | Self::StoredData(_) | Self::Database(_) => 500,
         }
     }
 }
@@ -120,7 +128,7 @@ struct Domain {
     route: Route,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 struct Records {
     servers: BTreeSet<EndpointId>,
     device_owners: BTreeMap<EndpointId, BTreeSet<EndpointId>>,
@@ -130,18 +138,93 @@ struct Records {
 }
 
 struct State {
-    records: Records,
+    writer: Connection,
     routes: BTreeMap<String, watch::Sender<Route>>,
-    storage_failed: bool,
 }
 
 pub struct Registry {
+    device_limit: usize,
     zone: String,
     gate: EndpointId,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
-    path: PathBuf,
+    reader: Mutex<Connection>,
+    hosts: Mutex<BTreeMap<String, Weak<HostOperations>>>,
     _lock: File,
     state: Mutex<State>,
+}
+
+pub struct Verified {
+    owner: EndpointId,
+    message: Message,
+}
+
+#[derive(Default)]
+pub struct HostOperations {
+    active: AsyncMutex<()>,
+    pending_registrations: watch::Sender<()>,
+}
+
+impl HostOperations {
+    pub async fn enter(&self, kind: ActionKind) -> tokio::sync::MutexGuard<'_, ()> {
+        if kind == ActionKind::RegisterDomain {
+            // Each live receiver announces one registration waiting for the current operation.
+            let _pending = self.pending_registrations.subscribe();
+            return self.active.lock().await;
+        }
+        loop {
+            self.pending_registrations.closed().await;
+            let guard = self.active.lock().await;
+            if self.pending_registrations.receiver_count() == 0 { return guard; }
+        }
+    }
+}
+
+impl Verified {
+    pub fn host(&self) -> Option<&str> {
+        match &self.message.action {
+            Action::RegisterDomain { host, .. } | Action::Acme { host, .. } => Some(host),
+            _ => None,
+        }
+    }
+}
+
+fn read_domain(db: &Connection, host: &str) -> Result<Option<Domain>, RegistryError> {
+    let value: Option<String> = db.query_row("SELECT record FROM domains WHERE host = ?",
+        [host], |row| row.get(0)).optional()?;
+    Ok(value.map(|json| serde_json::from_str(&json)).transpose()?)
+}
+
+fn initialize(db: &mut Connection, dir: &Path) -> Result<(), RegistryError> {
+    let tx = db.transaction()?;
+    match tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? {
+        1 => return Ok(()),
+        0 => {}
+        _ => return Err(RegistryError::Unavailable),
+    }
+    tx.execute_batch(include_str!("registry.sql"))?;
+    let legacy = dir.join("registry.json");
+    let records: Records = match File::open(legacy) {
+        Ok(file) => serde_json::from_reader(std::io::BufReader::new(file))?,
+        Err(error) if error.kind() == ErrorKind::NotFound => Records::default(),
+        Err(error) => return Err(error.into()),
+    };
+    for owner in records.servers {
+        tx.execute("INSERT INTO servers VALUES (?)", [owner.to_z32()])?;
+    }
+    for (device, owners) in records.device_owners {
+        for owner in owners {
+            tx.execute("INSERT INTO grants VALUES (?, ?)", [owner.to_z32(), device.to_z32()])?;
+        }
+    }
+    for (host, domain) in records.domains {
+        tx.execute("INSERT INTO domains VALUES (?, ?)", [host, serde_json::to_string(&domain)?])?;
+    }
+    for (nonce, expiry) in records.nonce_expirations {
+        tx.execute("INSERT INTO nonces VALUES (?, ?)", params![nonce, expiry])?;
+    }
+    tx.execute("UPDATE metadata SET last_timestamp = ? WHERE id = 1", [records.last_timestamp])?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub fn domain_for(owner: &EndpointId, zone: &str) -> String {
@@ -162,11 +245,22 @@ fn decode_field<const N: usize>(text: &str) -> Result<[u8; N], RegistryError> {
 }
 
 impl Registry {
+    #[cfg(test)]
     pub fn open(
         dir: &Path,
         zone: &str,
         gate: EndpointId,
         clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Result<Self, RegistryError> {
+        Self::open_with_device_limit(dir, zone, gate, clock, DEFAULT_DEVICE_LIMIT)
+    }
+
+    pub fn open_with_device_limit(
+        dir: &Path,
+        zone: &str,
+        gate: EndpointId,
+        clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+        device_limit: usize,
     ) -> Result<Self, RegistryError> {
         let zone = zone.to_ascii_lowercase();
         DnsName::try_from(format!("_acme-challenge.{}", domain_for(&gate, &zone)))
@@ -182,35 +276,38 @@ impl Registry {
             .truncate(false)
             .open(dir.join("registry.lock"))?;
         FileExt::try_lock_exclusive(&lock)?;
-        let path = dir.join("registry.json");
-        let records: Records = match File::open(&path) {
-            Ok(file) => serde_json::from_reader(std::io::BufReader::new(file))?,
-            Err(error) if error.kind() == ErrorKind::NotFound => Records::default(),
-            Err(error) => return Err(error.into()),
-        };
-        let state = State { records, routes: BTreeMap::new(), storage_failed: false };
-        Ok(Self { zone, gate, clock, path, _lock: lock, state: Mutex::new(state) })
+        let path = dir.join("registry.sqlite");
+        let mut writer = Connection::open(&path)?;
+        writer.pragma_update(None, "journal_mode", "WAL")?;
+        writer.pragma_update(None, "foreign_keys", true)?;
+        writer.pragma_update(None, "synchronous", "FULL")?;
+        initialize(&mut writer, dir)?;
+        let reader = Mutex::new(Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?);
+        let state = State { writer, routes: BTreeMap::new() };
+        Ok(Self { zone, gate, clock, reader, hosts: Mutex::default(), _lock: lock,
+            state: Mutex::new(state), device_limit })
     }
 
-    fn state(&self) -> Result<MutexGuard<'_, State>, RegistryError> {
-        let state = self.state.lock().map_err(|_| RegistryError::Unavailable)?;
-        if state.storage_failed {
-            return Err(RegistryError::Unavailable);
-        }
-        Ok(state)
+    pub fn host_operations(&self, host: &str) -> Arc<HostOperations> {
+        let mut hosts = self.hosts.lock().unwrap();
+        if let Some(lock) = hosts.get(host).and_then(Weak::upgrade) { return lock; }
+        hosts.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(HostOperations::default());
+        hosts.insert(host.into(), Arc::downgrade(&lock));
+        lock
     }
 
     pub fn allowed(&self, id: &EndpointId) -> Result<bool, RegistryError> {
-        let state = self.state()?;
-        Ok(*id == self.gate
-            || state.records.servers.contains(id)
-            || state.records.device_owners.contains_key(id))
+        let db = self.reader.lock().map_err(|_| RegistryError::Unavailable)?;
+        Ok(*id == self.gate || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM servers WHERE owner=?1) OR EXISTS(SELECT 1 FROM grants WHERE device=?1)",
+            [id.to_z32()], |row| row.get::<_, bool>(0))?)
     }
 
     pub fn watch_route(&self, host: &str) -> Result<Option<watch::Receiver<Route>>, RegistryError> {
-        let mut state = self.state()?;
+        let mut state = self.state.lock().map_err(|_| RegistryError::Unavailable)?;
         let host = host.to_ascii_lowercase();
-        let Some(route) = state.records.domains.get(&host).map(|domain| domain.route) else {
+        let Some(route) = read_domain(&state.writer, &host)?.map(|domain| domain.route) else {
             return Ok(None);
         };
         let sender = state.routes.entry(host).or_insert_with(|| watch::channel(route).0);
@@ -222,6 +319,10 @@ impl Registry {
         request: &SignedRequest,
         expected: ActionKind,
     ) -> Result<Applied, RegistryError> {
+        self.apply_verified(self.verify(request, expected)?)
+    }
+
+    pub fn verify(&self, request: &SignedRequest, expected: ActionKind) -> Result<Verified, RegistryError> {
         let message: Message = serde_json::from_str(&request.message).map_err(|_| RegistryError::Invalid)?;
         if message.zone != self.zone || message.action.kind() != expected {
             return Err(RegistryError::Forbidden);
@@ -232,49 +333,48 @@ impl Registry {
         owner.verify(format!("abu-gate/1\n{}", request.message).as_bytes(), &signature)
             .map_err(|_| RegistryError::Forbidden)?;
 
-        let mut state = self.state()?;
-        let now = (self.clock)().max(state.records.last_timestamp);
+        let verified = Verified { owner, message };
+        if verified.host().is_some_and(|host| host != domain_for(&owner, &self.zone)) {
+            return Err(RegistryError::Forbidden);
+        }
+        Ok(verified)
+    }
+
+    pub fn apply_verified(&self, verified: Verified) -> Result<Applied, RegistryError> {
+        let Verified { owner, message } = verified;
+        let mut state = self.state.lock().map_err(|_| RegistryError::Unavailable)?;
+        let tx = state.writer.transaction()?;
+        let last_timestamp = tx.query_row("SELECT last_timestamp FROM metadata WHERE id=1", [], |row| row.get(0))?;
+        let now = (self.clock)().max(last_timestamp);
         if now.abs_diff(message.timestamp) > SIGNATURE_WINDOW as u64 {
             return Err(RegistryError::Forbidden);
         }
         let nonce = format!("{}:{}", owner.to_z32(), message.nonce);
-        if state.records.nonce_expirations.get(&nonce).is_some_and(|expiry| *expiry >= now) {
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM nonces WHERE nonce=? AND expiry>=?)",
+            params![nonce, now], |row| row.get(0))? {
             return Err(RegistryError::Replay);
         }
-        let mut next = state.records.clone();
-        let result = self.apply_action(&mut next, owner, &message.action)?;
-        next.last_timestamp = now;
-        next.nonce_expirations.retain(|_, expiry| *expiry >= now);
-        next.nonce_expirations.insert(nonce, message.timestamp.saturating_add(SIGNATURE_WINDOW));
-        let mut file = AtomicWriteFile::open(&self.path)?;
+        let mut result = self.apply_action(&tx, owner, &message.action)?;
+        tx.execute("DELETE FROM nonces WHERE expiry < ?", [now])?;
+        tx.execute("INSERT INTO nonces VALUES (?, ?)", params![nonce, message.timestamp.saturating_add(SIGNATURE_WINDOW)])?;
+        tx.execute("UPDATE metadata SET last_timestamp=? WHERE id=1", [now])?;
+        tx.commit()?;
+        if let Action::RegisterDomain { host, endpoint_id, generation } = &message.action
+            && let Some(sender) = state.routes.get_mut(host)
+            && sender.borrow().generation != *generation
+            && let Applied::Domain { previous, .. } = &mut result
         {
-            let mut buffer = BufWriter::new(&mut file);
-            serde_json::to_writer(&mut buffer, &next)?;
-            buffer.flush()?;
+            let route = Route { endpoint_id: endpoint(endpoint_id)?, generation: *generation };
+            let old = std::mem::replace(sender, watch::channel(route).0);
+            old.send_replace(route);
+            *previous = Some(old);
         }
-        // A commit error may follow the rename. Reopen the registry before serving more requests.
-        if let Err(error) = file.commit() {
-            state.storage_failed = true;
-            state.routes.clear();
-            return Err(error.into());
-        }
-        if let Action::RegisterDomain { host, .. } = &message.action
-            && let Some(sender) = state.routes.get(host)
-        {
-            let route = next.domains[host].route;
-            sender.send_if_modified(|old| {
-                let changed = *old != route;
-                *old = route;
-                changed
-            });
-        }
-        state.records = next;
         Ok(result)
     }
 
     fn apply_action(
         &self,
-        records: &mut Records,
+        tx: &Transaction<'_>,
         owner: EndpointId,
         action: &Action,
     ) -> Result<Applied, RegistryError> {
@@ -287,31 +387,34 @@ impl Registry {
                 return Ok(Applied::Revoke { owner, channel: channel.clone() });
             }
             Action::RegisterServer {} => {
-                records.servers.insert(owner);
+                tx.execute("INSERT OR IGNORE INTO servers VALUES (?)", [owner.to_z32()])?;
             }
             Action::AddDevice { endpoint_id } | Action::RemoveDevice { endpoint_id } => {
-                if !records.servers.contains(&owner) {
+                let owner = owner.to_z32();
+                if !tx.query_row("SELECT EXISTS(SELECT 1 FROM servers WHERE owner=?)", [&owner], |r| r.get::<_, bool>(0))? {
                     return Err(RegistryError::Forbidden);
                 }
-                let device = endpoint(endpoint_id)?;
+                let device = endpoint(endpoint_id)?.to_z32();
                 if matches!(action, Action::AddDevice { .. }) {
-                    records.device_owners.entry(device).or_default().insert(owner);
-                } else if let Some(owners) = records.device_owners.get_mut(&device) {
-                    owners.remove(&owner);
-                    if owners.is_empty() {
-                        records.device_owners.remove(&device);
+                    if !tx.query_row("SELECT EXISTS(SELECT 1 FROM grants WHERE owner=? AND device=?)",
+                        [&owner, &device], |r| r.get::<_, bool>(0))? {
+                        let server_count: usize = tx.query_row("SELECT count(*) FROM grants WHERE owner=?",
+                            [&owner], |r| r.get(0))?;
+                        if server_count >= 64 { return Err(RegistryError::ServerFull); }
+                        let total: usize = tx.query_row("SELECT grant_count FROM metadata WHERE id=1", [], |r| r.get(0))?;
+                        if total >= self.device_limit { return Err(RegistryError::NodeFull); }
+                        tx.execute("INSERT INTO grants VALUES (?, ?)", [&owner, &device])?;
                     }
+                } else {
+                    tx.execute("DELETE FROM grants WHERE owner=? AND device=?", [&owner, &device])?;
                 }
             }
             Action::RegisterDomain { host, endpoint_id, generation } => {
                 if *generation == 0 {
                     return Err(RegistryError::Invalid);
                 }
-                if *host != domain_for(&owner, &self.zone) {
-                    return Err(RegistryError::Forbidden);
-                }
                 let route = Route { endpoint_id: endpoint(endpoint_id)?, generation: *generation };
-                if let Some(current) = records.domains.get(host) {
+                if let Some(current) = read_domain(tx, host)? {
                     if current.owner != owner {
                         return Err(RegistryError::Forbidden);
                     }
@@ -322,14 +425,12 @@ impl Registry {
                         return Err(RegistryError::Moved);
                     }
                 }
-                records.domains.insert(host.clone(), Domain { owner, route });
-                return Ok(Applied::Domain { gate_endpoint_id: self.gate.to_z32() });
+                tx.execute("INSERT OR REPLACE INTO domains VALUES (?, ?)",
+                    params![host, serde_json::to_string(&Domain { owner, route })?])?;
+                return Ok(Applied::Domain { gate_endpoint_id: self.gate.to_z32(), previous: None });
             }
             Action::Acme { host, generation, value, remove } => {
-                if *host != domain_for(&owner, &self.zone) {
-                    return Err(RegistryError::Forbidden);
-                }
-                let current = records.domains.get(host).ok_or(RegistryError::Forbidden)?;
+                let current = read_domain(tx, host)?.ok_or(RegistryError::Forbidden)?;
                 if current.owner != owner {
                     return Err(RegistryError::Forbidden);
                 }
@@ -395,6 +496,72 @@ mod tests {
 
     fn domain(host: &str, endpoint: EndpointId, generation: u64) -> Value {
         json!({"type":"registerDomain","host":host,"endpointId":endpoint.to_z32(),"generation":generation})
+    }
+
+    #[test]
+    fn device_capacity_allows_repeats_removal_and_retry() {
+        let dir = directory();
+        let registry = Registry::open_with_device_limit(dir.path(), ZONE, key(99).public(), Arc::new(|| NOW), 65).unwrap();
+        let alice = key(100);
+        let bob = key(101);
+        for signer in [&alice, &bob] {
+            registry.apply(&request(signer, 0, json!({"type":"registerServer"})), ActionKind::RegisterServer).unwrap();
+        }
+        let add = |signer: &SecretKey, nonce, device| request(signer, nonce,
+            json!({"type":"addDevice","endpointId":key(device).public().to_z32()}));
+        for device in 1..=64 {
+            registry.apply(&add(&alice, device, device), ActionKind::AddDevice).unwrap();
+        }
+        registry.apply(&add(&alice, 65, 1), ActionKind::AddDevice).unwrap();
+        assert_eq!(registry.apply(&add(&alice, 66, 65), ActionKind::AddDevice).unwrap_err().to_string(), "serverDeviceCapacityReached");
+        registry.apply(&add(&bob, 2, 1), ActionKind::AddDevice).unwrap();
+        let pending = add(&bob, 1, 65);
+        assert_eq!(registry.apply(&pending, ActionKind::AddDevice).unwrap_err().to_string(), "nodeDeviceCapacityReached");
+        let remove = request(&alice, 67, json!({"type":"removeDevice","endpointId":key(1).public().to_z32()}));
+        registry.apply(&remove, ActionKind::RemoveDevice).unwrap();
+        registry.apply(&pending, ActionKind::AddDevice).unwrap();
+        assert!(registry.allowed(&key(65).public()).unwrap());
+    }
+
+    #[test]
+    fn acl_reads_committed_grants_while_writer_holds_transaction() {
+        let dir = directory();
+        let registry = open(dir.path());
+        let owner = key(3);
+        let device = key(4).public();
+        registry.apply(&request(&owner, 1, json!({"type":"registerServer"})), ActionKind::RegisterServer).unwrap();
+        registry.apply(&request(&owner, 2, json!({"type":"addDevice","endpointId":device.to_z32()})), ActionKind::AddDevice).unwrap();
+        let mut state = registry.state.lock().unwrap();
+        let tx = state.writer.transaction().unwrap();
+        tx.execute("DELETE FROM grants WHERE device=?", [device.to_z32()]).unwrap();
+        assert!(registry.allowed(&device).unwrap());
+        tx.commit().unwrap();
+        assert!(!registry.allowed(&device).unwrap());
+    }
+
+    #[test]
+    fn legacy_grants_replay_window_and_clock_migrate_only_once() {
+        let dir = directory();
+        let owner = key(3);
+        let device = key(4).public();
+        let nonce = format!("{}:{}", owner.public().to_z32(), BASE64URL_NOPAD.encode(&[1;16]));
+        let legacy = Records {
+            servers: [owner.public()].into(),
+            device_owners: [(device, [owner.public()].into())].into(),
+            nonce_expirations: [(nonce, NOW + 300)].into(),
+            last_timestamp: NOW + 100,
+            ..Default::default()
+        };
+        fs::write(dir.path().join("registry.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let registry = open(dir.path());
+        assert!(registry.allowed(&device).unwrap());
+        let remove = json!({"type":"removeDevice","endpointId":device.to_z32()});
+        assert!(matches!(registry.apply(&request(&owner, 1, remove.clone()), ActionKind::RemoveDevice), Err(RegistryError::Replay)));
+        let stale = signed(&owner, ZONE, NOW - 201, 2, remove.clone());
+        assert!(matches!(registry.apply(&stale, ActionKind::RemoveDevice), Err(RegistryError::Forbidden)));
+        registry.apply(&request(&owner, 2, remove), ActionKind::RemoveDevice).unwrap();
+        drop(registry);
+        assert!(!open(dir.path()).allowed(&device).unwrap());
     }
 
     #[test]
@@ -490,14 +657,14 @@ mod tests {
             registry.apply(&request(signer, nonce, domain(&host, endpoint, generation)), ActionKind::RegisterDomain)
         };
         assert!(attach(&address, 1, old, 0).is_err());
-        assert!(matches!(attach(&address, 2, old, 1), Ok(Applied::Domain { gate_endpoint_id }) if gate_endpoint_id == key(99).public().to_z32()));
+        assert!(matches!(attach(&address, 2, old, 1), Ok(Applied::Domain { gate_endpoint_id, .. }) if gate_endpoint_id == key(99).public().to_z32()));
         let mut watched = registry.watch_route(&host).unwrap().unwrap();
         assert_eq!(watched.borrow().endpoint_id, old);
         attach(&address, 3, old, 1).unwrap();
         assert!(!watched.has_changed().unwrap());
         assert!(attach(&key(4), 4, new, 2).is_err());
         assert!(attach(&address, 5, new, 1).is_err());
-        attach(&address, 6, new, 2).unwrap();
+        let _move_in_progress = attach(&address, 6, new, 2).unwrap();
         assert!(watched.has_changed().unwrap());
         assert_eq!(watched.borrow_and_update().endpoint_id, new);
         assert_eq!(attach(&address, 7, old, 1).unwrap_err().status(), 409);

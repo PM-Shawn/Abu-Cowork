@@ -235,11 +235,15 @@ export class TransferRegistry {
         try {
           if (header.offset > download.size) throw new Error('Bulk offset is past the end of the transfer');
           if (!await this.sendFrom(download.handle, header.offset, stream, () => this.downloads.get(header.transferId) === download)) return;
+          await stream.finish();
         } finally {
           download.readers--;
-          if (download.readers === 0 && this.downloads.get(header.transferId) !== download) void download.handle.close();
+          // An open file is read once: read to its end or not, its offer ends here and frees its
+          // place among the computer's downloads (`pendingFileDownloads`); a computer that
+          // resumes asks for the file again.
+          if (this.downloads.get(header.transferId) === download) this.endDownload(header.transferId, download);
+          else if (download.readers === 0) void download.handle.close();
         }
-        await stream.finish();
         continue;
       }
       if ('stagedPath' in download) {

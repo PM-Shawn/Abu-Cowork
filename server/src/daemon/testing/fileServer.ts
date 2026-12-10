@@ -20,9 +20,11 @@ const CLOSED = new Error('In-memory bulk connection closed');
 class Pipe {
   private chunks: Buffer[] = [];
   private ended = false;
+  private broken = false;
   private waiter: (() => void) | null = null;
 
   push(bytes: Uint8Array): void {
+    if (this.broken) throw CLOSED;
     if (this.ended) throw new Error('Write after the stream finished');
     this.chunks.push(Buffer.from(bytes));
     this.wake();
@@ -33,8 +35,16 @@ class Pipe {
     this.wake();
   }
 
+  /** The connection closed: what was not read is lost, and every read and write fails. */
+  break(): void {
+    this.broken = true;
+    this.chunks = [];
+    this.wake();
+  }
+
   async read(max: number): Promise<Uint8Array | null> {
     while (this.chunks.length === 0) {
+      if (this.broken) throw CLOSED;
       if (this.ended) return null;
       await new Promise<void>((resolve) => { this.waiter = resolve; });
     }
@@ -57,7 +67,7 @@ export interface MemoryStream {
   finish(): Promise<void>;
 }
 
-function streamPair(): [MemoryStream, MemoryStream] {
+function streamPair(): { client: MemoryStream; server: MemoryStream; pipes: Pipe[] } {
   const toServer = new Pipe();
   const toClient = new Pipe();
   const side = (incoming: Pipe, outgoing: Pipe): MemoryStream => ({
@@ -65,19 +75,34 @@ function streamPair(): [MemoryStream, MemoryStream] {
     write: async (bytes) => { outgoing.push(bytes); },
     finish: async () => { outgoing.end(); },
   });
-  return [side(toClient, toServer), side(toServer, toClient)];
+  return { client: side(toClient, toServer), server: side(toServer, toClient), pipes: [toServer, toClient] };
 }
 
 /** An `abu-bulk/1` connection whose streams the server's transfer registry serves. */
 export interface MemoryBulk {
   openStream(): Promise<MemoryStream>;
+  /** Resolves when the connection ends: the server's code and reason if the server closed it, else null. */
+  closed(): Promise<{ code: number; reason: string } | null>;
   close(): Promise<void>;
 }
 
 export function memoryBulk(transfers: TransferRegistry, deviceId: string): MemoryBulk {
   const accepted: MemoryStream[] = [];
+  const pipes: Pipe[] = [];
   let waiting: { resolve: (stream: MemoryStream) => void; reject: (error: Error) => void } | null = null;
   let closed = false;
+  let ended!: (peer: { code: number; reason: string } | null) => void;
+  const end = new Promise<{ code: number; reason: string } | null>((resolve) => { ended = resolve; });
+  // As a real connection: closing it from either side breaks every stream on it.
+  const shut = (peer: { code: number; reason: string } | null) => {
+    if (closed) return;
+    closed = true;
+    for (const pipe of pipes) pipe.break();
+    const taker = waiting;
+    waiting = null;
+    taker?.reject(CLOSED);
+    ended(peer);
+  };
   const connection = {
     acceptBi: () => new Promise<MemoryStream>((resolve, reject) => {
       if (closed) return reject(CLOSED);
@@ -85,25 +110,24 @@ export function memoryBulk(transfers: TransferRegistry, deviceId: string): Memor
       if (next) return resolve(next);
       waiting = { resolve, reject };
     }),
-    close: () => { closed = true; },
+    close: (code: number, reason: string) => shut({ code, reason }),
   };
   const serving = transfers.serve(connection as unknown as Pick<LinkConnection, 'acceptBi' | 'close'>, deviceId, () => {})
     .then(() => undefined, (error: unknown) => { if (error !== CLOSED) throw error; });
   return {
     async openStream() {
       if (closed) throw CLOSED;
-      const [client, server] = streamPair();
+      const pair = streamPair();
+      pipes.push(...pair.pipes);
       const taker = waiting;
       waiting = null;
-      if (taker) taker.resolve(server);
-      else accepted.push(server);
-      return client;
+      if (taker) taker.resolve(pair.server);
+      else accepted.push(pair.server);
+      return pair.client;
     },
+    closed: () => end,
     async close() {
-      closed = true;
-      const taker = waiting;
-      waiting = null;
-      taker?.reject(CLOSED);
+      shut(null);
       await serving;
     },
   };

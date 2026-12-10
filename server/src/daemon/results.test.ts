@@ -208,8 +208,16 @@ describe('task results', () => {
         renameSync(join(task.root, 'next.txt'), join(task.root, 'report.txt'));
         expect(Buffer.from(await bulkDownload(bulk, offer)).toString()).toBe('first');
         expect(existsSync(join(task.store.dataDir, 'staging'))).toBe(false);
-        // A download can be read again from an offset while it is offered.
-        expect(Buffer.from(await bulkDownload(bulk, { ...offer, offset: 2 })).toString()).toBe('rst');
+        // An offer is read once; a computer that resumes asks again and reads from its offset.
+        await expect(bulkDownload(bulk, { ...offer, offset: 2 })).rejects.toThrow('closed');
+        expect(await bulk.closed()).toEqual({ code: 1, reason: 'unknown transfer' });
+        const again = memoryBulk(task.transfers, 'desktop-a');
+        try {
+          const next = await task.results.get('desktop-a', task.id, 'report.txt');
+          expect(Buffer.from(await bulkDownload(again, { ...next, offset: 2 })).toString()).toBe('cond');
+        } finally {
+          await again.close();
+        }
       } finally {
         await bulk.close();
         task.dispose();
@@ -226,6 +234,38 @@ describe('task results', () => {
         // Offers end after 10 minutes, and their files are closed.
         task.clock.advance(TRANSFER_TTL_MS + 1);
         await expect(task.results.get('desktop-a', task.id, 'report.txt')).resolves.toMatchObject({ kind: 'download' });
+      } finally {
+        task.dispose();
+      }
+    });
+
+    it('frees the place of a download read to its end, so a computer may download more files one after another', async () => {
+      const task = taskFolder({});
+      const bulk = memoryBulk(task.transfers, 'desktop-a');
+      try {
+        writeFileSync(join(task.root, 'report.txt'), 'report');
+        for (let index = 0; index <= MAX_PENDING_DOWNLOADS; index++) {
+          const offer = await task.results.get('desktop-a', task.id, 'report.txt');
+          expect(Buffer.from(await bulkDownload(bulk, offer)).toString()).toBe('report');
+        }
+        expect(task.transfers.pendingFileDownloads('desktop-a')).toBe(0);
+      } finally {
+        await bulk.close();
+        task.dispose();
+      }
+    });
+
+    it('frees the place of a download whose connection closed while it was read', async () => {
+      const task = taskFolder({});
+      const bulk = memoryBulk(task.transfers, 'desktop-a');
+      try {
+        writeFileSync(join(task.root, 'report.txt'), 'r'.repeat(4 * 1024 * 1024));
+        const offer = await task.results.get('desktop-a', task.id, 'report.txt');
+        const stream = await bulk.openStream();
+        await stream.write(Buffer.from(JSON.stringify({ transferId: offer.transferId, kind: offer.kind, offset: 0 }) + '\n'));
+        expect(await stream.read(1024)).not.toBeNull();
+        await bulk.close();
+        expect(task.transfers.pendingFileDownloads('desktop-a')).toBe(0);
       } finally {
         task.dispose();
       }

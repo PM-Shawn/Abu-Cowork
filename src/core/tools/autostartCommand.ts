@@ -2303,7 +2303,7 @@ const RECURSIVE_COPY: Record<string, { flags: string; valued: string }> = {
  * -a`, `scp -r`) lands as `<destination>/<name>` with all it holds, merged
  * into a folder of that name that is there (`cp -r src/Library ~` writes
  * `~/Library/LaunchAgents/…`): files of names not given written into that
- * folder.
+ * folder. A remote source (`[user@]host:path`) is named after its path.
  */
 function judgeUnixCopy(stage: Stage, context: LineContext): void {
   const { reading } = context;
@@ -2341,7 +2341,9 @@ function judgeUnixCopy(stage: Stage, context: LineContext): void {
   }
   writes(destination, context, sources);
   for (const source of sources) {
-    const name = stage.program === 'ditto' ? null : baseName(source, context);
+    const local = (stage.program === 'rsync' || stage.program === 'scp') && remote(source)
+      ? quoteWord(shellValue(source, reading).replace(/^[^/\\\s]{2,}:/, ''), reading) : source;
+    const name = stage.program === 'ditto' ? null : baseName(local, context);
     if (name === null) writesInto(destination, context);
     else if (tree) writesInto(joinWord(destination, name), context, [source]);
     else writes(joinWord(destination, name), context, [source]);

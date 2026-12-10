@@ -1686,6 +1686,25 @@ describe('commandSafety · start-at-sign-in locations', () => {
       });
     });
 
+    describe('4. scp and rsync name a remote source after the host', () => {
+      it.each([
+        'scp host:.zshrc ~',
+        'scp user@host:.zprofile ~/',
+        'rsync -a host:.zshrc ~/',
+        'scp host:Library/LaunchAgents/x.plist ~/Library/LaunchAgents/',
+        // control
+        'scp host:/home/u/.zshrc ~/',
+      ])('[macOS] refuses: %s', (command) => {
+        on('macos');
+        expect(autostartCommand(command)?.level).toBe('block');
+      });
+
+      it.each(['scp host:notes.txt ~', 'rsync -a user@host:.zshrc /tmp/'])('[macOS] keeps dev\'s verdict: %s', (command) => {
+        on('macos');
+        expect(autostartCommand(command)).toBeNull();
+      });
+    });
+
     describe('7. a $SHELL not read yet, or not readable, is a shell the rule does not model', () => {
       it('[macOS] asks about a line that names a place, and refuses what zsh / bash would refuse', () => {
         on('macos');

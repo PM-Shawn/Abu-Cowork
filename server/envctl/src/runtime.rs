@@ -1,4 +1,4 @@
-use abu_envctl::{CgroupState, Id, Request, Workspace, cgroup_state, checked_directory, oci_config};
+use abu_envctl::{CgroupState, Id, Request, TASK_GID, TASK_UID, Workspace, cgroup_state, checked_directory, oci_config};
 use crate::relay::Relay;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs::{self, File, Permissions}, io, os::{fd::{AsRawFd, OwnedFd}, unix::{fs::{MetadataExt, PermissionsExt}, net::UnixStream}}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::Arc};
@@ -46,6 +46,22 @@ fn protected_entries(dir: &Path) -> io::Result<()> {
 fn ensure_directory(path: &Path) -> io::Result<()> {
     if !path.try_exists()? { fs::create_dir(path)?; }
     protected(path)
+}
+
+// The upper directory is the root directory inside the environment. The task user owns it, as it
+// owns every entry of the image, so package managers can create and remove top-level entries.
+// Its name lives in the root-controlled bundle, which keeps the entry itself out of the task's reach.
+fn ensure_task_root(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    if !path.try_exists()? { fs::create_dir(path)?; }
+    if path.canonicalize()? != path || !fs::symlink_metadata(path)?.is_dir() {
+        return Err(io::Error::other(format!("Expected a directory: {}", path.display())));
+    }
+    std::os::unix::fs::lchown(path, Some(uid), Some(gid))?;
+    fs::set_permissions(path, Permissions::from_mode(0o755))
+}
+
+fn is_task_root(root: &fs::Metadata, uid: u32, gid: u32) -> bool {
+    root.is_dir() && root.uid() == uid && root.gid() == gid && root.mode() & 0o7777 == 0o755
 }
 
 fn mounted(path: &Path) -> io::Result<bool> {
@@ -172,12 +188,9 @@ impl Runtime {
         for subdir in ["upper", "work", "merged", "workspace-mount", "skills-mount"] {
             let path = bundle.join(subdir);
             if path.try_exists()? && mounted(&path)? { return Err(io::Error::other("Environment is already mounted")); }
-            ensure_directory(&path)?;
+            if subdir == "upper" { ensure_task_root(&path, TASK_UID, TASK_GID)?; } else { ensure_directory(&path)?; }
         }
         let merged = bundle.join("merged");
-        let upper = bundle.join("upper");
-        std::os::unix::fs::chown(&upper, Some(0), Some(0))?;
-        fs::set_permissions(upper, Permissions::from_mode(0o755))?;
         fs::set_permissions(bundle.join("work"), Permissions::from_mode(0o700))?;
         let workspace_base = data.join(binding.workspace.kind.directory());
         if workspace_base.canonicalize()? != workspace_base { return Err(io::Error::other("Invalid workspace base")); }
@@ -208,8 +221,7 @@ impl Runtime {
                 run(command("/usr/bin/mount").args(["--no-canonicalize", "--bind"]).arg(fd_path(source)).arg(dest))?;
             }
             run(command("/usr/bin/mount").args(["-t","overlay","-o",&options,"overlay"]).arg(&merged))?;
-            let root = fs::metadata(&merged)?;
-            if root.uid() != 0 || root.gid() != 0 || root.mode() & 0o7777 != 0o755 {
+            if !is_task_root(&fs::metadata(&merged)?, TASK_UID, TASK_GID) {
                 return Err(io::Error::other("Invalid overlay root ownership or permissions"));
             }
             if !cmd.status()?.success() { return Err(io::Error::other("runsc create failed")); }
@@ -245,5 +257,29 @@ mod tests {
     fn memory_read_requires_a_live_environment() {
         let request = serde_json::from_str(r#"{"op":"memoryCurrent","envId":"missing"}"#).unwrap();
         assert!(Runtime::default().dispatch(request).is_err());
+    }
+
+    // A recreated environment finds the upper directory owned by the task user from its first run.
+    #[test]
+    fn the_upper_directory_belongs_to_the_task_user_on_every_creation() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent").canonicalize().unwrap();
+        let fixture = tempfile::tempdir_in(scratch).unwrap();
+        let (uid, gid) = (unsafe { libc::geteuid() }, unsafe { libc::getegid() });
+        let upper = fixture.path().join("upper");
+        for mode in [0o700, 0o2777] {
+            ensure_task_root(&upper, uid, gid).unwrap();
+            let root = fs::metadata(&upper).unwrap();
+            assert!(is_task_root(&root, uid, gid));
+            assert!(!is_task_root(&root, uid + 1, gid) && !is_task_root(&root, uid, gid + 1));
+            fs::set_permissions(&upper, Permissions::from_mode(mode)).unwrap();
+            assert!(!is_task_root(&fs::metadata(&upper).unwrap(), uid, gid));
+        }
+        assert!(protected(&upper).is_err());
+        let link = fixture.path().join("link");
+        std::os::unix::fs::symlink(&upper, &link).unwrap();
+        assert!(ensure_task_root(&link, uid, gid).is_err());
+        let file = fixture.path().join("file");
+        fs::write(&file, b"").unwrap();
+        assert!(ensure_task_root(&file, uid, gid).is_err());
     }
 }

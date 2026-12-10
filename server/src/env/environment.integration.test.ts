@@ -10,7 +10,7 @@ import { build } from 'esbuild';
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { environmentLimits, type EnvHandle } from './driver';
 import { takeEgressDomains } from './egressProxy';
-import { packageFixture, wheelName } from './packageFixture';
+import { debPaths, packageFixture, wheelName } from './packageFixture';
 import { cgroupState, envctlSocket, RunscDriver } from './runscDriver';
 import { selectEnvDriver, selectProbeDriver } from './select';
 import { serverConnectorProbe } from '../daemon/connectors';
@@ -147,11 +147,23 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     return { dir, id, env, opts, recreate: async () => env = await driver.create(id, opts) };
   }
 
-  it('starts as uid 1000 and can list the 0755 overlay root', async () => {
+  it('starts as uid 1000 and owns the 0755 root directory', async () => {
     const { env } = await fixture();
     expect(await checked(env, ['id', '-u'])).toBe('1000');
     expect(await checked(env, ['ls', '/'])).toContain('workspace');
-    expect(await checked(env, ['stat', '-c', '%a', '/'])).toBe('755');
+    expect(await checked(env, ['stat', '-c', '%U:%G %a', '/'])).toBe('abu:abu 755');
+  });
+
+  it('gives the task user every entry of the root file system', { timeout: 600_000 }, async () => {
+    const { env } = await fixture();
+    const mounts = ['/proc', '/sys', '/dev', '/workspace', '/opt/abu-skills', '/etc/hosts', '/etc/hostname', '/etc/resolv.conf'];
+    const others = await checked(env, ['find', '/', '-xdev', '(', ...mounts.flatMap(path => ['-o', '-path', path]).slice(1), ')', '-prune',
+      '-o', '(', '!', '-user', 'abu', '-o', '-type', 'd', '!', '-perm', '-u=rwx', ')', '-print']);
+    expect(others).toBe('');
+    // gVisor and the Linux kernel report a missing name in the task's own directories the same way.
+    const missing = 'import os, sys\nfor path in sys.argv[1:]:\n    for remove in (os.unlink, os.rmdir):\n' +
+      '        try: remove(path)\n        except OSError as error: print(error.errno)';
+    expect(await checked(env, ['python3', '-c', missing, '/usr.dpkg-tmp', '/usr/games/none.dpkg-tmp'])).toBe('2\n2\n2\n2');
   });
 
   it.each(['workspace', 'home'] as const)('creates and moves files and directories under new names in %s', async root => {
@@ -327,9 +339,14 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     await env.file.write(home('w6.list'), Buffer.from('deb [trusted=yes] http://w6.test/apt ./\n'));
     const apt = ['apt-get', '-o', 'Dir::Etc::sourcelist=/home/abu/w6.list', '-o', 'Dir::Etc::sourceparts=-'];
     await checked(env, [...apt, 'update']);
-    await checked(env, [...apt, 'install', '-y', 'w6probe']);
+    const install = await run(env, [...apt, 'install', '-y', 'w6probe']);
+    expect(install.code, install.stderr).toBe(0);
+    expect(install.stdout + install.stderr).not.toContain('Permission denied');
     expect(await checked(env, ['dpkg-query', '-W', 'w6probe'])).toContain('1.0');
-    expect(await checked(env, ['cat', '/usr/share/w6probe/payload'])).toBe('w6-debian');
+    expect(await checked(env, ['cat', ...debPaths.map(path => '/' + path)])).toBe(debPaths.map(() => 'w6-debian').join('\n'));
+    expect(await checked(env, ['cat', '/var/log/dpkg.log'])).toContain('status installed w6probe:all 1.0');
+    await checked(env, [...apt, 'remove', '-y', 'w6probe']);
+    expect((await run(env, ['ls', ...debPaths.map(path => '/' + path)])).code).toBeGreaterThan(0);
     const requests = () => packages.takeRequests(id);
     expect(requests()).toContain('http /apt/w6probe.deb');
     await checked(env, ['pip', 'install', '--no-index', '--no-deps', 'http://w6.test/' + wheelName]);

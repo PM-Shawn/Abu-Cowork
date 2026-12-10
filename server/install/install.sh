@@ -219,6 +219,9 @@ install_linux() {
   tar --zstd -xf "$work/$pkg" --no-same-owner -C "$work/program"
   tar --zstd -xf "$work/$task" --numeric-owner -C "$work/task-rootfs"
   tar --zstd -xf "$work/$connector" --numeric-owner -C "$work/connector-rootfs"
+  # Entries of the task image belong to its task user. The host directories that hold the images belong to root.
+  chown root:root "$work/task-rootfs" "$work/connector-rootfs"
+  chmod 0755 "$work/task-rootfs" "$work/connector-rootfs"
   image_dir="/var/lib/abu/images/$image_version"
   version_dir="/opt/abu/versions/$release_version"
   if [ ! -d "$image_dir" ]; then

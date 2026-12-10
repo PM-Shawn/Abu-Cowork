@@ -37,6 +37,10 @@ pub enum Request {
     Stop { env_id: Id }, Delete { env_id: Id }, MemoryCurrent { env_id: Id },
 }
 
+/// The `abu` account of the task image. It runs every process of an environment.
+pub const TASK_UID: u32 = 1000;
+pub const TASK_GID: u32 = 1000;
+
 pub fn group_allowed(abu_gid: u32, primary: u32, supplementary: &[u32]) -> bool {
     primary == abu_gid || supplementary.contains(&abu_gid)
 }
@@ -111,7 +115,7 @@ pub fn oci_config(env_id: &Id, workspace: &str, skills: &str, total: u64) -> io:
     }
     Ok(serde_json::json!({
         "ociVersion":"1.0.2", "root":{"path":"merged","readonly":false},
-        "process":{"terminal":false,"user":{"uid":1000,"gid":1000,"additionalGids":[unsafe { libc::getegid() }]},"args":["/usr/local/bin/envd"],
+        "process":{"terminal":false,"user":{"uid":TASK_UID,"gid":TASK_GID,"additionalGids":[unsafe { libc::getegid() }]},"args":["/usr/local/bin/envd"],
             "cwd":"/workspace","env":env,"noNewPrivileges":true,
             "capabilities":{"bounding":[],"effective":[],"permitted":[],"inheritable":[],"ambient":[]}},
         "mounts":[

@@ -8,7 +8,8 @@ import { permittedAddresses } from './egressProxy';
 /**
  * envctl and Docker with runsc isolate task system calls behind gVisor's user-space kernel.
  * Docker with runc uses the host Linux kernel with namespaces, dropped capabilities and cgroups.
- * The task user can install software under /etc and /usr. Reclaim and recreation retain that
+ * The task user owns the environment's root file system, `/` included, and installs software
+ * with apt, pip and npm without privileges. Reclaim and recreation retain that
  * environment's writable layer. Register Docker's runsc runtime with --overlay2=none to keep
  * those writes in the container layer. Set ABU_DOCKER_STORAGE_QUOTA=1 on a quota-capable storage
  * driver to enforce the writable-layer limit. envctl applies project quotas where supported.

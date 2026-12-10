@@ -110,6 +110,23 @@ describe('ConnectServerPage', () => {
     expect(screen.queryByText('云端需要更新')).toBeNull();
   });
 
+  it('opens again on an empty code, without the last opening\'s result, and keeps the address', async () => {
+    const { connection } = connectionAnswering({ kind: 'paired' });
+    const view = renderPage(connection);
+    fireEvent.click(screen.getByRole('switch', { name: '使用自己的地址' }));
+    fireEvent.change(screen.getByLabelText('地址'), { target: { value: '100.64.0.5' } });
+    await submitCode('K7M2-9QXA-P4TB');
+    expect(await screen.findByText('已连接服务器「办公室服务器」')).toBeInTheDocument();
+
+    view.rerender(<ConnectServerPage open={false} onOpenChange={() => {}} />);
+    view.rerender(<ConnectServerPage open onOpenChange={() => {}} />);
+    expect(await screen.findByRole('button', { name: '连接' })).toBeInTheDocument();
+    expect(screen.queryByText('已连接服务器「办公室服务器」')).toBeNull();
+    expect(screen.getByLabelText('配对码')).toHaveValue('');
+    expect(screen.getByLabelText('配对码')).toBeEnabled();
+    expect(screen.getByLabelText('地址')).toHaveValue('100.64.0.5');
+  });
+
   it('says the code expired and gives the command that makes a new one', async () => {
     renderPage(connectionAnswering({ kind: 'expired' }).connection);
     await submitCode('K7M2-9QXA-P4TB');

@@ -101,6 +101,17 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
   const codeErrorId = useId();
   const addressErrorId = useId();
 
+  // Each opening starts on a fresh code: a code is used once, and the last opening's result
+  // (「已连接服务器」 of a device removed since) says nothing about this one. The address stays.
+  const [shownOpen, setShownOpen] = useState(open);
+  if (shownOpen !== open) {
+    setShownOpen(open);
+    if (open) {
+      setCode('');
+      setOutcome(null);
+    }
+  }
+
   useEffect(() => {
     if (!open) return;
     let current = true;

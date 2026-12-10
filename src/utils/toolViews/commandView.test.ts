@@ -5,6 +5,8 @@ import { DURABLE_RESULT_OMITTED_NOTE, boundToolCallRichContent } from '@/core/se
 import { COMMAND_OUTPUT_CUT_NOTE, type ToolResultRow } from '@/utils/toolResultFold';
 import { boundToolResult } from '@/core/context/toolResultSpill';
 import { outcomesAfterSpill } from '@/core/tools/helpers/toolOutcomes';
+import { buildConversationBranchFilePlan, markBranchFilesMissing } from '@/core/session/conversationBranchFiles';
+import { MISSING_NOTE } from '@/core/session/toolResultFileReference';
 import { commandOutputSections } from './commandView';
 
 /** The result run_command returns, with the positions it records after joining. */
@@ -74,6 +76,43 @@ describe('commandOutputSections', () => {
     const whole = texts(sections.whole)!;
     expect(whole.slice(0, 2)).toEqual(['stdout:', 'out 1']);
     expect(whole).toContain('<charsNotRead>');
+    expect(whole.slice(-4)).toEqual(['stderr:', 'build failed', '', 'exit code: 1']);
+  });
+
+  it('shows the stored text in a branch whose copy of the full output is missing', async () => {
+    const stdout = Array.from({ length: 12000 }, (_, i) => `out ${i + 1}`).join('\n');
+    const { text: full, outcome } = commandResult(stdout, 'build failed', 1);
+    const spilled = await boundToolResult({
+      toolCallId: 'tc_1', toolName: 'run_command', input: {}, result: full,
+      writeFile: async () => '/app/conversations/source/results/tc_1.txt',
+    });
+    const call: ToolCall = {
+      id: 'tc_1', name: 'run_command', input: {}, result: spilled,
+      commandOutcome: outcomesAfterSpill({ commandOutcome: outcome }, spilled)!.commandOutcome,
+    };
+    const plan = buildConversationBranchFilePlan({
+      sourceConversationId: 'source', childConversationId: 'child',
+      sourceDirectory: '/app/conversations/source', childDirectory: '/app/conversations/child',
+      messages: [{ id: 'child-assistant', role: 'assistant', content: 'Done', timestamp: 1, toolCalls: [call] }],
+      messageIdMap: new Map(), entries: [],
+    });
+    // The source conversation's results/tc_1.txt is gone, so the host records its copy as missing
+    // (electron/conversationBranchFiles.cjs) and the last line says the file is unavailable.
+    expect(plan.files.map((file) => file.sourceRelPath)).toEqual(['results/tc_1.txt']);
+    markBranchFilesMissing(plan, '/app/conversations/child', new Set([plan.files[0].targetRelPath]));
+    const branched = plan.messages[0].toolCalls![0];
+    expect(branched.result!.slice(branched.result!.lastIndexOf('\n') + 1)).toBe(MISSING_NOTE);
+    expect(branched.commandOutcome).toEqual({ exitCode: 1 });
+
+    const sections = commandOutputSections(branched.result!, branched.commandOutcome);
+    expect(sections.stdout).toBeNull();
+    expect(sections.stderr).toBeNull();
+    // All three null is what the step shows as "no output".
+    expect(sections.whole).not.toBeNull();
+    const whole = texts(sections.whole)!;
+    expect(whole.slice(0, 2)).toEqual(['stdout:', 'out 1']);
+    expect(whole).toContain('<charsNotRead>');
+    // Like the note it replaces, the line about the missing file is for the model, not a row.
     expect(whole.slice(-4)).toEqual(['stderr:', 'build failed', '', 'exit code: 1']);
   });
 

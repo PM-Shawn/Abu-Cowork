@@ -8,7 +8,8 @@ import {
 } from './index.ts';
 import type { PairFrame } from './index.ts';
 
-const fixtures = import.meta.glob<string>('../fixtures/v1/**/*.json', {
+// `worker/` holds the worker protocol, which `worker.contract.test.ts` checks.
+const fixtures = import.meta.glob<string>(['../fixtures/v1/**/*.json', '!../fixtures/v1/worker/**'], {
   eager: true, query: '?raw', import: 'default',
 });
 type MethodSchemas = { params: ZodType; result: ZodType };

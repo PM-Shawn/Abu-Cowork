@@ -168,6 +168,24 @@ impl FileRoot {
         Ok(result)
     }
 
+    pub fn mkdir(&self, path: &str) -> io::Result<()> {
+        let mut dir = self.0.try_clone()?;
+        let mut relative = std::path::PathBuf::new();
+        for component in Path::new(path).components() {
+            let Component::Normal(name) = component else { return Err(denied()); };
+            if !same_directory(&dir, &self.directory(&relative)?)? { return Err(denied()); }
+            match fs::mkdirat(&dir, name, Mode::from_bits_truncate(0o700)) {
+                Ok(()) | Err(Errno::EXIST) => (),
+                Err(error) => return Err(error.into()),
+            }
+            relative.push(name);
+            let child = File::from(fs::openat(&dir, name, DIRECTORY, Mode::empty())?);
+            if !same_directory(&child, &self.directory(&relative)?)? { return Err(denied()); }
+            dir = child;
+        }
+        Ok(())
+    }
+
     pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let (source, old) = self.parent(from)?;
         let (dest, new) = self.parent(to)?;

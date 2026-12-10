@@ -101,6 +101,41 @@ export function errorFromCaught(id: string | number | null, err: unknown): JsonR
   return makeError(id, -32603, 'Internal error', { message, stack });
 }
 
+/** Completes the existing RPC error boundary for an asynchronous request. */
+export async function replyToRequest(id: string | number | null, run: () => Promise<unknown>): Promise<void> {
+  try {
+    writeLine(makeResult(id, await run()));
+  } catch (error) {
+    writeLine(errorFromCaught(id, error));
+  }
+}
+
+/** Shared JSON decoding with the protocol's parse-error response. */
+export function decodeRpcLine(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new RpcError(-32700, 'Parse error');
+  }
+}
+
+/** Handles one trusted-parent request using the shared JSON-RPC error format. */
+export async function replyToLine(raw: string, dispatch: (method: string, params: unknown) => Promise<unknown>, reply: (value: unknown) => void = writeLine): Promise<void> {
+  let id: string | number | null = null;
+  try {
+    if (Buffer.byteLength(raw) > 16 * 1024 * 1024) throw new RpcError(-32600, 'Request exceeds the size limit');
+    const value = decodeRpcLine(raw);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new RpcError(-32600, 'Invalid request');
+    const message = value as JsonRpcRequest;
+    if (message.jsonrpc !== '2.0' || typeof message.method !== 'string'
+      || (typeof message.id !== 'string' && typeof message.id !== 'number')) throw new RpcError(-32600, 'A JSON-RPC request identifier is required');
+    id = message.id;
+    reply(makeResult(id, await dispatch(message.method, message.params)));
+  } catch (error) {
+    reply(errorFromCaught(id, error));
+  }
+}
+
 /** Exit only after any queued stdout writes have been flushed to the pipe. */
 export function flushAndExit(code: number): void {
   process.stdout.write('', () => process.exit(code));

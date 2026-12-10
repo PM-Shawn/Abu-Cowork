@@ -116,13 +116,8 @@ export async function snapshotMessageRevision(convId: string, message: Message):
   getCurrentAgentRunContext().pushFrame({ p: 'session', m: 'snapshotMessageRevision', a: [convId, message] });
 }
 
-let cachedPaths: ConversationPaths | null = null;
-
 async function ensurePaths(): Promise<ConversationPaths> {
-  if (!cachedPaths) {
-    cachedPaths = createConversationPaths(await appDataDir());
-  }
-  return cachedPaths;
+  return createConversationPaths(await appDataDir());
 }
 
 /**

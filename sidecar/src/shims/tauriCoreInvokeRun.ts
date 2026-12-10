@@ -41,6 +41,7 @@
 import { sendRequest } from '../rpcClient';
 import { agentRunContext } from '../agentRunContext';
 import { subagentRunContext } from '../subagentRunContext';
+import { currentRuntimeHost } from '../runtimeHostContext';
 import type { ShimThrowKind } from './shimThrowKind';
 
 /**
@@ -101,7 +102,7 @@ export async function invoke<T>(cmd: string, args?: InvokeArgsLike, options?: un
   if (args !== undefined && (Array.isArray(args) || args instanceof ArrayBuffer || ArrayBuffer.isView(args))) {
     throw new Error(`[sidecar] native.invoke args must be a plain record, not a binary payload: ${cmd}`);
   }
-  const runId = agentRunContext.getStore()?.runId ?? subagentRunContext.getStore()?.runId;
+  const runId = currentRuntimeHost()?.runId ?? agentRunContext.getStore()?.runId ?? subagentRunContext.getStore()?.runId;
   if (!runId) {
     throw new Error('[sidecar] native.invoke called outside an agent/subagent run context');
   }

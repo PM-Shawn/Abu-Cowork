@@ -250,6 +250,7 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
       read: path => file<Uint8Array>('read', path),
       write: (path, bytes) => file<void>('write', path, bytes),
       list: path => file<DirEntry[]>('list', path),
+      mkdir: path => file<void>('mkdir', path),
       remove: path => file<void>('remove', path),
       digest: path => file<string>('digest', path),
       rename: (path, to) => file<void>('rename', { ...path, to }),

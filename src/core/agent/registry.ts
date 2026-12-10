@@ -21,7 +21,7 @@ import { isBuiltinAgentPath } from './builtinAgent';
  * `registry.managed.test.ts` pins this set against what `registerBuiltins`
  * actually registers, so a new built-in cannot drift out of it.
  */
-import { BUILTIN_AGENT_NAMES as BUILTIN_AGENT_NAME_LIST, parseAgentI18n } from '../../../electron/shared/pluginAgentFormat.mjs';
+import { BUILTIN_AGENT_NAMES as BUILTIN_AGENT_NAME_LIST, parseAgentI18n } from '../../../shared/formats/pluginAgentFormat.mjs';
 const BUILTIN_AGENT_NAMES: ReadonlySet<string> = new Set(BUILTIN_AGENT_NAME_LIST);
 
 /** @see BUILTIN_AGENT_NAMES */
@@ -1144,4 +1144,4 @@ async function isOwnedFile(path: string): Promise<boolean> {
 /**
  * Serialize agent metadata + system prompt back to AGENT.md format (YAML frontmatter + Markdown body)
  */
-export { serializeAgentMd } from '../../../electron/shared/pluginAgentFormat.mjs';
+export { serializeAgentMd } from '../../../shared/formats/pluginAgentFormat.mjs';

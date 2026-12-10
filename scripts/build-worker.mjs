@@ -89,7 +89,7 @@ export async function buildWorker({ outfile, entry = path.resolve(root, 'server/
     write: false,
     bundle: true,
     platform: 'node',
-    target: 'node22',
+    target: 'node24',
     format: 'esm',
     sourcemap: false,
     minify: false,

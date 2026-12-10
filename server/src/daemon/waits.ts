@@ -1,0 +1,277 @@
+import { randomUUID } from 'node:crypto';
+import { RpcErrorCode } from '@abu/protocol';
+import { WORKER_ERROR_CODES, type WaitKind } from '@abu/protocol/worker';
+import { RpcFailure } from '../link/rpcFailure';
+import type { Store } from '../store/store';
+import { WorkerRequestFailure } from './workerProcess';
+
+// What a run waits on (tech plan §13): approvals (also the local step and the three
+// browser hand-offs, told apart by `kind` in `detail`), questions, and external
+// operations whose outcome is unknown. A wait never ends by itself. Each record
+// carries a revision; an answer names the revision it read and only the first
+// answer for that revision takes effect.
+
+export type { WaitKind };
+
+/** `ops.begin` for a tool use whose earlier attempt started and nobody has said whether it took effect. */
+export const OP_UNDECIDED = WORKER_ERROR_CODES.opUndecided;
+
+export interface PendingItem {
+  kind: WaitKind;
+  id: string;
+  runId: string;
+  conversationId: string;
+  revision: number;
+  detail: Record<string, unknown>;
+  summary: string;
+  createdAt: number;
+  remindedAt: number | null;
+  rereminded: boolean;
+}
+
+function text(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+/** One line naming what the person is asked about. */
+export function waitSummary(kind: WaitKind, detail: Record<string, unknown>): string {
+  switch (kind) {
+    case 'approval':
+      return text(detail.command) ?? text(detail.toolName) ?? kind;
+    case 'question': {
+      const questions = (detail.payload as { questions?: Array<{ question?: unknown }> } | undefined)?.questions ?? [];
+      return questions.map((item) => text(item.question)).filter(Boolean).join(' / ') || kind;
+    }
+    case 'localStep':
+      return text(detail.reason) ?? text(detail.tool) ?? kind;
+    case 'outcome':
+      return text(detail.userText) ?? text(detail.toolName) ?? kind;
+    default:
+      return text(detail.site) ?? text(detail.url) ?? text(detail.reason) ?? kind;
+  }
+}
+
+interface ApprovalRow {
+  id: string; run_id: string; conversation_id: string; summary: string; detail: string; revision: number;
+  created_at: number; reminded_at: number | null; rereminded_at: number | null;
+}
+interface QuestionRow {
+  id: string; run_id: string; conversation_id: string; prompt: string; revision: number;
+  created_at: number; reminded_at: number | null; rereminded_at: number | null;
+}
+interface OpRow {
+  id: string; run_id: string; conversation_id: string; tool_use_id: string; tool_name: string; input_digest: string;
+  user_text: string | null; state: 'started' | 'completed' | 'uncertain' | 'resolved'; result: string | null;
+  resolution: 'completed' | 'retry' | 'stop' | null; revision: number; started_at: number;
+}
+
+/**
+ * Records the wait a worker entered; entering the same wait again keeps the first record.
+ * An outcome wait turns the tool use's started operation into an uncertain one. A step
+ * on a computer removes its started operation: the request never reached the computer,
+ * so it runs once the computer can take it.
+ */
+export function enterWait(store: Store, input: { runId: string; conversationId: string; kind: WaitKind; toolUseId: string; detail: Record<string, unknown> }): void {
+  const now = store.now();
+  store.transaction(() => {
+    if (input.kind === 'outcome') {
+      const changed = store.db.prepare(`UPDATE external_ops SET state = 'uncertain', revision = revision + 1
+        WHERE run_id = ? AND tool_use_id = ? AND state IN ('started', 'uncertain')`).run(input.runId, input.toolUseId);
+      if (changed.changes === 0) throw new WorkerRequestFailure(-32602, 'No started operation for this outcome');
+    } else if (input.kind === 'question') {
+      const existing = store.db.prepare("SELECT id FROM questions WHERE run_id = ? AND tool_use_id = ? AND state = 'pending'").get(input.runId, input.toolUseId);
+      if (!existing) {
+        store.db.prepare(`INSERT INTO questions (id, run_id, conversation_id, tool_use_id, prompt, revision, state, created_at)
+          VALUES (?, ?, ?, ?, ?, 0, 'pending', ?)`).run(randomUUID(), input.runId, input.conversationId, input.toolUseId, JSON.stringify(input.detail), now);
+      }
+    } else {
+      if (input.kind === 'localStep') {
+        store.db.prepare("DELETE FROM external_ops WHERE run_id = ? AND tool_use_id = ? AND state = 'started'").run(input.runId, input.toolUseId);
+      }
+      const existing = store.db.prepare("SELECT id FROM approvals WHERE run_id = ? AND tool_use_id = ? AND state = 'pending'").get(input.runId, input.toolUseId);
+      if (!existing) {
+        const detail = { ...input.detail, kind: input.kind };
+        store.db.prepare(`INSERT INTO approvals (id, run_id, conversation_id, tool_use_id, summary, detail, revision, state, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, 0, 'pending', ?)`).run(randomUUID(), input.runId, input.conversationId, input.toolUseId,
+          waitSummary(input.kind, input.detail), JSON.stringify(detail), now);
+      }
+    }
+    store.db.prepare('UPDATE runs SET waiting_for = COALESCE(waiting_for, ?) WHERE id = ?').run(input.kind, input.runId);
+  });
+}
+
+export function lookupApproval(store: Store, conversationId: string, toolUseId: string): { decision: 'allow' | 'deny' } | null {
+  const row = store.db.prepare(`SELECT state FROM approvals WHERE conversation_id = ? AND tool_use_id = ? AND state IN ('allowed', 'denied')
+    ORDER BY created_at DESC LIMIT 1`).get(conversationId, toolUseId) as { state: 'allowed' | 'denied' } | undefined;
+  return row ? { decision: row.state === 'allowed' ? 'allow' : 'deny' } : null;
+}
+
+export function lookupAnswers(store: Store, conversationId: string, toolUseId: string): { answers: unknown[] } | null {
+  const row = store.db.prepare(`SELECT answer FROM questions WHERE conversation_id = ? AND tool_use_id = ? AND state = 'answered'
+    ORDER BY created_at DESC LIMIT 1`).get(conversationId, toolUseId) as { answer: string } | undefined;
+  return row ? { answers: JSON.parse(row.answer) as unknown[] } : null;
+}
+
+/** Everything the run waits on, oldest first. */
+export function pendingItems(store: Store, runId: string): PendingItem[] {
+  const approvals = (store.db.prepare("SELECT * FROM approvals WHERE run_id = ? AND state = 'pending'").all(runId) as unknown as ApprovalRow[])
+    .map((row): PendingItem => {
+      const detail = JSON.parse(row.detail) as Record<string, unknown>;
+      return {
+        kind: detail.kind as WaitKind, id: row.id, runId: row.run_id, conversationId: row.conversation_id, revision: row.revision,
+        detail, summary: row.summary, createdAt: row.created_at, remindedAt: row.reminded_at, rereminded: row.rereminded_at !== null,
+      };
+    });
+  const questions = (store.db.prepare("SELECT * FROM questions WHERE run_id = ? AND state = 'pending'").all(runId) as unknown as QuestionRow[])
+    .map((row): PendingItem => {
+      const detail = JSON.parse(row.prompt) as Record<string, unknown>;
+      return {
+        kind: 'question', id: row.id, runId: row.run_id, conversationId: row.conversation_id, revision: row.revision,
+        detail, summary: waitSummary('question', detail), createdAt: row.created_at, remindedAt: row.reminded_at, rereminded: row.rereminded_at !== null,
+      };
+    });
+  const outcomes = (store.db.prepare("SELECT * FROM external_ops WHERE run_id = ? AND state = 'uncertain'").all(runId) as unknown as OpRow[])
+    .map((row): PendingItem => {
+      const detail = { toolName: row.tool_name, userText: row.user_text ?? row.tool_name };
+      return {
+        kind: 'outcome', id: row.id, runId: row.run_id, conversationId: row.conversation_id, revision: row.revision,
+        detail, summary: waitSummary('outcome', detail), createdAt: row.started_at, remindedAt: null, rereminded: true,
+      };
+    });
+  return [...approvals, ...questions, ...outcomes].sort((a, b) => a.createdAt - b.createdAt);
+}
+
+/** Whether the tool use has an approval, a question or another step of the person still open. */
+export function waitsForPerson(store: Store, runId: string, toolUseId: string): boolean {
+  return ['approvals', 'questions'].some((table) => store.db.prepare(`SELECT 1 FROM ${table} WHERE run_id = ? AND tool_use_id = ? AND state = 'pending'`)
+    .get(runId, toolUseId) !== undefined);
+}
+
+/** Pending approvals and questions of every waiting run that still need their second notice. */
+export function itemsAwaitingReminder(store: Store): PendingItem[] {
+  const runs = store.db.prepare("SELECT id FROM runs WHERE state = 'waiting'").all() as Array<{ id: string }>;
+  return runs.flatMap((run) => pendingItems(store, run.id)).filter((item) => item.kind !== 'outcome' && !item.rereminded);
+}
+
+function itemTable(kind: WaitKind): 'approvals' | 'questions' | 'external_ops' {
+  return kind === 'question' ? 'questions' : kind === 'outcome' ? 'external_ops' : 'approvals';
+}
+
+export function markReminded(store: Store, item: PendingItem, column: 'reminded_at' | 'rereminded_at'): void {
+  if (item.kind === 'outcome') return;
+  store.db.prepare(`UPDATE ${itemTable(item.kind)} SET ${column} = ? WHERE id = ?`).run(store.now(), item.id);
+}
+
+function settleFailure(store: Store, table: 'approvals' | 'questions' | 'external_ops', id: string, what: string): never {
+  const row = store.db.prepare(`SELECT id FROM ${table} WHERE id = ?`).get(id);
+  if (!row) throw new RpcFailure(RpcErrorCode.notFound, `${what} not found`);
+  throw new RpcFailure(RpcErrorCode.alreadyHandled, `${what} was already handled`);
+}
+
+function runOf(store: Store, table: 'approvals' | 'questions' | 'external_ops', id: string): { runId: string; conversationId: string } {
+  const row = store.db.prepare(`SELECT run_id, conversation_id FROM ${table} WHERE id = ?`).get(id) as { run_id: string; conversation_id: string };
+  return { runId: row.run_id, conversationId: row.conversation_id };
+}
+
+export function decideApproval(store: Store, input: { approvalId: string; revision: number; allow: boolean; deviceId: string | null }): { runId: string; conversationId: string } {
+  return store.transaction(() => {
+    const changed = store.db.prepare(`UPDATE approvals SET state = ?, revision = revision + 1, decided_by = ?, decided_at = ?
+      WHERE id = ? AND revision = ? AND state = 'pending'`).run(input.allow ? 'allowed' : 'denied', input.deviceId, store.now(), input.approvalId, input.revision);
+    if (changed.changes === 0) settleFailure(store, 'approvals', input.approvalId, 'Approval');
+    return runOf(store, 'approvals', input.approvalId);
+  });
+}
+
+/**
+ * The answer the worker hands to the question tool. A single question takes the text
+ * as its one choice; several questions take a JSON array with the choices of each.
+ */
+function answersFor(prompt: Record<string, unknown>, answer: string): Array<{ header: string; question: string; selected: string[] }> {
+  const questions = ((prompt.payload as { questions?: Array<{ header?: unknown; question?: unknown }> } | undefined)?.questions ?? [])
+    .map((item) => ({ header: String(item.header ?? ''), question: String(item.question ?? '') }));
+  if (questions.length === 1) return [{ ...questions[0], selected: [answer] }];
+  const selected = JSON.parse(answer) as unknown;
+  if (!Array.isArray(selected) || selected.length !== questions.length ||
+      !selected.every((choices) => Array.isArray(choices) && choices.every((choice) => typeof choice === 'string'))) {
+    throw new RpcFailure(RpcErrorCode.invalidParams, 'Answer every question with a list of choices');
+  }
+  return questions.map((item, index) => ({ ...item, selected: selected[index] as string[] }));
+}
+
+export function answerQuestion(store: Store, input: { questionId: string; revision: number; answer: string; deviceId: string | null }): { runId: string; conversationId: string } {
+  return store.transaction(() => {
+    const row = store.db.prepare('SELECT prompt FROM questions WHERE id = ?').get(input.questionId) as { prompt: string } | undefined;
+    if (!row) throw new RpcFailure(RpcErrorCode.notFound, 'Question not found');
+    const answers = answersFor(JSON.parse(row.prompt) as Record<string, unknown>, input.answer);
+    const changed = store.db.prepare(`UPDATE questions SET state = 'answered', answer = ?, revision = revision + 1, answered_by = ?, answered_at = ?
+      WHERE id = ? AND revision = ? AND state = 'pending'`).run(JSON.stringify(answers), input.deviceId, store.now(), input.questionId, input.revision);
+    if (changed.changes === 0) settleFailure(store, 'questions', input.questionId, 'Question');
+    return runOf(store, 'questions', input.questionId);
+  });
+}
+
+export function resolveOutcome(store: Store, input: { opId: string; revision: number; choice: 'completed' | 'retry' | 'stop'; confirmedText: string }): { runId: string; conversationId: string } {
+  return store.transaction(() => {
+    const result = input.choice === 'completed' ? JSON.stringify(input.confirmedText) : null;
+    const changed = store.db.prepare(`UPDATE external_ops SET state = 'resolved', resolution = ?, result = ?, revision = revision + 1, completed_at = ?
+      WHERE id = ? AND revision = ? AND state = 'uncertain'`).run(input.choice, result, store.now(), input.opId, input.revision);
+    if (changed.changes === 0) settleFailure(store, 'external_ops', input.opId, 'Operation');
+    return runOf(store, 'external_ops', input.opId);
+  });
+}
+
+/** Approvals and questions still open when their run ends are cancelled. */
+export function cancelPending(store: Store, runId: string): void {
+  store.db.prepare("UPDATE approvals SET state = 'cancelled', revision = revision + 1 WHERE run_id = ? AND state = 'pending'").run(runId);
+  store.db.prepare("UPDATE questions SET state = 'cancelled', revision = revision + 1 WHERE run_id = ? AND state = 'pending'").run(runId);
+  store.db.prepare("UPDATE external_ops SET state = 'resolved', resolution = 'stop', revision = revision + 1 WHERE run_id = ? AND state = 'uncertain'").run(runId);
+}
+
+/**
+ * `ops.begin`: a completed operation (or one the person confirmed) hands back its result,
+ * one the person chose to run again starts over, and one nobody decided is refused.
+ */
+export function beginOperation(store: Store, input: { runId: string; conversationId: string; toolUseId: string; toolName: string; inputDigest: string; userText: string }): { kind: 'execute'; opId: string } | { kind: 'completed'; result: unknown } {
+  return store.transaction(() => {
+    const row = store.db.prepare('SELECT * FROM external_ops WHERE tool_use_id = ?').get(input.toolUseId) as unknown as OpRow | undefined;
+    if (!row) {
+      const opId = randomUUID();
+      store.db.prepare(`INSERT INTO external_ops (id, run_id, conversation_id, tool_use_id, tool_name, input_digest, user_text, state, revision, started_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'started', 0, ?)`).run(opId, input.runId, input.conversationId, input.toolUseId, input.toolName, input.inputDigest, input.userText, store.now());
+      return { kind: 'execute', opId };
+    }
+    if (row.conversation_id !== input.conversationId || row.input_digest !== input.inputDigest) {
+      throw new WorkerRequestFailure(-32602, 'This tool use was recorded with another input');
+    }
+    if (row.state === 'completed' || (row.state === 'resolved' && row.resolution === 'completed')) {
+      return { kind: 'completed', result: JSON.parse(row.result!) as unknown };
+    }
+    if (row.state === 'resolved' && row.resolution === 'retry') {
+      store.db.prepare(`UPDATE external_ops SET state = 'started', resolution = NULL, result = NULL, completed_at = NULL,
+        revision = revision + 1, started_at = ? WHERE id = ?`).run(store.now(), row.id);
+      return { kind: 'execute', opId: row.id };
+    }
+    throw new WorkerRequestFailure(OP_UNDECIDED, 'Nobody has said whether this operation took effect');
+  });
+}
+
+export function completeOperation(store: Store, input: { runId: string; opId: string; result: unknown }): void {
+  const changed = store.db.prepare(`UPDATE external_ops SET state = 'completed', result = ?, completed_at = ?, revision = revision + 1
+    WHERE id = ? AND run_id = ? AND state = 'started'`).run(JSON.stringify(input.result), store.now(), input.opId, input.runId);
+  if (changed.changes === 0) throw new WorkerRequestFailure(-32602, 'Operation is not waiting for its result');
+}
+
+/** Operations of the run that started and never reported a result. */
+export function startedOperations(store: Store, runId: string): Array<{ id: string; toolUseId: string }> {
+  return (store.db.prepare("SELECT id, tool_use_id FROM external_ops WHERE run_id = ? AND state = 'started'").all(runId) as Array<{ id: string; tool_use_id: string }>)
+    .map((row) => ({ id: row.id, toolUseId: row.tool_use_id }));
+}
+
+export function operationState(store: Store, toolUseId: string): OpRow['state'] | undefined {
+  const row = store.db.prepare('SELECT state FROM external_ops WHERE tool_use_id = ?').get(toolUseId) as { state: OpRow['state'] } | undefined;
+  return row?.state;
+}
+
+export function markUncertain(store: Store, opId: string): void {
+  store.db.prepare("UPDATE external_ops SET state = 'uncertain', revision = revision + 1 WHERE id = ? AND state = 'started'").run(opId);
+}

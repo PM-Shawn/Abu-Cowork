@@ -1,0 +1,49 @@
+import { getSetting } from '../store/settings';
+import type { Store } from '../store/store';
+
+// One queue for the whole server (tech plan §14): runs start in `enqueued_seq` order
+// while a slot is free. Only a run whose worker is executing takes a slot; a run that
+// waits for the person and the subtasks a worker runs inside itself take none.
+
+const GIB = 2 ** 30;
+
+/**
+ * `max(1, min(⌊cpu/2⌋, ⌊GiB/4⌋))`. Memory is counted in whole GiB as the server is sold
+ * (an "8 GB" machine reports a little under 8 GiB to the system).
+ */
+export function defaultSlots(cpus: number, totalMemoryBytes: number): number {
+  const gib = Math.round(totalMemoryBytes / GIB);
+  return Math.max(1, Math.min(Math.floor(cpus / 2), Math.floor(gib / 4)));
+}
+
+/** The `concurrency` setting replaces the default when the person set one. */
+export function slotCount(store: Store, cpus: number, totalMemoryBytes: number): number {
+  const configured = getSetting(store, 'concurrency');
+  if (configured === undefined) return defaultSlots(cpus, totalMemoryBytes);
+  const value = Number(configured);
+  if (!Number.isSafeInteger(value) || value < 1) throw new Error(`Invalid concurrency setting ${configured}`);
+  return value;
+}
+
+export function enqueue(store: Store, runId: string): void {
+  const { next } = store.db.prepare('SELECT COALESCE(MAX(enqueued_seq), 0) + 1 AS next FROM run_queue').get() as { next: number };
+  store.db.prepare('INSERT INTO run_queue (run_id, enqueued_seq, enqueued_at) VALUES (?, ?, ?)').run(runId, next, store.now());
+}
+
+export function dequeue(store: Store, runId: string): void {
+  store.db.prepare('DELETE FROM run_queue WHERE run_id = ?').run(runId);
+}
+
+export function queueHead(store: Store): string | undefined {
+  const row = store.db.prepare('SELECT run_id FROM run_queue ORDER BY enqueued_seq LIMIT 1').get() as { run_id: string } | undefined;
+  return row?.run_id;
+}
+
+/** Each queued run with the number of runs ahead of it. */
+export function queuePositions(store: Store): Array<{ runId: string; conversationId: string; position: number }> {
+  const rows = store.db.prepare(`
+    SELECT q.run_id AS runId, r.conversation_id AS conversationId FROM run_queue q JOIN runs r ON r.id = q.run_id
+    ORDER BY q.enqueued_seq
+  `).all() as Array<{ runId: string; conversationId: string }>;
+  return rows.map((row, position) => ({ ...row, position }));
+}

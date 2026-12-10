@@ -52692,6 +52692,22 @@ var zhCN = {
     removeOthersConfirmMessage: "只保留这台电脑，其他设备会立刻断开，要重新配对才能连接。",
     devicesUnavailable: "连接服务器后才能查看设备。"
   },
+  cloudRun: {
+    commandInterrupted: "服务器重启，这条命令被中断。",
+    commandOutputBefore: "中断前已经收到的输出：",
+    commandNoOutput: "中断前没有收到输出。",
+    toolInterrupted: "服务器重启，这一步被中断，没有得到结果。",
+    outcomeConfirmed: "用户确认这一步已经完成。",
+    notifyDone: "任务完成了：{title}",
+    notifyFailed: "任务没有完成：{title}",
+    notifyApproval: "等你确认：{summary}",
+    notifyQuestion: "等你回答：{summary}",
+    notifyLocalStep: "下一步需要这台电脑：{summary}",
+    notifyLogin: "需要你登录：{summary}",
+    notifyVerification: "需要你完成验证：{summary}",
+    notifyPayment: "需要你完成支付：{summary}",
+    notifyOutcome: "不确定这一步有没有完成：{summary}"
+  },
   voiceInput: {
     title: "语音",
     description: "在输入框用麦克风说话，本地识别成文字插入草稿。音频不离开本机，也不会自动发送。",
@@ -57325,6 +57341,22 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     removeOthersConfirmTitle: "Remove all other devices?",
     removeOthersConfirmMessage: "Only this computer stays. The others are disconnected at once and have to pair again to connect.",
     devicesUnavailable: "Connect to the server to see its devices."
+  },
+  cloudRun: {
+    commandInterrupted: "The server restarted and this command was interrupted.",
+    commandOutputBefore: "Output received before the interruption:",
+    commandNoOutput: "No output was received before the interruption.",
+    toolInterrupted: "The server restarted and this step was interrupted before it returned a result.",
+    outcomeConfirmed: "The user confirmed that this step was completed.",
+    notifyDone: "Task finished: {title}",
+    notifyFailed: "The task did not finish: {title}",
+    notifyApproval: "Waiting for your approval: {summary}",
+    notifyQuestion: "Waiting for your answer: {summary}",
+    notifyLocalStep: "The next step needs this computer: {summary}",
+    notifyLogin: "Sign-in needed: {summary}",
+    notifyVerification: "Verification needed: {summary}",
+    notifyPayment: "Payment needed: {summary}",
+    notifyOutcome: "Not sure whether this step was completed: {summary}"
   },
   voiceInput: {
     title: "Voice",

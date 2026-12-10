@@ -3855,6 +3855,23 @@ const enUS: TranslationDict = {
     devicesUnavailable: 'Connect to the server to see its devices.',
   },
 
+  cloudRun: {
+    commandInterrupted: 'The server restarted and this command was interrupted.',
+    commandOutputBefore: 'Output received before the interruption:',
+    commandNoOutput: 'No output was received before the interruption.',
+    toolInterrupted: 'The server restarted and this step was interrupted before it returned a result.',
+    outcomeConfirmed: 'The user confirmed that this step was completed.',
+    notifyDone: 'Task finished: {title}',
+    notifyFailed: 'The task did not finish: {title}',
+    notifyApproval: 'Waiting for your approval: {summary}',
+    notifyQuestion: 'Waiting for your answer: {summary}',
+    notifyLocalStep: 'The next step needs this computer: {summary}',
+    notifyLogin: 'Sign-in needed: {summary}',
+    notifyVerification: 'Verification needed: {summary}',
+    notifyPayment: 'Payment needed: {summary}',
+    notifyOutcome: 'Not sure whether this step was completed: {summary}',
+  },
+
   voiceInput: {
     title: 'Voice',
     description: 'Speak into the composer and get the text in your draft. Recognition runs on this computer; audio never leaves it and nothing is sent automatically.',

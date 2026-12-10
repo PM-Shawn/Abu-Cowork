@@ -1,4 +1,5 @@
 import { mkdirSync } from 'node:fs';
+import { availableParallelism, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { PAIR_TCP_PORT } from '@abu/protocol';
 import { listDevices } from '../store/devices';
@@ -12,7 +13,12 @@ import { pruneRequestResults } from '../link/idempotency';
 import { PairingService, type PairEntry } from '../link/pairing';
 import { defaultVersions, startLinkServices, type LinkServices } from '../link/services';
 import type { ServerVersions } from '../link/session';
+import type { DeviceToolDefinition } from '@abu/protocol/worker';
+import type { EnvDriver } from '../env/driver';
+import { EgressProxy } from '../env/egressProxy';
+import { selectEnvDriver } from '../env/select';
 import { AdminError, prepareAdminDirectory, startAdminSocket, type AdminHandler, type AdminSocket } from './adminSocket';
+import { registerRunMethods, RunService, type WorkerSettings } from './runs';
 
 export const DEFAULT_DATA_DIR = '/var/lib/abu';
 export const DEFAULT_ADMIN_SOCKET = '/run/abu/admin.sock';
@@ -28,6 +34,17 @@ export interface DaemonOptions {
   versions: ServerVersions;
   /** Runs once the link services are up; later work packages register their RPC methods here. */
   extend?: (services: DaemonServices) => void | Promise<void>;
+  /** Task runs: the queue, worker processes and their environments. */
+  runs?: RunsConfig;
+}
+
+export interface RunsConfig {
+  envDriver: () => EnvDriver;
+  imageVersion: string;
+  workerPath: string;
+  resourceDir: string;
+  settings: () => WorkerSettings;
+  deviceTools: () => DeviceToolDefinition[];
 }
 
 export interface DaemonServices {
@@ -35,6 +52,7 @@ export interface DaemonServices {
   identity: ServerIdentity;
   link: LinkServices;
   pairing: PairingService;
+  runs?: RunService;
 }
 
 export interface Daemon {
@@ -60,10 +78,23 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     gate: () => gate,
     primaryRelay: () => gate?.config.relayUrl,
   });
-  const startLink = () => startLinkServices({ store, identity, versions: options.versions, bindPort: options.port, gate: () => gate });
+  let runs: RunService | undefined;
+  const startLink = async () => {
+    const started = await startLinkServices({ store, identity, versions: options.versions, bindPort: options.port, gate: () => gate });
+    if (options.runs) registerRunMethods(started.router, () => runs!);
+    return started;
+  };
   let link = await startLink();
+  if (options.runs) {
+    runs = await RunService.start({
+      store, events: () => link.events, envDriver: options.runs.envDriver(), imageVersion: options.runs.imageVersion,
+      cpus: availableParallelism(), totalMemoryBytes: totalmem(),
+      workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir, settings: options.runs.settings,
+      deviceTools: options.runs.deviceTools, egress: (envId) => new EgressProxy(envId),
+    });
+  }
   const entry: PairEntry = await pairing.startEntry(options.port, undefined, store.now);
-  const services = (): DaemonServices => ({ store, identity, link, pairing });
+  const services = (): DaemonServices => ({ store, identity, link, pairing, runs });
   await options.extend?.(services());
 
   await pairing.replaceUnservedCode();
@@ -154,6 +185,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       clearInterval(sweep);
       await cleaning;
       await admin.close();
+      await runs?.halt();
       await entry.close();
       await pairing.close();
       await link.stop();
@@ -162,14 +194,31 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   };
 }
 
-export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: string; adminSocket?: string; adminGroup?: string; port?: string }, serverVersion: string): DaemonOptions {
+export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: string; adminSocket?: string; adminGroup?: string; port?: string }, serverVersion: string, workerPath: string): DaemonOptions {
   const port = Number(args.port ?? env.ABU_PORT ?? PAIR_TCP_PORT);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`Invalid port ${String(args.port ?? env.ABU_PORT)}`);
+  const required = (name: string): string => {
+    const value = env[name];
+    if (!value) throw new Error(`${name} is not set`);
+    return value;
+  };
   return {
     dataDir: args.dataDir ?? env.ABU_DATA_DIR ?? DEFAULT_DATA_DIR,
     adminSocket: args.adminSocket ?? env.ABU_ADMIN_SOCKET ?? DEFAULT_ADMIN_SOCKET,
     adminGroup: args.adminGroup,
     port,
     versions: defaultVersions(serverVersion),
+    runs: {
+      envDriver: selectEnvDriver,
+      imageVersion: required('ABU_ENV_IMAGE_VERSION'),
+      workerPath,
+      resourceDir: required('ABU_RESOURCE_DIR'),
+      settings: () => {
+        // The model and tool settings a worker runs with come from the desktop's library sync (W9).
+        throw new Error('No desktop has synced its settings to this server yet');
+      },
+      // The computer-only tool definitions arrive with the desktop's migration (W9 `listDeviceTools`).
+      deviceTools: () => [],
+    },
   };
 }

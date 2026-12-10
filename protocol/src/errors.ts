@@ -15,6 +15,8 @@ export const RpcErrorCode = {
   /** A `clientRequestId` was reused with different content. */
   requestConflict: -32003,
   notFound: -32004,
+  /** An approval, answer or outcome choice arrived after another device already settled it. */
+  alreadyHandled: -32005,
 } as const;
 export type RpcErrorCode = typeof RpcErrorCode[keyof typeof RpcErrorCode];
 

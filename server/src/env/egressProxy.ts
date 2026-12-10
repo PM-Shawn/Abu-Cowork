@@ -148,6 +148,7 @@ export class EgressProxy {
   accept(stream: Duplex) { this.server.emit('connection', stream); }
   domains(): Record<string, number> { return Object.fromEntries(visits.get(this.envId) ?? []); }
 
+  /** `env.fetch`: one HTTP request of the worker, through the same numeric-address dial. */
   fetch(input: EnvFetchRequest) {
     return fetchThroughEgress(input, url => this.dial(url));
   }

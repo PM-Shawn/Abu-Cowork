@@ -88,16 +88,31 @@ export const taskMethods = {
   },
 };
 
+// The item a waiting run waits on: `approvalId`, `questionId` or `opId` of the answering method,
+// with the revision that method expects and what the card shows.
+const pendingItem = z.strictObject({ id, revision: uint, detail: jsonObject });
+export const notifyKind = z.enum(['done', 'action', 'failed', 'scheduleDone', 'retrying', 'goalStopped']);
+
 export const taskEvents = {
   'run.state': z.strictObject({
     conversationId: id,
     state: runState,
     queuePosition: uint.optional(),
     waitingFor: waitingFor.optional(),
-  }).refine(({ state, queuePosition, waitingFor }) =>
+    pending: pendingItem.optional(),
+  }).refine(({ state, queuePosition, waitingFor, pending }) =>
     (state === 'queued') === (queuePosition !== undefined) &&
-    (state === 'waiting') === (waitingFor !== undefined), {
-    message: 'Queued runs carry a queue position and waiting runs carry a reason',
+    (state === 'waiting') === (waitingFor !== undefined) &&
+    (state === 'waiting') === (pending !== undefined), {
+    message: 'Queued runs carry a queue position and waiting runs carry a reason and the item they wait on',
   }),
   'conversation.lines': z.strictObject({ conversationId: id, fromLine: uint, lines }),
+  notification: z.strictObject({
+    notificationId: id,
+    conversationId: id,
+    runId: id.optional(),
+    kind: notifyKind,
+    text: z.string().min(1),
+    createdAt: timestamp,
+  }),
 };

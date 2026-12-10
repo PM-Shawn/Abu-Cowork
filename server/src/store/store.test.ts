@@ -11,7 +11,7 @@ import { manualClock, testDir, testStore, type TestDir } from '../testing/fixtur
 const TABLES = [
   'server_identity', 'devices', 'pairing_codes', 'settings', 'secrets', 'conversations',
   'conversation_mirrors', 'runs', 'run_queue', 'approvals', 'questions', 'external_ops',
-  'goal_state', 'uploads', 'upload_chunks', 'file_manifests', 'cloud_folders', 'schedules',
+  'background_jobs', 'goal_state', 'uploads', 'upload_chunks', 'file_manifests', 'cloud_folders', 'schedules',
   'schedule_runs', 'triggers', 'trigger_runs', 'notifications', 'push_registrations',
   'library_entries', 'browser_logins', 'connectors', 'shares', 'storage_usage', 'updates',
   'backups', 'events', 'gate_operations', 'request_results',

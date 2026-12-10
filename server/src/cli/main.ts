@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import QRCode from 'qrcode';
 import { DEFAULT_ADMIN_SOCKET, daemonOptionsFrom, startDaemon } from '../daemon/main';
@@ -70,7 +71,7 @@ export async function main(argv: string[]): Promise<number> {
     case 'daemon': {
       const daemon = await startDaemon(daemonOptionsFrom(process.env, {
         dataDir: values['data-dir'], adminSocket: values['admin-socket'], adminGroup: values['admin-group'], port: values.port,
-      }, __ABU_SERVER_VERSION__));
+      }, __ABU_SERVER_VERSION__, fileURLToPath(new URL('./worker.mjs', import.meta.url))));
       const stop = () => { void daemon.stop().then(() => process.exit(0)); };
       process.once('SIGTERM', stop);
       process.once('SIGINT', stop);

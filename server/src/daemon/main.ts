@@ -1,0 +1,175 @@
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { PAIR_TCP_PORT } from '@abu/protocol';
+import { listDevices } from '../store/devices';
+import { createServerIdentity, setPrimaryRelay, type ServerIdentity } from '../store/identity';
+import { getSetting, setSetting } from '../store/settings';
+import { openStore, type Store } from '../store/store';
+import { removePairedDevices } from '../link/coreMethods';
+import { GateClient, selfDeployedGate } from '../link/gate';
+import { flushGateOperations } from '../link/gateOperations';
+import { pruneRequestResults } from '../link/idempotency';
+import { PairingService, type PairEntry } from '../link/pairing';
+import { defaultVersions, startLinkServices, type LinkServices } from '../link/services';
+import type { ServerVersions } from '../link/session';
+import { AdminError, prepareAdminDirectory, startAdminSocket, type AdminHandler, type AdminSocket } from './adminSocket';
+
+export const DEFAULT_DATA_DIR = '/var/lib/abu';
+export const DEFAULT_ADMIN_SOCKET = '/run/abu/admin.sock';
+/** Expired pairing codes and old events are cleared this often. */
+const SWEEP_INTERVAL_MS = 30_000;
+
+export interface DaemonOptions {
+  dataDir: string;
+  adminSocket: string;
+  adminGroup?: string;
+  /** TCP pairing entry and iroh UDP share this port number (tech plan §6). */
+  port: number;
+  versions: ServerVersions;
+  /** Runs once the link services are up; later work packages register their RPC methods here. */
+  extend?: (services: DaemonServices) => void | Promise<void>;
+}
+
+export interface DaemonServices {
+  store: Store;
+  identity: ServerIdentity;
+  link: LinkServices;
+  pairing: PairingService;
+}
+
+export interface Daemon {
+  services(): DaemonServices;
+  stop(): Promise<void>;
+}
+
+function gateFor(store: Store, identity: ServerIdentity): GateClient | undefined {
+  const relay = getSetting(store, 'relayUrl');
+  return relay === undefined ? undefined : new GateClient(selfDeployedGate(relay), identity.endpointKey, store.now);
+}
+
+export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
+  const adminGid = prepareAdminDirectory(options.adminSocket, options.adminGroup);
+  mkdirSync(options.dataDir, { recursive: true, mode: 0o750 });
+  const store = openStore(join(options.dataDir, 'abu.db'));
+  const identity = createServerIdentity(store);
+  let gate = gateFor(store, identity);
+  const pairing = new PairingService({
+    store,
+    identity,
+    versions: options.versions,
+    gate: () => gate,
+    primaryRelay: () => gate?.config.relayUrl,
+  });
+  const startLink = () => startLinkServices({ store, identity, versions: options.versions, bindPort: options.port, gate: () => gate });
+  let link = await startLink();
+  const entry: PairEntry = await pairing.startEntry(options.port, undefined, store.now);
+  const services = (): DaemonServices => ({ store, identity, link, pairing });
+  await options.extend?.(services());
+
+  await pairing.replaceUnservedCode();
+  // A server nobody paired yet shows its first code right away (`abu pair --print-current`).
+  if (listDevices(store).length === 0 && pairing.currentCode() === undefined) await pairing.newCode();
+
+  let cleanupFailures = 0;
+  let cleanupError: string | null = null;
+  let cleaning: Promise<void> | undefined;
+  const sweep = setInterval(() => {
+    if (cleaning) return;
+    cleaning = Promise.allSettled([pairing.sweep(), flushGateOperations(store, gate)]).then(results => {
+      const failure = results.find(result => result.status === 'rejected');
+      cleanupFailures = failure ? cleanupFailures + 1 : 0;
+      cleanupError = failure ? String(failure.reason) : null;
+      if (failure) console.warn('[daemon] pairing cleanup failed:', failure.reason);
+    }).finally(() => { cleaning = undefined; });
+    link.events.prune();
+    pruneRequestResults(store);
+  }, SWEEP_INTERVAL_MS);
+  sweep.unref();
+
+  const handler: AdminHandler = async (method, params) => {
+    switch (method) {
+      case 'status':
+        return {
+          version: options.versions.serverVersion,
+          serverId: identity.serverId,
+          name: identity.name,
+          endpointId: identity.endpointId,
+          port: entry.port,
+          relay: gate?.config.relayUrl ?? null,
+          devices: listDevices(store).length,
+          connectedDevices: link.registry.connectedDeviceIds().size,
+          cleanupFailures, cleanupError,
+        };
+      case 'pair.new':
+        return pairing.newCode();
+      case 'pair.current':
+        return pairing.currentCode() ?? null;
+      case 'devices.list':
+        return listDevices(store).map((device) => ({
+          deviceId: device.deviceId,
+          name: device.name,
+          type: device.type,
+          pairedAt: device.pairedAt,
+          lastSeenAt: device.lastSeenAt,
+          connected: link.registry.connectedDeviceIds().has(device.deviceId),
+        }));
+      case 'devices.remove': {
+        const deviceId = params.deviceId;
+        if (typeof deviceId !== 'string' || !listDevices(store).some((device) => device.deviceId === deviceId)) {
+          throw new AdminError(`没有编号为 ${String(deviceId)} 的设备`);
+        }
+        await removePairedDevices({ store, registry: link.registry, transfers: link.transfers, gate: () => gate }, [deviceId]);
+        return { ok: true };
+      }
+      case 'config.setRelay': {
+        const url = params.url;
+        if (typeof url !== 'string') throw new AdminError('缺少连接服务地址');
+        let config;
+        try {
+          config = selfDeployedGate(url);
+        } catch (error) {
+          throw new AdminError(`连接服务地址不正确：${(error as Error).message}`);
+        }
+        const next = new GateClient(config, identity.endpointKey, store.now);
+        await next.registerServer();
+        const generation = Number(getSetting(store, 'addressGeneration'));
+        const gateEndpointId = await next.registerDomain(identity.addressKey, `${identity.addressLabel}.${config.zone}`, identity.endpointId, generation);
+        setSetting(store, 'relayUrl', config.relayUrl);
+        setSetting(store, 'gateEndpointId', gateEndpointId);
+        setPrimaryRelay(store, config.relayUrl);
+        gate = next;
+        // The endpoint is bound with its relay list, so it is bound again with the new one.
+        await link.stop();
+        link = await startLink();
+        await options.extend?.(services());
+        return { relay: config.relayUrl };
+      }
+    }
+  };
+  const admin: AdminSocket = await startAdminSocket(options.adminSocket, handler, adminGid);
+
+  return {
+    services,
+    async stop() {
+      clearInterval(sweep);
+      await cleaning;
+      await admin.close();
+      await entry.close();
+      await pairing.close();
+      await link.stop();
+      store.close();
+    },
+  };
+}
+
+export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: string; adminSocket?: string; adminGroup?: string; port?: string }, serverVersion: string): DaemonOptions {
+  const port = Number(args.port ?? env.ABU_PORT ?? PAIR_TCP_PORT);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`Invalid port ${String(args.port ?? env.ABU_PORT)}`);
+  return {
+    dataDir: args.dataDir ?? env.ABU_DATA_DIR ?? DEFAULT_DATA_DIR,
+    adminSocket: args.adminSocket ?? env.ABU_ADMIN_SOCKET ?? DEFAULT_ADMIN_SOCKET,
+    adminGroup: args.adminGroup,
+    port,
+    versions: defaultVersions(serverVersion),
+  };
+}

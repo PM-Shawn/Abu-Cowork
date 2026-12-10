@@ -1,0 +1,414 @@
+import { ALPN, decodeLine, encodeLine, methods, ProtocolError, RpcErrorCode, type RpcMethod } from '@abu/protocol';
+import type { LinkConnection, LinkEndpoint } from '@abu/link-native';
+import type { z } from 'zod';
+import { deviceByPublicKey, getDevice, recordDeviceSeen, touchDevice, type Device } from '../store/devices';
+import { getSetting } from '../store/settings';
+import type { Store } from '../store/store';
+import type { ServerIdentity } from '../store/identity';
+import type { EventLog, EventRecord } from './events';
+import { IdempotencyCache } from './idempotency';
+import { LineReader, LineWriter } from './lines';
+import { RpcFailure } from './rpcFailure';
+import { TransferRegistry } from './transfers';
+
+/** Largest NDJSON line a session accepts (a `conversations.mirror` batch is the largest request). */
+const MAX_LINE_BYTES = 16 * 1024 * 1024;
+/** Connection close codes the desktop reads. */
+export const CloseCode = { normal: 0, notPaired: 4001, removed: 4002, protocol: 4003, shutdown: 4004 } as const;
+/** How long a session that ends itself waits for the device to read its last reply. */
+const ENDING_GRACE_MS = 250;
+
+export interface ServerVersions {
+  serverVersion: string;
+  protocolVersion: number;
+  minClientProtocol: number;
+  capabilities: readonly string[];
+}
+
+export interface Presence {
+  active: boolean;
+  foregroundConversationId: string | null;
+  allowRemoteControl: boolean;
+}
+
+export interface MethodContext {
+  device: Device;
+  session: Session;
+  /** Runs once the reply to this request has been written. */
+  afterReply(work: () => void): void;
+}
+
+type Params<M extends RpcMethod> = z.output<(typeof methods)[M]['params']>;
+type Result<M extends RpcMethod> = z.input<(typeof methods)[M]['result']>;
+export type MethodHandler<M extends RpcMethod> = (params: Params<M>, context: MethodContext) =>
+  Params<M> extends { clientRequestId: string } ? Result<M> : Result<M> | Promise<Result<M>>;
+
+/** Methods a session answers after `session.hello`; later work packages register theirs here. */
+export class MethodRouter {
+  private readonly handlers = new Map<string, MethodHandler<RpcMethod>>();
+
+  register<M extends RpcMethod>(method: M, handler: MethodHandler<M>): void {
+    if (this.handlers.has(method)) throw new Error(`Method ${method} is already registered`);
+    this.handlers.set(method, handler as unknown as MethodHandler<RpcMethod>);
+  }
+
+  get(method: string): MethodHandler<RpcMethod> | undefined {
+    return this.handlers.get(method);
+  }
+}
+
+/** Open sessions by device, so removing a device closes its connections at once. */
+export class SessionRegistry {
+  private readonly byDevice = new Map<string, Set<Session>>();
+  private readonly bulk = new Map<string, Set<LinkConnection>>();
+
+  addConnection(deviceId: string, connection: LinkConnection): () => void {
+    const connections = this.bulk.get(deviceId) ?? new Set<LinkConnection>();
+    this.bulk.set(deviceId, connections);
+    connections.add(connection);
+    return () => {
+      connections.delete(connection);
+      if (!connections.size) this.bulk.delete(deviceId);
+    };
+  }
+
+  add(session: Session): void {
+    const sessions = this.byDevice.get(session.device.deviceId) ?? new Set();
+    sessions.add(session);
+    this.byDevice.set(session.device.deviceId, sessions);
+  }
+
+  delete(session: Session): void {
+    const sessions = this.byDevice.get(session.device.deviceId);
+    sessions?.delete(session);
+    if (sessions?.size === 0) this.byDevice.delete(session.device.deviceId);
+  }
+
+  closeDevice(deviceId: string, code: number, reason: string, except?: Session): void {
+    for (const session of this.byDevice.get(deviceId) ?? []) if (session !== except) session.close(code, reason);
+    for (const connection of this.bulk.get(deviceId) ?? []) connection.close(code, reason);
+  }
+
+  sessions(): Session[] {
+    return [...this.byDevice.values()].flatMap((sessions) => [...sessions]);
+  }
+
+  connectedDeviceIds(): Set<string> {
+    return new Set([...this.byDevice.keys(), ...this.bulk.keys()]);
+  }
+}
+
+export interface SessionDeps {
+  store: Store;
+  identity: ServerIdentity;
+  versions: ServerVersions;
+  events: EventLog;
+  router: MethodRouter;
+  registry: SessionRegistry;
+  idempotency: IdempotencyCache;
+}
+
+function errorReply(id: string | number | null, code: number, message: string): string {
+  return encodeLine({ jsonrpc: '2.0', id, error: { code, message } });
+}
+
+function eventLine(event: EventRecord): string {
+  return encodeLine({
+    jsonrpc: '2.0',
+    method: 'event',
+    params: {
+      seq: event.seq,
+      type: event.type,
+      ...(event.conversationId === undefined ? {} : { conversationId: event.conversationId }),
+      payload: event.payload as never,
+    },
+  });
+}
+
+/** One `abu/1` connection of a paired device: the control stream it opens first carries NDJSON JSON-RPC. */
+export class Session {
+  readonly connection: LinkConnection;
+  readonly device: Device;
+  presence: Presence = { active: false, foregroundConversationId: null, allowRemoteControl: false };
+  private readonly deps: SessionDeps;
+  private writer: LineWriter | undefined;
+  private greeted = false;
+  private unsubscribe: (() => void) | undefined;
+  private closed = false;
+  private ending = false;
+
+  beginRemoval(): void {
+    this.ending = true;
+    this.unsubscribe?.();
+    const deadline = setTimeout(() => this.connection.close(CloseCode.removed, 'device removed'), 900);
+    deadline.unref();
+  }
+
+  constructor(connection: LinkConnection, device: Device, deps: SessionDeps) {
+    this.connection = connection;
+    this.device = device;
+    this.deps = deps;
+  }
+
+  async run(): Promise<void> {
+    const stream = await this.connection.acceptBi();
+    const reader = new LineReader(stream, MAX_LINE_BYTES);
+    this.writer = new LineWriter(stream);
+    for (;;) {
+      const line = await reader.next();
+      if (line === null || this.closed) return;
+      void this.handleLine(line);
+    }
+  }
+
+  close(code: number, reason: string): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.unsubscribe?.();
+    this.connection.close(code, reason);
+  }
+
+  /**
+   * Ends the session after the replies already queued reach the device: the control stream is
+   * finished, the device closes its side when it reads the end, and the server closes the
+   * connection itself after `ENDING_GRACE_MS` in any case.
+   */
+  end(code: number, reason: string): void {
+    if (this.closed) return;
+    const writer = this.writer;
+    this.closed = true;
+    this.unsubscribe?.();
+    const timer = setTimeout(() => this.connection.close(code, reason), ENDING_GRACE_MS);
+    timer.unref();
+    void writer?.finish().catch(() => this.connection.close(code, reason));
+  }
+
+  dispose(): void {
+    if (this.greeted) touchDevice(this.deps.store, this.device.deviceId, true);
+    this.unsubscribe?.();
+    this.closed = true;
+  }
+
+  private write(line: string): Promise<void> {
+    if (!this.writer || this.closed) return Promise.resolve();
+    return this.writer.write(line);
+  }
+
+  private async handleLine(line: string): Promise<void> {
+    if (this.ending) return;
+    let message;
+    try {
+      message = decodeLine(line);
+    } catch (error) {
+      // A peer that breaks the wire format gets the reason and loses the connection.
+      await this.write(errorReply(null, RpcErrorCode.invalidRequest, error instanceof ProtocolError ? error.message : 'Invalid message'));
+      this.close(CloseCode.protocol, 'protocol violation');
+      return;
+    }
+    if (!('method' in message)) return;
+    if (this.greeted) touchDevice(this.deps.store, this.device.deviceId);
+    if (message.method === 'session.presence' && !('id' in message)) {
+      if (!this.greeted) return;
+      const params = methods['session.presence'].params.parse(message.params);
+      this.presence = {
+        active: params.active,
+        foregroundConversationId: params.foregroundConversationId ?? null,
+        allowRemoteControl: params.allowRemoteControl ?? false,
+      };
+      return;
+    }
+    if (!('id' in message) || message.method === 'event') return;
+    const { id, method } = message;
+    const deferred: Array<() => void> = [];
+    try {
+      const result = await this.dispatch(method, message.params ?? {}, deferred);
+      await this.write(encodeLine({ jsonrpc: '2.0', id, result: result as never }));
+    } catch (error) {
+      if (error instanceof RpcFailure) {
+        await this.write(errorReply(id, error.code, error.message));
+      } else {
+        // The daemon keeps serving other requests; the device learns the request failed.
+        console.error(`[session] ${method} failed:`, error);
+        await this.write(errorReply(id, RpcErrorCode.internalError, `${method} failed on the server`));
+      }
+    }
+    for (const work of deferred) work();
+  }
+
+  private async dispatch(method: string, rawParams: Record<string, unknown>, deferred: Array<() => void>): Promise<unknown> {
+    if (method === 'session.hello') return this.hello(rawParams);
+    if (!this.greeted) throw new RpcFailure(RpcErrorCode.helloRequired, 'Send session.hello first');
+    if (method === 'events.subscribe') return this.subscribe(rawParams, deferred);
+    const handler = this.deps.router.get(method);
+    if (!handler) throw new RpcFailure(RpcErrorCode.methodNotFound, `${method} is not available on this server`);
+    const schemas = methods[method as RpcMethod];
+    const params = schemas.params.parse(rawParams) as Record<string, unknown>;
+    const device = getDevice(this.deps.store, this.device.deviceId);
+    if (!device) {
+      this.close(CloseCode.removed, 'device removed');
+      throw new RpcFailure(RpcErrorCode.invalidRequest, 'This device was removed');
+    }
+    const context: MethodContext = { device, session: this, afterReply: (work) => deferred.push(work) };
+    return this.deps.idempotency.run(device.deviceId, method, params, () => {
+      const result = handler(params as never, context);
+      return result instanceof Promise ? result.then(value => schemas.result.parse(value)) : schemas.result.parse(result);
+    });
+  }
+
+  private hello(rawParams: Record<string, unknown>): unknown {
+    const params = methods['session.hello'].params.parse(rawParams);
+    if (params.deviceId !== this.device.deviceId) {
+      throw new RpcFailure(RpcErrorCode.invalidParams, 'deviceId does not belong to this connection');
+    }
+    recordDeviceSeen(this.deps.store, this.device.deviceId, params.platform, params.appVersion, params.protocolVersion);
+    this.greeted = true;
+    const dataEpoch = getSetting(this.deps.store, 'dataEpoch');
+    if (dataEpoch === undefined) throw new Error('Server identity has no dataEpoch');
+    return methods['session.hello'].result.parse({
+      serverId: this.deps.identity.serverId,
+      serverVersion: this.deps.versions.serverVersion,
+      protocolVersion: this.deps.versions.protocolVersion,
+      minClientProtocol: this.deps.versions.minClientProtocol,
+      capabilities: [...this.deps.versions.capabilities],
+      serverTime: this.deps.store.now(),
+      dataEpoch,
+    });
+  }
+
+  /**
+   * Replies with the current sequence number, then sends every kept event after `since` and
+   * keeps sending new ones. Events published while the backlog is read are queued, so none is
+   * lost or sent twice.
+   */
+  private subscribe(rawParams: Record<string, unknown>, deferred: Array<() => void>): unknown {
+    const requested = methods['events.subscribe'].params.parse(rawParams).since;
+    // A position past the last event means "from now" (a client with no position, or one
+    // whose lists were just read again).
+    const since = Math.min(requested, this.deps.events.currentSeq());
+    this.unsubscribe?.();
+    const queued: EventRecord[] = [];
+    let live = false;
+    let lastSent = since;
+    const send = (event: EventRecord) => {
+      if (event.seq <= lastSent) return;
+      lastSent = event.seq;
+      void this.write(eventLine(event));
+    };
+    const stop = this.deps.events.listen((event) => (live ? send(event) : queued.push(event)));
+    let backlog: EventRecord[];
+    try {
+      backlog = this.deps.events.since(since);
+    } catch (error) {
+      stop();
+      throw error;
+    }
+    this.unsubscribe = stop;
+    deferred.push(() => {
+      for (const event of backlog) send(event);
+      for (const event of queued) send(event);
+      live = true;
+    });
+    return { currentSeq: this.deps.events.currentSeq() };
+  }
+}
+
+export type HttpConnectionHandler = (connection: LinkConnection) => Promise<void>;
+
+export interface LinkServerDeps extends SessionDeps {
+  endpoint: LinkEndpoint;
+  transfers: TransferRegistry;
+  /** abu-gate's identity on `abu-http/1`, set when the server's subdomain was registered. */
+  gateEndpointId: () => string | undefined;
+  http: HttpConnectionHandler;
+}
+
+/** Accepts iroh connections and routes them by ALPN. */
+export class LinkServer {
+  private readonly deps: LinkServerDeps;
+  private readonly work = new Set<Promise<void>>();
+  private stopping = false;
+  private loop: Promise<void> | undefined;
+
+  constructor(deps: LinkServerDeps) {
+    this.deps = deps;
+  }
+
+  start(): void {
+    this.loop = this.acceptLoop();
+  }
+
+  private async acceptLoop(): Promise<void> {
+    for (;;) {
+      let connection: LinkConnection;
+      try {
+        connection = await this.deps.endpoint.accept();
+      } catch (error) {
+        if (this.stopping) return;
+        throw error;
+      }
+      this.track(connection, this.route(connection));
+    }
+  }
+
+  /** A connection's failure ends that connection; the server keeps accepting others. */
+  private track(connection: LinkConnection, work: Promise<void>): void {
+    const isolated = work.catch((error: unknown) => {
+      if (!this.stopping) console.warn(`[link] ${connection.alpn} connection ended:`, error instanceof Error ? error.message : error);
+      connection.close(CloseCode.normal, 'closed');
+    });
+    this.work.add(isolated);
+    void isolated.finally(() => this.work.delete(isolated));
+  }
+
+  private async route(connection: LinkConnection): Promise<void> {
+    const remote = connection.remoteEndpointId;
+    const gate = this.deps.gateEndpointId();
+    if (connection.alpn === ALPN.http) {
+      if (gate === undefined || remote !== gate) {
+        connection.close(CloseCode.notPaired, 'not the connection service');
+        return;
+      }
+      await this.deps.http(connection);
+      return;
+    }
+    if (remote === gate) {
+      connection.close(CloseCode.notPaired, 'the connection service cannot open sessions');
+      return;
+    }
+    const device = deviceByPublicKey(this.deps.store, remote);
+    if (!device) {
+      connection.close(CloseCode.notPaired, 'not paired');
+      return;
+    }
+    if (connection.alpn === ALPN.bulk) {
+      const unregister = this.deps.registry.addConnection(device.deviceId, connection);
+      try {
+        await this.deps.transfers.serve(connection, device.deviceId, () => touchDevice(this.deps.store, device.deviceId));
+      } finally {
+        unregister();
+        touchDevice(this.deps.store, device.deviceId, true);
+      }
+      return;
+    }
+    if (connection.alpn !== ALPN.session) {
+      connection.close(CloseCode.protocol, 'unsupported ALPN');
+      return;
+    }
+    const session = new Session(connection, device, this.deps);
+    this.deps.registry.add(session);
+    try {
+      await session.run();
+    } finally {
+      session.dispose();
+      this.deps.registry.delete(session);
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.stopping = true;
+    for (const session of this.deps.registry.sessions()) session.close(CloseCode.shutdown, 'server stopping');
+    await this.deps.endpoint.close();
+    await this.loop;
+    await Promise.allSettled([...this.work]);
+  }
+}

@@ -3,7 +3,8 @@
   "references": [
     { "path": "./tsconfig.app.json" },
     { "path": "./tsconfig.node.json" },
-    { "path": "./protocol" }
+    { "path": "./protocol" },
+    { "path": "./server" }
   ],
   "compilerOptions": {
     "paths": {

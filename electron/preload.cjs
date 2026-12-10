@@ -592,6 +592,18 @@ function invokeSpeech(action, request = {}) {
   return ipcRenderer.invoke(SPEECH_CHANNEL, { action, request: { audio, language } });
 }
 
+const CLOUD_CHANNEL = 'abu:cloud';
+const CLOUD_ACTIONS = new Set([
+  'device.describe', 'server.get', 'server.forget', 'pair.register',
+  'link.open', 'link.send', 'link.read', 'link.close', 'bulk.download',
+]);
+
+// Cloud server connection (electron/cloud/linkHost.cjs); the host validates every request.
+function invokeCloud(action, request = {}) {
+  if (!CLOUD_ACTIONS.has(action)) return Promise.reject(new Error('Cloud: unsupported action'));
+  return ipcRenderer.invoke(CLOUD_CHANNEL, { action, request });
+}
+
 function subscribeSpeechEvents(callback) {
   if (typeof callback !== 'function') throw new TypeError('Speech event callback must be a function');
   speechEventCallbacks.add(callback);
@@ -724,6 +736,7 @@ contextBridge.exposeInMainWorld('__ABU_SHELL__', {
   // Voice input: model status/download and transcription (speechHost.cjs).
   speech: invokeSpeech,
   subscribeSpeechEvents,
+  cloud: invokeCloud,
   pluginOperation: (action, request) => ipcRenderer.invoke('abu:plugin-operation', { action, request }),
   fileOperation: (action, request) => ipcRenderer.invoke('abu:file-operation', { action, request }),
   mediaOperation: (action, request) => ipcRenderer.invoke('abu:media', { action, request }),

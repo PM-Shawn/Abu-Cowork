@@ -330,6 +330,11 @@ function isPathWithin(candidate, root) {
   return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
 }
 
+const privateDirectories = new Set();
+function protectMainDirectory(directory) {
+  privateDirectories.add(canonicalizeForScope(directory).normalize('NFC').toLowerCase());
+}
+
 /**
  * Resolve every existing path component through the filesystem. For a
  * non-existent write target, resolve the nearest existing ancestor and append
@@ -471,6 +476,14 @@ async function inspectPathNameComparison(rawPath, followFinalSymlink = true) {
  */
 function assertAllowed(resolvedPath, opts) {
   const norm = resolveValidatedPath(resolvedPath);
+  if (privateDirectories.size) {
+    const target = canonicalizeForScope(norm, opts?.followFinalSymlink !== false).normalize('NFC').toLowerCase();
+    for (const directory of privateDirectories) {
+      if (isPathWithin(target, directory) || ((opts?.remove || opts?.moveEntry) && isPathWithin(directory, target))) {
+        throw new Error('fs: main-process directory is private');
+      }
+    }
+  }
   if (process.platform === 'win32') return norm; // windows-extras.json = ** (allow-all)
 
   const roots = allowedRoots();
@@ -707,10 +720,12 @@ function fsDispatch(app, cmd, payload) {
       const o = a.options || {};
       const oldResolved = resolveScoped(app, a.oldPath, o.oldPathBaseDir, {
         followFinalSymlink: false,
+        moveEntry: true,
         key: 'oldPath',
       });
       const newResolved = resolveScoped(app, a.newPath, o.newPathBaseDir, {
         followFinalSymlink: false,
+        moveEntry: true,
         key: 'newPath',
       });
       fs.renameSync(oldResolved, newResolved);
@@ -926,6 +941,7 @@ function fsDispatch(app, cmd, payload) {
 }
 
 module.exports = {
+  protectMainDirectory,
   fsDispatch,
   FS_MISS,
   assertAbsoluteWithoutBaseDir,

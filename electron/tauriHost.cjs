@@ -36,7 +36,7 @@ const fs = require('node:fs');
 const crypto = require('node:crypto');
 const { abuAppDataDir, resourceRoot, REPO_ROOT } = require('./appEnv.cjs');
 const { isTauriTransitionBuild } = require('./releaseMetadata.cjs');
-const { initSecretStore, secretDispatch } = require('./secretStore.cjs');
+const { initSecretStore, secretDispatch, deviceSecrets } = require('./secretStore.cjs');
 const { runTauriMigration, resolveTauriAppDataDir } = require('./tauriMigration.cjs');
 const {
   GET_CHANNEL: TAURI_LOCAL_STORAGE_GET,
@@ -154,6 +154,7 @@ const {
 } = require('./computerUsePermissionHost.cjs');
 const { MICROPHONE_CHANNEL, createMicrophoneHost } = require('./microphonePermissions.cjs');
 const { SPEECH_CHANNEL, SPEECH_EVENT_CHANNEL, createSpeechHost } = require('./speechHost.cjs');
+const { CLOUD_CHANNEL, cloudReply, createCloudHost } = require('./cloud/linkHost.cjs');
 // guiHost.cjs (GUI-families slice) — same lazy-back-require pattern as
 // browserHost.cjs: it needs emitEvent/getMainWindow/requestAppExit from this
 // module, required lazily inside its own function bodies.
@@ -1960,6 +1961,19 @@ function registerTauriHost(app, options = {}) {
         },
       };
     }
+  });
+
+  // Cloud server: pairing, the device key and the iroh connection (electron/cloud/).
+  const cloudHost = createCloudHost({
+    get native() { return require('../link-native/index.cjs'); },
+    appVersion: app.getVersion(),
+    dataDir: path.join(abuAppDataDir(app), 'cloud'),
+    secrets: deviceSecrets,
+  });
+  app.on('will-quit', () => { void cloudHost.dispose(); });
+  ipcMain.handle(CLOUD_CHANNEL, (e, payload) => {
+    assertTrustedMainIpcSender(e);
+    return cloudReply(cloudHost, payload);
   });
 
   ipcMain.handle(APP_PAGE_CHANNEL, async (e, payload) => {

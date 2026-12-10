@@ -1,0 +1,323 @@
+/**
+ * The desktop's one connection to its cloud server: reads the paired server's record at start,
+ * pairs with a code, keeps the session connected (reconnecting while the server is offline),
+ * and lets the settings page list, rename and remove devices. Views read it through
+ * `useCloudConnection` (`src/hooks/useCloudConnection.ts`).
+ */
+import { channelGroup, type CompatibilityResult, type methods } from '@abu/protocol';
+import type { z } from 'zod';
+import { APP_VERSION } from '@/utils/version';
+import { getPlatform } from '@/utils/platform';
+import {
+  CloudHostError,
+  forgetPairedServer,
+  ipcTransport,
+  loadPairedServer,
+  localCursorStorage,
+  registerServer,
+} from './bridge';
+import {
+  CLOSE_NOT_PAIRED,
+  CLOSE_REMOVED,
+  CloudClient,
+  CloudDisconnectedError,
+  type CloudEvent,
+  type CloudTransport,
+  type CursorStorage,
+  type PairedServer,
+} from './client';
+import {
+  OFFICIAL_ZONES,
+  parseAddress,
+  parsePairingCode,
+  type OfficialZones,
+} from './pairing';
+
+export type CloudStatus =
+  | 'loading'
+  | 'unpaired'
+  | 'connecting'
+  | 'failed'
+  | 'connected'
+  /** The server cannot be reached; the connection is tried again on a schedule. */
+  | 'offline'
+  /** 「云端需要更新」 */
+  | 'serverTooOld'
+  /** The server needs a newer desktop app. */
+  | 'clientTooOld';
+
+export interface CloudSnapshot {
+  status: CloudStatus;
+  reason?: string;
+  server: PairedServer | null;
+  /** Grows whenever lists read earlier may be out of date (a new connection, a reset). */
+  revision: number;
+}
+
+export type PairOutcome =
+  | { kind: 'routeUnavailable' }
+  | { kind: 'failed'; reason: string }
+  | { kind: 'paired' }
+  | { kind: 'invalidCode' }
+  | { kind: 'invalidAddress' }
+  | { kind: 'expired' }
+  | { kind: 'offline' }
+  | { kind: 'serverTooOld' }
+  | { kind: 'clientTooOld' };
+
+export type DeviceItem = z.output<(typeof methods)['devices.list']['result']>['items'][number];
+
+/** Abu's own connection domains for the two gate groups; empty until the project registers them. */
+export { OFFICIAL_ZONES };
+
+/** Waits between attempts while the server is offline: 1 s, 2 s, 5 s, 10 s, then every 30 s. */
+export const RECONNECT_DELAYS_MS = [1_000, 2_000, 5_000, 10_000, 30_000] as const;
+
+export interface CloudConnectionDeps {
+  register: typeof registerServer;
+  loadServer(): Promise<PairedServer | null>;
+  forgetServer(): Promise<null>;
+  transport: CloudTransport;
+  cursor(serverId: string): CursorStorage;
+  zones: OfficialZones;
+  appVersion: string;
+  platform(): 'darwin' | 'win32' | 'linux';
+  newRequestId(): string;
+}
+
+type Platform = ReturnType<CloudConnectionDeps['platform']>;
+
+/** The connection could not be made or ended (`electron/cloud/linkHost.cjs` codes). */
+function isConnectionLoss(error: unknown): boolean {
+  if (error instanceof CloudDisconnectedError) return true;
+  return error instanceof CloudHostError && (error.code === 'unreachable' || error.code === 'closed');
+}
+
+const compatibilityStatus: Record<Exclude<CompatibilityResult, 'ok'>, CloudStatus> = {
+  serverTooOld: 'serverTooOld',
+  clientTooOld: 'clientTooOld',
+};
+
+export class CloudConnection {
+  private snapshot: CloudSnapshot = { status: 'loading', server: null, revision: 0 };
+  private readonly deps: CloudConnectionDeps;
+  private readonly listeners = new Set<() => void>();
+  private readonly eventListeners = new Set<(event: CloudEvent) => void>();
+  private client: CloudClient | null = null;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private attempts = 0;
+  private started = false;
+
+  constructor(deps: CloudConnectionDeps) {
+    this.deps = deps;
+  }
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  getSnapshot = (): CloudSnapshot => this.snapshot;
+
+  /** Receives the server's events while connected (W8 and later read conversations from them). */
+  onEvent(listener: (event: CloudEvent) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => this.eventListeners.delete(listener);
+  }
+
+  private update(patch: Partial<CloudSnapshot>): void {
+    this.snapshot = { ...this.snapshot, ...patch };
+    for (const listener of this.listeners) listener();
+  }
+
+  private bumpRevision(): void {
+    this.update({ revision: this.snapshot.revision + 1 });
+  }
+
+  /** Reads the paired server once and connects to it. */
+  async start(): Promise<void> {
+    if (this.started) return;
+    this.started = true;
+    const server = await this.deps.loadServer();
+    if (!server) {
+      this.update({ status: 'unpaired', server: null });
+      return;
+    }
+    this.update({ server });
+    await this.connect();
+  }
+
+  /** Connects now; while offline this also cuts the wait before the next attempt. */
+  async connect(): Promise<void> {
+    const server = this.snapshot.server;
+    if (!server) throw new Error('No paired cloud server');
+    if (this.client && (this.client.state === 'connecting' || this.client.state === 'connected')) return;
+    this.clearRetry();
+    const client = new CloudClient({
+      transport: this.deps.transport,
+      server,
+      appVersion: this.deps.appVersion,
+      platform: this.deps.platform(),
+      cursor: this.deps.cursor(server.serverId),
+      onReset: () => this.bumpRevision(),
+    });
+    this.client = client;
+    this.update({ status: 'connecting', reason: undefined });
+    let state;
+    try {
+      state = await client.connect();
+    } catch (error) {
+      if (error instanceof CloudHostError && !isConnectionLoss(error) && error.code !== 'invalid') {
+        if (this.client === client) this.update({ status: 'failed', reason: error.message });
+        return;
+      }
+      if (!isConnectionLoss(error)) throw error;
+      if (this.client === client) this.ended(client);
+      return;
+    }
+    if (this.client !== client) return;
+    if (state === 'incompatible') {
+      this.update({ status: compatibilityStatus[client.incompatibility!] });
+      return;
+    }
+    this.attempts = 0;
+    client.onStateChange((next) => {
+      if (next === 'disconnected' && this.client === client) this.ended(client);
+    });
+    this.update({ status: 'connected' });
+    this.bumpRevision();
+    try {
+      await client.subscribe(null, (event) => {
+        for (const listener of this.eventListeners) listener(event);
+      });
+    } catch (error) {
+      // The state listener above already handles a connection that ended meanwhile.
+      if (!isConnectionLoss(error)) throw error;
+    }
+  }
+
+  /** The connection ended without being asked to. */
+  private ended(client: CloudClient): void {
+    if (client.closeCode === CLOSE_REMOVED || client.closeCode === CLOSE_NOT_PAIRED) {
+      // This computer was removed: it can only connect again after pairing again.
+      void this.forgetLocally();
+      return;
+    }
+    this.update({ status: 'offline' });
+    const delay = RECONNECT_DELAYS_MS[Math.min(this.attempts, RECONNECT_DELAYS_MS.length - 1)];
+    this.attempts += 1;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      void this.connect();
+    }, delay);
+  }
+
+  private clearRetry(): void {
+    if (this.retryTimer !== null) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+  }
+
+  private async forgetLocally(): Promise<void> {
+    this.clearRetry();
+    const client = this.client;
+    this.client = null;
+    client?.close();
+    await this.deps.forgetServer();
+    this.attempts = 0;
+    this.update({ status: 'unpaired', server: null });
+  }
+
+  /** Pairs with the code shown on the server; `ownAddress` is the 「使用自己的地址」 field. */
+  async pair(codeText: string, ownAddress: string | null): Promise<PairOutcome> {
+    const code = parsePairingCode(codeText);
+    if (!code) return { kind: 'invalidCode' };
+    if (ownAddress !== null && !parseAddress(ownAddress)) return { kind: 'invalidAddress' };
+    if (ownAddress === null && !this.deps.zones[channelGroup(code.channel)]) {
+      return { kind: 'routeUnavailable' };
+    }
+    const result = await this.deps.register(codeText, ownAddress);
+    if (result.kind !== 'paired') return { kind: result.kind };
+    const { server } = result;
+    this.clearRetry();
+    this.client?.close();
+    this.client = null;
+    this.attempts = 0;
+    this.update({ server });
+    if (result.compatibility !== 'ok') {
+      this.update({ status: compatibilityStatus[result.compatibility] });
+      return { kind: result.compatibility };
+    }
+    await this.connect();
+    const { status } = this.snapshot;
+    if (status === 'failed') return { kind: 'failed', reason: this.snapshot.reason! };
+    if (status === 'connected') return { kind: 'paired' };
+    if (status === 'clientTooOld' || status === 'serverTooOld') return { kind: status };
+    return { kind: 'offline' };
+  }
+
+  private connected(): CloudClient {
+    const client = this.client;
+    if (!client || client.state !== 'connected') throw new CloudDisconnectedError();
+    return client;
+  }
+
+  async listDevices(): Promise<DeviceItem[]> {
+    return (await this.connected().call('devices.list', {})).items;
+  }
+
+  async renameDevice(deviceId: string, name: string): Promise<void> {
+    await this.connected().call('devices.rename', { deviceId, name, clientRequestId: this.deps.newRequestId() });
+  }
+
+  /** Removes a device; removing this computer also forgets the server here. */
+  async removeDevice(deviceId: string): Promise<void> {
+    const client = this.connected();
+    const self = deviceId === this.snapshot.server?.deviceId;
+    let stop: (() => void) | undefined;
+    const forgotten = self && new Promise<void>((resolve) => {
+      stop = this.subscribe(() => {
+        if (this.snapshot.status === 'unpaired' || this.snapshot.status === 'offline') resolve();
+      });
+    });
+    try {
+      await client.call('devices.remove', { deviceId, clientRequestId: this.deps.newRequestId() });
+      if (forgotten) {
+        await forgotten;
+        if (this.snapshot.status === 'offline') await this.forgetLocally();
+      }
+    } finally { stop?.(); }
+  }
+
+  /** Removes every device except this computer. */
+  async removeOtherDevices(): Promise<void> {
+    await this.connected().call('devices.removeOthers', { clientRequestId: this.deps.newRequestId() });
+  }
+
+  /** Closes the connection (the app is quitting, or a test ends). */
+  stop(): void {
+    this.clearRetry();
+    const client = this.client;
+    this.client = null;
+    client?.close();
+  }
+}
+
+function hostPlatform(): Platform {
+  const platform = getPlatform();
+  if (platform === 'macos') return 'darwin';
+  if (platform === 'windows') return 'win32';
+  if (platform === 'linux') return 'linux';
+  throw new Error(`Unsupported platform for the cloud: ${platform}`);
+}
+
+export const cloudConnection = new CloudConnection({
+  register: registerServer,
+  loadServer: loadPairedServer,
+  forgetServer: forgetPairedServer,
+  transport: ipcTransport,
+  cursor: localCursorStorage,
+  zones: OFFICIAL_ZONES,
+  appVersion: APP_VERSION,
+  platform: hostPlatform,
+  newRequestId: () => crypto.randomUUID(),
+});

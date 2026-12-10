@@ -1,0 +1,89 @@
+/**
+ * The renderer's side of the `abu:cloud` IPC channel (`electron/cloud/linkHost.cjs`): the
+ * pairing socket and SPAKE2 keys, the iroh control stream and the paired server's record all
+ * live in the main process; this module adapts them to the interfaces of `client.ts` and
+ * `pairing.ts`.
+ */
+import type { CloudLink, CloudTransport, CursorStorage, PairedServer } from './client';
+import type { CompatibilityResult } from '@abu/protocol';
+
+export type CloudAction =
+  | 'device.describe' | 'server.get' | 'server.forget' | 'pair.register'
+  | 'link.open' | 'link.send' | 'link.read' | 'link.close' | 'bulk.download';
+
+type CloudReply = { ok: true; value: unknown } | { ok: false; error: { code: string; message: string } };
+
+interface CloudShell {
+  cloud?: (action: CloudAction, request?: Record<string, unknown>) => Promise<CloudReply>;
+}
+
+/** A failure the main process reported, with its code (`ECONNREFUSED`, `unreachable`, `invalid`...). */
+export class CloudHostError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'CloudHostError';
+    this.code = code;
+  }
+}
+
+function shell(): CloudShell | undefined {
+  return (globalThis as typeof globalThis & { __ABU_SHELL__?: CloudShell }).__ABU_SHELL__;
+}
+
+/** Whether this renderer runs inside the Electron host that can reach a cloud server. */
+export function isCloudAvailable(): boolean {
+  return typeof shell()?.cloud === 'function';
+}
+
+export async function invokeCloud<T>(action: CloudAction, request: Record<string, unknown> = {}): Promise<T> {
+  const cloud = shell()?.cloud;
+  if (!cloud) throw new CloudHostError('unavailable', 'The cloud requires the Abu desktop app');
+  const reply = await cloud(action, request);
+  if (!reply.ok) throw new CloudHostError(reply.error.code, reply.error.message);
+  return reply.value as T;
+}
+
+export interface DeviceIdentity {
+  publicKey: string;
+  name: string;
+}
+
+export const describeDevice = () => invokeCloud<DeviceIdentity>('device.describe');
+export const loadPairedServer = () => invokeCloud<PairedServer | null>('server.get');
+export const forgetPairedServer = () => invokeCloud<null>('server.forget');
+
+export type Registration = { kind: 'paired'; server: PairedServer; compatibility: CompatibilityResult } | { kind: 'expired' | 'offline' };
+export const registerServer = (code: string, ownAddress: string | null) =>
+  invokeCloud<Registration>('pair.register', { code, ownAddress });
+
+export const ipcTransport: CloudTransport = {
+  async open(server): Promise<CloudLink> {
+    const linkId = await invokeCloud<number>('link.open', { serverId: server.serverId });
+    return {
+      send: (line) => invokeCloud<void>('link.send', { linkId, line }),
+      read: () => invokeCloud<string[] | { closeCode: number | null }>('link.read', { linkId }),
+      close: () => void invokeCloud<void>('link.close', { linkId }),
+    };
+  },
+};
+
+const CURSOR_KEY = 'abu-cloud-event-cursor';
+
+/** The event position, kept per server so pairing another server starts over. */
+export function localCursorStorage(serverId: string): CursorStorage {
+  const key = `${CURSOR_KEY}:${serverId}`;
+  return {
+    load() {
+      const text = localStorage.getItem(key);
+      if (text === null) return null;
+      const value = JSON.parse(text) as { dataEpoch?: unknown; since?: unknown };
+      if (typeof value.dataEpoch !== 'string' || !Number.isSafeInteger(value.since)) return null;
+      return { dataEpoch: value.dataEpoch, since: value.since as number };
+    },
+    save(cursor) {
+      localStorage.setItem(key, JSON.stringify(cursor));
+    },
+  };
+}

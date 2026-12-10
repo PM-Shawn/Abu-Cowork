@@ -11,6 +11,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "iroh",
+ "libc",
  "napi",
  "napi-build",
  "napi-derive",

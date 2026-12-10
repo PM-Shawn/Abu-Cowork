@@ -1,0 +1,122 @@
+import { parseArgs } from 'node:util';
+import QRCode from 'qrcode';
+import { DEFAULT_ADMIN_SOCKET, daemonOptionsFrom, startDaemon } from '../daemon/main';
+import { adminCall, AdminUnavailableError } from './adminClient';
+
+declare const __ABU_SERVER_VERSION__: string;
+
+const USAGE = [
+  '用法：',
+  '  abu pair                    生成新的配对码，之前的配对码作废',
+  '  abu pair --print-current    显示当前有效的配对码',
+  '  abu devices list            列出已配对的设备',
+  '  abu devices remove <编号>   移除设备',
+  '  abu status [--wait]         查看服务器状态；--wait 等待服务器就绪',
+  '  abu config set relay <地址> 使用自己部署的连接服务',
+  '  abu daemon                  运行服务器（由系统服务启动）',
+  '  abu daemon --admin-group <组名>  指定管理套接字的用户组，默认使用 abu',
+  '',
+  '选项：--data-dir <目录>、--admin-socket <路径>、--port <端口>；也可以用环境变量 ABU_DATA_DIR、ABU_ADMIN_SOCKET、ABU_PORT。',
+].join('\n');
+
+const WAIT_LIMIT_MS = 120_000;
+const WAIT_STEP_MS = 1_000;
+
+function formatTime(ms: number | null): string {
+  return ms === null ? '从未连接' : new Date(ms).toLocaleString('zh-CN', { hour12: false });
+}
+
+async function printCode(code: { code: string; expiresAt: number }): Promise<void> {
+  const qr = await QRCode.toString(code.code, { type: 'terminal', small: true });
+  process.stdout.write(`配对码：${code.code}\n\n${qr}\n`);
+  process.stdout.write(`在电脑上的阿布里打开「连接服务器」，填写这个配对码。配对码 ${formatTime(code.expiresAt)} 前有效，只能使用一次。\n`);
+}
+
+async function waitForDaemon(socket: string): Promise<unknown> {
+  const started = Date.now();
+  for (;;) {
+    try {
+      return await adminCall(socket, 'status');
+    } catch (error) {
+      if (!(error instanceof AdminUnavailableError) || Date.now() - started > WAIT_LIMIT_MS) throw error;
+      await new Promise((resolve) => setTimeout(resolve, WAIT_STEP_MS));
+    }
+  }
+}
+
+export async function main(argv: string[]): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      'data-dir': { type: 'string' },
+      'admin-socket': { type: 'string' },
+      'admin-group': { type: 'string', default: 'abu' },
+      port: { type: 'string' },
+      'print-current': { type: 'boolean' },
+      wait: { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
+    },
+  });
+  const socket = values['admin-socket'] ?? process.env.ABU_ADMIN_SOCKET ?? DEFAULT_ADMIN_SOCKET;
+  const [command, sub, argument, value] = positionals;
+
+  if (values.help || command === undefined) {
+    process.stdout.write(`${USAGE}\n`);
+    return values.help ? 0 : 1;
+  }
+
+  switch (command) {
+    case 'daemon': {
+      const daemon = await startDaemon(daemonOptionsFrom(process.env, {
+        dataDir: values['data-dir'], adminSocket: values['admin-socket'], adminGroup: values['admin-group'], port: values.port,
+      }, __ABU_SERVER_VERSION__));
+      const stop = () => { void daemon.stop().then(() => process.exit(0)); };
+      process.once('SIGTERM', stop);
+      process.once('SIGINT', stop);
+      const status = daemon.services();
+      process.stdout.write(`阿布服务器已启动：EndpointId ${status.identity.endpointId}\n`);
+      return new Promise<number>(() => {});
+    }
+    case 'pair': {
+      const code = await adminCall(socket, values['print-current'] ? 'pair.current' : 'pair.new') as { code: string; expiresAt: number } | null;
+      if (code === null) {
+        process.stdout.write('现在没有有效的配对码。运行 abu pair 生成新的配对码。\n');
+        return 1;
+      }
+      await printCode(code);
+      return 0;
+    }
+    case 'devices': {
+      if (sub === 'list') {
+        const devices = await adminCall(socket, 'devices.list') as Array<{ deviceId: string; name: string; type: string; lastSeenAt: number | null; connected: boolean }>;
+        if (devices.length === 0) process.stdout.write('还没有配对的设备。\n');
+        for (const device of devices) {
+          process.stdout.write(`${device.deviceId}  ${device.name}  ${device.type}  ${device.connected ? '在线' : `最近在线：${formatTime(device.lastSeenAt)}`}\n`);
+        }
+        return 0;
+      }
+      if (sub === 'remove' && argument) {
+        await adminCall(socket, 'devices.remove', { deviceId: argument });
+        process.stdout.write('已移除这台设备，它的连接已断开。\n');
+        return 0;
+      }
+      break;
+    }
+    case 'status': {
+      const status = values.wait ? await waitForDaemon(socket) : await adminCall(socket, 'status');
+      process.stdout.write(`${JSON.stringify(status, null, 2)}\n`);
+      return 0;
+    }
+    case 'config': {
+      if (sub === 'set' && argument === 'relay' && value) {
+        const result = await adminCall(socket, 'config.setRelay', { url: value }) as { relay: string };
+        process.stdout.write(`已改用连接服务 ${result.relay}\n`);
+        return 0;
+      }
+      break;
+    }
+  }
+  process.stdout.write(`${USAGE}\n`);
+  return 1;
+}

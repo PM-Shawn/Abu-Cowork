@@ -1,0 +1,23 @@
+import type { Store } from './store';
+
+/** Keys the server itself keeps in `settings` (task brief §6.6). */
+export type ServerSettingKey =
+  | 'dataEpoch' | 'addressGeneration' | 'gateEndpointId' | 'relayUrl' | 'concurrency'
+  | 'autoUpdate' | 'autoBackup' | 'backupRecipient' | 'backupIdentityFile' | 'eventsPrunedThrough';
+
+export function getSetting(store: Store, key: ServerSettingKey): string | undefined {
+  const row = store.db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined;
+  return row?.value;
+}
+
+export function setSetting(store: Store, key: ServerSettingKey, value: string, deviceId: string | null = null): void {
+  store.db.prepare(`
+    INSERT INTO settings (key, value, updated_at, updated_by_device_id) VALUES (?, ?, ?, ?)
+    ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at,
+      updated_by_device_id = excluded.updated_by_device_id
+  `).run(key, value, store.now(), deviceId);
+}
+
+export function deleteSetting(store: Store, key: ServerSettingKey): void {
+  store.db.prepare('DELETE FROM settings WHERE key = ?').run(key);
+}

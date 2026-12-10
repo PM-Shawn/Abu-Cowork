@@ -1,4 +1,5 @@
 pub mod endpoint;
+pub mod peer;
 pub mod spake2;
 pub mod stream;
 

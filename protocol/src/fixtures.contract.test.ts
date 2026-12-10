@@ -8,7 +8,7 @@ import {
 } from './index.ts';
 import type { PairFrame } from './index.ts';
 
-const fixtures = import.meta.glob<string>('../fixtures/v1/*.json', {
+const fixtures = import.meta.glob<string>('../fixtures/v1/**/*.json', {
   eager: true, query: '?raw', import: 'default',
 });
 type MethodSchemas = { params: ZodType; result: ZodType };

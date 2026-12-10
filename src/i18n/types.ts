@@ -4630,6 +4630,69 @@ export interface TranslationDict {
     modeUnknown: string;
   };
 
+  // Cloud server: the 「连接服务器」 page, 「设置 → 云端」 and its device list, the run
+  // location under the composer. Words come from the cloud PRD's concept table.
+  cloud: {
+    title: string;
+    thisComputer: string;
+    runLocation: string;
+    connectServer: string;
+    installTitle: string;
+    requirements: string;
+    commandUnix: string;
+    commandWindows: string;
+    dockerUsage: string;
+    copy: string;
+    copied: string;
+    routeNote: string;
+    routeUnavailable: string;
+    ownAddress: string;
+    ownAddressWindowsNote: string;
+    address: string;
+    addressPlaceholder: string;
+    codeTitle: string;
+    code: string;
+    codePlaceholder: string;
+    connect: string;
+    connecting: string;
+    done: string;
+    connectedTo: string;
+    codeExpired: string;
+    codeExpiredHint: string;
+    codeInvalid: string;
+    addressInvalid: string;
+    serverOffline: string;
+    serverOfflineHint: string;
+    serverTooOld: string;
+    serverTooOldHint: string;
+    clientTooOld: string;
+    checkForUpdates: string;
+    server: string;
+    statusConnected: string;
+    statusConnecting: string;
+    reconnect: string;
+    notConnected: string;
+    devices: string;
+    deviceName: string;
+    deviceType: string;
+    lastSeen: string;
+    pairedAt: string;
+    deviceTypeDesktop: string;
+    deviceTypeMobile: string;
+    deviceTypeWeb: string;
+    never: string;
+    rename: string;
+    renameLabel: string;
+    remove: string;
+    removeConfirmTitle: string;
+    removeConfirmMessage: string;
+    removeThisComputerMessage: string;
+    removeOthers: string;
+    removeOthersConfirmTitle: string;
+    removeOthersConfirmMessage: string;
+    devicesUnavailable: string;
+  };
+
   // Tool runtime result strings (execute() returns/success/error messages).
   // These are UI-facing: rendered in ToolCallsGroup and also fed back to the
   // LLM, so they go through i18n (resolved at execution time by the current

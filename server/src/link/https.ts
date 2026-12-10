@@ -20,18 +20,19 @@ export function createHttpConnectionHandler(handler: () => BrowserConnectionHand
   return async (connection: LinkConnection): Promise<void> => {
     for (;;) {
       const stream = await connection.acceptBi();
-      const reader = new LineReader(stream, HEADER_LIMIT);
-      const line = await reader.next();
-      if (line === null) continue;
-      const { remoteAddr } = forwardHeader.parse(JSON.parse(line));
-      const serve = handler();
-      if (!serve) {
-        await stream.finish();
-        continue;
-      }
-      // One browser's failure ends its own stream only.
-      void serve({ stream, remoteAddr, rest: reader.takeRest() })
-        .catch((error: unknown) => console.warn('[https] browser connection ended:', error instanceof Error ? error.message : error));
+      void serveStream(stream, handler()).catch(async (error: unknown) => {
+        console.warn('[https] browser connection ended:', error);
+        const [closed] = await Promise.allSettled([stream.finish()]);
+        if (closed.status === 'rejected') console.warn('[https] stream finish failed:', closed.reason);
+      });
     }
   };
+}
+
+async function serveStream(stream: LinkStream, serve: BrowserConnectionHandler | undefined): Promise<void> {
+  const reader = new LineReader(stream, HEADER_LIMIT);
+  const line = await reader.next();
+  if (!serve || line === null) return stream.finish();
+  const { remoteAddr } = forwardHeader.parse(JSON.parse(line));
+  await serve({ stream, remoteAddr, rest: reader.takeRest() });
 }

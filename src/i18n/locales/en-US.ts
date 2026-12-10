@@ -3808,6 +3808,7 @@ const enUS: TranslationDict = {
     copied: 'Copied',
     routeNote: 'Once installed, the server connects to your computer through Abu\'s route, with no network setup. Conversations and files are encrypted; Abu cannot read them. To have this computer reach the server only through your own route, turn on "Use my own address".',
     ownAddress: 'Use my own address',
+    routeUnavailable: 'Abu\'s route is unavailable. Turn on "Use my own address".',
     ownAddressWindowsNote: 'Servers on Windows 10 and Windows Server 2022 can only connect through Abu\'s route.',
     address: 'Address',
     addressPlaceholder: 'For example 100.64.0.5 or abu.example.com:7810',

@@ -2,10 +2,12 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import { RpcErrorCode } from '@abu/protocol';
 import { projectLedger, STREAM_SNAPSHOT_FILENAME } from '@/core/session/ledgerReader';
-import type { Message, ToolCall } from '@/types';
+import type { Message, ToolCall, ToolCallForContext } from '@/types';
+import type { ExecutionStepSnapshot } from '@/types/execution';
 import { listDevices, removeDevices, renameDevice, type Device } from '../store/devices';
 import type { Store } from '../store/store';
 import type { GateClient } from './gate';
+import { enqueueGateOperation } from './gateOperations';
 import { RpcFailure } from './rpcFailure';
 import { CloseCode, type MethodContext, type MethodRouter, type SessionRegistry } from './session';
 import type { TransferRegistry } from './transfers';
@@ -34,13 +36,18 @@ function deviceItem(device: Device) {
 }
 
 /** Removes devices: the gate stops relaying for them and their connections close at once. */
-export async function removePairedDevices(deps: CoreMethodDeps, deviceIds: string[], keepOpen?: string): Promise<Device[]> {
-  const removed = removeDevices(deps.store, deviceIds);
-  for (const device of removed) {
-    if (device.deviceId !== keepOpen) deps.registry.closeDevice(device.deviceId, CloseCode.removed, 'device removed');
-  }
+export function removePairedDevices(deps: CoreMethodDeps, deviceIds: string[], keepOpen?: MethodContext['session']): Device[] {
   const gate = deps.gate();
-  for (const device of removed) await gate?.removeDevice(device.publicKey);
+  const removed = deps.store.transaction(() => {
+    const devices = removeDevices(deps.store, deviceIds);
+    if (gate) for (const device of devices) enqueueGateOperation(deps.store, device, 'remove', gate);
+    return devices;
+  });
+  for (const device of removed) {
+    deps.transfers.revoke(device.deviceId);
+    deps.registry.closeDevice(device.deviceId, CloseCode.removed, 'device removed', keepOpen);
+    if (device.deviceId === keepOpen?.device.deviceId) keepOpen.beginRemoval();
+  }
   return removed;
 }
 
@@ -77,18 +84,32 @@ function utf8Prefix(text: string, bytes: number): string {
   return buffer.subarray(0, end).toString('utf8');
 }
 
-function wireToolCall(call: ToolCall) {
-  const { isExecuting: _executing, resultContent: _content, fullResultRef: _ref, ...rest } = call;
+function wireToolCall(call: ToolCallForContext | ToolCall) {
+  const { resultContent: _content, fullResultRef: _ref, ...rest } = call;
+  if ('isExecuting' in rest) delete rest.isExecuting;
   if (call.result === undefined || Buffer.byteLength(call.result, 'utf8') <= TOOL_RESULT_INLINE_LIMIT) return rest;
   return { ...rest, result: utf8Prefix(call.result, TOOL_RESULT_PREVIEW_BYTES), truncated: true as const };
 }
 
-function wireMessage(message: Message) {
-  const { toolCalls, isStreaming: _streaming, ...rest } = message;
-  return { ...rest, ...(toolCalls === undefined ? {} : { toolCalls: toolCalls.map(wireToolCall) }) };
+function wireStep(step: ExecutionStepSnapshot): ExecutionStepSnapshot {
+  return {
+    ...step,
+    ...(step.childSteps && { childSteps: step.childSteps.map(wireStep) }),
+    ...(step.detailBlocks && { detailBlocks: step.detailBlocks.map(block =>
+      block.content && Buffer.byteLength(block.content) > TOOL_RESULT_INLINE_LIMIT
+        ? { ...block, content: utf8Prefix(block.content, TOOL_RESULT_PREVIEW_BYTES), truncated: true }
+        : block) }),
+  };
 }
 
-function fullToolResult(dir: string, call: ToolCall): Uint8Array {
+function wireMessage(message: Message) {
+  const { toolCalls, toolCallsForContext, executionSteps, isStreaming: _streaming, ...rest } = message;
+  return { ...rest, ...(toolCalls && { toolCalls: toolCalls.map(wireToolCall) }),
+    ...(executionSteps && { executionSteps: executionSteps.map(wireStep) }),
+    ...(toolCallsForContext && { toolCallsForContext: toolCallsForContext.map(wireToolCall) }) };
+}
+
+function fullToolResult(dir: string, call: ToolCall | ToolCallForContext): Uint8Array {
   const ref = call.fullResultRef;
   if (ref && !ref.missing && !ref.legacy) {
     const path = resolve(dir, ref.relPath);
@@ -107,24 +128,24 @@ export function registerCoreMethods(router: MethodRouter, deps: CoreMethodDeps):
     return { ok: true };
   });
 
-  router.register('devices.remove', async ({ deviceId }, context) => {
+  router.register('devices.remove', ({ deviceId }, context) => {
     if (!listDevices(deps.store).some((device) => device.deviceId === deviceId)) {
       throw new RpcFailure(RpcErrorCode.notFound, 'Device not found');
     }
     const self = deviceId === context.device.deviceId;
-    await removePairedDevices(deps, [deviceId], self ? deviceId : undefined);
+    removePairedDevices(deps, [deviceId], self ? context.session : undefined);
     if (self) context.afterReply(() => endOwnSessions(deps, context, 'device removed'));
     return { ok: true };
   });
 
-  router.register('devices.removeOthers', async (_params, context) => {
+  router.register('devices.removeOthers', (_params, context) => {
     const others = listDevices(deps.store).filter((device) => device.deviceId !== context.device.deviceId);
-    await removePairedDevices(deps, others.map((device) => device.deviceId));
+    removePairedDevices(deps, others.map((device) => device.deviceId));
     return { ok: true };
   });
 
-  router.register('devices.signOut', async (_params, context) => {
-    await removePairedDevices(deps, [context.device.deviceId], context.device.deviceId);
+  router.register('devices.signOut', (_params, context) => {
+    removePairedDevices(deps, [context.device.deviceId], context.session);
     context.afterReply(() => endOwnSessions(deps, context, 'signed out'));
     return { ok: true };
   });
@@ -141,17 +162,21 @@ export function registerCoreMethods(router: MethodRouter, deps: CoreMethodDeps):
       end = Math.min(beforeLine ?? total, total);
       first = Math.max(0, end - limit);
     }
+    if (first === end) first = beforeLine ?? first;
     return {
       lines: messages.slice(first, end).map(wireMessage) as never,
       firstLine: first,
-      lastLine: end,
+      lastLine: Math.max(first, end) - 1,
       totalLines: total,
     };
   });
 
   router.register('conversations.readToolResult', ({ id, toolUseId }, context) => {
     const { dir, messages } = readMessages(deps.store, id);
-    const call = messages.flatMap((message) => message.toolCalls ?? []).find((candidate) => candidate.id === toolUseId);
+    const matches = messages.flatMap((message) => [...message.toolCalls ?? [], ...message.toolCallsForContext ?? []])
+      .filter(candidate => candidate.id === toolUseId);
+    const call = matches.find(candidate => candidate.fullResultRef && !candidate.fullResultRef.legacy && !candidate.fullResultRef.missing)
+      ?? matches.find(candidate => candidate.result !== undefined);
     if (!call) throw new RpcFailure(RpcErrorCode.notFound, 'Tool call not found');
     const bytes = fullToolResult(dir, call);
     const transferId = deps.transfers.offerDownload(context.device.deviceId, 'toolResult', async () => bytes);

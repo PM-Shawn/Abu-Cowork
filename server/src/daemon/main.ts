@@ -7,10 +7,12 @@ import { getSetting, setSetting } from '../store/settings';
 import { openStore, type Store } from '../store/store';
 import { removePairedDevices } from '../link/coreMethods';
 import { GateClient, selfDeployedGate } from '../link/gate';
+import { flushGateOperations } from '../link/gateOperations';
+import { pruneRequestResults } from '../link/idempotency';
 import { PairingService, type PairEntry } from '../link/pairing';
 import { defaultVersions, startLinkServices, type LinkServices } from '../link/services';
 import type { ServerVersions } from '../link/session';
-import { AdminError, startAdminSocket, type AdminHandler, type AdminSocket } from './adminSocket';
+import { AdminError, prepareAdminDirectory, startAdminSocket, type AdminHandler, type AdminSocket } from './adminSocket';
 
 export const DEFAULT_DATA_DIR = '/var/lib/abu';
 export const DEFAULT_ADMIN_SOCKET = '/run/abu/admin.sock';
@@ -20,6 +22,7 @@ const SWEEP_INTERVAL_MS = 30_000;
 export interface DaemonOptions {
   dataDir: string;
   adminSocket: string;
+  adminGroup?: string;
   /** TCP pairing entry and iroh UDP share this port number (tech plan §6). */
   port: number;
   versions: ServerVersions;
@@ -45,6 +48,7 @@ function gateFor(store: Store, identity: ServerIdentity): GateClient | undefined
 }
 
 export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
+  const adminGid = prepareAdminDirectory(options.adminSocket, options.adminGroup);
   mkdirSync(options.dataDir, { recursive: true, mode: 0o750 });
   const store = openStore(join(options.dataDir, 'abu.db'));
   const identity = createServerIdentity(store);
@@ -62,12 +66,23 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const services = (): DaemonServices => ({ store, identity, link, pairing });
   await options.extend?.(services());
 
+  await pairing.replaceUnservedCode();
   // A server nobody paired yet shows its first code right away (`abu pair --print-current`).
   if (listDevices(store).length === 0 && pairing.currentCode() === undefined) await pairing.newCode();
 
+  let cleanupFailures = 0;
+  let cleanupError: string | null = null;
+  let cleaning: Promise<void> | undefined;
   const sweep = setInterval(() => {
-    void pairing.sweep().catch((error: unknown) => console.warn('[daemon] closing expired pairing channels failed:', error));
+    if (cleaning) return;
+    cleaning = Promise.allSettled([pairing.sweep(), flushGateOperations(store, gate)]).then(results => {
+      const failure = results.find(result => result.status === 'rejected');
+      cleanupFailures = failure ? cleanupFailures + 1 : 0;
+      cleanupError = failure ? String(failure.reason) : null;
+      if (failure) console.warn('[daemon] pairing cleanup failed:', failure.reason);
+    }).finally(() => { cleaning = undefined; });
     link.events.prune();
+    pruneRequestResults(store);
   }, SWEEP_INTERVAL_MS);
   sweep.unref();
 
@@ -83,6 +98,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
           relay: gate?.config.relayUrl ?? null,
           devices: listDevices(store).length,
           connectedDevices: link.registry.connectedDeviceIds().size,
+          cleanupFailures, cleanupError,
         };
       case 'pair.new':
         return pairing.newCode();
@@ -130,12 +146,13 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       }
     }
   };
-  const admin: AdminSocket = await startAdminSocket(options.adminSocket, handler);
+  const admin: AdminSocket = await startAdminSocket(options.adminSocket, handler, adminGid);
 
   return {
     services,
     async stop() {
       clearInterval(sweep);
+      await cleaning;
       await admin.close();
       await entry.close();
       await pairing.close();
@@ -145,12 +162,13 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   };
 }
 
-export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: string; adminSocket?: string; port?: string }, serverVersion: string): DaemonOptions {
+export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: string; adminSocket?: string; adminGroup?: string; port?: string }, serverVersion: string): DaemonOptions {
   const port = Number(args.port ?? env.ABU_PORT ?? PAIR_TCP_PORT);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`Invalid port ${String(args.port ?? env.ABU_PORT)}`);
   return {
     dataDir: args.dataDir ?? env.ABU_DATA_DIR ?? DEFAULT_DATA_DIR,
     adminSocket: args.adminSocket ?? env.ABU_ADMIN_SOCKET ?? DEFAULT_ADMIN_SOCKET,
+    adminGroup: args.adminGroup,
     port,
     versions: defaultVersions(serverVersion),
   };

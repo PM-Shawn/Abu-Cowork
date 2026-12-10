@@ -594,9 +594,7 @@ function invokeSpeech(action, request = {}) {
 
 const CLOUD_CHANNEL = 'abu:cloud';
 const CLOUD_ACTIONS = new Set([
-  'device.describe', 'server.get', 'server.save', 'server.forget',
-  'pair.connect', 'pair.write', 'pair.read', 'pair.close', 'pair.spake2Start', 'pair.spake2Finish',
-  'pair.checkConfirmation', 'pair.seal', 'pair.unseal', 'pair.dispose',
+  'device.describe', 'server.get', 'server.forget', 'pair.register',
   'link.open', 'link.send', 'link.read', 'link.close', 'bulk.download',
 ]);
 

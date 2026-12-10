@@ -22,10 +22,10 @@ describe('invokeCloud', () => {
     (globalThis as Shell).__ABU_SHELL__ = { cloud };
     expect(isCloudAvailable()).toBe(true);
     expect(await invokeCloud('server.get')).toEqual({ deviceId: 'd1' });
-    const failure = await invokeCloud('pair.connect', { host: '127.0.0.1', port: 7810, secure: false }).catch((error: unknown) => error);
+    const failure = await invokeCloud('link.open', { serverId: 'office' }).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(CloudHostError);
     expect(failure).toMatchObject({ code: 'ECONNREFUSED', message: 'connect ECONNREFUSED' });
-    expect(cloud).toHaveBeenLastCalledWith('pair.connect', { host: '127.0.0.1', port: 7810, secure: false });
+    expect(cloud).toHaveBeenLastCalledWith('link.open', { serverId: 'office' });
   });
 });
 

@@ -4,7 +4,7 @@
 // reach the bundle.
 import { build } from 'esbuild';
 import { createHash } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { chmod, readFile, writeFile } from 'node:fs/promises';
 import { isBuiltin } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -73,6 +73,7 @@ const forbidden = Object.keys(result.metafile.inputs).filter((name) => /(?:src\/
 if (forbidden.length) throw new Error(`Forbidden server dependencies: ${forbidden.join(', ')}`);
 
 for (const [output, metadata] of Object.entries(result.metafile.outputs)) {
+  await chmod(output, 0o755);
   const externals = metadata.imports.filter((item) => item.external && !isBuiltin(item.path))
     .map((item) => ({ specifier: item.path, kind: item.kind }));
   for (const item of externals) {

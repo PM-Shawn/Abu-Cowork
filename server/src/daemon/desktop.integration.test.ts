@@ -1,16 +1,15 @@
 import { existsSync, statSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as native from '@abu/link-native';
 import { PROTOCOL_VERSION } from '@abu/protocol';
 import {
-  describeDevice,
   forgetPairedServer,
-  ipcPairingHost,
   ipcTransport,
   loadPairedServer,
-  savePairedServer,
+  registerServer,
 } from '@/core/cloud/bridge';
 import { CloudClient } from '@/core/cloud/client';
 import { CloudConnection, type CloudStatus } from '@/core/cloud/connection';
@@ -31,6 +30,7 @@ interface CloudHost {
 const { cloudReply, createCloudHost } = require('../../../electron/cloud/linkHost.cjs') as {
   createCloudHost(options: {
     native: typeof native;
+    appVersion: string;
     dataDir: string;
     secrets: { get(key: string): string | null; set(key: string, value: string): void; delete(key: string): void; unreadable(key: string): boolean };
   }): CloudHost;
@@ -69,7 +69,7 @@ describe('desktop and daemon', () => {
   let connection: CloudConnection;
 
   const start = async (versions: ServerVersions = defaultVersions('0.63.0')) => {
-    daemon = await startDaemon({ dataDir: join(dir.path, 'server'), adminSocket: join(dir.path, 'admin.sock'), port: PORT, versions });
+    daemon = await startDaemon({ dataDir: join(dir.path, 'server'), adminSocket: join(dir.path, 'admin.sock'), adminGroup: execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim(), port: PORT, versions });
     return daemon;
   };
   const code = () => daemon!.services().pairing.currentCode()!.code;
@@ -79,6 +79,7 @@ describe('desktop and daemon', () => {
     secrets = new Map();
     host = createCloudHost({
       native,
+      appVersion: '0.63.0',
       dataDir: join(dir.path, 'desktop'),
       secrets: {
         get: (key) => secrets.get(key) ?? null,
@@ -91,11 +92,9 @@ describe('desktop and daemon', () => {
       cloud: (action: string, request: Record<string, unknown>) => cloudReply(host, { action, request }),
     };
     connection = new CloudConnection({
-      describeDevice,
+      register: registerServer,
       loadServer: loadPairedServer,
-      saveServer: savePairedServer,
       forgetServer: forgetPairedServer,
-      pairingHost: ipcPairingHost,
       transport: ipcTransport,
       cursor: () => memoryCursor(),
       zones: { cn: null, global: null },
@@ -169,7 +168,7 @@ describe('desktop and daemon', () => {
 
     await waitFor(connection, 'unpaired', 1000);
     expect(existsSync(join(dir.path, 'desktop', 'server.json'))).toBe(false);
-    expect(secrets.has('cloud:deviceKey')).toBe(false);
+    expect(secrets.has('cloud:deviceKey')).toBe(true);
     laptop.close();
     await other.host.closeAll();
   });
@@ -211,8 +210,8 @@ describe('desktop and daemon', () => {
     connection.stop();
 
     const again = new CloudConnection({
-      describeDevice, loadServer: loadPairedServer, saveServer: savePairedServer, forgetServer: forgetPairedServer,
-      pairingHost: ipcPairingHost, transport: ipcTransport, cursor: () => memoryCursor(), zones: { cn: null, global: null },
+      register: registerServer, loadServer: loadPairedServer, forgetServer: forgetPairedServer,
+      transport: ipcTransport, cursor: () => memoryCursor(), zones: { cn: null, global: null },
       appVersion: '0.63.0', platform: () => 'darwin', newRequestId,
     });
     await again.start();

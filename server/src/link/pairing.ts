@@ -1,8 +1,9 @@
 import { randomInt, timingSafeEqual } from 'node:crypto';
 import { createServer, type Server, type Socket } from 'node:net';
-import { decodeLine, encodeLine, methods, type PairFrame } from '@abu/protocol';
+import { decodeLine, encodeLine, methods, RpcErrorCode, type PairFrame } from '@abu/protocol';
 import { native } from './native';
-import { registerDevice } from '../store/devices';
+import { getDevice, registerDevice, removeDevices } from '../store/devices';
+import { enqueueGateOperation, flushGateKey } from './gateOperations';
 import { activeChannels, activePairingCode, createPairingCode, currentPairingCode, expirePairingCodes, finishPairingCode, type ActiveCode } from '../store/pairingCodes';
 import type { Store } from '../store/store';
 import { FrameSocket } from './frameSocket';
@@ -63,8 +64,8 @@ function expectFrame<T extends PairFrame['t']>(frame: PairFrame | null, type: T)
  * Every attempt that reaches SPAKE2 uses the code up; a code is only paired when the
  * desktop proved it knows the password.
  */
-export async function runServerHandshake(deps: PairingDeps, code: ActiveCode, frames: FrameSocket): Promise<HandshakeOutcome> {
-  const first = await frames.readPair(FRAME_TIMEOUT_MS);
+export async function runServerHandshake(deps: PairingDeps, code: ActiveCode, frames: FrameSocket, firstTimeout = FRAME_TIMEOUT_MS): Promise<HandshakeOutcome> {
+  const first = await frames.readPair(firstTimeout);
   if (first === null) return 'abandoned';
   let outcome: HandshakeOutcome = 'wrongPassword';
   try {
@@ -89,17 +90,27 @@ export async function runServerHandshake(deps: PairingDeps, code: ActiveCode, fr
       throw new Error('Expected a pair.register request');
     }
     const params = methods['pair.register'].params.parse(request.params);
-    await deps.gate()?.addDevice(params.devicePublicKey);
-    const device = registerDevice(deps.store, {
-      publicKey: params.devicePublicKey,
-      name: params.name,
-      type: params.type,
-      model: params.model,
-      appVersion: params.appVersion,
-      protocolVersion: params.protocolVersion,
+    const gate = deps.gate();
+    const device = deps.store.transaction(() => {
+      finishPairingCode(deps.store, code.id, 'paired');
+      const registered = registerDevice(deps.store, {
+        publicKey: params.devicePublicKey, name: params.name, type: params.type, model: params.model,
+        appVersion: params.appVersion, protocolVersion: params.protocolVersion,
+      });
+      if (gate) enqueueGateOperation(deps.store, registered, 'add', gate);
+      return registered;
     });
-    finishPairingCode(deps.store, code.id, 'paired');
     outcome = 'paired';
+    if (gate) {
+      const [update] = await Promise.allSettled([flushGateKey(deps.store, device.publicKey, gate)]);
+      if (update.status === 'rejected' && getDevice(deps.store, device.deviceId)) {
+        deps.store.transaction(() => {
+          removeDevices(deps.store, [device.deviceId]);
+          deps.store.db.prepare("DELETE FROM gate_operations WHERE device_id=? AND action='add'").run(device.deviceId);
+          enqueueGateOperation(deps.store, device, 'remove', gate);
+        });
+      }
+    }
 
     const relay = deps.primaryRelay();
     const result = methods['pair.register'].result.parse({
@@ -112,15 +123,17 @@ export async function runServerHandshake(deps: PairingDeps, code: ActiveCode, fr
       protocolVersion: deps.versions.protocolVersion,
       minClientProtocol: deps.versions.minClientProtocol,
     });
-    const reply = native.sealPairMessage(keys.sealKey, 'toClient', new TextEncoder().encode(encodeLine({ jsonrpc: '2.0', id: request.id, result })));
+    const registered = getDevice(deps.store, device.deviceId) !== undefined;
+    const response = registered ? { result } : { error: { code: RpcErrorCode.internalError, message: 'The connection service could not register this device' } };
+    const reply = native.sealPairMessage(keys.sealKey, 'toClient', new TextEncoder().encode(encodeLine({ jsonrpc: '2.0', id: request.id, ...response })));
     await frames.writePair({ t: 'confirm', confirmation: Buffer.from(keys.confirmation).toString('base64') });
     await frames.writePair({ t: 'sealed', nonce: Buffer.from(reply.nonce).toString('base64'), ciphertext: Buffer.from(reply.ciphertext).toString('base64') });
     frames.end();
-    return outcome;
+    return registered ? outcome : 'abandoned';
   } finally {
     if (outcome !== 'paired') {
-      finishPairingCode(deps.store, code.id, 'wrongPassword');
       frames.destroy();
+      if (activePairingCode(deps.store, code.channel)?.id === code.id) finishPairingCode(deps.store, code.id, 'wrongPassword');
     }
   }
 }
@@ -139,6 +152,7 @@ export class PairingService {
   /** Channels whose `join` was answered with `waiting`; a second joiner gets `unavailable`. */
   private readonly joined = new Set<string>();
   private readonly gateChannels = new Map<string, FrameSocket>();
+  private readonly revocations = new Map<string, GateClient>();
   private readonly handshakes = new Set<Promise<unknown>>();
 
   constructor(deps: PairingDeps) {
@@ -158,9 +172,19 @@ export class PairingService {
       do channel = randomCrockford(CHANNEL_LENGTH); while (taken.has(channel));
     }
     const { code, replacedChannels } = createPairingCode(this.deps.store, channel, password, createdByDeviceId);
-    for (const replaced of replacedChannels) await this.releaseGateChannel(replaced, gate);
     if (frames) this.serveGateChannel(code, frames);
+    for (const replaced of replacedChannels) this.releaseGateChannel(replaced, gate);
+    await this.retryRevocations();
     return { code: formatPairingCode(channel, password), expiresAt: code.expiresAt };
+  }
+
+  /**
+   * A code stored before a restart has no channel open at the connection service, which cannot
+   * hand an earlier channel back, so a fresh code takes its place.
+   */
+  async replaceUnservedCode(): Promise<void> {
+    const current = currentPairingCode(this.deps.store);
+    if (current && this.deps.gate() && !this.gateChannels.has(current.channel)) await this.newCode();
   }
 
   currentCode(): { code: string; expiresAt: number } | undefined {
@@ -170,15 +194,23 @@ export class PairingService {
 
   /** Closes expired codes and their gate channels. */
   async sweep(): Promise<void> {
-    for (const channel of expirePairingCodes(this.deps.store)) await this.releaseGateChannel(channel, undefined);
+    for (const channel of expirePairingCodes(this.deps.store)) this.releaseGateChannel(channel, undefined);
+    await this.retryRevocations();
   }
 
-  private async releaseGateChannel(channel: string, gate: GateClient | undefined): Promise<void> {
+  private releaseGateChannel(channel: string, gate: GateClient | undefined): void {
     const frames = this.gateChannels.get(channel);
     if (!frames) return;
     this.gateChannels.delete(channel);
     frames.destroy();
-    await gate?.revokeChannel(channel);
+    if (gate) this.revocations.set(channel, gate);
+  }
+
+  private async retryRevocations(): Promise<void> {
+    for (const [channel, gate] of this.revocations) {
+      await gate.revokeChannel(channel);
+      this.revocations.delete(channel);
+    }
   }
 
   /**
@@ -196,7 +228,7 @@ export class PairingService {
 
   private serveGateChannel(code: ActiveCode, frames: FrameSocket): void {
     this.gateChannels.set(code.channel, frames);
-    this.track(runServerHandshake(this.deps, code, frames).finally(() => this.gateChannels.delete(code.channel)), frames);
+    this.track(runServerHandshake(this.deps, code, frames, code.expiresAt - this.deps.store.now()).finally(() => this.gateChannels.delete(code.channel)), frames);
   }
 
   /** Handles one connection to the TCP pairing entry, after the rate limit admitted it. */

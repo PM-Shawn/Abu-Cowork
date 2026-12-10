@@ -38,13 +38,14 @@ export default function CloudSettings() {
           <SettingRow title={t.cloud.server} description={server.serverName}>
             {status === 'connected' && <Tag tone="success">{t.cloud.statusConnected}</Tag>}
             {status === 'connecting' && <Spinner size="sm" label={t.cloud.statusConnecting} />}
-            {status === 'offline' && (
+            {(status === 'offline' || status === 'failed') && (
               <Button size="sm" variant="secondary" onClick={() => void connection.connect()}>{t.cloud.reconnect}</Button>
             )}
           </SettingRow>
         </SettingGroup>
       )}
 
+      {status === 'failed' && <InlineMessage tone="danger">{snapshot.reason}</InlineMessage>}
       {status === 'offline' && (
         <InlineMessage tone="danger">
           <div>{t.cloud.serverOffline}</div>

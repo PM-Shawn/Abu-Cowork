@@ -5,12 +5,10 @@
  * `pairing.ts`.
  */
 import type { CloudLink, CloudTransport, CursorStorage, PairedServer } from './client';
-import type { PairingSocketHost } from './pairing';
+import type { CompatibilityResult } from '@abu/protocol';
 
 export type CloudAction =
-  | 'device.describe' | 'server.get' | 'server.save' | 'server.forget'
-  | 'pair.connect' | 'pair.write' | 'pair.read' | 'pair.close' | 'pair.spake2Start' | 'pair.spake2Finish'
-  | 'pair.checkConfirmation' | 'pair.seal' | 'pair.unseal' | 'pair.dispose'
+  | 'device.describe' | 'server.get' | 'server.forget' | 'pair.register'
   | 'link.open' | 'link.send' | 'link.read' | 'link.close' | 'bulk.download';
 
 type CloudReply = { ok: true; value: unknown } | { ok: false; error: { code: string; message: string } };
@@ -54,25 +52,15 @@ export interface DeviceIdentity {
 
 export const describeDevice = () => invokeCloud<DeviceIdentity>('device.describe');
 export const loadPairedServer = () => invokeCloud<PairedServer | null>('server.get');
-export const savePairedServer = (server: PairedServer) => invokeCloud<PairedServer>('server.save', { server });
 export const forgetPairedServer = () => invokeCloud<null>('server.forget');
 
-export const ipcPairingHost: PairingSocketHost = {
-  connect: (target) => invokeCloud<number>('pair.connect', { ...target }),
-  write: (socketId, bytes) => invokeCloud<void>('pair.write', { socketId, bytes }),
-  read: (socketId) => invokeCloud<Uint8Array | null>('pair.read', { socketId }),
-  close: (socketId) => invokeCloud<void>('pair.close', { socketId }),
-  spake2Start: (password, channel) => invokeCloud('pair.spake2Start', { password, channel }),
-  spake2Finish: (handshakeId, peerMessage) => invokeCloud('pair.spake2Finish', { handshakeId, peerMessage }),
-  checkConfirmation: (handshakeId, peerConfirmation) => invokeCloud('pair.checkConfirmation', { handshakeId, peerConfirmation }),
-  seal: (handshakeId, plaintext) => invokeCloud('pair.seal', { handshakeId, plaintext }),
-  unseal: (handshakeId, nonce, ciphertext) => invokeCloud('pair.unseal', { handshakeId, nonce, ciphertext }),
-  dispose: (handshakeId) => invokeCloud<void>('pair.dispose', { handshakeId }),
-};
+export type Registration = { kind: 'paired'; server: PairedServer; compatibility: CompatibilityResult } | { kind: 'expired' | 'offline' };
+export const registerServer = (code: string, ownAddress: string | null) =>
+  invokeCloud<Registration>('pair.register', { code, ownAddress });
 
 export const ipcTransport: CloudTransport = {
   async open(server): Promise<CloudLink> {
-    const linkId = await invokeCloud<number>('link.open', { server: { ...server } });
+    const linkId = await invokeCloud<number>('link.open', { serverId: server.serverId });
     return {
       send: (line) => invokeCloud<void>('link.send', { linkId, line }),
       read: () => invokeCloud<string[] | { closeCode: number | null }>('link.read', { linkId }),

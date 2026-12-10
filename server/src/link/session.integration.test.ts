@@ -40,7 +40,7 @@ describe('server sessions', () => {
   afterEach(async () => {
     for (const client of clients.splice(0)) client.close();
     for (const device of devices.splice(0)) await device.host.closeAll();
-    await services.stop();
+    await services?.stop();
     dispose();
   });
 
@@ -80,6 +80,22 @@ describe('server sessions', () => {
     await expect(client(stranger).connect()).rejects.toThrow();
   });
 
+  it('records authenticated activity once per minute and records disconnection', async () => {
+    const desktop = pair();
+    const session = await connected(desktop);
+    const start = clock();
+    clock.advance(59_999);
+    await session.call('devices.list', {});
+    expect(listDevices(store)[0].lastSeenAt).toBe(start);
+    clock.advance(1);
+    await session.call('devices.list', {});
+    expect(listDevices(store)[0].lastSeenAt).toBe(clock());
+    clock.advance(1);
+    await desktop.host.closeAll();
+    await services.stop();
+    expect(listDevices(store)[0].lastSeenAt).toBe(clock());
+  });
+
   it('asks for session.hello before any other request', async () => {
     const desktop = pair();
     const linkId = await desktop.host.open(desktop.server);
@@ -94,6 +110,33 @@ describe('server sessions', () => {
   });
 
   describe('devices', () => {
+    it('closes a downloading bulk peer and the requesting session with removed', async () => {
+      const office = pair();
+      const session = await connected(office);
+      const another = await connected(office);
+      const endpoint = await native.LinkEndpoint.bind({ secretKey: office.seed, alpns: [], relayUrls: [], disableRelay: true });
+      try {
+        const bulk = await endpoint.connect(identity.endpointId, ALPN.bulk, { directAddrs: [`127.0.0.1:${port}`] });
+        const stream = await bulk.openBi();
+        let started!: () => void;
+        const reading = new Promise<void>(resolve => { started = resolve; });
+        let release!: (bytes: Uint8Array) => void;
+        const data = new Promise<Uint8Array>(resolve => { release = resolve; });
+        const transferId = services.transfers.offerDownload(office.device.deviceId, 'toolResult', () => { started(); return data; });
+        try {
+          await stream.write(Buffer.from(JSON.stringify({ transferId, kind: 'toolResult', offset: 0 }) + '\n'));
+          await reading;
+          const closed = [session, another].map(client => new Promise<void>(resolve =>
+            client.onStateChange(state => { if (state === 'disconnected') resolve(); })));
+          await within(Promise.all([
+            session.call('devices.remove', { deviceId: office.device.deviceId, clientRequestId: newRequestId() }),
+            ...closed, bulk.closed().then(reason => expect(reason?.code).toBe(CLOSE_REMOVED)),
+          ]), 1000, 'closing authenticated connections');
+          expect([session.closeCode, another.closeCode]).toEqual([CLOSE_REMOVED, CLOSE_REMOVED]);
+          expect(services.transfers.has(transferId)).toBe(false);
+        } finally { release(new Uint8Array()); }
+      } finally { await endpoint.close(); }
+    });
     it('lists, renames and removes devices; a removed device loses its connection within a second', async () => {
       const office = pair('Office computer');
       const laptop = pair('Laptop');
@@ -134,6 +177,7 @@ describe('server sessions', () => {
       const closed = new Promise<void>((resolve) => session.onStateChange((state) => state === 'disconnected' && resolve()));
       expect(await session.call('devices.signOut', { clientRequestId: newRequestId() })).toEqual({ ok: true });
       await within(closed, 1000, 'closing the signed out device');
+      expect(session.closeCode).toBe(CLOSE_REMOVED);
       expect(listDevices(store)).toEqual([]);
     });
   });
@@ -224,11 +268,11 @@ describe('server sessions', () => {
       writeConversation('c1', 250);
       const session = await connected(pair());
       const last = await session.call('conversations.read', { id: 'c1' });
-      expect(last).toMatchObject({ firstLine: 50, lastLine: 250, totalLines: 250 });
+      expect(last).toMatchObject({ firstLine: 50, lastLine: 249, totalLines: 250 });
       expect(last.lines).toHaveLength(200);
       expect(last.lines[0].content).toBe('line 50');
       const earlier = await session.call('conversations.read', { id: 'c1', beforeLine: 50 });
-      expect(earlier).toMatchObject({ firstLine: 0, lastLine: 50 });
+      expect(earlier).toMatchObject({ firstLine: 0, lastLine: 49 });
       expect(earlier.lines.at(-1)?.content).toBe('line 49');
       const forward = await session.call('conversations.read', { id: 'c1', fromLine: 240, limit: 5 });
       expect(forward.lines.map((line) => line.id)).toEqual(['m240', 'm241', 'm242', 'm243', 'm244']);
@@ -293,11 +337,11 @@ describe('server sessions', () => {
         forwarded.close(0, 'done');
 
         const refused = await other.connect(identity.endpointId, ALPN.http, { directAddrs });
-        await expect(exchange(refused, '{"remoteAddr":"203.0.113.7:51000"}\n')).rejects.toThrow(/not the connection service|connection lost/);
+        await expect(exchange(refused, '{"remoteAddr":"203.0.113.7:51000"}\n')).rejects.toThrow(/not the connection service|connection lost|ConnectionLost/);
 
         const session = await gate.connect(identity.endpointId, ALPN.session, { directAddrs });
         await expect(exchange(session, '{"jsonrpc":"2.0","id":1,"method":"devices.list","params":{}}\n'))
-          .rejects.toThrow(/cannot open sessions|connection lost/);
+          .rejects.toThrow(/cannot open sessions|connection lost|ConnectionLost/);
       } finally {
         await Promise.all([gate.close(), other.close()]);
       }

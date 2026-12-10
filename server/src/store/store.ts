@@ -15,7 +15,7 @@ export interface Store {
   readonly dataDir: string;
   readonly now: Clock;
   readonly secrets: SecretBox;
-  transaction<T>(fn: () => T): T;
+  transaction<T>(fn: () => T, onRollback?: (error: unknown) => T): T;
   close(): void;
 }
 
@@ -41,22 +41,28 @@ export function openStore(path: string, now: Clock = Date.now): Store {
   const dataDir = dirname(path);
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(path);
+  db.exec('PRAGMA foreign_keys = ON');
   db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA synchronous = FULL');
   db.exec('PRAGMA busy_timeout = 5000');
   migrate(db);
 
   let depth = 0;
-  const transaction = <T>(fn: () => T): T => {
-    if (depth > 0) return fn();
-    db.exec('BEGIN IMMEDIATE');
+  const transaction = <T>(fn: () => T, onRollback?: (error: unknown) => T): T => {
+    if (depth > 0 && !onRollback) return fn();
+    const savepoint = depth > 0 ? `nested_${depth}` : null;
+    db.exec(savepoint ? `SAVEPOINT ${savepoint}` : 'BEGIN IMMEDIATE');
     depth++;
     try {
       const result = fn();
-      db.exec('COMMIT');
+      db.exec(savepoint ? `RELEASE SAVEPOINT ${savepoint}` : 'COMMIT');
       return result;
     } catch (error) {
-      db.exec('ROLLBACK');
+      if (savepoint) {
+        db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+        db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+      } else db.exec('ROLLBACK');
+      if (onRollback) return onRollback(error);
       throw error;
     } finally {
       depth--;

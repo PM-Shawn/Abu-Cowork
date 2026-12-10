@@ -3810,6 +3810,7 @@ const zhCN: TranslationDict = {
     copied: '已复制',
     routeNote: '服务器装好后会通过阿布的线路和你的电脑连接，不需要设置网络。对话和文件经过加密，阿布看不到。想让这台电脑只通过自己的线路连接服务器，打开「使用自己的地址」。',
     ownAddress: '使用自己的地址',
+    routeUnavailable: '暂时无法通过阿布的线路连接。请打开「使用自己的地址」。',
     ownAddressWindowsNote: 'Windows 10 和 Windows Server 2022 上的服务器只能通过阿布的线路连接。',
     address: '地址',
     addressPlaceholder: '例如 100.64.0.5 或 abu.example.com:7810',

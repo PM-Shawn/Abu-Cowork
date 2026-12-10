@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { native } from '../link/native';
@@ -29,13 +30,8 @@ export interface PeerIdentity {
   groups: number[];
 }
 
-/**
- * Root, the account the daemon runs as (`abu`), and members of the daemon's primary group
- * (`abu`) may use the admin socket (tech plan §3.5). The socket file is also 0660 so others
- * cannot connect at all; this check holds even if the file mode is changed.
- */
-export function mayAdminister(peer: PeerIdentity, daemon: { uid: number; gid: number }): boolean {
-  return peer.uid === 0 || peer.uid === daemon.uid || peer.gid === daemon.gid || peer.groups.includes(daemon.gid);
+export function mayAdminister(peer: PeerIdentity, gid: number): boolean {
+  return peer.uid === 0 || peer.gid === gid || peer.groups.includes(gid);
 }
 
 function socketFd(socket: Socket): number {
@@ -49,14 +45,24 @@ export interface AdminSocket {
 }
 
 /** NDJSON request and reply per line on `/run/abu/admin.sock`. */
-export function startAdminSocket(path: string, handler: AdminHandler): Promise<AdminSocket> {
-  const daemon = { uid: process.getuid!(), gid: process.getgid!() };
-  mkdirSync(dirname(path), { recursive: true });
+export function prepareAdminDirectory(path: string, group = 'abu'): number {
+  if (!/^[a-zA-Z_][a-zA-Z0-9_.-]*$/.test(group)) throw new Error('Invalid admin group name');
+  const directory = dirname(path);
+  mkdirSync(directory, { recursive: true, mode: 0o750 });
+  if (!lstatSync(directory).isDirectory()) throw new Error('Invalid admin socket directory');
+  execFileSync('/usr/bin/chgrp', [group, directory]);
+  chmodSync(directory, 0o750);
+  const info = lstatSync(directory);
+  if ((info.mode & 0o7777) !== 0o750) throw new Error('Invalid admin socket directory permissions');
+  return info.gid;
+}
+
+export async function startAdminSocket(path: string, handler: AdminHandler, gid: number): Promise<AdminSocket> {
   if (existsSync(path)) rmSync(path);
 
   const server: Server = createServer((socket) => {
     const peer = native.peerCredentials(socketFd(socket));
-    if (!mayAdminister(peer, daemon)) {
+    if (!mayAdminister(peer, gid)) {
       socket.end(`${JSON.stringify({ id: null, error: { message: 'Only root and the abu group may manage the server' } })}\n`);
       return;
     }
@@ -82,13 +88,21 @@ export function startAdminSocket(path: string, handler: AdminHandler): Promise<A
     socket.on('error', () => socket.destroy());
   });
 
-  return new Promise((resolve, reject) => {
+  await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(path, () => {
-      chmodSync(path, 0o660);
-      resolve({ close: () => new Promise((done) => server.close(() => done())) });
-    });
+    server.listen(path, resolve);
   });
+  let ready = false;
+  try {
+    chownSync(path, -1, gid);
+    chmodSync(path, 0o660);
+    const socket = lstatSync(path);
+    if (!socket.isSocket() || socket.gid !== gid || (socket.mode & 0o7777) !== 0o660) throw new Error('Invalid admin socket permissions');
+    ready = true;
+  } finally {
+    if (!ready) server.close();
+  }
+  return { close: () => new Promise((done) => server.close(() => done())) };
 }
 
 async function answer(socket: Socket, line: string, handler: AdminHandler): Promise<void> {

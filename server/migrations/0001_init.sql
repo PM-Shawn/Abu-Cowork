@@ -3,9 +3,9 @@
 
 CREATE TABLE server_identity (
   id INTEGER PRIMARY KEY CHECK (id = 1),
-  endpoint_secret_ref TEXT NOT NULL,
+  endpoint_secret_ref TEXT NOT NULL REFERENCES secrets(id),
   endpoint_id TEXT NOT NULL,
-  address_key_ref TEXT NOT NULL,
+  address_key_ref TEXT NOT NULL REFERENCES secrets(id),
   address_label TEXT NOT NULL,
   name TEXT NOT NULL,
   primary_relay TEXT,
@@ -30,13 +30,33 @@ CREATE TABLE pairing_codes (
   id TEXT PRIMARY KEY,
   kind TEXT NOT NULL CHECK (kind IN ('code', 'mobileInvite')),
   channel TEXT NOT NULL,
-  password_ref TEXT,
+  password_ref TEXT REFERENCES secrets(id),
   expires_at INTEGER NOT NULL,
   used_at INTEGER,
   outcome TEXT CHECK (outcome IN ('paired', 'wrongPassword', 'expired', 'replaced')),
   created_by_device_id TEXT
 );
 CREATE INDEX pairing_codes_channel ON pairing_codes (channel);
+
+CREATE TABLE gate_operations (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  action TEXT NOT NULL CHECK(action IN ('add','remove')),
+  public_key TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  relay_url TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT
+);
+
+CREATE TABLE request_results (
+  device_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  result TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY(device_id, request_id)
+);
+CREATE INDEX request_results_time ON request_results(created_at);
 
 CREATE TABLE settings (
   key TEXT PRIMARY KEY,
@@ -83,8 +103,8 @@ CREATE TABLE runs (
   id TEXT PRIMARY KEY,
   conversation_id TEXT NOT NULL,
   source TEXT NOT NULL CHECK (source IN ('user', 'goal', 'schedule', 'trigger', 'handoff', 'resume')),
-  state TEXT NOT NULL,
-  waiting_for TEXT,
+  state TEXT NOT NULL CHECK (state IN ('queued','uploading','running','waiting','retrying','finished','failed','stopped','stoppedForHandoff')),
+  waiting_for TEXT CHECK (waiting_for IN ('approval','question','localStep','login','verification','payment','outcome')),
   state_revision INTEGER,
   env_state TEXT NOT NULL DEFAULT 'none' CHECK (env_state IN ('none', 'running', 'paused', 'reclaimed')),
   stop_at_step_boundary INTEGER NOT NULL DEFAULT 0,
@@ -97,8 +117,8 @@ CREATE TABLE runs (
 CREATE INDEX runs_conversation ON runs (conversation_id);
 
 CREATE TABLE run_queue (
-  run_id TEXT PRIMARY KEY,
-  enqueued_seq INTEGER NOT NULL UNIQUE,
+  run_id TEXT NOT NULL UNIQUE,
+  enqueued_seq INTEGER PRIMARY KEY AUTOINCREMENT,
   enqueued_at INTEGER NOT NULL
 );
 
@@ -248,7 +268,7 @@ CREATE TABLE notifications (
   conversation_id TEXT,
   run_id TEXT,
   kind TEXT NOT NULL CHECK (kind IN ('done', 'action', 'failed', 'scheduleDone', 'retrying', 'goalStopped')),
-  target TEXT NOT NULL,
+  target TEXT NOT NULL CHECK (target = 'desktopEvent'),
   state TEXT NOT NULL CHECK (state IN ('pending', 'sent', 'failed')),
   error TEXT,
   created_at INTEGER NOT NULL,
@@ -260,7 +280,7 @@ CREATE TABLE push_registrations (
   relay_registration_id TEXT NOT NULL,
   send_base_url TEXT NOT NULL,
   platform TEXT NOT NULL,
-  notify_key_ref TEXT NOT NULL,
+  notify_key_ref TEXT NOT NULL REFERENCES secrets(id),
   locale TEXT NOT NULL,
   retract_mode TEXT NOT NULL,
   created_at INTEGER NOT NULL
@@ -277,7 +297,7 @@ CREATE TABLE library_entries (
 
 CREATE TABLE browser_logins (
   site TEXT PRIMARY KEY,
-  state_ref TEXT NOT NULL,
+  state_ref TEXT NOT NULL REFERENCES secrets(id),
   invalid_at INTEGER,
   updated_at INTEGER NOT NULL
 );
@@ -289,7 +309,7 @@ CREATE TABLE connectors (
   status TEXT NOT NULL CHECK (status IN ('ready', 'localOnly')),
   reason TEXT,
   tools TEXT,
-  secret_ref TEXT,
+  secret_ref TEXT REFERENCES secrets(id),
   owner_device_id TEXT,
   hlc TEXT NOT NULL,
   updated_at INTEGER NOT NULL

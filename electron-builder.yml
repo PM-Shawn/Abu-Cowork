@@ -56,6 +56,11 @@ afterPack: scripts/electron-sign-nested.cjs
 files:
   - "!**/*"
   - "electron/**/*"
+  - "link-native/index.cjs"
+  - "link-native/*.node"
+  - "src/core/cloud/pairing.ts"
+  - "protocol/src/**/*.ts"
+  - "!protocol/src/**/*.test.ts"
   # The main host and bundled renderer use the same URL-only risk classifier.
   - "abu-browser-shared/highRiskSites.mjs"
   - "!electron/**/*.test.cjs"        # development-only security/unit tests
@@ -108,6 +113,7 @@ files:
 # node-pty ships a native .node + spawn-helper binary; asar can't exec/inspect
 # a binary in place, so unpack it to app.asar.unpacked/.
 asarUnpack:
+  - "link-native/*.node"
   - "**/node_modules/node-pty/**"
   - "**/node_modules/sharp/**"
   - "**/node_modules/@img/**"

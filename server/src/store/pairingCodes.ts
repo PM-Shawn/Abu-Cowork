@@ -87,6 +87,7 @@ export function finishPairingCode(store: Store, id: string, outcome: 'paired' | 
   store.transaction(() => {
     const row = outstanding(store).find((candidate) => candidate.id === id);
     if (!row) throw new Error('Pairing code is no longer outstanding');
+    if (row.expires_at <= store.now()) throw new Error('Pairing code expired');
     close(store, row, outcome);
   });
 }

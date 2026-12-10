@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { main } from './main';
 
 // The command prints the reason a request failed and exits with status 1.

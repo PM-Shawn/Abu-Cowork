@@ -35,14 +35,24 @@ export class TransferRegistry {
     return transferId;
   }
 
+  has(transferId: string): boolean {
+    this.sweep();
+    return this.downloads.has(transferId);
+  }
+
+  revoke(deviceId: string): void {
+    for (const [id, download] of this.downloads) if (download.deviceId === deviceId) this.downloads.delete(id);
+  }
+
   /** Serves the transfers a device asks for on one bulk connection, a stream each. */
-  async serve(connection: LinkConnection, deviceId: string): Promise<void> {
+  async serve(connection: LinkConnection, deviceId: string, onRequest: () => void): Promise<void> {
     for (;;) {
       const stream = await connection.acceptBi();
       const reader = new LineReader(stream, HEADER_LIMIT);
       const line = await reader.next();
       if (line === null) throw new Error('Bulk stream ended before its header');
       const header = bulkHeaderSchema.parse(JSON.parse(line));
+      onRequest();
       this.sweep();
       const download = this.downloads.get(header.transferId);
       if (!download || download.deviceId !== deviceId || download.kind !== header.kind) {
@@ -50,6 +60,7 @@ export class TransferRegistry {
         return;
       }
       const bytes = await download.read();
+      if (!this.has(header.transferId)) return;
       if (header.offset > bytes.length) throw new Error('Bulk offset is past the end of the transfer');
       for (let offset = header.offset; offset < bytes.length; offset += CHUNK) {
         await stream.write(bytes.subarray(offset, Math.min(offset + CHUNK, bytes.length)));

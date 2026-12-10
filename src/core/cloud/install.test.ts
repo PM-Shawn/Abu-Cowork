@@ -9,7 +9,7 @@ function latestAnswering(delays: Record<string, number | null>, status = 200) {
   return vi.fn((url: string, signal: AbortSignal) => new Promise<Response>((resolve, reject) => {
     const delay = delays[new URL(url).host];
     signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
-    if (delay !== null) setTimeout(() => resolve(new Response('{}', { status })), delay);
+    if (delay !== null) setTimeout(() => resolve(Response.json({ version: '1.2.3' }, { status })), delay);
   }));
 }
 
@@ -26,13 +26,13 @@ describe('pickDownloadMirror', () => {
     const fetchLatest = latestAnswering({ 'dl.cn.example': 800, 'dl.example': 200 });
     const picked = pickDownloadMirror(fetchLatest, { cn: CN, global: GLOBAL });
     await vi.advanceTimersByTimeAsync(200);
-    expect(await picked).toEqual(GLOBAL);
+    expect(await picked).toEqual({ ...GLOBAL, version: '1.2.3' });
     expect(fetchLatest.mock.calls.map(([url]) => url)).toEqual(['https://dl.cn.example/latest.json', 'https://dl.example/latest.json']);
   });
 
   it('skips a mirror that answers with an error', async () => {
-    const fetchLatest = vi.fn(async (url: string) => new Response('{}', { status: url.includes('dl.cn.example') ? 503 : 200 }));
-    expect(await pickDownloadMirror(fetchLatest, { cn: CN, global: GLOBAL })).toEqual(GLOBAL);
+    const fetchLatest = vi.fn(async (url: string) => Response.json({ version: '1.2.3' }, { status: url.includes('dl.cn.example') ? 503 : 200 }));
+    expect(await pickDownloadMirror(fetchLatest, { cn: CN, global: GLOBAL })).toEqual({ ...GLOBAL, version: '1.2.3' });
   });
 
   it('gives none when no mirror answers within 3 seconds', async () => {
@@ -50,10 +50,11 @@ describe('pickDownloadMirror', () => {
 
 describe('installCommands', () => {
   it('builds the two install commands and the Docker usage from one mirror', () => {
-    const commands = installCommands(CN);
+    const commands = installCommands({ ...CN, version: '1.2.3' });
     expect(commands.unix).toBe('curl -fsSL https://dl.cn.example/install.sh | sudo sh');
     expect(commands.windows).toBe('irm https://dl.cn.example/install.ps1 | iex');
-    expect(commands.docker).toContain('registry.cn.example/abu/abu-server:latest');
+    expect(commands.docker).toContain('registry.cn.example/abu/abu-server:1.2.3');
+    expect(commands.docker).toContain('-e ABU_HOST_SUBNETS');
     expect(commands.docker).toContain('-v abu-data:/var/lib/abu');
     expect(commands.docker.split('\n').at(-1)).toBe('docker logs abu');
   });

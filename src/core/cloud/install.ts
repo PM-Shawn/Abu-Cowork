@@ -4,6 +4,10 @@
  * 3 seconds, so a server in mainland China and one abroad each get a mirror that works for it.
  */
 
+import { z } from 'zod';
+
+const release = z.object({ version: z.string().regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/).max(128) });
+
 export interface DownloadMirror {
   /** Serves `install.sh`, `install.ps1` and `latest.json`. */
   domain: string;
@@ -22,7 +26,9 @@ export interface InstallCommands {
   docker: string;
 }
 
-export function installCommands(mirror: DownloadMirror): InstallCommands {
+type ReleaseMirror = DownloadMirror & { version: string };
+
+export function installCommands(mirror: ReleaseMirror): InstallCommands {
   return {
     unix: `curl -fsSL https://${mirror.domain}/install.sh | sudo sh`,
     windows: `irm https://${mirror.domain}/install.ps1 | iex`,
@@ -31,7 +37,8 @@ export function installCommands(mirror: DownloadMirror): InstallCommands {
       '  -v /var/run/docker.sock:/var/run/docker.sock \\',
       '  -v abu-data:/var/lib/abu \\',
       '  -e ABU_TASK_RUNTIME=runsc \\',
-      `  ${mirror.registry}/abu-server:latest`,
+      '  -e ABU_HOST_SUBNETS \\',
+      `  ${mirror.registry}/abu-server:${mirror.version}`,
       'docker logs abu',
     ].join('\n'),
   };
@@ -41,7 +48,7 @@ export function installCommands(mirror: DownloadMirror): InstallCommands {
 export async function pickDownloadMirror(
   fetchLatest: (url: string, signal: AbortSignal) => Promise<Response>,
   mirrors: { cn: DownloadMirror | null; global: DownloadMirror | null } = DOWNLOAD_MIRRORS,
-): Promise<DownloadMirror | null> {
+): Promise<ReleaseMirror | null> {
   const candidates = [mirrors.cn, mirrors.global].filter((mirror): mirror is DownloadMirror => mirror !== null);
   if (candidates.length === 0) return null;
   const controller = new AbortController();
@@ -49,7 +56,7 @@ export async function pickDownloadMirror(
   const attempts = candidates.map(async (mirror) => {
     const response = await fetchLatest(`https://${mirror.domain}/latest.json`, controller.signal);
     if (!response.ok) throw new Error(`latest.json answered ${response.status}`);
-    return mirror;
+    return { ...mirror, ...release.parse(await response.json()) };
   });
   // The first mirror that answers wins; when every one fails or times out the page shows none.
   const [first] = await Promise.allSettled([Promise.any(attempts)]);

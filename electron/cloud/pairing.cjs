@@ -1,10 +1,7 @@
 'use strict';
 
 /**
- * Main-process half of pairing (tech plan §6). The renderer's `src/core/cloud/pairing.ts`
- * drives the exchange and validates every frame; this module owns what the renderer cannot
- * hold: the TCP/TLS socket to the pairing entry and the SPAKE2 state and keys, which never
- * leave the main process.
+ * Main-process TCP/TLS and SPAKE2 operations for the validated pairing exchange.
  */
 
 const net = require('node:net');

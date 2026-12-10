@@ -46,7 +46,8 @@ export const taskMethods = {
   },
   'conversations.read': {
     params: page,
-    result: z.strictObject({ lines, firstLine: uint, lastLine: uint, totalLines: uint }),
+    // Inclusive line indices. An empty page ends immediately before its firstLine.
+    result: z.strictObject({ lines, firstLine: uint, lastLine: z.int().min(-1), totalLines: uint }),
   },
   'conversations.readToolResult': {
     params: z.strictObject({ id, toolUseId: id }),

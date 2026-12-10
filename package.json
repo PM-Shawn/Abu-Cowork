@@ -255,7 +255,7 @@
   },
   "overrides": {
     "js-yaml": "^4.3.2",
-    "dompurify": "^3.4.12",
+    "dompurify": "^3.5.1",
     "qs": "^6.15.2",
     "ip-address": "^10.1.1",
     "@hono/node-server": "^2.0.5",

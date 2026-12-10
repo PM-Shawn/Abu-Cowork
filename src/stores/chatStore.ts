@@ -778,7 +778,7 @@ interface ChatActions {
   setToolCallUserQuestionAnswers: (convId: string, messageId: string, toolCallId: string, answers: UserQuestionResult) => void;
   /**
    * Stash a post-loop proposal signal on the conversation so the next
-   * turn's orchestrator can surface a one-shot <consider_sinking> nudge.
+   * run can carry a one-shot nudge in its volatile context tail.
    * Ephemeral — not persisted. See `proposalSignal.ts`.
    */
   setPendingProposalSignal: (convId: string, signal: import('../core/agent/proposalSignal').ProposalSignal | undefined) => void;

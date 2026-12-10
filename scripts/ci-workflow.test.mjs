@@ -85,6 +85,19 @@ test('E2E required-check job names are stable, blocking, and run on PRs to dev',
   );
 });
 
+test('the macOS Electron job runs the bundled-Python chart check, and cannot skip it', () => {
+  const steps = YAML.parse(e2e).jobs?.['e2e-electron-shard']?.steps ?? [];
+  const index = steps.findIndex((step) => step.name === 'Bundled Python draws Chinese text in a chart');
+  assert.ok(index >= 0, 'chart check step missing');
+  const step = steps[index];
+  // the runtime is prepared before the test, and the test file is the one that draws the chart
+  assert.match(step.run, /npm run setup:electron-runtimes\n\s*node --test electron\/runtimeResolver\.test\.cjs/);
+  // without this variable the test skips when the runtime is missing
+  assert.match(step.env?.OFFICE_SKILLS_PYTHON ?? '', /electron\/\.runtime\/python-runtime\/bin\/python3$/);
+  assert.equal(step['continue-on-error'], undefined);
+  assert.ok(index < steps.findIndex((candidate) => candidate.name === 'Run Electron E2E tests'));
+});
+
 test('e2e-electron fans out across shards behind a facade job that fails loud', () => {
   const workflow = YAML.parse(e2e);
   const shard = workflow.jobs?.['e2e-electron-shard'];

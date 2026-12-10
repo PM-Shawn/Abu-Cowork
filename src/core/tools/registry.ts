@@ -28,6 +28,7 @@ import { useScheduleStore } from '../../stores/scheduleStore';
 import { useTriggerStore } from '../../stores/triggerStore';
 import { useChatStore } from '../../stores/chatStore';
 import { getPermissionStrategy } from '../permissions/permissionMode';
+import { effectivePermissionMode } from '../permissions/effectivePermissionMode';
 import {
   answersPageDialog,
   browserToolTargetsPage,
@@ -661,7 +662,7 @@ async function resolveBrowserActionTarget(
   if (parsed === null) return { origin: null, url: null, authState: null };
   const { serverName, toolName } = parsed;
 
-  if (toolName === 'navigate' || (serverName === 'abu-browser' && toolName === 'create_tab')) {
+  if (toolName === 'navigate' || toolName === 'create_tab') {
     // Only `goto` actually navigates to `input.url`. For back/forward/reload
     // the executor ignores `url` entirely, so trusting it here would let a
     // decoy url ride an allowed-site verdict while the browser goes somewhere
@@ -1252,8 +1253,7 @@ export async function checkToolApproval(
       }),
     }, loopId);
   }
-  const convPermissionMode = conversation?.permissionMode;
-  const permissionMode = convPermissionMode ?? getSettingsReader().getSnapshot().permissionMode;
+  const permissionMode = effectivePermissionMode(conversation?.permissionMode);
   const strategy = getPermissionStrategy(permissionMode);
   const runPermissionCeiling = getRunPermissionCeilingFromContext(toolContext);
   const toolCeilingDecision = decideToolUnderRunPermissionCeiling(runPermissionCeiling, name, input);

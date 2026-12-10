@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync, sign, createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, symlinkSync, statSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, symlinkSync, statSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -143,6 +143,40 @@ describe('安装命令', () => {
     expect(check('link', uid).status).not.toBe(0);
     expect(check('home', uid + 1).stderr).toContain('属主');
     expect(check('home', uid).status).toBe(0);
+  });
+
+  it('requires runsc together with every program of its gvisor-bin directory', () => {
+    const release = (tools: string) => spawnSync(process.execPath, ['--input-type=module', '-e',
+      `import {checkGvisor} from './scripts/release-server.mjs'; await checkGvisor(process.argv[1])`, tools], { encoding: 'utf8' });
+    const both = (tools: string) => [shell('check_gvisor "$1"', tools), release(tools)];
+    const tools = fixture();
+    const program = (name: string, mode = 0o755) => {
+      writeFileSync(join(tools, name), '');
+      chmodSync(join(tools, name), mode);
+    };
+    program('runsc');
+    for (const result of both(tools)) expect(result.stderr).toContain('gvisor-bin');
+    mkdirSync(join(tools, 'gvisor-bin'));
+    program('gvisor-bin/runsc-fd-parking');
+    for (const result of both(tools)) expect(result.stderr).toContain('gvisor_sentry');
+    program('gvisor-bin/gvisor_sentry');
+    for (const result of both(tools)) expect(result.status, result.stderr).toBe(0);
+    for (const [name, mode] of [['gvisor-bin/runsc-fd-parking', 0o644], ['gvisor-bin/gvisor_sentry', 0o775], ['runsc', 0o644]] as const) {
+      program(name, mode);
+      for (const result of both(tools)) {
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain(name);
+      }
+      program(name);
+    }
+    symlinkSync('gvisor_sentry', join(tools, 'gvisor-bin/linked'));
+    for (const result of both(tools)) expect(result.stderr).toContain('gvisor-bin/linked');
+    rmSync(join(tools, 'gvisor-bin/linked'));
+    rmSync(join(tools, 'runsc'));
+    for (const result of both(tools)) expect(result.status).not.toBe(0);
+    const install = readFileSync(installer, 'utf8');
+    expect(install.indexOf('check_gvisor "$staged_tools"')).toBeGreaterThan(install.indexOf('cp -a "$work/program/supervisor/." "$staged_tools/"'));
+    expect(install.indexOf('check_gvisor "$staged_tools"')).toBeLessThan(install.indexOf('switch_link "$staged_tools" /opt/abu/installed-tools'));
   });
 
   it('validates every release setting before checking privileges', () => {

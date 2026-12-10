@@ -117,6 +117,15 @@ check_disk() {
   available=${disk#* }
 }
 
+# runsc starts its sentry and helper programs from gvisor-bin/ beside its own file.
+check_gvisor() {
+  [ -e "$1/runsc" ] || fail '安装包缺少 runsc，安装已停止'
+  if [ ! -d "$1/gvisor-bin" ] || [ -L "$1/gvisor-bin" ]; then fail '安装包缺少 runsc 的 gvisor-bin 目录，安装已停止'; fi
+  [ -e "$1/gvisor-bin/gvisor_sentry" ] || fail '安装包缺少 gvisor-bin/gvisor_sentry，安装已停止'
+  invalid=$(find "$1/runsc" "$1/gvisor-bin" ! -path "$1/gvisor-bin" \( ! -type f -o ! -perm -0111 -o -perm -0020 -o -perm -0002 \) -print)
+  [ -z "$invalid" ] || fail "runsc 的程序文件无效，安装已停止：$invalid"
+}
+
 secure_directory() {
   python3 - "$@" <<'PYTHON'
 import os
@@ -242,6 +251,7 @@ install_linux() {
   staged_tools=$(mktemp -d /opt/abu/host-tools/.install.XXXXXXXX)
   cp -a "$work/program/supervisor/." "$staged_tools/"
   chmod 0755 "$staged_tools"
+  check_gvisor "$staged_tools"
   old_dir=
   if [ -L /opt/abu/current ]; then
     old_dir=$(readlink -e /opt/abu/current)

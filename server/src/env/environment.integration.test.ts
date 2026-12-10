@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { hostname, totalmem } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { text } from 'node:stream/consumers';
@@ -322,6 +322,37 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     expect(await checked(restored, ['python', '-c', 'import w6probe; print(w6probe.value)'])).toBe('42');
     expect(Buffer.from(await restored.file.read(home('saved'))).toString()).toBe('persisted');
     expect(await checked(restored, ['cat', '/etc/w6-probe', '/usr/share/w6-probe'])).toBe('config\ninstalled');
+  });
+
+  it('recreates an environment inside its own root after the task replaced its mount points and its agent', { timeout: 600_000 }, async () => {
+    const f = await fixture();
+    const other = await fixture();
+    const hostEntries = async () => ({ root: (await readdir('/')).sort(), etc: (await readdir('/etc')).sort() });
+    const before = await hostEntries();
+    // Each command runs alone: a mounted directory refuses its own removal, and the commands after it still run.
+    for (const command of [
+      'rm -rf /workspace', 'ln -s /etc /workspace', 'ln -sfn / /opt/abu-skills',
+      'mv /opt /opt-moved', 'ln -s /etc /opt',
+      'rm -f /usr/local/bin/envd', 'mv /usr/local/bin /usr/local/bin-moved', 'mkdir -p /usr/local/bin',
+      'printf "#!/bin/sh\\nexit 7\\n" > /usr/local/bin/envd', 'chmod 755 /usr/local/bin/envd',
+    ]) await run(f.env, ['/bin/sh', '-c', command]);
+    await f.env.reclaim();
+    const restored = await f.recreate();
+    expect(await checked(restored, ['/usr/bin/id', '-u'])).toBe('1000');
+    expect(await checked(restored, ['/usr/bin/stat', '-c', '%F', '/workspace', '/opt/abu-skills', '/usr/local/bin/envd']))
+      .toBe('directory\ndirectory\nregular file');
+    await restored.file.write(workspace('w6-agent-marker'), Buffer.from('inside'));
+    await checked(restored, ['/bin/sh', '-c', 'echo task > /workspace/w6-task-marker']);
+    expect(await readFile(join(f.dir, 'w6-agent-marker'), 'utf8')).toBe('inside');
+    expect(await readFile(join(f.dir, 'w6-task-marker'), 'utf8')).toBe('task\n');
+    // The agent at its path is the installed program, and the task cannot change or remove it.
+    expect(await checked(restored, ['/bin/sh', '-c', 'head -c 4 /usr/local/bin/envd | od -An -tx1'])).toBe('7f 45 4c 46');
+    for (const command of ['echo changed > /usr/local/bin/envd', 'rm /usr/local/bin/envd', 'chmod 777 /usr/local/bin/envd']) {
+      expect((await run(restored, ['/bin/sh', '-c', command])).code, command).toBeGreaterThan(0);
+    }
+    expect((await run(restored, ['/bin/sh', '-c', 'echo changed > /opt/abu-skills/w6-skill'])).code).toBeGreaterThan(0);
+    expect(await hostEntries()).toEqual(before);
+    expect(await checked(other.env, ['/bin/sh', '-c', 'echo ok && ls /workspace'])).toBe('ok');
   });
 
   it('enforces the 64 MiB upper directory project quota', async context => {

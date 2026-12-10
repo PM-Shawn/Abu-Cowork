@@ -70,6 +70,33 @@ fn ensure_task_root(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     fs::set_permissions(path, Permissions::from_mode(0o755))
 }
 
+// The places the runtime mounts on, relative to the environment's root directory, and whether each is a file.
+const MOUNT_POINTS: [(&str, bool); 3] = [("workspace", false), ("opt/abu-skills", false), ("usr/local/bin/envd", true)];
+
+// The task owns its root file system and can leave a link or another kind of entry where a mount
+// belongs. Each step of the path becomes a real directory of that file system again, and the last
+// one the directory or file the mount covers. No process of the environment runs during creation,
+// and no step follows a link, so every change stays inside the mounted root.
+fn restore_mount_point(root: &Path, relative: &str, file: bool, uid: u32, gid: u32) -> io::Result<()> {
+    let mut path = root.to_owned();
+    let mut parts = relative.split('/').peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        let directory = parts.peek().is_some() || !file;
+        match fs::symlink_metadata(&path) {
+            Ok(found) if found.is_dir() == directory && (directory || found.is_file()) => continue,
+            Ok(found) if found.is_dir() => fs::remove_dir_all(&path)?,
+            Ok(_) => fs::remove_file(&path)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        if directory { fs::create_dir(&path)?; } else { File::create_new(&path)?; }
+        std::os::unix::fs::lchown(&path, Some(uid), Some(gid))?;
+        fs::set_permissions(&path, Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
 fn is_task_root(root: &fs::Metadata, uid: u32, gid: u32) -> bool {
     root.is_dir() && root.uid() == uid && root.gid() == gid && root.mode() & 0o7777 == 0o755
 }
@@ -236,6 +263,7 @@ impl Runtime {
             if !is_task_root(&fs::metadata(&merged)?, TASK_UID, TASK_GID) {
                 return Err(io::Error::other("Invalid overlay root ownership or permissions"));
             }
+            for (relative, file) in MOUNT_POINTS { restore_mount_point(&merged, relative, file, TASK_UID, TASK_GID)?; }
             if !cmd.status()?.success() { return Err(io::Error::other("runsc create failed")); }
             if !restoring { persist(&saved, &serde_json::to_vec(&binding)?)?; }
             Ok(())
@@ -291,6 +319,59 @@ mod tests {
         assert!(installed_program(&envd, uid).is_err());
         assert!(installed_program(fixture.path(), uid).is_err());
         assert!(installed_program(&fixture.path().join("missing"), uid).is_err());
+    }
+
+    #[test]
+    fn mount_points_the_task_replaced_become_plain_entries_of_its_own_root() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent").canonicalize().unwrap();
+        let fixture = tempfile::tempdir_in(scratch).unwrap();
+        let (uid, gid) = (unsafe { libc::geteuid() }, unsafe { libc::getegid() });
+        let outside = fixture.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("kept"), b"host").unwrap();
+        let restore = |root: &Path| {
+            for (relative, file) in MOUNT_POINTS { restore_mount_point(root, relative, file, uid, gid).unwrap(); }
+            assert!(fs::symlink_metadata(root.join("workspace")).unwrap().is_dir());
+            assert!(fs::symlink_metadata(root.join("opt")).unwrap().is_dir());
+            assert!(fs::symlink_metadata(root.join("opt/abu-skills")).unwrap().is_dir());
+            assert!(fs::symlink_metadata(root.join("usr/local/bin")).unwrap().is_dir());
+            assert!(fs::symlink_metadata(root.join("usr/local/bin/envd")).unwrap().is_file());
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+            assert_eq!(fs::read(outside.join("kept")).unwrap(), b"host");
+        };
+
+        let intact = fixture.path().join("intact");
+        fs::create_dir_all(intact.join("opt/abu-skills")).unwrap();
+        fs::create_dir_all(intact.join("usr/local/bin")).unwrap();
+        fs::create_dir(intact.join("workspace")).unwrap();
+        fs::write(intact.join("usr/local/bin/envd"), b"image").unwrap();
+        fs::write(intact.join("opt/other"), b"kept").unwrap();
+        fs::set_permissions(intact.join("usr/local"), Permissions::from_mode(0o2775)).unwrap();
+        restore(&intact);
+        assert_eq!(fs::read(intact.join("usr/local/bin/envd")).unwrap(), b"image");
+        assert_eq!(fs::read(intact.join("opt/other")).unwrap(), b"kept");
+        assert_eq!(fs::metadata(intact.join("usr/local")).unwrap().mode() & 0o7777, 0o2775);
+
+        let links = fixture.path().join("links");
+        fs::create_dir_all(links.join("usr/local")).unwrap();
+        std::os::unix::fs::symlink(&outside, links.join("workspace")).unwrap();
+        std::os::unix::fs::symlink(&outside, links.join("opt")).unwrap();
+        std::os::unix::fs::symlink(&outside, links.join("usr/local/bin")).unwrap();
+        restore(&links);
+        assert_eq!(fs::metadata(links.join("workspace")).unwrap().mode() & 0o7777, 0o755);
+
+        let kinds = fixture.path().join("kinds");
+        fs::create_dir_all(kinds.join("usr/local/bin/envd/nested")).unwrap();
+        std::os::unix::fs::symlink(&outside, kinds.join("usr/local/bin/envd/nested/link")).unwrap();
+        fs::create_dir(kinds.join("opt")).unwrap();
+        fs::write(kinds.join("opt/abu-skills"), b"file").unwrap();
+        fs::write(kinds.join("workspace"), b"file").unwrap();
+        restore(&kinds);
+        assert_eq!(fs::metadata(kinds.join("usr/local/bin/envd")).unwrap().len(), 0);
+
+        let empty = fixture.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        restore(&empty);
     }
 
     // A recreated environment finds the upper directory owned by the task user from its first run.

@@ -4300,6 +4300,7 @@ const enUS: TranslationDict = {
       pdfReaderFailed: 'Error: The PDF reader failed while reading this file ({detail}). This is a fault in the reader, not a sign that the file is damaged.',
       tooLarge: 'Error: {name} is too large for the document reader ({size}; the limit is {limit}). A smaller copy can be read: fewer pages, or scanned at a lower resolution.',
       pictureUnopenable: 'Error: The picture could not be opened ({detail}).',
+      pictureEncoderFailed: 'The picture encoder (the bundled Python) failed ({detail}). This is a fault in the encoder, not a sign that the picture is damaged.',
     },
     file: {
       imageSkipNoVision: '[Image file {path} ({mediaType}): the current model has no vision capability; image content was not read. To analyse images, switch to a vision-capable model (e.g. Claude / GPT-4o).]',

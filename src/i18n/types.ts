@@ -5426,6 +5426,12 @@ export interface TranslationDict {
       tooLarge: string;
       /** A picture file the viewer could not open. {detail} */
       pictureUnopenable: string;
+      /**
+       * The bundled Python that fits a picture to the size limits did not do its work: it could not start,
+       * Pillow is missing, it failed, or it printed no answer that can be used. The message of the error
+       * read_file reports as `Error reading file: …`. {detail}
+       */
+      pictureEncoderFailed: string;
     };
     // read_file / write_file / edit_file
     file: {

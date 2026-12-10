@@ -1,7 +1,8 @@
 import type { ToolExecutionContext } from '@/types';
 import type { FitStep } from '@/core/llm/imageFit';
 import { base64ToUint8Array } from '@/utils/base64';
-import { cleanProbeDetail } from '../fileRead/documentProbe';
+import { format, getI18n } from '@/i18n';
+import { cleanProbeDetail, missingPythonDetail } from '../fileRead/documentProbe';
 import { invokeTaskCommand } from './scopedCommand';
 import type { CommandOutput } from './toolHelpers';
 import { isWindows } from '@/utils/platform';
@@ -88,6 +89,11 @@ function isFitAnswer(value: unknown): value is FitAnswer {
   return answer.ok === true && (typeof answer.data === 'string' || typeof answer.over === 'number');
 }
 
+/** The error for an encoder that did not do its work: a fault of the installation or of this code, never of the picture. */
+function encoderError(detail: string, cause?: unknown): Error {
+  return new Error(format(getI18n().toolResult.fileRead.pictureEncoderFailed, { detail }), cause === undefined ? undefined : { cause });
+}
+
 /** The last lines of what a failed run printed, without the folders it names. */
 function failureDetail(output: CommandOutput): string {
   const stderr = String(output.stderr ?? '').trim().split('\n').slice(-3).join('\n').slice(0, 500);
@@ -102,7 +108,8 @@ function failureDetail(output: CommandOutput): string {
  * check judges it. Everything else that goes wrong is an error and is thrown,
  * because it is a fault of the installation or of this code, not of the
  * picture: the command could not be started or was refused (the rejection of
- * `invokeTaskCommand`, an abort among them, `isTaskCommandAbortedError`), the
+ * `invokeTaskCommand`, an abort among them, `isTaskCommandAbortedError`, thrown as it
+ * is, except that a missing interpreter is worded like every other encoder fault), the
  * program ended with a non-zero exit code (Python or Pillow missing, an
  * exception past the opening of the picture, a timeout), or it printed
  * something that is none of its answers.
@@ -113,26 +120,29 @@ export async function fitPictureWithPython(
   maxBytes: number,
   context?: ToolExecutionContext,
 ): Promise<PythonFitResult> {
-  const output = await invokeTaskCommand<CommandOutput>('run_argv_command', {
-    program: isWindows() ? 'python' : 'python3',
-    args: ['-c', FIT_SOURCE, path, String(step.width), step.format, String(step.quality), String(Math.min(maxBytes, PYTHON_FIT_MAX_BYTES))],
-    timeout: 30,
-  }, context, { commandIdPrefix: 'fit-image' });
-  if (typeof output !== 'object' || output === null) {
-    throw new Error('The picture encoder (the bundled Python) gave no answer.');
+  let output: CommandOutput;
+  try {
+    output = await invokeTaskCommand<CommandOutput>('run_argv_command', {
+      program: isWindows() ? 'python' : 'python3',
+      args: ['-c', FIT_SOURCE, path, String(step.width), step.format, String(step.quality), String(Math.min(maxBytes, PYTHON_FIT_MAX_BYTES))],
+      timeout: 30,
+    }, context, { commandIdPrefix: 'fit-image' });
+  } catch (err) {
+    // The host refuses to start an interpreter that is not on disk with a message that ends with the
+    // install path (the user's name on Windows): the document reader's mapping, then the encoder's error.
+    const missing = missingPythonDetail(err);
+    if (missing) throw encoderError(missing, err);
+    throw err;
   }
-  if (output.code !== 0) {
-    throw new Error(`The picture encoder (the bundled Python) did not run to its end: ${failureDetail(output)}`);
-  }
+  if (typeof output !== 'object' || output === null) throw encoderError('it gave no answer');
+  if (output.code !== 0) throw encoderError(failureDetail(output));
   let parsed: unknown;
   try {
     parsed = JSON.parse(String(output.stdout));
   } catch (err) {
-    throw new Error('The picture encoder (the bundled Python) printed an answer that is not JSON.', { cause: err });
+    throw encoderError('it printed an answer that is not JSON', err);
   }
-  if (!isFitAnswer(parsed)) {
-    throw new Error('The picture encoder (the bundled Python) printed an answer of an unknown form.');
-  }
+  if (!isFitAnswer(parsed)) throw encoderError('it printed an answer of an unknown form');
   if (!parsed.ok) return { status: 'failed' };
   return 'data' in parsed ? { status: 'ok', bytes: base64ToUint8Array(parsed.data) } : { status: 'over' };
 }

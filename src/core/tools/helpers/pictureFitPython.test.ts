@@ -42,7 +42,7 @@ describe('fitPictureWithPython', () => {
   ])('throws when the exit code is not 0: %s', async (_label, output, detail) => {
     vi.mocked(invoke).mockResolvedValueOnce(output);
     const failure = await fit().then(() => null, (err: Error) => err);
-    expect(failure?.message).toContain('The picture encoder (the bundled Python) did not run to its end: ');
+    expect(failure?.message).toMatch(/^The picture encoder \(the bundled Python\) failed \(.+\)\. This is a fault in the encoder, not a sign that the picture is damaged\.$/s);
     expect(failure?.message).toContain(detail);
   });
 

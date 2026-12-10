@@ -660,6 +660,17 @@ export function cleanProbeDetail(detail: string): string {
 }
 
 /**
+ * The detail for a command the host refused because the bundled interpreter is not on disk ("Python
+ * was not found", without the install path the host's message ends with); null for any other
+ * rejection. Both programs on the bundled Python use it: this reader and the picture encoder
+ * (`pictureFitPython.ts`).
+ */
+export function missingPythonDetail(err: unknown): string | null {
+  const refusal = err instanceof Error ? err.message : String(err);
+  return HOST_PYTHON_MISSING.test(refusal) ? cleanProbeDetail(refusal) : null;
+}
+
+/**
  * Run one probe operation on a file. The path travels as the last argv
  * element and the options as JSON, never inside the program text.
  *
@@ -699,8 +710,8 @@ export async function runDocumentProbe<T>(
     if (isTaskCommandAbortedError(err)) return { status: 'aborted' };
     // A missing interpreter is the same fault whether the host refuses the command or a shell
     // answers 127: the same error, without the install path.
-    const refusal = err instanceof Error ? err.message : String(err);
-    if (HOST_PYTHON_MISSING.test(refusal)) throw readerError(`did not run to its end: ${cleanProbeDetail(refusal)}`, err);
+    const missing = missingPythonDetail(err);
+    if (missing) throw readerError(`did not run to its end: ${missing}`, err);
     throw err;
   }
   if (context?.abortSignal?.aborted) return { status: 'aborted' };

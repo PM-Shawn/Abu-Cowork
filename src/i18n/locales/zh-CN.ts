@@ -4302,6 +4302,7 @@ const zhCN: TranslationDict = {
       pdfReaderFailed: 'Error: PDF 读取器在读这份文件时出错了（{detail}）。这是读取器自身的故障，不代表文件已损坏。',
       tooLarge: 'Error: {name} 太大了（{size}，文档读取器最多处理 {limit}），读不了。小一些的版本可以读，比如少几页，或者扫描分辨率低一些。',
       pictureUnopenable: 'Error: 这张图片打不开（{detail}）。',
+      pictureEncoderFailed: '图片编码器（内置 Python）出错了（{detail}）。这是编码器自身的故障，不代表图片已损坏。',
     },
     file: {
       imageSkipNoVision: '[图片文件 {path}（{mediaType}）：当前模型无视觉能力，未读取图像内容。如需分析图片，请切换到支持视觉的模型（如 Claude / GPT-4o）。]',

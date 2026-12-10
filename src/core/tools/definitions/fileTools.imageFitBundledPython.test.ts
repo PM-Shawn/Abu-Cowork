@@ -114,7 +114,7 @@ describe.skipIf(!hasPillow)('read_file with no file access (the open-source buil
     // What the command host answers when the interpreter is not there.
     commands.run.mockResolvedValue({ code: -1, stdout: '', stderr: 'spawn python3 ENOENT' });
     const result = await read(picture('nopy.png', 4000, 1000, false));
-    expect(result).toBe('Error reading file: The picture encoder (the bundled Python) did not run to its end: Python was not found');
+    expect(result).toBe('Error reading file: The picture encoder (the bundled Python) failed (Python was not found). This is a fault in the encoder, not a sign that the picture is damaged.');
   });
 
   it('reports a missing Pillow as the read\'s error: the real interpreter, started without its libraries', async () => {
@@ -124,7 +124,7 @@ describe.skipIf(!hasPillow)('read_file with no file access (the open-source buil
       return { code: out.status ?? 1, stdout: out.stdout, stderr: out.stderr };
     });
     const result = await read(picture('nopil.png', 4000, 1000, false));
-    expect(result).toBe('Error reading file: The picture encoder (the bundled Python) did not run to its end: the Python library "PIL" is missing');
+    expect(result).toBe('Error reading file: The picture encoder (the bundled Python) failed (the Python library "PIL" is missing). This is a fault in the encoder, not a sign that the picture is damaged.');
   });
 
   it('sends a picture Pillow cannot open as it is, for the send-time check to judge: a real PNG cut off after its header', async () => {
@@ -146,7 +146,7 @@ describe.skipIf(!hasPillow)('read_file with no file access (the open-source buil
       return spawnProgram(cmd, { ...args, args: broken });
     });
     const result = await read(picture('badstep.png', 4000, 1000, false));
-    expect(result).toMatch(/^Error reading file: The picture encoder \(the bundled Python\) did not run to its end: /);
+    expect(result).toMatch(/^Error reading file: The picture encoder \(the bundled Python\) failed \(.+\)\. This is a fault in the encoder, not a sign that the picture is damaged\.$/s);
     expect(result).toContain('ValueError');
   });
 

@@ -39,10 +39,19 @@ fn peer_ids(fd: i32) -> napi::Result<(u32, u32)> {
     Ok((uid, gid))
 }
 
+// getgrouplist fills `int` entries on macOS and `gid_t` entries elsewhere.
 #[cfg(target_os = "macos")]
 type GroupId = libc::c_int;
+#[cfg(target_os = "macos")]
+fn group_id(group: GroupId) -> u32 {
+    group as u32
+}
 #[cfg(all(unix, not(target_os = "macos")))]
 type GroupId = libc::gid_t;
+#[cfg(all(unix, not(target_os = "macos")))]
+fn group_id(group: GroupId) -> u32 {
+    group
+}
 
 #[cfg(unix)]
 fn account_groups(uid: u32, gid: u32) -> napi::Result<Vec<u32>> {
@@ -73,7 +82,7 @@ fn account_groups(uid: u32, gid: u32) -> napi::Result<Vec<u32>> {
         let status = unsafe { libc::getgrouplist(name.as_ptr(), gid as GroupId, groups.as_mut_ptr(), &mut count) };
         if status >= 0 {
             groups.truncate(count as usize);
-            return Ok(groups.into_iter().map(|group| group as u32).collect());
+            return Ok(groups.into_iter().map(group_id).collect());
         }
         capacity = if count > capacity { count } else { capacity * 2 };
         if capacity > 65_536 {

@@ -1,7 +1,6 @@
 # Docker hosts register runsc with this daemon.json runtime entry:
 # "runtimes": {"runsc": {"path": "/opt/abu/bin/runsc", "runtimeArgs": ["--overlay2=none"]}}
 FROM rust:1.97-alpine@sha256:3c38f3f82c2f3d73da3b38e18d279393a04cb43ddded0e35088a8c3324d40900 AS builder
-ENV RUSTFLAGS="-C target-feature=+crt-static"
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY server/envd/ ./
@@ -11,6 +10,9 @@ FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4f
 COPY server/image/debian.sources /etc/apt/sources.list.d/debian.sources
 COPY server/image/task-requirements.txt /opt/task-requirements.txt
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+# One layer installs the software and hands the system directories to `abu`, so the owner
+# change does not store a second copy of them. The build mounts /etc/hosts, /etc/hostname and
+# /etc/resolv.conf read-only; the environment provides its own at run time.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl git jq ripgrep zip unzip build-essential libreoffice pandoc poppler-utils qpdf \
     ffmpeg fonts-noto-cjk python3 python3-pip python3-venv && \
@@ -18,17 +20,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     npm install --prefix /opt/browser playwright@1.61.1 && \
     /opt/browser/node_modules/.bin/playwright install --with-deps chromium && \
     ln -s "$(node -p "require('/opt/browser/node_modules/playwright').chromium.executablePath()")" /usr/local/bin/abu-chromium && \
-    test -x /usr/local/bin/abu-chromium && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /src/target/release/envd /usr/local/bin/envd
-RUN usermod -l abu -d /home/abu -m node && groupmod -n abu node && \
+    test -x /usr/local/bin/abu-chromium && rm -rf /var/lib/apt/lists/* && \
+    usermod -l abu -d /home/abu -m node && groupmod -n abu node && \
     install -d -o abu -g abu /workspace /home/abu/.local && install -d /opt/abu-skills && \
-    chown -R abu:abu /opt/venv /etc /var/lib/apt /var/cache/apt /var/log/apt /var/lib/dpkg \
-        /usr/bin /usr/sbin /usr/lib /usr/share /usr/include && \
+    find /opt/venv /etc /var/lib/apt /var/cache/apt /var/log/apt /var/lib/dpkg \
+        /usr/bin /usr/sbin /usr/lib /usr/share /usr/include \
+        \( -path /etc/hosts -o -path /etc/hostname -o -path /etc/resolv.conf \) -prune \
+        -o -exec chown -h abu:abu {} + && \
     printf 'APT::Sandbox::User "abu";\nDPkg::Options { "--force-not-root"; };\n' > /etc/apt/apt.conf.d/89abu-user && \
     printf 'Acquire::http::Proxy "http://127.0.0.1:3128";\nAcquire::https::Proxy "http://127.0.0.1:3128";\n' > /etc/apt/apt.conf.d/90abu-proxy && \
     printf '[global]\nproxy = http://127.0.0.1:3128\n' > /etc/pip.conf && \
     printf 'proxy=http://127.0.0.1:3128\nhttps-proxy=http://127.0.0.1:3128\nprefix=/home/abu/.local\n' > /etc/npmrc && \
     git config --system http.proxy http://127.0.0.1:3128
+COPY --from=builder /src/target/release/envd /usr/local/bin/envd
 ENV HOME=/home/abu PATH="/home/abu/.local/bin:/opt/venv/bin:${PATH}" NPM_CONFIG_GLOBALCONFIG=/etc/npmrc \
     HTTP_PROXY=http://127.0.0.1:3128 HTTPS_PROXY=http://127.0.0.1:3128 ALL_PROXY=http://127.0.0.1:3128 NO_PROXY=localhost,127.0.0.1,::1 \
     http_proxy=http://127.0.0.1:3128 https_proxy=http://127.0.0.1:3128 all_proxy=http://127.0.0.1:3128 no_proxy=localhost,127.0.0.1,::1 NODE_USE_ENV_PROXY=1

@@ -1,0 +1,261 @@
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  closeSync, constants, copyFileSync, createReadStream, createWriteStream, existsSync, fsyncSync, lstatSync, mkdirSync,
+  mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, writeFileSync,
+} from 'node:fs';
+import { open } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
+import { createGzip } from 'node:zlib';
+import { bech32 } from '@scure/base';
+import { RpcErrorCode } from '@abu/protocol';
+import { create as createTar, Pack } from 'tar';
+import { RpcFailure } from '../link/rpcFailure';
+import { environmentId } from '../env/driver';
+import { getSetting, setSetting } from '../store/settings';
+import { SCHEMA_VERSION, type Store } from '../store/store';
+import {
+  allowedMember, checkLink, dataSize, diskAvailable, hashFile,
+  measureBackupUsage, outerMembers, payloadRoots, requireSpace, sha256, stagingMarker, tarMember, withBackupOperation, type Member,
+} from './format';
+import { version } from '../../../package.json';
+
+export interface BackupOptions { productVersion?: string; availableBytes?: (dir: string) => number }
+type BackupKind = 'auto' | 'manual';
+export interface BackupRecord { id: string; kind: BackupKind; path: string; size: number; sha256: string; createdAt: number }
+const fields = 'id, kind, path, bytes AS size, file_sha256 AS sha256, created_at AS createdAt';
+
+export function setBackupKey(store: Store, recipient: string, identityFile: string): void {
+  const key = bech32.decodeUnsafe(recipient);
+  if (key?.prefix !== 'age' || bech32.fromWordsUnsafe(key.words)?.length !== 32) throw new RpcFailure(RpcErrorCode.invalidParams, 'Expected an age X25519 recipient');
+  const envelope = Buffer.from(identityFile, 'base64');
+  const prefix = Buffer.from('age-encryption.org/v1\n-> scrypt ');
+  if (envelope.length > 16_384 || !envelope.subarray(0, prefix.length).equals(prefix)
+    || envelope.includes('AGE-SECRET-KEY-1')) throw new RpcFailure(RpcErrorCode.invalidParams, 'Expected a password-encrypted age identity');
+  store.transaction(() => {
+    setSetting(store, 'backupRecipient', recipient);
+    setSetting(store, 'backupIdentityFile', identityFile);
+  });
+}
+
+export function listBackups(store: Store): BackupRecord[] {
+  return store.db.prepare(`SELECT ${fields} FROM backups WHERE kind='auto' ORDER BY created_at DESC,id DESC`).all() as unknown as BackupRecord[];
+}
+
+export function getBackup(store: Store, id: string): BackupRecord {
+  const row = store.db.prepare(`SELECT ${fields} FROM backups WHERE id=? AND kind IN ('manual','auto')`).get(id) as unknown as BackupRecord | undefined;
+  if (!row) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown backup');
+  const expected = backupPath(store, row.kind, row.id);
+  if (row.path !== expected) throw new Error('Invalid backup path');
+  return row;
+}
+
+function backupPath(store: Store, kind: BackupKind, id: string): string {
+  if (!/^[a-zA-Z0-9-]+$/.test(id)) throw new Error('Invalid backup identifier');
+  return join(store.dataDir, 'backups', kind === 'auto' ? 'auto' : 'staging', id + '.abubackup');
+}
+
+export function removeBackup(store: Store, id: string, kind: BackupKind): void {
+  const row = getBackup(store, id);
+  if (row.kind !== kind) throw new Error('Unexpected backup kind');
+  rmSync(row.path, { force: true });
+  store.transaction(() => {
+    store.db.prepare('DELETE FROM backups WHERE id=?').run(id);
+    measureBackupUsage(store, kind === 'auto' ? 'auto' : 'staging');
+  });
+}
+
+export function removeManualBackup(store: Store, id: string): void { removeBackup(store, id, 'manual'); }
+
+function captureRunFiles(store: Store, db: DatabaseSync, directory: string): void {
+  const active = db.prepare("SELECT id, conversation_id, state, state_revision FROM runs WHERE state IN ('queued','running','waiting','retrying','uploading')").all();
+  for (const row of active) {
+    const run = environmentId(String(row.id)), conversation = environmentId(String(row.conversation_id));
+    const base = join('conversations', conversation);
+    const copy = (file: string) => {
+      const src = join(store.dataDir, file), dest = join(directory, file);
+      if (!lstatSync(src).isFile()) throw new Error('Invalid run file: ' + file);
+      mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+      copyFileSync(src, dest, constants.COPYFILE_FICLONE);
+    };
+    const start = join(base, 'runs', run + '.json');
+    if (row.state !== 'uploading' || existsSync(join(store.dataDir, start))) copy(start);
+    const file = join(base, 'run-state.json');
+    const saved = join(store.dataDir, file);
+    if (!existsSync(saved) && !row.state_revision) continue;
+    const state = JSON.parse(readFileSync(saved, 'utf8'));
+    if (state.runId !== run && !row.state_revision) continue;
+    const expected = Number(row.state_revision ?? 0);
+    if (state.runId !== run || (state.revision !== expected && state.revision !== expected + 1)) throw new Error('Backup run revision mismatch: ' + run);
+    copy(file);
+  }
+}
+
+function snapshotDatabase(store: Store, path: string, portable: boolean, runsDir: string): void {
+  store.db.prepare('VACUUM INTO ?').run(path);
+  const copy = new DatabaseSync(path);
+  try {
+    captureRunFiles(store, copy, runsDir);
+    if (!portable) return;
+    copy.exec(`
+      PRAGMA foreign_keys=ON;
+      PRAGMA journal_mode=DELETE;
+      PRAGMA secure_delete=ON;
+      BEGIN;
+      CREATE TABLE backup_server_address AS SELECT id,address_key_ref,address_label,name,created_at FROM server_identity;
+      CREATE TEMP TABLE excluded_secrets AS SELECT endpoint_secret_ref AS id FROM server_identity
+        UNION SELECT password_ref FROM pairing_codes UNION SELECT notify_key_ref FROM push_registrations;
+      DELETE FROM server_identity;
+      DELETE FROM pairing_codes; DELETE FROM push_registrations; DELETE FROM events;
+      DELETE FROM secrets WHERE id IN (SELECT id FROM excluded_secrets) OR kind IN ('endpointKey','pairPassword');
+      DELETE FROM gate_operations; DELETE FROM request_results; DELETE FROM backups;
+      DELETE FROM settings WHERE key IN ('eventsPrunedThrough','autoBackup','backupAutoAttemptDay','storageLowNotifiedAt');
+      COMMIT;
+      VACUUM;
+    `);
+    if (copy.prepare('PRAGMA foreign_key_check').get()) throw new Error('Broken database reference in backup');
+  } finally { copy.close(); }
+}
+
+// A private file gives the tar header a final length even when a task truncates its open file.
+async function snapshotFile(path: string, output: string, ledger: boolean): Promise<number> {
+  const source = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await source.stat();
+    if (!stat.isFile()) throw new Error('Backup source changed type');
+    const sink = await open(output, 'wx', 0o600);
+    try {
+      let size = 0, complete = 0;
+      const buffer = Buffer.allocUnsafe(64 * 1024);
+      while (size < stat.size) {
+        const { bytesRead } = await source.read(buffer, 0, Math.min(buffer.length, stat.size - size), size);
+        if (bytesRead === 0) break;
+        const bytes = buffer.subarray(0, bytesRead);
+        await sink.writeFile(bytes);
+        const newline = ledger ? bytes.lastIndexOf(10) : -1;
+        if (newline >= 0) complete = size + newline + 1;
+        size += bytesRead;
+      }
+      if (ledger) await sink.truncate(complete);
+      return ledger ? complete : size;
+    } finally { await sink.close(); }
+  } finally { await source.close(); }
+}
+
+export interface PayloadInfo { originalSize: number; manifestSha256: string }
+
+export function createPayload(store: Store, scratch: string, portable: boolean, productVersion: string, info: PayloadInfo): Readable {
+  const database = join(scratch, 'abu.db');
+  const runsDir = join(scratch, 'run-files');
+  snapshotDatabase(store, database, portable, runsDir);
+  const members: Member[] = [];
+  async function* member(path: string, absolute: string): AsyncGenerator<Buffer> {
+    if (!allowedMember(path)) throw new Error('Unsupported backup path: ' + path);
+    const pinned = join(runsDir, path);
+    const runFile = /^conversations\/[^/]+\/(?:run-state\.json(?:\.[^/]+\.tmp)?$|runs(?:\/|$))/.test(path);
+    if (runFile || (!existsSync(absolute) && existsSync(pinned))) absolute = pinned;
+    const stat = lstatSync(absolute, { throwIfNoEntry: false });
+    if (!stat) return;
+    if (stat.isSymbolicLink()) {
+      const target = readlinkSync(absolute);
+      checkLink(path, target);
+      members.push({ path, type: 'SymbolicLink', size: 0, sha256: sha256(target), link: target });
+      yield* tarMember({ path, type: 'SymbolicLink', size: 0, mode: 0o700, linkpath: target });
+    } else if (stat.isDirectory()) {
+      if (path === 'abu.db' || path === 'secrets/master.key') throw new Error('Expected a regular backup file: ' + path);
+      const dir = await open(absolute, constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_RDONLY);
+      try {
+        const parent = process.platform === 'linux' ? '/proc/self/fd/' + dir.fd : absolute;
+        members.push({ path, type: 'Directory', size: 0, sha256: sha256('') });
+        yield* tarMember({ path, type: 'Directory', size: 0, mode: 0o700 });
+        const names = new Set(readdirSync(parent));
+        if (!runFile && existsSync(pinned)) for (const child of readdirSync(pinned)) names.add(child);
+        for (const child of Array.from(names).sort()) yield* member(path + '/' + child, join(parent, child));
+      } finally { await dir.close(); }
+    } else if (stat.isFile()) {
+      const isCopy = path === 'abu.db';
+      const copy = isCopy ? database : join(scratch, 'member');
+      const ledger = portable && /^conversations\/[^/]+\/messages\.jsonl$/.test(path);
+      const size = isCopy ? stat.size : await snapshotFile(absolute, copy, ledger);
+      try {
+        const digest = createHash('sha256');
+        async function* contents() {
+          for await (const bytes of createReadStream(copy)) {
+            digest.update(bytes);
+            yield bytes;
+          }
+        }
+        yield* tarMember({ path, type: 'File', size, mode: stat.mode & 0o100 ? 0o700 : 0o600 }, contents());
+        members.push({ path, type: 'File', size, sha256: digest.digest('hex') });
+        info.originalSize += size;
+      } finally { rmSync(copy, { force: true }); }
+    } else throw new Error('Unsupported backup file: ' + path);
+  }
+  async function* archive() {
+    for (const root of payloadRoots) yield* member(root, root === 'abu.db' ? database : join(store.dataDir, root));
+    const manifest = Buffer.from(JSON.stringify({ productVersion, schemaVersion: SCHEMA_VERSION, members }));
+    info.manifestSha256 = sha256(manifest);
+    yield* tarMember({ path: 'manifest.json', type: 'File', size: manifest.length, mode: 0o600 }, [manifest]);
+    yield* new Pack().end();
+  }
+  return Readable.from(archive(), { objectMode: false });
+}
+
+export function backupEstimate(store: Store): number {
+  // One output archive, one consistent SQLite snapshot and at most one mutable file being captured.
+  return 2 * dataSize(store) + 64 * 1024;
+}
+
+export function createBackup(store: Store, kind: BackupKind, options: BackupOptions = {}): Promise<BackupRecord> {
+  return withBackupOperation(store, () => writeBackup(store, kind, options));
+}
+
+async function writeBackup(store: Store, kind: BackupKind, options: BackupOptions): Promise<BackupRecord> {
+  const recipient = getSetting(store, 'backupRecipient'), identityFile = getSetting(store, 'backupIdentityFile');
+  if (!recipient || !identityFile) throw new RpcFailure(RpcErrorCode.invalidParams, '请先设置备份密码');
+  const serverId = store.db.prepare('SELECT endpoint_id FROM server_identity WHERE id=1').get()?.endpoint_id;
+  if (typeof serverId !== 'string' || !serverId) throw new Error('Missing server identity');
+  requireSpace((options.availableBytes ?? diskAvailable)(store.dataDir), backupEstimate(store));
+  const id = randomUUID(), createdAt = store.now();
+  const path = backupPath(store, kind, id);
+  const area = join(store.dataDir, 'backups', kind === 'auto' ? 'auto' : 'staging');
+  mkdirSync(area, { recursive: true, mode: 0o700 });
+  const building = join(store.dataDir, 'restore-staging');
+  mkdirSync(building, { recursive: true, mode: 0o700 });
+  const scratch = mkdtempSync(join(building, '.creating-'));
+  try {
+    writeFileSync(join(scratch, stagingMarker), '', { mode: 0o600 });
+    const pending = join(scratch, 'archive');
+    const info = { originalSize: 0, manifestSha256: '' };
+    const { Encrypter } = await import('age-encryption');
+    const encrypt = new Encrypter();
+    encrypt.addRecipient(recipient);
+    const input = createPayload(store, scratch, true, options.productVersion ?? version, info);
+    const writeEncrypted = async (stream: AsyncIterable<Buffer>) => {
+      const encrypted = await encrypt.encrypt(Readable.toWeb(Readable.from(stream, { objectMode: false })) as ReadableStream<Uint8Array>);
+      await pipeline(Readable.fromWeb(encrypted as NodeReadableStream<Uint8Array>), createWriteStream(join(scratch, 'payload.age'), { flags: 'wx', mode: 0o600 }));
+    };
+    await pipeline(input, createGzip(), writeEncrypted);
+    writeFileSync(join(scratch, 'format.json'), JSON.stringify({ version: 1, createdAt, serverId, originalSize: info.originalSize }), { mode: 0o600 });
+    writeFileSync(join(scratch, 'identity.age'), Buffer.from(identityFile, 'base64'), { mode: 0o600 });
+    await pipeline(Readable.from(createTar({ cwd: scratch, portable: true, noMtime: true, strict: true }, [...outerMembers])),
+      createWriteStream(pending, { flags: 'wx', mode: 0o600, flush: true }));
+    const size = statSync(pending).size, digest = await hashFile(pending);
+    renameSync(pending, path);
+    const dirFd = openSync(area, 'r');
+    try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+    let recorded = false;
+    try {
+      store.transaction(() => {
+        store.db.prepare('INSERT INTO backups(id,kind,path,bytes,file_sha256,manifest_sha256,created_at) VALUES(?,?,?,?,?,?,?)')
+          .run(id, kind, path, size, digest, info.manifestSha256, createdAt);
+        measureBackupUsage(store, kind === 'auto' ? 'auto' : 'staging');
+      });
+      recorded = true;
+    } finally { if (!recorded && existsSync(path)) rmSync(path); }
+    return { id, kind, path, size, sha256: digest, createdAt };
+  } finally { rmSync(scratch, { recursive: true, force: true }); }
+}

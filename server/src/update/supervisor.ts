@@ -1,8 +1,9 @@
 import { execFileSync, fork, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { connect } from 'node:net';
+import { restoreUpdateSnapshot, syncFile } from './install';
 
 const STARTUP_TIMEOUT_MS = 120_000;
 const RESTORE_EXIT = 75;
@@ -31,6 +32,12 @@ function pendingMarker(data: string): string {
   return join(data, 'update', 'pending');
 }
 
+function completeTrial(data: string): void {
+  const pending = pendingMarker(data);
+  unlinkSync(pending);
+  syncFile(dirname(pending));
+}
+
 function switchToPrevious(install: string, from = 'previous', to = 'current', parent = 'versions'): void {
   const previous = join(install, from);
   if (dirname(realpathSync(previous)) !== realpathSync(join(install, parent))) {
@@ -40,6 +47,7 @@ function switchToPrevious(install: string, from = 'previous', to = 'current', pa
   try {
     symlinkSync(readlinkSync(previous), join(stage, 'current'));
     renameSync(join(stage, 'current'), join(install, to));
+    syncFile(install);
   } finally {
     rmSync(stage, { recursive: true, force: true });
   }
@@ -57,10 +65,9 @@ export function restoreInstalledTools(install: string): boolean {
 }
 
 export function restoreCurrent(install: string, data: string): void {
-  // TODO(W15): Restore the data snapshot and change dataEpoch before starting the old version.
   switchToPrevious(install);
-  unlinkSync(pendingMarker(data));
-  // TODO(W15): Publish the rollback notification when the old version comes online.
+  restoreUpdateSnapshot(install, data);
+  completeTrial(data);
 }
 
 export async function supervise(install: string, data: string, systemd: boolean): Promise<number> {
@@ -68,10 +75,15 @@ export async function supervise(install: string, data: string, systemd: boolean)
   const current = join(install, 'current');
   const previous = join(install, 'previous');
   let checking = existsSync(pending);
-  if (checking && existsSync(previous) && realpathSync(current) === realpathSync(previous)) {
-    // The privileged systemd helper has already switched versions.
-    unlinkSync(pending);
-    checking = false;
+  if (checking) {
+    const marker = readFileSync(pending, 'utf8');
+    const oldVersion = marker ? JSON.parse(marker).from : undefined;
+    if ((oldVersion && basename(realpathSync(current)) === oldVersion)
+        || (existsSync(previous) && realpathSync(current) === realpathSync(previous))) {
+      restoreUpdateSnapshot(install, data);
+      completeTrial(data);
+      checking = false;
+    }
   }
   let stopping = false;
 
@@ -96,7 +108,7 @@ export async function supervise(install: string, data: string, systemd: boolean)
       if (trial) {
         const result = await Promise.race([waitForStartup(child), finished.then(() => 'exited' as const)]);
         if (result === 'healthy') {
-          unlinkSync(pending);
+          completeTrial(data);
         } else if (!stopping) {
           if (result === 'timeout') child.kill('SIGKILL');
           await finished;

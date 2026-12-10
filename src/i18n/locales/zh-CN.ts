@@ -3865,6 +3865,27 @@ const zhCN: TranslationDict = {
     removeOthersConfirmTitle: '移除其他全部设备？',
     removeOthersConfirmMessage: '只保留这台电脑，其他设备会立刻断开，要重新配对才能连接。',
     devicesUnavailable: '连接服务器后才能查看设备。',
+    management: {
+      storage: '占用空间',
+      folders: '云端文件夹',
+      backups: '备份',
+      available: '剩余空间',
+      low: '服务器剩余空间不足',
+      concurrency: '同时运行的任务数',
+      autoUpdate: '自动更新云端',
+      startUpdate: '更新云端',
+      now: '现在更新',
+      status: {
+        available: '云端有新版本', waitingForTasks: '等任务做完后更新', rolledBack: '新版本启动失败，已恢复上一个版本',
+      },
+      password: '备份密码',
+      passwordHelp: '恢复时需要这个密码，阿布无法帮你找回。修改以前的备份仍然使用原来的密码。',
+      createBackup: '立即备份',
+      autoBackup: '自动备份',
+      localBackup: '这台电脑上的备份：{date}',
+      restore: '从备份恢复',
+      undoRestore: '撤销恢复',
+    },
   },
 
   cloudRun: {

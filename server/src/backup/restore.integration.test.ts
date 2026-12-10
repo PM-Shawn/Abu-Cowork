@@ -1,0 +1,193 @@
+import { createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { pipeline } from 'node:stream/promises';
+import { createGzip } from 'node:zlib';
+import { expect, it } from 'vitest';
+import { createServerIdentity } from '../store/identity';
+import { RunStateStore } from '../daemon/runState';
+import { createPairingCode } from '../store/pairingCodes';
+import { deviceByPublicKey, registerDevice } from '../store/devices';
+import { getSetting } from '../store/settings';
+import { openStore } from '../store/store';
+import { testDir, testStore } from '../testing/fixtures';
+import { createPayload, removeManualBackup } from './create';
+import { checkRestoreSpace, prepareRestoreDatabase, recoverRestore, undoRestore } from './restore';
+import { unpackPayload } from './verify';
+import { dataSize, stagingMarker } from './format';
+
+it('verifies the portable database and the final complete ledger line in the streamed payload', async () => {
+  const { store, dispose } = testStore();
+  try {
+    const server = createServerIdentity(store);
+    createPairingCode(store, '0001', 'one-use-password');
+    store.db.exec("INSERT INTO settings(key,value,updated_at) VALUES('storageLowNotifiedAt','10',10)");
+    const conversations = join(store.dataDir, 'conversations/c');
+    mkdirSync(conversations, { recursive: true });
+    writeFileSync(join(conversations, 'messages.jsonl'), '{"id":1}\n{"id":');
+    const userFiles = join(store.dataDir, 'workspaces/project');
+    mkdirSync(userFiles, { recursive: true });
+    writeFileSync(join(userFiles, 'messages.jsonl'), '{"document":true}');
+    const scratch = mkdtempSync(join(store.dataDir, 'snapshot-'));
+    const info = { originalSize: 0, manifestSha256: '' };
+    const payload = join(store.dataDir, 'payload.gz');
+    await pipeline(createPayload(store, scratch, true, '1', info), createGzip(), createWriteStream(payload));
+    const staging = mkdtempSync(join(store.dataDir, 'verify-'));
+    const manifest = await unpackPayload(createReadStream(payload), staging, info.originalSize);
+    expect(manifest.members.at(-1)?.path).toBe('workspaces/project/messages.jsonl');
+    expect(readFileSync(join(staging, 'conversations/c/messages.jsonl'), 'utf8')).toBe('{"id":1}\n');
+    expect(readFileSync(join(staging, 'workspaces/project/messages.jsonl'), 'utf8')).toBe('{"document":true}');
+    const copy = new DatabaseSync(join(staging, 'abu.db'), { readOnly: true });
+    try {
+      expect(copy.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+      expect(copy.prepare('SELECT * FROM server_identity').all()).toEqual([]);
+      expect(copy.prepare("SELECT id FROM secrets WHERE kind IN ('endpointKey','pairPassword')").all()).toEqual([]);
+      expect(copy.prepare('SELECT * FROM pairing_codes').all()).toEqual([]);
+      expect(copy.prepare("SELECT value FROM settings WHERE key='storageLowNotifiedAt'").get()).toBeUndefined();
+      expect(copy.prepare('SELECT address_label FROM backup_server_address').get()?.address_label).toBe(server.addressLabel);
+    } finally { copy.close(); }
+  } finally { dispose(); }
+});
+
+it('installs a verified undo payload, removes newer workspace files, and retains the local endpoint', async () => {
+  const { store, dir, clock } = testStore();
+  try {
+    const server = createServerIdentity(store);
+    const epoch = getSetting(store, 'dataEpoch');
+    const workspaces = join(dir.path, 'workspaces');
+    mkdirSync(workspaces);
+    writeFileSync(join(workspaces, 'before'), 'restored');
+    const scratch = mkdtempSync(join(dir.path, 'snapshot-'));
+    const undo = join(dir.path, 'backups/undo');
+    mkdirSync(undo, { recursive: true });
+    await pipeline(createPayload(store, scratch, false, '1', { originalSize: 0, manifestSha256: '' }),
+      createGzip(), createWriteStream(join(undo, 'current.tar.gz')));
+    writeFileSync(join(workspaces, 'after'), 'newer');
+    const next = await undoRestore(store, { stopRuns: async () => {}, restart: () => {} });
+    expect(next).not.toBe(epoch);
+    expect(existsSync(join(workspaces, 'after'))).toBe(false);
+    expect(readFileSync(join(workspaces, 'before'), 'utf8')).toBe('restored');
+    const reopened = openStore(join(dir.path, 'abu.db'), clock);
+    try {
+      expect(createServerIdentity(reopened).endpointId).toBe(server.endpointId);
+      expect(getSetting(reopened, 'dataEpoch')).toBe(next);
+    } finally { reopened.close(); }
+  } finally { if (store.db.isOpen) store.close(); dir.remove(); }
+});
+
+it('captures start parameters and the matching SQLite continuation revision before a run advances and finishes', async () => {
+  const { store, dispose, clock } = testStore();
+  try {
+    createServerIdentity(store);
+    store.db.exec("INSERT INTO runs(id,conversation_id,source,state) VALUES('r','c','user','running')");
+    const runsDir = join(store.dataDir, 'conversations/c/runs');
+    mkdirSync(runsDir, { recursive: true });
+    writeFileSync(join(runsDir, 'r.json'), JSON.stringify({ message: 'original', hidden: false }));
+    writeFileSync(join(runsDir, 'ended.json'), '{}');
+    const state = new RunStateStore(store);
+    await state.save('c', 'r', 0, { step: 1 });
+    const scratch = mkdtempSync(join(store.dataDir, 'snapshot-'));
+    const info = { originalSize: 0, manifestSha256: '' };
+    const stream = createPayload(store, scratch, true, '1', info);
+    await state.save('c', 'r', 1, { step: 2 });
+    await state.save('c', 'r', 2, { step: 3 });
+    state.clearRevision('r');
+    await state.discardFile('c', 'r');
+    rmSync(join(runsDir, 'r.json'));
+    writeFileSync(join(store.dataDir, 'conversations/c/run-state.json.4.tmp'), 'incomplete');
+    const file = join(scratch, 'payload.gz');
+    await pipeline(stream, createGzip(), createWriteStream(file));
+    const staging = mkdtempSync(join(store.dataDir, 'verified-'));
+    await unpackPayload(createReadStream(file), staging, info.originalSize);
+    const copy = openStore(join(staging, 'abu.db'), clock);
+    try {
+      expect(await new RunStateStore(copy).load('c', 'r')).toEqual({ revision: 1, state: { step: 1 } });
+      expect(JSON.parse(readFileSync(join(staging, 'conversations/c/runs/r.json'), 'utf8')).message).toBe('original');
+      expect(existsSync(join(staging, 'conversations/c/runs/ended.json'))).toBe(false);
+      expect(existsSync(join(staging, 'conversations/c/run-state.json.4.tmp'))).toBe(false);
+    } finally { copy.close(); }
+  } finally { dispose(); }
+});
+
+it('preserves the shared device connector while binding the verified database to the destination', async () => {
+  const source = testStore(), target = testStore();
+  try {
+    createServerIdentity(source.store);
+    const identity = createServerIdentity(target.store);
+    target.store.db.exec("INSERT INTO settings(key,value,updated_at) VALUES('storageLowNotifiedAt','20',20)");
+    const device = { name: 'Desktop', publicKey: 'same', type: 'desktop' as const, appVersion: '1', protocolVersion: 1 };
+    const shared = registerDevice(target.store, device);
+    const saved = registerDevice(source.store, device);
+    source.store.db.prepare('UPDATE devices SET id=? WHERE id=?').run(shared.deviceId, saved.deviceId);
+    source.store.db.prepare("INSERT INTO device_connectors VALUES(?,'printer','Printer','localOnly','[]')").run(shared.deviceId);
+    const old = registerDevice(source.store, { ...device, name: 'Old name', publicKey: 'repaired' });
+    const paired = registerDevice(target.store, { ...device, name: 'New name', publicKey: 'repaired' });
+    const scratch = mkdtempSync(join(source.dir.path, 'undo-'));
+    const info = { originalSize: 0, manifestSha256: '' };
+    const file = join(scratch, 'payload.gz');
+    await pipeline(createPayload(source.store, scratch, true, '1', info), createGzip(), createWriteStream(file));
+    const verified = mkdtempSync(join(target.dir.path, 'verified-'));
+    await unpackPayload(createReadStream(file), verified, info.originalSize);
+    prepareRestoreDatabase(target.store, verified, false);
+    const copy = openStore(join(verified, 'abu.db'), target.clock);
+    try {
+      expect(copy.db.prepare("SELECT updated_at FROM settings WHERE key='storageLowNotifiedAt'").get()?.updated_at).toBe(20);
+      expect(deviceByPublicKey(copy, 'same')?.deviceId).toBe(shared.deviceId);
+      expect(copy.db.prepare('SELECT connector_id FROM device_connectors WHERE owner_device_id=?').get(shared.deviceId)?.connector_id).toBe('printer');
+      expect(deviceByPublicKey(copy, 'repaired')?.deviceId).toBe(paired.deviceId);
+      expect(copy.db.prepare('SELECT name FROM devices WHERE id=? AND removed_at IS NOT NULL').get(old.deviceId)?.name).toBe('Old name');
+      expect(createServerIdentity(copy).endpointId).toBe(identity.endpointId);
+      expect(copy.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    } finally { copy.close(); }
+  } finally { source.dispose(); target.dispose(); }
+});
+
+it('recovers the original files after power loss partway through switching verified data', () => {
+  const dir = testDir();
+  try {
+    mkdirSync(join(dir.path, 'restore-previous/workspaces'), { recursive: true });
+    writeFileSync(join(dir.path, 'restore-previous/workspaces/original'), 'old');
+    mkdirSync(join(dir.path, 'workspaces'));
+    writeFileSync(join(dir.path, 'workspaces/imported'), 'new');
+    mkdirSync(join(dir.path, 'shares'));
+    const auto = join(dir.path, 'restore-staging');
+    mkdirSync(join(auto, '.creating-interrupted'), { recursive: true });
+    writeFileSync(join(auto, '.creating-interrupted', stagingMarker), '');
+    mkdirSync(join(auto, '.creating-user'));
+    writeFileSync(join(auto, '.creating-user/document'), 'user');
+    writeFileSync(join(dir.path, 'restore-pending.json'), JSON.stringify(['workspaces']));
+    recoverRestore(dir.path);
+    recoverRestore(dir.path);
+    expect(readFileSync(join(dir.path, 'workspaces/original'), 'utf8')).toBe('old');
+    expect(existsSync(join(dir.path, 'workspaces/imported'))).toBe(false);
+    expect(existsSync(join(dir.path, 'shares'))).toBe(false);
+    expect(existsSync(join(auto, '.creating-interrupted'))).toBe(false);
+    expect(readFileSync(join(auto, '.creating-user/document'), 'utf8')).toBe('user');
+  } finally { dir.remove(); }
+});
+
+it('checks the larger of declared size and three times the upload, plus the archive and current contents', () => {
+  const { store, dispose } = testStore();
+  try {
+    const used = dataSize(store);
+    for (const [original, minimum] of [[100, used + 400], [600, used + 700]]) {
+      expect(() => checkRestoreSpace(store, 100, original, () => minimum - 1)).toThrow('服务器剩余空间不足');
+      expect(() => checkRestoreSpace(store, 100, original, () => minimum)).not.toThrow();
+    }
+  } finally { dispose(); }
+});
+
+it('measures retained files when deleting an old archive that has no storage_usage row', () => {
+  const { store, dispose } = testStore();
+  try {
+    const dir = join(store.dataDir, 'backups/staging');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'old-backup.abubackup');
+    writeFileSync(file, 'archive');
+    writeFileSync(join(dir, 'unrelated'), 'keep');
+    store.db.prepare("INSERT INTO backups VALUES('old-backup','manual',?,7,?,?,0)").run(file, 'a'.repeat(64), 'b'.repeat(64));
+    removeManualBackup(store, 'old-backup');
+    expect(existsSync(file)).toBe(false);
+    expect(store.db.prepare("SELECT bytes FROM storage_usage WHERE scope='backup' AND scope_id='staging'").get()?.bytes).toBe(4);
+  } finally { dispose(); }
+});

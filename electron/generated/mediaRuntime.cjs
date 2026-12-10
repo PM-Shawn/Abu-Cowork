@@ -52701,7 +52701,30 @@ var zhCN = {
     removeOthers: "移除其他全部设备",
     removeOthersConfirmTitle: "移除其他全部设备？",
     removeOthersConfirmMessage: "只保留这台电脑，其他设备会立刻断开，要重新配对才能连接。",
-    devicesUnavailable: "连接服务器后才能查看设备。"
+    devicesUnavailable: "连接服务器后才能查看设备。",
+    management: {
+      storage: "占用空间",
+      folders: "云端文件夹",
+      backups: "备份",
+      available: "剩余空间",
+      low: "服务器剩余空间不足",
+      concurrency: "同时运行的任务数",
+      autoUpdate: "自动更新云端",
+      startUpdate: "更新云端",
+      now: "现在更新",
+      status: {
+        available: "云端有新版本",
+        waitingForTasks: "等任务做完后更新",
+        rolledBack: "新版本启动失败，已恢复上一个版本"
+      },
+      password: "备份密码",
+      passwordHelp: "恢复时需要这个密码，阿布无法帮你找回。修改以前的备份仍然使用原来的密码。",
+      createBackup: "立即备份",
+      autoBackup: "自动备份",
+      localBackup: "这台电脑上的备份：{date}",
+      restore: "从备份恢复",
+      undoRestore: "撤销恢复"
+    }
   },
   cloudRun: {
     commandInterrupted: "服务器重启，这条命令被中断。",
@@ -57361,7 +57384,30 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     removeOthers: "Remove all other devices",
     removeOthersConfirmTitle: "Remove all other devices?",
     removeOthersConfirmMessage: "Only this computer stays. The others are disconnected at once and have to pair again to connect.",
-    devicesUnavailable: "Connect to the server to see its devices."
+    devicesUnavailable: "Connect to the server to see its devices.",
+    management: {
+      storage: "Storage usage",
+      folders: "Cloud folders",
+      backups: "Backups",
+      available: "Free space",
+      low: "The server is running low on space",
+      concurrency: "Tasks that can run at once",
+      autoUpdate: "Automatically update the cloud server",
+      startUpdate: "Update cloud server",
+      now: "Update now",
+      status: {
+        available: "A cloud update is available",
+        waitingForTasks: "Update when tasks finish",
+        rolledBack: "The new version could not start. The previous version has been restored."
+      },
+      password: "Backup password",
+      passwordHelp: "You need this password to restore a backup. Abu cannot recover it. Existing backups still use their original password.",
+      createBackup: "Back up now",
+      autoBackup: "Automatic backups",
+      localBackup: "Backup on this computer: {date}",
+      restore: "Restore from backup",
+      undoRestore: "Undo restore"
+    }
   },
   cloudRun: {
     commandInterrupted: "The server restarted and this command was interrupted.",

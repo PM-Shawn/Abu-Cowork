@@ -3863,6 +3863,27 @@ const enUS: TranslationDict = {
     removeOthersConfirmTitle: 'Remove all other devices?',
     removeOthersConfirmMessage: 'Only this computer stays. The others are disconnected at once and have to pair again to connect.',
     devicesUnavailable: 'Connect to the server to see its devices.',
+    management: {
+      storage: 'Storage usage',
+      folders: 'Cloud folders',
+      backups: 'Backups',
+      available: 'Free space',
+      low: 'The server is running low on space',
+      concurrency: 'Tasks that can run at once',
+      autoUpdate: 'Automatically update the cloud server',
+      startUpdate: 'Update cloud server',
+      now: 'Update now',
+      status: {
+        available: 'A cloud update is available', waitingForTasks: 'Update when tasks finish', rolledBack: 'The new version could not start. The previous version has been restored.',
+      },
+      password: 'Backup password',
+      passwordHelp: 'You need this password to restore a backup. Abu cannot recover it. Existing backups still use their original password.',
+      createBackup: 'Back up now',
+      autoBackup: 'Automatic backups',
+      localBackup: 'Backup on this computer: {date}',
+      restore: 'Restore from backup',
+      undoRestore: 'Undo restore',
+    },
   },
 
   cloudRun: {

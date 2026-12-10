@@ -14,9 +14,9 @@ describe('files a cloud task never receives (tech plan §11.1)', () => {
     ['*.pfx', 'signing/windows.PFX'],
     ['*.keystore', 'android/release.keystore'],
     ['*.jks', 'android/upload.jks'],
-    ['id_rsa*', 'keys/id_rsa.pub'],
-    ['id_ed25519*', 'id_ed25519'],
-    ['id_ecdsa*', 'backup/id_ecdsa_old'],
+    ['*id_rsa*', 'keys/id_rsa.pub'],
+    ['*id_ed25519*', 'id_ed25519'],
+    ['*id_ecdsa*', 'backup/id_ecdsa_old'],
     ['.ssh/', '.ssh/config'],
     ['.gnupg/', 'home/.gnupg/pubring.kbx'],
     ['.aws/credentials', '.aws/credentials'],
@@ -30,6 +30,11 @@ describe('files a cloud task never receives (tech plan §11.1)', () => {
     expect(UPLOAD_EXCLUDED_NAMES).toContain(rule);
     expect(isExcludedFromUpload(path, FILE)).toBe(true);
   });
+
+  it.each(['.id_rsa', 'ID_RSA', 'keys/old.id_rsa', 'backup_id_ed25519', '.ID_ECDSA.bak', '.ENV.LOCAL', 'certs/.hidden.PEM'])(
+    'leaves out %s, a private key or secret file named with another case or a prefix', (path) => {
+      expect(isExcludedFromUpload(path, FILE)).toBe(true);
+    });
 
   it.each([
     '.config/gcloud/credentials.db', '.kube/config', '.docker/config.json', '.git-credentials', '.zshrc',

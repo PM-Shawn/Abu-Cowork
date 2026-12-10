@@ -7,7 +7,7 @@
 import { SENSITIVE_HOME_PATHS, WINDOWS_SENSITIVE_HOME_PATHS } from '../tools/sensitivePaths.ts';
 
 export const UPLOAD_EXCLUDED_NAMES: readonly string[] = [
-  '.env', '.env.*', '*.pem', '*.key', '*.p12', '*.pfx', '*.keystore', '*.jks', 'id_rsa*', 'id_ed25519*', 'id_ecdsa*',
+  '.env', '.env.*', '*.pem', '*.key', '*.p12', '*.pfx', '*.keystore', '*.jks', '*id_rsa*', '*id_ed25519*', '*id_ecdsa*',
   '.ssh/', '.gnupg/', '.aws/credentials', '.netrc', '.npmrc', '.pypirc', 'credentials.json', '*.kdbx', '*.keychain-db',
 ];
 

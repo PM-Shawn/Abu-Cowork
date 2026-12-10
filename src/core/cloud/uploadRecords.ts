@@ -27,7 +27,7 @@ export type ScannedFile = z.infer<typeof scannedFileSchema>;
 
 export const excludedFileSchema = z.strictObject({
   path: z.string().min(1),
-  reason: z.enum(['sensitive', 'linkOutside', 'special']),
+  reason: z.enum(['sensitive', 'linkOutside', 'special', 'hardLink']),
 });
 export type ExcludedFile = z.infer<typeof excludedFileSchema>;
 

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { methods, RpcErrorCode } from '@abu/protocol';
@@ -85,6 +85,16 @@ describe('cloud folders', () => {
     await expect(put(folderId, 'plain.txt/x.txt', bytes)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
     await expect(call('cloudFolders.files.get', { folderId, path: 'escape' })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
     expect((await call('cloudFolders.files.list', { folderId })).items.map((item: { path: string }) => item.path)).toEqual(['plain.txt']);
+  });
+
+  it('neither lists nor sends a file that has another hard link, whose content may come from outside the folder', async () => {
+    const folderId = await create('Shared');
+    const root = join(fixture.store.dataDir, 'cloud-folders', folderId);
+    writeFileSync(join(fixture.store.dataDir, 'outside.txt'), 'secret');
+    linkSync(join(fixture.store.dataDir, 'outside.txt'), join(root, 'linked.txt'));
+    writeFileSync(join(root, 'plain.txt'), 'plain');
+    expect((await call('cloudFolders.files.list', { folderId })).items.map((item: { path: string }) => item.path)).toEqual(['plain.txt']);
+    await expect(call('cloudFolders.files.get', { folderId, path: 'linked.txt' })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
   });
 
   it('keeps a folder while a task in it has not ended', async () => {

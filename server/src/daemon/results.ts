@@ -52,8 +52,9 @@ export interface FolderListing {
 const byPath = (left: { path: string }, right: { path: string }) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
 
 /**
- * What a task's folder holds, by path in NFC. A link out of the folder and anything else (a
- * socket, a device) stays on the server; names that are one name in NFC are held back together.
+ * What a task's folder holds, by path in NFC. A link out of the folder, a file with another
+ * hard link and anything else (a socket, a device) stay on the server, and so do names that are
+ * one name in NFC; each is listed as excluded.
  */
 export async function listFolder(root: string): Promise<FolderListing> {
   const entries = new Map<string, FolderEntry>();
@@ -72,11 +73,17 @@ export async function listFolder(root: string): Promise<FolderListing> {
       if (stat.isDirectory()) await walk(absolute, path);
       else if (stat.isSymbolicLink()) {
         const target = await readlink(absolute);
-        if (!linkStaysInFolder(path, target)) continue;
-        entries.set(path, { kind: 'symlink', size: Buffer.byteLength(target), sha256: createHash('sha256').update(target).digest('hex'),
-          executable: false, linkTarget: target });
+        if (!linkStaysInFolder(path, target)) excluded.push({ path, reason: 'linkOutside' });
+        else {
+          entries.set(path, { kind: 'symlink', size: Buffer.byteLength(target), sha256: createHash('sha256').update(target).digest('hex'),
+            executable: false, linkTarget: target });
+        }
+      } else if (stat.isFile() && stat.nlink > 1) {
+        excluded.push({ path, reason: 'hardLink' });
       } else if (stat.isFile()) {
         entries.set(path, { kind: 'file', size: stat.size, sha256: await digestFile(absolute), executable: (stat.mode & 0o100) !== 0 });
+      } else {
+        excluded.push({ path, reason: 'special' });
       }
     }
   }
@@ -89,7 +96,8 @@ export async function offerFolderFile(store: Store, transfers: TransferRegistry,
   const absolute = resolveInside(root, path);
   const stat = lstatSync(absolute, { throwIfNoEntry: false });
   if (!stat) throw new RpcFailure(RpcErrorCode.notFound, 'File not found');
-  if (!stat.isFile()) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a file`);
+  // A file with another hard link may share its content with a file outside the folder (§11.1).
+  if (!stat.isFile() || stat.nlink > 1) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a file`);
   const staging = join(store.dataDir, 'staging', 'downloads');
   mkdirSync(staging, { recursive: true, mode: 0o700 });
   const staged = join(staging, randomUUID());

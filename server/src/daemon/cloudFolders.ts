@@ -77,7 +77,7 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
           const relative = prefix ? `${prefix}/${nameKey(name)}` : nameKey(name);
           const entry = await lstat(absolute);
           if (entry.isDirectory()) await walk(absolute, relative);
-          else if (entry.isFile()) {
+          else if (entry.isFile() && entry.nlink === 1) {
             items.push({ path: relative, size: entry.size, sha256: await digestFile(absolute), mtime: Math.floor(entry.mtimeMs),
               executable: (entry.mode & 0o100) !== 0 });
           }

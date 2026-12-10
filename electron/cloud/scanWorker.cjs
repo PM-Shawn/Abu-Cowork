@@ -78,6 +78,11 @@ async function scan(root, platform, onProgress) {
   if (!path.isAbsolute(root)) throw new Error('The folder path must be absolute');
   const realRoot = await fs.realpath(root);
   if (!(await fs.stat(realRoot)).isDirectory()) throw new Error('The selected path is not a folder');
+  // A selected folder that is itself sensitive (`~/.ssh`), or sits inside one, is left out whole.
+  const rootParts = realRoot.split(path.sep).filter((part) => part !== '');
+  if (isExcludedFromUpload(rootParts.join('/'), { kind: 'directory' })) {
+    return { root, files: [], excluded: [{ path: path.basename(realRoot).normalize('NFC'), reason: 'sensitive' }], totalBytes: 0 };
+  }
   const files = [];
   const excluded = [];
   const names = new Set();
@@ -114,6 +119,10 @@ async function scan(root, platform, onProgress) {
         files.push({ path: relative, localPath, kind: 'symlink', size: Buffer.byteLength(target),
           sha256: createHash('sha256').update(target).digest('hex'), mtime: Math.floor(stat.mtimeMs),
           executable: false, chunks: [], linkTarget: target });
+      } else if (stat.isFile() && stat.nlink > 1) {
+        // Another name of the same file may sit outside the folder (§11.1).
+        excluded.push({ path: relative, reason: 'hardLink' });
+        continue;
       } else if (stat.isFile()) {
         const digest = await hashFile(absolute, stat.size);
         files.push({ path: relative, localPath, kind: 'file', size: stat.size, sha256: digest.sha256,

@@ -69,6 +69,35 @@ describe('folder scan before a cloud task', () => {
     expect(scan.excluded).toEqual([{ path: '.env.production', reason: 'sensitive' }, { path: '.ssh', reason: 'sensitive' }]);
   });
 
+  it.each(['.aws', '.ssh', '.gnupg'])('leaves out the whole folder when the person selects %s itself', async (name) => {
+    const selected = path.join(root, name);
+    await fs.mkdir(path.join(selected, 'nested'), { recursive: true });
+    await fs.writeFile(path.join(selected, 'credentials'), 'sample text only');
+    await fs.writeFile(path.join(selected, 'nested', 'notes.md'), 'notes');
+    const scan = await scanFolder(selected);
+    expect(scan).toEqual({ root: selected, files: [], excluded: [{ path: name, reason: 'sensitive' }], totalBytes: 0 });
+  });
+
+  it('leaves out every file inside a sensitive folder the selected folder sits in', async () => {
+    const selected = path.join(root, '.config', 'gcloud', 'configurations');
+    await fs.mkdir(selected, { recursive: true });
+    await fs.writeFile(path.join(selected, 'config_default'), 'account = me');
+    expect((await scanFolder(selected)).excluded).toEqual([{ path: 'configurations', reason: 'sensitive' }]);
+  });
+
+  it('leaves out a file that has another hard link, whose content may come from outside the folder', async () => {
+    const outside = path.join(root, 'outside.txt');
+    const selected = path.join(root, 'selected');
+    await fs.mkdir(selected);
+    await fs.writeFile(outside, 'secret from elsewhere');
+    await fs.link(outside, path.join(selected, 'innocent.txt'));
+    await fs.writeFile(path.join(selected, 'report.md'), 'report');
+    const scan = await scanFolder(selected);
+    expect(scan.files.map((file: { path: string }) => file.path)).toEqual(['report.md']);
+    expect(scan.excluded).toEqual([{ path: 'innocent.txt', reason: 'hardLink' }]);
+    expect(scan.totalBytes).toBe(6);
+  });
+
   it('sends Keynote decks named .key and leaves out every other .key file', async () => {
     await fs.writeFile(path.join(root, 'deck.key'), Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]));
     await fs.mkdir(path.join(root, 'old deck.key'));

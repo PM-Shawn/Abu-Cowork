@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { linkSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { TransferRegistry } from '../link/transfers';
@@ -51,6 +52,22 @@ describe('task results', () => {
         task.results.applied({ conversationId: task.id, clientRequestId: '10000000-0000-4000-8000-000000000001',
           applied: [{ path: NFC, outcome: 'written', newSha256: sha('changed') }] });
         expect(await task.results.changes(task.id)).toEqual({ changes: [], excluded: [] });
+      } finally {
+        task.dispose();
+      }
+    });
+
+    it.skipIf(process.platform === 'win32')('holds back a hard link, a link out of the folder and a named pipe, and does not list them as deleted', async () => {
+      const task = taskFolder({ 'linked.txt': 'secret', 'out.txt': 'x', 'pipe': 'y' });
+      try {
+        writeFileSync(join(task.dir.path, 'outside.txt'), 'secret');
+        linkSync(join(task.dir.path, 'outside.txt'), join(task.root, 'linked.txt'));
+        symlinkSync('../../outside.txt', join(task.root, 'out.txt'));
+        execFileSync('mkfifo', [join(task.root, 'pipe')]);
+        expect(await task.results.changes(task.id)).toEqual({ changes: [], excluded: [
+          { path: 'linked.txt', reason: 'hardLink' }, { path: 'out.txt', reason: 'linkOutside' }, { path: 'pipe', reason: 'special' },
+        ] });
+        await expect(task.results.get('desktop-a', task.id, 'linked.txt')).rejects.toThrow('linked.txt is not a file');
       } finally {
         task.dispose();
       }

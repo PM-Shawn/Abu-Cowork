@@ -420,9 +420,12 @@ const HOST_TRUNCATED_MARK = '[truncated: output too large]';
  */
 const HOST_PYTHON_MISSING = /Bundled Python executable is missing/;
 
-/** The error for a reader that did not do its work: a fault of the installation or of the program, never of the file. */
-function readerError(what: string, cause?: unknown): Error {
-  return new Error(`The document reader (the bundled Python) ${what}`, cause === undefined ? undefined : { cause });
+/**
+ * The error for a reader that did not do its work: a fault of the installation or of the program, never of
+ * the file. `detail` says what went wrong (`cleanProbeDetail` keeps local paths out of it).
+ */
+function readerError(detail: string, cause?: unknown): Error {
+  return new Error(format(getI18n().toolResult.fileRead.readerFailed, { detail }), cause === undefined ? undefined : { cause });
 }
 
 /**
@@ -481,16 +484,16 @@ export async function runDocumentProbe<T>(
     // A missing interpreter is the same fault whether the host refuses the command or a shell
     // answers 127: the same error, without the install path.
     const refusal = err instanceof Error ? err.message : String(err);
-    if (HOST_PYTHON_MISSING.test(refusal)) throw readerError(`did not run to its end: ${cleanProbeDetail(refusal)}`, err);
+    if (HOST_PYTHON_MISSING.test(refusal)) throw readerError(cleanProbeDetail(refusal), err);
     throw err;
   }
   if (context?.abortSignal?.aborted) return { status: 'aborted' };
-  if (typeof output !== 'object' || output === null) throw readerError('gave no answer.');
+  if (typeof output !== 'object' || output === null) throw readerError('it gave no answer');
   const stderr = String(output.stderr ?? '');
   if (output.code !== 0) {
     if (HOST_TIMEOUT_MARK.test(stderr)) return { status: 'limit', detail: `it ran for more than ${PROBE_TIMEOUT_SECONDS} seconds` };
     const detail = cleanProbeDetail(stderr.trim().split('\n').slice(-3).join('\n').slice(0, 500) || `exit code ${output.code}`);
-    throw readerError(`did not run to its end: ${detail}`);
+    throw readerError(detail);
   }
   const stdout = String(output.stdout);
   let parsed: unknown;
@@ -499,15 +502,15 @@ export async function runDocumentProbe<T>(
   } catch (err) {
     if (!(err instanceof SyntaxError)) throw err;
     if (stdout.endsWith(HOST_TRUNCATED_MARK)) return { status: 'limit', detail: 'its answer was larger than a command may print' };
-    throw readerError('printed an answer that is not JSON.', err);
+    throw readerError('it printed an answer that is not JSON', err);
   }
-  if (typeof parsed !== 'object' || parsed === null) throw readerError('printed an answer of an unknown form.');
+  if (typeof parsed !== 'object' || parsed === null) throw readerError('it printed an answer of an unknown form');
   const record = parsed as Record<string, unknown>;
   if (record.ok === true) return { status: 'ok', value: parsed as T };
   const error = typeof record.error === 'string' ? record.error : 'Error';
   const message = typeof record.message === 'string' ? cleanProbeDetail(record.message) : '';
   // The program imports its libraries as it needs them and reports a failed import like any exception.
-  if (error === 'ModuleNotFoundError' || error === 'ImportError') throw readerError(`did not run to its end: ${message || error}`);
+  if (error === 'ModuleNotFoundError' || error === 'ImportError') throw readerError(message || error);
   return { status: 'failed', error, message };
 }
 

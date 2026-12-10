@@ -196,9 +196,9 @@ describe('readPdf', () => {
 
   it('throws when Python cannot run or the reader fails: there is no second way of reading a PDF', async () => {
     vi.mocked(invoke).mockResolvedValueOnce({ code: 127, stdout: '', stderr: 'python3: command not found' });
-    await expect(readPdf('/d/a.pdf', params(), {})).rejects.toThrow('The document reader (the bundled Python) did not run to its end: Python was not found');
+    await expect(readPdf('/d/a.pdf', params(), {})).rejects.toThrow('The document reader (the bundled Python) failed (Python was not found). This is a fault in the reader, not a sign that the file is damaged.');
     vi.mocked(invoke).mockResolvedValueOnce({ code: 1, stdout: '', stderr: 'Segmentation fault' });
-    await expect(readPdf('/d/a.pdf', params(), {})).rejects.toThrow('did not run to its end: Segmentation fault');
+    await expect(readPdf('/d/a.pdf', params(), {})).rejects.toThrow('failed (Segmentation fault).');
     expect(invoke).toHaveBeenCalledTimes(2);
   });
 

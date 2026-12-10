@@ -79,14 +79,14 @@ describe('runDocumentProbe', () => {
   ])('throws when the exit code is not 0: %s', async (_label, output, detail) => {
     vi.mocked(invoke).mockResolvedValueOnce(output);
     const failure = await runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, undefined).then(() => null, (err: Error) => err);
-    expect(failure?.message).toContain('The document reader (the bundled Python) did not run to its end: ');
+    expect(failure?.message).toMatch(/^The document reader \(the bundled Python\) failed \(.+\)\. This is a fault in the reader, not a sign that the file is damaged\.$/s);
     expect(failure?.message).toContain(detail);
   });
 
   it('throws when the program reports that a library could not be imported', async () => {
     vi.mocked(invoke).mockResolvedValueOnce(answer('{"ok":false,"error":"ModuleNotFoundError","message":"No module named \'pypdfium2\'"}'));
     await expect(runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, undefined))
-      .rejects.toThrow('The document reader (the bundled Python) did not run to its end: the Python library "pypdfium2" is missing');
+      .rejects.toThrow('The document reader (the bundled Python) failed (the Python library "pypdfium2" is missing). This is a fault in the reader, not a sign that the file is damaged.');
   });
 
   it.each([

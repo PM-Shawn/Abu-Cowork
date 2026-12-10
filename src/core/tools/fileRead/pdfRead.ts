@@ -212,10 +212,7 @@ function probeFailure(outcome: Exclude<ProbeOutcome<unknown>, { status: 'ok' }>,
       return { kind: 'done', result: tooLargeError(fileName, outcome.bytes, outcome.limit) };
     case 'limit':
       // The time limit or the output limit stopped the reader: fewer pages are less work and less output.
-      return {
-        kind: 'done',
-        result: `Error: The PDF reader was stopped before it finished (${outcome.detail}). Read fewer pages at a time, e.g. pages="1-10".`,
-      };
+      return { kind: 'done', result: format(t.pdfReaderStopped, { detail: outcome.detail }) };
     case 'failed':
       if (outcome.message === 'password-protected') return { kind: 'done', result: t.pdfPasswordProtected };
       if (outcome.error === 'ValueError') return { kind: 'done', result: `Error: ${outcome.message}` };

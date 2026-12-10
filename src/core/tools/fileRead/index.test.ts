@@ -69,7 +69,7 @@ describe('withDocumentReading dispatch', () => {
     upstream.mockClear();
     const access = files(output);
     const result = await tool.execute({ path: '/d/a.pdf' }, { files: access });
-    expect(result).toBe(`Error reading file: The document reader (the bundled Python) did not run to its end: ${detail}`);
+    expect(result).toBe(`Error reading file: The document reader (the bundled Python) failed (${detail}). This is a fault in the reader, not a sign that the file is damaged.`);
     expect(upstream).not.toHaveBeenCalled();
   });
 

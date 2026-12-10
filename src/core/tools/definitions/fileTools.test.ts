@@ -11,6 +11,7 @@ import { TOOL_NAMES } from '../toolNames';
 import { recordFileVersion } from '../fileReadRecords';
 import { sha256Hex } from '@/core/session/turnUndoRecord';
 import type { ToolExecutionContext } from '@/types';
+import { getLanguageSetting, setLanguage } from '@/i18n';
 
 /** What a read_file of `path` leaves recorded: plugin-fs readFile answers empty bytes here. */
 async function markRead(path: string, context: ToolExecutionContext): Promise<void> {
@@ -156,7 +157,7 @@ describe('readFileTool — PDF shell injection regression', () => {
 
     const result = String(await readFileTool.execute({ path: EVIL_PDF_DOLLAR }));
 
-    expect(result).toBe('Error reading file: The document reader (the bundled Python) did not run to its end: Python was not found');
+    expect(result).toBe('Error reading file: The document reader (the bundled Python) failed (Python was not found). This is a fault in the reader, not a sign that the file is damaged.');
     // One command, the reader: no second program is tried for the PDF.
     expect(invoke).toHaveBeenCalledTimes(1);
     const [cmd, payload] = nthCall(0);
@@ -193,10 +194,23 @@ describe('readFileTool — PDF shell injection regression', () => {
 
       const result = String(await readFileTool.execute({ path: EVIL_PDF_DOLLAR }));
 
-      expect(result).toBe('Error reading file: The document reader (the bundled Python) did not run to its end: Python was not found');
+      expect(result).toBe('Error reading file: The document reader (the bundled Python) failed (Python was not found). This is a fault in the reader, not a sign that the file is damaged.');
       expect(result).not.toContain('zhangsan');
       expect(invoke).toHaveBeenCalledTimes(1);
       expect(nthCall(0)[1].args[2]).toBe('pdf-read');
+    });
+
+    it('words the fault in the user\'s language: the Chinese text, still without the install path', async () => {
+      const previous = getLanguageSetting();
+      setLanguage('zh-CN');
+      try {
+        vi.mocked(invoke).mockRejectedValue(hostRefusal());
+        const result = String(await readFileTool.execute({ path: EVIL_PDF_DOLLAR }));
+        expect(result).toBe('Error reading file: 文档读取器（内置 Python）出错了（Python was not found）。这是读取器自身的故障，不代表文件已损坏。');
+        expect(result).not.toContain('zhangsan');
+      } finally {
+        setLanguage(previous);
+      }
     });
   });
 
@@ -217,7 +231,7 @@ describe('readFileTool — PDF shell injection regression', () => {
 
     vi.mocked(invoke).mockResolvedValueOnce({ code: 1, stdout: '', stderr: 'Segmentation fault' });
     const crashed = String(await readFileTool.execute({ path: '/tmp/a.pdf' }));
-    expect(crashed).toBe('Error reading file: The document reader (the bundled Python) did not run to its end: Segmentation fault');
+    expect(crashed).toBe('Error reading file: The document reader (the bundled Python) failed (Segmentation fault). This is a fault in the reader, not a sign that the file is damaged.');
     expect(crashed).not.toMatch(/fewer pages/);
   });
 

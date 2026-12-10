@@ -4298,6 +4298,8 @@ const enUS: TranslationDict = {
       pdfPasswordProtected: 'Error: This PDF is password-protected, so its pages cannot be read. Reading it needs a copy without the password.',
       pdfDamaged: 'Error: The PDF could not be opened ({detail}). It may be damaged or not a PDF.',
       pdfReaderFailed: 'Error: The PDF reader failed while reading this file ({detail}). This is a fault in the reader, not a sign that the file is damaged.',
+      pdfReaderStopped: 'Error: The PDF reader was stopped before it finished ({detail}). Read fewer pages at a time, e.g. pages="1-10".',
+      readerFailed: 'The document reader (the bundled Python) failed ({detail}). This is a fault in the reader, not a sign that the file is damaged.',
       tooLarge: 'Error: {name} is too large for the document reader ({size}; the limit is {limit}). A smaller copy can be read: fewer pages, or scanned at a lower resolution.',
     },
     file: {

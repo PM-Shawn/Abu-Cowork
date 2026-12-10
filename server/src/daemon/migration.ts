@@ -1,4 +1,4 @@
-import { methods, RpcErrorCode, type RpcMethod } from '@abu/protocol';
+import { methods, RpcErrorCode, taskPreferences, type RpcMethod } from '@abu/protocol';
 import type { z } from 'zod';
 import { compareHlc, type Hlc } from '../../../src/core/cloud/hlc';
 import type { LinkServices } from '../link/services';
@@ -67,6 +67,14 @@ export function readMigratedConnectors(store: Store): { id: string; connector: C
 }
 
 const preferencesPrefix = 'migration:preferences:';
+
+/** Each problem `taskPreferences` found, as `key: message`, a key the server does not take included. */
+function preferenceIssues(error: z.ZodError): string {
+  return error.issues.map((issue) => {
+    const keys = issue.code === 'unrecognized_keys' ? issue.keys : [issue.path.join('.')];
+    return `${keys.join(', ')}: ${issue.message}`;
+  }).join('; ');
+}
 /** The one item a desktop's preferences are acknowledged as in `migration.apply`. */
 const preferencesItem = { id: 'values' };
 
@@ -325,8 +333,11 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
         const { hlc, values } = params.preferences;
         const key = preferencesPrefix + deviceId;
         const row = getSetting.get(key) as { value: string } | undefined;
+        const checked = taskPreferences.safeParse(values);
         if (hlc.deviceId !== deviceId) {
           items.push({ category: 'preferences', item: preferencesItem, status: 'failed', reason: 'invalidClockOwner' });
+        } else if (!checked.success) {
+          items.push({ category: 'preferences', item: preferencesItem, status: 'failed', reason: `invalidPreferences: ${preferenceIssues(checked.error)}` });
         } else if (row && compareHlc(hlc, (JSON.parse(row.value) as { hlc: Hlc }).hlc) <= 0) {
           items.push({ category: 'preferences', item: preferencesItem, status: 'unchanged' });
         } else {

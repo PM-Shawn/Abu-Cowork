@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { testStore } from '../testing/fixtures';
 import { registerDevice } from '../store/devices';
 import { listDeviceTools, resolveDeviceToolName } from './connectors';
-import { createMigration, pullSettingChanges, readMigratedConnectors, readMigratedProviders, readMigratedSitePermissions } from './migration';
+import {
+  createMigration, pullSettingChanges, readMigratedConnectors, readMigratedPreferences, readMigratedProviders, readMigratedSitePermissions,
+} from './migration';
 
 const clientRequestId = '00000000-0000-4000-8000-000000000001';
 const connector = { transport: 'http' as const, name: 'Example', url: 'https://example.com' };
@@ -192,5 +194,40 @@ describe('migration settings', () => {
       { id: 'removed', hlc: { time, counter: 3, deviceId: b }, deleted: true },
     ] });
     expect(readMigratedProviders(fixture.store).map(({ id }) => id)).toEqual(['included']);
+  });
+
+  describe('preferences', () => {
+    const values = {
+      language: 'zh-CN', activeModel: { providerId: 'p', modelId: 'm' }, maxOutputTokens: 2048, contextWindowSize: 64000,
+      agentMaxTurns: 10, disabledSkills: ['s'], disabledAgents: [], labs: { x: true }, permissionMode: 'standard',
+      soul: { proactivity: 'companion' }, soulInitialized: true, safety: { enableContentGuard: true, bypass: [] },
+    };
+
+    it('stores the preferences of every key the server takes, with only the language required', async () => {
+      const time = fixture.clock();
+      const full = await migration(a, { clientRequestId, preferences: { hlc: { time, counter: 0, deviceId: a }, values } });
+      expect(full.items).toEqual([{ category: 'preferences', item: { id: 'values' }, status: 'applied' }]);
+      expect(readMigratedPreferences(fixture.store)).toEqual(values);
+      const bare = await migration(a, { clientRequestId, preferences: { hlc: { time, counter: 1, deviceId: a }, values: { language: 'en-US' } } });
+      expect(bare.items).toEqual([{ category: 'preferences', item: { id: 'values' }, status: 'applied' }]);
+    });
+
+    it.each([
+      ['a key the server does not take', { ...values, anything: { nested: [1, 2] } }, 'anything'],
+      ['a language other than the two the server speaks', { ...values, language: 'fr-FR' }, 'language'],
+      ['no language', { ...values, language: undefined }, 'language'],
+      ['an unknown permission mode', { ...values, permissionMode: 'no-such-mode' }, 'permissionMode'],
+      ['a content check setting of another shape', { ...values, safety: 'x' }, 'safety'],
+      ['a turn limit that is no number', { ...values, agentMaxTurns: '10' }, 'agentMaxTurns'],
+    ])('fails preferences with %s and keeps the copy it has', async (_case, invalid, key) => {
+      const time = fixture.clock();
+      await migration(a, { clientRequestId, preferences: { hlc: { time, counter: 0, deviceId: a }, values } });
+      const result = await migration(a, { clientRequestId, preferences: {
+        hlc: { time, counter: 1, deviceId: a }, values: JSON.parse(JSON.stringify(invalid)) as Record<string, never>,
+      } });
+      expect(result.items).toEqual([{ category: 'preferences', item: { id: 'values' }, status: 'failed', reason: expect.stringContaining(key) }]);
+      expect(result.items[0]).toMatchObject({ reason: expect.stringMatching(/^invalidPreferences: /) });
+      expect(readMigratedPreferences(fixture.store)).toEqual(values);
+    });
   });
 });

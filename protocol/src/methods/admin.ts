@@ -1,0 +1,98 @@
+import { z } from 'zod';
+import { ack, base64, empty, id, mutation, name, sha256, timestamp, transfer, uint } from './common.ts';
+
+const updateStatus = z.strictObject({
+  state: z.enum(['idle', 'available', 'waitingForTasks', 'downloading', 'installing', 'rolledBack']),
+  fromVersion: name.optional(),
+  toVersion: name.optional(),
+  error: z.string().optional(),
+});
+const backupItem = z.strictObject({ id, createdAt: timestamp, size: uint, sha256 });
+const backupDownload = transfer.extend({ kind: z.literal('backup'), ...backupItem.shape, fileName: name });
+const restored = z.strictObject({ restored: z.literal(true), dataEpoch: id });
+const takeover = { conversationId: id, transferId: id };
+
+const browserInput = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('frameAck'), frameId: uint }),
+  z.strictObject({
+    kind: z.literal('mouse'),
+    type: z.enum(['mousePressed', 'mouseReleased', 'mouseMoved', 'mouseWheel']),
+    x: z.number(), y: z.number(),
+    button: z.enum(['none', 'left', 'middle', 'right', 'back', 'forward']).optional(),
+    buttons: uint.optional(), clickCount: uint.optional(), modifiers: uint.max(15).optional(),
+    deltaX: z.number().optional(), deltaY: z.number().optional(),
+  }),
+  z.strictObject({
+    kind: z.literal('key'),
+    type: z.enum(['keyDown', 'keyUp', 'rawKeyDown', 'char']),
+    key: name, code: name.optional(),
+    text: z.string().optional(), windowsVirtualKeyCode: uint.optional(),
+    autoRepeat: z.boolean().optional(), modifiers: uint.max(15).optional(),
+  }),
+  z.strictObject({ kind: z.literal('text'), text: z.string().min(1) }),
+]);
+
+// The screencast stream repeats one JSON header line followed by size bytes of JPEG data.
+export const ScreencastFrameHeaderSchema = z.strictObject({
+  frameId: uint, size: uint.min(1), width: uint.min(1), height: uint.min(1),
+});
+
+export const adminMethods = {
+  'storage.usage': {
+    params: empty,
+    result: z.strictObject({
+      conversations: z.array(z.strictObject({ conversationId: id, bytes: uint })),
+      cloudFolders: uint,
+      backups: uint,
+      freeBytes: uint,
+      totalBytes: uint,
+      capacityKind: z.enum(['disk', 'plan']),
+    }),
+  },
+  'update.status': { params: empty, result: updateStatus },
+  'update.start': { params: mutation({ mode: z.enum(['whenIdle', 'now']) }), result: updateStatus },
+  'update.cancel': { params: mutation({}), result: updateStatus },
+  'backup.setKey': {
+    params: mutation({ recipient: z.string().startsWith('age1').min(5), identityFile: base64 }),
+    result: ack,
+  },
+  'backup.create': { params: mutation({}), result: backupDownload },
+  'backup.autoSet': {
+    params: z.discriminatedUnion('enabled', [
+      mutation({ enabled: z.literal(true), copyToDeviceId: id }),
+      mutation({ enabled: z.literal(false) }),
+    ]),
+    result: ack,
+  },
+  'backup.list': { params: empty, result: z.strictObject({ items: z.array(backupItem) }) },
+  'backup.download': { params: z.strictObject({ id }), result: backupDownload },
+  'backup.restore': {
+    params: z.discriminatedUnion('stage', [
+      mutation({ stage: z.literal('prepare'), size: uint.min(1), originalSize: uint }),
+      mutation({ stage: z.literal('commit'), transferId: id, identity: z.string().startsWith('AGE-SECRET-KEY-1').min(17) }),
+    ]),
+    result: z.discriminatedUnion('stage', [
+      transfer.extend({ stage: z.literal('prepare'), kind: z.literal('restore') }),
+      restored.extend({ stage: z.literal('commit'), verified: z.literal(true) }),
+    ]),
+  },
+  'backup.undoRestore': { params: mutation({}), result: restored },
+  'browserLogins.list': {
+    params: empty,
+    result: z.strictObject({
+      items: z.array(z.strictObject({ site: z.hostname(), updatedAt: timestamp, invalidAt: timestamp.optional() })),
+    }),
+  },
+  'browserLogins.delete': { params: mutation({ site: z.hostname() }), result: ack },
+  'browser.takeover.open': {
+    params: mutation({ conversationId: id }),
+    result: transfer.extend({ kind: z.literal('screencast') }),
+  },
+  'browser.takeover.input': { params: mutation({ ...takeover, input: browserInput }), result: ack },
+  'browser.takeover.done': { params: mutation(takeover), result: ack },
+};
+
+export const adminEvents = {
+  'storage.low': z.strictObject({ freeBytes: uint }),
+  'update.status': updateStatus,
+};

@@ -1,0 +1,94 @@
+import { z } from 'zod';
+import { ack, empty, id, mutation, sha256, timestamp, transfer, uint } from './common.ts';
+
+const relativePath = z.string().min(1).refine((path) =>
+  !/^[a-z]:/iu.test(path) && !path.includes('\\') && !path.includes('\u0000') && !path.startsWith('/'), {
+  message: 'Expected a relative path with slash separators',
+});
+export const filePath = relativePath.refine((path) =>
+  path.split('/').every((part) => part !== '' && part !== '.' && part !== '..'), {
+  message: 'Expected a canonical relative file path',
+});
+
+function linkStaysInFolder(path: string, target: string): boolean {
+  let depth = path.split('/').length - 1;
+  for (const part of target.split('/')) {
+    if (part === '..') depth -= 1;
+    else if (part !== '' && part !== '.') depth += 1;
+    if (depth < 0) return false;
+  }
+  return true;
+}
+
+const manifestFields = {
+  path: filePath,
+  size: uint,
+  sha256,
+  mtime: timestamp,
+  executable: z.boolean(),
+  chunks: z.array(sha256),
+};
+const uploadFile = z.discriminatedUnion('kind', [
+  z.strictObject({ ...manifestFields, kind: z.literal('file') }),
+  z.strictObject({ ...manifestFields, kind: z.literal('symlink'), linkTarget: relativePath }),
+]).refine((file) => {
+  if (file.kind === 'file') return file.chunks.length === Math.ceil(file.size / (4 * 1024 * 1024));
+  return linkStaysInFolder(file.path, file.linkTarget);
+}, { message: 'Expected one digest per 4 MiB file chunk or a link target inside the folder' });
+
+const changeFields = { path: filePath, size: uint, executable: z.boolean() };
+const writtenFields = { ...changeFields, newSha256: sha256, linkTarget: relativePath.optional() };
+export const fileChanges = z.array(z.discriminatedUnion('kind', [
+  z.strictObject({ ...writtenFields, kind: z.literal('created'), baseSha256: z.null().optional() }),
+  z.strictObject({ ...writtenFields, kind: z.literal('modified'), baseSha256: sha256 }),
+  z.strictObject({ ...changeFields, kind: z.literal('deleted'), baseSha256: sha256, newSha256: z.null().optional() }),
+]).refine((change) => !('linkTarget' in change) || change.linkTarget === undefined ||
+  linkStaysInFolder(change.path, change.linkTarget), { message: 'Expected a link target inside the folder' }));
+const appliedFile = z.discriminatedUnion('outcome', [
+  z.strictObject({ path: filePath, outcome: z.literal('written'), newSha256: sha256 }),
+  z.strictObject({ path: filePath, outcome: z.enum(['deleted', 'savedAside', 'skipped']), newSha256: sha256.optional() }),
+]);
+const cloudFolder = z.strictObject({ id, name: z.string().min(1), createdAt: timestamp });
+const folderFile = z.strictObject({ path: filePath, size: uint, sha256, mtime: timestamp, executable: z.boolean() });
+const uploadTransfer = transfer.extend({ kind: z.literal('upload') });
+const downloadTransfer = transfer.extend({ kind: z.literal('download') });
+
+export const fileMethods = {
+  'uploads.begin': {
+    params: mutation({ files: z.array(uploadFile) }),
+    result: z.strictObject({ uploadId: id, missing: z.array(sha256), freeBytes: uint, capacityKind: z.enum(['disk', 'plan']) }),
+  },
+  'uploads.put': { params: mutation({ uploadId: id, chunkSha256: sha256 }), result: uploadTransfer },
+  'uploads.commit': { params: mutation({ uploadId: id }), result: z.strictObject({ workspaceId: id }) },
+  'results.changes': {
+    params: z.strictObject({ conversationId: id }),
+    result: z.strictObject({ changes: fileChanges }),
+  },
+  'results.get': {
+    params: z.strictObject({ conversationId: id, path: filePath }),
+    result: transfer.extend({ kind: z.enum(['download', 'writeBack']) }),
+  },
+  'results.applied': {
+    params: mutation({ conversationId: id, applied: z.array(appliedFile) }),
+    result: ack,
+  },
+  'cloudFolders.list': { params: empty, result: z.strictObject({ items: z.array(cloudFolder) }) },
+  'cloudFolders.create': {
+    params: mutation({ name: z.string().min(1) }),
+    result: z.strictObject({ folderId: id }),
+  },
+  'cloudFolders.delete': { params: mutation({ folderId: id }), result: ack },
+  'cloudFolders.files.list': {
+    params: z.strictObject({ folderId: id, path: filePath.optional() }),
+    result: z.strictObject({ items: z.array(folderFile) }),
+  },
+  'cloudFolders.files.put': {
+    params: mutation({ folderId: id, ...folderFile.shape }),
+    result: uploadTransfer,
+  },
+  'cloudFolders.files.get': {
+    params: z.strictObject({ folderId: id, path: filePath }),
+    result: downloadTransfer,
+  },
+  'cloudFolders.files.delete': { params: mutation({ folderId: id, path: filePath }), result: ack },
+};

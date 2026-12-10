@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"connectors.probe","params":{"connector":{"name":"Local connector","transport":"stdio","command":"example-connector","args":["--stdio"]},"clientRequestId":"00000000-0000-4000-8000-000000000009"}}

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"remote.approval.decide","params":{"approvalId":"approval-2","revision":0,"allow":false,"clientRequestId":"00000000-0000-4000-8000-000000000309"}}

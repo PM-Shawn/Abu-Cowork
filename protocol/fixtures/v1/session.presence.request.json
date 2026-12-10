@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"session.presence","params":{"active":true,"foregroundConversationId":"conversation-1","allowRemoteControl":false}}

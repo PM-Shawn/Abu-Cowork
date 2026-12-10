@@ -11,8 +11,43 @@ import { OFFICIAL_ZONES, type PairOutcome } from '@/core/cloud/connection';
 import { installCommands, pickDownloadMirror, type InstallCommands } from '@/core/cloud/install';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { buildMigrationManifest, confirmMigration, migrationRequired, readMigrationExclusions, readMigrationSources, type CloudExclusions } from '@/core/cloud/migrationManifest';
-import { isCloudAvailable } from '@/core/cloud/bridge';
+import { CloudHostError, isCloudAvailable } from '@/core/cloud/bridge';
 import MigrationList from './MigrationList';
+
+/** What stays off the server, and which of those choices the user changed on this opening. */
+interface Choices {
+  exclusions: CloudExclusions;
+  changed: ReadonlySet<string>;
+}
+
+const CATEGORIES = ['providers', 'connectors'] as const;
+const noChoices = (): Choices => ({ exclusions: { providers: [], connectors: [] }, changed: new Set() });
+
+function choiceKey(category: keyof CloudExclusions, id: string): string {
+  return JSON.stringify([category, id]);
+}
+
+/** The choices read from this computer, with the ones the user changed kept as he left them. */
+function keepChanged(read: CloudExclusions, current: Choices): Choices {
+  const merge = (category: keyof CloudExclusions) => [
+    ...read[category].filter(id => !current.changed.has(choiceKey(category, id))),
+    ...current.exclusions[category].filter(id => current.changed.has(choiceKey(category, id))),
+  ];
+  return { exclusions: { providers: merge('providers'), connectors: merge('connectors') }, changed: current.changed };
+}
+
+/** The user's new choices, remembered as changed. */
+function change(current: Choices, next: CloudExclusions): Choices {
+  const changed = new Set(current.changed);
+  for (const category of CATEGORIES) {
+    const before = new Set(current.exclusions[category]);
+    const after = new Set(next[category]);
+    for (const id of [...before, ...after]) {
+      if (before.has(id) !== after.has(id)) changed.add(choiceKey(category, id));
+    }
+  }
+  return { exclusions: next, changed };
+}
 
 /** The command that prints a new pairing code on the server. */
 const NEW_CODE_COMMAND = 'abu pair';
@@ -105,9 +140,13 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
   const [outcome, setOutcome] = useState<PairOutcome | null>(null);
   const [failure, setFailure] = useState('');
   const [manifest, setManifest] = useState<ReturnType<typeof buildMigrationManifest> | null>(null);
-  const [exclusions, setExclusions] = useState<CloudExclusions>({ providers: [], connectors: [] });
+  const [choices, setChoices] = useState<Choices>(noChoices);
+  const exclusions = choices.exclusions;
   const [localOnly, setLocalOnly] = useState<string[] | null>(null);
   const [migrationFailed, setMigrationFailed] = useState(false);
+  /** Why the list could not be read: this computer's library folder, or anything else. */
+  const [readFailure, setReadFailure] = useState<'library' | 'other' | null>(null);
+  const [readAttempt, setReadAttempt] = useState(0);
   const pairing = useRef(false);
   const codeId = useId();
   const addressId = useId();
@@ -124,7 +163,8 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
       setFailure('');
       setOutcome(null);
       setManifest(null);
-      setExclusions({ providers: [], connectors: [] });
+      setChoices(noChoices());
+      setReadFailure(null);
       setLocalOnly(null);
       setMigrationFailed(false);
     }
@@ -143,14 +183,20 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
   useEffect(() => {
     if (!pendingMigration) return;
     let active = true;
-    void Promise.all([readMigrationSources(), readMigrationExclusions(connection)]).then(([sources, choices]) => {
+    void Promise.all([readMigrationSources(), readMigrationExclusions(connection)]).then(([sources, read]) => {
       if (active) {
         setManifest(buildMigrationManifest(sources));
-        setExclusions(choices);
+        setChoices(current => keepChanged(read, current));
+        setReadFailure(null);
       }
+    }, (failure: unknown) => {
+      console.error('[cloud] reading the migration list failed:', failure);
+      if (active) setReadFailure(failure instanceof CloudHostError && failure.code === 'libraryFileError' ? 'library' : 'other');
     });
     return () => { active = false; };
-  }, [pendingMigration, connection]);
+  }, [pendingMigration, connection, readAttempt]);
+
+  const changeExclusions = (next: CloudExclusions) => setChoices(current => change(current, next));
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -206,9 +252,17 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
         </Button>
       ) : undefined}
     >
+      {pendingMigration && readFailure !== null && (
+        <InlineMessage
+          tone="danger"
+          action={<Button size="sm" variant="secondary" onClick={() => setReadAttempt(attempt => attempt + 1)}>{t.common.retry}</Button>}
+        >
+          {readFailure === 'library' ? t.cloud.libraryFileError : t.cloud.migrationReadFailed}
+        </InlineMessage>
+      )}
       {manifest ? (
         <MigrationList manifest={manifest} exclusions={exclusions} localOnly={localOnly ?? []}
-          busy={busy} complete={localOnly !== null} onChange={setExclusions} />
+          busy={busy} complete={localOnly !== null} onChange={changeExclusions} />
       ) : pendingMigration ? null : (
       <div className="space-y-6">
         <section aria-labelledby={codeId + '-install'} className="space-y-3">

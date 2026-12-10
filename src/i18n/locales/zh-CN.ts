@@ -3807,6 +3807,7 @@ const zhCN: TranslationDict = {
     migrationLocalOnly: '只能在这台电脑上用',
     migrationConfirm: '带到云端',
     migrationRetry: '重新上传',
+    migrationReadFailed: '读取失败，请重试。',
     libraryFileError: '无法读取或更新本机的库文件。',
     thisComputer: '这台电脑',
     runLocation: '在哪里运行',

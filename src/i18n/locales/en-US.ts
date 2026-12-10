@@ -3805,6 +3805,7 @@ const enUS: TranslationDict = {
     migrationLocalOnly: 'Only available on this computer',
     migrationConfirm: 'Bring to the cloud',
     migrationRetry: 'Upload again',
+    migrationReadFailed: "Couldn't read this. Try again.",
     libraryFileError: 'Could not read or update the local library file.',
     thisComputer: 'This computer',
     runLocation: 'Where to run',

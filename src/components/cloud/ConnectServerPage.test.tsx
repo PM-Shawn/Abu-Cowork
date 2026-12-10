@@ -1,11 +1,12 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { setLanguage } from '@/i18n';
 import type { CloudConnection, CloudSnapshot, PairOutcome } from '@/core/cloud/connection';
 import { CloudConnectionContext } from '@/hooks/useCloudConnection';
+import { useMCPStore } from '@/stores/mcpStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import ConnectServerPage from './ConnectServerPage';
 
@@ -154,6 +155,84 @@ describe('ConnectServerPage', () => {
     await submitCode('K7M2-9QXA-P4TB');
     expect(await screen.findByText('服务器没有在线')).toBeInTheDocument();
     expect(screen.getByText('请检查服务器是否开着。')).toBeInTheDocument();
+  });
+
+  describe('要带到云端的东西', () => {
+    type Reply = { ok: true; value: unknown } | { ok: false; error: { code: string; message: string } };
+    const servers = useMCPStore.getState().servers;
+
+    /** A connected server that still waits for this computer's migration, and the desktop host's answers. */
+    function connectedWaitingForMigration(answer: (action: string) => Reply) {
+      const cloud = vi.fn(async (action: string) => answer(action));
+      (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud };
+      let snapshot: CloudSnapshot = {
+        status: 'connected', revision: 1,
+        server: { deviceId: 'd1', serverId: 's1', serverName: '办公室服务器', serverEndpointId: 'e1' },
+      };
+      const listeners = new Set<() => void>();
+      const connection = {
+        subscribe: (listener: () => void) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        getSnapshot: () => snapshot,
+        connectionClock: () => (snapshot.status === 'connected' ? { hello: {}, correction: 0 } : null),
+        start: async () => {},
+      } as unknown as CloudConnection;
+      const move = (status: CloudSnapshot['status']) => {
+        snapshot = { ...snapshot, status, revision: snapshot.revision + 1 };
+        for (const listener of listeners) listener();
+      };
+      return { connection, cloud, move };
+    }
+
+    const snapshotCalls = (cloud: ReturnType<typeof vi.fn>) => cloud.mock.calls.filter(([action]) => action === 'library.snapshot').length;
+
+    beforeEach(() => {
+      useMCPStore.getState().addServer({ name: '天气服务', transport: 'http', url: 'https://example.com/mcp', enabled: false });
+      useMCPStore.getState().addServer({ name: '本机笔记', transport: 'http', url: 'http://localhost:3999/mcp', enabled: false });
+    });
+
+    afterEach(() => {
+      useMCPStore.setState({ servers });
+      delete (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__;
+    });
+
+    it('keeps what was unticked when the connection drops and comes back, and gives the rest the read choices', async () => {
+      const { connection, cloud, move } = connectedWaitingForMigration(action => ({ ok: true, value: action === 'library.snapshot' ? [] : null }));
+      renderPage(connection);
+      fireEvent.click(await screen.findByRole('button', { name: /^连接器/ }));
+      fireEvent.click(screen.getByRole('checkbox', { name: '天气服务' }));
+      expect(screen.getByRole('checkbox', { name: '天气服务' })).not.toBeChecked();
+
+      await act(async () => move('connecting'));
+      await act(async () => move('connected'));
+      await waitFor(() => expect(snapshotCalls(cloud)).toBe(2));
+      await waitFor(() => expect(screen.getByRole('checkbox', { name: '本机笔记' })).toBeChecked());
+      expect(screen.getByRole('checkbox', { name: '天气服务' })).not.toBeChecked();
+    });
+
+    it.each([
+      ['the library folder cannot be read', { code: 'libraryFileError', message: 'EACCES' }, '无法读取或更新本机的库文件。'],
+      ['anything else fails', { code: 'ECONNRESET', message: 'socket hang up' }, '读取失败，请重试。'],
+    ])('says why the list could not be read when %s, and 「重试」 reads it again', async (_case, error, reason) => {
+      let readable = false;
+      const { connection, cloud } = connectedWaitingForMigration(action => (
+        action === 'library.snapshot' && !readable ? { ok: false, error } : { ok: true, value: action === 'library.snapshot' ? [] : null }
+      ));
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      renderPage(connection);
+      const notice = await screen.findByText(reason, { selector: '[data-testid="cloud-connect-page"] *' });
+      expect(notice).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /^连接器/ })).toBeNull();
+
+      readable = true;
+      fireEvent.click(screen.getByRole('button', { name: '重试' }));
+      expect(await screen.findByRole('button', { name: /^连接器/ })).toBeInTheDocument();
+      expect(snapshotCalls(cloud)).toBe(2);
+      expect(screen.queryByText(reason, { selector: '[data-testid="cloud-connect-page"] *' })).toBeNull();
+      expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
+    });
   });
 
   it('marks a code that cannot be a pairing code', async () => {

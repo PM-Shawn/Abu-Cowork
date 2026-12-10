@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { createLibrary } from '../daemon/library';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { manualClock, testDir, testStore, type TestDir } from '../testing/fixtures';
-import { TransferRegistry, TRANSFER_TTL_MS } from './transfers';
+import { SPEED_TEST_DEADLINE_MS, TransferRegistry, TRANSFER_TTL_MS } from './transfers';
 
 const content = Buffer.from('library content');
 const sha256 = createHash('sha256').update(content).digest('hex');
@@ -124,5 +124,72 @@ describe('bulk library uploads', () => {
     } finally {
       fixture.dispose();
     }
+  });
+});
+
+describe('speed tests', () => {
+  const BLOCK = Buffer.alloc(64 * 1024 * 1024);
+
+  /**
+   * Sends the test data of a speed test, `blocks` blocks of 64 MiB, each read moving the clock
+   * on by `step` ms. Tells how many blocks the server read, its reply and whether it closed the
+   * connection.
+   */
+  async function speedTest(transfers: TransferRegistry, clock: ReturnType<typeof manualClock>, transferId: string, blocks: number, step = 0) {
+    const header = Buffer.from(JSON.stringify({ kind: 'upload', transferId, offset: 0 }) + '\n');
+    let read = 0;
+    let headerSent = false;
+    const replies: Uint8Array[] = [];
+    let closed = false;
+    const stream = {
+      read: async () => {
+        if (!headerSent) {
+          headerSent = true;
+          return header;
+        }
+        if (read === blocks) return null;
+        read++;
+        clock.advance(step);
+        return BLOCK;
+      },
+      write: async (chunk: Uint8Array) => { replies.push(chunk); },
+      finish: async () => {},
+    };
+    let accepted = false;
+    const connection = {
+      acceptBi: async () => {
+        if (accepted || closed) throw end;
+        accepted = true;
+        return stream;
+      },
+      close: () => { closed = true; },
+    };
+    await transfers.serve(connection, deviceId, () => {}).catch((error: unknown) => { if (error !== end) throw error; });
+    return { read, reply: JSON.parse(Buffer.concat(replies).toString('utf8')) as unknown, closed };
+  }
+
+  it('stops reading test data once it passes 1 GiB, answers sizeMismatch and closes the connection', async () => {
+    const clock = manualClock();
+    const transfers = new TransferRegistry(clock);
+    const result = await speedTest(transfers, clock, transfers.offerSpeedTest(deviceId), 40);
+    expect(result).toEqual({ read: 17, reply: { ok: false, reason: 'sizeMismatch' }, closed: true });
+  });
+
+  it('ends a speed test that runs past its deadline', async () => {
+    const clock = manualClock();
+    const transfers = new TransferRegistry(clock);
+    const result = await speedTest(transfers, clock, transfers.offerSpeedTest(deviceId), 10, SPEED_TEST_DEADLINE_MS / 4);
+    expect(result).toEqual({ read: 5, reply: { ok: false, reason: 'expired' }, closed: true });
+  });
+
+  it('keeps one unused speed test offer for each computer', async () => {
+    const clock = manualClock();
+    const transfers = new TransferRegistry(clock);
+    const first = transfers.offerSpeedTest(deviceId);
+    const other = transfers.offerSpeedTest('desktop-b');
+    const second = transfers.offerSpeedTest(deviceId);
+    expect((await speedTest(transfers, clock, first, 1)).reply).toEqual({ ok: false, reason: 'unknownTransfer' });
+    expect((await speedTest(transfers, clock, second, 1)).reply).toEqual({ ok: true });
+    expect(other).not.toBe(second);
   });
 });

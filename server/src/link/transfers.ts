@@ -9,6 +9,8 @@ import { LineReader } from './lines';
 
 /** A transfer can be started, and resumed from an offset, for 10 minutes after it was offered. */
 export const TRANSFER_TTL_MS = 10 * 60 * 1000;
+/** A speed test sends for 2 seconds; one still sending after this long is cut off. */
+export const SPEED_TEST_DEADLINE_MS = 60 * 1000;
 const HEADER_LIMIT = 4 * 1024;
 const CHUNK = 256 * 1024;
 
@@ -84,9 +86,13 @@ export class TransferRegistry {
     for (const [id, test] of this.speedTests) if (test.deviceId === deviceId) this.speedTests.delete(id);
   }
 
-  /** An upload of test data for one speed test (tech plan §11.1); nothing of it is kept. */
+  /**
+   * An upload of test data for one speed test (tech plan §11.1); nothing of it is kept. A
+   * computer has one unused offer: a new one replaces it.
+   */
   offerSpeedTest(deviceId: string): string {
     this.sweep();
+    for (const [id, test] of this.speedTests) if (test.deviceId === deviceId) this.speedTests.delete(id);
     const transferId = randomUUID();
     this.speedTests.set(transferId, { deviceId, expiresAt: this.now() + TRANSFER_TTL_MS });
     return transferId;
@@ -197,7 +203,7 @@ export class TransferRegistry {
       onRequest();
       this.sweep();
       if (header.kind === 'upload') {
-        await this.receiveUpload(stream, reader.takeRest(), deviceId, header);
+        if (!await this.receiveUpload(stream, reader.takeRest(), deviceId, header, connection)) return;
         continue;
       }
       const download = this.downloads.get(header.transferId);
@@ -243,12 +249,11 @@ export class TransferRegistry {
     }
   }
 
-  private async receiveUpload(stream: LinkStream, rest: Uint8Array, deviceId: string, header: BulkHeader): Promise<void> {
+  /** False when the connection was closed. */
+  private async receiveUpload(stream: LinkStream, rest: Uint8Array, deviceId: string, header: BulkHeader,
+    connection: Pick<LinkConnection, 'close'>): Promise<boolean> {
     const test = this.speedTests.get(header.transferId);
-    if (test?.deviceId === deviceId) {
-      await this.receiveSpeedTest(stream, rest, header);
-      return;
-    }
+    if (test?.deviceId === deviceId) return this.receiveSpeedTest(stream, rest, header, connection);
     const upload = this.uploads.get(header.transferId);
     let reason: string | undefined;
     if (!upload || upload.deviceId !== deviceId) reason = 'unknownTransfer';
@@ -275,6 +280,7 @@ export class TransferRegistry {
     }
     await stream.write(Buffer.from(JSON.stringify(reason ? { ok: false, reason } : { ok: true }) + '\n'));
     await stream.finish();
+    return true;
   }
 
   /** Writes a file from `offset` to its end; false when the offer ended on the way. */
@@ -297,14 +303,32 @@ export class TransferRegistry {
     if ('handle' in download && download.readers === 0) void download.handle.close();
   }
 
-  /** Reads the test data to its end and answers; the computer times the whole exchange. */
-  private async receiveSpeedTest(stream: LinkStream, rest: Uint8Array, header: BulkHeader): Promise<void> {
+  /**
+   * Reads the test data to its end and answers; the computer times the whole exchange. Data past
+   * `MAX_SPEED_TEST_BYTES` or a test still sending after `SPEED_TEST_DEADLINE_MS` is not read
+   * on: the answer is a refusal and the connection is closed. False when it was closed.
+   */
+  private async receiveSpeedTest(stream: LinkStream, rest: Uint8Array, header: BulkHeader,
+    connection: Pick<LinkConnection, 'close'>): Promise<boolean> {
     this.speedTests.delete(header.transferId);
+    const started = this.now();
     let received = rest.length;
-    for (let chunk = await stream.read(CHUNK); chunk !== null; chunk = await stream.read(CHUNK)) received += chunk.length;
-    const reason = header.offset !== 0 ? 'offsetMismatch' : received > MAX_SPEED_TEST_BYTES ? 'sizeMismatch' : undefined;
+    let reason: string | undefined = header.offset !== 0 ? 'offsetMismatch' : received > MAX_SPEED_TEST_BYTES ? 'sizeMismatch' : undefined;
+    while (!reason) {
+      if (this.now() - started > SPEED_TEST_DEADLINE_MS) {
+        reason = 'expired';
+        break;
+      }
+      const chunk = await stream.read(CHUNK);
+      if (chunk === null) break;
+      received += chunk.length;
+      if (received > MAX_SPEED_TEST_BYTES) reason = 'sizeMismatch';
+    }
     await stream.write(Buffer.from(JSON.stringify(reason ? { ok: false, reason } : { ok: true }) + '\n'));
     await stream.finish();
+    if (!reason) return true;
+    connection.close(1, 'speed test refused');
+    return false;
   }
 
   private async stageUpload(stream: LinkStream, rest: Uint8Array, upload: Upload, id: string): Promise<string | undefined> {

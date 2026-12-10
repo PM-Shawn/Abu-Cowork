@@ -36,7 +36,7 @@ import { spawnWorker, WorkerRequestFailure, type WorkerProcess } from './workerP
 // `run.state`.
 
 export type RunSource = 'user' | 'goal' | 'schedule' | 'trigger' | 'handoff' | 'resume';
-type RunState = 'queued' | 'running' | 'waiting' | 'finished' | 'failed' | 'stopped' | 'stoppedForHandoff';
+export type RunState = 'queued' | 'running' | 'waiting' | 'finished' | 'failed' | 'stopped' | 'stoppedForHandoff';
 
 /** The settings a worker runs with: the full set the desktop synced, with its revision. */
 export interface WorkerSettings {
@@ -61,6 +61,8 @@ export interface RunServiceOptions {
   deviceTools: () => DeviceToolDefinition[];
   /** The egress of an environment, for the worker's `env.fetch`. */
   egress: (envId: string) => EgressProxy;
+  /** Runs inside the transaction that records a run's end (results to write back, §11.2). */
+  onRunEnded?: (conversationId: string, state: RunState) => void;
 }
 
 export interface EnqueueRequest {
@@ -549,6 +551,7 @@ export class RunService {
       this.runStates.clearRevision(runId);
       cancelPending(this.store, runId);
       this.setConversationStatus(run.conversation_id, state);
+      this.options.onRunEnded?.(run.conversation_id, state);
     });
     return run;
   }

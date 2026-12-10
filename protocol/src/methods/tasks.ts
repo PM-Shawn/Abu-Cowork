@@ -13,6 +13,11 @@ const conversationItem = z.strictObject({
   deviceId: id.optional(),
   status: runState,
   updatedAt: timestamp,
+  // A cloud task: the folder it works in, the computer and folder it came from, and whether
+  // that computer still has results to write back (tech plan §11.2).
+  workspaceKind: z.enum(['upload', 'cloudFolder', 'empty']).optional(),
+  origin: taskOrigin.optional(),
+  writeBackPending: z.boolean().optional(),
 });
 
 const toolCall = z.object({

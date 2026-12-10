@@ -10,6 +10,7 @@ import { createEventLog, type EventLog, type EventRecord } from '../../link/even
 import { openStore, type Store } from '../../store/store';
 import { startFakeModel, type FakeModel, type ModelAnswer, type ModelCall } from '../../worker/testing/fakeModelServer';
 import { RunService } from '../runs';
+import { markWriteBackPending } from '../workspaces';
 import { LocalEnvDriver } from './localEnvDriver';
 
 // One server for daemon tests: a SQLite store and data directory, the real RunService
@@ -34,6 +35,8 @@ export interface RunFixtureOptions {
   environmentMemory?: number;
   /** A real task environment driver in place of the local one (the Linux acceptance). */
   driver?: { envDriver: EnvDriver; imageVersion: string };
+  /** The local environment's `/workspace` is the task's folder in the data directory. */
+  mountWorkspaces?: boolean;
 }
 
 /** The driver, with `onExec` run after each command starts. */
@@ -95,7 +98,8 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
   const events = createEventLog(store);
   const published: EventRecord[] = [];
   events.listen((event) => published.push(event));
-  const env = new LocalEnvDriver(path.join(root, 'env'), options.environmentMemory ?? 0, poke);
+  const env = new LocalEnvDriver(path.join(root, 'env'), options.environmentMemory ?? 0, poke,
+    options.mountWorkspaces ? dataDir : undefined);
 
   const settings = JSON.parse(JSON.stringify(useSettingsStore.getState())) as Record<string, unknown>;
   settings.language = 'en-US';
@@ -117,6 +121,7 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
     workerPath: options.workerPath, resourceDir,
     settings: () => ({ revision: 1, settings }),
     deviceTools: () => [],
+    onRunEnded: (conversationId) => markWriteBackPending(store, conversationId),
     egress: (envId) => new EgressProxy(envId, {
       subnets: [],
       resolve: async () => [PAGE_HOST_ADDRESS],

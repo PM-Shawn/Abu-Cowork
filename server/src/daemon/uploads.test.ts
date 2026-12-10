@@ -1,0 +1,190 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, lstatSync, readFileSync, readlinkSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { methods, RpcErrorCode } from '@abu/protocol';
+import { TransferRegistry } from '../link/transfers';
+import { testStore } from '../testing/fixtures';
+import { bulkUpload as send, memoryBulk, openFileSession, type FileSession, type MemoryBulk } from './testing/fileServer';
+import { MethodRouter } from '../link/session';
+import { CHUNK_BYTES, createUploads, registerUploadMethods, RESERVED_BYTES } from './uploads';
+
+const GIB = 1024 ** 3;
+const sha = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
+const MTIME = 1_796_860_800_000;
+
+/** Bytes that differ in every chunk, so each 4 MiB chunk has its own digest. */
+function content(size: number, seed: number): Buffer {
+  const bytes = Buffer.alloc(size);
+  for (let index = 0; index < size; index += 4096) bytes.writeUInt32LE((index / 4096 + seed * 7919) >>> 0, index);
+  return bytes;
+}
+
+function chunksOf(bytes: Buffer): Buffer[] {
+  const chunks: Buffer[] = [];
+  for (let offset = 0; offset < bytes.length; offset += CHUNK_BYTES) chunks.push(bytes.subarray(offset, offset + CHUNK_BYTES));
+  return chunks;
+}
+
+function fileEntry(path: string, bytes: Buffer, executable = false) {
+  return { kind: 'file' as const, path, size: bytes.length, sha256: sha(bytes), mtime: MTIME, executable, chunks: chunksOf(bytes).map((chunk) => sha(chunk)) };
+}
+
+function linkEntry(path: string, linkTarget: string) {
+  return { kind: 'symlink' as const, path, size: Buffer.byteLength(linkTarget), sha256: sha(linkTarget), mtime: MTIME, executable: false, chunks: [], linkTarget };
+}
+
+describe('uploads', () => {
+  let fixture: ReturnType<typeof testStore>;
+  let session: FileSession;
+  let bulk: MemoryBulk;
+  let available: number;
+
+  beforeEach(async () => {
+    fixture = testStore();
+    available = 64 * GIB;
+    const transfers = new TransferRegistry(fixture.clock, () => available);
+    const router = new MethodRouter();
+    registerUploadMethods(router, createUploads(fixture.store, transfers, () => available));
+    session = await openFileSession(fixture.store, { router });
+    bulk = memoryBulk(transfers, session.device.deviceId);
+  });
+
+  afterEach(async () => {
+    await bulk.close();
+    await session.close();
+    fixture.dispose();
+  });
+
+  const begin = (files: unknown[], clientRequestId = randomUUID()) =>
+    session.client.call('uploads.begin', { files, clientRequestId } as never);
+  const put = (uploadId: string, chunkSha256: string, clientRequestId = randomUUID()) =>
+    session.client.call('uploads.put', { uploadId, chunkSha256, clientRequestId });
+  const commit = (uploadId: string, clientRequestId = randomUUID()) => session.client.call('uploads.commit', { uploadId, clientRequestId });
+  const workspace = (id: string) => join(fixture.store.dataDir, 'workspaces', id);
+
+  async function uploadAll(uploadId: string, files: Array<{ bytes: Buffer }>, missing: string[]) {
+    const byDigest = new Map<string, Buffer>();
+    for (const { bytes } of files) for (const chunk of chunksOf(bytes)) byDigest.set(sha(chunk), chunk);
+    for (const digest of missing) expect(await send(bulk, await put(uploadId, digest), byDigest.get(digest)!)).toEqual({ ok: true });
+  }
+
+  it.each([
+    ['a parent directory', '../a'],
+    ['an absolute path', '/etc/passwd'],
+    ['a Windows drive', 'C:/Windows/win.ini'],
+  ])('refuses a manifest entry with %s at the request check', (_name, path) => {
+    const request = { files: [fileEntry(path, Buffer.from('x'))], clientRequestId: randomUUID() };
+    expect(methods['uploads.begin'].params.safeParse(request).success).toBe(false);
+  });
+
+  it('refuses a link that points out of the folder at the request check', () => {
+    const request = { files: [linkEntry('docs/current', '../../outside')], clientRequestId: randomUUID() };
+    expect(methods['uploads.begin'].params.safeParse(request).success).toBe(false);
+    expect(methods['uploads.begin'].params.safeParse({ ...request, files: [linkEntry('docs/current', '../notes.txt')] }).success).toBe(true);
+  });
+
+  it('treats the NFD and NFC spellings of a name as one file and stores the NFC name', async () => {
+    const nfc = 'caf\u00e9.txt';
+    const nfd = 'cafe\u0301.txt';
+    const bytes = Buffer.from('menu');
+    await expect(begin([fileEntry(nfc, bytes), fileEntry(nfd, bytes)])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    const started = await begin([fileEntry(nfd, bytes)]);
+    await uploadAll(started.uploadId, [{ bytes }], started.missing);
+    const { workspaceId } = await commit(started.uploadId);
+    expect(readdirSync(workspace(workspaceId))).toEqual([nfc]);
+    expect(fixture.store.db.prepare('SELECT path FROM file_manifests WHERE workspace_id = ?').all(workspaceId)).toEqual([{ path: nfc }]);
+  });
+
+  it('refuses a file inside a link or a file of the same manifest', async () => {
+    const bytes = Buffer.from('x');
+    await expect(begin([linkEntry('docs', 'other'), fileEntry('docs/a.txt', bytes)])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    await expect(begin([fileEntry('notes', bytes), fileEntry('notes/a.txt', bytes)])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+  });
+
+  it('asks only for missing chunks, saves a chunk once its digest matches and resumes an interrupted one', async () => {
+    const large = content(9 * 1024 * 1024, 1);
+    const zeros = Buffer.alloc(8 * 1024 * 1024);
+    const chunks = chunksOf(large);
+    const requestId = randomUUID();
+    const started = await begin([fileEntry('video.bin', large), fileEntry('zeros.bin', zeros)], requestId);
+    // The two zero chunks are one chunk.
+    expect(started.missing).toEqual([...chunks.map((chunk) => sha(chunk)), sha(zeros.subarray(0, CHUNK_BYTES))]);
+
+    const first = await put(started.uploadId, sha(chunks[0]));
+    expect(first).toMatchObject({ kind: 'upload', offset: 0 });
+    expect(await send(bulk, first, Buffer.alloc(CHUNK_BYTES))).toEqual({ ok: false, reason: 'digestMismatch' });
+    expect((await begin([fileEntry('video.bin', large), fileEntry('zeros.bin', zeros)], requestId)).missing).toContain(sha(chunks[0]));
+    expect(await send(bulk, await put(started.uploadId, sha(chunks[0])), chunks[0])).toEqual({ ok: true });
+
+    // The connection breaks after half of the second chunk; the same request resumes it.
+    const secondRequest = randomUUID();
+    const second = await put(started.uploadId, sha(chunks[1]), secondRequest);
+    expect(await send(bulk, second, chunks[1].subarray(0, CHUNK_BYTES / 2))).toEqual({ ok: false, reason: 'sizeMismatch' });
+    const resumed = await put(started.uploadId, sha(chunks[1]), secondRequest);
+    expect(resumed).toEqual({ ...second, offset: CHUNK_BYTES / 2 });
+    expect(await send(bulk, resumed, chunks[1].subarray(CHUNK_BYTES / 2))).toEqual({ ok: true });
+
+    const again = await begin([fileEntry('video.bin', large), fileEntry('zeros.bin', zeros)], requestId);
+    expect(again).toEqual({ ...started, missing: [sha(chunks[2]), sha(zeros.subarray(0, CHUNK_BYTES))] });
+    await expect(put(started.uploadId, sha(chunks[0]))).rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
+    await expect(put(started.uploadId, sha('not in the manifest'))).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    await expect(commit(started.uploadId)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+
+    await uploadAll(started.uploadId, [{ bytes: large }, { bytes: zeros }], again.missing);
+    const { workspaceId } = await commit(started.uploadId);
+    expect(readFileSync(join(workspace(workspaceId), 'video.bin')).equals(large)).toBe(true);
+    expect(readFileSync(join(workspace(workspaceId), 'zeros.bin')).equals(zeros)).toBe(true);
+    expect(existsSync(join(fixture.store.dataDir, 'uploads', started.uploadId))).toBe(false);
+    expect((await begin([fileEntry('video.bin', large), fileEntry('zeros.bin', zeros)], requestId)).missing).toEqual([]);
+  });
+
+  it('checks the digest of each whole file at commit', async () => {
+    const bytes = Buffer.from('report');
+    const wrong = { ...fileEntry('report.md', bytes), sha256: sha('other') };
+    const started = await begin([wrong]);
+    await uploadAll(started.uploadId, [{ bytes }], started.missing);
+    await expect(commit(started.uploadId)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams, message: expect.stringContaining('report.md') });
+    expect(existsSync(workspace(started.uploadId))).toBe(false);
+  });
+
+  it('creates executable files, links inside the folder and the base manifest', async () => {
+    const script = Buffer.from('#!/bin/sh\necho ran\n');
+    const notes = Buffer.from('notes');
+    const files = [fileEntry('bin/run.sh', script, true), fileEntry('notes.txt', notes), linkEntry('docs/current.txt', '../notes.txt')];
+    const started = await begin(files);
+    await uploadAll(started.uploadId, [{ bytes: script }, { bytes: notes }], started.missing);
+    const { workspaceId } = await commit(started.uploadId);
+    const root = workspace(workspaceId);
+    expect(lstatSync(join(root, 'bin/run.sh')).mode & 0o777).toBe(0o770);
+    expect(lstatSync(join(root, 'notes.txt')).mode & 0o777).toBe(0o660);
+    expect(lstatSync(join(root, 'notes.txt')).mtimeMs).toBe(MTIME);
+    expect(readlinkSync(join(root, 'docs/current.txt'))).toBe('../notes.txt');
+    expect(fixture.store.db.prepare('SELECT path, kind, size, sha256, mtime, executable, link_target FROM file_manifests WHERE workspace_id = ? ORDER BY path').all(workspaceId)).toEqual([
+      { path: 'bin/run.sh', kind: 'file', size: script.length, sha256: sha(script), mtime: MTIME, executable: 1, link_target: null },
+      { path: 'docs/current.txt', kind: 'symlink', size: 12, sha256: sha('../notes.txt'), mtime: MTIME, executable: 0, link_target: '../notes.txt' },
+      { path: 'notes.txt', kind: 'file', size: notes.length, sha256: sha(notes), mtime: MTIME, executable: 0, link_target: null },
+    ]);
+    // A repeated commit answers with the same folder.
+    expect(await commit(started.uploadId)).toEqual({ workspaceId });
+  });
+
+  it('reports the free space as the available space less 5 GiB', async () => {
+    available = RESERVED_BYTES + GIB;
+    expect((await begin([fileEntry('a.txt', Buffer.from('a'))])).freeBytes).toBe(GIB);
+    available = 4 * GIB;
+    const started = await begin([fileEntry('b.txt', Buffer.from('b'))]);
+    expect(started).toMatchObject({ freeBytes: 0, capacityKind: 'disk' });
+    await expect(put(started.uploadId, started.missing[0])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+  });
+
+  it('keeps an upload to the computer that began it', async () => {
+    const bytes = Buffer.from('mine');
+    const started = await begin([fileEntry('a.txt', bytes)]);
+    const other = await openFileSession(fixture.store, { router: session.router, name: 'other' });
+    try {
+      await expect(other.client.call('uploads.put', { uploadId: started.uploadId, chunkSha256: started.missing[0], clientRequestId: randomUUID() }))
+        .rejects.toMatchObject({ code: RpcErrorCode.notFound });
+    } finally { await other.close(); }
+  });
+});

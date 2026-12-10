@@ -1,0 +1,122 @@
+import { randomUUID } from 'node:crypto';
+import { lstatSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { methods, RpcErrorCode } from '@abu/protocol';
+import type { z } from 'zod';
+import type { MethodRouter } from '../link/session';
+import { RpcFailure } from '../link/rpcFailure';
+import type { Store } from '../store/store';
+import { environmentId, type Workspace } from '../env/driver';
+import { queuePositions } from './queue';
+import type { RunService } from './runs';
+
+type WorkspaceKind = Workspace['kind'];
+type CreateParams = z.output<(typeof methods)['tasks.create']['params']>;
+type ConversationItem = z.input<(typeof methods)['conversations.list']['result']>['items'][number];
+
+/** The folder a task works in: what the task environment mounts at `/workspace`. */
+export function workspaceDirectory(dataDir: string, kind: WorkspaceKind, id: string): string {
+  return join(dataDir, kind === 'cloudFolder' ? 'cloud-folders' : 'workspaces', environmentId(id));
+}
+
+/**
+ * The absolute path of `path` inside `root`, where every folder on the way is a real folder:
+ * a link the task made can't lead a read or a write out of the task's folder.
+ */
+export function pathInside(root: string, path: string): string {
+  const parts = path.split('/');
+  let current = root;
+  for (const part of parts.slice(0, -1)) {
+    current = join(current, part);
+    const stat = lstatSync(current, { throwIfNoEntry: false });
+    if (!stat) throw new RpcFailure(RpcErrorCode.notFound, 'File not found');
+    if (!stat.isDirectory()) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not inside a folder`);
+  }
+  return join(current, parts[parts.length - 1]);
+}
+
+/**
+ * A run of a task whose folder came from a computer ended: that computer has results to write
+ * back (tech plan §11.2). Runs in the transaction that records the end.
+ */
+export function markWriteBackPending(store: Store, conversationId: string): void {
+  store.db.prepare(`UPDATE conversations SET write_back_pending = 1
+    WHERE id = ? AND workspace_kind = 'upload' AND origin_device_id IS NOT NULL`).run(conversationId);
+}
+
+function titleOf(message: string): string {
+  const line = message.trim().split('\n')[0].trim();
+  return [...line].slice(0, 60).join('');
+}
+
+export function createTasks(store: Store, runs: () => RunService) {
+  function workspaceFor(deviceId: string, conversationId: string, workspace: CreateParams['workspace']): { kind: WorkspaceKind; id: string } {
+    if (workspace.kind === 'upload') {
+      const upload = store.db.prepare('SELECT device_id, state, target_id FROM uploads WHERE id = ?').get(workspace.uploadId) as
+        { device_id: string; state: string; target_id: string | null } | undefined;
+      if (!upload || upload.device_id !== deviceId) throw new RpcFailure(RpcErrorCode.notFound, 'Upload not found');
+      if (upload.state !== 'committed') throw new RpcFailure(RpcErrorCode.invalidParams, 'The upload is not committed');
+      if (upload.target_id !== null) throw new RpcFailure(RpcErrorCode.invalidParams, 'The upload already belongs to a task');
+      store.db.prepare('UPDATE uploads SET target_id = ? WHERE id = ?').run(conversationId, workspace.uploadId);
+      return { kind: 'upload', id: workspace.uploadId };
+    }
+    if (workspace.kind === 'cloudFolder') {
+      const folder = store.db.prepare('SELECT id FROM cloud_folders WHERE id = ? AND deleted_at IS NULL').get(workspace.cloudFolderId);
+      if (!folder) throw new RpcFailure(RpcErrorCode.notFound, 'Cloud folder not found');
+      return { kind: 'cloudFolder', id: workspace.cloudFolderId };
+    }
+    mkdirSync(workspaceDirectory(store.dataDir, 'empty', conversationId), { recursive: true, mode: 0o770 });
+    return { kind: 'empty', id: conversationId };
+  }
+
+  return {
+    create(deviceId: string, params: CreateParams) {
+      if (params.origin.deviceId !== deviceId) throw new RpcFailure(RpcErrorCode.invalidParams, 'A task starts from the computer that sends it');
+      const conversationId = randomUUID();
+      const workspace = workspaceFor(deviceId, conversationId, params.workspace);
+      const now = store.now();
+      store.db.prepare(`INSERT INTO conversations (id, title, location, origin_device_id, origin_path, workspace_kind, workspace_id,
+        permission_mode, model, status, created_at, updated_at) VALUES (?, ?, 'cloud', ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`)
+        .run(conversationId, titleOf(params.message), deviceId, params.origin.path ?? null, workspace.kind, workspace.id,
+          params.permissionMode, JSON.stringify(params.model), now, now);
+      const runId = runs().enqueue({ conversationId, source: 'user', message: params.message, hidden: false, createdByDeviceId: deviceId });
+      const queuePosition = queuePositions(store).find((entry) => entry.runId === runId)?.position ?? 0;
+      return { conversationId, queuePosition };
+    },
+
+    send(deviceId: string, conversationId: string, message: string) {
+      const conversation = store.db.prepare("SELECT id FROM conversations WHERE id = ? AND location = 'cloud' AND deleted_at IS NULL").get(conversationId);
+      if (!conversation) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
+      runs().enqueue({ conversationId, source: 'user', message, hidden: false, createdByDeviceId: deviceId });
+      return { ok: true as const };
+    },
+
+    list(): ConversationItem[] {
+      const rows = store.db.prepare(`SELECT id, title, location, device_id, status, updated_at, workspace_kind, origin_device_id,
+        origin_path, write_back_pending FROM conversations WHERE deleted_at IS NULL ORDER BY updated_at DESC, id`).all() as Array<{
+        id: string; title: string; location: 'cloud' | 'device'; device_id: string | null; status: string; updated_at: number;
+        workspace_kind: WorkspaceKind | null; origin_device_id: string | null; origin_path: string | null; write_back_pending: number;
+      }>;
+      return rows.map((row) => ({
+        id: row.id,
+        title: row.title,
+        location: row.location,
+        ...(row.device_id ? { deviceId: row.device_id } : {}),
+        status: (row.status === 'stoppedForHandoff' ? 'stopped' : row.status) as ConversationItem['status'],
+        updatedAt: row.updated_at,
+        ...(row.workspace_kind ? { workspaceKind: row.workspace_kind } : {}),
+        ...(row.origin_device_id
+          ? { origin: { deviceId: row.origin_device_id, ...(row.origin_path ? { path: row.origin_path } : {}) } } : {}),
+        ...(row.location === 'cloud' ? { writeBackPending: row.write_back_pending === 1 } : {}),
+      }));
+    },
+  };
+}
+
+export type Tasks = ReturnType<typeof createTasks>;
+
+export function registerTaskMethods(router: MethodRouter, tasks: Tasks): void {
+  router.register('tasks.create', (params, context) => tasks.create(context.device.deviceId, params));
+  router.register('tasks.send', (params, context) => tasks.send(context.device.deviceId, params.conversationId, params.message));
+  router.register('conversations.list', () => ({ items: tasks.list() }));
+}

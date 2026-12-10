@@ -21,6 +21,10 @@ import { AdminError, prepareAdminDirectory, startAdminSocket, type AdminHandler,
 import { registerRunMethods, RunService, type WorkerSettings } from './runs';
 import { registerMigrationMethods } from './migration';
 import { libraryStagingDirectory } from './library';
+import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
+import { createResults, registerResultMethods } from './results';
+import { createUploads, registerUploadMethods } from './uploads';
+import { createTasks, markWriteBackPending, registerTaskMethods } from './workspaces';
 
 export const DEFAULT_DATA_DIR = '/var/lib/abu';
 // `/run/abu` belongs to abu-envctl (root, mode 1770), so the daemon keeps its own directory.
@@ -73,6 +77,9 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   mkdirSync(options.dataDir, { recursive: true, mode: 0o750 });
   const store = openStore(join(options.dataDir, 'abu.db'));
   rmSync(libraryStagingDirectory(store), { recursive: true, force: true });
+  // Offers live in memory: staged downloads and unfinished folder files of a previous run are
+  // no longer anyone's. Upload chunks stay; their uploads resume.
+  rmSync(join(options.dataDir, 'staging'), { recursive: true, force: true });
   const identity = createServerIdentity(store);
   let gate = gateFor(store, identity);
   const pairing = new PairingService({
@@ -85,7 +92,13 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   let runs: RunService | undefined;
   const startLink = async () => {
     const started = await startLinkServices({ store, identity, versions: options.versions, bindPort: options.port, gate: () => gate });
-    if (options.runs) registerRunMethods(started.router, () => runs!);
+    registerUploadMethods(started.router, createUploads(store, started.transfers));
+    registerResultMethods(started.router, createResults(store, started.transfers));
+    registerCloudFolderMethods(started.router, createCloudFolders(store, started.transfers));
+    if (options.runs) {
+      registerRunMethods(started.router, () => runs!);
+      registerTaskMethods(started.router, createTasks(store, () => runs!));
+    }
     return started;
   };
   let link = await startLink();
@@ -95,6 +108,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       cpus: availableParallelism(), totalMemoryBytes: totalmem(),
       workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir, settings: options.runs.settings,
       deviceTools: options.runs.deviceTools, egress: (envId) => new EgressProxy(envId),
+      onRunEnded: (conversationId) => markWriteBackPending(store, conversationId),
     });
   }
   let scanLibrary = registerMigrationMethods(store, link);

@@ -1,0 +1,227 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, rmSync, statfsSync, writeFileSync } from 'node:fs';
+import { chmod, mkdir, open, readFile, rm, symlink, utimes } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { methods, RpcErrorCode } from '@abu/protocol';
+import type { z } from 'zod';
+import type { MethodRouter } from '../link/session';
+import { RpcFailure } from '../link/rpcFailure';
+import type { TransferRegistry } from '../link/transfers';
+import type { Store } from '../store/store';
+import { workspaceDirectory } from './workspaces';
+
+/** Files are sent in chunks of 4 MiB, each named by its sha256 (tech plan §11.1). */
+export const CHUNK_BYTES = 4 * 1024 * 1024;
+/** Space the system keeps for itself; a folder must fit in what is left. */
+export const RESERVED_BYTES = 5 * 1024 ** 3;
+const MAX_NAME_BYTES = 255;
+const MAX_PATH_BYTES = 4096;
+
+export type ManifestFile = z.output<(typeof methods)['uploads.begin']['params']>['files'][number];
+type BeginParams = z.output<(typeof methods)['uploads.begin']['params']>;
+type BeginResult = z.input<(typeof methods)['uploads.begin']['result']>;
+type PutParams = z.output<(typeof methods)['uploads.put']['params']>;
+type Transfer = z.input<(typeof methods)['uploads.put']['result']>;
+
+interface UploadRow {
+  id: string;
+  device_id: string;
+  state: 'open' | 'committed' | 'aborted';
+  total_bytes: number;
+}
+
+export type AvailableBytes = (directory: string) => number;
+
+export function statfsAvailable(directory: string): number {
+  const stats = statfsSync(directory);
+  return stats.bavail * stats.bsize;
+}
+
+export function invalid(message: string): never {
+  throw new RpcFailure(RpcErrorCode.invalidParams, message);
+}
+
+/** NFC names, no two entries with one name, and nothing below a file or a link. */
+function normalizeManifest(files: ManifestFile[]): ManifestFile[] {
+  const normalized = files.map((file) => ({
+    ...file,
+    path: file.path.normalize('NFC'),
+    sha256: file.sha256.toLowerCase(),
+    chunks: file.chunks.map((chunk) => chunk.toLowerCase()),
+    ...(file.kind === 'symlink' ? { linkTarget: file.linkTarget.normalize('NFC') } : {}),
+  })) as ManifestFile[];
+  const names = new Set<string>();
+  for (const file of normalized) {
+    if (names.has(file.path)) invalid(`Two files are named ${file.path}`);
+    names.add(file.path);
+    if (Buffer.byteLength(file.path) > MAX_PATH_BYTES || file.path.split('/').some((part) => Buffer.byteLength(part) > MAX_NAME_BYTES)) {
+      invalid(`The name ${file.path} is too long`);
+    }
+  }
+  for (const file of normalized) {
+    const parts = file.path.split('/');
+    for (let depth = 1; depth < parts.length; depth++) {
+      if (names.has(parts.slice(0, depth).join('/'))) invalid(`${file.path} is inside another file or link`);
+    }
+  }
+  return normalized;
+}
+
+function chunkSizes(files: ManifestFile[]): Map<string, number> {
+  const sizes = new Map<string, number>();
+  for (const file of files) {
+    file.chunks.forEach((digest, index) => sizes.set(digest, Math.min(CHUNK_BYTES, file.size - index * CHUNK_BYTES)));
+  }
+  return sizes;
+}
+
+export function createUploads(store: Store, transfers: TransferRegistry, available: AvailableBytes = statfsAvailable) {
+  const root = join(store.dataDir, 'uploads');
+  const directory = (uploadId: string) => join(root, uploadId);
+  const manifests = new Map<string, ManifestFile[]>();
+
+  function freeBytes(): number {
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    return Math.max(0, available(root) - RESERVED_BYTES);
+  }
+
+  function manifest(uploadId: string): ManifestFile[] {
+    let files = manifests.get(uploadId);
+    if (!files) {
+      files = JSON.parse(readFileSync(join(directory(uploadId), 'manifest.json'), 'utf8')) as ManifestFile[];
+      manifests.set(uploadId, files);
+    }
+    return files;
+  }
+
+  function received(uploadId: string): Set<string> {
+    const rows = store.db.prepare('SELECT sha256 FROM upload_chunks WHERE upload_id = ?').all(uploadId) as Array<{ sha256: string }>;
+    return new Set(rows.map((row) => row.sha256));
+  }
+
+  function missing(uploadId: string): string[] {
+    const saved = received(uploadId);
+    return [...chunkSizes(manifest(uploadId)).keys()].filter((digest) => !saved.has(digest));
+  }
+
+  function upload(deviceId: string, uploadId: string): UploadRow {
+    const row = store.db.prepare('SELECT id, device_id, state, total_bytes FROM uploads WHERE id = ?').get(uploadId) as UploadRow | undefined;
+    if (!row || row.device_id !== deviceId) throw new RpcFailure(RpcErrorCode.notFound, 'Upload not found');
+    return row;
+  }
+
+  /** Moves a confirmed chunk out of staging and records it. */
+  function keepChunk(uploadId: string, digest: string, size: number, stagedPath: string): void {
+    const chunks = join(directory(uploadId), 'chunks');
+    mkdirSync(chunks, { recursive: true, mode: 0o700 });
+    renameSync(stagedPath, join(chunks, digest));
+    store.db.prepare('INSERT OR IGNORE INTO upload_chunks (upload_id, sha256, size, received_at) VALUES (?, ?, ?, ?)')
+      .run(uploadId, digest, size, store.now());
+  }
+
+  return {
+    begin(deviceId: string, params: BeginParams): BeginResult {
+      const existing = store.db.prepare('SELECT id, device_id, state, total_bytes FROM uploads WHERE client_request_id = ?')
+        .get(params.clientRequestId) as UploadRow | undefined;
+      if (existing) {
+        if (existing.device_id !== deviceId) throw new RpcFailure(RpcErrorCode.requestConflict, 'This clientRequestId belongs to another upload');
+        return { uploadId: existing.id, missing: existing.state === 'open' ? missing(existing.id) : [], freeBytes: freeBytes(), capacityKind: 'disk' };
+      }
+      const files = normalizeManifest(params.files);
+      const uploadId = randomUUID();
+      mkdirSync(directory(uploadId), { recursive: true, mode: 0o700 });
+      writeFileSync(join(directory(uploadId), 'manifest.json'), JSON.stringify(files), { mode: 0o600 });
+      manifests.set(uploadId, files);
+      const total = files.reduce((sum, file) => sum + (file.kind === 'file' ? file.size : 0), 0);
+      store.db.prepare(`INSERT INTO uploads (id, client_request_id, device_id, purpose, target_id, state, total_bytes, created_at)
+        VALUES (?, ?, ?, 'task', NULL, 'open', ?, ?)`).run(uploadId, params.clientRequestId, deviceId, total, store.now());
+      return { uploadId, missing: missing(uploadId), freeBytes: freeBytes(), capacityKind: 'disk' };
+    },
+
+    put(deviceId: string, params: PutParams): Transfer {
+      const row = upload(deviceId, params.uploadId);
+      if (row.state !== 'open') invalid('The upload is no longer open');
+      const digest = params.chunkSha256.toLowerCase();
+      const size = chunkSizes(manifest(row.id)).get(digest);
+      if (size === undefined) invalid('The chunk is not part of the upload');
+      if (received(row.id).has(digest)) throw new RpcFailure(RpcErrorCode.alreadyHandled, 'The chunk is already saved');
+      if (size > freeBytes()) invalid('Not enough space on the server');
+      const transferId = transfers.offerUpload(deviceId, join(directory(row.id), 'staging'), { path: digest, sha256: digest, size },
+        params.clientRequestId, (stagedPath) => keepChunk(row.id, digest, size, stagedPath));
+      return { transferId, kind: 'upload', offset: transfers.uploadOffset(transferId) };
+    },
+
+    /**
+     * Assembles the folder from its chunks outside the request transaction, checking each whole
+     * file. Nothing changes for the task until `commit` moves the folder into place.
+     */
+    async assemble(deviceId: string, uploadId: string): Promise<{ committed: boolean }> {
+      const row = upload(deviceId, uploadId);
+      if (row.state === 'committed') return { committed: true };
+      if (row.state !== 'open') invalid('The upload is no longer open');
+      const absent = missing(uploadId);
+      if (absent.length > 0) invalid(`${absent.length} chunks have not arrived`);
+      if (row.total_bytes > freeBytes()) invalid('Not enough space on the server');
+      const assembled = join(directory(uploadId), 'assembled');
+      const chunks = join(directory(uploadId), 'chunks');
+      await rm(assembled, { recursive: true, force: true });
+      await mkdir(assembled, { mode: 0o770 });
+      for (const file of manifest(uploadId)) {
+        const target = join(assembled, file.path);
+        await mkdir(dirname(target), { recursive: true, mode: 0o770 });
+        if (file.kind === 'symlink') {
+          await symlink(file.linkTarget, target);
+          continue;
+        }
+        const hash = createHash('sha256');
+        const handle = await open(target, 'wx', 0o600);
+        try {
+          for (const digest of file.chunks) {
+            const bytes = await readFile(join(chunks, digest));
+            hash.update(bytes);
+            await handle.writeFile(bytes);
+          }
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+        if (hash.digest('hex') !== file.sha256) invalid(`The content of ${file.path} does not match its digest`);
+        await chmod(target, file.executable ? 0o770 : 0o660);
+        await utimes(target, file.mtime / 1000, file.mtime / 1000);
+      }
+      return { committed: false };
+    },
+
+    commit(uploadId: string, assembled: { committed: boolean }) {
+      if (!assembled.committed) {
+        const target = workspaceDirectory(store.dataDir, 'upload', uploadId);
+        // A daemon stopped between the move and the record leaves a folder no task uses.
+        rmSync(target, { recursive: true, force: true });
+        mkdirSync(dirname(target), { recursive: true, mode: 0o750 });
+        renameSync(join(directory(uploadId), 'assembled'), target);
+        const insert = store.db.prepare(`INSERT INTO file_manifests (workspace_id, path, kind, size, sha256, mtime, executable, link_target)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+        store.db.prepare('DELETE FROM file_manifests WHERE workspace_id = ?').run(uploadId);
+        for (const file of manifest(uploadId)) {
+          insert.run(uploadId, file.path, file.kind, file.size, file.sha256, file.mtime, file.executable ? 1 : 0,
+            file.kind === 'symlink' ? file.linkTarget : null);
+        }
+        store.db.prepare("UPDATE uploads SET state = 'committed', committed_at = ? WHERE id = ?").run(store.now(), uploadId);
+        store.db.prepare('DELETE FROM upload_chunks WHERE upload_id = ?').run(uploadId);
+        rmSync(directory(uploadId), { recursive: true, force: true });
+        manifests.delete(uploadId);
+      }
+      return { workspaceId: uploadId };
+    },
+  };
+}
+
+export type Uploads = ReturnType<typeof createUploads>;
+
+export function registerUploadMethods(router: MethodRouter, uploads: Uploads): void {
+  router.register('uploads.begin', (params, context) => uploads.begin(context.device.deviceId, params));
+  router.register('uploads.put', (params, context) => uploads.put(context.device.deviceId, params));
+  router.registerPrepared('uploads.commit',
+    (params, context) => uploads.assemble(context.device.deviceId, params.uploadId),
+    (params, _context, assembled) => uploads.commit(params.uploadId, assembled));
+}

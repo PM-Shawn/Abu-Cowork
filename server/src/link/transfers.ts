@@ -34,6 +34,8 @@ interface Upload {
   confirmed: boolean;
   active: boolean;
   expiresAt: number;
+  /** Takes the staged file once its digest matched, before the sender is told. */
+  onConfirmed?: (stagedPath: string) => void;
 }
 
 /**
@@ -93,7 +95,8 @@ export class TransferRegistry {
     this.downloads.delete(transferId);
   }
 
-  offerUpload(deviceId: string, directory: string, file: UploadFile, requestId?: string): string {
+  offerUpload(deviceId: string, directory: string, file: UploadFile, requestId?: string,
+    onConfirmed?: (stagedPath: string) => void): string {
     this.sweep();
     if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > MAX_LIBRARY_FILE_BYTES) {
       throw new Error('Library file exceeds the size limit');
@@ -120,7 +123,7 @@ export class TransferRegistry {
     this.uploads.set(transferId, {
       deviceId, requestId, file: { ...file, sha256: file.sha256.toLowerCase() },
       stagedPath: join(directory, transferId), received: 0, confirmed: false, active: false,
-      expiresAt: this.now() + TRANSFER_TTL_MS,
+      expiresAt: this.now() + TRANSFER_TTL_MS, onConfirmed,
     });
     return transferId;
   }
@@ -268,6 +271,7 @@ export class TransferRegistry {
       const hash = createHash('sha256');
       for await (const chunk of createReadStream(upload.stagedPath)) hash.update(chunk);
       if (hash.digest('hex') !== upload.file.sha256) return 'digestMismatch';
+      upload.onConfirmed?.(upload.stagedPath);
       upload.confirmed = true;
       retain = true;
     } finally {

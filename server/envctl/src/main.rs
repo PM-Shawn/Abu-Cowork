@@ -1,0 +1,103 @@
+mod relay;
+mod runtime;
+
+use abu_envctl::Request;
+#[cfg(target_os = "linux")]
+use abu_envctl::group_allowed;
+use serde_json::{Value, json};
+use std::{fs, io::{self, Read, Write}, os::unix::{fs::{FileTypeExt, MetadataExt, PermissionsExt}, net::{UnixListener, UnixStream}}, path::Path, sync::{Arc, Mutex}, thread, time::Duration};
+
+// A connection carries one u32be-length-prefixed JSON request and reply.
+// Following a successful exec reply it carries bidirectional envd frames.
+fn reply(peer: &mut UnixStream, value: Value) -> io::Result<()> {
+    let bytes = serde_json::to_vec(&value)?;
+    peer.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    peer.write_all(&bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn authorize(peer: &UnixStream, group: u32) -> io::Result<()> {
+    use std::{mem, os::fd::AsRawFd};
+    let mut cred = mem::MaybeUninit::<libc::ucred>::uninit();
+    let mut size = mem::size_of::<libc::ucred>() as libc::socklen_t;
+    if unsafe { libc::getsockopt(peer.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, cred.as_mut_ptr().cast(), &mut size) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if size as usize != mem::size_of::<libc::ucred>() { return Err(io::Error::other("Invalid peer credentials")); }
+    let primary = unsafe { cred.assume_init() }.gid;
+    if group_allowed(group, primary, &[]) { return Ok(()); }
+    let mut groups = vec![0u32; 65536];
+    let mut size = (groups.len() * size_of::<u32>()) as libc::socklen_t;
+    if unsafe { libc::getsockopt(peer.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERGROUPS, groups.as_mut_ptr().cast(), &mut size) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    groups.truncate(size as usize / size_of::<u32>());
+    if !group_allowed(group, primary, &groups) { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Peer is outside the abu group")); }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn authorize(_: &UnixStream, _: u32) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "envctl requires Linux peer credentials"))
+}
+
+fn serve(mut peer: UnixStream, group: u32, runtime: Arc<Mutex<runtime::Runtime>>) -> io::Result<()> {
+    authorize(&peer, group)?;
+    peer.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let outcome = (|| -> io::Result<_> {
+        let mut header = [0u8; 4];
+        peer.read_exact(&mut header)?;
+        let size = u32::from_be_bytes(header) as usize;
+        if !(1..=4096).contains(&size) { return Err(io::Error::other("Invalid request length")); }
+        let mut bytes = vec![0; size];
+        peer.read_exact(&mut bytes)?;
+        let request: Request = serde_json::from_slice(&bytes)?;
+        runtime.lock().unwrap().dispatch(request)
+    })();
+    match outcome {
+        Ok(Some(relay)) => { peer.set_read_timeout(None)?; relay.attach(peer) }
+        Ok(None) => reply(&mut peer, json!({"ok":true})),
+        Err(error) => reply(&mut peer, json!({"error":error.to_string()})),
+    }
+}
+
+fn main() -> io::Result<()> {
+    if !cfg!(target_os = "linux") { return Err(io::Error::other("abu-envctl requires Linux")); }
+    let group = unsafe { libc::getgrnam(c"abu".as_ptr()) };
+    if group.is_null() || unsafe { libc::geteuid() != 0 || libc::getegid() != (*group).gr_gid } { return Err(io::Error::other("Expected root:abu service identity")); }
+    let group = unsafe { (*group).gr_gid };
+    runtime::prepare_service()?;
+    let parent = Path::new("/run/abu");
+    let meta = fs::symlink_metadata(parent)?;
+    if !meta.is_dir() || meta.uid() != 0 || meta.gid() != group { return Err(io::Error::other("Invalid socket directory owner")); }
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o750))?;
+    let path = parent.join("envctl.sock");
+    if path.try_exists()? {
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.file_type().is_socket() || meta.uid() != 0 { return Err(io::Error::other("Unexpected socket entry")); }
+        fs::remove_file(&path)?;
+    }
+    let listener = UnixListener::bind(&path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o1770))?;
+    let runtime = Arc::new(Mutex::new(runtime::Runtime::default()));
+    for peer in listener.incoming() {
+        let peer = peer?;
+        let runtime = runtime.clone();
+        thread::spawn(move || {
+            if let Err(error) = serve(peer, group, runtime) { eprintln!("Environment request: {error}"); }
+        });
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    #[test]
+    fn checks_kernel_peer_credentials() {
+        let (peer, _client) = UnixStream::pair().unwrap();
+        assert!(authorize(&peer, unsafe { libc::getegid() }).is_ok());
+        assert!(authorize(&peer, u32::MAX).is_err());
+    }
+}

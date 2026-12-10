@@ -1,0 +1,58 @@
+use envd::files::{FileRoot, MAX_READ};
+use std::{fs, os::unix::fs::symlink, path::Path};
+
+#[test]
+fn workspace_operations_use_checked_handles() {
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent");
+    fs::create_dir_all(&scratch).unwrap();
+    let fixture = tempfile::tempdir_in(scratch).unwrap();
+    let workspace = fixture.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let root = FileRoot::open(&workspace).unwrap();
+    root.write("note", b"abc").unwrap();
+    assert_eq!(root.read("note").unwrap(), b"abc");
+    let opened = root.open_read("note").unwrap();
+    fs::rename(workspace.join("note"), workspace.join("previous")).unwrap();
+    fs::write(workspace.join("note"), b"abc").unwrap();
+    assert!(opened.read().is_err());
+    root.remove("previous").unwrap();
+    assert_eq!(root.digest("note").unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    assert_eq!(root.list(".").unwrap()[0].name, "note");
+    root.rename("note", "renamed").unwrap();
+    root.remove("renamed").unwrap();
+    assert!(root.list(".").unwrap().is_empty());
+
+    let outside = fixture.path().join("outside");
+    fs::write(&outside, b"private").unwrap();
+    symlink(fixture.path(), workspace.join("link")).unwrap();
+    fs::hard_link(&outside, workspace.join("alias")).unwrap();
+    root.write("regular", b"original").unwrap();
+    for path in ["../outside", "/outside", "link/outside", "alias"] {
+        assert!(root.read(path).is_err(), "{path}");
+        assert!(root.write(path, b"new").is_err(), "{path}");
+        assert!(root.digest(path).is_err(), "{path}");
+        assert!(root.rename(path, "result").is_err(), "{path}");
+        assert!(root.rename("regular", path).is_err(), "{path}");
+        assert!(root.remove(path).is_err(), "{path}");
+    }
+    assert_eq!(fs::read(outside).unwrap(), b"private");
+    assert_eq!(root.read("regular").unwrap(), b"original");
+    let oversized = fs::File::create(workspace.join("large")).unwrap();
+    oversized.set_len(MAX_READ + 1).unwrap();
+    assert!(root.read("large").is_err());
+    assert!(root.digest("large").is_err());
+}
+
+#[test]
+fn replacing_root_path_cannot_redirect_an_open_root() {
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent");
+    fs::create_dir_all(&scratch).unwrap();
+    let fixture = tempfile::tempdir_in(scratch).unwrap();
+    let path = fixture.path().join("workspace");
+    fs::create_dir(&path).unwrap();
+    let root = FileRoot::open(&path).unwrap();
+    fs::rename(&path, fixture.path().join("moved")).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("note"), b"replacement").unwrap();
+    assert!(root.read("note").is_err());
+}

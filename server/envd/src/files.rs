@@ -1,0 +1,219 @@
+use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
+use rustix::io::Errno;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const MAX_READ: u64 = 64 << 20;
+static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
+const DIRECTORY: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+const READ: OFlags = OFlags::RDONLY.union(OFlags::NONBLOCK).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+
+pub struct FileRoot(File);
+
+pub struct ReadHandle<'a> {
+    root: &'a FileRoot,
+    path: &'a str,
+    file: File,
+}
+
+impl ReadHandle<'_> {
+    fn check(&self) -> io::Result<()> {
+        let info = self.file.metadata()?;
+        let (dir, name) = self.root.parent(self.path)?;
+        let current = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if !info.is_file() || info.nlink() != 1 || info.len() > MAX_READ || !same_file(&current, &info) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    pub fn read(self) -> io::Result<Vec<u8>> {
+        self.check()?;
+        let mut bytes = Vec::new();
+        (&self.file).take(MAX_READ + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_READ { return Err(denied()); }
+        self.check()?;
+        Ok(bytes)
+    }
+}
+
+#[derive(Serialize)]
+pub struct Entry {
+    pub name: String,
+    pub kind: &'static str,
+}
+
+fn denied() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "Invalid file operation")
+}
+
+impl FileRoot {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        Ok(Self(fs::open(path, DIRECTORY, Mode::empty())?.into()))
+    }
+
+    fn directory(&self, path: &Path) -> io::Result<File> {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{openat2, ResolveFlags};
+            let path = if path.as_os_str().is_empty() { Path::new(".") } else { path };
+            if path.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
+                return Err(denied());
+            }
+            Ok(openat2(&self.0, path, DIRECTORY, Mode::empty(), ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS)?.into())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+        let mut dir = self.0.try_clone()?;
+        for component in path.components() {
+            match component {
+                Component::CurDir => continue,
+                Component::Normal(name) => dir = fs::openat(dir, name, DIRECTORY, Mode::empty())?.into(),
+                _ => return Err(denied()),
+            }
+        }
+        Ok(dir)
+        }
+    }
+
+    fn parent<'a>(&self, path: &'a str) -> io::Result<(File, &'a std::ffi::OsStr)> {
+        let path = Path::new(path);
+        Ok((self.directory(path.parent().ok_or_else(denied)?)?, path.file_name().ok_or_else(denied)?))
+    }
+
+    pub fn open_read<'a>(&'a self, path: &'a str) -> io::Result<ReadHandle<'a>> {
+        let (dir, name) = self.parent(path)?;
+        let file = File::from(fs::openat(&dir, name, READ, Mode::empty())?);
+        let handle = ReadHandle { root: self, path, file };
+        handle.check()?;
+        Ok(handle)
+    }
+
+    pub fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+        self.open_read(path)?.read()
+    }
+
+    pub fn digest(&self, path: &str) -> io::Result<String> {
+        Ok(format!("{:x}", Sha256::digest(self.read(path)?)))
+    }
+
+    fn target(dir: &File, name: &std::ffi::OsStr) -> io::Result<Option<File>> {
+        let stat = match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let kind = FileType::from_raw_mode(stat.st_mode);
+        if kind != FileType::Directory && !(kind == FileType::RegularFile && stat.st_nlink == 1) {
+            return Err(denied());
+        }
+        let file = File::from(fs::openat(dir, name, READ, Mode::empty())?);
+        let info = file.metadata()?;
+        if !same_file(&stat, &info) || (info.is_file() && info.nlink() != 1) { return Err(denied()); }
+        Ok(Some(file))
+    }
+
+    pub fn write(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        if bytes.len() as u64 > MAX_READ { return Err(denied()); }
+        let (dir, name) = self.parent(path)?;
+        let original = Self::target(&dir, name)?;
+        if let Some(original) = &original && !original.metadata()?.is_file() { return Err(denied()); }
+        let temp = format!(".abu-write-{}-{}", std::process::id(), NEXT_WRITE.fetch_add(1, Ordering::Relaxed));
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut file = File::from(fs::openat(&dir, temp.as_str(), flags, Mode::from_bits_truncate(0o600))?);
+        let guard = TempName { dir: &dir, name: &temp };
+        file.write_all(bytes)?;
+        let metadata = file.metadata()?;
+        let current = fs::statat(&dir, temp.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+        if metadata.nlink() != 1 || !same_file(&current, &metadata) {
+            return Err(denied());
+        }
+        let (current_dir, _) = self.parent(path)?;
+        if !same_directory(&dir, &current_dir)? { return Err(denied()); }
+        replace_entry(&dir, temp.as_str(), &dir, name, original.as_ref())?;
+        std::mem::forget(guard);
+        let installed = fs::statat(current_dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if !same_file(&installed, &metadata) || installed.st_nlink != 1 {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    pub fn list(&self, path: &str) -> io::Result<Vec<Entry>> {
+        let dir = self.directory(Path::new(path))?;
+        let mut result = Vec::new();
+        for item in Dir::read_from(&dir)? {
+            let item = item?;
+            let name = item.file_name().to_str().map_err(|_| denied())?;
+            if name == "." || name == ".." { continue; }
+            let kind = match item.file_type() {
+                FileType::RegularFile => "file",
+                FileType::Directory => "directory",
+                FileType::Symlink => "symlink",
+                _ => "other",
+            };
+            if result.len() >= 10000 { return Err(io::Error::other("Directory entry limit exceeded")); }
+            result.push(Entry { name: name.to_owned(), kind });
+        }
+        result.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(result)
+    }
+
+    pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        let (source, old) = self.parent(from)?;
+        let (dest, new) = self.parent(to)?;
+        let file = Self::target(&source, old)?.ok_or_else(denied)?;
+        let previous = Self::target(&dest, new)?;
+        replace_entry(&source, old, &dest, new, previous.as_ref())?;
+        let installed = fs::statat(dest, new, AtFlags::SYMLINK_NOFOLLOW)?;
+        let info = file.metadata()?;
+        if !same_file(&installed, &info) || (info.is_file() && info.nlink() != 1) { return Err(denied()); }
+        Ok(())
+    }
+
+    pub fn remove(&self, path: &str) -> io::Result<()> {
+        let (dir, name) = self.parent(path)?;
+        let target = Self::target(&dir, name)?.ok_or_else(denied)?;
+        let directory = target.metadata()?.is_dir();
+        let flags = if directory { AtFlags::REMOVEDIR } else { AtFlags::empty() };
+        fs::unlinkat(dir, name, flags)?;
+        if !directory && target.metadata()?.nlink() != 0 { return Err(denied()); }
+        Ok(())
+    }
+}
+
+fn replace_entry(source: &File, old: impl AsRef<std::ffi::OsStr>, dest: &File, new: &std::ffi::OsStr, previous: Option<&File>) -> io::Result<()> {
+    let flags = if let Some(previous) = previous {
+        let stat = fs::statat(dest, new, AtFlags::SYMLINK_NOFOLLOW)?;
+        let info = previous.metadata()?;
+        if !same_file(&stat, &info) || (info.is_file() && info.nlink() != 1) { return Err(denied()); }
+        fs::RenameFlags::empty()
+    } else {
+        fs::RenameFlags::NOREPLACE
+    };
+    Ok(fs::renameat_with(source, old.as_ref(), dest, new, flags)?)
+}
+
+fn same_directory(first: &File, second: &File) -> io::Result<bool> {
+    let a = first.metadata()?;
+    let b = second.metadata()?;
+    Ok(a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+fn same_file(stat: &fs::Stat, info: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "linux")]
+    let device = stat.st_dev;
+    #[cfg(not(target_os = "linux"))]
+    let device = stat.st_dev as u64;
+    stat.st_ino == info.ino() && device == info.dev()
+}
+
+struct TempName<'a> { dir: &'a File, name: &'a str }
+impl Drop for TempName<'_> {
+    fn drop(&mut self) { let _ = fs::unlinkat(self.dir, self.name, AtFlags::empty()); }
+}

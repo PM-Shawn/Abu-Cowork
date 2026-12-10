@@ -1,0 +1,34 @@
+FROM rust:1.97-alpine AS builder
+ENV RUSTFLAGS="-C target-feature=+crt-static"
+RUN apk add --no-cache musl-dev
+WORKDIR /src
+COPY server/envd/ ./
+RUN cargo build --locked --release --bin envd
+
+FROM node:24-bookworm-slim
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl git jq ripgrep zip unzip build-essential libreoffice pandoc poppler-utils qpdf \
+    ffmpeg fonts-noto-cjk python3 python3-pip python3-venv && \
+    python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir \
+    python-docx openpyxl python-pptx pypdf pdfplumber pdf2image reportlab markdown rapidocr-onnxruntime pillow lxml defusedxml playwright==1.61.1 && \
+    npm install --prefix /opt/browser playwright@1.61.1 && \
+    /opt/browser/node_modules/.bin/playwright install --with-deps chromium && \
+    ln -s "$(node -p "require('/opt/browser/node_modules/playwright').chromium.executablePath()")" /usr/local/bin/abu-chromium && \
+    test -x /usr/local/bin/abu-chromium && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /src/target/release/envd /usr/local/bin/envd
+RUN usermod -l abu -d /home/abu -m node && groupmod -n abu node && \
+    install -d -o abu -g abu /workspace /home/abu/.local && install -d /opt/abu-skills && \
+    chown -R abu:abu /opt/venv /etc /var/lib/apt /var/cache/apt /var/log/apt /var/lib/dpkg \
+        /usr/bin /usr/sbin /usr/lib /usr/share /usr/include && \
+    printf 'APT::Sandbox::User "abu";\nDPkg::Options { "--force-not-root"; };\n' > /etc/apt/apt.conf.d/89abu-user && \
+    printf 'Acquire::http::Proxy "http://127.0.0.1:3128";\nAcquire::https::Proxy "http://127.0.0.1:3128";\n' > /etc/apt/apt.conf.d/90abu-proxy && \
+    printf '[global]\nproxy = http://127.0.0.1:3128\n' > /etc/pip.conf && \
+    printf 'proxy=http://127.0.0.1:3128\nhttps-proxy=http://127.0.0.1:3128\nprefix=/home/abu/.local\n' > /etc/npmrc && \
+    git config --system http.proxy http://127.0.0.1:3128
+ENV HOME=/home/abu PATH="/home/abu/.local/bin:/opt/venv/bin:${PATH}" NPM_CONFIG_GLOBALCONFIG=/etc/npmrc \
+    HTTP_PROXY=http://127.0.0.1:3128 HTTPS_PROXY=http://127.0.0.1:3128 ALL_PROXY=http://127.0.0.1:3128 NO_PROXY=localhost,127.0.0.1,::1 \
+    http_proxy=http://127.0.0.1:3128 https_proxy=http://127.0.0.1:3128 all_proxy=http://127.0.0.1:3128 no_proxy=localhost,127.0.0.1,::1 NODE_USE_ENV_PROXY=1
+USER abu
+WORKDIR /workspace
+ENTRYPOINT ["/usr/local/bin/envd"]

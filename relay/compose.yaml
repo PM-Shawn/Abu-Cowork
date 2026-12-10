@@ -1,0 +1,82 @@
+services:
+  abu-gate:
+    build: ./abu-gate
+    restart: unless-stopped
+    init: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    ulimits:
+      nofile:
+        soft: 32768
+        hard: 32768
+    environment:
+      ABU_GROUP: ${ABU_GROUP:-self}
+      ABU_ZONE: ${ABU_ZONE:?set the public connection domain}
+      ABU_DNS_UPDATE_SERVER: ${ABU_DNS_UPDATE_SERVER:?set the authoritative primary IP}
+      ABU_PAIR_LISTEN: 0.0.0.0:7810
+      ABU_TLS_LISTEN: 0.0.0.0:8443
+      ABU_IDENTITY_FILE: /run/keys/endpoint.key
+      ABU_TLS_CHAIN: /run/keys/tls-chain.pem
+      ABU_TLS_KEY: /run/keys/tls-key.pem
+      ABU_TSIG_FILE: /run/keys/acme.key
+      ABU_STATE_DIR: /var/lib/abu
+    ports:
+      - "443:8443/tcp"
+      - "7810:7810/tcp"
+      - "7842:7842/udp"
+      - "8443:9443/tcp"
+      - "53:1053/udp"
+      - "53:1053/tcp"
+    volumes:
+      - gate-state:/var/lib/abu
+      - ${ABU_CONFIG_DIR:?set the absolute configuration directory}/endpoint.key:/run/keys/endpoint.key:ro
+      - ${ABU_CONFIG_DIR}/acme.key:/run/keys/acme.key:ro
+      - ${ABU_CONFIG_DIR}/tls-chain.pem:/run/keys/tls-chain.pem:ro
+      - ${ABU_CONFIG_DIR}/tls-key.pem:/run/keys/tls-key.pem:ro
+
+  iroh-relay:
+    build:
+      context: ./deploy/iroh-relay
+      dockerfile_inline: |
+        FROM rust:1.97.1-bookworm AS build
+        RUN cargo install --locked --version '=1.6.0' --features server iroh-relay
+        FROM debian:bookworm-slim
+        RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+        COPY --from=build /usr/local/cargo/bin/iroh-relay /usr/local/bin/
+        USER 10001:10001
+        ENTRYPOINT ["iroh-relay"]
+    network_mode: service:abu-gate
+    depends_on: [abu-gate]
+    restart: unless-stopped
+    cap_drop: [ALL]
+    command: ["--config-path", "/etc/iroh.toml"]
+    volumes:
+      - ${ABU_CONFIG_DIR}/relay.toml:/etc/iroh.toml:ro
+      - ${ABU_CONFIG_DIR}/tls-chain.pem:/run/keys/tls-chain.pem:ro
+      - ${ABU_CONFIG_DIR}/tls-key.pem:/run/keys/tls-key.pem:ro
+
+  iroh-dns-server:
+    build:
+      context: ./deploy/iroh-dns-server
+      dockerfile_inline: |
+        FROM rust:1.97.1-bookworm AS build
+        RUN cargo install --locked --version '=1.6.0' iroh-dns-server
+        FROM debian:bookworm-slim
+        RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* && install -d -o 10001 -g 10001 /var/lib/iroh-dns
+        COPY --from=build /usr/local/cargo/bin/iroh-dns-server /usr/local/bin/
+        USER 10001:10001
+        ENTRYPOINT ["iroh-dns-server"]
+    network_mode: service:abu-gate
+    depends_on: [abu-gate]
+    restart: unless-stopped
+    cap_drop: [ALL]
+    command: ["--config", "/etc/iroh.toml"]
+    volumes:
+      - dns-state:/var/lib/iroh-dns
+      - ${ABU_CONFIG_DIR}/tls-chain.pem:/var/lib/iroh-dns/cert_cache/dns.${ABU_ZONE}.crt:ro
+      - ${ABU_CONFIG_DIR}/tls-key.pem:/var/lib/iroh-dns/cert_cache/dns.${ABU_ZONE}.key:ro
+      - ${ABU_CONFIG_DIR}/dns.toml:/etc/iroh.toml:ro
+
+volumes:
+  gate-state:
+  dns-state:

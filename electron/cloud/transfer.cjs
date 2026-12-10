@@ -235,15 +235,16 @@ function createTransferHost(options) {
     return record;
   }
 
-  /** The bytes of one chunk of the scanned folder, checked against the digest it had. */
+  /** The bytes of one chunk of the scanned folder or attachments, checked against the digest it had. */
   async function readChunk(record, digest) {
-    for (const file of record.scan.files) {
+    const located = schemas().uploadScans(record).flatMap((scan) => scan.files.map((file) => ({ root: scan.root, file })));
+    for (const { root, file } of located) {
       const index = file.chunks.indexOf(digest);
       if (index < 0) continue;
       const offset = index * CHUNK_BYTES;
       const length = Math.min(CHUNK_BYTES, file.size - offset);
       const bytes = Buffer.alloc(length);
-      const handle = await fs.open(path.join(record.scan.root, file.localPath), 'r');
+      const handle = await fs.open(path.join(root, file.localPath), 'r');
       try {
         let filled = 0;
         while (filled < length) {
@@ -508,6 +509,37 @@ function createTransferHost(options) {
     return { removed: true };
   }
 
+  const attachmentRoot = (clientRequestId) => path.join(dataDir, 'cloud-attachments', clientRequestId);
+
+  /**
+   * Copies the attachments of an upload under `.abu-attachments/` of a folder of its own and
+   * scans that folder, so a file changed after sending does not stop the upload from resuming.
+   * The sensitive files of §11.1 are refused (`excluded`).
+   */
+  async function stageAttachments(clientRequestId, attachments) {
+    const { CLOUD_ATTACHMENT_DIR, isAttachmentName } = require('../../src/core/cloud/attachments.ts');
+    const root = attachmentRoot(clientRequestId);
+    const folder = path.join(root, CLOUD_ATTACHMENT_DIR);
+    await fs.mkdir(folder, { recursive: true });
+    try {
+      const names = new Set();
+      for (const attachment of attachments) {
+        const name = attachment?.name;
+        if (typeof name !== 'string' || !isAttachmentName(name) || names.has(name.toLowerCase())) throw hostError('invalid', 'Invalid attachment name');
+        names.add(name.toLowerCase());
+        const source = absoluteFolder(attachment.source);
+        if (!(await fs.lstat(source)).isFile()) throw hostError('invalid', 'Only a file can be attached');
+        await fs.copyFile(source, path.join(folder, name), fs.constants.COPYFILE_EXCL);
+      }
+      const scanned = await scanRoot(root);
+      if (scanned.excluded.length > 0) throw hostError('excluded', 'This file is never sent to the cloud');
+      return scanned;
+    } catch (error) {
+      await fs.rm(root, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
   /** Scans a folder in the worker thread, telling the window its progress (`cloud-scan-progress`). */
   function scanRoot(root) {
     return scan(root, { platform, onProgress: (progress) => onScanProgress({ root, ...progress }) });
@@ -521,11 +553,23 @@ function createTransferHost(options) {
       case 'upload.speedTest': return overBulk(() => speedTest(server, request));
       case 'upload.prepare': {
         const { cloudTaskRequestSchema, uploadRecordSchema } = schemas();
-        const root = absoluteFolder(request.root);
+        const root = request.root === null ? null : absoluteFolder(request.root);
         const task = cloudTaskRequestSchema.parse(request.task);
-        const scanned = await scanRoot(root);
+        const attachments = request.attachments ?? [];
+        if (!Array.isArray(attachments)) throw hostError('invalid', 'Invalid attachments');
+        if (root === null && attachments.length === 0) throw hostError('invalid', 'An upload needs a folder or attachments');
+        const scanned = root === null ? null : await scanRoot(root);
+        const clientRequestId = randomUUID();
+        const staged = attachments.length > 0 ? await stageAttachments(clientRequestId, attachments) : undefined;
+        if (scanned && staged) {
+          const taken = new Set(scanned.files.map((file) => file.path));
+          if (staged.files.some((file) => taken.has(file.path))) {
+            await fs.rm(attachmentRoot(clientRequestId), { recursive: true, force: true });
+            throw hostError('invalid', 'The folder already holds a file where an attachment goes');
+          }
+        }
         return records.put(uploadRecordSchema.parse({
-          kind: 'upload', clientRequestId: randomUUID(), serverId: server.serverId, scan: scanned, task,
+          kind: 'upload', clientRequestId, serverId: server.serverId, scan: scanned, ...(staged ? { attachments: staged } : {}), task,
           commitRequestId: randomUUID(), createRequestId: randomUUID(), putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
         }));
       }
@@ -535,11 +579,13 @@ function createTransferHost(options) {
         return records.put({ ...record, ...schemas().uploadPatchSchema.parse(request.patch) });
       }
       case 'upload.chunk': return overBulk(() => sendChunk(server, request));
-      case 'upload.forget':
-        uploadRecord(server, request.clientRequestId);
-        records.remove('upload', request.clientRequestId);
-        meters.delete(request.clientRequestId);
+      case 'upload.forget': {
+        const record = uploadRecord(server, request.clientRequestId);
+        records.remove('upload', record.clientRequestId);
+        meters.delete(record.clientRequestId);
+        await fs.rm(attachmentRoot(record.clientRequestId), { recursive: true, force: true });
         return null;
+      }
       case 'writeBack.list': return records.list('writeBack', server.serverId);
       case 'writeBack.save': {
         const record = schemas().writeBackRecordSchema.parse(request.record);

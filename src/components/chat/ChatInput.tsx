@@ -164,6 +164,10 @@ export function shouldShowWorkspaceContextBar(
 export interface CloudSendOptions {
   cloudFolderId?: string;
   localFolderPath: string | null;
+  /** The message as the cloud task reads it: the attached files are named where the task sees them. */
+  taskMessage: string;
+  /** Files of this computer attached in the composer; the images travel as `onSend`'s images. */
+  files: string[];
 }
 
 interface ChatInputProps {
@@ -1880,17 +1884,15 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
       .join('\n');
     const referenceContext = serializeReferences(references);
 
-    // Compose parts, then join with newline
-    const bodyParts = [fileContext, referenceContext, trimmed ? text : ''].filter(Boolean).join('\n\n');
-
-    let message: string;
-    if (selectedAgent) {
-      message = `@${selectedAgent.name}${bodyParts ? ' ' + bodyParts : ''}`;
-    } else if (selectedSkill) {
-      message = `/${selectedSkill.name}${bodyParts ? ' ' + bodyParts : ''}`;
-    } else {
-      message = bodyParts;
-    }
+    // Compose parts, then join with newline. A cloud task gets its files with it and reads them
+    // where it runs, so its message leaves the paths of this computer out.
+    const compose = (withFiles: boolean) => {
+      const bodyParts = [withFiles ? fileContext : '', referenceContext, trimmed ? text : ''].filter(Boolean).join('\n\n');
+      if (selectedAgent) return `@${selectedAgent.name}${bodyParts ? ' ' + bodyParts : ''}`;
+      if (selectedSkill) return `/${selectedSkill.name}${bodyParts ? ' ' + bodyParts : ''}`;
+      return bodyParts;
+    };
+    const message = compose(true);
 
     // Goal mode: `/goal …` is an instruction to the app, never a message for
     // the model, so it must not wait in the queue behind the running task (a
@@ -1982,7 +1984,11 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
     };
     let sendResult: void | Promise<boolean | void>;
     const cloudSendOptions: CloudSendOptions | undefined = isCloudNewTask && sendMode !== 'forceLocal'
-      ? (selectedCloudFolder ? { cloudFolderId: selectedCloudFolder.id, localFolderPath: null } : { localFolderPath: localWorkspace })
+      ? {
+        ...(selectedCloudFolder ? { cloudFolderId: selectedCloudFolder.id, localFolderPath: null } : { localFolderPath: localWorkspace }),
+        taskMessage: compose(false),
+        files: files.flatMap((file) => (file.path ? [file.path] : [])),
+      }
       : undefined;
     // Release the lock at acceptance: once the message is in the transcript it
     // can never be handed back (see shouldRestoreComposerAfterDispatch), so
@@ -1993,7 +1999,7 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
     const onAccepted = () => finishPendingSend();
     try {
       sendResult = cloudSendOptions
-        ? onSend(message, undefined, cloudSendOptions.localFolderPath, onAccepted, undefined, cloudSendOptions)
+        ? onSend(message, images.length > 0 ? images : undefined, cloudSendOptions.localFolderPath, onAccepted, undefined, cloudSendOptions)
         : onSend(message, images.length > 0 ? images : undefined, isWelcome ? localWorkspace : undefined, onAccepted);
     } catch (error) {
       finishPendingSend();

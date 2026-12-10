@@ -6,6 +6,8 @@ import {
   type AgentLoopDispatchResult,
 } from '@/core/agent/agentLoopRunner';
 import { AgentLoopDispatchError } from '@/core/agent/agentLoopDispatchError';
+import { buildUserMessageContent } from '@/core/agent/agentLoop';
+import { extractFileReferences } from '@/utils/fileReference';
 import { failureIsOwnedByTranscript, shouldRestoreComposerAfterDispatch } from './composerSendResult';
 import { getPendingCommandConfirmation, resolveCommandConfirmation, subscribeToCommandConfirmation, getPendingFilePermission, resolveFilePermission, subscribeToFilePermission, getPendingWorkspaceRequest, resolveWorkspaceRequest, resolveWorkspaceRequestById, subscribeToWorkspaceRequest, getPendingUserQuestions, subscribeUserQuestion, findQuestionOwningMessage } from '@/core/agent/permissionBridge';
 import { getDefaultImageBackend, useSettingsStore } from '@/stores/settingsStore';
@@ -878,9 +880,19 @@ export default function ChatView({
     highlightFadeTimerRef.current = setTimeout(() => setHighlightedMessageId(null), 2600);
   }, [pendingSearchJump, activeConvId, leaveTurnAnchor, messageCount]);
 
-  const sendToCloud = async (text: string, cloudOptions: CloudSendOptions | undefined, onAccepted?: () => void): Promise<boolean | void> => {
+  const sendToCloud = async (
+    text: string,
+    images: ImageAttachment[] | undefined,
+    cloudOptions: CloudSendOptions | undefined,
+    onAccepted?: () => void,
+  ): Promise<boolean | void> => {
     if (!cloudOptions) {
       if (!activeConv) throw new Error('A cloud message needs its conversation');
+      // `tasks.send` carries words only: files go to the server when the task starts.
+      if ((images?.length ?? 0) > 0 || extractFileReferences(text).length > 0) {
+        useToastStore.getState().addToast({ type: 'info', title: t.cloud.attachmentsWithNewTaskOnly });
+        return false;
+      }
       const cloudId = useCloudTaskStore.getState().links[activeConv.id];
       // The task is still being sent: the message stays in the composer until the task exists.
       if (!cloudId) return false;
@@ -901,18 +913,27 @@ export default function ChatView({
     const settings = useSettingsStore.getState();
     const model = conversation?.model ?? settings.activeModel;
     const messageId = crypto.randomUUID();
-    useChatStore.getState().addMessage(convId, { id: messageId, role: 'user', content: text, timestamp: Date.now() });
+    // The images show in the message as in any conversation, from the files they are saved to;
+    // those files go to the server with the attached ones.
+    const content = await buildUserMessageContent(convId, text, images);
+    const imagePaths = typeof content === 'string' ? [] : content.flatMap((block) => {
+      if (block.type !== 'image') return [];
+      if (!block.filePath) throw new Error(t.chat.messageSaveFailed);
+      return [block.filePath];
+    });
+    useChatStore.getState().addMessage(convId, { id: messageId, role: 'user', content, timestamp: Date.now() });
     onAccepted?.();
     if (!settings.sidebarCollapsed) settings.toggleSidebar();
     scrollToLatest('auto');
     void sendCloudTaskFromConversation(cloudConnection, convId, {
       task: {
-        message: text,
+        message: cloudOptions.taskMessage,
         permissionMode: conversation?.permissionMode ?? settings.permissionMode,
         model: { providerId: model.providerId, modelId: model.modelId },
       },
       localFolderPath,
       ...(cloudOptions.cloudFolderId ? { cloudFolderId: cloudOptions.cloudFolderId } : {}),
+      attachments: [...cloudOptions.files, ...imagePaths],
       messageId,
     });
   };
@@ -942,7 +963,7 @@ export default function ChatView({
     if (!ensureConversationModelUsable(activeConv ?? undefined, t.chat)) return false;
     // A cloud task runs on the server: the text goes there as typed, and this conversation
     // shows its upload, its state and its results.
-    if (cloudOptions || (activeConv && activeConvIsCloud)) return sendToCloud(text, cloudOptions, onAccepted);
+    if (cloudOptions || (activeConv && activeConvIsCloud)) return sendToCloud(text, images, cloudOptions, onAccepted);
     let imageEdit: MediaJobRecord | undefined;
     let imageAccepted = false;
     try {

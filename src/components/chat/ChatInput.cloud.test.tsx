@@ -14,7 +14,7 @@ import { usePermissionStore } from '@/stores/permissionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { DEFAULT_RUN_LOCATION, useRunLocationStore } from '@/stores/runLocationStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
-import { clearAllComposerDrafts } from '@/stores/composerDraftStore';
+import { clearAllComposerDrafts, WELCOME_COMPOSER_DRAFT_KEY, writeComposerDraft } from '@/stores/composerDraftStore';
 import ChatInput from './ChatInput';
 
 const SERVER = { deviceId: 'd1', serverId: 's1', serverName: '我的服务器', serverEndpointId: 'e1' };
@@ -158,5 +158,35 @@ describe('ChatInput cloud workspace bar', () => {
     expect(sendBtn).toBeDisabled();
     fireEvent.click(sendBtn);
     expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it('sends the attached image and file with a cloud task, naming the file where the task sees it', async () => {
+    (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: vi.fn(async () => ({ ok: true, value: null })) };
+    const connection = connectedCloud(async (method) => {
+      if (method === 'cloudFolders.list') return { items: [] };
+      throw new Error(`unexpected ${method}`);
+    });
+    const image = { id: 'img-1', data: 'aGVsbG8=', mediaType: 'image/png' as const };
+    writeComposerDraft(WELCOME_COMPOSER_DRAFT_KEY, {
+      text: '看看这张图和这份表',
+      images: [image],
+      files: [{ id: 'f-1', path: '/Users/demo/Desktop/sales.xlsx', name: 'sales.xlsx' }],
+      references: [],
+      selectedSkill: null,
+      selectedAgent: null,
+    });
+    useRunLocationStore.setState({ lastRunLocation: 'cloud' });
+    const onSend = vi.fn(async () => true);
+    renderComposer(<ChatInput variant="welcome" onSend={onSend} />, connection);
+
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }));
+
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    const [message, images, folder, , , cloud] = onSend.mock.calls[0] as unknown as [string, unknown, unknown, unknown, unknown, Record<string, unknown>];
+    // The conversation shows the file as on this computer; the task gets it with the message.
+    expect(message).toBe('[Attachment: `/Users/demo/Desktop/sales.xlsx`]\n\n看看这张图和这份表');
+    expect(images).toEqual([image]);
+    expect(folder).toBeNull();
+    expect(cloud).toEqual({ localFolderPath: null, taskMessage: '看看这张图和这份表', files: ['/Users/demo/Desktop/sales.xlsx'] });
   });
 });

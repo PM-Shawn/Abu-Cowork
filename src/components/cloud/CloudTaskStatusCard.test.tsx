@@ -24,7 +24,7 @@ function send(patch: Partial<CloudSendState>): CloudSendState {
     phase: 'uploading',
     sentBytes: 0,
     totalBytes: 0,
-    request: { task: TASK, localFolderPath: '/Users/demo/reports', messageId: 'm1' },
+    request: { task: TASK, localFolderPath: '/Users/demo/reports', attachments: [], messageId: 'm1' },
     ...patch,
   };
 }

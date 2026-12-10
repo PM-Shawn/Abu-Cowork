@@ -17,10 +17,11 @@ import {
   type CloudSendRequest,
   type CloudWaitingFor,
 } from '@/stores/cloudTaskStore';
-import { invokeCloud, type CloudAction } from './bridge';
+import { CloudHostError, invokeCloud, type CloudAction } from './bridge';
 import { cloudConnection, type CloudConnection } from './connection';
 import { CloudDisconnectedError, type CloudEvent, type PairedServer } from './client';
-import { listCloudFolders } from './cloudFolders';
+import { isCloudAttachmentPath, messageWithAttachments, planCloudAttachments } from './attachments';
+import { addAttachmentsToCloudFolder, listCloudFolders } from './cloudFolders';
 import { localOnlyConnectorIds } from './migrationManifest';
 import {
   forgetUpload,
@@ -30,7 +31,7 @@ import {
   unfinishedUploads,
   type CloudTaskDeps,
 } from './uploadPlan';
-import type { FileChange, UploadRecord } from './uploadRecords';
+import { uploadBytes, type FileChange, type UploadRecord } from './uploadRecords';
 import {
   saveResultFile,
   turnRecorder,
@@ -165,6 +166,7 @@ function showWriteBackResult(result: WriteBackResult): void {
 
 function sendFailure(error: unknown): CloudSendFailure {
   if (error instanceof CloudDisconnectedError) return { kind: 'offline' };
+  if (error instanceof CloudHostError && error.code === 'excluded') return { kind: 'excluded' };
   return { kind: 'other', message: error instanceof Error ? error.message : String(error) };
 }
 
@@ -182,14 +184,19 @@ export async function sendCloudTaskFromConversation(connection: CloudConnection,
 async function runSend(deps: CloudTaskDeps, localId: string, request: CloudSendRequest, prepared: UploadRecord | undefined): Promise<void> {
   const store = useCloudTaskStore.getState();
   let record = prepared;
-  store.setSend(localId, { phase: 'preparing', sentBytes: 0, totalBytes: record?.scan.totalBytes ?? 0, request, record });
+  store.setSend(localId, { phase: 'preparing', sentBytes: 0, totalBytes: record ? uploadBytes(record) : 0, request, record });
   try {
-    if (!request.localFolderPath) {
-      const created = await startCloudTask(deps, { task: request.task, cloudFolderId: request.cloudFolderId });
+    // In a cloud folder the attachments of this send keep a folder of their own, named by its message.
+    const plan = planCloudAttachments(request.attachments, request.localFolderPath, request.cloudFolderId ? request.messageId : undefined);
+    const task = { ...request.task, message: messageWithAttachments(request.task.message, plan.paths) };
+    // Without an upload: a cloud folder (the attachments go into it), or a new empty folder.
+    if (!record && !request.localFolderPath && (request.cloudFolderId || plan.staged.length === 0)) {
+      if (request.cloudFolderId) await addAttachmentsToCloudFolder(deps, request.cloudFolderId, plan.staged, request.messageId);
+      const created = await startCloudTask(deps, { task, cloudFolderId: request.cloudFolderId });
       joinConversation(localId, created.conversationId, created.queuePosition);
       return;
     }
-    const sending = record ?? await prepareCloudTask(deps, { root: request.localFolderPath, task: request.task });
+    const sending = record ?? await prepareCloudTask(deps, { root: request.localFolderPath, task, attachments: plan.staged });
     record = sending;
     useCloudTaskStore.getState().setUploadRequest(localId, { clientRequestId: sending.clientRequestId, messageId: request.messageId });
     const result = await sendCloudTask(deps, sending, (progress) => {
@@ -199,7 +206,7 @@ async function runSend(deps: CloudTaskDeps, localId: string, request: CloudSendR
     });
     if (result.status === 'noSpace') {
       useCloudTaskStore.getState().setSend(localId, {
-        phase: 'noSpace', sentBytes: 0, totalBytes: sending.scan.totalBytes, request, record: sending,
+        phase: 'noSpace', sentBytes: 0, totalBytes: uploadBytes(sending), request, record: sending,
         neededBytes: result.neededBytes, freeBytes: result.freeBytes,
       });
       return;
@@ -256,9 +263,18 @@ export async function pickAndSaveResultFile(connection: CloudConnection, localId
   return saveResultFile(deps, { conversationId: cloudId, change, folder: picked });
 }
 
+/**
+ * A task without a folder of this computer — a new empty folder, or one that holds only the
+ * attachments — offers its results to save one by one (「保存到电脑」).
+ */
+function offersResultFiles(item: { workspaceKind?: 'upload' | 'cloudFolder' | 'empty'; origin?: { path?: string } }): boolean {
+  return item.workspaceKind === 'empty' || (item.workspaceKind === 'upload' && !item.origin?.path);
+}
+
 async function loadResultFiles(deps: CloudTaskDeps, localId: string, cloudId: string): Promise<void> {
   const { changes } = await deps.call('results.changes', { conversationId: cloudId });
-  useCloudTaskStore.getState().setResultFiles(localId, changes.filter((change) => change.kind !== 'deleted' && change.linkTarget === undefined));
+  useCloudTaskStore.getState().setResultFiles(localId, changes.filter((change) =>
+    change.kind !== 'deleted' && change.linkTarget === undefined && !isCloudAttachmentPath(change.path)));
 }
 
 function subscribePowerResume(listener: () => void): () => void {
@@ -295,7 +311,7 @@ export function startCloudTaskWatch(
     store.setCloudFolders(folders);
     for (const [localId, cloudId] of Object.entries(store.links)) {
       const item = items.find((entry) => entry.id === cloudId);
-      if (item?.workspaceKind === 'empty' && item.status === 'finished') await loadResultFiles(deps, localId, cloudId);
+      if (item && offersResultFiles(item) && item.status === 'finished') await loadResultFiles(deps, localId, cloudId);
     }
 
     const writeDeps: WriteBackDeps = {
@@ -308,12 +324,13 @@ export function startCloudTaskWatch(
     const uploadRequests = Object.entries(useCloudTaskStore.getState().uploadRequests);
     for (const record of await unfinishedUploads(deps)) {
       const [localId, upload] = uploadRequests.find(([, entry]) => entry.clientRequestId === record.clientRequestId) ?? [];
-      const request = upload ? { task: record.task, localFolderPath: record.scan.root, messageId: upload.messageId } : undefined;
+      // The record already holds the attachments and the message that names them.
+      const request = upload ? { task: record.task, localFolderPath: record.scan?.root ?? null, attachments: [], messageId: upload.messageId } : undefined;
       if (record.state === 'noSpace') {
         // A folder that did not fit waits for the person in its conversation (「改用这台电脑」).
         if (localId && request && record.space && !useCloudTaskStore.getState().sends[localId]) {
           useCloudTaskStore.getState().setSend(localId, {
-            phase: 'noSpace', sentBytes: 0, totalBytes: record.scan.totalBytes, request, record, ...record.space,
+            phase: 'noSpace', sentBytes: 0, totalBytes: uploadBytes(record), request, record, ...record.space,
           });
         }
         continue;
@@ -355,7 +372,7 @@ export function startCloudTaskWatch(
     void deps.call('conversations.list', {}).then(async ({ items }) => {
       const item = items.find((entry) => entry.id === payload.conversationId);
       if (!item) return;
-      if (item.workspaceKind === 'empty') await loadResultFiles(deps, localId, item.id);
+      if (offersResultFiles(item)) await loadResultFiles(deps, localId, item.id);
       else if (item.origin?.deviceId === deps.deviceId && item.origin.path) await writeBackToConversation(connection, item.id, item.origin.path, recorder);
     });
   };

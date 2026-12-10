@@ -3880,6 +3880,7 @@ const zhCN: TranslationDict = {
     deleteCloudFileMessage: '删除云端文件夹里的「{name}」？',
     cloudFolderInUse: '有任务正在使用这个云端文件夹，暂时不能删除。',
     cloudFileExcluded: '密码、密钥类文件不会上传到云端。',
+    attachmentsWithNewTaskOnly: '图片和文件只能在新建云端任务时一起发送',
     savedFileNotice: '已保存到电脑：{name}',
     scanningFolder: '正在扫描文件夹（{files} 个文件，{size}）…',
     uploadSize: '上传大小：{size}',

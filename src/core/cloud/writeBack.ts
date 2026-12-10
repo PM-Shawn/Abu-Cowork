@@ -8,6 +8,7 @@
  */
 import { beginTurn, endTurn } from '@/core/session/turnChanges';
 import { snapshotBeforeAiEdit } from '@/utils/aiEditSnapshots';
+import { isCloudAttachmentPath } from './attachments';
 import { resumeCloudTasks, type CloudTaskDeps } from './uploadPlan';
 import type { AppliedFile, FileChange, WriteBackRecord } from './uploadRecords';
 
@@ -61,7 +62,9 @@ async function savedRecord(deps: WriteBackDeps, conversationId: string): Promise
 export async function writeBack(deps: WriteBackDeps, conversationId: string, root: string): Promise<WriteBackResult> {
   let record = await savedRecord(deps, conversationId);
   if (!record) {
-    const { changes } = await deps.call('results.changes', { conversationId });
+    const { changes: all } = await deps.call('results.changes', { conversationId });
+    // The attachments went with the task; they were never in this folder.
+    const changes = all.filter((change) => !isCloudAttachmentPath(change.path));
     record = { kind: 'writeBack', clientRequestId: deps.newRequestId(), serverId: deps.serverId, conversationId, root, changes, outcomes: {}, asideNames: {} };
   } else if (record.root !== root) {
     record = { ...record, root };

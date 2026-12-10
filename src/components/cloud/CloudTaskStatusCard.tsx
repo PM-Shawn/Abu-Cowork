@@ -28,7 +28,12 @@ import { useToastStore } from '@/stores/toastStore';
 const EMPTY_FILES: FileChange[] = [];
 
 function sendFailureReason(t: TranslationDict, send: CloudSendState): string {
-  return send.failure?.kind === 'offline' ? t.cloud.serverOffline : (send.failure?.message ?? '');
+  switch (send.failure?.kind) {
+    case 'offline': return t.cloud.serverOffline;
+    case 'excluded': return t.cloud.cloudFileExcluded;
+    case 'other': return send.failure.message;
+    case undefined: return '';
+  }
 }
 
 /** The state of a sent cloud task in the words of the sidebar, or the hand-off line once it runs. */

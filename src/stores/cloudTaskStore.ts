@@ -50,6 +50,8 @@ export interface CloudSendRequest {
   task: CloudTaskRequest;
   localFolderPath: string | null;
   cloudFolderId?: string;
+  /** Files of this computer attached in the composer, images included, that go with the task. */
+  attachments: string[];
   /** The id of the user message the send added to the conversation. */
   messageId: string;
 }
@@ -66,8 +68,8 @@ export interface CloudSendState {
   freeBytes?: number;
 }
 
-/** Why a send stopped: the connection to the server dropped, or what else went wrong. */
-export type CloudSendFailure = { kind: 'offline' } | { kind: 'other'; message: string };
+/** Why a send stopped: the connection to the server dropped, an attachment is a sensitive file, or what else went wrong. */
+export type CloudSendFailure = { kind: 'offline' } | { kind: 'excluded' } | { kind: 'other'; message: string };
 
 export interface CloudUploadRequest {
   /** The upload record's `clientRequestId` in the main process. */

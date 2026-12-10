@@ -54,7 +54,10 @@ export const uploadRecordSchema = z.strictObject({
   /** The `uploads.begin` request; it names the record. */
   clientRequestId: requestId,
   serverId: z.string().min(1),
-  scan: folderScanSchema,
+  /** The folder of this computer the task works in; null for a task that has only attachments. */
+  scan: folderScanSchema.nullable(),
+  /** The attachments, copied under `.abu-attachments/` of a folder of the main process (`attachments.ts`). */
+  attachments: folderScanSchema.optional(),
   task: cloudTaskRequestSchema,
   commitRequestId: requestId,
   createRequestId: requestId,
@@ -70,6 +73,16 @@ export const uploadRecordSchema = z.strictObject({
   queuePosition: uint.optional(),
 });
 export type UploadRecord = z.infer<typeof uploadRecordSchema>;
+
+/** The scans an upload sends: the folder, then the attachments. */
+export function uploadScans(record: Pick<UploadRecord, 'scan' | 'attachments'>): FolderScan[] {
+  return [record.scan, record.attachments].filter((scan): scan is FolderScan => Boolean(scan));
+}
+
+/** The bytes an upload sends. */
+export function uploadBytes(record: Pick<UploadRecord, 'scan' | 'attachments'>): number {
+  return uploadScans(record).reduce((sum, scan) => sum + scan.totalBytes, 0);
+}
 
 /** The fields the renderer changes as an upload moves on; the rest are fixed when it starts. */
 export const uploadPatchSchema = uploadRecordSchema.pick({

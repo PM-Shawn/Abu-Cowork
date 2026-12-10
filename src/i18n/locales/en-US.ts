@@ -3878,6 +3878,7 @@ const enUS: TranslationDict = {
     deleteCloudFileMessage: 'Delete "{name}" from this cloud folder?',
     cloudFolderInUse: 'A task is using this cloud folder, so it cannot be deleted right now.',
     cloudFileExcluded: 'Passwords, keys, and sensitive files are not uploaded to the cloud.',
+    attachmentsWithNewTaskOnly: 'Images and files can only be sent when a cloud task starts',
     savedFileNotice: 'Saved to computer: {name}',
     scanningFolder: 'Scanning folder ({files} files, {size})…',
     uploadSize: 'Upload size: {size}',

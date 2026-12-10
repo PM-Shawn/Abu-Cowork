@@ -90,6 +90,71 @@ describe('cloud transfer host checks', () => {
     await expect(host.dispatch('file.describe', { path: key }, server)).rejects.toMatchObject({ code: 'excluded' });
   });
 
+  describe('attachments of an upload', () => {
+    const TASK = { message: 'm', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } };
+    const stage = (clientRequestId: string) => path.join(dataDir, 'app', 'cloud-attachments', clientRequestId);
+
+    it('copies the attachments under .abu-attachments of a folder of their own, and forgetting the upload removes that folder', async () => {
+      const photo = path.join(dataDir, 'photo.png');
+      await fs.writeFile(photo, 'png');
+      const prepared = await host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source: photo, name: 'photo.png' }] }, server);
+
+      expect(prepared.scan).toBeNull();
+      expect(prepared.attachments).toMatchObject({ root: stage(prepared.clientRequestId), totalBytes: 3, files: [{ path: '.abu-attachments/photo.png', size: 3 }] });
+      // A file changed after sending leaves the copy the upload reads alone.
+      await fs.writeFile(photo, 'changed');
+      expect(await fs.readFile(path.join(stage(prepared.clientRequestId), '.abu-attachments', 'photo.png'), 'utf8')).toBe('png');
+      expect(records.list('upload', server.serverId)).toHaveLength(1);
+
+      await host.dispatch('upload.forget', { clientRequestId: prepared.clientRequestId }, server);
+      await expect(fs.access(stage(prepared.clientRequestId))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(records.list('upload', server.serverId)).toEqual([]);
+    });
+
+    it('keeps the folder scan beside the attachments', async () => {
+      const root = path.join(dataDir, 'folder');
+      await fs.mkdir(root);
+      await fs.writeFile(path.join(root, 'a.txt'), 'a');
+      const photo = path.join(dataDir, 'photo.png');
+      await fs.writeFile(photo, 'png');
+      const prepared = await host.dispatch('upload.prepare', { root, task: TASK, attachments: [{ source: photo, name: 'photo.png' }] }, server);
+      expect(prepared.scan).toMatchObject({ root, files: [{ path: 'a.txt' }] });
+      expect(prepared.attachments.files.map((file: { path: string }) => file.path)).toEqual(['.abu-attachments/photo.png']);
+    });
+
+    it('refuses a key file as an attachment and keeps nothing of the upload', async () => {
+      const key = path.join(dataDir, 'server.key');
+      await fs.writeFile(key, '-----BEGIN PRIVATE KEY-----\n');
+      await expect(host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source: key, name: 'server.key' }] }, server))
+        .rejects.toMatchObject({ code: 'excluded' });
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+      expect(records.list('upload', server.serverId)).toEqual([]);
+    });
+
+    it.each(['../x.png', 'a/b.png', '', '..', 'x`.png'])('refuses the attachment name %j', async (name) => {
+      const photo = path.join(dataDir, 'photo.png');
+      await fs.writeFile(photo, 'png');
+      await expect(host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source: photo, name }] }, server))
+        .rejects.toMatchObject({ code: 'invalid' });
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+    });
+
+    it('refuses a folder in place of a file, a folder that already holds an attachment name, and an upload of nothing', async () => {
+      const root = path.join(dataDir, 'folder');
+      await fs.mkdir(path.join(root, '.abu-attachments'), { recursive: true });
+      await fs.writeFile(path.join(root, '.abu-attachments', 'photo.png'), 'old');
+      const photo = path.join(dataDir, 'photo.png');
+      await fs.writeFile(photo, 'png');
+      await expect(host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source: root, name: 'folder' }] }, server))
+        .rejects.toMatchObject({ code: 'invalid' });
+      await expect(host.dispatch('upload.prepare', { root, task: TASK, attachments: [{ source: photo, name: 'photo.png' }] }, server))
+        .rejects.toMatchObject({ code: 'invalid' });
+      await expect(host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [] }, server)).rejects.toMatchObject({ code: 'invalid' });
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+      expect(records.list('upload', server.serverId)).toEqual([]);
+    });
+  });
+
   it('names the cloud copies 「（云端）」, then 「（云端 2）」, 「（云端 3）」', () => {
     expect(asideName('report.docx', 1)).toBe('report（云端）.docx');
     expect(asideName('report.docx', 2)).toBe('report（云端 2）.docx');

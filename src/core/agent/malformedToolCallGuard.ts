@@ -6,9 +6,10 @@ export const MALFORMED_TOOL_CALL_NUDGE =
 export type MalformedToolCallDecision = 'retry' | 'give-up';
 
 /** 本轮第一次写坏悄悄重写，连续第二次就在回答里说明并结束。 */
-export function createMalformedToolCallGuard(): { decide(): MalformedToolCallDecision; reset(): void } {
-  let retried = false;
+export function createMalformedToolCallGuard(initialRetried = false): { decide(): MalformedToolCallDecision; reset(): void; readonly retried: boolean } {
+  let retried = initialRetried;
   return {
+    get retried() { return retried; },
     decide(): MalformedToolCallDecision {
       if (retried) return 'give-up';
       retried = true;

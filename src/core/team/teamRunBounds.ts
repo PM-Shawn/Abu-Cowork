@@ -117,3 +117,15 @@ export function getRunBounds(key: string): {
 export function clearRunBounds(loopId: string): void {
   runs.delete(loopId);
 }
+
+export function restoreRunBounds(loopId: string, snapshot: ReturnType<typeof getRunBounds>): void {
+  if (!Number.isSafeInteger(snapshot.dispatches) || snapshot.dispatches < 0
+    || Object.values(snapshot.consecutiveFailures).some(value => !Number.isSafeInteger(value) || value < 0)) {
+    throw new Error('Invalid team execution bounds');
+  }
+  runs.set(loopId, {
+    dispatches: snapshot.dispatches,
+    consecutiveFailures: new Map(Object.entries(snapshot.consecutiveFailures)),
+    lastFailure: new Map(Object.entries(snapshot.lastFailure)),
+  });
+}

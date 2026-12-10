@@ -38,6 +38,7 @@ export const ACTIVE_RUN_STATES: ReadonlySet<Message['runState']> = new Set<Messa
   'recovering',
 ]);
 export const TERMINAL_RUN_STATES: ReadonlySet<Message['runState']> = new Set<Message['runState']>([
+  'stoppedForHandoff',
   'completed',
   'failed',
   'connection-failed',

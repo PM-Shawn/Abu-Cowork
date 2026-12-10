@@ -21,6 +21,7 @@ import { resolveModelDeclared } from '../llm/resolveModelDeclared';
 import type { SettingsState } from '@/stores/settingsStore';
 import type { ProviderInstance } from '@/types/provider';
 import type { DeclaredCapabilities } from '@/types/provider';
+import { assertRuntimeModelIdentity, type RuntimeModelIdentity } from './runtimeModelIdentity';
 
 export interface ResolvedEntryModel {
   effectiveModelId: string;
@@ -37,7 +38,15 @@ export interface ResolvedEntryModel {
 export function resolveEntryModel(
   route: Pick<RouteResult, 'type' | 'definition'>,
   settingsForModel: SettingsState,
+  modelIdentity?: RuntimeModelIdentity,
 ): ResolvedEntryModel {
+  if (modelIdentity) {
+    assertRuntimeModelIdentity(settingsForModel, modelIdentity);
+    if (!['general', 'skill', 'delegate'].includes(route.type) || settingsForModel.activeModel.providerId !== modelIdentity.providerId
+      || settingsForModel.activeModel.modelId !== modelIdentity.modelId) throw new Error('The runtime entry model does not match');
+    const provider = getActiveProvider(settingsForModel);
+    return { effectiveModelId: modelIdentity.modelId, provider, entryModelDeclared: resolveModelDeclared(provider, modelIdentity.modelId) };
+  }
   let effectiveModelId = getEffectiveModel(settingsForModel);
   if (route.type === 'agent' && route.definition?.model) {
     effectiveModelId = resolveAgentModel(route.definition.model, settingsForModel);

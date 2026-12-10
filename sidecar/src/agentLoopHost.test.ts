@@ -260,6 +260,18 @@ describe('agentLoopHost', () => {
       expect(runAgentLoopMock).toHaveBeenCalledTimes(1);
     });
 
+    it.each(['suspended', 'stoppedForHandoff'] as const)('emits and replays the %s terminal', async reason => {
+      const params = reliableParams({ runId: 'start-' + reason });
+      handleAgentStart(params);
+      runAgentLoopMock.mockResolvedValueOnce({ reason });
+      await expect(handleAgentRun(params)).resolves.toEqual({ reason });
+      expect(sendNotificationMock).toHaveBeenCalledWith('agent.terminal', expect.objectContaining({ state: reason, result: { reason } }));
+      const stage = reason === 'suspended' ? 'suspended' : 'stopped_for_handoff';
+      expect(traceSidecarRuntimeEventMock).toHaveBeenCalledWith('sidecar.agent_run_' + stage, expect.objectContaining({ stage, outcome: reason }));
+      expect(handleAgentGetState({ runId: params.runId })).toMatchObject({ terminal: { state: reason, result: { reason } } });
+      expect(handleAgentStart(params)).toMatchObject({ replay: true, terminal: { state: reason } });
+    });
+
     it('accepts Stop between ACK and execution and never enters the loop', async () => {
       const params = reliableParams({ runId: 'start-cancelled' });
       handleAgentStart(params);

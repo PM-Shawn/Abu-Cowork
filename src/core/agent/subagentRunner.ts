@@ -288,6 +288,8 @@ export type SubagentWireBackedLoopOptionField = Extract<
 >;
 
 export const SUBAGENT_LOOP_OPTIONS_INTENTIONALLY_LOCAL_FIELDS = [
+  'modelIdentity',
+  'continuation',
   'operationOwner',
   'signal',
   'commandConfirmCallback',

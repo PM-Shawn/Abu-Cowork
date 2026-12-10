@@ -564,7 +564,8 @@ export class EventRouter {
     const { loopId } = event;
     const execution = this.deps.executionStore.getExecutionByLoopId(loopId);
     if (execution) {
-      this.deps.executionStore.completeExecution(execution.id);
+      if (event.reason === 'stoppedForHandoff') this.deps.executionStore.cancelExecution(execution.id, event.reason);
+      else this.deps.executionStore.completeExecution(execution.id);
     }
   }
 
@@ -590,11 +591,12 @@ export class EventRouter {
    * Add a child step to a delegate parent step (for subagent tool visualization)
    * Returns the child step ID
    */
-  addChildStepToDelegate(loopId: string, parentStepId: string, payload: StepStartPayload): string | null {
+  addChildStepToDelegate(loopId: string, parentStepId: string, payload: StepStartPayload, persistentId?: string): string | null {
     const execution = this.deps.executionStore.getExecutionByLoopId(loopId);
     if (!execution) return null;
 
-    const childId = generateId();
+    const childId = persistentId ?? generateId();
+    if (persistentId && execution.steps.find(step => step.id === parentStepId)?.childSteps?.some(step => step.id === persistentId)) return persistentId;
     const { label, detail } = getToolLabel(payload.toolName, payload.toolInput, this.locale);
 
     const childStep: ExecutionStep = {

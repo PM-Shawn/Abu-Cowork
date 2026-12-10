@@ -6,7 +6,9 @@
  * Message history is maintained in a local array and never written to chatStore.
  */
 
-import type { StreamEvent, Message, SubagentDefinition, SubagentStopReason, TokenUsage, ToolCall, ToolDefinition, ToolExecutionContext, ToolResultContent, UpstreamErrorDetails } from '../../types';
+import type { StreamEvent, Message, SubagentDefinition, SubagentStopReason, TokenUsage, ToolCall, ToolDefinition, ToolExecutionContext, ToolExecutionMetadata, ToolResultContent, UpstreamErrorDetails } from '../../types';
+import { canonicalize } from 'json-canonicalize';
+import { sha256Hex } from '../session/turnUndoRecord';
 import type { IMContext } from './orchestrator';
 import type { LLMAdapter } from '../llm/adapter';
 import { LLMError, formatLlmDisplayError, normalizeUpstreamErrorDetails } from '../llm/adapter';
@@ -40,6 +42,7 @@ import { positiveInteger, resolveContextWindow } from '../llm/contextWindow';
 import { probeContextWindow } from '../llm/contextWindowProbe';
 import { localServerKind } from '../llm/localProvider';
 import { adapterKindFor, usageProtocolFor } from '../llm/adapterKind';
+import { assertRuntimeModelIdentity, type RuntimeModelIdentity } from './runtimeModelIdentity';
 import { promptTokensOf } from '../llm/usageAccounting';
 import { applyDeclaredCapabilities } from '../llm/applyDeclaredCapabilities';
 import { resolveModelProfile } from '../llm/modelProfile';
@@ -74,7 +77,7 @@ import { emitHook } from './lifecycleHooks';
 import type { SubagentStartEvent, SubagentEndEvent, PreToolCallEvent } from './lifecycleHooks';
 import { startSubagentSpan } from '../observability/langfuse';
 import { format, getI18n } from '../../i18n';
-import { appendInstructionToHistory, drainDispatchInstructionEntries, hasDispatchInput, MEMBER_INSTRUCTION_STEP } from './dispatchInput';
+import { appendInstructionToHistory, drainDispatchInstructionEntries, enqueueDispatchInput, hasDispatchInput, snapshotDispatchInstructions, MEMBER_INSTRUCTION_STEP } from './dispatchInput';
 import { matchesToolName } from '../skill/toolFilter';
 import { withOfferedToolsHint } from '../tools/offeredToolsHint';
 import { createLogger } from '../logging/logger';
@@ -101,6 +104,9 @@ import {
   prepareDelegatedUserTurnForRequest,
 } from '../subagent/delegatedUserTurnMaterializer';
 import { preflightDelegatedMedia, type DelegatedMediaFailureReason } from '../subagent/delegatedMediaPreflight';
+import { checkRuntimeActive, isRuntimeControlSignal, RuntimeContinuationFailure, RuntimeSuspended } from './runtimeContinuation';
+import type { SubagentLoopContinuation, SubagentLoopState, SubagentTurnState } from './subagentContinuation';
+import { SubagentPresentation } from './subagentPresentation';
 
 const logger = createLogger('subagentLoop');
 
@@ -228,6 +234,7 @@ async function settleSequentially<T, R>(
       settled.push({ status: 'fulfilled', value: await run(item) });
     } catch (reason) {
       settled.push({ status: 'rejected', reason });
+      if (isRuntimeControlSignal(reason)) break;
     }
   }
   return settled;
@@ -371,6 +378,7 @@ export function buildSubagentModelUnavailableFailure(
   agent: Pick<SubagentDefinition, 'name' | 'model'>,
   runSettings: Readonly<SettingsState>,
   liveSettings: Pick<SettingsState, 'providers'>,
+  modelIdentity?: RuntimeModelIdentity,
 ): SubagentResult | null {
   const providerId = runSettings.activeModel.providerId;
   if (providerId === 'enterprise-gateway') return null;
@@ -380,7 +388,7 @@ export function buildSubagentModelUnavailableFailure(
   })();
   if (gatewayMode) return null;
 
-  const ref = { providerId, modelId: resolveAgentModel(agent.model, runSettings) };
+  const ref = modelIdentity ?? { providerId, modelId: resolveAgentModel(agent.model, runSettings) };
   const reason = getModelUnavailableReason(liveSettings, ref);
   if (!reason) return null;
   logger.warn('subagent refused: model unavailable', { agent: agent.name, reason, ...ref });
@@ -512,6 +520,8 @@ export function buildSubagentMcpPreflightFailure(
 }
 
 export interface SubagentLoopOptions {
+  modelIdentity?: RuntimeModelIdentity;
+  continuation?: SubagentLoopContinuation;
   operationOwner?: import('../tools/operationAuthorization').ToolOperationOwner;
   teamApprovalDispatch?: { id: string; fingerprint: string };
   agent: SubagentDefinition;
@@ -629,6 +639,20 @@ export interface SubagentLoopOptions {
   workspaceReader?: WorkspaceReader;
 }
 
+async function savedModelIdentity(model: RuntimeModelIdentity | SubagentLoopState['model']): Promise<SubagentLoopState['model']> {
+  if (!('baseUrl' in model)) return model;
+  const { providerId, modelId, adapterKind, baseUrl } = model;
+  return { providerId, modelId, adapterKind, endpointDigest: await sha256Hex(new TextEncoder().encode(baseUrl)) };
+}
+
+function savedToolDefinition(tool: ToolDefinition) {
+  const { name, description, descriptionByFamily, inputSchema, execution, ui, isConcurrencySafe } = tool;
+  return { name, description, inputSchema,
+    ...(descriptionByFamily && { descriptionByFamily }), ...(execution && { execution }), ...(ui && { ui }),
+    ...(typeof isConcurrencySafe === 'boolean' && { isConcurrencySafe }),
+  };
+}
+
 function warnPatternsWithoutKnownTool(agentName: string, fieldName: 'tools' | 'disallowedTools', patterns: string[], tools: ToolDefinition[]): void {
   const unknown = patterns.filter((pattern) =>
     !tools.some((tool) => matchesToolName(tool.name, pattern)),
@@ -640,24 +664,40 @@ function warnPatternsWithoutKnownTool(agentName: string, fieldName: 'tools' | 'd
 
 export async function runSubagentLoop(options: SubagentLoopOptions): Promise<SubagentResult> {
   const { agent, task, context, parentConversationSummary, commandConfirmCallback, filePermissionCallback, onProgress } = options;
+  const continuation = options.continuation;
+  const restored = continuation?.restored;
+  if (continuation && !options.agentRunId) throw new RuntimeContinuationFailure('Persistent subagent execution requires its stable identity');
+  if (continuation && !options.signal) throw new RuntimeContinuationFailure('Persistent subagent execution requires its lifetime signal');
+  if (restored && restored.agentRunId !== options.agentRunId) throw new RuntimeContinuationFailure('Subagent execution identity changed');
   const runStanding: SubagentRunStanding = { ownsUserTurn: options.ownsUserTurn === true };
-  const startTime = Date.now();
-  let totalToolCalls = 0;
-  let totalInputTokens = 0;
-  let totalOutputTokens = 0;
-  let resultBuffer = '';
-  let completedTurns = 0;
+  const startTime = Date.now() - (restored?.elapsedMilliseconds ?? 0);
+  let totalToolCalls = restored?.totalToolCalls ?? 0;
+  let totalInputTokens = restored?.totalInputTokens ?? 0;
+  let totalOutputTokens = restored?.totalOutputTokens ?? 0;
+  let resultBuffer = restored?.resultBuffer ?? '';
+  let completedTurns = restored?.completedTurns ?? 0;
+  let saveProgress: ((result?: SubagentResult) => Promise<void>) | undefined;
+  const retainCompletedWork = (result: SubagentResult): SubagentResult => restored ? new SubagentResult({
+    ...result, toolCallCount: totalToolCalls, turnCount: completedTurns,
+    tokenUsage: { input: totalInputTokens, output: totalOutputTokens }, duration: restored.elapsedMilliseconds / 1000,
+  }) : result;
+  if (restored?.result) {
+    const model = await savedModelIdentity(restored.model);
+    const [saved] = await Promise.allSettled([Promise.resolve().then(() => continuation!.save({ ...restored, model }))]);
+    if (saved.status === 'rejected') throw new RuntimeContinuationFailure('Subagent result could not be saved', { cause: saved.reason });
+    return new SubagentResult(restored.result);
+  }
 
   // The caller owns signal freshness. Treat an already-aborted signal as a
   // real cancellation; silently replacing it can resurrect a stopped task.
   const signal = options.signal;
   if (signal?.aborted) {
     return new SubagentResult({
-      text: getI18n().chat.subagent.taskCancelled,
-      toolCallCount: 0,
-      turnCount: 0,
-      tokenUsage: { input: 0, output: 0 },
-      duration: 0,
+      text: resultBuffer || getI18n().chat.subagent.taskCancelled,
+      toolCallCount: totalToolCalls,
+      turnCount: completedTurns,
+      tokenUsage: { input: totalInputTokens, output: totalOutputTokens },
+      duration: (restored?.elapsedMilliseconds ?? 0) / 1000,
       stopReason: 'aborted',
     });
   }
@@ -669,14 +709,14 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
       || options.parentLoopId !== origin.loopId
       || options.parentUserMessageId !== origin.messageId
     ) {
-      return new SubagentResult({
+      return retainCompletedWork(new SubagentResult({
         text: getI18n().chat.subagent.delegatedMediaInvalid,
         toolCallCount: 0,
         turnCount: 0,
         tokenUsage: { input: 0, output: 0 },
         duration: 0,
         stopReason: 'error',
-      });
+      }));
     }
   }
 
@@ -695,30 +735,50 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
   // roster would start an agent that cannot perform its declared job.
   const allTools = toolInvoker.getAllTools();
   const mcpPreflightFailure = buildSubagentMcpPreflightFailure(agent, allTools);
-  if (mcpPreflightFailure) return mcpPreflightFailure;
+  if (mcpPreflightFailure) return retainCompletedWork(mcpPreflightFailure);
 
-  const settings = settingsReader.getSnapshot();
+  const settings = { ...settingsReader.getSnapshot(), ...(restored ? {
+    maxOutputTokens: restored.requestSettings.maxOutputTokens,
+    contextWindowSize: restored.requestSettings.contextWindowSize,
+  } : {}) };
+  if (options.modelIdentity) assertRuntimeModelIdentity(settings, options.modelIdentity);
   const modelFailure = buildSubagentModelUnavailableFailure(
     agent,
     settings,
     (options.liveSettingsReader ?? getSettingsReader()).getSnapshot(),
+    options.modelIdentity,
   );
-  if (modelFailure) return modelFailure;
-  const effectiveModelId = resolveAgentModel(agent.model, settings);
+  if (modelFailure) return retainCompletedWork(modelFailure);
+  const effectiveModelId = options.modelIdentity?.modelId ?? resolveAgentModel(agent.model, settings);
   const startupCreds = (() => {
     try { return resolveEffectiveLlmCreds(getActiveApiKey(settings), undefined); } catch { return null; }
   })();
   const startupProvider = getActiveProvider(settings);
-  const adapterKind = adapterKindFor(startupProvider, startupCreds?.forceOpenAiCompatible === true);
+  const adapterKind = options.modelIdentity?.adapterKind ?? adapterKindFor(startupProvider, startupCreds?.forceOpenAiCompatible === true);
   const startupDeclared = resolveDelegatedDeclaredCapabilities(startupProvider, effectiveModelId);
   const startupCaps = applyDeclaredCapabilities(resolveCapabilities(effectiveModelId), startupDeclared);
-  const startupProfile = resolveModelProfile({
+  const startupProfile = restored?.profile ?? resolveModelProfile({
     modelId: effectiveModelId,
     provider: startupProvider,
     declared: startupDeclared,
   });
+  const modelIdentity = options.modelIdentity ?? { providerId: startupProvider?.id ?? settings.activeModel.providerId,
+    modelId: effectiveModelId, baseUrl: startupProvider?.baseUrl ?? '', adapterKind };
+  const savedModel = continuation && await savedModelIdentity(modelIdentity);
+  if (restored && canonicalize(await savedModelIdentity(restored.model)) !== canonicalize(savedModel)) {
+    throw new RuntimeContinuationFailure('Subagent execution model changed');
+  }
+  if (restored?.discoveredCapabilities) {
+    const caps = restored.discoveredCapabilities;
+    if (caps.maxOutputTokens !== undefined) capsPort.recordMaxOutputTokens(modelIdentity.providerId, effectiveModelId, caps.maxOutputTokens);
+    if (caps.contextWindow !== undefined) capsPort.recordContextWindow(modelIdentity.providerId, effectiveModelId, caps.contextWindow, caps.contextWindowProbe);
+    if (caps.isReasoningModel) capsPort.recordReasoningObserved(modelIdentity.providerId, effectiveModelId);
+  }
+  if (restored && options.dispatchKey) for (const instruction of restored.pendingInstructions) {
+    enqueueDispatchInput(options.dispatchKey, instruction.text, instruction.id);
+  }
   // 子代理自己的模型能不能看图、电脑操控走哪一档（与主循环同一算法）
-  const agentCapabilities = resolveDelegatedModelCapabilities(agent.model, settings);
+  const agentCapabilities = resolveDelegatedModelCapabilities(agent.model, settings, options.modelIdentity?.modelId);
   const delegatedPreflight = preflightDelegatedMedia(
     options.delegatedUserTurn,
     startupCaps,
@@ -740,17 +800,17 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
       image_total_too_large: getI18n().chat.subagent.delegatedMediaLimitExceeded,
       invalid_turn: getI18n().chat.subagent.delegatedMediaInvalid,
     };
-    return new SubagentResult({ text: failureText[delegatedPreflight.diagnostic.reason], toolCallCount: 0, turnCount: 0, tokenUsage: { input: 0, output: 0 }, duration: 0, stopReason: 'error' });
+    return retainCompletedWork(new SubagentResult({ text: failureText[delegatedPreflight.diagnostic.reason], toolCallCount: 0, turnCount: 0, tokenUsage: { input: 0, output: 0 }, duration: 0, stopReason: 'error' }));
   }
 
   // 与主循环相同：本地服务商运行开始问一次实际加载的长度，用户填了「上下文长度」就不问
-  let probedContextWindow: number | undefined;
-  if (startupProvider && startupDeclared?.maxInputTokens === undefined) {
+  let probedContextWindow: number | undefined = restored?.probedContextWindow;
+  if (!restored && startupProvider && startupDeclared?.maxInputTokens === undefined) {
     probedContextWindow = await probeContextWindow(startupProvider, effectiveModelId);
   }
 
   // Lifecycle: subagentStart
-  await emitHook({ type: 'subagentStart', timestamp: Date.now(), agentName: agent.name, task });
+  if (!restored) await emitHook({ type: 'subagentStart', timestamp: Date.now(), agentName: agent.name, task });
 
   // Observability: open a Langfuse span (no-op when Langfuse not configured)
   const subagentSpan = startSubagentSpan(options.parentConversationId ?? null, { agentName: agent.name, task });
@@ -767,7 +827,8 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
       hour: '2-digit', minute: '2-digit', hour12: false,
     });
 
-    let systemPrompt = agent.systemPrompt;
+    let systemPrompt = restored?.systemPrompt ?? agent.systemPrompt;
+    if (!restored) {
     systemPrompt += `\n\n## Current Time\n${dateStr} ${timeStr}`;
     if (workspacePath) {
       systemPrompt += `\n\n## Current Workspace\nPath: ${workspacePath}`;
@@ -856,6 +917,7 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
 - Your available tool set and permissions were fixed when this run started and cannot be expanded in this session.
 - If you lack a tool needed to complete the task, tell the parent agent exactly what is missing.
 - Do not work around a missing tool by simulating it or installing alternative software.`;
+    }
 
     // 2. Get + filter tools
     if (Array.isArray(agent.tools) && agent.tools.length > 0) {
@@ -866,13 +928,19 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
     }
     // One editing style per model and the family's tool descriptions, from
     // the profile of the model this subagent runs on.
-    const tools = selectToolsForProfile(resolveSubagentToolRoster(
+    const availableTools = selectToolsForProfile(resolveSubagentToolRoster(
       allTools,
       agent,
       options.allowedTools,
       options.blockedTools,
       runStanding,
     ).map((tool) => adaptComputerToolForTier(tool, agentCapabilities.computerUseTier, isWindows())), startupProfile);
+    const tools = restored ? restored.tools.map(definition => {
+      const tool = availableTools.find(candidate => candidate.name === definition.name);
+      if (!tool) throw new RuntimeContinuationFailure('A saved subagent tool is unavailable');
+      if (canonicalize(definition) !== canonicalize(savedToolDefinition(tool))) throw new RuntimeContinuationFailure('A saved subagent tool definition changed');
+      return tool;
+    }) : availableTools;
     // The resolver always strips orchestration tools from sub-agents to prevent recursive
     // fan-out (a sub-agent spawning its own batch → unbounded blow-up, since there
     // is no depth/total-agent cap). Multi-agent orchestration is a main-agent-only
@@ -894,6 +962,7 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
     if (offeredToolNames.has(TOOL_NAMES.PRESENT_FILES)) {
       systemPrompt += `\n\n## Handing Files to the User\nYour result is shown to the user as the reply. ${PRESENT_FILES_RULE}`;
     }
+    if (restored) systemPrompt = restored.systemPrompt;
 
     // 4. Create LLM adapter
     // Enterprise mode always uses OpenAI-compatible adapter (LiteLLM exposes that interface).
@@ -903,29 +972,42 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
     const adapter: LLMAdapter = selectChatAdapter(adapterKind);
 
     // 5. Initialize local messages
-    const userContent = await buildInitialSubagentUserContent({
+    const userContent = restored ? undefined : await buildInitialSubagentUserContent({
       task,
       context,
       delegatedUserTurn: options.delegatedUserTurn,
       imageDisposition: delegatedPreflight.imageDisposition,
     });
-    const messages: Message[] = [
+    const messages: Message[] = restored ? structuredClone(restored.messages) : [
       {
         id: 'sub-user-0',
         role: 'user',
-        content: userContent,
+        content: userContent!,
         timestamp: Date.now(),
       },
     ];
     const activeRichResults = new ActiveToolResultAdmission();
+    if (restored) for (const message of messages) {
+      for (const call of message.toolCalls ?? []) {
+        const contextCall = message.toolCallsForContext?.find(entry => entry.id === call.id);
+        const token = activeRichResults.admit(call.resultContent);
+        call.resultContent = activeRichResults.get(token);
+        if (contextCall) contextCall.resultContent = call.resultContent;
+        activeRichResults.bindRelease(token, () => {
+          delete call.resultContent;
+          if (contextCall) delete contextCall.resultContent;
+        });
+      }
+    }
 
     // 6. Main loop
     // maxTurns priority: agent definition > global setting > DEFAULT_MAX_TURNS
     // (200, matching Claude Code's fork subagent). Shared with agentLoop via
     // resolveMaxTurns so the cap chain + unlimited escape hatch can't drift.
     const globalMaxTurns = settingsReader.getSnapshot().agentMaxTurns;
-    const maxTurns = resolveMaxTurns({ definitionMaxTurns: agent.maxTurns, globalMaxTurns });
-    let terminalStopReason: SubagentStopReason = 'max_turns';
+    const currentMaxTurns = resolveMaxTurns({ definitionMaxTurns: agent.maxTurns, globalMaxTurns });
+    const maxTurns = restored ? Math.min(restored.maxTurns ?? Infinity, currentMaxTurns) : currentMaxTurns;
+    let terminalStopReason: SubagentStopReason = restored?.terminalStopReason ?? 'max_turns';
 
     // Abort sustained no-progress (all tool calls unparseable, or truncated with
     // no output) after MAX_NO_PROGRESS_TURNS consecutive turns (shared with
@@ -933,20 +1015,42 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
     // _parse_error tool result; only a weak model that can't produce valid tool
     // calls at all trips this — without it the loop would spin up to maxTurns
     // (200) burning tokens.
-    let consecutiveNoProgress = 0;
-    const malformedToolCallGuard = createMalformedToolCallGuard();
+    let consecutiveNoProgress = restored?.consecutiveNoProgress ?? 0;
+    const malformedToolCallGuard = createMalformedToolCallGuard(restored?.malformedToolCallRetried);
 
     // Max-output-tokens recovery state (mirrors agentLoop): on a max_tokens
     // truncation with no tool call, re-prompt with an escalated budget rather than
     // ending the subagent on a single truncation. Reset on a normal tool_use turn.
-    let maxOutputTokensRecoveryCount = 0;
+    let maxOutputTokensRecoveryCount = restored?.maxOutputTokensRecoveryCount ?? 0;
     // The last request whose usage the provider returned (contextMeasure.ts).
-    let usageAnchor: UsageAnchor | null = null;
+    let usageAnchor: UsageAnchor | null = restored?.usageAnchor ?? null;
     // Set when the previous turn was a recovery continuation, so the next turn's
     // text is stitched onto the buffer with no separator (resume mid-thought).
-    let resumingFromTruncation = false;
-
-    for (let turn = 0; turn < maxTurns; turn++) {
+    let resumingFromTruncation = restored?.resumingFromTruncation ?? false;
+    let nextTurn = restored?.nextTurn ?? 0;
+    let currentTurn = restored?.turn ? structuredClone(restored.turn) : undefined;
+    const presentation = new SubagentPresentation(restored?.presentation);
+    saveProgress = async (result?: SubagentResult) => {
+      if (!continuation || !savedModel) return;
+      const snapshot = {
+        version: 1 as const, agentRunId: options.agentRunId!, model: savedModel, profile: startupProfile,
+        requestSettings: { maxOutputTokens: settings.maxOutputTokens, contextWindowSize: settings.contextWindowSize },
+        tools: tools.map(savedToolDefinition),
+        systemPrompt, messages: structuredClone(messages), nextTurn, maxTurns: Number.isFinite(maxTurns) ? maxTurns : null,
+        completedTurns, totalToolCalls, totalInputTokens, totalOutputTokens, resultBuffer,
+        elapsedMilliseconds: Date.now() - startTime, terminalStopReason, consecutiveNoProgress,
+        malformedToolCallRetried: malformedToolCallGuard.retried, maxOutputTokensRecoveryCount, usageAnchor,
+        resumingFromTruncation, probedContextWindow,
+        discoveredCapabilities: capsPort.get(modelIdentity.providerId, effectiveModelId),
+        pendingInstructions: options.dispatchKey ? snapshotDispatchInstructions(options.dispatchKey) : [],
+        presentation: presentation.snapshot(currentTurn),
+        ...(currentTurn ? { turn: structuredClone(currentTurn) } : {}), ...(result ? { result: { ...result } } : {}),
+      };
+      const [saved] = await Promise.allSettled([Promise.resolve().then(() => continuation.save(snapshot))]);
+      if (saved.status === 'rejected') throw new RuntimeContinuationFailure('Subagent progress could not be saved', { cause: saved.reason });
+    };
+    for (let turn = nextTurn; turn < maxTurns; turn++) {
+      nextTurn = turn;
       if (signal?.aborted) {
         const abortResult = new SubagentResult({
           text: abortedResultText(resultBuffer, signal),
@@ -958,14 +1062,16 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
         });
         await emitHook({ type: 'subagentEnd', timestamp: Date.now(), agentName: agent.name, result: abortResult.text, error: false });
         subagentSpan.end({ output: abortResult.text, tokenUsage: abortResult.tokenUsage, toolCallCount: abortResult.toolCallCount, turnCount: abortResult.turnCount, duration: abortResult.duration });
+        if (continuation) await saveProgress(abortResult);
         return abortResult;
       }
 
       // A direct user instruction to THIS member while it runs (block M):
       // show it in the member's process as a step, then put it in front of the
       // model as user content before this turn's request.
-      const turnInstructions = options.dispatchKey ? drainDispatchInstructionEntries(options.dispatchKey) : [];
-      turnInstructions.forEach((note, noteIndex) => {
+      const resumedTurn = currentTurn?.index === turn ? currentTurn : undefined;
+      const turnInstructions = resumedTurn?.instructions ?? (options.dispatchKey ? drainDispatchInstructionEntries(options.dispatchKey) : []);
+      if (!resumedTurn) turnInstructions.forEach((note, noteIndex) => {
         appendInstructionToHistory(messages, format(getI18n().chat.subagent.memberInstruction, { text: note.text }), `sub-note-${turn}-${noteIndex}`);
         onProgress?.({ type: 'tool-start', id: `note-${turn}-${noteIndex}`, toolName: MEMBER_INSTRUCTION_STEP, toolInput: { text: note.text } });
       });
@@ -974,12 +1080,30 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
         id: string;
         name: string;
         input: Record<string, unknown>;
-      }> = [];
-      let turnText = '';
-      let shouldContinue = false;
-      let lastStopReason = '';
-      let sawThinking = false;
-      let malformedToolCallSeen = false;
+      }> = resumedTurn?.modelCompleted ? resumedTurn.calls : [];
+      let turnText = resumedTurn?.modelCompleted ? resumedTurn.text : '';
+      let shouldContinue = resumedTurn?.modelCompleted ? resumedTurn.shouldContinue : false;
+      let lastStopReason = resumedTurn?.modelCompleted ? resumedTurn.stopReason : '';
+      let sawThinking = resumedTurn?.modelCompleted ? resumedTurn.sawThinking : false;
+      let malformedToolCallSeen = resumedTurn?.modelCompleted ? resumedTurn.malformedToolCallSeen : false;
+      const records: SubagentTurnState['records'] = resumedTurn?.records ?? {};
+      const savedTool = (id: string) => Object.hasOwn(records, id) ? records[id] : undefined;
+      const toolRecord = (id: string) => {
+        if (!Object.hasOwn(records, id)) Object.defineProperty(records, id, {
+          value: {}, enumerable: true, writable: true, configurable: true,
+        });
+        return records[id];
+      };
+      const compactionReads: SubagentTurnState['compactionReads'] = resumedTurn?.compactionReads ?? {};
+      let compactionSummary = resumedTurn?.compactionSummary;
+      const assistantMessageId = resumedTurn?.assistantMessageId ?? `sub-asst-${turn}`;
+      const captureTurn = (modelCompleted: boolean): SubagentTurnState => ({ index: turn, assistantMessageId, modelCompleted,
+        calls: collectedToolCalls, records, compactionReads, compactionSummary, instructions: turnInstructions, text: turnText, shouldContinue,
+        stopReason: lastStopReason, sawThinking, malformedToolCallSeen });
+      currentTurn = captureTurn(resumedTurn?.modelCompleted === true);
+      if (!resumedTurn?.modelCompleted) {
+      if (continuation?.assertActive) await checkRuntimeActive(() => continuation.assertActive!(), signal!);
+      if (continuation) await saveProgress();
       /**
        * 当前这一次 chat() 调用的用量。provider 的流内用量是累计快照，同一次请求里
        * 后到的事件是修订，按字段取最新值；加进总计的时机见下面的 chatFn。
@@ -1090,6 +1214,11 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
           >= inputBudget * COMPACTION_TRIGGER_RATIO
       ) {
         const marker = await compactHistory({
+          summaryProgress: continuation ? { text: compactionSummary, async save(text) {
+            compactionSummary = text;
+            currentTurn = captureTurn(false);
+            await saveProgress!();
+          } } : undefined,
           history: messages,
           inputBudget,
           retainTokens: Math.floor(inputBudget * RETAINED_TAIL_RATIO),
@@ -1105,9 +1234,34 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
             signal,
           },
           readFile: readFileThroughTool(
-            async (input, context) => toolInvoker.toolResultToString(
-              await toolInvoker.executeAnyTool(TOOL_NAMES.READ_FILE, input, async () => false, async () => false, context),
-            ),
+            async (input, context) => {
+              if (!continuation) return toolInvoker.toolResultToString(
+                await toolInvoker.executeAnyTool(TOOL_NAMES.READ_FILE, input, async () => false, async () => false, context));
+              const previous = Object.entries(compactionReads).find(([, entry]) => canonicalize(entry.input) === canonicalize(input));
+              const toolCallId = previous?.[0] ?? `sub-compaction-${turn}-${Object.keys(compactionReads).length}`;
+              const entry = previous?.[1] ?? (compactionReads[toolCallId] = { input });
+              if (entry.result) {
+                if (entry.result.metadata) context.reportMetadata?.(entry.result.metadata);
+                return entry.result.result;
+              }
+              if (continuation.assertActive) await checkRuntimeActive(() => continuation.assertActive!(), signal!);
+              await saveProgress!();
+              const started = Date.now();
+              let metadata: ToolExecutionMetadata | undefined;
+              const [outcome] = await Promise.allSettled([toolInvoker.executeAnyTool(TOOL_NAMES.READ_FILE, input,
+                async () => false, async () => false, { ...context, toolCallId, assistantMessageId,
+                  reportMetadata(value) { metadata = { ...metadata, ...value }; context.reportMetadata?.(value); },
+                })]);
+              if (outcome.status === 'rejected') {
+                if (isRuntimeControlSignal(outcome.reason) || signal?.aborted) throw outcome.reason;
+                if (toolInvoker.failureMode === 'terminate') throw new RuntimeContinuationFailure('Subagent context reading requires recovery', { cause: outcome.reason });
+                throw outcome.reason;
+              }
+              const result = toolInvoker.toolResultToString(outcome.value);
+              entry.result = { id: toolCallId, result, duration: Date.now() - started, error: isToolResultError(result), metadata };
+              await saveProgress!();
+              return result;
+            },
             {
               operationOwner: options.operationOwner,
               workspacePath,
@@ -1192,6 +1346,7 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
             }
             break;
         }
+        if (continuation) currentTurn = captureTurn(false);
       };
 
       // 计量单位是一次 chat() 调用：调用之内，provider 的用量事件是同一次请求的累计
@@ -1267,6 +1422,7 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
       resultBuffer = appendTurnText(resultBuffer, turnText, resumingFromTruncation);
       resumingFromTruncation = false;
       completedTurns = turn + 1;
+      currentTurn = captureTurn(true);
 
       // 与主循环相同：写坏的操作悄悄重写一次，连续第二次把那句说明交回给派活的一方；
       // 撞到输出上限的回答交给下面的截断续写
@@ -1286,6 +1442,9 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
             totalTurns: maxTurns,
             usage: { inputTokens: totalInputTokens, outputTokens: totalOutputTokens },
           });
+          currentTurn = undefined;
+          nextTurn = turn + 1;
+          if (continuation) await saveProgress();
           continue;
         }
         const note = getI18n().chat.malformedToolCall;
@@ -1327,6 +1486,9 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
           totalTurns: maxTurns,
           usage: { inputTokens: totalInputTokens, outputTokens: totalOutputTokens },
         });
+        currentTurn = undefined;
+        nextTurn = turn + 1;
+        if (continuation) await saveProgress();
         continue;
       }
 
@@ -1366,6 +1528,9 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
       if (!shouldContinue && options.dispatchKey && hasDispatchInput(options.dispatchKey) && turn + 1 < maxTurns) {
         messages.push({ id: `sub-final-before-input-${turn}`, role: 'assistant', content: turnText, timestamp: Date.now() });
         // Drain at the next iteration, then submit another model request.
+        currentTurn = undefined;
+        nextTurn = turn + 1;
+        if (continuation) await saveProgress();
         continue;
       }
       if (!shouldContinue) {
@@ -1378,7 +1543,7 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
 
       // Append assistant message with tool calls to local history
       const assistantMsg: Message = {
-        id: `sub-asst-${turn}`,
+        id: assistantMessageId,
         role: 'assistant',
         content: turnText,
         timestamp: Date.now(),
@@ -1391,11 +1556,17 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
         })),
       };
       messages.push(assistantMsg);
+      }
+      const assistantMsg = messages.find(message => message.id === assistantMessageId);
+      if (!assistantMsg) throw new RuntimeContinuationFailure('Subagent tool batch has no saved assistant message');
+      currentTurn = captureTurn(true);
+      if (continuation) await saveProgress();
+      if (continuation?.assertActive) await checkRuntimeActive(() => continuation.assertActive!(), signal!);
 
       // Execute tools (routed through preToolCall/postToolCall hooks): in
       // parallel, or one after another when the model's profile says it
       // cannot take parallel tool calls.
-      const runToolCall = async (tc: ToolCall): Promise<{
+      const performToolCall = async (tc: ToolCall): Promise<{
           id: string;
           result: string;
           resultContentToken?: ActiveToolResultToken;
@@ -1403,6 +1574,7 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
           if (signal?.aborted) {
             return { id: tc.id, result: getI18n().chat.subagent.cancelled };
           }
+          if (continuation?.assertActive) await checkRuntimeActive(() => continuation.assertActive!(), signal!);
           // A model may emit a tool_use it was never offered. The advertised
           // schema is not an execution boundary, so recheck the frozen roster.
           if (!offeredToolNames.has(tc.name)) {
@@ -1436,6 +1608,7 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
             agentRunId: options.agentRunId,
             teamApprovalDispatch: options.teamApprovalDispatch,
             toolCallId: tc.id,
+            ...(continuation ? { assistantMessageId } : {}),
             loopId: options.parentLoopId,
             agentName: agent.name,
             interactionMode: resolveSubagentInteractionMode(options),
@@ -1463,7 +1636,8 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
             options.skillCommandApprovalFactory?.(subagentToolContext);
 
           // Emit preToolCall — may block or modify input
-          const preEvent = await emitHook({
+          const savedInput = continuation ? savedTool(tc.id)?.input : undefined;
+          const preEvent = savedInput ? undefined : await emitHook({
             type: 'preToolCall' as const,
             timestamp: Date.now(),
             toolName: tc.name,
@@ -1471,13 +1645,13 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
             abortSignal: signal,
             toolContext: subagentToolContext,
           } as PreToolCallEvent);
-          if (preEvent.blocked) {
+          if (preEvent?.blocked) {
             if (preEvent.blockReason) {
               return { id: tc.id, result: `Error: ${preEvent.blockReason}` };
             }
             return { id: tc.id, result: getI18n().chat.subagent.hookBlocked };
           }
-          const effectiveInput = preEvent.modifiedInput ?? tc.input;
+          const effectiveInput = savedInput ?? preEvent?.modifiedInput ?? tc.input;
 
           // A preToolCall hook may replace the input. Re-apply every
           // input-sensitive allowlist to the value that will actually be
@@ -1485,6 +1659,10 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
           // out-of-bound one after the first check above.
           const postHookBoundaryError = checkDispatchToolBoundary(agent, options.allowedTools, tc.name, effectiveInput, runStanding);
           if (postHookBoundaryError) return { id: tc.id, result: postHookBoundaryError };
+          if (continuation && !savedInput) {
+            toolRecord(tc.id).input = structuredClone(effectiveInput);
+            await saveProgress!();
+          }
 
           const toolStart = Date.now();
           try {
@@ -1521,6 +1699,11 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
             });
             return { id: tc.id, result, resultContentToken };
           } catch (err) {
+            if (isRuntimeControlSignal(err)) throw err;
+            if (toolInvoker.failureMode === 'terminate') {
+              if (signal?.aborted) throw err;
+              throw new RuntimeContinuationFailure('Subagent tool execution requires recovery', { cause: err });
+            }
             const errMsg = err instanceof Error ? err.message : String(err);
             const result = `Error: ${errMsg}`;
             const durationMs = Date.now() - toolStart;
@@ -1538,12 +1721,33 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
             return { id: tc.id, result };
           }
         };
+      const runToolCall = continuation ? async (tc: ToolCall) => {
+        const entry = toolRecord(tc.id);
+        if (entry.result) {
+          const token = activeRichResults.admit(entry.result.resultContent);
+          entry.result.resultContent = activeRichResults.get(token);
+          activeRichResults.bindRelease(token, () => { if (entry.result) delete entry.result.resultContent; });
+          return { id: tc.id, result: entry.result.result, resultContentToken: token };
+        }
+        const started = Date.now();
+        const value = await performToolCall(tc);
+        entry.result = { id: tc.id, result: value.result, resultContent: activeRichResults.get(value.resultContentToken),
+          duration: Date.now() - started, error: isToolResultError(value.result) };
+        activeRichResults.bindRelease(value.resultContentToken, () => { if (entry.result) delete entry.result.resultContent; });
+        await saveProgress!();
+        return value;
+      } : performToolCall;
       // 按工具的 inputSchema 修复写错形状的参数（档案打开该护栏时）；修不好的
       // 原样交给工具，由工具把错误返回给模型
       const dispatchToolCalls = repairToolCallsForProfile(collectedToolCalls, tools, startupProfile, logger);
       const toolResults = startupProfile.capabilities.parallelToolCalls
         ? await Promise.allSettled(dispatchToolCalls.map(runToolCall))
         : await settleSequentially(dispatchToolCalls, runToolCall);
+      const interruptions = toolResults.filter((result): result is PromiseRejectedResult => result.status === 'rejected' && isRuntimeControlSignal(result.reason));
+      const failed = interruptions.find(result => result.reason instanceof RuntimeContinuationFailure);
+      if (failed) throw failed.reason;
+      if (interruptions[0]) throw interruptions[0].reason;
+      if (continuation && signal?.aborted) throw signal.reason;
 
       // Build tool result entries. A result too long for the context keeps
       // its beginning and end; the whole text goes to a file under the parent
@@ -1610,8 +1814,13 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
         activeRichResults.bindRelease(entry.resultContentToken, () => {
           if (toolCall) delete toolCall.resultContent;
           if (contextCall) delete contextCall.resultContent;
+          const saved = records[entry.id]?.result;
+          if (saved) delete saved.resultContent;
         });
       });
+      currentTurn = undefined;
+      nextTurn = turn + 1;
+      if (continuation) await saveProgress();
     }
 
     const finalText = resultBuffer || getI18n().chat.subagent.noContent;
@@ -1628,8 +1837,13 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
     });
     await emitHook({ type: 'subagentEnd', timestamp: Date.now(), agentName: agent.name, result: finalResult.text, error: false });
     subagentSpan.end({ output: finalResult.text, tokenUsage: finalResult.tokenUsage, toolCallCount: finalResult.toolCallCount, turnCount: finalResult.turnCount, duration: finalResult.duration });
+    if (continuation) await saveProgress(finalResult);
     return finalResult;
   } catch (err) {
+    if (isRuntimeControlSignal(err)) {
+      if (err instanceof RuntimeSuspended && saveProgress) await saveProgress();
+      throw err;
+    }
     const errMsg = err instanceof Error ? err.message : String(err);
     const wasAborted = signal?.aborted
       || (err instanceof Error && err.name === 'AbortError')
@@ -1645,6 +1859,7 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
       });
       await emitHook({ type: 'subagentEnd', timestamp: Date.now(), agentName: agent.name, result: abortResult.text, error: false });
       subagentSpan.end({ output: abortResult.text, tokenUsage: abortResult.tokenUsage, toolCallCount: abortResult.toolCallCount, turnCount: abortResult.turnCount, duration: abortResult.duration });
+      if (continuation && saveProgress) await saveProgress(abortResult);
       return abortResult;
     }
     const errorResult = new SubagentResult({
@@ -1664,6 +1879,7 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
     });
     await emitHook({ type: 'subagentEnd', timestamp: Date.now(), agentName: agent.name, result: errorResult.text, error: true });
     subagentSpan.end({ output: errorResult.text, tokenUsage: errorResult.tokenUsage, toolCallCount: errorResult.toolCallCount, turnCount: errorResult.turnCount, duration: errorResult.duration, error: errMsg });
+    if (continuation && saveProgress) await saveProgress(errorResult);
     return errorResult;
   }
 }

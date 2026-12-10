@@ -47,6 +47,8 @@ import { batchSummaryHasNonSuccess } from './batchTerminalSummary';
 import { getExecutionPort } from './ports/executionPort';
 import { firstImageContent, imageIdentities } from '../tools/toolResultContent';
 import { snapshotResultImage } from '../session/outputSnapshots';
+import { checkRuntimeActive, isRuntimeControlSignal, RuntimeContinuationFailure, type RuntimeToolJournal } from './runtimeContinuation';
+import { FileOperationDenied } from '@/core/tools/fileOperation';
 
 const logger = createLogger('toolExecutor');
 
@@ -118,6 +120,7 @@ export interface ToolBatchParams {
    * tools' own concurrency verdicts say. Omitted means `true`.
    */
   parallelToolCalls?: boolean;
+  continuation?: RuntimeToolJournal;
 }
 
 export interface ToolBatchResult {
@@ -181,8 +184,13 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
   const isComputerTool = (tc: ToolCall) => computerToolNames.has(tc.name);
   const isScopedRun = toolContext.authorizationScopeId !== undefined;
 
-  // Update the assistant message with tool calls
-  chatDelta.setMessageToolCalls(conversationId, assistantMsgId, collectedToolCalls);
+  const existingCalls = params.continuation
+    ? getConversationReader().getConversation(conversationId)?.messages.find(message => message.id === assistantMsgId)?.toolCalls ?? []
+    : [];
+  const projectedIds = new Set(existingCalls.filter(call => call.result !== undefined).map(call => call.id));
+  chatDelta.setMessageToolCalls(conversationId, assistantMsgId, collectedToolCalls.map(call =>
+    projectedIds.has(call.id) ? { ...call, ...existingCalls.find(existing => existing.id === call.id) } : call,
+  ));
 
   // Execute tools in parallel using Promise.allSettled
   chatDelta.setAgentStatus(conversationId, 'tool-calling', `${collectedToolCalls.length} tools`);
@@ -229,7 +237,28 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
     return refusal && withOfferedToolsHint(refusal, name, toolContext.offeredToolNames);
   };
 
-  const executeSingleTool = async (tc: typeof collectedToolCalls[number]): Promise<ToolExecResult> => {
+  const savingTools = new Set<string>();
+  let interruption: unknown;
+  const savedTool = (id: string) => params.continuation && Object.hasOwn(params.continuation.records, id)
+    ? params.continuation.records[id] : undefined;
+  const saveTool = async (id: string, update: import('./runtimeContinuation').RuntimeToolRecord): Promise<void> => {
+    if (!params.continuation) return;
+    Object.defineProperty(params.continuation.records, id, {
+      value: { ...savedTool(id), ...update }, enumerable: true, writable: true, configurable: true,
+    });
+    savingTools.add(id);
+    await params.continuation.save();
+    savingTools.delete(id);
+  };
+  const executionInterruption = (error: unknown, id: string): unknown => savingTools.has(id)
+    ? new RuntimeContinuationFailure('Tool progress could not be saved', { cause: error })
+    : isRuntimeControlSignal(error) ? error : undefined;
+  const recordInterruption = (error: unknown, id: string): void => {
+    const next = executionInterruption(error, id);
+    if (next && !(interruption instanceof RuntimeContinuationFailure)) interruption = next;
+  };
+
+  const executeTool = async (tc: typeof collectedToolCalls[number]): Promise<ToolExecResult> => {
     const boundaryError = checkToolBoundary(tc.name, tc.input);
     if (boundaryError) {
       return { id: tc.id, result: boundaryError, resultContent: undefined, error: true, duration: 0 };
@@ -239,9 +268,11 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
     if (abortController.signal.aborted) {
       return { id: tc.id, result: TOOL_RESULT_CANCELLED_MARKER, resultContent: undefined, error: false, duration: 0 };
     }
+    if (params.continuation?.assertActive) await checkRuntimeActive(() => params.continuation!.assertActive!(), abortController.signal);
 
     // Emit preToolCall hook (can block or modify input)
-    const preEvent = await emitHook({
+    const prepared = savedTool(tc.id)?.input;
+    const preEvent: Pick<PreToolCallEvent, 'blocked' | 'blockReason' | 'modifiedInput'> = prepared ? { modifiedInput: prepared } : await emitHook({
       type: 'preToolCall' as const,
       timestamp: Date.now(),
       conversationId,
@@ -301,6 +332,7 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
     // Observability: record this tool execution as a span (no-op when disabled)
     const toolSpan = startToolSpan(conversationId, { name: tc.name, input: effectiveInput });
     try {
+      if (params.continuation && !prepared) await saveTool(tc.id, { input: structuredClone(effectiveInput) });
       const invokeTool = () => toolInvoker.executeAnyTool(tc.name, effectiveInput, confirmCb, filePermCb, {
         ...toolContext,
         toolCallId: tc.id,
@@ -393,11 +425,15 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
         metadata,
       };
     } catch (err) {
+      const control = executionInterruption(err, tc.id);
+      if (control) throw control;
       // Re-throw AbortError so outer catch handles cancellation properly
-      if (err instanceof Error && err.name === 'AbortError') {
+      if ((params.continuation && abortController.signal.aborted) || (err instanceof Error && err.name === 'AbortError')) {
         toolSpan.end({ output: '[aborted]', level: 'ERROR', statusMessage: 'aborted' });
         throw err;
       }
+      if (toolInvoker.failureMode === 'terminate') throw new RuntimeContinuationFailure(
+        err instanceof FileOperationDenied ? err.message : 'Tool execution requires recovery', { cause: err });
       const durationMs = Date.now() - startTime;
       completedCount++;
       if (totalCount > 1) {
@@ -421,6 +457,15 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
       toolSpan.end({ output: `Error: ${errorMsg}`, level: 'ERROR', statusMessage: errorMsg });
       return { id: tc.id, result: `Error: ${errorMsg}`, resultContent: undefined, error: true, duration: durationMs / 1000 };
     }
+  };
+
+  const executeSingleTool = async (tc: ToolCall): Promise<ToolExecResult> => {
+    if (!params.continuation) return executeTool(tc);
+    const completed = savedTool(tc.id)?.result;
+    if (completed) return { ...completed, resultContent: completed.resultContent };
+    const result = await executeTool(tc);
+    await saveTool(tc.id, { result: structuredClone(result) });
+    return result;
   };
 
   // If batch contains any computer tool call, execute ALL sequentially
@@ -535,6 +580,8 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
           }
         } catch (err) {
           sequentialResults.push({ status: 'rejected', reason: err });
+          recordInterruption(err, tc.id);
+          if (interruption) break;
         }
       }
     } finally {
@@ -563,6 +610,8 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
           sequentialResults.push({ status: 'fulfilled', value });
         } catch (err) {
           sequentialResults.push({ status: 'rejected', reason: err });
+          recordInterruption(err, tc.id);
+          if (interruption) break;
         }
       }
       results = sequentialResults;
@@ -599,6 +648,13 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
         if (batch.safe) {
           const settled = await Promise.allSettled(batch.calls.map(tc => executeSingleTool(tc)));
           batchedResults.push(...settled);
+          for (let index = 0; index < settled.length; index++) {
+            const result = settled[index];
+            if (result.status === 'rejected') {
+              recordInterruption(result.reason, batch.calls[index].id);
+            }
+          }
+          if (interruption) break;
         } else {
           for (const tc of batch.calls) {
             try {
@@ -606,8 +662,11 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
               batchedResults.push({ status: 'fulfilled', value });
             } catch (err) {
               batchedResults.push({ status: 'rejected', reason: err });
+              recordInterruption(err, tc.id);
+              if (interruption) break;
             }
           }
+          if (interruption) break;
         }
       }
       results = batchedResults;
@@ -620,6 +679,7 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
     const result = results[i];
     if (result.status === 'fulfilled') {
       const { id, result: toolResult, resultContent, error, metadata } = result.value;
+      if (projectedIds.has(id)) continue;
       // Determine hideScreenshot for computer tool
       let hideScreenshot: boolean | undefined;
       const matchedTc = collectedToolCalls[i];
@@ -710,6 +770,11 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
       // Use index to find the corresponding tool call
       const tc = collectedToolCalls[i];
       if (tc) {
+        const control = executionInterruption(result.reason, tc.id);
+        if (control) {
+          recordInterruption(control, tc.id);
+          continue;
+        }
         chatDelta.updateToolCall(conversationId, assistantMsgId, tc.id, `Error: ${result.reason}`, undefined, true);
 
         // Update TaskExecutionStore via EventRouter
@@ -723,6 +788,8 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
 
   // Clear loop context after tool execution
   clearLoopContext(loopId);
+  if (savingTools.size > 0) throw new RuntimeContinuationFailure('Tool progress could not be saved', { cause: interruption });
+  if (interruption) throw interruption;
 
   // Detect tool changes (e.g. manage_mcp_server install)
   const mcpChanged = continueLoop && collectedToolCalls.some(tc =>

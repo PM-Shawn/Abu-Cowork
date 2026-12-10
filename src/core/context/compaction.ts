@@ -106,6 +106,7 @@ export async function compactHistory(params: {
   source: 'auto' | 'manual';
   loopId?: string;
   summary: SummaryRequest;
+  summaryProgress?: { text?: string; save(text: string): Promise<void> };
   /**
    * Fits the complete summary request, including its instruction, into the window.
    * Needed after the provider refused a request as too long: the view up to
@@ -122,7 +123,8 @@ export async function compactHistory(params: {
   });
   if (!plan) return null;
   const summarize = textOnly(plan.summarize);
-  const summaryText = await writeCompactionSummary(summarize, params.summary, params.fitSummaryInput);
+  const summaryText = params.summaryProgress?.text ?? await writeCompactionSummary(summarize, params.summary, params.fitSummaryInput);
+  if (params.summaryProgress && params.summaryProgress.text === undefined) await params.summaryProgress.save(summaryText);
   params.summary.signal?.throwIfAborted();
   const restoredFiles = await restoreFiles(plan.readFilePaths, params.readFile, params.inputBudget, params.summary.signal);
   params.summary.signal?.throwIfAborted();

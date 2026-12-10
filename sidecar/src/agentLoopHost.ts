@@ -61,6 +61,7 @@ import { runAgentLoop, type AgentLoopOptions, type AgentLoopResult } from '@/cor
 import { isRunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
 import {
   createAgentRunTerminal,
+  settledRunTraceStage,
   type AgentRunTerminal,
 } from '@/core/agent/agentRunTerminal';
 import { unwrapToolInvokeResult } from './toolInvokeResult';
@@ -1233,10 +1234,11 @@ export async function handleAgentRun(rawParams: unknown): Promise<unknown> {
     const result: AgentLoopResult = await agentRunContext.run(runCtx, () =>
       runAgentLoop(conversationId, params.userMessage, options),
     );
-    traceSidecarRuntimeEvent('sidecar.agent_run_completed', {
+    const stage = settledRunTraceStage(result);
+    traceSidecarRuntimeEvent('sidecar.agent_run_' + stage, {
       runId,
       conversationId,
-      stage: 'completed',
+      stage,
       outcome: result.reason,
       durationMs: Date.now() - startedAt,
     });

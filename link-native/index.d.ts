@@ -20,6 +20,8 @@ export class LinkConnection {
   openBi(): Promise<LinkStream>
   acceptBi(): Promise<LinkStream>
   close(code: number, reason: string): void
+  /** Resolves when the connection ends: the peer's code and reason if the peer closed it, else null. */
+  closed(): Promise<{ code: number; reason: string } | null>
 }
 
 export class LinkStream {

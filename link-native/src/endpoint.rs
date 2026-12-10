@@ -1,4 +1,7 @@
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::{
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{Arc, Weak},
+};
 
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey,
@@ -11,7 +14,7 @@ use napi::{
 use napi_derive::napi;
 use tokio::{sync::{Mutex, mpsc}, task::JoinSet};
 
-use crate::{error, stream::LinkConnection};
+use crate::{error, stream::{ConnectionSlot, LinkConnection}};
 
 #[napi(object)]
 pub struct BindOptions {
@@ -42,6 +45,8 @@ pub struct LinkEndpoint {
     id: String,
     relay_urls: Vec<RelayUrl>,
     connections: Mutex<Option<mpsc::Receiver<Connection>>>,
+    /// Every connection handed to JavaScript; each holds the sockets too, so `close` releases them.
+    handed_out: std::sync::Mutex<Vec<Weak<ConnectionSlot>>>,
 }
 
 const ACCEPT_CAPACITY: usize = 64;
@@ -104,6 +109,7 @@ impl LinkEndpoint {
                 id,
                 relay_urls,
                 connections: Mutex::new(Some(receiver)),
+                handed_out: std::sync::Mutex::new(Vec::new()),
             })
         })
     }
@@ -143,9 +149,8 @@ impl LinkEndpoint {
                 addr = addr.with_relay_url(relay.clone());
             }
         }
-        endpoint.connect(addr, alpn.as_bytes()).await
-            .map(LinkConnection::from)
-            .map_err(error)
+        let connection = endpoint.connect(addr, alpn.as_bytes()).await.map_err(error)?;
+        Ok(LinkConnection::tracked(connection, &self.handed_out))
     }
 
     #[napi]
@@ -154,7 +159,7 @@ impl LinkEndpoint {
         let receiver = connections.as_mut().ok_or_else(|| error("EndpointClosed"))?;
         receiver.recv().await
             .filter(|_| self.endpoint.read().expect("endpoint lock poisoned").as_ref().is_some_and(|endpoint| !endpoint.is_closed()))
-            .map(LinkConnection::from)
+            .map(|connection| LinkConnection::tracked(connection, &self.handed_out))
             .ok_or_else(|| error("EndpointClosed"))
     }
 
@@ -165,5 +170,10 @@ impl LinkEndpoint {
             endpoint.close().await;
         }
         self.connections.lock().await.take();
+        let handed_out: Vec<Arc<ConnectionSlot>> = self.handed_out.lock().expect("connection list poisoned")
+            .drain(..).filter_map(|slot| slot.upgrade()).collect();
+        for slot in handed_out {
+            slot.release().await;
+        }
     }
 }

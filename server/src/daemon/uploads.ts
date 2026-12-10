@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, writeFileSync } from 'node:fs';
-import { chmod, mkdir, open, readFile, rm, symlink, utimes } from 'node:fs/promises';
+import { chmod, mkdir, open, readFile, rename, rm, stat, symlink, unlink, utimes } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { methods, RpcErrorCode } from '@abu/protocol';
+import { methods, RpcErrorCode, UPLOAD_CHUNK_BYTES, uploadChunkSizes, uploadSpaceNeeded } from '@abu/protocol';
 import type { z } from 'zod';
 import type { MethodRouter } from '../link/session';
 import { RpcFailure } from '../link/rpcFailure';
@@ -11,7 +11,7 @@ import type { Store } from '../store/store';
 import { workspaceDirectory } from './workspaces';
 
 /** Files are sent in chunks of 4 MiB, each named by its sha256 (tech plan §11.1). */
-export const CHUNK_BYTES = 4 * 1024 * 1024;
+export const CHUNK_BYTES = UPLOAD_CHUNK_BYTES;
 /** Space the system keeps for itself; a folder must fit in what is left. */
 export const RESERVED_BYTES = 5 * 1024 ** 3;
 const MAX_NAME_BYTES = 255;
@@ -48,7 +48,7 @@ export function invalid(message: string): never {
   throw new RpcFailure(RpcErrorCode.invalidParams, message);
 }
 
-/** NFC names, no two entries with one name, and nothing below a file or a link. */
+/** NFC names, no two entries with one name, nothing below a file or a link, and one size per chunk. */
 function normalizeManifest(files: ManifestFile[]): ManifestFile[] {
   const normalized = files.map((file) => ({
     ...file,
@@ -71,15 +71,15 @@ function normalizeManifest(files: ManifestFile[]): ManifestFile[] {
       if (names.has(parts.slice(0, depth).join('/'))) invalid(`${file.path} is inside another file or link`);
     }
   }
-  return normalized;
-}
-
-function chunkSizes(files: ManifestFile[]): Map<string, number> {
   const sizes = new Map<string, number>();
-  for (const file of files) {
-    file.chunks.forEach((digest, index) => sizes.set(digest, Math.min(CHUNK_BYTES, file.size - index * CHUNK_BYTES)));
+  for (const file of normalized) {
+    file.chunks.forEach((digest, index) => {
+      const size = Math.min(CHUNK_BYTES, file.size - index * CHUNK_BYTES);
+      if ((sizes.get(digest) ?? size) !== size) invalid(`The chunk ${digest} is named with two sizes`);
+      sizes.set(digest, size);
+    });
   }
-  return sizes;
+  return normalized;
 }
 
 export function createUploads(store: Store, transfers: TransferRegistry, available: AvailableBytes = statfsAvailable) {
@@ -110,7 +110,7 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
 
   function missing(uploadId: string): string[] {
     const saved = received(uploadId);
-    return [...chunkSizes(manifest(uploadId)).keys()].filter((digest) => !saved.has(digest));
+    return [...uploadChunkSizes(manifest(uploadId)).keys()].filter((digest) => !saved.has(digest));
   }
 
   function upload(deviceId: string, uploadId: string): UploadRow {
@@ -163,32 +163,55 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
     });
   }
 
-  /** Writes the folder of an upload into `assembled` from its chunks, checking each whole file. */
+  /**
+   * Puts the folder of an upload together in `assembled` by moving its chunks into the files
+   * (within one file system): a file of one chunk used once is the chunk renamed, other files
+   * take the bytes of their chunks, and a chunk goes once its last use has taken it. Each file is
+   * checked against its digest and the length it was declared with. A chunk moved into a folder
+   * that is then given up is no longer on disk: `settleCommit` asks the computer for it again.
+   */
   async function assembleFolder(uploadId: string): Promise<void> {
     const assembled = join(directory(uploadId), 'assembled');
     const chunks = join(directory(uploadId), 'chunks');
+    const files = manifest(uploadId);
+    const uses = new Map<string, number>();
+    for (const file of files) for (const digest of file.chunks) uses.set(digest, (uses.get(digest) ?? 0) + 1);
     await rm(assembled, { recursive: true, force: true });
     await mkdir(assembled, { mode: 0o770 });
-    for (const file of manifest(uploadId)) {
+    for (const file of files) {
       const target = join(assembled, file.path);
       await mkdir(dirname(target), { recursive: true, mode: 0o770 });
       if (file.kind === 'symlink') {
         await symlink(file.linkTarget, target);
         continue;
       }
-      const hash = createHash('sha256');
-      const handle = await open(target, 'wx', 0o600);
-      try {
-        for (const digest of file.chunks) {
-          const bytes = await readFile(join(chunks, digest));
-          hash.update(bytes);
-          await handle.writeFile(bytes);
+      const [only] = file.chunks;
+      if (file.chunks.length === 1 && uses.get(only) === 1) {
+        // The chunk's digest was checked when it arrived.
+        if (only !== file.sha256) invalid(`The content of ${file.path} does not match its digest`);
+        if ((await stat(join(chunks, only))).size !== file.size) invalid(`The content of ${file.path} does not have its length`);
+        await rename(join(chunks, only), target);
+      } else {
+        const hash = createHash('sha256');
+        let written = 0;
+        const handle = await open(target, 'wx', 0o600);
+        try {
+          for (const digest of file.chunks) {
+            const bytes = await readFile(join(chunks, digest));
+            hash.update(bytes);
+            await handle.writeFile(bytes);
+            written += bytes.length;
+            const left = uses.get(digest)! - 1;
+            uses.set(digest, left);
+            if (left === 0) await unlink(join(chunks, digest));
+          }
+          await handle.sync();
+        } finally {
+          await handle.close();
         }
-        await handle.sync();
-      } finally {
-        await handle.close();
+        if (written !== file.size) invalid(`The content of ${file.path} does not have its length`);
+        if (hash.digest('hex') !== file.sha256) invalid(`The content of ${file.path} does not match its digest`);
       }
-      if (hash.digest('hex') !== file.sha256) invalid(`The content of ${file.path} does not match its digest`);
       await chmod(target, file.executable ? 0o770 : 0o660);
       await utimes(target, file.mtime / 1000, file.mtime / 1000);
     }
@@ -246,7 +269,7 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       const row = upload(deviceId, params.uploadId);
       if (row.state !== 'open') invalid('The upload is no longer open');
       const digest = params.chunkSha256.toLowerCase();
-      const size = chunkSizes(manifest(row.id)).get(digest);
+      const size = uploadChunkSizes(manifest(row.id)).get(digest);
       if (size === undefined) invalid('The chunk is not part of the upload');
       if (received(row.id).has(digest)) throw new RpcFailure(RpcErrorCode.alreadyHandled, 'The chunk is already saved');
       if (size > freeBytes()) invalid('Not enough space on the server');
@@ -272,7 +295,7 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       if (row.state !== 'open') invalid('The upload is no longer open');
       const absent = missing(uploadId);
       if (absent.length > 0) invalid(`${absent.length} chunks have not arrived`);
-      if (row.total_bytes > freeBytes()) invalid('Not enough space on the server');
+      if (uploadSpaceNeeded(manifest(uploadId), received(uploadId)) > freeBytes()) invalid('Not enough space on the server');
       committing.add(uploadId);
       try {
         store.db.prepare("UPDATE uploads SET state = 'committing' WHERE id = ? AND state = 'open'").run(uploadId);

@@ -178,6 +178,35 @@ describe('uploads', () => {
     await expect(put(started.uploadId, started.missing[0])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
   });
 
+  it('commits a folder whose chunks filled the space it was sent into, moving each chunk into its file', async () => {
+    const parts = [content(3 * 1024 * 1024, 5), content(3 * 1024 * 1024, 6), content(3 * 1024 * 1024, 7)];
+    const files = parts.map((bytes, index) => fileEntry(`part-${index}.bin`, bytes));
+    // Room for the folder and its entries, and one more MiB.
+    available = RESERVED_BYTES + 9 * 1024 * 1024 + 4 * 4096 + 1024 * 1024;
+    const started = await begin(files);
+    for (const bytes of parts) {
+      expect(await send(bulk, await put(started.uploadId, sha(bytes)), bytes)).toEqual({ ok: true });
+      // The disk the test stands for holds the chunk now.
+      available -= bytes.length;
+    }
+    const chunk = join(fixture.store.dataDir, 'uploads', started.uploadId, 'chunks', sha(parts[0]));
+    const inode = lstatSync(chunk).ino;
+
+    const { workspaceId } = await commit(started.uploadId);
+    parts.forEach((bytes, index) => expect(readFileSync(join(workspace(workspaceId), `part-${index}.bin`)).equals(bytes)).toBe(true));
+    expect(lstatSync(join(workspace(workspaceId), 'part-0.bin')).ino).toBe(inode);
+  });
+
+  it('takes a chunk only at the size its file declares, and refuses a chunk named with two sizes', async () => {
+    const bytes = Buffer.from('short');
+    const declared = { ...fileEntry('short.txt', bytes), size: 6 };
+    const started = await begin([declared]);
+    expect(await send(bulk, await put(started.uploadId, sha(bytes)), bytes)).toEqual({ ok: false, reason: 'sizeMismatch' });
+    // A chunk named with two sizes is refused when the upload begins.
+    await expect(begin([fileEntry('a.txt', bytes), { ...fileEntry('b.txt', bytes), size: 6 }]))
+      .rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+  });
+
   it('tells the free space before sending without keeping an upload, and takes the test data of one speed test', async () => {
     available = RESERVED_BYTES + 3 * GIB;
     expect(await session.client.call('uploads.estimate', { speedTest: false })).toEqual({ freeBytes: 3 * GIB, capacityKind: 'disk' });

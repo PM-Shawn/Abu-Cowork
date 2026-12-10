@@ -4,7 +4,7 @@
  * is queued. Every step is kept in the main process's records, so an upload that stopped (the
  * computer slept, the app quit) goes on from where it was with `resumeCloudTasks`.
  */
-import { RpcErrorCode } from '@abu/protocol';
+import { RpcErrorCode, uploadChunkSizes, uploadSpaceNeeded } from '@abu/protocol';
 import { CloudRpcError, type CloudClient } from './client';
 import type { CloudAction } from './bridge';
 import type { CloudTaskRequest, FolderScan, UploadPatch, UploadRecord } from './uploadRecords';
@@ -42,9 +42,15 @@ export class UploadChunkError extends Error {
   }
 }
 
-/** Whether a folder of `totalBytes` fits in what the server has left. */
-export function checkSpace(totalBytes: number, freeBytes: number): { fits: true } | { fits: false; neededBytes: number; freeBytes: number } {
-  return totalBytes <= freeBytes ? { fits: true } : { fits: false, neededBytes: totalBytes, freeBytes };
+/**
+ * Whether a folder fits in what the server has left, `received` being the chunks the server
+ * already holds (none before sending). The server checks the same before it puts the folder
+ * together (`uploadSpaceNeeded`).
+ */
+export function checkSpace(files: FolderScan['files'], received: ReadonlySet<string>, freeBytes: number):
+  { fits: true } | { fits: false; neededBytes: number; freeBytes: number } {
+  const neededBytes = uploadSpaceNeeded(files, received);
+  return neededBytes <= freeBytes ? { fits: true } : { fits: false, neededBytes, freeBytes };
 }
 
 /** Seconds to send `totalBytes` at the last measured speed to this server. */
@@ -93,14 +99,6 @@ export function prepareCloudTask(deps: CloudTaskDeps, input: { root: string; tas
   return deps.host<UploadRecord>('upload.prepare', { serverId: deps.serverId, root: input.root, task: input.task });
 }
 
-function chunkSizes(scan: FolderScan): Map<string, number> {
-  const sizes = new Map<string, number>();
-  for (const file of scan.files) {
-    file.chunks.forEach((digest, index) => sizes.set(digest, Math.min(4 * 1024 * 1024, file.size - index * 4 * 1024 * 1024)));
-  }
-  return sizes;
-}
-
 /**
  * Sends a prepared folder and starts its task. Called again with the same record (after a
  * failure, a restart or the computer waking up), it asks the server what is still missing and
@@ -112,18 +110,19 @@ export async function sendCloudTask(deps: CloudTaskDeps, prepared: UploadRecord,
     record = await deps.host<UploadRecord>('upload.update', { serverId: deps.serverId, clientRequestId: record.clientRequestId, patch });
   };
   const { scan } = record;
-  const sizes = chunkSizes(scan);
+  const sizes = uploadChunkSizes(scan.files);
   const begun = await deps.call('uploads.begin', {
     files: scan.files.map(({ localPath: _local, ...file }) => file) as never,
     clientRequestId: record.clientRequestId,
   });
-  const space = checkSpace(scan.totalBytes, begun.freeBytes);
+  const missing = new Set(begun.missing);
+  const received = new Set([...sizes.keys()].filter((digest) => !missing.has(digest)));
+  const space = checkSpace(scan.files, received, begun.freeBytes);
   if (!space.fits) {
     await update({ uploadId: begun.uploadId, state: 'noSpace', space: { neededBytes: space.neededBytes, freeBytes: space.freeBytes } });
     return { status: 'noSpace', neededBytes: space.neededBytes, freeBytes: space.freeBytes };
   }
-  const missing = new Set(begun.missing);
-  await update({ uploadId: begun.uploadId, state: 'uploading', confirmed: [...sizes.keys()].filter((digest) => !missing.has(digest)) });
+  await update({ uploadId: begun.uploadId, state: 'uploading', confirmed: [...received] });
   const sent = () => record.confirmed.reduce((sum, digest) => sum + (sizes.get(digest) ?? 0), 0);
   onProgress({ phase: 'uploading', sentBytes: sent(), totalBytes: scan.totalBytes });
 

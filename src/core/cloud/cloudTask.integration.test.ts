@@ -18,8 +18,9 @@ import { createUploads, registerUploadMethods } from '../../../server/src/daemon
 import { createTasks, registerTaskMethods } from '../../../server/src/daemon/workspaces';
 import type { CloudAction } from './bridge';
 import { addFilesToCloudFolder, createCloudFolder, listCloudFolderFiles, saveCloudFolderFile } from './cloudFolders';
+import { UPLOAD_ENTRY_BYTES } from '@abu/protocol';
 import {
-  estimateUpload, estimateUploadSeconds, prepareCloudTask, resumeCloudTasks, scanFolder, sendCloudTask, startCloudTask, type CloudTaskDeps,
+  checkSpace, estimateUpload, estimateUploadSeconds, prepareCloudTask, resumeCloudTasks, scanFolder, sendCloudTask, startCloudTask, type CloudTaskDeps,
 } from './uploadPlan';
 import {
   chooseSaveFolder, chooseWriteBackFolder, pendingWriteBacks, saveResultFile, writeBack, writeBackPending, type WriteBackDeps, type WriteBackRecorder,
@@ -370,10 +371,15 @@ describe('cloud tasks from this computer', () => {
     const root = await folder({ 'report.txt': '0123456789abcdefghij' });
     const app = startApp();
     const prepared = await prepareCloudTask(app.deps, { root, task: { message: 'TASK_FULL', ...TASK } });
-    expect(await sendCloudTask(app.deps, prepared)).toEqual({ status: 'noSpace', neededBytes: 20, freeBytes: 10 });
+    // The file, and an entry for the file and for the folder.
+    const neededBytes = 20 + 2 * UPLOAD_ENTRY_BYTES;
+    expect(checkSpace(prepared.scan.files, new Set(), 10)).toEqual({ fits: false, neededBytes, freeBytes: 10 });
+    // Once the server holds the chunk, the entries are all it still needs.
+    expect(checkSpace(prepared.scan.files, new Set(prepared.scan.files[0].chunks), 2 * UPLOAD_ENTRY_BYTES)).toEqual({ fits: true });
+    expect(await sendCloudTask(app.deps, prepared)).toEqual({ status: 'noSpace', neededBytes, freeBytes: 10 });
     expect(app.calls.some((call) => call.action === 'upload.chunk')).toBe(false);
     const [kept] = await app.records.list('upload', session.identity.serverId);
-    expect(kept).toMatchObject({ state: 'noSpace', space: { neededBytes: 20, freeBytes: 10 } });
+    expect(kept).toMatchObject({ state: 'noSpace', space: { neededBytes, freeBytes: 10 } });
     expect(await resumeCloudTasks(app.deps)).toEqual([]);
   }, 60_000);
 

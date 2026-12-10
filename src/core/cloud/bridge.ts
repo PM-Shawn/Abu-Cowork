@@ -16,7 +16,8 @@ export type CloudAction =
   | 'upload.scan' | 'upload.speed' | 'upload.speedTest'
   | 'upload.prepare' | 'upload.list' | 'upload.update' | 'upload.chunk' | 'upload.forget' | 'upload.created'
   | 'writeBack.list' | 'writeBack.save' | 'writeBack.forget' | 'writeBack.chooseFolder' | 'writeBack.inspect' | 'writeBack.download'
-  | 'writeBack.place' | 'writeBack.link' | 'writeBack.remove' | 'file.describe' | 'file.send' | 'file.chooseFolder' | 'file.save';
+  | 'writeBack.place' | 'writeBack.link' | 'writeBack.remove' | 'file.describe' | 'file.send' | 'file.chooseFolder' | 'file.save'
+  | 'turnCopies.assess' | 'turnCopies.restore';
 
 type CloudReply = { ok: true; value: unknown } | { ok: false; error: { code: string; message: string } };
 

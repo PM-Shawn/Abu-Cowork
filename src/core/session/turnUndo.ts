@@ -10,9 +10,13 @@
  *
  * The work runs in the conversation's settle queue, so it never crosses the
  * end of a turn, and it is refused while a turn of the conversation runs.
+ * A cloud task's write-back keeps its copies in the main process, which checks
+ * and writes its files (`@/core/cloud/turnCopies`); the authorization of each
+ * write stays here.
  */
 import { exists, mkdir, readFile, writeFile } from '@tauri-apps/plugin-fs';
 import { invoke } from '@tauri-apps/api/core';
+import { assessTurnCopies, restoreTurnCopy } from '@/core/cloud/turnCopies';
 import { exists as fileExists } from '@/core/tools/fsBridge';
 import { writeFileAtomic } from '@/utils/atomicFs';
 import { getParentDir } from '@/utils/pathUtils';
@@ -146,6 +150,7 @@ function targetSide(direction: TurnUndoDirection): 'before' | 'after' {
  * whose copy is not on disk, is skipped as changed since.
  */
 async function assess(
+  conversationId: string,
   dir: string,
   record: TurnUndoRecord,
   displays: ReadonlyMap<string, string>,
@@ -155,7 +160,23 @@ async function assess(
   const skipped: SkippedFile[] = [];
   const side = targetSide(direction);
   const entries = direction === 'undo' ? record.entries : record.entries.filter((entry) => entry.last === 'done');
+  const copies = record.copies === 'writeBack' && entries.length > 0
+    ? await assessTurnCopies(conversationId, record.loopId, direction, entries.map((entry) => entry.path))
+    : null;
   for (const entry of entries) {
+    if (copies) {
+      const display = displays.get(entry.path) ?? entry.path;
+      const [from, fromHash, to] = direction === 'undo'
+        ? [entry.after, entry.afterSha256, entry.before] as const
+        : [entry.before, entry.beforeSha256, entry.after] as const;
+      const status = copies[entry.path];
+      if (status === 'folderGone') skipped.push({ path: entry.path, display, reason: 'folder-gone' });
+      else if (status === 'changed') skipped.push({ path: entry.path, display, reason: 'changed-since' });
+      else if (status === 'inPlace' || status === 'ready') {
+        steps.push({ entry, display, action: actionOf(direction, from, to), from, fromHash, inPlace: status === 'inPlace' });
+      } else throw new Error('The write-back copies did not assess a file of the turn');
+      continue;
+    }
     const display = displays.get(entry.path) ?? entry.path;
     const [from, fromHash, to, toHash] = direction === 'undo'
       ? [entry.after, entry.afterSha256, entry.before, entry.beforeSha256] as const
@@ -212,7 +233,7 @@ export async function planTurnUndo(
     if (!record) return EMPTY_PLAN;
     assertState(record, direction);
     const files = (await readTurnChanges(conversationId, loopId))?.files ?? [];
-    const { steps, skipped } = await assess(dir, record, new Map(files.map((file) => [file.path, file.display])), direction);
+    const { steps, skipped } = await assess(conversationId, dir, record, new Map(files.map((file) => [file.path, file.display])), direction);
     const willRestore: PlannedFile[] = [];
     const wontRestore = [...skipped];
     for (const step of steps) {
@@ -244,15 +265,18 @@ export async function planTurnUndo(
  * while it still exists.
  */
 async function restoreFile(
+  conversationId: string,
   dir: string,
-  loopId: string,
+  record: TurnUndoRecord,
   direction: TurnUndoDirection,
   step: Step,
   authorize: TurnUndoOptions['authorize'],
 ): Promise<FileOutcome> {
   if (step.inPlace) return 'done';
   const { entry } = step;
+  const { loopId } = record;
   if (!(await authorize(entry.path))) return 'not-authorized';
+  if (record.copies === 'writeBack') return restoreTurnCopy(conversationId, loopId, direction, entry.path);
   const current = await readCurrentSide(entry.path);
   if (!(await holds(current, step.from, step.fromHash))) return 'changed';
   if (direction === 'undo' && current.state === 'file') {
@@ -305,14 +329,14 @@ async function runTurnUndo(
     if (!record) throw new TurnUndoRefusedError('nothing-to-restore');
     assertState(record, direction);
     const files = (await readTurnChanges(conversationId, loopId))?.files ?? [];
-    const { steps, skipped } = await assess(dir, record, new Map(files.map((file) => [file.path, file.display])), direction);
+    const { steps, skipped } = await assess(conversationId, dir, record, new Map(files.map((file) => [file.path, file.display])), direction);
 
     const last = new Map<string, TurnUndoEntry['last']>(skipped.map((file) => [file.path, 'skipped']));
     const notDone: TurnUndoFailure[] = [];
     let done = 0;
     for (const step of steps) {
       // One file at a time; a file that fails leaves the others to run.
-      const [outcome] = await Promise.allSettled([restoreFile(dir, loopId, direction, step, options.authorize)]);
+      const [outcome] = await Promise.allSettled([restoreFile(conversationId, dir, record, direction, step, options.authorize)]);
       if (outcome.status === 'fulfilled' && outcome.value === 'done') {
         done += 1;
         last.set(step.entry.path, 'done');

@@ -278,8 +278,10 @@ function createLinkHost(native, options) {
  * The `abu:cloud` IPC actions.
  * `publisher` writes results into the computer's folders (default: the native helper's
  * no-overwrite publication); `chooseFolder` shows the system folder dialog of 「选择存放位置」;
- * `onScanProgress` hears how far a folder scan got.
- * @param {{ native: typeof import('@abu/link-native'), appVersion: string, dataDir: string, libraryRoot?: string, secrets: { get(key: string): string | null, set(key: string, value: string): void }, publisher?: ReturnType<typeof import('./transfer.cjs').createNativePublisher>, chooseFolder: () => Promise<string | null>, platform?: string, onScanProgress?: (progress: { root: string, files: number, bytes: number }) => void }} options
+ * `onScanProgress` hears how far a folder scan got; `appDataDir` holds the conversations, whose
+ * turns keep what a write-back changed; `trash` moves a file to the system trash when such a
+ * turn is undone.
+ * @param {{ native: typeof import('@abu/link-native'), appVersion: string, dataDir: string, appDataDir: string, trash: (absolute: string) => Promise<void>, libraryRoot?: string, secrets: { get(key: string): string | null, set(key: string, value: string): void }, publisher?: ReturnType<typeof import('./transfer.cjs').createNativePublisher>, chooseFolder: () => Promise<string | null>, platform?: string, onScanProgress?: (progress: { root: string, files: number, bytes: number }) => void }} options
  */
 function createCloudHost(options) {
   const { dataDir, secrets, libraryRoot = path.join(os.homedir(), '.abu') } = options;
@@ -288,6 +290,10 @@ function createCloudHost(options) {
   let registering = false;
   let transfers;
   let transferRecords;
+  let copies;
+  function writeBackCopies() {
+    return copies ??= require('./writeBackCopies.cjs').createWriteBackCopies({ appDataDir: options.appDataDir, trash: options.trash });
+  }
   function transferHost() {
     if (!transfers) {
       const { createNativePublisher, createTransferHost } = require('./transfer.cjs');
@@ -299,6 +305,7 @@ function createCloudHost(options) {
         publisher: options.publisher ?? createNativePublisher(require('../nativeHelperManager.cjs').createNativeFileSession),
         openBulk: (server) => links().bulk(server),
         chooseFolder: options.chooseFolder,
+        copies: writeBackCopies(),
         platform: options.platform,
         onScanProgress: options.onScanProgress,
       });
@@ -403,6 +410,8 @@ function createCloudHost(options) {
         if (Buffer.byteLength(header.transferId) > 1024) throw hostError('invalid', 'Invalid transfer id');
         return links().upload(server, header, () => library.openForUpload(request.path));
       }
+      case 'turnCopies.assess':
+      case 'turnCopies.restore': return require('./writeBackCopies.cjs').dispatchTurnCopies(writeBackCopies(), action, request);
       case 'library.snapshot': return library.snapshot();
       case 'library.apply': return library.apply(request.path, request.bytes, request.sha256, request.expectedSha256);
       case 'migration.read':

@@ -60,6 +60,11 @@ function conversationFolder(value) {
   return value;
 }
 
+/** The turn of changes a write-back request belongs to: its conversation and loop. */
+function turnOf(request) {
+  return { conversationId: conversationFolder(request.conversationId), loopId: conversationFolder(request.loopId) };
+}
+
 async function digestFile(file) {
   const hash = createHash('sha256');
   const handle = await fs.open(file, 'r');
@@ -207,6 +212,7 @@ function createNativePublisher(createNativeFileSession) {
  *   publisher: ReturnType<typeof createNativePublisher>,
  *   openBulk: (server: object) => Promise<{ openStream(): Promise<{ write(b: Uint8Array): Promise<void>, finish(): Promise<void>, read(n: number): Promise<Uint8Array | null> }>, close(): Promise<void> }>,
  *   chooseFolder: () => Promise<string | null>,
+ *   copies: ReturnType<typeof import('./writeBackCopies.cjs').createWriteBackCopies>,
  *   platform?: string,
  *   scan?: typeof scanFolder,
  *   onScanProgress?: (progress: { root: string, files: number, bytes: number }) => void,
@@ -215,9 +221,10 @@ function createNativePublisher(createNativeFileSession) {
  */
 function createTransferHost(options) {
   const {
-    dataDir, records, publisher, openBulk, chooseFolder, platform = process.platform, scan = scanFolder, onScanProgress = () => {},
+    dataDir, records, publisher, openBulk, chooseFolder, copies, platform = process.platform, scan = scanFolder, onScanProgress = () => {},
     clock = () => performance.now(),
   } = options;
+  const ABSENT = { kind: 'absent' };
   const stagingRoot = path.join(dataDir, 'writeback');
   /** Folders picked for saving single files while the app runs. */
   const saveFolders = new Set();
@@ -458,6 +465,21 @@ function createTransferHost(options) {
     return root;
   }
 
+  /**
+   * Keeps what `absolute` holds in the write-back's turn before the change that gives it `after`,
+   * so the change can be undone at any size (`writeBackCopies.cjs`). False when it no longer
+   * holds `expected`. A single file saved outside a task (`turn` null) is no change to undo.
+   */
+  function keepBefore(turn, root, absolute, after, expected, source) {
+    if (turn === null) return Promise.resolve(true);
+    return copies.keep({ ...turn, root, absolute, after, expected, ...(source === undefined ? {} : { source }) });
+  }
+
+  /** The change registered for `absolute` did not happen. */
+  async function dropKept(turn, absolute) {
+    if (turn !== null) await copies.drop({ ...turn, absolute });
+  }
+
   /** The folder the person picks in the system dialog, or null when they cancel. */
   async function pickFolder() {
     const picked = await chooseFolder();
@@ -467,25 +489,32 @@ function createTransferHost(options) {
   /**
    * Puts a downloaded file in the computer's folder. `create` writes a name that is free,
    * `replace` a file still holding `expectedSha256`, `aside` the first free 「（云端）」 name.
-   * `placed: false` tells that the folder changed meanwhile; nothing was written.
+   * `placed: false` tells that the folder changed meanwhile; nothing was written. Within a
+   * write-back's `turn`, what the name holds is kept first, so the change can be undone.
    */
-  async function place(root, request, staged) {
+  async function place(root, request, staged, turn) {
     const relative = relativePath(request.path);
+    const digest = sha256Of(request.sha256);
     const size = (await fs.lstat(staged)).size;
     const directory = await parentInside(root, relative, true);
     const name = (await diskName(directory, path.basename(relative))) ?? path.basename(relative);
+    const created = { kind: 'file', sha256: digest, mode: newFileMode(request.executable === true) ?? 0o644 };
     if (request.how === 'create' || request.how === 'replace') {
+      const absolute = path.join(directory, name);
       const selection = await publisher.select(directory, name, staged);
       try {
         if (request.how === 'create') {
-          if (selection.exists) return { placed: false };
+          if (selection.exists || !(await keepBefore(turn, root, absolute, created, ABSENT))) return { placed: false };
           await selection.write({ size, replace: false, mode: newFileMode(request.executable === true) });
           return { placed: true, path: relative };
         }
         if (!selection.exists) return { placed: false };
         // Read after the selection: the helper refuses the rename if the file changes from here on.
         const current = await inspectFile(root, relative);
-        if (current.kind !== 'file' || current.sha256 !== sha256Of(request.expectedSha256)) return { placed: false };
+        const expected = sha256Of(request.expectedSha256);
+        if (current.kind !== 'file' || current.sha256 !== expected) return { placed: false };
+        const replaced = { kind: 'file', sha256: digest, mode: current.mode };
+        if (!(await keepBefore(turn, root, absolute, replaced, { kind: 'file', sha256: expected }))) return { placed: false };
         await selection.write({ size, replace: true, mode: platform === 'win32' ? undefined : current.mode });
         return { placed: true, path: relative };
       } finally {
@@ -493,7 +522,6 @@ function createTransferHost(options) {
       }
     }
     if (request.how !== 'aside') throw hostError('invalid', 'Invalid placement');
-    const digest = sha256Of(request.sha256);
     for (let attempt = 1; attempt <= MAX_ASIDE_NAMES; attempt++) {
       const candidate = asideRelative(relative, attempt);
       if (!(await asideNameFree(directory, path.basename(candidate)))) {
@@ -504,7 +532,8 @@ function createTransferHost(options) {
       }
       const selection = await publisher.select(directory, path.basename(candidate), staged);
       try {
-        if (selection.exists) continue;
+        // A copy beside the file is registered before it is written, so undoing deletes it.
+        if (selection.exists || !(await keepBefore(turn, root, path.join(directory, path.basename(candidate)), created, ABSENT))) continue;
         await selection.write({ size, replace: false, mode: newFileMode(request.executable === true) });
         return { placed: true, path: candidate };
       } finally {
@@ -515,20 +544,29 @@ function createTransferHost(options) {
   }
 
   /** The link counterpart of `place`; a link never overwrites a name either. */
-  async function placeLink(root, request) {
+  async function placeLink(root, request, turn) {
     const relative = relativePath(request.path);
     const target = request.linkTarget;
     if (typeof target !== 'string' || !linkStaysInFolder(relative, target)) throw hostError('invalid', 'The link leaves the folder');
     const directory = await parentInside(root, relative, true);
     const name = (await diskName(directory, path.basename(relative))) ?? path.basename(relative);
-    const create = (candidate) => fs.symlink(target, path.join(directory, candidate)).then(() => true, (error) => {
-      if (error.code === 'EEXIST') return false;
-      throw error;
-    });
+    const link = { kind: 'symlink', linkTarget: target, sha256: linkDigest(target) };
+    const create = async (candidate) => {
+      const absolute = path.join(directory, candidate);
+      if (!(await keepBefore(turn, root, absolute, link, ABSENT))) return false;
+      const made = await fs.symlink(target, absolute).then(() => true, (error) => {
+        if (error.code === 'EEXIST') return false;
+        throw error;
+      });
+      if (!made) await dropKept(turn, absolute);
+      return made;
+    };
     if (request.how === 'create') return (await create(name)) ? { placed: true, path: relative } : { placed: false };
     if (request.how === 'replace') {
       const current = await inspectFile(root, relative);
-      if (current.kind !== 'symlink' || current.sha256 !== sha256Of(request.expectedSha256)) return { placed: false };
+      const expected = sha256Of(request.expectedSha256);
+      if (current.kind !== 'symlink' || current.sha256 !== expected) return { placed: false };
+      if (!(await keepBefore(turn, root, path.join(directory, name), link, { kind: 'symlink', sha256: expected }))) return { placed: false };
       const temporary = `.abu-cloud-link.${randomUUID()}`;
       await fs.symlink(target, path.join(directory, temporary));
       await fs.rename(path.join(directory, temporary), path.join(directory, name));
@@ -551,9 +589,10 @@ function createTransferHost(options) {
    * Deletes a file or link the cloud task deleted, while it still holds `expectedSha256`. The
    * entry is first moved to a hidden name beside it and checked there, so a version the person
    * saves meanwhile lands under the free name and is never the one deleted; an entry that
-   * differs goes back where it was.
+   * differs goes back where it was. What it held is kept in the write-back's turn before it is
+   * deleted, so the delete can be undone.
    */
-  async function remove(root, request) {
+  async function remove(root, request, turn) {
     const expected = sha256Of(request.expectedSha256);
     const absolute = await existingPath(root, relativePath(request.path));
     if (absolute === null) return { removed: true };
@@ -564,7 +603,8 @@ function createTransferHost(options) {
     });
     if (!moved) return { removed: true };
     const entry = await inspectEntry(hidden);
-    if ((entry.kind === 'file' || entry.kind === 'symlink') && entry.sha256 === expected) {
+    if ((entry.kind === 'file' || entry.kind === 'symlink') && entry.sha256 === expected
+      && (await keepBefore(turn, root, absolute, ABSENT, { kind: entry.kind, sha256: expected }, hidden))) {
       await fs.unlink(hidden);
       return { removed: true };
     }
@@ -656,9 +696,9 @@ function createTransferHost(options) {
       case 'writeBack.download':
         return overBulk(() => download(server, request.header, stagedPath(request.conversationId, request.sha256), request.sha256));
       case 'writeBack.place':
-        return place(await writeBackRoot(server, request), request, stagedPath(request.conversationId, request.sha256));
-      case 'writeBack.link': return placeLink(await writeBackRoot(server, request), request);
-      case 'writeBack.remove': return remove(await writeBackRoot(server, request), request);
+        return place(await writeBackRoot(server, request), request, stagedPath(request.conversationId, request.sha256), turnOf(request));
+      case 'writeBack.link': return placeLink(await writeBackRoot(server, request), request, turnOf(request));
+      case 'writeBack.remove': return remove(await writeBackRoot(server, request), request, turnOf(request));
       case 'file.describe': return describeFile(request);
       case 'file.send': return overBulk(() => sendFile(server, request));
       case 'file.chooseFolder': {
@@ -673,8 +713,8 @@ function createTransferHost(options) {
         const staged = stagedPath(request.group, request.sha256);
         await overBulk(() => download(server, request.header, staged, request.sha256));
         const placement = { path: relativePath(request.name), sha256: request.sha256, executable: request.executable };
-        const created = await place(root, { ...placement, how: 'create' }, staged);
-        const placed = created.placed ? created : await place(root, { ...placement, how: 'aside' }, staged);
+        const created = await place(root, { ...placement, how: 'create' }, staged, null);
+        const placed = created.placed ? created : await place(root, { ...placement, how: 'aside' }, staged, null);
         await fs.rm(staged);
         return placed;
       }

@@ -1968,6 +1968,8 @@ function registerTauriHost(app, options = {}) {
     get native() { return require('../link-native/index.cjs'); },
     appVersion: app.getVersion(),
     dataDir: path.join(abuAppDataDir(app), 'cloud'),
+    appDataDir: abuAppDataDir(app),
+    trash: (absolute) => require('electron').shell.trashItem(absolute),
     libraryRoot: path.join(app.getPath('home'), '.abu'),
     secrets: deviceSecrets,
     // 「选择存放位置」: the main process keeps the folder the person picks as one results may go into.

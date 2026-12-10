@@ -6,6 +6,7 @@ import { resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { createTransferHost } from '../../../electron/cloud/transfer.cjs';
 import { createUploadRecords } from '../../../electron/cloud/uploadRecords.cjs';
+import { createWriteBackCopies } from '../../../electron/cloud/writeBackCopies.cjs';
 import { MethodRouter } from '../../../server/src/link/session';
 import { TransferRegistry } from '../../../server/src/link/transfers';
 import { createCloudFolders, registerCloudFolderMethods } from '../../../server/src/daemon/cloudFolders';
@@ -158,6 +159,7 @@ describe('cloud tasks from this computer', () => {
     const host = createTransferHost({
       dataDir: path.join(home, 'app-data'), records, publisher: filePublisher(options.writes ?? []), platform: options.platform ?? process.platform,
       clock: options.clock ?? stepClock(), chooseFolder: options.chooseFolder ?? (async () => null),
+      copies: createWriteBackCopies({ appDataDir: path.join(home, 'app-data'), trash: async () => { throw new Error('No undo expected'); } }),
       openBulk: async () => {
         const bulk = memoryBulk(transfers, session.device.deviceId);
         bulks.push(bulk);

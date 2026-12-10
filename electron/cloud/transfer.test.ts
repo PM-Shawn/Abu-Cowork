@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { asideName, createTransferHost } from './transfer.cjs';
 import { createUploadRecords } from './uploadRecords.cjs';
+import { createWriteBackCopies } from './writeBackCopies.cjs';
 
 const scratch = path.join(process.cwd(), '.agent', 'cloud-transfer-tests');
 const SHA = 'b'.repeat(64);
@@ -23,6 +24,7 @@ describe('cloud transfer host checks', () => {
       publisher: { select: async () => { throw new Error('No write expected'); } },
       openBulk: async () => { throw new Error('No connection expected'); },
       chooseFolder: async () => { throw new Error('No dialog expected'); },
+      copies: createWriteBackCopies({ appDataDir: path.join(dataDir, 'app'), trash: async () => { throw new Error('No undo expected'); } }),
     });
   });
 
@@ -34,16 +36,16 @@ describe('cloud transfer host checks', () => {
 
   it.each(['../a', '/etc/passwd', 'a/../../b', 'C:/Windows/x', 'a\\b', 'a//b', './a'])('refuses to write the result path %s', async (relative) => {
     records.setFolder(server.serverId, 'c-1', dataDir);
-    await expect(host.dispatch('writeBack.place', { root: dataDir, path: relative, conversationId: 'c-1', sha256: SHA, how: 'create' }, server))
+    await expect(host.dispatch('writeBack.place', { root: dataDir, path: relative, conversationId: 'c-1', loopId: 'l-1', sha256: SHA, how: 'create' }, server))
       .rejects.toMatchObject({ code: 'invalid' });
-    await expect(host.dispatch('writeBack.remove', { root: dataDir, path: relative, conversationId: 'c-1', expectedSha256: SHA }, server))
+    await expect(host.dispatch('writeBack.remove', { root: dataDir, path: relative, conversationId: 'c-1', loopId: 'l-1', expectedSha256: SHA }, server))
       .rejects.toMatchObject({ code: 'invalid' });
   });
 
   it('refuses a folder that is not absolute and a link that leaves the folder', async () => {
     records.setFolder(server.serverId, 'c-1', dataDir);
     await expect(host.dispatch('writeBack.inspect', { root: 'Reports', conversationId: 'c-1', paths: [] }, server)).rejects.toMatchObject({ code: 'invalid' });
-    await expect(host.dispatch('writeBack.link', { root: dataDir, conversationId: 'c-1', path: 'a/link', linkTarget: '../../outside', how: 'create' }, server))
+    await expect(host.dispatch('writeBack.link', { root: dataDir, conversationId: 'c-1', loopId: 'l-1', path: 'a/link', linkTarget: '../../outside', how: 'create' }, server))
       .rejects.toMatchObject({ code: 'invalid' });
   });
 
@@ -52,7 +54,7 @@ describe('cloud transfer host checks', () => {
     await fs.mkdir(path.join(dataDir, 'root'));
     await fs.symlink('../outside', path.join(dataDir, 'root', 'sub'));
     records.setFolder(server.serverId, 'c-1', path.join(dataDir, 'root'));
-    await expect(host.dispatch('writeBack.link', { root: path.join(dataDir, 'root'), conversationId: 'c-1', path: 'sub/link', linkTarget: 'x', how: 'create' }, server))
+    await expect(host.dispatch('writeBack.link', { root: path.join(dataDir, 'root'), conversationId: 'c-1', loopId: 'l-1', path: 'sub/link', linkTarget: 'x', how: 'create' }, server))
       .rejects.toMatchObject({ code: 'blocked' });
     expect(await fs.readdir(path.join(dataDir, 'outside'))).toEqual([]);
   });

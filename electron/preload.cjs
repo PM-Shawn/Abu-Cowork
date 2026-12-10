@@ -600,6 +600,7 @@ const CLOUD_ACTIONS = new Set([
   'upload.scan', 'upload.speed', 'upload.speedTest', 'upload.prepare', 'upload.list', 'upload.update', 'upload.chunk', 'upload.forget',
   'upload.created', 'writeBack.list', 'writeBack.save', 'writeBack.forget', 'writeBack.chooseFolder', 'writeBack.inspect', 'writeBack.download',
   'writeBack.place', 'writeBack.link', 'writeBack.remove', 'file.describe', 'file.send', 'file.chooseFolder', 'file.save',
+  'turnCopies.assess', 'turnCopies.restore',
 ]);
 
 // Cloud server connection (electron/cloud/linkHost.cjs); the host validates every request.

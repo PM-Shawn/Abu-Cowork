@@ -30,7 +30,7 @@ describe('folders a write-back may change', () => {
   });
 
   const request = (conversationId: string, root: string) => ({
-    serverId: server.session.identity.serverId, conversationId, root, path: 'notes.txt', expectedSha256: sha('notes'),
+    serverId: server.session.identity.serverId, conversationId, loopId: 'loop-1', root, path: 'notes.txt', expectedSha256: sha('notes'),
   });
 
   it('asks for a folder when this computer never chose the one named, and changes nothing there', async () => {

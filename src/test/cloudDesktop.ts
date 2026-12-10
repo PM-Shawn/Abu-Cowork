@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { createTransferHost } from '../../electron/cloud/transfer.cjs';
 import { createUploadRecords } from '../../electron/cloud/uploadRecords.cjs';
+import { createWriteBackCopies } from '../../electron/cloud/writeBackCopies.cjs';
 import { MethodRouter } from '../../server/src/link/session';
 import { TransferRegistry } from '../../server/src/link/transfers';
 import { createCloudFolders, registerCloudFolderMethods } from '../../server/src/daemon/cloudFolders';
@@ -105,6 +106,10 @@ export interface DeskApp {
   deps: CloudTaskDeps;
   host: ReturnType<typeof createTransferHost>;
   records: ReturnType<typeof createUploadRecords>;
+  /** What write-backs keep for undo, under `{appData}/conversations`. */
+  copies: ReturnType<typeof createWriteBackCopies>;
+  /** Where the system trash takes what an undo moves there. */
+  trashDir: string;
   writeBackDeps(recorder?: WriteBackRecorder): WriteBackDeps;
   /** The person picks `folder` for the task's results, as the main process's dialog keeps it. */
   chooseFor(conversationId: string, folder: string): void;
@@ -122,8 +127,17 @@ export function startDeskApp(server: DeskServer, options: {
 }): DeskApp {
   const records = createUploadRecords(options.appData);
   const bulks: MemoryBulk[] = [];
+  // The system trash, which `shell.trashItem` is in the app: a folder the moved files go into.
+  const trashDir = path.join(options.appData, 'trash');
+  const copies = createWriteBackCopies({
+    appDataDir: options.appData,
+    trash: async (absolute) => {
+      await fs.mkdir(trashDir, { recursive: true });
+      await fs.rename(absolute, path.join(trashDir, `${randomUUID()}-${path.basename(absolute)}`));
+    },
+  });
   const host = createTransferHost({
-    dataDir: options.appData, records, publisher: filePublisher(options.writes), platform: options.platform ?? process.platform,
+    dataDir: options.appData, records, copies, publisher: filePublisher(options.writes), platform: options.platform ?? process.platform,
     clock: () => 0, chooseFolder: options.chooseFolder ?? (async () => null),
     openBulk: async () => {
       const bulk = memoryBulk(server.transfers, server.session.device.deviceId);
@@ -142,7 +156,7 @@ export function startDeskApp(server: DeskServer, options: {
     newRequestId: () => randomUUID(),
   };
   return {
-    deps, host, records,
+    deps, host, records, copies, trashDir,
     writeBackDeps: (recorder = noRecorder) => ({ ...deps, recorder, join: (root, relative) => path.join(root, ...relative.split('/')) }),
     chooseFor: (conversationId, folder) => records.setFolder(identity.serverId, conversationId, folder),
     async close() {

@@ -199,7 +199,7 @@ CREATE TABLE uploads (
   device_id TEXT NOT NULL,
   purpose TEXT NOT NULL CHECK (purpose IN ('task', 'handoff', 'cloudFolder')),
   target_id TEXT,
-  state TEXT NOT NULL CHECK (state IN ('open', 'committed', 'aborted')),
+  state TEXT NOT NULL CHECK (state IN ('open', 'committing', 'committed', 'aborted')),
   total_bytes INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
   committed_at INTEGER

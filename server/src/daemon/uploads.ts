@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, statfsSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, open, readFile, rm, symlink, utimes } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { methods, RpcErrorCode } from '@abu/protocol';
@@ -28,7 +28,12 @@ type Transfer = z.input<(typeof methods)['uploads.put']['result']>;
 interface UploadRow {
   id: string;
   device_id: string;
-  state: 'open' | 'committed' | 'aborted';
+  /**
+   * `committing` from the start of a commit until its folder is recorded: the folder is
+   * assembled and moved into place meanwhile, and a daemon that stops in between finishes the
+   * commit or opens the upload again when it starts (`settleCommit`).
+   */
+  state: 'open' | 'committing' | 'committed' | 'aborted';
   total_bytes: number;
 }
 
@@ -81,6 +86,8 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
   const root = join(store.dataDir, 'uploads');
   const directory = (uploadId: string) => join(root, uploadId);
   const manifests = new Map<string, ManifestFile[]>();
+  /** Uploads a commit request of this process is assembling and moving into place. */
+  const committing = new Set<string>();
 
   function freeBytes(): number {
     mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -112,6 +119,90 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
     return row;
   }
 
+  /** Records the folder moved into place as the upload's workspace; runs inside a transaction. */
+  function recordCommit(uploadId: string): void {
+    const insert = store.db.prepare(`INSERT INTO file_manifests (workspace_id, path, kind, size, sha256, mtime, executable, link_target)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    store.db.prepare('DELETE FROM file_manifests WHERE workspace_id = ?').run(uploadId);
+    for (const file of manifest(uploadId)) {
+      insert.run(uploadId, file.path, file.kind, file.size, file.sha256, file.mtime, file.executable ? 1 : 0,
+        file.kind === 'symlink' ? file.linkTarget : null);
+    }
+    store.db.prepare("UPDATE uploads SET state = 'committed', committed_at = ? WHERE id = ? AND state = 'committing'").run(store.now(), uploadId);
+    store.db.prepare('DELETE FROM upload_chunks WHERE upload_id = ?').run(uploadId);
+  }
+
+  /** Removes what a recorded upload kept while it was sent. */
+  function removeUploadDirectory(uploadId: string): void {
+    rmSync(directory(uploadId), { recursive: true, force: true });
+    manifests.delete(uploadId);
+  }
+
+  /**
+   * Puts in order an upload a commit left `committing` when the daemon stopped or the commit
+   * failed: a folder already moved into place is recorded; otherwise the upload is open again,
+   * without the half-assembled folder, and asks again for every chunk that is no longer on disk.
+   */
+  function settleCommit(uploadId: string): void {
+    const target = workspaceDirectory(store.dataDir, 'upload', uploadId);
+    const assembled = join(directory(uploadId), 'assembled');
+    if (existsSync(target) && !existsSync(assembled)) {
+      store.transaction(() => recordCommit(uploadId));
+      removeUploadDirectory(uploadId);
+      return;
+    }
+    rmSync(assembled, { recursive: true, force: true });
+    rmSync(target, { recursive: true, force: true });
+    const chunks = join(directory(uploadId), 'chunks');
+    store.transaction(() => {
+      const rows = store.db.prepare('SELECT sha256 FROM upload_chunks WHERE upload_id = ?').all(uploadId) as Array<{ sha256: string }>;
+      for (const { sha256 } of rows) {
+        if (!existsSync(join(chunks, sha256))) store.db.prepare('DELETE FROM upload_chunks WHERE upload_id = ? AND sha256 = ?').run(uploadId, sha256);
+      }
+      store.db.prepare("UPDATE uploads SET state = 'open' WHERE id = ? AND state = 'committing'").run(uploadId);
+    });
+  }
+
+  /** Writes the folder of an upload into `assembled` from its chunks, checking each whole file. */
+  async function assembleFolder(uploadId: string): Promise<void> {
+    const assembled = join(directory(uploadId), 'assembled');
+    const chunks = join(directory(uploadId), 'chunks');
+    await rm(assembled, { recursive: true, force: true });
+    await mkdir(assembled, { mode: 0o770 });
+    for (const file of manifest(uploadId)) {
+      const target = join(assembled, file.path);
+      await mkdir(dirname(target), { recursive: true, mode: 0o770 });
+      if (file.kind === 'symlink') {
+        await symlink(file.linkTarget, target);
+        continue;
+      }
+      const hash = createHash('sha256');
+      const handle = await open(target, 'wx', 0o600);
+      try {
+        for (const digest of file.chunks) {
+          const bytes = await readFile(join(chunks, digest));
+          hash.update(bytes);
+          await handle.writeFile(bytes);
+        }
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      if (hash.digest('hex') !== file.sha256) invalid(`The content of ${file.path} does not match its digest`);
+      await chmod(target, file.executable ? 0o770 : 0o660);
+      await utimes(target, file.mtime / 1000, file.mtime / 1000);
+    }
+  }
+
+  // At the start: commits a stopped daemon left halfway, and upload folders kept past their record.
+  for (const { id } of store.db.prepare("SELECT id FROM uploads WHERE state = 'committing'").all() as Array<{ id: string }>) settleCommit(id);
+  if (existsSync(root)) {
+    for (const name of readdirSync(root)) {
+      const row = store.db.prepare('SELECT state FROM uploads WHERE id = ?').get(name) as { state: UploadRow['state'] } | undefined;
+      if (!row || row.state === 'committed') removeUploadDirectory(name);
+    }
+  }
+
   /** Moves a confirmed chunk out of staging and records it. */
   function keepChunk(uploadId: string, digest: string, size: number, stagedPath: string): void {
     const chunks = join(directory(uploadId), 'chunks');
@@ -135,7 +226,10 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
         .get(params.clientRequestId) as UploadRow | undefined;
       if (existing) {
         if (existing.device_id !== deviceId) throw new RpcFailure(RpcErrorCode.requestConflict, 'This clientRequestId belongs to another upload');
-        return { uploadId: existing.id, missing: existing.state === 'open' ? missing(existing.id) : [], freeBytes: freeBytes(), capacityKind: 'disk' };
+        // A commit that failed: the upload opens again and asks for what it lost.
+        if (existing.state === 'committing' && !committing.has(existing.id)) settleCommit(existing.id);
+        const { state } = upload(deviceId, existing.id);
+        return { uploadId: existing.id, missing: state === 'open' ? missing(existing.id) : [], freeBytes: freeBytes(), capacityKind: 'disk' };
       }
       const files = normalizeManifest(params.files);
       const uploadId = randomUUID();
@@ -162,64 +256,45 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
     },
 
     /**
-     * Assembles the folder from its chunks outside the request transaction, checking each whole
-     * file. Nothing changes for the task until `commit` moves the folder into place.
+     * The first half of a commit, before the request transaction: the upload becomes
+     * `committing`, its folder is assembled from the chunks (each whole file checked) and moved
+     * into place. `commit` records it. An upload a failed or stopped commit left `committing` is
+     * put in order first (`settleCommit`).
      */
-    async assemble(deviceId: string, uploadId: string): Promise<{ committed: boolean }> {
-      const row = upload(deviceId, uploadId);
-      if (row.state === 'committed') return { committed: true };
+    async assemble(deviceId: string, uploadId: string): Promise<{ moved: boolean }> {
+      let row = upload(deviceId, uploadId);
+      if (row.state === 'committing') {
+        if (committing.has(uploadId)) invalid('The upload is being committed');
+        settleCommit(uploadId);
+        row = upload(deviceId, uploadId);
+      }
+      if (row.state === 'committed') return { moved: false };
       if (row.state !== 'open') invalid('The upload is no longer open');
       const absent = missing(uploadId);
       if (absent.length > 0) invalid(`${absent.length} chunks have not arrived`);
       if (row.total_bytes > freeBytes()) invalid('Not enough space on the server');
-      const assembled = join(directory(uploadId), 'assembled');
-      const chunks = join(directory(uploadId), 'chunks');
-      await rm(assembled, { recursive: true, force: true });
-      await mkdir(assembled, { mode: 0o770 });
-      for (const file of manifest(uploadId)) {
-        const target = join(assembled, file.path);
-        await mkdir(dirname(target), { recursive: true, mode: 0o770 });
-        if (file.kind === 'symlink') {
-          await symlink(file.linkTarget, target);
-          continue;
-        }
-        const hash = createHash('sha256');
-        const handle = await open(target, 'wx', 0o600);
-        try {
-          for (const digest of file.chunks) {
-            const bytes = await readFile(join(chunks, digest));
-            hash.update(bytes);
-            await handle.writeFile(bytes);
-          }
-          await handle.sync();
-        } finally {
-          await handle.close();
-        }
-        if (hash.digest('hex') !== file.sha256) invalid(`The content of ${file.path} does not match its digest`);
-        await chmod(target, file.executable ? 0o770 : 0o660);
-        await utimes(target, file.mtime / 1000, file.mtime / 1000);
-      }
-      return { committed: false };
-    },
-
-    commit(uploadId: string, assembled: { committed: boolean }) {
-      if (!assembled.committed) {
+      committing.add(uploadId);
+      try {
+        store.db.prepare("UPDATE uploads SET state = 'committing' WHERE id = ? AND state = 'open'").run(uploadId);
+        await assembleFolder(uploadId);
         const target = workspaceDirectory(store.dataDir, 'upload', uploadId);
-        // A daemon stopped between the move and the record leaves a folder no task uses.
         rmSync(target, { recursive: true, force: true });
         mkdirSync(dirname(target), { recursive: true, mode: 0o750 });
         renameSync(join(directory(uploadId), 'assembled'), target);
-        const insert = store.db.prepare(`INSERT INTO file_manifests (workspace_id, path, kind, size, sha256, mtime, executable, link_target)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
-        store.db.prepare('DELETE FROM file_manifests WHERE workspace_id = ?').run(uploadId);
-        for (const file of manifest(uploadId)) {
-          insert.run(uploadId, file.path, file.kind, file.size, file.sha256, file.mtime, file.executable ? 1 : 0,
-            file.kind === 'symlink' ? file.linkTarget : null);
-        }
-        store.db.prepare("UPDATE uploads SET state = 'committed', committed_at = ? WHERE id = ?").run(store.now(), uploadId);
-        store.db.prepare('DELETE FROM upload_chunks WHERE upload_id = ?').run(uploadId);
-        rmSync(directory(uploadId), { recursive: true, force: true });
-        manifests.delete(uploadId);
+      } finally {
+        committing.delete(uploadId);
+      }
+      return { moved: true };
+    },
+
+    /**
+     * Records the folder `assemble` moved into place, inside the request transaction. The upload
+     * folder goes once the reply is written, after the record is saved.
+     */
+    commit(uploadId: string, assembled: { moved: boolean }, afterReply: (work: () => void) => void) {
+      if (assembled.moved) {
+        recordCommit(uploadId);
+        afterReply(() => removeUploadDirectory(uploadId));
       }
       return { workspaceId: uploadId };
     },
@@ -234,5 +309,5 @@ export function registerUploadMethods(router: MethodRouter, uploads: Uploads): v
   router.register('uploads.put', (params, context) => uploads.put(context.device.deviceId, params));
   router.registerPrepared('uploads.commit',
     (params, context) => uploads.assemble(context.device.deviceId, params.uploadId),
-    (params, _context, assembled) => uploads.commit(params.uploadId, assembled));
+    (params, context, assembled) => uploads.commit(params.uploadId, assembled, context.afterReply));
 }

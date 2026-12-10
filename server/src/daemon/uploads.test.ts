@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, readlinkSync, readdirSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { methods, RpcErrorCode } from '@abu/protocol';
@@ -195,6 +195,107 @@ describe('uploads', () => {
       const offer = (await other.client.call('uploads.estimate', { speedTest: true })).speedTest!;
       expect(await send(bulk, offer, Buffer.from('not mine'))).toEqual({ ok: false, reason: 'unknownTransfer' });
     } finally { await other.close(); }
+  });
+
+  describe('a commit the daemon stopped in', () => {
+    /** The daemon starts again on the same data, with nothing in memory. */
+    async function restart() {
+      await bulk.close();
+      await session.close();
+      const transfers = new TransferRegistry(fixture.clock, () => available);
+      const router = new MethodRouter();
+      registerUploadMethods(router, createUploads(fixture.store, transfers, () => available));
+      session = await openFileSession(fixture.store, { router });
+      bulk = memoryBulk(transfers, session.device.deviceId);
+    }
+
+    const notes = Buffer.from('notes');
+    const large = content(5 * 1024 * 1024, 4);
+    const files = [fileEntry('notes.txt', notes), fileEntry('data/large.bin', large)];
+
+    /** A folder whose chunks have all arrived. */
+    async function sentFolder() {
+      const requestId = randomUUID();
+      const started = await begin(files, requestId);
+      await uploadAll(started.uploadId, [{ bytes: notes }, { bytes: large }], started.missing);
+      return { requestId, uploadId: started.uploadId };
+    }
+
+    const uploadDirectory = (uploadId: string) => join(fixture.store.dataDir, 'uploads', uploadId);
+    const stateOf = (uploadId: string) => (fixture.store.db.prepare('SELECT state FROM uploads WHERE id = ?').get(uploadId) as { state: string }).state;
+    const setState = (uploadId: string, state: string) => fixture.store.db.prepare('UPDATE uploads SET state = ? WHERE id = ?').run(state, uploadId);
+
+    function expectFolder(root: string) {
+      expect(readFileSync(join(root, 'notes.txt')).equals(notes)).toBe(true);
+      expect(readFileSync(join(root, 'data/large.bin')).equals(large)).toBe(true);
+    }
+
+    it('opens the upload again when it stopped before the folder moved, and the commit runs again', async () => {
+      const { requestId, uploadId } = await sentFolder();
+      // Stopped while assembling: the record says committing, half a folder is assembled.
+      setState(uploadId, 'committing');
+      mkdirSync(join(uploadDirectory(uploadId), 'assembled'), { recursive: true });
+      writeFileSync(join(uploadDirectory(uploadId), 'assembled', 'notes.txt'), 'no');
+
+      await restart();
+
+      expect(stateOf(uploadId)).toBe('open');
+      expect(existsSync(join(uploadDirectory(uploadId), 'assembled'))).toBe(false);
+      expect(existsSync(workspace(uploadId))).toBe(false);
+      expect((await begin(files, requestId)).missing).toEqual([]);
+      expect(await commit(uploadId)).toEqual({ workspaceId: uploadId });
+      expectFolder(workspace(uploadId));
+      expect(existsSync(uploadDirectory(uploadId))).toBe(false);
+    });
+
+    it('finishes the commit at the start when it stopped after the folder moved, and answers the commit from it', async () => {
+      const { uploadId } = await sentFolder();
+      // Stopped between the move and the record: the folder is in place, the record says committing.
+      setState(uploadId, 'committing');
+      mkdirSync(join(workspace(uploadId), 'data'), { recursive: true });
+      writeFileSync(join(workspace(uploadId), 'notes.txt'), notes);
+      writeFileSync(join(workspace(uploadId), 'data/large.bin'), large);
+
+      await restart();
+
+      expect(stateOf(uploadId)).toBe('committed');
+      expect(fixture.store.db.prepare('SELECT path FROM file_manifests WHERE workspace_id = ? ORDER BY path').all(uploadId))
+        .toEqual([{ path: 'data/large.bin' }, { path: 'notes.txt' }]);
+      expect(existsSync(uploadDirectory(uploadId))).toBe(false);
+      expect(await commit(uploadId)).toEqual({ workspaceId: uploadId });
+      expectFolder(workspace(uploadId));
+    });
+
+    it('removes the upload folder at the start when it stopped after the record', async () => {
+      const { uploadId } = await sentFolder();
+      expect(await commit(uploadId)).toEqual({ workspaceId: uploadId });
+      // Stopped before the folder was removed after the reply.
+      mkdirSync(join(uploadDirectory(uploadId), 'chunks'), { recursive: true });
+      writeFileSync(join(uploadDirectory(uploadId), 'chunks', sha(notes)), notes);
+
+      await restart();
+
+      expect(existsSync(uploadDirectory(uploadId))).toBe(false);
+      expect(stateOf(uploadId)).toBe('committed');
+      expectFolder(workspace(uploadId));
+    });
+
+    it('keeps the chunks of a commit that failed, so the computer can commit again', async () => {
+      const { requestId, uploadId } = await sentFolder();
+      // The folder cannot be assembled: a chunk file went missing on the server's disk.
+      const chunk = join(uploadDirectory(uploadId), 'chunks', sha(notes));
+      const kept = readFileSync(chunk);
+      rmSync(chunk);
+      await expect(commit(uploadId)).rejects.toThrow();
+      expect(existsSync(workspace(uploadId))).toBe(false);
+
+      // The computer asks again: only the lost chunk is missing, and the commit goes through.
+      expect((await begin(files, requestId)).missing).toEqual([sha(notes)]);
+      expect(stateOf(uploadId)).toBe('open');
+      expect(await send(bulk, await put(uploadId, sha(notes)), kept)).toEqual({ ok: true });
+      expect(await commit(uploadId)).toEqual({ workspaceId: uploadId });
+      expectFolder(workspace(uploadId));
+    });
   });
 
   it('keeps an upload to the computer that began it', async () => {

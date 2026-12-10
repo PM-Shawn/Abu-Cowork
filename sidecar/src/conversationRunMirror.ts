@@ -26,8 +26,11 @@
  * documented no-op HERE — the frame itself still always travels to the
  * shell (`portFrameSenders.ts`'s `send()` unconditionally pushes), so the
  * shell's REAL `chatStore` stays authoritative and complete; only this
- * LOCAL read-mirror is intentionally partial, because nothing in
- * `ConversationReader`'s read surface depends on those fields.
+ * LOCAL read-mirror is intentionally partial, because nothing the loop reads
+ * back during the run depends on those fields. (`pendingProposalSignal` is
+ * read once, at run start, from the seed: `takePendingProposalNote`. The
+ * signal this run stashes at its end is for the next run, which is seeded
+ * from the shell's store again.)
  *
  * ── Stronger-than-in-process by design ───────────────────────────────────
  * The in-process `chatDelta.appendText`/`updateMessageThinking` RAF-batch

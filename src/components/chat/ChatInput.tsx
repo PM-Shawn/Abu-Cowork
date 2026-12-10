@@ -77,6 +77,8 @@ import { fitImageToDimension } from '@/utils/imageCompress';
 import { admissionMaxDimension } from '@/core/llm/imagePolicy';
 import PermissionDialog from '@/components/common/PermissionDialog';
 import FolderSelector from '@/components/common/FolderSelector';
+import RunLocationSelect from '@/components/cloud/RunLocationSelect';
+import { isCloudAvailable } from '@/core/cloud/bridge';
 import PromoteToProjectHint from '@/components/chat/PromoteToProjectHint';
 import PermissionModeChip from '@/components/chat/PermissionModeChip';
 import { serializeReferences } from '@/utils/referenceSerializer';
@@ -2438,8 +2440,9 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
         {showWorkspaceContextBar && (
           <div
             data-abu-workspace-context
-            className="mt-2 flex min-h-10 items-center rounded-panel bg-fill px-2 py-1"
+            className="mt-2 flex min-h-10 items-center gap-2 rounded-panel bg-fill px-2 py-1"
           >
+            {isCloudAvailable() && <RunLocationSelect />}
             <FolderSelector
               currentPath={localWorkspace}
               recentPaths={recentPaths}

@@ -34,10 +34,17 @@ export interface PairedServer {
 /** One open `abu/1` control stream. */
 export interface CloudLink {
   send(line: string): Promise<void>;
-  /** The next lines received, or null once the connection closed. */
-  read(): Promise<string[] | null>;
+  /**
+   * The next lines received; once the connection closed, the code the server closed it with
+   * (`CloseCode` in `server/src/link/session.ts`), or null when it ended any other way.
+   */
+  read(): Promise<string[] | { closeCode: number | null }>;
   close(): void;
 }
+
+/** Close codes the server uses for a device it no longer accepts. */
+export const CLOSE_NOT_PAIRED = 4001;
+export const CLOSE_REMOVED = 4002;
 
 export interface CloudTransport {
   open(server: PairedServer): Promise<CloudLink>;
@@ -103,6 +110,8 @@ export class CloudClient {
   state: CloudState = 'disconnected';
   incompatibility: Exclude<CompatibilityResult, 'ok'> | null = null;
   hello: HelloResult | null = null;
+  /** The code the server closed the last connection with; null while connected or for any other end. */
+  closeCode: number | null = null;
   private readonly options: CloudClientOptions;
   private link: CloudLink | null = null;
   private nextId = 1;
@@ -130,6 +139,7 @@ export class CloudClient {
     if (this.state === 'connecting' || this.state === 'connected') throw new Error('Cloud client is already connected');
     this.setState('connecting');
     this.incompatibility = null;
+    this.closeCode = null;
     let link: CloudLink;
     try {
       link = await this.options.transport.open(this.options.server);
@@ -138,7 +148,7 @@ export class CloudClient {
       throw error;
     }
     this.link = link;
-    void this.receive(link);
+    const receiving = this.receive(link);
     let hello: HelloResult;
     try {
       hello = await this.request('session.hello', {
@@ -150,6 +160,9 @@ export class CloudClient {
         capabilities: this.options.capabilities ?? [],
       });
     } catch (error) {
+      // Without an answer the connection itself failed (a server that no longer knows this
+      // computer closes it at once): wait until the read side reports the close code.
+      if (!(error instanceof CloudRpcError)) await receiving;
       this.close();
       throw error;
     }
@@ -243,7 +256,10 @@ export class CloudClient {
   private async receive(link: CloudLink): Promise<void> {
     for (;;) {
       const lines = await link.read();
-      if (lines === null) break;
+      if (!Array.isArray(lines)) {
+        if (this.link === link) this.closeCode = lines.closeCode;
+        break;
+      }
       for (const line of lines) this.handle(line);
     }
     if (this.link === link) {

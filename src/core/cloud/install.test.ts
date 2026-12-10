@@ -1,0 +1,60 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { installCommands, LATEST_TIMEOUT_MS, pickDownloadMirror, type DownloadMirror } from './install';
+
+const CN: DownloadMirror = { domain: 'dl.cn.example', registry: 'registry.cn.example/abu' };
+const GLOBAL: DownloadMirror = { domain: 'dl.example', registry: 'ghcr.example/abu' };
+
+/** Answers each `latest.json` after the given delay, or never when the delay is null. */
+function latestAnswering(delays: Record<string, number | null>, status = 200) {
+  return vi.fn((url: string, signal: AbortSignal) => new Promise<Response>((resolve, reject) => {
+    const delay = delays[new URL(url).host];
+    signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+    if (delay !== null) setTimeout(() => resolve(new Response('{}', { status })), delay);
+  }));
+}
+
+describe('pickDownloadMirror', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('takes the mirror whose latest.json answers first', async () => {
+    const fetchLatest = latestAnswering({ 'dl.cn.example': 800, 'dl.example': 200 });
+    const picked = pickDownloadMirror(fetchLatest, { cn: CN, global: GLOBAL });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await picked).toEqual(GLOBAL);
+    expect(fetchLatest.mock.calls.map(([url]) => url)).toEqual(['https://dl.cn.example/latest.json', 'https://dl.example/latest.json']);
+  });
+
+  it('skips a mirror that answers with an error', async () => {
+    const fetchLatest = vi.fn(async (url: string) => new Response('{}', { status: url.includes('dl.cn.example') ? 503 : 200 }));
+    expect(await pickDownloadMirror(fetchLatest, { cn: CN, global: GLOBAL })).toEqual(GLOBAL);
+  });
+
+  it('gives none when no mirror answers within 3 seconds', async () => {
+    const picked = pickDownloadMirror(latestAnswering({ 'dl.cn.example': null, 'dl.example': null }), { cn: CN, global: GLOBAL });
+    await vi.advanceTimersByTimeAsync(LATEST_TIMEOUT_MS);
+    expect(await picked).toBeNull();
+  });
+
+  it('gives none without asking when no mirror is configured', async () => {
+    const fetchLatest = vi.fn();
+    expect(await pickDownloadMirror(fetchLatest, { cn: null, global: null })).toBeNull();
+    expect(fetchLatest).not.toHaveBeenCalled();
+  });
+});
+
+describe('installCommands', () => {
+  it('builds the two install commands and the Docker usage from one mirror', () => {
+    const commands = installCommands(CN);
+    expect(commands.unix).toBe('curl -fsSL https://dl.cn.example/install.sh | sudo sh');
+    expect(commands.windows).toBe('irm https://dl.cn.example/install.ps1 | iex');
+    expect(commands.docker).toContain('registry.cn.example/abu/abu-server:latest');
+    expect(commands.docker).toContain('-v abu-data:/var/lib/abu');
+    expect(commands.docker.split('\n').at(-1)).toBe('docker logs abu');
+  });
+});

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as native from '@abu/link-native';
 import { ALPN, RpcErrorCode } from '@abu/protocol';
-import { CloudClient, CloudRpcError, type CloudEvent } from '@/core/cloud/client';
+import { CLOSE_NOT_PAIRED, CLOSE_REMOVED, CloudClient, CloudRpcError, type CloudEvent } from '@/core/cloud/client';
 import { createServerIdentity, type ServerIdentity } from '../store/identity';
 import { listDevices } from '../store/devices';
 import { setSetting } from '../store/settings';
@@ -84,7 +84,7 @@ describe('server sessions', () => {
     const desktop = pair();
     const linkId = await desktop.host.open(desktop.server);
     await desktop.host.send(linkId, '{"jsonrpc":"2.0","id":1,"method":"devices.list","params":{}}\n');
-    const [reply] = (await desktop.host.read(linkId))!;
+    const [reply] = (await desktop.host.read(linkId)) as string[];
     expect(JSON.parse(reply)).toMatchObject({ id: 1, error: { code: RpcErrorCode.helloRequired } });
   });
 
@@ -107,8 +107,11 @@ describe('server sessions', () => {
 
       await officeSession.call('devices.remove', { deviceId: laptop.device.deviceId, clientRequestId: newRequestId() });
       await within(laptopClosed, 1000, 'closing the removed device');
+      expect(laptopSession.closeCode).toBe(CLOSE_REMOVED);
       expect(listDevices(store).map((device) => device.deviceId)).toEqual([office.device.deviceId]);
-      await expect(client(laptop).connect()).rejects.toThrow();
+      const again = client(laptop);
+      await expect(again.connect()).rejects.toThrow();
+      expect(again.closeCode).toBe(CLOSE_NOT_PAIRED);
     });
 
     it('removes every other device and keeps the one that asked', async () => {

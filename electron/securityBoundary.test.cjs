@@ -746,6 +746,7 @@ test('preload exposes only narrow file, media, diagnostics, and receive-only sid
     'appPage',
     'authorizeUserAttachment',
     'canonicalizePathForPolicy',
+    'cloud',
     'conversationBranch',
     'deepLinkScheme',
     'fileOperation',
@@ -815,6 +816,10 @@ test('preload exposes only narrow file, media, diagnostics, and receive-only sid
   assert.deepEqual(Object.entries(invoked.at(-1).payload.request), [['source', 'hf-mirror']]);
   invoked.pop();
   invoked.pop(); // keep the invocation log below scoped to the file bridges
+  // Cloud: only named actions cross; the main process validates each request.
+  await assert.rejects(shellBridge.cloud('exec', {}), /unsupported action/);
+  await shellBridge.cloud('server.get');
+  assert.deepEqual(JSON.parse(JSON.stringify(invoked.pop())), { channel: 'abu:cloud', payload: { action: 'server.get', request: {} } });
   // This sandbox has no `process`, which is the point: assembling the bridge
   // must never depend on a Node global. Without the launch flag the scheme
   // stays on the production default rather than throwing at preload eval.

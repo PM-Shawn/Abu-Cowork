@@ -9,8 +9,8 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const dns = require('node:dns/promises');
 const net = require('node:net');
+const os = require('node:os');
 const { createDeviceKeyStore } = require('./deviceKey.cjs');
 const { createPairingHost } = require('./pairing.cjs');
 
@@ -40,11 +40,10 @@ function splitAddress(input) {
   return { host: match[1], port };
 }
 
-/** iroh dials socket addresses, so a host name is resolved first. */
-async function directAddresses(ownAddress) {
+/** The native module resolves a host name itself; an IPv6 literal keeps its brackets. */
+function directAddress(ownAddress) {
   const { host, port } = splitAddress(ownAddress);
-  const addresses = net.isIP(host) ? [{ address: host, family: net.isIP(host) }] : await dns.lookup(host, { all: true });
-  return addresses.map(({ address, family }) => (family === 6 ? `[${address}]:${port}` : `${address}:${port}`));
+  return net.isIPv6(host) ? `[${host}]:${port}` : `${host}:${port}`;
 }
 
 function validateServer(server) {
@@ -82,7 +81,7 @@ function createLinkHost(native, options) {
       alpns: [],
       disableRelay: relayUrls.length === 0,
     });
-    const directAddrs = checked.ownAddress ? await directAddresses(checked.ownAddress) : [];
+    const directAddrs = checked.ownAddress ? [directAddress(checked.ownAddress)] : [];
     let connection;
     try {
       connection = await endpoint.connect(checked.serverEndpointId, alpn, {
@@ -107,7 +106,13 @@ function createLinkHost(native, options) {
     /** Opens an `abu/1` connection and its control stream. */
     async open(server) {
       const { endpoint, connection } = await dial(server, SESSION_ALPN);
-      const stream = await connection.openBi();
+      let stream;
+      try {
+        stream = await connection.openBi();
+      } catch (error) {
+        await endpoint.close();
+        throw hostError('closed', error instanceof Error ? error.message : String(error));
+      }
       const id = nextId++;
       links.set(id, { endpoint, connection, stream, buffer: Buffer.alloc(0), closed: false });
       return id;
@@ -119,13 +124,22 @@ function createLinkHost(native, options) {
       if (typeof line !== 'string' || !line.endsWith('\n') || line.indexOf('\n') !== line.length - 1) {
         throw hostError('invalid', 'Expected one NDJSON line');
       }
-      await entry.stream.write(Buffer.from(line, 'utf8'));
+      try {
+        await entry.stream.write(Buffer.from(line, 'utf8'));
+      } catch (error) {
+        // A write fails only when the connection is gone; `read` reports how it ended.
+        throw hostError('closed', error instanceof Error ? error.message : String(error));
+      }
     },
 
-    /** Complete lines received so far, waiting for at least one; null once the connection ended. */
+    /**
+     * Complete lines received so far, waiting for at least one. Once the connection ended:
+     * `{ closeCode }`, the code the server closed with (`removed`, `notPaired`...), or null when
+     * it ended any other way.
+     */
     async read(linkId) {
       const entry = links.get(linkId);
-      if (!entry || entry.closed) return null;
+      if (!entry || entry.closed) return { closeCode: null };
       for (;;) {
         const lines = [];
         let newline;
@@ -136,17 +150,20 @@ function createLinkHost(native, options) {
         if (lines.length > 0) return lines;
         if (entry.buffer.length > MAX_LINE_BYTES) throw hostError('invalid', 'Server line exceeds the size limit');
         let chunk;
+        let closeCode = null;
         try {
           chunk = await entry.stream.read(READ_CHUNK);
         } catch {
           // The server closed the connection (device removed, server stopped) or the
-          // network dropped it: either way the session is over.
+          // network dropped it: either way the session is over, and the connection says how.
           chunk = null;
+          const peerClose = await entry.connection.closed();
+          closeCode = peerClose ? peerClose.code : null;
         }
         if (chunk === null) {
           links.delete(linkId);
           await finish(entry);
-          return null;
+          return { closeCode };
         }
         entry.buffer = Buffer.concat([entry.buffer, chunk]);
       }
@@ -195,7 +212,7 @@ function createLinkHost(native, options) {
 
 /**
  * The `abu:cloud` IPC actions.
- * @param {{ native: typeof import('@abu/link-native'), dataDir: string, secrets: { get(key: string): string | null, set(key: string, value: string): void, delete(key: string): void } }} options
+ * @param {{ native: typeof import('@abu/link-native'), dataDir: string, secrets: { get(key: string): string | null, set(key: string, value: string): void, delete(key: string): void, unreadable(key: string): boolean } }} options
  */
 function createCloudHost({ native, dataDir, secrets }) {
   const keys = createDeviceKeyStore(secrets, native);
@@ -208,16 +225,17 @@ function createCloudHost({ native, dataDir, secrets }) {
     return validateServer(JSON.parse(fs.readFileSync(serverFile, 'utf8')));
   }
 
-  async function devicePublicKey() {
+  /** This computer as the server lists it: its device key and the name the system gives it. */
+  async function describeDevice() {
     const endpoint = await native.LinkEndpoint.bind({ secretKey: keys.load(), relayUrls: [], alpns: [], disableRelay: true });
-    const id = endpoint.endpointId;
+    const publicKey = endpoint.endpointId;
     await endpoint.close();
-    return id;
+    return { publicKey, name: os.hostname().replace(/\.local$/i, '') };
   }
 
   async function dispatch(action, request = {}) {
     switch (action) {
-      case 'device.publicKey': return devicePublicKey();
+      case 'device.describe': return describeDevice();
       case 'server.get': return readServer();
       case 'server.save': {
         const record = validateServer(request.server);
@@ -259,4 +277,23 @@ function createCloudHost({ native, dataDir, secrets }) {
   return { dispatch, dispose };
 }
 
-module.exports = { CLOUD_CHANNEL, createCloudHost, createLinkHost, splitAddress };
+/**
+ * Runs one `abu:cloud` request. Failures cross IPC as data: Electron drops the custom fields
+ * (the code) of a rejected invoke, and the renderer tells an offline server from a fault by it.
+ */
+async function cloudReply(cloudHost, payload) {
+  if (!payload || typeof payload.action !== 'string') throw new Error('Invalid cloud request');
+  try {
+    return { ok: true, value: await cloudHost.dispatch(payload.action, payload.request || {}) };
+  } catch (error) {
+    return {
+      ok: false,
+      error: {
+        code: error && typeof error.code === 'string' ? error.code : 'unknown',
+        message: error instanceof Error ? error.message : String(error),
+      },
+    };
+  }
+}
+
+module.exports = { CLOUD_CHANNEL, cloudReply, createCloudHost, createLinkHost, splitAddress };

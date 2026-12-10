@@ -12,7 +12,7 @@ const require = createRequire(import.meta.url);
 interface LinkHost {
   open(server: PairedServer): Promise<number>;
   send(linkId: number, line: string): Promise<void>;
-  read(linkId: number): Promise<string[] | null>;
+  read(linkId: number): Promise<string[] | { closeCode: number | null }>;
   close(linkId: number): Promise<void>;
   download(server: PairedServer, header: { transferId: string; kind: string; offset: number }): Promise<Uint8Array>;
   closeAll(): Promise<void>;

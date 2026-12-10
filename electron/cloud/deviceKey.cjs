@@ -9,13 +9,16 @@
 const DEVICE_KEY_SECRET = 'cloud:deviceKey';
 
 /**
- * @param {{ get(key: string): string | null, set(key: string, value: string): void, delete(key: string): void }} secrets
+ * @param {{ get(key: string): string | null, set(key: string, value: string): void, delete(key: string): void, unreadable(key: string): boolean }} secrets
  * @param {{ generateSecretKey(): Uint8Array }} native
  */
 function createDeviceKeyStore(secrets, native) {
   return {
     /** Returns the stored seed, generating one the first time. */
     load() {
+      // A key the system keychain can no longer decrypt is not replaced silently: the
+      // server knows this computer by that key.
+      if (secrets.unreadable(DEVICE_KEY_SECRET)) throw new Error('The cloud device key cannot be read from the system keychain');
       const stored = secrets.get(DEVICE_KEY_SECRET);
       if (stored !== null) {
         const seed = Buffer.from(stored, 'base64');

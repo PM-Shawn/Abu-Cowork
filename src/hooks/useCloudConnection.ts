@@ -1,0 +1,15 @@
+import { createContext, useContext, useEffect, useSyncExternalStore } from 'react';
+import { cloudConnection, type CloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
+
+/** The connection the cloud views use: the app's own, or one a test builds with its own host. */
+export const CloudConnectionContext = createContext<CloudConnection>(cloudConnection);
+
+/** The cloud server connection and its state; the first view that reads it starts it. */
+export function useCloudConnection(): { connection: CloudConnection; snapshot: CloudSnapshot } {
+  const connection = useContext(CloudConnectionContext);
+  const snapshot = useSyncExternalStore(connection.subscribe, connection.getSnapshot);
+  useEffect(() => {
+    void connection.start();
+  }, [connection]);
+  return { connection, snapshot };
+}

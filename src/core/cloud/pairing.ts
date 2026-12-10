@@ -65,22 +65,26 @@ export interface PairTarget {
  * channel's first character, over TLS on 443.
  */
 export function pairTargetFor(channel: string, ownAddress: string | null, zones: OfficialZones): PairTarget {
-  if (ownAddress !== null) return { ...parseAddress(ownAddress), secure: false };
+  if (ownAddress !== null) {
+    const address = parseAddress(ownAddress);
+    if (!address) throw new Error('Invalid server address');
+    return { ...address, secure: false };
+  }
   const group = channelGroup(channel);
   const zone = zones[group];
   if (!zone) throw new Error(`Abu's connection service for the ${group} group is not configured in this build`);
   return { host: `pair.${zone}`, port: 443, secure: true };
 }
 
-/** `host`, `host:port`, `[v6]` or `[v6]:port`. */
-export function parseAddress(input: string): { host: string; port: number } {
+/** `host`, `host:port`, `[v6]` or `[v6]:port`; null for anything else. */
+export function parseAddress(input: string): { host: string; port: number } | null {
   const text = input.trim();
   const bracketed = /^\[([0-9a-fA-F:.]+)\](?::(\d{1,5}))?$/.exec(text);
   const plain = /^([^\s:/[\]]+)(?::(\d{1,5}))?$/.exec(text);
   const match = bracketed ?? plain;
-  if (!match) throw new Error('Invalid server address');
+  if (!match) return null;
   const port = match[2] === undefined ? PAIR_TCP_PORT : Number(match[2]);
-  if (port < 1 || port > 65535) throw new Error('Invalid server port');
+  if (port < 1 || port > 65535) return null;
   return { host: match[1], port };
 }
 

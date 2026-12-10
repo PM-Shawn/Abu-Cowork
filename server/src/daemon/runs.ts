@@ -3,11 +3,11 @@ import { createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, statSyn
 import { dirname, join } from 'node:path';
 import { finished } from 'node:stream/promises';
 import { RpcErrorCode } from '@abu/protocol';
-import { WORKER_ERROR_CODES, type DaemonMethod, type DeviceToolDefinition } from '@abu/protocol/worker';
+import type { DaemonMethod, DeviceToolDefinition } from '@abu/protocol/worker';
 import { format, getI18n, setLanguage } from '@/i18n';
 import type { LanguageSetting } from '@/i18n/types';
 import { EnvBackgroundJobs } from '../env/backgroundJobs';
-import { environmentLimits, type EnvDriver, type EnvHandle, type EnvPath, type Workspace } from '../env/driver';
+import { environmentLimits, type EnvDriver, type EnvHandle, type Workspace } from '../env/driver';
 import type { EnvFetchRequest } from '../env/egressFetch';
 import type { EgressProxy } from '../env/egressProxy';
 import type { EventLog } from '../link/events';
@@ -15,6 +15,7 @@ import { RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter } from '../link/session';
 import { NotifyRouter } from '../notify/router';
 import type { Store } from '../store/store';
+import { answerFileRequest } from './envFiles';
 import { ServerGoals, LEDGER_FILENAME } from './goals';
 import { JobRecords } from './jobRecords';
 import { dequeue, enqueue, queueHead, queuePositions, slotCount } from './queue';
@@ -102,8 +103,6 @@ const TERMINAL_BY_REASON: Record<string, RunState> = {
   completed: 'finished', max_turns: 'finished', no_progress: 'finished', awaiting_user: 'finished',
   aborted: 'stopped', error: 'failed', stoppedForHandoff: 'stoppedForHandoff',
 };
-/** envd reports a missing path with the operating system's text for ENOENT. */
-const ENV_NOT_FOUND = /\(os error 2\)$/;
 
 function startFilePath(dataDir: string, conversationId: string, runId: string): string {
   return join(conversationDirectory(dataDir, conversationId), 'runs', `${runId}.json`);
@@ -503,7 +502,7 @@ export class RunService {
       case 'env.exec':
         return this.exec(attempt, params);
       case 'env.file':
-        return this.file(attempt.handle!, params);
+        return answerFileRequest(attempt.handle!, params);
       case 'env.fetch':
         return this.options.egress(conversationId).fetch(params as unknown as EnvFetchRequest);
       case 'env.job.start':
@@ -585,39 +584,6 @@ export class RunService {
       timedOut,
       truncated,
     };
-  }
-
-  private async file(handle: EnvHandle, params: Record<string, unknown>): Promise<unknown> {
-    const path = params.path as EnvPath;
-    const notFound = (error: Error): never => {
-      if (ENV_NOT_FOUND.test(error.message)) throw new WorkerRequestFailure(WORKER_ERROR_CODES.notFound, 'Path does not exist');
-      throw error;
-    };
-    switch (params.op) {
-      case 'read':
-        return { data: Buffer.from(await handle.file.read(path).then(undefined, notFound)).toString('base64') };
-      case 'write':
-        await handle.file.write(path, Buffer.from(params.data as string, 'base64'));
-        return { ok: true };
-      case 'list':
-        return { entries: await handle.file.list(path).then(undefined, notFound) };
-      case 'mkdir':
-        await handle.file.mkdir(path);
-        return { ok: true };
-      case 'rename': {
-        const to = params.to as EnvPath;
-        if (to.root !== path.root) throw new WorkerRequestFailure(-32602, 'A file moves within its own root');
-        await handle.file.rename(path, to).then(undefined, notFound);
-        return { ok: true };
-      }
-      case 'remove':
-        await handle.file.remove(path).then(undefined, notFound);
-        return { ok: true };
-      case 'digest':
-        return { sha256: await handle.file.digest(path).then(undefined, notFound) };
-      default:
-        throw new WorkerRequestFailure(-32602, `Unknown file operation ${String(params.op)}`);
-    }
   }
 
   // ── Answers from the person ────────────────────────────────────────────

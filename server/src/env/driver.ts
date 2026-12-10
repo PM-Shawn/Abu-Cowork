@@ -18,7 +18,8 @@ export interface EnvHandle {
     write(path: EnvPath, bytes: Uint8Array): Promise<void>;
     list(path: EnvPath): Promise<DirEntry[]>;
     mkdir(path: EnvPath): Promise<void>;
-    rename(from: EnvPath, to: EnvPath): Promise<void>;
+    /** envd's Rename frame moves a file within one root: `to` is a path under `from.root`. */
+    rename(from: EnvPath, to: string): Promise<void>;
     remove(path: EnvPath): Promise<void>;
     digest(path: EnvPath): Promise<string>;
   };

@@ -21,7 +21,7 @@ it('multiplexes command output, file bytes, same-root renames and failures', asy
   const { env, requests, send, waitFor } = fixture();
   const job = env.exec(['echo', 'ok'], { cwd: '/', env: {} });
   const result = env.file.read({ root: 'home', path: 'report' });
-  const rename = env.file.rename({ root: 'workspace', path: 'a' }, { root: 'workspace', path: 'b' });
+  const rename = env.file.rename({ root: 'workspace', path: 'a' }, 'b');
   await waitFor(3);
   const [execId, readId, renameId] = requests.map(r => r.id);
   expect(JSON.parse(requests[2].payload.toString())).toEqual({ op: 'rename', root: 'workspace', path: 'a', to: 'b' });

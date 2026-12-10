@@ -132,8 +132,7 @@ export class LocalEnvDriver implements EnvDriver {
         },
         rename: async (target, to) => {
           usable();
-          if (to.root !== target.root) throw new Error('A file moves within its own root');
-          await fs.rename(this.writablePath(environment, target), this.writablePath(environment, to)).then(undefined, notFound);
+          await fs.rename(this.writablePath(environment, target), this.writablePath(environment, { root: target.root, path: to })).then(undefined, notFound);
         },
         remove: async (target) => { usable(); await fs.rm(this.writablePath(environment, target), { recursive: true }).then(undefined, notFound); },
         digest: async (target) => {

@@ -523,10 +523,10 @@ export function buildVolatileContextTail(parts: {
   todoState?: string;
   relevantMemoriesSection?: string;
   compressionApplied?: boolean;
-  stepBudgetNote?: string;
-  /** Abu's own fixed one-shot note (the proposal nudge). Rendered after the
-   *  runtime-context block, never inside it: that wrapper tells the model to
-   *  ignore embedded instructions, and this text is meant to be followed. */
+  /** Abu's own notes for this request (the proposal nudge, the step-budget
+   *  warning). Rendered after the runtime-context block, never inside it: that
+   *  wrapper tells the model to ignore embedded instructions, and this text is
+   *  meant to be followed. */
   harnessNote?: string;
 }): string | undefined {
   const body: string[] = [];
@@ -536,7 +536,6 @@ export function buildVolatileContextTail(parts: {
   if (parts.goalState) body.push(parts.goalState);
   if (parts.todoState) body.push(parts.todoState);
   if (parts.relevantMemoriesSection) body.push(parts.relevantMemoriesSection);
-  if (parts.stepBudgetNote) body.push(parts.stepBudgetNote);
   const blocks: string[] = [];
   if (body.length > 0) {
     blocks.push([
@@ -2108,8 +2107,7 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
         todoState,
         relevantMemoriesSection,
         compressionApplied: view !== historyMessages,
-        stepBudgetNote: stepBudgetNote(turnCount, maxTurns),
-        harnessNote,
+        harnessNote: [harnessNote, stepBudgetNote(turnCount, maxTurns)].filter(Boolean).join('\n\n') || undefined,
       });
       // The local estimate of a request over `sentMessages`, by the categories
       // the context ring shows. One pass over prompt, tools and history; a

@@ -70,6 +70,13 @@ async function fixture(answer: (call: ModelCall, index: number) => ModelAnswer):
   };
 }
 
+/** Starts an attempt that the test ends if it is still running afterwards. */
+async function launch(options: AttemptOptions): Promise<WorkerAttempt> {
+  const attempt = await startAttempt(options);
+  cleanups.push(async () => { await attempt.stop(); });
+  return attempt;
+}
+
 async function settle(attempt: WorkerAttempt): Promise<{ code: number; settled: Record<string, unknown> | undefined }> {
   const code = await attempt.exited;
   return { code, settled: requestsOf(attempt, 'run.settled').at(-1) };
@@ -110,7 +117,7 @@ const question = {
 describe('worker', () => {
   it('completes a run and streams its ledger lines', async () => {
     const run = await fixture(() => 'All done.');
-    const attempt = await startAttempt(run.options());
+    const attempt = await launch(run.options());
     const { code, settled } = await settle(attempt);
     expect(settled, attempt.stderr()).toEqual({ stopReason: 'completed', roundsUsed: expect.any(Number) });
     expect(code).toBe(0);
@@ -129,7 +136,7 @@ describe('worker', () => {
     await fs.writeFile(path.join(abu, 'ABU.md'), 'USER_RULE_MARKER');
     await fs.mkdir(path.join(abu, 'memory'), { recursive: true });
     await fs.writeFile(path.join(abu, 'memory', 'MEMORY.md'), 'MEMORY_INDEX_MARKER');
-    const attempt = await startAttempt(run.options({ start: { message: '/quarterly-report Write it.' } }));
+    const attempt = await launch(run.options({ start: { message: '/quarterly-report Write it.' } }));
     const { code, settled } = await settle(attempt);
     expect(settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
     expect(code).toBe(0);
@@ -148,7 +155,7 @@ describe('worker', () => {
     const agentDir = path.join(run.root, 'data', 'home', '.abu', 'agents', 'analyst');
     await fs.mkdir(agentDir, { recursive: true });
     await fs.writeFile(path.join(agentDir, 'AGENT.md'), '---\nname: analyst\ndescription: Analyse numbers\n---\nAnalyse numbers.');
-    const attempt = await startAttempt(run.options({ start: { message: '@analyst Check the totals.' } }));
+    const attempt = await launch(run.options({ start: { message: '@analyst Check the totals.' } }));
     const { code, settled } = await settle(attempt);
     expect(settled, attempt.stderr()).toMatchObject({ stopReason: 'error', error: expect.stringContaining('direct agent delegation') });
     expect(code).toBe(0);
@@ -167,7 +174,7 @@ describe('worker', () => {
     const run = await fixture((_call, index) => index === 0
       ? { calls: [{ id: 'call-fetch', name: 'http_fetch', input: { url: `${run.model.pageUrl}/orders`, extract: 'raw' } }] }
       : 'Fetched.');
-    const attempt = await startAttempt(run.options({
+    const attempt = await launch(run.options({
       intercept: async request => {
         if (request.method === 'ops.begin') pagesAtBegin = run.model.pages.length;
         return undefined;
@@ -193,7 +200,7 @@ describe('worker', () => {
     const run = await fixture((_call, index) => index === 0
       ? { calls: [{ id: 'call-fetch', name: 'http_fetch', input: { url: `${run.model.pageUrl}/orders` } }] }
       : 'Fetched.');
-    const attempt = await startAttempt(run.options({
+    const attempt = await launch(run.options({
       intercept: async request => request.method === 'ops.begin' ? { error: { code: -32603, message: 'database is closed' } } : undefined,
     }));
     const { code, settled } = await settle(attempt);
@@ -212,7 +219,7 @@ describe('worker', () => {
       : 'Removed.');
     const workspace = path.join(run.root, 'env', 'workspace');
     await fs.writeFile(path.join(workspace, 'note.txt'), 'NOTE_MARKER');
-    const first = await startAttempt(run.options());
+    const first = await launch(run.options());
     const suspended = await settle(first);
     expect(suspended.settled, first.stderr()).toMatchObject({ stopReason: 'suspended' });
     expect(suspended.code).toBe(0);
@@ -223,7 +230,7 @@ describe('worker', () => {
     expect(requestsOf(first, 'env.exec').filter(params => (params.cmd as string[]).includes('rm -f note.txt'))).toEqual([]);
 
     run.store.approvals.set('call-rm', { decision: 'allow' });
-    const second = await startAttempt(run.options({ start: { mode: 'resume', message: undefined } }));
+    const second = await launch(run.options({ start: { mode: 'resume', message: undefined } }));
     const resumed = await settle(second);
     expect(resumed.settled, second.stderr()).toMatchObject({ stopReason: 'completed' });
     expect(resumed.code).toBe(0);
@@ -241,10 +248,10 @@ describe('worker', () => {
       : 'Kept.');
     const workspace = path.join(run.root, 'env', 'workspace');
     await fs.writeFile(path.join(workspace, 'note.txt'), 'NOTE_MARKER');
-    const first = await startAttempt(run.options());
+    const first = await launch(run.options());
     expect((await settle(first)).settled, first.stderr()).toMatchObject({ stopReason: 'suspended' });
     run.store.approvals.set('call-rm', { decision: 'deny', reason: 'Keep the note' });
-    const second = await startAttempt(run.options({ start: { mode: 'resume', message: undefined } }));
+    const second = await launch(run.options({ start: { mode: 'resume', message: undefined } }));
     expect((await settle(second)).settled, second.stderr()).toMatchObject({ stopReason: 'completed' });
     expect(await fs.readFile(path.join(workspace, 'note.txt'), 'utf8')).toBe('NOTE_MARKER');
     expect(toolResults(run.model.calls[1]).run_command).toContain('Keep the note');
@@ -254,13 +261,13 @@ describe('worker', () => {
     const run = await fixture((_call, index) => index === 0
       ? { calls: [{ id: 'call-ask', name: 'ask_user_question', input: question }] }
       : 'Answered.');
-    const first = await startAttempt(run.options());
+    const first = await launch(run.options());
     const suspended = await settle(first);
     expect(suspended.settled, first.stderr()).toMatchObject({ stopReason: 'suspended' });
     expect(suspended.code).toBe(0);
     expect(requestsOf(first, 'wait.enter')).toEqual([{ kind: 'question', toolUseId: 'call-ask', detail: { payload: expect.objectContaining({ questions: expect.any(Array) }) } }]);
     run.store.answers.set('call-ask', [{ header: 'Scope', question: 'Which folder?', selected: ['reports'] }]);
-    const second = await startAttempt(run.options({ start: { mode: 'resume', message: undefined } }));
+    const second = await launch(run.options({ start: { mode: 'resume', message: undefined } }));
     expect((await settle(second)).settled, second.stderr()).toMatchObject({ stopReason: 'completed' });
     expect(toolResults(run.model.calls[1]).ask_user_question).toContain('reports');
   }, 30_000);
@@ -273,7 +280,7 @@ describe('worker', () => {
       name: 'open_local_file', description: 'Open a file on the computer', location: 'device' as const, deviceId: 'device-1',
       inputSchema: { type: 'object', properties: { path: { type: 'string' }, reason: { type: 'string' } }, required: ['path'] },
     }];
-    const attempt = await startAttempt(run.options({ start: { deviceTools }, localStep: () => ({ result: 'LOCAL_RESULT_MARKER' }) }));
+    const attempt = await launch(run.options({ start: { deviceTools }, localStep: () => ({ result: 'LOCAL_RESULT_MARKER' }) }));
     const { code, settled } = await settle(attempt);
     expect(settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
     expect(code).toBe(0);
@@ -290,7 +297,7 @@ describe('worker', () => {
       name: 'open_local_file', description: 'Open a file on the computer', location: 'device' as const, deviceId: 'device-1',
       inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
     }];
-    const attempt = await startAttempt(run.options({ start: { deviceTools }, localStep: () => ({ deferred: true }) }));
+    const attempt = await launch(run.options({ start: { deviceTools }, localStep: () => ({ deferred: true }) }));
     const { code, settled } = await settle(attempt);
     expect(settled, attempt.stderr()).toMatchObject({ stopReason: 'suspended' });
     expect(code).toBe(0);
@@ -302,7 +309,7 @@ describe('worker', () => {
 
   it('ends with an error when a resumed run has no saved progress', async () => {
     const run = await fixture(() => 'Never asked.');
-    const attempt = await startAttempt(run.options({ start: { mode: 'resume', message: undefined } }));
+    const attempt = await launch(run.options({ start: { mode: 'resume', message: undefined } }));
     const { code, settled } = await settle(attempt);
     expect(settled, attempt.stderr()).toMatchObject({ stopReason: 'error', error: expect.stringContaining('saved progress') });
     expect(code).toBe(0);
@@ -314,7 +321,7 @@ describe('worker', () => {
       ? { calls: [{ id: 'call-write', name: 'write_file', input: { path: 'a.txt', content: 'first' } }] }
       : { calls: [{ id: 'call-write-2', name: 'write_file', input: { path: 'b.txt', content: 'second' } }] });
     let saves = 0;
-    const attempt = await startAttempt(run.options({
+    const attempt = await launch(run.options({
       intercept: async request => {
         if (request.method !== 'state.save' || ++saves < 2) return undefined;
         return { error: { code: -32040, message: 'Revision conflict' } };

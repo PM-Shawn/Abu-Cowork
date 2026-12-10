@@ -60,6 +60,8 @@ export interface WorkerAttempt {
   readonly exited: Promise<number>;
   stderr(): string;
   request(method: string, params: Params): Promise<Record<string, unknown>>;
+  /** Ends a worker that is still running and waits for it to exit. */
+  stop(): Promise<number>;
 }
 
 class EnvFailure extends Error {
@@ -146,7 +148,11 @@ export async function startAttempt(options: AttemptOptions): Promise<WorkerAttem
   });
   let stderr = '';
   child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
-  const exited = new Promise<number>(resolve => child.once('exit', code => resolve(code ?? -1)));
+  let running = true;
+  const exited = new Promise<number>(resolve => child.once('exit', code => {
+    running = false;
+    resolve(code ?? -1);
+  }));
   const received: WorkerRequest[] = [];
   const replies = new Map<number, (message: Record<string, unknown>) => void>();
   let sequence = 0;
@@ -158,6 +164,10 @@ export async function startAttempt(options: AttemptOptions): Promise<WorkerAttem
     received,
     exited,
     stderr: () => stderr,
+    stop: () => {
+      if (running) child.kill('SIGKILL');
+      return exited;
+    },
     request(method, params) {
       const id = ++sequence;
       return new Promise(resolve => {
@@ -244,11 +254,17 @@ export async function startAttempt(options: AttemptOptions): Promise<WorkerAttem
     reply(message);
   });
 
-  const settingsReply = await attempt.request('worker.settings', { revision: 1, settings: options.settings });
-  if (!('result' in settingsReply)) throw new Error(`Settings were refused: ${JSON.stringify(settingsReply)}\n${stderr}`);
-  const startReply = await attempt.request('worker.start', { hidden: false, ...options.start });
-  if (!('result' in startReply)) throw new Error(`Start was refused: ${JSON.stringify(startReply)}\n${stderr}`);
   void exited.then(() => child.stdin.end());
+  for (const [method, params] of [
+    ['worker.settings', { revision: 1, settings: options.settings }],
+    ['worker.start', { hidden: false, ...options.start }],
+  ] as const) {
+    const reply = await attempt.request(method, params);
+    if (!('result' in reply)) {
+      await attempt.stop();
+      throw new Error(`${method} was refused: ${JSON.stringify(reply)}\n${stderr}`);
+    }
+  }
   return attempt;
 }
 

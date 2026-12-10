@@ -185,6 +185,15 @@ describe('redactSensitiveMediaText', () => {
       expect(redactSensitiveMediaText('截图已保存到/Users/alice/a.png，请查看。')).toBe('截图已保存到[REDACTED:path]，请查看。');
       expect(redactSensitiveMediaText('文件（D:\\合同\\a.pdf）已读')).toBe('文件（[REDACTED:path]）已读');
     });
+
+    // A user's folder name may hold a space; upstream/dev cuts the path there and leaves the rest.
+    it.each([
+      ['/Users/Zhang San/Documents/a.png', '[REDACTED:path]'],
+      ['C:\\Users\\Zhang San\\Desktop\\a.png', '[REDACTED:path]'],
+      ['see /home/zhang san/a.png now', 'see [REDACTED:path] now'],
+    ])('takes a user name with a space whole: %s', (text, expected) => {
+      expect(redactSensitiveMediaText(text)).toBe(expected);
+    });
   });
 
   // The narrowing against upstream/dev: these shapes name no place on this

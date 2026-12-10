@@ -13,3 +13,8 @@ export function useCloudConnection(): { connection: CloudConnection; snapshot: C
   }, [connection]);
   return { connection, snapshot };
 }
+
+export function useAutomationSession() {
+  const connection = useContext(CloudConnectionContext);
+  return useSyncExternalStore(connection.subscribe, connection.automationSession);
+}

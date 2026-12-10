@@ -2,10 +2,11 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import initSql from '../../migrations/0001_init.sql?raw';
+import automationsSql from '../../migrations/0002_automations.sql?raw';
 import { createSecretBox, type SecretBox } from './secrets';
 
-export const SCHEMA_VERSION = 1;
-const MIGRATIONS: readonly string[] = [initSql];
+export const SCHEMA_VERSION = 2;
+const MIGRATIONS: readonly string[] = [initSql, automationsSql];
 
 export type Clock = () => number;
 

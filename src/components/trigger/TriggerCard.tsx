@@ -7,6 +7,9 @@ import ToolCard, { type ToolItem } from '@/components/toolbox/ToolCard';
 import { cardProps } from '@/components/toolbox/cardFocus';
 import { useI18n } from '@/i18n';
 import { useTriggerStore } from '@/stores/triggerStore';
+import { useAutomationSession } from '@/hooks/useCloudConnection';
+import { pauseCloudTrigger } from '@/core/cloud/scheduleLocation';
+import { reportAutomationError } from '@/core/cloud/automationConnection';
 import type { Trigger } from '@/types/trigger';
 import type { TranslationDict } from '@/i18n/types';
 
@@ -45,7 +48,10 @@ interface Props {
  */
 const TriggerCard = memo(function TriggerCard({ trigger }: Props) {
   const { t } = useI18n();
+  const session = useAutomationSession();
   const isPaused = trigger.status === 'paused';
+  const isCloud = trigger.location === 'cloud';
+  const pending = useTriggerStore((s) => !!s.pendingAdoptions[trigger.id]);
 
   const item: ToolItem = {
     id: trigger.id,
@@ -56,8 +62,9 @@ const TriggerCard = memo(function TriggerCard({ trigger }: Props) {
     description: (
       <>
         <span className="block truncate">{getFilterDescription(trigger, t.trigger)}</span>
-        {(trigger.output?.enabled || trigger.lastTriggeredAt) && (
+        {(isCloud || trigger.output?.enabled || trigger.lastTriggeredAt) && (
           <span className="flex min-w-0 items-center gap-2">
+            {isCloud && <span className="shrink-0">{t.cloud.title}</span>}
             {trigger.output?.enabled && (
               <span className="flex shrink-0">
                 <Tag><Icon icon={AppIcons.deliver} size="sm" />{t.trigger.outputEnabled}</Tag>
@@ -77,7 +84,14 @@ const TriggerCard = memo(function TriggerCard({ trigger }: Props) {
       <span onClick={(event) => event.stopPropagation()}>
         <Switch
           checked={!isPaused}
-          onCheckedChange={() => useTriggerStore.getState().setTriggerStatus(trigger.id, isPaused ? 'active' : 'paused')}
+          disabled={pending || (isCloud && !session)}
+          onCheckedChange={() => {
+            if (isCloud && session) {
+              void pauseCloudTrigger(session, trigger.id, !isPaused).then(undefined, reportAutomationError);
+              return;
+            }
+            useTriggerStore.getState().setTriggerStatus(trigger.id, isPaused ? 'active' : 'paused');
+          }}
           aria-label={trigger.name}
         />
       </span>

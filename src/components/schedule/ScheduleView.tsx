@@ -13,16 +13,20 @@ import ScheduleTaskDetail from './ScheduleTaskDetail';
 
 const newestFirst = (tasks: Record<string, ScheduledTask>) => Object.values(tasks).sort((a, b) => b.createdAt - a.createdAt);
 // Where a task sits in the list as the store has it now.
-const placeOf = (id: string) => newestFirst(useScheduleStore.getState().tasks).findIndex((task) => task.id === id);
+const placeOf = (id: string) => {
+  const { tasks, cloudTasks } = useScheduleStore.getState();
+  return newestFirst({ ...tasks, ...cloudTasks }).findIndex((task) => task.id === id);
+};
 
 export default function ScheduleView() {
   const { t } = useI18n();
   const tasks = useScheduleStore((s) => s.tasks);
+  const cloudTasks = useScheduleStore((s) => s.cloudTasks);
   const selectedTaskId = useScheduleStore((s) => s.selectedTaskId);
 
-  const sortedTasks = newestFirst(tasks);
+  const sortedTasks = newestFirst({ ...tasks, ...cloudTasks });
   // The task whose page is in view; the list is in view when there is none.
-  const detailId = selectedTaskId && tasks[selectedTaskId] ? selectedTaskId : null;
+  const detailId = selectedTaskId && (cloudTasks[selectedTaskId] || tasks[selectedTaskId]) ? selectedTaskId : null;
 
   // The list and a task's page replace each other under the keyboard; the focus follows them.
   const { root, afterLayer, editorCloseAutoFocus } = useListDetailFocus(detailId, placeOf);
@@ -32,11 +36,11 @@ export default function ScheduleView() {
       {detailId ? <ScheduleTaskDetail onQuestionClosed={afterLayer} /> : (
         <>
           {/* When tasks run, in the same centered column as the tabs above and the list below. */}
-          <div className="px-8 pt-4 pb-2">
+          {(Object.keys(tasks).length > 0 || Object.keys(cloudTasks).length === 0) && <div className="px-8 pt-4 pb-2">
             <div className="mx-auto max-w-5xl">
               <InlineMessage tone="info">{t.schedule.onlyRunWhileAwake}</InlineMessage>
             </div>
-          </div>
+          </div>}
 
           {sortedTasks.length === 0 ? (
             <div className="flex flex-1 items-center justify-center">

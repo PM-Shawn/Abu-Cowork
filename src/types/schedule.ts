@@ -8,6 +8,13 @@ export type ScheduleFrequency = 'hourly' | 'daily' | 'weekly' | 'weekdays' | 'ma
 
 export type ScheduledTaskStatus = 'active' | 'paused';
 export type ScheduledRunStatus = 'running' | 'completed' | 'error';
+export type AutomationLocation = 'device' | 'cloud';
+
+export interface AutomationHandover<T> {
+  serverId: string;
+  clientRequestId: string;
+  definition: T;
+}
 
 export interface ScheduleConfig {
   frequency: ScheduleFrequency;
@@ -26,6 +33,8 @@ export interface ScheduledTask {
   schedule: ScheduleConfig;
   /** IANA time zone selected when the task was created. Legacy tasks use local time. */
   timezone?: string;
+  location?: AutomationLocation;
+  cloudFolderId?: string;
   status: ScheduledTaskStatus;
   /** Optional skill binding */
   skillName?: string;
@@ -76,5 +85,5 @@ export interface ScheduledTaskRun {
   completedAt?: number;
   status: ScheduledRunStatus;
   error?: string;
-  catchup?: true;
+  catchup?: boolean;
 }

@@ -23,17 +23,9 @@ import { cacheTriggerContext } from '../im/triggerContextCache';
 import { getChannelReader } from './channelReaderPort';
 import { getTriggerHost } from './triggerHostPort';
 import { getTriggerStore, type TriggerStore } from './triggerStorePort';
+import { matchGlob, matchesEventFilter, withinQuietHours } from './eventFilter';
 
 export { resolveTriggerBindAddress } from './triggerHostPort';
-
-/** Simple glob matching: supports * and ? */
-function matchGlob(str: string, pattern: string): boolean {
-  const regex = pattern
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*/g, '.*')
-    .replace(/\?/g, '.');
-  return new RegExp(`^${regex}$`, 'i').test(str);
-}
 
 // Simple string hash for debounce deduplication
 function simpleHash(str: string): string {
@@ -615,8 +607,6 @@ class TriggerEngine {
   // ── Filter matching ──
 
   private matchFilter(trigger: Trigger, payload: TriggerEventPayload): boolean {
-    const { filter } = trigger;
-
     // Sender match filter (IM source only)
     if (trigger.source.type === 'im' && trigger.source.senderMatch) {
       const senderName = String(payload.data?.sender ?? '');
@@ -627,33 +617,7 @@ class TriggerEngine {
       }
     }
 
-    // Determine text to match against (supports nested paths like "data.content")
-    let text: string;
-    if (filter.field) {
-      const value = filter.field.split('.').reduce<unknown>((obj, key) => {
-        if (obj && typeof obj === 'object') return (obj as Record<string, unknown>)[key];
-        return undefined;
-      }, payload.data);
-      text = value !== undefined ? String(value) : JSON.stringify(payload.data);
-    } else {
-      text = JSON.stringify(payload.data);
-    }
-
-    switch (filter.type) {
-      case 'always':
-        return true;
-      case 'keyword':
-        return (filter.keywords ?? []).some((kw) => text.includes(kw));
-      case 'regex':
-        try {
-          return new RegExp(filter.pattern ?? '').test(text);
-        } catch {
-          console.warn(`[Trigger] Invalid regex: ${filter.pattern}`);
-          return false;
-        }
-      default:
-        return false;
-    }
+    return matchesEventFilter(trigger, payload.data);
   }
 
   // ── Debounce ──
@@ -688,21 +652,8 @@ class TriggerEngine {
   // ── Quiet hours ──
 
   private isQuietHours(trigger: Trigger): boolean {
-    if (!trigger.quietHours?.enabled) return false;
-
     const now = new Date();
-    const hhmm = now.getHours() * 100 + now.getMinutes();
-
-    const [sh, sm] = trigger.quietHours.start.split(':').map(Number);
-    const [eh, em] = trigger.quietHours.end.split(':').map(Number);
-    const start = sh * 100 + sm;
-    const end = eh * 100 + em;
-
-    if (start > end) {
-      // Crosses midnight: e.g. 22:00 ~ 08:00
-      return hhmm >= start || hhmm < end;
-    }
-    return hhmm >= start && hhmm < end;
+    return withinQuietHours(trigger.quietHours, now.getHours() * 100 + now.getMinutes());
   }
 
   // ── Source watchers ──

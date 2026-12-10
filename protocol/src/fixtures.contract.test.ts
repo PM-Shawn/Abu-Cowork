@@ -7,6 +7,7 @@ import {
   decodePairFrames, encodeLine, encodePairFrame, events, futureHttp, futureMethods, methods,
 } from './index.ts';
 import type { PairFrame } from './index.ts';
+import completedWithoutConversation from '../fixtures/invalid/triggers.list.response.json' with { type: 'json' };
 
 // `worker/` holds the worker protocol, which `worker.contract.test.ts` checks.
 const fixtures = import.meta.glob<string>(['../fixtures/v1/**/*.json', '!../fixtures/v1/worker/**'], {
@@ -82,6 +83,9 @@ describe('protocol compatibility', () => {
 });
 
 describe('RPC validation', () => {
+  it('requires a conversation for a completed trigger run', () => {
+    expect(methods['triggers.list'].result.safeParse(completedWithoutConversation.result).success).toBe(false);
+  });
   it.each([
     '{',
     '[]',

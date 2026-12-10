@@ -4636,6 +4636,10 @@ export interface TranslationDict {
     title: string;
     thisComputer: string;
     runLocation: string;
+    computerMustBeOn: string;
+    automationNeedsCloudFolder: string;
+    automationCloudResults: string;
+    folder: string;
     connectServer: string;
     installTitle: string;
     requirements: string;

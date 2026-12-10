@@ -46,10 +46,16 @@ export type MethodHandler<M extends RpcMethod> = (params: Params<M>, context: Me
 /** Methods a session answers after `session.hello`; later work packages register theirs here. */
 export class MethodRouter {
   private readonly handlers = new Map<string, MethodHandler<RpcMethod>>();
+  private readonly preparations = new Map<string, (params: never) => Promise<void>>();
 
-  register<M extends RpcMethod>(method: M, handler: MethodHandler<M>): void {
+  register<M extends RpcMethod>(method: M, handler: MethodHandler<M>, prepare?: (params: Params<M>) => Promise<void>): void {
     if (this.handlers.has(method)) throw new Error(`Method ${method} is already registered`);
     this.handlers.set(method, handler as unknown as MethodHandler<RpcMethod>);
+    if (prepare) this.preparations.set(method, prepare);
+  }
+
+  preparation(method: string) {
+    return this.preparations.get(method);
   }
 
   get(method: string): MethodHandler<RpcMethod> | undefined {
@@ -249,10 +255,14 @@ export class Session {
       throw new RpcFailure(RpcErrorCode.invalidRequest, 'This device was removed');
     }
     const context: MethodContext = { device, session: this, afterReply: (work) => deferred.push(work) };
-    return this.deps.idempotency.run(device.deviceId, method, params, () => {
+    const invoke = () => {
+      if (!getDevice(this.deps.store, device.deviceId)) throw new RpcFailure(RpcErrorCode.invalidRequest, 'This device was removed');
       const result = handler(params as never, context);
       return result instanceof Promise ? result.then(value => schemas.result.parse(value)) : schemas.result.parse(result);
-    });
+    };
+    const prepare = this.deps.router.preparation(method);
+    if (prepare) return this.deps.idempotency.runPrepared(device.deviceId, method, params, () => prepare(params as never), invoke);
+    return this.deps.idempotency.run(device.deviceId, method, params, invoke);
   }
 
   private hello(rawParams: Record<string, unknown>): unknown {

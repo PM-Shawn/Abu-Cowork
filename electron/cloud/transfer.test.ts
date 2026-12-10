@@ -67,6 +67,29 @@ describe('cloud transfer host checks', () => {
     await expect(host.dispatch('upload.update', { clientRequestId: prepared.clientRequestId, patch: { scan: prepared.scan } }, server)).rejects.toThrow();
   });
 
+  it('scans a folder for the preview without keeping an upload, and knows no speed before one was measured', async () => {
+    const root = path.join(dataDir, 'folder');
+    await fs.mkdir(root);
+    await fs.writeFile(path.join(root, 'a.txt'), 'abc');
+    await fs.writeFile(path.join(root, '.env'), 'TOKEN=1');
+    const scan = await host.dispatch('upload.scan', { root }, server);
+    expect(scan).toMatchObject({ root, totalBytes: 3, files: [{ path: 'a.txt', size: 3 }], excluded: [{ path: '.env', reason: 'sensitive' }] });
+    expect(records.list('upload', server.serverId)).toEqual([]);
+    await expect(host.dispatch('upload.scan', { root: 'folder' }, server)).rejects.toMatchObject({ code: 'invalid' });
+    expect(await host.dispatch('upload.speed', {}, server)).toBeNull();
+    await expect(host.dispatch('upload.speedTest', { header: { transferId: 't', kind: 'download', offset: 0 } }, server))
+      .rejects.toMatchObject({ code: 'invalid' });
+  });
+
+  it('adds a Keynote deck named .key to a cloud folder and refuses a key file of that name', async () => {
+    const deck = path.join(dataDir, 'deck.key');
+    const key = path.join(dataDir, 'server.key');
+    await fs.writeFile(deck, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x0a]));
+    await fs.writeFile(key, '-----BEGIN PRIVATE KEY-----\n');
+    expect(await host.dispatch('file.describe', { path: deck }, server)).toMatchObject({ name: 'deck.key', size: 5 });
+    await expect(host.dispatch('file.describe', { path: key }, server)).rejects.toMatchObject({ code: 'excluded' });
+  });
+
   it('names the cloud copies 「（云端）」, then 「（云端 2）」, 「（云端 3）」', () => {
     expect(asideName('report.docx', 1)).toBe('report（云端）.docx');
     expect(asideName('report.docx', 2)).toBe('report（云端 2）.docx');

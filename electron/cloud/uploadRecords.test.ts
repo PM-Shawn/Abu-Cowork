@@ -68,6 +68,22 @@ describe('cloud transfer records', () => {
     reopened.close();
   });
 
+  it('keeps the last measured upload speed of each server across a restart', () => {
+    const records = createUploadRecords(dataDir);
+    expect(records.speed('server-1')).toBeNull();
+    records.saveSpeed('server-1', 1000);
+    records.saveSpeed('server-1', 2500);
+    records.saveSpeed('server-2', 70);
+    expect(() => records.saveSpeed('server-1', 0)).toThrow();
+    expect(() => records.saveSpeed('server-1', 1.5)).toThrow();
+    records.close();
+
+    const reopened = createUploadRecords(dataDir);
+    expect(reopened.speed('server-1')).toBe(2500);
+    expect(reopened.speed('server-2')).toBe(70);
+    reopened.close();
+  });
+
   it('refuses a database written by a newer version', () => {
     createUploadRecords(dataDir).close();
     const db = new DatabaseSync(path.join(dataDir, 'cloud-transfers.sqlite'));

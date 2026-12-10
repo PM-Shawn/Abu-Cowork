@@ -41,7 +41,11 @@ export interface WriteBackDeps extends CloudTaskDeps {
 export type WriteBackResult =
   /** The folder the task came from is gone: the person picks where the results go (S6). */
   | { status: 'needsFolder'; conversationId: string }
-  | { status: 'done'; conversationId: string; root: string; applied: AppliedFile[]; asideNames: Record<string, string> };
+  | {
+    status: 'done'; conversationId: string; root: string; applied: AppliedFile[]; asideNames: Record<string, string>;
+    /** The turn of changes this pass recorded for undo; null when every file was written before. */
+    loopId: string | null;
+  };
 
 type Placed = { placed: true; path: string } | { placed: false };
 
@@ -91,7 +95,7 @@ export async function writeBack(deps: WriteBackDeps, conversationId: string, roo
   const applied = record.changes.map((change) => record!.outcomes[change.path]);
   await deps.call('results.applied', { conversationId, applied, clientRequestId: record.clientRequestId });
   await deps.host('writeBack.forget', { serverId: deps.serverId, clientRequestId: record.clientRequestId });
-  return { status: 'done', conversationId, root, applied, asideNames: record.asideNames };
+  return { status: 'done', conversationId, root, applied, asideNames: record.asideNames, loopId: pending.length > 0 ? loopId : null };
 }
 
 async function writeFile(deps: WriteBackDeps, record: WriteBackRecord, loopId: string, change: FileChange, local: LocalFile)

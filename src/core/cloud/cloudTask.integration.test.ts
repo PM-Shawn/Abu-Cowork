@@ -17,7 +17,9 @@ import { createUploads, registerUploadMethods } from '../../../server/src/daemon
 import { createTasks, registerTaskMethods } from '../../../server/src/daemon/workspaces';
 import type { CloudAction } from './bridge';
 import { addFilesToCloudFolder, createCloudFolder, listCloudFolderFiles, saveCloudFolderFile } from './cloudFolders';
-import { prepareCloudTask, resumeCloudTasks, sendCloudTask, startCloudTask, type CloudTaskDeps } from './uploadPlan';
+import {
+  estimateUpload, estimateUploadSeconds, prepareCloudTask, resumeCloudTasks, scanFolder, sendCloudTask, startCloudTask, type CloudTaskDeps,
+} from './uploadPlan';
 import { pendingWriteBacks, saveResultFile, writeBack, writeBackPending, type WriteBackDeps, type WriteBackRecorder } from './writeBack';
 
 // A cloud task from this computer and back: the Electron main process's transfer host (folder
@@ -32,6 +34,11 @@ const workerPath = path.join(scratch, 'worker.mjs');
 const GIB = 1024 ** 3;
 const sha = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
 const TASK = { permissionMode: 'standard' as const, model: { providerId: 'test-provider', modelId: 'test-model' } };
+/** The main process's clock for transfer speeds: 100 ms pass each time it is read. */
+const stepClock = () => {
+  let now = 0;
+  return () => (now += 100);
+};
 
 beforeAll(async () => {
   await fs.mkdir(scratch, { recursive: true });
@@ -73,8 +80,12 @@ function filePublisher(writes: PublisherWrite[]) {
 function undoRecorder() {
   const before = new Map<string, Buffer | null>();
   const turns: string[] = [];
+  const loops: string[] = [];
   const recorder: WriteBackRecorder = {
-    begin: async (conversationId) => { turns.push(conversationId); },
+    begin: async (conversationId, loopId) => {
+      turns.push(conversationId);
+      loops.push(loopId);
+    },
     capture: async (_conversationId, _loopId, absolutePath) => {
       if (before.has(absolutePath)) return;
       before.set(absolutePath, await fs.readFile(absolutePath).catch((error: NodeJS.ErrnoException) => {
@@ -85,7 +96,7 @@ function undoRecorder() {
     end: async () => {},
   };
   return {
-    recorder, turns, before,
+    recorder, turns, loops, before,
     async undo() {
       for (const [file, content] of before) {
         if (content === null) await fs.rm(file);
@@ -136,11 +147,14 @@ describe('cloud tasks from this computer', () => {
   }
 
   /** The Electron main process as it is after the app starts: records on disk, no connection yet. */
-  function startApp(options: { platform?: string; writes?: PublisherWrite[]; fail?: (action: string, request: Record<string, unknown>) => void } = {}) {
+  function startApp(options: {
+    platform?: string; writes?: PublisherWrite[]; fail?: (action: string, request: Record<string, unknown>) => void; clock?: () => number;
+  } = {}) {
     const records = createUploadRecords(path.join(home, 'app-data'));
     recordSets.push(records);
     const host = createTransferHost({
       dataDir: path.join(home, 'app-data'), records, publisher: filePublisher(options.writes ?? []), platform: options.platform ?? process.platform,
+      clock: options.clock ?? stepClock(),
       openBulk: async () => {
         const bulk = memoryBulk(transfers, session.device.deviceId);
         bulks.push(bulk);
@@ -222,7 +236,11 @@ describe('cloud tasks from this computer', () => {
     const writes: PublisherWrite[] = [];
     const app = startApp({ writes });
 
+    // The preview before sending keeps nothing: an app that quits here has no upload to resume.
+    const preview = await scanFolder(app.deps, root);
+    expect(await app.records.list('upload', session.identity.serverId)).toEqual([]);
     const prepared = await prepareCloudTask(app.deps, { root, task: { message: 'TASK_FOLDER', ...TASK } });
+    expect(preview).toEqual(prepared.scan);
     expect(prepared.scan.excluded).toEqual([
       { path: '.env', reason: 'sensitive' },
       { path: '.ssh', reason: 'sensitive' },
@@ -264,6 +282,7 @@ describe('cloud tasks from this computer', () => {
         { path: 'sub/new.txt', outcome: 'written', newSha256: sha('new') },
       ],
       asideNames: { 'a.txt': 'a（云端）.txt', 'b.txt': 'b（云端 3）.txt' },
+      loopId: undo.loops[0],
     });
     // Unchanged here: written in place, permissions as they were.
     expect(await read(path.join(root, 'notes.txt'))).toBe('cloud notes');
@@ -353,6 +372,35 @@ describe('cloud tasks from this computer', () => {
     expect(await resumeCloudTasks(app.deps)).toEqual([]);
   }, 60_000);
 
+  it('measures the speed with test data the first time, then estimates from the last upload to this server', async () => {
+    await open(script({ TASK_SPEED: ['Done.'] }), 5 * GIB + 3 * GIB);
+    const app = startApp();
+    const first = await estimateUpload(app.deps);
+    expect(first).toEqual({ freeBytes: 3 * GIB, capacityKind: 'disk', bytesPerSecond: expect.any(Number) });
+    expect(first.bytesPerSecond).toBeGreaterThan(0);
+    expect(app.calls.filter((call) => call.action === 'upload.speedTest')).toHaveLength(1);
+    expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM uploads').get()).toEqual({ count: 0 });
+    expect(estimateUploadSeconds(first.bytesPerSecond * 30, first.bytesPerSecond)).toBe(30);
+
+    // Known from now on: no test data is sent again, also after the app starts again.
+    expect(await estimateUpload(app.deps)).toEqual(first);
+    for (const host of hosts) await host.dispose();
+    for (const records of recordSets) records.close();
+    recordSets = [];
+    hosts = [];
+    const again = startApp();
+    expect(await estimateUpload(again.deps)).toEqual(first);
+    expect(again.calls.some((call) => call.action === 'upload.speedTest')).toBe(false);
+
+    // A folder sent: its chunk of 2 MiB took 100 ms, which is the speed the next estimate uses.
+    const root = path.join(home, 'Data');
+    await fs.mkdir(root);
+    await fs.writeFile(path.join(root, 'data.bin'), Buffer.alloc(2 * 1024 * 1024, 7));
+    const sent = await sendCloudTask(again.deps, await prepareCloudTask(again.deps, { root, task: { message: 'TASK_SPEED', ...TASK } }));
+    expect(sent).toMatchObject({ status: 'created' });
+    expect(await estimateUpload(again.deps)).toEqual({ freeBytes: 3 * GIB, capacityKind: 'disk', bytesPerSecond: 20 * 1024 * 1024 });
+  }, 60_000);
+
   it('goes on with a write-back the app quit in the middle of, writing no file twice', async () => {
     await open(script({ TASK_THREE: [{ calls: [{ id: 'edit', name: 'run_command', input: {
       command: "printf 'X' > x.txt && printf 'Y' > y.txt && printf 'Z' > z.txt",
@@ -378,14 +426,30 @@ describe('cloud tasks from this computer', () => {
     recordSets = [];
     hosts = [];
     const writes: PublisherWrite[] = [];
-    const again = startApp({ writes });
-    const result = await writeBack(writeBackDeps(again.deps, undoRecorder().recorder), sent.conversationId, root);
-    expect(result).toMatchObject({ status: 'done', applied: [
-      { path: 'x.txt', outcome: 'written' }, { path: 'y.txt', outcome: 'written' }, { path: 'z.txt', outcome: 'written' },
-    ] });
+    // Quits again after the server took the results, before the record is gone.
+    const again = startApp({ writes, fail: (action) => {
+      if (action === 'writeBack.forget') throw new Error('The app quit');
+    } });
+    const undo = undoRecorder();
+    await expect(writeBack(writeBackDeps(again.deps, undo.recorder), sent.conversationId, root)).rejects.toThrow('The app quit');
     expect(writes.map((write) => write.name)).toEqual(['z.txt']);
     expect(await read(path.join(root, 'z.txt'))).toBe('Z');
-    expect(await pendingWriteBacks(again.deps)).toEqual([]);
+    expect(undo.loops).toHaveLength(1);
+
+    for (const host of hosts) await host.dispose();
+    for (const records of recordSets) records.close();
+    recordSets = [];
+    hosts = [];
+    const last = startApp({ writes });
+    const result = await writeBack(writeBackDeps(last.deps, undoRecorder().recorder), sent.conversationId, root);
+    // Every file was already written: this pass changes nothing and records no turn.
+    expect(result).toEqual({ status: 'done', conversationId: sent.conversationId, root, asideNames: {}, loopId: null, applied: [
+      { path: 'x.txt', outcome: 'written', newSha256: sha('X') }, { path: 'y.txt', outcome: 'written', newSha256: sha('Y') },
+      { path: 'z.txt', outcome: 'written', newSha256: sha('Z') },
+    ] });
+    expect(writes.map((write) => write.name)).toEqual(['z.txt']);
+    expect(await pendingWriteBacks(last.deps)).toEqual([]);
+    expect(await last.records.list('writeBack', session.identity.serverId)).toEqual([]);
   }, 120_000);
 
   it('asks where to put the results when the folder is gone, then writes them where the person picked', async () => {

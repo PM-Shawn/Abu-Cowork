@@ -18,6 +18,8 @@ const MAX_NAME_BYTES = 255;
 const MAX_PATH_BYTES = 4096;
 
 export type ManifestFile = z.output<(typeof methods)['uploads.begin']['params']>['files'][number];
+type EstimateParams = z.output<(typeof methods)['uploads.estimate']['params']>;
+type EstimateResult = z.input<(typeof methods)['uploads.estimate']['result']>;
 type BeginParams = z.output<(typeof methods)['uploads.begin']['params']>;
 type BeginResult = z.input<(typeof methods)['uploads.begin']['result']>;
 type PutParams = z.output<(typeof methods)['uploads.put']['params']>;
@@ -120,6 +122,14 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
   }
 
   return {
+    /** What the computer shows before sending; nothing is recorded (tech plan §11.1). */
+    estimate(deviceId: string, params: EstimateParams): EstimateResult {
+      return {
+        freeBytes: freeBytes(), capacityKind: 'disk',
+        ...(params.speedTest ? { speedTest: { transferId: transfers.offerSpeedTest(deviceId), kind: 'upload' as const, offset: 0 } } : {}),
+      };
+    },
+
     begin(deviceId: string, params: BeginParams): BeginResult {
       const existing = store.db.prepare('SELECT id, device_id, state, total_bytes FROM uploads WHERE client_request_id = ?')
         .get(params.clientRequestId) as UploadRow | undefined;
@@ -219,6 +229,7 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
 export type Uploads = ReturnType<typeof createUploads>;
 
 export function registerUploadMethods(router: MethodRouter, uploads: Uploads): void {
+  router.register('uploads.estimate', (params, context) => uploads.estimate(context.device.deviceId, params));
   router.register('uploads.begin', (params, context) => uploads.begin(context.device.deviceId, params));
   router.register('uploads.put', (params, context) => uploads.put(context.device.deviceId, params));
   router.registerPrepared('uploads.commit',

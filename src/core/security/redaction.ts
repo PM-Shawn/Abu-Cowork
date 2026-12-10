@@ -2,16 +2,22 @@ const DATA_URL_PREFIX_PATTERN = /data:/gi;
 const BASE64_PAYLOAD_CHARACTER = /^[a-zA-Z0-9+/_=-]$/;
 /** Characters that end a path: whitespace, quotes, angle brackets, and Chinese/Japanese full-width punctuation. */
 const PATH_STOP = /[\s"'`<>，。；：！？、）】」』》]/u;
+/** A word that begins a URL: never the rest of a path before it. */
+const URL_WORD = /^[a-zA-Z][a-zA-Z0-9+.-]+:\/\//;
 /** Trailing characters that belong to the sentence or the markup around a path, not to the path. */
 const TRAILING_PUNCTUATION = /[.,;:!?*]$/;
-/** A user's folder, wherever a path reaches it (`/System/Volumes/Data/Users/x`, `/c/Users/x`, `../Users/x`). */
-const USER_FOLDERS = new Set(['Users', 'home']);
 /**
- * A URL. Other than file://, its path is the site's, never a local path. No
- * word boundary is required before it, so `file://` glued to a word
- * (`9file:///a`) is still found.
+ * A user's folder, wherever a path reaches it (`/System/Volumes/Data/Users/x`,
+ * `/c/Users/x`, `../Users/x`), in any case: the default file systems of macOS
+ * and Windows ignore case, so `/USERS/alice` is `/Users/alice`.
  */
-const URL_PATTERN = /[a-zA-Z][a-zA-Z0-9+.-]+:\/\/[^\s"'`<>]*/g;
+const USER_FOLDER = /^(?:users|home)$/i;
+/**
+ * The path of a file:// URL, which is always a path on this machine; the
+ * scheme stays. Found wherever the scheme is, also glued to a word
+ * (`9file:///a`) or inside another URL (`https://h/?u=file:///a`).
+ */
+const FILE_URL_PATH_START = /(?<=file:\/\/)[^\s"'`<>]/giu;
 /** A drive letter, also right after Chinese text (`已保存到C:\…`), not inside a word (`ABC:/`). */
 const WINDOWS_PATH_START = /(?<![A-Za-z0-9_])[A-Za-z]:[\\/]/g;
 /** `\\server\share`, also written `\\server/share`; a lone escaped backslash in JSON text (`\\n`) is no share. */
@@ -109,7 +115,7 @@ const TEXT_BEFORE_SLASH = /^(?:(?!\p{ASCII})[\p{L}\p{N}]|[.-])$/u;
  * Whether a path that starts with `/`, `~/`, `./` or `../` names a place on this
  * machine, told by its shape and never by which folder it starts in (any
  * root, any case, any language): `~/x`; a path through a user's folder
- * (`Users/<name>`, `home/<name>`, spelled so), whatever it starts with or
+ * (`Users/<name>`, `home/<name>`, in any case), whatever it starts with or
  * follows; and, for a path that starts with `/` that does not follow a letter
  * or digit outside ASCII, a dot or a hyphen, one of two or more segments
  * (`/a/b`) or a lone `/name` that is a file name (an extension of 1-8 ASCII
@@ -122,7 +128,7 @@ const TEXT_BEFORE_SLASH = /^(?:(?!\p{ASCII})[\p{L}\p{N}]|[.-])$/u;
 function isLocalPosixPath(path: string, before = '', loneNameCounts = true): boolean {
   const segments = segmentsOf(path);
   if (segments[0] === '~') return segments.length > 1 && segments[1] !== '';
-  if (segments.some((segment, i) => USER_FOLDERS.has(segment) && (segments[i + 1] ?? '') !== '')) return true;
+  if (segments.some((segment, i) => USER_FOLDER.test(segment) && (segments[i + 1] ?? '') !== '')) return true;
   // `./x`, `../x`, and a `/` inside running text (`客户资料/合同.pdf`,
   // `已保存到/tmp/a.png`, `e.g./tmp/x`): text, unless it went through a user's folder above.
   if (segments[0] !== '' || TEXT_BEFORE_SLASH.test(before)) return false;
@@ -136,7 +142,7 @@ function isLocalPosixPath(path: string, before = '', loneNameCounts = true): boo
  * Where a path that starts at `start` ends. A path ends at `PATH_STOP`, except
  * that a user's folder name may hold spaces (`C:\Users\Zhang San\…`): while the
  * segment after `Users` or `home` is being read, a space followed by more of
- * the path (a separator before the next space) continues it. Trailing
+ * the path (a word with a separator in it that is not a URL) continues it. Trailing
  * sentence punctuation, Markdown emphasis and an unmatched closing bracket
  * are left to the text around the path.
  */
@@ -150,10 +156,9 @@ function pathEnd(text: string, start: number): number {
     }
     if (character !== ' ') break;
     const segments = segmentsOf(text.slice(start, end));
-    // Windows writes the folder in any case (`c:\\users\\…`).
-    const inUserFolder = segments.length >= 2 && /^(users|home)$/i.test(segments[segments.length - 2]) && segments[segments.length - 1] !== '';
+    const inUserFolder = segments.length >= 2 && USER_FOLDER.test(segments[segments.length - 2]) && segments[segments.length - 1] !== '';
     const next = /^ [^\s"'`<>]*/.exec(text.slice(end))?.[0] ?? '';
-    if (!inUserFolder || !/[\\/]/.test(next)) break;
+    if (!inUserFolder || !/[\\/]/.test(next) || URL_WORD.test(next.slice(1))) break;
     end++;
   }
   let path = text.slice(start, end);
@@ -184,8 +189,8 @@ function replacePaths(text: string, starts: RegExp, redact: (path: string, befor
 
 /**
  * POSIX paths: a `/` not right after an ASCII letter, digit or `_`, a
- * combining mark, `/` or `<`, and not the `//` of a URL (a JSON-escaped `\/`
- * counts); `~/` not right after a letter or digit of any script (`元~/月` is a
+ * combining mark, `/` or `<`, and not followed by another `/` (a JSON-escaped
+ * `\/` counts); `~/` not right after a letter or digit of any script (`元~/月` is a
  * price); `./` and `../` not right after an ASCII word or a dot. Where a `~` or
  * a `.` starts no path, the `/` after it is still a start (`已保存到~/a.png`,
  * `file./Users/a`). Chinese text may run right up to a `/`, `./` or `../`
@@ -195,34 +200,34 @@ function replacePaths(text: string, starts: RegExp, redact: (path: string, befor
  */
 const POSIX_PATH_START = /(?<![A-Za-z0-9_\p{M}/<])\/(?!\/)|(?<![\p{L}\p{N}\p{M}_.~/\\-])~(?=[\\/])|(?<![A-Za-z0-9_\p{M}.~/\\-])(?:\.\.?[\\/])+/gu;
 
+/**
+ * A URL needs no rule of its own. The `//` after its scheme and a `/` right
+ * after an ASCII letter, digit or `_` start no path, so the URL's own path
+ * stays (`https://host/Users/x`); a path written right after the URL, after any
+ * other character, is found as in any other text (`https://h/x，/Users/a`,
+ * `https://h/x,/Users/a`), and so is a path in its query or fragment
+ * (`?file=/Users/a`, `#/Users/a`).
+ */
 function redactLocalPaths(text: string): string {
-  const windows = replacePaths(text, WINDOWS_PATH_START, () => true);
+  const fileUrls = replacePaths(text, FILE_URL_PATH_START, (path) => path !== '');
+  const windows = replacePaths(fileUrls, WINDOWS_PATH_START, () => true);
   const unc = replacePaths(windows, UNC_PATH_START, () => true);
   return replacePaths(unc, POSIX_PATH_START, isLocalPosixPath);
-}
-
-/**
- * A file:// URL keeps its scheme and loses its path, also when a word runs
- * into the scheme (`xfile:///a`, `x.file:///a`); any other URL is kept whole.
- */
-function redactUrl(url: string): string {
-  const scheme = /^[^:]*file:\/\//i.exec(url)?.[0];
-  if (scheme === undefined) return url;
-  const end = pathEnd(url, 0);
-  return `${scheme}[REDACTED:path]${url.slice(end)}`;
 }
 
 /**
  * Redact local filesystem paths and inline media from transport/telemetry
  * text, and nothing else: the text is often a document the model must read
  * exactly. A path is a drive letter (`C:\…`), a UNC share (`\\server\share`),
- * a `file://` URL, a POSIX path (any root; see `isLocalPosixPath` for the
- * shapes that count), `~/…`, or any path through a user's folder (`…/Users/<name>`).
- * Colon-prefixed labels like `output:/tmp/a.png` count; an angle-bracketed
- * path may hold spaces (`</Users/a b.png>`) while HTML closing tags such as
- * `</div>` stay. A slash inside an ASCII word, a number or a URL
- * (`https://host/Users/x`, `and/or`, `2026/09/28`) starts no path; one inside
- * Chinese text (`元/年`, `首页/Home`) starts one only through a user's folder.
+ * the path of a `file://` URL, a POSIX path (any root; see `isLocalPosixPath`
+ * for the shapes that count), `~/…`, or any path through a user's folder
+ * (`…/Users/<name>`, `…/home/<name>`, in any case), in running text or in a
+ * URL's query or fragment. Colon-prefixed labels like `output:/tmp/a.png`
+ * count; an angle-bracketed path may hold spaces (`</Users/a b.png>`) while
+ * HTML closing tags such as `</div>` stay. A slash inside an ASCII word, a
+ * number or a URL's own path (`https://host/Users/x`, `and/or`, `2026/09/28`)
+ * starts no path; one inside Chinese text (`元/年`, `首页/Home`) starts one only
+ * through a user's folder.
  * Not redacted: a path that passes through no user's folder and either starts
  * with `./` or `../` (`./secret/keys.txt`) or starts with a `/` right after a
  * letter or digit outside ASCII, a dot or a hyphen (`客户资料/合同.pdf`,
@@ -236,15 +241,7 @@ function redactUrl(url: string): string {
  * `首页/home/index.tsx`).
  */
 export function redactSensitiveMediaText(value: string): string {
-  const text = redactInlineMediaPayloads(value).replace(ANGLE_PATH, (whole, inner: string) => (
+  return redactLocalPaths(redactInlineMediaPayloads(value).replace(ANGLE_PATH, (whole, inner: string) => (
     /^[A-Za-z]:|^\\\\/.test(inner) || isLocalPosixPath(inner, '', false) ? '<[REDACTED:path]>' : whole
-  ));
-  let output = '';
-  let cursor = 0;
-  URL_PATTERN.lastIndex = 0;
-  for (let match = URL_PATTERN.exec(text); match; match = URL_PATTERN.exec(text)) {
-    output += redactLocalPaths(text.slice(cursor, match.index)) + redactUrl(match[0]);
-    cursor = match.index + match[0].length;
-  }
-  return output + redactLocalPaths(text.slice(cursor));
+  )));
 }

@@ -81,6 +81,18 @@ describe('protocol compatibility', () => {
 });
 
 describe('RPC validation', () => {
+  it('accepts migration device tools without accepting connector credentials in those entries', () => {
+    const entry = {
+      connectorId: 'local', name: 'Local files', reason: 'userExcluded',
+      tools: [{ name: 'read', description: 'Read a file', inputSchema: { type: 'object' } }],
+    };
+    const params = { clientRequestId: '00000000-0000-4000-8000-000000000001', deviceTools: [entry] };
+    expect(methods['migration.apply'].params.parse(params)).toEqual(params);
+    expect(methods['migration.apply'].params.safeParse({
+      ...params, deviceTools: [{ ...entry, env: {} }],
+    }).success).toBe(false);
+  });
+
   it.each([
     '{',
     '[]',

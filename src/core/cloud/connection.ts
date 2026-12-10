@@ -276,6 +276,14 @@ export class CloudConnection {
     return client;
   }
 
+  call: CloudClient['call'] = (method, params) => this.connected().call(method, params);
+
+  connectionClock() {
+    const client = this.client;
+    return client?.state === 'connected' && client.hello
+      ? { hello: client.hello, correction: client.clockCorrection } : null;
+  }
+
   async listDevices(): Promise<DeviceItem[]> {
     return (await this.connected().call('devices.list', {})).items;
   }

@@ -271,6 +271,7 @@ CREATE TABLE library_entries (
   sha256 TEXT,
   size INTEGER NOT NULL,
   hlc TEXT NOT NULL,
+  change_cursor INTEGER NOT NULL UNIQUE,
   deleted INTEGER NOT NULL DEFAULT 0,
   updated_by_device_id TEXT
 );
@@ -292,7 +293,17 @@ CREATE TABLE connectors (
   secret_ref TEXT,
   owner_device_id TEXT,
   hlc TEXT NOT NULL,
+  deleted INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE device_connectors (
+  owner_device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  connector_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  reason TEXT NOT NULL CHECK (reason IN ('localOnly', 'userExcluded')),
+  tools TEXT NOT NULL,
+  PRIMARY KEY (owner_device_id, connector_id)
 );
 
 CREATE TABLE shares (

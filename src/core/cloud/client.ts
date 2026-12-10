@@ -110,6 +110,7 @@ export class CloudClient {
   state: CloudState = 'disconnected';
   incompatibility: Exclude<CompatibilityResult, 'ok'> | null = null;
   hello: HelloResult | null = null;
+  clockCorrection = 0;
   /** The code the server closed the last connection with; null while connected or for any other end. */
   closeCode: number | null = null;
   private readonly options: CloudClientOptions;
@@ -167,6 +168,7 @@ export class CloudClient {
       throw error;
     }
     this.hello = hello;
+    this.clockCorrection = hello.serverTime - Date.now();
     const compatibility = checkCompatibility(
       { protocolVersion: PROTOCOL_VERSION, minServerProtocol: MIN_SERVER_PROTOCOL },
       { protocolVersion: hello.protocolVersion, minClientProtocol: hello.minClientProtocol },

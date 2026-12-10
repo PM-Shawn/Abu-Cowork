@@ -3796,6 +3796,15 @@ const enUS: TranslationDict = {
 
   cloud: {
     title: 'Cloud',
+    migrationTitle: 'Things to bring to the cloud',
+    migrationMemory: 'Memory',
+    migrationSkillsAndAgents: 'Skills and experts',
+    migrationModels: 'Model services and keys',
+    migrationConnectors: 'Connectors',
+    migrationWebsitePermissions: 'Website permissions',
+    migrationLocalOnly: 'Only available on this computer',
+    migrationConfirm: 'Bring to the cloud',
+    migrationRetry: 'Upload again',
     thisComputer: 'This computer',
     runLocation: 'Where to run',
     connectServer: 'Connect a server',

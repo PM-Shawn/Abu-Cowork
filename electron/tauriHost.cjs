@@ -1967,6 +1967,7 @@ function registerTauriHost(app, options = {}) {
   const cloudHost = createCloudHost({
     native: require('@abu/link-native'),
     dataDir: path.join(abuAppDataDir(app), 'cloud'),
+    libraryRoot: path.join(app.getPath('home'), '.abu'),
     secrets: {
       get: (key) => secretDispatch('secret_get', { key }),
       set: (key, value) => secretDispatch('secret_set', { key, value }),

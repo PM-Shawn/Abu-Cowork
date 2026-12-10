@@ -11,7 +11,8 @@ export type CloudAction =
   | 'device.describe' | 'server.get' | 'server.save' | 'server.forget'
   | 'pair.connect' | 'pair.write' | 'pair.read' | 'pair.close' | 'pair.spake2Start' | 'pair.spake2Finish'
   | 'pair.checkConfirmation' | 'pair.seal' | 'pair.unseal' | 'pair.dispose'
-  | 'link.open' | 'link.send' | 'link.read' | 'link.close' | 'bulk.download';
+  | 'link.open' | 'link.send' | 'link.read' | 'link.close' | 'bulk.download' | 'bulk.upload'
+  | 'library.snapshot' | 'library.apply';
 
 type CloudReply = { ok: true; value: unknown } | { ok: false; error: { code: string; message: string } };
 

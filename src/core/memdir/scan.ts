@@ -8,49 +8,21 @@
 import { readDir, readTextFile, stat } from '@tauri-apps/plugin-fs';
 import { joinPath } from '../../utils/pathUtils';
 import type { MemoryHeader, MemoryType, MemorySource } from './types';
-import { MEMORY_INDEX_FILENAME, MAX_MEMORY_FILES } from './types';
+import { MEMORY_INDEX_FILENAME, MAX_MEMORY_FILES, parseBoolField, parseFrontmatter } from './types';
 import { getMemoryDir } from './paths';
 
 const VALID_TYPES: ReadonlySet<string> = new Set(['user', 'feedback', 'project', 'reference']);
 const VALID_SOURCES: ReadonlySet<string> = new Set(['agent_explicit', 'auto_flush', 'user_manual']);
-
-/** Truthy YAML scalars for boolean fields. Missing / falsy → false. */
-function parseBoolField(v: string | undefined): boolean {
-  if (!v) return false;
-  const t = v.trim().toLowerCase();
-  return t === 'true' || t === 'yes' || t === '1';
-}
-
-/**
- * Parse YAML frontmatter from the first N lines of a file.
- * Lightweight parser — no external YAML library needed since our frontmatter
- * is flat key-value pairs only.
- */
-function parseFrontmatter(text: string): Record<string, string> {
-  const lines = text.split('\n');
-  if (lines[0]?.trim() !== '---') return {};
-
-  const result: Record<string, string> = {};
-  for (let i = 1; i < Math.min(lines.length, 30); i++) {
-    const line = lines[i];
-    if (line.trim() === '---') break;
-    const colonIdx = line.indexOf(':');
-    if (colonIdx > 0) {
-      const key = line.slice(0, colonIdx).trim();
-      const value = line.slice(colonIdx + 1).trim();
-      result[key] = value;
-    }
-  }
-  return result;
-}
 
 /**
  * Scan a memory directory and return headers for all memory files.
  * Excludes MEMORY.md (the index file).
  */
 export async function scanMemoryFiles(workspacePath?: string | null): Promise<MemoryHeader[]> {
-  const dir = await getMemoryDir(workspacePath);
+  return scanMemoryFilesAt(await getMemoryDir(workspacePath));
+}
 
+export async function scanMemoryFilesAt(dir: string): Promise<MemoryHeader[]> {
   let dirEntries;
   try {
     dirEntries = await readDir(dir);

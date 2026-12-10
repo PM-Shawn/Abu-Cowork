@@ -1,0 +1,82 @@
+import { describe, expect, it, vi } from 'vitest';
+import { buildMigrationManifest, syncMigrationSettings } from './migrationManifest';
+import { createHlc } from './hlc';
+
+const scope = {
+  files: [
+    { path: 'memory/global.md', size: 4, sha256: 'a'.repeat(64) },
+    { path: 'projects/project-a/memory/local.md', size: 4, sha256: 'a'.repeat(64) },
+    { path: 'skills/example/SKILL.md', size: 5, sha256: 'b'.repeat(64) },
+    { path: 'projects/project-a/skills/local/SKILL.md', size: 5, sha256: 'b'.repeat(64) },
+    { path: 'agents/expert.md', size: 6, sha256: 'c'.repeat(64) },
+  ],
+  providers: [
+    { id: 'provider-a', name: 'Model A', config: { name: 'Model A' }, secrets: {} },
+    { id: 'provider-b', name: 'Model B', config: { name: 'Model B' }, secrets: {} },
+  ],
+  connectors: [{
+    id: 'connector-a',
+    definition: { transport: 'http' as const, name: 'Connector A', url: 'https://example.com' },
+    tools: [{ name: 'read', description: 'Read an item', inputSchema: {} }],
+  }],
+  sitePermissions: { 'example.com': 'allowed' as const },
+};
+
+describe('migration manifest and settings', () => {
+  it('counts global and project memory, skills, agents, models, connectors and website permissions', () => {
+    const manifest = buildMigrationManifest(scope);
+    expect(manifest.counts).toEqual({ memory: 2, skillsAndAgents: 3, providers: 2, connectors: 1, sitePermissions: 1 });
+    expect(manifest.files.map(file => file.path)).toEqual(scope.files.map(file => file.path));
+    expect(Object.keys(manifest.counts)).not.toContain('channels');
+  });
+
+  it('sends only tool definitions for excluded connectors and skips excluded models in later increments', async () => {
+    const clock = createHlc('desktop', () => 500);
+    const send = vi.fn(async () => ({ items: [] }));
+    const probe = vi.fn();
+    const exclusions = { providers: ['provider-a'], connectors: ['connector-a'] };
+    const first = await syncMigrationSettings(scope, exclusions, {}, clock.tick, { send, probe });
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({
+      providers: [expect.objectContaining({ id: 'provider-b' })],
+      connectors: [],
+      deviceTools: [{ connectorId: 'connector-a', name: 'Connector A', reason: 'userExcluded', tools: scope.connectors[0].tools }],
+    }));
+    await syncMigrationSettings(scope, exclusions, first.ledger, clock.tick, { send, probe });
+    expect(send).toHaveBeenCalledOnce();
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it('sends a newly added model as soon as connected settings change', async () => {
+    const clock = createHlc('desktop', () => 500);
+    const send = vi.fn(async () => ({ items: [] }));
+    const deps = { send, probe: vi.fn() };
+    const initial = { ...scope, connectors: [], providers: scope.providers.slice(0, 1) };
+    const exclusions = { providers: [], connectors: [] };
+    const first = await syncMigrationSettings(initial, exclusions, {}, clock.tick, deps);
+    await syncMigrationSettings({ ...initial, providers: scope.providers }, exclusions, first.ledger, clock.tick, deps);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({
+      providers: [expect.objectContaining({ id: 'provider-b' })],
+    }));
+  });
+
+  it('keeps stdio credentials out of the probe and local-only migration', async () => {
+    const clock = createHlc('desktop', () => 500);
+    const send = vi.fn(async () => ({ items: [] }));
+    const probe = vi.fn(async () => ({ status: 'localOnly' as const, reason: 'startupFailed' }));
+    const sources = { ...scope, connectors: [{
+      id: 'local',
+      definition: {
+        name: 'Stdio', transport: 'stdio' as const, command: 'npx',
+        args: ['-y', '@example/server', '--token', 'synthetic-probe-token'],
+        env: { TOKEN: 'synthetic-probe-token' },
+      },
+      tools: [],
+    }] };
+    await syncMigrationSettings(sources, { providers: [], connectors: [] }, {}, clock.tick, { send, probe });
+    expect(probe).toHaveBeenCalledWith({ name: 'Stdio', transport: 'stdio', command: 'npx', args: ['-y', '@example/server'] });
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      connectors: [], deviceTools: [{ connectorId: 'local', name: 'Stdio', reason: 'localOnly', tools: [] }],
+    }));
+  });
+});

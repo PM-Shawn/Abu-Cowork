@@ -10,6 +10,9 @@ import { useCloudConnection } from '@/hooks/useCloudConnection';
 import type { PairOutcome } from '@/core/cloud/connection';
 import { installCommands, pickDownloadMirror, type InstallCommands } from '@/core/cloud/install';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { buildMigrationManifest, confirmMigration, migrationRequired, readMigrationSources, type CloudExclusions } from '@/core/cloud/migrationManifest';
+import { isCloudAvailable } from '@/core/cloud/bridge';
+import MigrationList from './MigrationList';
 
 /** The command that prints a new pairing code on the server. */
 const NEW_CODE_COMMAND = 'abu pair';
@@ -95,6 +98,10 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<PairOutcome | null>(null);
+  const [manifest, setManifest] = useState<ReturnType<typeof buildMigrationManifest> | null>(null);
+  const [exclusions, setExclusions] = useState<CloudExclusions>({ providers: [], connectors: [] });
+  const [localOnly, setLocalOnly] = useState<string[] | null>(null);
+  const [migrationFailed, setMigrationFailed] = useState(false);
   const pairing = useRef(false);
   const codeId = useId();
   const addressId = useId();
@@ -109,6 +116,10 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
     if (open) {
       setCode('');
       setOutcome(null);
+      setManifest(null);
+      setExclusions({ providers: [], connectors: [] });
+      setLocalOnly(null);
+      setMigrationFailed(false);
     }
   }
 
@@ -120,6 +131,16 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
     });
     return () => { current = false; };
   }, [open]);
+
+  const pendingMigration = open && snapshot.status === 'connected' && isCloudAvailable() && migrationRequired(connection);
+  useEffect(() => {
+    if (!pendingMigration) return;
+    let active = true;
+    void readMigrationSources().then(sources => {
+      if (active) setManifest(buildMigrationManifest(sources));
+    });
+    return () => { active = false; };
+  }, [pendingMigration]);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -137,25 +158,45 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
 
   const paired = outcome?.kind === 'paired';
   const dirty = !paired && (code.trim() !== '' || address.trim() !== '');
+  const migrate = async () => {
+    if (!manifest || busy) return;
+    setBusy(true);
+    setMigrationFailed(false);
+    try {
+      setLocalOnly(await confirmMigration(connection, manifest, exclusions));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
     <Dialog
       open={open}
       onOpenChange={onOpenChange}
-      title={t.cloud.connectServer}
+      title={manifest || pendingMigration ? t.cloud.migrationTitle : t.cloud.connectServer}
       size="lg"
       closeButton
       dirty={dirty}
       busy={busy}
+      settles={manifest !== null || pendingMigration}
+      settleKey={localOnly !== null ? 'migration-complete' : manifest ? 'migration-confirm' : 'pair'}
       contentProps={{ 'data-testid': 'cloud-connect-page' }}
-      footer={paired ? (
+      footer={manifest && localOnly === null ? (
+        <Button variant="primary" busy={busy} onClick={() => void migrate().then(undefined, () => setMigrationFailed(true))}>
+          {migrationFailed ? t.cloud.migrationRetry : t.cloud.migrationConfirm}
+        </Button>
+      ) : (paired || localOnly !== null) && !pendingMigration ? (
         <Button variant="primary" onClick={() => onOpenChange(false)}>{t.cloud.done}</Button>
-      ) : (
+      ) : !pendingMigration ? (
         <Button variant="primary" type="submit" form={codeId + '-form'} busy={busy}>
           {busy ? t.cloud.connecting : t.cloud.connect}
         </Button>
-      )}
+      ) : undefined}
     >
+      {manifest ? (
+        <MigrationList manifest={manifest} exclusions={exclusions} localOnly={localOnly ?? []}
+          busy={busy} complete={localOnly !== null} onChange={setExclusions} />
+      ) : pendingMigration ? null : (
       <div className="space-y-6">
         <section aria-labelledby={codeId + '-install'} className="space-y-3">
           <h3 id={codeId + '-install'} className="text-title text-label">{t.cloud.installTitle}</h3>
@@ -211,6 +252,7 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
           {outcome && <Outcome outcome={outcome} serverName={snapshot.server?.serverName ?? ''} />}
         </form>
       </div>
+      )}
     </Dialog>
   );
 }

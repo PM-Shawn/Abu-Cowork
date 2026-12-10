@@ -13,6 +13,7 @@ const net = require('node:net');
 const os = require('node:os');
 const { createDeviceKeyStore } = require('./deviceKey.cjs');
 const { createPairingHost } = require('./pairing.cjs');
+const { createLibraryWatcher } = require('./libraryWatcher.cjs');
 
 const CLOUD_CHANNEL = 'abu:cloud';
 const SESSION_ALPN = 'abu/1';
@@ -202,6 +203,53 @@ function createLinkHost(native, options) {
       }
     },
 
+    async upload(server, header, openFile) {
+      if (!header || typeof header.transferId !== 'string' || header.kind !== 'upload'
+        || !Number.isSafeInteger(header.offset) || header.offset < 0) {
+        throw hostError('invalid', 'Invalid upload header');
+      }
+      const source = await openFile();
+      try {
+        const stat = await source.stat();
+        if (!stat.isFile() || header.offset > stat.size) throw hostError('invalid', 'Invalid library upload offset');
+        const { endpoint, connection } = await dial(server, BULK_ALPN);
+        const entry = { endpoint, connection, closed: false };
+        try {
+          const stream = await connection.openBi();
+          await stream.write(Buffer.from(JSON.stringify({
+            transferId: header.transferId, kind: 'upload', offset: header.offset,
+          }) + '\n'));
+          const buffer = Buffer.alloc(READ_CHUNK);
+          let position = header.offset;
+          for (;;) {
+            const { bytesRead } = await source.read(buffer, 0, buffer.length, position);
+            if (bytesRead === 0) break;
+            await stream.write(buffer.subarray(0, bytesRead));
+            position += bytesRead;
+          }
+          await stream.finish();
+          let reply = Buffer.alloc(0);
+          for (let chunk = await stream.read(4096); chunk !== null; chunk = await stream.read(4096)) {
+            reply = Buffer.concat([reply, chunk]);
+            if (reply.length > 4096) throw hostError('invalid', 'Invalid upload acknowledgement');
+          }
+          const line = reply.toString('utf8');
+          if (!line.endsWith('\n') || line.indexOf('\n') !== line.length - 1) {
+            throw hostError('invalid', 'Invalid upload acknowledgement');
+          }
+          const result = JSON.parse(line);
+          if (result?.ok !== true && (result?.ok !== false || typeof result.reason !== 'string')) {
+            throw hostError('invalid', 'Invalid upload acknowledgement');
+          }
+          return result;
+        } finally {
+          await finish(entry);
+        }
+      } finally {
+        await source.close();
+      }
+    },
+
     async closeAll() {
       const entries = [...links.values()];
       links.clear();
@@ -212,13 +260,14 @@ function createLinkHost(native, options) {
 
 /**
  * The `abu:cloud` IPC actions.
- * @param {{ native: typeof import('@abu/link-native'), dataDir: string, secrets: { get(key: string): string | null, set(key: string, value: string): void, delete(key: string): void, unreadable(key: string): boolean } }} options
+ * @param {{ native: typeof import('@abu/link-native'), dataDir: string, libraryRoot?: string, secrets: { get(key: string): string | null, set(key: string, value: string): void, delete(key: string): void, unreadable(key: string): boolean } }} options
  */
-function createCloudHost({ native, dataDir, secrets }) {
+function createCloudHost({ native, dataDir, libraryRoot = path.join(os.homedir(), '.abu'), secrets }) {
   const keys = createDeviceKeyStore(secrets, native);
   const pairing = createPairingHost(native);
   const linkHost = createLinkHost(native, { deviceSeed: () => keys.load() });
   const serverFile = path.join(dataDir, 'server.json');
+  const library = createLibraryWatcher(libraryRoot);
 
   function readServer() {
     if (!fs.existsSync(serverFile)) return null;
@@ -265,6 +314,13 @@ function createCloudHost({ native, dataDir, secrets }) {
       case 'link.read': return linkHost.read(request.linkId);
       case 'link.close': return linkHost.close(request.linkId);
       case 'bulk.download': return linkHost.download(request.server, request.header);
+      case 'bulk.upload': {
+        const server = readServer();
+        if (!server) throw hostError('invalid', 'No paired cloud server');
+        return linkHost.upload(server, request.header, () => library.openForUpload(request.path));
+      }
+      case 'library.snapshot': return library.snapshot();
+      case 'library.apply': return library.apply(request.path, request.bytes, request.sha256, request.expectedSha256);
       default: throw hostError('invalid', 'Cloud: unsupported action');
     }
   }

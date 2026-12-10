@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { PAIR_TCP_PORT } from '@abu/protocol';
 import { listDevices } from '../store/devices';
@@ -11,6 +11,8 @@ import { PairingService, type PairEntry } from '../link/pairing';
 import { defaultVersions, startLinkServices, type LinkServices } from '../link/services';
 import type { ServerVersions } from '../link/session';
 import { AdminError, startAdminSocket, type AdminHandler, type AdminSocket } from './adminSocket';
+import { registerMigrationMethods } from './migration';
+import { libraryStagingDirectory } from './library';
 
 export const DEFAULT_DATA_DIR = '/var/lib/abu';
 export const DEFAULT_ADMIN_SOCKET = '/run/abu/admin.sock';
@@ -47,6 +49,7 @@ function gateFor(store: Store, identity: ServerIdentity): GateClient | undefined
 export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   mkdirSync(options.dataDir, { recursive: true, mode: 0o750 });
   const store = openStore(join(options.dataDir, 'abu.db'));
+  rmSync(libraryStagingDirectory(store), { recursive: true, force: true });
   const identity = createServerIdentity(store);
   let gate = gateFor(store, identity);
   const pairing = new PairingService({
@@ -58,6 +61,9 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   });
   const startLink = () => startLinkServices({ store, identity, versions: options.versions, bindPort: options.port, gate: () => gate });
   let link = await startLink();
+  let scanLibrary = registerMigrationMethods(store, link);
+  const librarySweep = setInterval(() => scanLibrary(), 1_000);
+  librarySweep.unref();
   const entry: PairEntry = await pairing.startEntry(options.port, undefined, store.now);
   const services = (): DaemonServices => ({ store, identity, link, pairing });
   await options.extend?.(services());
@@ -125,6 +131,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
         // The endpoint is bound with its relay list, so it is bound again with the new one.
         await link.stop();
         link = await startLink();
+        scanLibrary = registerMigrationMethods(store, link);
         await options.extend?.(services());
         return { relay: config.relayUrl };
       }
@@ -135,6 +142,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   return {
     services,
     async stop() {
+      clearInterval(librarySweep);
       clearInterval(sweep);
       await admin.close();
       await entry.close();

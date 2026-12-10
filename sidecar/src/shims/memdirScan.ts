@@ -54,41 +54,18 @@
  */
 import * as fs from 'node:fs/promises';
 import type { MemoryHeader, MemoryType, MemorySource } from '@/core/memdir/types';
-import { MEMORY_INDEX_FILENAME, MAX_MEMORY_FILES } from '@/core/memdir/types';
+import { MEMORY_INDEX_FILENAME, MAX_MEMORY_FILES, parseBoolField, parseFrontmatter } from '@/core/memdir/types';
 import { getMemoryDir, joinPath } from './memdirPaths';
 
 const VALID_TYPES: ReadonlySet<string> = new Set(['user', 'feedback', 'project', 'reference']);
 const VALID_SOURCES: ReadonlySet<string> = new Set(['agent_explicit', 'auto_flush', 'user_manual']);
 
-/** Verbatim copy of scan.ts's parseBoolField. */
-function parseBoolField(v: string | undefined): boolean {
-  if (!v) return false;
-  const t = v.trim().toLowerCase();
-  return t === 'true' || t === 'yes' || t === '1';
-}
-
-/** Verbatim copy of scan.ts's parseFrontmatter. */
-function parseFrontmatter(text: string): Record<string, string> {
-  const lines = text.split('\n');
-  if (lines[0]?.trim() !== '---') return {};
-
-  const result: Record<string, string> = {};
-  for (let i = 1; i < Math.min(lines.length, 30); i++) {
-    const line = lines[i];
-    if (line.trim() === '---') break;
-    const colonIdx = line.indexOf(':');
-    if (colonIdx > 0) {
-      const key = line.slice(0, colonIdx).trim();
-      const value = line.slice(colonIdx + 1).trim();
-      result[key] = value;
-    }
-  }
-  return result;
-}
-
 export async function scanMemoryFiles(workspacePath?: string | null): Promise<MemoryHeader[]> {
-  const dir = await getMemoryDir(workspacePath);
+  return scanMemoryFilesAt(await getMemoryDir(workspacePath));
+}
 
+/** `memdir/write.ts` regenerates an index for a directory it already resolved. */
+export async function scanMemoryFilesAt(dir: string): Promise<MemoryHeader[]> {
   let dirEntries;
   try {
     dirEntries = await fs.readdir(dir, { withFileTypes: true });

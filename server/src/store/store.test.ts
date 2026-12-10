@@ -10,7 +10,7 @@ const TABLES = [
   'conversation_mirrors', 'runs', 'run_queue', 'approvals', 'questions', 'external_ops',
   'goal_state', 'uploads', 'upload_chunks', 'file_manifests', 'cloud_folders', 'schedules',
   'schedule_runs', 'triggers', 'trigger_runs', 'notifications', 'push_registrations',
-  'library_entries', 'browser_logins', 'connectors', 'shares', 'storage_usage', 'updates',
+  'library_entries', 'browser_logins', 'connectors', 'device_connectors', 'shares', 'storage_usage', 'updates',
   'backups', 'events',
 ];
 
@@ -19,7 +19,7 @@ describe('store', () => {
   afterEach(() => { for (const dir of dirs) dir.remove(); dirs = []; });
 
   describe('migration', () => {
-    it('creates the 31 tables of schema version 1 on an empty database', () => {
+    it('creates the 32 tables of schema version 1 on an empty database', () => {
       const dir = testDir();
       dirs.push(dir);
       const store = openStore(join(dir.path, 'abu.db'), manualClock());
@@ -29,7 +29,7 @@ describe('store', () => {
       ).all() as { name: string }[]).map((row) => row.name);
       expect(version.user_version).toBe(1);
       expect(names).toEqual([...TABLES].sort());
-      expect(names).toHaveLength(31);
+      expect(names).toHaveLength(32);
       store.close();
     });
 

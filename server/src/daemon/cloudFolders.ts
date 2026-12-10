@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto';
-import { chmodSync, lstatSync, mkdirSync, renameSync, rmSync, unlinkSync, utimesSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { chmodSync, closeSync, constants, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, unlinkSync, utimesSync } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { methods, RpcErrorCode } from '@abu/protocol';
@@ -14,6 +14,20 @@ import { nameKey, namesInside, resolveInside, workspaceDirectory } from './works
 
 type PutParams = z.output<(typeof methods)['cloudFolders.files.put']['params']>;
 type FolderFile = z.input<(typeof methods)['cloudFolders.files.list']['result']>['items'][number];
+
+/** The digest of the regular file at `file`, read without following a link there; null when there is none. */
+function fileDigest(file: string): string | null {
+  if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return null;
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const hash = createHash('sha256');
+    const bytes = Buffer.alloc(1024 * 1024);
+    for (let read = readSync(fd, bytes); read > 0; read = readSync(fd, bytes)) hash.update(bytes.subarray(0, read));
+    return hash.digest('hex');
+  } finally {
+    closeSync(fd);
+  }
+}
 
 /** Folders kept on the server for tasks to use again and again (S11). */
 export function createCloudFolders(store: Store, transfers: TransferRegistry) {
@@ -37,6 +51,18 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
     const existing = lstatSync(target, { throwIfNoEntry: false });
     if (existing && !existing.isFile()) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a file`);
     return target;
+  }
+
+  // At the start: a put the daemon stopped in while it moved the file into place is published
+  // when the folder holds the file it sent, and is no put at all otherwise.
+  const publishing = store.db.prepare(`SELECT device_id, request_id, folder_id, path, sha256 FROM cloud_folder_puts
+    WHERE state = 'publishing'`).all() as Array<{ device_id: string; request_id: string; folder_id: string; path: string; sha256: string }>;
+  for (const put of publishing) {
+    const file = join(workspaceDirectory(store.dataDir, 'cloudFolder', put.folder_id), put.path);
+    const settled = fileDigest(file) === put.sha256
+      ? "UPDATE cloud_folder_puts SET state = 'published' WHERE device_id = ? AND request_id = ?"
+      : 'DELETE FROM cloud_folder_puts WHERE device_id = ? AND request_id = ?';
+    store.db.prepare(settled).run(put.device_id, put.request_id);
   }
 
   return {
@@ -94,7 +120,7 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
       const staging = join(store.dataDir, 'staging', 'cloud-folders');
       const file = { path: `${params.folderId}/${params.path}`, sha256: params.sha256.toLowerCase(), size: params.size };
       const finished = store.db.prepare(`SELECT folder_id, path, sha256, size, transfer_id FROM cloud_folder_puts
-        WHERE device_id = ? AND request_id = ?`).get(deviceId, params.clientRequestId) as
+        WHERE device_id = ? AND request_id = ? AND state = 'published'`).get(deviceId, params.clientRequestId) as
         { folder_id: string; path: string; sha256: string; size: number; transfer_id: string } | undefined;
       if (finished) {
         // A repeat of a put that finished: answered as it was, and the folder is left as it is now.
@@ -115,10 +141,15 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
         inFolder(folderRoot(params.folderId), folders, () => {
           const existing = lstatSync(name, { throwIfNoEntry: false });
           if (existing && !existing.isFile()) throw new RpcFailure(RpcErrorCode.invalidParams, `${params.path} is not a file`);
+          // Recorded before the file is in place, so a daemon that stops between the two finds it at start.
+          store.db.prepare(`INSERT INTO cloud_folder_puts (device_id, request_id, folder_id, path, sha256, size, transfer_id, state)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'publishing') ON CONFLICT (device_id, request_id) DO UPDATE SET folder_id = excluded.folder_id,
+            path = excluded.path, sha256 = excluded.sha256, size = excluded.size, transfer_id = excluded.transfer_id, state = 'publishing'`)
+            .run(deviceId, params.clientRequestId, params.folderId, params.path, file.sha256, file.size, transferId);
           renameSync(stagedPath, name);
         }, { create: true });
-        store.db.prepare(`INSERT INTO cloud_folder_puts (device_id, request_id, folder_id, path, sha256, size, transfer_id)
-          VALUES (?, ?, ?, ?, ?, ?, ?)`).run(deviceId, params.clientRequestId, params.folderId, params.path, file.sha256, file.size, transferId);
+        store.db.prepare("UPDATE cloud_folder_puts SET state = 'published' WHERE device_id = ? AND request_id = ?")
+          .run(deviceId, params.clientRequestId);
       });
       return { transferId, kind: 'upload' as const, offset: transfers.uploadOffset(transferId) };
     },

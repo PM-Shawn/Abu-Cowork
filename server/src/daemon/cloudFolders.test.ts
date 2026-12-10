@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { methods, RpcErrorCode } from '@abu/protocol';
@@ -89,6 +89,48 @@ describe('cloud folders', () => {
     // Bytes sent to a finished put change nothing.
     expect(await bulkUpload(bulk, again, first)).toEqual({ ok: false, reason: 'sizeMismatch' });
     expect(readFileSync(join(root, 'weekly.md'), 'utf8')).toBe('weekly report, second');
+  });
+
+  describe('a put the daemon stopped in while it published the file', () => {
+    /** The daemon starts again on the same data, with nothing in memory. */
+    async function restart() {
+      await bulk.close();
+      await session.close();
+      const transfers = new TransferRegistry(fixture.clock, () => 64 * 1024 ** 3);
+      const router = new MethodRouter();
+      registerCloudFolderMethods(router, createCloudFolders(fixture.store, transfers));
+      session = await openFileSession(fixture.store, { router });
+      bulk = memoryBulk(transfers, session.device.deviceId);
+    }
+
+    const bytes = Buffer.from('weekly report');
+    async function stoppedPut(published: boolean) {
+      const folderId = await create('Reports');
+      const root = join(fixture.store.dataDir, 'cloud-folders', folderId);
+      const request = { folderId, path: 'weekly.md', size: bytes.length, sha256: sha(bytes), mtime: MTIME, executable: false, clientRequestId: randomUUID() };
+      const offer = await call('cloudFolders.files.put', request);
+      expect(await bulkUpload(bulk, offer, bytes)).toEqual({ ok: true });
+      // As the daemon left it: the record says publishing, and the file was moved in or was not.
+      fixture.store.db.prepare("UPDATE cloud_folder_puts SET state = 'publishing' WHERE request_id = ?").run(request.clientRequestId);
+      if (!published) rmSync(join(root, 'weekly.md'));
+      await restart();
+      return { root, request, offer };
+    }
+
+    it('answers the repeated put as finished when the file is in place', async () => {
+      const { root, request, offer } = await stoppedPut(true);
+      writeFileSync(join(root, 'weekly.md'), 'a newer version');
+      expect(await call('cloudFolders.files.put', request)).toEqual({ ...offer, offset: bytes.length });
+      expect(readFileSync(join(root, 'weekly.md'), 'utf8')).toBe('a newer version');
+    });
+
+    it('takes the repeated put again from its start when the file never arrived', async () => {
+      const { root, request } = await stoppedPut(false);
+      const again = await call('cloudFolders.files.put', request);
+      expect(again.offset).toBe(0);
+      expect(await bulkUpload(bulk, again, bytes)).toEqual({ ok: true });
+      expect(readFileSync(join(root, 'weekly.md'), 'utf8')).toBe('weekly report');
+    });
   });
 
   it('keeps files out of links and paths that leave the folder', async () => {

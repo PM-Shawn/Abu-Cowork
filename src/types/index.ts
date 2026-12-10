@@ -720,9 +720,9 @@ export interface Conversation {
   compressingLoopId?: string;
   /**
    * Post-loop proposal nudge, stashed by agentLoop completion when the
-   * last loop was "sink-worthy" (see `proposalSignal.ts`). Read by the
-   * next turn's orchestrator and cleared immediately — single-shot, not
-   * persisted across sessions.
+   * last loop was "sink-worthy" (see `proposalSignal.ts`). Taken and
+   * cleared at the start of the next main run (`takePendingProposalNote`)
+   * — single-shot, not persisted across sessions.
    */
   pendingProposalSignal?: import('../core/agent/proposalSignal').ProposalSignal;
   /**

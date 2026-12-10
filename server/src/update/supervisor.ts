@@ -1,5 +1,5 @@
 import { execFileSync, fork, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { connect } from 'node:net';
@@ -68,6 +68,41 @@ export function restoreCurrent(install: string, data: string): void {
   switchToPrevious(install);
   restoreUpdateSnapshot(install, data);
   completeTrial(data);
+}
+
+/** Returns true when the installer trial also restored the host tools. */
+export function restorePendingVersion(install: string, data: string, log = console.error): boolean {
+  const path = pendingMarker(data);
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) {
+    log('Skipping version recovery: no pending update file');
+    return false;
+  }
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    const buffer = Buffer.alloc(4097);
+    if (!stat.isFile() || stat.size >= buffer.length || readSync(fd, buffer, 0, buffer.length, 0) !== stat.size) {
+      log('Skipping version recovery: invalid pending update file');
+      return false;
+    }
+    const text = buffer.toString('utf8', 0, stat.size);
+    const current = realpathSync(join(install, 'current'));
+    const previous = realpathSync(join(install, 'previous'));
+    const versions = realpathSync(join(install, 'versions'));
+    if (text === '') {
+      const trial = join(install, 'install-trial');
+      if (existsSync(trial) && current === realpathSync(trial) && dirname(current) === versions) return restoreInstalledTools(install);
+    } else {
+      const marker = JSON.parse(text);
+      if (marker?.to === basename(current) && marker.from === basename(previous) && current !== previous &&
+        dirname(current) === versions && dirname(previous) === versions) {
+        switchToPrevious(install);
+        return false;
+      }
+    }
+    log('Skipping version recovery: pending update does not match the installed versions');
+    return false;
+  } finally { closeSync(fd); }
 }
 
 export async function supervise(install: string, data: string, systemd: boolean): Promise<number> {
@@ -144,8 +179,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   } else if (process.argv[2] === '--restore-current') {
     if (process.env.EXIT_CODE === 'exited' && process.env.EXIT_STATUS === String(RESTORE_EXIT)) {
       // systemd runs this command as root. Only edit root-controlled version links.
-      if (restoreInstalledTools(install)) restartRestoredServices();
-      else switchToPrevious(install);
+      if (restorePendingVersion(install, data)) restartRestoredServices();
     }
   } else {
     process.exitCode = await supervise(install, data, process.env.ABU_SUPERVISOR_SYSTEMD === '1');

@@ -1,23 +1,27 @@
 import { createHash } from 'node:crypto';
-import { createReadStream, statfsSync } from 'node:fs';
-import { join, posix } from 'node:path';
+import { createReadStream, realpathSync, statfsSync } from 'node:fs';
+import { join, posix, relative, sep } from 'node:path';
 import { Header, ReadEntry, WriteEntryTar } from 'tar';
 import { RpcErrorCode } from '@abu/protocol';
 import { z } from 'zod';
 import { RpcFailure } from '../link/rpcFailure';
-import { fileBytes } from '../daemon/storage';
+import { fileBytes, isUnreadableEntry } from '../daemon/storage';
 import type { Store } from '../store/store';
 
 export const payloadRoots = ['abu.db', 'secrets/master.key', 'home/.abu', 'conversations', 'workspaces', 'cloud-folders', 'shares'] as const;
 export const outerMembers = ['format.json', 'identity.age', 'payload.age'] as const;
 export const stagingMarker = '.abu-backup-staging-v1';
 const uint = z.number().int().nonnegative();
-export const backupFormat = z.strictObject({ version: z.literal(1), createdAt: uint, serverId: z.string().min(1), originalSize: uint });
+export const entryOverhead = 4096;
+export const backupFormat = z.strictObject({
+  version: z.literal(2), backupId: z.uuid(), createdAt: uint, serverId: z.string().min(1),
+  originalSize: uint, entryCount: z.int().positive(),
+}).refine(format => format.entryCount <= Math.floor(format.originalSize / entryOverhead), 'Invalid backup entry count');
 export const memberSchema = z.strictObject({
   path: z.string().min(1), type: z.enum(['File', 'Directory', 'SymbolicLink']), size: uint,
   sha256: z.string().regex(/^[a-f0-9]{64}$/), link: z.string().optional(),
 });
-export const backupManifest = z.strictObject({ productVersion: z.string().min(1), schemaVersion: uint, members: z.array(memberSchema) });
+export const backupManifest = z.strictObject({ backupId: z.uuid().optional(), productVersion: z.string().min(1), schemaVersion: uint, members: z.array(memberSchema) });
 export type Member = z.infer<typeof memberSchema>;
 export type Format = z.infer<typeof backupFormat>;
 export type Manifest = z.infer<typeof backupManifest>;
@@ -46,7 +50,26 @@ export function diskAvailable(dir: string): number {
 }
 
 export function dataSize(store: Store): number {
-  return payloadRoots.reduce((sum, root) => sum + fileBytes(join(store.dataDir, root)), 0) + fileBytes(join(store.dataDir, 'abu.db-wal'));
+  try {
+    return payloadRoots.reduce((sum, root) => sum + fileBytes(join(store.dataDir, root), {
+      entryOverhead, checkReadableFiles: root === 'workspaces' || root === 'cloud-folders',
+    }), entryOverhead)
+      + fileBytes(join(store.dataDir, 'abu.db-wal'));
+  } catch (error) {
+    if (isUnreadableEntry(error) && error.path) backupReadFailure(store, relative(store.dataDir, error.path), error);
+    throw error;
+  }
+}
+
+export function backupReadFailure(store: Store, path: string, error: unknown): never {
+  const [root, id] = path.split('/');
+  if (id && ['workspaces', 'cloud-folders', 'conversations'].includes(root) && isUnreadableEntry(error)) {
+    const owners = root === 'conversations' ? [id] : store.db.prepare(
+      "SELECT id FROM conversations WHERE COALESCE(workspace_id,id)=? AND (COALESCE(workspace_kind,'')='cloudFolder')=? ORDER BY id"
+    ).all(id, Number(root === 'cloud-folders')).map(row => row.id);
+    throw new Error('任务文件夹里有无法读取的内容：' + (owners.join(', ') || id) + ' (' + path + ')', { cause: error });
+  }
+  throw error;
 }
 
 export function measureBackupUsage(store: Store, bucket: 'auto' | 'staging' | 'undo', dataDir = store.dataDir): void {
@@ -70,6 +93,14 @@ export function checkLink(path: string, target: string): void {
   const resolved = posix.join(posix.dirname(path), target);
   if (!root || !target || posix.isAbsolute(target) || target.includes('\\') || target.includes('\0')
     || (resolved !== root && !resolved.startsWith(root + '/'))) throw new Error('Unsupported backup symbolic link: ' + path);
+}
+
+export function verifyResolvedLink(directory: string, path: string): void {
+  const root = payloadRoots.find(root => path.startsWith(root + '/'));
+  if (!root) throw new Error('Unsupported backup symbolic link: ' + path);
+  const boundary = join(realpathSync.native(directory), root);
+  const resolved = realpathSync.native(join(directory, path));
+  if (resolved !== boundary && !resolved.startsWith(boundary + sep)) throw new Error('Unsupported backup symbolic link: ' + path);
 }
 
 export async function* tarMember(

@@ -12,6 +12,7 @@ import { createServerIdentity } from '../store/identity';
 import { getSetting, setSetting } from '../store/settings';
 import { openStore, type Store } from '../store/store';
 import { createPayload } from './create';
+import { mergeSnapshotDevices } from './devices';
 import { dataSize, diskAvailable, measureBackupUsage, payloadRoots, requireSpace, stagingMarker, withBackupOperation } from './format';
 import { unpackPayload, verifyBackup } from './verify';
 import { version } from '../../../package.json';
@@ -144,7 +145,8 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
     staged.db.exec('PRAGMA trusted_schema=OFF');
     const epoch = randomUUID();
     staged.transaction(() => {
-      if (!undo) preserveServer(store, staged);
+      if (undo) mergeSnapshotDevices(store.db, staged.db);
+      else preserveServer(store, staged);
       const generation = Math.max(Number(getSetting(store, 'addressGeneration')), Number(getSetting(staged, 'addressGeneration'))) + 1;
       if (!Number.isSafeInteger(generation)) throw new Error('Invalid server address generation');
       setSetting(staged, 'addressGeneration', String(generation));
@@ -179,10 +181,13 @@ async function restore(store: Store, lifecycle: RestoreLifecycle, archive?: { fi
     try {
       writeFileSync(join(work, stagingMarker), '', { mode: 0o600 });
       const staged = join(work, 'data');
-      if (archive) await verifyBackup(archive.file, archive.identity, staged, format => {
-        requireSpace(diskAvailable(dir), Math.max(statSync(archive.file).size * 3, format.originalSize) + dataSize(store));
-      });
-      else {
+      if (archive) {
+        const verified = await verifyBackup(archive.file, archive.identity, staged, format => {
+          requireSpace(diskAvailable(dir), Math.max(statSync(archive.file).size * 3, format.originalSize) + dataSize(store));
+        });
+        const records = store.db.prepare('SELECT file_sha256 FROM backups WHERE id=? OR path=?').all(verified.format.backupId, archive.file);
+        if (records.some(record => record.file_sha256 !== verified.sha256)) throw new Error('Backup archive SHA-256 mismatch');
+      } else {
         mkdirSync(staged, { mode: 0o700 });
         await unpackPayload(createReadStream(undoFile(store)), staged, diskAvailable(dir), false);
       }

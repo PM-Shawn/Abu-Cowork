@@ -32,6 +32,9 @@ it('verifies the portable database and the final complete ledger line in the str
     const info = { originalSize: 0, manifestSha256: '' };
     const payload = join(store.dataDir, 'payload.gz');
     await pipeline(createPayload(store, scratch, true, '1', info), createGzip(), createWriteStream(payload));
+    const limited = mkdtempSync(join(store.dataDir, 'limited-'));
+    await expect(unpackPayload(createReadStream(payload), limited, info.originalSize, true, 1)).rejects.toThrow(/entry count/);
+    expect(existsSync(join(limited, 'conversations'))).toBe(false);
     const staging = mkdtempSync(join(store.dataDir, 'verify-'));
     const manifest = await unpackPayload(createReadStream(payload), staging, info.originalSize);
     expect(manifest.members.at(-1)?.path).toBe('workspaces/project/messages.jsonl');

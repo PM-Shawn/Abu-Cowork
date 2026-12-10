@@ -12,20 +12,23 @@ import { addressLabelOf, unpackKey } from '../link/keys';
 import { createSecretBox } from '../store/secrets';
 import { SCHEMA_VERSION } from '../store/store';
 import {
-  allowedMember, backupFormat, backupManifest, checkLink, entryType, outerMembers, sha256,
+  allowedMember, backupFormat, backupManifest, checkLink, entryOverhead, entryType, outerMembers, payloadRoots, sha256, verifyResolvedLink,
   type Format, type Manifest, type Member,
 } from './format';
 
 // The parser delivers bytes only to the current member. Its drain signal propagates the
 // decryptor's backpressure all the way to the encrypted archive on disk.
-async function visitArchive(source: Readable, visit: (entry: ReadEntry) => void, gzip = false, signal?: AbortSignal): Promise<void> {
+async function visitArchive(source: Readable, visit: (entry: ReadEntry) => void, gzip = false, signal?: AbortSignal, observe?: (bytes: Buffer) => void): Promise<void> {
   let eof = false;
   const parser = new Parser({ strict: true, onReadEntry: visit });
   parser.on('ignoredEntry', () => { throw new Error('Unsupported tar member'); });
   parser.on('eof', () => { eof = true; });
   const consume = async (chunks: AsyncIterable<Buffer>) => {
     let first: Buffer | undefined = Buffer.alloc(0);
-    for await (let bytes of chunks) {
+    // Let pipeline propagate the parser's error before disposing of the inflater.
+    const iterator = chunks instanceof Readable ? chunks.iterator({ destroyOnReturn: false }) : chunks;
+    for await (let bytes of iterator) {
+      observe?.(bytes);
       if (first) {
         bytes = first.length ? Buffer.concat([first, bytes]) : bytes;
         if (bytes.length < 512) { first = bytes; continue; }
@@ -74,13 +77,17 @@ function checkDatabase(staging: string, schemaVersion: number, portable: boolean
   } finally { db.close(); }
 }
 
-export async function unpackPayload(input: Readable, staging: string, maxSize: number, portable = true): Promise<Manifest> {
+export async function unpackPayload(input: Readable, staging: string, maxSize: number, portable = true, entryCount?: number): Promise<Manifest> {
   const found = new Map<string, Member>();
   const links: Member[] = [];
-  let manifest: Manifest | undefined, fd: number | undefined, total = 0;
+  let manifest: Manifest | undefined, fd: number | undefined, total = 0, count = 0;
   try {
     await visitArchive(input, entry => {
       if (manifest) throw new Error('Backup manifest must be last');
+      if (++count > (entryCount ?? Math.floor(maxSize / entryOverhead))) throw new Error('Backup exceeds its entry count');
+      if (!Number.isSafeInteger(entry.size) || entry.size < 0) throw new Error('Invalid member size');
+      total += entryOverhead + entry.size;
+      if (!Number.isSafeInteger(total) || total > maxSize) throw new Error('Backup exceeds its declared size');
       if (entry.path === 'manifest.json') {
         metadata(entry, 128 * 1024 * 1024, bytes => { manifest = backupManifest.parse(JSON.parse(bytes.toString())); });
         return;
@@ -88,11 +95,10 @@ export async function unpackPayload(input: Readable, staging: string, maxSize: n
       const path = entry.path.replace(/\/$/, '');
       if (!allowedMember(path) || found.has(path)) throw new Error('Invalid or duplicate backup member: ' + path);
       const type = entryType(entry);
+      if (!payloadRoots.some(root => root === path) && found.get(dirname(path))?.type !== 'Directory') throw new Error('Missing backup parent directory');
       const m: Member = { path, type, size: entry.size, sha256: sha256('') };
       found.set(path, m);
-      if (!Number.isSafeInteger(entry.size) || entry.size < 0 || (type !== 'File' && entry.size !== 0)) throw new Error('Invalid member size');
-      total += entry.size;
-      if (total > maxSize) throw new Error('Backup exceeds its declared size');
+      if (type !== 'File' && entry.size !== 0) throw new Error('Invalid member size');
       const target = join(staging, path);
       mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
       if (type === 'Directory') mkdirSync(target, { mode: 0o700 });
@@ -116,6 +122,7 @@ export async function unpackPayload(input: Readable, staging: string, maxSize: n
     }, true);
     if (!manifest || manifest.members.length !== found.size) throw new Error('Incomplete backup manifest');
     if (portable && total !== maxSize) throw new Error('Backup original size mismatch');
+    if (entryCount !== undefined && count !== entryCount) throw new Error('Backup entry count mismatch');
     for (const [index, m] of Array.from(found.values()).entries()) {
       const expected = manifest.members[index];
       if (expected.path !== m.path || expected.type !== m.type || expected.size !== m.size || expected.sha256 !== m.sha256 || expected.link !== m.link)
@@ -124,11 +131,12 @@ export async function unpackPayload(input: Readable, staging: string, maxSize: n
     if (found.get('abu.db')?.type !== 'File' || found.get('secrets/master.key')?.size !== 32) throw new Error('Missing backup database or master key');
     checkDatabase(staging, manifest.schemaVersion, portable);
     for (const link of links) symlinkSync(link.link!, join(staging, link.path));
+    for (const link of links) verifyResolvedLink(staging, link.path);
     return manifest;
   } finally { if (fd !== undefined) closeSync(fd); }
 }
 
-export async function verifyBackup(file: string, identity: string, staging: string, checkFormat?: (format: Format) => void): Promise<{ format: Format; manifest: Manifest }> {
+export async function verifyBackup(file: string, identity: string, staging: string, checkFormat?: (format: Format) => void) {
   mkdirSync(staging, { mode: 0o700 });
   let valid = false;
   const input = createReadStream(file);
@@ -138,6 +146,7 @@ export async function verifyBackup(file: string, identity: string, staging: stri
     const decrypt = new Decrypter();
     decrypt.addIdentity(identity);
     const controller = new AbortController();
+    const digest = createHash('sha256');
     const offered = Promise.withResolvers<ReadEntry | undefined>();
     const outerEntry = (entry: ReadEntry) => {
       if (entry.path !== outerMembers[count++] || entry.type !== 'File') throw new Error('Invalid backup member order');
@@ -156,7 +165,7 @@ export async function verifyBackup(file: string, identity: string, staging: stri
       }
     };
     const parse = async () => {
-      try { await visitArchive(input, outerEntry, false, controller.signal); }
+      try { await visitArchive(input, outerEntry, false, controller.signal, bytes => digest.update(bytes)); }
       finally { offered.resolve(undefined); }
     };
     const unpack = async () => {
@@ -165,15 +174,16 @@ export async function verifyBackup(file: string, identity: string, staging: stri
       const encrypted = addAbortSignal(controller.signal, Readable.from(entry, { objectMode: false }));
       try {
         const plain = await decrypt.decrypt(Readable.toWeb(encrypted) as ReadableStream<Uint8Array>);
-        return await unpackPayload(Readable.fromWeb(plain as NodeReadableStream<Uint8Array>), staging, format.originalSize);
+        return await unpackPayload(Readable.fromWeb(plain as NodeReadableStream<Uint8Array>), staging, format.originalSize, true, format.entryCount);
       } finally { encrypted.destroy(); entry.resume(); }
     };
     const work = [parse(), unpack()] as const;
     try {
       const [, manifest] = await Promise.all(work);
       if (count !== 3 || !format) throw new Error('Incomplete backup');
+      if (manifest.backupId !== format.backupId) throw new Error('Backup identifier mismatch');
       valid = true;
-      return { format, manifest };
+      return { format, manifest, sha256: digest.digest('hex') };
     } finally { controller.abort(); input.destroy(); await Promise.allSettled(work); }
   } finally {
     input.destroy();

@@ -7,6 +7,7 @@ import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import gt from 'semver/functions/gt.js';
 import type { Store } from '../store/store';
+import { mergeSnapshotDevices } from '../backup/devices';
 
 function versionId(id: string): string {
   if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:[.-][a-zA-Z0-9.-]+)?$/u.test(id)) throw new Error('Invalid update version');
@@ -123,6 +124,12 @@ export function restoreUpdateSnapshot(install: string, data: string): void {
       const error = '新版本启动失败，已恢复上一个版本';
       const status = { state: 'rolledBack', fromVersion: from, toVersion: to, error };
       db.exec('BEGIN IMMEDIATE');
+      const live = new DatabaseSync(join(data, 'abu.db'));
+      try {
+        // A retry after a power loss must still see revocations from the trial's WAL.
+        if (live.prepare('PRAGMA journal_mode=DELETE').get()?.journal_mode !== 'delete') throw new Error('Could not checkpoint the trial database');
+        mergeSnapshotDevices(live, db);
+      } finally { live.close(); }
       db.prepare("INSERT INTO settings(key,value,updated_at) VALUES('dataEpoch',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at")
         .run(randomUUID(), now);
       db.prepare('INSERT INTO updates(id,from_version,to_version,state,started_at,finished_at,error) VALUES(?,?,?,?,?,?,?)')

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync, constants, copyFileSync, createReadStream, createWriteStream, existsSync, fsyncSync, lstatSync, mkdirSync,
-  mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, writeFileSync,
+  mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -18,7 +18,7 @@ import { environmentId } from '../env/driver';
 import { getSetting, setSetting } from '../store/settings';
 import { SCHEMA_VERSION, type Store } from '../store/store';
 import {
-  allowedMember, checkLink, dataSize, diskAvailable, hashFile,
+  allowedMember, backupReadFailure, checkLink, dataSize, diskAvailable, entryOverhead, hashFile, verifyResolvedLink,
   measureBackupUsage, outerMembers, payloadRoots, requireSpace, sha256, stagingMarker, tarMember, withBackupOperation, type Member,
 } from './format';
 import { version } from '../../../package.json';
@@ -145,23 +145,24 @@ async function snapshotFile(path: string, output: string, ledger: boolean): Prom
   } finally { await source.close(); }
 }
 
-export interface PayloadInfo { originalSize: number; manifestSha256: string }
+export interface PayloadInfo { originalSize: number; manifestSha256: string; entryCount?: number }
 
-export function createPayload(store: Store, scratch: string, portable: boolean, productVersion: string, info: PayloadInfo): Readable {
+export function createPayload(store: Store, scratch: string, portable: boolean, productVersion: string, info: PayloadInfo, backupId?: string): Readable {
   const database = join(scratch, 'abu.db');
   const runsDir = join(scratch, 'run-files');
   snapshotDatabase(store, database, portable, runsDir);
   const members: Member[] = [];
-  async function* member(path: string, absolute: string): AsyncGenerator<Buffer> {
+  async function* member(path: string, absolute: string, optional = false): AsyncGenerator<Buffer> {
     if (!allowedMember(path)) throw new Error('Unsupported backup path: ' + path);
     const pinned = join(runsDir, path);
     const runFile = /^conversations\/[^/]+\/(?:run-state\.json(?:\.[^/]+\.tmp)?$|runs(?:\/|$))/.test(path);
     if (runFile || (!existsSync(absolute) && existsSync(pinned))) absolute = pinned;
-    const stat = lstatSync(absolute, { throwIfNoEntry: false });
+    const stat = optional || runFile ? lstatSync(absolute, { throwIfNoEntry: false }) : lstatSync(absolute);
     if (!stat) return;
     if (stat.isSymbolicLink()) {
       const target = readlinkSync(absolute);
       checkLink(path, target);
+      verifyResolvedLink(store.dataDir, path);
       members.push({ path, type: 'SymbolicLink', size: 0, sha256: sha256(target), link: target });
       yield* tarMember({ path, type: 'SymbolicLink', size: 0, mode: 0o700, linkpath: target });
     } else if (stat.isDirectory()) {
@@ -173,7 +174,11 @@ export function createPayload(store: Store, scratch: string, portable: boolean, 
         yield* tarMember({ path, type: 'Directory', size: 0, mode: 0o700 });
         const names = new Set(readdirSync(parent));
         if (!runFile && existsSync(pinned)) for (const child of readdirSync(pinned)) names.add(child);
-        for (const child of Array.from(names).sort()) yield* member(path + '/' + child, join(parent, child));
+        for (const child of Array.from(names).sort()) {
+          const childPath = path + '/' + child;
+          try { yield* member(childPath, join(parent, child)); }
+          catch (error) { backupReadFailure(store, childPath, error); }
+        }
       } finally { await dir.close(); }
     } else if (stat.isFile()) {
       const isCopy = path === 'abu.db';
@@ -195,8 +200,26 @@ export function createPayload(store: Store, scratch: string, portable: boolean, 
     } else throw new Error('Unsupported backup file: ' + path);
   }
   async function* archive() {
-    for (const root of payloadRoots) yield* member(root, root === 'abu.db' ? database : join(store.dataDir, root));
-    const manifest = Buffer.from(JSON.stringify({ productVersion, schemaVersion: SCHEMA_VERSION, members }));
+    for (const root of payloadRoots) yield* member(root, root === 'abu.db' ? database : join(store.dataDir, root), true);
+    // Resolve the exact captured topology even if the live workspace has since changed.
+    const links = members.filter(m => m.type === 'SymbolicLink');
+    if (links.length) {
+      const tree = join(scratch, 'link-check');
+      for (const m of members) {
+        const dest = join(tree, m.path);
+        mkdirSync(dirname(dest), { recursive: true });
+        if (m.type === 'Directory') mkdirSync(dest);
+        else if (m.type === 'File') writeFileSync(dest, '', { flag: 'wx' });
+      }
+      for (const m of links) symlinkSync(m.link!, join(tree, m.path));
+      for (const m of links) {
+        try { verifyResolvedLink(tree, m.path); }
+        catch (error) { backupReadFailure(store, m.path, error); }
+      }
+    }
+    const manifest = Buffer.from(JSON.stringify({ backupId, productVersion, schemaVersion: SCHEMA_VERSION, members }));
+    info.entryCount = members.length + 1;
+    info.originalSize += info.entryCount * entryOverhead + manifest.length;
     info.manifestSha256 = sha256(manifest);
     yield* tarMember({ path: 'manifest.json', type: 'File', size: manifest.length, mode: 0o600 }, [manifest]);
     yield* new Pack().end();
@@ -229,17 +252,19 @@ async function writeBackup(store: Store, kind: BackupKind, options: BackupOption
   try {
     writeFileSync(join(scratch, stagingMarker), '', { mode: 0o600 });
     const pending = join(scratch, 'archive');
-    const info = { originalSize: 0, manifestSha256: '' };
+    const info: PayloadInfo = { originalSize: 0, manifestSha256: '' };
     const { Encrypter } = await import('age-encryption');
     const encrypt = new Encrypter();
     encrypt.addRecipient(recipient);
-    const input = createPayload(store, scratch, true, options.productVersion ?? version, info);
+    const input = createPayload(store, scratch, true, options.productVersion ?? version, info, id);
     const writeEncrypted = async (stream: AsyncIterable<Buffer>) => {
       const encrypted = await encrypt.encrypt(Readable.toWeb(Readable.from(stream, { objectMode: false })) as ReadableStream<Uint8Array>);
       await pipeline(Readable.fromWeb(encrypted as NodeReadableStream<Uint8Array>), createWriteStream(join(scratch, 'payload.age'), { flags: 'wx', mode: 0o600 }));
     };
     await pipeline(input, createGzip(), writeEncrypted);
-    writeFileSync(join(scratch, 'format.json'), JSON.stringify({ version: 1, createdAt, serverId, originalSize: info.originalSize }), { mode: 0o600 });
+    writeFileSync(join(scratch, 'format.json'), JSON.stringify({
+      version: 2, backupId: id, createdAt, serverId, originalSize: info.originalSize, entryCount: info.entryCount,
+    }), { mode: 0o600 });
     writeFileSync(join(scratch, 'identity.age'), Buffer.from(identityFile, 'base64'), { mode: 0o600 });
     await pipeline(Readable.from(createTar({ cwd: scratch, portable: true, noMtime: true, strict: true }, [...outerMembers])),
       createWriteStream(pending, { flags: 'wx', mode: 0o600, flush: true }));

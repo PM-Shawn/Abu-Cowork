@@ -1,17 +1,51 @@
 import { RpcErrorCode } from '@abu/protocol';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter } from '../link/session';
 import { autoCopyDevice, setAutoBackup } from '../daemon/storage';
 import type { Store } from '../store/store';
+import { getSetting } from '../store/settings';
 import { backupEstimate, createBackup, listBackups, removeBackup, setBackupKey, type BackupOptions } from './create';
-import { backupBusy, diskAvailable } from './format';
+import { backupBusy, diskAvailable, sha256 } from './format';
 
 export { autoCopyDevice, setAutoBackup };
 
 export function registerBackupSettings(router: MethodRouter, store: Store): void {
-  router.register('backup.setKey', ({ recipient, identityFile }) => {
+  type Challenge = { prior: string; priorEnvelope: string; destination: string; nonce: Buffer; expires: number };
+  const challenges = new Map<string, Challenge>();
+  router.registerPrepared('backup.setKey', async params => {
+    const prior = getSetting(store, 'backupRecipient');
+    if (!prior || !('stage' in params)) return;
+    const priorEnvelope = getSetting(store, 'backupIdentityFile');
+    if (!priorEnvelope) throw new Error('Missing encrypted backup identity');
+    const { Encrypter } = await import('age-encryption');
+    const encrypt = new Encrypter();
+    encrypt.addRecipient(prior);
+    const nonce = randomBytes(32);
+    const challenge = Buffer.from(await encrypt.encrypt(nonce)).toString('base64');
+    return { prior, priorEnvelope, nonce, challenge };
+  }, (params, { device }, prepared) => {
+    const { recipient, identityFile } = params;
+    const prior = getSetting(store, 'backupRecipient');
+    const priorEnvelope = getSetting(store, 'backupIdentityFile');
+    const destination = sha256(JSON.stringify([recipient, identityFile]));
+    if (prior && 'stage' in params) {
+      if (!prepared || prepared.prior !== prior || prepared.priorEnvelope !== priorEnvelope) throw new RpcFailure(RpcErrorCode.requestConflict, 'Backup key changed');
+      challenges.set(device.deviceId, { prior, priorEnvelope, destination, nonce: prepared.nonce, expires: store.now() + 300_000 });
+      return { challenge: prepared.challenge, identityFile: priorEnvelope };
+    }
+    if (prior) {
+      const pending = challenges.get(device.deviceId);
+      challenges.delete(device.deviceId);
+      const proof = Buffer.from(('proof' in params && params.proof) || '', 'base64');
+      if (!pending || pending.prior !== prior || pending.priorEnvelope !== priorEnvelope || pending.destination !== destination ||
+        pending.expires <= store.now() || proof.length !== pending.nonce.length || !timingSafeEqual(proof, pending.nonce)) {
+        throw new RpcFailure(RpcErrorCode.invalidParams, 'Current backup password proof required');
+      }
+    }
     setBackupKey(store, recipient, identityFile);
-    return { ok: true };
+    challenges.clear();
+    return { ok: true as const };
   });
   router.register('backup.autoSet', (params, { device }) => {
     if (params.enabled && params.copyToDeviceId !== device.deviceId) throw new RpcFailure(RpcErrorCode.invalidParams, 'Select this computer for automatic backup copies');

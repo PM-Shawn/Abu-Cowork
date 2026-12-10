@@ -25,7 +25,7 @@ interface BackupDirectory {
 
 export async function saveManualBackup(connection: Pick<CloudClient, 'call'>, file: {
   download(transfer: BackupTransfer): Promise<Uint8Array>;
-  save(bytes: Uint8Array): Promise<void>;
+  save(bytes: Uint8Array, record: Pick<BackupItem, 'id' | 'sha256'>): Promise<void>;
 }): Promise<void> {
   const transfer = await connection.call('backup.create', { clientRequestId: crypto.randomUUID() });
   if (transfer.offset !== 0) throw new Error('Expected a complete backup transfer');
@@ -33,7 +33,7 @@ export async function saveManualBackup(connection: Pick<CloudClient, 'call'>, fi
   if (bytes.length !== transfer.size || bytesToHex(sha256(bytes)) !== transfer.sha256.toLowerCase()) {
     throw new Error('Backup size or SHA-256 does not match');
   }
-  await file.save(bytes);
+  await file.save(bytes, { id: transfer.id, sha256: transfer.sha256 });
 }
 
 export async function saveBackupToComputer(connection: Pick<CloudClient, 'call'>, serverId: string, title: string): Promise<void> {
@@ -42,7 +42,11 @@ export async function saveBackupToComputer(connection: Pick<CloudClient, 'call'>
   const mode = await exists(path) ? 'replace' : 'create';
   await saveManualBackup(connection, {
     download: ({ kind, transferId, offset }) => invokeCloud('bulk.download', { serverId, header: { kind, transferId, offset } }),
-    save: bytes => writeFileAtomic(path, bytes, mode),
+    async save(bytes, record) {
+      localStorage.setItem('abu-backup-id-sha256:' + record.id, record.sha256);
+      await writeFileAtomic(path, bytes, mode);
+      localStorage.setItem('abu-backup-sha256:' + path, record.sha256);
+    },
   });
 }
 
@@ -54,13 +58,15 @@ export interface OpenRestoreArchive {
   size: number;
   format: unknown;
   encryptedIdentity: Uint8Array;
+  read(): ReadableStream<Uint8Array>;
   upload(header: RestoreHeader): Promise<void>;
   close(): Promise<void>;
 }
 
 const restoreFormat = z.strictObject({
-  version: z.literal(1), createdAt: z.int().nonnegative(), serverId: z.string().min(1), originalSize: z.int().nonnegative(),
-});
+  version: z.literal(2), backupId: z.uuid(), createdAt: z.int().nonnegative(), serverId: z.string().min(1),
+  originalSize: z.int().nonnegative(), entryCount: z.int().positive(),
+}).refine(format => format.entryCount <= Math.floor(format.originalSize / 4096), 'Invalid backup entry count');
 
 export async function uploadUnlockedBackup(
   connection: Pick<CloudClient, 'call'>,
@@ -79,11 +85,16 @@ export async function uploadUnlockedBackup(
   return result;
 }
 
-async function restoreOpenedBackup(connection: Pick<CloudClient, 'call'>, file: OpenRestoreArchive, requestPassword: () => Promise<string | null>) {
-  const { originalSize } = restoreFormat.parse(file.format);
+async function restoreOpenedBackup(connection: Pick<CloudClient, 'call'>, file: OpenRestoreArchive, path: string, requestPassword: () => Promise<string | null>) {
+  const { originalSize, backupId } = restoreFormat.parse(file.format);
   if (!Number.isSafeInteger(file.size) || file.size <= 0 || file.encryptedIdentity.length === 0 || file.encryptedIdentity.length > 16_384) {
     throw new Error('Invalid backup metadata');
   }
+  const byPath = localStorage.getItem('abu-backup-sha256:' + path)?.toLowerCase();
+  const byId = localStorage.getItem('abu-backup-id-sha256:' + backupId)?.toLowerCase();
+  if (byPath !== undefined && byId !== undefined && byPath !== byId) throw new Error('Backup archive SHA-256 mismatch');
+  const digest = byPath ?? byId;
+  if (digest !== undefined) await writeVerifiedBackup(file.read(), new WritableStream(), { size: file.size, sha256: digest });
   const password = await requestPassword();
   if (password === null) return null;
   const { unlockBackupIdentity } = await import('@/core/cloud/backupKey');
@@ -100,7 +111,7 @@ export async function restoreBackupFromComputer(
   if (path === null) return null;
   const file = await inspect(path);
   try {
-    return await restoreOpenedBackup(connection, file, requestPassword);
+    return await restoreOpenedBackup(connection, file, path, requestPassword);
   } finally {
     await file.close();
   }
@@ -220,7 +231,11 @@ function computerDirectory(directory: string): BackupDirectory {
           }
           offset += chunk.length;
         },
-        close: () => writeFileAtomic(path, bytes, 'create'),
+        async close() {
+          localStorage.setItem('abu-backup-id-sha256:' + file.id, file.sha256);
+          await writeFileAtomic(path, bytes, 'create');
+          localStorage.setItem('abu-backup-sha256:' + path, file.sha256);
+        },
       }) };
     },
     async read(name) {
@@ -229,7 +244,11 @@ function computerDirectory(directory: string): BackupDirectory {
       const bytes = await readFile(path);
       return new ReadableStream({ start(controller) { controller.enqueue(bytes); controller.close(); } });
     },
-    async remove(name) { await remove(await join(directory, fileName.parse(name))); },
+    async remove(name) {
+      const path = await join(directory, fileName.parse(name));
+      await remove(path);
+      localStorage.removeItem('abu-backup-sha256:' + path);
+    },
   };
 }
 

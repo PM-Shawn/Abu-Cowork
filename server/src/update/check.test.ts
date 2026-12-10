@@ -148,14 +148,18 @@ it('installs the signed program and both images without changing the installed s
     const manifest = Buffer.from(JSON.stringify({ version: '1.3.0', imageVersion: 'v1-d3-d0', files }));
     const { publicKey, privateKey } = generateKeyPairSync('ed25519');
     const signature = sign(null, manifest, privateKey);
-    await installVerifiedRelease({
+    const installRelease = () => installVerifiedRelease({
       install, images, base: new URL('https://release.example/'), publicKey, version: '1.3.0', architecture: 'x64',
       get: async url => new Response(url.pathname.endsWith('.sig') ? signature : url.pathname.endsWith('.json') ? manifest : contents),
     });
+    await installRelease();
+    await installRelease();
     for (const directory of [join(install, 'versions/1.3.0'), join(images, 'v1-d3-d0/task-rootfs'), join(images, 'v1-d3-d0/connector-rootfs')]) {
       expect(readFileSync(join(directory, 'content'), 'utf8')).toBe('release data');
     }
     for (const name of ['abu-supervisor.mjs','abu-envctl','runsc']) expect(readFileSync(join(install, 'bin', name), 'utf8')).toBe('installed');
+    writeFileSync(join(install, 'versions/1.3.0/content'), 'changed data');
+    await expect(installRelease()).rejects.toThrow(/SHA-256/);
   } finally { dir.remove(); }
 });
 

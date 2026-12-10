@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Decrypter, Encrypter, generateX25519Identity, identityToRecipient } from 'age-encryption';
@@ -20,6 +20,17 @@ import { storageUsage } from '../daemon/storage';
 import { checkRestoreSpace, restoreBackup, undoRestore } from './restore';
 import { verifyBackup } from './verify';
 import type { Manifest } from './format';
+
+const fault = vi.hoisted(() => ({ directory: '', readsUntilFailure: 0 }));
+vi.mock('node:fs', async original => {
+  const fs = await original<typeof import('node:fs')>();
+  return { ...fs, readdirSync(...args: Parameters<typeof fs.readdirSync>) {
+    if (fault.directory && fs.realpathSync.native(args[0]) === fault.directory && --fault.readsUntilFailure === 0) {
+      throw Object.assign(new Error('Directory unavailable'), { code: 'EACCES', path: args[0] });
+    }
+    return fs.readdirSync(...args);
+  } };
+});
 
 const cleanup: (() => void)[] = [];
 afterEach(() => { while (cleanup.length) cleanup.pop()!(); });
@@ -59,6 +70,7 @@ it('writes the ordered age archive and hashes the final bytes, with only portabl
   expect(members).toEqual(['format.json', 'identity.age', 'payload.age']);
   const staging = join(s.dir, 'checked');
   const verified = await verifyBackup(result.path, identity, staging);
+  expect(verified.format.entryCount).toBe(verified.manifest.members.length + 1);
   expect(verified.format.originalSize).toBeGreaterThan(0);
   expect(verified.manifest.members.at(-1)?.path).toBe('conversations/c/messages.jsonl');
   const db = new DatabaseSync(join(staging, 'abu.db'), { readOnly: true });
@@ -135,11 +147,15 @@ it('restores the address identity and files, preserves destination pairing, then
   expect(Buffer.from(restored.secrets.get(String(retainedNotify?.notify_key_ref))).toString()).toBe('device-notification-key');
   expect(readFileSync(join(target.dir, 'workspaces/a/result'), 'utf8')).toBe('source');
   const gen = Number(getSetting(restored, 'addressGeneration'));
+  removeDevices(restored, [paired.deviceId]);
+  const added = registerDevice(restored, { ...device, publicKey: 'new-pc' });
   const undoEpoch = await undoRestore(restored, lifecycle);
   expect(undoEpoch).not.toBe(epoch);
   const undone = openStore(join(target.dir, 'abu.db'), target.clock);
   try {
     expect(getSetting(undone, 'dataEpoch')).toBe(undoEpoch);
+    expect(deviceByPublicKey(undone, 'target-pc')).toBeUndefined();
+    expect(deviceByPublicKey(undone, 'new-pc')?.deviceId).toBe(added.deviceId);
     expect(Number(getSetting(undone, 'addressGeneration'))).toBeGreaterThan(gen);
     expect(createServerIdentity(undone)).toMatchObject({ endpointId: target.identity.endpointId, addressLabel: target.identity.addressLabel });
     expect(readFileSync(join(target.dir, 'workspaces/a/result'), 'utf8')).toBe('target');
@@ -155,8 +171,25 @@ it('exposes the automatic list through the session router only to the desktop se
   encrypt.setPassphrase('password');
   encrypt.setScryptWorkFactor(10);
   const identityFile = Buffer.from(await encrypt.encrypt(identity)).toString('base64');
-  const keyResult = router.get('backup.setKey')!({ recipient: await identityToRecipient(identity), identityFile, clientRequestId: 'key' }, first);
+  const request = { recipient: await identityToRecipient(identity), identityFile, clientRequestId: 'key' };
+  const set = router.get('backup.setKey')!;
+  const keyResult = await set(request, first);
   expect(keyResult).toEqual({ ok: true });
+  await expect(async () => set(request, second)).rejects.toThrow(/proof/i);
+  const replacement = await generateX25519Identity();
+  const nextKey = { ...request, recipient: await identityToRecipient(replacement), identityFile: Buffer.from(await encrypt.encrypt(replacement)).toString('base64') };
+  const challengeRequest = { ...nextKey, stage: 'challenge' as const };
+  const prepared = await router.preparation('backup.setKey')!(challengeRequest as never, first);
+  const offer = await set(challengeRequest, { ...first, prepared });
+  if (!('challenge' in offer)) throw new Error('Missing encrypted challenge');
+  const reader = new Decrypter();
+  reader.addIdentity(identity);
+  const proof = Buffer.from(await reader.decrypt(Buffer.from(offer.challenge, 'base64'))).toString('base64');
+  await expect(async () => set({ ...nextKey, proof }, second)).rejects.toThrow(/proof/i);
+  expect(getSetting(s.store, 'backupRecipient')).toBe(request.recipient);
+  expect(await set({ ...nextKey, proof }, first)).toEqual({ ok: true });
+  expect(getSetting(s.store, 'backupRecipient')).toBe(nextKey.recipient);
+  await expect(async () => set({ ...nextKey, proof }, first)).rejects.toThrow(/proof/i);
   const enable = (device: MethodContext) => router.get('backup.autoSet')!({ enabled: true, copyToDeviceId: device.device.deviceId, clientRequestId: device.device.deviceId }, device);
   expect(enable(first)).toEqual({ ok: true });
   await createBackup(s.store, 'auto');
@@ -166,6 +199,37 @@ it('exposes the automatic list through the session router only to the desktop se
   expect(enable(second)).toEqual({ ok: true });
   expect(list(first)).toEqual({ items: [] });
   expect(list(second)).toEqual({ items: [expect.objectContaining({ createdAt: s.clock() })] });
+});
+
+it.each([1, 2])('identifies the conversation when workspace read %i fails during estimation or capture', async read => {
+  const s = server();
+  await key(s.store);
+  s.store.db.exec("INSERT INTO conversations(id,title,location,status,workspace_id,created_at,updated_at) VALUES('chat','','cloud','finished','folder',0,0)");
+  const path = join(s.dir, 'workspaces/folder/private');
+  mkdirSync(path, { recursive: true });
+  fault.directory = path;
+  fault.readsUntilFailure = read;
+  try { await expect(createBackup(s.store, 'manual')).rejects.toThrow(/chat/); }
+  finally { fault.directory = ''; }
+});
+
+it('requires a complete resolution of linked workspace files', async () => {
+  const s = server();
+  await key(s.store);
+  const path = join(s.dir, 'workspaces/folder');
+  mkdirSync(path, { recursive: true });
+  symlinkSync('document', join(path, 'latest'));
+  symlinkSync('latest', join(path, 'alias'));
+  await expect(createBackup(s.store, 'manual')).rejects.toThrow();
+});
+
+it('checks the recorded archive digest before stopping any runs', async () => {
+  const s = server(), identity = await key(s.store);
+  const archive = await createBackup(s.store, 'manual');
+  s.store.db.prepare('UPDATE backups SET file_sha256=? WHERE id=?').run('0'.repeat(64), archive.id);
+  const lifecycle = { stopRuns: vi.fn(async () => {}), restart: vi.fn() };
+  await expect(restoreBackup(s.store, archive.path, identity, lifecycle)).rejects.toThrow(/SHA-256/);
+  expect(lifecycle.stopRuns).not.toHaveBeenCalled();
 });
 
 it('keeps seven automatic archives, retries space once and leaves unrelated files and manual archives alone', async () => {
@@ -256,8 +320,15 @@ it('verifies a backup made while a second process appends messages and rewrites 
   }
 });
 
-it.each(['hash', 'schema version', 'integrity_check'])('refuses an authenticated archive with a failed %s check before changing current data', async fault => {
+it.each(['hash', 'schema version', 'integrity_check', 'link resolution'])('refuses an authenticated archive with a failed %s check before changing current data', async fault => {
   const s = server(), identity = await key(s.store);
+  if (fault === 'link resolution') {
+    const workspace = join(s.dir, 'workspaces/c');
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(workspace, 'doc'), 'complete');
+    symlinkSync('doc', join(workspace, 'latest'));
+    symlinkSync('latest', join(workspace, 'alias'));
+  }
   const original = await createBackup(s.store, 'manual');
   const outer = testDir(), inner = testDir();
   cleanup.push(outer.remove, inner.remove);
@@ -269,6 +340,13 @@ it.each(['hash', 'schema version', 'integrity_check'])('refuses an authenticated
   await tar.x({ file: tgz, cwd: inner.path });
   const mpath = join(inner.path, 'manifest.json');
   const manifest: Manifest = JSON.parse(readFileSync(mpath, 'utf8'));
+  if (fault === 'link resolution') {
+    const member = manifest.members.find(m => m.path === 'workspaces/c/latest')!;
+    member.link = 'new';
+    member.sha256 = createHash('sha256').update('new').digest('hex');
+    unlinkSync(join(inner.path, member.path));
+    symlinkSync('new', join(inner.path, member.path));
+  }
   if (fault === 'schema version') manifest.schemaVersion++;
   const dbEntry = manifest.members.find(m => m.path === 'abu.db')!;
   if (fault === 'hash') dbEntry.sha256 = 'f'.repeat(64);
@@ -302,7 +380,7 @@ it.each(['hash', 'schema version', 'integrity_check'])('refuses an authenticated
   const stopRuns = vi.fn(async () => {});
   const restart = vi.fn();
   await expect(restoreBackup(s.store, modified, identity, { stopRuns, restart }))
-    .rejects.toThrow(fault === 'hash' ? /SHA-256/ : new RegExp(fault));
+    .rejects.toThrow(fault === 'hash' ? /SHA-256/ : fault === 'link resolution' ? /ENOENT/ : new RegExp(fault));
   expect(stopRuns).not.toHaveBeenCalled();
   expect(restart).not.toHaveBeenCalled();
   expect(getSetting(s.store, 'dataEpoch')).toBe(oldEpoch);

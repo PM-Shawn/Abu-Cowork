@@ -1,5 +1,5 @@
 import {
-  closeSync, constants, existsSync, fsyncSync, lstatSync, openSync, readdirSync,
+  accessSync, closeSync, constants, existsSync, fsyncSync, lstatSync, openSync, readdirSync,
   renameSync, rmSync, statfsSync, writeSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -58,12 +58,24 @@ export function registerManagementSettings(router: MethodRouter, store: Store, c
   });
 }
 
-export function fileBytes(path: string): number {
-  const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (!stat || stat.isSymbolicLink()) return 0;
-  if (stat.isFile()) return stat.size;
-  if (!stat.isDirectory()) return 0;
-  return readdirSync(path).reduce((bytes, name) => bytes + fileBytes(join(path, name)), 0);
+export function isUnreadableEntry(error: unknown): error is NodeJS.ErrnoException {
+  return error instanceof Error && 'code' in error &&
+    ['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR', 'ESTALE', 'ELOOP'].includes(String(error.code));
+}
+
+export function fileBytes(path: string, options: { entryOverhead?: number; required?: boolean; checkReadableFiles?: boolean } = {}): number {
+  const overhead = options.entryOverhead ?? 0;
+  function walk(current: string, required: boolean): number {
+    const stat = required ? lstatSync(current) : lstatSync(current, { throwIfNoEntry: false });
+    if (!stat) return 0;
+    if (stat.isFile()) {
+      if (options.checkReadableFiles) accessSync(current, constants.R_OK);
+      return overhead + stat.size;
+    }
+    if (!stat.isDirectory()) return overhead;
+    return readdirSync(current).reduce((bytes, name) => bytes + walk(join(current, name), true), overhead);
+  }
+  return walk(path, options.required ?? false);
 }
 
 function children(data: string, scope: string): string[] {
@@ -94,7 +106,7 @@ function conversationBytes(data: string, row: Conversation) {
   const hasEnvironment = lstatSync(upper, { throwIfNoEntry: false })?.isDirectory();
   return {
     upperBytes: hasEnvironment ? fileBytes(join(upper, 'upper')) : 0,
-    workspaceBytes: row.workspace_kind === 'cloudFolder' ? 0 : fileBytes(join(data, 'workspaces', workspaceId)),
+    workspaceBytes: row.workspace_kind === 'cloudFolder' ? 0 : fileBytes(join(data, 'workspaces', workspaceId), { checkReadableFiles: true }),
     ledgerBytes: fileBytes(join(data, 'conversations', id)),
   };
 }
@@ -102,11 +114,24 @@ function conversationBytes(data: string, row: Conversation) {
 export function storageUsage(store: Store) {
   const { dataDir, db } = store;
   const rows = db.prepare('SELECT id, workspace_kind, workspace_id FROM conversations WHERE deleted_at IS NULL ORDER BY id').all() as Conversation[];
-  const conversations = rows.map(row => {
-    const size = conversationBytes(dataDir, row);
-    return { conversationId: row.id, bytes: size.ledgerBytes + size.upperBytes + size.workspaceBytes };
+  function measured(scope: string, id: string, read: () => number): number | undefined {
+    try { return read(); } catch (error) {
+      if (!isUnreadableEntry(error)) throw error;
+      const last = db.prepare('SELECT bytes FROM storage_usage WHERE scope=? AND scope_id=?').get(scope, id);
+      return last && Number(last.bytes);
+    }
+  }
+  const conversations = rows.flatMap(row => {
+    const bytes = measured('conversation', row.id, () => {
+      const size = conversationBytes(dataDir, row);
+      return size.ledgerBytes + size.upperBytes + size.workspaceBytes;
+    });
+    return bytes === undefined ? [] : [{ conversationId: row.id, bytes }];
   });
-  const folders = children(dataDir, 'cloud-folders').map(id => ({ id, bytes: fileBytes(join(dataDir, 'cloud-folders', id)) }));
+  const folders = children(dataDir, 'cloud-folders').flatMap(id => {
+    const bytes = measured('cloudFolder', id, () => fileBytes(join(dataDir, 'cloud-folders', id), { required: true, checkReadableFiles: true }));
+    return bytes === undefined ? [] : [{ id, bytes }];
+  });
   const backups = children(dataDir, 'backups').map(id => ({ id, bytes: fileBytes(join(dataDir, 'backups', id)) }));
   store.transaction(() => {
     db.exec('DELETE FROM storage_usage');
@@ -197,7 +222,7 @@ export function notifyLowSpace(store: Store, events: EventLog, freeBytes: number
 }
 
 type Sample = { runId: string; upperBytes: number; workspaceBytes: number };
-type DiskFailure = { runId: string; reason: 'writableLimit' | 'lowSpace' };
+type DiskFailure = { runId: string; reason: 'writableLimit' | 'lowSpace' | '任务文件夹里有无法读取的内容' };
 
 export function diskPressureFailures(current: Sample[], previous: ReadonlyMap<string, number>, freeBytes: number): DiskFailure[] {
   const failures: DiskFailure[] = [];
@@ -268,7 +293,15 @@ export function startStorageMonitor(store: Store, events: EventLog, options: {
     for (const row of rows) {
       const root = row.workspace_kind === 'cloudFolder' ? 'cloud-folders' : 'workspaces';
       const path = join(store.dataDir, root, environmentId(row.workspace_id ?? row.id));
-      samples.push({ runId: row.runId, workspaceBytes: fileBytes(path), upperBytes: await options.upperBytes(row.id) });
+      try {
+        const workspaceBytes = fileBytes(path, { required: true, checkReadableFiles: true });
+        samples.push({ runId: row.runId, workspaceBytes, upperBytes: await options.upperBytes(row.id) });
+      } catch (error) {
+        if (!isUnreadableEntry(error)) throw error;
+        if (store.db.prepare("SELECT 1 FROM runs WHERE id=? AND state='running'").get(row.runId)) {
+          await options.failRun(row.runId, '任务文件夹里有无法读取的内容');
+        }
+      }
     }
     for (const failure of diskPressureFailures(samples, previous, freeBytes)) {
       if (store.db.prepare("SELECT 1 FROM runs WHERE id=? AND state='running'").get(failure.runId)) {
@@ -284,8 +317,9 @@ export function startStorageMonitor(store: Store, events: EventLog, options: {
     }
   };
   const poll = () => pending ??= tick().finally(() => { pending = undefined; });
-  const timer = setInterval(() => void poll(), 30_000);
+  const scheduled = () => { void poll().catch(error => console.error('Storage monitor check failed', error)); };
+  const timer = setInterval(scheduled, 30_000);
   timer.unref();
-  void poll();
+  scheduled();
   return async () => { clearInterval(timer); await pending; };
 }

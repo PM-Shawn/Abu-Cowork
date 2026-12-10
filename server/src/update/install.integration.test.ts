@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { build } from 'esbuild';
 import { expect, it } from 'vitest';
 import { setSetting } from '../store/settings';
+import { registerDevice, removeDevices } from '../store/devices';
 import { testStore } from '../testing/fixtures';
 import { activateUpdate, markPendingUpdate, pruneOldVersions, updateSnapshot, waitingForTasks } from './install';
 
@@ -57,7 +58,11 @@ it.each(['early exit', '120 seconds without a health report', 'power loss before
     symlinkSync('versions/1.0.0', join(install, 'current'));
     setSetting(store, 'dataEpoch', 'before');
     const secret = store.secrets.put('test', Buffer.from('before'));
+    const device = { publicKey: 'old', name: 'PC', type: 'desktop' as const, appVersion: '1', protocolVersion: 1 };
+    const old = registerDevice(store, device);
     updateSnapshot(store, '1.0.0', '1.0.1');
+    removeDevices(store, [old.deviceId]);
+    const added = registerDevice(store, { ...device, publicKey: 'new' });
     markPendingUpdate(store.dataDir, '1.0.0', '1.0.1');
     expect(existsSync(join(store.dataDir, 'update/pending'))).toBe(true);
     if (fault !== 'power loss before version activation') activateUpdate(install, '1.0.0', '1.0.1');
@@ -96,6 +101,8 @@ it.each(['early exit', '120 seconds without a health report', 'power loss before
       expect(['before','during']).not.toContain(epoch);
       expect(db.prepare("SELECT 1 FROM settings WHERE key='concurrency'").get()).toBeUndefined();
       expect(db.prepare('SELECT 1 FROM secrets WHERE id=?').get(secret)).toBeDefined();
+      expect(db.prepare('SELECT removed_at FROM devices WHERE id=?').get(old.deviceId)?.removed_at).toBe(store.now());
+      expect(db.prepare('SELECT removed_at FROM devices WHERE id=?').get(added.deviceId)?.removed_at).toBeNull();
       expect(db.prepare("SELECT payload FROM events WHERE type='update.status'").get()?.payload).toContain('rolledBack');
     } finally { db.close(); }
     for (const name of ['abu-envctl','runsc']) expect(readFileSync(join(install, 'bin', name), 'utf8')).toBe(name);

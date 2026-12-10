@@ -6,6 +6,9 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { restoreBackupFromComputer } from './backupCopy';
 
 describe('backup passwords', () => {
+  it('requires at least twelve characters when setting a password', async () => {
+    await expect(createBackupKey('1234567890😀')).rejects.toThrow(/12/);
+  });
   it('keeps each generation readable with its own password', async () => {
     const first = await createBackupKey('original password');
     const second = await createBackupKey('replacement password');
@@ -24,7 +27,9 @@ describe('backup passwords', () => {
   it('rejects the wrong password before sending any restore request or file data', async () => {
     const key = await createBackupKey('original backup password');
     const file = {
-      size: 4096, format: { version: 1, createdAt: 12, serverId: 'source', originalSize: 250 },
+      size: 4096, read: vi.fn(), format: {
+        version: 2, backupId: '00000000-0000-4000-8000-000000000001', createdAt: 12, serverId: 'source', originalSize: 4500, entryCount: 1,
+      },
       encryptedIdentity: base64ToUint8Array(key.identityFile), upload: vi.fn(), close: vi.fn(),
     };
     vi.mocked(open).mockResolvedValueOnce('/selected.abubackup');

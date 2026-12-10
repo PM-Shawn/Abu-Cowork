@@ -1,12 +1,12 @@
 import { existsSync, mkdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { createEventLog } from '../link/events';
 import { MethodRouter } from '../link/session';
 import { LocalEnvDriver } from './testing/localEnvDriver';
 import { RunService } from './runs';
 import { testStore } from '../testing/fixtures';
-import { checkDiskSpace, deleteConversationFiles, diskPressureFailures, notifyLowSpace, recordStorageChange, registerManagementSettings, registerStorageMethods, reserveSpace, storageUsage } from './storage';
+import { checkDiskSpace, deleteConversationFiles, diskPressureFailures, notifyLowSpace, recordStorageChange, registerManagementSettings, registerStorageMethods, reserveSpace, startStorageMonitor, storageUsage } from './storage';
 
 const gib = 2 ** 30;
 const fixtures: ReturnType<typeof testStore>[] = [];
@@ -16,6 +16,43 @@ function setup() {
   return fixture;
 }
 afterEach(() => { for (const fixture of fixtures.splice(0)) fixture.dispose(); });
+
+const scanFault = vi.hoisted(() => ({ directory: '' }));
+vi.mock('node:fs', async original => {
+  const fs = await original<typeof import('node:fs')>();
+  return { ...fs, readdirSync(...args: Parameters<typeof fs.readdirSync>) {
+    const entries = fs.readdirSync(...args);
+    if (args[0] === scanFault.directory) {
+      scanFault.directory = '';
+      fs.unlinkSync(join(String(args[0]), 'removed'));
+    }
+    return entries;
+  } };
+});
+
+it('continues measuring other runs when a listed workspace entry disappears', async () => {
+  const { store } = setup();
+  for (const id of ['one', 'two']) {
+    store.db.prepare("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES(?,'','cloud','running',0,0)").run(id);
+    store.db.prepare("INSERT INTO runs(id,conversation_id,source,state) VALUES(?,?,'user','running')").run(id, id);
+    mkdirSync(join(store.dataDir, 'workspaces', id), { recursive: true });
+  }
+  const workspace = join(store.dataDir, 'workspaces/one');
+  writeFileSync(join(workspace, 'removed'), 'content');
+  scanFault.directory = workspace;
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  try {
+    const failRun = vi.fn(async () => {});
+    const upperBytes = vi.fn(async () => 0);
+    const stop = startStorageMonitor(store, createEventLog(store), { failRun, upperBytes, cleanDeleted: async () => {} });
+    await stop();
+    expect(failRun.mock.calls).toEqual([['one', '任务文件夹里有无法读取的内容']]);
+    expect(upperBytes).toHaveBeenCalledWith('two');
+  } finally {
+    scanFault.directory = '';
+    vi.useRealTimers();
+  }
+});
 
 it('counts conversations, shared cloud folders and backups separately and keeps symlinks inside the accounting boundary', () => {
   const { store } = setup();

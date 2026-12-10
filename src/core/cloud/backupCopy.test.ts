@@ -98,7 +98,7 @@ describe('desktop backup copies', () => {
     const client = { call } as unknown as Pick<CloudClient, 'call'>;
     await saveManualBackup(client, file);
     expect(call).toHaveBeenCalledWith('backup.create', { clientRequestId: expect.any(String) });
-    expect(file.save).toHaveBeenCalledWith(bytes);
+    expect(file.save).toHaveBeenCalledWith(bytes, { id: transfer.id, sha256 });
     file.save.mockClear();
     file.download.mockResolvedValue(new Uint8Array([1, 2, 3]));
     await expect(saveManualBackup(client, file)).rejects.toThrow('SHA-256');
@@ -106,11 +106,23 @@ describe('desktop backup copies', () => {
   });
 });
 
-const restoreFormat = { version: 1, createdAt: 12, serverId: 'source', originalSize: 250 };
+const restoreFormat = { version: 2, backupId: '00000000-0000-4000-8000-000000000001', createdAt: 12, serverId: 'source', originalSize: 4500, entryCount: 1 };
 const restored = { stage: 'commit', restored: true, verified: true, dataEpoch: 'next' };
 const offer = { stage: 'prepare', kind: 'restore', transferId: 'upload-1', offset: 0 };
 
 describe('restoring a selected backup', () => {
+  it('checks the saved digest for this path before prompting for the password', async () => {
+    const path = '/selected.abubackup';
+    localStorage.setItem('abu-backup-sha256:' + path, '0'.repeat(64));
+    try {
+      vi.mocked(open).mockResolvedValueOnce(path);
+      const file = { size: bytes.length, format: restoreFormat, read: input, encryptedIdentity: bytes, upload: vi.fn(), close: vi.fn() };
+      const password = vi.fn(async () => null);
+      await expect(restoreBackupFromComputer({ call: vi.fn() }, async () => file, password)).rejects.toThrow(/SHA-256/);
+      expect(password).not.toHaveBeenCalled();
+      expect(file.upload).not.toHaveBeenCalled();
+    } finally { localStorage.removeItem('abu-backup-sha256:' + path); }
+  });
   it('returns when file selection is cancelled without opening an archive or contacting the server', async () => {
     vi.mocked(open).mockResolvedValueOnce(null);
     const inspect = vi.fn(), password = vi.fn(), call = vi.fn();
@@ -122,7 +134,7 @@ describe('restoring a selected backup', () => {
 
   it('rejects a newer file format on the computer before requesting a password or starting an upload', async () => {
     vi.mocked(open).mockResolvedValueOnce('/selected.abubackup');
-    const file = { size: 512, format: { ...restoreFormat, version: 2 }, encryptedIdentity: bytes, upload: vi.fn(), close: vi.fn() };
+    const file = { size: 512, read: input, format: { ...restoreFormat, version: 3 }, encryptedIdentity: bytes, upload: vi.fn(), close: vi.fn() };
     const call = vi.fn(), password = vi.fn();
     await expect(restoreBackupFromComputer({ call }, async () => file, password)).rejects.toThrow();
     expect(password).not.toHaveBeenCalled();
@@ -133,7 +145,7 @@ describe('restoring a selected backup', () => {
 
   it('closes the selected file when the password dialog is cancelled', async () => {
     vi.mocked(open).mockResolvedValueOnce('/selected.abubackup');
-    const file = { size: 512, format: restoreFormat, encryptedIdentity: bytes, upload: vi.fn(), close: vi.fn() };
+    const file = { size: 512, read: input, format: restoreFormat, encryptedIdentity: bytes, upload: vi.fn(), close: vi.fn() };
     const call = vi.fn();
     await expect(restoreBackupFromComputer({ call }, async () => file, async () => null)).resolves.toBeNull();
     expect(call).not.toHaveBeenCalled();

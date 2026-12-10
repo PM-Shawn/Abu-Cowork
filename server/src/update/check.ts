@@ -1,6 +1,6 @@
 import { createHash, randomUUID, verify, type KeyObject } from 'node:crypto';
-import { chmod, lstat, mkdir, mkdtemp, open, rename, rm, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, readlink, rename, rm, writeFile } from 'node:fs/promises';
+import { createReadStream, existsSync } from 'node:fs';
 import { totalmem } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -140,6 +140,25 @@ export async function reportUpdateHealth(input: {
   }
 }
 
+async function releaseDigest(directory: string): Promise<string> {
+  const hash = createHash('sha256');
+  async function visit(relative: string): Promise<void> {
+    const path = join(directory, relative);
+    const stat = await lstat(path);
+    hash.update(JSON.stringify([relative, stat.mode, stat.uid, stat.gid]) + '\n');
+    if (stat.isDirectory()) {
+      for (const name of (await readdir(path)).sort()) await visit(join(relative, name));
+    } else if (stat.isSymbolicLink()) hash.update(JSON.stringify(await readlink(path)) + '\n');
+    else if (stat.isFile()) {
+      const contents = createHash('sha256');
+      for await (const chunk of createReadStream(path)) contents.update(chunk);
+      hash.update(contents.digest());
+    } else throw new Error('Unexpected release file type: ' + relative);
+  }
+  await visit('');
+  return hash.digest('hex');
+}
+
 /** The root helper supplies the trusted directories and pinned public key. */
 export async function installVerifiedRelease(input: {
   install: string; images: string; base: URL; publicKey: KeyObject; version: string;
@@ -163,13 +182,14 @@ export async function installVerifiedRelease(input: {
       const program = join(stage, 'program');
       await writeFile(join(program, 'image.env'), 'ABU_IMAGE_VERSION=' + manifest.imageVersion + '\n', { mode: 0o644, flush: true });
       await chmod(imageStage, 0o755);
+      const missing: [string, string][] = [];
       for (const [src, dest] of [[imageStage, join(input.images, manifest.imageVersion)], [program, join(versions, manifest.version)]]) {
         if (existsSync(dest)) {
           if (!(await lstat(dest)).isDirectory()) throw new Error('Invalid installed release directory');
-        } else {
-          await rename(src, dest);
-        }
+          if (await releaseDigest(dest) !== await releaseDigest(src)) throw new Error('Installed release SHA-256 mismatch: ' + dest);
+        } else missing.push([src, dest]);
       }
+      for (const [src, dest] of missing) await rename(src, dest);
     } finally { await rm(imageStage, { recursive: true, force: true }); }
   } finally { await rm(stage, { recursive: true, force: true }); }
 }

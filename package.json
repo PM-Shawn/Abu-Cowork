@@ -5,7 +5,7 @@
   "version": "0.62.0",
   "description": "Abu - AI Desktop Office Assistant",
   "type": "module",
-  "workspaces": ["protocol"],
+  "workspaces": ["protocol", "server"],
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",

@@ -1,3 +1,23 @@
+/**
+ * JSON-RPC error codes. The first five are JSON-RPC 2.0's own; the rest sit in the range
+ * JSON-RPC leaves to the server (-32000 to -32099).
+ */
+export const RpcErrorCode = {
+  parseError: -32700,
+  invalidRequest: -32600,
+  methodNotFound: -32601,
+  invalidParams: -32602,
+  internalError: -32603,
+  /** A request other than `session.hello` arrived before the handshake. */
+  helloRequired: -32001,
+  /** `events.subscribe` asked for events older than the 7 days the server keeps; re-read the lists. */
+  eventsExpired: -32002,
+  /** A `clientRequestId` was reused with different content. */
+  requestConflict: -32003,
+  notFound: -32004,
+} as const;
+export type RpcErrorCode = typeof RpcErrorCode[keyof typeof RpcErrorCode];
+
 export class ProtocolError extends Error {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);

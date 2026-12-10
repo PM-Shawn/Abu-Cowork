@@ -52712,7 +52712,30 @@ var zhCN = {
     runFailedEventQueueFull: "等待上一次运行结束的事件太多，这次事件没有运行。",
     runFailedWatchPermissionDenied: "服务器没有读取这个文件夹的权限，已停止监听。请在服务器上检查文件夹权限，再暂停并重新开启这个触发器。",
     runFailedWatchLimitReached: "服务器能同时监听的文件夹已经用完，已停止监听。请减少监听的文件夹，再暂停并重新开启这个触发器。",
-    runFailedWatchTooLarge: "监听的文件夹里文件和子文件夹太多，已停止监听。请改为监听其中更小的文件夹。"
+    runFailedWatchTooLarge: "监听的文件夹里文件和子文件夹太多，已停止监听。请改为监听其中更小的文件夹。",
+    management: {
+      storage: "占用空间",
+      folders: "云端文件夹",
+      backups: "备份",
+      available: "剩余空间",
+      low: "服务器剩余空间不足",
+      concurrency: "同时运行的任务数",
+      autoUpdate: "自动更新云端",
+      startUpdate: "更新云端",
+      now: "现在更新",
+      status: {
+        available: "云端有新版本",
+        waitingForTasks: "等任务做完后更新",
+        rolledBack: "新版本启动失败，已恢复上一个版本"
+      },
+      password: "备份密码",
+      passwordHelp: "恢复时需要这个密码，阿布无法帮你找回。修改以前的备份仍然使用原来的密码。",
+      createBackup: "立即备份",
+      autoBackup: "自动备份",
+      localBackup: "这台电脑上的备份：{date}",
+      restore: "从备份恢复",
+      undoRestore: "撤销恢复"
+    }
   },
   cloudRun: {
     commandInterrupted: "服务器重启，这条命令被中断。",
@@ -57383,7 +57406,30 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     runFailedEventQueueFull: "Too many events were waiting for the previous run to finish, so this one did not run.",
     runFailedWatchPermissionDenied: "The server may not read this folder, so watching stopped. Check the folder's permissions on the server, then pause and resume the trigger.",
     runFailedWatchLimitReached: "The server can watch no more folders, so watching stopped. Watch fewer folders, then pause and resume the trigger.",
-    runFailedWatchTooLarge: "The watched folder holds too many files and folders, so watching stopped. Watch a smaller folder inside it."
+    runFailedWatchTooLarge: "The watched folder holds too many files and folders, so watching stopped. Watch a smaller folder inside it.",
+    management: {
+      storage: "Storage usage",
+      folders: "Cloud folders",
+      backups: "Backups",
+      available: "Free space",
+      low: "The server is running low on space",
+      concurrency: "Tasks that can run at once",
+      autoUpdate: "Automatically update the cloud server",
+      startUpdate: "Update cloud server",
+      now: "Update now",
+      status: {
+        available: "A cloud update is available",
+        waitingForTasks: "Update when tasks finish",
+        rolledBack: "The new version could not start. The previous version has been restored."
+      },
+      password: "Backup password",
+      passwordHelp: "You need this password to restore a backup. Abu cannot recover it. Existing backups still use their original password.",
+      createBackup: "Back up now",
+      autoBackup: "Automatic backups",
+      localBackup: "Backup on this computer: {date}",
+      restore: "Restore from backup",
+      undoRestore: "Undo restore"
+    }
   },
   cloudRun: {
     commandInterrupted: "The server restarted and this command was interrupted.",

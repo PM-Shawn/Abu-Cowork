@@ -3877,6 +3877,27 @@ const zhCN: TranslationDict = {
     runFailedWatchPermissionDenied: '服务器没有读取这个文件夹的权限，已停止监听。请在服务器上检查文件夹权限，再暂停并重新开启这个触发器。',
     runFailedWatchLimitReached: '服务器能同时监听的文件夹已经用完，已停止监听。请减少监听的文件夹，再暂停并重新开启这个触发器。',
     runFailedWatchTooLarge: '监听的文件夹里文件和子文件夹太多，已停止监听。请改为监听其中更小的文件夹。',
+    management: {
+      storage: '占用空间',
+      folders: '云端文件夹',
+      backups: '备份',
+      available: '剩余空间',
+      low: '服务器剩余空间不足',
+      concurrency: '同时运行的任务数',
+      autoUpdate: '自动更新云端',
+      startUpdate: '更新云端',
+      now: '现在更新',
+      status: {
+        available: '云端有新版本', waitingForTasks: '等任务做完后更新', rolledBack: '新版本启动失败，已恢复上一个版本',
+      },
+      password: '备份密码',
+      passwordHelp: '恢复时需要这个密码，阿布无法帮你找回。修改以前的备份仍然使用原来的密码。',
+      createBackup: '立即备份',
+      autoBackup: '自动备份',
+      localBackup: '这台电脑上的备份：{date}',
+      restore: '从备份恢复',
+      undoRestore: '撤销恢复',
+    },
   },
 
   cloudRun: {

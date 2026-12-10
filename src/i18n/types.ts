@@ -4714,6 +4714,25 @@ export interface TranslationDict {
     runFailedWatchPermissionDenied: string;
     runFailedWatchLimitReached: string;
     runFailedWatchTooLarge: string;
+    management: {
+      storage: string;
+      folders: string;
+      backups: string;
+      available: string;
+      low: string;
+      concurrency: string;
+      autoUpdate: string;
+      startUpdate: string;
+      now: string;
+      status: Record<'available' | 'waitingForTasks' | 'rolledBack', string>;
+      password: string;
+      passwordHelp: string;
+      createBackup: string;
+      autoBackup: string;
+      localBackup: string;
+      restore: string;
+      undoRestore: string;
+    };
   };
 
   // Written by the server: tool results it records for a run and the texts

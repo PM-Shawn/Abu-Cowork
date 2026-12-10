@@ -1,6 +1,0 @@
-cargo:rerun-if-changed=build.rs
-cargo:rustc-check-cfg=cfg(if_docsrs_then_no_serde_core)
-cargo:rustc-check-cfg=cfg(no_core_error)
-cargo:rustc-check-cfg=cfg(no_core_net)
-cargo:rustc-check-cfg=cfg(no_core_num_saturating)
-cargo:rustc-check-cfg=cfg(no_diagnostic_namespace)

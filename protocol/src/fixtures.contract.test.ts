@@ -83,6 +83,15 @@ describe('protocol compatibility', () => {
 });
 
 describe('RPC validation', () => {
+  it('round trips the backup key challenge and its proof', () => {
+    const method = methods['backup.setKey'];
+    const params = { clientRequestId: '00000000-0000-4000-8000-000000000222', recipient: 'age1example', identityFile: 'YWdl' };
+    expect(method.params.parse({ ...params, stage: 'challenge' })).toEqual({ ...params, stage: 'challenge' });
+    const offer = { challenge: 'YWdl', identityFile: 'YWdl' };
+    expect(method.result.parse(offer)).toEqual(offer);
+    const proof = Buffer.alloc(32, 1).toString('base64');
+    expect(method.params.parse({ ...params, proof })).toEqual({ ...params, proof });
+  });
   it('accepts migration device tools without accepting connector credentials in those entries', () => {
     const entry = {
       connectorId: 'local', name: 'Local files', reason: 'userExcluded',

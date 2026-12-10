@@ -3863,6 +3863,7 @@ const enUS: TranslationDict = {
     removeOthersConfirmTitle: 'Remove all other devices?',
     removeOthersConfirmMessage: 'Only this computer stays. The others are disconnected at once and have to pair again to connect.',
     devicesUnavailable: 'Connect to the server to see its devices.',
+    runFailedSettingsNotSynced: 'Connect this server from your computer and bring your settings to the cloud first.',
   },
 
   cloudRun: {

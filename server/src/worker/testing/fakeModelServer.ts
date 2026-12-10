@@ -21,6 +21,8 @@ export interface FakeModel {
   /** An address outside the model API for web requests; each GET to it is recorded in `pages`. */
   pageUrl: string;
   calls: ModelCall[];
+  /** The `authorization` header of each model request, in the order of `calls`. */
+  authorizations: Array<string | undefined>;
   pages: string[];
   close(): Promise<void>;
 }
@@ -35,6 +37,7 @@ export async function startFakeModel(
   page: (url: string) => string | null | Promise<string | null> = () => 'PAGE_BODY_MARKER',
 ): Promise<FakeModel> {
   const calls: ModelCall[] = [];
+  const authorizations: Array<string | undefined> = [];
   const pages: string[] = [];
   const server = createServer(async (request, response) => {
     if (request.method === 'GET' && request.url?.startsWith('/page')) {
@@ -57,6 +60,7 @@ export async function startFakeModel(
     for await (const chunk of request) body += String(chunk);
     const call = JSON.parse(body) as ModelCall;
     calls.push(call);
+    authorizations.push(request.headers.authorization);
     const result = await answer(call, calls.length - 1);
     if (typeof result === 'object' && 'status' in result) {
       response.writeHead(result.status, { 'content-type': 'application/json' });
@@ -81,6 +85,7 @@ export async function startFakeModel(
     baseUrl: `http://127.0.0.1:${port}/v1`,
     pageUrl: `http://127.0.0.1:${port}/page`,
     calls,
+    authorizations,
     pages,
     close: async () => {
       server.closeAllConnections();

@@ -12,6 +12,7 @@ import { createLibrarySync, newLibraryState, type LibraryFile } from './libraryS
 import type { CloudConnection } from './connection';
 import type { HelloResult, PairedServer } from './client';
 import { rebuildMemoryIndexAt } from '@/core/memdir/write';
+import { getResolvedLocale } from '@/i18n';
 
 type MigrationParams = z.output<typeof methods['migration.apply']['params']>;
 type MigrationResult = z.output<typeof methods['migration.apply']['result']>;
@@ -22,6 +23,10 @@ type DeviceConnector = NonNullable<Options['deviceTools']>[number];
 type Provider = Exclude<NonNullable<Options['providers']>[number], { deleted: true }>;
 type SettingChange = z.output<typeof methods['settings.pull']['result']>['changes'][number];
 type Category = SettingChange['category'];
+type EditCategory = Category | 'preferences';
+type Preferences = NonNullable<Options['preferences']>['values'];
+/** The one item a desktop's preferences are acknowledged as in `migration.apply`. */
+const PREFERENCES_ID = 'values';
 
 export interface MigrationSources {
   files: LibraryFile[];
@@ -41,6 +46,30 @@ export interface MigrationLedger {
   sitePermissions?: Record<string, string>;
   localOnly?: string[];
   tools?: string;
+  preferences?: string;
+}
+
+/**
+ * The settings that shape how a task runs, as this desktop runs with them: the language
+ * resolved, values left unset absent. Interface state, the window, appearance, shortcuts,
+ * this computer's paths and the tools a server task cannot use (sandbox, browser, computer
+ * control) stay on the desktop.
+ */
+export function readTaskPreferences(settings: SettingsState): Preferences {
+  return JSON.parse(JSON.stringify({
+    activeModel: settings.activeModel,
+    maxOutputTokens: settings.maxOutputTokens,
+    contextWindowSize: settings.contextWindowSize,
+    agentMaxTurns: settings.agentMaxTurns,
+    language: getResolvedLocale(settings.language),
+    disabledSkills: settings.disabledSkills,
+    disabledAgents: settings.disabledAgents,
+    labs: settings.labs,
+    permissionMode: settings.permissionMode,
+    soul: { proactivity: settings.soul.proactivity },
+    soulInitialized: settings.soulInitialized,
+    safety: settings.safety,
+  })) as Preferences;
 }
 
 export function fileCategory(path: string): 'memory' | 'skills' | 'agents' {
@@ -201,6 +230,7 @@ export async function confirmMigration(connection: CloudConnection, sources: Mig
     const ids = category === 'sitePermissions' ? selection.sitePermissions : sources[category].map(entry => entry.id);
     for (const id of ids) progress.items.push({ category, id, status: selection[category].includes(id) ? 'pending' : 'excluded' });
   }
+  progress.items.push({ category: 'preferences', id: PREFERENCES_ID, status: 'pending' });
   for (const file of sources.files) {
     const previous = saved?.epoch === hello.dataEpoch && saved.items.find(item => item.id === file.path
       && item.category === fileCategory(file.path) && item.sha256 === file.sha256);
@@ -208,22 +238,30 @@ export async function confirmMigration(connection: CloudConnection, sources: Mig
       status: previous && ['applied', 'unchanged'].includes(previous.status) ? previous.status : 'pending' });
   }
   await save();
-  const { ledger, result: settings } = await syncMigrationSettings(sources, cloudExclusions, {}, clock.tick, {
+  const preferences = readTaskPreferences(useSettingsStore.getState());
+  const { ledger, result: settings } = await syncMigrationSettings({ ...sources, preferences }, cloudExclusions, {}, clock.tick, {
     ...port,
     async send(options) {
       // Persist the original edit times before sending credentials. A lost receipt cannot make
       // an unchanged retry newer than another computer's intervening edit.
+      const keptEditTime = async (category: EditCategory, id: string, hlc: Hlc, content: unknown): Promise<Hlc> => {
+        const item = progress.items.find(row => row.category === category && row.id === id);
+        if (!item) throw new Error('Missing migration item');
+        item.sha256 = await fingerprint(content);
+        const previous = saved?.items.find(row => row.category === category && row.id === id);
+        item.hlc = previous?.hlc && previous.sha256 === item.sha256 && previous.status !== 'excluded'
+          ? previous.hlc : hlc;
+        return item.hlc;
+      };
       for (const category of ['providers', 'connectors', 'sitePermissions'] as const) {
         for (const entry of options[category] ?? []) {
-          const item = progress.items.find(row => row.category === category && row.id === entry.id);
-          if (!item) throw new Error('Missing migration item');
           const { hlc, ...content } = entry;
-          item.sha256 = await fingerprint(content);
-          const previous = saved?.items.find(row => row.category === category && row.id === entry.id);
-          item.hlc = previous?.hlc && previous.sha256 === item.sha256 && previous.status !== 'excluded'
-            ? previous.hlc : hlc;
-          entry.hlc = item.hlc;
+          entry.hlc = await keptEditTime(category, entry.id, hlc, content);
         }
+      }
+      if (options.preferences) {
+        const { hlc, values } = options.preferences;
+        options.preferences.hlc = await keptEditTime('preferences', PREFERENCES_ID, hlc, values);
       }
       await save();
       return port.send(options);
@@ -338,7 +376,8 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
         prior[category] = Object.fromEntries(Object.entries(stored.ledger[category] ?? {}).filter(([id]) => present.has(id)));
       }
     }
-    const sources = await readMigrationSettings(useSettingsStore.getState(), editedCredentials);
+    const settings = useSettingsStore.getState();
+    const sources = { ...await readMigrationSettings(settings, editedCredentials), preferences: readTaskPreferences(settings) };
     if (settingsChanged || connection.connectionClock()?.hello !== hello) return;
     const port = migrationPort(connection);
     const { ledger, result } = await syncMigrationSettings(sources, stored.cloudExclusions, prior, clock.tick, {
@@ -351,6 +390,9 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
             // A retry or reconnect must keep the clock from the local edit.
             (stored.pendingSettings ??= {})[key] ??= entry.hlc;
           }
+        }
+        if (options.preferences) {
+          (stored.pendingSettings ??= {})[JSON.stringify(['preferences', PREFERENCES_ID])] ??= options.preferences.hlc;
         }
         if (stored.settingsClock) clock.observe(stored.settingsClock);
         stored.settingsClock = clock.latest();
@@ -434,7 +476,7 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
       if (connection.connectionClock()) reportError(new Error('Cloud library synchronization failed'));
     }).finally(() => { running = undefined; if (queued) schedule(); });
   };
-  const recordEdits = (category: Category, ids: string[]) => {
+  const recordEdits = (category: EditCategory, ids: string[]) => {
     const { server } = connection.getSnapshot();
     const stored = server && localState(server);
     if (!stored || !server) return;
@@ -443,7 +485,8 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
     let changed = false;
     for (const id of ids) {
       const key = JSON.stringify([category, id]);
-      if (key === removing || (category !== 'sitePermissions' && stored.cloudExclusions[category].includes(id))) continue;
+      const excludable = category === 'providers' || category === 'connectors';
+      if (key === removing || (excludable && stored.cloudExclusions[category].includes(id))) continue;
       (stored.pendingSettings ??= {})[key] = clock.tick();
       changed = true;
     }
@@ -476,6 +519,9 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
     if (next.browserSitePermissions !== previous.browserSitePermissions) {
       recordEdits('sitePermissions', changedIds(new Map(Object.entries(previous.browserSitePermissions)), new Map(Object.entries(next.browserSitePermissions))));
     }
+    if (JSON.stringify(readTaskPreferences(next)) !== JSON.stringify(readTaskPreferences(previous))) {
+      recordEdits('preferences', [PREFERENCES_ID]);
+    }
     if (settingsChanged) schedule();
   });
   const stopConnectors = useMCPStore.subscribe((next, previous) => {
@@ -501,11 +547,11 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
 }
 
 export async function syncMigrationSettings(
-  sources: Omit<MigrationSources, 'files'>, exclusions: CloudExclusions, prior: MigrationLedger, tick: () => Hlc,
+  sources: Omit<MigrationSources, 'files'> & { preferences: Preferences }, exclusions: CloudExclusions, prior: MigrationLedger, tick: () => Hlc,
   deps: {
     send(params: Options): Promise<MigrationResult>;
     probe(connector: Connector): Promise<ProbeResult>;
-    editClock?(category: Category, id: string): Hlc | undefined;
+    editClock?(category: EditCategory, id: string): Hlc | undefined;
   },
   selection?: Options['selection'],
 ): Promise<{ ledger: MigrationLedger; result: MigrationResult; deviceTools: DeviceConnector[] }> {
@@ -565,10 +611,18 @@ export async function syncMigrationSettings(
   for (const id of Object.keys(prior.sitePermissions ?? {})) {
     if (!sitePermissions.has(id)) options.sitePermissions.push({ id, hlc: deps.editClock?.('sitePermissions', id) ?? tick(), deleted: true });
   }
+  // Preferences are always carried, as one item: the whole set goes whenever any of it changed.
+  const preferences = await fingerprint(sources.preferences);
+  const preferencesEdit = deps.editClock?.('preferences', PREFERENCES_ID);
+  const preferencesEntry = preferencesEdit || preferences !== prior.preferences
+    ? { hlc: preferencesEdit ?? tick(), values: sources.preferences } : undefined;
   let tools = await fingerprint(options.deviceTools);
-  const changed = tools !== prior.tools || Object.values(options).some(entries => entries !== options.deviceTools && entries.length > 0);
+  const changed = tools !== prior.tools || !!preferencesEntry
+    || Object.values(options).some(entries => entries !== options.deviceTools && entries.length > 0);
   const chosen = selection && { ...selection, connectors: selection.connectors.filter(id => !localOnly.has(id)) };
-  const result = changed || chosen ? await deps.send({ ...options, ...(chosen && { selection: chosen }) }) : { items: [] };
+  const result = changed || chosen
+    ? await deps.send({ ...options, ...(preferencesEntry && { preferences: preferencesEntry }), ...(chosen && { selection: chosen }) })
+    : { items: [] };
   let placementChanged = false;
   for (const item of result.items) {
     if (item.category === 'connectors' && item.status === 'localOnly' && 'id' in item.item) {
@@ -590,7 +644,7 @@ export async function syncMigrationSettings(
     result, deviceTools: options.deviceTools,
     ledger: {
       providers: Object.fromEntries(providers), connectors: Object.fromEntries(connectors),
-      sitePermissions: Object.fromEntries(sitePermissions), localOnly: [...localOnly], tools,
+      sitePermissions: Object.fromEntries(sitePermissions), localOnly: [...localOnly], tools, preferences,
     },
   };
 }

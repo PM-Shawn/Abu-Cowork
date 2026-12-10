@@ -13,14 +13,15 @@ import { pruneRequestResults } from '../link/idempotency';
 import { PairingService, type PairEntry } from '../link/pairing';
 import { defaultVersions, startLinkServices, type LinkServices } from '../link/services';
 import type { ServerVersions } from '../link/session';
-import type { DeviceToolDefinition } from '@abu/protocol/worker';
 import type { EnvDriver } from '../env/driver';
 import { EgressProxy } from '../env/egressProxy';
 import { selectEnvDriver } from '../env/select';
 import { AdminError, prepareAdminDirectory, startAdminSocket, type AdminHandler, type AdminSocket } from './adminSocket';
-import { registerRunMethods, RunService, type WorkerSettings } from './runs';
+import { listDeviceTools } from './connectors';
+import { registerRunMethods, RunService } from './runs';
 import { registerMigrationMethods } from './migration';
 import { libraryStagingDirectory } from './library';
+import { readWorkerSettings } from './workerSettings';
 
 export const DEFAULT_DATA_DIR = '/var/lib/abu';
 // `/run/abu` belongs to abu-envctl (root, mode 1770), so the daemon keeps its own directory.
@@ -46,8 +47,6 @@ export interface RunsConfig {
   imageVersion: string;
   workerPath: string;
   resourceDir: string;
-  settings: () => WorkerSettings;
-  deviceTools: () => DeviceToolDefinition[];
 }
 
 export interface DaemonServices {
@@ -93,8 +92,10 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     runs = await RunService.start({
       store, events: () => link.events, envDriver: options.runs.envDriver(), imageVersion: options.runs.imageVersion,
       cpus: availableParallelism(), totalMemoryBytes: totalmem(),
-      workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir, settings: options.runs.settings,
-      deviceTools: options.runs.deviceTools, egress: (envId) => new EgressProxy(envId),
+      workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir,
+      // What the paired desktops synced, read again for each run.
+      settings: () => readWorkerSettings(store), deviceTools: () => listDeviceTools(store),
+      egress: (envId) => new EgressProxy(envId),
     });
   }
   let scanLibrary = registerMigrationMethods(store, link);
@@ -222,12 +223,6 @@ export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: stri
       imageVersion: required('ABU_ENV_IMAGE_VERSION'),
       workerPath,
       resourceDir: required('ABU_RESOURCE_DIR'),
-      settings: () => {
-        // The model and tool settings a worker runs with come from the desktop's library sync (W9).
-        throw new Error('No desktop has synced its settings to this server yet');
-      },
-      // The computer-only tool definitions arrive with the desktop's migration (W9 `listDeviceTools`).
-      deviceTools: () => [],
     },
   };
 }

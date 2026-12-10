@@ -66,9 +66,30 @@ export function readMigratedConnectors(store: Store): { id: string; connector: C
   }));
 }
 
+const preferencesPrefix = 'migration:preferences:';
+/** The one item a desktop's preferences are acknowledged as in `migration.apply`. */
+const preferencesItem = { id: 'values' };
+
+/**
+ * The preferences of the paired desktop that changed them last; each desktop keeps its own
+ * copy, and a removed desktop's copy no longer counts. Undefined until a desktop sent one.
+ */
+export function readMigratedPreferences(store: Store): Record<string, unknown> | undefined {
+  const rows = store.db.prepare(`
+    SELECT settings.value FROM settings JOIN devices ON settings.key = ? || devices.id
+    WHERE devices.removed_at IS NULL
+  `).all(preferencesPrefix) as { value: string }[];
+  let latest: { hlc: Hlc; values: Record<string, unknown> } | undefined;
+  for (const row of rows) {
+    const entry = JSON.parse(row.value) as { hlc: Hlc; values: Record<string, unknown> };
+    if (!latest || compareHlc(entry.hlc, latest.hlc) > 0) latest = entry;
+  }
+  return latest?.values;
+}
+
 const cursorKey = 'migration:settingsCursor';
 
-function settingsCursor(store: Store): number {
+export function settingsCursor(store: Store): number {
   return Number(store.db.prepare('SELECT value FROM settings WHERE key = ?').get(cursorKey)?.value ?? 0);
 }
 
@@ -297,6 +318,20 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
           if (hosted?.owner_device_id !== deviceId || !hosted.secret_ref) continue;
           putConnector.run(entry.connectorId, '{"deviceOnly":true}', '', 'ready', null, null, deviceId, hosted.hlc, 1, store.now());
           store.secrets.delete(hosted.secret_ref);
+        }
+      }
+      if (params.preferences) {
+        // Each desktop's copy is its own; runs take the copy changed last, so nothing is pulled back.
+        const { hlc, values } = params.preferences;
+        const key = preferencesPrefix + deviceId;
+        const row = getSetting.get(key) as { value: string } | undefined;
+        if (hlc.deviceId !== deviceId) {
+          items.push({ category: 'preferences', item: preferencesItem, status: 'failed', reason: 'invalidClockOwner' });
+        } else if (row && compareHlc(hlc, (JSON.parse(row.value) as { hlc: Hlc }).hlc) <= 0) {
+          items.push({ category: 'preferences', item: preferencesItem, status: 'unchanged' });
+        } else {
+          putSetting.run(key, JSON.stringify({ hlc, values }), store.now(), deviceId);
+          items.push({ category: 'preferences', item: preferencesItem, status: 'applied' });
         }
       }
       if (changed !== undefined) putSetting.run(cursorKey, String(changed), store.now(), deviceId);

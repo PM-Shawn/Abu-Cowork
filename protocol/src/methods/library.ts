@@ -62,6 +62,8 @@ export const libraryMethods = {
       agents: z.array(migrationFile).optional(), providers: z.array(provider).optional(),
       connectors: z.array(connectorChange).optional(), sitePermissions: z.array(permissionChange).optional(),
       deviceTools: z.array(deviceConnector).optional(),
+      // The settings that shape how a task runs, resolved on the desktop; always carried.
+      preferences: z.strictObject({ hlc, values: jsonObject }).optional(),
     }),
     result: z.strictObject({ items: z.array(migrationOutcome) }),
   },

@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { finished } from 'node:stream/promises';
-import { RpcErrorCode } from '@abu/protocol';
+import { RpcErrorCode, type events } from '@abu/protocol';
 import type { DaemonMethod, DeviceToolDefinition } from '@abu/protocol/worker';
+import type { z } from 'zod';
 import { format, getI18n, setLanguage } from '@/i18n';
 import type { LanguageSetting } from '@/i18n/types';
 import { EnvBackgroundJobs } from '../env/backgroundJobs';
@@ -53,7 +54,8 @@ export interface RunServiceOptions {
   totalMemoryBytes: number;
   workerPath: string;
   resourceDir: string;
-  settings: () => WorkerSettings;
+  /** Read at the start of each run; undefined while no desktop has synced its settings. */
+  settings: () => WorkerSettings | undefined;
   /**
    * Tools that only run on a computer (tech plan §16): connectors the desktop keeps to
    * itself, brought to the server as definitions by `migration.apply` (W9 `listDeviceTools`).
@@ -81,7 +83,7 @@ interface StartFile {
 interface RunRow {
   id: string; conversation_id: string; source: RunSource; state: RunState; waiting_for: string | null;
   state_revision: number | null; env_state: 'none' | 'running' | 'paused' | 'reclaimed'; stop_at_step_boundary: number;
-  started_at: number | null; ended_at: number | null;
+  started_at: number | null; ended_at: number | null; error: string | null;
 }
 
 interface Settled {
@@ -100,6 +102,20 @@ interface Attempt {
   started: boolean;
   stopRequested: boolean;
   settled?: Settled;
+}
+
+type RunFailureReason = NonNullable<z.output<(typeof events)['run.state']>['reason']>;
+/** `runs.error` of a run that started before any desktop synced its settings. */
+const SETTINGS_NOT_SYNCED: RunFailureReason = 'settingsNotSynced';
+
+/** A run that cannot start for a reason the desktop words itself, from `run.state`. */
+class RunRefusal extends Error {
+  readonly reason: RunFailureReason;
+
+  constructor(reason: RunFailureReason) {
+    super(reason);
+    this.reason = reason;
+  }
 }
 
 const ACTIVE_STATES = "('queued', 'running', 'waiting')";
@@ -161,7 +177,9 @@ export class RunService {
 
   /** Texts in the language of the synced settings. */
   private texts() {
-    setLanguage(this.options.settings().settings.language as LanguageSetting);
+    const settings = this.options.settings();
+    if (!settings) throw new Error('No desktop has synced its settings to this server');
+    setLanguage(settings.settings.language as LanguageSetting);
     return getI18n().cloudRun;
   }
 
@@ -225,7 +243,9 @@ export class RunService {
       this.queuedPositions.set(runId, position);
       this.options.events().publishEvent('run.state', run.conversation_id, { conversationId: run.conversation_id, state, queuePosition: position });
     } else {
-      this.options.events().publishEvent('run.state', run.conversation_id, { conversationId: run.conversation_id, state });
+      this.options.events().publishEvent('run.state', run.conversation_id, {
+        conversationId: run.conversation_id, state, ...(run.error === SETTINGS_NOT_SYNCED ? { reason: SETTINGS_NOT_SYNCED } : {}),
+      });
     }
     this.changed();
   }
@@ -397,6 +417,9 @@ export class RunService {
 
   private async startAttempt(attempt: Attempt): Promise<void> {
     const { runId, conversationId } = attempt;
+    // Each run starts with the settings synced at this moment.
+    const settings = this.options.settings();
+    if (!settings) throw new RunRefusal(SETTINGS_NOT_SYNCED);
     // The run's own paused environment resumes for it: it is counted as running, and its
     // processes (a background command among them) stay.
     const reclaimed = await reclaimForStart({
@@ -423,7 +446,6 @@ export class RunService {
     });
     attempt.worker = worker;
     void worker.exited.then((code) => this.track(this.finishAttempt(attempt, code)));
-    const settings = this.options.settings();
     await worker.request('worker.settings', { revision: settings.revision, settings: settings.settings });
     await worker.request('worker.start', {
       runId, conversationId,
@@ -457,8 +479,8 @@ export class RunService {
   }
 
   /**
-   * A run that could not start (its environment, its worker, its start files) ends as
-   * failed with the reason; the daemon and the other runs go on.
+   * A run that could not start (its settings, its environment, its worker, its start files)
+   * ends as failed with the reason; the daemon and the other runs go on.
    */
   private async abandonAttempt(attempt: Attempt, error: unknown): Promise<void> {
     const { runId, conversationId } = attempt;
@@ -471,7 +493,7 @@ export class RunService {
     if (this.halted) return;
     await this.pauseEnvironment(runId, conversationId);
     if (this.halted) return;
-    await this.end(runId, 'failed', `The run could not start: ${reason}${this.stderrTail(attempt)}`);
+    await this.end(runId, 'failed', error instanceof RunRefusal ? error.reason : `The run could not start: ${reason}${this.stderrTail(attempt)}`);
     if (this.halted) return;
     this.goals.onRunSettled(conversationId, 'error');
     this.changed();
@@ -563,6 +585,9 @@ export class RunService {
     this.publishRunState(runId);
     this.publishQueue();
     if (run.source === 'goal') return;
+    // Notices are worded in the language of the synced settings; without them the desktop
+    // words the run's end from `run.state`.
+    if (!this.options.settings()) return;
     const title = (this.store.db.prepare('SELECT title FROM conversations WHERE id = ?').get(conversationId) as { title: string }).title;
     if (state === 'finished') this.notifications.notify({ kind: 'done', conversationId, runId, text: format(this.texts().notifyDone, { title }) });
     if (state === 'failed') this.notifications.notify({ kind: 'failed', conversationId, runId, text: format(this.texts().notifyFailed, { title }) });

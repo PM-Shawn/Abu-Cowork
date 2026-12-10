@@ -4701,6 +4701,7 @@ export interface TranslationDict {
     removeOthersConfirmTitle: string;
     removeOthersConfirmMessage: string;
     devicesUnavailable: string;
+    runFailedSettingsNotSynced: string;
   };
 
   // Written by the server: tool results it records for a run and the texts

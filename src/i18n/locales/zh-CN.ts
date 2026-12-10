@@ -3865,6 +3865,7 @@ const zhCN: TranslationDict = {
     removeOthersConfirmTitle: '移除其他全部设备？',
     removeOthersConfirmMessage: '只保留这台电脑，其他设备会立刻断开，要重新配对才能连接。',
     devicesUnavailable: '连接服务器后才能查看设备。',
+    runFailedSettingsNotSynced: '请先在电脑上连接这台服务器，并把设置带到云端。',
   },
 
   cloudRun: {

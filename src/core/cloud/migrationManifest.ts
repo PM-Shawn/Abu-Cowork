@@ -269,7 +269,7 @@ export function applySettingDeletion(change: SettingChange, ledger: MigrationLed
   else if (category === 'sitePermissions') settings.removeBrowserSitePermission(id);
   else if (id === SECRET_KEYS.auxWebSearch) settings.setAuxiliaryWebSearch(undefined);
   else if (id === SECRET_KEYS.auxImageGen) {
-    useSettingsStore.setState({ auxiliaryServices: { ...settings.auxiliaryServices, imageGen: undefined } });
+    settings.clearAuxiliaryImageGen();
     return deleteSecret(id).then(() => { delete entries[id]; });
   } else if (id.startsWith('imagegen:')) settings.removeImageGenBackend(id.slice('imagegen:'.length));
   else {

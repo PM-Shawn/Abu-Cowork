@@ -39,6 +39,7 @@ import enUS from '@/i18n/locales/en-US';
 import type { SupportedLocale, TranslationDict } from '@/i18n/types';
 import { getCurrentAgentRunContext } from '../agentRunContext';
 import { getCurrentSubagentRunContext } from '../subagentRunContext';
+import { currentRuntimeHost } from '../runtimeHostContext';
 import type { ShimThrowKind } from './shimThrowKind';
 
 /**
@@ -65,6 +66,11 @@ function isSupportedLocale(locale: string): locale is SupportedLocale {
  * both are tried (never silently defaults).
  */
 export function getLocale(): SupportedLocale {
+  const host = currentRuntimeHost();
+  if (host) {
+    if (!isSupportedLocale(host.locale)) throw new Error('Unsupported runtime host locale');
+    return host.locale;
+  }
   let raw: string;
   try {
     raw = getCurrentAgentRunContext().locale;

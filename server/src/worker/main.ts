@@ -1,0 +1,152 @@
+import * as fs from 'node:fs/promises';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import { format } from 'node:util';
+import type { SettingsState } from '@/stores/settingsStore';
+import { requestStopAtStepBoundary } from '@/core/agent/agentLoop';
+import { setSkillNamePolicy } from '@/core/skill/skillNamePolicy';
+import type { SupportedLocale } from '@/i18n/types';
+import { parseWorkerParams, WORKER_EXIT_CODES, type WorkerStartParams } from '@abu/protocol/worker';
+import { decodeRpcLine, flushAndExit, replyToLine, writeLine, RpcError } from '../../../sidecar/src/protocol';
+import { createSettingsMirror } from '../../../sidecar/src/settingsMirrorInstance';
+import { createDaemonChannel } from './daemonChannel';
+import { createNodeSecretRedactor } from './hosts/nodeSecretRedactor';
+import { ENV_WORKSPACE } from './hosts/envFiles';
+import { runWorkerAttempt, type WorkerOutcome } from './hosts/workerRuntimeHost';
+
+// One worker process runs one attempt of one run. stdout carries protocol
+// lines only; every diagnostic goes to stderr with model credentials removed.
+const redactor = createNodeSecretRedactor();
+const diagnostics = console.error.bind(console);
+const log = (...args: unknown[]): void => diagnostics(redactor.text(format(...args)));
+console.error = log;
+console.log = log;
+console.info = log;
+console.debug = log;
+console.warn = log;
+
+// The person's own server carries no organization policy, so every skill name is usable.
+setSkillNamePolicy(() => true);
+
+function requiredDirectory(name: string): string {
+  const value = process.env[name];
+  if (!value || !path.isAbsolute(value)) throw new Error(`${name} must name an absolute directory`);
+  return value;
+}
+
+const dataDir = requiredDirectory('ABU_DATA_DIR');
+const homeDir = path.join(dataDir, 'home');
+const directories = {
+  appDataDir: dataDir,
+  homeDir,
+  memoryDir: path.join(homeDir, '.abu', 'memory'),
+  tempDir: path.join(dataDir, 'tmp'),
+  resourceDir: requiredDirectory('ABU_RESOURCE_DIR'),
+  workspaceDir: ENV_WORKSPACE,
+};
+
+const lifetime = new AbortController();
+const settings = createSettingsMirror();
+let current: SettingsState | undefined;
+let locale: SupportedLocale | undefined;
+let start: WorkerStartParams | undefined;
+let settled = false;
+const inbound = new Set<Promise<void>>();
+
+function write(message: unknown): void {
+  writeLine(redactor.value(message));
+}
+
+const daemon = createDaemonChannel({
+  write,
+  onRevisionConflict: () => {
+    lifetime.abort(new Error('A newer attempt owns this run'));
+    flushAndExit(WORKER_EXIT_CODES.revisionConflict);
+  },
+});
+
+function applySettings(revision: number, partial: Record<string, unknown>): void {
+  const merged = { ...(current ?? {}), ...partial } as SettingsState;
+  // The task environment is the isolation boundary; desktop isolation and
+  // computer control do not apply inside a worker.
+  const next: SettingsState = {
+    ...merged, sandboxEnabled: false, networkIsolationEnabled: false, computerUseEnabled: false, allowSkillCommands: false,
+  };
+  if (!Array.isArray(next.providers)) throw new RpcError(-32602, 'Settings must carry the model providers');
+  if (!settings.apply(next, revision)) throw new RpcError(-32602, 'Settings revision must increase');
+  redactor.add(next.providers.map(provider => provider.apiKey));
+  current = next;
+  if (!locale) {
+    if (next.language !== 'zh-CN' && next.language !== 'en-US') throw new RpcError(-32602, 'Settings must name the language zh-CN or en-US');
+    locale = next.language;
+  }
+}
+
+async function settle(outcome: WorkerOutcome): Promise<void> {
+  await daemon.request('run.settled', {
+    stopReason: outcome.stopReason, roundsUsed: outcome.roundsUsed, ...(outcome.error ? { error: redactor.text(outcome.error) } : {}),
+  });
+  settled = true;
+  await daemon.idle();
+  flushAndExit(WORKER_EXIT_CODES.settled);
+}
+
+async function execute(params: WorkerStartParams): Promise<void> {
+  await fs.mkdir(directories.tempDir, { recursive: true });
+  const outcome = await runWorkerAttempt({
+    start: params, settings, locale: locale!, directories, daemon, redactor, signal: lifetime.signal, log,
+  }).then(undefined, (error: unknown): WorkerOutcome => {
+    log('[worker] run failed', error);
+    return { stopReason: 'error', roundsUsed: 0, error: error instanceof Error ? error.message : String(error) };
+  });
+  await settle(outcome);
+}
+
+async function dispatch(method: string, raw: unknown): Promise<unknown> {
+  const params = parseWorkerParams(method, raw) as Record<string, unknown>;
+  switch (method) {
+    case 'worker.settings':
+      applySettings(params.revision as number, params.settings as Record<string, unknown>);
+      return { ok: true };
+    case 'worker.start': {
+      if (start) throw new RpcError(-32602, 'This worker already accepted a run');
+      if (!current) throw new RpcError(-32602, 'Settings must arrive before the run starts');
+      start = params as unknown as WorkerStartParams;
+      void execute(start).then(undefined, (error: unknown) => {
+        log('[worker] run could not settle', error);
+        flushAndExit(WORKER_EXIT_CODES.failed);
+      });
+      return { ok: true };
+    }
+    case 'worker.stopAtStepBoundary':
+      if (!start || params.runId !== start.runId) throw new RpcError(-32602, 'Request belongs to another run');
+      requestStopAtStepBoundary(start.conversationId);
+      return { ok: true };
+    case 'worker.abort':
+      if (!start || params.runId !== start.runId) throw new RpcError(-32602, 'Request belongs to another run');
+      lifetime.abort(new Error('The run was stopped'));
+      return { ok: true };
+    default:
+      throw new RpcError(-32601, `Method not found: ${method}`);
+  }
+}
+
+const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+input.on('line', raw => {
+  const message = decodeRpcLine(raw) as Record<string, unknown>;
+  if (typeof message.method !== 'string') {
+    daemon.receive(message as Parameters<typeof daemon.receive>[0]);
+    return;
+  }
+  const request = replyToLine(raw, dispatch, write);
+  inbound.add(request);
+  void request.finally(() => inbound.delete(request));
+});
+
+input.on('close', () => {
+  lifetime.abort(new Error('The daemon closed the worker input'));
+  void Promise.all(inbound).then(() => {
+    if (!settled) flushAndExit(start ? WORKER_EXIT_CODES.failed : WORKER_EXIT_CODES.settled);
+  });
+});
+process.on('SIGTERM', () => { lifetime.abort(new Error('The worker received SIGTERM')); input.close(); });

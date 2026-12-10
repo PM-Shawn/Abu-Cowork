@@ -31,19 +31,15 @@
  */
 import { exists, mkdir } from './pluginFsRun';
 import { appDataDir } from './tauriPathRun';
-import { createConversationPaths, type ConversationPaths } from '@/core/session/conversationPaths';
-
-let cachedPaths: ConversationPaths | null = null;
+import { createConversationPaths } from '@/core/session/conversationPaths';
 
 export async function getSessionOutputDir(conversationId: string): Promise<string | null> {
-  if (!cachedPaths) {
-    cachedPaths = createConversationPaths(await appDataDir());
-  }
+  const paths = createConversationPaths(await appDataDir());
 
   // The id arrives from `agent.start`, which checks it for nothing but
   // "non-empty string", and the next line creates directories recursively —
   // so the grammar runs here, before any path exists.
-  const outputDir = cachedPaths.outputsDir(conversationId);
+  const outputDir = paths.outputsDir(conversationId);
 
   if (!(await exists(outputDir))) {
     await mkdir(outputDir, { recursive: true });

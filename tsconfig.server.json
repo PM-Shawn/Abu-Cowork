@@ -1,0 +1,7 @@
+{
+  "extends": "./tsconfig.sidecar.json",
+  "compilerOptions": {
+    "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.server.tsbuildinfo"
+  },
+  "include": ["server/src/**/*.ts", "sidecar/src/**/*.ts"]
+}

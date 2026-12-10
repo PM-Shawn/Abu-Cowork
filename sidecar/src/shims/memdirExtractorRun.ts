@@ -50,4 +50,14 @@
  * catch(() => {})` call sites, both firing only after the source turn/session
  * has fully completed (messages already flushed to disk by then).
  */
-export { extractMemoriesFromConversation } from '@/core/memdir/extractor';
+import { extractMemoriesFromConversation as extract } from '@/core/memdir/extractor';
+import { currentRuntimeHost } from '../runtimeHostContext';
+import type { ShimThrowKind } from './shimThrowKind';
+
+/** Scoped hosted runs cannot start the interactive desktop's background extractor. */
+export const SHIM_THROW_KIND: ShimThrowKind = 'wiring-guard';
+
+export async function extractMemoriesFromConversation(...args: Parameters<typeof extract>): Promise<void> {
+  if (currentRuntimeHost()) throw new Error('This runtime does not provide background memory extraction');
+  await extract(...args);
+}

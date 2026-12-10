@@ -18,6 +18,7 @@
  * outbound requests, not a request FROM the shell).
  */
 import { writeLine } from './protocol';
+import { currentRuntimeHost } from './runtimeHostContext';
 
 interface PendingRpc {
   resolve: (value: unknown) => void;
@@ -112,6 +113,8 @@ export function setPreRequestFlush(fn: (() => void) | undefined): void {
  */
 export function sendRequest(method: string, params: unknown): Promise<unknown> {
   preRequestFlush?.();
+  const host = currentRuntimeHost();
+  if (host) return host.transport.request(method, params);
   const id = mintRequestId();
   return new Promise<unknown>((resolve, reject) => {
     const timeoutMs = reverseRpcTimeoutMs(method);
@@ -132,6 +135,11 @@ export function sendRequest(method: string, params: unknown): Promise<unknown> {
 
 /** Send a fire-and-forget notification to the shell (no id, no response expected). */
 export function sendNotification(method: string, params: unknown): void {
+  const host = currentRuntimeHost();
+  if (host) {
+    host.transport.notify(method, params);
+    return;
+  }
   writeLine({ jsonrpc: '2.0', method, params });
 }
 

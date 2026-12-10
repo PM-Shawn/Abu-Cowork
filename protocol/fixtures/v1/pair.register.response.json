@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"result":{"deviceId":"desktop-1","serverEndpointId":"server-endpoint-id","primaryRelay":"https://relay.example","serverId":"server-1","serverName":"Office server","serverVersion":"0.63.0","protocolVersion":1,"minClientProtocol":1}}

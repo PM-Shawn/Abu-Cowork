@@ -1,0 +1,67 @@
+import { z } from 'zod';
+import { ack, empty, id, jsonObject, name, mutation, sha256, timestamp, transfer, uint } from './common.ts';
+import { filePath } from './files.ts';
+
+export const hlc = z.strictObject({ time: timestamp, counter: uint, deviceId: id });
+const syncEntry = { id, hlc };
+const libraryChange = z.discriminatedUnion('deleted', [
+  z.strictObject({ path: filePath, hlc, deleted: z.literal(false), sha256, size: uint, transferId: id }),
+  z.strictObject({ path: filePath, hlc, deleted: z.literal(true), sha256: sha256.optional() }),
+]);
+const migrationFile = z.strictObject({ path: filePath, sha256, size: uint, transferId: id });
+const provider = z.discriminatedUnion('deleted', [
+  z.strictObject({ ...syncEntry, deleted: z.literal(false).optional(), config: jsonObject, secrets: z.record(z.string(), z.string()) }),
+  z.strictObject({ ...syncEntry, deleted: z.literal(true) }),
+]);
+const connector = z.discriminatedUnion('transport', [
+  z.strictObject({
+    transport: z.literal('stdio'), name, command: id, args: z.array(z.string()).optional(),
+    env: z.record(z.string(), z.string()).optional(), enabled: z.boolean().optional(),
+    timeout: uint.optional(),
+  }),
+  z.strictObject({
+    transport: z.literal('http'), name, url: z.url(),
+    headers: z.record(z.string(), z.string()).optional(), enabled: z.boolean().optional(),
+    timeout: uint.optional(),
+  }),
+]);
+const connectorOutcome = z.discriminatedUnion('status', [
+  z.strictObject({ status: z.literal('ready') }),
+  z.strictObject({ status: z.literal('localOnly'), reason: id }),
+]);
+const connectorChange = z.discriminatedUnion('deleted', [
+  z.strictObject({ ...syncEntry, deleted: z.literal(false).optional(), connector }),
+  z.strictObject({ ...syncEntry, deleted: z.literal(true) }),
+]);
+const permissionChange = z.discriminatedUnion('deleted', [
+  z.strictObject({ ...syncEntry, deleted: z.literal(false).optional(), site: id, verdict: z.enum(['allowed', 'denied']) }),
+  z.strictObject({ ...syncEntry, deleted: z.literal(true) }),
+]);
+const itemRef = z.union([z.strictObject({ id }), z.strictObject({ path: filePath })]);
+const migrationOutcome = z.discriminatedUnion('status', [
+  z.strictObject({ category: id, item: itemRef, status: z.enum(['applied', 'unchanged', 'ready']) }),
+  z.strictObject({ category: id, item: itemRef, status: z.enum(['localOnly', 'failed']), reason: id }),
+]);
+const settings = z.strictObject({
+  concurrency: z.int().positive(), autoUpdate: z.boolean(), autoBackup: z.boolean(),
+  allowRemoteControl: z.boolean(),
+});
+
+export const libraryMethods = {
+  'migration.apply': {
+    params: mutation({
+      memory: z.array(migrationFile).optional(), skills: z.array(migrationFile).optional(),
+      agents: z.array(migrationFile).optional(), providers: z.array(provider).optional(),
+      connectors: z.array(connectorChange).optional(), sitePermissions: z.array(permissionChange).optional(),
+    }),
+    result: z.strictObject({ items: z.array(migrationOutcome) }),
+  },
+  'connectors.probe': { params: mutation({ connector }), result: connectorOutcome },
+  'library.pull': {
+    params: z.strictObject({ since: hlc.nullable() }),
+    result: z.strictObject({ changes: z.array(libraryChange), cursor: hlc.nullable(), transfers: z.array(transfer) }),
+  },
+  'library.push': { params: mutation({ changes: z.array(libraryChange) }), result: ack },
+  'settings.get': { params: empty, result: settings },
+  'settings.patch': { params: mutation(settings.partial().shape), result: settings },
+};

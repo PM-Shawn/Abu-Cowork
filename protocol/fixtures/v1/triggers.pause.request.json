@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"triggers.pause","params":{"triggerId":"trigger-1","paused":true,"clientRequestId":"00000000-0000-4000-8000-000000000208"}}

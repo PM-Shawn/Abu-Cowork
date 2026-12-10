@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"result":{"items":[{"id":"conversation-1","title":"Weekly report","location":"cloud","status":"finished","updatedAt":1796860800000},{"id":"conversation-2","title":"Project notes","location":"device","deviceId":"device-1","status":"running","updatedAt":1796860800000}]}}

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"event","params":{"seq":41,"type":"storage.low","payload":{"freeBytes":9663676416}}}

@@ -1,0 +1,188 @@
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import type { ZodType } from 'zod';
+import {
+  CAPABILITIES, ProtocolError, channelGroup, checkCompatibility, decodeLine,
+  decodePairFrames, encodeLine, encodePairFrame, events, futureHttp, futureMethods, methods,
+} from './index.ts';
+import type { PairFrame } from './index.ts';
+
+const fixtures = import.meta.glob<string>('../fixtures/v1/*.json', {
+  eager: true, query: '?raw', import: 'default',
+});
+type MethodSchemas = { params: ZodType; result: ZodType };
+const rpcMethods = new Map<string, MethodSchemas>(Object.entries({ ...methods, ...futureMethods }));
+const rpcEvents = new Map<string, ZodType>(Object.entries(events));
+const httpEndpoints = new Map<string, MethodSchemas>(Object.entries(futureHttp));
+const checkFixturesScript = fileURLToPath(new URL('../../scripts/check-protocol-fixtures.mjs', import.meta.url));
+
+describe('v1 fixtures', () => {
+  it('discovers protocol fixtures', () => {
+    expect(Object.keys(fixtures).length).toBeGreaterThan(0);
+  });
+
+  it.each(Object.entries(fixtures))('validates and round trips %s', (file, source) => {
+    const filename = file.slice(file.lastIndexOf('/') + 1, -'.json'.length);
+    const name = filename.slice(0, filename.lastIndexOf('.'));
+    const direction = filename.slice(filename.lastIndexOf('.') + 1);
+    const raw: unknown = JSON.parse(source);
+    const http = httpEndpoints.get(name);
+    if (http && (direction === 'request' || direction === 'response')) {
+      expect(http[direction === 'request' ? 'params' : 'result'].parse(raw)).toEqual(raw);
+      return;
+    }
+
+    const message = decodeLine(source);
+    expect(encodeLine(message)).toBe(source.replace(/\r\n$/, '\n'));
+    if (direction === 'event' && 'method' in message && message.method === 'event' && !('id' in message)) {
+      expect(message.params.type).toBe(name);
+      const schema = rpcEvents.get(name);
+      expect(schema).toBeDefined();
+      expect(schema?.parse(message.params.payload)).toEqual(message.params.payload);
+    } else if (direction === 'request' && 'method' in message) {
+      expect(message.method).toBe(name);
+      expect(rpcMethods.get(name)?.params.parse(message.params)).toEqual(message.params);
+    } else if (direction === 'response' && 'result' in message) {
+      expect(rpcMethods.get(name)?.result.parse(message.result)).toEqual(message.result);
+    } else {
+      throw new Error(`Unexpected fixture shape: ${file}`);
+    }
+  });
+
+  it('covers every registered method and event', () => {
+    const result = spawnSync(process.execPath, [checkFixturesScript], { encoding: 'utf8' });
+    expect(result.stderr).toBe('');
+    expect(result.status).toBe(0);
+  });
+
+  it('reports missing request, response, and event fixtures with exit code 1', () => {
+    const directory = fileURLToPath(new URL('.', import.meta.url));
+    const result = spawnSync(process.execPath, [checkFixturesScript, directory], { encoding: 'utf8' });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('session.hello.request.json');
+    expect(result.stderr).toContain('session.hello.response.json');
+    expect(result.stderr).toContain('run.state.event.json');
+  });
+});
+
+describe('protocol compatibility', () => {
+  const v1 = { protocolVersion: 1, minServerProtocol: 1, minClientProtocol: 1 };
+
+  it('accepts mutually compatible versions', () => {
+    expect(checkCompatibility(v1, { ...v1, protocolVersion: 2 })).toBe('ok');
+    expect(new Set(CAPABILITIES).size).toBe(17);
+  });
+
+  it('identifies which peer requires an update', () => {
+    expect(checkCompatibility(v1, { ...v1, protocolVersion: 2, minClientProtocol: 2 })).toBe('clientTooOld');
+    expect(checkCompatibility({ ...v1, protocolVersion: 2, minServerProtocol: 2 }, v1)).toBe('serverTooOld');
+  });
+});
+
+describe('RPC validation', () => {
+  it.each([
+    '{',
+    '[]',
+    '{"jsonrpc":"1.0","id":1,"result":null}',
+    '{"jsonrpc":"2.0","id":1,"result":null,"error":{"code":-32603,"message":"Error"}}',
+    '{"jsonrpc":"2.0","id":1,"method":"constructor","params":{}}',
+    '{"jsonrpc":"2.0","id":1,"method":"tasks.stop","params":{"conversationId":"c1"}}',
+    '{"jsonrpc":"2.0","method":"event","params":{"seq":1,"type":"run.state","payload":{}}}',
+    '{"jsonrpc":"2.0","id":1,"result":null}\n{"jsonrpc":"2.0","id":2,"result":null}',
+  ])('rejects invalid wire data %s', (line) => {
+    expect(() => decodeLine(line)).toThrow(ProtocolError);
+  });
+
+  it('applies pagination defaults and validates limits', () => {
+    expect(methods['conversations.read'].params.parse({ id: 'c1' })).toMatchObject({ limit: 200 });
+    expect(methods['conversations.read'].params.safeParse({ id: 'c1', limit: 1001 }).success).toBe(false);
+    const line = '{"jsonrpc":"2.0","id":1,"method":"conversations.read","params":{"id":"c1"}}\n';
+    expect(encodeLine(decodeLine(line))).toBe(line);
+  });
+
+  it('allows a peer to advertise a capability added within v1', () => {
+    const params = {
+      deviceId: 'desktop-1', appVersion: '0.63.0', protocolVersion: 1,
+      minServerProtocol: 1, platform: 'darwin', capabilities: ['tasks', 'newCapability'],
+    };
+    expect(methods['session.hello'].params.parse(params)).toEqual(params);
+  });
+
+  it('accepts a request without params when the method takes no arguments', () => {
+    const line = '{"jsonrpc":"2.0","id":1,"method":"devices.list"}\n';
+    expect(encodeLine(decodeLine(line))).toBe(line);
+  });
+
+  it('retains the structure of a JSON-RPC error response', () => {
+    const line = '{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}\n';
+    expect(encodeLine(decodeLine(line))).toBe(line);
+  });
+
+  it('validates the commit phase of a backup restore', () => {
+    const params = {
+      stage: 'commit', transferId: 'restore-1', identity: 'AGE-SECRET-KEY-1EXAMPLE',
+      clientRequestId: '00000000-0000-4000-8000-000000000001',
+    };
+    const result = { stage: 'commit', verified: true, restored: true, dataEpoch: 'epoch-2' };
+    expect(methods['backup.restore'].params.parse(params)).toEqual(params);
+    expect(methods['backup.restore'].result.parse(result)).toEqual(result);
+  });
+
+  it('rejects a write-back link that leaves its folder', () => {
+    const result = methods['results.changes'].result.safeParse({
+      changes: [{
+        kind: 'created', path: 'links/current.txt', size: 20, executable: false,
+        newSha256: 'a'.repeat(64), linkTarget: '../../outside.txt',
+      }],
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it('requires UUID v4 request IDs and nonnegative revisions', () => {
+    const params = { approvalId: 'a1', revision: 0, allow: true };
+    expect(methods['approvals.decide'].params.safeParse({ ...params, clientRequestId: '123' }).success).toBe(false);
+    const clientRequestId = '00000000-0000-4000-8000-000000000001';
+    expect(methods['approvals.decide'].params.safeParse({ ...params, clientRequestId, revision: -1 }).success).toBe(false);
+    expect(methods['approvals.decide'].params.safeParse({ ...params, clientRequestId }).success).toBe(true);
+  });
+});
+
+describe('pairing frames', () => {
+  const frames: PairFrame[] = [
+    { t: 'join', channel: 'K7M2' },
+    { t: 'spake2', message: 'AQID' },
+    { t: 'confirm', confirmation: 'AQID' },
+    { t: 'sealed', nonce: 'AQID', ciphertext: 'BAUG' },
+  ];
+  const encoded = Buffer.concat(frames.map(encodePairFrame));
+
+  it('decodes all four frame types from one buffer', () => {
+    expect(decodePairFrames(encoded)).toEqual({ frames, rest: encoded.subarray(encoded.length) });
+  });
+
+  it('preserves partial prefixes and payloads across reads', () => {
+    const first = encodePairFrame(frames[0]);
+    for (const split of [first.length + 2, first.length + 6]) {
+      const { frames: complete, rest } = decodePairFrames(encoded.subarray(0, split));
+      expect(complete).toEqual(frames.slice(0, 1));
+      expect(rest).toEqual(encoded.subarray(first.length, split));
+      expect(decodePairFrames(Buffer.concat([rest, encoded.subarray(split)])).frames).toEqual(frames.slice(1));
+    }
+  });
+
+  it('rejects frames exceeding 16 KiB on either side', () => {
+    const oversized = Buffer.alloc(4);
+    oversized.writeUInt32BE(16 * 1024 + 1);
+    expect(() => decodePairFrames(oversized)).toThrow(ProtocolError);
+    expect(() => encodePairFrame({ t: 'spake2', message: 'AAAA'.repeat(4096) })).toThrow(ProtocolError);
+  });
+
+  it('routes all 32 Crockford Base32 initial characters', () => {
+    const groups = { cn: '0123456789ABCDEF', global: 'GHJKMNPQRSTVWXYZ' } as const;
+    for (const [group, alphabet] of Object.entries(groups)) {
+      for (const first of alphabet) expect(channelGroup(`${first}7M2`)).toBe(group);
+    }
+    expect(() => channelGroup('I7M2')).toThrow(ProtocolError);
+  });
+});

@@ -1,0 +1,102 @@
+import { z } from 'zod';
+import { ack, empty, id, jsonObject, jsonValue, mutation, timestamp, transfer, uint } from './common.ts';
+
+export const permissionMode = z.enum(['standard', 'smart', 'autonomous']);
+export const taskOrigin = z.strictObject({ deviceId: id, path: z.string().min(1).optional() });
+
+const runState = z.enum(['queued', 'uploading', 'running', 'waiting', 'retrying', 'finished', 'failed', 'stopped']);
+const waitingFor = z.enum(['approval', 'question', 'localStep', 'login', 'verification', 'payment', 'outcome']);
+const conversationItem = z.strictObject({
+  id,
+  title: z.string(),
+  location: z.enum(['cloud', 'device']),
+  deviceId: id.optional(),
+  status: runState,
+  updatedAt: timestamp,
+});
+
+const toolCall = z.object({
+  id, name: id, input: jsonObject, result: z.string().optional(), truncated: z.literal(true).optional(),
+}).catchall(jsonValue);
+// Preserve ledger metadata and optional message fields across app versions.
+const lines = z.array(z.object({
+  id, role: z.enum(['user', 'assistant', 'system']),
+  content: z.union([z.string(), z.array(jsonObject)]),
+  timestamp, toolCalls: z.array(toolCall).optional(),
+}).catchall(jsonValue));
+const page = z.strictObject({
+  id,
+  fromLine: uint.optional(),
+  beforeLine: uint.optional(),
+  limit: uint.min(1).max(1000).default(200),
+}).refine(({ fromLine, beforeLine }) => fromLine === undefined || beforeLine === undefined, {
+  message: 'Use a single conversation line cursor',
+});
+const workspace = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('upload'), uploadId: id }),
+  z.strictObject({ kind: z.literal('cloudFolder'), cloudFolderId: id }),
+  z.strictObject({ kind: z.literal('empty') }),
+]);
+const conversationMutation = mutation({ conversationId: id });
+
+export const taskMethods = {
+  'conversations.list': {
+    params: empty,
+    result: z.strictObject({ items: z.array(conversationItem) }),
+  },
+  'conversations.read': {
+    params: page,
+    result: z.strictObject({ lines, firstLine: uint, lastLine: uint, totalLines: uint }),
+  },
+  'conversations.readToolResult': {
+    params: z.strictObject({ id, toolUseId: id }),
+    result: transfer.extend({ kind: z.literal('toolResult') }),
+  },
+  'conversations.delete': { params: mutation({ id }), result: ack },
+  'conversations.mirror': {
+    params: mutation({ id, index: jsonObject, ledgerFromLine: uint, lines, checkpoint: jsonObject.nullable() }),
+    result: ack,
+  },
+  'tasks.create': {
+    params: mutation({
+      message: z.string().min(1),
+      permissionMode,
+      model: z.strictObject({ providerId: id, modelId: id }),
+      workspace,
+      origin: taskOrigin,
+    }),
+    result: z.strictObject({ conversationId: id, queuePosition: uint }),
+  },
+  'tasks.send': {
+    params: mutation({ conversationId: id, message: z.string().min(1) }),
+    result: ack,
+  },
+  'tasks.stop': { params: conversationMutation, result: ack },
+  'goals.continue': { params: conversationMutation, result: ack },
+  'approvals.decide': {
+    params: mutation({ approvalId: id, revision: uint, allow: z.boolean() }),
+    result: ack,
+  },
+  'questions.answer': {
+    params: mutation({ questionId: id, revision: uint, answer: z.string() }),
+    result: ack,
+  },
+  'outcomes.resolve': {
+    params: mutation({ opId: id, revision: uint, choice: z.enum(['completed', 'retry', 'stop']) }),
+    result: ack,
+  },
+};
+
+export const taskEvents = {
+  'run.state': z.strictObject({
+    conversationId: id,
+    state: runState,
+    queuePosition: uint.optional(),
+    waitingFor: waitingFor.optional(),
+  }).refine(({ state, queuePosition, waitingFor }) =>
+    (state === 'queued') === (queuePosition !== undefined) &&
+    (state === 'waiting') === (waitingFor !== undefined), {
+    message: 'Queued runs carry a queue position and waiting runs carry a reason',
+  }),
+  'conversation.lines': z.strictObject({ conversationId: id, fromLine: uint, lines }),
+};

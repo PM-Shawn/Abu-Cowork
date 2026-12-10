@@ -5,6 +5,7 @@
   "version": "0.62.0",
   "description": "Abu - AI Desktop Office Assistant",
   "type": "module",
+  "workspaces": ["protocol"],
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
@@ -52,7 +53,8 @@
     "test:e2e": "playwright test",
     "test:e2e:electron": "playwright test -c playwright.electron.config.ts",
     "verify:quick": "npm run lint && npm run typecheck && vitest run --changed",
-    "verify:full": "npm run lint && npm run typecheck && npm run gen:models:check && npm run gen:ledger-reader:check && npm run gen:conversation-branch:check && npm run check:media-runtime && npm run check:browser-artifacts && npm run electron:host-ui-test && npm run electron:quit-test && npm run test:media-host && npm run test:inventory:check && npm run test:coverage",
+    "check:protocol": "node scripts/check-protocol-fixtures.mjs",
+    "verify:full": "npm run lint && npm run typecheck && npm run check:protocol && npm run gen:models:check && npm run gen:ledger-reader:check && npm run gen:conversation-branch:check && npm run check:media-runtime && npm run check:browser-artifacts && npm run electron:host-ui-test && npm run electron:quit-test && npm run test:media-host && npm run test:inventory:check && npm run test:coverage",
     "electron:quit-test": "node --test electron/quitPreparation.test.cjs electron/quitPreparation.preload.test.cjs electron/applicationExitWait.test.cjs electron/exitSaveController.test.cjs electron/quitGate.test.cjs electron/ownedChildProcesses.test.cjs",
     "verify": "npm run verify:full",
     "eval:tool-selection": "tsx src/eval/run.ts tool-selection",

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"push.register","params":{"relayRegistrationId":"registration-1","sendBaseUrl":"https://push.example.com","platform":"apns","notifyKey":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=","locale":"zh-CN","retractMode":"replace","clientRequestId":"00000000-0000-4000-8000-000000000240"}}

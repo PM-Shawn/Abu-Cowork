@@ -1,0 +1,45 @@
+name: Cloud task environment
+on:
+  pull_request:
+    paths: ['server/envctl/**', 'server/envd/**', 'server/image/**', '.github/workflows/cloud-environment.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: amd64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.agent/cargo
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.97.1 --component clippy
+      - name: Test the environment services
+        run: |
+          for crate in envctl envd; do
+            cargo +1.97.1 test --locked --manifest-path "server/$crate/Cargo.toml"
+            cargo +1.97.1 clippy --locked --manifest-path "server/$crate/Cargo.toml" --all-targets -- -D warnings
+          done
+      - name: Build OCI images and export the task filesystem
+        run: |
+          mkdir -p .agent/images
+          docker buildx create --driver docker-container --use
+          docker buildx build -f server/image/task.Dockerfile -t "abu-task:$GITHUB_SHA" \
+            --output type=oci,dest=.agent/images/task.oci.tar \
+            --output type=tar,dest=.agent/images/task-rootfs.tar .
+          gzip .agent/images/task-rootfs.tar
+          docker buildx build -f server/image/connector.Dockerfile -t "abu-connector:$GITHUB_SHA" \
+            --output type=oci,dest=.agent/images/connector.oci.tar .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: abu-environments-linux-${{ matrix.arch }}
+          path: .agent/images/
+          include-hidden-files: true
+          if-no-files-found: error

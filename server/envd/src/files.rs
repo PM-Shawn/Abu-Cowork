@@ -125,9 +125,13 @@ impl FileRoot {
         if let Some(original) = &original && !original.metadata()?.is_file() { return Err(denied()); }
         let temp = format!(".abu-write-{}-{}", std::process::id(), NEXT_WRITE.fetch_add(1, Ordering::Relaxed));
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let mut file = File::from(fs::openat(&dir, temp.as_str(), flags, Mode::from_bits_truncate(0o600))?);
+        let mode = if original.is_some() { 0o600 } else { 0o644 };
+        let mut file = File::from(fs::openat(&dir, temp.as_str(), flags, Mode::from_bits_truncate(mode))?);
         let guard = TempName { dir: &dir, name: &temp };
         file.write_all(bytes)?;
+        if let Some(original) = &original {
+            fs::fchmod(&file, Mode::from_bits_truncate((original.metadata()?.mode() & 0o7777) as _))?;
+        }
         let metadata = file.metadata()?;
         let current = fs::statat(&dir, temp.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
         if metadata.nlink() != 1 || !same_file(&current, &metadata) {

@@ -2,6 +2,21 @@ use envd::files::{FileRoot, MAX_READ};
 use std::{fs, os::unix::fs::symlink, path::Path};
 
 #[test]
+fn writes_preserve_executable_permissions_and_create_readable_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent");
+    fs::create_dir_all(&scratch).unwrap();
+    let fixture = tempfile::tempdir_in(scratch).unwrap();
+    let root = FileRoot::open(fixture.path()).unwrap();
+    let path = fixture.path().join("program");
+    root.write("program", b"first").unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o644);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    root.write("program", b"second").unwrap();
+    assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o755);
+}
+
+#[test]
 fn workspace_operations_use_checked_handles() {
     let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent");
     fs::create_dir_all(&scratch).unwrap();

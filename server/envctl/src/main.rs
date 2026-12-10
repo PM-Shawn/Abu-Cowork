@@ -5,9 +5,9 @@ use abu_envctl::Request;
 #[cfg(target_os = "linux")]
 use abu_envctl::group_allowed;
 use serde_json::{Value, json};
-use std::{fs, io::{self, Read, Write}, os::unix::{fs::{FileTypeExt, MetadataExt, PermissionsExt}, net::{UnixListener, UnixStream}}, path::Path, sync::{Arc, Mutex}, thread, time::Duration};
+use std::{fs, io::{self, BufReader, Write}, os::unix::{fs::{FileTypeExt, MetadataExt, PermissionsExt}, net::{UnixListener, UnixStream}}, path::Path, sync::{Arc, Mutex}, thread, time::Duration};
 
-// A connection carries one u32be-length-prefixed JSON request and reply.
+// Each connection accepts one JSON line and returns a u32be-prefixed reply.
 // Following a successful exec reply it carries bidirectional envd frames.
 fn reply(peer: &mut UnixStream, value: Value) -> io::Result<()> {
     let bytes = serde_json::to_vec(&value)?;
@@ -45,18 +45,13 @@ fn serve(mut peer: UnixStream, group: u32, runtime: Arc<Mutex<runtime::Runtime>>
     authorize(&peer, group)?;
     peer.set_read_timeout(Some(Duration::from_secs(5)))?;
     let outcome = (|| -> io::Result<_> {
-        let mut header = [0u8; 4];
-        peer.read_exact(&mut header)?;
-        let size = u32::from_be_bytes(header) as usize;
-        if !(1..=4096).contains(&size) { return Err(io::Error::other("Invalid request length")); }
-        let mut bytes = vec![0; size];
-        peer.read_exact(&mut bytes)?;
-        let request: Request = serde_json::from_slice(&bytes)?;
+        let request: Request = abu_envctl::read_request(BufReader::with_capacity(1, &mut peer))?;
         runtime.lock().unwrap().dispatch(request)
     })();
     match outcome {
-        Ok(Some(relay)) => { peer.set_read_timeout(None)?; relay.attach(peer) }
-        Ok(None) => reply(&mut peer, json!({"ok":true})),
+        Ok(runtime::Reply::Attach(relay)) => { peer.set_read_timeout(None)?; relay.attach(peer) }
+        Ok(runtime::Reply::Done) => reply(&mut peer, json!({"ok":true})),
+        Ok(runtime::Reply::Memory(bytes)) => reply(&mut peer, json!({"ok":true,"bytes":bytes})),
         Err(error) => reply(&mut peer, json!({"error":error.to_string()})),
     }
 }

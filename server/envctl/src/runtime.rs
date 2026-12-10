@@ -8,7 +8,6 @@ const DATA: &str = "/var/lib/abu";
 const RUNSC: &str = "/opt/abu/bin/runsc";
 const STATE: &str = "/run/abu-envctl/runsc";
 const CGROUP: &str = "/sys/fs/cgroup/system.slice/abu-envctl.service";
-const UPPER_BYTES: u64 = 20 << 30;
 
 fn command(exe: &str) -> Command {
     let mut command = Command::new(exe);
@@ -101,6 +100,7 @@ struct Binding { workspace: Workspace, image: Id }
 struct Live { relay: Arc<Relay> }
 #[derive(Default)]
 pub struct Runtime { live: HashMap<Id, Live> }
+pub enum Reply { Done, Attach(Arc<Relay>), Memory(u64) }
 
 pub fn prepare_service() -> io::Result<()> {
     for dir in ["/opt", "/opt/abu", DATA] { protected_entries(Path::new(dir))?; }
@@ -119,17 +119,29 @@ pub fn prepare_service() -> io::Result<()> {
 }
 
 impl Runtime {
-    pub fn dispatch(&mut self, request: Request) -> io::Result<Option<Arc<Relay>>> {
+    pub fn dispatch(&mut self, request: Request) -> io::Result<Reply> {
         match request {
-            Request::Create { env_id, workspace, image_version } => self.create(env_id, Binding { workspace, image: image_version })?,
-            Request::Exec { env_id } => return Ok(Some(self.live.get(&env_id).ok_or_else(|| io::Error::other("Environment has no live streams"))?.relay.clone())),
+            Request::Create { env_id, workspace, image_version, memory_bytes, upper_bytes } => {
+                let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+                let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+                if pages <= 0 || page_size <= 0 { return Err(io::Error::other("Cannot determine host memory")); }
+                let total = pages as u64 * page_size as u64;
+                abu_envctl::validate_limits(total, memory_bytes, upper_bytes)?;
+                self.create(env_id, Binding { workspace, image: image_version }, total, upper_bytes)?;
+            }
+            Request::Exec { env_id } => return Ok(Reply::Attach(self.live.get(&env_id).ok_or_else(|| io::Error::other("Environment has no live streams"))?.relay.clone())),
+            Request::MemoryCurrent { env_id } => {
+                if !self.live.contains_key(&env_id) { return Err(io::Error::other("Unknown live environment")); }
+                let value = fs::read_to_string(Path::new(CGROUP).join(env_id.get()).join("memory.current"))?;
+                return Ok(Reply::Memory(value.trim().parse().map_err(io::Error::other)?));
+            }
             Request::Start { env_id } => { run(runsc().args(["start", env_id.get()]))?; }
             Request::Pause { env_id } => { run(runsc().args(["pause", env_id.get()]))?; }
             Request::Resume { env_id } => { run(runsc().args(["resume", env_id.get()]))?; }
             Request::Stop { env_id } => self.remove(&env_id, false)?,
             Request::Delete { env_id } => self.remove(&env_id, true)?,
         }
-        Ok(None)
+        Ok(Reply::Done)
     }
 
     fn exists(id: &Id) -> io::Result<bool> {
@@ -140,7 +152,7 @@ impl Runtime {
         Ok(containers.into_iter().flatten().any(|entry| entry.id == id.get()))
     }
 
-    fn create(&mut self, id: Id, binding: Binding) -> io::Result<()> {
+    fn create(&mut self, id: Id, binding: Binding, total: u64, upper_bytes: u64) -> io::Result<()> {
         let data = Path::new(DATA);
         let bundle = data.join("envs").join(id.get());
         if self.live.contains_key(&id) || Self::exists(&id)? { return Err(io::Error::other("Environment already exists")); }
@@ -156,6 +168,10 @@ impl Runtime {
             ensure_directory(&path)?;
         }
         let merged = bundle.join("merged");
+        let upper = bundle.join("upper");
+        std::os::unix::fs::chown(&upper, Some(0), Some(0))?;
+        fs::set_permissions(upper, Permissions::from_mode(0o755))?;
+        fs::set_permissions(bundle.join("work"), Permissions::from_mode(0o700))?;
         let workspace_base = data.join(binding.workspace.kind.directory());
         if workspace_base.canonicalize()? != workspace_base { return Err(io::Error::other("Invalid workspace base")); }
         let workspace = checked_directory(&workspace_base, binding.workspace.id.get())?;
@@ -168,19 +184,11 @@ impl Runtime {
         protected(&image)?;
         let lower = image.join("task-rootfs");
         protected(&lower)?;
-        let limit = match std::env::var_os("ABU_ENVCTL_UPPER_BYTES") {
-            None => UPPER_BYTES,
-            Some(value) => value.to_str().ok_or_else(|| io::Error::other("Invalid quota"))?.parse::<u64>().map_err(io::Error::other)?,
-        };
-        if !(1024..=UPPER_BYTES).contains(&limit) || limit % 1024 != 0 { return Err(io::Error::other("Invalid quota")); }
-        configure_quota(&bundle, limit)?;
+        configure_quota(&bundle, upper_bytes)?;
         let fd_path = |file: &File| format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
-        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if pages <= 0 || page_size <= 0 { return Err(io::Error::other("Cannot determine host memory")); }
         let workspace_mount = bundle.join("workspace-mount");
         let skills_mount = bundle.join("skills-mount");
-        let config = oci_config(&id, workspace_mount.to_str().unwrap(), skills_mount.to_str().unwrap(), pages as u64 * page_size as u64)?;
+        let config = oci_config(&id, workspace_mount.to_str().unwrap(), skills_mount.to_str().unwrap(), total)?;
         persist(&bundle.join("config.json"), &serde_json::to_vec(&config)?)?;
         let options = format!("lowerdir={},upperdir={}/upper,workdir={}/work", lower.display(), bundle.display(), bundle.display());
         let (host, guest) = UnixStream::pair()?;
@@ -193,6 +201,10 @@ impl Runtime {
                 run(command("/usr/bin/mount").args(["--no-canonicalize", "--bind"]).arg(fd_path(source)).arg(dest))?;
             }
             run(command("/usr/bin/mount").args(["-t","overlay","-o",&options,"overlay"]).arg(&merged))?;
+            let root = fs::metadata(&merged)?;
+            if root.uid() != 0 || root.gid() != 0 || root.mode() & 0o7777 != 0o755 {
+                return Err(io::Error::other("Invalid overlay root ownership or permissions"));
+            }
             if !cmd.status()?.success() { return Err(io::Error::other("runsc create failed")); }
             if !restoring { persist(&saved, &serde_json::to_vec(&binding)?)?; }
             Ok(())
@@ -216,5 +228,15 @@ impl Runtime {
         }
         if destroy { fs::remove_dir_all(bundle)?; }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn memory_read_requires_a_live_environment() {
+        let request = serde_json::from_str(r#"{"op":"memoryCurrent","envId":"missing"}"#).unwrap();
+        assert!(Runtime::default().dispatch(request).is_err());
     }
 }

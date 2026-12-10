@@ -32,13 +32,27 @@ pub struct Workspace { pub kind: Kind, pub id: Id }
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum Request {
-    Create { env_id: Id, workspace: Workspace, image_version: Id },
+    Create { env_id: Id, workspace: Workspace, image_version: Id, upper_bytes: u64, memory_bytes: u64 },
     Start { env_id: Id }, Exec { env_id: Id }, Pause { env_id: Id }, Resume { env_id: Id },
-    Stop { env_id: Id }, Delete { env_id: Id },
+    Stop { env_id: Id }, Delete { env_id: Id }, MemoryCurrent { env_id: Id },
 }
 
 pub fn group_allowed(abu_gid: u32, primary: u32, supplementary: &[u32]) -> bool {
     primary == abu_gid || supplementary.contains(&abu_gid)
+}
+
+pub fn read_request(reader: impl io::BufRead) -> io::Result<Request> {
+    use io::BufRead;
+    let mut bytes = Vec::new();
+    reader.take(4097).read_until(b'\n', &mut bytes)?;
+    if bytes.pop() != Some(b'\n') || bytes.is_empty() { return Err(io::Error::other("Invalid request line")); }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+pub fn validate_limits(total: u64, memory: u64, upper: u64) -> io::Result<()> {
+    if memory != memory_limit(total)? { return Err(io::Error::other("Incorrect memory limit")); }
+    if !((64 << 20)..=(20 << 30)).contains(&upper) { return Err(io::Error::other("Invalid upper directory quota")); }
+    Ok(())
 }
 
 pub fn checked_directory(base: &Path, name: &str) -> io::Result<File> {

@@ -1,17 +1,20 @@
-FROM rust:1.97-alpine AS builder
+# Docker hosts register runsc with this daemon.json runtime entry:
+# "runtimes": {"runsc": {"path": "/opt/abu/bin/runsc", "runtimeArgs": ["--overlay2=none"]}}
+FROM rust:1.97-alpine@sha256:3c38f3f82c2f3d73da3b38e18d279393a04cb43ddded0e35088a8c3324d40900 AS builder
 ENV RUSTFLAGS="-C target-feature=+crt-static"
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY server/envd/ ./
 RUN cargo build --locked --release --bin envd
 
-FROM node:24-bookworm-slim
+FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
+COPY server/image/debian.sources /etc/apt/sources.list.d/debian.sources
+COPY server/image/task-requirements.txt /opt/task-requirements.txt
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl git jq ripgrep zip unzip build-essential libreoffice pandoc poppler-utils qpdf \
     ffmpeg fonts-noto-cjk python3 python3-pip python3-venv && \
-    python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir \
-    python-docx openpyxl python-pptx pypdf pdfplumber pdf2image reportlab markdown rapidocr-onnxruntime pillow lxml defusedxml playwright==1.61.1 && \
+    python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir --only-binary=:all: --require-hashes -r /opt/task-requirements.txt && \
     npm install --prefix /opt/browser playwright@1.61.1 && \
     /opt/browser/node_modules/.bin/playwright install --with-deps chromium && \
     ln -s "$(node -p "require('/opt/browser/node_modules/playwright').chromium.executablePath()")" /usr/local/bin/abu-chromium && \

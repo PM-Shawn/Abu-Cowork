@@ -1,0 +1,112 @@
+import { duplexPair } from 'node:stream';
+import { EventEmitter, once } from 'node:events';
+import { text } from 'node:stream/consumers';
+import { expect, it, vi } from 'vitest';
+import { attachEnvironment, decodeFrames, encodeFrame } from './frames';
+import { EgressProxy } from './egressProxy';
+
+function fixture(proxy = new EgressProxy('task-a')) {
+  const [wire, fromGuest] = duplexPair();
+  const lifecycle = { pause: vi.fn(), resume: vi.fn(), reclaim: vi.fn(), destroy: vi.fn(), memoryCurrent: vi.fn() };
+  const requests: ReturnType<typeof decodeFrames>['frames'] = [];
+  const received = new EventEmitter();
+  fromGuest.on('data', bytes => { requests.push(...decodeFrames(bytes).frames); received.emit('frame'); });
+  async function waitFor(count: number) { while (requests.length < count) await once(received, 'frame'); }
+  const env = attachEnvironment(wire, lifecycle, proxy);
+  const send = (channel: number, id: number, payload: string) => fromGuest.write(encodeFrame({ channel, id, payload: Buffer.from(payload) }));
+  return { env, requests, send, fromGuest, waitFor };
+}
+
+it('multiplexes command output, file bytes, same-root renames and failures', async () => {
+  const { env, requests, send, waitFor } = fixture();
+  const job = env.exec(['echo', 'ok'], { cwd: '/', env: {} });
+  const result = env.file.read({ root: 'home', path: 'report' });
+  const rename = env.file.rename({ root: 'workspace', path: 'a' }, 'b');
+  await waitFor(3);
+  const [execId, readId, renameId] = requests.map(r => r.id);
+  expect(JSON.parse(requests[2].payload.toString())).toEqual({ op: 'rename', root: 'workspace', path: 'a', to: 'b' });
+  send(1, execId, 'ok');
+  send(4, readId, 'report');
+  send(0, renameId, '{"error":"denied"}');
+  send(0, execId, '{"exit":3}');
+  await expect(rename).rejects.toThrow('denied');
+  expect(Buffer.from(await result).toString()).toBe('report');
+  expect(await text(job.stdout)).toBe('ok');
+  expect(await job.exit).toBe(3);
+});
+
+it('rejects pending operations when envd disconnects', async () => {
+  const { env, fromGuest } = fixture();
+  const result = env.file.digest({ root: 'home', path: 'file' });
+  fromGuest.end();
+  await expect(result).rejects.toThrow();
+});
+
+it('streams acknowledged stdin and CDP using the assigned request IDs', async () => {
+  const { env, requests, send, waitFor } = fixture();
+  const job = env.exec(['cat'], { cwd: '/', env: {}, stdin: true });
+  job.stdin!.end('hello');
+  await waitFor(2);
+  const id = requests[0].id;
+  expect(requests[1]).toMatchObject({ id, channel: 3, payload: Buffer.from('hello') });
+  send(0, id, '{"written":5}');
+  await waitFor(3);
+  expect(JSON.parse(requests[2].payload.toString())).toEqual({ op: 'closeStdin' });
+  send(0, id, '{"result":null}');
+  send(0, id, '{"exit":0}');
+  expect(await job.exit).toBe(0);
+  const browser = env.cdp();
+  browser.write('query');
+  await waitFor(5);
+  const browserId = requests[3].id;
+  expect(requests[4]).toMatchObject({ id: browserId, channel: 5 });
+  send(0, browserId, '{"written":5}');
+  send(5, browserId, 'answer');
+  send(0, browserId, '{"exit":0}');
+  expect(await text(browser)).toBe('answer');
+});
+
+it('delivers the proxy response and closes the guest tunnel after its final acknowledgement', async () => {
+  const proxy = new EgressProxy('refused', { subnets: [], resolve: async () => [], connect: vi.fn() });
+  const { requests, send, waitFor } = fixture(proxy);
+  const id = 0x80000001;
+  send(0, id, '{"event":"egressOpen"}');
+  send(6, id, 'CONNECT private.test:443 HTTP/1.1\r\nHost: private.test\r\n\r\n');
+  await waitFor(1);
+  expect(requests[0].channel).toBe(6);
+  expect(requests[0].payload.toString()).toContain('403 Forbidden');
+  send(0, id, JSON.stringify({ written: requests[0].payload.length }));
+  await waitFor(2);
+  expect(JSON.parse(requests[1].payload.toString())).toEqual({ op: 'closeEgress' });
+  send(0, id, '{"result":null}');
+  send(0, id, '{"event":"egressEnd"}');
+});
+
+it.each(['null', '{'])('rejects pending requests on an invalid control frame %s', async payload => {
+  const { env, requests, send, waitFor } = fixture();
+  const pending = env.file.read({ root: 'home', path: 'doc' });
+  await waitFor(1);
+  send(0, requests[0].id, payload);
+  await expect(pending).rejects.toThrow();
+});
+
+it('continues serving file requests while a command is waiting for its output to drain', async () => {
+  const { env, requests, send, waitFor } = fixture();
+  const ready = env.ready();
+  await waitFor(1);
+  send(0, requests[0].id, '{"result":null}');
+  await ready;
+  const task = env.exec(['report'], { cwd: '/', env: {} });
+  const file = env.file.read({ root: 'home', path: 'name' });
+  await waitFor(3);
+  const id = requests[1].id;
+  send(1, id, 'a'.repeat(128 * 1024));
+  send(4, requests[2].id, 'available');
+  expect(Buffer.from(await file).toString()).toBe('available');
+  const output = text(task.stdout);
+  await waitFor(4);
+  expect(JSON.parse(requests[3].payload.toString())).toEqual({ op: 'consumed', channel: 1 });
+  send(0, id, '{"exit":0}');
+  expect((await output).length).toBe(128 * 1024);
+  expect(await task.exit).toBe(0);
+});

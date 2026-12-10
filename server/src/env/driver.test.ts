@@ -1,8 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { environmentLimits, proxyEnvironment } from './driver';
-import { dockerCreateArgs, dockerRuntimeArgs, taskRuntime } from './dockerDriver';
-import { runscArgs } from './runscDriver';
+import { environmentId, environmentLimits, proxyEnvironment, validateLimits } from './driver';
+import { dockerCreateArgs, taskRuntime } from './dockerDriver';
 import { decodeFrames, encodeFrame } from './frames';
 import { permittedAddresses } from './egressProxy';
 
@@ -15,11 +14,6 @@ describe('environment limits and launch arguments', () => {
     for (const total of [0, gib, -1, NaN, Infinity, 1.5]) expect(() => environmentLimits(total)).toThrow();
   });
   it('uses persistent overlay writes and disables external networking', () => {
-    expect(runscArgs('pause', 'task-1')).toEqual(['--root', '/run/abu-envctl/runsc', '--platform=systrap', '--network=none', '--overlay2=none', 'pause', 'task-1']);
-    expect(runscArgs('create', 'task-1').slice(-4)).toEqual(['create', '--bundle', '/var/lib/abu/envs/task-1', 'task-1']);
-    expect(runscArgs('delete', 'task-1').slice(-3)).toEqual(['delete', '--force', 'task-1']);
-    expect(() => runscArgs('pause', '--help')).toThrow();
-    expect(dockerRuntimeArgs).toContain('--overlay2=none');
     const args = dockerCreateArgs('task-1', 'runsc', 'v1', { kind: 'upload', id: 'files' }, 3 * gib, true);
     for (const option of ['--pids-limit=1024', '--network=none', '--cpus=2', '--memory=2147483648', '--memory-swap=2147483648', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--storage-opt=size=20g']) expect(args).toContain(option);
     expect(args.join(' ')).toContain('/var/lib/abu/workspaces/files');
@@ -40,6 +34,25 @@ describe('environment limits and launch arguments', () => {
     expect(proxyEnvironment.http_proxy).toBe('http://127.0.0.1:3128');
     expect(proxyEnvironment.NODE_USE_ENV_PROXY).toBe('1');
   });
+  it('refuses changed CPU, PID, memory and upper directory limits', () => {
+    const limits = environmentLimits(3 * gib);
+    for (const changes of [{ cpus: 1 }, { pids: 4 }, { memoryBytes: 1 }, { upperBytes: 64 * 2 ** 20 - 1 },
+      { upperBytes: 20 * gib + 1 }, { upperBytes: NaN }]) {
+      expect(() => validateLimits({ ...limits, ...changes } as typeof limits, 3 * gib)).toThrow();
+    }
+    validateLimits({ ...limits, upperBytes: 64 * 2 ** 20 }, 3 * gib);
+  });
+  it.each(['', '..', 'a/b', '-option', 'a\n', 'a'.repeat(129)])('refuses invalid identifiers %j', id => {
+    expect(() => environmentId(id)).toThrow();
+  });
+  it('refuses invalid Docker mount sources and identifiers', () => {
+    const workspace = { kind: 'upload' as const, id: 'files' };
+    for (const mount of [{ volume: '-outside' }, { volume: 'x,dst=/etc' }, { hostDirectory: '/' },
+      { hostDirectory: 'relative' }, { hostDirectory: '/base/../etc' }, { hostDirectory: '/base,other' }]) {
+      expect(() => dockerCreateArgs('task', 'runc', 'v1', workspace, 8 * gib, false, mount)).toThrow();
+    }
+    expect(() => dockerCreateArgs('task', 'runc', '../bad', workspace, 8 * gib, false)).toThrow();
+  });
 });
 
 describe('environment frames', () => {
@@ -57,12 +70,16 @@ describe('environment frames', () => {
 });
 
 describe('egress address selection', () => {
+  it.each(['bad/24', '10.0.0.0', '10.0.0.0/24/1', '10.0.0.0/a', '10.0.0.0/33'])('rejects invalid host subnet %s', cidr => {
+    expect(() => permittedAddresses(['1.1.1.1'], [cidr])).toThrow();
+  });
   it('returns the validated numeric addresses for the outbound connection', () => {
     expect(permittedAddresses(['1.1.1.1', '2606:4700:4700::1111'], [])).toEqual(['1.1.1.1', '2606:4700:4700::1111']);
     expect(permittedAddresses(['::ffff:1.1.1.1'], [])).toEqual(['::ffff:1.1.1.1']);
   });
-  it.each(['127.1.2.3', '169.254.169.254', '10.0.0.1', '172.22.3.2', '192.168.1.1', '::', '::1', 'fe80::1', 'fd00::1', '::ffff:a00:1', '8.8.8.7', 'localhost'])('rejects a DNS answer set containing %s', address => {
-    expect(() => permittedAddresses(['1.1.1.1', address], ['8.8.8.0/24'])).toThrow();
+  it.each(['127.1.2.3', '169.254.169.254', '10.0.0.1', '172.22.3.2', '192.168.1.1', '::', '::1', 'fe80::1', 'fd00::1', '::ffff:a00:1', '8.8.8.7', 'localhost'])('filters the denied DNS address %s', address => {
+    expect(permittedAddresses(['1.1.1.1', address], ['8.8.8.0/24'])).toEqual(['1.1.1.1']);
+    expect(permittedAddresses([address], ['8.8.8.0/24'])).toEqual([]);
   });
 });
 
@@ -70,6 +87,11 @@ describe('environment image recipes', () => {
   it.each(['task', 'connector'])('runs %s as the environment user and sets every proxy', name => {
     const recipe = readFileSync(new URL(`../../image/${name}.Dockerfile`, import.meta.url), 'utf8');
     expect(recipe).toContain('USER abu');
+    const bases = recipe.match(/^FROM .+$/gmu) ?? [];
+    expect(bases).toHaveLength(2);
+    for (const base of bases) expect(base).toMatch(/@sha256:[0-9a-f]{64}(?: AS builder)?$/u);
+    expect(recipe).toContain('--require-hashes');
+    expect(recipe).toContain('debian.sources');
     expect(recipe).toContain('ENTRYPOINT ["/usr/local/bin/envd"]');
     for (const key of Object.keys(proxyEnvironment)) expect(recipe).toContain(`${key}=`);
   });

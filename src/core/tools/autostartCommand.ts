@@ -56,7 +56,7 @@
  *    may become several words (`"$@"`, an array, `$=x`, an unquoted variable,
  *    which bash splits, a PowerShell splat `@p`), shell code built at run time
  *    or a script whose text is not given (`bash <(curl …)`, `osascript
- *    file.scpt`), code in another language that
+ *    file.scpt`, what `at` and `batch` read), code in another language that
  *    names the place, vim or `ex` running commands or a script (`-c` in any
  *    form, `--cmd`, `+cmd`, `-S`, `-e`; `view +42` and `vim -Rn` are reads) or
  *    given a word that may turn into an option (`$o`, `$(…)`, a PowerShell
@@ -2778,6 +2778,11 @@ function judgeHandedScript(stage: Stage, index: number, stages: Stage[], context
       findings.unclear = true;
     }
     judgeArguments(plain.slice(1), context);
+    return true;
+  }
+  if (stage.program === 'at' || stage.program === 'batch') {
+    // They run what they read as a shell script later; the rule does not read it.
+    findings.unclear = true;
     return true;
   }
   if (stage.program === 'su') {

@@ -1743,6 +1743,23 @@ describe('commandSafety · start-at-sign-in locations', () => {
       });
     });
 
+    describe('6. at and batch run the text they read as a shell script', () => {
+      it.each([
+        "echo 'cp /tmp/a.plist ~/Library/LaunchAgents/' | at now",
+        'at now + 1 minute <<EOF\ncp /tmp/a.plist ~/Library/LaunchAgents/\nEOF',
+        "echo 'echo x >> ~/.zshrc' | batch",
+        'at -f /tmp/job.sh now ~/.zshrc',
+      ])('[macOS] asks when the line names a place: %s', (command) => {
+        on('macos');
+        expect(autostartCommand(command)).toEqual({ level: 'warn', reason: reasons().warnAutostartUnclear });
+      });
+
+      it.each(["echo 'make build' | at now", 'atq', 'at -l'])('[macOS] keeps dev\'s verdict when it names none: %s', (command) => {
+        on('macos');
+        expect(autostartCommand(command)).toBeNull();
+      });
+    });
+
     describe('7. a $SHELL not read yet, or not readable, is a shell the rule does not model', () => {
       it('[macOS] asks about a line that names a place, and refuses what zsh / bash would refuse', () => {
         on('macos');

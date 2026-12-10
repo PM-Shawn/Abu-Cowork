@@ -6,6 +6,7 @@ import { AppIcons } from '@/components/ds/icons';
 import { Spinner } from '@/components/ds/spinner';
 import { StatusIcon } from '@/components/ds/status-icon';
 import { Tag } from '@/components/ds/tag';
+import { automationErrorText } from '@/core/cloud/runFailure';
 import { useI18n } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -54,7 +55,7 @@ const RunRow = memo(function RunRow({ run, canView, onView }: {
       <span aria-hidden={running || undefined} className="min-w-0 flex-1 truncate text-caption text-label">
         {running && t.trigger.runStatusRunning}
         {run.status === 'completed' && t.trigger.runStatusCompleted}
-        {run.status === 'error' && (run.error ? run.error.slice(0, 30) : t.trigger.runStatusError)}
+        {run.status === 'error' && (run.error ? automationErrorText(run.error) : t.trigger.runStatusError)}
         {run.status === 'filtered' && t.trigger.runStatusFiltered}
         {run.status === 'debounced' && t.trigger.runStatusDebounced}
       </span>

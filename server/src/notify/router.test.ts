@@ -39,6 +39,22 @@ describe('NotifyRouter', () => {
     expect(received).toEqual(KINDS.map((kind) => expect.objectContaining({ conversationId: 'c1', kind, text: `TEXT_${kind}` })));
   });
 
+  it('holds a notification with no words yet and sends it, worded then, when its kind is delivered', () => {
+    const { store: db, events, router } = setup();
+    const received: unknown[] = [];
+    events.listen((event) => received.push(event.payload));
+    router.hold({ kind: 'done', conversationId: 'c1', runId: 'r1' });
+    router.hold({ kind: 'action', conversationId: 'c1', runId: 'r2' });
+    const states = () => db.db.prepare('SELECT kind, state FROM notifications ORDER BY rowid').all();
+    expect(states()).toEqual([{ kind: 'done', state: 'pending' }, { kind: 'action', state: 'pending' }]);
+    expect(received).toEqual([]);
+
+    router.deliverHeld(['done', 'failed'], (held) => `WORDED_${held.kind}_${held.runId}`);
+    router.deliverHeld(['done', 'failed'], () => 'SENT_TWICE');
+    expect(states()).toEqual([{ kind: 'done', state: 'sent' }, { kind: 'action', state: 'pending' }]);
+    expect(received).toEqual([expect.objectContaining({ conversationId: 'c1', runId: 'r1', kind: 'done', text: 'WORDED_done_r1', createdAt: 1_000 })]);
+  });
+
   it('keeps the notifications of a time no desktop was connected for events.subscribe with since', () => {
     const { events, router } = setup();
     const connectedUntil = events.since(0).at(-1)?.seq ?? 0;

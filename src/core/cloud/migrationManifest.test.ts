@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { buildMigrationManifest, syncMigrationSettings } from './migrationManifest';
+import { useSettingsStore } from '@/stores/settingsStore';
+import { buildMigrationManifest, readTaskPreferences, syncMigrationSettings } from './migrationManifest';
 import { createHlc } from './hlc';
 
 const scope = {
@@ -20,6 +21,7 @@ const scope = {
     tools: [{ name: 'read', description: 'Read an item', inputSchema: {} }],
   }],
   sitePermissions: { 'example.com': 'allowed' as const },
+  preferences: { language: 'en-US', maxOutputTokens: 2048 },
 };
 
 describe('migration manifest and settings', () => {
@@ -86,6 +88,36 @@ describe('migration manifest and settings', () => {
     expect(send).toHaveBeenLastCalledWith(expect.objectContaining({
       providers: [expect.objectContaining({ id: 'provider-b', deleted: true })], connectors: [],
       sitePermissions: [expect.objectContaining({ id: 'example.com', deleted: true })],
+    }));
+  });
+
+  it('carries the settings that shape a task with the language resolved, and nothing of the interface or this computer', () => {
+    const settings = { ...useSettingsStore.getState(), language: 'system' as const, agentMaxTurns: undefined, maxOutputTokens: 4096 };
+    const preferences = readTaskPreferences(settings);
+    expect(Object.keys(preferences).sort()).toEqual([
+      'activeModel', 'contextWindowSize', 'disabledAgents', 'disabledSkills', 'labs', 'language', 'maxOutputTokens',
+      'permissionMode', 'safety', 'soul', 'soulInitialized',
+    ]);
+    expect(preferences).toMatchObject({ language: 'en-US', maxOutputTokens: 4096, soul: { proactivity: settings.soul.proactivity } });
+    expect(readTaskPreferences({ ...settings, agentMaxTurns: 30 })).toMatchObject({ agentMaxTurns: 30 });
+  });
+
+  it('sends the whole preferences on the first sync and again only after one of them changed', async () => {
+    const clock = createHlc('desktop', () => 500);
+    const send = vi.fn(async () => ({ items: [] }));
+    const deps = { send, probe: vi.fn() };
+    const sources = { ...scope, providers: [], connectors: [], sitePermissions: {} };
+    const exclusions = { providers: [], connectors: [] };
+    const first = await syncMigrationSettings(sources, exclusions, {}, clock.tick, deps);
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({
+      preferences: { hlc: { time: 500, counter: 0, deviceId: 'desktop' }, values: scope.preferences },
+    }));
+    const same = await syncMigrationSettings(sources, exclusions, first.ledger, clock.tick, deps);
+    expect(send).toHaveBeenCalledOnce();
+    const changed = { ...sources, preferences: { ...scope.preferences, maxOutputTokens: 8192 } };
+    await syncMigrationSettings(changed, exclusions, same.ledger, clock.tick, deps);
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({
+      preferences: { hlc: expect.objectContaining({ deviceId: 'desktop' }), values: changed.preferences },
     }));
   });
 

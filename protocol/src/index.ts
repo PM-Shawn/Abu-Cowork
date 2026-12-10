@@ -7,4 +7,5 @@ export { ScreencastFrameHeaderSchema } from './methods/admin.ts';
 export { futureHttp } from './methods/future.ts';
 export { MAX_SPEED_TEST_BYTES } from './methods/files.ts';
 export { handoffPayload } from './methods/handoff.ts';
-export { MIRROR_REQUEST_BYTES, MIRROR_CHUNK_BASE64_LENGTH } from './methods/tasks.ts';
+export { MIRROR_REQUEST_BYTES, MIRROR_CHUNK_BASE64_LENGTH, runFailureReason } from './methods/tasks.ts';
+export { TASK_PREFERENCE_KEYS, taskPreferences } from './methods/library.ts';

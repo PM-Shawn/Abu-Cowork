@@ -506,6 +506,8 @@ interface SettingsActions {
 
   // ── Auxiliary services ──
   setAuxiliaryWebSearch: (config: AuxiliaryServices['webSearch']) => void;
+  /** Forgets the legacy image-generation service; its secret is deleted by the caller. */
+  clearAuxiliaryImageGen: () => void;
 
   // ── Image-generation backends (V2, "C-a") ──
   /** Adds a backend, auto-selecting it as default when it's the first one. Returns its id. */
@@ -1573,6 +1575,10 @@ export const useSettingsStore = create<SettingsStore>()(
           writeSecretOrDelete(SECRET_KEYS.auxWebSearch, cleaned?.apiKey ?? ''),
           'setAuxiliaryWebSearch',
         );
+      },
+
+      clearAuxiliaryImageGen: () => {
+        set((s) => ({ auxiliaryServices: { ...s.auxiliaryServices, imageGen: undefined } }));
       },
 
       // ── Image-generation backends (V2, "C-a") ──

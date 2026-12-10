@@ -79,6 +79,17 @@ export class IdempotencyCache {
     try { return await reply; } finally { this.forwarding.delete(key); }
   }
 
+  async runPrepared(deviceId: string, method: string, params: Record<string, unknown>, prepare: () => Promise<void>, work: () => unknown) {
+    const cached = this.store.db.prepare('SELECT 1 FROM request_results WHERE device_id=? AND request_id=? AND created_at>?')
+      .get(deviceId, String(params.clientRequestId), this.store.now() - IDEMPOTENCY_TTL_MS);
+    if (!cached) {
+      await prepare().then(undefined, error => {
+        this.run(deviceId, method, params, () => { throw error; });
+      });
+    }
+    return this.run(deviceId, method, params, work);
+  }
+
   run(deviceId: string, method: string, params: Record<string, unknown>, work: () => unknown): unknown {
     const clientRequestId = params.clientRequestId;
     if (typeof clientRequestId !== 'string') return work();

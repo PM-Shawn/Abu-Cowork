@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { testStore } from '../testing/fixtures';
-import { registerDevice } from '../store/devices';
+import { registerDevice, removeDevices } from '../store/devices';
 import { listDeviceTools, resolveDeviceToolName } from './connectors';
-import { createMigration, pullSettingChanges, readMigratedConnectors, readMigratedProviders, readMigratedSitePermissions } from './migration';
+import {
+  createMigration, pullSettingChanges, readMigratedConnectors, readMigratedPreferences, readMigratedProviders, readMigratedSitePermissions,
+} from './migration';
 
 const clientRequestId = '00000000-0000-4000-8000-000000000001';
 const connector = { transport: 'http' as const, name: 'Example', url: 'https://example.com' };
@@ -192,5 +194,116 @@ describe('migration settings', () => {
       { id: 'removed', hlc: { time, counter: 3, deviceId: b }, deleted: true },
     ] });
     expect(readMigratedProviders(fixture.store).map(({ id }) => id)).toEqual(['included']);
+  });
+
+  it('fails a setting, a connector and preferences stamped more than an hour after the server time, and keeps what it holds', async () => {
+    const now = fixture.clock();
+    const hour = 60 * 60 * 1000;
+    const honest = { time: now, counter: 0, deviceId: a };
+    const ahead = { time: now + hour + 1, counter: 0, deviceId: a };
+    await migration(a, {
+      clientRequestId,
+      providers: [{ id: 'p', hlc: honest, config: { name: 'Kept' }, secrets: {} }],
+      sitePermissions: [{ id: 's', hlc: honest, site: 's', verdict: 'allowed' }],
+      connectors: [{ id: 'c', hlc: honest, connector }],
+      preferences: { hlc: honest, values: { language: 'zh-CN' } },
+    });
+    const result = await migration(a, {
+      clientRequestId,
+      providers: [{ id: 'p', hlc: ahead, deleted: true }],
+      sitePermissions: [{ id: 's', hlc: ahead, site: 's', verdict: 'denied' }],
+      connectors: [{ id: 'c', hlc: ahead, deleted: true }],
+      preferences: { hlc: ahead, values: { language: 'en-US' } },
+    });
+    expect(result.items.map(({ category, status }) => [category, status])).toEqual([
+      ['providers', 'failed'], ['sitePermissions', 'failed'], ['connectors', 'failed'], ['preferences', 'failed'],
+    ]);
+    for (const item of result.items) expect(item).toMatchObject({ reason: expect.stringMatching(/^clockAhead: /) });
+    expect(readMigratedProviders(fixture.store).map(({ id }) => id)).toEqual(['p']);
+    expect(readMigratedSitePermissions(fixture.store)).toEqual({ s: 'allowed' });
+    expect(readMigratedConnectors(fixture.store).map(({ id }) => id)).toEqual(['c']);
+    expect(readMigratedPreferences(fixture.store)).toEqual({ language: 'zh-CN' });
+
+    const atLimit = { time: now + hour, counter: 0, deviceId: a };
+    const accepted = await migration(a, { clientRequestId, preferences: { hlc: atLimit, values: { language: 'en-US' } } });
+    expect(accepted.items).toEqual([{ category: 'preferences', item: { id: 'values' }, status: 'applied' }]);
+  });
+
+  describe('preferences', () => {
+    const values = {
+      language: 'zh-CN', activeModel: { providerId: 'p', modelId: 'm' }, maxOutputTokens: 2048, contextWindowSize: 64000,
+      agentMaxTurns: 10, disabledSkills: ['s'], disabledAgents: [], labs: { x: true }, permissionMode: 'standard',
+      soul: { proactivity: 'companion' }, soulInitialized: true, safety: { enableContentGuard: true, bypass: [] },
+    };
+
+    it('stores the preferences of every key the server takes, with only the language required', async () => {
+      const time = fixture.clock();
+      const full = await migration(a, { clientRequestId, preferences: { hlc: { time, counter: 0, deviceId: a }, values } });
+      expect(full.items).toEqual([{ category: 'preferences', item: { id: 'values' }, status: 'applied' }]);
+      expect(readMigratedPreferences(fixture.store)).toEqual(values);
+      const bare = await migration(a, { clientRequestId, preferences: { hlc: { time, counter: 1, deviceId: a }, values: { language: 'en-US' } } });
+      expect(bare.items).toEqual([{ category: 'preferences', item: { id: 'values' }, status: 'applied' }]);
+    });
+
+    it.each([
+      ['a key the server does not take', { ...values, anything: { nested: [1, 2] } }, 'anything'],
+      ['a language other than the two the server speaks', { ...values, language: 'fr-FR' }, 'language'],
+      ['no language', { ...values, language: undefined }, 'language'],
+      ['an unknown permission mode', { ...values, permissionMode: 'no-such-mode' }, 'permissionMode'],
+      ['a content check setting of another shape', { ...values, safety: 'x' }, 'safety'],
+      ['a turn limit that is no number', { ...values, agentMaxTurns: '10' }, 'agentMaxTurns'],
+    ])('fails preferences with %s and keeps the copy it has', async (_case, invalid, key) => {
+      const time = fixture.clock();
+      await migration(a, { clientRequestId, preferences: { hlc: { time, counter: 0, deviceId: a }, values } });
+      const result = await migration(a, { clientRequestId, preferences: {
+        hlc: { time, counter: 1, deviceId: a }, values: JSON.parse(JSON.stringify(invalid)) as Record<string, never>,
+      } });
+      expect(result.items).toEqual([{ category: 'preferences', item: { id: 'values' }, status: 'failed', reason: expect.stringContaining(key) }]);
+      expect(result.items[0]).toMatchObject({ reason: expect.stringMatching(/^invalidPreferences: /) });
+      expect(readMigratedPreferences(fixture.store)).toEqual(values);
+    });
+
+    describe('taken item by item from the desktop that changed each one last', () => {
+      const send = (deviceId: string, time: number, sent: Record<string, unknown>) =>
+        migration(deviceId, { clientRequestId, preferences: { hlc: { time, counter: 0, deviceId }, values: sent as Record<string, never> } });
+
+      it('keeps the content check desktop A turned off when desktop B then changes only the model', async () => {
+        const time = fixture.clock();
+        await send(a, time, values);
+        await send(b, time + 1, values);
+        await send(a, time + 2, { ...values, safety: { enableContentGuard: false, bypass: [] } });
+        // Desktop B still holds the content check it had; only its model changed.
+        await send(b, time + 3, { ...values, activeModel: { providerId: 'p', modelId: 'other' } });
+        expect(readMigratedPreferences(fixture.store)).toEqual({
+          ...values, safety: { enableContentGuard: false, bypass: [] }, activeModel: { providerId: 'p', modelId: 'other' },
+        });
+      });
+
+      it('takes a whole first copy at its own time, so a desktop paired later sets every item', async () => {
+        const time = fixture.clock();
+        await send(a, time, { ...values, safety: { enableContentGuard: false, bypass: [] } });
+        await send(b, time + 1, values);
+        expect(readMigratedPreferences(fixture.store)).toEqual(values);
+      });
+
+      it('leaves out an item the desktop that changed it last unset, and counts a removed desktop no longer', async () => {
+        const time = fixture.clock();
+        await send(a, time, values);
+        await send(b, time + 1, { ...values, agentMaxTurns: 50, maxOutputTokens: 4096 });
+        const { agentMaxTurns: _unset, ...withoutTurns } = values;
+        await send(a, time + 2, withoutTurns);
+        expect(readMigratedPreferences(fixture.store)).toEqual({ ...withoutTurns, maxOutputTokens: 4096 });
+        removeDevices(fixture.store, [b]);
+        expect(readMigratedPreferences(fixture.store)).toEqual(withoutTurns);
+      });
+
+      it('answers a copy no newer than the one it holds as unchanged and changes nothing', async () => {
+        const time = fixture.clock();
+        await send(a, time + 5, values);
+        const stale = await send(a, time + 4, { ...values, maxOutputTokens: 1 });
+        expect(stale.items).toEqual([{ category: 'preferences', item: { id: 'values' }, status: 'unchanged' }]);
+        expect(readMigratedPreferences(fixture.store)).toEqual(values);
+      });
+    });
   });
 });

@@ -4,11 +4,14 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { DesignSystemProvider } from '@/components/ds/provider';
+import { cloudConnection } from '@/core/cloud/connection';
+import { CloudRpcError } from '@/core/cloud/client';
 import { outputSender } from '@/core/im/outputSender';
 import { getI18n, initLanguage } from '@/i18n';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { useIMChannelStore } from '@/stores/imChannelStore';
 import { useProjectStore } from '@/stores/projectStore';
+import { useToastStore } from '@/stores/toastStore';
 import { useTriggerStore } from '@/stores/triggerStore';
 import type { Trigger, TriggerCapability, TriggerPermissions } from '@/types/trigger';
 import { passSettleInterval } from '@/test/dsWindows';
@@ -379,8 +382,53 @@ describe('TriggerEditor', () => {
 
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
     useTriggerStore.setState({ createTrigger: realActions.createTrigger, updateTrigger: realActions.updateTrigger });
     resetStores();
+  });
+
+  it('keeps an IM listener on the computer when a server is connected', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(cloudConnection, 'automationSession').mockReturnValue({
+      serverId: 'server', capabilities: ['triggers'], call: vi.fn(),
+    });
+    openEditor();
+    renderEditor();
+    const { cloud, trigger } = getI18n();
+    expect(screen.getByRole('combobox', { name: cloud.runLocation })).toHaveTextContent(cloud.title);
+    await user.click(screen.getByRole('radio', { name: trigger.imSource }));
+    const select = screen.getByRole('combobox', { name: cloud.runLocation });
+    expect(select).toHaveTextContent(cloud.thisComputer);
+    await user.click(select);
+    expect(screen.getByRole('option', { name: cloud.title })).toHaveAttribute('aria-disabled', 'true');
+  });
+
+  it('keeps the webhook editor open and shows the certificate failure returned by the server', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(BASE_TIME);
+    const failure = new CloudRpcError(-32603, 'Certificate authority rejected the DNS challenge');
+    const call = vi.fn().mockRejectedValue(failure);
+    vi.spyOn(cloudConnection, 'automationSession').mockReturnValue({
+      serverId: 'server', capabilities: ['triggers'], call,
+    });
+    try {
+      openEditor();
+      renderEditor();
+      fireEvent.change(nameField(), { target: { value: 'Webhook listener' } });
+      fireEvent.change(promptField(), { target: { value: 'Summarize the event' } });
+      await act(async () => { fireEvent.click(saveButton()); });
+
+      expect(call).toHaveBeenCalledWith('triggers.upsert', expect.objectContaining({
+        trigger: expect.objectContaining({ location: 'cloud', source: { type: 'http' } }),
+      }));
+      expect(useTriggerStore.getState().showEditor).toBe(true);
+      expect(useTriggerStore.getState().cloudTriggers).toEqual({});
+      const toast = useToastStore.getState().toasts.at(-1)!;
+      expect(toast).toMatchObject({ type: 'error', title: getI18n().panel.saveFailedTitle, message: failure.message });
+      useToastStore.getState().removeToast(toast.id);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   describe('what a save hands to the store', () => {

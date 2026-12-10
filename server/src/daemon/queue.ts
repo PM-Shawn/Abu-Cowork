@@ -41,6 +41,16 @@ export function queueHead(store: Store): string | undefined {
   return row?.run_id;
 }
 
+/** The first queued run that has saved no continuation state, so it starts from its message. */
+export function firstFreshInQueue(store: Store): string | undefined {
+  const row = store.db.prepare(`
+    SELECT q.run_id FROM run_queue q JOIN runs r ON r.id = q.run_id WHERE r.state_revision IS NULL
+      AND NOT EXISTS (SELECT 1 FROM settings s WHERE s.key = 'handoff:mirror-reservation:' || r.conversation_id)
+    ORDER BY q.enqueued_seq LIMIT 1
+  `).get() as { run_id: string } | undefined;
+  return row?.run_id;
+}
+
 /** Each queued run with the number of runs ahead of it. */
 export function queuePositions(store: Store): Array<{ runId: string; conversationId: string; position: number }> {
   const rows = store.db.prepare(`

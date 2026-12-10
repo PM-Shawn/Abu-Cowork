@@ -24,7 +24,7 @@ it.each(['result', 'deferred', 'error'])('keeps the delivered operation and reco
     const [{ name: tool }] = listDeviceTools(store);
     const input = { text: 'Meeting notes' };
     const digest = externalInputDigest(input);
-    beginOperation(store, { conversationId, runId, toolUseId, toolName: tool, inputDigest: digest, userText: 'Save notes' });
+    beginOperation(store, { conversationId, runId, toolUseId, toolName: tool, inputDigest: digest, userText: 'Save notes', confirmedText: 'Confirmed' });
     await desktop.client.sendPresence(true);
     await desktop.client.call('session.hello', { deviceId: desktop.device.deviceId, appVersion: '1', platform: 'darwin',
       protocolVersion: 1, minServerProtocol: 1, capabilities: [] });

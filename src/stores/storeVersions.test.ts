@@ -1,4 +1,11 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+// @vitest-environment happy-dom
+import { describe, it, expect, beforeAll, vi } from 'vitest';
+
+let scheduleStore: typeof import('./scheduleStore').useScheduleStore;
+let triggerStore: typeof import('./triggerStore').useTriggerStore;
+// Only the id of the definition matters to the store's bookkeeping.
+const handover = (id: string) =>
+  ({ serverId: 'server', clientRequestId: `request-${id}`, definition: { id } }) as never;
 
 // All persisted stores must be registered here.
 // When adding a new persist store, add it to this list — otherwise this test fails.
@@ -11,8 +18,8 @@ const PERSISTED_STORES = [
   { key: 'abu-permissions', minVersion: 1 },
   { key: 'abu-workspace', minVersion: 1 },
   { key: 'abu-mcp-store', minVersion: 1 },
-  { key: 'abu-schedule', minVersion: 7 },
-  { key: 'abu-triggers', minVersion: 4 },
+  { key: 'abu-schedule', minVersion: 8 },
+  { key: 'abu-triggers', minVersion: 5 },
   { key: 'abu-im-channel', minVersion: 2 },
   { key: 'abu-projects', minVersion: 1 },
   { key: 'abu-project-hint', minVersion: 1 },
@@ -42,8 +49,8 @@ beforeAll(async () => {
   await import('./permissionStore');
   await import('./workspaceStore');
   await import('./mcpStore');
-  await import('./scheduleStore');
-  await import('./triggerStore');
+  ({ useScheduleStore: scheduleStore } = await import('./scheduleStore'));
+  ({ useTriggerStore: triggerStore } = await import('./triggerStore'));
   await import('./imChannelStore');
   await import('./projectStore');
   await import('./projectHintStore');
@@ -64,6 +71,52 @@ beforeAll(async () => {
 }, 120_000); // Store imports trigger on-the-fly transforms; under v8 coverage instrumentation a cold cache exceeds 30s, so allow a generous ceiling (inline timeout overrides global hookTimeout)
 
 describe('Store version compliance', () => {
+  it('writes the schedule and trigger versions with persisted handover state', () => {
+    scheduleStore.getState().beginAdoption(handover('schedule'));
+    triggerStore.getState().beginAdoption(handover('trigger'));
+    expect(JSON.parse(localStorage.getItem('abu-schedule')!)).toMatchObject({
+      version: 8, state: { pendingAdoptions: { schedule: handover('schedule') }, pendingReleases: {} },
+    });
+    expect(JSON.parse(localStorage.getItem('abu-triggers')!)).toMatchObject({
+      version: 5, state: { pendingAdoptions: { trigger: handover('trigger') }, pendingReleases: {} },
+    });
+    scheduleStore.getState().finishAdoption('schedule');
+    triggerStore.getState().finishAdoption('trigger');
+  });
+
+  it('initializes handover fields when loading older device automations', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-10T00:00:00Z'));
+    const schedule = {
+      id: 'legacy-schedule', name: 'Weekly report', prompt: 'Summarize', status: 'paused',
+      schedule: { frequency: 'weekly', time: { hour: 9, minute: 0 }, dayOfWeek: 1 },
+      createdAt: 1, updatedAt: 2, runs: [], totalRuns: 0,
+    };
+    const trigger = {
+      id: 'legacy-trigger', name: 'Timed listener', status: 'active', source: { type: 'cron', intervalSeconds: 60 },
+      filter: { type: 'always' }, action: { prompt: 'Summarize' }, debounce: { enabled: false, windowSeconds: 0 },
+      createdAt: 1, updatedAt: 2, runs: [], totalRuns: 0,
+    };
+    try {
+      scheduleStore.getState().beginAdoption(handover(schedule.id));
+      triggerStore.getState().beginAdoption(handover(trigger.id));
+      localStorage.setItem('abu-schedule', JSON.stringify({ version: 7, state: { tasks: { [schedule.id]: schedule } } }));
+      localStorage.setItem('abu-triggers', JSON.stringify({ version: 4, state: { triggers: { [trigger.id]: trigger } } }));
+      await scheduleStore.persist.rehydrate();
+      await triggerStore.persist.rehydrate();
+      expect(JSON.parse(localStorage.getItem('abu-schedule')!)).toMatchObject({
+        version: 8, state: { tasks: { [schedule.id]: schedule }, desktopHistory: {}, pendingReleases: {} },
+      });
+      expect(JSON.parse(localStorage.getItem('abu-triggers')!)).toMatchObject({
+        version: 5, state: { triggers: { [trigger.id]: trigger }, desktopHistory: {}, pendingReleases: {} },
+      });
+      expect(scheduleStore.getState().pendingAdoptions).toEqual({});
+      expect(triggerStore.getState().pendingAdoptions).toEqual({});
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('all persisted stores should have version in their stored data', () => {
     for (const { key, minVersion } of PERSISTED_STORES) {
       const raw = localStorage.getItem(key);

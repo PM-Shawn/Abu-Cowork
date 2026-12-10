@@ -127,6 +127,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
   const env = createEnvFiles(daemon);
   let delegate: ToolDefinition['execute'];
   const tools = createWorkerToolInvoker({
+    ceiling: start.runPermissionCeiling,
     delegate: (input, context) => delegate(input, context),
     daemon, env, conversationId, runId, signal, permissionMode: start.permissionMode as PermissionMode, deviceTools: start.deviceTools,
   });
@@ -376,6 +377,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
       const params: AgentRunParams = {
         runId, clientMessageId: userMessageId, conversationId, userMessage,
         options: { workspacePathSnapshot: ENV_WORKSPACE, authorizationScopeId: runId, prePersistedUserMessageId: userMessageId,
+          runPermissionCeiling: start.runPermissionCeiling,
           allowedTools: toolList.map(tool => tool.name) },
         orchestration,
         conversationSnapshot: structuredClone(conversation),

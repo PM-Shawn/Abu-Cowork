@@ -235,6 +235,8 @@ export default defineConfig([
     '.wt-*/',
     '.claude/worktrees/',
     'sidecar/index.mjs',
+    // scripts/build-server.mjs bundles the server program here the same way.
+    'server/dist',
     // electron/generated/ holds esbuild output too (scripts/gen-ledger-reader.mjs
     // bundles src/core/session/ledgerReader.ts for the main process). Generated,
     // tracked, never hand-edited — same treatment as the bundle above.

@@ -439,6 +439,21 @@ describe('settingsStore whitespace trim', () => {
     });
   });
 
+  describe('clearAuxiliaryImageGen', () => {
+    it('forgets the image service and keeps the web search service', () => {
+      useSettingsStore.setState({
+        auxiliaryServices: {
+          imageGen: { provider: 'openai', apiKey: 'image-key' },
+          webSearch: { provider: 'tavily', apiKey: 'search-key' },
+        } as never,
+      });
+      useSettingsStore.getState().clearAuxiliaryImageGen();
+      const services = useSettingsStore.getState().auxiliaryServices;
+      expect(services.imageGen).toBeUndefined();
+      expect(services.webSearch?.apiKey).toBe('search-key');
+    });
+  });
+
 });
 
 describe('settingsStore partialize', () => {

@@ -31,7 +31,7 @@ it('blocks move back when a delivered step becomes uncertain during preparation'
     fixture.createConversation('notes');
     await request();
     fixture.store.db.exec("INSERT INTO runs(id,conversation_id,source,state,waiting_for,started_at) VALUES ('run','notes','user','waiting','outcome',1)");
-    beginOperation(fixture.store, { conversationId: 'notes', runId: 'run', toolUseId: 'send', toolName: 'send_notice', userText: 'Send notice', inputDigest: 'a'.repeat(64) });
+    beginOperation(fixture.store, { conversationId: 'notes', runId: 'run', toolUseId: 'send', toolName: 'send_notice', userText: 'Send notice', inputDigest: 'a'.repeat(64), confirmedText: 'Confirmed' });
     enterWait(fixture.store, { conversationId: 'notes', runId: 'run', toolUseId: 'send', kind: 'outcome', detail: { userText: 'Send notice' } });
     scan.resolve([]);
     await event.promise;

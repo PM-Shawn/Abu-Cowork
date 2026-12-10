@@ -13,6 +13,7 @@ import { createDaemonChannel } from './daemonChannel';
 import { createNodeSecretRedactor } from './hosts/nodeSecretRedactor';
 import { ENV_WORKSPACE } from './hosts/envFiles';
 import { runWorkerAttempt, type WorkerOutcome } from './hosts/workerRuntimeHost';
+import { takeTaskSettings } from './taskSettings';
 
 // One worker process runs one attempt of one run. stdout carries protocol
 // lines only; every diagnostic goes to stderr with model credentials removed.
@@ -71,7 +72,7 @@ function terminateProtocol(error: unknown): void {
 const daemon = createDaemonChannel({ write, fatal: terminateProtocol });
 
 function applySettings(revision: number, partial: Record<string, unknown>): void {
-  const merged = { ...(current ?? {}), ...partial } as SettingsState;
+  const merged = { ...(current ?? {}), ...takeTaskSettings(partial) } as SettingsState;
   // The task environment is the isolation boundary; desktop isolation and
   // computer control do not apply inside a worker.
   const next: SettingsState = {

@@ -1,6 +1,8 @@
 import { chmodSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
+import initSql from '../../migrations/0001_init.sql?raw';
 import { openStore, SCHEMA_VERSION } from './store';
 import { getSetting, setSetting } from './settings';
 import { enqueueRun } from './queue';
@@ -87,6 +89,24 @@ describe('store', () => {
       ).all() as { name: string }[]).map((row) => row.name);
       expect(version.user_version).toBe(SCHEMA_VERSION);
       expect(names).toEqual([...TABLES].sort());
+      store.close();
+    });
+
+    it('migrates a schema version 1 database through each version, giving each operation an empty reminded_at', () => {
+      const dir = testDir();
+      dirs.push(dir);
+      const path = join(dir.path, 'abu.db');
+      const old = new DatabaseSync(path);
+      old.exec(initSql);
+      old.exec('PRAGMA user_version = 1');
+      old.prepare(`INSERT INTO external_ops (id, run_id, conversation_id, tool_use_id, tool_name, input_digest, state, revision, started_at)
+        VALUES ('op', 'r', 'c', 't', 'http_fetch', 'd', 'uncertain', 0, 0)`).run();
+      old.close();
+      const store = openStore(path, manualClock());
+      expect(store.db.prepare('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
+      expect(store.db.prepare('SELECT id, reminded_at FROM external_ops').all()).toEqual([{ id: 'op', reminded_at: null }]);
+      expect(store.db.prepare('SELECT run_permission_ceiling FROM runs').all()).toEqual([]);
+      expect(store.db.prepare('SELECT COUNT(*) AS n FROM handoff_receipts').get()).toEqual({ n: 0 });
       store.close();
     });
 

@@ -91,6 +91,14 @@ describe('TriggerRunHistory', () => {
     expect(rows()[5]).toHaveTextContent('已去重');
   });
 
+  it('words an event the server refused in the interface language, with no way to a conversation', () => {
+    renderHistory([{ id: 'run-9', triggerId: 't', conversationId: '', startedAt: ago(1), completedAt: ago(1), status: 'error', error: 'eventTooLarge' }]);
+    expect(rows()[0]).toHaveTextContent('这次事件带来的数据太多，没有运行。请让发送方只发送任务需要的内容。');
+    expect(classes(rows()[0].querySelector('svg')!)).toContain('text-danger');
+    expect(viewButtons()).toEqual([]);
+    expect(rows()[0].querySelector('[title]')).toBeNull();
+  });
+
   it('marks the outcome with a shape as well as a color, and turns only for a run in progress', () => {
     renderHistory(RUNS);
     expect(rows()[0].querySelectorAll('[data-ds-spinner]')).toHaveLength(1);

@@ -2,11 +2,13 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import initSql from '../../migrations/0001_init.sql?raw';
-import handoffStorageSql from '../../migrations/0002_handoff_storage.sql?raw';
+import automationsSql from '../../migrations/0002_automations.sql?raw';
+import externalOpsRemindedAtSql from '../../migrations/0003_external_ops_reminded_at.sql?raw';
+import handoffStorageSql from '../../migrations/0004_handoff_storage.sql?raw';
 import { createSecretBox, type SecretBox } from './secrets';
 
-export const SCHEMA_VERSION = 2;
-const MIGRATIONS: readonly string[] = [initSql, handoffStorageSql];
+export const SCHEMA_VERSION = 4;
+const MIGRATIONS: readonly string[] = [initSql, automationsSql, externalOpsRemindedAtSql, handoffStorageSql];
 
 export type Clock = () => number;
 
@@ -18,6 +20,21 @@ export interface Store {
   readonly secrets: SecretBox;
   transaction<T>(fn: () => T, onRollback?: (error: unknown) => T): T;
   close(): void;
+}
+
+/** The triggers and views of a database, as `sqlite_schema` stores them. */
+export function schemaObjects(db: DatabaseSync): string[] {
+  return db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE type IN ('trigger','view') ORDER BY type, name")
+    .all().map((row) => JSON.stringify(row));
+}
+
+/** The triggers and views the migrations up to `version` create. */
+export function migratedSchemaObjects(version: number): string[] {
+  const db = new DatabaseSync(':memory:');
+  try {
+    for (const sql of MIGRATIONS.slice(0, version)) db.exec(sql);
+    return schemaObjects(db);
+  } finally { db.close(); }
 }
 
 function migrate(db: DatabaseSync): void {

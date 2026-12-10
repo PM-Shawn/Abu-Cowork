@@ -62,7 +62,7 @@ interface QuestionRow {
 interface OpRow {
   id: string; run_id: string; conversation_id: string; tool_use_id: string; tool_name: string; input_digest: string;
   user_text: string | null; state: 'started' | 'completed' | 'uncertain' | 'resolved'; result: string | null;
-  resolution: 'completed' | 'retry' | 'stop' | null; revision: number; started_at: number;
+  resolution: 'completed' | 'retry' | 'stop' | null; revision: number; started_at: number; reminded_at: number | null;
 }
 
 /**
@@ -135,7 +135,7 @@ export function pendingItems(store: Store, runId: string): PendingItem[] {
       const detail = { toolName: row.tool_name, userText: row.user_text ?? row.tool_name };
       return {
         kind: 'outcome', id: row.id, runId: row.run_id, conversationId: row.conversation_id, revision: row.revision,
-        detail, summary: waitSummary('outcome', detail), createdAt: row.started_at, remindedAt: null, rereminded: true,
+        detail, summary: waitSummary('outcome', detail), createdAt: row.started_at, remindedAt: row.reminded_at, rereminded: true,
       };
     });
   return [...approvals, ...questions, ...outcomes].sort((a, b) => a.createdAt - b.createdAt);
@@ -157,8 +157,9 @@ function itemTable(kind: WaitKind): 'approvals' | 'questions' | 'external_ops' {
   return kind === 'question' ? 'questions' : kind === 'outcome' ? 'external_ops' : 'approvals';
 }
 
+/** An operation waiting on the person gets one notice and no reminder, so it has no `rereminded_at`. */
 export function markReminded(store: Store, item: PendingItem, column: 'reminded_at' | 'rereminded_at'): void {
-  if (item.kind === 'outcome') return;
+  if (item.kind === 'outcome' && column !== 'reminded_at') throw new Error('An operation waiting on the person is never reminded');
   store.db.prepare(`UPDATE ${itemTable(item.kind)} SET ${column} = ? WHERE id = ?`).run(store.now(), item.id);
 }
 
@@ -210,11 +211,10 @@ export function answerQuestion(store: Store, input: { questionId: string; revisi
   });
 }
 
-export function resolveOutcome(store: Store, input: { opId: string; revision: number; choice: 'completed' | 'retry' | 'stop'; confirmedText: string }): { runId: string; conversationId: string } {
+export function resolveOutcome(store: Store, input: { opId: string; revision: number; choice: 'completed' | 'retry' | 'stop' }): { runId: string; conversationId: string } {
   return store.transaction(() => {
-    const result = input.choice === 'completed' ? JSON.stringify(input.confirmedText) : null;
-    const changed = store.db.prepare(`UPDATE external_ops SET state = 'resolved', resolution = ?, result = ?, revision = revision + 1, completed_at = ?
-      WHERE id = ? AND revision = ? AND state = 'uncertain'`).run(input.choice, result, store.now(), input.opId, input.revision);
+    const changed = store.db.prepare(`UPDATE external_ops SET state = 'resolved', resolution = ?, revision = revision + 1, completed_at = ?
+      WHERE id = ? AND revision = ? AND state = 'uncertain'`).run(input.choice, store.now(), input.opId, input.revision);
     if (changed.changes === 0) settleFailure(store, 'external_ops', input.opId, 'Operation');
     return runOf(store, 'external_ops', input.opId);
   });
@@ -228,10 +228,13 @@ export function cancelPending(store: Store, runId: string): void {
 }
 
 /**
- * `ops.begin`: a completed operation (or one the person confirmed) hands back its result,
- * one the person chose to run again starts over, and one nobody decided is refused.
+ * `ops.begin`: a completed operation hands back its result, one the person confirmed hands
+ * back `confirmedText` (worded in the language the resumed run has), one the person chose
+ * to run again starts over, and one nobody decided is refused.
  */
-export function beginOperation(store: Store, input: { runId: string; conversationId: string; toolUseId: string; toolName: string; inputDigest: string; userText: string }): { kind: 'execute'; opId: string } | { kind: 'completed'; result: unknown } {
+export function beginOperation(store: Store, input: {
+  runId: string; conversationId: string; toolUseId: string; toolName: string; inputDigest: string; userText: string; confirmedText: string;
+}): { kind: 'execute'; opId: string } | { kind: 'completed'; result: unknown } {
   return store.transaction(() => {
     const row = store.db.prepare('SELECT * FROM external_ops WHERE tool_use_id = ?').get(input.toolUseId) as unknown as OpRow | undefined;
     if (!row) {
@@ -243,9 +246,8 @@ export function beginOperation(store: Store, input: { runId: string; conversatio
     if (row.conversation_id !== input.conversationId || row.input_digest !== input.inputDigest) {
       throw new WorkerRequestFailure(-32602, 'This tool use was recorded with another input');
     }
-    if (row.state === 'completed' || (row.state === 'resolved' && row.resolution === 'completed')) {
-      return { kind: 'completed', result: JSON.parse(row.result!) as unknown };
-    }
+    if (row.state === 'completed') return { kind: 'completed', result: JSON.parse(row.result!) as unknown };
+    if (row.state === 'resolved' && row.resolution === 'completed') return { kind: 'completed', result: input.confirmedText };
     if (row.state === 'resolved' && row.resolution === 'retry') {
       store.db.prepare(`UPDATE external_ops SET state = 'started', resolution = NULL, result = NULL, completed_at = NULL,
         revision = revision + 1, started_at = ? WHERE id = ?`).run(store.now(), row.id);

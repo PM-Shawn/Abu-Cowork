@@ -1,0 +1,398 @@
+import * as fs from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { RpcErrorCode } from '@abu/protocol';
+import { createConversationGoal } from '@/core/goal/goalService';
+import { kickGoalDriver, resetGoalDriverForTest } from '@/core/goal/goalDriver';
+import { buildWorker } from '../../../scripts/build-worker.mjs';
+import type { ModelAnswer, ModelCall } from '../worker/testing/fakeModelServer';
+import { REMINDER_DELAY_MS } from './reminders';
+import { completeOperation, pendingItems } from './waits';
+import { GIB, heldAnswer, runsOf, runStates, startRunFixture, toolResults, type RunFixture } from './testing/runFixture';
+
+// The daemon's run service with real worker processes, a local task environment and a
+// loopback model. The clock is fake: reminders, goal retries and the time recorded in
+// SQLite move only when a test advances it.
+
+const scratch = path.join(process.cwd(), '.agent', 'daemon-run-tests');
+const workerPath = path.join(scratch, 'worker.mjs');
+const START = new Date('2026-12-10T08:00:00Z');
+const MINUTE = 60_000;
+const fixtures: RunFixture[] = [];
+
+beforeAll(async () => {
+  await fs.mkdir(scratch, { recursive: true });
+  await buildWorker({ outfile: workerPath });
+}, 60_000);
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  vi.setSystemTime(START);
+  resetGoalDriverForTest();
+});
+
+afterEach(async () => {
+  for (const fixture of fixtures.splice(0)) await fixture.close();
+  vi.useRealTimers();
+});
+
+/** Answers by the task text in the request: each task has its own list, used in order. */
+function script(tasks: Record<string, Array<ModelAnswer | (() => ModelAnswer | Promise<ModelAnswer>)>>) {
+  const used = new Map<string, number>();
+  return (call: ModelCall): ModelAnswer | Promise<ModelAnswer> => {
+    const text = JSON.stringify(call.messages);
+    const task = Object.keys(tasks).find((name) => text.includes(name));
+    if (!task) throw new Error(`No script for the request: ${text.slice(0, 200)}`);
+    const index = used.get(task) ?? 0;
+    used.set(task, index + 1);
+    const answer = tasks[task][index];
+    if (answer === undefined) throw new Error(`The script of ${task} has no answer ${index}`);
+    return typeof answer === 'function' ? answer() : answer;
+  };
+}
+
+async function open(options: Omit<Parameters<typeof startRunFixture>[0], 'workerPath' | 'scratch'>): Promise<RunFixture> {
+  const fixture = await startRunFixture({ workerPath, scratch, ...options });
+  fixtures.push(fixture);
+  return fixture;
+}
+
+/** Resolves once `check` holds, re-checking after every activity and pending zero-delay timer. */
+async function until(fixture: RunFixture, check: () => boolean): Promise<void> {
+  for (;;) {
+    const changed = new Promise<void>((resolve) => {
+      const off = fixture.onActivity(() => { off(); resolve(); });
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    if (check()) return;
+    await changed;
+  }
+}
+
+function runOf(fixture: RunFixture, conversationId: string) {
+  const runs = runsOf(fixture.store, conversationId);
+  return runs[runs.length - 1];
+}
+
+function stateIs(fixture: RunFixture, conversationId: string, ...states: string[]): () => boolean {
+  return () => {
+    const run = runOf(fixture, conversationId);
+    return run !== undefined && states.includes(run.state);
+  };
+}
+
+function notifications(fixture: RunFixture, conversationId?: string) {
+  return fixture.store.db.prepare('SELECT kind, target, state, created_at FROM notifications WHERE (? IS NULL OR conversation_id = ?) ORDER BY rowid')
+    .all(conversationId ?? null, conversationId ?? null) as Array<{ kind: string; target: string; state: string; created_at: number }>;
+}
+
+function workspaceOf(fixture: RunFixture, conversationId: string): string {
+  return path.join(fixture.root, 'env', conversationId, 'workspace');
+}
+
+const RM = { id: 'call-rm', name: 'run_command', input: { command: 'rm -f note.txt' } };
+const WRITE = (content: string, file = 'note.txt') => ({ id: `call-write-${content}`, name: 'write_file', input: { path: file, content } });
+
+describe('RunService', () => {
+  describe('queue', () => {
+    it('runs one task at a time on 2 cores 4 GB, pushes queue positions as they change, and starts the next run while one waits', async () => {
+      const first = heldAnswer();
+      const fixture = await open({ answer: script({
+        TASK_A: [() => first.promise, 'A done.'],
+        TASK_B: ['B done.'],
+        TASK_C: ['C done.'],
+      }) });
+      for (const id of ['a', 'b', 'c']) fixture.createConversation(id);
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 1);
+      fixture.service.enqueue({ conversationId: 'b', source: 'user', message: 'TASK_B', hidden: false });
+      fixture.service.enqueue({ conversationId: 'c', source: 'user', message: 'TASK_C', hidden: false });
+      expect(runStates(fixture.published, 'b')).toEqual([{ conversationId: 'b', state: 'queued', queuePosition: 0 }]);
+      expect(runStates(fixture.published, 'c')).toEqual([{ conversationId: 'c', state: 'queued', queuePosition: 1 }]);
+
+      // A waits for approval: it holds no slot, so B starts and C moves up.
+      first.release({ calls: [RM] });
+      await until(fixture, stateIs(fixture, 'c', 'finished'));
+      expect(runOf(fixture, 'a').state).toBe('waiting');
+      expect(runStates(fixture.published, 'b').map((payload) => payload.state)).toEqual(['queued', 'running', 'finished']);
+      expect(runStates(fixture.published, 'c')).toEqual([
+        { conversationId: 'c', state: 'queued', queuePosition: 1 },
+        { conversationId: 'c', state: 'queued', queuePosition: 0 },
+        { conversationId: 'c', state: 'running' },
+        { conversationId: 'c', state: 'finished' },
+      ]);
+    }, 60_000);
+  });
+
+  describe('waits', () => {
+    it('resumes an approved run in resume mode and runs the command once; a second device deciding the same approval is told it was handled', async () => {
+      const fixture = await open({ answer: script({ TASK_A: [{ calls: [WRITE('NOTE_MARKER')] }, { calls: [RM] }, 'Removed.'] }) });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, stateIs(fixture, 'a', 'waiting'));
+      const [item] = pendingItems(fixture.store, runOf(fixture, 'a').id);
+      expect(runStates(fixture.published, 'a').at(-1)).toMatchObject({
+        state: 'waiting', waitingFor: 'approval', pending: { id: item.id, revision: 0, detail: { command: 'rm -f note.txt', summary: 'rm -f note.txt' } },
+      });
+      expect(existsSync(path.join(workspaceOf(fixture, 'a'), 'note.txt'))).toBe(true);
+
+      fixture.service.decideApproval({ approvalId: item.id, revision: 0, allow: true, deviceId: 'laptop' });
+      expect(() => fixture.service.decideApproval({ approvalId: item.id, revision: 0, allow: false, deviceId: 'desktop' }))
+        .toThrow(expect.objectContaining({ code: RpcErrorCode.alreadyHandled }));
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      expect(existsSync(path.join(workspaceOf(fixture, 'a'), 'note.txt'))).toBe(false);
+      // Three model requests: the resumed attempt did not repeat the write or its request.
+      expect(fixture.model.calls).toHaveLength(3);
+      expect(toolResults(fixture.model.calls[2]).run_command).toBeDefined();
+      expect(runsOf(fixture.store, 'a')).toHaveLength(1);
+      expect(existsSync(fixture.runState('a'))).toBe(false);
+    }, 60_000);
+
+    it('gives the answer to a question to the resumed run', async () => {
+      const question = { questions: [{ header: 'Scope', question: 'Which folder?', multiSelect: false, options: [{ label: 'reports' }, { label: 'drafts' }] }] };
+      const fixture = await open({ answer: script({ TASK_A: [{ calls: [{ id: 'call-ask', name: 'ask_user_question', input: question }] }, 'Answered.'] }) });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, stateIs(fixture, 'a', 'waiting'));
+      const [item] = pendingItems(fixture.store, runOf(fixture, 'a').id);
+      expect(item).toMatchObject({ kind: 'question', summary: 'Which folder?' });
+      fixture.service.answerQuestion({ questionId: item.id, revision: 0, answer: 'reports', deviceId: 'laptop' });
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      expect(toolResults(fixture.model.calls[1]).ask_user_question).toContain('reports');
+    }, 60_000);
+
+    it('ends a waiting run that the person stops, removes its continuation state and keeps the files it made', async () => {
+      const fixture = await open({ answer: script({ TASK_A: [{ calls: [WRITE('KEPT_MARKER')] }, { calls: [RM] }] }) });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, stateIs(fixture, 'a', 'waiting'));
+      expect(existsSync(fixture.runState('a'))).toBe(true);
+      await fixture.service.stopConversation('a');
+      expect(runOf(fixture, 'a').state).toBe('stopped');
+      expect(existsSync(fixture.runState('a'))).toBe(false);
+      expect(pendingItems(fixture.store, runOf(fixture, 'a').id)).toEqual([]);
+      expect(await fs.readFile(path.join(workspaceOf(fixture, 'a'), 'note.txt'), 'utf8')).toBe('KEPT_MARKER');
+      expect(runStates(fixture.published, 'a').at(-1)).toEqual({ conversationId: 'a', state: 'stopped' });
+    }, 60_000);
+
+    it('stops a running run at its next step boundary and keeps the file it already wrote', async () => {
+      const held = heldAnswer();
+      const fixture = await open({ answer: script({ TASK_A: [{ calls: [WRITE('STEP_ONE')] }, () => held.promise] }) });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 2);
+      await fixture.service.stopConversation('a');
+      held.release('Too late.');
+      await until(fixture, stateIs(fixture, 'a', 'stopped'));
+      expect(existsSync(fixture.runState('a'))).toBe(false);
+      expect(await fs.readFile(path.join(workspaceOf(fixture, 'a'), 'note.txt'), 'utf8')).toBe('STEP_ONE');
+    }, 60_000);
+
+    it('notifies on entering the wait and again after two hours, never refuses by time, and keeps the reminder time across a restart at one hour', async () => {
+      const fixture = await open({ answer: script({ TASK_A: [{ calls: [RM] }, 'Removed.'] }) });
+      fixture.createConversation('a', 'Clean build');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, stateIs(fixture, 'a', 'waiting'));
+      const entered = Date.now();
+      expect(notifications(fixture, 'a')).toEqual([{ kind: 'action', target: 'desktopEvent', state: 'sent', created_at: entered }]);
+      const notice = fixture.published.find((event) => event.type === 'notification');
+      expect(notice?.payload).toMatchObject({ kind: 'action', text: 'Waiting for your approval: rm -f note.txt' });
+
+      await vi.advanceTimersByTimeAsync(60 * MINUTE);
+      await fixture.restart();
+      await vi.advanceTimersByTimeAsync(60 * MINUTE - 1);
+      expect(notifications(fixture, 'a')).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(notifications(fixture, 'a').map((row) => row.created_at)).toEqual([entered, entered + REMINDER_DELAY_MS]);
+
+      await vi.advanceTimersByTimeAsync(24 * 60 * MINUTE);
+      expect(notifications(fixture, 'a')).toHaveLength(2);
+      expect(runOf(fixture, 'a').state).toBe('waiting');
+      const [item] = pendingItems(fixture.store, runOf(fixture, 'a').id);
+      fixture.service.decideApproval({ approvalId: item.id, revision: 0, allow: true, deviceId: 'laptop' });
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      expect(notifications(fixture, 'a').map((row) => row.kind)).toEqual(['action', 'action', 'done']);
+    }, 60_000);
+  });
+
+  describe('memory reclaim', () => {
+    it('on 2 cores 4 GB stops the environment paused longest before the next run, and the reclaimed run resumes with its files', async () => {
+      const fixture = await open({
+        environmentMemory: GIB,
+        answer: script({ TASK_A: [{ calls: [WRITE('LAYER_MARKER')] }, { calls: [RM] }, 'A done.'], TASK_B: ['B done.'] }),
+      });
+      fixture.createConversation('a');
+      fixture.createConversation('b');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, stateIs(fixture, 'a', 'waiting'));
+      expect(runOf(fixture, 'a').env_state).toBe('paused');
+      fixture.service.enqueue({ conversationId: 'b', source: 'user', message: 'TASK_B', hidden: false });
+      await until(fixture, stateIs(fixture, 'b', 'finished'));
+      expect(fixture.env.log).toContain('reclaim:a');
+      expect(fixture.env.log.indexOf('reclaim:a')).toBeLessThan(fixture.env.log.indexOf('create:b'));
+      expect(runOf(fixture, 'a').env_state).toBe('reclaimed');
+
+      const [item] = pendingItems(fixture.store, runOf(fixture, 'a').id);
+      fixture.service.decideApproval({ approvalId: item.id, revision: 0, allow: false, deviceId: 'laptop' });
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      expect(fixture.env.environments.get('a')?.creations).toBe(2);
+      expect(await fs.readFile(path.join(workspaceOf(fixture, 'a'), 'note.txt'), 'utf8')).toBe('LAYER_MARKER');
+    }, 60_000);
+
+    it('starts the next run even when every paused environment is stopped and it still does not fit', async () => {
+      const fixture = await open({
+        cpus: 4, totalMemoryBytes: 4 * GIB, environmentMemory: GIB,
+        answer: script({ TASK_A: [{ calls: [RM] }], TASK_B: [{ calls: [RM] }], TASK_C: ['C done.'] }),
+      });
+      fixture.store.db.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('concurrency', '2', 0)").run();
+      for (const id of ['a', 'b', 'c']) fixture.createConversation(id);
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      fixture.service.enqueue({ conversationId: 'b', source: 'user', message: 'TASK_B', hidden: false });
+      await until(fixture, () => stateIs(fixture, 'a', 'waiting')() && stateIs(fixture, 'b', 'waiting')());
+      fixture.service.enqueue({ conversationId: 'c', source: 'user', message: 'TASK_C', hidden: false });
+      await until(fixture, stateIs(fixture, 'c', 'finished'));
+      expect(fixture.env.log.filter((entry) => entry.startsWith('reclaim:')).sort()).toEqual(['reclaim:a', 'reclaim:b']);
+    }, 60_000);
+  });
+
+  describe('restart', () => {
+    it('sends the model request that a restart cut off again', async () => {
+      const held = heldAnswer();
+      const fixture = await open({ answer: script({ TASK_A: [{ calls: [WRITE('BEFORE_RESTART')] }, () => held.promise, 'Done after restart.'] }) });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 2);
+      await fixture.restart();
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      expect(fixture.model.calls).toHaveLength(3);
+      expect(toolResults(fixture.model.calls[2]).write_file).toBeDefined();
+      expect(runsOf(fixture.store, 'a')).toHaveLength(1);
+    }, 60_000);
+
+    it('writes "the server restarted, the command was interrupted" for a command that was running and goes on', async () => {
+      const fixture = await open({ answer: script({ TASK_A: [{ calls: [{ id: 'call-sleep', name: 'run_command', input: { command: 'sleep 30' } }] }, 'Noted.'] }) });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, () => fixture.env.environments.get('a')?.processes.size === 1);
+      await fixture.restart();
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      expect(toolResults(fixture.model.calls[1]).run_command).toContain('The server restarted and this command was interrupted.');
+      for (const child of fixture.env.environments.get('a')!.processes) child.kill('SIGKILL');
+    }, 60_000);
+
+    describe('an external operation that started before the restart', () => {
+      /** A run whose web request is held open by the page server until the test releases it. */
+      async function heldFetch() {
+        const pageBody = heldAnswer();
+        let pageUrl = '';
+        const fixture = await open({
+          answer: script({ TASK_A: [() => ({ calls: [{ id: 'call-fetch', name: 'http_fetch', input: { url: `${pageUrl}/orders`, extract: 'raw' } }] }), 'Done.'] }),
+          page: () => pageBody.promise.then((answer) => String(answer)),
+        });
+        pageUrl = fixture.model.pageUrl;
+        fixture.createConversation('a', 'Orders');
+        fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+        await until(fixture, () => fixture.model.pages.length === 1);
+        return { fixture, pageBody, pageUrl };
+      }
+
+      it('uses the stored result of an operation completed before the restart and does not run it again', async () => {
+        const { fixture, pageBody } = await heldFetch();
+        await fixture.service.halt();
+        // The daemon recorded the completion and stopped before the worker saved the step.
+        const op = fixture.store.db.prepare("SELECT id, run_id FROM external_ops WHERE tool_use_id = 'call-fetch'").get() as { id: string; run_id: string };
+        completeOperation(fixture.store, { runId: op.run_id, opId: op.id, result: 'STORED_RESULT_MARKER' });
+        pageBody.release('PAGE_BODY_MARKER');
+        await fixture.restart();
+        await until(fixture, stateIs(fixture, 'a', 'finished'));
+        expect(toolResults(fixture.model.calls[1]).http_fetch).toContain('STORED_RESULT_MARKER');
+        expect(fixture.model.pages).toHaveLength(1);
+      }, 60_000);
+
+      it.each(['completed', 'retry', 'stop'] as const)('waits for the person and settles it with %s', async (choice) => {
+        const { fixture, pageBody, pageUrl } = await heldFetch();
+        await fixture.restart();
+        await until(fixture, stateIs(fixture, 'a', 'waiting'));
+        const [item] = pendingItems(fixture.store, runOf(fixture, 'a').id);
+        expect(item).toMatchObject({ kind: 'outcome', summary: `GET ${pageUrl}/orders` });
+        expect(notifications(fixture, 'a').map((row) => row.kind)).toEqual(['action']);
+        pageBody.release('PAGE_BODY_MARKER');
+
+        await fixture.service.resolveOutcome({ opId: item.id, revision: item.revision, choice });
+        if (choice === 'stop') {
+          expect(runOf(fixture, 'a').state).toBe('stopped');
+          expect(existsSync(fixture.runState('a'))).toBe(false);
+          return;
+        }
+        await until(fixture, stateIs(fixture, 'a', 'finished'));
+        const result = toolResults(fixture.model.calls[1]).http_fetch;
+        if (choice === 'completed') {
+          expect(result).toContain('The user confirmed that this step was completed.');
+          expect(fixture.model.pages).toHaveLength(1);
+        } else {
+          expect(result).toContain('PAGE_BODY_MARKER');
+          expect(fixture.model.pages).toHaveLength(2);
+        }
+      }, 60_000);
+    });
+  });
+
+  describe('goals', () => {
+    it('starts each goal round through the RunLauncher and goes on after a restart with its rounds and time carried over', async () => {
+      const first = heldAnswer();
+      const cut = heldAnswer();
+      const resumed = heldAnswer();
+      const fixture = await open({ answer: script({
+        // Each round's hidden message is the goal round prompt.
+        '<goal_round': [() => first.promise, 'Round one done.', () => cut.promise, () => resumed.promise, 'Round two done.', 'Idle.'],
+      }) });
+      const goalFile = path.join(fixture.root, 'data', 'conversations', 'g', 'goal.json');
+      fixture.createConversation('g', 'Goal');
+      expect(createConversationGoal('g', { objective: 'GOAL_OBJECTIVE', maxRounds: 3 }).ok).toBe(true);
+      kickGoalDriver('g');
+      await until(fixture, () => fixture.model.calls.length === 1);
+      await vi.advanceTimersByTimeAsync(3 * MINUTE);
+      first.release({ calls: [WRITE('ROUND_ONE')] });
+      await until(fixture, () => fixture.model.calls.length === 3);
+      expect(runsOf(fixture.store, 'g').map((run) => [run.source, run.state])).toEqual([['goal', 'finished'], ['goal', 'running']]);
+      expect(JSON.parse(await fs.readFile(goalFile, 'utf8'))).toMatchObject({ roundsStarted: 2, elapsedMs: 3 * MINUTE });
+
+      // The daemon is killed ten minutes into round two; that time was never saved.
+      await vi.advanceTimersByTimeAsync(10 * MINUTE);
+      await fixture.restart();
+      await until(fixture, () => fixture.model.calls.length === 4);
+      await vi.advanceTimersByTimeAsync(5 * MINUTE);
+      resumed.release({ calls: [WRITE('ROUND_TWO', 'round-two.txt')] });
+      await until(fixture, () => {
+        const row = fixture.store.db.prepare("SELECT armed FROM goal_state WHERE conversation_id = 'g'").get() as { armed: number };
+        return row.armed === 0;
+      });
+      const goal = JSON.parse(await fs.readFile(goalFile, 'utf8'));
+      expect(goal).toMatchObject({ roundsStarted: 3, elapsedMs: 8 * MINUTE, phase: 'blocked' });
+      expect(await fs.readFile(path.join(workspaceOf(fixture, 'g'), 'note.txt'), 'utf8')).toBe('ROUND_ONE');
+      expect(await fs.readFile(path.join(workspaceOf(fixture, 'g'), 'round-two.txt'), 'utf8')).toBe('ROUND_TWO');
+      expect(runsOf(fixture.store, 'g').map((run) => [run.source, run.state])).toEqual([['goal', 'finished'], ['goal', 'finished'], ['goal', 'finished']]);
+      expect(notifications(fixture, 'g').map((row) => row.kind)).toEqual(['goalStopped']);
+    }, 90_000);
+
+    it('retries a failed round after 1, 5 and 15 minutes, then every 15 minutes, and notifies once when the 15-minute retries begin', async () => {
+      const fixture = await open({ answer: script({ '<goal_round': Array.from({ length: 6 }, () => ({ status: 400 })) }) });
+      fixture.createConversation('g', 'Goal');
+      createConversationGoal('g', { objective: 'GOAL_OBJECTIVE', maxRounds: 20 });
+      kickGoalDriver('g');
+      const failed = (count: number) => () => runsOf(fixture.store, 'g').filter((run) => run.state === 'failed').length === count;
+      await until(fixture, failed(1));
+      const startTimes: number[] = [];
+      for (const [index, delay] of [MINUTE, 5 * MINUTE, 15 * MINUTE, 15 * MINUTE, 15 * MINUTE].entries()) {
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(runsOf(fixture.store, 'g')).toHaveLength(index + 1);
+        await vi.advanceTimersByTimeAsync(1);
+        startTimes.push(Date.now());
+        await until(fixture, failed(index + 2));
+      }
+      expect(notifications(fixture, 'g').map((row) => row.kind)).toEqual(['retrying']);
+      expect(fixture.published.filter((event) => event.type === 'notification').map((event) => (event.payload as { kind: string }).kind)).toEqual(['retrying']);
+    }, 90_000);
+  });
+});

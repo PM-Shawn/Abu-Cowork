@@ -1,0 +1,147 @@
+import * as fs from 'node:fs/promises';
+import path from 'node:path';
+import { useSettingsStore } from '@/stores/settingsStore';
+import { createEventLog, type EventLog, type EventRecord } from '../../link/events';
+import { openStore, type Store } from '../../store/store';
+import { startFakeModel, type FakeModel, type ModelAnswer, type ModelCall } from '../../worker/testing/fakeModelServer';
+import { RunService } from '../runs';
+import { LocalEnvDriver } from './localEnvDriver';
+
+// One server for daemon tests: a SQLite store and data directory, the real RunService
+// with real worker processes, a local task environment and a loopback model. A
+// restart opens a second RunService over the same store and data, the way the daemon
+// starts again after `systemctl restart abu` or `kill -9`.
+
+export const GIB = 2 ** 30;
+
+export interface RunFixtureOptions {
+  workerPath: string;
+  scratch: string;
+  answer(call: ModelCall, index: number): ModelAnswer | Promise<ModelAnswer>;
+  /** The body of a web request to the loopback page address. */
+  page?(url: string): string | Promise<string>;
+  cpus?: number;
+  totalMemoryBytes?: number;
+  /** What each paused environment reports as its memory use. */
+  environmentMemory?: number;
+}
+
+export interface RunFixture {
+  root: string;
+  store: Store;
+  events: EventLog;
+  published: EventRecord[];
+  model: FakeModel;
+  env: LocalEnvDriver;
+  service: RunService;
+  /** Runs `listener` after every run change, model request, web request and command start. */
+  onActivity(listener: () => void): () => void;
+  createConversation(id: string, title?: string): void;
+  /** Stops the current service as a killed daemon would and starts a new one. */
+  restart(): Promise<RunService>;
+  close(): Promise<void>;
+  /** Path of the conversation's `run-state.json`. */
+  runState(conversationId: string): string;
+}
+
+export async function startRunFixture(options: RunFixtureOptions): Promise<RunFixture> {
+  const listeners = new Set<() => void>();
+  const poke = () => { for (const listener of [...listeners]) listener(); };
+  const model = await startFakeModel(
+    (call, index) => { queueMicrotask(poke); return options.answer(call, index); },
+    (url) => { queueMicrotask(poke); return options.page ? options.page(url) : 'PAGE_BODY_MARKER'; },
+  );
+  const root = await fs.realpath(await fs.mkdtemp(path.join(options.scratch, 'run-')));
+  const dataDir = path.join(root, 'data');
+  const resourceDir = path.join(root, 'resources');
+  await fs.mkdir(path.join(resourceDir, 'builtin-skills'), { recursive: true });
+  await fs.mkdir(dataDir, { recursive: true });
+  const store = openStore(path.join(dataDir, 'abu.db'), () => Date.now());
+  const events = createEventLog(store);
+  const published: EventRecord[] = [];
+  events.listen((event) => published.push(event));
+  const env = new LocalEnvDriver(path.join(root, 'env'), options.environmentMemory ?? 0, poke);
+
+  const settings = JSON.parse(JSON.stringify(useSettingsStore.getState())) as Record<string, unknown>;
+  settings.language = 'en-US';
+  settings.providers = [{
+    id: 'test-provider', source: 'custom', name: 'Test provider', enabled: true,
+    apiFormat: 'openai-compatible', baseUrl: model.baseUrl, apiKey: 'daemon-secret-marker', status: 'verified', sortOrder: 0,
+    models: [{ id: 'test-model', name: 'Test model', capabilities: ['tool_use'], contextWindow: 64000 }],
+    declaredCapabilities: { supportsTools: true, supportsImages: false },
+  }];
+  settings.activeModel = { providerId: 'test-provider', modelId: 'test-model' };
+  settings.agentMaxTurns = 10;
+  settings.contextWindowSize = 64000;
+  settings.maxOutputTokens = 2048;
+
+  const start = () => RunService.start({
+    store, events: () => events, envDriver: env, imageVersion: 'test-image',
+    cpus: options.cpus ?? 2, totalMemoryBytes: options.totalMemoryBytes ?? 4 * GIB,
+    workerPath: options.workerPath, resourceDir,
+    settings: () => ({ revision: 1, settings }),
+    deviceTools: () => [],
+  });
+
+  let unsubscribe: () => void = () => {};
+  const watch = (service: RunService) => {
+    unsubscribe();
+    unsubscribe = service.onChange(poke);
+    return service;
+  };
+  const fixture: RunFixture = {
+    root, store, events, published, model, env,
+    service: watch(await start()),
+    onActivity(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    createConversation(id, title = 'Report') {
+      store.db.prepare(`INSERT INTO conversations (id, title, location, workspace_kind, permission_mode, model, status, created_at, updated_at)
+        VALUES (?, ?, 'cloud', 'empty', 'standard', ?, 'idle', ?, ?)`)
+        .run(id, title, JSON.stringify({ providerId: 'test-provider', modelId: 'test-model' }), store.now(), store.now());
+    },
+    async restart() {
+      await fixture.service.halt();
+      fixture.service = watch(await start());
+      return fixture.service;
+    },
+    async close() {
+      await fixture.service.halt();
+      await model.close();
+      store.close();
+      await fs.rm(root, { recursive: true, force: true });
+    },
+    runState(conversationId) {
+      return path.join(dataDir, 'conversations', conversationId, 'run-state.json');
+    },
+  };
+  return fixture;
+}
+
+/** Runs of a conversation, oldest first. */
+export function runsOf(store: Store, conversationId: string): Array<{ id: string; state: string; source: string; waiting_for: string | null; env_state: string; error: string | null }> {
+  return store.db.prepare('SELECT id, state, source, waiting_for, env_state, error FROM runs WHERE conversation_id = ? ORDER BY rowid').all(conversationId) as never;
+}
+
+/** `run.state` payloads published for a conversation, in order. */
+export function runStates(published: EventRecord[], conversationId: string): Array<Record<string, unknown>> {
+  return published.filter((event) => event.type === 'run.state' && event.conversationId === conversationId).map((event) => event.payload as Record<string, unknown>);
+}
+
+/** Tool results the model received in one request, by tool name. */
+export function toolResults(call: ModelCall): Record<string, string> {
+  const names = new Map<string, string>();
+  for (const message of call.messages) {
+    for (const toolCall of message.tool_calls ?? []) names.set(toolCall.id, toolCall.function.name);
+  }
+  return Object.fromEntries(call.messages.filter((message) => message.role === 'tool')
+    .map((message) => [names.get(message.tool_call_id ?? '') ?? '', typeof message.content === 'string' ? message.content : JSON.stringify(message.content)]));
+}
+
+/** A model answer the test releases later. */
+export function heldAnswer(): { promise: Promise<ModelAnswer>; release(answer: ModelAnswer): void } {
+  let release!: (answer: ModelAnswer) => void;
+  const promise = new Promise<ModelAnswer>((resolve) => { release = resolve; });
+  return { promise, release };
+}

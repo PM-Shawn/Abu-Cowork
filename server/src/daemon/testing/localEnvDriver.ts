@@ -1,0 +1,148 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import path from 'node:path';
+import { PassThrough, type Duplex } from 'node:stream';
+import type { DirEntry, EnvDriver, EnvHandle, EnvPath, ExecSession } from '../../env/driver';
+
+// A task environment for daemon tests on a machine without envctl or Docker: two
+// directories stand in for `/workspace` and `/home/abu`, commands run as local
+// processes, and the lifecycle (pause, resume, reclaim) is recorded with the state a
+// real driver would leave. A reclaimed environment keeps its directories, as the real
+// writable layer does, and its running processes are killed.
+
+export interface LocalEnvironment {
+  workspace: string;
+  home: string;
+  state: 'running' | 'paused' | 'reclaimed';
+  /** What `memoryCurrent` reports. */
+  memoryBytes: number;
+  creations: number;
+  processes: Set<ChildProcess>;
+}
+
+function notFound(error: NodeJS.ErrnoException): never {
+  // envd reports a missing path with the Rust `io::Error` text.
+  if (error.code === 'ENOENT') throw new Error('No such file or directory (os error 2)');
+  throw error;
+}
+
+export class LocalEnvDriver implements EnvDriver {
+  readonly root: string;
+  readonly environments = new Map<string, LocalEnvironment>();
+  /** Lifecycle actions in order, as `action:envId`. */
+  readonly log: string[] = [];
+  memoryBytes: number;
+  private readonly onExec: () => void;
+
+  /** `onExec` runs after each command starts. */
+  constructor(root: string, memoryBytes = 0, onExec: () => void = () => {}) {
+    this.root = root;
+    this.memoryBytes = memoryBytes;
+    this.onExec = onExec;
+  }
+
+  async create(envId: string): Promise<EnvHandle> {
+    const existing = this.environments.get(envId);
+    if (existing && existing.state !== 'reclaimed') throw new Error('Environment already exists');
+    const workspace = path.join(this.root, envId, 'workspace');
+    const home = path.join(this.root, envId, 'home');
+    await fs.mkdir(workspace, { recursive: true });
+    await fs.mkdir(home, { recursive: true });
+    const environment: LocalEnvironment = existing ?? { workspace, home, state: 'running', memoryBytes: this.memoryBytes, creations: 0, processes: new Set() };
+    environment.state = 'running';
+    environment.creations += 1;
+    this.environments.set(envId, environment);
+    this.log.push(`create:${envId}`);
+    return this.handle(envId, environment);
+  }
+
+  async open(envId: string): Promise<EnvHandle> {
+    const environment = this.environments.get(envId);
+    if (!environment || environment.state === 'reclaimed') throw new Error('Environment is stopped');
+    return this.handle(envId, environment);
+  }
+
+  private hostPath(environment: LocalEnvironment, value: string): string {
+    if (value === '/workspace' || value.startsWith('/workspace/')) return path.join(environment.workspace, value.slice('/workspace'.length));
+    if (value === '/home/abu' || value.startsWith('/home/abu/')) return path.join(environment.home, value.slice('/home/abu'.length));
+    return value;
+  }
+
+  private envPath(environment: LocalEnvironment, target: EnvPath, relative = target.path): string {
+    const segments = relative.split('/').filter(Boolean);
+    if (segments.includes('..')) throw new Error('Path leaves its root');
+    return path.join(target.root === 'workspace' ? environment.workspace : environment.home, ...segments);
+  }
+
+  private handle(envId: string, environment: LocalEnvironment): EnvHandle {
+    const usable = () => {
+      if (environment.state !== 'running') throw new Error(`Environment is ${environment.state}`);
+    };
+    return {
+      exec: (cmd, opts): ExecSession => {
+        usable();
+        const [program, ...args] = cmd.map((value) => this.hostPath(environment, value));
+        const child = spawn(program, args, {
+          cwd: this.hostPath(environment, opts.cwd),
+          env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: environment.home, ...opts.env },
+          stdio: [opts.stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+        });
+        environment.processes.add(child);
+        queueMicrotask(this.onExec);
+        const exit = new Promise<number>((resolve, reject) => child.once('close', (code, signal) => {
+          environment.processes.delete(child);
+          if (signal === 'SIGKILL' && environment.state === 'reclaimed') reject(new Error('Environment disconnected'));
+          else resolve(code ?? 128);
+        }));
+        return {
+          ...(child.stdin ? { stdin: child.stdin } : {}),
+          stdout: child.stdout!.pipe(new PassThrough()),
+          stderr: child.stderr!.pipe(new PassThrough()),
+          exit,
+          terminate: async () => { child.kill('SIGTERM'); },
+        };
+      },
+      file: {
+        read: async (target) => { usable(); return fs.readFile(this.envPath(environment, target)).then(undefined, notFound); },
+        write: async (target, bytes) => {
+          usable();
+          const file = this.envPath(environment, target);
+          await fs.mkdir(path.dirname(file), { recursive: true });
+          await fs.writeFile(file, bytes);
+        },
+        list: async (target): Promise<DirEntry[]> => {
+          usable();
+          const entries = await fs.readdir(this.envPath(environment, target), { withFileTypes: true }).then(undefined, notFound);
+          return entries.map((entry) => ({
+            name: entry.name,
+            kind: entry.isFile() ? 'file' : entry.isDirectory() ? 'directory' : entry.isSymbolicLink() ? 'symlink' : 'other',
+          }));
+        },
+        rename: async (target, to) => { usable(); await fs.rename(this.envPath(environment, target), this.envPath(environment, target, to)).then(undefined, notFound); },
+        remove: async (target) => { usable(); await fs.rm(this.envPath(environment, target), { recursive: true }).then(undefined, notFound); },
+        digest: async (target) => {
+          usable();
+          return createHash('sha256').update(await fs.readFile(this.envPath(environment, target)).then(undefined, notFound)).digest('hex');
+        },
+      },
+      cdp: (): Duplex => { throw new Error('The local test environment has no browser'); },
+      pause: async () => { usable(); environment.state = 'paused'; this.log.push(`pause:${envId}`); },
+      resume: async () => {
+        if (environment.state !== 'paused') throw new Error(`Environment is ${environment.state}`);
+        environment.state = 'running';
+        this.log.push(`resume:${envId}`);
+      },
+      reclaim: async () => {
+        environment.state = 'reclaimed';
+        for (const child of environment.processes) child.kill('SIGKILL');
+        this.log.push(`reclaim:${envId}`);
+      },
+      memoryCurrent: async () => environment.memoryBytes,
+      destroy: async () => {
+        await fs.rm(path.join(this.root, envId), { recursive: true, force: true });
+        this.environments.delete(envId);
+      },
+    };
+  }
+}

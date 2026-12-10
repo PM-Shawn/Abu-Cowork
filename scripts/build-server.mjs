@@ -32,6 +32,33 @@ const rawTextPlugin = {
   },
 };
 
+/**
+ * Modules the daemon serves itself. The sidecar's replacements for these two read a
+ * per-run context that the daemon never has, so they resolve to the daemon's own before
+ * `shimPlugin` sees them.
+ */
+const DAEMON_SHIMS = new Map([
+  [path.join(root, 'src/i18n/index.ts'), path.join(serverDir, 'src/daemon/shims/i18nDaemon.ts')],
+  [path.join(root, 'src/core/agent/ports/conversationReader.ts'), path.join(serverDir, 'src/daemon/shims/conversationReaderDaemon.ts')],
+]);
+const daemonShimPlugin = {
+  name: 'abu-daemon-shims',
+  setup(pluginBuild) {
+    pluginBuild.onResolve({ filter: /.*/ }, async (args) => {
+      // `shimPlugin` resolves every import again the same way; both re-entries take the default resolution.
+      if (args.pluginData?.abuDaemonResolving || args.pluginData?.abuShimResolving) return null;
+      if (!args.path.startsWith('.') && !args.path.startsWith('@/')) return null;
+      const resolved = await pluginBuild.resolve(args.path, {
+        resolveDir: args.resolveDir, kind: args.kind, importer: args.importer,
+        pluginData: { abuDaemonResolving: true, abuShimResolving: true },
+      });
+      if (resolved.errors.length > 0) return { errors: resolved.errors };
+      const shim = DAEMON_SHIMS.get(resolved.path);
+      return shim ? { path: shim } : null;
+    });
+  },
+};
+
 // Test-only variant for the version-mismatch acceptance: `--protocol-version N` builds a
 // server that speaks protocol N and accepts clients from N up.
 const versionFlag = process.argv.indexOf('--protocol-version');
@@ -65,7 +92,7 @@ const result = await build({
   external: Object.keys(dependencies),
   ...SIDECAR_BUILD_RESOLUTION,
   define: { ...SIDECAR_BUILD_RESOLUTION.define, __ABU_SERVER_VERSION__: JSON.stringify(rootPackage.version) },
-  plugins: [rawTextPlugin, protocolVersionPlugin, shimPlugin, bundleGraphGuardPlugin],
+  plugins: [rawTextPlugin, protocolVersionPlugin, daemonShimPlugin, shimPlugin, bundleGraphGuardPlugin],
   banner: { js: "import { createRequire as __abuCreateRequire } from 'node:module';\nconst require = __abuCreateRequire(import.meta.url);" },
 });
 

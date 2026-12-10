@@ -13,7 +13,8 @@ export interface ModelCall {
   tools?: Array<{ function: { name: string; description?: string } }>;
 }
 
-export type ModelAnswer = string | { calls: Array<{ id: string; name: string; input: unknown }> };
+/** Text, tool calls, or an HTTP error status the provider answers with. */
+export type ModelAnswer = string | { calls: Array<{ id: string; name: string; input: unknown }> } | { status: number };
 
 export interface FakeModel {
   baseUrl: string;
@@ -24,14 +25,22 @@ export interface FakeModel {
   close(): Promise<void>;
 }
 
-export async function startFakeModel(answer: (call: ModelCall, index: number) => ModelAnswer): Promise<FakeModel> {
+/**
+ * `answer` may hold a request open by returning a promise that the test settles later;
+ * `page` does the same for a web request and gives its body.
+ */
+export async function startFakeModel(
+  answer: (call: ModelCall, index: number) => ModelAnswer | Promise<ModelAnswer>,
+  page: (url: string) => string | Promise<string> = () => 'PAGE_BODY_MARKER',
+): Promise<FakeModel> {
   const calls: ModelCall[] = [];
   const pages: string[] = [];
   const server = createServer(async (request, response) => {
     if (request.method === 'GET' && request.url?.startsWith('/page')) {
       pages.push(request.url);
+      const body = await page(request.url);
       response.writeHead(200, { 'content-type': 'text/plain' });
-      response.end('PAGE_BODY_MARKER');
+      response.end(body);
       return;
     }
     if (request.method !== 'POST') {
@@ -43,7 +52,12 @@ export async function startFakeModel(answer: (call: ModelCall, index: number) =>
     for await (const chunk of request) body += String(chunk);
     const call = JSON.parse(body) as ModelCall;
     calls.push(call);
-    const result = answer(call, calls.length - 1);
+    const result = await answer(call, calls.length - 1);
+    if (typeof result === 'object' && 'status' in result) {
+      response.writeHead(result.status, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: { message: `Test provider error ${result.status}`, type: 'invalid_request_error' } }));
+      return;
+    }
     const frame = (delta: unknown, finish: string | null) => `data: ${JSON.stringify({
       id: `completion-${calls.length}`, object: 'chat.completion.chunk', created: 0, model: 'test-model',
       choices: [{ index: 0, delta, finish_reason: finish }],

@@ -160,7 +160,7 @@ export async function sendCloudTask(deps: CloudTaskDeps, prepared: UploadRecord,
     origin: { deviceId: deps.deviceId, path: scan.root },
     clientRequestId: record.createRequestId,
   });
-  await deps.host('upload.forget', { serverId: deps.serverId, clientRequestId: record.clientRequestId });
+  await deps.host('upload.created', { serverId: deps.serverId, clientRequestId: record.clientRequestId, conversationId: created.conversationId });
   return { status: 'created', conversationId: created.conversationId, queuePosition: created.queuePosition };
 }
 

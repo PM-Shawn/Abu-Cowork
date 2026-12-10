@@ -106,6 +106,8 @@ export interface DeskApp {
   host: ReturnType<typeof createTransferHost>;
   records: ReturnType<typeof createUploadRecords>;
   writeBackDeps(recorder?: WriteBackRecorder): WriteBackDeps;
+  /** The person picks `folder` for the task's results, as the main process's dialog keeps it. */
+  chooseFor(conversationId: string, folder: string): void;
   close(): Promise<void>;
 }
 
@@ -115,12 +117,14 @@ export function startDeskApp(server: DeskServer, options: {
   writes?: PublisherWrite[];
   platform?: string;
   call?: CloudTaskDeps['call'];
+  /** The folder the person picks in the system dialog; null cancels. */
+  chooseFolder?: () => Promise<string | null>;
 }): DeskApp {
   const records = createUploadRecords(options.appData);
   const bulks: MemoryBulk[] = [];
   const host = createTransferHost({
     dataDir: options.appData, records, publisher: filePublisher(options.writes), platform: options.platform ?? process.platform,
-    clock: () => 0,
+    clock: () => 0, chooseFolder: options.chooseFolder ?? (async () => null),
     openBulk: async () => {
       const bulk = memoryBulk(server.transfers, server.session.device.deviceId);
       bulks.push(bulk);
@@ -140,6 +144,7 @@ export function startDeskApp(server: DeskServer, options: {
   return {
     deps, host, records,
     writeBackDeps: (recorder = noRecorder) => ({ ...deps, recorder, join: (root, relative) => path.join(root, ...relative.split('/')) }),
+    chooseFor: (conversationId, folder) => records.setFolder(identity.serverId, conversationId, folder),
     async close() {
       await host.dispose();
       records.close();

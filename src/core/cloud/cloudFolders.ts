@@ -52,7 +52,7 @@ export async function addFilesToCloudFolder(deps: CloudTaskDeps, folderId: strin
   return added;
 }
 
-/** Saves a file of a cloud folder into a folder of this computer; returns the name it got. */
+/** Saves a file of a cloud folder into a folder the person picked (`chooseSaveFolder`); returns the name it got. */
 export async function saveCloudFolderFile(deps: CloudTaskDeps, input: { folderId: string; path: string; sha256: string; executable: boolean; folder: string }) {
   const offer = await deps.call('cloudFolders.files.get', { folderId: input.folderId, path: input.path });
   const placed = await deps.host<{ placed: true; path: string }>('file.save', {

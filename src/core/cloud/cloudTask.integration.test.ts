@@ -20,7 +20,9 @@ import { addFilesToCloudFolder, createCloudFolder, listCloudFolderFiles, saveClo
 import {
   estimateUpload, estimateUploadSeconds, prepareCloudTask, resumeCloudTasks, scanFolder, sendCloudTask, startCloudTask, type CloudTaskDeps,
 } from './uploadPlan';
-import { pendingWriteBacks, saveResultFile, writeBack, writeBackPending, type WriteBackDeps, type WriteBackRecorder } from './writeBack';
+import {
+  chooseSaveFolder, chooseWriteBackFolder, pendingWriteBacks, saveResultFile, writeBack, writeBackPending, type WriteBackDeps, type WriteBackRecorder,
+} from './writeBack';
 
 // A cloud task from this computer and back: the Electron main process's transfer host (folder
 // scan in a worker thread, SQLite records, `abu-bulk/1` streams) and the renderer's steps,
@@ -149,12 +151,13 @@ describe('cloud tasks from this computer', () => {
   /** The Electron main process as it is after the app starts: records on disk, no connection yet. */
   function startApp(options: {
     platform?: string; writes?: PublisherWrite[]; fail?: (action: string, request: Record<string, unknown>) => void; clock?: () => number;
+    chooseFolder?: () => Promise<string | null>;
   } = {}) {
     const records = createUploadRecords(path.join(home, 'app-data'));
     recordSets.push(records);
     const host = createTransferHost({
       dataDir: path.join(home, 'app-data'), records, publisher: filePublisher(options.writes ?? []), platform: options.platform ?? process.platform,
-      clock: options.clock ?? stepClock(),
+      clock: options.clock ?? stepClock(), chooseFolder: options.chooseFolder ?? (async () => null),
       openBulk: async () => {
         const bulk = memoryBulk(transfers, session.device.deviceId);
         bulks.push(bulk);
@@ -455,7 +458,8 @@ describe('cloud tasks from this computer', () => {
   it('asks where to put the results when the folder is gone, then writes them where the person picked', async () => {
     await open(script({ TASK_GONE: [{ calls: [{ id: 'edit', name: 'run_command', input: { command: "printf 'cloud' > notes.txt" } }] }, 'Done.'] }));
     const root = await folder({ 'notes.txt': 'notes' });
-    const app = startApp();
+    const picked = path.join(home, 'Picked');
+    const app = startApp({ chooseFolder: async () => picked });
     const sent = await sendCloudTask(app.deps, await prepareCloudTask(app.deps, { root, task: { message: 'TASK_GONE', ...TASK } }));
     if (sent.status !== 'created') throw new Error('not created');
     expect(await settle(sent.conversationId)).toBe('finished');
@@ -463,8 +467,8 @@ describe('cloud tasks from this computer', () => {
 
     const deps = writeBackDeps(app.deps, undoRecorder().recorder);
     expect(await writeBackPending(deps)).toEqual([{ status: 'needsFolder', conversationId: sent.conversationId }]);
-    const picked = path.join(home, 'Picked');
     await fs.mkdir(picked);
+    expect(await chooseWriteBackFolder(deps, sent.conversationId)).toBe(picked);
     expect(await writeBack(deps, sent.conversationId, picked)).toMatchObject({ status: 'done', root: picked, asideNames: {} });
     expect(await read(path.join(picked, 'notes.txt'))).toBe('cloud');
     expect(await read(path.join(home, 'Moved', 'notes.txt'))).toBe('notes');
@@ -488,12 +492,15 @@ describe('cloud tasks from this computer', () => {
 
   it('saves a result of a task without a folder, and fills a cloud folder from this computer', async () => {
     await open(script({ TASK_EMPTY: [{ calls: [{ id: 'edit', name: 'run_command', input: { command: "printf 'made' > made.txt" } }] }, 'Done.'] }));
-    const app = startApp();
+    const downloads = path.join(home, 'Downloads');
+    const app = startApp({ chooseFolder: async () => downloads });
     const created = await startCloudTask(app.deps, { task: { message: 'TASK_EMPTY', ...TASK } });
     expect(await settle(created.conversationId)).toBe('finished');
     const { changes } = await session.client.call('results.changes', { conversationId: created.conversationId });
-    const downloads = path.join(home, 'Downloads');
     await fs.mkdir(downloads);
+    await expect(saveResultFile(app.deps, { conversationId: created.conversationId, change: changes[0], folder: downloads }))
+      .rejects.toMatchObject({ code: 'invalid' });
+    expect(await chooseSaveFolder(app.deps)).toBe(downloads);
     await fs.writeFile(path.join(downloads, 'made.txt'), 'mine');
     expect(await saveResultFile(app.deps, { conversationId: created.conversationId, change: changes[0], folder: downloads })).toBe('made（云端）.txt');
     expect(await read(path.join(downloads, 'made（云端）.txt'))).toBe('made');

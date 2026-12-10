@@ -154,7 +154,11 @@ async function existingPath(root, relative) {
 /** What the computer's folder holds at a path. */
 async function inspectFile(root, relative) {
   const absolute = await existingPath(root, relative);
-  if (absolute === null) return { kind: 'absent' };
+  return absolute === null ? { kind: 'absent' } : inspectEntry(absolute);
+}
+
+/** What is at an absolute path, the final link not followed. */
+async function inspectEntry(absolute) {
   const stat = await lstatOrNull(absolute);
   if (stat === null) return { kind: 'absent' };
   if (stat.isSymbolicLink()) {
@@ -202,6 +206,7 @@ function createNativePublisher(createNativeFileSession) {
  *   records: ReturnType<typeof import('./uploadRecords.cjs').createUploadRecords>,
  *   publisher: ReturnType<typeof createNativePublisher>,
  *   openBulk: (server: object) => Promise<{ openStream(): Promise<{ write(b: Uint8Array): Promise<void>, finish(): Promise<void>, read(n: number): Promise<Uint8Array | null> }>, close(): Promise<void> }>,
+ *   chooseFolder: () => Promise<string | null>,
  *   platform?: string,
  *   scan?: typeof scanFolder,
  *   onScanProgress?: (progress: { root: string, files: number, bytes: number }) => void,
@@ -210,10 +215,12 @@ function createNativePublisher(createNativeFileSession) {
  */
 function createTransferHost(options) {
   const {
-    dataDir, records, publisher, openBulk, platform = process.platform, scan = scanFolder, onScanProgress = () => {},
+    dataDir, records, publisher, openBulk, chooseFolder, platform = process.platform, scan = scanFolder, onScanProgress = () => {},
     clock = () => performance.now(),
   } = options;
   const stagingRoot = path.join(dataDir, 'writeback');
+  /** Folders picked for saving single files while the app runs. */
+  const saveFolders = new Set();
   let bulk = null;
 
   async function stream(server) {
@@ -426,12 +433,43 @@ function createTransferHost(options) {
   }
 
   /**
+   * The folder a write-back of `request.conversationId` may change: the one this computer sent
+   * the task from (`upload.created`) or the one the person picked (`writeBack.chooseFolder`).
+   * The renderer's `root` only has to name it. Null when it is not that folder, or when the
+   * folder is gone or has become a link.
+   */
+  async function chosenRoot(server, request) {
+    const root = absoluteFolder(request.root);
+    if (records.folder(server.serverId, conversationFolder(request.conversationId)) !== root) return null;
+    const stat = await lstatOrNull(root);
+    return stat?.isDirectory() ? root : null;
+  }
+
+  async function writeBackRoot(server, request) {
+    const root = await chosenRoot(server, request);
+    if (root === null) throw hostError('invalid', 'The folder was not chosen on this computer for this task');
+    return root;
+  }
+
+  /** A folder the person picked in 「选择存放位置」 for saving single files. */
+  async function saveFolder(folder) {
+    const root = absoluteFolder(folder);
+    if (!saveFolders.has(root) || !(await lstatOrNull(root))?.isDirectory()) throw hostError('invalid', 'The folder was not chosen on this computer');
+    return root;
+  }
+
+  /** The folder the person picks in the system dialog, or null when they cancel. */
+  async function pickFolder() {
+    const picked = await chooseFolder();
+    return picked === null ? null : absoluteFolder(picked);
+  }
+
+  /**
    * Puts a downloaded file in the computer's folder. `create` writes a name that is free,
    * `replace` a file still holding `expectedSha256`, `aside` the first free 「（云端）」 name.
    * `placed: false` tells that the folder changed meanwhile; nothing was written.
    */
-  async function place(request, staged) {
-    const root = absoluteFolder(request.root);
+  async function place(root, request, staged) {
     const relative = relativePath(request.path);
     const size = (await fs.lstat(staged)).size;
     const directory = await parentInside(root, relative, true);
@@ -477,8 +515,7 @@ function createTransferHost(options) {
   }
 
   /** The link counterpart of `place`; a link never overwrites a name either. */
-  async function placeLink(request) {
-    const root = absoluteFolder(request.root);
+  async function placeLink(root, request) {
     const relative = relativePath(request.path);
     const target = request.linkTarget;
     if (typeof target !== 'string' || !linkStaysInFolder(relative, target)) throw hostError('invalid', 'The link leaves the folder');
@@ -510,15 +547,43 @@ function createTransferHost(options) {
     throw hostError('blocked', 'No free name for the cloud copy');
   }
 
-  /** Deletes a file or link the cloud task deleted, while it still holds `expectedSha256`. */
-  async function remove(request) {
-    const root = absoluteFolder(request.root);
-    const relative = relativePath(request.path);
-    const current = await inspectFile(root, relative);
-    if (current.kind === 'absent') return { removed: true };
-    if ((current.kind !== 'file' && current.kind !== 'symlink') || current.sha256 !== sha256Of(request.expectedSha256)) return { removed: false };
-    await fs.unlink(await existingPath(root, relative));
-    return { removed: true };
+  /**
+   * Deletes a file or link the cloud task deleted, while it still holds `expectedSha256`. The
+   * entry is first moved to a hidden name beside it and checked there, so a version the person
+   * saves meanwhile lands under the free name and is never the one deleted; an entry that
+   * differs goes back where it was.
+   */
+  async function remove(root, request) {
+    const expected = sha256Of(request.expectedSha256);
+    const absolute = await existingPath(root, relativePath(request.path));
+    if (absolute === null) return { removed: true };
+    const hidden = path.join(path.dirname(absolute), `.abu-cloud-remove.${randomUUID()}`);
+    const moved = await fs.rename(absolute, hidden).then(() => true, (error) => {
+      if (error.code === 'ENOENT') return false;
+      throw error;
+    });
+    if (!moved) return { removed: true };
+    const entry = await inspectEntry(hidden);
+    if ((entry.kind === 'file' || entry.kind === 'symlink') && entry.sha256 === expected) {
+      await fs.unlink(hidden);
+      return { removed: true };
+    }
+    await putBack(hidden, absolute, entry);
+    return { removed: false };
+  }
+
+  /** Moves an entry back from its hidden name; a name taken meanwhile is never replaced. */
+  async function putBack(hidden, absolute, entry) {
+    if (entry.kind === 'file') {
+      await fs.link(hidden, absolute);
+      await fs.unlink(hidden);
+    } else if (entry.kind === 'symlink') {
+      await fs.symlink(entry.linkTarget, absolute);
+      await fs.unlink(hidden);
+    } else {
+      if ((await lstatOrNull(absolute)) !== null) throw hostError('blocked', `A new entry took the name; the old one is at ${hidden}`);
+      await fs.rename(hidden, absolute);
+    }
   }
 
   /** Scans a folder in the worker thread, telling the window its progress (`cloud-scan-progress`). */
@@ -553,6 +618,20 @@ function createTransferHost(options) {
         records.remove('upload', request.clientRequestId);
         meters.delete(request.clientRequestId);
         return null;
+      case 'upload.created': {
+        // The task exists: its results may come back into the folder this computer sent.
+        const record = uploadRecord(server, request.clientRequestId);
+        records.setFolder(server.serverId, conversationFolder(request.conversationId), absoluteFolder(record.scan.root));
+        records.remove('upload', record.clientRequestId);
+        meters.delete(record.clientRequestId);
+        return null;
+      }
+      case 'writeBack.chooseFolder': {
+        const conversationId = conversationFolder(request.conversationId);
+        const picked = await pickFolder();
+        if (picked !== null) records.setFolder(server.serverId, conversationId, picked);
+        return picked;
+      }
       case 'writeBack.list': return records.list('writeBack', server.serverId);
       case 'writeBack.save': {
         const record = schemas().writeBackRecordSchema.parse(request.record);
@@ -568,31 +647,34 @@ function createTransferHost(options) {
         return null;
       }
       case 'writeBack.inspect': {
-        const root = absoluteFolder(request.root);
         if (!Array.isArray(request.paths)) throw hostError('invalid', 'Invalid paths');
-        const rootExists = await fs.stat(root).then((stat) => stat.isDirectory(), (error) => {
-          if (error.code === 'ENOENT') return false;
-          throw error;
-        });
+        const root = await chosenRoot(server, request);
         const files = {};
-        if (rootExists) for (const relative of request.paths) files[relativePath(relative)] = await inspectFile(root, relative);
-        return { rootExists, files };
+        if (root !== null) for (const relative of request.paths) files[relativePath(relative)] = await inspectFile(root, relative);
+        return { rootExists: root !== null, files };
       }
       case 'writeBack.download':
         return overBulk(() => download(server, request.header, stagedPath(request.conversationId, request.sha256), request.sha256));
-      case 'writeBack.place': return place(request, stagedPath(request.conversationId, request.sha256));
-      case 'writeBack.link': return placeLink(request);
-      case 'writeBack.remove': return remove(request);
+      case 'writeBack.place':
+        return place(await writeBackRoot(server, request), request, stagedPath(request.conversationId, request.sha256));
+      case 'writeBack.link': return placeLink(await writeBackRoot(server, request), request);
+      case 'writeBack.remove': return remove(await writeBackRoot(server, request), request);
       case 'file.describe': return describeFile(request);
       case 'file.send': return overBulk(() => sendFile(server, request));
+      case 'file.chooseFolder': {
+        const picked = await pickFolder();
+        if (picked !== null) saveFolders.add(picked);
+        return picked;
+      }
       case 'file.save': {
         // One file into a folder the person picked, beside any file of the same name.
         if (typeof request.name !== 'string' || request.name.includes('/')) throw hostError('invalid', 'Invalid file name');
+        const root = await saveFolder(request.folder);
         const staged = stagedPath(request.group, request.sha256);
         await overBulk(() => download(server, request.header, staged, request.sha256));
-        const placement = { root: request.folder, path: relativePath(request.name), sha256: request.sha256, executable: request.executable };
-        const created = await place({ ...placement, how: 'create' }, staged);
-        const placed = created.placed ? created : await place({ ...placement, how: 'aside' }, staged);
+        const placement = { path: relativePath(request.name), sha256: request.sha256, executable: request.executable };
+        const created = await place(root, { ...placement, how: 'create' }, staged);
+        const placed = created.placed ? created : await place(root, { ...placement, how: 'aside' }, staged);
         await fs.rm(staged);
         return placed;
       }

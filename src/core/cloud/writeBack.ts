@@ -73,7 +73,7 @@ export async function writeBack(deps: WriteBackDeps, conversationId: string, roo
   }
   const pending = record.changes.filter((change) => !record!.outcomes[change.path]);
   const inspected = await deps.host<{ rootExists: boolean; files: Record<string, LocalFile> }>('writeBack.inspect', {
-    serverId: deps.serverId, root, paths: pending.map((change) => change.path),
+    serverId: deps.serverId, conversationId, root, paths: pending.map((change) => change.path),
   });
   if (!inspected.rootExists) {
     await deps.host('writeBack.save', { serverId: deps.serverId, record });
@@ -118,7 +118,7 @@ async function writeFile(deps: WriteBackDeps, record: WriteBackRecord, loopId: s
     if (local.kind === 'absent') return { applied: { path: change.path, outcome: 'deleted' } };
     if ((local.kind === 'file' || local.kind === 'symlink') && local.sha256 === base) {
       await deps.recorder.capture(conversationId, loopId, absolute);
-      const { removed } = await deps.host<{ removed: boolean }>('writeBack.remove', { serverId: deps.serverId, root, path: change.path, expectedSha256: base });
+      const { removed } = await deps.host<{ removed: boolean }>('writeBack.remove', { serverId: deps.serverId, conversationId, root, path: change.path, expectedSha256: base });
       if (removed) return { applied: { path: change.path, outcome: 'deleted' } };
     }
     return { applied: { path: change.path, outcome: 'skipped' } };
@@ -227,8 +227,22 @@ export function watchCloudTasks(watch: CloudTaskWatch): () => void {
 }
 
 /**
- * 「保存到电脑」 for a task without a folder: one result file into a folder the person picked,
- * beside any file of the same name.
+ * 「选择存放位置」 for a task whose folder is gone: the system dialog in the main process, which
+ * keeps the picked folder as the one the task's results may be written into. Null when the
+ * person cancels.
+ */
+export function chooseWriteBackFolder(deps: CloudTaskDeps, conversationId: string): Promise<string | null> {
+  return deps.host<string | null>('writeBack.chooseFolder', { serverId: deps.serverId, conversationId });
+}
+
+/** 「选择存放位置」 for saving single files (`saveResultFile`, `saveCloudFolderFile`). Null when the person cancels. */
+export function chooseSaveFolder(deps: CloudTaskDeps): Promise<string | null> {
+  return deps.host<string | null>('file.chooseFolder', { serverId: deps.serverId });
+}
+
+/**
+ * 「保存到电脑」 for a task without a folder: one result file into a folder the person picked
+ * (`chooseSaveFolder`), beside any file of the same name.
  */
 export async function saveResultFile(deps: CloudTaskDeps, input: { conversationId: string; change: FileChange; folder: string }) {
   const { conversationId, change, folder } = input;

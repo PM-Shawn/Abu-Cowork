@@ -33,6 +33,7 @@ describe('write-back of names in another Unicode spelling', () => {
     const task = await server.task({ base: { [NFC]: 'sample' }, files: { [NFD]: 'sample' } });
     await fs.writeFile(path.join(local, NFC), 'sample');
     app = startDeskApp(server, { appData: path.join(server.dir, 'app') });
+    app.chooseFor(task.conversationId, local);
 
     const result = await writeBack(app.writeBackDeps(), task.conversationId, local);
 
@@ -46,6 +47,7 @@ describe('write-back of names in another Unicode spelling', () => {
     await fs.writeFile(path.join(local, NFD), 'sample');
     const writes: PublisherWrite[] = [];
     app = startDeskApp(server, { appData: path.join(server.dir, 'app'), writes });
+    app.chooseFor(task.conversationId, local);
 
     const result = await writeBack(app.writeBackDeps(), task.conversationId, local);
 
@@ -73,6 +75,7 @@ describe('write-back of names in another Unicode spelling', () => {
       };
     }) as CloudTaskDeps['call'];
     app = startDeskApp(server, { appData: path.join(server.dir, 'app'), call });
+    app.chooseFor(task.conversationId, local);
 
     const result = await writeBack(app.writeBackDeps(), task.conversationId, local);
 

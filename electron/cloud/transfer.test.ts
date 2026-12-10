@@ -22,6 +22,7 @@ describe('cloud transfer host checks', () => {
       dataDir: path.join(dataDir, 'app'), records,
       publisher: { select: async () => { throw new Error('No write expected'); } },
       openBulk: async () => { throw new Error('No connection expected'); },
+      chooseFolder: async () => { throw new Error('No dialog expected'); },
     });
   });
 
@@ -32,15 +33,17 @@ describe('cloud transfer host checks', () => {
   });
 
   it.each(['../a', '/etc/passwd', 'a/../../b', 'C:/Windows/x', 'a\\b', 'a//b', './a'])('refuses to write the result path %s', async (relative) => {
+    records.setFolder(server.serverId, 'c-1', dataDir);
     await expect(host.dispatch('writeBack.place', { root: dataDir, path: relative, conversationId: 'c-1', sha256: SHA, how: 'create' }, server))
       .rejects.toMatchObject({ code: 'invalid' });
-    await expect(host.dispatch('writeBack.remove', { root: dataDir, path: relative, expectedSha256: SHA }, server))
+    await expect(host.dispatch('writeBack.remove', { root: dataDir, path: relative, conversationId: 'c-1', expectedSha256: SHA }, server))
       .rejects.toMatchObject({ code: 'invalid' });
   });
 
   it('refuses a folder that is not absolute and a link that leaves the folder', async () => {
-    await expect(host.dispatch('writeBack.inspect', { root: 'Reports', paths: [] }, server)).rejects.toMatchObject({ code: 'invalid' });
-    await expect(host.dispatch('writeBack.link', { root: dataDir, path: 'a/link', linkTarget: '../../outside', how: 'create' }, server))
+    records.setFolder(server.serverId, 'c-1', dataDir);
+    await expect(host.dispatch('writeBack.inspect', { root: 'Reports', conversationId: 'c-1', paths: [] }, server)).rejects.toMatchObject({ code: 'invalid' });
+    await expect(host.dispatch('writeBack.link', { root: dataDir, conversationId: 'c-1', path: 'a/link', linkTarget: '../../outside', how: 'create' }, server))
       .rejects.toMatchObject({ code: 'invalid' });
   });
 
@@ -48,7 +51,8 @@ describe('cloud transfer host checks', () => {
     await fs.mkdir(path.join(dataDir, 'outside'));
     await fs.mkdir(path.join(dataDir, 'root'));
     await fs.symlink('../outside', path.join(dataDir, 'root', 'sub'));
-    await expect(host.dispatch('writeBack.link', { root: path.join(dataDir, 'root'), path: 'sub/link', linkTarget: 'x', how: 'create' }, server))
+    records.setFolder(server.serverId, 'c-1', path.join(dataDir, 'root'));
+    await expect(host.dispatch('writeBack.link', { root: path.join(dataDir, 'root'), conversationId: 'c-1', path: 'sub/link', linkTarget: 'x', how: 'create' }, server))
       .rejects.toMatchObject({ code: 'blocked' });
     expect(await fs.readdir(path.join(dataDir, 'outside'))).toEqual([]);
   });

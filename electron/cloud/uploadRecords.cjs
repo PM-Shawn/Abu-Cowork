@@ -5,7 +5,8 @@
  * written back, one row per `clientRequestId`. SQLite in WAL mode with full synchronization, so
  * a record written before the computer slept or the app quit is there when it comes back.
  * Every row is checked against `src/core/cloud/uploadRecords.ts` when it is read and written.
- * Beside them, the last upload speed measured to each server (tech plan §11.1).
+ * Beside them, the last upload speed measured to each server (tech plan §11.1) and the folder
+ * each task's results may be written into.
  */
 
 const fs = require('node:fs');
@@ -39,6 +40,12 @@ function createUploadRecords(dataDir) {
       CREATE TABLE IF NOT EXISTS upload_speeds (
         server_id TEXT PRIMARY KEY,
         bytes_per_second INTEGER NOT NULL CHECK (bytes_per_second > 0)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS write_back_folders (
+        server_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        root TEXT NOT NULL,
+        PRIMARY KEY (server_id, conversation_id)
       ) STRICT;
     `);
     db.exec(`PRAGMA user_version = ${VERSION}; COMMIT;`);
@@ -76,6 +83,17 @@ function createUploadRecords(dataDir) {
       if (!Number.isSafeInteger(bytesPerSecond) || bytesPerSecond <= 0) throw new Error('Invalid upload speed');
       db.prepare(`INSERT INTO upload_speeds (server_id, bytes_per_second) VALUES (?, ?)
         ON CONFLICT (server_id) DO UPDATE SET bytes_per_second = excluded.bytes_per_second`).run(serverId, bytesPerSecond);
+    },
+    /**
+     * The folder a task's results may be written into: the one this computer sent it from, or
+     * the one the person picked for it. Null when there is none.
+     */
+    folder(serverId, conversationId) {
+      return db.prepare('SELECT root FROM write_back_folders WHERE server_id = ? AND conversation_id = ?').get(serverId, conversationId)?.root ?? null;
+    },
+    setFolder(serverId, conversationId, root) {
+      db.prepare(`INSERT INTO write_back_folders (server_id, conversation_id, root) VALUES (?, ?, ?)
+        ON CONFLICT (server_id, conversation_id) DO UPDATE SET root = excluded.root`).run(serverId, conversationId, root);
     },
     close() {
       db.close();

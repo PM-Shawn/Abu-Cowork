@@ -1970,6 +1970,13 @@ function registerTauriHost(app, options = {}) {
     dataDir: path.join(abuAppDataDir(app), 'cloud'),
     libraryRoot: path.join(app.getPath('home'), '.abu'),
     secrets: deviceSecrets,
+    // 「选择存放位置」: the main process keeps the folder the person picks as one results may go into.
+    chooseFolder: async () => {
+      const win = getMainWindow();
+      const options = { properties: ['openDirectory', 'createDirectory'] };
+      const result = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
+      return result.canceled || result.filePaths.length === 0 ? null : result.filePaths[0];
+    },
     onScanProgress: (progress) => emitEvent('cloud-scan-progress', progress),
   });
   app.on('will-quit', () => { void cloudHost.dispose(); });

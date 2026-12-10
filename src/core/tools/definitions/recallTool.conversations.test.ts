@@ -115,11 +115,13 @@ describe('recall: searching past conversations', () => {
     expect(out.match(/\[id: c\d+\] \(/g)).toHaveLength(3);
   });
 
-  it('a rejecting catalog search still returns the task records that match', async () => {
+  it('a rejecting catalog search still returns the task records that match, and says the text was not searched', async () => {
     mocks.catalogSearch.mockRejectedValue(new Error('db down'));
     mocks.readTaskLog.mockResolvedValue([{ category: 'doc', summary: 'Title page drafted', success: true, timestamp: 1_700_000_000_000 }]);
     const out = await run({ query: 'Title' });
     expect(out).toContain('[doc] Title page drafted');
+    expect(out).toContain(getI18n().toolResult.recall.convSearchFailed);
+    expect(mocks.catalogSearch).toHaveBeenCalledWith('Title', expect.any(Number), { strict: true });
   });
 });
 

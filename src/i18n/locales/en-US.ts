@@ -4114,6 +4114,7 @@ const enUS: TranslationDict = {
       convReadNotAllowed: 'The conversation was not read: in an IM channel, only users on the channel\'s whitelist can have Abu read past conversations. The sender is not on the whitelist, or this channel has no whitelist. Tell them so plainly; the owner of this computer can add them to the whitelist in the channel settings.',
       convReadNotAllowedImTrigger: 'The conversation was not read: a trigger task started by an IM message does not read past conversations, whether or not the sender is on the channel\'s whitelist. Tell them so plainly.',
       convSearchTitlesOnly: 'Note: only the titles of past conversations were matched; their text was not searched. In an IM channel, only users on the channel\'s whitelist can have Abu search and read the text of past conversations; a trigger task started by an IM message never searches their text.',
+      convSearchFailed: 'Note: the search of the text of past conversations failed, so only their titles were matched. This does not mean nothing about it was said before; tell the user the search did not work this time.',
       noResultsQuery: 'No memories, task records, or past conversations found related to "{query}".',
       noResultsEmpty: 'No stored memories, task records, or past conversations.',
       errFilenameEmpty: 'Error: filename must not be empty',

@@ -257,6 +257,7 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
     }
 
     // --- 3. Past conversations: titles (from chatStore) and full text (catalog) ---
+    let textSearchFailed = false;
     try {
       const conversationIndex = useChatStore.getState().conversationIndex;
 
@@ -264,10 +265,17 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
       let contentHits: Array<{ meta: (typeof conversationIndex)[string]; hit: SearchHit }> = [];
       if (queryTokens.length > 0 && openConversations) {
         const phrases = [query, ...(queryTokens.length > 1 ? queryTokens.slice(0, 4) : [])];
-        const results = await Promise.all(
-          phrases.map((p) => searchConversationHits(p, conversationIndex, limit, context?.conversationId, catalogSearch)),
-        );
-        contentHits = keepIndexedHits(results.flat().map((r) => r.hit), conversationIndex, limit);
+        const strictSearch = (q: string, l: number) => catalogSearch(q, l, { strict: true });
+        try {
+          const results = await Promise.all(
+            phrases.map((p) => searchConversationHits(p, conversationIndex, limit, context?.conversationId, strictSearch)),
+          );
+          contentHits = keepIndexedHits(results.flat().map((r) => r.hit), conversationIndex, limit);
+        } catch {
+          // The catalog could not be searched: the titles below still match, and the result says
+          // the text was not searched rather than that nothing was found.
+          textSearchFailed = true;
+        }
       }
       const hitIds = new Set(contentHits.map((h) => h.meta.id));
 
@@ -311,17 +319,19 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
       // Non-critical
     }
 
-    // A search that left the text of past conversations out says so, so the answer is not
-    // taken for "nothing was ever said about this".
-    const titlesOnlyNote = queryTokens.length > 0 && !openConversations ? `\n\n${t.convSearchTitlesOnly}` : '';
+    // A search that left the text of past conversations out, or could not search it, says so,
+    // so the answer is not taken for "nothing was ever said about this".
+    const textNote = queryTokens.length > 0 && !openConversations
+      ? `\n\n${t.convSearchTitlesOnly}`
+      : textSearchFailed ? `\n\n${t.convSearchFailed}` : '';
 
     if (sections.length === 0) {
       return (query
         ? format(t.noResultsQuery, { query })
-        : t.noResultsEmpty) + titlesOnlyNote;
+        : t.noResultsEmpty) + textNote;
     }
 
-    return sections.join('\n\n') + titlesOnlyNote;
+    return sections.join('\n\n') + textNote;
   },
   isConcurrencySafe: true,
 };

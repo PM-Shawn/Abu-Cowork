@@ -5150,6 +5150,8 @@ export interface TranslationDict {
       convReadNotAllowedImTrigger: string;
       /** Either case above: appended to a keyword search, which matched titles only */
       convSearchTitlesOnly: string;
+      /** The full-text catalog search failed: appended to a keyword search, which matched titles only */
+      convSearchFailed: string;
       /** {query} */
       noResultsQuery: string;
       noResultsEmpty: string;

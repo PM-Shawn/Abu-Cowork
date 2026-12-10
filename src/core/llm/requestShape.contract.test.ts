@@ -34,6 +34,7 @@ import { offeredThinkingEffortsFor, resolveThinkingPick } from './modelProfile';
 import type { AdapterKind } from './adapter';
 import type { DeclaredCapabilities } from '../../types/provider';
 import { resolveModelDeclared } from './resolveModelDeclared';
+import { internalCallOptions } from './internalCall';
 
 const FIXED_TIMESTAMP = 1_700_000_000_000;
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
@@ -496,6 +497,30 @@ describe('request shapes by model family', () => {
           expect(body).not.toHaveProperty('temperature');
           expect(body).toEqual({ ...(await parsed(alias, 'off')), model: dated });
         });
+      });
+    });
+
+    // The app's own one-shot calls (internalCall.ts) read the same thinking control as the
+    // user's pick. Opus 5 and Sonnet 5 think unless told not to, and thinking counts as output:
+    // under a title's 60 tokens the answer would come back empty.
+    describe('internal one-shot call: thinking disabled under the answer budget', () => {
+      const anthropic = (modelId: string): ProviderInstance => ({
+        id: 'anthropic', source: 'builtin', name: 'Anthropic', enabled: true, apiFormat: 'anthropic',
+        baseUrl: 'https://api.anthropic.com', apiKey: 'k', status: 'unchecked', sortOrder: 0,
+        models: [{ id: modelId, label: modelId }],
+      });
+
+      it.each([
+        'claude-opus-5', 'claude-opus-5-20261001', 'claude-sonnet-5', 'claude-sonnet-5-20261001',
+      ])('%s', async (model) => {
+        const { body } = JSON.parse(await recordClaude([user('m1', 'Name this conversation')], {
+          model, apiKey: 'k', systemPrompt: 'You write titles.',
+          ...internalCallOptions({ provider: anthropic(model), modelId: model, answerTokens: 60 }),
+        })) as { body: Record<string, unknown> };
+        expect(body.model).toBe(model);
+        expect(body.max_tokens).toBe(60);
+        expect(body.thinking).toEqual({ type: 'disabled' });
+        expect(body).not.toHaveProperty('output_config');
       });
     });
 

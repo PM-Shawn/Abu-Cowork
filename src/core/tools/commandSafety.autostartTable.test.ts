@@ -1,7 +1,8 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { analyzeCommand } from './commandSafety';
 import { autostartCommand } from './autostartCommand';
 import { setPlatformForTest } from '../../test/helpers';
+import * as commandShell from '../../utils/commandShell';
 
 /**
  * The autostart rule (`autostartCommand.ts`) over the command sets of the two
@@ -1208,7 +1209,14 @@ describe('commandSafety · the autostart rule over the re-check probe', () => {
   });
 
   let restore: () => void;
-  afterEach(() => restore?.());
+  // The app reads `$SHELL` at startup (`initCommandShell`); the macOS rows are read as the default zsh reads them.
+  beforeEach(() => {
+    vi.spyOn(commandShell, 'getCommandShell').mockReturnValue('zsh');
+  });
+  afterEach(() => {
+    restore?.();
+    vi.restoreAllMocks();
+  });
 
   it.each([...ROWS, ...ROWS_2, ...ROWS_3])('[%s] %s (dev %s) → %s, %s: %s', (os, command, _dev, expected, tier, _reason, cwd) => {
     restore = setPlatformForTest(os);

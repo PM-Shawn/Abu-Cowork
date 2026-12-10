@@ -61,7 +61,8 @@ const platformInitialization = initPlatform().then((detectedPlatform) => {
     console.warn('[App] Network proxy init error:', err);
   });
   // The command safety rule reads commands as the shell that runs them reads
-  // them; until this is read (or if it cannot be), it takes zsh / bash.
+  // them; until this is read, or if it cannot be, it reads them as it reads a
+  // shell it does not model (a line that names an autostart place asks).
   initCommandShell().catch((err) => {
     console.warn('[App] Command shell init error:', err);
   });

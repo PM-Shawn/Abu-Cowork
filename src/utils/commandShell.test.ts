@@ -22,6 +22,16 @@ describe('commandShell', () => {
     expect(getCommandShell()).toBe('zsh');
   });
 
+  it('stays unread (null) when the command host cannot be asked, as before it is read', async () => {
+    vi.resetModules();
+    const { invoke: hostInvoke } = await import('@tauri-apps/api/core');
+    const fresh = await import('./commandShell');
+    vi.mocked(hostInvoke).mockRejectedValueOnce(new Error('command host unavailable'));
+    expect(fresh.getCommandShell()).toBeNull();
+    await expect(fresh.initCommandShell()).rejects.toThrow('command host unavailable');
+    expect(fresh.getCommandShell()).toBeNull();
+  });
+
   it('reads nothing on Windows, where commands run in PowerShell', async () => {
     cleanup = setPlatformForTest('windows');
     vi.mocked(invoke).mockClear();

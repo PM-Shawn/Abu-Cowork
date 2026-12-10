@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { analyzeCommand } from './commandSafety';
 import { autostartCommand } from './autostartCommand';
 import { getI18n, getLanguageSetting, setLanguage } from '../../i18n';
@@ -18,6 +18,10 @@ const PLIST = '~/Library/LaunchAgents/com.example.agent.plist';
 const level = (command: string, cwd?: string) => analyzeCommand(command, { cwd }).level;
 
 describe('commandSafety · start-at-sign-in locations', () => {
+  // The app reads `$SHELL` at startup (`initCommandShell`); the rows here are read as the default zsh reads them.
+  beforeEach(() => {
+    vi.spyOn(commandShell, 'getCommandShell').mockReturnValue('zsh');
+  });
   let restore: (() => void) | undefined;
   afterEach(() => {
     restore?.();
@@ -1016,7 +1020,7 @@ describe('commandSafety · start-at-sign-in locations', () => {
       expect(autostartCommand('cp /tmp/a.plist ~/Library/LaunchAgents/')?.level).toBe('block');
     });
 
-    it.each(['zsh', 'bash', 'sh', 'dash', 'ksh', null])('[macOS] reads the line as zsh / bash do with $SHELL %s', (name) => {
+    it.each(['zsh', 'bash', 'sh', 'dash', 'ksh'])('[macOS] reads the line as zsh / bash do with $SHELL %s', (name) => {
       on('macos');
       shell(name);
       // zsh and bash refuse an unterminated quote, so the `cp` never runs.
@@ -1565,6 +1569,29 @@ describe('commandSafety · start-at-sign-in locations', () => {
       shell(name);
       expect(autostartCommand(command, { cwd: '/Users/alice' })).toEqual({ level: 'warn', reason: reasons().warnWritesInAutostartHolder });
       expect(level(command, cwd)).toBe('safe');
+    });
+  });
+
+  describe("re-check 8 (12-09): Shawn's rows", () => {
+    const reasons = () => getI18n().toolResult.commandSafety;
+    const shell = (name: string | null) => vi.spyOn(commandShell, 'getCommandShell').mockReturnValue(name);
+    afterEach(() => vi.restoreAllMocks());
+
+    describe('7. a $SHELL not read yet, or not readable, is a shell the rule does not model', () => {
+      it('[macOS] asks about a line that names a place, and refuses what zsh / bash would refuse', () => {
+        on('macos');
+        shell(null);
+        expect(autostartCommand("echo 'it\\'s fine'; cp /tmp/a.plist ~/Library/LaunchAgents/")).toEqual({ level: 'warn', reason: reasons().warnAutostartUnclear });
+        expect(autostartCommand('cat ~/.zshrc')).toEqual({ level: 'warn', reason: reasons().warnAutostartUnclear });
+        expect(autostartCommand('cp /tmp/a.plist ~/Library/LaunchAgents/')?.level).toBe('block');
+        expect(autostartCommand('ls /tmp')).toBeNull();
+      });
+
+      it('[Windows] reads PowerShell whatever the shell state', () => {
+        on('windows');
+        shell(null);
+        expect(autostartCommand(`Get-ChildItem "${STARTUP}"`)).toBeNull();
+      });
     });
   });
 });

@@ -55,31 +55,32 @@
  *    may become several words (`"$@"`, an array, `$=x`, an unquoted variable,
  *    which bash splits, a PowerShell splat `@p`), shell code built at run time
  *    or a script whose text is not given (`bash <(curl …)`, `osascript
- *    file.scpt`), code in another language that names the place, vim or `ex`
- *    running commands or a script (`-c` in any form, `--cmd`, `+cmd`, `-S`,
- *    `-e`; `view +42` and `vim -Rn` are reads) or given a word that may turn
- *    into an option (`$o`, `$(…)`, a PowerShell splat), which the rule does
- *    not read for writes (the line names a place when a command's text does;
- *    the files it opens are checked as files it may write: a computed name or
- *    one in a folder that holds a place asks even when the line names no
- *    place), a PowerShell method that may write (a `.Replace(…)` on anything
- *    it cannot tell from a string), a link to the place, a line it does not
- *    read whole: brace forms that make more than `MAX_BRACE_WORDS` words or
- *    nest past `MAX_BRACE_DEPTH`, commands nested past `MAX_NESTING`, a shell
- *    it does not model. A removal whose target only holds a place or only may
- *    lie in a folder that holds one (`rm -rf ~/Library`, `trash "$f"` or `find
- *    . -delete` in the home folder) takes no entry away by its text: it keeps
- *    dev's verdict unless the line names a place.
+ *    file.scpt`), code in another language that
+ *    names the place, vim or `ex` running commands or a script (`-c` in any
+ *    form, `--cmd`, `+cmd`, `-S`, `-e`; `view +42` and `vim -Rn` are reads) or
+ *    given a word that may turn into an option (`$o`, `$(…)`, a PowerShell
+ *    splat), which the rule does not read for writes (the line names a place
+ *    when a command's text does; the files it opens are checked as files it
+ *    may write: a computed name or one in a folder that holds a place asks
+ *    even when the line names no place), a PowerShell method that may write (a
+ *    `.Replace(…)` on anything it cannot tell from a string), a link to the
+ *    place, a line it does not read whole: brace forms that make more than
+ *    `MAX_BRACE_WORDS` words or nest past `MAX_BRACE_DEPTH`, commands nested
+ *    past `MAX_NESTING`, a shell it does not model (or one not read yet). A
+ *    removal whose target only holds a place or only may lie in a folder that
+ *    holds one (`rm -rf ~/Library`, `trash "$f"` or `find . -delete` in the
+ *    home folder) takes no entry away by its text: it keeps dev's verdict
+ *    unless the line names a place.
  * 3. Anything else gets no verdict here, and `analyzeCommand` rates the
  *    command exactly as it would without this rule: a line that names no
  *    autostart place, and one whose every program is read and writes nothing
  *    there: a program that writes no file (`cat`, `grep`, `ls`, `tac`,
- *    `shellcheck`, `otool`, `codesign -dv`, `vim -R`, `vim -M`, `view +42`, `Get-*`,
- *    `Select-Object`, …), a modeled one whose targets all lie elsewhere
- *    (`cp <place> /tmp/`, `| tee /tmp/x`, `tar czf out.tgz <place>`), or text
- *    that only mentions the place (heredoc and here-string bodies fed to a
- *    program that does not run them, `git` / `gh` message text, the text an
- *    AppleScript dialog shows, a search pattern).
+ *    `shellcheck`, `otool`, `codesign -dv`, `vim -R`, `vim -M`, `view +42`,
+ *    `Get-*`, `Select-Object`, …), a modeled one whose targets
+ *    all lie elsewhere (`cp <place> /tmp/`, `| tee /tmp/x`, `tar czf out.tgz
+ *    <place>`), or text that only mentions the place (heredoc and here-string
+ *    bodies fed to a program that does not run them, `git` / `gh` message
+ *    text, the text an AppleScript dialog shows, a search pattern).
  *
  * The autostart places are the real ones (`autostartPlaces.json`, shared with
  * the file tools and the macOS sandbox): `~/Library/LaunchAgents`,
@@ -99,17 +100,17 @@
  * included), line continuations, arithmetic, `case` patterns and `[[ … ]]`
  * tests, so none of them hides the rest of the line. `sh -c`, `bash -s` and
  * a heredoc, `bash <(echo …)`, `source /dev/stdin`, `cmd /c`,
- * `powershell -Command` / `-EncodedCommand`, `iex`, `Start-Process`,
- * osascript's `do shell script` hand their script to the reading of that
- * shell, and command substitutions, subshells, groups and script blocks are
- * judged as commands of their own. When `$SHELL` is another shell (fish,
- * `pwsh`, `getCommandShell()`), the line is not read as that shell reads it:
- * it asks whenever it names a place. Expansion, nesting and the working
- * folder are bounded (`MAX_BRACE_WORDS`, `MAX_BRACE_DEPTH`, `MAX_NESTING`,
- * `MAX_FOLDER_DEPTH`, `MAX_FOLDER_LENGTH`), so the rule's own work grows
- * linearly with the line's length and nothing throws: a 200 KB line takes
- * `analyzeCommand` under 1 s on every shape measured, except those dev's own
- * checks are as slow on.
+ * `powershell -Command` / `-EncodedCommand`, `iex`, `Start-Process`, osascript's `do shell
+ * script` hand their script to the reading of that shell, and command
+ * substitutions, subshells, groups and script blocks are judged as commands of
+ * their own. When `$SHELL` is another shell (fish, `pwsh`,
+ * `getCommandShell()`), or is not read yet or could not be read, the line is
+ * not read as that shell reads it: it asks whenever it names a place.
+ * Expansion, nesting and the working folder are bounded (`MAX_BRACE_WORDS`,
+ * `MAX_BRACE_DEPTH`, `MAX_NESTING`, `MAX_FOLDER_DEPTH`, `MAX_FOLDER_LENGTH`),
+ * so the rule's own work grows linearly with the line's length and nothing
+ * throws: a 200 KB line takes `analyzeCommand` under 1 s on every shape
+ * measured, except those dev's own checks are as slow on.
  *
  * This is a static reading of the command's text: what it cannot read it asks
  * about, but it is no proof that a line cannot reach a place, and on macOS the
@@ -283,9 +284,9 @@ export function autostartCommand(
     : { kind: 'start', rel: '' };
   // A command that runs inside an autostart place names it.
   if (folder.kind === 'known' && inAutostartPlace(segmentsOf(folder.path))) findings.mentions = true;
-  // The line is read as zsh / bash read it; another shell (fish, PowerShell as `$SHELL`) may read it otherwise.
-  const shell = reading === 'posix' ? getCommandShell() : null;
-  if (shell !== null && !MODELED_SHELLS.test(shell)) findings.unclear = true;
+  // The line is read as zsh / bash read it; another shell (fish, PowerShell as `$SHELL`) may read it otherwise,
+  // and so may the shell of a `$SHELL` not read yet or not readable (`null`).
+  if (reading === 'posix' && !MODELED_SHELLS.test(getCommandShell() ?? '')) findings.unclear = true;
   judgeLine(command, { reading, folder, previousFolder: { kind: 'unknown' }, folderStack: null, depth: 0, findings, bodies: [], budget: { braceWords: MAX_BRACE_WORDS } });
   for (const scanned of Object.values(SCANNED)) scanned.clear();
   const t = getI18n().toolResult.commandSafety;

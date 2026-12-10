@@ -18,7 +18,7 @@ export async function initCommandShell(): Promise<void> {
   commandShell = (env?.SHELL || '/bin/zsh').split('/').pop() || 'zsh';
 }
 
-/** The base name of that shell (`zsh`, `bash`, `fish`, …); `null` until `initCommandShell()` has read it. */
+/** The base name of that shell (`zsh`, `bash`, `fish`, …); `null` until `initCommandShell()` has read it, and when it could not. */
 export function getCommandShell(): string | null {
   return commandShell;
 }

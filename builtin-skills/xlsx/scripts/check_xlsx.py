@@ -52,6 +52,10 @@ class Unsupported(Exception):
     """The value depends on something this checker does not compute."""
 
 
+class FormulaSyntaxError(Unsupported):
+    """openpyxl cannot split the formula into tokens (a bracket or quote that does not pair, for one)."""
+
+
 # ───────────────────────────── formula engine ─────────────────────────────
 
 class Rng:
@@ -79,7 +83,12 @@ class Parser:
     BIN = {"=": 1, "<>": 1, "<": 1, ">": 1, "<=": 1, ">=": 1, "&": 2, "+": 3, "-": 3, "*": 4, "/": 4, "^": 5}
 
     def __init__(self, formula: str):
-        tok = Tokenizer(formula)
+        try:
+            tok = Tokenizer(formula)
+        # A closing bracket with no opening one: IndexError (openpyxl pops an empty stack). A quote or [ that is
+        # not closed, or another character that cannot stand there: TokenizerError.
+        except (TokenizerError, IndexError) as exc:
+            raise FormulaSyntaxError("formula syntax") from exc
         self.t = [x for x in tok.items if x.type != Token.WSPACE]
         self.i = 0
 
@@ -879,11 +888,12 @@ def cell_name(sheet, r, c):
 
 
 def translate(formula, origin, target):
-    """`formula` as it would read when moved from `origin` to `target`, or None when openpyxl cannot
-    parse it or a reference would leave the sheet (the callers then skip the pattern comparison)."""
+    """`formula` as it would read when moved from `origin` to `target`, or None when a reference would
+    leave the sheet (the callers then skip the pattern comparison). A formula openpyxl cannot split never
+    gets here: run_checks reports it and leaves it out of the comparison."""
     try:
         return re.sub(r"\s+", "", Translator(formula, origin=origin).translate_formula(target)).upper()
-    except (TokenizerError, TranslatorError):
+    except TranslatorError:
         return None
 
 
@@ -975,6 +985,7 @@ def run_checks(path, want_values=False):
             unverified[key] = "too large"
 
     # errors: cached or computed
+    broken = set()     # formulas openpyxl cannot split: reported here, left out of the checks below
     for key, f in eng.formulas.items():
         where = cell_name(*key)
         if "#REF!" in f.upper():
@@ -984,6 +995,9 @@ def run_checks(path, want_values=False):
         node = None
         try:
             node = Parser(f).parse()
+        except FormulaSyntaxError:
+            broken.add(key)
+            add("错误", where, f"公式有语法错误(如括号或引号不配对),无法解析: {f}")
         except Unsupported:
             pass
         if node is not None:
@@ -1028,6 +1042,7 @@ def run_checks(path, want_values=False):
                 add("错误", cell_name(*key), f"合计只到 {get_column_letter(c2)} 列,右边 {get_column_letter(gap[0])}-{get_column_letter(gap[-1])} 列还有数据没算进去: {f}")
 
     # inconsistent formulas / typed numbers among formulas
+    comparable = {k: f for k, f in eng.formulas.items() if k not in broken}
     flagged = set()
     pattern_hints = {}   # one hint per row (cells compared up/down) or per column (left/right), not one per cell
 
@@ -1040,19 +1055,19 @@ def run_checks(path, want_values=False):
         sheet, r, c = key
         here = f"{get_column_letter(c)}{r}"
         steps = ((0, 1), (0, -1)) if dr else ((1, 0), (-1, 0))     # the axis that was not compared
-        seen = [(sheet, r + sr, c + sc) for sr, sc in steps if (sheet, r + sr, c + sc) in eng.formulas]
+        seen = [(sheet, r + sr, c + sc) for sr, sc in steps if (sheet, r + sr, c + sc) in comparable]
         if not seen:
             return False
-        return all(translate(eng.formulas[n], f"{get_column_letter(n[2])}{n[1]}", here) == mine for n in seen)
+        return all(translate(comparable[n], f"{get_column_letter(n[2])}{n[1]}", here) == mine for n in seen)
 
-    for key, f in eng.formulas.items():
+    for key, f in comparable.items():
         sheet, r, c = key
         here = f"{get_column_letter(c)}{r}"
         for dr, dc, label in ((1, 0, "上下"), (0, 1, "左右")):
             a, b = (sheet, r - dr, c - dc), (sheet, r + dr, c + dc)
-            if a in eng.formulas and b in eng.formulas:
-                ta = translate(eng.formulas[a], f"{get_column_letter(a[2])}{a[1]}", here)
-                tb = translate(eng.formulas[b], f"{get_column_letter(b[2])}{b[1]}", here)
+            if a in comparable and b in comparable:
+                ta = translate(comparable[a], f"{get_column_letter(a[2])}{a[1]}", here)
+                tb = translate(comparable[b], f"{get_column_letter(b[2])}{b[1]}", here)
                 mine = re.sub(r"\s+", "", f).upper()
                 if ta and ta == tb and ta != mine and key not in flagged and not follows_other_axis(key, mine, dr):
                     flagged.add(key)
@@ -1063,9 +1078,9 @@ def run_checks(path, want_values=False):
             here = f"{get_column_letter(c)}{r}"
             for dr, dc, label in ((1, 0, "上下"), (0, 1, "左右")):
                 a, b = (sheet, r - dr, c - dc), (sheet, r + dr, c + dc)
-                if a in eng.formulas and b in eng.formulas:
-                    ta = translate(eng.formulas[a], f"{get_column_letter(a[2])}{a[1]}", here)
-                    tb = translate(eng.formulas[b], f"{get_column_letter(b[2])}{b[1]}", here)
+                if a in comparable and b in comparable:
+                    ta = translate(comparable[a], f"{get_column_letter(a[2])}{a[1]}", here)
+                    tb = translate(comparable[b], f"{get_column_letter(b[2])}{b[1]}", here)
                     if ta and ta == tb:
                         pattern_hint(key, label, f"这格是手填的数字 {v:g},但{label}两格都是公式(按规律是 {ta});若是有意的输入值就没问题,请自己判断")
                         break

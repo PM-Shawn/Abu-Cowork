@@ -705,5 +705,33 @@ class XlsxFixRound2(Tmp):
         self.assertIn("规律不一样", out)
 
 
+class FormulaSyntax(Tmp):
+    """A formula openpyxl cannot split into tokens, such as one with an unpaired bracket or quote, written with openpyxl."""
+
+    def check(self, formula):
+        from openpyxl import Workbook
+        wb = Workbook()
+        ws = wb.active
+        for r in (1, 2, 3, 4):
+            ws[f"A{r}"] = r
+        ws["B1"], ws["B2"], ws["B3"], ws["B4"] = "=A1*2", formula, "=A3*2", "=A4*2"   # B3 sits between B2 and B4
+        ws["C2"], ws["D2"] = 5, "=A2*3"                                                 # a typed number between B2 and D2
+        ws["E2"] = "=B2+1"                                                              # reads B2
+        path = self.p("syntax.xlsx")
+        wb.save(path)
+        return run("xlsx", "check_xlsx.py", path, "--values")
+
+    def test_an_unpaired_bracket_or_quote_is_reported_at_its_cell_and_the_formula_is_left_out(self):
+        for formula in ("=SUM(A1:A3))", '=A1&"abc'):
+            with self.subTest(formula=formula):
+                code, out = self.check(formula)
+                self.assertEqual(code, 0, out)
+                self.assertIn(f"[错误] Sheet!B2  公式有语法错误", out)
+                self.assertNotIn("Sheet!B2 = ", out)        # not estimated
+                self.assertNotIn("Sheet!E2 = ", out)        # nor the formula that reads it
+                self.assertIn("Sheet!B3 = 6", out)          # the other formulas still are
+                self.assertNotIn("规律", out)               # and B2 is in no comparison with its neighbours
+
+
 if __name__ == "__main__":
     unittest.main()

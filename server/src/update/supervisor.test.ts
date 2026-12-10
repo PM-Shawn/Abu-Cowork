@@ -1,0 +1,107 @@
+import { EventEmitter } from 'node:events';
+import type { ChildProcess } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readlinkSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { resolve, join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { restoreCurrent, restoreInstalledTools, supervise, waitForStartup } from './supervisor';
+
+afterEach(() => vi.useRealTimers());
+
+describe('supervisor startup', () => {
+  it('restores the helper release with the server after a failed installer trial', () => {
+    const root = mkdtempSync(resolve('.agent/helper-trial-'));
+    try {
+      for (const directory of ['versions/new', 'versions/old', 'host-tools/new', 'host-tools/old']) {
+        mkdirSync(join(root, directory), { recursive: true });
+      }
+      for (const [name, destination] of Object.entries({
+        current: 'versions/new', previous: 'versions/old', 'install-trial': 'versions/new',
+        'previous-tools': 'host-tools/old', 'installed-tools': 'host-tools/new',
+      })) symlinkSync(destination, join(root, name));
+      expect(restoreInstalledTools(root)).toBe(true);
+      expect(readlinkSync(join(root, 'current'))).toBe('versions/old');
+      expect(readlinkSync(join(root, 'installed-tools'))).toBe('host-tools/old');
+      expect(restoreInstalledTools(root)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it('only accepts a health report from the child IPC channel', async () => {
+    vi.useFakeTimers();
+    const child = new EventEmitter();
+    const startup = waitForStartup(child as ChildProcess);
+    child.emit('message', { type: 'other' });
+    child.emit('message', { type: 'abu:healthy' });
+    await expect(startup).resolves.toBe('healthy');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('detects a process exit before the health report', async () => {
+    vi.useFakeTimers();
+    const child = new EventEmitter();
+    const startup = waitForStartup(child as ChildProcess);
+    child.emit('exit', 1, null);
+    await expect(startup).resolves.toBe('exited');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('waits 120 seconds for the health report', async () => {
+    vi.useFakeTimers();
+    const child = new EventEmitter();
+    const startup = waitForStartup(child as ChildProcess);
+    await vi.advanceTimersByTimeAsync(120_000);
+    await expect(startup).resolves.toBe('timeout');
+    expect(child.listenerCount('message')).toBe(0);
+  });
+
+  it('atomically points current at the previous version and clears the marker', () => {
+    mkdirSync(resolve('.agent'), { recursive: true });
+    const root = mkdtempSync(resolve('.agent/supervisor-test-'));
+    try {
+      const install = join(root, 'opt');
+      const data = join(root, 'data');
+      mkdirSync(join(install, 'versions', 'old'), { recursive: true });
+      mkdirSync(join(install, 'versions', 'new'));
+      mkdirSync(join(data, 'update'), { recursive: true });
+      symlinkSync('versions/old', join(install, 'previous'));
+      symlinkSync('versions/new', join(install, 'current'));
+      writeFileSync(join(data, 'update', 'pending'), '');
+      restoreCurrent(install, data);
+      expect(readlinkSync(join(install, 'current'))).toBe('versions/old');
+      expect(existsSync(join(data, 'update', 'pending'))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('restarts the previous version when the trial process exits', async () => {
+    vi.useFakeTimers();
+    mkdirSync(resolve('.agent'), { recursive: true });
+    const root = mkdtempSync(resolve('.agent/supervisor-test-'));
+    try {
+      const install = join(root, 'opt');
+      const data = join(root, 'data');
+      const witness = join(root, 'previous-started');
+      for (const version of ['old', 'new']) {
+        const directory = join(install, 'versions', version);
+        mkdirSync(join(directory, 'bin'), { recursive: true });
+        mkdirSync(join(directory, 'node', 'bin'), { recursive: true });
+        symlinkSync(process.execPath, join(directory, 'node', 'bin', 'node'));
+        writeFileSync(join(directory, 'bin', 'abu-server.mjs'), version === 'old'
+          ? `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(witness)}, 'old');`
+          : 'process.exitCode = 1;');
+      }
+      symlinkSync('versions/old', join(install, 'previous'));
+      symlinkSync('versions/new', join(install, 'current'));
+      mkdirSync(join(data, 'update'), { recursive: true });
+      writeFileSync(join(data, 'update', 'pending'), '');
+
+      await expect(supervise(install, data, false)).resolves.toBe(0);
+      expect(readlinkSync(join(install, 'current'))).toBe('versions/old');
+      expect(existsSync(witness)).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

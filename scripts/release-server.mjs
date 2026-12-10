@@ -1,0 +1,384 @@
+import { execFileSync } from 'node:child_process';
+import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { chmod, copyFile, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { basename, join, relative, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { parse, stringify } from 'yaml';
+import { build } from 'esbuild';
+import { buildWorker } from './build-worker.mjs';
+
+const root = resolve(import.meta.dirname, '..');
+const server = join(root, 'server');
+const nodeVersion = '24.14.0';
+const runscVersion = '20261207.1';
+const main = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const opts = parseArgs({ args: main ? process.argv.slice(2) : [], options: {
+  arch: { type: 'string' },
+  envctl: { type: 'string' },
+  'link-native': { type: 'string' },
+  assets: { type: 'string' },
+} }).values;
+
+function required(name) {
+  const value = process.env[name];
+  if (!value) throw new Error(`Set ${name} before generating a release`);
+  return value;
+}
+
+function releaseBase(value) {
+  const url = new URL(value.trim());
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) ||
+      url.username || url.password || url.search || url.hash || /['"\x60]/.test(url.href)) {
+    throw new Error('Download bases must be HTTPS URLs or local HTTP URLs without credentials, queries or fragments');
+  }
+  return url.href.replace(/\/+$/, '');
+}
+const arch = opts.arch ?? process.arch;
+if (arch !== 'x64' && arch !== 'arm64') throw new Error('--arch must be x64 or arm64');
+const nativeHost = process.platform === 'linux' && process.arch === arch;
+const version = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version;
+if (!/^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$/.test(version)) throw new Error('Invalid server version');
+// The environment drivers use the same identifier for the rootfs directory and Docker tag.
+const imageVersion = `v${version.replaceAll('-', '-h').replaceAll('.', '-d')}`;
+if (imageVersion.length > 128) throw new Error('Environment image identifier exceeds 128 characters');
+
+function run(command, args, cwd = root) {
+  execFileSync(command, args, { cwd, stdio: 'inherit' });
+}
+
+async function digest(file, algorithm) {
+  const hash = createHash(algorithm);
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+async function verifiedDownload(base, file, checksum, algorithm, directory) {
+  const path = join(directory, file);
+  const checksums = join(directory, checksum);
+  run('curl', ['-fsSL', '--proto', '=https', '-o', checksums, `${base}/${checksum}`]);
+  const entry = (await readFile(checksums, 'utf8')).split('\n').find(line => line.trim().split(/\s+/)[1] === file);
+  if (!entry) throw new Error(`Missing official checksum for ${file}`);
+  run('curl', ['-fsSL', '--proto', '=https', '-o', path, `${base}/${file}`]);
+  if (await digest(path, algorithm) !== entry.trim().split(/\s+/)[0]) throw new Error(`Checksum mismatch for ${file}`);
+  return path;
+}
+
+async function publishHostTools(directory, output, architectures) {
+  const winsw = 'https://github.com/winsw/winsw/releases/download/v2.14.2';
+  const tools = [
+    [winsw, 'WinSW-x64.exe', 'WinSW-x64.exe', '77bc980a0ad882ada588d7682ad4281fcdf4a540e6dd599e35d3a28d1f622448'],
+    [winsw, 'WinSW-arm64.exe', 'WinSW-arm64.exe', '064557d9dc462d74b4e95cda12e0ceceb4be88a8d964723137b703433302a903'],
+  ];
+  for (const [base, name, artifact, checksum] of tools) {
+    if (!architectures.some(cpu => name === `WinSW-${cpu}.exe`)) continue;
+    const destination = join(output, artifact);
+    const path = join(directory, name);
+    run('curl', ['-fsSL', '--proto', '=https', '-o', path, `${base}/${name}`]);
+    if (await digest(path, 'sha256') !== checksum) throw new Error(`Checksum mismatch for ${name}`);
+    await rename(path, destination);
+  }
+  const token = JSON.parse(execFileSync('curl', ['-fsSL', '--proto', '=https',
+    'https://ghcr.io/token?service=ghcr.io&scope=repository:homebrew/core/lima:pull'], { encoding: 'utf8' })).token;
+  for (const [cpu, checksum] of Object.entries({
+    x64: '2f04d37e54c94d413434f5e0ac74f52d7c2714df72f12198e86545b7aa71310d',
+    arm64: '69ef12a79d1a2057073cdb7e659d6f903fc02cb816f49c856e032df853b549fa',
+  })) {
+    const bottle = join(directory, `ventura-${cpu}.tar.gz`);
+    run('curl', ['-fsSL', '--proto', '=https', '-H', `Authorization: Bearer ${token}`,
+      '-o', bottle, `https://ghcr.io/v2/homebrew/core/lima/blobs/sha256:${checksum}`]);
+    if (await digest(bottle, 'sha256') !== checksum) throw new Error(`Invalid Ventura Lima 1.0.7 bottle for ${cpu}`);
+    const tree = join(directory, cpu);
+    await mkdir(tree);
+    run('tar', ['-xzf', bottle, '-C', tree, 'lima/1.0.7/bin', 'lima/1.0.7/share']);
+    const prefix = join(tree, 'lima/1.0.7');
+    validateLima(join(prefix, 'bin/limactl'), cpu);
+    if (architectures.includes(cpu)) run('tar', ['-czf', join(output, `lima-darwin-${cpu}.tar.gz`), '-C', prefix, '.']);
+  }
+}
+
+export function validateLima(path, cpu) {
+  const info = execFileSync('file', ['-b', path], { encoding: 'utf8' });
+  if (!info.startsWith('Mach-O 64-bit') || !info.includes('executable') ||
+      !info.includes(cpu === 'arm64' ? 'arm64' : 'x86_64')) throw new Error('Incorrect limactl architecture');
+  const loads = process.platform === 'darwin'
+    ? execFileSync('otool', ['-l', path], { encoding: 'utf8' })
+    : execFileSync('llvm-objdump', ['--macho', '--private-headers', path], { encoding: 'utf8' });
+  if (!supportsMacOS135(loads)) {
+    throw new Error(`Lima ${cpu} requires an identified macOS deployment target at or below 13.5`);
+  }
+}
+
+export function supportsMacOS135(loads) {
+  const versions = [...loads.matchAll(/^\s*minos (\d+)\.(\d+)(?:\.(\d+))?\s*$/gm)];
+  if (versions.length !== 1) return false;
+  const [, major, minor, patch = '0'] = versions[0];
+  return Number(major) < 13 || (Number(major) === 13 && (Number(minor) < 5 || (Number(minor) === 5 && Number(patch) === 0)));
+}
+
+export function validateEnvctl(path, cpu) {
+  const info = execFileSync('file', ['-b', path], { encoding: 'utf8' });
+  if (!info.startsWith('ELF 64-bit') || !info.includes('executable') || !info.includes(cpu === 'x64' ? 'x86-64' : 'ARM aarch64')) {
+    throw new Error(`Expected a Linux ${cpu} ELF executable for abu-envctl`);
+  }
+}
+
+async function prepareNative(program) {
+  const crate = join(server, 'envctl');
+  let envctl = opts.envctl;
+  if (!envctl) {
+    run('cargo', ['build', '--locked', '--release'], crate);
+    const info = JSON.parse(execFileSync('cargo', ['metadata', '--no-deps', '--format-version', '1'], { cwd: crate, encoding: 'utf8' }));
+    envctl = join(info.target_directory, 'release', 'abu-envctl');
+  }
+  const addon = `abu-link-native.linux-${arch}-gnu.node`;
+  const helper = join(program, 'supervisor/abu-envctl');
+  await copyFile(envctl, helper);
+  validateEnvctl(helper, arch);
+  const addonDir = join(root, 'link-native');
+  if (!opts['link-native'] && nativeHost) run(process.execPath, [join(addonDir, 'build.mjs')]);
+  const source = opts['link-native'] ?? join(addonDir, addon);
+  const platform = execFileSync('file', ['-b', source], { encoding: 'utf8' });
+  if (!platform.startsWith('ELF 64-bit') || !platform.includes(arch === 'x64' ? 'x86-64' : 'ARM aarch64')) {
+    throw new Error(`Pass --link-native with the Linux ${arch} binary built from link-native`);
+  }
+  const destination = join(program, 'node_modules/@abu/link-native');
+  await mkdir(destination, { recursive: true });
+  await copyFile(join(addonDir, 'index.cjs'), join(destination, 'index.cjs'));
+  await copyFile(join(addonDir, 'package.json'), join(destination, 'package.json'));
+  await copyFile(source, join(destination, addon));
+}
+
+async function bundlePrograms(program) {
+  run(process.execPath, [join(root, 'scripts/build-server.mjs')]);
+  await build({
+    entryPoints: [join(server, 'dist/abu.mjs')],
+    outfile: join(program, 'bin/abu-server.mjs'),
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node24',
+    external: ['@abu/link-native'],
+    banner: { js: "import { createRequire as __releaseRequire } from 'node:module';\nconst require = __releaseRequire(import.meta.url);" },
+  });
+  await buildWorker({ outfile: join(program, 'bin/abu-worker.mjs') });
+  await build({
+    entryPoints: [join(server, 'src/update/supervisor.ts')],
+    outfile: join(program, 'supervisor/abu-supervisor.mjs'),
+    format: 'esm',
+    platform: 'node',
+    target: 'node24',
+    bundle: true,
+  });
+  await cp(join(server, 'migrations'), join(program, 'migrations'), { recursive: true });
+  await copyFile(join(server, 'envctl/abu-envctl.service'), join(program, 'supervisor/abu-envctl.service'));
+  await writeFile(join(program, 'bin/abu'), [
+    '#!/bin/sh',
+    'set -eu',
+    'export ABU_ADMIN_SOCKET="${ABU_ADMIN_SOCKET:-/run/abu-admin/admin.sock}"',
+    'program=$(dirname "$(readlink -f "$0")")',
+    'exec "$program/../node/bin/node" "$program/abu-server.mjs" "$@"',
+    '',
+  ].join('\n'), { mode: 0o755 });
+}
+
+// SSHSIG lets Windows OpenSSH verify the same Ed25519 key and manifest bytes.
+function wireString(value) {
+  const bytes = Buffer.from(value);
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(bytes.length);
+  return Buffer.concat([length, bytes]);
+}
+
+function sshPublicBlob(publicKey) {
+  return Buffer.concat([wireString('ssh-ed25519'), wireString(Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url'))]);
+}
+
+function sshManifest(manifest, key, publicKey) {
+  const type = 'ssh-ed25519';
+  const keyBlob = sshPublicBlob(publicKey);
+  const magic = Buffer.from('SSHSIG');
+  const common = [wireString('abu-release'), wireString(''), wireString('sha512')];
+  const input = Buffer.concat([magic, ...common, wireString(createHash('sha512').update(manifest).digest())]);
+  const signature = Buffer.concat([wireString(type), wireString(sign(null, input, key))]);
+  const signed = Buffer.concat([magic, Buffer.from([0, 0, 0, 1]), wireString(keyBlob), ...common, wireString(signature)]);
+  return `-----BEGIN SSH SIGNATURE-----\n${signed.toString('base64').match(/.{1,70}/g).join('\n')}\n-----END SSH SIGNATURE-----\n`;
+}
+
+async function release() {
+  const bases = required('ABU_DOWNLOAD_BASES').split(',');
+  if (bases.length !== 2) throw new Error('ABU_DOWNLOAD_BASES requires two URLs');
+  const [cn, global] = bases.map(releaseBase);
+  const key = createPrivateKey(await readFile(required('ABU_RELEASE_SIGNING_KEY')));
+  if (key.asymmetricKeyType !== 'ed25519') throw new Error('Expected an Ed25519 release signing key');
+  if (!opts.assets) throw new Error('Pass --assets with the target root filesystems and pinned Debian guest images');
+  if (!opts.envctl && !nativeHost) throw new Error('Pass --envctl with the compiled Linux abu-envctl for this architecture');
+  await mkdir(join(root, '.agent'), { recursive: true });
+  const stage = await mkdtemp(join(root, '.agent/server-release-'));
+  try {
+    await buildRelease(stage, cn, global, key);
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
+}
+
+async function buildRelease(stage, cn, global, key) {
+  const target = join(root, '.agent/release');
+  const publicKey = createPublicKey(key);
+  const output = join(stage, 'release');
+  await mkdir(output);
+  const rootFiles = cpu => [
+    `abu-task-${version}-linux-${cpu}-rootfs.tar.zst`,
+    `abu-connector-${version}-linux-${cpu}-rootfs.tar.zst`,
+    `abu-wsl-debian12-${cpu}.tar.gz`,
+  ];
+  const other = arch === 'x64' ? 'arm64' : 'x64';
+  const companion = `abu-server-${version}-linux-${other}.tar.zst`;
+  const inputs = new Set(await readdir(opts.assets));
+  const both = [companion, ...rootFiles(other)].some(name => inputs.has(name));
+  const architectures = both ? [arch, other] : [arch];
+  const fileSystems = architectures.flatMap(rootFiles);
+  for (const name of fileSystems) {
+    const source = join(opts.assets, name);
+    await copyFile(source, join(output, name));
+    const requiredEntry = name.startsWith('abu-wsl') ? 'etc/debian_version' : 'usr/local/bin/envd';
+    checkArchive(join(output, name), [requiredEntry]);
+  }
+  if (both) {
+    const archive = join(output, companion);
+    await copyFile(join(opts.assets, companion), archive);
+    checkArchive(archive, programEntries(other));
+    const helper = join(stage, 'companion-abu-envctl');
+    await writeFile(helper, execFileSync('tar', ['-xOf', archive, './supervisor/abu-envctl'], { maxBuffer: 128 * 1024 ** 2 }));
+    validateEnvctl(helper, other);
+  }
+  const template = parse(await readFile(join(server, 'install/lima-abu.yaml'), 'utf8'));
+  const guestFiles = await prepareGuestImages(template, opts.assets, output, global);
+  const sizes = await Promise.all(guestFiles.map(async name => `# ${name}: ${(await stat(join(output, name))).size} bytes`));
+  await writeFile(join(output, 'lima-abu.yaml'), `${sizes.join('\n')}\n${stringify(template)}`);
+  const program = join(stage, 'program');
+  await mkdir(join(program, 'bin'), { recursive: true });
+  await mkdir(join(program, 'supervisor'), { recursive: true });
+  await mkdir(join(program, 'node/bin'), { recursive: true });
+  await prepareNative(program);
+  await bundlePrograms(program);
+
+  const nodeName = `node-v${nodeVersion}-linux-${arch}`;
+  const node = await verifiedDownload(`https://nodejs.org/dist/v${nodeVersion}`, `${nodeName}.tar.xz`, 'SHASUMS256.txt', 'sha256', stage);
+  run('tar', ['-xJf', node, '-C', stage, `${nodeName}/bin/node`, `${nodeName}/LICENSE`]);
+  await copyFile(join(stage, nodeName, 'bin/node'), join(program, 'node/bin/node'));
+  await copyFile(join(stage, nodeName, 'LICENSE'), join(program, 'node/LICENSE'));
+
+  const gvisor = await verifiedDownload(
+    `https://storage.googleapis.com/gvisor/releases/release/${runscVersion}/${arch === 'x64' ? 'x86_64' : 'aarch64'}`,
+    'gvisor.tar.zstd', 'gvisor.tar.zstd.sha512', 'sha512', stage,
+  );
+  const runscTar = join(stage, 'gvisor.tar');
+  run('zstd', ['-dq', gvisor, '-o', runscTar]);
+  run('tar', ['-xf', runscTar, '-C', join(program, 'supervisor')]);
+  for (const name of ['bin/abu', 'node/bin/node', 'supervisor/runsc', 'supervisor/abu-envctl']) {
+    await chmod(join(program, name), 0o755);
+  }
+  const artifact = `abu-server-${version}-linux-${arch}.tar.zst`;
+  const tar = join(stage, 'program.tar');
+  run('tar', ['-cf', tar, '-C', program, '.']);
+  run('zstd', ['-q', tar, '-o', join(stage, artifact)]);
+  await rename(join(stage, artifact), join(output, artifact));
+  checkArchive(join(output, artifact), programEntries(arch));
+
+  const assetNames = [
+    artifact, ...(both ? [companion] : []), ...fileSystems, ...guestFiles, 'lima-abu.yaml',
+    ...architectures.flatMap(cpu => [`lima-darwin-${cpu}.tar.gz`, `WinSW-${cpu}.exe`]),
+  ];
+  await publishHostTools(stage, output, architectures);
+  const substitutions = new Map([
+    ['@ABU_DOWNLOAD_CN@', cn], ['@ABU_DOWNLOAD_GLOBAL@', global],
+    ['@ABU_RELEASE_PUBLIC_KEY@', publicKey.export({ type: 'spki', format: 'der' }).toString('base64')],
+    ['@ABU_RELEASE_SSH_SIGNER@', `abu-release ssh-ed25519 ${sshPublicBlob(publicKey).toString('base64')}`],
+  ]);
+  const installerAssets = ['install.sh', 'install.ps1', 'wsl/abu-command.ps1', 'wsl/abu-task.ps1'];
+  await mkdir(join(output, 'wsl'), { recursive: true });
+  for (const name of installerAssets) {
+    let source = await readFile(join(server, 'install', name), 'utf8');
+    for (const [token, value] of substitutions) source = source.replaceAll(token, () => value);
+    checkReleaseText(source, name);
+    await writeFile(join(output, name), name.endsWith('.ps1') ? `\uFEFF${source}` : source);
+  }
+
+  const files = {};
+  for (const name of [...assetNames, ...installerAssets]) {
+    const path = join(output, name);
+    files[name] = { sha256: await digest(path, 'sha256'), size: (await stat(path)).size, version };
+  }
+  const manifest = Buffer.from(`${JSON.stringify({ version, imageVersion, files }, null, 2)}\n`);
+  await writeFile(join(output, 'latest.json'), manifest);
+  await writeFile(join(output, 'latest.json.sig'), sign(null, manifest, key));
+  await writeFile(join(output, 'latest.json.sshsig'), sshManifest(manifest, key, publicKey));
+  publishDirectory(output, target);
+  console.log(`Release: ${relative(root, target)}/${artifact}`);
+}
+
+function programEntries(cpu) {
+  return [
+    'bin/abu', 'bin/abu-server.mjs', 'bin/abu-worker.mjs', 'node/bin/node', 'migrations/0001_init.sql',
+    'supervisor/abu-envctl', 'supervisor/abu-envctl.service', 'supervisor/runsc', 'supervisor/abu-supervisor.mjs',
+    'node_modules/@abu/link-native/index.cjs', 'node_modules/@abu/link-native/package.json',
+    `node_modules/@abu/link-native/abu-link-native.linux-${cpu}-gnu.node`,
+  ];
+}
+
+function checkArchive(path, requiredEntries) {
+  const listing = execFileSync('tar', ['-tf', path], { encoding: 'utf8', maxBuffer: 64 * 1024 ** 2 });
+  const entries = new Set(listing.split('\n').map(name => name.replace(/^\.\//, '')));
+  for (const entry of requiredEntries) {
+    if (!entries.has(entry)) throw new Error(`Missing ${entry} in ${basename(path)}`);
+  }
+}
+
+export function checkReleaseText(text, name) {
+  if (/@[A-Z][A-Z0-9_]*@/.test(text)) throw new Error(`Unresolved placeholder in ${name}`);
+}
+
+export async function prepareGuestImages(template, assets, output, base) {
+  if (template.images.length !== 2 || new Set(template.images.map(image => image.arch)).size !== 2) {
+    throw new Error('Expected both Debian guest architectures');
+  }
+  const names = [];
+  for (const image of template.images) {
+    const cpu = { x86_64: 'amd64', aarch64: 'arm64' }[image.arch];
+    const name = basename(new URL(image.location).pathname);
+    if (!cpu || !new RegExp(`^debian-12-genericcloud-${cpu}-[0-9]{8}-[0-9]+\\.qcow2$`).test(name) ||
+        !/^sha512:[a-f0-9]{128}$/.test(image.digest)) throw new Error('Expected a versioned Debian guest image and SHA-512 digest');
+    const path = join(output, name);
+    await copyFile(join(assets, name), path);
+    if (`sha512:${await digest(path, 'sha512')}` !== image.digest) throw new Error(`Invalid Debian image: ${name}`);
+    image.location = `${base}/${name}`;
+    names.push(name);
+  }
+  checkReleaseText(stringify(template), 'lima-abu.yaml');
+  return names;
+}
+
+function publishDirectory(source, target) {
+  // Exchange the two directories on one filesystem, including on the first upgrade from a legacy release.
+  run('python3', ['-c', `
+import ctypes
+import os
+import sys
+source, target = map(os.fsencode, sys.argv[1:])
+if not os.path.lexists(target):
+    os.rename(source, target)
+else:
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        result = libc.renamex_np(source, target, 2)
+    else:
+        result = libc.renameat2(-100, source, -100, target, 2)
+    if result:
+        raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+`, source, target]);
+}
+
+if (main) await release();

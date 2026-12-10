@@ -1,13 +1,24 @@
 name: Cloud task environment
 on:
   pull_request:
-    paths: ['server/envctl/**', 'server/envd/**', 'server/image/**', '.github/workflows/cloud-environment.yml']
+    paths: ['server/envctl/**', 'server/envd/**', 'server/image/**', 'server/install/**', 'server/docker/**', 'server/src/update/**', 'scripts/release-server.mjs', '.github/workflows/cloud-environment.yml']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  install-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - run: npm ci
+      - run: shellcheck server/install/install.sh
+      - run: npx vitest run server/src/update/installer.test.ts server/src/update/windowsInstaller.test.ts server/src/update/supervisor.test.ts
   build:
     strategy:
       fail-fast: false
@@ -27,16 +38,25 @@ jobs:
             cargo +1.97.1 test --locked --manifest-path "server/$crate/Cargo.toml"
             cargo +1.97.1 clippy --locked --manifest-path "server/$crate/Cargo.toml" --all-targets -- -D warnings
           done
-      - name: Build OCI images and export the task filesystem
+      - name: Build OCI images and export the release filesystems
         run: |
           mkdir -p .agent/images
+          version=$(node -p 'require("./package.json").version')
+          image_version=$(node -p '"v" + require("./package.json").version.replaceAll("-", "-h").replaceAll(".", "-d")')
+          case "${{ matrix.arch }}" in amd64) arch=x64 ;; arm64) arch=arm64 ;; esac
           docker buildx create --driver docker-container --driver-opt image=moby/buildkit@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c --use
-          docker buildx build -f server/image/task.Dockerfile -t "abu-task:$GITHUB_SHA" \
+          docker buildx build -f server/image/task.Dockerfile -t "abu-task:$image_version" \
             --output type=oci,dest=.agent/images/task.oci.tar \
             --output type=tar,dest=.agent/images/task-rootfs.tar .
-          gzip .agent/images/task-rootfs.tar
-          docker buildx build -f server/image/connector.Dockerfile -t "abu-connector:$GITHUB_SHA" \
-            --output type=oci,dest=.agent/images/connector.oci.tar .
+          docker buildx build -f server/image/connector.Dockerfile -t "abu-connector:$image_version" \
+            --output type=oci,dest=.agent/images/connector.oci.tar \
+            --output type=tar,dest=.agent/images/connector-rootfs.tar .
+          for kind in task connector; do
+            zstd --rm ".agent/images/$kind-rootfs.tar" -o ".agent/images/abu-$kind-$version-linux-$arch-rootfs.tar.zst"
+          done
+          docker buildx build -f server/install/wsl/rootfs.Dockerfile \
+            --output "type=tar,dest=.agent/images/abu-wsl-debian12-$arch.tar" .
+          gzip ".agent/images/abu-wsl-debian12-$arch.tar"
       - uses: actions/upload-artifact@v4
         with:
           name: abu-environments-linux-${{ matrix.arch }}

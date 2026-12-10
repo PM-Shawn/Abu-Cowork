@@ -1,0 +1,20 @@
+# Before deploying, register runsc in the host /etc/docker/daemon.json and restart Docker.
+# "runtimes": {"runsc": {"path": "/opt/abu/bin/runsc", "runtimeArgs": ["--overlay2=none"]}}
+# Tag abu-task and abu-connector with imageVersion from the release manifest.
+services:
+  abu:
+    image: ${ABU_SERVER_IMAGE:?Set ABU_SERVER_IMAGE to the versioned abu-server image}
+    container_name: abu
+    restart: unless-stopped
+    environment:
+      ABU_TASK_RUNTIME: ${ABU_TASK_RUNTIME:-runsc}
+      ABU_HOST_SUBNETS:
+      ABU_IMAGE_VERSION:
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - abu-data:/var/lib/abu
+    ports:
+      - "7810:7810/tcp"
+      - "7810:7810/udp"
+volumes:
+  abu-data:

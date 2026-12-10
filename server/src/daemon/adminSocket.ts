@@ -44,7 +44,7 @@ export interface AdminSocket {
   close(): Promise<void>;
 }
 
-/** NDJSON request and reply per line on `/run/abu/admin.sock`. */
+/** NDJSON request and reply per line on `/run/abu-admin/admin.sock`. */
 export function prepareAdminDirectory(path: string, group = 'abu'): number {
   if (!/^[a-zA-Z_][a-zA-Z0-9_.-]*$/.test(group)) throw new Error('Invalid admin group name');
   const directory = dirname(path);

@@ -109,6 +109,57 @@ it('delivers the proxy response and closes the guest tunnel after its final ackn
   send(0, id, '{"event":"egressEnd"}');
 });
 
+const refusedConnect = 'CONNECT 10.0.0.1:80 HTTP/1.1\r\nHost: 10.0.0.1:80\r\n\r\n';
+
+it('closes one tunnel when the environment reports a failed write and keeps the others', async () => {
+  const warning = vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+  const proxy = new EgressProxy('reset', { subnets: [], resolve: async () => [], connect: vi.fn() });
+  const { env, requests, send, waitFor } = fixture(proxy);
+  const [failed, other] = [0x80000001, 0x80000002];
+  send(0, failed, '{"event":"egressOpen"}');
+  send(0, other, '{"event":"egressOpen"}');
+  send(6, failed, refusedConnect);
+  await waitFor(1);
+  expect(requests[0]).toMatchObject({ id: failed, channel: 6 });
+  // The task reset its connection: envd cannot deliver the refusal.
+  send(0, failed, '{"error":"Broken pipe (os error 32)"}');
+  await waitFor(2);
+  expect(requests[1]).toMatchObject({ id: failed, channel: 0 });
+  expect(JSON.parse(requests[1].payload.toString())).toEqual({ op: 'closeEgress' });
+  send(0, failed, '{"result":null}');
+  // Bytes and the end that envd read before it handled closeEgress arrive after its reply.
+  send(6, failed, 'late');
+  send(0, failed, '{"event":"egressEnd"}');
+  send(6, other, refusedConnect);
+  await waitFor(3);
+  expect(requests[2]).toMatchObject({ id: other, channel: 6 });
+  expect(requests[2].payload.toString()).toContain('403 Forbidden');
+  const file = env.file.read({ root: 'workspace', path: 'note' });
+  await waitFor(4);
+  send(4, requests[3].id, 'available');
+  expect(Buffer.from(await file).toString()).toBe('available');
+  expect(warning).toHaveBeenCalledWith(expect.stringContaining('Broken pipe'));
+  warning.mockRestore();
+});
+
+it.each(['data', 'a second end'])('disconnects an environment that sends %s after the end of a tunnel', async kind => {
+  const proxy = new EgressProxy('ended');
+  const streams: import('node:stream').Duplex[] = [];
+  vi.spyOn(proxy, 'accept').mockImplementation(stream => { streams.push(stream); });
+  const { env, requests, send, waitFor } = fixture(proxy);
+  const pending = env.file.read({ root: 'home', path: 'doc' });
+  await waitFor(1);
+  const id = 0x80000001;
+  send(0, id, '{"event":"egressOpen"}');
+  send(0, id, '{"event":"egressEnd"}');
+  if (kind === 'data') send(6, id, 'x');
+  else send(0, id, '{"event":"egressEnd"}');
+  await expect(pending).rejects.toThrow(kind === 'data' ? 'Egress data after end' : 'Repeated egress end');
+  expect(streams).toHaveLength(1);
+  expect(streams[0].destroyed).toBe(true);
+  expect(requests).toHaveLength(1);
+});
+
 it.each(['null', '{'])('rejects pending requests on an invalid control frame %s', async payload => {
   const { env, requests, send, waitFor } = fixture();
   const pending = env.file.read({ root: 'home', path: 'doc' });

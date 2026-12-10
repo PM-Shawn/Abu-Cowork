@@ -53,6 +53,8 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
   const controls = new Map<number, Done[]>();
   const tunnels = new Map<number, Duplex>();
   const closingTunnels = new Map<number, Duplex>();
+  // Tunnels whose environment side reported its end. No data frame follows that event.
+  const endedTunnels = new Set<number>();
   const pendingReads = new Map<Duplex, () => void>();
   const pendingOutput = new Set<string>();
   let acknowledgedOutput = false;
@@ -94,6 +96,7 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
         closingTunnels.set(id, stream);
         command(id, close, error => {
           closingTunnels.delete(id);
+          endedTunnels.delete(id);
           stream.push(null);
           done(error);
         });
@@ -147,11 +150,20 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
       if (msg.event === 'egressOpen') {
         if (id < 0x80000000 || tunnels.has(id) || closingTunnels.has(id) || tunnels.size >= 128) throw new Error('Invalid egress stream');
         const tunnel = duplex(id, 6, 'closeEgress');
+        // A failed tunnel closes alone: the stream destroys itself, which sends closeEgress.
+        tunnel.on('error', error => process.emitWarning('Egress tunnel closed: ' + error.message));
         tunnels.set(id, tunnel);
         proxy.accept(tunnel);
         return;
       }
-      if (msg.event === 'egressEnd') { tunnels.get(id)?.push(null); return; }
+      if (msg.event === 'egressEnd') {
+        // The end of a tunnel this side has finished closing crosses the closeEgress reply.
+        if (!tunnels.has(id) && !closingTunnels.has(id)) return;
+        if (endedTunnels.has(id)) throw new Error('Repeated egress end');
+        endedTunnels.add(id);
+        tunnels.get(id)?.push(null);
+        return;
+      }
       if (msg.event) { process.emitWarning(String(msg.error ?? msg.event)); return; }
       const ack = writeAcks.get(id);
       if (ack && (msg.written !== undefined || msg.error)) {
@@ -172,7 +184,10 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
         return;
       }
     }
-    if (channel === 6) return push(tunnels.get(id), payload);
+    if (channel === 6) {
+      if (endedTunnels.has(id)) throw new Error('Egress data after end');
+      return push(tunnels.get(id), payload);
+    }
     return requests.get(id)?.frame(frame);
   }
   function deliver(frame: EnvFrame) {

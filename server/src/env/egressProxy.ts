@@ -83,6 +83,8 @@ export class EgressProxy {
     this.envId = envId;
     this.network = network;
     this.server.on('connect', (req, client, head) => {
+      // The HTTP server hands the connection over without listeners. Its failure closes this connection alone.
+      client.on('error', () => client.destroy());
       const authority = req.url ?? '';
       if (!/^(?:\[[\da-f:]+\]|[\w.-]+):\d{1,5}$/iu.test(authority) || !URL.canParse('http://' + authority)) {
         endResponse(client, '400 Bad Request');
@@ -127,7 +129,10 @@ export class EgressProxy {
         req.pipe(upstream);
       }, () => res.writeHead(502).end());
     });
-    this.server.on('upgrade', (_req, socket) => endResponse(socket, '400 Bad Request'));
+    this.server.on('upgrade', (_req, socket) => {
+      socket.on('error', () => socket.destroy());
+      endResponse(socket, '400 Bad Request');
+    });
     this.server.on('clientError', (_error, socket) => endResponse(socket, '400 Bad Request'));
   }
 

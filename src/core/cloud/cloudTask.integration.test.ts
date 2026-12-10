@@ -120,6 +120,7 @@ describe('cloud tasks from this computer', () => {
     for (const bulk of bulks) await bulk.close();
     await session?.close();
     await fixture?.close();
+    await fs.rm(home, { recursive: true, force: true });
     vi.useRealTimers();
   });
 

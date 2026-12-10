@@ -25,7 +25,7 @@ const MAX_LINE_BYTES = 16 * 1024 * 1024;
 const { MAX_LIBRARY_FILE_BYTES } = require('../../protocol/src/libraryFiles.mjs');
 const migrationRecord = z.strictObject({
   migrationId: z.uuidv4(), revision: z.int().positive(), epoch: z.string(), items: z.array(z.strictObject({
-    category: z.enum(['memory', 'skills', 'agents', 'providers', 'connectors', 'sitePermissions']),
+    category: z.enum(['memory', 'skills', 'agents', 'providers', 'connectors', 'sitePermissions', 'preferences']),
     id: z.string(), status: z.enum(['pending', 'excluded', 'applied', 'unchanged', 'ready', 'localOnly', 'failed']),
     sha256: z.hash('sha256').optional(),
     hlc: z.strictObject({ time: z.int().nonnegative(), counter: z.int().nonnegative(), deviceId: z.string() }).optional(),

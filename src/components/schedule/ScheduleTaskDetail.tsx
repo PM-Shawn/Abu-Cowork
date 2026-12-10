@@ -6,6 +6,9 @@ import { AppIcons } from '@/components/ds/icons';
 import { ScrollArea } from '@/components/ds/scroll-area';
 import { Tag } from '@/components/ds/tag';
 import { schedulerEngine } from '@/core/scheduler/scheduler';
+import { deleteCloudSchedule, pauseCloudSchedule } from '@/core/cloud/scheduleLocation';
+import { reportAutomationError } from '@/core/cloud/automationConnection';
+import { useAutomationSession } from '@/hooks/useCloudConnection';
 import { useI18n, format } from '@/i18n';
 import { cn } from '@/lib/utils';
 import { useScheduleStore } from '@/stores/scheduleStore';
@@ -36,9 +39,13 @@ export default function ScheduleTaskDetail({ onQuestionClosed }: {
   onQuestionClosed?: () => void;
 }) {
   const { t } = useI18n();
+  const session = useAutomationSession();
   const confirm = useConfirm();
   const {
     tasks,
+    cloudTasks,
+    desktopHistory,
+    pendingAdoptions,
     selectedTaskId,
     setSelectedTaskId,
     pauseTask,
@@ -50,11 +57,14 @@ export default function ScheduleTaskDetail({ onQuestionClosed }: {
 
   const [isRunning, setIsRunning] = useState(false);
 
-  const task = selectedTaskId ? tasks[selectedTaskId] : null;
+  const task = selectedTaskId ? cloudTasks[selectedTaskId] ?? tasks[selectedTaskId] : null;
 
   if (!task) return null;
 
   const isPaused = task.status === 'paused';
+  const isCloud = task.location === 'cloud';
+  const pending = !!pendingAdoptions[task.id];
+  const controlsDisabled = pending || (isCloud && !session);
 
   const handleRunNow = async () => {
     setIsRunning(true);
@@ -76,7 +86,10 @@ export default function ScheduleTaskDetail({ onQuestionClosed }: {
       tone: 'danger',
     });
     const store = useScheduleStore.getState();
-    if (confirmed && store.tasks[id]) store.deleteTask(id);
+    if (confirmed && !store.pendingAdoptions[id]) {
+      if (store.cloudTasks[id] && session) await deleteCloudSchedule(session, id).then(undefined, reportAutomationError);
+      else if (store.tasks[id]) store.deleteTask(id);
+    }
     onQuestionClosed?.();
   };
 
@@ -119,7 +132,7 @@ export default function ScheduleTaskDetail({ onQuestionClosed }: {
         <h1 className="min-w-0 flex-1 truncate text-title text-label">
           {task.name}
         </h1>
-        <Button variant="secondary" size="sm" icon={AppIcons.rename} onClick={handleEdit}>
+        <Button variant="secondary" size="sm" icon={AppIcons.rename} disabled={controlsDisabled} onClick={handleEdit}>
           {t.schedule.edit}
         </Button>
       </div>
@@ -191,21 +204,26 @@ export default function ScheduleTaskDetail({ onQuestionClosed }: {
 
           <div className="flex items-center gap-2">
             {/* Busy while the run it started goes on: the words say so and the focus stays here. */}
-            <Button variant="primary" icon={AppIcons.continue} busy={isRunning} onClick={() => { void handleRunNow(); }}>
+            {!isCloud && <Button variant="primary" icon={AppIcons.continue} busy={isRunning} disabled={pending} onClick={() => { void handleRunNow(); }}>
               {isRunning ? t.schedule.running : t.schedule.runNow}
-            </Button>
+            </Button>}
 
             <Button
               variant="secondary"
               icon={isPaused ? AppIcons.continue : AppIcons.pause}
-              onClick={() => (isPaused ? resumeTask(task.id) : pauseTask(task.id))}
+              disabled={controlsDisabled}
+              onClick={() => {
+                if (isCloud && session) { void pauseCloudSchedule(session, task.id, !isPaused).then(undefined, reportAutomationError); }
+                else if (isPaused) resumeTask(task.id);
+                else pauseTask(task.id);
+              }}
             >
               {isPaused ? t.schedule.resume : t.schedule.pause}
             </Button>
 
             <div className="flex-1" />
 
-            <Button variant="danger" icon={AppIcons.delete} onClick={() => { void handleDelete(); }}>
+            <Button variant="danger" icon={AppIcons.delete} disabled={controlsDisabled} onClick={() => { void handleDelete(); }}>
               {t.schedule.delete}
             </Button>
           </div>
@@ -216,7 +234,7 @@ export default function ScheduleTaskDetail({ onQuestionClosed }: {
                 {t.schedule.runHistory}
               </h3>
             </div>
-            <ScheduleRunHistory runs={task.runs} />
+            <ScheduleRunHistory runs={isCloud ? [...task.runs, ...desktopHistory[task.id]?.runs ?? []].sort((a, b) => b.startedAt - a.startedAt) : task.runs} />
           </div>
         </div>
       </ScrollArea>

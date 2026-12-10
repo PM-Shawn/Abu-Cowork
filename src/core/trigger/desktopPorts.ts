@@ -16,7 +16,7 @@ import { useIMChannelStore } from '@/stores/imChannelStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useToastStore } from '@/stores/toastStore';
 import { useTriggerStore } from '@/stores/triggerStore';
-import type { TriggerEventPayload } from '@/types/trigger';
+import type { Trigger, TriggerEventPayload } from '@/types/trigger';
 import { notifyTriggerError } from '@/utils/notifications';
 import { isTauriEnv } from '@/utils/tauriEnv';
 import { createAuthorizationScope, disposeAuthorizationScope } from '@/core/tools/pathSafety';
@@ -26,6 +26,10 @@ import { resolveTriggerCallbacks } from './triggerPermission';
 import { installTriggerStore } from './triggerStorePort';
 
 const DEFAULT_PORT = 18080;
+
+function desktopTriggers({ triggers, pendingAdoptions }: ReturnType<typeof useTriggerStore.getState>): Record<string, Trigger> {
+  return Object.fromEntries(Object.entries(triggers).filter(([id]) => !pendingAdoptions[id]));
+}
 
 const startHttpSource: TriggerHost['startHttpSource'] = async (handleEvent) => {
   let port: number | null = null;
@@ -86,8 +90,11 @@ const notify: TriggerHost['notify'] = (kind, name, error) => {
 
 export function installDesktopTriggerPorts(): void {
   installTriggerStore({
-    list: () => Object.values(useTriggerStore.getState().triggers),
-    get: (id) => useTriggerStore.getState().triggers[id],
+    list: () => Object.values(desktopTriggers(useTriggerStore.getState())),
+    get: (id) => {
+      const { triggers, pendingAdoptions } = useTriggerStore.getState();
+      return pendingAdoptions[id] ? undefined : triggers[id];
+    },
     upsert: (trigger) => useTriggerStore.getState().upsert(trigger),
     remove: (id) => useTriggerStore.getState().deleteTrigger(id),
     appendRun: (run) => useTriggerStore.getState().appendRun(run),
@@ -107,7 +114,9 @@ export function installDesktopTriggerPorts(): void {
     startHttpSource,
     watchFiles,
     watchTriggerChanges: (onChange) => useTriggerStore.subscribe((state, previous) => {
-      if (state.triggers !== previous.triggers) onChange(state.triggers, previous.triggers);
+      if (state.triggers !== previous.triggers || state.pendingAdoptions !== previous.pendingAdoptions) {
+        onChange(desktopTriggers(state), desktopTriggers(previous));
+      }
     }),
     createConversation: (trigger, workspacePath, title) => {
       const chat = useChatStore.getState();

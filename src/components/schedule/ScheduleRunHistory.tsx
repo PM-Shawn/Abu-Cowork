@@ -4,6 +4,7 @@ import { IconButton } from '@/components/ds/button';
 import { AppIcons } from '@/components/ds/icons';
 import { Spinner } from '@/components/ds/spinner';
 import { StatusIcon } from '@/components/ds/status-icon';
+import { automationErrorText } from '@/core/cloud/runFailure';
 import { useI18n } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -43,7 +44,7 @@ const RunRow = memo(function RunRow({ run, canView, onView }: {
           <span aria-hidden={running || undefined} className="min-w-0 truncate text-caption text-label">
             {running && t.schedule.runStatusRunning}
             {run.status === 'completed' && t.schedule.runStatusCompleted}
-            {run.status === 'error' && (run.error ? run.error.slice(0, 30) : t.schedule.runStatusError)}
+            {run.status === 'error' && (run.error ? automationErrorText(run.error) : t.schedule.runStatusError)}
           </span>
         </div>
         {run.completedAt && (

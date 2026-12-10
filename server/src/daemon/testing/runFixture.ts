@@ -9,7 +9,9 @@ import { EgressProxy } from '../../env/egressProxy';
 import { createEventLog, type EventLog, type EventRecord } from '../../link/events';
 import { openStore, type Store } from '../../store/store';
 import { startFakeModel, type FakeModel, type ModelAnswer, type ModelCall } from '../../worker/testing/fakeModelServer';
-import { RunService } from '../runs';
+import { listDeviceTools } from '../connectors';
+import { RunService, type WorkerSettings } from '../runs';
+import { readWorkerSettings } from '../workerSettings';
 import { markWriteBackPending } from '../workspaces';
 import { LocalEnvDriver } from './localEnvDriver';
 
@@ -37,6 +39,13 @@ export interface RunFixtureOptions {
   driver?: { envDriver: EnvDriver; imageVersion: string };
   /** The local environment's `/workspace` is the task's folder in the data directory. */
   mountWorkspaces?: boolean;
+  /**
+   * Runs read their settings and computer-only tools from what desktops synced into the
+   * store, as the daemon does, in place of the fixed test settings.
+   */
+  synced?: true;
+  /** What the desktops synced, from the fixed test settings; `undefined` when no desktop synced yet. */
+  settings?: (synced: WorkerSettings) => WorkerSettings | undefined;
 }
 
 /** The driver, with `onExec` run after each command starts. */
@@ -119,8 +128,8 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
     store, events: () => events, envDriver, imageVersion: options.driver?.imageVersion ?? 'test-image',
     cpus: options.cpus ?? 2, totalMemoryBytes: options.totalMemoryBytes ?? 4 * GIB,
     workerPath: options.workerPath, resourceDir,
-    settings: () => ({ revision: 1, settings }),
-    deviceTools: () => [],
+    settings: options.synced ? () => readWorkerSettings(store) : () => (options.settings ?? (synced => synced))({ revision: 1, settings }),
+    deviceTools: options.synced ? () => listDeviceTools(store) : () => [],
     onRunEnded: (conversationId) => markWriteBackPending(store, conversationId),
     egress: (envId) => new EgressProxy(envId, {
       subnets: [],

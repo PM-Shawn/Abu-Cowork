@@ -1,9 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { computeNextRunAt, type ScheduleSpec } from './nextRun';
+import { applyCatchup, computeNextRunAt, type ScheduleSpec } from './nextRun';
 
 describe('computeNextRunAt', () => {
   const shanghai = 'Asia/Shanghai';
   const newYork = 'America/New_York';
+
+  it('recognizes a persisted first occurrence missed while the host was off', () => {
+    const due = Date.parse('2026-03-05T01:00:00Z');
+    const [task] = applyCatchup([{
+      id: 'new', name: 'Report', prompt: 'Report', createdAt: due - 1, updatedAt: due - 1, status: 'active',
+      timezone: shanghai, schedule: { frequency: 'daily', time: { hour: 9, minute: 0 } }, nextRunAt: due, runs: [], totalRuns: 0,
+    }], due + 1);
+    expect(task.catchupPending).toBe(true);
+  });
 
   it('uses Shanghai calendar time when the process is in UTC', () => {
     const schedule: ScheduleSpec = { frequency: 'daily', time: { hour: 9, minute: 0 } };

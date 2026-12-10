@@ -121,8 +121,8 @@ export function computeTaskNextRunAt(
 /** Collapse missed slots into one immediate run and close interrupted history entries. */
 export function applyCatchup(tasks: ScheduledTask[], now: number): CatchupResult {
   return tasks.map((task) => {
-    const expected = task.lastRunAt === undefined ? undefined : computeTaskNextRunAt(task, task.lastRunAt);
-    const missed = expected !== undefined && expected < now;
+    const expected = task.nextRunAt ?? (task.lastRunAt === undefined ? undefined : computeTaskNextRunAt(task, task.lastRunAt));
+    const missed = task.status === 'active' && task.schedule.frequency !== 'manual' && expected !== undefined && expected < now;
     return {
       ...task,
       nextRunAt: missed ? now : computeTaskNextRunAt(task, now),

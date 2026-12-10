@@ -6,7 +6,7 @@ import { libraryEvents, libraryMethods } from './methods/library.ts';
 import { taskEvents, taskMethods } from './methods/tasks.ts';
 import { fileMethods } from './methods/files.ts';
 import { handoffEvents, handoffMethods } from './methods/handoff.ts';
-import { schedulerMethods } from './methods/scheduler.ts';
+import { schedulerEvents, schedulerMethods } from './methods/scheduler.ts';
 import { adminEvents, adminMethods } from './methods/admin.ts';
 import { futureMethods as futurePhaseMethods } from './methods/future.ts';
 
@@ -31,6 +31,7 @@ export const events = {
   ...libraryEvents,
   ...taskEvents,
   ...handoffEvents,
+  ...schedulerEvents,
   ...adminEvents,
 } satisfies Record<string, z.ZodType>;
 

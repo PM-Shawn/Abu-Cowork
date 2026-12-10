@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import CloudWebhookAddress from '@/components/cloud/CloudWebhookAddress';
 import { Button, IconButton } from '@/components/ds/button';
 import { useConfirm } from '@/components/ds/confirm-context';
 import { AppIcons } from '@/components/ds/icons';
@@ -6,6 +7,9 @@ import { ScrollArea } from '@/components/ds/scroll-area';
 import { StatusIcon } from '@/components/ds/status-icon';
 import { Tag } from '@/components/ds/tag';
 import { triggerEngine } from '@/core/trigger/triggerEngine';
+import { deleteCloudTrigger, pauseCloudTrigger } from '@/core/cloud/scheduleLocation';
+import { reportAutomationError } from '@/core/cloud/automationConnection';
+import { useAutomationSession } from '@/hooks/useCloudConnection';
 import { normalizeTriggerCapability } from '@/core/trigger/triggerCapability';
 import { useI18n } from '@/i18n';
 import { cn } from '@/lib/utils';
@@ -31,9 +35,13 @@ export default function TriggerDetail({ onQuestionClosed }: {
   onQuestionClosed?: () => void;
 }) {
   const { t } = useI18n();
+  const session = useAutomationSession();
   const confirm = useConfirm();
   const {
     triggers,
+    cloudTriggers,
+    desktopHistory,
+    pendingAdoptions,
     selectedTriggerId,
     setSelectedTriggerId,
     setTriggerStatus,
@@ -42,11 +50,14 @@ export default function TriggerDetail({ onQuestionClosed }: {
 
   const [copied, setCopied] = useState(false);
 
-  const trigger = selectedTriggerId ? triggers[selectedTriggerId] : null;
+  const trigger = selectedTriggerId ? cloudTriggers[selectedTriggerId] ?? triggers[selectedTriggerId] : null;
 
   if (!trigger) return null;
 
   const isPaused = trigger.status === 'paused';
+  const isCloud = trigger.location === 'cloud';
+  const pending = !!pendingAdoptions[trigger.id];
+  const controlsDisabled = pending || (isCloud && !session);
   const effectiveCapability = normalizeTriggerCapability(trigger.action.capability);
   const serverPort = triggerEngine.getServerPort() ?? 18080;
   const endpoint = `http://localhost:${serverPort}/trigger/${trigger.id}`;
@@ -73,7 +84,10 @@ export default function TriggerDetail({ onQuestionClosed }: {
       tone: 'danger',
     });
     const store = useTriggerStore.getState();
-    if (confirmed && store.triggers[id]) store.deleteTrigger(id);
+    if (confirmed && !store.pendingAdoptions[id]) {
+      if (store.cloudTriggers[id] && session) await deleteCloudTrigger(session, id).then(undefined, reportAutomationError);
+      else if (store.triggers[id]) store.deleteTrigger(id);
+    }
     onQuestionClosed?.();
   };
 
@@ -124,7 +138,7 @@ export default function TriggerDetail({ onQuestionClosed }: {
         <h1 className="min-w-0 flex-1 truncate text-title text-label">
           {trigger.name}
         </h1>
-        <Button variant="secondary" size="sm" icon={AppIcons.rename} onClick={() => openEditor(trigger.id)}>
+        <Button variant="secondary" size="sm" icon={AppIcons.rename} disabled={controlsDisabled} onClick={() => openEditor(trigger.id)}>
           {t.trigger.edit}
         </Button>
       </div>
@@ -218,7 +232,9 @@ export default function TriggerDetail({ onQuestionClosed }: {
 
           {/* Where an HTTP listener receives its events. The address is shown as text here and
               goes to the clipboard on request; it is in no attribute of any element. */}
-          {trigger.source.type === 'http' && (
+          {trigger.source.type === 'http' && (isCloud ? (
+            <div data-trigger-section className={SECTION}><CloudWebhookAddress session={session} triggerId={trigger.id} /></div>
+          ) : (
             <div data-trigger-section className={SECTION}>
               <div className={cn(SECTION_TITLE, 'mb-2')}>{t.trigger.httpEndpoint}</div>
               <div className="mb-3 flex items-center gap-2">
@@ -239,7 +255,7 @@ export default function TriggerDetail({ onQuestionClosed }: {
                 {curlExample}
               </pre>
             </div>
-          )}
+          ))}
 
           {trigger.description && (
             <div data-trigger-section className={SECTION}>
@@ -261,18 +277,22 @@ export default function TriggerDetail({ onQuestionClosed }: {
             <Button
               variant="secondary"
               icon={isPaused ? AppIcons.continue : AppIcons.pause}
-              onClick={() => setTriggerStatus(trigger.id, isPaused ? 'active' : 'paused')}
+              disabled={controlsDisabled}
+              onClick={() => {
+                if (isCloud && session) { void pauseCloudTrigger(session, trigger.id, !isPaused).then(undefined, reportAutomationError); }
+                else setTriggerStatus(trigger.id, isPaused ? 'active' : 'paused');
+              }}
             >
               {isPaused ? t.trigger.resume : t.trigger.pause}
             </Button>
             {/* A paused listener takes no event, a test one included. */}
-            <Button variant="secondary" icon={AppIcons.trigger} disabled={isPaused} onClick={handleTestTrigger}>
+            {!isCloud && <Button variant="secondary" icon={AppIcons.trigger} disabled={isPaused || pending} onClick={handleTestTrigger}>
               {t.trigger.testTrigger}
-            </Button>
+            </Button>}
 
             <div className="flex-1" />
 
-            <Button variant="danger" icon={AppIcons.delete} onClick={() => { void handleDelete(); }}>
+            <Button variant="danger" icon={AppIcons.delete} disabled={controlsDisabled} onClick={() => { void handleDelete(); }}>
               {t.trigger.delete}
             </Button>
           </div>
@@ -283,7 +303,7 @@ export default function TriggerDetail({ onQuestionClosed }: {
                 {t.trigger.runHistory}
               </h3>
             </div>
-            <TriggerRunHistory runs={trigger.runs} />
+            <TriggerRunHistory runs={isCloud ? [...trigger.runs, ...desktopHistory[trigger.id]?.runs ?? []].sort((a, b) => b.startedAt - a.startedAt) : trigger.runs} />
           </div>
         </div>
       </ScrollArea>

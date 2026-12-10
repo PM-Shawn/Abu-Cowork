@@ -51,10 +51,12 @@ import { useChatStore, useActiveConversation } from '@/stores/chatStore';
 import { initNetworkProxy } from '@/core/sandbox/config';
 import { startSidecar } from '@/core/sidecar/sidecarManager';
 import { startClientLifecycle } from '@/core/app/clientLifecycle';
+import { startAutomationConnection } from '@/core/cloud/automationConnection';
 
 // Initialize platform detection at module load time (before any component renders)
 // so that isWindows()/isMacOS() return correct values immediately
 const platformInitialization = initPlatform().then((detectedPlatform) => {
+  startAutomationConnection();
   // Start network proxy after platform is detected (needs isMacOS())
   initNetworkProxy().catch((err) => {
     console.warn('[App] Network proxy init error:', err);

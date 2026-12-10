@@ -5,6 +5,7 @@ import { act, cleanup, render, screen, waitFor, within } from '@testing-library/
 import userEvent from '@testing-library/user-event';
 import { Button } from '@/components/ds/button';
 import { DesignSystemProvider } from '@/components/ds/provider';
+import { cloudConnection } from '@/core/cloud/connection';
 import { getI18n, initLanguage } from '@/i18n';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { useIMChannelStore } from '@/stores/imChannelStore';
@@ -38,6 +39,7 @@ const trigger = (id: string, name: string, createdAt: number, extra: Partial<Tri
 
 const seed = (...triggers: Trigger[]) => useTriggerStore.setState({
   triggers: Object.fromEntries(triggers.map((item) => [item.id, item])),
+  cloudTriggers: {},
   selectedTriggerId: null,
   showEditor: false,
   editingTriggerId: null,
@@ -67,6 +69,7 @@ describe('TriggerView', () => {
 
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
     useTriggerStore.setState({ openEditor: realActions.openEditor });
     seed();
   });
@@ -74,6 +77,19 @@ describe('TriggerView', () => {
   it('says what an event listener is for, with or without listeners', () => {
     renderView();
     expect(screen.getByText(copy().infoBanner)).toBeVisible();
+  });
+
+  it('opens a cloud webhook listener and displays the server-supplied endpoint', async () => {
+    const user = userEvent.setup();
+    const url = 'https://office.example.test/hooks/monitor/test-token';
+    const call = vi.fn().mockResolvedValue({ url });
+    vi.spyOn(cloudConnection, 'automationSession').mockReturnValue({ serverId: 'server', capabilities: ['triggers'], call });
+    useTriggerStore.getState().receiveCloudTrigger(trigger('monitor', '监控告警', 100, { location: 'cloud' }));
+    renderView();
+    await user.click(card('monitor'));
+    expect(await screen.findByText(`POST ${url}`)).toBeVisible();
+    expect(screen.queryByRole('button', { name: copy().testTrigger })).toBeNull();
+    expect(call).toHaveBeenCalledWith('triggers.webhookUrl', { triggerId: 'monitor' });
   });
 
   it('says so when there is no listener yet, and offers three templates', () => {

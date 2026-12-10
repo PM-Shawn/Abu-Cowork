@@ -1,0 +1,281 @@
+import { createHash, randomUUID, verify, type KeyObject } from 'node:crypto';
+import { chmod, lstat, mkdir, mkdtemp, open, readdir, readlink, rename, rm, writeFile } from 'node:fs/promises';
+import { createReadStream, existsSync } from 'node:fs';
+import { totalmem } from 'node:os';
+import { join } from 'node:path';
+import { z } from 'zod';
+import { extract } from 'tar';
+import gt from 'semver/functions/gt.js';
+import { methods } from '@abu/protocol';
+import type { EventLog } from '../link/events';
+import type { MethodRouter } from '../link/session';
+import type { LinkServices } from '../link/services';
+import { SCHEMA_VERSION, type Store } from '../store/store';
+import { getSetting } from '../store/settings';
+import { spawnWorker } from '../daemon/workerProcess';
+import { environmentLimits } from '../env/driver';
+import { selectProbeDriver } from '../env/select';
+import { waitingForTasks } from './install';
+
+const releaseId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$/u);
+const fileName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/u);
+const release = z.object({
+  version: releaseId, imageVersion: releaseId,
+  files: z.record(z.string().min(1), z.strictObject({ version: releaseId, size: z.int().nonnegative(), sha256: z.string().regex(/^[0-9a-f]{64}$/u) })),
+});
+type Release = z.infer<typeof release>;
+type Download = (url: URL) => Promise<Response>;
+
+async function readReleaseFile(base: URL, name: string, get: Download, limit: number) {
+  const response = await get(new URL(name, base));
+  if (!response.ok || !response.body) throw new Error('Could not download ' + name);
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of response.body) {
+    size += chunk.length;
+    if (size > limit) throw new Error(name + ' exceeds the release metadata limit');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+export async function fetchUpdate(base: URL, publicKey: KeyObject, get: Download = fetch): Promise<Release> {
+  if (publicKey.type !== 'public' || publicKey.asymmetricKeyType !== 'ed25519') throw new Error('Expected the pinned Ed25519 release public key');
+  const [bytes, signature] = await Promise.all([
+    readReleaseFile(base, 'latest.json', get, 2 ** 20), readReleaseFile(base, 'latest.json.sig', get, 64),
+  ]);
+  if (!verify(null, bytes, publicKey, signature)) throw new Error('Invalid release manifest signature');
+  return release.parse(JSON.parse(bytes.toString('utf8')));
+}
+
+export async function stageArtifact(directory: string, base: URL, manifest: Release, name: string, get: Download = fetch) {
+  fileName.parse(name);
+  if (!Object.hasOwn(manifest.files, name)) throw new Error('Artifact is absent from the signed manifest');
+  const expected = manifest.files[name];
+  if (expected.version !== manifest.version) throw new Error('Unexpected artifact version');
+  const response = await get(new URL(name, base));
+  if (!response.ok || !response.body) throw new Error('Could not download ' + name);
+  const stage = await mkdtemp(join(directory, '.download-'));
+  const path = join(stage, name);
+  try {
+    const handle = await open(path, 'wx', 0o600);
+    let size = 0;
+    const hash = createHash('sha256');
+    try {
+      for await (const chunk of response.body) {
+        size += chunk.length;
+        if (size > expected.size) throw new Error('Artifact exceeds its signed size');
+        hash.update(chunk);
+        await handle.writeFile(chunk);
+      }
+      if (size !== expected.size || hash.digest('hex') !== expected.sha256) throw new Error('Artifact size or SHA-256 mismatch');
+      await handle.sync();
+    } finally { await handle.close(); }
+    const destination = join(directory, name);
+    await rename(path, destination);
+    return destination;
+  } finally { await rm(stage, { recursive: true, force: true }); }
+}
+
+type Status = z.output<typeof methods['update.status']['result']>;
+
+type HealthMessage = { type: 'abu:healthy' };
+
+function sendHealth(message: HealthMessage): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (!process.send) throw new Error('Missing supervisor IPC channel');
+    process.send(message, error => error ? reject(error) : resolve());
+  });
+}
+
+export async function reportUpdateHealth(input: {
+  store: Store; link: Pick<LinkServices, 'endpointId'>; workerPath: string; resourceDir: string; imageVersion: string;
+}, { select = selectProbeDriver, send = sendHealth } = {}) {
+  const { store, link, workerPath, resourceDir, imageVersion } = input;
+  if (store.db.prepare('PRAGMA user_version').get()?.user_version !== SCHEMA_VERSION) {
+    throw new Error('Database migration is incomplete');
+  }
+  const identity = store.db.prepare('SELECT endpoint_id FROM server_identity WHERE id = 1').get();
+  if (!identity || identity.endpoint_id !== link.endpointId) throw new Error('Bound iroh endpoint does not match the database');
+
+  // supervisor 等待 120 秒，保留时间清理 worker 和环境。
+  const budget = 90_000;
+  const deadline = store.now() + budget;
+  const remaining = () => Math.max(0, deadline - store.now());
+  const controller = new AbortController();
+  const { signal } = controller;
+  const timer = setTimeout(() => controller.abort(new Error('Update health check timed out')), budget);
+  try {
+    const worker = spawnWorker({ workerPath, dataDir: store.dataDir, resourceDir, handler: {
+      async request(method) {
+        const error = new Error('Unexpected health worker request: ' + method);
+        controller.abort(error);
+        throw error;
+      },
+      notify(method) { controller.abort(new Error('Unexpected health worker notification: ' + method)); },
+    } });
+    const stopWorker = () => { void worker.kill(); };
+    signal.addEventListener('abort', stopWorker, { once: true });
+    try {
+      await worker.request('worker.settings', { revision: 1, settings: { providers: [], language: 'en-US' } });
+    } finally {
+      signal.removeEventListener('abort', stopWorker);
+      await worker.kill();
+    }
+    signal.throwIfAborted();
+    const driver = await select(signal, remaining);
+    if (!driver || !remaining()) throw new Error('Task environment driver selection timed out');
+    const id = 'health-' + randomUUID();
+    await driver.withProbeDirectories(store.dataDir, id, async () => {
+      signal.throwIfAborted();
+      const env = await driver.create(id, {
+        workspace: { kind: 'empty', id }, imageVersion, limits: environmentLimits(totalmem()),
+      }, signal);
+      await env.destroy();
+    });
+    signal.throwIfAborted();
+    await send({ type: 'abu:healthy' });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function releaseDigest(directory: string): Promise<string> {
+  const hash = createHash('sha256');
+  async function visit(relative: string): Promise<void> {
+    const path = join(directory, relative);
+    const stat = await lstat(path);
+    hash.update(JSON.stringify([relative, stat.mode, stat.uid, stat.gid]) + '\n');
+    if (stat.isDirectory()) {
+      for (const name of (await readdir(path)).sort()) await visit(join(relative, name));
+    } else if (stat.isSymbolicLink()) hash.update(JSON.stringify(await readlink(path)) + '\n');
+    else if (stat.isFile()) {
+      const contents = createHash('sha256');
+      for await (const chunk of createReadStream(path)) contents.update(chunk);
+      hash.update(contents.digest());
+    } else throw new Error('Unexpected release file type: ' + relative);
+  }
+  await visit('');
+  return hash.digest('hex');
+}
+
+/** The root helper supplies the trusted directories and pinned public key. */
+export async function installVerifiedRelease(input: {
+  install: string; images: string; base: URL; publicKey: KeyObject; version: string;
+  architecture: 'x64' | 'arm64'; get?: Download;
+}) {
+  const manifest = await fetchUpdate(input.base, input.publicKey, input.get);
+  if (manifest.version !== input.version) throw new Error('The signed update has changed');
+  const versions = join(input.install, 'versions');
+  const stage = await mkdtemp(join(versions, '.release-'));
+  try {
+    const imageStage = await mkdtemp(join(input.images, '.release-'));
+    try {
+      for (const kind of ['server', 'task', 'connector'] as const) {
+        const program = kind === 'server';
+        const name = `abu-${kind}-${manifest.version}-linux-${input.architecture}${program ? '' : '-rootfs'}.tar.zst`;
+        const archive = await stageArtifact(stage, input.base, manifest, name, input.get);
+        const cwd = program ? join(stage, 'program') : join(imageStage, kind + '-rootfs');
+        await mkdir(cwd, { mode: 0o755 });
+        await extract({ file: archive, cwd, zstd: true, strict: true, preserveOwner: !program && process.getuid?.() === 0 });
+      }
+      const program = join(stage, 'program');
+      await writeFile(join(program, 'image.env'), 'ABU_IMAGE_VERSION=' + manifest.imageVersion + '\n', { mode: 0o644, flush: true });
+      await chmod(imageStage, 0o755);
+      const missing: [string, string][] = [];
+      for (const [src, dest] of [[imageStage, join(input.images, manifest.imageVersion)], [program, join(versions, manifest.version)]]) {
+        if (existsSync(dest)) {
+          if (!(await lstat(dest)).isDirectory()) throw new Error('Invalid installed release directory');
+          if (await releaseDigest(dest) !== await releaseDigest(src)) throw new Error('Installed release SHA-256 mismatch: ' + dest);
+        } else missing.push([src, dest]);
+      }
+      for (const [src, dest] of missing) await rename(src, dest);
+    } finally { await rm(imageStage, { recursive: true, force: true }); }
+  } finally { await rm(stage, { recursive: true, force: true }); }
+}
+
+export class UpdateService {
+  private readonly store: Store;
+  private readonly events: EventLog;
+  private readonly version: string;
+  private nextCheck = 0;
+  private checking?: Promise<void>;
+
+  constructor(store: Store, events: EventLog, version: string) {
+    this.store = store;
+    this.events = events;
+    this.version = version;
+  }
+
+  status(): Status {
+    const last = this.store.db.prepare(
+      'SELECT state,from_version AS fromVersion,to_version AS toVersion,error FROM updates ORDER BY rowid DESC LIMIT 1',
+    ).get();
+    if (!last || last.fromVersion !== this.version || last.toVersion === this.version) return { state: 'idle' };
+    return methods['update.status'].result.parse({ ...last, error: last.error ?? undefined });
+  }
+
+  private record(state: Status['state'], target: string) {
+    return this.store.transaction(() => {
+      const status = { state, fromVersion: this.version, toVersion: target };
+      this.store.db.prepare('INSERT INTO updates(id,from_version,to_version,state,started_at) VALUES(?,?,?,?,?)')
+        .run(randomUUID(), this.version, target, state, this.store.now());
+      this.events.publishEvent('update.status', null, status);
+      return status;
+    });
+  }
+
+  offer(target: string): Status {
+    const current = this.status();
+    if (!gt(target, this.version) || current.toVersion === target) return current;
+    if (current.state === 'waitingForTasks' || current.state === 'downloading' || current.state === 'installing') return current;
+    return this.record('available', target);
+  }
+
+  async poll(base: URL, publicKey: KeyObject, get: Download = fetch): Promise<Status> {
+    if (this.store.now() >= this.nextCheck) {
+      this.checking ??= fetchUpdate(base, publicKey, get).then(manifest => {
+        this.offer(manifest.version);
+        this.nextCheck = this.store.now() + 6 * 3_600_000;
+      }).finally(() => { this.checking = undefined; });
+      await this.checking;
+    }
+    const status = this.status();
+    const automatic = status.state === 'available' && getSetting(this.store, 'autoUpdate') === 'true';
+    if ((automatic || status.state === 'waitingForTasks') && !waitingForTasks(this.store)) return this.request();
+    return status;
+  }
+
+  request(): Status {
+    const current = this.status();
+    if (current.state === 'downloading' || current.state === 'installing') return current;
+    if (!current.toVersion || current.state === 'idle') throw new Error('No update is available');
+    const busy = waitingForTasks(this.store);
+    if (current.state === 'waitingForTasks' && busy) return current;
+    if (busy) return this.record('waitingForTasks', current.toVersion);
+    return this.record('downloading', current.toVersion);
+  }
+
+  cancel(): Status {
+    const current = this.status();
+    if (current.state === 'waitingForTasks' && current.toVersion) return this.record('available', current.toVersion);
+    if (current.state === 'installing' || current.state === 'downloading') throw new Error('The update has already started');
+    return current;
+  }
+
+  installing(): Status {
+    const current = this.status();
+    if (current.state !== 'downloading' || !current.toVersion) throw new Error('Update was not requested');
+    return this.record('installing', current.toVersion);
+  }
+
+  register(router: MethodRouter, start: (mode: 'now' | 'whenIdle', status: Status) => void) {
+    router.register('update.status', () => this.status());
+    router.register('update.start', ({ mode }, context) => {
+      const status = this.request();
+      context.afterReply(() => start(mode, status));
+      return status;
+    });
+    router.register('update.cancel', () => this.cancel());
+  }
+}

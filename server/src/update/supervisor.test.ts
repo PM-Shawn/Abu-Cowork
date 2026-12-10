@@ -3,11 +3,28 @@ import type { ChildProcess } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readlinkSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { restoreCurrent, restoreInstalledTools, supervise, waitForStartup } from './supervisor';
+import { restoreCurrent, restoreInstalledTools, restorePendingVersion, supervise, waitForStartup } from './supervisor';
 
 afterEach(() => vi.useRealTimers());
 
 describe('supervisor startup', () => {
+  it('keeps the running version when the marker is missing or identifies a different release', () => {
+    const root = mkdtempSync(resolve('.agent/pending-version-'));
+    try {
+      for (const name of ['versions/1.0.0', 'versions/1.1.0', 'update']) mkdirSync(join(root, name), { recursive: true });
+      symlinkSync('versions/1.0.0', join(root, 'previous'));
+      symlinkSync('versions/1.1.0', join(root, 'current'));
+      const log = vi.fn();
+      restorePendingVersion(root, root, log);
+      writeFileSync(join(root, 'update/pending'), JSON.stringify({ from: '1.0.0', to: '1.2.0' }));
+      restorePendingVersion(root, root, log);
+      expect(log).toHaveBeenCalledTimes(2);
+      expect(readlinkSync(join(root, 'current'))).toBe('versions/1.1.0');
+      writeFileSync(join(root, 'update/pending'), JSON.stringify({ from: '1.0.0', to: '1.1.0' }));
+      restorePendingVersion(root, root, log);
+      expect(readlinkSync(join(root, 'current'))).toBe('versions/1.0.0');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
   it('restores the helper release with the server after a failed installer trial', () => {
     const root = mkdtempSync(resolve('.agent/helper-trial-'));
     try {

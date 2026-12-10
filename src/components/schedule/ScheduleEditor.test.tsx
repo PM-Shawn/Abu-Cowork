@@ -4,6 +4,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { DesignSystemProvider } from '@/components/ds/provider';
+import { cloudConnection } from '@/core/cloud/connection';
 import { getI18n, initLanguage } from '@/i18n';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { useIMChannelStore } from '@/stores/imChannelStore';
@@ -120,6 +121,7 @@ describe('ScheduleEditor', () => {
 
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
     useScheduleStore.setState({ createTask: realActions.createTask, updateTask: realActions.updateTask });
   });
 
@@ -127,6 +129,27 @@ describe('ScheduleEditor', () => {
     renderEditor();
     expect(screen.queryByText('新建任务')).toBeNull();
     expect(screen.queryByPlaceholderText('例如：每日晨报')).toBeNull();
+  });
+
+  it('defaults to cloud when connected and disables it after choosing a computer folder', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(cloudConnection, 'automationSession').mockReturnValue({
+      serverId: 'server', capabilities: ['schedules'], call: vi.fn(),
+    });
+    openEditor();
+    renderEditor();
+    const { cloud, schedule } = getI18n();
+    expect(select(cloud.runLocation)).toHaveTextContent(cloud.title);
+    expect(screen.getByText(cloud.automationCloudResults)).toBeVisible();
+    expect(screen.queryByRole('combobox', { name: schedule.outputChannel })).toBeNull();
+
+    fireEvent.change(screen.getByPlaceholderText(schedule.workspacePathPlaceholder), { target: { value: '/local/reports' } });
+    expect(select(cloud.runLocation)).toHaveTextContent(cloud.thisComputer);
+    expect(screen.getByText(cloud.automationNeedsCloudFolder)).toBeVisible();
+    expect(screen.getByText(cloud.computerMustBeOn)).toBeVisible();
+    expect(screen.getByRole('combobox', { name: schedule.outputChannel })).toBeVisible();
+    await user.click(select(cloud.runLocation));
+    expect(screen.getByRole('option', { name: cloud.title })).toHaveAttribute('aria-disabled', 'true');
   });
 
   it('opens empty for a new task and cannot save without a name and a prompt', async () => {

@@ -9,8 +9,9 @@
  * `drainConfirmationQueue`/`drainFilePermissionQueue`/`drainWorkspaceRequest`/
  * `drainUserQuestions`/`requestCommandConfirmation`/`requestFilePermission`
  * (agentLoop.ts) are ever imported from this module by sidecar-reachable
- * code — `getLoopContext`/`getCurrentLoopContext`/`requestWorkspace`/
- * `requestUserQuestion` are NOT imported by any of the three.
+ * code — `getLoopContext`/`getCurrentLoopContext`/`requestWorkspace` are NOT
+ * imported by any of the three. `requestUserQuestion` is imported by
+ * `ask_user_question`, which runs in-process only under a runtime host.
  *
  * ── `drain*` (4 functions) → REAL forwarding shim ──────────────────────
  * Forward as the `approval.drain` NOTIFICATION `{ runId, kind }`. `kind`
@@ -87,14 +88,18 @@ import { sendNotification } from '../rpcClient';
 import { getCurrentAgentRunContext } from '../agentRunContext';
 import { getCurrentSubagentRunContext } from '../subagentRunContext';
 import type { ShimThrowKind } from './shimThrowKind';
+import type { UserQuestionPayload, UserQuestionResult } from '@/types';
+import { currentRuntimeHost } from '../runtimeHostContext';
 
 /**
- * 三处抛出错误，正确运行的 sidecar 都走不到：
+ * 四处抛出错误，正确运行的 sidecar 都走不到：
  *   - `resolveRunId()`：四个 drain 函数只在一次运行的作用域内被调用，两种运行上下文
  *     都取不到 runId 说明调用来自作用域之外。
  *   - `requestCommandConfirmation()` 与 `requestFilePermission()`：`agentLoop.ts` 只把
  *     它们当作默认回调的值往下传，sidecar 里接收回调的两处都不使用它，工具调用一律经
  *     `tool.invoke` 交回 shell，由 shell 用自己的会话回调向用户确认。
+ *   - `requestUserQuestion()`：只有运行宿主在进程内执行 `ask_user_question`，桌面
+ *     sidecar 把这个工具交回 shell 执行。
  */
 export const SHIM_THROW_KIND: ShimThrowKind = 'wiring-guard';
 
@@ -146,6 +151,22 @@ export async function requestCommandConfirmation(_info: ConfirmationInfo, _loopI
   throw new Error(
     '[sidecar] requestCommandConfirmation() invoked directly inside the sidecar bundle — this should never happen. agentLoop.ts only ever threads this function as a default callback VALUE into toolInvoker.executeAnyTool()/runSubagent(), both of which discard it sidecar-side (tool execution always reverses to the shell via tool.invoke, where the shell\'s own session callback is used instead). Reaching this indicates a wiring bug, not a legitimate confirmation request.',
   );
+}
+
+/**
+ * A runtime host answers structured questions itself (`question.ask`); the
+ * desktop sidecar never executes `ask_user_question` locally.
+ */
+export async function requestUserQuestion(
+  id: string,
+  conversationId: string,
+  payload: UserQuestionPayload,
+): Promise<UserQuestionResult | null> {
+  const host = currentRuntimeHost();
+  if (!host) {
+    throw new Error('[sidecar] requestUserQuestion() requires a runtime host; the desktop sidecar runs ask_user_question in the shell.');
+  }
+  return host.transport.request('question.ask', { runId: host.runId, toolCallId: id, conversationId, payload }) as Promise<UserQuestionResult | null>;
 }
 
 export const requestFilePermission: FilePermissionCallback = async (_request) => {

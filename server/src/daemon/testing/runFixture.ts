@@ -2,7 +2,9 @@ import { once } from 'node:events';
 import * as fs from 'node:fs/promises';
 import { connect } from 'node:net';
 import path from 'node:path';
+import { vi } from 'vitest';
 import { useSettingsStore } from '@/stores/settingsStore';
+import type { EnvDriver, EnvHandle } from '../../env/driver';
 import { EgressProxy } from '../../env/egressProxy';
 import { createEventLog, type EventLog, type EventRecord } from '../../link/events';
 import { openStore, type Store } from '../../store/store';
@@ -30,6 +32,30 @@ export interface RunFixtureOptions {
   totalMemoryBytes?: number;
   /** What each paused environment reports as its memory use. */
   environmentMemory?: number;
+  /** A real task environment driver in place of the local one (the Linux acceptance). */
+  driver?: { envDriver: EnvDriver; imageVersion: string };
+}
+
+/** The driver, with `onExec` run after each command starts. */
+export function observed(driver: EnvDriver, onExec: () => void): EnvDriver {
+  const watch = (handle: EnvHandle): EnvHandle => ({
+    exec: (cmd, opts) => {
+      const session = handle.exec(cmd, opts);
+      onExec();
+      return session;
+    },
+    file: handle.file,
+    cdp: () => handle.cdp(),
+    pause: () => handle.pause(),
+    resume: () => handle.resume(),
+    reclaim: () => handle.reclaim(),
+    memoryCurrent: () => handle.memoryCurrent(),
+    destroy: () => handle.destroy(),
+  });
+  return {
+    create: async (envId, opts) => watch(await driver.create(envId, opts)),
+    open: async (envId) => watch(await driver.open(envId)),
+  };
 }
 
 export interface RunFixture {
@@ -84,8 +110,9 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
   settings.contextWindowSize = 64000;
   settings.maxOutputTokens = 2048;
 
+  const envDriver = options.driver ? observed(options.driver.envDriver, poke) : env;
   const start = () => RunService.start({
-    store, events: () => events, envDriver: env, imageVersion: 'test-image',
+    store, events: () => events, envDriver, imageVersion: options.driver?.imageVersion ?? 'test-image',
     cpus: options.cpus ?? 2, totalMemoryBytes: options.totalMemoryBytes ?? 4 * GIB,
     workerPath: options.workerPath, resourceDir,
     settings: () => ({ revision: 1, settings }),
@@ -135,6 +162,46 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
     },
   };
   return fixture;
+}
+
+/** Answers by the task text in the request: each task has its own list, used in order. */
+export function script(tasks: Record<string, Array<ModelAnswer | (() => ModelAnswer | Promise<ModelAnswer>)>>) {
+  const used = new Map<string, number>();
+  return (call: ModelCall): ModelAnswer | Promise<ModelAnswer> => {
+    const text = JSON.stringify(call.messages);
+    const task = Object.keys(tasks).find((name) => text.includes(name));
+    if (!task) throw new Error(`No script for the request: ${text.slice(0, 200)}`);
+    const index = used.get(task) ?? 0;
+    used.set(task, index + 1);
+    const answer = tasks[task][index];
+    if (answer === undefined) throw new Error(`The script of ${task} has no answer ${index}`);
+    return typeof answer === 'function' ? answer() : answer;
+  };
+}
+
+/** Resolves once `check` holds, re-checking after every activity and pending zero-delay timer. */
+export async function until(fixture: RunFixture, check: () => boolean): Promise<void> {
+  for (;;) {
+    const changed = new Promise<void>((resolve) => {
+      const off = fixture.onActivity(() => { off(); resolve(); });
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    if (check()) return;
+    await changed;
+  }
+}
+
+/** The conversation's latest run. */
+export function runOf(fixture: RunFixture, conversationId: string) {
+  const runs = runsOf(fixture.store, conversationId);
+  return runs[runs.length - 1];
+}
+
+export function stateIs(fixture: RunFixture, conversationId: string, ...states: string[]): () => boolean {
+  return () => {
+    const run = runOf(fixture, conversationId);
+    return run !== undefined && states.includes(run.state);
+  };
 }
 
 /** Runs of a conversation, oldest first. */

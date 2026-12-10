@@ -6,10 +6,11 @@ import { RpcErrorCode } from '@abu/protocol';
 import { createConversationGoal } from '@/core/goal/goalService';
 import { kickGoalDriver, resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
-import type { ModelAnswer, ModelCall } from '../worker/testing/fakeModelServer';
 import { REMINDER_DELAY_MS } from './reminders';
 import { completeOperation, pendingItems } from './waits';
-import { GIB, heldAnswer, PAGE_URL, runsOf, runStates, startRunFixture, toolResults, type RunFixture } from './testing/runFixture';
+import {
+  GIB, heldAnswer, PAGE_URL, runOf, runsOf, runStates, script, startRunFixture, stateIs, toolResults, until, type RunFixture,
+} from './testing/runFixture';
 
 // The daemon's run service with real worker processes, a local task environment and a
 // loopback model. The clock is fake: reminders, goal retries and the time recorded in
@@ -37,49 +38,10 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-/** Answers by the task text in the request: each task has its own list, used in order. */
-function script(tasks: Record<string, Array<ModelAnswer | (() => ModelAnswer | Promise<ModelAnswer>)>>) {
-  const used = new Map<string, number>();
-  return (call: ModelCall): ModelAnswer | Promise<ModelAnswer> => {
-    const text = JSON.stringify(call.messages);
-    const task = Object.keys(tasks).find((name) => text.includes(name));
-    if (!task) throw new Error(`No script for the request: ${text.slice(0, 200)}`);
-    const index = used.get(task) ?? 0;
-    used.set(task, index + 1);
-    const answer = tasks[task][index];
-    if (answer === undefined) throw new Error(`The script of ${task} has no answer ${index}`);
-    return typeof answer === 'function' ? answer() : answer;
-  };
-}
-
 async function open(options: Omit<Parameters<typeof startRunFixture>[0], 'workerPath' | 'scratch'>): Promise<RunFixture> {
   const fixture = await startRunFixture({ workerPath, scratch, ...options });
   fixtures.push(fixture);
   return fixture;
-}
-
-/** Resolves once `check` holds, re-checking after every activity and pending zero-delay timer. */
-async function until(fixture: RunFixture, check: () => boolean): Promise<void> {
-  for (;;) {
-    const changed = new Promise<void>((resolve) => {
-      const off = fixture.onActivity(() => { off(); resolve(); });
-    });
-    await vi.advanceTimersByTimeAsync(0);
-    if (check()) return;
-    await changed;
-  }
-}
-
-function runOf(fixture: RunFixture, conversationId: string) {
-  const runs = runsOf(fixture.store, conversationId);
-  return runs[runs.length - 1];
-}
-
-function stateIs(fixture: RunFixture, conversationId: string, ...states: string[]): () => boolean {
-  return () => {
-    const run = runOf(fixture, conversationId);
-    return run !== undefined && states.includes(run.state);
-  };
 }
 
 function notifications(fixture: RunFixture, conversationId?: string) {

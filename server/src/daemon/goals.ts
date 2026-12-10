@@ -67,8 +67,11 @@ function writeGoal(dataDir: string, conversationId: string, goal: GoalState | un
 export class ServerGoals {
   private readonly host: GoalHost;
   private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  /** Goal driver work that waits for a desktop to sync its settings, in the order it came. */
-  private readonly held: Array<() => void> = [];
+  /**
+   * Goal driver work that waits for a desktop to sync its settings: the last piece per
+   * conversation that had a goal when it came, in the order the conversations came.
+   */
+  private readonly held = new Map<string, () => void>();
 
   constructor(host: GoalHost) {
     this.host = host;
@@ -77,17 +80,26 @@ export class ServerGoals {
   /**
    * Runs goal driver work that may word a notice (a retry, the end of a round). While no
    * desktop has synced its settings the goal stays as it is and the work waits for
-   * `resumeHeld`; a round started then would only fail for the same reason.
+   * `resumeHeld`; a round started then would only fail for the same reason. Each piece of
+   * work drives the goal from what is stored at the time, so a later piece replaces the one
+   * held before it; a conversation with no goal has nothing to drive and holds nothing.
    */
-  private withSyncedLanguage(work: () => void): void {
-    if (this.host.useSyncedLanguage()) work();
-    else this.held.push(work);
+  private withSyncedLanguage(conversationId: string, work: () => void): void {
+    if (this.host.useSyncedLanguage()) {
+      work();
+      return;
+    }
+    if (!readGoal(this.store.dataDir, conversationId)) return;
+    this.held.delete(conversationId);
+    this.held.set(conversationId, work);
   }
 
   /** A desktop synced its settings: the held goal work goes on. */
   resumeHeld(): void {
     if (!this.host.useSyncedLanguage()) return;
-    for (const work of this.held.splice(0)) work();
+    const held = [...this.held.values()];
+    this.held.clear();
+    for (const work of held) work();
   }
 
   private get store(): Store {
@@ -184,7 +196,7 @@ export class ServerGoals {
     const { goalId } = activation;
     this.retryTimers.set(conversationId, setTimeout(() => {
       this.retryTimers.delete(conversationId);
-      this.withSyncedLanguage(() => { void startPendingGoalRetry(conversationId, goalId, retry.attempt, retry.at); });
+      this.withSyncedLanguage(conversationId, () => { void startPendingGoalRetry(conversationId, goalId, retry.attempt, retry.at); });
     }, Math.max(0, retry.at - this.store.now())));
   }
 
@@ -234,7 +246,7 @@ export class ServerGoals {
       const activation = this.activations.get(row.conversation_id)!;
       if (activation.retry) this.scheduleRetry(row.conversation_id, activation);
       else {
-        this.withSyncedLanguage(() => {
+        this.withSyncedLanguage(row.conversation_id, () => {
           if (!this.host.hasActiveRun(row.conversation_id)) kickGoalDriver(row.conversation_id);
         });
       }
@@ -244,7 +256,7 @@ export class ServerGoals {
   /** A run of the conversation ended or stopped to wait. */
   onRunSettled(conversationId: string, stopReason: string): void {
     const result = (stopReason === 'error' ? { reason: 'error', messageTaken: true } : { reason: stopReason }) as AgentLoopResult;
-    this.withSyncedLanguage(() => handleDispatchSettled(conversationId, result, 'every15Min', true));
+    this.withSyncedLanguage(conversationId, () => handleDispatchSettled(conversationId, result, 'every15Min', true));
   }
 
   /** `goals.continue`: the goal gets more rounds and starts again. */
@@ -259,6 +271,6 @@ export class ServerGoals {
   stop(): void {
     for (const timer of this.retryTimers.values()) clearTimeout(timer);
     this.retryTimers.clear();
-    this.held.length = 0;
+    this.held.clear();
   }
 }

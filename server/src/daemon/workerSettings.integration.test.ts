@@ -393,4 +393,34 @@ describe('notices and goal retries while no desktop has synced its settings', ()
     expect(fixture.model.authorizations).toEqual(['Bearer synced-key-1', 'Bearer synced-key-2']);
     expect(notificationKinds(fixture, 'a')).toEqual(['action', 'done']);
   }, 60_000);
+
+  it('sends the held notice about a web request after a restart once a desktop syncs, and only once', async () => {
+    let laptopId = '';
+    const fixture = await open({ TASK_A: [{ calls: [{ id: 'call-pay', name: 'http_fetch', input: { url: `${PAGE_URL}/pay`, extract: 'raw' } }] }, 'Done.'] }, {
+      // Every desktop is removed while the request is out, and its answer never arrives.
+      page: () => {
+        removeDevices(fixture.store, [laptopId]);
+        return null;
+      },
+    });
+    const laptop = desktop(fixture, 'laptop');
+    laptopId = laptop.deviceId;
+    await laptop.provider('synced-key-1');
+    await laptop.preferences(preferences());
+    fixture.createConversation('a');
+    fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+    await until(fixture, stateIs(fixture, 'a', 'waiting'));
+    expect(pendingItems(fixture.store, runOf(fixture, 'a').id).map((item) => item.kind)).toEqual(['outcome']);
+    expect(notificationKinds(fixture, 'a')).toEqual([]);
+
+    await fixture.restart();
+    const office = desktop(fixture, 'office');
+    await office.provider('synced-key-2');
+    await office.preferences(preferences());
+    fixture.service.settingsSynced();
+    expect(notificationKinds(fixture, 'a')).toEqual(['action']);
+    await fixture.restart();
+    fixture.service.settingsSynced();
+    expect(notificationKinds(fixture, 'a')).toEqual(['action']);
+  }, 60_000);
 });

@@ -62,7 +62,7 @@ interface QuestionRow {
 interface OpRow {
   id: string; run_id: string; conversation_id: string; tool_use_id: string; tool_name: string; input_digest: string;
   user_text: string | null; state: 'started' | 'completed' | 'uncertain' | 'resolved'; result: string | null;
-  resolution: 'completed' | 'retry' | 'stop' | null; revision: number; started_at: number;
+  resolution: 'completed' | 'retry' | 'stop' | null; revision: number; started_at: number; reminded_at: number | null;
 }
 
 /**
@@ -135,7 +135,7 @@ export function pendingItems(store: Store, runId: string): PendingItem[] {
       const detail = { toolName: row.tool_name, userText: row.user_text ?? row.tool_name };
       return {
         kind: 'outcome', id: row.id, runId: row.run_id, conversationId: row.conversation_id, revision: row.revision,
-        detail, summary: waitSummary('outcome', detail), createdAt: row.started_at, remindedAt: null, rereminded: true,
+        detail, summary: waitSummary('outcome', detail), createdAt: row.started_at, remindedAt: row.reminded_at, rereminded: true,
       };
     });
   return [...approvals, ...questions, ...outcomes].sort((a, b) => a.createdAt - b.createdAt);
@@ -157,8 +157,9 @@ function itemTable(kind: WaitKind): 'approvals' | 'questions' | 'external_ops' {
   return kind === 'question' ? 'questions' : kind === 'outcome' ? 'external_ops' : 'approvals';
 }
 
+/** An operation waiting on the person gets one notice and no reminder, so it has no `rereminded_at`. */
 export function markReminded(store: Store, item: PendingItem, column: 'reminded_at' | 'rereminded_at'): void {
-  if (item.kind === 'outcome') return;
+  if (item.kind === 'outcome' && column !== 'reminded_at') throw new Error('An operation waiting on the person is never reminded');
   store.db.prepare(`UPDATE ${itemTable(item.kind)} SET ${column} = ? WHERE id = ?`).run(store.now(), item.id);
 }
 

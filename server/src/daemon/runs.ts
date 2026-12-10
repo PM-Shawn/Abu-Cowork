@@ -146,8 +146,6 @@ export class RunService {
   private readonly listeners = new Set<() => void>();
   /** Work that goes on after the call that began it: starting, finishing and stopping runs. */
   private readonly work = new Set<Promise<void>>();
-  /** Outcome waits whose first notice waits for synced settings (they have no `reminded_at`). */
-  private readonly heldOutcomes = new Set<string>();
   /** Interrupted runs whose restart decision waits for synced settings; they stay `running` meanwhile. */
   private readonly heldRecoveries = new Set<string>();
   /** The recovery of those runs once a desktop synced its settings. */
@@ -218,14 +216,11 @@ export class RunService {
 
   /**
    * The first notice of a wait. Notices are worded in the language of the synced settings;
-   * without them the notice waits for `settingsSynced`, which finds an approval or a
-   * question by its empty `reminded_at` and an outcome in `heldOutcomes`.
+   * without them the notice waits for `settingsSynced`, which finds the wait by its empty
+   * `reminded_at`, after a restart as well.
    */
   private announceWait(item: PendingItem): void {
-    if (!this.options.settings()) {
-      if (item.kind === 'outcome') this.heldOutcomes.add(item.id);
-      return;
-    }
+    if (!this.options.settings()) return;
     markReminded(this.store, item, 'reminded_at');
     this.notifyWait(item);
   }
@@ -246,9 +241,8 @@ export class RunService {
     this.notifications.deliverHeld(['done', 'failed'], ({ kind, conversationId }) => this.endText(kind, conversationId));
     const waiting = this.store.db.prepare("SELECT id FROM runs WHERE state = 'waiting'").all() as Array<{ id: string }>;
     for (const item of waiting.flatMap((run) => pendingItems(this.store, run.id))) {
-      if (item.kind === 'outcome' ? this.heldOutcomes.has(item.id) : item.remindedAt === null) this.announceWait(item);
+      if (item.remindedAt === null) this.announceWait(item);
     }
-    this.heldOutcomes.clear();
     this.reminders.scheduleAll();
     this.goals.resumeHeld();
     this.pump();

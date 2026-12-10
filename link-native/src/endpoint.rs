@@ -36,7 +36,10 @@ pub fn generate_secret_key() -> Uint8Array {
 
 #[napi]
 pub struct LinkEndpoint {
-    endpoint: Endpoint,
+    /// Dropped by `close`: iroh releases the UDP sockets only when the last handle goes, and
+    /// the JavaScript object can outlive `close` until it is garbage collected.
+    endpoint: std::sync::RwLock<Option<Endpoint>>,
+    id: String,
     relay_urls: Vec<RelayUrl>,
     connections: Mutex<Option<mpsc::Receiver<Connection>>>,
 }
@@ -95,13 +98,24 @@ impl LinkEndpoint {
             let endpoint = builder.bind().await.map_err(error)?;
             let (sender, receiver) = mpsc::channel(ACCEPT_CAPACITY);
             tokio::spawn(accept_connections(endpoint.clone(), sender));
-            Ok(Self { endpoint, relay_urls, connections: Mutex::new(Some(receiver)) })
+            let id = endpoint.id().to_z32();
+            Ok(Self {
+                endpoint: std::sync::RwLock::new(Some(endpoint)),
+                id,
+                relay_urls,
+                connections: Mutex::new(Some(receiver)),
+            })
         })
+    }
+
+    fn current(&self) -> Result<Endpoint> {
+        self.endpoint.read().expect("endpoint lock poisoned").clone()
+            .ok_or_else(|| error("EndpointClosed"))
     }
 
     #[napi(getter)]
     pub fn endpoint_id(&self) -> String {
-        self.endpoint.id().to_z32()
+        self.id.clone()
     }
 
     #[napi]
@@ -111,6 +125,7 @@ impl LinkEndpoint {
         alpn: String,
         opts: Option<ConnectOptions>,
     ) -> Result<LinkConnection> {
+        let endpoint = self.current()?;
         let opts = opts.unwrap_or_default();
         let mut addr = EndpointAddr::new(EndpointId::from_z32(&endpoint_id).map_err(error)?);
         for direct in opts.direct_addrs.unwrap_or_default() {
@@ -128,7 +143,7 @@ impl LinkEndpoint {
                 addr = addr.with_relay_url(relay.clone());
             }
         }
-        self.endpoint.connect(addr, alpn.as_bytes()).await
+        endpoint.connect(addr, alpn.as_bytes()).await
             .map(LinkConnection::from)
             .map_err(error)
     }
@@ -138,14 +153,17 @@ impl LinkEndpoint {
         let mut connections = self.connections.lock().await;
         let receiver = connections.as_mut().ok_or_else(|| error("EndpointClosed"))?;
         receiver.recv().await
-            .filter(|_| !self.endpoint.is_closed())
+            .filter(|_| self.endpoint.read().expect("endpoint lock poisoned").as_ref().is_some_and(|endpoint| !endpoint.is_closed()))
             .map(LinkConnection::from)
             .ok_or_else(|| error("EndpointClosed"))
     }
 
     #[napi]
     pub async fn close(&self) {
-        self.endpoint.close().await;
+        let endpoint = self.endpoint.write().expect("endpoint lock poisoned").take();
+        if let Some(endpoint) = endpoint {
+            endpoint.close().await;
+        }
         self.connections.lock().await.take();
     }
 }

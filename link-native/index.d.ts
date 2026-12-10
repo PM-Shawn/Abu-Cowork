@@ -34,6 +34,8 @@ export class Spake2State {
   private readonly opaque: never
 }
 export function generateSecretKey(): Uint8Array
+/** Who is connected to a Unix domain socket: SO_PEERCRED on Linux, getpeereid on macOS. Throws on Windows. */
+export function peerCredentials(fd: number): { uid: number; gid: number; groups: number[] }
 export function spake2Start(side: 'A' | 'B', password: Uint8Array, idA: Uint8Array, idB: Uint8Array): {
   state: Spake2State
   message: Uint8Array

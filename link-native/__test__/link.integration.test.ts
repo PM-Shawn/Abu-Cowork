@@ -60,6 +60,16 @@ it('authenticates both endpoint IDs and transfers 16 MiB in each direction on lo
   await expect(server.accept()).rejects.toThrow('EndpointClosed')
 })
 
+it('releases its port on close while the object is still referenced', async () => {
+  const first = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey(), bindPort: 27814 })
+  const id = first.endpointId
+  await first.close()
+  expect(first.endpointId).toBe(id)
+  await expect(first.connect(id, 'abu/1', { directAddrs: ['127.0.0.1:27814'] })).rejects.toThrow('EndpointClosed')
+  const second = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey(), bindPort: 27814 })
+  await second.close()
+})
+
 it('rejects a handshake with an unregistered ALPN', async () => {
   const server = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey(), bindPort: 27811 })
   const client = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey() })

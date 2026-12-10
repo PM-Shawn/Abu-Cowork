@@ -1,0 +1,623 @@
+import type { Dialog } from 'playwright-core';
+import { randomUUID } from 'node:crypto';
+import type { ToolExecutionContext } from '@/types';
+import type { RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
+import type { PermissionMode } from '@/core/permissions/permissionMode';
+import { normalizeBrowserOrigin } from '@/core/permissions/browserToolPolicy';
+import { resolveBrowserPermissionConfig } from '@/core/permissions/browserPermissionConfig';
+import { RuntimeCapabilityFailure } from '@/core/tools/runtimeCapabilityFailure';
+import { keyEventFor } from '../../../../abu-browser-shared/browserKeyboard.cjs';
+import { JS_DIALOG_AUTO_DISMISS_MS, JS_DIALOG_UNTRUSTED_NOTICE } from '../../../../abu-browser-bridge/src/types';
+import { createNodeBrowserLifecycle } from './nodeBrowserLifecycle';
+import { createNodeBrowserTemporary } from './nodeBrowserTemporary';
+import { ENV_WORKSPACE, type EnvFiles } from './envFiles';
+import type { DaemonChannel } from '../daemonChannel';
+import { externalInputDigest } from '../externalOps';
+import { decideApproval, enterWait } from '../waits';
+import { inspectBrowserWait, requestBrowserVerification } from './browserWait';
+import { evaluateCloudBrowserAction } from './browserPolicy';
+import { createNodeBrowserPage, type NodeBrowserPage, type NodeBrowserDialogOpening } from './nodeBrowserPage';
+import type { RuntimeBrowserDialogReceipt } from '@/core/browser/runtimeBrowserOperation';
+import { createNodeBrowserNetwork } from './nodeBrowserNetwork';
+import { createNodeBrowserDownloads } from './nodeBrowserDownloads';
+import type { AuthorizedBrowserCall, NodeBrowserInvocation } from './nodeBrowserCatalog';
+import { NodeBrowserActionError } from './nodeBrowserWorld';
+import { prepareBrowserUpload } from './nodeBrowserFiles';
+
+declare const __NODE_BROWSER_CONTENT_SOURCE__: string;
+
+type NetworkBinding = Awaited<ReturnType<Awaited<ReturnType<typeof createNodeBrowserNetwork>>['bind']>>;
+interface Tab {
+  id: number;
+  resource: NodeBrowserPage;
+  network: NetworkBinding;
+  busy: boolean;
+  readers?: { invocation: NodeBrowserInvocation; count: number };
+  activeOperation?: { action: string; invocation: NodeBrowserInvocation; endActivation(): void; closePrevented?(): void };
+  nativeOpening?: NodeBrowserDialogOpening;
+  dialogHandle?: Dialog;
+  pairing?: Promise<void>;
+  dialog?: { native: Dialog; opening: NodeBrowserDialogOpening; info: { type: string; message: string; defaultPrompt: string; url: string; openedAt: number };
+    timer: ReturnType<typeof setTimeout>; receipt?: RuntimeBrowserDialogReceipt; responding: boolean;
+    disposition?: string; operation?: NodeBrowserInvocation['operation']; ownerSignal?: AbortSignal };
+  dialogWaiters: Set<() => void>;
+  lastDialog?: Record<string, unknown>;
+}
+
+/** One configured Node host owns its real Chromium tools and all original operations. */
+export async function createNodeBrowserHost(options: {
+  environmentId: string;
+  runId: string;
+  conversationId: string;
+  env: EnvFiles;
+  daemon: Pick<DaemonChannel, 'request'>;
+  config(): unknown;
+  mode: PermissionMode;
+  ceiling: RunPermissionCeiling | null;
+  signal: AbortSignal;
+  notifyFailure(error: RuntimeCapabilityFailure): void;
+}) {
+  let failure: RuntimeCapabilityFailure | undefined;
+  const failed = (error: RuntimeCapabilityFailure) => { failure ??= error; options.notifyFailure(error); };
+  const directory = await createNodeBrowserTemporary(options.env);
+  const lifecycle = await createNodeBrowserLifecycle({ ...options, artifactsDir: directory });
+  const resources = new Set<NodeBrowserPage>();
+  async function releaseResources(): Promise<void> {
+    const results = await Promise.allSettled([...resources].map(async resource => {
+      resource.dispose();
+      resources.delete(resource);
+    }));
+    const errors = results.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, 'Browser page resources could not be released');
+  }
+  try {
+  const network = await createNodeBrowserNetwork({ browser: lifecycle.browser, runId: options.runId,
+    conversationId: options.conversationId, notifyFailure: failed,
+    permitsDocument(url, parent, invocation) {
+      const origin = normalizeBrowserOrigin(url);
+      const embeddedIn = parent === null ? null : normalizeBrowserOrigin(parent);
+      if (!origin || (parent !== null && !embeddedIn)) return false;
+      const rule = resolveBrowserPermissionConfig(options.config(), 'browse', [{ origin, embeddedIn }]);
+      if (rule.decision !== 'ask') return rule.decision === 'allow';
+      const permission = invocation?.authorization;
+      return !!permission && (embeddedIn ? embeddedIn === permission.expectedOrigin
+        && Object.values(permission.expectedFrameOrigins ?? {}).includes(origin) : origin === permission.expectedOrigin);
+    } });
+  const tabs = new Map<number, Tab>();
+  let tabSequence = 0;
+  let references = 0;
+  let currentTab: number | undefined;
+  let closing: Promise<void> | undefined;
+  const owned = new Set<Promise<unknown>>();
+  function own<T>(original: Promise<T>): Promise<T> {
+    owned.add(original);
+    void original.then(() => { owned.delete(original); }, cause => {
+      owned.delete(original);
+      failed(cause instanceof RuntimeCapabilityFailure ? cause : new RuntimeCapabilityFailure('Browser operation failed', { cause }));
+    });
+    return original;
+  }
+  const downloads = await createNodeBrowserDownloads({ session: network.session, directory,
+    browserContextId: lifecycle.browserContextId,
+    workspace: ENV_WORKSPACE, maxBytes: 64 * 1024 * 1024, env: options.env,
+    async assertDocument(frameId, loaderId) {
+      for (const tab of tabs.values()) {
+        const record = tab.resource.findNative(frameId);
+        if (!record) continue;
+        const actual = await record.world.currentFrame();
+        if (actual.id === frameId && actual.loaderId === loaderId) return;
+      }
+      throw new RuntimeCapabilityFailure('The original download document changed');
+    }, notifyFailure: failed });
+  lifecycle.context.once('close', () => { network.beginClosing(); downloads.browserClosed(); });
+  options.signal.addEventListener('abort', () => { network.beginClosing(); }, { once: true });
+
+  async function answerDialog(tab: Tab, accept: boolean, promptText?: string, automatic = false, invocation?: NodeBrowserInvocation) {
+    const entry = tab.dialog;
+    if (!entry || entry.responding) throw new RuntimeCapabilityFailure('The original dialog is unavailable or already answered');
+    if (!automatic) {
+      const reply = invocation?.operation.identity.replyTo;
+      if (!invocation || !entry.receipt || !entry.operation || entry.operation.terminal || !entry.ownerSignal || entry.ownerSignal.aborted
+        || !reply || reply.actionId !== entry.receipt.actionId || reply.dialogId !== entry.receipt.dialogId
+        || invocation?.operation.identity.environmentId !== entry.receipt.environmentId) {
+        throw new RuntimeCapabilityFailure('The reply does not identify the current original dialog');
+      }
+      invocation.operation.setTarget(entry.receipt.target);
+    }
+    entry.responding = true;
+    clearTimeout(entry.timer);
+    entry.disposition = automatic ? 'auto-dismissed' : accept ? 'accepted' : 'dismissed';
+    if (automatic && entry.operation && !entry.operation.terminal) entry.operation.markUnknown('dialog_expired');
+    const source = tab.resource.dialogSource(entry.opening);
+    entry.ownerSignal?.throwIfAborted();
+    if (tab.nativeOpening !== entry.opening || tab.dialogHandle !== entry.native || entry.native.page() !== tab.resource.page
+      || (entry.operation && entry.operation.terminal)) {
+      throw new RuntimeCapabilityFailure('The original dialog handle changed');
+    }
+    if (entry.receipt) {
+      if (source.loaderId !== entry.receipt.target.loaderId || source.frameId !== entry.receipt.target.frameId
+        || source.nativeId !== entry.receipt.target.nativeFrameId || source.origin !== entry.receipt.sourceOrigin) {
+        throw new RuntimeCapabilityFailure('The original dialog observation changed');
+      }
+    }
+    if (!automatic) {
+      const expected = source.frameId === 'f0' ? invocation?.authorization.expectedOrigin
+        : invocation?.authorization.expectedFrameOrigins?.[source.frameId];
+      invocation?.signal.throwIfAborted();
+      entry.ownerSignal?.throwIfAborted();
+      if (!expected || source.origin !== expected || tab.dialog !== entry) {
+        throw new RuntimeCapabilityFailure('Dialog source changed after its reply was authorized');
+      }
+    }
+    if (accept) await entry.native.accept(promptText);
+    else await entry.native.dismiss();
+    clearTimeout(entry.timer);
+    if (tab.dialog === entry) tab.dialog = undefined;
+    tab.lastDialog = { ...entry.info, disposition: entry.disposition };
+    return { tabId: tab.id, handled: true, action: accept ? 'accept' : 'dismiss', dialog: entry.info,
+      untrustedContentNotice: JS_DIALOG_UNTRUSTED_NOTICE, message: 'The original dialog was answered.' };
+  }
+  function pairDialog(tab: Tab): Promise<void> {
+    if (tab.pairing) return tab.pairing;
+    if (!tab.nativeOpening || !tab.dialogHandle) return Promise.resolve();
+    const original = (async () => {
+      const opening = tab.nativeOpening;
+      const native = tab.dialogHandle;
+      if (!opening || !native || typeof opening.frameId !== 'string' || !opening.loaderId || native.page() !== tab.resource.page
+        || native.type() !== opening.type || native.message() !== opening.message
+        || native.defaultValue() !== (opening.defaultPrompt ?? '')) {
+        throw new RuntimeCapabilityFailure('The native dialog source could not be paired with its original handle');
+      }
+      const source = tab.resource.dialogSource(opening);
+      if (tab.nativeOpening !== opening || tab.dialogHandle !== native || tab.dialog) {
+        throw new RuntimeCapabilityFailure('The native dialog changed while its source was being verified');
+      }
+      const active = tab.activeOperation;
+      const target = Object.freeze({ tabId: tab.id, frameId: source.frameId, nativeFrameId: source.nativeId, loaderId: source.loaderId });
+      const receipt: RuntimeBrowserDialogReceipt | undefined = active ? Object.freeze({ actionId: active.invocation.operation.identity.actionId,
+        environmentId: options.environmentId, dialogId: randomUUID(), target, sourceOrigin: source.origin! }) : undefined;
+      const info = { type: opening.type, message: opening.message.slice(0, 8000), defaultPrompt: (opening.defaultPrompt ?? '').slice(0, 8000),
+        url: source.url, openedAt: Date.now() };
+      const timer = setTimeout(() => { own(answerDialog(tab, false, undefined, true)); }, JS_DIALOG_AUTO_DISMISS_MS);
+      tab.dialog = { native, opening, info, timer, receipt, responding: false, operation: active?.invocation.operation, ownerSignal: active?.invocation.signal };
+      if (active && receipt) {
+        active.endActivation();
+        active.invocation.signal.throwIfAborted();
+        await active.invocation.operation.waitForDialog(receipt, info);
+      }
+      for (const wake of tab.dialogWaiters) wake();
+      tab.dialogWaiters.clear();
+    })();
+    tab.pairing = original;
+    void original.then(() => {
+      if (tab.pairing === original) tab.pairing = undefined;
+      if (!options.signal.aborted && !tab.dialog && tab.nativeOpening && tab.dialogHandle) own(pairDialog(tab));
+    },
+      () => { if (tab.pairing === original) tab.pairing = undefined; });
+    return original;
+  }
+  const earlyDialogHandles = new Map<Parameters<typeof createNodeBrowserPage>[0]['page'], Dialog>();
+  lifecycle.context.on('dialog', native => {
+    const page = native.page();
+    const tab = page && [...tabs.values()].find(candidate => candidate.resource.page === page);
+    if (!page) { failed(new RuntimeCapabilityFailure('Native dialog has no owned Page')); return; }
+    if (!tab) { earlyDialogHandles.set(page, native); return; }
+    if (tab.dialogHandle) { failed(new RuntimeCapabilityFailure('A second native dialog handle arrived before the original closed')); return; }
+    tab.dialogHandle = native;
+    own(pairDialog(tab));
+  });
+  async function register(resource: NodeBrowserPage, created: boolean): Promise<Tab> {
+    lifecycle.assertActive();
+    if (tabs.size >= 16) throw new RuntimeCapabilityFailure('This browser has reached its tab limit');
+    const tab: Tab = { id: ++tabSequence, resource, network: await network.bind(resource, created), busy: false, dialogWaiters: new Set() };
+    tabs.set(tab.id, tab);
+    currentTab ??= tab.id;
+    resource.observeDialogs(opening => {
+      if (tab.nativeOpening) { failed(new RuntimeCapabilityFailure('Native dialog opening identity is ambiguous')); return; }
+      tab.nativeOpening = opening;
+      own(pairDialog(tab));
+    }, closed => {
+      const opening = tab.nativeOpening;
+      if (!opening || opening.frameId !== closed.frameId || opening.session !== closed.session
+        || opening.generation !== closed.generation || opening.dialogSequence !== closed.dialogSequence) {
+        failed(new RuntimeCapabilityFailure('Native dialog close has another source')); return;
+      }
+      const entry = tab.dialog;
+      if (entry) {
+        clearTimeout(entry.timer);
+        tab.lastDialog = { ...entry.info, disposition: entry.disposition ?? 'closed' };
+        if (entry.info.type === 'beforeunload' && !closed.result) tab.activeOperation?.closePrevented?.();
+      }
+      tab.dialog = undefined; tab.dialogHandle = undefined; tab.nativeOpening = undefined;
+    });
+    const early = earlyDialogHandles.get(resource.page);
+    if (early) { earlyDialogHandles.delete(resource.page); tab.dialogHandle = early; own(pairDialog(tab)); }
+    resource.page.once('close', () => {
+      if (tab.dialog) clearTimeout(tab.dialog.timer);
+      if (tab.activeOperation?.action !== 'close_tab') tab.activeOperation?.invocation.operation.markUnknown('page_closed');
+      tabs.delete(tab.id);
+      if (currentTab === tab.id) currentTab = undefined;
+    });
+    return tab;
+  }
+  const makeResource = async (page: Parameters<typeof createNodeBrowserPage>[0]['page']) => {
+    const resource = await createNodeBrowserPage({ page,
+    context: lifecycle.context, source: __NODE_BROWSER_CONTENT_SOURCE__, assertActive: lifecycle.assertActive,
+    notifyFailure: failed,
+    reserveReferences() {
+      const base = references;
+      references += 1_000_000;
+      if (!Number.isSafeInteger(references)) throw new RuntimeCapabilityFailure('Browser document identities exhausted');
+      return base;
+    } });
+    resources.add(resource);
+    return resource;
+  };
+  const explicitPages = new WeakSet<Parameters<typeof makeResource>[0]>();
+  const creating = new Set<Promise<Parameters<typeof makeResource>[0]>>();
+  for (const page of lifecycle.context.pages()) { explicitPages.add(page); await register(await makeResource(page), true); }
+  lifecycle.context.on('page', page => {
+    const original = (async () => {
+      await Promise.allSettled([...creating]);
+      if (explicitPages.has(page)) return;
+      const resource = await makeResource(page);
+      await register(resource, false);
+    })();
+    own(original);
+  });
+  async function createTab() {
+    const original = lifecycle.context.newPage();
+    creating.add(original);
+    try {
+      const page = await original;
+      explicitPages.add(page);
+      const existing = [...tabs.values()].find(tab => tab.resource.page === page);
+      return existing ?? await register(await makeResource(page), true);
+    } finally { creating.delete(original); }
+  }
+  function tabFor(payload: Record<string, unknown>): Tab {
+    const id = payload.tabId === undefined ? currentTab : payload.tabId;
+    const tab = typeof id === 'number' ? tabs.get(id) : undefined;
+    if (!tab || tab.resource.page.isClosed()) throw new RuntimeCapabilityFailure('This tab is unavailable to the execution');
+    return tab;
+  }
+  function visible(url: string, parent?: string) {
+    return url === 'about:blank' || resolveBrowserPermissionConfig(options.config(), 'browse',
+      [{ origin: normalizeBrowserOrigin(url), embeddedIn: parent ? normalizeBrowserOrigin(parent) : null }]).decision === 'allow';
+  }
+  async function handoff(tab: Tab, kind: 'login' | 'verification' | 'payment', toolUseId: string) {
+    const url = new URL(tab.resource.page.url());
+    const targetId = tab.network.nativeId;
+    return enterWait(options.daemon, kind, toolUseId, { site: url.hostname, origin: url.origin, targetId });
+  }
+  async function authorize(name: string, input: Record<string, unknown>, context: ToolExecutionContext): Promise<AuthorizedBrowserCall | string> {
+    const toolUseId = context.toolCallId!;
+    const navigation = (name === 'abu-browser__create_tab' || name === 'abu-browser__navigate') && typeof input.url === 'string';
+    const listing = ['abu-browser__get_tabs', 'abu-browser__list_tabs', 'abu-browser__get_downloads', 'abu-browser__connection_status'].includes(name);
+    const tab = listing || name === 'abu-browser__create_tab' ? undefined : tabFor(input);
+    const topUrl = navigation ? String(input.url) : tab?.resource.page.url() ?? '';
+    const frames = !navigation && tab ? await tab.resource.frames() : [];
+    const explicit = typeof input.frameId === 'string' ? input.frameId : undefined;
+    if (explicit && !frames.some(frame => frame.frameId === explicit)) return 'Error: Unknown browser frame';
+    const relevant = explicit ? frames.filter(frame => frame.frameId === explicit) : frames;
+    const origins = Object.fromEntries(relevant.flatMap(frame => frame.origin ? [[frame.frameId, frame.origin]] : []));
+    const targetUrls = relevant.map(frame => frame.origin ?? '');
+    const gate = listing ? undefined : evaluateCloudBrowserAction({ config: options.config(), mode: options.mode,
+      ceiling: options.ceiling, name, input, topUrl, targetUrls });
+    if (gate?.outcome === 'deny') return 'Error: ' + gate.denialReason;
+    const handled = await options.daemon.request('approvals.lookup', { toolUseId });
+    if (handled) return handled.decision === 'allow' ? 'The person completed the browser step.' : 'The person declined the browser step.';
+    if (tab && !navigation) {
+      const wait = gate?.outcome === 'pauseForPayment' ? 'payment' : await inspectBrowserWait(tab.resource.page);
+      if (wait) return handoff(tab, wait, toolUseId);
+    }
+    const files = name === 'abu-browser__upload_file' ? await prepareBrowserUpload(options.env, input.files, toolUseId) : [];
+    const origin = normalizeBrowserOrigin(topUrl);
+    if (gate?.ask) {
+      const digest = externalInputDigest({ name, input, origin, origins, files: files.map(file => file.digest) });
+      const approval = await decideApproval(options.daemon, toolUseId + ':' + digest, { toolName: name, site: origin,
+        files: files.map(file => file.approved.path) });
+      if (approval.decision !== 'allow') return 'The person declined the browser action.';
+    }
+    const reply = name === 'abu-browser__handle_dialog' ? tab?.dialog?.receipt : undefined;
+    return {
+      browserAuthorization: { unattended: true, expectedOrigin: origin ?? undefined, popupOrigin: origin ?? undefined,
+        expectedFrameOrigins: origins, ...(files.length ? { approvedUploadFiles: files.map(file => file.approved) } : {}) },
+      browserOperation: { actionId: randomUUID(), environmentId: options.environmentId,
+        ...(reply ? { replyTo: { actionId: reply.actionId, dialogId: reply.dialogId } } : {}) },
+      uploadBytes: new Map(files.map(file => [file.approved.path, file.bytes])),
+      report(metadata) { if (metadata.browserOutcome?.success) context.reportBrowserAllow?.(); },
+    };
+  }
+  async function requestVerification(input: Record<string, unknown>, context?: ToolExecutionContext) {
+    if (!context?.toolCallId || (input.reason !== 'login' && input.reason !== 'verification')) throw new Error('Invalid browser verification request');
+    const tab = tabFor(input);
+    const url = new URL(tab.resource.page.url());
+    if (input.site !== url.hostname && input.site !== url.origin) return 'Error: The requested site differs from the current page';
+    const name = 'abu-browser__request_user_verification';
+    const gate = evaluateCloudBrowserAction({ config: options.config(), mode: options.mode, ceiling: options.ceiling,
+      name, input, topUrl: url.href, targetUrls: [] });
+    if (gate.outcome === 'deny') return 'Error: ' + gate.denialReason;
+    if (gate.ask) {
+      const digest = externalInputDigest({ name, input, origin: url.origin });
+      const approval = await decideApproval(options.daemon, context.toolCallId + ':' + digest, { toolName: name, site: url.origin });
+      if (approval.decision === 'deny') return 'The person declined the browser step.';
+    }
+    if (tab.resource.page.url() !== url.href) return 'Error: The displayed page changed';
+    if (gate.outcome === 'pauseForPayment') return handoff(tab, 'payment', context.toolCallId);
+    return requestBrowserVerification(options.daemon, { url: url.href, targetId: tab.network.nativeId }, input, context.toolCallId);
+  }
+  async function dom(tab: Tab, action: string, payload: Record<string, unknown>, invocation: NodeBrowserInvocation) {
+    const record = tab.resource.resolve(typeof payload.frameId === 'string' ? payload.frameId : 'f0');
+    if (typeof payload.expectedOrigin !== 'string' || payload.expectedOrigin !== record.origin) {
+      throw new RuntimeCapabilityFailure('The document differs from this invocation\'s approved origin');
+    }
+    invocation.signal.throwIfAborted();
+    const operation = record.world.start(action, payload);
+    const acknowledgements: Promise<PromiseSettledResult<void>>[] = [];
+    const abort = () => {
+      const original = operation.cancel(invocation.signal.reason);
+      acknowledgements.push(original.then(value => ({ status: 'fulfilled' as const, value }),
+        reason => ({ status: 'rejected' as const, reason })));
+    };
+    invocation.signal.addEventListener('abort', abort, { once: true });
+    if (invocation.signal.aborted) abort();
+    const outcome = await operation.result.then(value => ({ state: 'done' as const, value }),
+      error => ({ state: 'failed' as const, error }));
+    invocation.signal.removeEventListener('abort', abort);
+    const errors = (await Promise.all(acknowledgements)).flatMap(result => result.status === 'rejected' ? [result.reason] : []);
+    if (outcome.state === 'failed') {
+      if (errors.length) throw new AggregateError([outcome.error, ...errors], 'Original browser action and cancellation failed', { cause: outcome.error });
+      throw outcome.error;
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, 'Browser cancellation acknowledgements failed');
+    return outcome.value;
+  }
+  async function keyboard(tab: Tab, payload: Record<string, unknown>, invocation: NodeBrowserInvocation) {
+    await tab.resource.page.bringToFront();
+    let record = tab.resource.resolve();
+    let session = record.session;
+    let document = (await session.send('DOM.getDocument', { depth: 0 })).root.nodeId;
+    for (let depth = 0; ; depth++) {
+      if (depth > 8) throw new RuntimeCapabilityFailure('Focused document exceeds the frame limit');
+      const focus = await session.send('DOM.querySelector', { nodeId: document, selector: ':focus' });
+      if (!focus.nodeId) break;
+      const { node } = await session.send('DOM.describeNode', { nodeId: focus.nodeId, depth: 1, pierce: true });
+      if (!['IFRAME', 'FRAME'].includes(node.nodeName)) break;
+      if (!node.frameId) throw new RuntimeCapabilityFailure('Focused frame identity is unavailable');
+      const next = tab.resource.resolveNative(node.frameId);
+      if (next.session !== session) {
+        session = next.session;
+        document = (await session.send('DOM.getDocument', { depth: 0 })).root.nodeId;
+      } else {
+        const backend = node.contentDocument?.backendNodeId;
+        if (!backend) throw new RuntimeCapabilityFailure('Focused frame document is unavailable');
+        document = (await session.send('DOM.pushNodesByBackendIdsToFrontend', { backendNodeIds: [backend] })).nodeIds[0];
+        if (!document) throw new RuntimeCapabilityFailure('Focused frame document identity changed');
+      }
+      record = next;
+    }
+    const expected = record.frameId === 'f0' ? invocation.authorization.expectedOrigin
+      : invocation.authorization.expectedFrameOrigins?.[record.frameId];
+    if (!expected || record.origin !== expected) throw new RuntimeCapabilityFailure('The focused document has no matching origin approval');
+    await record.world.currentFrame();
+    invocation.signal.throwIfAborted();
+    const event = keyEventFor({ key: String(payload.key), modifiers: payload.modifiers as string[] | undefined });
+    await tab.resource.session.send('Input.dispatchKeyEvent', { ...event, type: event.text ? 'keyDown' : 'rawKeyDown', unmodifiedText: event.text });
+    await record.world.currentFrame();
+    invocation.signal.throwIfAborted();
+    await tab.resource.session.send('Input.dispatchKeyEvent', { key: event.key, code: event.code, windowsVirtualKeyCode: event.windowsVirtualKeyCode,
+      modifiers: event.modifiers, type: 'keyUp' });
+    return { success: true, message: `Key press: ${String(payload.key)}` };
+  }
+  const backend = {
+    isConnected: () => lifecycle.browser.isConnected() && !closing,
+    getConnectionError: () => 'The owned Chromium instance is unavailable.',
+    send(action: string, payload: Record<string, unknown>, timeoutMs: number | undefined, invocation: NodeBrowserInvocation) {
+      return lifecycle.run(async () => {
+        invocation.signal.throwIfAborted();
+        if (payload.ownerId !== options.conversationId || payload.runId !== options.runId) throw new RuntimeCapabilityFailure('Browser action has another owner');
+        if (action === 'get_tabs') {
+          if (!tabs.size && payload.createIfEmpty !== false) await createTab();
+          const rows = await Promise.all([...tabs.values()].filter(tab => visible(tab.resource.page.url())).map(async tab => ({ tabId: tab.id, title: await tab.resource.page.title(),
+            url: tab.resource.page.url(), active: currentTab === tab.id, isCurrentTab: currentTab === tab.id,
+            ...(payload.framesForTabId === tab.id ? { frames: (await tab.resource.frames()).filter(frame => visible(frame.url, tab.resource.page.url())) } : {}) })));
+          return { success: true, data: { summary: { totalWindows: 1, totalTabs: rows.length, currentWindowId: 1,
+            currentTabId: currentTab ?? null, currentTabUrl: rows.find(tab => tab.tabId === currentTab)?.url ?? '',
+            currentTabTitle: rows.find(tab => tab.tabId === currentTab)?.title ?? '', detectionStrategy: 'node-owned-chromium' },
+            windows: [{ windowId: 1, isCurrentWindow: true, tabs: rows }] } };
+        }
+        if (action === 'create_tab') {
+          const created = await createTab();
+          payload = { ...payload, tabId: created.id, action: 'goto' };
+          action = 'navigate';
+        }
+        if (action === 'get_downloads') return { success: true, data: downloads.list().filter(file => visible(file.url)) };
+        const tab = tabFor(payload);
+        if (action === 'get_dialog') return { success: true, ...(tab.dialog?.receipt && tab.dialog.operation && !tab.dialog.operation.terminal
+          && tab.dialog.ownerSignal && !tab.dialog.ownerSignal.aborted ? { dialogReceipt: tab.dialog.receipt } : {}), data: { tabId: tab.id, pending: !!tab.dialog,
+          ...(tab.dialog ? { dialog: tab.dialog.info, waitingMs: Date.now() - tab.dialog.info.openedAt,
+            autoDismissAfterMs: JS_DIALOG_AUTO_DISMISS_MS, untrustedContentNotice: JS_DIALOG_UNTRUSTED_NOTICE } : {}),
+          ...(tab.lastDialog ? { last: tab.lastDialog } : {}), message: tab.dialog ? 'A page-authored dialog is pending.' : 'No dialog is open.' } };
+        if (action === 'handle_dialog') {
+          return { success: true, data: await answerDialog(tab, payload.action === 'accept', typeof payload.promptText === 'string' ? payload.promptText : undefined, false, invocation) };
+        }
+        const readOnly = action === 'find' || action === 'extract_text';
+        if (tab.busy || (tab.readers && (!readOnly || tab.readers.invocation !== invocation))) {
+          throw new RuntimeCapabilityFailure('This tab has an unfinished browser action');
+        }
+        if (tab.dialog) return { success: false, error: `${JS_DIALOG_UNTRUSTED_NOTICE}\n${tab.dialog.info.message}` };
+        const readers = readOnly ? (tab.readers ??= { invocation, count: 0 }) : undefined;
+        if (readers) readers.count++;
+        else tab.busy = true;
+        let lease: ReturnType<NetworkBinding['begin']> | undefined;
+        const abortPending = () => {
+          invocation.operation.markUnknown('cancelled');
+          if (tab.dialog?.operation === invocation.operation) {
+            clearTimeout(tab.dialog.timer);
+            tab.dialog.responding = true; tab.dialog.disposition = 'interrupted';
+          }
+          if (!options.signal.aborted && !tab.resource.page.isClosed()
+            && (tab.dialog || tab.nativeOpening || tab.dialogHandle || action === 'execute_js' || action === 'close_tab')) {
+            own(tab.resource.page.close({ runBeforeUnload: false }));
+          }
+        };
+        invocation.signal.addEventListener('abort', abortPending, { once: true });
+        try {
+          if (!readOnly) tab.activeOperation = { action, invocation, endActivation: () => { lease?.end(); } };
+          const frames = await tab.resource.frames();
+          const main = tab.resource.resolve('f0', action !== 'navigate');
+          const target = typeof payload.frameId === 'string' ? tab.resource.resolve(payload.frameId) : main;
+          invocation.operation.setTarget({ tabId: tab.id, frameId: target.frameId, nativeFrameId: target.nativeId, loaderId: target.loaderId });
+          invocation.signal.throwIfAborted();
+          if (!readOnly) lease = tab.network.begin(main.loaderId, invocation, ['click', 'keyboard'].includes(action) && !payload.frameId);
+          currentTab = tab.id;
+          let data: unknown;
+          if (action === 'navigate') {
+            const mode = payload.action ?? 'goto';
+            const page = tab.resource.page;
+            const stop = () => { own(tab.resource.session.send('Page.stopLoading')); };
+            invocation.signal.addEventListener('abort', stop, { once: true });
+            try {
+              invocation.signal.throwIfAborted();
+              if (mode === 'goto') {
+                const url = new URL(String(payload.url));
+                if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new RuntimeCapabilityFailure('Navigation requires an HTTP(S) URL without credentials');
+                if (url.origin !== invocation.authorization.expectedOrigin) throw new RuntimeCapabilityFailure('Navigation destination changed after approval');
+                tab.network.approvedNavigation(url.href);
+                await page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: Math.min(timeoutMs ?? 30_000, 120_000) });
+              } else if (mode === 'back') await page.goBack({ waitUntil: 'domcontentloaded', timeout: 30_000 });
+              else if (mode === 'forward') await page.goForward({ waitUntil: 'domcontentloaded', timeout: 30_000 });
+              else if (mode === 'reload') await page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 });
+              else throw new RuntimeCapabilityFailure('Unknown browser navigation mode');
+              const landed = normalizeBrowserOrigin(page.url());
+              if (!visible(page.url()) && landed !== invocation.authorization.expectedOrigin) throw new RuntimeCapabilityFailure('Navigation ended on an unapproved website');
+              data = { tabId: tab.id, url: page.url(), title: await page.title() };
+            } finally { invocation.signal.removeEventListener('abort', stop); }
+          } else if (action === 'close_tab') {
+            if (invocation.authorization.expectedOrigin !== main.origin) throw new RuntimeCapabilityFailure('Tab origin changed after approval');
+            let close!: () => void;
+            let prevent!: () => void;
+            const closed = new Promise<'closed'>(resolve => { close = () => resolve('closed'); });
+            const prevented = new Promise<'prevented'>(resolve => { prevent = () => resolve('prevented'); });
+            tab.resource.page.once('close', close);
+            if (tab.activeOperation) tab.activeOperation.closePrevented = prevent;
+            try {
+              await tab.resource.page.close({ runBeforeUnload: true });
+              const result = await Promise.race([closed, prevented]);
+              data = result === 'closed' ? { tabId: tab.id, closed: true }
+                : { tabId: tab.id, closed: false, requires_user_action: true, success: false,
+                  message: 'The page prevented closing. Leave this tab open; do not force-close or repeat the action.' };
+            } finally {
+              tab.resource.page.off('close', close);
+              if (tab.activeOperation) tab.activeOperation.closePrevented = undefined;
+            }
+          } else if (action === 'screenshot' || action === 'screenshot_full_page') {
+            if (invocation.authorization.expectedOrigin !== main.origin) throw new RuntimeCapabilityFailure('Screenshot origin changed after approval');
+            data = (await tab.resource.page.screenshot({ type: 'png', fullPage: action === 'screenshot_full_page', timeout: 30_000 })).toString('base64');
+            await main.world.currentFrame();
+          } else if (action === 'execute_js') {
+            if (invocation.authorization.expectedOrigin !== main.origin) throw new RuntimeCapabilityFailure('Script origin changed after approval');
+            const cancel = () => { own(tab.resource.session.send('Runtime.terminateExecution')); };
+            invocation.signal.addEventListener('abort', cancel, { once: true });
+            try {
+              invocation.signal.throwIfAborted();
+              data = await main.world.evaluateMain(String(payload.code));
+            } finally { invocation.signal.removeEventListener('abort', cancel); }
+          } else if (action === 'keyboard') data = await keyboard(tab, payload, invocation);
+          else if (action === 'download') {
+            const frame = tab.resource.resolve(typeof payload.frameId === 'string' ? payload.frameId : 'f0');
+            if (payload.expectedOrigin !== frame.origin) throw new RuntimeCapabilityFailure('Download origin changed after approval');
+            const waitMs = typeof payload.timeoutMs === 'number' ? payload.timeoutMs : 30_000;
+            if (payload.action === 'wait') data = await downloads.wait(String(payload.downloadId), waitMs, invocation.signal);
+            else {
+              const armed = downloads.arm(frame.nativeId, frame.loaderId, invocation);
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              let abortWait!: () => void;
+              const stopped = new Promise<undefined>(resolve => {
+                abortWait = () => resolve(undefined);
+                invocation.signal.addEventListener('abort', abortWait, { once: true });
+                if (invocation.signal.aborted) abortWait();
+              });
+              try {
+                await dom(tab, 'click', payload, invocation);
+                const claimed = await Promise.race([armed.arrived, stopped, new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), waitMs); })]);
+                invocation.signal.throwIfAborted();
+                data = claimed ? await downloads.wait(claimed.id, waitMs, invocation.signal)
+                  : { started: false, message: 'That click produced no download. Nothing was saved.' };
+              } finally {
+                if (timer) clearTimeout(timer);
+                invocation.signal.removeEventListener('abort', abortWait);
+                armed.dispose();
+              }
+            }
+          } else {
+            let forwarded = payload;
+            if (action === 'upload_file') {
+              const approved = invocation.authorization.approvedUploadFiles;
+              if (!approved) throw new RuntimeCapabilityFailure('The upload has no approved files');
+              const files = [];
+              for (const file of approved) {
+                const bytes = invocation.uploadBytes.get(file.path);
+                if (!bytes || bytes.length !== file.size) throw new Error('Approved upload data is unavailable');
+                files.push({ name: file.name, size: file.size, base64: Buffer.from(bytes).toString('base64') });
+              }
+              forwarded = { ...payload, files };
+            }
+            data = await dom(tab, action, forwarded, invocation);
+            if (action === 'snapshot' && (!payload.frameId || payload.frameId === 'f0') && data && typeof data === 'object') data = { ...data, frames };
+          }
+          if (lease?.blocked) return { success: false, error: lease.message };
+          if (action !== 'execute_js' && data && typeof data === 'object' && 'success' in data && data.success === false) {
+            return { success: false, data, error: 'message' in data ? String(data.message) : 'The browser action did not complete' };
+          }
+          if (['navigate', 'click', 'keyboard'].includes(action) && !tab.resource.page.isClosed()) {
+            const wait = await inspectBrowserWait(tab.resource.page);
+            if (wait) return handoff(tab, wait, invocation.toolUseId);
+          }
+          return { success: true, data };
+        } catch (cause) {
+          if (invocation.signal.aborted && cause === invocation.signal.reason) return { success: false, error: 'Browser action cancelled.' };
+          if (cause instanceof NodeBrowserActionError) return { success: false, error: cause.message };
+          throw cause instanceof RuntimeCapabilityFailure ? cause : new RuntimeCapabilityFailure('Native browser action failed', { cause });
+        } finally {
+          lease?.end();
+          invocation.signal.removeEventListener('abort', abortPending);
+          if (tab.activeOperation?.invocation === invocation) tab.activeOperation = undefined;
+          if (readers) {
+            readers.count--;
+            if (!readers.count && tab.readers === readers) tab.readers = undefined;
+          } else tab.busy = false;
+        }
+      });
+    },
+  };
+  const host = Object.freeze({ backend, authorize, requestVerification, close(): Promise<void> {
+    closing ??= (async () => {
+      network.beginClosing();
+      const results: PromiseSettledResult<unknown>[] = await Promise.allSettled([lifecycle.close()]);
+      downloads.browserClosed();
+      for (const tab of tabs.values()) if (tab.dialog) clearTimeout(tab.dialog.timer);
+      results.push(...await Promise.allSettled([...owned]));
+      results.push(...await Promise.allSettled([downloads.join(), network.close()]));
+      results.push(...await Promise.allSettled([releaseResources()]));
+      const errors = results.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
+      if (failure && !errors.includes(failure)) errors.push(failure);
+      if (errors.length === 1) throw errors[0];
+      if (errors.length > 1) throw new AggregateError(errors, 'Owned browser shutdown failed');
+    })();
+    return closing;
+  } });
+  return host;
+  } catch (cause) {
+    const results = await Promise.allSettled([lifecycle.close()]);
+    results.push(...await Promise.allSettled([releaseResources()]));
+    const errors = results.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
+    if (errors.length) throw new AggregateError([cause, ...errors], 'Browser initialization and cleanup failed', { cause });
+    throw cause;
+  }
+}
+
+export type NodeBrowserHost = Awaited<ReturnType<typeof createNodeBrowserHost>>;

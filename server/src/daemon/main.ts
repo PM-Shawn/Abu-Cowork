@@ -14,12 +14,14 @@ import { pruneRequestResults } from '../link/idempotency';
 import { PairingService, type PairEntry } from '../link/pairing';
 import { defaultVersions, startLinkServices, type LinkServices } from '../link/services';
 import type { ServerVersions } from '../link/session';
-import type { DeviceToolDefinition } from '@abu/protocol/worker';
 import type { EnvDriver } from '../env/driver';
 import { EgressProxy } from '../env/egressProxy';
 import { selectEnvDriver } from '../env/select';
 import { AdminError, prepareAdminDirectory, startAdminSocket, type AdminHandler, type AdminSocket } from './adminSocket';
-import { registerRunMethods, RunService, type WorkerSettings } from './runs';
+import { registerRunMethods, RunService } from './runs';
+import { readWorkerSettings } from './workerSettings';
+import { listDeviceTools } from './connectors';
+import { BrowserLogins, registerBrowserLoginMethods } from './browserLogins';
 import { registerMigrationMethods } from './migration';
 import { libraryStagingDirectory } from './library';
 import { AutomationService } from '../scheduler/timer';
@@ -55,8 +57,6 @@ export interface RunsConfig {
   imageVersion: string;
   workerPath: string;
   resourceDir: string;
-  settings: () => WorkerSettings | undefined;
-  deviceTools: () => DeviceToolDefinition[];
 }
 
 export interface DaemonServices {
@@ -81,6 +81,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const adminGid = prepareAdminDirectory(options.adminSocket, options.adminGroup);
   mkdirSync(options.dataDir, { recursive: true, mode: 0o750 });
   const store = openStore(join(options.dataDir, 'abu.db'));
+  const browserLogins = new BrowserLogins(store);
   rmSync(libraryStagingDirectory(store), { recursive: true, force: true });
   const identity = createServerIdentity(store);
   let gate = gateFor(store, identity);
@@ -119,6 +120,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   }
   const startLink = async () => {
     const started = await startLinkServices({ store, identity, versions: options.versions, bindPort: options.port, gate: () => gate, browser: () => browser });
+    registerBrowserLoginMethods(started.router, browserLogins);
     if (options.runs) registerRunMethods(started.router, () => runs!);
     if (automation) registerAutomations(started, automation);
     return started;
@@ -129,8 +131,8 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     runs = await RunService.start({
       store, events: () => link.events, envDriver: options.runs.envDriver(), imageVersion: options.runs.imageVersion,
       cpus: availableParallelism(), totalMemoryBytes: totalmem(),
-      workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir, settings: options.runs.settings,
-      deviceTools: options.runs.deviceTools, egress: (envId) => new EgressProxy(envId),
+      workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir,
+      settings: () => readWorkerSettings(store), deviceTools: () => listDeviceTools(store), egress: (envId) => new EgressProxy(envId),
     });
     automation = new AutomationService(store, runs, () => link.events);
     registerAutomations(link, automation);
@@ -284,10 +286,6 @@ export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: stri
       imageVersion: required('ABU_ENV_IMAGE_VERSION'),
       workerPath,
       resourceDir: required('ABU_RESOURCE_DIR'),
-      // The model and tool settings a worker runs with come from the desktop's library sync (W9).
-      settings: () => undefined,
-      // The computer-only tool definitions arrive with the desktop's migration (W9 `listDeviceTools`).
-      deviceTools: () => [],
     },
   };
 }

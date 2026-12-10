@@ -11,6 +11,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { SIDECAR_BUILD_RESOLUTION, shimPlugin, bundleGraphGuardPlugin } from './build-sidecar.mjs';
+import { buildQueryWorker } from './build-electron-browser-runtime.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
@@ -37,6 +38,9 @@ const sidecarModules = new Set([
     'tauriPathRun', 'toolInvokerRun', 'usageSinkRun', 'userInputQueueRun', 'workspaceReaderRun'].map(name => `shims/${name}`),
 ].map(name => `sidecar/src/${name}.ts`));
 const packages = new Set([
+  // Browser MCP handlers, their JSON schemas and the environment's framed CDP pipe.
+  '@modelcontextprotocol/sdk', 'ajv', 'ajv-formats', 'fast-deep-equal', 'fast-uri',
+  'json-schema-traverse', 'split2', 'ws', 'zod-to-json-schema',
   // Model and HTTP clients, including their authentication and transport dependencies.
   '@anthropic-ai/sdk', 'undici', 'standardwebhooks', '@stablelib/base64', 'fast-sha256',
   // Validate device tool inputs and protocol messages, and hash canonical operation arguments.
@@ -50,6 +54,8 @@ const packages = new Set([
   'yaml', 'semver', 'minimatch', 'balanced-match', 'brace-expansion', 'diff', 'ansi-regex', 'strip-ansi',
 ]);
 const sourceRoots = [
+  'abu-browser-bridge/src/', // Browser MCP definitions and query evaluation.
+  'abu-browser-shared/', // Permission predicates and CDP keyboard definitions.
   'server/src/worker/', // Worker entry point and hosts for tools, run resources and conversation artifacts.
   'protocol/src/', // Schemas for messages crossing the daemon pipe.
   'src/core/', // Shared agent loop, model adapters, tool implementations and session logic.
@@ -60,6 +66,7 @@ const sourceRoots = [
 ];
 
 function allowed(input) {
+  if (input.startsWith('abu-browser-bridge/node_modules/zod/') || input.startsWith('abu-browser-bridge/node_modules/ws/')) return true;
   if (sharedFormats.has(input) || sidecarModules.has(input) || sourceRoots.some(prefix => input.startsWith(prefix))) return true;
   const dependencies = input.split('node_modules/');
   if (dependencies.shift() !== '' || !dependencies.length) return false;
@@ -82,6 +89,12 @@ const workerBindings = {
 };
 
 export async function buildWorker({ outfile, entry = path.resolve(root, 'server/src/worker/main.ts') }) {
+  const extension = JSON.parse(await fs.readFile(path.join(root, 'abu-chrome-extension/package.json'), 'utf8'));
+  const [content, query] = await Promise.all([
+    build({ entryPoints: [path.join(root, 'abu-chrome-extension/src/content/index.ts')], bundle: true, write: false,
+      format: 'iife', target: 'chrome120', define: { __VERSION__: JSON.stringify(extension.version) } }),
+    buildQueryWorker(false),
+  ]);
   const result = await build({
     absWorkingDir: root,
     entryPoints: [entry],
@@ -96,6 +109,11 @@ export async function buildWorker({ outfile, entry = path.resolve(root, 'server/
     metafile: true,
     logLevel: 'error',
     ...SIDECAR_BUILD_RESOLUTION,
+    external: ['playwright-core'],
+    define: { ...SIDECAR_BUILD_RESOLUTION.define,
+      __NODE_BROWSER_CONTENT_SOURCE__: JSON.stringify(content.outputFiles[0].text),
+      __NODE_BROWSER_QUERY_WORKER_SOURCE__: JSON.stringify(query.outputFiles[0].text),
+    },
     plugins: [workerBindings, shimPlugin, bundleGraphGuardPlugin],
     banner: {
       js:

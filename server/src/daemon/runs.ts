@@ -19,6 +19,7 @@ import { NotifyRouter } from '../notify/router';
 import type { Store } from '../store/store';
 import { CommandLog, readCommandLog } from './commandLog';
 import { answerFileRequest } from './envFiles';
+import { BrowserPipe } from './browserPipe';
 import { ServerGoals, LEDGER_FILENAME } from './goals';
 import { JobRecords } from './jobRecords';
 import { dequeue, enqueue, queueHead, queuePositions, slotCount } from './queue';
@@ -102,6 +103,7 @@ interface Attempt {
   conversationId: string;
   source: RunSource;
   handle?: EnvHandle;
+  browserPipe?: BrowserPipe;
   worker?: WorkerProcess;
   /** The worker answered `worker.start`; before that a stop waits for it. */
   started: boolean;
@@ -518,6 +520,7 @@ export class RunService {
   }
 
   private async finishAttempt(attempt: Attempt, code: number): Promise<void> {
+    attempt.browserPipe?.close();
     const { runId, conversationId } = attempt;
     if (this.halted || this.attempts.get(runId) !== attempt) return;
     this.attempts.delete(runId);
@@ -643,6 +646,11 @@ export class RunService {
         return this.exec(attempt, params);
       case 'env.file':
         return answerFileRequest(attempt.handle!, params);
+      case 'env.cdp': {
+        if (attempt.settled || !attempt.handle) throw new Error('Task browser is unavailable');
+        const pipe = attempt.browserPipe ??= new BrowserPipe(attempt.handle.cdp());
+        return params.op === 'read' ? pipe.read() : pipe.write(params.data as string);
+      }
       case 'env.fetch':
         return this.options.egress(conversationId).fetch(params as unknown as EnvFetchRequest);
       case 'env.job.start':
@@ -669,6 +677,7 @@ export class RunService {
         return { deferred: true };
       case 'run.settled':
         attempt.settled = params as unknown as Settled;
+        attempt.browserPipe?.close();
         return { ok: true };
       default:
         throw new WorkerRequestFailure(-32601, `Method not found: ${method}`);
@@ -860,6 +869,7 @@ export class RunService {
     this.halted = true;
     this.reminders.stop();
     this.goals.stop();
+    for (const attempt of this.attempts.values()) attempt.browserPipe?.close();
     await Promise.all([...this.attempts.values()].map((attempt) => attempt.worker?.kill()));
     while (this.work.size) await Promise.allSettled([...this.work]);
     this.jobRecords.close();

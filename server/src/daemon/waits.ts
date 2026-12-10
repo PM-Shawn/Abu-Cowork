@@ -175,6 +175,10 @@ function runOf(store: Store, table: 'approvals' | 'questions' | 'external_ops', 
 
 export function decideApproval(store: Store, input: { approvalId: string; revision: number; allow: boolean; deviceId: string | null }): { runId: string; conversationId: string } {
   return store.transaction(() => {
+    if (input.allow && store.db.prepare(`SELECT 1 FROM approvals WHERE id = ? AND state = 'pending'
+      AND json_extract(detail, '$.kind') IN ('login', 'verification', 'payment')`).get(input.approvalId)) {
+      throw new RpcFailure(RpcErrorCode.invalidRequest, 'Complete this step in the displayed browser');
+    }
     const changed = store.db.prepare(`UPDATE approvals SET state = ?, revision = revision + 1, decided_by = ?, decided_at = ?
       WHERE id = ? AND revision = ? AND state = 'pending'`).run(input.allow ? 'allowed' : 'denied', input.deviceId, store.now(), input.approvalId, input.revision);
     if (changed.changes === 0) settleFailure(store, 'approvals', input.approvalId, 'Approval');

@@ -18,6 +18,8 @@ interface DownloadOffer {
   expiresAt: number;
 }
 type Download = DownloadOffer & ({ read: () => Promise<Uint8Array> } | { stagedPath: string; readers: number });
+type ServeFrames = (write: (bytes: Uint8Array) => Promise<void>, signal: AbortSignal) => Promise<void>;
+interface LiveFrames extends DownloadOffer { serve: ServeFrames; active: boolean; controller: AbortController }
 
 interface UploadFile {
   path: string;
@@ -42,6 +44,7 @@ interface Upload {
  */
 export class TransferRegistry {
   private readonly downloads = new Map<string, Download>();
+  private readonly screencasts = new Map<string, LiveFrames>();
   private readonly uploads = new Map<string, Upload>();
   private readonly now: Clock;
 
@@ -64,11 +67,25 @@ export class TransferRegistry {
 
   has(transferId: string): boolean {
     this.sweep();
-    return this.downloads.has(transferId);
+    return this.downloads.has(transferId) || this.screencasts.has(transferId);
+  }
+
+  offerScreencast(deviceId: string, serve: ServeFrames): string {
+    this.sweep();
+    const id = randomUUID();
+    this.screencasts.set(id, { deviceId, serve, kind: 'screencast', active: false,
+      expiresAt: this.now() + TRANSFER_TTL_MS, controller: new AbortController() });
+    return id;
+  }
+
+  closeScreencast(id: string) {
+    this.screencasts.get(id)?.controller.abort();
+    this.screencasts.delete(id);
   }
 
   /** Withdraws every transfer of a removed device, its staged files included. */
   revoke(deviceId: string): void {
+    for (const [id, cast] of this.screencasts) if (cast.deviceId === deviceId) this.closeScreencast(id);
     for (const [id, download] of this.downloads) {
       if (download.deviceId !== deviceId) continue;
       if ('stagedPath' in download) rmSync(download.stagedPath, { force: true });
@@ -154,7 +171,9 @@ export class TransferRegistry {
   }
 
   /** Serves the transfers a device asks for on one bulk connection, a stream each. */
-  async serve(connection: Pick<LinkConnection, 'acceptBi' | 'close'>, deviceId: string, onRequest: () => void): Promise<void> {
+  async serve(connection: Pick<LinkConnection, 'acceptBi' | 'close'> & Partial<Pick<LinkConnection, 'closed'>>, deviceId: string, onRequest: () => void): Promise<void> {
+    let activeCast: string | undefined;
+    void connection.closed?.().then(() => { if (activeCast) this.closeScreencast(activeCast); });
     for (;;) {
       const stream = await connection.acceptBi();
       const reader = new LineReader(stream, HEADER_LIMIT);
@@ -164,6 +183,23 @@ export class TransferRegistry {
       const header = bulkHeaderSchema.parse(JSON.parse(line));
       onRequest();
       this.sweep();
+      if (header.kind === 'screencast') {
+        const cast = this.screencasts.get(header.transferId);
+        if (!cast || cast.deviceId !== deviceId || cast.active || header.offset !== 0) {
+          connection.close(1, 'unknown screencast');
+          return;
+        }
+        cast.active = true;
+        activeCast = header.transferId;
+        try {
+          await cast.serve(bytes => stream.write(bytes), cast.controller.signal);
+          await stream.finish();
+        } finally {
+          this.closeScreencast(header.transferId);
+          activeCast = undefined;
+        }
+        continue;
+      }
       if (header.kind === 'upload') {
         await this.receiveUpload(stream, reader.takeRest(), deviceId, header);
         continue;
@@ -280,6 +316,7 @@ export class TransferRegistry {
 
   sweep(): void {
     const now = this.now();
+    for (const [id, cast] of this.screencasts) if (!cast.active && cast.expiresAt <= now) this.closeScreencast(id);
     for (const [id, download] of this.downloads) {
       if (download.expiresAt > now || ('readers' in download && download.readers > 0)) continue;
       if ('stagedPath' in download) rmSync(download.stagedPath, { force: true });

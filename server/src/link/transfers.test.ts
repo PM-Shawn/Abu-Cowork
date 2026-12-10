@@ -12,6 +12,37 @@ const file = { path: 'memory/preferences.md', sha256, size: content.length };
 const deviceId = 'desktop-a';
 const end = new Error('Test connection finished');
 
+it('binds single-use screencasts to the paired device and cancels active delivery on revocation', async () => {
+  const registry = new TransferRegistry(manualClock());
+  const started = Promise.withResolvers<void>();
+  const sent: Uint8Array[] = [];
+  const id = registry.offerScreencast(deviceId, async (write, signal) => {
+    await write(content);
+    const stopped = Promise.withResolvers<void>();
+    signal.addEventListener('abort', () => stopped.resolve(), { once: true });
+    started.resolve();
+    await stopped.promise;
+  });
+  const header = Buffer.from(JSON.stringify({ kind: 'screencast', transferId: id, offset: 0 }) + '\n');
+  const connection = () => {
+    let accepted = false;
+    return { close() {}, async acceptBi() {
+      if (accepted) throw end;
+      accepted = true;
+      return { async read() { return header; }, async write(bytes: Uint8Array) { sent.push(bytes); }, async finish() {} };
+    } };
+  };
+  await registry.serve(connection(), 'another-device', () => {});
+  expect(sent).toEqual([]);
+  const transfer = registry.serve(connection(), deviceId, () => {});
+  await started.promise;
+  await registry.serve(connection(), deviceId, () => {});
+  expect(sent).toEqual([content]);
+  registry.revoke(deviceId);
+  await expect(transfer).rejects.toBe(end);
+  expect(registry.has(id)).toBe(false);
+});
+
 describe('bulk library uploads', () => {
   let dir: TestDir;
   let transfers: TransferRegistry;

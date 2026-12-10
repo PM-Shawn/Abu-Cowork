@@ -1,6 +1,8 @@
 import { z } from 'zod';
+import { browserPermissionConfigSchema } from '../browserPermissions.ts';
 import { ack, empty, id, jsonObject, name, mutation, sha256, timestamp, transfer, uint } from './common.ts';
 import { filePath } from './files.ts';
+import { permissionMode } from './tasks.ts';
 import { MAX_LIBRARY_FILE_BYTES } from '../libraryFiles.mjs';
 
 export const hlc = z.strictObject({ time: timestamp, counter: uint, deviceId: id });
@@ -52,6 +54,27 @@ const settings = z.strictObject({
   allowRemoteControl: z.boolean(),
 });
 
+/**
+ * The settings that shape how a task runs, as `readTaskPreferences` reads them on the
+ * desktop: the language resolved, values left unset absent. The server takes no other key.
+ */
+export const taskPreferences = z.strictObject({
+  browserPermissionConfigV2: browserPermissionConfigSchema.optional(),
+  language: z.enum(['zh-CN', 'en-US']),
+  activeModel: z.strictObject({ providerId: z.string(), modelId: z.string() }).optional(),
+  maxOutputTokens: z.number().optional(),
+  contextWindowSize: z.number().optional(),
+  agentMaxTurns: z.number().optional(),
+  disabledSkills: z.array(z.string()).optional(),
+  disabledAgents: z.array(z.string()).optional(),
+  labs: z.record(z.string(), z.boolean()).optional(),
+  permissionMode: permissionMode.optional(),
+  soul: z.strictObject({ proactivity: z.enum(['shy', 'companion', 'butler']) }).optional(),
+  soulInitialized: z.boolean().optional(),
+  safety: z.strictObject({ enableContentGuard: z.boolean(), bypass: z.array(z.string()) }).optional(),
+});
+export const TASK_PREFERENCE_KEYS = Object.keys(taskPreferences.shape) as Array<keyof z.output<typeof taskPreferences>>;
+
 export const libraryMethods = {
   'migration.apply': {
     params: mutation({
@@ -62,6 +85,9 @@ export const libraryMethods = {
       agents: z.array(migrationFile).optional(), providers: z.array(provider).optional(),
       connectors: z.array(connectorChange).optional(), sitePermissions: z.array(permissionChange).optional(),
       deviceTools: z.array(deviceConnector).optional(),
+      // The settings that shape how a task runs, resolved on the desktop; always carried.
+      // The server checks `values` against `taskPreferences` and fails this item alone.
+      preferences: z.strictObject({ hlc, values: jsonObject }).optional(),
     }),
     result: z.strictObject({ items: z.array(migrationOutcome) }),
   },

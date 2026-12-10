@@ -65,6 +65,8 @@ files:
   - "shared/formats/*.mjs"
   # The main host and bundled renderer use the same URL-only risk classifier.
   - "abu-browser-shared/highRiskSites.mjs"
+  - "abu-browser-shared/browserKeyboard.cjs"
+  - "abu-browser-shared/browserPopupPolicy.cjs"
   - "!electron/**/*.test.cjs"        # development-only security/unit tests
   - "!electron/native-helper/**"   # Rust source + target/ (huge) — binary ships via extraResources
   - "!electron/sandbox-launcher/**" # Rust source + target/ (huge) — binary ships via extraResources

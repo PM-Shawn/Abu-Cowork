@@ -1,6 +1,9 @@
-import { randomUUID } from 'node:crypto';
-import { bulkHeaderSchema, type BulkHeader } from '@abu/protocol';
-import type { LinkConnection } from '@abu/link-native';
+import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream, mkdirSync, rmSync, statfsSync } from 'node:fs';
+import { open, stat } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { bulkHeaderSchema, MAX_LIBRARY_FILE_BYTES, type BulkHeader } from '@abu/protocol';
+import type { LinkConnection, LinkStream } from '@abu/link-native';
 import type { Clock } from '../store/store';
 import { LineReader } from './lines';
 
@@ -9,10 +12,27 @@ export const TRANSFER_TTL_MS = 10 * 60 * 1000;
 const HEADER_LIMIT = 4 * 1024;
 const CHUNK = 256 * 1024;
 
-interface Download {
+interface DownloadOffer {
   deviceId: string;
   kind: BulkHeader['kind'];
-  read: () => Promise<Uint8Array>;
+  expiresAt: number;
+}
+type Download = DownloadOffer & ({ read: () => Promise<Uint8Array> } | { stagedPath: string; readers: number });
+
+interface UploadFile {
+  path: string;
+  sha256: string;
+  size: number;
+}
+
+interface Upload {
+  requestId?: string;
+  deviceId: string;
+  file: UploadFile;
+  stagedPath: string;
+  received: number;
+  confirmed: boolean;
+  active: boolean;
   expiresAt: number;
 }
 
@@ -22,10 +42,17 @@ interface Download {
  */
 export class TransferRegistry {
   private readonly downloads = new Map<string, Download>();
+  private readonly uploads = new Map<string, Upload>();
   private readonly now: Clock;
 
-  constructor(now: Clock) {
+  private readonly available: (directory: string) => number;
+
+  constructor(now: Clock, available = (directory: string) => {
+    const stats = statfsSync(directory);
+    return stats.bavail * stats.bsize;
+  }) {
     this.now = now;
+    this.available = available;
   }
 
   offerDownload(deviceId: string, kind: BulkHeader['kind'], read: () => Promise<Uint8Array>): string {
@@ -40,24 +67,135 @@ export class TransferRegistry {
     return this.downloads.has(transferId);
   }
 
+  /** Withdraws every transfer of a removed device, its staged files included. */
   revoke(deviceId: string): void {
-    for (const [id, download] of this.downloads) if (download.deviceId === deviceId) this.downloads.delete(id);
+    for (const [id, download] of this.downloads) {
+      if (download.deviceId !== deviceId) continue;
+      if ('stagedPath' in download) rmSync(download.stagedPath, { force: true });
+      this.downloads.delete(id);
+    }
+    for (const [id, upload] of this.uploads) if (upload.deviceId === deviceId) this.cancelUpload(deviceId, id);
+  }
+
+  offerFileDownload(deviceId: string, stagedPath: string): string {
+    this.sweep();
+    const transferId = randomUUID();
+    this.downloads.set(transferId, { deviceId, kind: 'download', stagedPath, readers: 0, expiresAt: this.now() + TRANSFER_TTL_MS });
+    return transferId;
+  }
+
+  cancelFileDownload(deviceId: string, transferId: string): void {
+    const download = this.downloads.get(transferId);
+    if (!download || download.deviceId !== deviceId || !('stagedPath' in download) || download.readers) {
+      throw new Error('Download cannot be cancelled');
+    }
+    rmSync(download.stagedPath, { force: true });
+    this.downloads.delete(transferId);
+  }
+
+  offerUpload(deviceId: string, directory: string, file: UploadFile, requestId?: string): string {
+    this.sweep();
+    if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > MAX_LIBRARY_FILE_BYTES) {
+      throw new Error('Library file exceeds the size limit');
+    }
+    if (requestId) {
+      for (const [id, upload] of this.uploads) {
+        if (upload.deviceId !== deviceId) continue;
+        if (upload.requestId !== requestId) {
+          if (!upload.confirmed && upload.file.path === file.path
+            && (upload.file.sha256 !== file.sha256.toLowerCase() || upload.file.size !== file.size)) {
+            this.cancelUpload(deviceId, id);
+          }
+          continue;
+        }
+        if (upload.file.path !== file.path || upload.file.sha256 !== file.sha256.toLowerCase() || upload.file.size !== file.size) {
+          throw new Error('Upload request content changed');
+        }
+        return id;
+      }
+    }
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    this.requireSpace(directory, file.size);
+    const transferId = randomUUID();
+    this.uploads.set(transferId, {
+      deviceId, requestId, file: { ...file, sha256: file.sha256.toLowerCase() },
+      stagedPath: join(directory, transferId), received: 0, confirmed: false, active: false,
+      expiresAt: this.now() + TRANSFER_TTL_MS,
+    });
+    return transferId;
+  }
+
+  requireSpace(directory: string, bytes: number) {
+    let remaining = this.available(directory);
+    for (const upload of this.uploads.values()) remaining -= upload.file.size - upload.received;
+    if (bytes > remaining) throw new Error('Insufficient space for the library file');
+  }
+
+  uploadOffset(transferId: string): number {
+    const upload = this.uploads.get(transferId);
+    if (!upload) throw new Error('Unknown upload');
+    return upload.received;
+  }
+
+  cancelUpload(deviceId: string, transferId: string): void {
+    const upload = this.uploads.get(transferId);
+    if (!upload || upload.deviceId !== deviceId) throw new Error('Upload cannot be cancelled');
+    this.uploads.delete(transferId);
+    rmSync(upload.stagedPath, { force: true });
+  }
+
+  confirmedUpload(deviceId: string, transferId: string, file: UploadFile): string | undefined {
+    this.sweep();
+    const upload = this.uploads.get(transferId);
+    if (upload?.confirmed && upload.deviceId === deviceId && upload.file.path === file.path
+      && upload.file.size === file.size && upload.file.sha256 === file.sha256.toLowerCase()) {
+      return upload.stagedPath;
+    }
   }
 
   /** Serves the transfers a device asks for on one bulk connection, a stream each. */
-  async serve(connection: LinkConnection, deviceId: string, onRequest: () => void): Promise<void> {
+  async serve(connection: Pick<LinkConnection, 'acceptBi' | 'close'>, deviceId: string, onRequest: () => void): Promise<void> {
     for (;;) {
       const stream = await connection.acceptBi();
       const reader = new LineReader(stream, HEADER_LIMIT);
       const line = await reader.next();
       if (line === null) throw new Error('Bulk stream ended before its header');
+      if (Buffer.byteLength(line) > HEADER_LIMIT) throw new Error('Bulk header exceeds the size limit');
       const header = bulkHeaderSchema.parse(JSON.parse(line));
       onRequest();
       this.sweep();
+      if (header.kind === 'upload') {
+        await this.receiveUpload(stream, reader.takeRest(), deviceId, header);
+        continue;
+      }
       const download = this.downloads.get(header.transferId);
       if (!download || download.deviceId !== deviceId || download.kind !== header.kind) {
         connection.close(1, 'unknown transfer');
         return;
+      }
+      if ('stagedPath' in download) {
+        download.readers++;
+        try {
+          const file = await open(download.stagedPath, 'r');
+          try {
+            if (header.offset > (await file.stat()).size) throw new Error('Bulk offset is past the end of the transfer');
+            const bytes = Buffer.alloc(CHUNK);
+            let offset = header.offset;
+            for (;;) {
+              if (this.downloads.get(header.transferId) !== download) return;
+              const { bytesRead } = await file.read(bytes, 0, bytes.length, offset);
+              if (bytesRead === 0) break;
+              await stream.write(bytes.subarray(0, bytesRead));
+              offset += bytesRead;
+            }
+          } finally {
+            await file.close();
+          }
+        } finally {
+          download.readers--;
+        }
+        await stream.finish();
+        continue;
       }
       const bytes = await download.read();
       if (!this.has(header.transferId)) return;
@@ -69,8 +207,86 @@ export class TransferRegistry {
     }
   }
 
-  private sweep(): void {
+  private async receiveUpload(stream: LinkStream, rest: Uint8Array, deviceId: string, header: BulkHeader): Promise<void> {
+    const upload = this.uploads.get(header.transferId);
+    let reason: string | undefined;
+    if (!upload || upload.deviceId !== deviceId) reason = 'unknownTransfer';
+    else if (upload.active) reason = 'transferInProgress';
+    else if (header.offset !== upload.received) reason = 'offsetMismatch';
+
+    if (reason || !upload) {
+      while (await stream.read(CHUNK) !== null) {
+        // Drain the sending half so an upload can receive the rejection after finishing its write.
+      }
+    } else if (upload.confirmed) {
+      let extra = rest.length > 0;
+      for (let chunk = await stream.read(CHUNK); chunk !== null; chunk = await stream.read(CHUNK)) {
+        extra ||= chunk.length > 0;
+      }
+      if (extra) reason = 'sizeMismatch';
+    } else {
+      upload.active = true;
+      try {
+        reason = await this.stageUpload(stream, rest, upload, header.transferId);
+      } finally {
+        upload.active = false;
+      }
+    }
+    await stream.write(Buffer.from(JSON.stringify(reason ? { ok: false, reason } : { ok: true }) + '\n'));
+    await stream.finish();
+  }
+
+  private async stageUpload(stream: LinkStream, rest: Uint8Array, upload: Upload, id: string): Promise<string | undefined> {
+    let retain = false;
+    try {
+      const handle = await open(upload.stagedPath, upload.received === 0 ? 'w' : 'a', 0o600);
+      try {
+        let chunk: Uint8Array | null = rest;
+        while (chunk !== null) {
+          if (!this.uploads.has(id)) return 'cancelled';
+          if (chunk.length > upload.file.size - upload.received || upload.received + chunk.length > MAX_LIBRARY_FILE_BYTES) {
+            this.cancelUpload(upload.deviceId, id);
+            while (await stream.read(CHUNK) !== null) { /* Drain the sender before replying. */ }
+            return 'sizeMismatch';
+          }
+          this.requireSpace(dirname(upload.stagedPath), 0);
+          await handle.writeFile(chunk);
+          upload.received += chunk.length;
+          // A broken stream preserves its acknowledged prefix for the next connection.
+          retain = true;
+          chunk = await stream.read(CHUNK);
+          retain = false;
+        }
+      } finally {
+        await handle.close();
+      }
+      if ((await stat(upload.stagedPath)).size !== upload.received) throw new Error('Upload staging length changed');
+      if (upload.received < upload.file.size) {
+        retain = true;
+        return 'sizeMismatch';
+      }
+      const hash = createHash('sha256');
+      for await (const chunk of createReadStream(upload.stagedPath)) hash.update(chunk);
+      if (hash.digest('hex') !== upload.file.sha256) return 'digestMismatch';
+      upload.confirmed = true;
+      retain = true;
+    } finally {
+      if (!retain) {
+        rmSync(upload.stagedPath, { force: true });
+        this.uploads.delete(id);
+      }
+    }
+  }
+
+  sweep(): void {
     const now = this.now();
-    for (const [id, download] of this.downloads) if (download.expiresAt <= now) this.downloads.delete(id);
+    for (const [id, download] of this.downloads) {
+      if (download.expiresAt > now || ('readers' in download && download.readers > 0)) continue;
+      if ('stagedPath' in download) rmSync(download.stagedPath, { force: true });
+      this.downloads.delete(id);
+    }
+    for (const [id, upload] of this.uploads) {
+      if (upload.expiresAt <= now) this.cancelUpload(upload.deviceId, id);
+    }
   }
 }

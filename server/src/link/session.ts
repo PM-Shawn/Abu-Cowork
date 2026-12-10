@@ -36,24 +36,47 @@ export interface MethodContext {
   session: Session;
   /** Runs once the reply to this request has been written. */
   afterReply(work: () => void): void;
+  /** What the method's preparation found (`MethodRouter.registerPrepared`). */
+  prepared?: unknown;
 }
 
 type Params<M extends RpcMethod> = z.output<(typeof methods)[M]['params']>;
 type Result<M extends RpcMethod> = z.input<(typeof methods)[M]['result']>;
 export type MethodHandler<M extends RpcMethod> = (params: Params<M>, context: MethodContext) =>
   Params<M> extends { clientRequestId: string } ? Result<M> : Result<M> | Promise<Result<M>>;
+type MethodPreparation = (params: never, context: MethodContext) => Promise<unknown>;
 
 /** Methods a session answers after `session.hello`; later work packages register theirs here. */
 export class MethodRouter {
   private readonly handlers = new Map<string, MethodHandler<RpcMethod>>();
+  private readonly preparations = new Map<string, MethodPreparation>();
 
   register<M extends RpcMethod>(method: M, handler: MethodHandler<M>): void {
     if (this.handlers.has(method)) throw new Error(`Method ${method} is already registered`);
     this.handlers.set(method, handler as unknown as MethodHandler<RpcMethod>);
   }
 
+  /**
+   * A mutation whose change depends on asynchronous work (a connector probe): `prepare` runs
+   * before the request's database transaction and changes nothing; `commit` makes the change
+   * inside that transaction from what `prepare` found, so a repeated request gets the recorded
+   * answer.
+   */
+  registerPrepared<M extends RpcMethod, P>(
+    method: M,
+    prepare: (params: Params<M>, context: MethodContext) => Promise<P>,
+    commit: (params: Params<M>, context: MethodContext, prepared: P) => Result<M>,
+  ): void {
+    this.register(method, ((params: Params<M>, context: MethodContext) => commit(params, context, context.prepared as P)) as MethodHandler<M>);
+    this.preparations.set(method, prepare as MethodPreparation);
+  }
+
   get(method: string): MethodHandler<RpcMethod> | undefined {
     return this.handlers.get(method);
+  }
+
+  preparation(method: string): MethodPreparation | undefined {
+    return this.preparations.get(method);
   }
 }
 
@@ -243,12 +266,22 @@ export class Session {
     if (!handler) throw new RpcFailure(RpcErrorCode.methodNotFound, `${method} is not available on this server`);
     const schemas = methods[method as RpcMethod];
     const params = schemas.params.parse(rawParams) as Record<string, unknown>;
-    const device = getDevice(this.deps.store, this.device.deviceId);
-    if (!device) {
-      this.close(CloseCode.removed, 'device removed');
-      throw new RpcFailure(RpcErrorCode.invalidRequest, 'This device was removed');
+    const currentDevice = () => {
+      const device = getDevice(this.deps.store, this.device.deviceId);
+      if (!device) {
+        this.close(CloseCode.removed, 'device removed');
+        throw new RpcFailure(RpcErrorCode.invalidRequest, 'This device was removed');
+      }
+      return device;
+    };
+    const context: MethodContext = { device: currentDevice(), session: this, afterReply: (work) => deferred.push(work) };
+    const prepare = this.deps.router.preparation(method);
+    if (prepare) {
+      context.prepared = await prepare(params as never, context);
+      // The device can be removed while the preparation waits.
+      context.device = currentDevice();
     }
-    const context: MethodContext = { device, session: this, afterReply: (work) => deferred.push(work) };
+    const { device } = context;
     return this.deps.idempotency.run(device.deviceId, method, params, () => {
       const result = handler(params as never, context);
       return result instanceof Promise ? result.then(value => schemas.result.parse(value)) : schemas.result.parse(result);
@@ -290,6 +323,10 @@ export class Session {
     let live = false;
     let lastSent = since;
     const send = (event: EventRecord) => {
+      if (event.type === 'library.changed' || event.type === 'settings.changed') {
+        if (this.device.type === 'desktop') void this.write(eventLine(event));
+        return;
+      }
       if (event.seq <= lastSent) return;
       lastSent = event.seq;
       void this.write(eventLine(event));

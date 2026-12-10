@@ -41,7 +41,7 @@ test('cloud identity survives generic secret operations and forgetting a server'
   fs.writeFileSync(path.join(dir, 'server.json'), JSON.stringify({
     deviceId: 'desktop', serverId: 'office', serverName: 'Office', serverEndpointId: 'registered',
   }));
-  for (const action of ['link.open', 'bulk.download']) {
+  for (const action of ['link.open', 'bulk.download', 'bulk.upload']) {
     await assert.rejects(host.dispatch(action, { serverId: 'office', serverEndpointId: 'other' }), /paired server/i);
     await assert.rejects(host.dispatch(action, { serverId: 'office', ownAddress: 'other' }), /paired server/i);
   }
@@ -84,6 +84,7 @@ test('cloud startup and server lookup work without loading native networking', a
   assert.equal(await host.dispatch('server.get'), null);
   await assert.rejects(host.dispatch('link.open', { serverId: 'unknown' }), /paired server/i);
   await assert.rejects(host.dispatch('bulk.download', { serverId: 'unknown' }), /paired server/i);
+  await assert.rejects(host.dispatch('bulk.upload', { serverId: 'unknown', path: 'memory/note.md' }), /paired server/i);
   await assert.rejects(host.dispatch('pair.register', { code: 'a'.repeat(256), ownAddress: null }), /pairing code/i);
   await assert.rejects(host.dispatch('link.send', { linkId: 1, line: 'not json\n' }), /Invalid JSON/);
   await assert.rejects(host.dispatch('link.send', { linkId: 1, line: '{"jsonrpc":"2.0","id":1,"result":"unexpected"}\n' }), /control request/i);

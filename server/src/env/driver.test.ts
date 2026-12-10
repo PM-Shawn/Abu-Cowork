@@ -1,4 +1,8 @@
-import { readFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { testDir } from '../testing/fixtures';
+import { DockerDriver } from './dockerDriver';
+import { RunscDriver } from './runscDriver';
 import { describe, expect, it } from 'vitest';
 import { environmentId, environmentLimits, proxyEnvironment, validateLimits } from './driver';
 import { dockerCreateArgs, taskRuntime } from './dockerDriver';
@@ -8,6 +12,26 @@ import { permittedAddresses } from './egressProxy';
 const gib = 2 ** 30;
 
 describe('environment limits and launch arguments', () => {
+  it.each(['docker', 'runsc'])('owns the temporary connector mount sources for %s', async kind => {
+    const dir = testDir();
+    try {
+      mkdirSync(join(dir.path, 'workspaces'));
+      // Only envctl needs traversal rights for the runsc bundle parent.
+      mkdirSync(join(dir.path, 'envs'), { mode: kind === 'docker' ? 0o700 : 0 });
+      const workspace = join(dir.path, 'workspaces', 'probe');
+      const bundle = join(dir.path, 'envs', 'probe');
+      const driver = kind === 'runsc' ? new RunscDriver() : new DockerDriver('runc', 4 * gib, false, { volume: 'data' }, 'socket');
+      await driver.withProbeDirectories(dir.path, 'probe', async () => {
+        expect(existsSync(workspace)).toBe(true);
+        expect(existsSync(join(bundle, 'skills'))).toBe(kind === 'docker');
+      });
+      expect(existsSync(workspace)).toBe(false);
+      expect(existsSync(bundle)).toBe(false);
+    } finally {
+      chmodSync(join(dir.path, 'envs'), 0o700);
+      dir.remove();
+    }
+  });
   it('reserves one GiB for the host and caps each task at four GiB', () => {
     expect(environmentLimits(3 * gib)).toEqual({ cpus: 2, memoryBytes: 2 * gib, pids: 1024, upperBytes: 20 * gib });
     expect(environmentLimits(8 * gib).memoryBytes).toBe(4 * gib);

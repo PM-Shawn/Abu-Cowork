@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"result":{"cursor":2,"changes":[{"category":"providers","id":"provider-1","deleted":true,"hlc":{"time":1796803200000,"counter":4,"deviceId":"desktop-1"},"ownerDeviceId":"desktop-1"}]}}

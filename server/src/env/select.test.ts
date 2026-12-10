@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { statSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
-import { selectEnvDriver } from './select';
+import { execFile, execFileSync } from 'node:child_process';
+import { selectEnvDriver, selectProbeDriver } from './select';
 import { DockerDriver } from './dockerDriver';
 import { RunscDriver } from './runscDriver';
 
 vi.mock('node:fs', async original => ({ ...await original<typeof import('node:fs')>(), statSync: vi.fn() }));
-vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), execFileSync: vi.fn() }));
+vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), execFile: vi.fn(), execFileSync: vi.fn() }));
 beforeEach(() => { vi.unstubAllEnvs(); vi.clearAllMocks(); });
 afterEach(() => { vi.unstubAllEnvs(); });
 
@@ -14,6 +14,28 @@ it('selects envctl when its Unix socket exists', () => {
   vi.mocked(statSync).mockReturnValue({ isSocket: () => true } as ReturnType<typeof statSync>);
   expect(selectEnvDriver()).toBeInstanceOf(RunscDriver);
   expect(execFileSync).not.toHaveBeenCalled();
+});
+
+it('uses the remaining probe time on both Docker selection commands', async () => {
+  vi.mocked(statSync).mockReturnValue(undefined as unknown as ReturnType<typeof statSync>);
+  vi.stubEnv('ABU_DATA_VOLUME', undefined);
+  vi.stubEnv('ABU_HOST_DATA_DIR', undefined);
+  vi.stubEnv('ABU_TASK_RUNTIME', 'runc');
+  const info = { Runtimes: { runc: {} }, MemTotal: 8 * 2 ** 30, CgroupVersion: '2' };
+  const mounts = [{ Destination: '/var/lib/abu', Type: 'volume', Name: 'abu-data', RW: true }];
+  const abort = new AbortController();
+  let remaining = 60_000;
+  const options: { timeout: number; signal: AbortSignal }[] = [];
+  vi.mocked(execFile).mockImplementation(((exe: string, args: string[], opts: typeof options[number],
+    done: (error: null, stdout: string) => void) => {
+    expect(exe).toBe('docker');
+    options.push(opts);
+    remaining -= 15_000;
+    done(null, JSON.stringify(args.includes('info') ? info : { mounts, configured: null }));
+  }) as unknown as typeof execFile);
+  expect(await selectProbeDriver(abort.signal, () => remaining)).toBeInstanceOf(DockerDriver);
+  expect(options.map(item => item.timeout)).toEqual([60_000, 45_000]);
+  expect(options.every(item => item.signal === abort.signal)).toBe(true);
 });
 
 it('rejects a non-socket envctl entry', () => {

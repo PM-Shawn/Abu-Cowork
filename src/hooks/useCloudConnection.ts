@@ -1,5 +1,7 @@
 import { createContext, useContext, useEffect, useSyncExternalStore } from 'react';
 import { cloudConnection, type CloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
+import { isCloudAvailable } from '@/core/cloud/bridge';
+import { installDesktopLibrarySync } from '@/core/cloud/migrationManifest';
 
 /** The connection the cloud views use: the app's own, or one a test builds with its own host. */
 export const CloudConnectionContext = createContext<CloudConnection>(cloudConnection);
@@ -9,6 +11,7 @@ export function useCloudConnection(): { connection: CloudConnection; snapshot: C
   const connection = useContext(CloudConnectionContext);
   const snapshot = useSyncExternalStore(connection.subscribe, connection.getSnapshot);
   useEffect(() => {
+    if (connection === cloudConnection && isCloudAvailable()) installDesktopLibrarySync(connection);
     void connection.start();
   }, [connection]);
   return { connection, snapshot };

@@ -1,4 +1,5 @@
 import { exists, readDir, readTextFile, writeTextFile } from '@tauri-apps/plugin-fs';
+import { isPlainPathSegment } from '@abu/protocol/library-files';
 import { readAgentIdentity, wantedAgentIdentity, withAgentIdentity } from '@/core/agent/agentIdentityCarry';
 import { isTeamRosterMember } from '../../team/leaderRoute';
 import { admitDispatches, recordDispatchOutcome } from '../../team/teamRunBounds';
@@ -675,37 +676,6 @@ async function checkSaveTarget(
 type SupportingFile = { path: string; content: string };
 
 /**
- * Windows device names: `CON`, `nul.txt`, `COM1 .log` open the device in any
- * folder, whatever the extension or letter case.
- */
-const WINDOWS_DEVICE_NAME_RE = /^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³]) *(\..*)?$/i;
-
-/** `:` (drive letter, alternate data stream) and the other characters Windows refuses in a name. */
-const WINDOWS_RESERVED_CHARS_RE = /[:<>"|?*]/;
-
-function hasControlChar(segment: string): boolean {
-  for (let i = 0; i < segment.length; i++) {
-    const code = segment.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) return true;
-  }
-  return false;
-}
-
-/**
- * An allowlist, not a denylist: Win32 path normalisation strips a trailing
- * `.` or space and reads `NAME::$DATA` as NAME, so `AGENT.md.`, `AGENT.md ` and
- * `AGENT.md::$DATA` all land on AGENT.md there. A segment passes only when it
- * is a plain name no platform rewrites into another one.
- */
-function isPlainPathSegment(segment: string): boolean {
-  return segment !== '' && segment !== '.' && segment !== '..'
-    && !/[. ]$/.test(segment)
-    && !WINDOWS_RESERVED_CHARS_RE.test(segment)
-    && !hasControlChar(segment)
-    && !WINDOWS_DEVICE_NAME_RE.test(segment);
-}
-
-/**
  * New writes only: a preset icon reference, or exactly one visible emoji.
  * Avatars already stored (an emoji a user typed by hand years ago, say) are
  * never rewritten here — this only refuses what a model asks to write now,
@@ -802,7 +772,7 @@ export function createSaveItemTool(kind: 'skill' | 'agent'): ToolDefinition {
       // Agents allow unicode names (数据分析师); skills keep the strict slug.
       const nameRe = isSkill ? ITEM_NAME_RE : AGENT_NAME_RE;
       // A Windows device name (`nul`, `con`, …) is not a folder that can be created.
-      if (!nameRe.test(name) || WINDOWS_DEVICE_NAME_RE.test(name)) {
+      if (!nameRe.test(name) || !isPlainPathSegment(name)) {
         return format(t.errInvalidName, { label, name });
       }
 

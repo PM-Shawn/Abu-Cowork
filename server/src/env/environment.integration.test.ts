@@ -12,13 +12,44 @@ import { environmentLimits, type EnvHandle } from './driver';
 import { takeEgressDomains } from './egressProxy';
 import { packageFixture, wheelName } from './packageFixture';
 import { envctlSocket, RunscDriver } from './runscDriver';
-import { selectEnvDriver } from './select';
+import { selectEnvDriver, selectProbeDriver } from './select';
+import { serverConnectorProbe } from '../daemon/connectors';
 
 const execFileAsync = promisify(execFile);
 const workspaceBase = '/var/lib/abu/workspaces';
 const home = (path: string) => ({ root: 'home' as const, path });
 const workspace = (path: string) => ({ root: 'workspace' as const, path });
 const scanner = fileURLToPath(new URL('./markerScan.py', import.meta.url));
+
+it.runIf(process.platform === 'linux' && Boolean(process.env.ABU_CONNECTOR_IMAGE_VERSION))(
+  'probes a stdio connector in the installed environment and cleans both mount sources', { timeout: 120_000 }, async () => {
+    const fixture = await build({
+      stdin: { contents: `
+        import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+        import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+        const server = new McpServer({ name: 'fixture', version: '1' });
+        server.registerTool('example', {}, async () => ({ content: [] }));
+        server.connect(new StdioServerTransport());
+      `, resolveDir: process.cwd() }, platform: 'node', format: 'cjs', bundle: true, write: false,
+    });
+    let envId: string | undefined;
+    const probe = serverConnectorProbe({ dataDir: '/var/lib/abu' }, async (signal, remaining) => {
+      const driver = await selectProbeDriver(signal, remaining);
+      if (!driver) throw new Error('Driver selection timed out');
+      const prepare = driver.withProbeDirectories.bind(driver);
+      vi.spyOn(driver, 'withProbeDirectories').mockImplementation((base, id, run) => prepare(base, id, async () => {
+        envId = id;
+        await writeFile(join(workspaceBase, id, 'fixture.cjs'), fixture.outputFiles[0].contents, { mode: 0o644 });
+        return run();
+      }));
+      return driver;
+    });
+    expect(await probe({ transport: 'stdio', name: 'Fixture', command: 'node', args: ['/workspace/fixture.cjs'] }))
+      .toEqual({ status: 'ready' });
+    expect(envId).toBeDefined();
+    expect(existsSync(join(workspaceBase, envId!))).toBe(false);
+    expect(existsSync(join('/var/lib/abu/envs', envId!))).toBe(false);
+  });
 
 it.skipIf(process.platform === 'win32')('detects the test marker in readable files and environment records', async () => {
   await mkdir('.agent', { recursive: true });

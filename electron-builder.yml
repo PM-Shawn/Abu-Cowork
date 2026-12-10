@@ -61,6 +61,7 @@ files:
   - "src/core/cloud/pairing.ts"
   - "protocol/src/**/*.ts"
   - "!protocol/src/**/*.test.ts"
+  - "protocol/src/libraryFiles.mjs"
   - "shared/formats/*.mjs"
   # The main host and bundled renderer use the same URL-only risk classifier.
   - "abu-browser-shared/highRiskSites.mjs"

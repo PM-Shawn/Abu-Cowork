@@ -1,6 +1,9 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CloudHostError, invokeCloud, isCloudAvailable, localCursorStorage } from './bridge';
+import { cloudReply } from '../../../electron/cloud/linkHost.cjs';
+import { getI18n } from '@/i18n';
+import { useToastStore } from '@/stores/toastStore';
 
 type Shell = { __ABU_SHELL__?: unknown };
 
@@ -10,6 +13,26 @@ afterEach(() => {
 });
 
 describe('invokeCloud', () => {
+  it.each(['library.snapshot', 'library.apply', 'bulk.upload'] as const)('returns a fixed error for %s', async action => {
+    const path = '/example/library/private.md';
+    vi.useFakeTimers();
+    const dispatch = async () => { throw Object.assign(new Error('Cannot access ' + path), { path, code: 'ENOENT' }); };
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const reply = await cloudReply({ dispatch }, { action });
+      expect(JSON.stringify(reply)).not.toContain(path);
+      expect(reply.error.code).toBe('libraryFileError');
+      expect(log).toHaveBeenCalled();
+      expect(JSON.stringify(log.mock.calls)).not.toContain(path);
+      (globalThis as Shell).__ABU_SHELL__ = { cloud: async () => reply };
+      await expect(invokeCloud(action)).rejects.toMatchObject({ code: 'libraryFileError' });
+      expect(useToastStore.getState().toasts.at(-1)?.title).toBe(getI18n().cloud.libraryFileError);
+    } finally {
+      for (const { id } of useToastStore.getState().toasts) useToastStore.getState().removeToast(id);
+      vi.useRealTimers();
+      log.mockRestore();
+    }
+  });
   it('is unavailable outside the desktop app', async () => {
     expect(isCloudAvailable()).toBe(false);
     await expect(invokeCloud('server.get')).rejects.toMatchObject({ code: 'unavailable' });

@@ -84,6 +84,40 @@ export const MAX_INDEX_BYTES = 25_000;
 export const MAX_MEMORY_FILES = 200;
 export const MAX_MEMORY_FILE_BYTES = 4_000;
 
+export function formatIndexLine(filename: string, description: string, isPrivate: boolean): string {
+  const lock = isPrivate ? ' 🔒' : '';
+  return `- [${filename}](${filename})${lock} — ${description}`;
+}
+
+export function formatMemoryIndex(headers: Pick<MemoryHeader, 'filename' | 'description' | 'private'>[]): string {
+  const lines = headers.slice(0, MAX_INDEX_LINES - 2).map(h => formatIndexLine(h.filename, h.description, h.private));
+  return ['# Memory Index', '', ...lines, ''].join('\n');
+}
+
+/** The persisted memdir format uses flat frontmatter fields. */
+export function parseFrontmatter(text: string): Record<string, string> {
+  const lines = text.split('\n');
+  if (lines[0]?.trim() !== '---') return {};
+
+  const result: Record<string, string> = {};
+  for (let i = 1; i < Math.min(lines.length, 30); i++) {
+    const line = lines[i];
+    if (line.trim() === '---') break;
+    const colonIdx = line.indexOf(':');
+    if (colonIdx > 0) {
+      const key = line.slice(0, colonIdx).trim();
+      const value = line.slice(colonIdx + 1).trim();
+      result[key] = value;
+    }
+  }
+  return result;
+}
+
+export function parseBoolField(value: string | undefined): boolean {
+  const normalized = value?.trim().toLowerCase();
+  return normalized === 'true' || normalized === 'yes' || normalized === '1';
+}
+
 /** Filename-safe ID generator (same convention as the rest of Abu) */
 export function generateMemoryId(): string {
   return Date.now().toString(36) + Math.random().toString(36).substring(2, 8);

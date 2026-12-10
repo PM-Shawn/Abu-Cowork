@@ -7,3 +7,4 @@ export { mediaMimeType } from './mediaTypes';
 export { imageEditCapabilities } from './imageEditCapabilities';
 export { imageLayerSvg } from './imageLayerExport';
 export { foldLog } from '@/core/session/outputManifestRecords';
+export { redactFailureText } from '@/core/diagnostic/scrub';

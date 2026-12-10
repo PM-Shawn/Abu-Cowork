@@ -4634,6 +4634,16 @@ export interface TranslationDict {
   // location under the composer. Words come from the cloud PRD's concept table.
   cloud: {
     title: string;
+    migrationTitle: string;
+    migrationMemory: string;
+    migrationSkillsAndAgents: string;
+    migrationModels: string;
+    migrationConnectors: string;
+    migrationWebsitePermissions: string;
+    migrationLocalOnly: string;
+    migrationConfirm: string;
+    migrationRetry: string;
+    libraryFileError: string;
     thisComputer: string;
     runLocation: string;
     connectServer: string;

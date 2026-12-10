@@ -74,6 +74,25 @@ it('replays committed results across database reopen until the 24-hour deadline'
   } finally { store.close(); dir.remove(); }
 });
 
+it('asks the transfer registry again for a repeated library upload offer and replays other methods', () => {
+  const { store, dispose } = testStore();
+  try {
+    const cache = new IdempotencyCache(store);
+    const params = { clientRequestId: 'upload', path: 'memory/note.md', sha256: 'a'.repeat(64), size: 10 };
+    const offer = vi.fn().mockReturnValueOnce({ offset: 0 }).mockReturnValueOnce({ offset: 6 });
+    expect(cache.run('sender', 'library.files.put', params, offer)).toEqual({ offset: 0 });
+    expect(cache.run('sender', 'library.files.put', params, offer)).toEqual({ offset: 6 });
+    expect(() => cache.run('sender', 'library.files.put', { ...params, size: 11 }, offer)).toThrow(/different request/);
+    expect(offer).toHaveBeenCalledTimes(2);
+    expect(store.db.prepare('SELECT COUNT(*) AS n FROM request_results').get()?.n).toBe(1);
+    const push = vi.fn().mockReturnValueOnce('first').mockReturnValueOnce('next');
+    const pushed = { clientRequestId: 'push' };
+    expect(cache.run('sender', 'library.push', pushed, push)).toBe('first');
+    expect(cache.run('sender', 'library.push', pushed, push)).toBe('first');
+    expect(push).toHaveBeenCalledTimes(1);
+  } finally { dispose(); }
+});
+
 it('revokes registration and records compensation after repeated gate failures', async () => {
   const { store, dispose } = testStore();
   try {

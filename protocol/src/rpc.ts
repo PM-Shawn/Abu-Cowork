@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { ProtocolError } from './errors.ts';
 import { id, jsonObject, jsonValue, transfer, uint } from './methods/common.ts';
 import { futurePairMethods, sessionEvents, sessionMethods } from './methods/session.ts';
-import { libraryMethods } from './methods/library.ts';
+import { libraryEvents, libraryMethods } from './methods/library.ts';
 import { taskEvents, taskMethods } from './methods/tasks.ts';
 import { fileMethods } from './methods/files.ts';
 import { handoffEvents, handoffMethods } from './methods/handoff.ts';
@@ -28,6 +28,7 @@ export const futureMethods = { ...futurePairMethods, ...futurePhaseMethods } sat
 
 export const events = {
   ...sessionEvents,
+  ...libraryEvents,
   ...taskEvents,
   ...handoffEvents,
   ...adminEvents,

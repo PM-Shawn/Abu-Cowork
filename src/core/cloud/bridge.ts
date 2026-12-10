@@ -6,10 +6,13 @@
  */
 import type { CloudLink, CloudTransport, CursorStorage, PairedServer } from './client';
 import type { CompatibilityResult } from '@abu/protocol';
+import { getI18n } from '@/i18n';
+import { useToastStore } from '@/stores/toastStore';
 
 export type CloudAction =
   | 'device.describe' | 'server.get' | 'server.forget' | 'pair.register'
-  | 'link.open' | 'link.send' | 'link.read' | 'link.close' | 'bulk.download';
+  | 'link.open' | 'link.send' | 'link.read' | 'link.close' | 'bulk.download' | 'bulk.upload'
+  | 'library.snapshot' | 'library.apply' | 'migration.read' | 'migration.save';
 
 type CloudReply = { ok: true; value: unknown } | { ok: false; error: { code: string; message: string } };
 
@@ -41,7 +44,14 @@ export async function invokeCloud<T>(action: CloudAction, request: Record<string
   const cloud = shell()?.cloud;
   if (!cloud) throw new CloudHostError('unavailable', 'The cloud requires the Abu desktop app');
   const reply = await cloud(action, request);
-  if (!reply.ok) throw new CloudHostError(reply.error.code, reply.error.message);
+  if (!reply.ok) {
+    if (reply.error.code === 'libraryFileError') {
+      const title = getI18n().cloud.libraryFileError;
+      useToastStore.getState().addToast({ type: 'error', title });
+      throw new CloudHostError(reply.error.code, title);
+    }
+    throw new CloudHostError(reply.error.code, reply.error.message);
+  }
   return reply.value as T;
 }
 

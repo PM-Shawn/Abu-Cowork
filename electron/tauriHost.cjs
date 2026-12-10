@@ -1968,6 +1968,7 @@ function registerTauriHost(app, options = {}) {
     get native() { return require('../link-native/index.cjs'); },
     appVersion: app.getVersion(),
     dataDir: path.join(abuAppDataDir(app), 'cloud'),
+    libraryRoot: path.join(app.getPath('home'), '.abu'),
     secrets: deviceSecrets,
   });
   app.on('will-quit', () => { void cloudHost.dispose(); });

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { ack, empty, id, jsonObject, name, mutation, sha256, timestamp, transfer, uint } from './common.ts';
 import { filePath } from './files.ts';
+import { MAX_LIBRARY_FILE_BYTES } from '../libraryFiles.mjs';
 
 export const hlc = z.strictObject({ time: timestamp, counter: uint, deviceId: id });
 const syncEntry = { id, hlc };
@@ -9,6 +10,10 @@ const libraryChange = z.discriminatedUnion('deleted', [
   z.strictObject({ path: filePath, hlc, deleted: z.literal(true), sha256: sha256.optional() }),
 ]);
 const migrationFile = z.strictObject({ path: filePath, sha256, size: uint, transferId: id });
+const deviceConnector = z.strictObject({
+  connectorId: id, name, reason: z.enum(['localOnly', 'userExcluded']),
+  tools: z.array(z.strictObject({ name, description: z.string(), inputSchema: jsonObject })),
+});
 const provider = z.discriminatedUnion('deleted', [
   z.strictObject({ ...syncEntry, deleted: z.literal(false).optional(), config: jsonObject, secrets: z.record(z.string(), z.string()) }),
   z.strictObject({ ...syncEntry, deleted: z.literal(true) }),
@@ -50,18 +55,42 @@ const settings = z.strictObject({
 export const libraryMethods = {
   'migration.apply': {
     params: mutation({
+      selection: z.strictObject({
+        migrationId: z.uuidv4(), revision: z.int().positive(), providers: z.array(id), connectors: z.array(id), sitePermissions: z.array(id),
+      }).optional(),
       memory: z.array(migrationFile).optional(), skills: z.array(migrationFile).optional(),
       agents: z.array(migrationFile).optional(), providers: z.array(provider).optional(),
       connectors: z.array(connectorChange).optional(), sitePermissions: z.array(permissionChange).optional(),
+      deviceTools: z.array(deviceConnector).optional(),
     }),
     result: z.strictObject({ items: z.array(migrationOutcome) }),
   },
   'connectors.probe': { params: mutation({ connector }), result: connectorOutcome },
+  'library.files.put': {
+    params: mutation({ path: filePath, sha256, size: uint.max(MAX_LIBRARY_FILE_BYTES) }),
+    result: transfer.extend({ kind: z.literal('upload'), offset: uint.max(MAX_LIBRARY_FILE_BYTES) }),
+  },
   'library.pull': {
     params: z.strictObject({ since: hlc.nullable() }),
     result: z.strictObject({ changes: z.array(libraryChange), cursor: hlc.nullable(), transfers: z.array(transfer) }),
   },
-  'library.push': { params: mutation({ changes: z.array(libraryChange) }), result: ack },
+  'library.push': {
+    params: mutation({ changes: z.array(libraryChange) }),
+    result: ack.extend({
+      failed: z.array(z.strictObject({ path: filePath, status: z.literal('failed'), reason: id })).optional(),
+    }),
+  },
   'settings.get': { params: empty, result: settings },
+  'settings.pull': {
+    params: z.strictObject({ since: uint.nullable() }),
+    result: z.strictObject({ cursor: uint, changes: z.array(z.strictObject({
+      ...syncEntry, category: z.enum(['providers', 'connectors', 'sitePermissions']), ownerDeviceId: id, deleted: z.boolean(),
+    })) }),
+  },
   'settings.patch': { params: mutation(settings.partial().shape), result: settings },
+};
+
+export const libraryEvents = {
+  'library.changed': z.strictObject({ cursor: hlc }),
+  'settings.changed': z.strictObject({ cursor: uint }),
 };

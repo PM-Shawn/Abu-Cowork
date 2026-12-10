@@ -13,7 +13,7 @@ const TABLES = [
   'conversation_mirrors', 'runs', 'run_queue', 'approvals', 'questions', 'external_ops',
   'background_jobs', 'goal_state', 'uploads', 'upload_chunks', 'file_manifests', 'cloud_folders', 'schedules',
   'schedule_runs', 'triggers', 'trigger_runs', 'notifications', 'push_registrations',
-  'library_entries', 'browser_logins', 'connectors', 'shares', 'storage_usage', 'updates',
+  'library_entries', 'browser_logins', 'connectors', 'device_connectors', 'shares', 'storage_usage', 'updates',
   'backups', 'events', 'gate_operations', 'request_results',
 ];
 

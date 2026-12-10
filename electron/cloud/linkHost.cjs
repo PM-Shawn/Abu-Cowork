@@ -11,8 +11,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const net = require('node:net');
 const os = require('node:os');
+const { z } = require('zod');
 const { createDeviceKeyStore } = require('./deviceKey.cjs');
 const { createPairingHost } = require('./pairing.cjs');
+const { createLibraryWatcher } = require('./libraryWatcher.cjs');
 
 const CLOUD_CHANNEL = 'abu:cloud';
 const SESSION_ALPN = 'abu/1';
@@ -20,7 +22,15 @@ const BULK_ALPN = 'abu-bulk/1';
 const DEFAULT_PORT = 7810;
 const READ_CHUNK = 64 * 1024;
 const MAX_LINE_BYTES = 16 * 1024 * 1024;
-const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+const { MAX_LIBRARY_FILE_BYTES } = require('../../protocol/src/libraryFiles.mjs');
+const migrationRecord = z.strictObject({
+  migrationId: z.uuidv4(), revision: z.int().positive(), epoch: z.string(), items: z.array(z.strictObject({
+    category: z.enum(['memory', 'skills', 'agents', 'providers', 'connectors', 'sitePermissions']),
+    id: z.string(), status: z.enum(['pending', 'excluded', 'applied', 'unchanged', 'ready', 'localOnly', 'failed']),
+    sha256: z.hash('sha256').optional(),
+    hlc: z.strictObject({ time: z.int().nonnegative(), counter: z.int().nonnegative(), deviceId: z.string() }).optional(),
+  })),
+});
 
 function hostError(code, message) {
   const error = new Error(message);
@@ -190,12 +200,59 @@ function createLinkHost(native, options) {
           const chunk = await stream.read(READ_CHUNK);
           if (chunk === null) break;
           size += chunk.length;
-          if (size > MAX_DOWNLOAD_BYTES) throw hostError('invalid', 'Transfer is larger than allowed');
+          if (size > MAX_LIBRARY_FILE_BYTES) throw hostError('invalid', 'Transfer is larger than allowed');
           chunks.push(chunk);
         }
         return new Uint8Array(Buffer.concat(chunks));
       } finally {
         await finish(entry);
+      }
+    },
+
+    async upload(server, header, openFile) {
+      if (!header || typeof header.transferId !== 'string' || header.kind !== 'upload'
+        || !Number.isSafeInteger(header.offset) || header.offset < 0) {
+        throw hostError('invalid', 'Invalid upload header');
+      }
+      const source = await openFile();
+      try {
+        const stat = await source.stat();
+        if (!stat.isFile() || header.offset > stat.size) throw hostError('invalid', 'Invalid library upload offset');
+        const { endpoint, connection } = await dial(server, BULK_ALPN);
+        const entry = { endpoint, connection, closed: false };
+        try {
+          const stream = await connection.openBi();
+          await stream.write(Buffer.from(JSON.stringify({
+            transferId: header.transferId, kind: 'upload', offset: header.offset,
+          }) + '\n'));
+          const buffer = Buffer.alloc(READ_CHUNK);
+          let position = header.offset;
+          for (;;) {
+            const { bytesRead } = await source.read(buffer, 0, buffer.length, position);
+            if (bytesRead === 0) break;
+            await stream.write(buffer.subarray(0, bytesRead));
+            position += bytesRead;
+          }
+          await stream.finish();
+          let reply = Buffer.alloc(0);
+          for (let chunk = await stream.read(4096); chunk !== null; chunk = await stream.read(4096)) {
+            reply = Buffer.concat([reply, chunk]);
+            if (reply.length > 4096) throw hostError('invalid', 'Invalid upload acknowledgement');
+          }
+          const line = reply.toString('utf8');
+          if (!line.endsWith('\n') || line.indexOf('\n') !== line.length - 1) {
+            throw hostError('invalid', 'Invalid upload acknowledgement');
+          }
+          const result = JSON.parse(line);
+          if (result?.ok !== true && (result?.ok !== false || typeof result.reason !== 'string')) {
+            throw hostError('invalid', 'Invalid upload acknowledgement');
+          }
+          return result;
+        } finally {
+          await finish(entry);
+        }
+      } finally {
+        await source.close();
       }
     },
 
@@ -209,10 +266,10 @@ function createLinkHost(native, options) {
 
 /**
  * The `abu:cloud` IPC actions.
- * @param {{ native: typeof import('@abu/link-native'), appVersion: string, dataDir: string, secrets: { get(key: string): string | null, set(key: string, value: string): void } }} options
+ * @param {{ native: typeof import('@abu/link-native'), appVersion: string, dataDir: string, libraryRoot?: string, secrets: { get(key: string): string | null, set(key: string, value: string): void } }} options
  */
 function createCloudHost(options) {
-  const { dataDir, secrets } = options;
+  const { dataDir, secrets, libraryRoot = path.join(os.homedir(), '.abu') } = options;
   let linkHost;
   let pairing;
   let registering = false;
@@ -223,6 +280,8 @@ function createCloudHost(options) {
     return linkHost ??= createLinkHost(options.native, { deviceSeed });
   }
   const serverFile = path.join(dataDir, 'server.json');
+  const migrationFile = path.join(dataDir, 'migration.json');
+  const library = createLibraryWatcher(libraryRoot);
 
   function readServer() {
     if (!fs.existsSync(serverFile)) return null;
@@ -237,10 +296,10 @@ function createCloudHost(options) {
     return { publicKey, name: os.hostname().replace(/\.local$/i, '') };
   }
 
-  function pairedTarget(request, bulk = false) {
+  function pairedTarget(request, extraKeys = []) {
     const record = readServer();
     if (!record || record.serverId !== request.serverId ||
-        Object.keys(request).some(key => key !== 'serverId' && !(bulk && key === 'header'))) {
+        Object.keys(request).some(key => key !== 'serverId' && !extraKeys.includes(key))) {
       throw hostError('invalid', 'Unknown paired server');
     }
     return record;
@@ -283,6 +342,7 @@ function createCloudHost(options) {
         if (registering) throw hostError('invalid', 'Pairing in progress');
         await linkHost?.closeAll();
         fs.rmSync(serverFile, { force: true });
+        fs.rmSync(migrationFile, { force: true });
         return null;
       case 'pair.register': return register(request);
       case 'link.open': {
@@ -300,10 +360,35 @@ function createCloudHost(options) {
       case 'link.read': return links().read(request.linkId);
       case 'link.close': return linkHost?.close(request.linkId);
       case 'bulk.download': {
-        const server = pairedTarget(request, true);
+        const server = pairedTarget(request, ['header']);
         const header = require('../../protocol/src/index.ts').bulkHeaderSchema.parse(request.header);
         if (Buffer.byteLength(header.transferId) > 1024) throw hostError('invalid', 'Invalid transfer id');
         return links().download(server, header);
+      }
+      case 'bulk.upload': {
+        const server = pairedTarget(request, ['header', 'path']);
+        const header = require('../../protocol/src/index.ts').bulkHeaderSchema.parse(request.header);
+        if (Buffer.byteLength(header.transferId) > 1024) throw hostError('invalid', 'Invalid transfer id');
+        return links().upload(server, header, () => library.openForUpload(request.path));
+      }
+      case 'library.snapshot': return library.snapshot();
+      case 'library.apply': return library.apply(request.path, request.bytes, request.sha256, request.expectedSha256);
+      case 'migration.read':
+      case 'migration.save': {
+        const server = readServer();
+        if (!server || server.serverId !== request.serverId || server.deviceId !== request.deviceId) {
+          throw hostError('invalid', 'Migration belongs to another pairing');
+        }
+        const saved = fs.existsSync(migrationFile) ? JSON.parse(fs.readFileSync(migrationFile, 'utf8')) : null;
+        const previous = saved?.serverId === server.serverId && saved.deviceId === server.deviceId ? migrationRecord.parse(saved.record) : null;
+        if (action === 'migration.read') return previous;
+        const record = migrationRecord.parse(request.record);
+        if (previous && (previous.migrationId !== record.migrationId || previous.revision > record.revision)) {
+          throw hostError('invalid', 'Migration selection was superseded');
+        }
+        fs.writeFileSync(migrationFile + '.tmp', JSON.stringify({ serverId: server.serverId, deviceId: server.deviceId, record }), { mode: 0o600 });
+        fs.renameSync(migrationFile + '.tmp', migrationFile);
+        return null;
       }
       default: throw hostError('invalid', 'Cloud: unsupported action');
     }
@@ -326,6 +411,13 @@ async function cloudReply(cloudHost, payload) {
   try {
     return { ok: true, value: await cloudHost.dispatch(payload.action, payload.request || {}) };
   } catch (error) {
+    if (['library.snapshot', 'library.apply', 'bulk.upload'].includes(payload.action)) {
+      const { redactFailureText } = require('../generated/mediaRuntime.cjs');
+      const message = error instanceof Error ? error.message : String(error);
+      const paths = [error?.path, error?.dest].filter(value => typeof value === 'string');
+      console.error('[cloud]', payload.action, redactFailureText(message, paths));
+      return { ok: false, error: { code: 'libraryFileError', message: 'libraryFileError' } };
+    }
     return {
       ok: false,
       error: {

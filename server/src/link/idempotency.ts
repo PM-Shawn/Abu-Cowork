@@ -47,7 +47,9 @@ export class IdempotencyCache {
       const existing = db.prepare('SELECT digest,result FROM request_results WHERE device_id=? AND request_id=?').get(deviceId, clientRequestId);
       if (existing) {
         if (existing.digest !== digest) throw new RpcFailure(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request');
-        return JSON.parse(String(existing.result)) as Outcome;
+        // The transfer registry owns an upload offer, and its offset advances while the bytes
+        // arrive, so a repeated `library.files.put` asks the registry again.
+        if (method !== 'library.files.put') return JSON.parse(String(existing.result)) as Outcome;
       }
       const reply = this.store.transaction<Outcome>(() => {
         const result = work();
@@ -57,7 +59,7 @@ export class IdempotencyCache {
         if (!(error instanceof RpcFailure)) throw error;
         return { error: { code: error.code, message: error.message } };
       });
-      db.prepare('INSERT INTO request_results VALUES (?,?,?,?,?)').run(deviceId, clientRequestId, digest, JSON.stringify(reply), now());
+      if (!existing) db.prepare('INSERT INTO request_results VALUES (?,?,?,?,?)').run(deviceId, clientRequestId, digest, JSON.stringify(reply), now());
       return reply;
     });
     if ('error' in outcome) throw new RpcFailure(outcome.error.code, outcome.error.message);

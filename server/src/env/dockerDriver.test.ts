@@ -154,3 +154,16 @@ it('removes a newly created container when envd refuses the attach handshake', a
   await expect(driver.create('task', opts)).rejects.toThrow('attach refused');
   expect(commands.at(-1)).toBe('rm');
 });
+
+it('removes a probe container when its attach handshake outlives the deadline', async () => {
+  const f = fixture();
+  const abort = new AbortController();
+  boundary.attach.mockImplementation(() => {
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill: vi.fn() });
+    child.stdin.once('data', () => abort.abort());
+    return child;
+  });
+  const acquiring = f.driver.create('slow-probe', f.opts, abort.signal);
+  await expect(acquiring).rejects.toMatchObject({ name: 'AbortError' });
+  expect(f.commands.at(-1)).toBe('rm');
+});

@@ -16,12 +16,14 @@ import { scanContent, evaluate, ContentSafetyError } from '../safety/contentGuar
 import { sanitizeMemoryFields } from './sanitize';
 import { createLogger } from '../logging/logger';
 import { getMemoryDir } from './paths';
-import { scanMemoryFiles, invalidateScanCache, _resetScanCache } from './scan';
+import { scanMemoryFiles, scanMemoryFilesAt, invalidateScanCache, _resetScanCache } from './scan';
 import type { MemoryType, MemorySource, MemoryHeader } from './types';
 import {
   MEMORY_INDEX_FILENAME,
   MAX_INDEX_LINES,
   MAX_MEMORY_FILES,
+  formatIndexLine,
+  formatMemoryIndex,
   toMemoryFilename,
 } from './types';
 
@@ -79,22 +81,17 @@ ${content}
  * Format an index line for a memory. Private memories get a 🔒 marker so the
  * agent can see they exist without their content being auto-injected by Phase 2.
  */
-function formatIndexLine(filename: string, description: string, isPrivate: boolean): string {
-  const lock = isPrivate ? ' 🔒' : '';
-  return `- [${filename}](${filename})${lock} — ${description}`;
+async function rebuildIndex(dir: string, headers: MemoryHeader[]): Promise<void> {
+  const indexPath = joinPath(dir, MEMORY_INDEX_FILENAME);
+  await atomicWrite(indexPath, formatMemoryIndex(headers));
 }
 
-/**
- * Rebuild the MEMORY.md index from the current set of memory files.
- * Format: `- [filename](filename) — description` (private memories get a 🔒 marker)
- */
-async function rebuildIndex(dir: string, headers: MemoryHeader[]): Promise<void> {
-  const lines = ['# Memory Index', ''];
-  for (const h of headers.slice(0, MAX_INDEX_LINES - 2)) {
-    lines.push(formatIndexLine(h.filename, h.description, h.private));
-  }
-  const indexPath = joinPath(dir, MEMORY_INDEX_FILENAME);
-  await atomicWrite(indexPath, lines.join('\n') + '\n');
+export async function rebuildMemoryIndexAt(relative: string): Promise<void> {
+  const project = /^projects\/([^/]+)\/memory$/u.exec(relative)?.[1];
+  if (relative !== 'memory' && !project) throw new Error('Invalid memory directory');
+  const dir = await getMemoryDir(null, project);
+  await withWriteLock(dir, async () => rebuildIndex(dir, await scanMemoryFilesAt(dir)));
+  _resetScanCache();
 }
 
 /**

@@ -595,7 +595,8 @@ function invokeSpeech(action, request = {}) {
 const CLOUD_CHANNEL = 'abu:cloud';
 const CLOUD_ACTIONS = new Set([
   'device.describe', 'server.get', 'server.forget', 'pair.register',
-  'link.open', 'link.send', 'link.read', 'link.close', 'bulk.download',
+  'link.open', 'link.send', 'link.read', 'link.close', 'bulk.download', 'bulk.upload',
+  'library.snapshot', 'library.apply', 'migration.read', 'migration.save',
 ]);
 
 // Cloud server connection (electron/cloud/linkHost.cjs); the host validates every request.

@@ -33,6 +33,9 @@ export default defineConfig({
       // generic prefix below mangles them into `mcp.ts/server/mcp.js`.
       { find: '@modelcontextprotocol/sdk/server/mcp.js', replacement: path.resolve(__dirname, './node_modules/@modelcontextprotocol/sdk/dist/esm/server/mcp.js') },
       { find: '@modelcontextprotocol/sdk/inMemory.js', replacement: path.resolve(__dirname, './node_modules/@modelcontextprotocol/sdk/dist/esm/inMemory.js') },
+      // Daemon probes exercise the SDK over the environment's stdin and stdout.
+      { find: /^@modelcontextprotocol\/sdk\/client$/, replacement: path.resolve(__dirname, './node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js') },
+      { find: '@modelcontextprotocol/sdk/server/stdio.js', replacement: path.resolve(__dirname, './node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js') },
       { find: '@modelcontextprotocol/sdk', replacement: path.resolve(__dirname, './src/test/__mocks__/mcp.ts') },
     ],
   },

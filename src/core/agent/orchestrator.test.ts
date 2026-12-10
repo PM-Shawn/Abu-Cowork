@@ -74,6 +74,9 @@ vi.mock('../mcp/client', () => ({
   },
 }));
 
+const pythonMocks = vi.hoisted(() => ({ hasEmbeddedPython: vi.fn() }));
+vi.mock('../../utils/pythonRuntime', () => ({ hasEmbeddedPython: pythonMocks.hasEmbeddedPython }));
+
 vi.mock('../skill/preprocessor', () => ({
   substituteVariables: vi.fn((content: string) => content),
   executeInlineCommands: vi.fn((content: string) => content),
@@ -98,6 +101,50 @@ beforeEach(() => {
   mockScanMemoryFiles.mockResolvedValue([]);
   browserMocks.hasElectronCommandHost.mockReturnValue(true);
   browserMocks.isConnected.mockImplementation((name: string) => name === 'abu-browser');
+  pythonMocks.hasEmbeddedPython.mockResolvedValue(false);
+});
+
+describe('buildSystemPromptSections - python-runtime section', () => {
+  const pythonText = async () => {
+    const sections = await buildSystemPromptSections({ type: 'general', cleanInput: 'hi' } as Parameters<typeof buildSystemPromptSections>[0], 'Assistant', 'test-conv');
+    return sections.find((section) => section.name === 'python-runtime')?.text;
+  };
+
+  it('names the bundled libraries and says pip is not available', async () => {
+    pythonMocks.hasEmbeddedPython.mockResolvedValue(true);
+    const text = await pythonText();
+    for (const library of ['python-docx', 'openpyxl', 'python-pptx', 'pandas', 'matplotlib', 'pypdfium2', 'pdfplumber', 'pypdf', 'reportlab', 'xlrd']) {
+      expect(text).toContain(library);
+    }
+    expect(text).toContain('pip is not available');
+  });
+
+  // Without this pointer the model rarely loads the office skills on its own, so it never runs their check script.
+  it('points the model at the four office skills and says once to check a file before it is called done', async () => {
+    pythonMocks.hasEmbeddedPython.mockResolvedValue(true);
+    const text = (await pythonText()) ?? '';
+    for (const skill of ['docx', 'xlsx', 'pptx', 'pdf']) expect(text).toContain(skill);
+    expect(text.match(/Before you tell the user a file is done/g)).toHaveLength(1);
+  });
+
+  // This section is sent whether or not the skills are present, enabled, or carry a check script (the user can
+  // turn a skill off, and an older skill has no such script), so it must not promise any of the three.
+  it('does not promise a skill or a check script that may not be there', async () => {
+    pythonMocks.hasEmbeddedPython.mockResolvedValue(true);
+    const text = (await pythonText()) ?? '';
+    expect(text).toContain('when it is in your list of skills');
+    expect(text).toContain('it names a check script when it has one');
+    expect(text).toContain('run the check script the skill names, if any');
+    expect(text).not.toMatch(/the xlsx skill shows how|run that script/);
+    // The chart line says what to check and names no font: a font named here would replace the list the app
+    // itself configures for matplotlib, and a font one system has is missing on the other.
+    expect(text).toContain('look at the picture to check that Chinese labels are not drawn as boxes');
+    expect(text).not.toMatch(/font/i);
+  });
+
+  it('is left out without an embedded Python', async () => {
+    expect(await pythonText()).toBeUndefined();
+  });
 });
 
 describe('routeInput expert entry', () => {
@@ -452,6 +499,29 @@ describe('buildSystemPrompt - structure', () => {
     // Note: safety anchor may reference tag names, but no actual tagged content blocks
     expect(prompt).not.toContain('## Project Rules');
     expect(prompt).not.toContain('## Your Long-term Memory');
+  });
+});
+
+describe('buildSystemPromptSections - proposal nudge stays out of the system prompt', () => {
+  it('leaves a pending proposal signal untouched and never renders it as a section', async () => {
+    const { useChatStore } = await import('@/stores/chatStore');
+    const signal = { computedAt: 1_700_000_000_000, toolCallCount: 6, hadErrors: false, usedSkill: false, triggerLevel: 'companion' as const };
+    useChatStore.setState((state) => ({
+      conversations: {
+        ...state.conversations,
+        nudged: { id: 'nudged', title: 'nudged', messages: [], createdAt: 0, updatedAt: 0, status: 'idle' as const, pendingProposalSignal: signal },
+      },
+    }));
+    const { skillLoader } = await import('../skill/loader');
+    vi.mocked(skillLoader.getAvailableSkills).mockReturnValueOnce([
+      { name: 'docx', description: 'Word documents', content: '', filePath: '/skills/docx/SKILL.md', skillDir: '/skills/docx' },
+    ]);
+    const sections = await buildSystemPromptSections(routeInput('hello'), 'base prompt', 'nudged');
+    expect(sections.map((section) => section.name)).toContain('skills-guidance');
+    expect(sections.map((section) => section.name)).not.toContain('proposal-signal');
+    expect(sections.map((section) => section.text).join('\n')).not.toContain('上一轮动作回顾');
+    // The run-start hook, not the prompt builder, takes and clears the signal.
+    expect(useChatStore.getState().conversations.nudged.pendingProposalSignal).toEqual(signal);
   });
 });
 

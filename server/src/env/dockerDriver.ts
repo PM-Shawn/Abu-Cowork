@@ -186,6 +186,7 @@ export class DockerDriver implements EnvDriver {
     await mkdir(directory, { recursive: true, mode: 0o755 });
     if ((await readdir(directory)).includes('envd')) { await check(target); return; }
     const source = await this.docker('create', '--network=none', image);
+    if (!/^[0-9a-f]{64}$/u.test(source)) throw new Error('Unexpected Docker container identifier');
     const staged = posix.join(directory, '.envd-' + source.slice(0, 12));
     try {
       await this.docker('cp', source + ':/usr/local/bin/envd', staged);

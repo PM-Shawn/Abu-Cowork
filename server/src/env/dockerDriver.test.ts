@@ -125,6 +125,14 @@ it.each([
   expect(readdirSync(join(f.dataDir, 'images/v1'))).not.toContain('envd');
 });
 
+it('refuses a container identifier of another form before it names a file after it', async () => {
+  const f = fixture(false, false);
+  boundary.cli.mockImplementationOnce(async () => ({ stdout: '' })).mockImplementationOnce(async () => ({ stdout: '../../outside' }));
+  await expect(f.driver.create('task', f.opts)).rejects.toThrow('Unexpected Docker container identifier');
+  expect(f.commands).toEqual([]);
+  expect(readdirSync(join(f.dataDir, 'images/v1'))).toEqual([]);
+});
+
 it('refuses an agent file that others can change', async () => {
   const f = fixture();
   chmodSync(join(f.dataDir, 'images/v1/envd'), 0o577);

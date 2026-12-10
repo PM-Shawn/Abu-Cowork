@@ -156,6 +156,13 @@ describe('cloud transfer host checks', () => {
     await expect(host.dispatch('file.describe', { path: key }, server)).rejects.toMatchObject({ code: 'excluded' });
   });
 
+  it.skipIf(process.platform === 'win32')('refuses to add a file that has another hard link, as a folder scan leaves it out', async () => {
+    const notes = path.join(dataDir, 'notes.txt');
+    await fs.writeFile(notes, 'notes');
+    await fs.link(notes, path.join(dataDir, 'elsewhere.txt'));
+    await expect(host.dispatch('file.describe', { path: notes }, server)).rejects.toMatchObject({ code: 'excluded' });
+  });
+
   it('names the cloud copies 「（云端）」, then 「（云端 2）」, 「（云端 3）」', () => {
     expect(asideName('report.docx', 1)).toBe('report（云端）.docx');
     expect(asideName('report.docx', 2)).toBe('report（云端 2）.docx');

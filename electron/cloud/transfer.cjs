@@ -11,7 +11,7 @@
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { CHUNK_BYTES, linkStaysInFolder, scanFolder, uploadEntry } = require('./scanWorker.cjs');
+const { CHUNK_BYTES, linkStaysInFolder, scanFolder, uploadExclusion } = require('./scanWorker.cjs');
 
 const READ_CHUNK = 256 * 1024;
 const MAX_ACK_BYTES = 4096;
@@ -405,13 +405,12 @@ function createTransferHost(options) {
   /** Files the person picked to add to a cloud folder, by the token `cloudFolder.describe` gave. */
   const pickedFiles = new Map();
 
-  /** Reads one file the person picked; the sensitive files of §11.1 are refused. */
+  /** Reads one file the person picked; what a folder scan leaves out (§11.1) is refused. */
   async function describeFile(request) {
-    const { isExcludedFromUpload } = require('../../src/core/cloud/uploadExclusions.ts');
     const absolute = absoluteFolder(request.path);
     const stat = await fs.lstat(absolute);
     const relative = absolute.split(path.sep).filter(Boolean).join('/');
-    if (isExcludedFromUpload(relative, await uploadEntry(absolute, stat, relative))) {
+    if ((await uploadExclusion(absolute, stat, relative)) !== null) {
       throw hostError('excluded', 'This file is never sent to the cloud');
     }
     if (!stat.isFile()) throw hostError('invalid', 'Only a file can be added to a cloud folder');

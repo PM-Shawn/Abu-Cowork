@@ -73,6 +73,18 @@ async function uploadEntry(absolute, stat, relative) {
   }
 }
 
+/**
+ * Why the entry at `absolute` is never sent (§11.1), for a folder scan and a single picked file
+ * alike: `sensitive` (its name or content), `hardLink` (another name of the same file may sit
+ * anywhere); null when nothing keeps it back.
+ */
+async function uploadExclusion(absolute, stat, relative) {
+  const { isExcludedFromUpload } = require('../../src/core/cloud/uploadExclusions.ts');
+  if (isExcludedFromUpload(relative, await uploadEntry(absolute, stat, relative))) return 'sensitive';
+  if (stat.isFile() && stat.nlink > 1) return 'hardLink';
+  return null;
+}
+
 async function scan(root, platform, onProgress) {
   const { isExcludedFromUpload } = require('../../src/core/cloud/uploadExclusions.ts');
   if (!path.isAbsolute(root)) throw new Error('The folder path must be absolute');
@@ -98,8 +110,9 @@ async function scan(root, platform, onProgress) {
       names.add(relative);
       const absolute = path.join(directory, name);
       const stat = await fs.lstat(absolute);
-      if (isExcludedFromUpload(relative, await uploadEntry(absolute, stat, relative))) {
-        excluded.push({ path: relative, reason: 'sensitive' });
+      const exclusion = await uploadExclusion(absolute, stat, relative);
+      if (exclusion !== null) {
+        excluded.push({ path: relative, reason: exclusion });
         continue;
       }
       if (stat.isDirectory()) {
@@ -119,10 +132,6 @@ async function scan(root, platform, onProgress) {
         files.push({ path: relative, localPath, kind: 'symlink', size: Buffer.byteLength(target),
           sha256: createHash('sha256').update(target).digest('hex'), mtime: Math.floor(stat.mtimeMs),
           executable: false, chunks: [], linkTarget: target });
-      } else if (stat.isFile() && stat.nlink > 1) {
-        // Another name of the same file may sit outside the folder (§11.1).
-        excluded.push({ path: relative, reason: 'hardLink' });
-        continue;
       } else if (stat.isFile()) {
         const digest = await hashFile(absolute, stat.size);
         files.push({ path: relative, localPath, kind: 'file', size: stat.size, sha256: digest.sha256,
@@ -171,4 +180,4 @@ if (!isMainThread && workerData?.root) {
     .then((result) => parentPort.postMessage({ type: 'done', scan: result }));
 }
 
-module.exports = { scanFolder, linkStaysInFolder, uploadEntry, CHUNK_BYTES };
+module.exports = { scanFolder, linkStaysInFolder, uploadExclusion, CHUNK_BYTES };

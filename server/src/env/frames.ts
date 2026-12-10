@@ -17,6 +17,14 @@ const maxTunnels = 128;
 // period is disconnected, which ends its run through the ordinary disconnect path.
 export const replyDeadlineMs = 120_000;
 const deadlineCommands = new Set(['terminate', 'closeEgress']);
+// The largest control message envd writes is a directory listing: 10000 entries whose names of at
+// most 255 bytes take at most six characters per byte in JSON, under 16 MiB together.
+const maxControlLength = 16 * 1024 * 1024;
+// A control message that answers no pending request is an event or an exit record of a few hundred bytes.
+const maxUnsolicitedLength = 64 * 1024;
+const reportedEvents = new Set(['egressRejected', 'egressResourceWait', 'egressConnectionError', 'egressAcceptRetry', 'egressListenerError']);
+const maxWarningLength = 256;
+const warningsPerMinute = 10;
 
 function checkLength(length: number) {
   if (length < 5 || length > maxLength) throw new RangeError('Invalid frame length');
@@ -82,6 +90,19 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
   }
   function control(id: number, op: string, args = {}) {
     send(0, id, Buffer.from(JSON.stringify({ ...args, op })));
+  }
+  // Text from the environment reaches the log as one short line, a limited number of times a minute.
+  const warnings = { since: 0, count: 0, dropped: 0 };
+  function warn(subject: string, detail: unknown) {
+    const now = Date.now();
+    if (now - warnings.since >= 60_000) Object.assign(warnings, { since: now, count: 0 });
+    if (warnings.count >= warningsPerMinute) { ++warnings.dropped; return; }
+    ++warnings.count;
+    const text = typeof detail === 'string' && detail ? subject + ': ' + detail : subject;
+    // eslint-disable-next-line no-control-regex -- the pattern removes control characters from untrusted text
+    const line = text.slice(0, maxWarningLength).replace(/[\u0000-\u001f\u007f-\u009f]/gu, ' ');
+    process.emitWarning(warnings.dropped ? `${line} (${warnings.dropped} earlier messages dropped)` : line);
+    warnings.dropped = 0;
   }
   // Requests that wait for a reply, oldest first. The timer runs for the oldest one, and not at
   // all while the environment is paused: a frozen environment answers after it resumes.
@@ -186,6 +207,9 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
   function receive(frame: EnvFrame): void | Promise<void> {
     const { channel, id, payload } = frame;
     if (channel === 0) {
+      if (payload.length > maxUnsolicitedLength && !requests.has(id) && !controls.has(id) && !writeAcks.has(id)) {
+        throw new Error('Unsolicited control frame too large');
+      }
       const msg: Control = JSON.parse(payload.toString());
       if (!msg || typeof msg !== 'object' || Array.isArray(msg)) throw new Error('Invalid environment control message');
       if (msg.event === 'egressOpen') {
@@ -194,7 +218,7 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
         }
         const tunnel = duplex(id, 6, 'closeEgress');
         // A failed tunnel closes alone: the stream destroys itself, which sends closeEgress.
-        tunnel.on('error', error => { if (!closed) process.emitWarning('Egress tunnel closed: ' + error.message); });
+        tunnel.on('error', error => { if (!closed) warn('Egress tunnel closed', error.message); });
         tunnels.set(id, tunnel);
         proxy.accept(tunnel);
         return;
@@ -207,7 +231,11 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
         tunnels.get(id)?.push(null);
         return;
       }
-      if (msg.event) { process.emitWarning(String(msg.error ?? msg.event)); return; }
+      if (msg.event !== undefined) {
+        if (typeof msg.event !== 'string' || !reportedEvents.has(msg.event)) throw new Error('Unknown environment event');
+        warn('Environment ' + msg.event, msg.error);
+        return;
+      }
       const ack = writeAcks.get(id);
       if (ack && (msg.written !== undefined || msg.error)) {
         writeAcks.delete(id);
@@ -246,8 +274,9 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
     if (result) void result.then(consumed, disconnect);
     else consumed();
   }
-  // Keep only the incomplete frame across reads, copying each payload byte once.
-  const header = Buffer.alloc(4);
+  // Keep only the incomplete frame across reads, copying each payload byte once. The header
+  // holds the length and the channel, so a frame is refused before its body is allocated.
+  const header = Buffer.alloc(5);
   let used = 0;
   let body: Buffer | undefined;
   async function consume(chunk: Buffer) {
@@ -261,12 +290,13 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
       if (body) {
         const frame = body;
         body = undefined;
-        if (frame[0] > 6) { disconnect(new Error('Unknown environment channel')); return; }
-        await deliver({ channel: frame[0], id: frame.readUInt32BE(1), payload: frame.subarray(5) });
+        await deliver({ channel: header[4], id: frame.readUInt32BE(), payload: frame.subarray(4) });
       } else {
         const size = header.readUInt32BE();
         if (size < 5 || size > maxLength) { disconnect(new Error('Invalid frame length')); return; }
-        body = Buffer.allocUnsafe(size);
+        if (header[4] > 6) { disconnect(new Error('Unknown environment channel')); return; }
+        if (header[4] === 0 && size > maxControlLength + 5) { disconnect(new Error('Control frame too large')); return; }
+        body = Buffer.allocUnsafe(size - 1);
       }
     }
   }

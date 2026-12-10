@@ -164,6 +164,84 @@ describe('reply deadline', () => {
   });
 });
 
+describe('unsolicited environment messages', () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'], now: 0 }); });
+  afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+
+  it('reports known events as short single-line warnings at a limited rate', async () => {
+    const warning = vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+    const { env, requests, send, waitFor } = fixture();
+    async function roundTrip() {
+      const count = requests.length;
+      const result = env.file.read({ root: 'workspace', path: 'note' });
+      await waitFor(count + 1);
+      send(4, requests[count].id, 'available');
+      await result;
+    }
+    send(0, 0, JSON.stringify({ event: 'egressAcceptRetry', error: 'line one\r\n\u001b[31mline two\u0000' + 'A'.repeat(60_000) }));
+    await roundTrip();
+    expect(warning).toHaveBeenCalledTimes(1);
+    const [first] = warning.mock.calls[0] as [string];
+    expect(first).toBe(('Environment egressAcceptRetry: line one   [31mline two ' + 'A'.repeat(300)).slice(0, 256));
+    for (const event of ['egressRejected', 'egressResourceWait', 'egressConnectionError', 'egressListenerError']) {
+      for (let n = 0; n < 5; n++) send(0, 0x80000005, JSON.stringify({ event, error: 'again' }));
+    }
+    await roundTrip();
+    expect(warning).toHaveBeenCalledTimes(10);
+    vi.setSystemTime(60_000);
+    send(0, 0, '{"event":"egressListenerError"}');
+    await roundTrip();
+    expect(warning).toHaveBeenCalledTimes(11);
+    expect(warning.mock.calls[10][0]).toBe('Environment egressListenerError (11 earlier messages dropped)');
+  });
+
+  it.each([
+    ['an unknown event', '{"event":"egressOpened"}', 'Unknown environment event'],
+    ['an event that is no text', '{"event":7}', 'Unknown environment event'],
+    ['an event larger than 64 KiB', JSON.stringify({ event: 'egressAcceptRetry', error: 'A'.repeat(64 * 1024) }), 'Unsolicited control frame too large'],
+  ])('disconnects an environment that sends %s', async (_name, payload, message) => {
+    const warning = vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+    const { env, send, waitFor } = fixture();
+    const pending = env.file.read({ root: 'home', path: 'doc' });
+    await waitFor(1);
+    send(0, 0, payload);
+    await expect(pending).rejects.toThrow(message);
+    expect(warning).not.toHaveBeenCalled();
+  });
+
+  it('accepts a directory listing above 64 KiB and refuses a control frame above 16 MiB by its header', async () => {
+    const { env, requests, fromGuest, send, waitFor } = fixture();
+    const listing = env.file.list({ root: 'home', path: '' });
+    await waitFor(1);
+    const entries = Array.from({ length: 1000 }, (_, n) => ({ name: 'n'.repeat(200) + n, kind: 'file' }));
+    send(0, requests[0].id, JSON.stringify({ result: entries }));
+    expect(await listing).toEqual(entries);
+    const pending = env.file.read({ root: 'home', path: 'doc' });
+    await waitFor(2);
+    const header = Buffer.alloc(5);
+    header.writeUInt32BE(16 * 2 ** 20 + 6);
+    fromGuest.write(header);
+    await expect(pending).rejects.toThrow('Control frame too large');
+  });
+
+  it('keeps the 64 MiB limit for file bytes', async () => {
+    const { env, requests, fromGuest, send, waitFor } = fixture();
+    const pending = env.file.read({ root: 'home', path: 'doc' });
+    await waitFor(1);
+    const bytes = Buffer.alloc(17 * 2 ** 20, 1);
+    fromGuest.write(encodeFrame({ channel: 4, id: requests[0].id, payload: bytes }));
+    expect(Buffer.from(await pending).equals(bytes)).toBe(true);
+    const next = env.file.read({ root: 'home', path: 'doc' });
+    await waitFor(2);
+    const header = Buffer.alloc(5);
+    header.writeUInt32BE(64 * 2 ** 20 + 6);
+    header[4] = 4;
+    fromGuest.write(header);
+    await expect(next).rejects.toThrow('Invalid frame length');
+    send(0, 0, '{}');
+  });
+});
+
 it('streams acknowledged stdin and CDP using the assigned request IDs', async () => {
   const { env, requests, send, waitFor } = fixture();
   const job = env.exec(['cat'], { cwd: '/', env: {}, stdin: true });

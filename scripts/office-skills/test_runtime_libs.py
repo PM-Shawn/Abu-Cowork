@@ -145,9 +145,9 @@ class FontFilesReadByOfficeEnv(Tmp):
             "empty.otf": b"",                                                        # TTLibError
             "collection-cut-short.ttc": b"ttcf" + struct.pack(">LL", 0x00010000, 3) + b"\0" * 4,          # struct.error
             "collection-of-another-version.ttc": b"ttcf" + struct.pack(">LLL", 0x00050000, 1, 12) + data,  # AssertionError
-            "collection-with-an-impossible-count.ttc": b"ttcf" + struct.pack(">LL", 0x00010000, 0x7FFFFFFF) + data[:40],  # MemoryError
+            "collection-with-an-impossible-count.ttc": b"ttcf" + struct.pack(">LL", 0x00010000, 0x1000) + data[:40],  # struct.error
             # the file opens and its name table cannot be read
-            "name-table-past-the-end.ttf": with_name_entry(offset=len(data) + 1000),  # TTLibError
+            "name-table-past-the-end.ttf": with_name_entry(offset=len(data) + 1000),  # AssertionError
             "name-table-cut-short.ttf": with_name_entry(length=2),                   # struct.error
             "no-name-table.ttf": with_name_entry(tag=b"nbme"),                       # KeyError
         }

@@ -3869,6 +3869,8 @@ const zhCN: TranslationDict = {
     removeOthersConfirmTitle: '移除其他全部设备？',
     removeOthersConfirmMessage: '只保留这台电脑，其他设备会立刻断开，要重新配对才能连接。',
     devicesUnavailable: '连接服务器后才能查看设备。',
+    runFailedEventTooLarge: '这次事件带来的数据太多，没有运行。请让发送方只发送任务需要的内容。',
+    runFailedEventQueueFull: '等待上一次运行结束的事件太多，这次事件没有运行。',
   },
 
   cloudRun: {

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { ack, empty, id, jsonObject, mutation, name, timestamp, uint } from './common.ts';
 import { filePath } from './files.ts';
-import { permissionMode } from './tasks.ts';
+import { permissionMode, runFailureReason } from './tasks.ts';
 
 const location = z.enum(['cloud', 'device']);
 const timezone = z.string().regex(/^[A-Za-z][A-Za-z0-9._+-]*(?:\/[A-Za-z0-9._+-]+)*$/u);
@@ -13,12 +13,13 @@ const automationFields = {
 const runFields = {
   id, conversationId: id, startedAt: timestamp, completedAt: timestamp.optional(), error: z.string().optional(),
 };
-const scheduledRun = z.strictObject({
-  ...runFields,
-  scheduledTaskId: id,
-  status: z.enum(['running', 'completed', 'error']),
-  catchup: z.boolean().optional(),
-});
+// An occurrence the server could not run: no conversation was made, and the reason is the error.
+const refusedRun = { conversationId: z.literal(''), status: z.literal('error'), completedAt: timestamp, error: runFailureReason };
+const scheduledRunFields = { ...runFields, scheduledTaskId: id, catchup: z.boolean().optional() };
+const scheduledRun = z.union([
+  z.strictObject({ ...scheduledRunFields, status: z.enum(['running', 'completed', 'error']) }),
+  z.strictObject({ ...scheduledRunFields, ...refusedRun }),
+]);
 const schedule = z.strictObject({
   ...automationFields,
   prompt: z.string(),
@@ -76,9 +77,12 @@ const triggerRunFields = {
     extra: jsonObject.optional(),
   }).optional(),
 };
-const triggerRun = z.discriminatedUnion('status', [
-  z.strictObject({ ...triggerRunFields, status: z.enum(['running', 'completed', 'error']) }),
-  z.strictObject({ ...triggerRunFields, status: z.enum(['filtered', 'debounced']), conversationId: z.string() }),
+const triggerRun = z.union([
+  z.discriminatedUnion('status', [
+    z.strictObject({ ...triggerRunFields, status: z.enum(['running', 'completed', 'error']) }),
+    z.strictObject({ ...triggerRunFields, status: z.enum(['filtered', 'debounced']), conversationId: z.string() }),
+  ]),
+  z.strictObject({ ...triggerRunFields, ...refusedRun }),
 ]);
 const trigger = z.strictObject({
   ...automationFields,
@@ -130,6 +134,13 @@ const cloudTrigger = trigger.extend({ location: z.literal('cloud') }).refine(
       (source.path === '.' || filePath.safeParse(source.path).success))),
   { message: 'Cloud triggers require a supported source and cloud paths' },
 );
+
+export const schedulerEvents = {
+  /** A cloud automation could not start a run; its history holds the refused occurrence. */
+  'automation.failed': z.strictObject({
+    kind: z.enum(['schedule', 'trigger']), automationId: id, name: z.string(), reason: runFailureReason,
+  }),
+};
 
 export const schedulerMethods = {
   'schedules.list': { params: empty, result: z.strictObject({ items: z.array(schedule) }) },

@@ -92,6 +92,8 @@ export const taskMethods = {
 // with the revision that method expects and what the card shows.
 const pendingItem = z.strictObject({ id, revision: uint, detail: jsonObject });
 export const notifyKind = z.enum(['done', 'action', 'failed', 'scheduleDone', 'retrying', 'goalStopped']);
+/** Why a run did not start; the desktop words each reason in its interface language. */
+export const runFailureReason = z.enum(['eventTooLarge', 'eventQueueFull']);
 
 export const taskEvents = {
   'run.state': z.strictObject({

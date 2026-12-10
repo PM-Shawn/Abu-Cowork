@@ -1,0 +1,22 @@
+import { runFailureReason } from '@abu/protocol';
+import type { z } from 'zod';
+import { getI18n } from '@/i18n';
+import type { TranslationDict } from '@/i18n/types';
+
+export type RunFailureReason = z.output<typeof runFailureReason>;
+
+const texts: Record<RunFailureReason, (t: TranslationDict['cloud']) => string> = {
+  eventTooLarge: t => t.runFailedEventTooLarge,
+  eventQueueFull: t => t.runFailedEventQueueFull,
+};
+
+/** What the desktop shows for a cloud run that failed with `reason`, in its interface language. */
+export function runFailureText(reason: RunFailureReason): string {
+  return texts[reason](getI18n().cloud);
+}
+
+/** The error of an automation run as shown in its history: a reason the server named, or its own words. */
+export function automationErrorText(error: string): string {
+  const reason = runFailureReason.safeParse(error);
+  return reason.success ? runFailureText(reason.data) : error.slice(0, 30);
+}

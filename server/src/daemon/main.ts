@@ -107,6 +107,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const webhooks = {
     tokenHash: (id: string) => automation?.triggers.tokenHash(id),
     dispatch: async (id: string, payload: unknown) => { automation!.dispatch(id, payload); },
+    now: store.now,
   };
   const browser = createWebhookHandler({ ...webhooks, context: () => tls.context() });
   function registerAutomations(link: LinkServices, service: AutomationService) {
@@ -130,7 +131,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir, settings: options.runs.settings,
       deviceTools: options.runs.deviceTools, egress: (envId) => new EgressProxy(envId),
     });
-    automation = new AutomationService(store, runs);
+    automation = new AutomationService(store, runs, () => link.events);
     registerAutomations(link, automation);
     automation.start();
     if (localWebhook) {

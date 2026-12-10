@@ -98,6 +98,23 @@ describe('RPC validation', () => {
   it('requires a conversation for a completed trigger run', () => {
     expect(methods['triggers.list'].result.safeParse(completedWithoutConversation.result).success).toBe(false);
   });
+
+  it('accepts a run without a conversation only as a refused occurrence with its reason', () => {
+    const refused = { id: 'r', startedAt: 1, completedAt: 1, conversationId: '', status: 'error', error: 'eventTooLarge' };
+    const trigger = { ...refused, triggerId: 't' };
+    const schedule = { ...refused, scheduledTaskId: 's' };
+    const triggerRuns = (runs: unknown[]) => methods['triggers.list'].result.safeParse({
+      items: [{ ...completedWithoutConversation.result.items[0], runs }],
+    }).success;
+    const scheduleRuns = (runs: unknown[]) => methods['schedules.list'].result.safeParse({ items: [{
+      id: 's', name: 'Report', status: 'active', location: 'cloud', timezone: 'UTC', createdAt: 1, updatedAt: 1, totalRuns: 1,
+      prompt: 'Report', schedule: { frequency: 'manual' }, runs,
+    }] }).success;
+    expect([triggerRuns([trigger]), scheduleRuns([schedule])]).toEqual([true, true]);
+    for (const changed of [{ error: 'Model unavailable' }, { error: undefined }, { completedAt: undefined }]) {
+      expect([triggerRuns([{ ...trigger, ...changed }]), scheduleRuns([{ ...schedule, ...changed }])]).toEqual([false, false]);
+    }
+  });
   it.each([
     '{',
     '[]',

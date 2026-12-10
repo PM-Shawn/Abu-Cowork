@@ -8,6 +8,9 @@ import type { BrowserConnectionHandler } from '../link/https';
 const MAX_BODY_BYTES = 1024 * 1024;
 const CONNECTION_TIMEOUT_MS = 30_000;
 const STREAM_CHUNK_BYTES = 64 * 1024;
+/** Calls one trigger accepts per minute; each starts or waits for a run, so a faster sender only fills its history. */
+export const MAX_CALLS_PER_MINUTE = 60;
+const MINUTE_MS = 60_000;
 const webhookPath = /^\/hooks\/([^/?#]+)\/([A-Za-z0-9_-]{43})$/u;
 const missingTokenHash = Buffer.alloc(32);
 const utf8 = new TextDecoder('utf-8', { fatal: true });
@@ -15,6 +18,23 @@ const utf8 = new TextDecoder('utf-8', { fatal: true });
 interface WebhookOptions {
   tokenHash(id: string): string | undefined;
   dispatch(id: string, payload: unknown, bodySha256: string, remoteAddr: string): Promise<void>;
+  now(): number;
+}
+
+/** Counts the calls of each trigger in its current minute; only callers that hold a trigger's token are counted. */
+function callCounter(now: () => number) {
+  const minutes = new Map<string, { start: number; calls: number }>();
+  return (id: string): boolean => {
+    const time = now();
+    const current = minutes.get(id);
+    if (!current || time - current.start >= MINUTE_MS) {
+      minutes.set(id, { start: time, calls: 1 });
+      return true;
+    }
+    if (current.calls >= MAX_CALLS_PER_MINUTE) return false;
+    current.calls += 1;
+    return true;
+  };
 }
 
 export function hashWebhookToken(token: string): string {
@@ -31,7 +51,9 @@ function reply(response: ServerResponse, status: number): void {
   response.end();
 }
 
-async function serveWebhook(request: IncomingMessage, response: ServerResponse, options: WebhookOptions, remoteAddr: string): Promise<void> {
+async function serveWebhook(
+  request: IncomingMessage, response: ServerResponse, options: WebhookOptions, admit: (id: string) => boolean, remoteAddr: string,
+): Promise<void> {
   const match = webhookPath.exec(request.url ?? '');
   if (request.method !== 'POST' || !match) return reply(response, 404);
   let id: string;
@@ -42,6 +64,8 @@ async function serveWebhook(request: IncomingMessage, response: ServerResponse, 
   }
   const tokenHash = Buffer.from(hashWebhookToken(match[2]), 'hex');
   if (!matchesToken(options.tokenHash(id), tokenHash)) return reply(response, 404);
+  // After the token check, so an unknown trigger and a wrong token still answer alike.
+  if (!admit(id)) return reply(response, 429);
 
   if (Number(request.headers['content-length']) > MAX_BODY_BYTES) return reply(response, 413);
   const chunks: Buffer[] = [];
@@ -65,9 +89,10 @@ async function serveWebhook(request: IncomingMessage, response: ServerResponse, 
 
 export function createWebhookServer(options: WebhookOptions) {
   const forwardedAddresses = new WeakMap<Socket, string>();
+  const admit = callCounter(options.now);
   const server = createServer({ requestTimeout: CONNECTION_TIMEOUT_MS, headersTimeout: CONNECTION_TIMEOUT_MS }, (request, response) => {
     const remoteAddr = forwardedAddresses.get(request.socket) ?? request.socket.remoteAddress ?? '';
-    void serveWebhook(request, response, options, remoteAddr).catch(() => {
+    void serveWebhook(request, response, options, admit, remoteAddr).catch(() => {
       if (!response.destroyed) reply(response, 500);
     });
   });

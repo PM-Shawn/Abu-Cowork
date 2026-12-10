@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { runFailureReason } from '@abu/protocol';
 import { z } from 'zod';
 import { computeTaskNextRunAt, applyCatchup } from '@/core/scheduler/nextRun';
 import { installScheduleStore } from '@/core/scheduler/scheduleStorePort';
@@ -8,14 +9,55 @@ import { installChannelReader } from '@/core/trigger/channelReaderPort';
 import { matchesEventFilter, withinQuietHours } from '@/core/trigger/eventFilter';
 import { buildTriggerRunPermissionCeiling, type RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
 import type { ScheduledTask } from '@/types/schedule';
-import type { TriggerRun } from '@/types/trigger';
+import type { Trigger, TriggerRun } from '@/types/trigger';
 import type { RunService } from '../daemon/runs';
+import type { EventLog } from '../link/events';
 import type { Store } from '../store/store';
 import { SqliteSchedules, SqliteTriggers } from './stores';
 import { TriggerSources } from './triggers';
 
 const modelSelection = z.object({ providerId: z.string().min(1), modelId: z.string().min(1) });
 const permissionMode = z.enum(['standard', 'smart', 'autonomous']);
+
+type RunFailureReason = z.output<typeof runFailureReason>;
+
+/**
+ * The most characters of event data a run's prompt takes for `$EVENT_DATA`, as written there
+ * (indented JSON). 64 KiB is about 16k tokens: it leaves the model room for the instructions
+ * and the work, and covers the callbacks of common services; a larger event is refused.
+ */
+export const MAX_EVENT_DATA_CHARS = 64 * 1024;
+/**
+ * The deepest nesting of event data. Serializing recurses once per level and the indented
+ * text grows with the depth on every line, so the depth is checked before the data is written.
+ */
+const MAX_EVENT_DEPTH = 64;
+/** The desktop's limits (`triggerEngine.ts`): runs at once over all triggers, and retries of a waiting event. */
+const MAX_RUNNING_TRIGGERS = 5;
+const MAX_EVENT_RETRIES = 3;
+const RETRY_STEP_MS = 5_000;
+/** Events of one trigger that wait for its run or for a free place at once; later ones are refused. */
+export const MAX_WAITING_EVENTS = 10;
+
+function deeperThan(data: unknown, limit: number): boolean {
+  const pending: Array<[unknown, number]> = [[data, 1]];
+  for (let next = pending.pop(); next; next = pending.pop()) {
+    const [value, depth] = next;
+    if (typeof value !== 'object' || value === null) continue;
+    if (depth > limit) return true;
+    for (const child of Object.values(value)) pending.push([child, depth + 1]);
+  }
+  return false;
+}
+
+/** The event data as the prompt and the history take it, or nothing when it is too large. */
+function eventText(data: unknown): { compact: string; indented: string } | undefined {
+  if (deeperThan(data, MAX_EVENT_DEPTH)) return undefined;
+  const compact = JSON.stringify(data);
+  if (compact.length > MAX_EVENT_DATA_CHARS) return undefined;
+  const indented = JSON.stringify(data, null, 2);
+  return indented.length > MAX_EVENT_DATA_CHARS ? undefined : { compact, indented };
+}
 
 // Binary search skips long offline periods without iterating over every missed hour.
 function latestDue(task: ScheduledTask, first: number, now: number) {
@@ -35,13 +77,17 @@ export class AutomationService {
   readonly triggers: SqliteTriggers;
   readonly sources: TriggerSources;
   private timer?: NodeJS.Timeout;
+  /** The retry timers of each trigger's waiting events. */
+  private readonly waiting = new Map<string, Set<NodeJS.Timeout>>();
 
   private readonly store: Store;
   private readonly runs: RunService;
+  private readonly events: () => EventLog;
 
-  constructor(store: Store, runs: RunService) {
+  constructor(store: Store, runs: RunService, events: () => EventLog) {
     this.store = store;
     this.runs = runs;
+    this.events = events;
     this.schedules = new SqliteSchedules(store);
     this.triggers = new SqliteTriggers(store);
     this.sources = new TriggerSources(store, this.triggers, (id, data) => this.dispatch(id, data));
@@ -62,6 +108,8 @@ export class AutomationService {
     clearInterval(this.timer);
     this.timer = undefined;
     this.sources.stop();
+    for (const timers of this.waiting.values()) for (const timer of timers) clearTimeout(timer);
+    this.waiting.clear();
   }
 
   private tick(startup: boolean) {
@@ -82,6 +130,11 @@ export class AutomationService {
   }
 
   dispatch(id: string, data: unknown) {
+    this.handle(id, data, 0);
+  }
+
+  /** The desktop's order (`triggerEngine.handleEvent`): quiet hours, filter, debounce, then the run limits. */
+  private handle(id: string, data: unknown, attempt: number) {
     const trigger = this.triggers.get(id);
     if (!trigger || trigger.location !== 'cloud' || trigger.status !== 'active') return;
     const now = this.store.now();
@@ -89,9 +142,10 @@ export class AutomationService {
       const time = new Intl.DateTimeFormat('en-GB', { timeZone: trigger.timezone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(now);
       if (withinQuietHours(trigger.quietHours, Number(time.replace(':', '')))) return;
     }
-    const serialized = JSON.stringify(data);
-    const digest = createHash('sha256').update(serialized).digest('hex');
-    const base = { triggerId: id, startedAt: now, eventSummary: serialized.slice(0, 200) };
+    const text = eventText(data);
+    if (!text) return this.refuseTrigger(trigger, 'eventTooLarge');
+    const digest = createHash('sha256').update(text.compact).digest('hex');
+    const base = { triggerId: id, startedAt: now, eventSummary: text.compact.slice(0, 200) };
     let skip: TriggerRun['status'] | undefined;
     if (!matchesEventFilter(trigger, data)) skip = 'filtered';
     else if (trigger.debounce.enabled && this.store.db.prepare(`SELECT 1 FROM trigger_runs WHERE trigger_id=? AND event_digest=?
@@ -100,14 +154,41 @@ export class AutomationService {
       this.triggers.appendRun({ ...base, id: randomUUID(), conversationId: '', completedAt: now, status: skip }, digest);
       return;
     }
+    // A trigger runs one event at a time and at most five triggers run at once; an event that
+    // finds no place is handled again after 5, 10 and 15 seconds and then dropped, as on the desktop.
+    const running = this.store.db.prepare("SELECT DISTINCT trigger_id AS id FROM trigger_runs WHERE outcome='running'").all().map(row => String(row.id));
+    if (running.includes(id) || running.length >= MAX_RUNNING_TRIGGERS) {
+      if (attempt >= MAX_EVENT_RETRIES) return;
+      const timers = this.waiting.get(id) ?? new Set<NodeJS.Timeout>();
+      if (attempt === 0 && timers.size >= MAX_WAITING_EVENTS) return this.refuseTrigger(trigger, 'eventQueueFull', text.compact);
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        if (timers.size === 0) this.waiting.delete(id);
+        this.handle(id, data, attempt + 1);
+      }, RETRY_STEP_MS * (attempt + 1));
+      timer.unref();
+      timers.add(timer);
+      this.waiting.set(id, timers);
+      return;
+    }
     const conversationId = randomUUID();
     const action = trigger.action;
-    const message = action.prompt.replaceAll('$EVENT_DATA', () => JSON.stringify(data, null, 2));
+    const message = action.prompt.replaceAll('$EVENT_DATA', () => text.indented);
     this.enqueue({
       conversationId, name: trigger.name, source: 'trigger', prompt: action.skillName ? '/' + action.skillName + ' ' + message : message,
       cloudFolderId: action.cloudFolderId ?? (trigger.source.type === 'file' ? trigger.source.cloudFolderId : undefined),
       ceiling: buildTriggerRunPermissionCeiling(action),
     }, runId => this.triggers.appendRun({ ...base, id: runId, conversationId, status: 'running' }, digest));
+  }
+
+  /** An event that cannot run: recorded with its reason and no conversation, and the desktop is told. */
+  private refuseTrigger(trigger: Trigger, reason: RunFailureReason, summary?: string) {
+    const now = this.store.now();
+    this.triggers.appendRun({
+      id: randomUUID(), triggerId: trigger.id, conversationId: '', startedAt: now, completedAt: now, status: 'error', error: reason,
+      ...(summary === undefined ? {} : { eventSummary: summary.slice(0, 200) }),
+    });
+    this.events().publishEvent('automation.failed', null, { kind: 'trigger', automationId: trigger.id, name: trigger.name, reason });
   }
 
   private enqueue(input: {

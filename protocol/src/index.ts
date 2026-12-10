@@ -5,3 +5,4 @@ export * from './errors.ts';
 export * from './pairing.ts';
 export { ScreencastFrameHeaderSchema } from './methods/admin.ts';
 export { futureHttp } from './methods/future.ts';
+export { runFailureReason } from './methods/tasks.ts';

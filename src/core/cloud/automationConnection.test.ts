@@ -62,6 +62,18 @@ describe('startAutomationConnection', () => {
     expect(call.mock.calls.map(([method]) => method)).toEqual(['schedules.list', 'triggers.list', 'schedules.list', 'triggers.list']);
   });
 
+  it('tells the person in the interface language why a cloud automation did not run, and reads the history again', async () => {
+    publish({ status: 'connected', server: office, revision: 1 });
+    await vi.waitFor(() => expect(call).toHaveBeenCalledTimes(2));
+    received({ seq: 5, type: 'automation.failed', payload: { kind: 'trigger', automationId: 'web', name: 'Alert', reason: 'eventTooLarge' } });
+    received({ seq: 6, type: 'automation.failed', payload: { kind: 'schedule', automationId: 'report', name: 'Report', reason: 'eventQueueFull' } });
+    await vi.waitFor(() => expect(call).toHaveBeenCalledTimes(6));
+    expect(useToastStore.getState().toasts.map(({ type, title, message }) => ({ type, title, message }))).toEqual([
+      { type: 'error', title: 'Trigger "Alert" failed', message: 'The event carried too much data and did not run. Have the sender send only what the task needs.' },
+      { type: 'error', title: 'Task "Report" failed', message: 'Too many events were waiting for the previous run to finish, so this one did not run.' },
+    ]);
+  });
+
   it('forgets the previous server\'s automations when another server is paired', async () => {
     publish({ status: 'connected', server: office, revision: 1 });
     await vi.waitFor(() => expect(useScheduleStore.getState().cloudTasks).toEqual({ report }));

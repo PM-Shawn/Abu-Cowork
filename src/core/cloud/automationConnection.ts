@@ -1,3 +1,4 @@
+import { events } from '@abu/protocol';
 import { getI18n } from '@/i18n';
 import { useScheduleStore } from '@/stores/scheduleStore';
 import { useToastStore } from '@/stores/toastStore';
@@ -5,6 +6,7 @@ import { useTriggerStore } from '@/stores/triggerStore';
 import { isCloudAvailable } from './bridge';
 import { CloudDisconnectedError } from './client';
 import { cloudConnection } from './connection';
+import { runFailureText } from './runFailure';
 import { reconcileScheduleLocations } from './scheduleLocation';
 
 export function reportAutomationError(error: unknown): void {
@@ -36,9 +38,18 @@ export function startAutomationConnection(): void {
     revision = snapshot.revision;
     refresh();
   });
-  // Every notification ends or pauses a run, which changes a cloud automation's history.
-  cloudConnection.onEvent(({ type }) => {
-    if (type === 'notification') refresh();
+  // Every notification ends or pauses a run, which changes a cloud automation's history;
+  // a refused occurrence is added to the history and told in the desktop's language.
+  cloudConnection.onEvent(({ type, payload }) => {
+    if (type === 'automation.failed') {
+      const { kind, name, reason } = events['automation.failed'].parse(payload);
+      const t = getI18n();
+      useToastStore.getState().addToast({
+        type: 'error', title: (kind === 'trigger' ? t.trigger.triggerError : t.schedule.taskError).replace('{name}', name),
+        message: runFailureText(reason),
+      });
+    }
+    if (type === 'notification' || type === 'automation.failed') refresh();
   });
   void cloudConnection.start();
 }

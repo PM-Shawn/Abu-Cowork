@@ -6,12 +6,13 @@ import { duplexPair } from 'node:stream';
 import { connect, createSecureContext } from 'node:tls';
 import { generate } from 'selfsigned';
 import { beforeAll, expect, it } from 'vitest';
-import { createWebhookHandler, createWebhookServer, hashWebhookToken } from './webhooks';
+import { createWebhookHandler, createWebhookServer, hashWebhookToken, MAX_CALLS_PER_MINUTE } from './webhooks';
 import type { BrowserConnectionHandler } from '../link/https';
 
 const host = 'scheduler.example.test';
 const token = 'S'.repeat(43);
 const remoteAddr = '192.0.2.1:8080';
+const start = 1_800_000_000_000;
 let pem: Awaited<ReturnType<typeof generate>>;
 
 beforeAll(async () => {
@@ -50,6 +51,7 @@ function setup() {
     context: () => createSecureContext({ key: pem.private, cert: pem.cert }),
     tokenHash: (id) => id === 'trigger' ? hashWebhookToken(token) : undefined,
     dispatch: async (...event) => { received.push(event); },
+    now: () => start,
   });
   return { handler, received };
 }
@@ -93,6 +95,7 @@ it('accepts callbacks on the loopback HTTP listener for a reverse proxy and clos
   const server = createWebhookServer({
     tokenHash: (id) => id === 'trigger/café' ? hashWebhookToken(token) : undefined,
     dispatch: async (...event) => { received.push(event); },
+    now: () => start,
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -115,6 +118,7 @@ it('rejects a callback if its token changes during upload', async () => {
   const server = createWebhookServer({
     tokenHash() { opened.resolve(); return hash; },
     dispatch: async (...event) => { received.push(event); },
+    now: () => start,
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -131,6 +135,34 @@ it('rejects a callback if its token changes during upload', async () => {
     upload.end('true}');
     expect(await response.promise).toBe(404);
     expect(received).toEqual([]);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  }
+});
+
+it('answers 429 once a trigger used its calls of the minute, and only to a caller that holds its token', async () => {
+  let now = start;
+  const received: unknown[] = [];
+  const server = createWebhookServer({
+    tokenHash: (id) => id === 'trigger' || id === 'other' ? hashWebhookToken(token) : undefined,
+    dispatch: async (...event) => { received.push(event); },
+    now: () => now,
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const call = async (path: string) => (await fetch(origin + path, { method: 'POST', body: '{}' })).status;
+  try {
+    for (let index = 0; index < MAX_CALLS_PER_MINUTE; index += 1) expect(await call(`/hooks/trigger/${token}`)).toBe(202);
+    expect(await call(`/hooks/trigger/${token}`)).toBe(429);
+    expect(await call(`/hooks/trigger/${'X'.repeat(43)}`)).toBe(404);
+    expect(await call(`/hooks/unknown/${token}`)).toBe(404);
+    expect(await call(`/hooks/other/${token}`)).toBe(202);
+    now += 59_999;
+    expect(await call(`/hooks/trigger/${token}`)).toBe(429);
+    now += 1;
+    expect(await call(`/hooks/trigger/${token}`)).toBe(202);
+    expect(received).toHaveLength(MAX_CALLS_PER_MINUTE + 2);
   } finally {
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
   }

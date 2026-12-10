@@ -4705,6 +4705,8 @@ export interface TranslationDict {
     removeOthersConfirmTitle: string;
     removeOthersConfirmMessage: string;
     devicesUnavailable: string;
+    runFailedEventTooLarge: string;
+    runFailedEventQueueFull: string;
   };
 
   // Written by the server: tool results it records for a run and the texts

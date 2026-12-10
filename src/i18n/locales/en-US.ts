@@ -3867,6 +3867,8 @@ const enUS: TranslationDict = {
     removeOthersConfirmTitle: 'Remove all other devices?',
     removeOthersConfirmMessage: 'Only this computer stays. The others are disconnected at once and have to pair again to connect.',
     devicesUnavailable: 'Connect to the server to see its devices.',
+    runFailedEventTooLarge: 'The event carried too much data and did not run. Have the sender send only what the task needs.',
+    runFailedEventQueueFull: 'Too many events were waiting for the previous run to finish, so this one did not run.',
   },
 
   cloudRun: {

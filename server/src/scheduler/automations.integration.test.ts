@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { heldAnswer, startRunFixture, until, toolResults, type RunFixture } from '../daemon/testing/runFixture';
-import { AutomationService } from './timer';
+import { AutomationService, MAX_EVENT_DATA_CHARS, MAX_WAITING_EVENTS } from './timer';
 import type { ScheduledTask } from '@/types/schedule';
 import type { Trigger } from '@/types/trigger';
 
@@ -27,7 +27,10 @@ afterEach(async () => {
 });
 
 function connect() {
-  service = new AutomationService(fixture.store, fixture.service);
+  service = new AutomationService(fixture.store, fixture.service, () => fixture.events);
+}
+function failures() {
+  return fixture.published.filter(event => event.type === 'automation.failed').map(event => event.payload);
 }
 const task: ScheduledTask = {
   id: 'daily', name: 'Report', status: 'active', location: 'cloud', timezone: 'Asia/Shanghai',
@@ -84,6 +87,56 @@ it('records filtered and debounced callbacks without creating conversations', as
   expect([records[0].conversationId, records[2].conversationId]).toEqual(['', '']);
   expect(fixture.store.db.prepare('SELECT count(*) AS count FROM conversations').get()?.count).toBe(1);
 });
+
+it('refuses an event too large or too deeply nested for the prompt without a conversation, and tells the desktop', async () => {
+  fixture = await startRunFixture({ workerPath, scratch, answer: () => 'Ready' });
+  connect();
+  service.triggers.upsert({ ...trigger, debounce: { enabled: false, windowSeconds: 0 } });
+  let nested: unknown = 'leaf';
+  for (let depth = 0; depth < 20_000; depth += 1) nested = [nested];
+  // Short in compact form; the indentation of the prompt text makes it larger than the limit.
+  let indented: unknown = Array.from({ length: 1_000 }, () => 1);
+  for (let depth = 0; depth < 50; depth += 1) indented = [indented];
+  service.dispatch(trigger.id, nested);
+  service.dispatch(trigger.id, { message: 'a'.repeat(MAX_EVENT_DATA_CHARS) });
+  service.dispatch(trigger.id, indented);
+  const refused = { status: 'error', error: 'eventTooLarge', conversationId: '' };
+  expect(service.triggers.require(trigger.id).runs).toEqual([
+    expect.objectContaining(refused), expect.objectContaining(refused), expect.objectContaining(refused),
+  ]);
+  expect(fixture.store.db.prepare('SELECT count(*) AS count FROM conversations').get()?.count).toBe(0);
+  expect(failures()).toEqual(Array(3).fill({ kind: 'trigger', automationId: trigger.id, name: trigger.name, reason: 'eventTooLarge' }));
+
+  service.dispatch(trigger.id, { message: 'Alarm' });
+  expect(service.triggers.require(trigger.id).runs[0].status).toBe('running');
+});
+
+it('runs one event of a trigger and five triggers at once, retrying a waiting event after 5, 10 and 15 seconds as the desktop does', async () => {
+  const held = heldAnswer();
+  fixture = await startRunFixture({ workerPath, scratch, answer: () => held.promise });
+  connect();
+  const ids = ['t1', 't2', 't3', 't4', 't5', 't6'];
+  for (const id of ids) service.triggers.upsert({ ...trigger, id, debounce: { enabled: false, windowSeconds: 0 } });
+  for (const id of ids) service.dispatch(id, { message: id });
+  for (let index = 0; index < MAX_WAITING_EVENTS; index += 1) service.dispatch('t1', { message: `again ${index}` });
+  service.dispatch('t1', { message: 'one too many' });
+  const outcomes = () => ids.map(id => service.triggers.require(id).runs.map(run => run.error ?? run.status));
+  expect(outcomes()).toEqual([['eventQueueFull', 'running'], ['running'], ['running'], ['running'], ['running'], []]);
+  expect(failures()).toEqual([{ kind: 'trigger', automationId: 't1', name: trigger.name, reason: 'eventQueueFull' }]);
+
+  fixture.service.stopConversation(service.triggers.require('t2').runs[0].conversationId);
+  await vi.advanceTimersByTimeAsync(4_999);
+  expect(outcomes()[5]).toEqual([]);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(outcomes()[5]).toEqual(['running']);
+
+  // The events of t1 wait through three retries while its run goes on, then are dropped.
+  await vi.advanceTimersByTimeAsync(10_000 + 15_000);
+  expect(outcomes()[0]).toEqual(['eventQueueFull', 'running']);
+  for (let index = 0; index < MAX_WAITING_EVENTS; index += 1) service.dispatch('t1', { message: `later ${index}` });
+  expect(outcomes()[0]).toEqual(['eventQueueFull', 'running']);
+  held.release('Ready');
+}, 60_000);
 
 it('runs on Shanghai time and coalesces three missed days into one labelled catch-up conversation', async () => {
   fixture = await startRunFixture({ workerPath, scratch, answer: () => 'Ready' });

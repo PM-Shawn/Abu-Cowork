@@ -225,6 +225,7 @@ export default defineConfig([
   globalIgnores([
     '.agent/',
     'dist',
+    'server/dist', // esbuild output of scripts/build-server.mjs and scripts/build-worker.mjs
     'dist-electron-spike', // vite build output for the Electron shell (bundled, never hand-edited)
     'release-electron', // electron-builder packaged output
     'release-electron-e2e', // pre-fuse packaged clone used only by local Playwright smoke tests

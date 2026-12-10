@@ -1,0 +1,42 @@
+use envd::{agent::Agent, frames::Frame};
+use std::{io, net::TcpListener, path::Path, sync::{Arc, Mutex}};
+
+#[cfg(target_os = "linux")]
+fn supervise() -> io::Result<()> {
+    use std::process::Command;
+    // PID 1 owns adopted descendants. The agent handles its own direct children.
+    let agent = Command::new("/usr/local/bin/envd").spawn()?.id() as i32;
+    loop {
+        let mut status = 0;
+        let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
+        if pid < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted { continue; }
+            return Err(err);
+        }
+        if pid == agent {
+            if libc::WIFEXITED(status) { std::process::exit(libc::WEXITSTATUS(status)); }
+            std::process::exit(128 + libc::WTERMSIG(status));
+        }
+    }
+}
+
+fn main() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } < 0 { return Err(io::Error::last_os_error()); }
+        if std::process::id() == 1 { return supervise(); }
+    }
+    let out = Arc::new(Mutex::new(io::stdout()));
+    let mut agent = Agent::new(Path::new("/workspace"), Path::new("/home/abu"), out.clone())?;
+    agent.listen_egress(TcpListener::bind(("127.0.0.1", 3128))?);
+    let mut input = io::stdin().lock();
+    while let Some(frame) = Frame::read(&mut input)? {
+        let id = frame.id;
+        if let Err(error) = agent.receive(frame) {
+            let bytes = serde_json::to_vec(&serde_json::json!({"error":error.to_string()}))?;
+            Frame::send(&mut *out.lock().unwrap(), 0, id, &bytes)?;
+        }
+    }
+    Ok(())
+}

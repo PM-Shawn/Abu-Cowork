@@ -40,7 +40,8 @@ export function dockerCreateArgs(
   if (!['upload', 'empty', 'cloudFolder'].includes(workspace.kind)) throw new Error('Invalid workspace kind');
   const folder = workspace.kind === 'cloudFolder' ? 'cloud-folders' : 'workspaces';
   return [
-    'create', '--interactive', '--name', environmentId(id), `--runtime=${runtime}`, '--network=none',
+    // The images come with the server; a missing one fails at once instead of reaching a registry.
+    'create', '--interactive', '--pull=never', '--name', environmentId(id), `--runtime=${runtime}`, '--network=none',
     `--cpus=${cpus}`, `--pids-limit=${pids}`, `--memory=${memoryBytes}`, `--memory-swap=${memoryBytes}`,
     '--cap-drop=ALL', '--security-opt=no-new-privileges', ...(supportsQuota ? ['--storage-opt=size=' + (upperBytes === 20 * 2 ** 30 ? '20g' : upperBytes)] : []),
     '--mount', `${mountSource(data, `${folder}/${environmentId(workspace.id)}`)},dst=/workspace`,

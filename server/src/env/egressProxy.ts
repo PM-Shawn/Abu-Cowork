@@ -4,6 +4,7 @@ import { createServer, request, type IncomingHttpHeaders } from 'node:http';
 import { BlockList, connect, isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import type { Duplex } from 'node:stream';
+import { fetchThroughEgress, type EnvFetchRequest } from './egressFetch';
 
 const reserved = [
   '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16',
@@ -136,7 +137,7 @@ export class EgressProxy {
     const answers = literal ? [host] : await this.network.resolve(host);
     const [address] = permittedAddresses(answers, this.network.subnets);
     if (!address) return undefined;
-    const socket = await this.network.connect(address, Number(url.port || 80));
+    const socket = await this.network.connect(address, Number(url.port || (url.protocol === 'https:' ? 443 : 80)));
     if (literal) return socket;
     const counts = visits.get(this.envId) ?? new Map<string, number>();
     counts.set(host, (counts.get(host) ?? 0) + 1);
@@ -146,4 +147,9 @@ export class EgressProxy {
 
   accept(stream: Duplex) { this.server.emit('connection', stream); }
   domains(): Record<string, number> { return Object.fromEntries(visits.get(this.envId) ?? []); }
+
+  /** `env.fetch`: one HTTP request of the worker, through the same numeric-address dial. */
+  fetch(input: EnvFetchRequest) {
+    return fetchThroughEgress(input, url => this.dial(url));
+  }
 }

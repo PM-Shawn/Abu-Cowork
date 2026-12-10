@@ -188,7 +188,12 @@ export class SkillLoader {
    *     8. <resource>/builtin-skills/            (bundled)
    */
   async discoverSkills(workspacePath?: string | null, projectKey?: string): Promise<SkillMetadata[]> {
-    const key = resolveProjectKey(workspacePath, projectKey);
+    return this.discoverWorkspaceSkills(workspacePath, resolveProjectKey(workspacePath, projectKey));
+  }
+
+  /** A mounted workspace may have a stable project identity independent of its path. */
+  async discoverWorkspaceSkills(workspacePath: string | null | undefined, projectKey: string | undefined): Promise<SkillMetadata[]> {
+    const key = resolveProjectKey(null, projectKey);
     this.skills.clear();
     this.nameClaims = [];
     this.shadowed = [];

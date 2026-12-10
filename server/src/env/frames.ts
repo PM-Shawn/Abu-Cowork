@@ -252,7 +252,11 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
       list: path => file<DirEntry[]>('list', path),
       remove: path => file<void>('remove', path),
       digest: path => file<string>('digest', path),
-      rename: (path, to) => file<void>('rename', { ...path, to }),
+      mkdir: path => file<void>('mkdir', path),
+      rename: (path, to) => {
+        if (to.root !== path.root) return Promise.reject(new Error('A file moves within its own root'));
+        return file<void>('rename', { ...path, to: to.path });
+      },
     },
     exec(cmd, opts): ExecSession {
       const id = allocate();

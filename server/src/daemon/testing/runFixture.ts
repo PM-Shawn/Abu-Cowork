@@ -1,6 +1,9 @@
+import { once } from 'node:events';
 import * as fs from 'node:fs/promises';
+import { connect } from 'node:net';
 import path from 'node:path';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { EgressProxy } from '../../env/egressProxy';
 import { createEventLog, type EventLog, type EventRecord } from '../../link/events';
 import { openStore, type Store } from '../../store/store';
 import { startFakeModel, type FakeModel, type ModelAnswer, type ModelCall } from '../../worker/testing/fakeModelServer';
@@ -13,13 +16,16 @@ import { LocalEnvDriver } from './localEnvDriver';
 // starts again after `systemctl restart abu` or `kill -9`.
 
 export const GIB = 2 ** 30;
+/** The web address a task requests; its requests reach the fake model's page server. */
+export const PAGE_URL = 'http://pages.example/page';
+const PAGE_HOST_ADDRESS = '93.184.215.14';
 
 export interface RunFixtureOptions {
   workerPath: string;
   scratch: string;
   answer(call: ModelCall, index: number): ModelAnswer | Promise<ModelAnswer>;
-  /** The body of a web request to the loopback page address. */
-  page?(url: string): string | Promise<string>;
+  /** The body of a web request to `PAGE_URL`; `null` drops the connection without an answer. */
+  page?(url: string): string | null | Promise<string | null>;
   cpus?: number;
   totalMemoryBytes?: number;
   /** What each paused environment reports as its memory use. */
@@ -51,6 +57,9 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
     (call, index) => { queueMicrotask(poke); return options.answer(call, index); },
     (url) => { queueMicrotask(poke); return options.page ? options.page(url) : 'PAGE_BODY_MARKER'; },
   );
+  // Web requests leave through the real egress code; the name resolves to a public
+  // address and the connection reaches the loopback page server.
+  const pagePort = Number(new URL(model.pageUrl).port);
   const root = await fs.realpath(await fs.mkdtemp(path.join(options.scratch, 'run-')));
   const dataDir = path.join(root, 'data');
   const resourceDir = path.join(root, 'resources');
@@ -81,6 +90,15 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
     workerPath: options.workerPath, resourceDir,
     settings: () => ({ revision: 1, settings }),
     deviceTools: () => [],
+    egress: (envId) => new EgressProxy(envId, {
+      subnets: [],
+      resolve: async () => [PAGE_HOST_ADDRESS],
+      connect: async () => {
+        const socket = connect({ host: '127.0.0.1', port: pagePort });
+        await once(socket, 'connect');
+        return socket;
+      },
+    }),
   });
 
   let unsubscribe: () => void = () => {};

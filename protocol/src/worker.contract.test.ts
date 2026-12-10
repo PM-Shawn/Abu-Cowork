@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  daemonMethods, parseWorkerNotification, parseWorkerParams, parseWorkerResult, workerMethods, workerNotifications,
+  parseWorkerNotification, parseWorkerParams, parseWorkerResult, workerInboundMessage,
 } from './worker.ts';
 import { ProtocolError } from './errors.ts';
 
@@ -22,7 +22,8 @@ describe('worker protocol fixtures', () => {
       expect(message.method).toBe(name);
       expect(parseWorkerParams(name, message.params)).toEqual(message.params);
     } else if (direction === 'response') {
-      expect(parseWorkerResult(name, message.result)).toEqual(message.result);
+      const request = JSON.parse(fixtures[file.replace(/\.response\.json$/u, '.request.json')]) as { params: unknown };
+      expect(parseWorkerResult(name, message.result, request.params)).toEqual(message.result);
     } else if (direction === 'notification') {
       expect(message.method).toBe(name);
       expect(parseWorkerNotification(name, message.params)).toEqual(message.params);
@@ -37,10 +38,13 @@ describe('worker protocol fixtures', () => {
       return `${name}.${direction}`;
     }));
     const expected = [
-      ...Object.keys({ ...workerMethods, ...daemonMethods }).flatMap((name) => [`${name}.request`, `${name}.response`]),
-      ...Object.keys(workerNotifications).map((name) => `${name}.notification`),
+      ...['worker.start', 'worker.stopAtStepBoundary', 'worker.abort', 'worker.settings', 'state.load', 'state.save',
+        'approvals.lookup', 'questions.lookup', 'env.exec', 'env.file', 'env.cdp', 'env.fetch', 'env.job.start',
+        'env.job.read', 'env.job.stop', 'ops.begin', 'ops.complete', 'wait.enter', 'localStep.invoke', 'run.settled']
+        .flatMap(name => [`${name}.request`, `${name}.response`]),
+      'run.lines.notification',
     ];
-    expect(expected.filter((name) => !names.has(name))).toEqual([]);
+    expect(names).toEqual(new Set(expected));
   });
 });
 
@@ -65,5 +69,52 @@ describe('worker protocol rules', () => {
     expect(parseWorkerResult('localStep.invoke', { result: 'text' })).toEqual({ result: 'text' });
     expect(parseWorkerResult('localStep.invoke', { deferred: true })).toEqual({ deferred: true });
     expect(() => parseWorkerResult('localStep.invoke', { deferred: false })).toThrow(ProtocolError);
+  });
+
+  it('accepts 10 MiB of HTTP body and rejects the next byte in either direction', () => {
+    const params = { toolUseId: 'tool', method: 'POST', url: 'https://example.org/', headers: {} };
+    const result = { status: 200, finalUrl: params.url, headers: {}, truncated: false };
+    const limit = 10 * 1024 * 1024;
+    const body = Buffer.alloc(limit).toString('base64');
+    const oversized = Buffer.alloc(limit + 1).toString('base64');
+    expect(() => parseWorkerParams('env.fetch', { ...params, body })).not.toThrow();
+    expect(() => parseWorkerResult('env.fetch', { ...result, body })).not.toThrow();
+    expect(() => parseWorkerParams('env.fetch', { ...params, body: oversized })).toThrow(ProtocolError);
+    expect(() => parseWorkerResult('env.fetch', { ...result, body: oversized })).toThrow(ProtocolError);
+  });
+
+  it('requires a three-digit integer status and a truncation flag for env.fetch', () => {
+    const response = { finalUrl: 'https://example.org/', headers: {}, body: '' };
+    for (const status of [100, 700, 999]) {
+      const result = { ...response, status, truncated: false };
+      expect(parseWorkerResult('env.fetch', result)).toEqual(result);
+    }
+    for (const status of [99, 1000, 201.5]) {
+      expect(() => parseWorkerResult('env.fetch', { ...response, status, truncated: true })).toThrow(ProtocolError);
+    }
+    expect(() => parseWorkerResult('env.fetch', { ...response, status: 201 })).toThrow(ProtocolError);
+  });
+
+  it('validates completed tool results and conversation lines', () => {
+    expect(parseWorkerResult('ops.begin', { kind: 'completed', result: [{ type: 'text', text: 'done' }] }))
+      .toEqual({ kind: 'completed', result: [{ type: 'text', text: 'done' }] });
+    expect(() => parseWorkerResult('ops.begin', { kind: 'completed', result: 42 })).toThrow();
+    expect(() => parseWorkerNotification('run.lines', { conversationId: 'c', fromLine: 0, lines: [{}] })).toThrow();
+  });
+
+  it.each([
+    { jsonrpc: '1.0', id: 'sq-1', result: {} },
+    { jsonrpc: '2.0', id: 'sq-1', error: { code: '1', message: 'bad' } },
+    { jsonrpc: '2.0', id: 'sq-1', error: { code: -1, message: 'bad' }, result: {} },
+    { jsonrpc: '2.0', method: 'worker.start', params: {} },
+  ])('rejects a malformed inbound envelope %j', message => {
+    expect(workerInboundMessage.safeParse(message).success).toBe(false);
+  });
+
+  it.each(['write', 'rename', 'remove', 'mkdir'])('requires acknowledgement for env.file %s', op => {
+    const path = { root: 'workspace', path: 'a' };
+    const params = { op, path, ...(op === 'write' ? { data: '' } : {}), ...(op === 'rename' ? { to: { ...path, path: 'b' } } : {}) };
+    expect(() => parseWorkerResult('env.file', { data: '' }, params)).toThrow();
+    expect(parseWorkerResult('env.file', { ok: true }, params)).toEqual({ ok: true });
   });
 });

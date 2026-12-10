@@ -6,14 +6,17 @@ import { RpcErrorCode } from '@abu/protocol';
 import { WORKER_ERROR_CODES, type DaemonMethod, type DeviceToolDefinition } from '@abu/protocol/worker';
 import { format, getI18n, setLanguage } from '@/i18n';
 import type { LanguageSetting } from '@/i18n/types';
+import { EnvBackgroundJobs } from '../env/backgroundJobs';
 import { environmentLimits, type EnvDriver, type EnvHandle, type EnvPath, type Workspace } from '../env/driver';
+import type { EnvFetchRequest } from '../env/egressFetch';
+import type { EgressProxy } from '../env/egressProxy';
 import type { EventLog } from '../link/events';
 import { RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter } from '../link/session';
 import { NotifyRouter } from '../notify/router';
 import type { Store } from '../store/store';
-import { BackgroundJobs, type JobStart } from './backgroundJobs';
 import { ServerGoals, LEDGER_FILENAME } from './goals';
+import { JobRecords } from './jobRecords';
 import { dequeue, enqueue, queueHead, queuePositions, slotCount } from './queue';
 import { reclaimForStart, type PausedEnvironment } from './reclaim';
 import { commandOutputDirectory, commandOutputPath, decideInterruptedTurn, type RecoveryTexts } from './recovery';
@@ -54,6 +57,8 @@ export interface RunServiceOptions {
    * itself, brought to the server as definitions by `migration.apply` (W9 `listDeviceTools`).
    */
   deviceTools: () => DeviceToolDefinition[];
+  /** The egress of an environment, for the worker's `env.fetch`. */
+  egress: (envId: string) => EgressProxy;
 }
 
 export interface EnqueueRequest {
@@ -111,7 +116,9 @@ export class RunService {
   private readonly options: RunServiceOptions;
   private readonly runStates: RunStateStore;
   private readonly reminders: Reminders;
-  private readonly jobs: BackgroundJobs;
+  private readonly jobRecords: JobRecords;
+  /** Background commands per environment, for the environment instance this daemon runs. */
+  private readonly envJobs = new Map<string, EnvBackgroundJobs>();
   private readonly attempts = new Map<string, Attempt>();
   private readonly handles = new Map<string, EnvHandle>();
   private readonly queuedPositions = new Map<string, number>();
@@ -124,7 +131,7 @@ export class RunService {
     this.store = options.store;
     this.runStates = new RunStateStore(options.store);
     this.notifications = new NotifyRouter(options.store, options.events);
-    this.jobs = new BackgroundJobs(options.store.dataDir);
+    this.jobRecords = new JobRecords(options.store);
     this.reminders = new Reminders(options.store, (item) => this.notifyWait(item));
     this.goals = new ServerGoals({
       store: options.store,
@@ -298,7 +305,8 @@ export class RunService {
         await (await this.handle(row.conversation_id)).reclaim();
         this.handles.delete(row.conversation_id);
         this.store.db.prepare("UPDATE runs SET env_state = 'reclaimed' WHERE conversation_id = ? AND env_state = 'paused'").run(row.conversation_id);
-        this.jobs.interrupt(row.conversation_id);
+        // The next instance marks the commands the reclaim ended as interrupted.
+        this.envJobs.delete(row.conversation_id);
       },
     }));
   }
@@ -329,6 +337,7 @@ export class RunService {
           limits: environmentLimits(this.options.totalMemoryBytes),
         });
         this.handles.set(conversationId, handle);
+        this.envJobs.delete(conversationId);
         break;
       case 'paused':
         handle = await this.handle(conversationId);
@@ -495,13 +504,14 @@ export class RunService {
         return this.exec(attempt, params);
       case 'env.file':
         return this.file(attempt.handle!, params);
+      case 'env.fetch':
+        return this.options.egress(conversationId).fetch(params as unknown as EnvFetchRequest);
       case 'env.job.start':
-        return this.jobs.start(conversationId, attempt.handle!, params as unknown as JobStart);
+        return this.jobsOf(conversationId, attempt.handle!).start(params as unknown as Parameters<EnvBackgroundJobs['start']>[0]);
       case 'env.job.read':
-        return this.jobs.read(conversationId, params.jobId as string, params.offset as number);
+        return this.jobsOf(conversationId, attempt.handle!).read({ jobId: params.jobId as string, offset: params.offset as number });
       case 'env.job.stop':
-        await this.jobs.stop(conversationId, params.jobId as string);
-        return { ok: true };
+        return this.jobsOf(conversationId, attempt.handle!).stop({ jobId: params.jobId as string });
       case 'ops.begin':
         return beginOperation(this.store, {
           runId, conversationId, toolUseId: params.toolUseId as string, toolName: params.toolName as string,
@@ -526,24 +536,30 @@ export class RunService {
     }
   }
 
+  private jobsOf(conversationId: string, handle: EnvHandle): EnvBackgroundJobs {
+    let jobs = this.envJobs.get(conversationId);
+    if (!jobs) {
+      jobs = new EnvBackgroundJobs(handle, this.jobRecords, conversationId);
+      this.envJobs.set(conversationId, jobs);
+    }
+    return jobs;
+  }
+
   private async exec(attempt: Attempt, params: Record<string, unknown>): Promise<unknown> {
     const session = attempt.handle!.exec(params.cmd as string[], {
       cwd: params.cwd as string, env: params.env as Record<string, string>, stdin: params.stdin !== undefined,
     });
     if (session.stdin) session.stdin.end(Buffer.from(params.stdin as string, 'base64'));
-    const toolUseId = typeof params.toolUseId === 'string' ? params.toolUseId : undefined;
-    let record: ReturnType<typeof createWriteStream> | undefined;
-    if (toolUseId) {
-      const path = commandOutputPath(this.store.dataDir, attempt.conversationId, toolUseId);
-      mkdirSync(dirname(path), { recursive: true });
-      record = createWriteStream(path, { flags: 'w', mode: 0o600 });
-    }
+    // What the command printed is kept per tool use, so a restart can show it.
+    const path = commandOutputPath(this.store.dataDir, attempt.conversationId, params.toolUseId as string);
+    mkdirSync(dirname(path), { recursive: true });
+    const record = createWriteStream(path, { flags: 'w', mode: 0o600 });
     const limit = params.maxOutputBytes as number;
     const output = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
     let bytes = 0;
     let truncated = false;
     const collect = (target: Buffer[]) => (chunk: Buffer) => {
-      record?.write(chunk);
+      record.write(chunk);
       const room = limit - bytes;
       if (room <= 0) { truncated = true; return; }
       if (chunk.length > room) truncated = true;
@@ -560,10 +576,8 @@ export class RunService {
     }, params.timeoutMs as number);
     const exitCode = await session.exit.finally(() => clearTimeout(timer));
     await Promise.all([finished(session.stdout), finished(session.stderr)]);
-    if (record) {
-      record.end();
-      await finished(record);
-    }
+    record.end();
+    await finished(record);
     return {
       exitCode: timedOut ? null : exitCode,
       stdout: Buffer.concat(output.stdout).toString('utf8'),
@@ -587,10 +601,13 @@ export class RunService {
         return { ok: true };
       case 'list':
         return { entries: await handle.file.list(path).then(undefined, notFound) };
+      case 'mkdir':
+        await handle.file.mkdir(path);
+        return { ok: true };
       case 'rename': {
         const to = params.to as EnvPath;
         if (to.root !== path.root) throw new WorkerRequestFailure(-32602, 'A file moves within its own root');
-        await handle.file.rename(path, to.path).then(undefined, notFound);
+        await handle.file.rename(path, to).then(undefined, notFound);
         return { ok: true };
       }
       case 'remove':
@@ -719,6 +736,7 @@ export class RunService {
     this.goals.stop();
     await Promise.allSettled([...this.starting]);
     await Promise.all([...this.attempts.values()].map((attempt) => attempt.worker?.kill()));
+    this.jobRecords.flush();
   }
 }
 

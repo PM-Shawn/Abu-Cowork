@@ -1,11 +1,14 @@
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { Conversation, Message } from '@/types';
+import type { Conversation, Message, ToolDefinition } from '@/types';
 import type { SettingsState } from '@/stores/settingsStore';
 import type { RuntimeDirectories, RuntimeHost } from '@/core/agent/runtimeHost';
 import { RuntimeSuspended, type RuntimeContinuationPort } from '@/core/agent/runtimeContinuation';
 import type { AgentLoopResult } from '@/core/agent/agentLoop';
+import { requestStopAtStepBoundary } from '@/core/agent/agentLoop';
+import { runSubagentLoop } from '@/core/agent/subagentLoop';
+import { getCurrentAgentRunContext } from '../../../../sidecar/src/agentRunContext';
 import type { HookEvent } from '@/core/agent/lifecycleHooksCore';
 import { emitHook, clearAllHooks } from '@/core/agent/lifecycleHooksCore';
 import { isAgentRunTerminal } from '@/core/agent/agentRunTerminal';
@@ -36,12 +39,12 @@ import { createNodeContinuation } from './nodeContinuation';
 import { createNodeConversationPersistence } from './nodeConversationPersistence';
 import { createNodeEventRedactor } from './nodeEventRedactor';
 import type { createNodeSecretRedactor } from './nodeSecretRedactor';
-import { createEnvFiles, ENV_WORKSPACE, type EnvFiles } from './envFiles';
+import { createEnvFiles, ENV_WORKSPACE } from './envFiles';
 import { createWorkerToolInvoker } from './workerToolInvoker';
+import { createWorkerDelegate } from './workerDelegation';
 
 declare const __APP_VERSION__: string;
 
-const COMMAND_OUTPUT_BYTES = 1024 * 1024;
 
 /**
  * Desktop notifications whose purpose has no counterpart in a worker: the
@@ -74,6 +77,7 @@ export interface WorkerRunOptions {
   redactor: ReturnType<typeof createNodeSecretRedactor>;
   signal: AbortSignal;
   log(message: string): void;
+  handoffRequested(): boolean;
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -86,8 +90,12 @@ function pathIsWithin(target: string, root: string): boolean {
   return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
-function continuationPort(daemon: DaemonChannel): RuntimeContinuationPort {
+function continuationPort(daemon: DaemonChannel, options: WorkerRunOptions): RuntimeContinuationPort {
   return {
+    async assertActive() {
+      if (options.handoffRequested()) requestStopAtStepBoundary(options.start.conversationId);
+      options.signal.throwIfAborted();
+    },
     async load() {
       const loaded = await daemon.request('state.load', {});
       return loaded && { revision: String(loaded.revision), state: loaded.state };
@@ -106,7 +114,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
   const baseModel = Object.freeze({ providerId: start.model.providerId, modelId: start.model.modelId });
   const entrySettings: SettingsState = { ...options.settings.reader.getSnapshot(), activeModel: baseModel };
   const modelIdentity = Object.freeze(resolveRuntimeModelIdentity(entrySettings, baseModel));
-  const continuation = await createNodeContinuation(continuationPort(daemon), {
+  const continuation = await createNodeContinuation(continuationPort(daemon, options), {
     runId, conversationId, workspacePath: ENV_WORKSPACE, model: baseModel,
   }, redactor.value);
   if (start.mode === 'resume' && !continuation.entry) {
@@ -115,7 +123,9 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
   if (start.mode === 'new' && continuation.entry) throw new Error('A new run found saved progress');
 
   const env = createEnvFiles(daemon);
+  let delegate: ToolDefinition['execute'];
   const tools = createWorkerToolInvoker({
+    delegate: (input, context) => delegate(input, context),
     daemon, env, conversationId, runId, signal, permissionMode: start.permissionMode as PermissionMode, deviceTools: start.deviceTools,
   });
   const writer = createNodeConversationWriter({
@@ -199,19 +209,6 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     }
   }
 
-  async function runShellCommand(env: EnvFiles, args: Record<string, unknown>) {
-    if (typeof args.command !== 'string' || !args.command) throw new Error('A command is required');
-    if (args.background === true) throw new Error('Background commands are unavailable in the task environment');
-    const cwd = typeof args.cwd === 'string' && args.cwd ? path.posix.resolve(ENV_WORKSPACE, args.cwd) : ENV_WORKSPACE;
-    const seconds = typeof args.timeout === 'number' ? args.timeout : 30;
-    const result = await env.exec(['/bin/sh', '-c', args.command], { cwd, timeoutMs: seconds * 1000, maxOutputBytes: COMMAND_OUTPUT_BYTES });
-    const notes = [
-      ...(result.timedOut ? [`Command timed out after ${seconds} seconds`] : []),
-      ...(result.truncated ? ['Output was truncated'] : []),
-    ];
-    return { stdout: result.stdout, stderr: [result.stderr, ...notes].filter(Boolean).join('\n'), code: result.exitCode ?? -1 };
-  }
-
   async function request(method: string, rawParams: unknown): Promise<unknown> {
     const params = record(rawParams);
     if (params.runId !== runId) throw new Error('Request belongs to another execution');
@@ -219,7 +216,6 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     switch (method) {
       case 'native.invoke': {
         const args = record(params.args);
-        if (params.cmd === 'run_shell_command') return runShellCommand(env, args);
         if (params.cmd === 'atomic_write_text') {
           if (typeof args.path !== 'string' || typeof args.content !== 'string') throw new Error('Invalid atomic write request');
           const target = await canonical(args.path);
@@ -298,8 +294,31 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
         const info = await fs.stat(await resourcePath(target));
         return { isFile: info.isFile(), isDirectory: info.isDirectory(), isSymlink: false, size: info.size, mtime: info.mtime };
       },
+      lstat: async target => {
+        const absolute = path.resolve(target);
+        const parent = await canonical(path.dirname(absolute));
+        const checked = path.join(parent, path.basename(absolute));
+        if (!resourceRoots.some(root => pathIsWithin(checked, root))) throw new Error('Resource path is outside this execution');
+        const info = await fs.lstat(checked);
+        return { isFile: info.isFile(), isDirectory: info.isDirectory(), isSymlink: info.isSymbolicLink(), size: info.size, mtime: info.mtime };
+      },
     },
     continuation: continuation.loop,
+    delegation: {
+      async read({ runId: agentRunId, input }) {
+        const child = continuation.subagent(agentRunId);
+        const ctx = getCurrentAgentRunContext();
+        const expertModel = resolveRuntimeModelIdentity(entrySettings, baseModel, input.agent.model);
+        const result = await runSubagentLoop({
+          ...input, agentRunId, parentConversationId: conversationId, authorizationScopeId: runId, signal,
+          modelIdentity: expertModel, settingsReader: { getSnapshot: () => entrySettings }, liveSettingsReader: options.settings.reader,
+          capsPort: ctx.capsPort, workspaceReader: ctx.workspaceReader, toolInvoker: tools.invoker, continuation: child,
+        });
+        return { runId: agentRunId, callId: input.callId, result: { ...result },
+          presentation: child.restored?.presentation ?? [], maxTurns: child.restored?.maxTurns ?? null };
+      },
+      async wait() { throw new Error('An in-process expert must complete or suspend during its execution'); },
+    },
     modelIdentity,
     openFileOperation: tools.openFileOperation,
   };
@@ -341,6 +360,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
         conversationId, userMessage, settings: entrySettings, modelIdentity, signal, runId,
       });
       if (orchestration.route.team) throw new Error('A worker does not run teams');
+      delegate = createWorkerDelegate(host, continuation, resources, orchestration.route, entrySettings, env);
       resolveEntryModel(orchestration.route, entrySettings, modelIdentity);
       const provider = getActiveProvider(entrySettings)!;
       const userEntry: Message = {
@@ -350,16 +370,18 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
         ...(start.goal ? { goalRound: { ...start.goal } } : {}),
       };
       if (!entry) conversation.messages.push(userEntry);
+      const toolList = tools.invoker.getAllTools().map(({ execute, ...definition }) => { void execute; return definition; });
       const params: AgentRunParams = {
         runId, clientMessageId: userMessageId, conversationId, userMessage,
-        options: { workspacePathSnapshot: ENV_WORKSPACE, authorizationScopeId: runId, prePersistedUserMessageId: userMessageId },
+        options: { workspacePathSnapshot: ENV_WORKSPACE, authorizationScopeId: runId, prePersistedUserMessageId: userMessageId,
+          allowedTools: toolList.map(tool => tool.name) },
         orchestration,
         conversationSnapshot: structuredClone(conversation),
         activeSkillInfoSnapshot: (entry?.activeSkillInfoSnapshot as AgentRunParams['activeSkillInfoSnapshot'] | undefined)
           ?? resolveActiveSkillInfo(conversation.activeSkills, resources.skills),
         settingsSnapshot: entrySettings,
         resolvedCreds: { apiKey: getActiveApiKey(entrySettings), baseUrl: provider.baseUrl || undefined, forceOpenAiCompatible: false },
-        toolList: tools.invoker.getAllTools().map(({ execute, ...definition }) => { void execute; return definition; }),
+        toolList,
         locale: options.locale,
       };
       params.payloadDigest = buildAgentRunPayloadDigest(params);

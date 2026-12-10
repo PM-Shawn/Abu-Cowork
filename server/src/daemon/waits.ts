@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { RpcErrorCode } from '@abu/protocol';
-import type { WaitKind as WorkerWaitKind } from '@abu/protocol/worker';
+import { WORKER_ERROR_CODES, type WaitKind } from '@abu/protocol/worker';
 import { RpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
 import { WorkerRequestFailure } from './workerProcess';
@@ -11,10 +11,10 @@ import { WorkerRequestFailure } from './workerProcess';
 // carries a revision; an answer names the revision it read and only the first
 // answer for that revision takes effect.
 
-export type WaitKind = WorkerWaitKind | 'outcome';
+export type { WaitKind };
 
 /** `ops.begin` for a tool use whose earlier attempt started and nobody has said whether it took effect. */
-export const OP_UNDECIDED = -32042;
+export const OP_UNDECIDED = WORKER_ERROR_CODES.opUndecided;
 
 export interface PendingItem {
   kind: WaitKind;
@@ -231,25 +231,25 @@ export function cancelPending(store: Store, runId: string): void {
  * `ops.begin`: a completed operation (or one the person confirmed) hands back its result,
  * one the person chose to run again starts over, and one nobody decided is refused.
  */
-export function beginOperation(store: Store, input: { runId: string; conversationId: string; toolUseId: string; toolName: string; inputDigest: string; userText: string }): { opId: string; completed?: { result: unknown } } {
+export function beginOperation(store: Store, input: { runId: string; conversationId: string; toolUseId: string; toolName: string; inputDigest: string; userText: string }): { kind: 'execute'; opId: string } | { kind: 'completed'; result: unknown } {
   return store.transaction(() => {
     const row = store.db.prepare('SELECT * FROM external_ops WHERE tool_use_id = ?').get(input.toolUseId) as unknown as OpRow | undefined;
     if (!row) {
       const opId = randomUUID();
       store.db.prepare(`INSERT INTO external_ops (id, run_id, conversation_id, tool_use_id, tool_name, input_digest, user_text, state, revision, started_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, 'started', 0, ?)`).run(opId, input.runId, input.conversationId, input.toolUseId, input.toolName, input.inputDigest, input.userText, store.now());
-      return { opId };
+      return { kind: 'execute', opId };
     }
     if (row.conversation_id !== input.conversationId || row.input_digest !== input.inputDigest) {
       throw new WorkerRequestFailure(-32602, 'This tool use was recorded with another input');
     }
     if (row.state === 'completed' || (row.state === 'resolved' && row.resolution === 'completed')) {
-      return { opId: row.id, completed: { result: JSON.parse(row.result!) as unknown } };
+      return { kind: 'completed', result: JSON.parse(row.result!) as unknown };
     }
     if (row.state === 'resolved' && row.resolution === 'retry') {
       store.db.prepare(`UPDATE external_ops SET state = 'started', resolution = NULL, result = NULL, completed_at = NULL,
         revision = revision + 1, started_at = ? WHERE id = ?`).run(store.now(), row.id);
-      return { opId: row.id };
+      return { kind: 'execute', opId: row.id };
     }
     throw new WorkerRequestFailure(OP_UNDECIDED, 'Nobody has said whether this operation took effect');
   });

@@ -150,6 +150,14 @@ CREATE TABLE external_ops (
   completed_at INTEGER
 );
 
+-- Background commands of a task environment (`env.job.*`): the record `EnvBackgroundJobs`
+-- keeps, output tail included, so a command a restart cut off reads as interrupted.
+CREATE TABLE background_jobs (
+  job_id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL,
+  record TEXT NOT NULL
+);
+
 CREATE TABLE goal_state (
   conversation_id TEXT PRIMARY KEY,
   goal_id TEXT NOT NULL,

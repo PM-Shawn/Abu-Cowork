@@ -3,7 +3,12 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { once } from 'node:events';
 import { WORKER_ERROR_CODES, type WorkerStartParams } from '@abu/protocol/worker';
+import { EgressProxy } from '../../env/egressProxy';
+import { EnvBackgroundJobs, type EnvJobRecord } from '../../env/backgroundJobs';
+import type { EnvHandle } from '../../env/driver';
+import type { DaemonParams, DaemonResult } from '../daemonChannel';
 
 // A daemon for worker tests: it spawns the real worker bundle and answers its
 // requests the way section 6.4 describes. The task environment is a pair of
@@ -24,15 +29,23 @@ export interface DaemonStore {
   approvals: Map<string, { decision: 'allow' | 'deny'; reason?: string }>;
   answers: Map<string, Array<{ header: string; question: string; selected: string[] }>>;
   operations: Map<string, { opId: string; toolName: string; userText: string; result?: Json }>;
+  outcomeDecisions: Map<string, 'alreadyCompleted' | 'retry'>;
+  jobRecords: Map<string, EnvJobRecord>;
+  jobs?: EnvBackgroundJobs;
+  commands: Map<string, DaemonResult<'env.exec'> & { finished: boolean }>;
 }
 
 export function createDaemonStore(): DaemonStore {
-  return { saved: null, stopRequested: false, approvals: new Map(), answers: new Map(), operations: new Map() };
+  return {
+    saved: null, stopRequested: false, approvals: new Map(), answers: new Map(),
+    operations: new Map(), outcomeDecisions: new Map(), jobRecords: new Map(), commands: new Map(),
+  };
 }
 
 export interface TestEnvironment {
   workspace: string;
   home: string;
+  skills: string;
 }
 
 export interface WorkerRequest {
@@ -41,13 +54,17 @@ export interface WorkerRequest {
 }
 
 export interface AttemptOptions {
+  network?: ConstructorParameters<typeof EgressProxy>[1];
   workerPath: string;
+  workerArgs?: string[];
   dataDir: string;
   resourceDir: string;
   environment: TestEnvironment;
   store: DaemonStore;
   settings: Record<string, unknown>;
   start: Omit<WorkerStartParams, 'hidden'> & { hidden?: boolean };
+  onSpawn?(attempt: WorkerAttempt): void;
+  observeReply?(method: string, result: Json): void;
   /** Answers `localStep.invoke`; a test without device tools leaves it out. */
   localStep?(params: Params): Json;
   /** Runs before the default answer of a request; a returned value replaces it. */
@@ -59,6 +76,7 @@ export interface WorkerAttempt {
   readonly received: WorkerRequest[];
   readonly exited: Promise<number>;
   stderr(): string;
+  closeInput(): void;
   request(method: string, params: Params): Promise<Record<string, unknown>>;
   /** Ends a worker that is still running and waits for it to exit. */
   stop(): Promise<number>;
@@ -73,10 +91,10 @@ class EnvFailure extends Error {
 }
 
 function envPath(environment: TestEnvironment, value: unknown): string {
-  const target = value as { root: 'workspace' | 'home'; path: string };
+  const target = value as { root: keyof TestEnvironment; path: string };
   const segments = target.path.split('/').filter(Boolean);
   if (segments.includes('..')) throw new EnvFailure(-32602, 'Path leaves its root');
-  return path.join(target.root === 'workspace' ? environment.workspace : environment.home, ...segments);
+  return path.join(environment[target.root], ...segments);
 }
 
 /** Maps an absolute env path argument onto the test directories. */
@@ -93,12 +111,19 @@ function notFound(error: NodeJS.ErrnoException): never {
 
 async function envFile(environment: TestEnvironment, params: Params): Promise<Json> {
   const target = envPath(environment, params.path);
+  if (!['read', 'digest', 'list'].includes(String(params.op))
+    && [params.path, params.to].some(value => (value as {root?: string} | undefined)?.root === 'skills')) {
+    throw new EnvFailure(-32602, 'The skills directory is read-only');
+  }
   switch (params.op) {
     case 'read':
       return { data: (await fs.readFile(target).then(undefined, notFound)).toString('base64') };
     case 'write':
       await fs.mkdir(path.dirname(target), { recursive: true });
       await fs.writeFile(target, Buffer.from(params.data as string, 'base64'));
+      return { ok: true };
+    case 'mkdir':
+      await fs.mkdir(target, { recursive: true });
       return { ok: true };
     case 'list': {
       const entries = await fs.readdir(target, { withFileTypes: true }).then(undefined, notFound);
@@ -120,28 +145,62 @@ async function envFile(environment: TestEnvironment, params: Params): Promise<Js
   }
 }
 
-function envExec(environment: TestEnvironment, params: Params): Promise<Json> {
-  const [program, ...args] = (params.cmd as string[]).map(value => hostPath(environment, value));
+async function envExec(environment: TestEnvironment, params: DaemonParams<'env.exec'>, store: DaemonStore): Promise<Json> {
+  const saved = store.commands.get(params.toolUseId);
+  if (saved) {
+    const { finished, ...output } = saved;
+    if (!finished) output.stderr = [output.stderr, 'The server restarted and interrupted this command.'].filter(Boolean).join('\n');
+    return output;
+  }
+  const [program, ...args] = params.cmd.map(value => hostPath(environment, value));
   const child = spawn(program, args, {
-    cwd: hostPath(environment, params.cwd as string),
-    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: environment.home, ...(params.env as Record<string, string>) },
+    cwd: hostPath(environment, params.cwd),
+    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: environment.home, ...params.env },
     stdio: ['pipe', 'pipe', 'pipe'],
-    timeout: params.timeoutMs as number,
+    timeout: params.timeoutMs,
   });
-  let stdout = '';
-  let stderr = '';
-  child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
-  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
-  child.stdin.end(params.stdin ? Buffer.from(params.stdin as string, 'base64') : undefined);
-  return new Promise(resolve => child.once('close', (code, signal) => {
-    resolve({ exitCode: code, stdout, stderr, timedOut: signal === 'SIGTERM', truncated: false });
-  }));
+  const entry: DaemonResult<'env.exec'> & { finished: boolean } = {
+    finished: false, exitCode: null, stdout: '', stderr: '', timedOut: false, truncated: false,
+  };
+  store.commands.set(params.toolUseId, entry);
+  for (const stream of ['stdout', 'stderr'] as const) {
+    child[stream].setEncoding('utf8').on('data', (chunk: string) => {
+      const remaining = params.maxOutputBytes - Buffer.byteLength(entry[stream]);
+      if (Buffer.byteLength(chunk) <= remaining) entry[stream] += chunk;
+      else {
+        entry.truncated = true;
+        entry[stream] += Buffer.from(chunk).subarray(0, Math.max(0, remaining)).toString('utf8').replace(/\uFFFD$/u, '');
+      }
+    });
+  }
+  child.stdin.end(params.stdin ? Buffer.from(params.stdin, 'base64') : undefined);
+  const [code, signal] = await once(child, 'close');
+  entry.exitCode = code;
+  entry.timedOut = signal === 'SIGTERM';
+  entry.finished = true;
+  return { stdout: entry.stdout, stderr: entry.stderr, exitCode: entry.exitCode, timedOut: entry.timedOut, truncated: entry.truncated };
+}
+
+function backgroundEnvironment(environment: TestEnvironment): Pick<EnvHandle, 'exec'> {
+  return {
+    exec(cmd, options) {
+      const [program, ...args] = cmd.map(value => hostPath(environment, value));
+      const child = spawn(program, args, { cwd: hostPath(environment, options.cwd),
+        env: { PATH: process.env.PATH, HOME: environment.home, ...options.env }, stdio: ['pipe', 'pipe', 'pipe'] });
+      const exit = once(child, 'close').then(([code]) => typeof code === 'number' ? code : -1);
+      if (!options.stdin) child.stdin.end();
+      return { stdout: child.stdout, stderr: child.stderr, stdin: child.stdin, exit,
+        async terminate() { child.kill(); await exit; } };
+    },
+  };
 }
 
 /** Starts one attempt: a fresh worker process given settings and its start request. */
 export async function startAttempt(options: AttemptOptions): Promise<WorkerAttempt> {
   const { store, environment } = options;
-  const child = spawn(process.execPath, [options.workerPath], {
+  const proxy = new EgressProxy(options.start.envId, options.network);
+  const jobs = store.jobs ??= new EnvBackgroundJobs(backgroundEnvironment(environment), store.jobRecords);
+  const child = spawn(process.execPath, [...(options.workerArgs ?? []), options.workerPath], {
     cwd: options.dataDir,
     env: { PATH: process.env.PATH, ABU_DATA_DIR: options.dataDir, ABU_RESOURCE_DIR: options.resourceDir },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -149,12 +208,19 @@ export async function startAttempt(options: AttemptOptions): Promise<WorkerAttem
   let stderr = '';
   child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
   let running = true;
-  const exited = new Promise<number>(resolve => child.once('exit', code => {
+  const replies = new Map<number, { resolve(message: Record<string, unknown>): void; reject(error: Error): void }>();
+  function rejectPending(error: Error) {
+    for (const reply of replies.values()) reply.reject(error);
+    replies.clear();
+  }
+  child.once('error', rejectPending);
+  child.stdin.on('error', rejectPending);
+  const exited = new Promise<number>(resolve => child.once('close', code => {
     running = false;
+    rejectPending(new Error(`Worker exited before replying (code ${code})`));
     resolve(code ?? -1);
   }));
   const received: WorkerRequest[] = [];
-  const replies = new Map<number, (message: Record<string, unknown>) => void>();
   let sequence = 0;
 
   function send(message: unknown): void {
@@ -164,18 +230,21 @@ export async function startAttempt(options: AttemptOptions): Promise<WorkerAttem
     received,
     exited,
     stderr: () => stderr,
+    closeInput: () => child.stdin.end(),
     stop: () => {
       if (running) child.kill('SIGKILL');
       return exited;
     },
     request(method, params) {
       const id = ++sequence;
-      return new Promise(resolve => {
-        replies.set(id, resolve);
+      if (!running) return Promise.reject(new Error('Worker exited'));
+      return new Promise((resolve, reject) => {
+        replies.set(id, { resolve, reject });
         send({ jsonrpc: '2.0', id, method, params });
       });
     },
   };
+  options.onSpawn?.(attempt);
 
   async function answer(method: string, params: Params): Promise<Json> {
     switch (method) {
@@ -194,15 +263,31 @@ export async function startAttempt(options: AttemptOptions): Promise<WorkerAttem
         return answers ? { answers } : null;
       }
       case 'env.exec':
-        return envExec(environment, params);
+        return envExec(environment, params as DaemonParams<'env.exec'>, store);
       case 'env.file':
         return envFile(environment, params);
+      case 'env.fetch':
+        return proxy.fetch(params as DaemonParams<'env.fetch'>);
+      case 'env.job.start':
+        return jobs.start(params as DaemonParams<'env.job.start'>);
+      case 'env.job.read':
+        return jobs.read(params as DaemonParams<'env.job.read'>);
+      case 'env.job.stop':
+        return jobs.stop(params as DaemonParams<'env.job.stop'>);
       case 'ops.begin': {
-        const existing = store.operations.get(params.toolUseId as string);
-        if (existing) return existing.result === undefined ? { opId: existing.opId } : { opId: existing.opId, completed: { result: existing.result } };
+        const toolUseId = params.toolUseId as string;
+        const existing = store.operations.get(toolUseId);
+        if (existing) {
+          const decision = store.outcomeDecisions.get(toolUseId);
+          store.outcomeDecisions.delete(toolUseId);
+          if (decision === 'alreadyCompleted') existing.result = 'The user confirmed this operation was completed.';
+          if (existing.result !== undefined) return { kind: 'completed', result: existing.result };
+          if (decision === 'retry') return { kind: 'execute', opId: existing.opId };
+          throw new EnvFailure(WORKER_ERROR_CODES.opUndecided, 'The operation requires an outcome decision');
+        }
         const opId = `op-${store.operations.size + 1}`;
         store.operations.set(params.toolUseId as string, { opId, toolName: params.toolName as string, userText: params.userText as string });
-        return { opId };
+        return { kind: 'execute', opId };
       }
       case 'ops.complete': {
         const operation = [...store.operations.values()].find(item => item.opId === params.opId);
@@ -214,7 +299,10 @@ export async function startAttempt(options: AttemptOptions): Promise<WorkerAttem
         if (!options.localStep) throw new EnvFailure(-32601, 'No device answers local steps');
         return options.localStep(params);
       case 'wait.enter':
+        if (params.kind === 'localStep') store.operations.delete(params.toolUseId as string);
+        return { ok: true };
       case 'run.settled':
+        if (params.stopReason !== 'suspended') store.saved = null;
         return { ok: true };
       default:
         throw new EnvFailure(-32601, `Method not found: ${method}`);
@@ -232,10 +320,13 @@ export async function startAttempt(options: AttemptOptions): Promise<WorkerAttem
       return;
     }
     await answer(request.method, request.params).then(
-      result => send({ jsonrpc: '2.0', id, result }),
+      result => {
+        options.observeReply?.(request.method, result);
+        send({ jsonrpc: '2.0', id, result });
+      },
       (error: unknown) => {
-        if (!(error instanceof EnvFailure)) throw error;
-        send({ jsonrpc: '2.0', id, error: { code: error.code, message: error.message } });
+        const code = error instanceof Error && 'code' in error && typeof error.code === 'number' ? error.code : -32603;
+        send({ jsonrpc: '2.0', id, error: { code, message: error instanceof Error ? error.message : String(error) } });
       },
     );
   }
@@ -251,7 +342,7 @@ export async function startAttempt(options: AttemptOptions): Promise<WorkerAttem
     const reply = replies.get(message.id as number);
     if (!reply) throw new Error(`Unexpected worker reply: ${line}`);
     replies.delete(message.id as number);
-    reply(message);
+    reply.resolve(message);
   });
 
   void exited.then(() => child.stdin.end());

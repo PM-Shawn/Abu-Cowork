@@ -27,11 +27,12 @@ export interface FakeModel {
 
 /**
  * `answer` may hold a request open by returning a promise that the test settles later;
- * `page` does the same for a web request and gives its body.
+ * `page` does the same for a web request and gives its body; `null` drops the
+ * connection without an answer.
  */
 export async function startFakeModel(
   answer: (call: ModelCall, index: number) => ModelAnswer | Promise<ModelAnswer>,
-  page: (url: string) => string | Promise<string> = () => 'PAGE_BODY_MARKER',
+  page: (url: string) => string | null | Promise<string | null> = () => 'PAGE_BODY_MARKER',
 ): Promise<FakeModel> {
   const calls: ModelCall[] = [];
   const pages: string[] = [];
@@ -39,6 +40,10 @@ export async function startFakeModel(
     if (request.method === 'GET' && request.url?.startsWith('/page')) {
       pages.push(request.url);
       const body = await page(request.url);
+      if (body === null) {
+        request.socket.destroy();
+        return;
+      }
       response.writeHead(200, { 'content-type': 'text/plain' });
       response.end(body);
       return;

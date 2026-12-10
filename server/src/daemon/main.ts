@@ -13,6 +13,7 @@ import { defaultVersions, startLinkServices, type LinkServices } from '../link/s
 import type { ServerVersions } from '../link/session';
 import type { DeviceToolDefinition } from '@abu/protocol/worker';
 import type { EnvDriver } from '../env/driver';
+import { EgressProxy } from '../env/egressProxy';
 import { selectEnvDriver } from '../env/select';
 import { AdminError, startAdminSocket, type AdminHandler, type AdminSocket } from './adminSocket';
 import { registerRunMethods, RunService, type WorkerSettings } from './runs';
@@ -85,7 +86,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       store, events: () => link.events, envDriver: options.runs.envDriver(), imageVersion: options.runs.imageVersion,
       cpus: availableParallelism(), totalMemoryBytes: totalmem(),
       workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir, settings: options.runs.settings,
-      deviceTools: options.runs.deviceTools,
+      deviceTools: options.runs.deviceTools, egress: (envId) => new EgressProxy(envId),
     });
   }
   const entry: PairEntry = await pairing.startEntry(options.port, undefined, store.now);

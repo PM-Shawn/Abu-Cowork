@@ -29,6 +29,13 @@ afterEach(() => {
 
 const op = { runId: 'r1', conversationId: 'c1', toolUseId: 'call-send', toolName: 'http_fetch', inputDigest: 'a'.repeat(64), userText: 'POST https://mail.example/send' };
 
+/** `ops.begin` that must tell the worker to run the operation; returns its id. */
+function execute(db: Store): string {
+  const begun = beginOperation(db, op);
+  if (begun.kind !== 'execute') throw new Error('Expected the operation to run');
+  return begun.opId;
+}
+
 describe('waits', () => {
   it('lets only the first of two devices deciding the same approval revision take effect; the other is told it was handled', () => {
     const db = setup();
@@ -69,43 +76,43 @@ describe('waits', () => {
   describe('external operations', () => {
     it('hands back the stored result of a completed operation instead of running it again', () => {
       const db = setup();
-      const { opId } = beginOperation(db, op);
+      const opId = execute(db);
       completeOperation(db, { runId: 'r1', opId, result: 'SENT' });
-      expect(beginOperation(db, op)).toEqual({ opId, completed: { result: 'SENT' } });
+      expect(beginOperation(db, op)).toEqual({ kind: 'completed', result: 'SENT' });
     });
 
     it('refuses an operation that started and nobody settled', () => {
       const db = setup();
-      beginOperation(db, op);
+      execute(db);
       expect(() => beginOperation(db, op)).toThrow(expect.objectContaining({ code: OP_UNDECIDED }));
     });
 
     it('settles an uncertain operation with each of the three choices', () => {
       const db = setup();
-      const { opId } = beginOperation(db, op);
+      const opId = execute(db);
       markUncertain(db, opId);
       const [item] = pendingItems(db, 'r1');
       expect(item).toMatchObject({ kind: 'outcome', id: opId, summary: 'POST https://mail.example/send' });
 
       resolveOutcome(db, { opId, revision: item.revision, choice: 'completed', confirmedText: 'CONFIRMED' });
-      expect(beginOperation(db, op)).toEqual({ opId, completed: { result: 'CONFIRMED' } });
+      expect(beginOperation(db, op)).toEqual({ kind: 'completed', result: 'CONFIRMED' });
       expect(() => resolveOutcome(db, { opId, revision: item.revision, choice: 'retry', confirmedText: 'x' }))
         .toThrow(expect.objectContaining({ code: RpcErrorCode.alreadyHandled }));
     });
 
     it('starts an operation the person chose to run again over and records its new result', () => {
       const db = setup();
-      const { opId } = beginOperation(db, op);
+      const opId = execute(db);
       markUncertain(db, opId);
       resolveOutcome(db, { opId, revision: pendingItems(db, 'r1')[0].revision, choice: 'retry', confirmedText: 'x' });
-      expect(beginOperation(db, op)).toEqual({ opId });
+      expect(beginOperation(db, op)).toEqual({ kind: 'execute', opId });
       completeOperation(db, { runId: 'r1', opId, result: 'SENT_AGAIN' });
-      expect(beginOperation(db, op)).toEqual({ opId, completed: { result: 'SENT_AGAIN' } });
+      expect(beginOperation(db, op)).toEqual({ kind: 'completed', result: 'SENT_AGAIN' });
     });
 
     it('turns the started operation into an uncertain one when the worker cannot tell its outcome', () => {
       const db = setup();
-      const { opId } = beginOperation(db, op);
+      const opId = execute(db);
       enterWait(db, { runId: 'r1', conversationId: 'c1', kind: 'outcome', toolUseId: 'call-send', detail: {} });
       expect(pendingItems(db, 'r1')).toEqual([expect.objectContaining({ kind: 'outcome', id: opId })]);
       expect(() => enterWait(db, { runId: 'r1', conversationId: 'c1', kind: 'outcome', toolUseId: 'call-none', detail: {} })).toThrow('No started operation');
@@ -113,15 +120,15 @@ describe('waits', () => {
 
     it('forgets the started operation of a step that waits for a computer, so it runs once the computer can take it', () => {
       const db = setup();
-      beginOperation(db, op);
+      execute(db);
       enterWait(db, { runId: 'r1', conversationId: 'c1', kind: 'localStep', toolUseId: 'call-send', detail: { deviceId: 'd1', tool: 'send_mail', input: {}, reason: 'Mail' } });
       expect(pendingItems(db, 'r1')).toEqual([expect.objectContaining({ kind: 'localStep' })]);
-      expect(beginOperation(db, op)).toEqual({ opId: expect.any(String) });
+      expect(beginOperation(db, op)).toEqual({ kind: 'execute', opId: expect.any(String) });
     });
 
     it('refuses a result for an operation that is not running and a tool use recorded with another input', () => {
       const db = setup();
-      const { opId } = beginOperation(db, op);
+      const opId = execute(db);
       completeOperation(db, { runId: 'r1', opId, result: 1 });
       expect(() => completeOperation(db, { runId: 'r1', opId, result: 2 })).toThrow('not waiting for its result');
       expect(() => beginOperation(db, { ...op, inputDigest: 'b'.repeat(64) })).toThrow('recorded with another input');

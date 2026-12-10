@@ -9,7 +9,7 @@ import { buildWorker } from '../../../scripts/build-worker.mjs';
 import type { ModelAnswer, ModelCall } from '../worker/testing/fakeModelServer';
 import { REMINDER_DELAY_MS } from './reminders';
 import { completeOperation, pendingItems } from './waits';
-import { GIB, heldAnswer, runsOf, runStates, startRunFixture, toolResults, type RunFixture } from './testing/runFixture';
+import { GIB, heldAnswer, PAGE_URL, runsOf, runStates, startRunFixture, toolResults, type RunFixture } from './testing/runFixture';
 
 // The daemon's run service with real worker processes, a local task environment and a
 // loopback model. The clock is fake: reminders, goal retries and the time recorded in
@@ -281,16 +281,35 @@ describe('RunService', () => {
       for (const child of fixture.env.environments.get('a')!.processes) child.kill('SIGKILL');
     }, 60_000);
 
+    it('reads a background command that a restart cut off as interrupted', async () => {
+      const held = heldAnswer();
+      const opened: { fixture?: RunFixture } = {};
+      const jobId = () => /Background command id: (\S+)/.exec(toolResults(opened.fixture!.model.calls[1]).run_command)![1];
+      const fixture = opened.fixture = await open({ answer: script({ TASK_A: [
+        { calls: [{ id: 'call-bg', name: 'run_command', input: { command: 'echo BG_MARKER; sleep 30', background: true } }] },
+        () => held.promise,
+        () => ({ calls: [{ id: 'call-read', name: 'background_command_output', input: { id: jobId() } }] }),
+        'Done.',
+      ] }) });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 2);
+      expect(jobId()).toMatch(/^bg-/);
+      await fixture.restart();
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      expect(toolResults(fixture.model.calls[3]).background_command_output).toContain('The server interrupted this command.');
+      for (const child of fixture.env.environments.get('a')!.processes) child.kill('SIGKILL');
+    }, 60_000);
+
     describe('an external operation that started before the restart', () => {
       /** A run whose web request is held open by the page server until the test releases it. */
       async function heldFetch() {
         const pageBody = heldAnswer();
-        let pageUrl = '';
+        const pageUrl = PAGE_URL;
         const fixture = await open({
-          answer: script({ TASK_A: [() => ({ calls: [{ id: 'call-fetch', name: 'http_fetch', input: { url: `${pageUrl}/orders`, extract: 'raw' } }] }), 'Done.'] }),
+          answer: script({ TASK_A: [{ calls: [{ id: 'call-fetch', name: 'http_fetch', input: { url: `${pageUrl}/orders`, extract: 'raw' } }] }, 'Done.'] }),
           page: () => pageBody.promise.then((answer) => String(answer)),
         });
-        pageUrl = fixture.model.pageUrl;
         fixture.createConversation('a', 'Orders');
         fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
         await until(fixture, () => fixture.model.pages.length === 1);
@@ -336,6 +355,31 @@ describe('RunService', () => {
         }
       }, 60_000);
     });
+  });
+
+  describe('a web request whose answer never arrived', () => {
+    it('waits for the person instead of sending it again, and goes on with what the person says', async () => {
+      let answered = false;
+      const fixture = await open({
+        answer: script({ TASK_A: [{ calls: [{ id: 'call-pay', name: 'http_fetch', input: { url: `${PAGE_URL}/pay`, extract: 'raw' } }] }, 'Done.'] }),
+        page: () => {
+          if (answered) return 'SECOND_PAGE_MARKER';
+          answered = true;
+          return null;
+        },
+      });
+      fixture.createConversation('a', 'Payment');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, stateIs(fixture, 'a', 'waiting'));
+      const [item] = pendingItems(fixture.store, runOf(fixture, 'a').id);
+      expect(item).toMatchObject({ kind: 'outcome', summary: `GET ${PAGE_URL}/pay` });
+      expect(fixture.model.pages).toHaveLength(1);
+
+      await fixture.service.resolveOutcome({ opId: item.id, revision: item.revision, choice: 'completed' });
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      expect(toolResults(fixture.model.calls[1]).http_fetch).toContain('The user confirmed that this step was completed.');
+      expect(fixture.model.pages).toHaveLength(1);
+    }, 60_000);
   });
 
   describe('goals', () => {

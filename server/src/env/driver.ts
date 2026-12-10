@@ -9,7 +9,7 @@ export interface ExecSession {
   exit: Promise<number>;
   terminate(): Promise<void>;
 }
-export interface EnvPath { root: 'workspace' | 'home'; path: string }
+export interface EnvPath { root: 'workspace' | 'home' | 'skills'; path: string }
 export interface DirEntry { name: string; kind: 'file' | 'directory' | 'symlink' | 'other' }
 export interface EnvHandle {
   exec(cmd: string[], opts: { cwd: string; env: Record<string, string>; stdin?: boolean }): ExecSession;
@@ -17,7 +17,8 @@ export interface EnvHandle {
     read(path: EnvPath): Promise<Uint8Array>;
     write(path: EnvPath, bytes: Uint8Array): Promise<void>;
     list(path: EnvPath): Promise<DirEntry[]>;
-    rename(from: EnvPath, to: string): Promise<void>;
+    mkdir(path: EnvPath): Promise<void>;
+    rename(from: EnvPath, to: EnvPath): Promise<void>;
     remove(path: EnvPath): Promise<void>;
     digest(path: EnvPath): Promise<string>;
   };

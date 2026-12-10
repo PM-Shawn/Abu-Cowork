@@ -76,8 +76,10 @@ export function spawnWorker(launch: WorkerLaunch): WorkerProcess {
     await launch.handler.request(method as DaemonMethod, params).then(
       (result) => send({ jsonrpc: '2.0', id, result: parseWorkerResult(method, result) }),
       // The worker receives every failure as its JSON-RPC error and ends the tool or the run with it.
+      // A failure that names a JSON-RPC code (`WorkerRequestFailure`, `env.fetch`'s
+      // outcomeUnknown / requestDenied) keeps it; a system error code is a string.
       (error: unknown) => {
-        const code = error instanceof WorkerRequestFailure ? error.code : -32603;
+        const code = error instanceof Error && 'code' in error && typeof error.code === 'number' ? error.code : -32603;
         send({ jsonrpc: '2.0', id, error: { code, message: error instanceof Error ? error.message : String(error) } });
       },
     );

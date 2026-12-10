@@ -4,17 +4,19 @@ import type { ToolInvoker } from '@/core/agent/ports/toolInvoker';
 import type { ToolFileAccess } from '@/core/tools/fileOperation';
 import { getPermissionStrategy, type PermissionMode } from '@/core/permissions/permissionMode';
 import { analyzeCommand } from '@/core/tools/commandSafety';
+import { reviewAction } from '@/core/safety/reviewer';
+import { delegateDefinition } from './workerDelegation';
 import { toolResultToString } from '@/core/tools/toolResultToString';
 import { getI18n } from '@/i18n';
 import {
   readFileTool, writeFileTool, editFileTool, listDirectoryTool, searchFilesTool, findFilesTool,
 } from '@/core/tools/definitions/fileTools';
 import { runCommandTool } from '@/core/tools/definitions/commandTools';
-import { httpFetchTool } from '@/core/tools/definitions/webTools';
+import { createEnvFetchTool } from './envFetch';
+import { commandInput, createEnvJobTools, runEnvCommand, startEnvJob } from './envJobs';
 import { askUserQuestionTool } from '@/core/tools/definitions/askUserQuestionTool';
 import type { DeviceToolDefinition } from '@abu/protocol/worker';
 import type { DaemonChannel } from '../daemonChannel';
-import { runExternalOperation } from '../externalOps';
 import { decideApproval, type WaitDetail } from '../waits';
 import { createLocalStepTools } from '../localStepTools';
 import { ENV_WORKSPACE, type EnvFiles } from './envFiles';
@@ -31,6 +33,7 @@ export interface WorkerToolInvokerOptions {
   runId: string;
   signal: AbortSignal;
   permissionMode: PermissionMode;
+  delegate: ToolDefinition['execute'];
   deviceTools: readonly DeviceToolDefinition[];
 }
 
@@ -44,15 +47,24 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
   const strategy = getPermissionStrategy(options.permissionMode);
   const owned = new WeakSet<ToolFileAccess>();
   const catalog = new Map<string, ToolDefinition>();
+  catalog.set(delegateDefinition.name, { ...delegateDefinition, execute: options.delegate });
   for (const tool of FILE_TOOLS) catalog.set(tool.name, { ...tool, externalEffect: 'none', location: 'server' });
   catalog.set(runCommandTool.name, {
     ...runCommandTool,
-    description: `${runCommandTool.description}\nCommands run with /bin/sh in a Linux task environment; the task folder is ${ENV_WORKSPACE}. Background commands are unavailable.`,
+    description: `${runCommandTool.description}\nCommands run with /bin/sh in a Linux task environment; the task folder is ${ENV_WORKSPACE}.`,
     descriptionByFamily: undefined,
     externalEffect: 'none',
     location: 'server',
+    execute: (input, context) => {
+      if (!context?.toolCallId) throw new Error('Command requires a tool call identity');
+      return input.background === true
+        ? startEnvJob(options.daemon, input, context.toolCallId)
+        : runEnvCommand(options.env, input, context.toolCallId, context);
+    },
   });
-  catalog.set(httpFetchTool.name, { ...httpFetchTool, externalEffect: 'always', location: 'server' });
+  const fetchTool = createEnvFetchTool(options.daemon);
+  catalog.set(fetchTool.name, fetchTool);
+  for (const tool of createEnvJobTools(options.daemon)) catalog.set(tool.name, tool);
   catalog.set(askUserQuestionTool.name, { ...askUserQuestionTool, externalEffect: 'none', location: 'server' });
   for (const tool of createLocalStepTools(options.daemon, options.deviceTools)) {
     if (catalog.has(tool.name)) throw new Error(`Device tool name is already taken: ${tool.name}`);
@@ -69,19 +81,28 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
     return Promise.resolve(files);
   }
 
-  function gate(name: string, input: Record<string, unknown>): Gate {
+  async function gate(name: string, input: Record<string, unknown>, toolUseId: string): Promise<Gate> {
     if (name !== runCommandTool.name) return { decision: 'allow' };
-    const command = typeof input.command === 'string' ? input.command : '';
-    if (input.background !== undefined && input.background !== false) {
-      return { decision: 'deny', reason: 'Error: background commands are not available in the task environment' };
-    }
+    const parsed = commandInput.safeParse(input);
+    if (!parsed.success) return { decision: 'deny', reason: `Error: Invalid command arguments: ${parsed.error.issues[0].message}` };
+    const { command } = parsed.data;
     const analysis = analyzeCommand(command);
     const t = getI18n();
     if (analysis.level === 'block') return { decision: 'deny', reason: `Error: ${t.commandConfirm.blocked}: ${analysis.reason}` };
     // The task environment is the isolation boundary: no command writes outside it.
     const decision = strategy.decideCommand({ command, level: analysis.level, reason: analysis.reason }, analysis.readOnly, 'inside');
-    // The reviewer of the smart mode calls a model through the desktop settings store; a worker asks the person instead.
     if (decision === 'allow') return { decision: 'allow' };
+    if (decision === 'review') {
+      const recorded = await options.daemon.request('approvals.lookup', { toolUseId });
+      if (recorded) return recorded.decision === 'allow' ? { decision: 'allow' } :
+        { decision: 'deny', reason: [t.commandConfirm.userCancelled, recorded.reason].filter(Boolean).join(': ') };
+      const verdict = await reviewAction({
+        kind: 'command', detail: command, staticReason: analysis.reason, conversationId: options.conversationId,
+      }, options.signal);
+      if (verdict.decision === 'deny') return { decision: 'deny', reason: `${t.commandConfirm.aiDenied}: ${verdict.reason}` };
+      if (verdict.decision === 'allow') return { decision: 'allow' };
+      return { decision: 'confirm', detail: { toolName: name, command, level: analysis.level, reason: verdict.reason || analysis.reason } };
+    }
     return { decision: 'confirm', detail: { toolName: name, command, level: analysis.level, reason: analysis.reason } };
   }
 
@@ -113,7 +134,7 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
       if (!tool) return `Error: Unknown tool "${name}"`;
       const toolUseId = context?.toolCallId;
       if (!toolUseId) throw new Error(`Tool call identity is required: ${name}`);
-      const decided = gate(name, input);
+      const decided = await gate(name, input, toolUseId);
       if (decided.decision === 'deny') return decided.reason;
       if (decided.decision === 'confirm') {
         const approval = await decideApproval(options.daemon, toolUseId, decided.detail);
@@ -121,9 +142,6 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
           const cancelled = getI18n().commandConfirm.userCancelled;
           return approval.reason ? `${cancelled}: ${approval.reason}` : cancelled;
         }
-      }
-      if (tool.externalEffect === 'always') {
-        return runExternalOperation(options.daemon, { toolUseId, toolName: name, input }, () => execute(tool, input, context));
       }
       return execute(tool, input, context);
     },

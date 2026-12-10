@@ -6,8 +6,8 @@ import type { SettingsState } from '@/stores/settingsStore';
 import { requestStopAtStepBoundary } from '@/core/agent/agentLoop';
 import { setSkillNamePolicy } from '@/core/skill/skillNamePolicy';
 import type { SupportedLocale } from '@/i18n/types';
-import { parseWorkerParams, WORKER_EXIT_CODES, type WorkerStartParams } from '@abu/protocol/worker';
-import { decodeRpcLine, flushAndExit, replyToLine, writeLine, RpcError } from '../../../sidecar/src/protocol';
+import { parseWorkerParams, parseWorkerResult, workerInboundMessage, WORKER_EXIT_CODES, type WorkerStartParams } from '@abu/protocol/worker';
+import { decodeRpcLine, flushAndExit, writeLine, RpcError } from '../../../sidecar/src/protocol';
 import { createSettingsMirror } from '../../../sidecar/src/settingsMirrorInstance';
 import { createDaemonChannel } from './daemonChannel';
 import { createNodeSecretRedactor } from './hosts/nodeSecretRedactor';
@@ -51,19 +51,24 @@ let current: SettingsState | undefined;
 let locale: SupportedLocale | undefined;
 let start: WorkerStartParams | undefined;
 let settled = false;
-const inbound = new Set<Promise<void>>();
+let terminating = false;
+let handoffRequested = false;
+let execution: Promise<void> | undefined;
+let inbound = Promise.resolve();
 
 function write(message: unknown): void {
-  writeLine(redactor.value(message));
+  if (!terminating) writeLine(redactor.value(message));
 }
 
-const daemon = createDaemonChannel({
-  write,
-  onRevisionConflict: () => {
-    lifetime.abort(new Error('A newer attempt owns this run'));
-    flushAndExit(WORKER_EXIT_CODES.revisionConflict);
-  },
-});
+function terminateProtocol(error: unknown): void {
+  if (terminating) return;
+  terminating = true;
+  log('[worker] protocol failure', error instanceof Error ? error.message : 'Invalid worker message');
+  lifetime.abort(error);
+  flushAndExit(WORKER_EXIT_CODES.protocolFailure);
+}
+
+const daemon = createDaemonChannel({ write, fatal: terminateProtocol });
 
 function applySettings(revision: number, partial: Record<string, unknown>): void {
   const merged = { ...(current ?? {}), ...partial } as SettingsState;
@@ -88,13 +93,13 @@ async function settle(outcome: WorkerOutcome): Promise<void> {
   });
   settled = true;
   await daemon.idle();
-  flushAndExit(WORKER_EXIT_CODES.settled);
 }
 
 async function execute(params: WorkerStartParams): Promise<void> {
   await fs.mkdir(directories.tempDir, { recursive: true });
   const outcome = await runWorkerAttempt({
     start: params, settings, locale: locale!, directories, daemon, redactor, signal: lifetime.signal, log,
+    handoffRequested: () => handoffRequested,
   }).then(undefined, (error: unknown): WorkerOutcome => {
     log('[worker] run failed', error);
     return { stopReason: 'error', roundsUsed: 0, error: error instanceof Error ? error.message : String(error) };
@@ -112,14 +117,15 @@ async function dispatch(method: string, raw: unknown): Promise<unknown> {
       if (start) throw new RpcError(-32602, 'This worker already accepted a run');
       if (!current) throw new RpcError(-32602, 'Settings must arrive before the run starts');
       start = params as unknown as WorkerStartParams;
-      void execute(start).then(undefined, (error: unknown) => {
-        log('[worker] run could not settle', error);
-        flushAndExit(WORKER_EXIT_CODES.failed);
+      execution = execute(start).then(undefined, (error: unknown) => log('[worker] run could not settle', error));
+      void execution.then(() => {
+        if (!terminating) flushAndExit(settled ? WORKER_EXIT_CODES.settled : WORKER_EXIT_CODES.failed);
       });
       return { ok: true };
     }
     case 'worker.stopAtStepBoundary':
       if (!start || params.runId !== start.runId) throw new RpcError(-32602, 'Request belongs to another run');
+      handoffRequested = true;
       requestStopAtStepBoundary(start.conversationId);
       return { ok: true };
     case 'worker.abort':
@@ -133,20 +139,24 @@ async function dispatch(method: string, raw: unknown): Promise<unknown> {
 
 const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
 input.on('line', raw => {
-  const message = decodeRpcLine(raw) as Record<string, unknown>;
-  if (typeof message.method !== 'string') {
-    daemon.receive(message as Parameters<typeof daemon.receive>[0]);
-    return;
-  }
-  const request = replyToLine(raw, dispatch, write);
-  inbound.add(request);
-  void request.finally(() => inbound.delete(request));
+  inbound = inbound.then(async () => {
+    if (terminating) return;
+    const message = workerInboundMessage.parse(decodeRpcLine(raw));
+    if ('method' in message) {
+      if (Buffer.byteLength(raw) > 16 * 1024 * 1024) throw new RpcError(-32600, 'Request exceeds the size limit');
+      const result = parseWorkerResult(message.method, await dispatch(message.method, message.params));
+      write({ jsonrpc: '2.0', id: message.id, result });
+    } else daemon.receive(message);
+  }).then(undefined, terminateProtocol);
 });
 
 input.on('close', () => {
-  lifetime.abort(new Error('The daemon closed the worker input'));
-  void Promise.all(inbound).then(() => {
-    if (!settled) flushAndExit(start ? WORKER_EXIT_CODES.failed : WORKER_EXIT_CODES.settled);
+  void inbound.then(async () => {
+    if (terminating) return;
+    daemon.close();
+    lifetime.abort(new Error('The daemon closed the worker input'));
+    await execution;
+    if (!start && !terminating) flushAndExit(WORKER_EXIT_CODES.settled);
   });
 });
 process.on('SIGTERM', () => { lifetime.abort(new Error('The worker received SIGTERM')); input.close(); });

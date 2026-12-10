@@ -1,5 +1,5 @@
 import type { ConversationAppBinding } from '@/types/app';
-import { resolveLocalizedText } from '../../../../electron/shared/specFields.mjs';
+import { resolveLocalizedText } from '../../../../shared/formats/specFields.mjs';
 
 /**
  * The prompt section a conversation started inside an app carries. The app's

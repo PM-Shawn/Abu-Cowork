@@ -5,8 +5,9 @@ import path from 'node:path';
 import { PassThrough, type Duplex } from 'node:stream';
 import type { DirEntry, EnvDriver, EnvHandle, EnvPath, ExecSession } from '../../env/driver';
 
-// A task environment for daemon tests on a machine without envctl or Docker: two
-// directories stand in for `/workspace` and `/home/abu`, commands run as local
+// A task environment for daemon tests on a machine without envctl or Docker: three
+// directories stand in for `/workspace`, `/home/abu` and the read-only
+// `/opt/abu-skills`, commands run as local
 // processes, and the lifecycle (pause, resume, reclaim) is recorded with the state a
 // real driver would leave. A reclaimed environment keeps its directories, as the real
 // writable layer does, and its running processes are killed.
@@ -14,6 +15,7 @@ import type { DirEntry, EnvDriver, EnvHandle, EnvPath, ExecSession } from '../..
 export interface LocalEnvironment {
   workspace: string;
   home: string;
+  skills: string;
   state: 'running' | 'paused' | 'reclaimed';
   /** What `memoryCurrent` reports. */
   memoryBytes: number;
@@ -47,9 +49,11 @@ export class LocalEnvDriver implements EnvDriver {
     if (existing && existing.state !== 'reclaimed') throw new Error('Environment already exists');
     const workspace = path.join(this.root, envId, 'workspace');
     const home = path.join(this.root, envId, 'home');
+    const skills = path.join(this.root, envId, 'skills');
     await fs.mkdir(workspace, { recursive: true });
     await fs.mkdir(home, { recursive: true });
-    const environment: LocalEnvironment = existing ?? { workspace, home, state: 'running', memoryBytes: this.memoryBytes, creations: 0, processes: new Set() };
+    await fs.mkdir(skills, { recursive: true });
+    const environment: LocalEnvironment = existing ?? { workspace, home, skills, state: 'running', memoryBytes: this.memoryBytes, creations: 0, processes: new Set() };
     environment.state = 'running';
     environment.creations += 1;
     this.environments.set(envId, environment);
@@ -69,10 +73,16 @@ export class LocalEnvDriver implements EnvDriver {
     return value;
   }
 
-  private envPath(environment: LocalEnvironment, target: EnvPath, relative = target.path): string {
-    const segments = relative.split('/').filter(Boolean);
+  private envPath(environment: LocalEnvironment, target: EnvPath): string {
+    const segments = target.path.split('/').filter(Boolean);
     if (segments.includes('..')) throw new Error('Path leaves its root');
-    return path.join(target.root === 'workspace' ? environment.workspace : environment.home, ...segments);
+    return path.join(environment[target.root], ...segments);
+  }
+
+  /** The path of a change; the skills root is read-only, as envd keeps it. */
+  private writablePath(environment: LocalEnvironment, target: EnvPath): string {
+    if (target.root === 'skills') throw new Error('Read-only file system (os error 30)');
+    return this.envPath(environment, target);
   }
 
   private handle(envId: string, environment: LocalEnvironment): EnvHandle {
@@ -107,10 +117,11 @@ export class LocalEnvDriver implements EnvDriver {
         read: async (target) => { usable(); return fs.readFile(this.envPath(environment, target)).then(undefined, notFound); },
         write: async (target, bytes) => {
           usable();
-          const file = this.envPath(environment, target);
+          const file = this.writablePath(environment, target);
           await fs.mkdir(path.dirname(file), { recursive: true });
           await fs.writeFile(file, bytes);
         },
+        mkdir: async (target) => { usable(); await fs.mkdir(this.writablePath(environment, target), { recursive: true }); },
         list: async (target): Promise<DirEntry[]> => {
           usable();
           const entries = await fs.readdir(this.envPath(environment, target), { withFileTypes: true }).then(undefined, notFound);
@@ -119,8 +130,12 @@ export class LocalEnvDriver implements EnvDriver {
             kind: entry.isFile() ? 'file' : entry.isDirectory() ? 'directory' : entry.isSymbolicLink() ? 'symlink' : 'other',
           }));
         },
-        rename: async (target, to) => { usable(); await fs.rename(this.envPath(environment, target), this.envPath(environment, target, to)).then(undefined, notFound); },
-        remove: async (target) => { usable(); await fs.rm(this.envPath(environment, target), { recursive: true }).then(undefined, notFound); },
+        rename: async (target, to) => {
+          usable();
+          if (to.root !== target.root) throw new Error('A file moves within its own root');
+          await fs.rename(this.writablePath(environment, target), this.writablePath(environment, to)).then(undefined, notFound);
+        },
+        remove: async (target) => { usable(); await fs.rm(this.writablePath(environment, target), { recursive: true }).then(undefined, notFound); },
         digest: async (target) => {
           usable();
           return createHash('sha256').update(await fs.readFile(this.envPath(environment, target)).then(undefined, notFound)).digest('hex');

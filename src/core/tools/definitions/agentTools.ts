@@ -25,6 +25,7 @@ import { getSubagentRunInheritance, runSubagent } from '../../agent/subagentRunn
 import { materializeDelegatedUserTurn } from '../../subagent/delegatedUserTurnMaterializer';
 import type { SubagentProgressEvent } from '../../agent/subagentLoop';
 import { createSubagentController } from '../../agent/subagentAbort';
+import { PRESET_AGENTS, buildPresetAgent } from '../../agent/presetAgent';
 import { takeDispatchInstructionReport } from '../../agent/dispatchInstructionReport';
 import { useChatStore } from '../../../stores/chatStore';
 import { useSettingsStore } from '../../../stores/settingsStore';
@@ -197,38 +198,6 @@ export const useSkillTool: ToolDefinition = {
   isConcurrencySafe: false,
 };
 
-// System preset agent definitions — used by delegate_to_agent type parameter
-// These are internal roles, not visible to users in the toolbox
-const PRESET_AGENTS: Record<string, { description: string; systemPrompt: string; tools: string[] }> = {
-  research: {
-    description: 'Information search and research',
-    systemPrompt: 'You are a professional research assistant. Focus on searching, reading, and analyzing information, and output structured research results.',
-    tools: [TOOL_NAMES.READ_FILE, TOOL_NAMES.LIST_DIRECTORY, TOOL_NAMES.FIND_FILES, TOOL_NAMES.SEARCH_FILES, TOOL_NAMES.WEB_SEARCH, TOOL_NAMES.HTTP_FETCH],
-  },
-  writer: {
-    description: 'Content creation and document writing',
-    systemPrompt: 'You are a professional writing assistant. Skilled at writing documents, reports, emails, and other text content.',
-    tools: [TOOL_NAMES.READ_FILE, TOOL_NAMES.WRITE_FILE, TOOL_NAMES.EDIT_FILE, TOOL_NAMES.LIST_DIRECTORY, TOOL_NAMES.FIND_FILES, TOOL_NAMES.SEARCH_FILES, TOOL_NAMES.WEB_SEARCH],
-  },
-  executor: {
-    description: 'Executing complex operational tasks',
-    systemPrompt: 'You are an efficient execution assistant. Able to use various tools to complete file operations, command execution, and other tasks.',
-    tools: [], // Empty = all tools allowed except nested delegation and user prompts.
-  },
-};
-
-function buildPresetAgent(type: string, _task: string): SubagentDefinition {
-  const preset = PRESET_AGENTS[type];
-  return {
-    name: `preset-${type}`,
-    description: preset.description,
-    systemPrompt: preset.systemPrompt,
-    filePath: '__preset__',
-    tools: preset.tools.length > 0 ? preset.tools : undefined,
-    maxTurns: type === 'research' ? 15 : 20,
-  };
-}
-
 /**
  * Trailing-edge window for persisting a delegated member's step snapshot.
  * Each persist rewrites the whole assistant message to disk
@@ -296,7 +265,7 @@ export const delegateToAgentTool: ToolDefinition = {
     }
     if (agentType && PRESET_AGENTS[agentType]) {
       // System preset role
-      agent = buildPresetAgent(agentType, task);
+      agent = buildPresetAgent(agentType);
     } else if (agentName) {
       // User-defined agent
       agent = agentRegistry.getAgent(agentName);

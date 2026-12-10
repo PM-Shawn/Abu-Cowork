@@ -1,4 +1,5 @@
 import path from 'node:path';
+import type { RuntimeHost } from '@/core/agent/runtimeHost';
 import { FileOperationDenied } from '@/core/tools/fileOperation';
 import { WORKER_ERROR_CODES } from '@abu/protocol/worker';
 import { isDaemonError, type DaemonChannel, type DaemonParams, type DaemonResult } from '../daemonChannel';
@@ -6,6 +7,8 @@ import { isDaemonError, type DaemonChannel, type DaemonParams, type DaemonResult
 /** Paths inside the task environment, as the model and the commands see them. */
 export const ENV_WORKSPACE = '/workspace';
 export const ENV_HOME = '/home/abu';
+export const ENV_SKILLS_DIR = '/opt/abu-skills';
+const roots = [[ENV_WORKSPACE, 'workspace'], [ENV_HOME, 'home'], [ENV_SKILLS_DIR, 'skills']] as const;
 
 type EnvPath = DaemonParams<'env.file'>['path'];
 export type EnvEntryKind = 'file' | 'directory' | 'symlink' | 'other';
@@ -24,17 +27,23 @@ export function toEnvPath(target: string): EnvPath {
     throw new FileOperationDenied(`Error: a path in the task environment must be absolute: ${String(target)}`);
   }
   const normalized = path.posix.normalize(target).replace(/\/+$/, '') || '/';
-  for (const [prefix, root] of [[ENV_WORKSPACE, 'workspace'], [ENV_HOME, 'home']] as const) {
+  for (const [prefix, root] of roots) {
     if (normalized === prefix) return { root, path: '' };
     if (normalized.startsWith(prefix + '/')) return { root, path: normalized.slice(prefix.length + 1) };
   }
-  throw new FileOperationDenied(`Error: ${target} is outside the task environment (${ENV_WORKSPACE}, ${ENV_HOME})`);
+  throw new FileOperationDenied(`Error: ${target} is outside the task environment`);
+}
+
+function writablePath(target: string): EnvPath {
+  const resolved = toEnvPath(target);
+  if (resolved.root === 'skills') throw new FileOperationDenied('Skills are read-only');
+  return resolved;
 }
 
 export function isEnvPath(target: unknown): target is string {
   if (typeof target !== 'string' || !path.posix.isAbsolute(target)) return false;
   const normalized = path.posix.normalize(target);
-  return [ENV_WORKSPACE, ENV_HOME].some(prefix => normalized === prefix || normalized.startsWith(prefix + '/'));
+  return roots.some(([prefix]) => normalized === prefix || normalized.startsWith(prefix + '/'));
 }
 
 export interface EnvExecResult {
@@ -55,7 +64,31 @@ export interface EnvFiles {
   /** The entry kind at a path, or null when nothing is there. */
   kind(target: string): Promise<EnvEntryKind | null>;
   makeDirectories(target: string): Promise<void>;
-  exec(cmd: string[], options: { cwd: string; timeoutMs: number; maxOutputBytes: number; stdin?: string }): Promise<EnvExecResult>;
+  exec(cmd: string[], options: { toolUseId: string; cwd: string; timeoutMs: number; maxOutputBytes: number; stdin?: string }): Promise<EnvExecResult>;
+}
+
+export function withEnvSkillFiles(nodeFiles: RuntimeHost['resourceFiles'], env: EnvFiles): RuntimeHost['resourceFiles'] {
+  function inWorkspace(target: string) {
+    return target === ENV_WORKSPACE || target.startsWith(ENV_WORKSPACE + '/');
+  }
+  async function stat(target: string) {
+    const kind = await env.kind(target);
+    if (!kind) throw new EnvPathNotFound(target);
+    return { isFile: kind === 'file', isDirectory: kind === 'directory', isSymlink: kind === 'symlink',
+      size: kind === 'file' ? (await env.read(target)).length : 0, mtime: null };
+  }
+  return {
+    exists: target => inWorkspace(target) ? env.kind(target).then(kind => kind !== null) : nodeFiles.exists(target),
+    readTextFile: target => inWorkspace(target) ? env.read(target).then(bytes => new TextDecoder().decode(bytes)) : nodeFiles.readTextFile(target),
+    readDir: async target => inWorkspace(target) ? (await env.list(target)).map(entry => ({ name: entry.name,
+      isFile: entry.kind === 'file', isDirectory: entry.kind === 'directory', isSymlink: entry.kind === 'symlink' })) : nodeFiles.readDir(target),
+    stat: target => inWorkspace(target) ? stat(target) : nodeFiles.stat(target),
+    lstat: target => {
+      if (inWorkspace(target)) return stat(target);
+      if (!nodeFiles.lstat) throw new Error('Resource reader requires lstat');
+      return nodeFiles.lstat(target);
+    },
+  };
 }
 
 /** File and command access to the task environment through the daemon. */
@@ -78,14 +111,14 @@ export function createEnvFiles(daemon: Pick<DaemonChannel, 'request'>): EnvFiles
       return new Uint8Array(Buffer.from(result.data, 'base64'));
     },
     async write(target, bytes) {
-      await file({ op: 'write', path: toEnvPath(target), data: Buffer.from(bytes).toString('base64') }, target);
+      await file({ op: 'write', path: writablePath(target), data: Buffer.from(bytes).toString('base64') }, target);
     },
     list,
     async rename(from, to) {
-      await file({ op: 'rename', path: toEnvPath(from), to: toEnvPath(to) }, from);
+      await file({ op: 'rename', path: writablePath(from), to: writablePath(to) }, from);
     },
     async remove(target) {
-      await file({ op: 'remove', path: toEnvPath(target) }, target);
+      await file({ op: 'remove', path: writablePath(target) }, target);
     },
     async digest(target) {
       const result = await file({ op: 'digest', path: toEnvPath(target) }, target);
@@ -94,7 +127,7 @@ export function createEnvFiles(daemon: Pick<DaemonChannel, 'request'>): EnvFiles
     },
     async kind(target) {
       const normalized = path.posix.normalize(target).replace(/\/+$/, '');
-      if (normalized === ENV_WORKSPACE || normalized === ENV_HOME) return 'directory';
+      if (roots.some(([prefix]) => prefix === normalized)) return 'directory';
       toEnvPath(normalized);
       const parent = path.posix.dirname(normalized);
       const name = path.posix.basename(normalized);
@@ -105,13 +138,11 @@ export function createEnvFiles(daemon: Pick<DaemonChannel, 'request'>): EnvFiles
       return entries.find(entry => entry.name === name)?.kind ?? null;
     },
     async makeDirectories(target) {
-      toEnvPath(target);
-      const result = await files.exec(['mkdir', '-p', '--', target], { cwd: ENV_WORKSPACE, timeoutMs: 30_000, maxOutputBytes: 64 * 1024 });
-      if (result.exitCode !== 0) throw new Error(`Could not create ${target}: ${result.stderr.trim() || `exit code ${String(result.exitCode)}`}`);
+      await file({ op: 'mkdir', path: writablePath(target) }, target);
     },
     async exec(cmd, options) {
       toEnvPath(options.cwd);
-      return daemon.request('env.exec', { cmd, cwd: options.cwd, env: {}, timeoutMs: options.timeoutMs, maxOutputBytes: options.maxOutputBytes,
+      return daemon.request('env.exec', { toolUseId: options.toolUseId, cmd, cwd: options.cwd, env: {}, timeoutMs: options.timeoutMs, maxOutputBytes: options.maxOutputBytes,
         ...(options.stdin === undefined ? {} : { stdin: Buffer.from(options.stdin, 'utf8').toString('base64') }) });
     },
   };

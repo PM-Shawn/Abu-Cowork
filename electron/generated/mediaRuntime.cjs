@@ -49607,6 +49607,7 @@ var zhCN = {
       roundInterrupted: "已中断",
       roundFailed: "运行出错",
       notifyBlockedTitle: "目标卡住了：{objective}",
+      notifyRetrying: "模型服务暂时无法使用，阿布会每 15 分钟重试一次。",
       maxTurnsAutoContinue: "目标模式会自动接着做"
     }
   },
@@ -51803,6 +51804,7 @@ var zhCN = {
     status: "状态",
     totalRuns: "共执行 {count} 次",
     taskCompleted: "定时任务「{name}」已完成",
+    catchupTaskName: "{name}（补跑）",
     taskError: "定时任务「{name}」执行出错",
     onlyRunWhileAwake: "定时任务仅在应用打开且电脑未休眠时运行",
     askAbuToCreate: "让阿布帮你创建",
@@ -54178,6 +54180,7 @@ var enUS = {
       roundInterrupted: "stopped",
       roundFailed: "failed",
       notifyBlockedTitle: "Goal blocked: {objective}",
+      notifyRetrying: "The model service is still unavailable. Abu will retry every 15 minutes.",
       maxTurnsAutoContinue: "Goal mode keeps going automatically"
     }
   },
@@ -56373,6 +56376,7 @@ var enUS = {
     status: "Status",
     totalRuns: "{count} total runs",
     taskCompleted: 'Task "{name}" completed',
+    catchupTaskName: "{name} (catch-up run)",
     taskError: 'Task "{name}" failed',
     onlyRunWhileAwake: "Scheduled tasks only run while the app is open and your computer is awake",
     askAbuToCreate: "Ask Abu to create",

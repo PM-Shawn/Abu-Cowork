@@ -3871,6 +3871,9 @@ const zhCN: TranslationDict = {
     devicesUnavailable: '连接服务器后才能查看设备。',
     runFailedEventTooLarge: '这次事件带来的数据太多，没有运行。请让发送方只发送任务需要的内容。',
     runFailedEventQueueFull: '等待上一次运行结束的事件太多，这次事件没有运行。',
+    runFailedWatchPermissionDenied: '服务器没有读取这个文件夹的权限，已停止监听。请在服务器上检查文件夹权限，再暂停并重新开启这个触发器。',
+    runFailedWatchLimitReached: '服务器能同时监听的文件夹已经用完，已停止监听。请减少监听的文件夹，再暂停并重新开启这个触发器。',
+    runFailedWatchTooLarge: '监听的文件夹里文件和子文件夹太多，已停止监听。请改为监听其中更小的文件夹。',
   },
 
   cloudRun: {

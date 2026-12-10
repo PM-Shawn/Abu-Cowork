@@ -1,5 +1,5 @@
 import { mkdir } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { chmodSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
@@ -137,6 +137,29 @@ it('runs one event of a trigger and five triggers at once, retrying a waiting ev
   expect(outcomes()[0]).toEqual(['eventQueueFull', 'running']);
   held.release('Ready');
 }, 60_000);
+
+// A folder's mode refuses no reader on Windows, nor root anywhere.
+it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+  'starts with a watched folder the server may not read, and records that trigger as failed and tells the desktop', async () => {
+    fixture = await startRunFixture({ workerPath, scratch, answer: () => 'Ready' });
+    const folder = join(fixture.store.dataDir, 'cloud-folders', 'private');
+    await mkdir(folder, { recursive: true });
+    fixture.store.db.prepare('INSERT INTO cloud_folders (id,name,created_at) VALUES (?,?,?)').run('private', 'Private', 1);
+    connect();
+    const watched: Trigger = { ...trigger, id: 'watch', source: { type: 'file', cloudFolderId: 'private', path: '.', events: ['create'] } };
+    service.triggers.upsert(watched);
+    service.schedules.upsert(task);
+    chmodSync(folder, 0o000);
+    try {
+      service.start();
+      await vi.advanceTimersByTimeAsync(30_000);
+    } finally {
+      chmodSync(folder, 0o755);
+    }
+    expect(service.triggers.require('watch').runs).toEqual([expect.objectContaining({ status: 'error', error: 'watchPermissionDenied', conversationId: '' })]);
+    expect(failures()).toEqual([{ kind: 'trigger', automationId: 'watch', name: trigger.name, reason: 'watchPermissionDenied' }]);
+    expect(service.schedules.require(task.id).runs[0]?.status).toBe('running');
+  }, 60_000);
 
 it('runs on Shanghai time and coalesces three missed days into one labelled catch-up conversation', async () => {
   fixture = await startRunFixture({ workerPath, scratch, answer: () => 'Ready' });

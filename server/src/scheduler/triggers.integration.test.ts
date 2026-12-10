@@ -1,11 +1,12 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { RpcErrorCode } from '@abu/protocol';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { Trigger } from '@/types/trigger';
+import type { FileSource, Trigger } from '@/types/trigger';
 import { openStore, type Store } from '../store/store';
 import { SqliteTriggers } from './stores';
-import { TriggerSources } from './triggers';
+import { MAX_WATCHED_DIRECTORIES, MAX_WATCHED_ENTRIES, TriggerSources } from './triggers';
 
 const start = 1_800_000_000_000;
 let dataDir: string;
@@ -13,6 +14,7 @@ let store: Store;
 let triggers: SqliteTriggers;
 let sources: TriggerSources;
 let published: { id: string; payload: unknown }[];
+let failed: { id: string; reason: string }[];
 let onEvent: () => void;
 
 const file: Trigger = {
@@ -37,9 +39,20 @@ beforeEach(() => {
   store = openStore(join(dataDir, 'abu.db'), () => new Date().getTime());
   triggers = new SqliteTriggers(store);
   published = [];
+  failed = [];
   onEvent = () => {};
-  sources = new TriggerSources(store, triggers, (id, payload) => { published.push({ id, payload }); onEvent(); });
+  sources = new TriggerSources(store, triggers, (id, payload) => { published.push({ id, payload }); onEvent(); },
+    (id, reason) => { failed.push({ id, reason }); });
 });
+
+function refusal(work: () => void): unknown {
+  try {
+    work();
+  } catch (error) {
+    return error;
+  }
+  return undefined;
+}
 
 afterEach(() => {
   sources.stop();
@@ -142,3 +155,56 @@ it('uses the desktop cron timing and resets the interval on reconfiguration, pau
   await vi.advanceTimersByTimeAsync(30_000);
   expect(published).toHaveLength(2);
 });
+
+// A folder's mode refuses no reader on Windows, nor root anywhere.
+it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+  'stops only the trigger whose folder the server may not read, reports it once, and tries again after a pause',
+  () => {
+    const open = addCloudFolder('shared');
+    const locked = addCloudFolder('private');
+    const privateTrigger: Trigger = { ...file, id: 'private', source: { ...file.source as FileSource, cloudFolderId: 'private' } };
+    triggers.upsert(file);
+    triggers.upsert(privateTrigger);
+    chmodSync(locked, 0o000);
+    try {
+      sources.refresh();
+      sources.refresh();
+      expect(failed).toEqual([{ id: 'private', reason: 'watchPermissionDenied' }]);
+      writeFileSync(join(open, 'new.txt'), 'created');
+      sources.refresh();
+      expect(published).toEqual([{ id: 'file', payload: { event: 'create', paths: ['new.txt'], watchPath: '.' } }]);
+    } finally {
+      chmodSync(locked, 0o755);
+    }
+    triggers.upsert({ ...privateTrigger, status: 'paused' });
+    sources.refresh();
+    triggers.upsert(privateTrigger);
+    sources.refresh();
+    writeFileSync(join(locked, 'later.txt'), 'created');
+    sources.refresh();
+    expect(failed).toHaveLength(1);
+    expect(published.at(-1)).toEqual({ id: 'private', payload: { event: 'create', paths: ['later.txt'], watchPath: '.' } });
+  },
+);
+
+it('stops a saved trigger that watches more folders than allowed and refuses to save one over either limit', () => {
+  const wide = addCloudFolder('shared');
+  for (let index = 0; index < MAX_WATCHED_DIRECTORIES; index += 1) mkdirSync(join(wide, `folder-${index}`));
+  // The watched folder itself is one of the entries.
+  const crowded = addCloudFolder('crowded');
+  for (let index = 1; index < MAX_WATCHED_ENTRIES; index += 1) writeFileSync(join(crowded, `file-${index}.txt`), '');
+  const crowdedSource: FileSource = { ...file.source as FileSource, cloudFolderId: 'crowded' };
+  triggers.upsert(file);
+  sources.refresh();
+  expect(failed).toEqual([{ id: 'file', reason: 'watchTooLarge' }]);
+
+  // The watched folder itself is one of the folders.
+  expect(refusal(() => sources.check(file.source as FileSource))).toMatchObject({
+    code: RpcErrorCode.invalidParams, message: expect.stringContaining(String(MAX_WATCHED_DIRECTORIES)),
+  });
+  expect(refusal(() => sources.check(crowdedSource))).toBeUndefined();
+  writeFileSync(join(crowded, 'one-more.txt'), '');
+  expect(refusal(() => sources.check(crowdedSource))).toMatchObject({
+    code: RpcErrorCode.invalidParams, message: expect.stringContaining(String(MAX_WATCHED_ENTRIES)),
+  });
+}, 60_000);

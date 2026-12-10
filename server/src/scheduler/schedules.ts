@@ -2,6 +2,7 @@ import { methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
 import { RpcFailure } from '../link/rpcFailure';
 import type { MethodContext, MethodRouter } from '../link/session';
+import type { FileSource } from '@/types/trigger';
 import type { SqliteSchedules, SqliteTriggers } from './stores';
 
 interface AutomationMethods {
@@ -10,6 +11,8 @@ interface AutomationMethods {
   origin(): string;
   ensureCertificate(): Promise<void>;
   sourcesChanged(): void;
+  /** Refuses a file source the server could not watch. */
+  checkSource(source: FileSource): void;
 }
 
 type ScheduleInput = z.output<typeof methods['schedules.upsert']['params']>;
@@ -48,7 +51,10 @@ export function registerAutomationMethods(router: MethodRouter, services: Automa
 
   async function prepare({ trigger }: TriggerInput) {
     requireFolder(trigger.action.cloudFolderId);
-    if (trigger.source.type === 'file') requireFolder(trigger.source.cloudFolderId);
+    if (trigger.source.type === 'file') {
+      requireFolder(trigger.source.cloudFolderId);
+      services.checkSource(trigger.source);
+    }
     if (trigger.source.type === 'http') await services.ensureCertificate();
   }
   function saveTrigger({ trigger }: TriggerInput, { device, afterReply }: MethodContext) {

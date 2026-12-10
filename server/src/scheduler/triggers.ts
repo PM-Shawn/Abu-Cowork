@@ -1,21 +1,68 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, realpathSync, watch, type BigIntStats, type FSWatcher } from 'node:fs';
 import { join } from 'node:path';
+import { RpcErrorCode } from '@abu/protocol';
 import { matchGlob } from '@/core/trigger/eventFilter';
 import type { FileSource, Trigger } from '@/types/trigger';
+import { RpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
 import type { SqliteTriggers } from './stores';
 
 type Dispatch = (id: string, data: unknown) => void;
+/** Why a file trigger stopped watching; the desktop words each reason. */
+export type SourceFailure = 'watchPermissionDenied' | 'watchLimitReached' | 'watchTooLarge';
+type Fail = (id: string, reason: SourceFailure) => void;
 type FileEvent = FileSource['events'][number];
 type Inventory = Map<string, string>;
 
 const MAX_TIMER_DELAY = 2_147_483_647;
 const MIN_CRON_SECONDS = 10;
 const folderIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9-]{0,127}$/u;
+/**
+ * Folders one file trigger watches. Each takes an operating-system watch, and Linux gives a
+ * user 8192 inotify watches by default on older kernels, which every trigger shares.
+ */
+export const MAX_WATCHED_DIRECTORIES = 1_000;
+/** Files and folders one file trigger compares; a scan reads the metadata of each, on every tick and change. */
+export const MAX_WATCHED_ENTRIES = 10_000;
 
 interface Reader {
-  entries: Inventory;
+  add(relative: string, metadata: string): void;
   watch(path: string, relative: string, stat: BigIntStats): void;
+}
+
+/** A watched path that holds more than a trigger may watch. */
+class SourceTooLarge extends Error {}
+
+/**
+ * The failures that stop one trigger's watching and leave the rest of the server running: the
+ * server may not read the folder, or the system has no watch or descriptor left for it.
+ */
+function sourceFailure(error: unknown): SourceFailure | undefined {
+  if (error instanceof SourceTooLarge) return 'watchTooLarge';
+  const code = error instanceof Error && 'code' in error ? error.code : undefined;
+  if (code === 'EACCES' || code === 'EPERM') return 'watchPermissionDenied';
+  if (code === 'ENOSPC' || code === 'EMFILE') return 'watchLimitReached';
+  return undefined;
+}
+
+function countedReader(onWatch: Reader['watch'] = () => {}): { reader: Reader; entries: Inventory } {
+  const entries: Inventory = new Map();
+  let directories = 0;
+  return {
+    entries,
+    reader: {
+      add(relative, metadata) {
+        if (entries.size >= MAX_WATCHED_ENTRIES) {
+          throw new SourceTooLarge(`The watched path holds more than ${MAX_WATCHED_ENTRIES} files and folders`);
+        }
+        entries.set(relative, metadata);
+      },
+      watch(path, relative, stat) {
+        if (++directories > MAX_WATCHED_DIRECTORIES) throw new SourceTooLarge(`The watched path holds more than ${MAX_WATCHED_DIRECTORIES} folders`);
+        onWatch(path, relative, stat);
+      },
+    },
+  };
 }
 
 interface SourceWatcher {
@@ -68,13 +115,13 @@ function inspect(path: string, relative: string, remaining: readonly string[], r
           inspect(join(stablePath, child), relative ? `${relative}/${child}` : child, rest, reader);
           return;
         }
-        if (relative) reader.entries.set(relative, `dir:${identity(opened)}:${opened.mode}`);
+        if (relative) reader.add(relative, `dir:${identity(opened)}:${opened.mode}`);
         for (const name of readdirSync(stablePath).sort()) {
           inspect(join(stablePath, name), relative ? `${relative}/${name}` : name, [], reader, false);
         }
       });
     } else if (remaining.length === 0 && stat.isFile() && relative !== '') {
-      reader.entries.set(relative, `file:${identity(stat)}:${stat.size}:${stat.mode}:${stat.mtimeNs}:${stat.ctimeNs}`);
+      reader.add(relative, `file:${identity(stat)}:${stat.size}:${stat.mode}:${stat.mtimeNs}:${stat.ctimeNs}`);
       if (explicit && process.platform !== 'linux' && realpathSync.native(path) === path) reader.watch(path, relative, stat);
     }
   } catch (error) {
@@ -103,29 +150,37 @@ class FileWatcher implements SourceWatcher {
   private readonly available: () => boolean;
   private readonly source: FileSource;
   private readonly dispatch: (data: unknown) => void;
+  private readonly fail: (error: unknown) => void;
 
-  constructor(base: string, components: readonly string[], available: () => boolean, source: FileSource, dispatch: (data: unknown) => void) {
+  constructor(base: string, components: readonly string[], available: () => boolean, source: FileSource,
+    dispatch: (data: unknown) => void, fail: (error: unknown) => void) {
     this.base = base;
     this.components = components;
     this.available = available;
     this.source = source;
     this.dispatch = dispatch;
+    this.fail = fail;
   }
 
   scan(): void {
     clearImmediate(this.queued);
     this.queued = undefined;
     if (!this.available()) return this.stop();
-    const entries: Inventory = new Map();
+    try {
+      this.read();
+    } catch (error) {
+      this.fail(error);
+    }
+  }
+
+  private read(): void {
     const seen = new Set<string>();
     const folderName = this.components[0];
-    inspect(this.base, '', this.components, {
-      entries,
-      watch: (path, relative, stat) => {
-        seen.add(relative);
-        this.watch(path, relative, stat);
-      },
+    const { reader, entries } = countedReader((path, relative, stat) => {
+      seen.add(relative);
+      this.watch(path, relative, stat);
     });
+    inspect(this.base, '', this.components, reader);
     for (const [path, watcher] of this.watchers) {
       if (!seen.has(path)) {
         watcher.handle.close();
@@ -168,7 +223,7 @@ class FileWatcher implements SourceWatcher {
     });
     this.watchers.set(relative, { inode, handle });
     handle.on('error', error => {
-      if (!replacedPath(error)) throw error;
+      if (!replacedPath(error)) return this.fail(error);
       if (this.watchers.get(relative)?.handle !== handle) return;
       this.watchers.delete(relative);
       handle.close();
@@ -182,12 +237,16 @@ export class TriggerSources {
   private readonly store: Store;
   private readonly triggers: SqliteTriggers;
   private readonly dispatch: Dispatch;
+  private readonly fail: Fail;
   private readonly folderRoot: string;
+  /** The source of each trigger whose watching failed; it is tried again once it changes or the trigger is paused. */
+  private readonly failures = new Map<string, string>();
 
-  constructor(store: Store, triggers: SqliteTriggers, dispatch: Dispatch) {
+  constructor(store: Store, triggers: SqliteTriggers, dispatch: Dispatch, fail: Fail) {
     this.store = store;
     this.triggers = triggers;
     this.dispatch = dispatch;
+    this.fail = fail;
     this.folderRoot = join(realpathSync.native(store.dataDir), 'cloud-folders');
   }
 
@@ -198,10 +257,12 @@ export class TriggerSources {
       if (location !== 'cloud' || status !== 'active' || (source.type !== 'file' && source.type !== 'cron')) continue;
       retain.add(id);
       const key = JSON.stringify(source);
+      if (this.failures.get(id) === key) continue;
+      this.failures.delete(id);
       let active = this.active.get(id);
       if (active?.key !== key) {
         this.remove(id);
-        const watcher = this.start(id, source);
+        const watcher = this.start(id, key, source);
         if (!watcher) continue;
         active = { key, watcher };
         this.active.set(id, active);
@@ -209,6 +270,29 @@ export class TriggerSources {
       active.watcher.scan?.();
     }
     for (const id of this.active.keys()) if (!retain.has(id)) this.remove(id);
+    for (const id of this.failures.keys()) if (!retain.has(id)) this.failures.delete(id);
+  }
+
+  /** Reads a file source once as its watcher would; one the server could not watch is refused. */
+  check(source: FileSource): void {
+    const components = pathComponents(source.path);
+    if (!source.cloudFolderId || !components) return;
+    try {
+      inspect(this.folderRoot, '', [source.cloudFolderId, ...components], countedReader().reader);
+    } catch (error) {
+      if (!sourceFailure(error)) throw error;
+      throw new RpcFailure(RpcErrorCode.invalidParams, (error as Error).message);
+    }
+  }
+
+  /** One trigger stops watching and is reported; the server and the other triggers go on. */
+  private failed(id: string, key: string, watcher: SourceWatcher, error: unknown): void {
+    const reason = sourceFailure(error);
+    if (!reason) throw error;
+    if (this.active.get(id)?.watcher !== watcher) return;
+    this.remove(id);
+    this.failures.set(id, key);
+    this.fail(id, reason);
   }
 
   stop(): void {
@@ -220,7 +304,7 @@ export class TriggerSources {
     this.active.delete(id);
   }
 
-  private start(id: string, source: Extract<Trigger['source'], { type: 'cron' | 'file' }>): SourceWatcher | undefined {
+  private start(id: string, key: string, source: Extract<Trigger['source'], { type: 'cron' | 'file' }>): SourceWatcher | undefined {
     if (source.type === 'cron') {
       if (source.intervalSeconds < MIN_CRON_SECONDS) return undefined;
       const interval = source.intervalSeconds * 1000;
@@ -242,7 +326,8 @@ export class TriggerSources {
     const components = pathComponents(source.path);
     if (!folderId || !folderIdPattern.test(folderId) || !components) return undefined;
     const registered = this.store.db.prepare('SELECT 1 FROM cloud_folders WHERE id=? AND deleted_at IS NULL');
-    return new FileWatcher(this.folderRoot, [folderId, ...components], () => registered.get(folderId) !== undefined, source,
-      data => this.dispatch(id, data));
+    const watcher: FileWatcher = new FileWatcher(this.folderRoot, [folderId, ...components], () => registered.get(folderId) !== undefined,
+      source, data => this.dispatch(id, data), error => this.failed(id, key, watcher, error));
+    return watcher;
   }
 }

@@ -4707,6 +4707,9 @@ export interface TranslationDict {
     devicesUnavailable: string;
     runFailedEventTooLarge: string;
     runFailedEventQueueFull: string;
+    runFailedWatchPermissionDenied: string;
+    runFailedWatchLimitReached: string;
+    runFailedWatchTooLarge: string;
   };
 
   // Written by the server: tool results it records for a run and the texts

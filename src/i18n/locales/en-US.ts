@@ -3869,6 +3869,9 @@ const enUS: TranslationDict = {
     devicesUnavailable: 'Connect to the server to see its devices.',
     runFailedEventTooLarge: 'The event carried too much data and did not run. Have the sender send only what the task needs.',
     runFailedEventQueueFull: 'Too many events were waiting for the previous run to finish, so this one did not run.',
+    runFailedWatchPermissionDenied: 'The server may not read this folder, so watching stopped. Check the folder\'s permissions on the server, then pause and resume the trigger.',
+    runFailedWatchLimitReached: 'The server can watch no more folders, so watching stopped. Watch fewer folders, then pause and resume the trigger.',
+    runFailedWatchTooLarge: 'The watched folder holds too many files and folders, so watching stopped. Watch a smaller folder inside it.',
   },
 
   cloudRun: {

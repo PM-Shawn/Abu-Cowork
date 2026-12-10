@@ -90,7 +90,8 @@ export class AutomationService {
     this.events = events;
     this.schedules = new SqliteSchedules(store);
     this.triggers = new SqliteTriggers(store);
-    this.sources = new TriggerSources(store, this.triggers, (id, data) => this.dispatch(id, data));
+    this.sources = new TriggerSources(store, this.triggers, (id, data) => this.dispatch(id, data),
+      (id, reason) => this.refuseTrigger(this.triggers.get(id)!, reason));
   }
 
   start() {
@@ -181,7 +182,7 @@ export class AutomationService {
     }, runId => this.triggers.appendRun({ ...base, id: runId, conversationId, status: 'running' }, digest));
   }
 
-  /** An event that cannot run: recorded with its reason and no conversation, and the desktop is told. */
+  /** An event that cannot run, or a source that stopped: recorded with its reason and no conversation, and the desktop is told. */
   private refuseTrigger(trigger: Trigger, reason: RunFailureReason, summary?: string) {
     const now = this.store.now();
     this.triggers.appendRun({

@@ -113,6 +113,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   function registerAutomations(link: LinkServices, service: AutomationService) {
     registerAutomationMethods(link.router, {
       schedules: service.schedules, triggers: service.triggers, origin, sourcesChanged: () => service.sources.refresh(),
+      checkSource: source => service.sources.check(source),
       ensureCertificate: async () => { if (!options.webhookOrigin) await tls.ensureCertificate(); },
     });
   }

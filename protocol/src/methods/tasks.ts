@@ -93,7 +93,9 @@ export const taskMethods = {
 const pendingItem = z.strictObject({ id, revision: uint, detail: jsonObject });
 export const notifyKind = z.enum(['done', 'action', 'failed', 'scheduleDone', 'retrying', 'goalStopped']);
 /** Why a run did not start; the desktop words each reason in its interface language. */
-export const runFailureReason = z.enum(['eventTooLarge', 'eventQueueFull']);
+export const runFailureReason = z.enum([
+  'eventTooLarge', 'eventQueueFull', 'watchPermissionDenied', 'watchLimitReached', 'watchTooLarge',
+]);
 
 export const taskEvents = {
   'run.state': z.strictObject({

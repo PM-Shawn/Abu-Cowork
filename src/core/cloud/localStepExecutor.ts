@@ -89,12 +89,16 @@ export function createLocalStepExecutor(options: { serverId: string; deviceId: s
     const { conversationId, deviceId, tool, toolUseId, argsSha256, approved } = params;
     if (deviceId !== options.deviceId) throw new Error('This step belongs to another computer');
     const runId = params.runId ?? params.stepId;
-    if (endedRuns.has(runId)) throw new Error('This device step belongs to a run that has ended');
-    if (!options.allowed()) return { deferred: true };
+    const identity = { serverId: options.serverId, deviceId, conversationId, tool, toolUseId, argsSha256 };
     const calls = runs.get(runId) ?? new Map<string, Attempt>();
-    runs.set(runId, calls);
+    if (options.allowed() && !endedRuns.has(runId)) runs.set(runId, calls);
     if (await digestLocalStepInput(params.input) !== argsSha256) throw new Error('Device tool input digest mismatch');
-    if (!options.allowed() || runs.get(runId) !== calls) return { deferred: true };
+    if (!options.allowed() || runs.get(runId) !== calls || endedRuns.has(runId)) {
+      const saved = await record('localStep.lookup', identity);
+      if (saved !== null) return methods['localStep.run'].result.parse(saved);
+      if (endedRuns.has(runId)) throw new Error('This device step belongs to a run that has ended');
+      return { deferred: true };
+    }
     const key = JSON.stringify([conversationId, toolUseId]);
     const prior = calls.get(key);
     if (prior && prior.tool === tool && prior.digest === argsSha256) {
@@ -111,11 +115,10 @@ export function createLocalStepExecutor(options: { serverId: string; deviceId: s
     const controller = new AbortController();
     let offer!: (value: Reply) => void;
     const offered = new Promise<Reply>(resolve => { offer = resolve; });
-    const identity = { serverId: options.serverId, deviceId, conversationId, tool, toolUseId, argsSha256 };
     const completion = (async (): Promise<Reply> => {
       const saved = await record('localStep.lookup', identity);
-      if (controller.signal.aborted || !options.allowed()) return { deferred: true };
       if (saved !== null) return methods['localStep.run'].result.parse(saved);
+      if (controller.signal.aborted || !options.allowed()) return { deferred: true };
       let started = false;
       const result = await options.execute(params, async summary => {
         if (!options.allowed() || controller.signal.aborted) return false;
@@ -128,8 +131,9 @@ export function createLocalStepExecutor(options: { serverId: string; deviceId: s
         started = true;
       });
       const reply = methods['localStep.run'].result.parse({ result });
-      if (started || !controller.signal.aborted) await record('localStep.complete', { ...identity, reply });
-      return options.allowed() && !controller.signal.aborted ? reply : { deferred: true };
+      if (controller.signal.aborted && !started) return { deferred: true };
+      await record('localStep.complete', { ...identity, reply });
+      return reply;
     })();
     const attempt: Attempt = {
       tool, digest: argsSha256, controller, reply: Promise.race([offered, completion]), offer, completion,

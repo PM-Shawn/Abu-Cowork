@@ -1,4 +1,5 @@
-import { ALPN, decodeLine, encodeLine, methods, ProtocolError, RpcErrorCode, type RpcMethod } from '@abu/protocol';
+import { ALPN, decodeLine, encodeLine, methods, MIRROR_REQUEST_BYTES, ProtocolError, RpcErrorCode, type RpcMethod } from '@abu/protocol';
+import { visit } from 'jsonc-parser';
 import type { LinkConnection, LinkEndpoint } from '@abu/link-native';
 import type { z } from 'zod';
 import { deviceByPublicKey, getDevice, recordDeviceSeen, touchDevice, type Device } from '../store/devices';
@@ -49,6 +50,17 @@ type MethodPreparation = (params: never, context: MethodContext) => Promise<unkn
 
 /** Methods a session answers after `session.hello`; later work packages register theirs here. */
 export class MethodRouter {
+  private readonly failures = new Map<string, (params: never, device: Device, error: unknown) => unknown>();
+
+  onFailure<M extends RpcMethod>(method: M, handle: (params: Params<M>, device: Device, error: unknown) => unknown): void {
+    this.failures.set(method, handle);
+  }
+
+  failure(method: string, params: unknown, device: Device, error: unknown): unknown {
+    const handle = this.failures.get(method);
+    return handle ? handle(params as never, device, error) : error;
+  }
+
   private readonly forwards = new Map<string, (params: never, context: MethodContext) => Promise<unknown>>();
 
   registerForward<M extends Extract<RpcMethod, `remote.${string}`>>(method: M, handler: (params: Params<M>, context: MethodContext) => Promise<Result<M>>): void {
@@ -150,6 +162,23 @@ export interface SessionDeps {
 
 function errorReply(id: string | number | null, code: number, message: string): string {
   return encodeLine({ jsonrpc: '2.0', id, error: { code, message } });
+}
+
+/** LineReader consumes the newline. Inspect only routing fields before decoding a large request. */
+export function oversizedMirrorReply(line: string): string | undefined {
+  if (Buffer.byteLength(line) + 1 <= MIRROR_REQUEST_BYTES) return;
+  let method: unknown;
+  let id: string | number | null = null;
+  visit(line, {
+    onObjectBegin: (_offset, _length, _line, _column, path) => path().length === 0,
+    onArrayBegin: () => false,
+    onLiteralValue(value: unknown, _offset, _length, _line, _column, path) {
+      const [field] = path();
+      if (field === 'method') method = value;
+      if (field === 'id' && (typeof value === 'number' || typeof value === 'string')) id = value;
+    },
+  }, { disallowComments: true });
+  if (method === 'conversations.mirror.chunk') return errorReply(id, RpcErrorCode.invalidParams, 'Mirror request exceeds 8 MiB');
 }
 
 function eventLine(event: EventRecord): string {
@@ -282,6 +311,8 @@ export class Session {
     if (this.ending) return;
     let message;
     try {
+      const refusal = oversizedMirrorReply(line);
+      if (refusal) { await this.write(refusal); return; }
       message = decodeLine(line);
     } catch (error) {
       // A peer that breaks the wire format gets the reason and loses the connection.
@@ -324,7 +355,9 @@ export class Session {
     try {
       const result = await this.dispatch(method, message.params ?? {}, deferred);
       await this.write(encodeLine({ jsonrpc: '2.0', id, result: result as never }));
-    } catch (error) {
+    } catch (cause) {
+      deferred.length = 0;
+      const error = this.deps.router.failure(method, message.params, this.device, cause);
       if (error instanceof RpcFailure) {
         await this.write(errorReply(id, error.code, error.message));
       } else {

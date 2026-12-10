@@ -15,6 +15,7 @@
   "dependencies": {
     "@abu/link-native": "file:../link-native",
     "@scure/base": "2.5.1",
+    "jsonc-parser": "3.3.1",
     "qrcode": "1.5.4"
   }
 }

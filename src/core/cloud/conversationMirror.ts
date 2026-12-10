@@ -1,6 +1,6 @@
 import { appDataDir } from '@tauri-apps/api/path';
 import { listen } from '@tauri-apps/api/event';
-import { methods, RpcErrorCode } from '@abu/protocol';
+import { methods, MIRROR_CHUNK_BASE64_LENGTH, MIRROR_REQUEST_BYTES, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
 import { createConversationPaths } from '@/core/session/conversationPaths';
 import { rendererConversationFs as fs } from '@/core/session/conversationFsRenderer';
@@ -34,7 +34,7 @@ export async function mirrorConversation(call: CloudClient['call'], data: Mirror
     const lines: Mirror['lines'] = [];
     const params = { id: data.id, index: data.index, ledgerFromLine: offset, lines, checkpoint: data.checkpoint, clientRequestId: crypto.randomUUID() };
     const encoder = new TextEncoder();
-    const budget = 8 * 1024 ** 2;
+    const budget = MIRROR_REQUEST_BYTES;
     let size = encoder.encode(JSON.stringify({ jsonrpc: '2.0', id: Number.MAX_SAFE_INTEGER, method: 'conversations.mirror', params }) + '\n').length;
     for (let index = offset; index < data.lines.length; index++) {
       const lineBytes = encoder.encode(JSON.stringify(data.lines[index])).length + Number(lines.length > 0);
@@ -47,9 +47,9 @@ export async function mirrorConversation(call: CloudClient['call'], data: Mirror
     else {
       const bytes = encoder.encode(JSON.stringify(params));
       const transferId = crypto.randomUUID();
-      const chunkSize = 6 * 1024 ** 2 - 1024;
+      const chunkSize = MIRROR_CHUNK_BASE64_LENGTH / 4 * 3;
       for (let start = 0; start < bytes.length; start += chunkSize) {
-        await call('conversations.mirror.chunk', { transferId, offset: start, clientRequestId: crypto.randomUUID(),
+        await call('conversations.mirror.chunk', { conversationId: data.id, transferId, offset: start, clientRequestId: crypto.randomUUID(),
           data: uint8ArrayToBase64(bytes.subarray(start, start + chunkSize)), last: start + chunkSize >= bytes.length });
       }
     }

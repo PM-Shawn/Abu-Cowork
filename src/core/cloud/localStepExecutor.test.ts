@@ -80,11 +80,28 @@ it('releases completed results and open confirmations at the end of their own ru
   await run.invoke({ ...params, runId: 'run-b', toolUseId: 'other' });
   run.releaseRun('run-a');
   expect(closed).toEqual(['completed', 'waiting']);
-  await expect(run.invoke({ ...params, toolUseId: 'completed' })).rejects.toThrow(/ended/);
+  expect(await run.invoke({ ...params, toolUseId: 'completed' })).toEqual({ result: 'contents' });
+  await expect(run.invoke({ ...params, toolUseId: 'new' })).rejects.toThrow(/ended/);
   run.releaseRun('run-a');
   expect(closed).toEqual(['completed', 'waiting']);
   run.dispose();
   expect(closed).toEqual(['completed', 'waiting', 'other']);
+});
+
+it('replays a saved result after remote control is disabled without executing again', async () => {
+  let allowed = true;
+  let executions = 0;
+  const connect = () => createLocalStepExecutor({ ...journal, deviceId: 'device-1', allowed: () => allowed,
+    execute: async (_params, _confirm, _signal, begin) => { await begin(); executions++; return 'saved'; } });
+  const first = connect();
+  expect(await first.invoke(request.params)).toEqual({ result: 'saved' });
+  first.dispose();
+  allowed = false;
+  const next = connect();
+  expect(await next.invoke(request.params)).toEqual({ result: 'saved' });
+  expect(await next.invoke({ ...request.params, toolUseId: 'new' })).toEqual({ deferred: true });
+  expect(executions).toBe(1);
+  next.dispose();
 });
 
 it('reopens an unfinished confirmation and replays a completed result across connections', async () => {

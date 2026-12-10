@@ -126,6 +126,32 @@ describe('RunService', () => {
       await until(fixture, stateIs(fixture, id, 'finished'));
     } finally { await desk.close(); }
   });
+  it('resumes the saved worker boundary after final confirmation runs out of space', async () => {
+    const first = heldAnswer();
+    const fixture = await open({ answer: (_call, index) => index === 0 ? first.promise : 'Finished after writing' });
+    const router = new MethodRouter();
+    registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+    const desk = await openFileSession(fixture.store, { router });
+    const conversationId = 'writing';
+    const requestId = newRequestId();
+    const ready = Promise.withResolvers<void>();
+    const off = fixture.events.listen(event => { if (event.type === 'handoff.pendingChanged') ready.resolve(); });
+    try {
+      fixture.createConversation(conversationId);
+      fixture.service.enqueue({ conversationId, source: 'user', message: 'Write the note', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 1);
+      await desk.client.call('handoff.toDevice.request', { conversationId, deviceId: desk.device.deviceId, clientRequestId: requestId });
+      first.release({ calls: [WRITE('complete')] });
+      await ready.promise;
+      fixture.store.db.function('disk_full', () => { throw Object.assign(new Error('Full'), { code: 'SQLITE_FULL' }); });
+      fixture.store.db.exec('CREATE TEMP TRIGGER full_cursor BEFORE INSERT ON conversation_mirrors BEGIN SELECT disk_full(); END');
+      await expect(desk.client.call('handoff.toDevice.complete', { conversationId, requestId, clientRequestId: newRequestId() }))
+        .rejects.toMatchObject({ code: RpcErrorCode.diskFull });
+      await until(fixture, stateIs(fixture, conversationId, 'finished'));
+      expect(fixture.model.calls).toHaveLength(2);
+      expect(await fs.readFile(path.join(workspaceOf(fixture, conversationId), 'note.txt'), 'utf8')).toBe('complete');
+    } finally { off(); first.release('Finished'); await desk.close(); }
+  }, 60_000);
   it.each([false, true])('preserves transferred follow-up order (move back before processing: %s)', async moveBack => {
     const held = heldAnswer();
     const fixture = await open({ answer: (_call, index) => moveBack && index === 0 ? held.promise : 'Done.' });
@@ -161,7 +187,7 @@ describe('RunService', () => {
         await ready.promise;
         const chunk = methods['handoff.pending.read'].result.parse(router.get('handoff.pending.read')!({ conversationId, requestId, offset: 0 } as never, context));
         const payload = handoffPayload.parse(JSON.parse(Buffer.from(chunk.data, 'base64').toString('utf8')));
-        expect(payload.package.queuedInputs?.map(input => input.text)).toEqual(['Check the numbers', 'Update the chart']);
+        expect(payload.package.queuedInputs).toEqual(queuedInputs);
         expect(router.get('handoff.toDevice.complete')!({ conversationId, requestId, clientRequestId: newRequestId() } as never, context)).toEqual({ ok: true });
         expect(fixture.service.pendingHandoffInputs(conversationId)).toEqual([]);
         expect(fixture.model.calls).toHaveLength(1);
@@ -314,7 +340,9 @@ describe('RunService', () => {
     Object.assign(entry, { model: { providerId: 'test-provider', modelId: 'test-model' } });
     const args = () => ({ conversationId, clientRequestId: newRequestId() });
     try {
-      await session.client.call('handoff.toCloud', { ...args(), package: transfer, origin: { deviceId: session.device.deviceId } });
+      const accepted = args();
+      await session.client.call('handoff.toCloud', { ...accepted, package: transfer, origin: { deviceId: session.device.deviceId } });
+      expect(await session.client.call('handoff.settle', { requestId: accepted.clientRequestId })).toEqual({ state: 'accepted' });
       await until(fixture, () => fixture.model.calls.length === 1);
       expect(fixture.model.calls[0].messages.some(message => message.content === 'Collect the project notes.')).toBe(true);
       await expect(session.client.call('handoff.toCloud', { ...args(), package: transfer, origin: { deviceId: session.device.deviceId } }))

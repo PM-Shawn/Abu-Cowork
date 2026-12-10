@@ -7,7 +7,9 @@ import { RpcFailure } from './rpcFailure';
 export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
 export function pruneRequestResults(store: Store): void {
-  store.db.prepare('DELETE FROM request_results WHERE created_at <= ?').run(store.now() - IDEMPOTENCY_TTL_MS);
+  store.db.prepare(`DELETE FROM request_results WHERE created_at <= ? AND NOT EXISTS (
+    SELECT 1 FROM handoff_receipts h WHERE h.device_id=request_results.device_id AND h.request_id=request_results.request_id
+  )`).run(store.now() - IDEMPOTENCY_TTL_MS);
 }
 
 function canonical(value: unknown): unknown {
@@ -90,14 +92,23 @@ export class IdempotencyCache {
         if (!ASKED_AGAIN.has(method)) return JSON.parse(String(existing.result)) as Outcome;
       }
       const reply = this.store.transaction<Outcome>(() => {
+        if (method === 'handoff.toCloud' && db.prepare('SELECT 1 FROM handoff_receipts WHERE device_id=? AND request_id=?').get(deviceId, clientRequestId)) {
+          throw new RpcFailure(RpcErrorCode.alreadyHandled, 'This handoff request was already settled');
+        }
         const result = work();
         if (result instanceof Promise) throw new Error('A request mutation must finish inside its database transaction');
         return { result };
       }, error => {
+        if (method === 'handoff.toCloud' && !(error instanceof RpcFailure)) {
+          console.error('[handoff] Transfer failed:', error);
+          return { error: { code: RpcErrorCode.internalError, message: 'Cloud handoff failed' } };
+        }
         if (!(error instanceof RpcFailure)) throw error;
         return { error: { code: error.code, message: error.message } };
       });
       if (!existing) db.prepare('INSERT INTO request_results VALUES (?,?,?,?,?)').run(deviceId, clientRequestId, digest, JSON.stringify(reply), now());
+      if (method === 'handoff.toCloud') db.prepare('INSERT OR IGNORE INTO handoff_receipts VALUES(?,?,?)')
+        .run(deviceId, clientRequestId, 'error' in reply ? 'rejected' : 'accepted');
       return reply;
     });
     if ('error' in outcome) throw new RpcFailure(outcome.error.code, outcome.error.message);

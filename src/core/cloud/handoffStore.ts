@@ -2,11 +2,12 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 
 export type HandoffState = 'waitingForCloudBoundary' | 'uploading' | 'checkingLocation' | 'cloud' | 'waitingForDeviceBoundary' | 'writingBack' | 'needsFolder' | 'device';
-export interface OutgoingMove { serverId: string; deviceId: string; armed?: string; queuedIds: string[] }
+export interface OutgoingMove extends IncomingMove { armed?: string; queuedInputs: { id: string; text: string; timestamp: number }[] }
 export interface IncomingMove { serverId: string; deviceId: string; requestId: string }
 export interface InstalledMove extends IncomingMove {
   completeId: string;
   completed?: boolean;
+  filesInstalled?: boolean;
   dispatchingIndex?: number;
   remainingFrom?: number;
 }
@@ -17,7 +18,7 @@ interface HandoffStore {
   installed: Record<string, InstalledMove>;
 }
 export const useHandoffStore = create<HandoffStore>()(persist(() => ({ conversations: {}, outgoing: {}, incoming: {}, installed: {} }), {
-  name: 'abu-cloud-handoff', version: 2,
+  name: 'abu-cloud-handoff', version: 3,
   partialize: ({ outgoing, incoming, installed }) => ({ outgoing, incoming, installed }),
 }));
 

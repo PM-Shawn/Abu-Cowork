@@ -8,10 +8,10 @@ import * as permissions from '@/core/agent/permissionBridge';
 import { deriveRunInteractionMode } from '@/core/agent/runInteractionMode';
 import { clearGoalActivation, isGoalArmed } from '@/core/goal/goalActivation';
 import * as goals from '@/core/goal/goalDriver';
-import { drainQueuedInputs, enqueueUserInput, getQueuedInputs, removeQueuedInput } from '@/core/agent/userInputQueue';
+import { clearInputQueue, drainQueuedInputs, enqueueUserInput, getQueuedInputs, removeQueuedInput } from '@/core/agent/userInputQueue';
 import { CloudRpcError } from './client';
 import { trackLocalDispatch } from './localDispatchHandoff';
-import { cancelHandoff, getHandoffDeviceConnectors, handoffToCloud, moveBackToThisComputer, receiveHandoffReady, resumePendingHandoffs, useHandoffStore } from './handoff';
+import { cancelHandoff, getHandoffDeviceConnectors, handoffToCloud, moveBackToThisComputer, receiveHandoffReady, refreshCloudCopy, resumePendingHandoffs, useHandoffStore } from './handoff';
 import readyFixture from '../../../protocol/fixtures/v1/handoff.ready.event.json';
 import toCloudFixture from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 
@@ -100,6 +100,19 @@ it('leaves an oversized conversation writable without sending the request', asyn
   expect(useHandoffStore.getState().conversations.notes).toBe('device');
 });
 
+it('restarts an expired cloud copy at offset zero', async () => {
+  const id = 'notes';
+  useChatStore.setState({ conversationIndex: { notes: { ...env.meta, readOnly: true } } });
+  env.call.mockResolvedValueOnce({ data: Buffer.from('old').toString('base64'), nextOffset: 3, snapshotId: 'old' })
+    .mockRejectedValueOnce(new CloudRpcError(-32004, 'Expired'))
+    .mockResolvedValueOnce({ data: Buffer.from(JSON.stringify(packetFiles())).toString('base64'), nextOffset: null, snapshotId: 'new' });
+  await refreshCloudCopy(id);
+  expect(env.call.mock.calls.map(([, params]) => params)).toEqual([
+    { conversationId: id, offset: 0 }, { conversationId: id, offset: 3, snapshotId: 'old' }, { conversationId: id, offset: 0 },
+  ]);
+  expect([...env.installedFiles.values()]).toContain(packetFiles()['messages.jsonl']);
+});
+
 it('shows the disk-space notice and cancels the matching pending move', async () => {
   vi.useFakeTimers();
   const requestId = readyFixture.params.payload.requestId;
@@ -122,20 +135,48 @@ it('restores local writing and queued messages after an explicit rejection', asy
   expect(getQueuedInputs('notes').map(item => item.text)).toEqual(['Check the numbers']);
 });
 
-it.each([true, false])('reconciles a lost acknowledgement with server ownership (accepted=%s)', async accepted => {
+it.each(['accepted', 'rejected', 'abandoned'])('settles the original outgoing request after restart (%s)', async outcome => {
   enqueueUserInput('notes', 'Check the numbers');
+  enqueueUserInput('notes', 'Write the report');
+  const sent = getQueuedInputs('notes').map(({ id, text, timestamp }) => ({ id, text, timestamp }));
   env.call.mockResolvedValueOnce({ items: [] }).mockRejectedValueOnce(new Error('Transport closed'));
   await expect(handoffToCloud('notes')).rejects.toThrow('Transport closed');
   expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(true);
-  expect(useHandoffStore.getState().outgoing.notes).toBeDefined();
+  const requestId = env.call.mock.calls.find(([method]) => method === 'handoff.toCloud')![1].clientRequestId;
+  const saved = localStorage.getItem('abu-cloud-handoff')!;
+  expect(JSON.parse(saved).state.outgoing.notes).toMatchObject({ requestId, queuedInputs: sent });
+  clearInputQueue('notes');
+  useHandoffStore.setState({ outgoing: {}, conversations: {} });
+  localStorage.setItem('abu-cloud-handoff', saved);
+  await useHandoffStore.persist.rehydrate();
+  expect(useHandoffStore.getState().outgoing.notes).toMatchObject({ requestId, queuedInputs: sent });
   env.call.mockImplementation(async method => {
-    if (method === 'conversations.list') return { items: accepted ? [{ id: 'notes', location: 'cloud' }] : [] };
+    if (method === 'handoff.settle') return { state: outcome };
+    if (method === 'conversations.list') return { items: [] };
     return { items: [], nextAfter: null };
   });
   await resumePendingHandoffs();
   expect(useHandoffStore.getState().outgoing.notes).toBeUndefined();
-  expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(accepted);
-  expect(getQueuedInputs('notes')).toHaveLength(accepted ? 0 : 1);
+  expect(env.call).toHaveBeenCalledWith('handoff.settle', { requestId });
+  expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(outcome === 'accepted');
+  expect(getQueuedInputs('notes')).toEqual(outcome === 'accepted' ? [] : sent);
+});
+
+it.each(['cancelled', 'diskFull'])('discards the staged copy without dispatching its queue after %s', async reason => {
+  const requestId = readyFixture.params.payload.requestId;
+  useHandoffStore.setState({ incoming: { notes: { requestId, serverId: 'server', deviceId: 'office' } } });
+  if (reason === 'cancelled') env.call.mockResolvedValueOnce({ state: 'cancelled' });
+  else env.call.mockRejectedValueOnce(new CloudRpcError(-32006, 'Storage is full'));
+  await receiveHandoffReady({ ...readyFixture.params.payload, deviceId: 'office', conversationId: 'notes', changes: [],
+    package: { ...readyFixture.params.payload.package, files: packetFiles(), queuedInputs: [{ id: 'a', text: 'Check', timestamp: 1 }] } });
+  expect(env.dispatch).not.toHaveBeenCalled();
+  expect(useHandoffStore.getState()).toMatchObject({ installed: {}, incoming: {}, conversations: { notes: 'cloud' } });
+  expect([...env.installedFiles.keys()]).toEqual([]);
+  if (reason === 'diskFull') {
+    const toast = useToastStore.getState().toasts.find(item => item.title === getI18n().diagnostic.errMap.permDiskFull);
+    expect(toast?.type).toBe('error');
+    useToastStore.getState().removeToast(toast!.id);
+  }
 });
 
 it('locks additions and withdrawals while saving the outgoing snapshot', async () => {
@@ -333,7 +374,7 @@ it('continues the restored queue after exiting between two desktop dispatches', 
     ] } };
   await expect(receiveHandoffReady(ready)).rejects.toThrow('Renderer exited');
   const storage = localStorage.getItem('abu-cloud-handoff')!;
-  expect(JSON.parse(storage)).toMatchObject({ version: 2, state: { installed: { [id]: { completed: true } } } });
+  expect(JSON.parse(storage)).toMatchObject({ version: 3, state: { installed: { [id]: { completed: true } } } });
   useHandoffStore.setState({ installed: {}, incoming: {} });
   localStorage.setItem('abu-cloud-handoff', storage);
   await useHandoffStore.persist.rehydrate();

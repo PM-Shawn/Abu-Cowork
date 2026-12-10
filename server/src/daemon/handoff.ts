@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { getI18n } from '@/i18n';
 import { join } from 'node:path';
@@ -30,6 +30,45 @@ const PENDING_LIMIT = 20;
 const PENDING_PAGE_SIZE = 5;
 const HANDOFF_LIMIT_BYTES = 64 * 1024 ** 2;
 const HANDOFF_CHUNK_BYTES = 8 * 1024 ** 2;
+export const handoffCheckpoint = (requestId: string) => 'handoff-' + requestId + '.boundary';
+const refusalKey = (id: string, requestId: string) => 'handoff:refusal:' + JSON.stringify([id, requestId]);
+const stagedLedger = (requestId: string) => 'handoff-' + requestId + '.jsonl';
+
+function storageFull(error: unknown): boolean {
+  return error instanceof Error && (('code' in error && (error.code === 'ENOSPC' || error.code === 'SQLITE_FULL' || error.code === RpcErrorCode.diskFull))
+    || ('errcode' in error && typeof error.errcode === 'number' && (error.errcode & 255) === 13));
+}
+
+function discardStagedFiles(directory: string, requestId: string): void {
+  const staged = stagedLedger(requestId);
+  for (const name of [staged, staged + '.new', staged + '.install', staged + '.original', handoffCheckpoint(requestId)]) {
+    rmSync(join(directory, name), { force: true });
+  }
+}
+
+function refuseHandoff(store: Store, id: string, pending: { id: string; deviceId: string }, reason: 'cancelled' | 'diskFull',
+  restore: () => void): void {
+  const directory = conversationDirectory(store.dataDir, id);
+  const staged = join(directory, stagedLedger(pending.id));
+  // A process exit after the rename can leave SQLite at ready with the mirror already installed.
+  if (existsSync(staged) && !existsSync(staged + '.install') &&
+      store.db.prepare('SELECT value FROM settings WHERE key=?').get(readyKey(id))?.value === 'ready') {
+    if (existsSync(staged + '.original')) renameSync(staged + '.original', join(directory, 'messages.jsonl'));
+    else rmSync(join(directory, 'messages.jsonl'), { force: true });
+  }
+  clearHandoff(store, id);
+  restore();
+  store.db.prepare('INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,?,?,?)')
+    .run(refusalKey(id, pending.id), reason, store.now(), pending.deviceId);
+  discardStagedFiles(directory, pending.id);
+}
+
+export function cancelStoppedHandoff(store: Store, id: string, restore: () => void) {
+  const pending = activeHandoff(store, id);
+  if (!pending) return;
+  refuseHandoff(store, id, pending, 'cancelled', restore);
+  return { conversationId: id, requestId: pending.id, deviceId: pending.deviceId };
+}
 
 function clearHandoff(store: Store, id: string): void {
   store.db.prepare('DELETE FROM handoff_packages WHERE conversation_id=?').run(id);
@@ -114,21 +153,43 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     });
   }
 
-  const copies = new WeakMap<Session, Map<string, { data: Buffer; nextOffset: number }>>();
-  router.register('handoff.readCopy', ({ conversationId: id, offset }, { device, session }) => {
+  router.register('handoff.settle', ({ requestId }, { device }) => store.transaction(() => {
+    store.db.prepare("INSERT OR IGNORE INTO handoff_receipts VALUES(?,?,'abandoned')").run(device.deviceId, requestId);
+    const row = store.db.prepare('SELECT state FROM handoff_receipts WHERE device_id=? AND request_id=?').get(device.deviceId, requestId)!;
+    return methods['handoff.settle'].result.parse(row);
+  }));
+
+  const idleMs = 5 * 60_000;
+  interface Copy { conversationId: string; data: Buffer; nextOffset: number; expires: number; timer: NodeJS.Timeout }
+  const copies = new WeakMap<Session, Map<string, Copy>>();
+  router.register('handoff.readCopy', (params, { device, session }) => {
+    const { conversationId: id, offset } = params;
     const owned = store.db.prepare("SELECT id FROM conversations WHERE id=? AND location='cloud' AND origin_device_id=? AND deleted_at IS NULL").get(id, device.deviceId);
     if (!owned) throw new RpcFailure(RpcErrorCode.notFound, 'This computer has no cloud copy of the conversation');
-    const active = copies.get(session) ?? new Map<string, { data: Buffer; nextOffset: number }>();
-    if (!offset && !active.has(id) && active.size >= PENDING_LIMIT) throw new RpcFailure(RpcErrorCode.invalidRequest, 'Too many open conversation copies');
-    const snapshot = offset === 0 ? { data: Buffer.from(JSON.stringify(bundle(id).files)), nextOffset: 0 } : active.get(id);
-    if (!snapshot || snapshot.nextOffset !== offset) throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid copy offset');
+    const active = copies.get(session) ?? new Map<string, Copy>();
+    for (const [key, copy] of active) {
+      if (copy.expires <= store.now()) { clearTimeout(copy.timer); active.delete(key); }
+    }
+    const snapshotId = 'snapshotId' in params ? params.snapshotId : randomUUID();
+    let snapshot = active.get(snapshotId);
+    if (!offset) {
+      if (active.size >= PENDING_LIMIT) throw new RpcFailure(RpcErrorCode.invalidRequest, 'Too many open conversation copies');
+      snapshot = { conversationId: id, data: Buffer.from(JSON.stringify(bundle(id).files)), nextOffset: 0, expires: 0,
+        timer: setTimeout(() => active.delete(snapshotId), idleMs).unref() };
+    }
+    if (!snapshot || snapshot.conversationId !== id) throw new RpcFailure(RpcErrorCode.notFound, 'The conversation snapshot has expired');
+    if (snapshot.nextOffset !== offset) throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid copy offset');
     const part = snapshot.data.subarray(offset, offset + HANDOFF_CHUNK_BYTES);
     snapshot.nextOffset += part.length;
     const nextOffset = snapshot.nextOffset < snapshot.data.length ? snapshot.nextOffset : null;
-    if (nextOffset === null) active.delete(id);
-    else active.set(id, snapshot);
+    if (nextOffset === null) { clearTimeout(snapshot.timer); active.delete(snapshotId); }
+    else {
+      snapshot.expires = store.now() + idleMs;
+      snapshot.timer.refresh();
+      active.set(snapshotId, snapshot);
+    }
     copies.set(session, active);
-    return { data: part.toString('base64'), nextOffset };
+    return { data: part.toString('base64'), nextOffset, snapshotId };
   });
 
   router.register('handoff.toCloud', (params, { device }) => {
@@ -182,12 +243,21 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     const bytes = mirrorStorageSize(directory);
     if (hasUnknownOutcome(id)) throw new RpcFailure(RpcErrorCode.invalidParams, getI18n().cloudRun.deviceOutcomeUnknown);
     const packet = files && bytes <= HANDOFF_LIMIT_BYTES ? bundle(id, true) : null;
-    const payload = packet && JSON.stringify(handoffPayload.parse({ ...identity, package: packet, changes: files }));
-    const reserved = packet ? bytes - conversationFileSize(directory, 'messages.jsonl') + Buffer.byteLength(packet.files['messages.jsonl']) : bytes;
-    if (payload === null || Buffer.byteLength(payload) > HANDOFF_LIMIT_BYTES || !mirrorFitsQuota(store, pending.deviceId, id, reserved)) {
+    if (!packet) throw new RpcFailure(RpcErrorCode.diskFull, 'The conversation package exceeds its storage limit');
+    const payload = JSON.stringify(handoffPayload.parse({ ...identity, package: packet, changes: files }));
+    const reserved = bytes + Buffer.byteLength(packet.files['messages.jsonl']);
+    if (Buffer.byteLength(payload) > HANDOFF_LIMIT_BYTES || !mirrorFitsQuota(store, pending.deviceId, id, reserved)) {
       throw new RpcFailure(RpcErrorCode.diskFull, 'The conversation package exceeds its storage limit');
     }
     const data = Buffer.from(payload);
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    discardStagedFiles(directory, requestId);
+    writeConversationFile(directory, stagedLedger(requestId), packet.files['messages.jsonl']);
+    const staged = join(directory, stagedLedger(requestId));
+    linkSync(staged, staged + '.install');
+    const ledger = join(directory, 'messages.jsonl');
+    if (existsSync(ledger)) linkSync(ledger, join(directory, stagedLedger(requestId) + '.original'));
+    if (service().activeRun(id)?.state === 'running') linkSync(join(directory, RUN_STATE_FILENAME), join(directory, handoffCheckpoint(requestId)));
     store.transaction(() => {
       store.db.prepare('DELETE FROM handoff_packages WHERE conversation_id=?').run(id);
       const insert = store.db.prepare('INSERT INTO handoff_packages(conversation_id,offset,data) VALUES (?,?,?)');
@@ -210,6 +280,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
         if (pending?.id !== requestId) return;
         store.transaction(() => {
           if (state !== 'ready') {
+            discardStagedFiles(conversationDirectory(store.dataDir, id), requestId);
             store.db.prepare('DELETE FROM handoff_packages WHERE conversation_id=?').run(id);
             store.db.prepare('DELETE FROM settings WHERE key=?').run(reservationKey(id));
           }
@@ -219,9 +290,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       };
       let staged: Promise<boolean> | undefined;
       const reserve = () => staged ??= stage(id, requestId).then(undefined, (error: unknown) => {
-        const full = error instanceof Error && (('code' in error && (error.code === 'ENOSPC' || error.code === 'SQLITE_FULL' || error.code === RpcErrorCode.diskFull))
-          || ('errcode' in error && typeof error.errcode === 'number' && (error.errcode & 255) === 13));
-        if (full) publish('diskFull');
+        if (storageFull(error)) publish('diskFull');
         else publish('failed', error instanceof Error ? error.message : String(error));
         return false;
       });
@@ -308,23 +377,33 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       alreadyHandled();
     }
     if (!requestId && readyState(id).state === 'ready') alreadyHandled();
-    clearHandoff(store, id);
+    refuseHandoff(store, id, pending, 'cancelled', () => service().restoreHandoffRun(id));
     service().cancelHandoff(id);
     return { ok: true };
   });
-  router.register('handoff.toDevice.complete', ({ conversationId: id, requestId }, { device }) => {
+  router.onFailure('handoff.toDevice.complete', ({ conversationId: id, requestId }, device, error) => {
+    if (!storageFull(error)) return error;
+    const pending = pendingHandoff(store, id);
+    if (pending?.id === requestId && pending.deviceId === device.deviceId) {
+      store.transaction(() => refuseHandoff(store, id, pending, 'diskFull', () => service().restoreHandoffRun(id)));
+      service().cancelHandoff(id);
+    }
+    return new RpcFailure(RpcErrorCode.diskFull, 'Insufficient storage to complete the handoff');
+  });
+  router.register('handoff.toDevice.complete', ({ conversationId: id, requestId }, { device, afterReply }) => {
+    const refusal = store.db.prepare('SELECT value FROM settings WHERE key=? AND updated_by_device_id=?').get(refusalKey(id, requestId), device.deviceId);
+    if (refusal?.value === 'cancelled') return { state: 'cancelled' };
+    if (refusal?.value === 'diskFull') throw new RpcFailure(RpcErrorCode.diskFull, 'Insufficient storage to complete the handoff');
     const pending = pendingHandoff(store, id);
     const completed = store.db.prepare(`SELECT 1 FROM settings s JOIN conversations c ON c.id=?
       WHERE s.key=? AND s.value=? AND c.location='device' AND c.device_id=? AND c.deleted_at IS NULL`)
       .get(id, completedKey(id), requestId, device.deviceId);
     if (completed) return { ok: true };
     if (!pending || pending.deviceId !== device.deviceId || pending.id !== requestId || readyState(id).state !== 'ready' || service().activeRun(id)) alreadyHandled();
-    checkMirrorQuota(store, device.deviceId, id, mirrorStorageSize(conversationDirectory(store.dataDir, id)));
-    const chunks = store.db.prepare('SELECT data FROM handoff_packages WHERE conversation_id=? ORDER BY offset').all(id);
-    const { package: packet } = handoffPayload.parse(JSON.parse(Buffer.concat(chunks.map(row => row.data as Uint8Array)).toString('utf8')));
     const directory = conversationDirectory(store.dataDir, id);
-    writeConversationFile(directory, 'messages.jsonl', packet.files['messages.jsonl']);
-    service().goals.activations.delete(id);
+    const name = stagedLedger(requestId);
+    checkMirrorQuota(store, device.deviceId, id, mirrorStorageSize(directory) + conversationFileSize(directory, name));
+    service().completeHandoffRun(id, afterReply);
     service().clearHandoffInputs(id);
     store.db.prepare("UPDATE conversations SET location='device',device_id=?,status='stopped',updated_at=? WHERE id=?").run(device.deviceId, store.now(), id);
     store.db.prepare(`INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,?,?,?)
@@ -332,7 +411,11 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       .run(completedKey(id), requestId, store.now(), device.deviceId);
     clearHandoff(store, id);
     increaseRevision(store, id, device.deviceId);
-    recordMirrorCursor(store, id, device.deviceId);
+    recordMirrorCursor(store, id, device.deviceId, name);
+    const install = join(directory, name + '.install');
+    if (existsSync(install)) renameSync(install, join(directory, 'messages.jsonl'));
+    service().goals.activations.delete(id);
+    afterReply(() => discardStagedFiles(directory, requestId));
     return { ok: true };
   });
 }

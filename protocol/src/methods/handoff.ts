@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ack, base64, id, jsonObject, jsonValue, mutation, sha256, uint } from './common.ts';
+import { ack, base64, clientRequestId, id, jsonObject, jsonValue, mutation, sha256, uint } from './common.ts';
 import { fileChanges } from './files.ts';
 import { handoffQueuedInput, permissionMode, taskMethods, taskOrigin } from './tasks.ts';
 
@@ -39,9 +39,13 @@ export const handoffMethods = {
     result: ack,
   },
   'handoff.toDevice.request': { params: mutation({ conversationId: id, deviceId: id, locationRevision: uint.default(0) }), result: ack },
-  'handoff.toDevice.complete': { params: mutation({ conversationId: id, requestId: id }), result: ack },
+  'handoff.settle': { params: z.strictObject({ requestId: clientRequestId }), result: z.strictObject({ state: z.enum(['accepted', 'rejected', 'abandoned']) }) },
+  'handoff.toDevice.complete': { params: mutation({ conversationId: id, requestId: id }), result: z.union([ack, z.strictObject({ state: z.literal('cancelled') })]) },
   'handoff.cancel': { params: mutation({ conversationId: id, requestId: id.optional() }), result: ack },
-  'handoff.readCopy': { params: z.strictObject({ conversationId: id, offset: uint }), result: handoffChunk },
+  'handoff.readCopy': { params: z.union([
+    z.strictObject({ conversationId: id, offset: z.literal(0) }),
+    z.strictObject({ conversationId: id, offset: uint.positive(), snapshotId: z.uuidv4() }),
+  ]), result: handoffChunk.extend({ snapshotId: z.uuidv4() }) },
   'handoff.pending': { params: z.strictObject({ after: id.optional() }), result: z.strictObject({ items: z.array(z.discriminatedUnion('state', [
     z.strictObject({ ...pendingIdentity, state: z.enum(['preparing', 'ready', 'diskFull']) }),
     z.strictObject({ ...pendingIdentity, state: z.literal('failed'), message: z.string() }),

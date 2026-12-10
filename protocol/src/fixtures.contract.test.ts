@@ -82,6 +82,12 @@ describe('protocol compatibility', () => {
 });
 
 describe('RPC validation', () => {
+  it('reserves space for the envelope of an eight MiB mirror chunk', () => {
+    const params = { conversationId: 'notes', transferId: '00000000-0000-4000-8000-000000000001',
+      clientRequestId: '00000000-0000-4000-8000-000000000002', offset: 0, last: false, data: 'A'.repeat(8 * 1024 ** 2) };
+    expect(methods['conversations.mirror.chunk'].params.safeParse(params).success).toBe(false);
+    expect(methods['conversations.mirror.chunk'].params.safeParse({ ...params, data: 'AAAA' }).success).toBe(true);
+  });
   it('accepts migration device tools without accepting connector credentials in those entries', () => {
     const entry = {
       connectorId: 'local', name: 'Local files', reason: 'userExcluded',

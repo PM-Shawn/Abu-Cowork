@@ -5,6 +5,13 @@ export const permissionMode = z.enum(['standard', 'smart', 'autonomous']);
 export const taskOrigin = z.strictObject({ deviceId: id, path: z.string().min(1).optional() });
 export const handoffQueuedInput = z.strictObject({ id, text: z.string().min(1), timestamp: uint });
 
+export const MIRROR_REQUEST_BYTES = 8 * 1024 ** 2;
+const uuidLength = 36;
+const mirrorEnvelopeBytes = JSON.stringify({ jsonrpc: '2.0', id: Number.MAX_SAFE_INTEGER, method: 'conversations.mirror.chunk',
+  params: { conversationId: 'c'.repeat(128), transferId: '0'.repeat(uuidLength), offset: Number.MAX_SAFE_INTEGER,
+    data: '', last: false, clientRequestId: '0'.repeat(uuidLength) } }).length + 1;
+export const MIRROR_CHUNK_BASE64_LENGTH = 4 * Math.floor((MIRROR_REQUEST_BYTES - mirrorEnvelopeBytes) / 4);
+
 const runState = z.enum(['queued', 'uploading', 'running', 'waiting', 'retrying', 'finished', 'failed', 'stopped']);
 const waitingFor = z.enum(['approval', 'question', 'localStep', 'login', 'verification', 'payment', 'outcome']);
 const conversationItem = z.strictObject({
@@ -77,7 +84,8 @@ export const taskMethods = {
     result: ack,
   },
   'conversations.mirror.chunk': {
-    params: mutation({ transferId: z.uuidv4(), offset: uint, data: base64.max(8 * 1024 ** 2), last: z.boolean() }),
+    params: mutation({ conversationId: id.max(128).regex(/^[A-Za-z0-9._-]+$/), transferId: z.uuidv4(), offset: uint,
+      data: base64.max(MIRROR_CHUNK_BASE64_LENGTH), last: z.boolean() }),
     result: ack,
   },
   'tasks.create': {

@@ -112,8 +112,11 @@ async function verifyPagedHandoff(content: string, expectedChunks: number) {
     fixture.store.db.prepare('UPDATE conversations SET origin_device_id=? WHERE id=?').run(office.device.deviceId, conversationId);
     const copies: Buffer[] = [];
     let copyOffset: number | null = 0;
+    let snapshotId: string | undefined;
     do {
-      const chunk: PendingChunk = await office.client.call('handoff.readCopy', { conversationId, offset: copyOffset });
+      const chunk: z.output<typeof methods['handoff.readCopy']['result']> = await office.client.call('handoff.readCopy',
+        snapshotId ? { conversationId, offset: copyOffset, snapshotId } : { conversationId, offset: 0 });
+      snapshotId = chunk.snapshotId;
       copies.push(Buffer.from(chunk.data, 'base64'));
       expect(copies.at(-1)!.length).toBeLessThanOrEqual(8 * 1024 ** 2);
       copyOffset = chunk.nextOffset;

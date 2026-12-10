@@ -14,7 +14,7 @@ const TABLES = [
   'background_jobs', 'goal_state', 'uploads', 'upload_chunks', 'file_manifests', 'cloud_folders', 'schedules',
   'schedule_runs', 'triggers', 'trigger_runs', 'notifications', 'push_registrations',
   'library_entries', 'browser_logins', 'connectors', 'device_connectors', 'shares', 'storage_usage', 'updates',
-  'backups', 'events', 'gate_operations', 'request_results', 'handoff_packages', 'mirror_chunks',
+  'backups', 'events', 'gate_operations', 'request_results', 'handoff_packages', 'mirror_chunks', 'handoff_receipts',
 ];
 
 describe('store', () => {

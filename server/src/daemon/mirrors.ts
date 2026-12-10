@@ -82,10 +82,10 @@ function scanLedger(file: string, bytes: number, count: number, check?: (read: (
   }
 }
 
-export function recordMirrorCursor(store: Store, id: string, deviceId: string): void {
+export function recordMirrorCursor(store: Store, id: string, deviceId: string, name = ledgerName): void {
   const directory = conversationDirectory(store.dataDir, id);
-  const bytes = conversationFileSize(directory, ledgerName);
-  const { lines } = scanLedger(join(directory, ledgerName), bytes, Infinity);
+  const bytes = conversationFileSize(directory, name);
+  const { lines } = scanLedger(join(directory, name), bytes, Infinity);
   saveCursor(store, id, deviceId, lines, bytes);
 }
 
@@ -168,23 +168,24 @@ export function registerMirrorMethods(router: MethodRouter, store: Store, events
     return { ok: true as const };
   }
   router.register('conversations.mirror', (params, context) => {
-    // The desktop sends its mirrors in order. A new batch supersedes any unfinished upload.
-    store.db.prepare('DELETE FROM mirror_chunks WHERE device_id=?').run(context.device.deviceId);
+    store.db.prepare('DELETE FROM mirror_chunks WHERE device_id=? AND conversation_id=?').run(context.device.deviceId, params.id);
     return append(params, context);
   });
-  router.register('conversations.mirror.chunk', ({ offset, transferId, last, data }, context) => {
+  router.register('conversations.mirror.chunk', ({ conversationId, offset, transferId, last, data }, context) => {
     const { deviceId } = context.device;
-    const clear = store.db.prepare('DELETE FROM mirror_chunks WHERE device_id=?');
-    if (!offset) clear.run(deviceId);
-    const staged = store.db.prepare('SELECT max(offset+length(data)) AS end FROM mirror_chunks WHERE device_id=? AND transfer_id=?').get(deviceId, transferId);
+    const clear = store.db.prepare('DELETE FROM mirror_chunks WHERE device_id=? AND conversation_id=?');
+    if (!offset) clear.run(deviceId, conversationId);
+    const staged = store.db.prepare('SELECT max(offset+length(data)) AS end FROM mirror_chunks WHERE device_id=? AND conversation_id=? AND transfer_id=?')
+      .get(deviceId, conversationId, transferId);
     if (Number(staged?.end ?? 0) !== offset) throw new RpcFailure(RpcErrorCode.invalidParams, 'Missing mirror chunk');
     const chunk = Buffer.from(data, 'base64');
     checkMirrorQuota(store, deviceId, '', chunk.length);
-    store.db.prepare('INSERT INTO mirror_chunks VALUES(?,?,?,?)').run(deviceId, transferId, offset, chunk);
+    store.db.prepare('INSERT INTO mirror_chunks VALUES(?,?,?,?,?)').run(deviceId, conversationId, transferId, offset, chunk);
     if (!last) return { ok: true };
-    const rows = store.db.prepare('SELECT data FROM mirror_chunks WHERE device_id=? ORDER BY offset').all(deviceId);
+    const rows = store.db.prepare('SELECT data FROM mirror_chunks WHERE device_id=? AND conversation_id=? ORDER BY offset').all(deviceId, conversationId);
     const params = methods['conversations.mirror'].params.parse(JSON.parse(Buffer.concat(rows.map(row => row.data as Uint8Array)).toString('utf8')));
-    clear.run(deviceId);
+    if (params.id !== conversationId) throw new RpcFailure(RpcErrorCode.invalidParams, 'Mirror chunks belong to another conversation');
+    clear.run(deviceId, conversationId);
     return append(params, context);
   });
 }

@@ -59,7 +59,8 @@ export function createDaemonChannel(options: {
   return {
     request(method, params) {
       if (conflicted) return Promise.reject(new Error('A newer attempt owns this run'));
-      const parsed = parseWorkerParams(method, params);
+      // Validate the form that crosses the pipe: absent optional fields are dropped by JSON.
+      const parsed = parseWorkerParams(method, JSON.parse(JSON.stringify(params)));
       counter += 1;
       const id = `sq-${counter}`;
       return new Promise((resolve, reject) => {

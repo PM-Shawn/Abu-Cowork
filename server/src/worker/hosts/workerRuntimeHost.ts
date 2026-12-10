@@ -47,12 +47,14 @@ const COMMAND_OUTPUT_BYTES = 1024 * 1024;
  * Desktop notifications whose purpose has no counterpart in a worker: the
  * model capability cache, the desktop approval queues, the composer's queued
  * inputs, desktop task notifications, the sandbox notice, the workspace
- * binding and the desktop usage ledger (model usage of a server is metered by
- * its model proxy; message rows keep their token counts). The daemon learns
- * the outcome from `run.settled`.
+ * binding, the window state of computer control around a tool batch and the
+ * desktop usage ledger (model usage of a server is metered by its model
+ * proxy; message rows keep their token counts). The daemon learns the
+ * outcome from `run.settled`.
  */
 const DESKTOP_ONLY_NOTIFICATIONS = new Set([
-  'caps.record', 'approval.drain', 'input.consumed', 'shell.notifyTask', 'shell.sandboxBlocked', 'workspace.bindFromWrite', 'usage.record',
+  'caps.record', 'approval.drain', 'input.consumed', 'shell.notifyTask', 'shell.sandboxBlocked', 'workspace.bindFromWrite',
+  'cu.setState', 'usage.record',
 ]);
 
 export type WorkerStopReason = AgentLoopResult['reason'];

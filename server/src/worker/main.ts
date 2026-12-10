@@ -4,6 +4,7 @@ import { createInterface } from 'node:readline';
 import { format } from 'node:util';
 import type { SettingsState } from '@/stores/settingsStore';
 import { requestStopAtStepBoundary } from '@/core/agent/agentLoop';
+import { setSkillNamePolicy } from '@/core/skill/skillNamePolicy';
 import type { SupportedLocale } from '@/i18n/types';
 import { parseWorkerParams, WORKER_EXIT_CODES, type WorkerStartParams } from '@abu/protocol/worker';
 import { decodeRpcLine, flushAndExit, replyToLine, writeLine, RpcError } from '../../../sidecar/src/protocol';
@@ -23,6 +24,9 @@ console.log = log;
 console.info = log;
 console.debug = log;
 console.warn = log;
+
+// The person's own server carries no organization policy, so every skill name is usable.
+setSkillNamePolicy(() => true);
 
 function requiredDirectory(name: string): string {
   const value = process.env[name];

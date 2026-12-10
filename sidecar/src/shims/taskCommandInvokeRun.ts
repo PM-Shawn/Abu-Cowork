@@ -6,9 +6,11 @@
  * a command is being registered and explicitly re-enter it for every later
  * native call, including the out-of-band `abort_command` cleanup callback.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { agentRunContext } from '../agentRunContext';
 import { subagentRunContext } from '../subagentRunContext';
 import { invoke, invokeCleanupForCapturedRun } from './tauriCoreInvokeRun';
+import { currentRuntimeHost } from '../runtimeHostContext';
 
 type TaskCommandInvoke = <T>(
   cmd: string,
@@ -16,6 +18,13 @@ type TaskCommandInvoke = <T>(
 ) => Promise<T>;
 
 export function captureTaskCommandInvoke(runIdHint?: string): TaskCommandInvoke {
+  const runtime = currentRuntimeHost();
+  if (runtime) {
+    const captured = AsyncLocalStorage.snapshot();
+    return <T>(cmd: string, args?: Record<string, unknown>) => (
+      captured(() => invoke<T>(cmd, args))
+    );
+  }
   const agentContext = agentRunContext.getStore();
   if (agentContext) {
     return <T>(cmd: string, args?: Record<string, unknown>) => (

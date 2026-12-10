@@ -38,13 +38,14 @@
  */
 import { sendNotification } from '../rpcClient';
 import { getCurrentAgentRunContext } from '../agentRunContext';
+import { currentRuntimeHost } from '../runtimeHostContext';
 
 export async function bindWorkspaceFromWrite(
   conversationId: string | undefined,
   path: string,
   _interactionMode: 'foreground' | 'background',
 ): Promise<void> {
-  const { runId } = getCurrentAgentRunContext();
+  const runId = currentRuntimeHost()?.runId ?? getCurrentAgentRunContext().runId;
   // Do not forward the caller-supplied mode: the shell handler derives it from
   // the run-owned session and passes that trusted value to the real binder.
   sendNotification('workspace.bindFromWrite', { runId, conversationId, path });

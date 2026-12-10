@@ -57,6 +57,7 @@
 import { homedir, tmpdir } from 'node:os';
 import { resolve as nodeResolve, join as nodeJoin } from 'node:path';
 import { getBootstrap, resolveHomeDir } from '../bootstrap';
+import { currentRuntimeHost } from '../runtimeHostContext';
 
 /**
  * Shell-aligned home, not raw `os.homedir()`: the shell's tauriHost resolves
@@ -88,17 +89,25 @@ export async function resolve(...paths: string[]): Promise<string> {
 }
 
 export async function desktopDir(): Promise<string> {
+  const host = currentRuntimeHost();
+  if (host) return host.directories.workspaceDir;
   return nodeJoin(homedir(), 'Desktop');
 }
 
 export async function documentDir(): Promise<string> {
+  const host = currentRuntimeHost();
+  if (host) return host.directories.workspaceDir;
   return nodeJoin(homedir(), 'Documents');
 }
 
 export async function downloadDir(): Promise<string> {
+  const host = currentRuntimeHost();
+  if (host) return host.directories.workspaceDir;
   return nodeJoin(homedir(), 'Downloads');
 }
 
 export async function tempDir(): Promise<string> {
+  const host = currentRuntimeHost();
+  if (host) return host.directories.tempDir;
   return tmpdir();
 }

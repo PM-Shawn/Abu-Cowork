@@ -68,6 +68,7 @@
 
 import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
+import { currentRuntimeHost } from './runtimeHostContext';
 
 export interface SidecarBootstrap {
   appDataDir: string;
@@ -88,6 +89,8 @@ let cached: SidecarBootstrap | undefined;
 
 /** Resolve (and cache) the two Tauri-only directories passed down as spawn-time env vars. Throws — never returns a guessed/empty path — if either is missing. */
 export function getBootstrap(): SidecarBootstrap {
+  const host = currentRuntimeHost();
+  if (host) return host.directories;
   if (!cached) {
     cached = {
       appDataDir: readEnv('ABU_APP_DATA_DIR'),
@@ -107,6 +110,8 @@ export function getBootstrap(): SidecarBootstrap {
  * the fallback is exactly the pre-`ABU_HOME_DIR` behavior.
  */
 export function resolveHomeDir(): string {
+  const host = currentRuntimeHost();
+  if (host) return host.directories.homeDir;
   const v = process.env.ABU_HOME_DIR;
   if (v && isAbsolute(v)) return v;
   return homedir();

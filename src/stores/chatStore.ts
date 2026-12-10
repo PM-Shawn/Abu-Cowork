@@ -18,23 +18,8 @@ import { isConversationRunningInSidecar } from '../core/agent/sidecarRunPredicat
 import type { ConversationMeta } from '../core/session/conversationStorage';
 import { getMessageText } from '../core/context/contextUtils';
 
-/**
- * A later execution snapshot that arrives without child steps must not
- * discard the children an earlier one recorded (the sidecar's mirror never
- * has the shell-only delegate children). Matched by step id, then tool_use id.
- */
-export function keepExistingChildSteps(
-  previous: readonly ExecutionStepSnapshot[] | undefined,
-  next: ExecutionStepSnapshot[],
-): ExecutionStepSnapshot[] {
-  if (!previous?.length) return next;
-  return next.map((step) => {
-    if (step.childSteps?.length) return step;
-    const old = previous.find((p) => p.id === step.id)
-      ?? (step.toolCallId ? previous.find((p) => p.toolCallId === step.toolCallId) : undefined);
-    return old?.childSteps?.length ? { ...step, childSteps: old.childSteps } : step;
-  });
-}
+import { completeMessageStreaming, keepExistingChildSteps, stopMessageStreaming } from '../core/session/messageLifecycle';
+export { keepExistingChildSteps } from '../core/session/messageLifecycle';
 import type { ShareBundle } from '../core/session/shareBundle';
 import type { PermissionMode } from '../core/permissions/permissionMode';
 import { acceptConversationPermissionMode } from '../core/session/conversationPermissionMode';
@@ -1611,8 +1596,7 @@ export const useChatStore = create<ChatStore>()(
             msgId ?? FALLBACK_LAST,
           );
           if (target) {
-            target.isStreaming = false;
-            if (target.role === 'assistant') target.streamEnded = true;
+            completeMessageStreaming(target);
           }
           state.agentStates = nextAgentStates;
         });
@@ -2393,62 +2377,7 @@ export const useChatStore = create<ChatStore>()(
         set((state) => {
           const messages = state.conversations[convId]?.messages;
           if (messages?.length) {
-            const lastMsg = messages[messages.length - 1];
-            // Persist only when the stop actually mutated the message (marker
-            // appended / thinkingDuration finalized / tool calls cancelled).
-            // A pure isStreaming flip on an empty placeholder must NOT write:
-            // the agentLoop abort path deletes that ghost afterwards, and
-            // persisting a marker-only row would resurrect it on reload.
-            let mutated = false;
-            if (lastMsg.isStreaming) {
-              lastMsg.isStreaming = false;
-              const hasVisibleActivity =
-                (typeof lastMsg.content === 'string'
-                  ? lastMsg.content.trim().length > 0
-                  : lastMsg.content.some((part) => part.type === 'text' && part.text.trim().length > 0))
-                || !!lastMsg.thinking?.trim()
-                || !!lastMsg.toolCalls?.length
-                || !!lastMsg.toolCallsForContext?.length;
-              // Persist a compatibility stop terminal on assistant activity.
-              // The canonical run terminal now lives on the user message's
-              // `runState`; this field keeps older transcripts and tool-only
-              // turns readable without injecting presentation text into content.
-              if (hasVisibleActivity && lastMsg.stopReason !== 'user') {
-                lastMsg.stopReason = 'user';
-                mutated = true;
-              }
-            }
-            // If cancel happened mid-thinking, finalize thinkingDuration so the
-            // synthesized thinking step flips from 'running' → 'completed' and the
-            // UI stops rendering the spinner + streaming cursor inside the bubble.
-            // thinkingDuration is the canonical "thinking done" signal in both
-            // MessageGroup's synth path and workflowExtractor's legacy path.
-            if (lastMsg.thinking && lastMsg.thinkingDuration === undefined) {
-              const start = agentStateBeforeCancel.thinkingStartTime;
-              lastMsg.thinkingDuration = start
-                ? Math.max(1, Math.round((Date.now() - start) / 1000))
-                : 1;
-              mutated = true;
-            }
-            if (mutated) cancelledMsgIds.add(lastMsg.id);
-
-            // A tool call does not have to live on the last message. After a
-            // completed tool turn, the next model turn can already have added
-            // an empty assistant placeholder when physical-input takeover (or
-            // Stop) aborts the currently executing tool. Limiting cleanup to
-            // lastMsg leaves that earlier call permanently spinning even
-            // though the run has reached its aborted terminal.
-            for (const message of messages) {
-              let toolCallMutated = false;
-              message.toolCalls?.forEach((tc) => {
-                if (tc.isExecuting) {
-                  tc.isExecuting = false;
-                  tc.result = getI18n().task.cancelled;
-                  toolCallMutated = true;
-                }
-              });
-              if (toolCallMutated) cancelledMsgIds.add(message.id);
-            }
+            for (const id of stopMessageStreaming(messages, agentStateBeforeCancel.thinkingStartTime, Date.now(), getI18n().task.cancelled)) cancelledMsgIds.add(id);
           }
           state.agentStates = nextAgentStates;
         });

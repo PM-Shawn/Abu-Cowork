@@ -9,8 +9,12 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 export const pairChannel = z.string().regex(/^[0-9A-HJKMNP-TV-Z]{4}$/);
+// Answer to `join`. A channel that does not exist, was used or has expired is `unavailable`,
+// so a joiner cannot tell which channel numbers are registered.
+export const pairChannelState = z.enum(['waiting', 'unavailable', 'offline']);
 const pairFrameSchema = z.discriminatedUnion('t', [
   z.strictObject({ t: z.literal('join'), channel: pairChannel }),
+  z.strictObject({ t: z.literal('status'), state: pairChannelState }),
   z.strictObject({ t: z.literal('spake2'), message: base64 }),
   z.strictObject({ t: z.literal('confirm'), confirmation: base64 }),
   z.strictObject({ t: z.literal('sealed'), nonce: base64, ciphertext: base64 }),

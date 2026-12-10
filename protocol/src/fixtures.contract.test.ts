@@ -151,14 +151,25 @@ describe('RPC validation', () => {
 describe('pairing frames', () => {
   const frames: PairFrame[] = [
     { t: 'join', channel: 'K7M2' },
+    { t: 'status', state: 'waiting' },
     { t: 'spake2', message: 'AQID' },
     { t: 'confirm', confirmation: 'AQID' },
     { t: 'sealed', nonce: 'AQID', ciphertext: 'BAUG' },
   ];
   const encoded = Buffer.concat(frames.map(encodePairFrame));
 
-  it('decodes all four frame types from one buffer', () => {
+  it('decodes all five frame types from one buffer', () => {
     expect(decodePairFrames(encoded)).toEqual({ frames, rest: encoded.subarray(encoded.length) });
+  });
+
+  it('accepts exactly the three channel states', () => {
+    for (const state of ['waiting', 'unavailable', 'offline'] as const) {
+      expect(decodePairFrames(encodePairFrame({ t: 'status', state })).frames).toEqual([{ t: 'status', state }]);
+    }
+    const unknown = Buffer.from(JSON.stringify({ t: 'status', state: 'expired' }));
+    const framed = Buffer.concat([Buffer.alloc(4), unknown]);
+    framed.writeUInt32BE(unknown.length);
+    expect(() => decodePairFrames(framed)).toThrow(ProtocolError);
   });
 
   it('preserves partial prefixes and payloads across reads', () => {

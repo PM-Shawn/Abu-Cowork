@@ -116,7 +116,10 @@ describe('RunService', () => {
 
       expert.release('Summary written.');
       await until(fixture, stateIs(fixture, 'a', 'finished'));
-      expect(toolResults(fixture.model.calls.at(-1)!).delegate_to_agent).toContain('Summary written.');
+      // Run c starts in a's slot as soon as a ends, so its request may come after a's last one.
+      const delegated = fixture.model.calls.map((call) => toolResults(call).delegate_to_agent).filter((result) => result !== undefined);
+      expect(delegated).toHaveLength(1);
+      expect(delegated[0]).toContain('Summary written.');
       second.release('B done.');
       await until(fixture, stateIs(fixture, 'c', 'finished'));
     }, 60_000);

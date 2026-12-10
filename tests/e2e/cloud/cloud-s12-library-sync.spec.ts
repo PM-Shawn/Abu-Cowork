@@ -1,6 +1,6 @@
 /**
  * S12 记忆、技能和专家在各处一致, in the real Electron shell against a real server
- * (tests/e2e/cloudHelpers.ts). The desktop pairs, carries its library to the server, and the
+ * (tests/e2e/cloud/cloudHelpers.ts). The desktop pairs, carries its library to the server, and the
  * spec then changes the library on either side: a file written into the server's library is
  * what a cloud task that remembers something leaves there.
  */
@@ -14,7 +14,7 @@ import {
   pressWhenSettled,
   removeElectronDataRoot,
   type ElectronDataRoot,
-} from './electronHelpers';
+} from '../electronHelpers';
 import {
   buildCloudServer,
   CloudServer,

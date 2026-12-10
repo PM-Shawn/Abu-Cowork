@@ -1,6 +1,6 @@
 /**
  * S16 设备列表和移除设备, in the real Electron shell against a real server
- * (tests/e2e/cloudHelpers.ts). Two Abu desktops with their own data pair with one server:
+ * (tests/e2e/cloud/cloudHelpers.ts). Two Abu desktops with their own data pair with one server:
  * 「这台电脑」 and another computer.
  */
 import { expect, test } from '@playwright/test';
@@ -11,7 +11,7 @@ import {
   pressWhenSettled,
   removeElectronDataRoot,
   type ElectronDataRoot,
-} from './electronHelpers';
+} from '../electronHelpers';
 import {
   buildCloudServer,
   CloudServer,

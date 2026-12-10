@@ -19,7 +19,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import type { ElectronApplication, Locator, Page } from 'playwright';
-import { dismissFirstRunOverlays, launchAbuElectron, pressWhenSettled, REPO_ROOT, type ElectronDataRoot } from './electronHelpers';
+import { dismissFirstRunOverlays, launchAbuElectron, pressWhenSettled, REPO_ROOT, type ElectronDataRoot } from '../electronHelpers';
 
 const READY_TIMEOUT = 45_000;
 const SERVER_PROGRAM = path.join(REPO_ROOT, 'server', 'dist', 'abu.mjs');
@@ -46,6 +46,8 @@ export function requireDocker(): void {
 export interface CloudServerOptions {
   port: number;
   webhookOrigin?: string;
+  /** The bundled server program to run; `server/dist/abu.mjs` unless a spec built another one. */
+  program?: string;
 }
 
 export class CloudServer {
@@ -66,6 +68,10 @@ export class CloudServer {
 
   get port(): number {
     return this.options.port;
+  }
+
+  private get program(): string {
+    return this.options.program ?? SERVER_PROGRAM;
   }
 
   /** The library the server keeps for its tasks: memory, skills and experts. */
@@ -89,7 +95,7 @@ export class CloudServer {
 
   /** Runs the `abu` command against this server and returns what it printed. */
   abu(...args: string[]): string {
-    return execFileSync(process.execPath, [SERVER_PROGRAM, ...args], { cwd: REPO_ROOT, env: this.env(), encoding: 'utf8' });
+    return execFileSync(process.execPath, [this.program, ...args], { cwd: REPO_ROOT, env: this.env(), encoding: 'utf8' });
   }
 
   async start(): Promise<void> {
@@ -98,7 +104,7 @@ export class CloudServer {
     fs.mkdirSync(path.join(this.resourceDir, 'builtin-skills'), { recursive: true });
     const log = fs.openSync(this.logFile, 'a');
     const group = execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim();
-    const daemon = spawn(process.execPath, [SERVER_PROGRAM, 'daemon', '--admin-group', group], {
+    const daemon = spawn(process.execPath, [this.program, 'daemon', '--admin-group', group], {
       cwd: REPO_ROOT, env: this.env(), stdio: ['ignore', log, log],
     });
     fs.closeSync(log);
@@ -106,7 +112,7 @@ export class CloudServer {
     const exited = once(daemon, 'exit').then(([code]) => {
       throw new Error(`The cloud server exited with ${String(code)} while starting; see ${this.logFile}`);
     });
-    const ready = run(process.execPath, [SERVER_PROGRAM, 'status', '--wait'], { cwd: REPO_ROOT, env: this.env() });
+    const ready = run(process.execPath, [this.program, 'status', '--wait'], { cwd: REPO_ROOT, env: this.env() });
     await Promise.race([ready, exited]);
     exited.catch(() => {});
   }
@@ -229,9 +235,6 @@ export async function pairWithOwnAddress(page: Page, server: CloudServer, code =
   return dialog;
 }
 
-/** The browser connector every Abu desktop sets up for itself (src/core/agent/mcpDiscovery.ts). */
-export const BUNDLED_CONNECTOR = 'abu-browser-bridge';
-
 /** Unticks connectors on 「要带到云端的东西」, so they stay on this computer. */
 export async function keepConnectorsHere(dialog: Locator, ...names: string[]): Promise<void> {
   const section = dialog.getByRole('button', { name: /^连接器/ });
@@ -243,14 +246,10 @@ export async function keepConnectorsHere(dialog: Locator, ...names: string[]): P
   }
 }
 
-/**
- * Pairs, carries 「要带到云端的东西」 to the server and closes the settings window. The bundled
- * browser connector stays on this computer: a test server has no connector image to start it in.
- */
+/** Pairs, carries 「要带到云端的东西」 to the server and closes the settings window. */
 export async function pairAndCarry(page: Page, server: CloudServer, code = server.currentCode()): Promise<void> {
   const dialog = await pairWithOwnAddress(page, server, code);
   await expect(dialog.getByRole('heading', { name: '要带到云端的东西' })).toBeVisible({ timeout: READY_TIMEOUT });
-  await keepConnectorsHere(dialog, BUNDLED_CONNECTOR);
   await pressWhenSettled(dialog.getByRole('button', { name: '带到云端' }));
   await pressWhenSettled(dialog.getByRole('button', { name: '完成' }));
   await expect(dialog).toBeHidden();

@@ -1,7 +1,7 @@
 /**
  * S1 安装服务器并连接: the 「连接服务器」 page in the real Electron shell, opened from the
  * composer and from 「设置 → 云端」, and pairing with a real server through 「使用自己的地址」
- * (tests/e2e/cloudHelpers.ts). Expired codes, an offline server and a newer server are in
+ * (tests/e2e/cloud/cloudHelpers.ts). Expired codes, an offline server and a newer server are in
  * cloud-connect.spec.ts.
  */
 import { expect, test } from '@playwright/test';
@@ -11,7 +11,7 @@ import {
   createElectronDataRoot,
   removeElectronDataRoot,
   type ElectronDataRoot,
-} from './electronHelpers';
+} from '../electronHelpers';
 import {
   buildCloudServer,
   closeSettings,

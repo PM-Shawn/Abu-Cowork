@@ -1,6 +1,6 @@
 /**
  * S10 定时任务在云端运行: the task editor's 「在哪里运行」 in the real Electron shell, paired
- * with a real server (tests/e2e/cloudHelpers.ts). Runs on the server are not part of this spec.
+ * with a real server (tests/e2e/cloud/cloudHelpers.ts). Runs on the server are not part of this spec.
  */
 import { expect, test } from '@playwright/test';
 import type { ElectronApplication, Locator, Page } from 'playwright';
@@ -9,8 +9,8 @@ import {
   createElectronDataRoot,
   removeElectronDataRoot,
   type ElectronDataRoot,
-} from './electronHelpers';
-import { persistedStoreVersion } from './storeVersions';
+} from '../electronHelpers';
+import { persistedStoreVersion } from '../storeVersions';
 import {
   buildCloudServer,
   CloudServer,

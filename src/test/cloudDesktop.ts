@@ -144,6 +144,7 @@ export function startDeskApp(server: DeskServer, options: {
       bulks.push(bulk);
       return bulk;
     },
+    pairedServerId: () => server.session.identity.serverId,
   });
   const identity = { serverId: server.session.identity.serverId };
   const deps: CloudTaskDeps = {

@@ -211,6 +211,7 @@ function createNativePublisher(createNativeFileSession) {
  *   records: ReturnType<typeof import('./uploadRecords.cjs').createUploadRecords>,
  *   publisher: ReturnType<typeof createNativePublisher>,
  *   openBulk: (server: object) => Promise<{ openStream(): Promise<{ write(b: Uint8Array): Promise<void>, finish(): Promise<void>, read(n: number): Promise<Uint8Array | null> }>, close(): Promise<void> }>,
+ *   pairedServerId: () => string | null,
  *   chooseFolder: () => Promise<string | null>,
  *   copies: ReturnType<typeof import('./writeBackCopies.cjs').createWriteBackCopies>,
  *   platform?: string,
@@ -221,18 +222,41 @@ function createNativePublisher(createNativeFileSession) {
  */
 function createTransferHost(options) {
   const {
-    dataDir, records, publisher, openBulk, chooseFolder, copies, platform = process.platform, scan = scanFolder, onScanProgress = () => {},
-    clock = () => performance.now(),
+    dataDir, records, publisher, openBulk, pairedServerId, chooseFolder, copies, platform = process.platform, scan = scanFolder,
+    onScanProgress = () => {}, clock = () => performance.now(),
   } = options;
   const ABSENT = { kind: 'absent' };
   const stagingRoot = path.join(dataDir, 'writeback');
   /** Folders picked for saving single files while the app runs. */
   const saveFolders = new Set();
+  /** The `abu-bulk/1` connection, with the server it goes to: `{ serverId, connection }`. */
   let bulk = null;
 
+  function requirePaired(server) {
+    if (pairedServerId() !== server.serverId) throw hostError('invalid', 'This computer is no longer paired with the server of the transfer');
+  }
+
+  /**
+   * A stream for one transfer to `server`. A connection to another server is closed first, and
+   * the stream is given out only while `server` is still the paired one and its connection
+   * still the current one, so a transfer header never goes to another server.
+   */
   async function stream(server) {
-    bulk ??= await openBulk(server);
-    return bulk.openStream();
+    requirePaired(server);
+    if (bulk && bulk.serverId !== server.serverId) await closeBulk();
+    bulk ??= { serverId: server.serverId, connection: openBulk(server) };
+    const entry = bulk;
+    const channel = await (await entry.connection).openStream();
+    if (bulk !== entry) throw hostError('invalid', 'The connection to the server was closed');
+    requirePaired(server);
+    return channel;
+  }
+
+  /** Closes the connection; the next transfer dials again. */
+  async function closeBulk() {
+    const ended = bulk;
+    bulk = null;
+    if (ended) await (await ended.connection).close();
   }
 
   /**
@@ -243,9 +267,7 @@ function createTransferHost(options) {
     try {
       return await work();
     } catch (error) {
-      const ended = bulk;
-      bulk = null;
-      await ended?.close();
+      await closeBulk();
       throw error;
     }
   }
@@ -722,13 +744,7 @@ function createTransferHost(options) {
     }
   }
 
-  async function dispose() {
-    const open = bulk;
-    bulk = null;
-    await open?.close();
-  }
-
-  return { dispatch, dispose };
+  return { dispatch, closeBulk, dispose: closeBulk };
 }
 
 module.exports = { asideName, createNativePublisher, createTransferHost, hostError };

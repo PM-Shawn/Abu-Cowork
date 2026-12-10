@@ -166,6 +166,7 @@ describe('cloud tasks from this computer', () => {
         bulks.push(bulk);
         return bulk;
       },
+      pairedServerId: () => session.identity.serverId,
     });
     hosts.push(host);
     const calls: Array<{ action: string; request: Record<string, unknown> }> = [];

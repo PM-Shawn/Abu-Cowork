@@ -23,6 +23,7 @@ describe('cloud transfer host checks', () => {
       dataDir: path.join(dataDir, 'app'), records,
       publisher: { select: async () => { throw new Error('No write expected'); } },
       openBulk: async () => { throw new Error('No connection expected'); },
+      pairedServerId: () => server.serverId,
       chooseFolder: async () => { throw new Error('No dialog expected'); },
       copies: createWriteBackCopies({ appDataDir: path.join(dataDir, 'app'), trash: async () => { throw new Error('No undo expected'); } }),
     });
@@ -57,6 +58,65 @@ describe('cloud transfer host checks', () => {
     await expect(host.dispatch('writeBack.link', { root: path.join(dataDir, 'root'), conversationId: 'c-1', loopId: 'l-1', path: 'sub/link', linkTarget: 'x', how: 'create' }, server))
       .rejects.toMatchObject({ code: 'blocked' });
     expect(await fs.readdir(path.join(dataDir, 'outside'))).toEqual([]);
+  });
+
+  it('sends a transfer only over a connection to the server it is for, and closes the old one when the server changes', async () => {
+    interface Connection { serverId: string; closed: boolean; headers: string[] }
+    const connections: Connection[] = [];
+    let paired: string | null = 'server-1';
+    let tick = 0;
+    const bulkHost = createTransferHost({
+      dataDir: path.join(dataDir, 'bulk'), records,
+      publisher: { select: async () => { throw new Error('No write expected'); } },
+      openBulk: async (target: { serverId: string }) => {
+        const connection: Connection = { serverId: target.serverId, closed: false, headers: [] };
+        connections.push(connection);
+        return {
+          async openStream() {
+            let first = true;
+            let answered = false;
+            return {
+              write: async (bytes: Uint8Array) => {
+                if (first) connection.headers.push(Buffer.from(bytes).toString());
+                first = false;
+              },
+              finish: async () => {},
+              read: async () => {
+                if (answered) return null;
+                answered = true;
+                return Buffer.from('{"ok":true}\n');
+              },
+            };
+          },
+          async close() { connection.closed = true; },
+        };
+      },
+      pairedServerId: () => paired,
+      chooseFolder: async () => { throw new Error('No dialog expected'); },
+      copies: createWriteBackCopies({ appDataDir: path.join(dataDir, 'bulk'), trash: async () => { throw new Error('No undo expected'); } }),
+      // Each reading of the clock is 10 seconds later, so a speed test sends one block.
+      clock: () => (tick += 10_000),
+    });
+    const speedTest = (serverId: string, transferId: string) =>
+      bulkHost.dispatch('upload.speedTest', { header: { transferId, kind: 'upload', offset: 0 } }, { serverId });
+    try {
+      await speedTest('server-1', 'to-first');
+      paired = 'server-2';
+      await speedTest('server-2', 'to-second');
+      expect(connections.map(({ serverId, closed }) => ({ serverId, closed }))).toEqual([
+        { serverId: 'server-1', closed: true }, { serverId: 'server-2', closed: false },
+      ]);
+      // Forgetting the server closes its connection.
+      await bulkHost.closeBulk();
+      expect(connections[1].closed).toBe(true);
+      // A transfer for a server that is no longer the paired one sends no header.
+      paired = 'server-3';
+      await expect(speedTest('server-2', 'to-old')).rejects.toMatchObject({ code: 'invalid' });
+      expect(connections).toHaveLength(2);
+      expect(connections.flatMap((connection) => connection.headers).map((line) => JSON.parse(line).transferId)).toEqual(['to-first', 'to-second']);
+    } finally {
+      await bulkHost.dispose();
+    }
   });
 
   it('sends only chunks of an upload this computer prepared for the same server', async () => {

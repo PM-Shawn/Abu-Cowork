@@ -304,6 +304,7 @@ function createCloudHost(options) {
         records: transferRecords,
         publisher: options.publisher ?? createNativePublisher(require('../nativeHelperManager.cjs').createNativeFileSession),
         openBulk: (server) => links().bulk(server),
+        pairedServerId: () => readServer()?.serverId ?? null,
         chooseFolder: options.chooseFolder,
         copies: writeBackCopies(),
         platform: options.platform,
@@ -367,6 +368,8 @@ function createCloudHost(options) {
       fs.mkdirSync(dataDir, { recursive: true });
       fs.writeFileSync(serverFile + '.tmp', JSON.stringify(server), { mode: 0o600, flush: true });
       fs.renameSync(serverFile + '.tmp', serverFile);
+      // Transfers go to the server just paired from now on.
+      await transfers?.closeBulk();
       return { kind: 'paired', server, compatibility: result.compatibility };
     } finally {
       registering = false;
@@ -379,6 +382,7 @@ function createCloudHost(options) {
       case 'server.get': return readServer();
       case 'server.forget':
         if (registering) throw hostError('invalid', 'Pairing in progress');
+        await transfers?.closeBulk();
         await linkHost?.closeAll();
         fs.rmSync(serverFile, { force: true });
         fs.rmSync(migrationFile, { force: true });

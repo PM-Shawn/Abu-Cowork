@@ -346,6 +346,17 @@ export function getRegistryEntry(name: string): MCPRegistryEntry | undefined {
 }
 
 /**
+ * The connectors Abu provides itself on every desktop (`provisionFirstPartyMCPServers`), as
+ * opposed to the ones a user adds. They belong to this computer and are never carried to a
+ * server: the server has its own browser.
+ */
+export const FIRST_PARTY_MCP_SERVERS: readonly string[] = ['abu-browser-bridge'];
+
+export function isFirstPartyMCPServer(name: string): boolean {
+  return FIRST_PARTY_MCP_SERVERS.includes(name);
+}
+
+/**
  * Prepare Abu's first-party Chrome bridge before the MCP store starts its
  * normal auto-connect pass. Electron uses the bundled runtime command; the
  * legacy Tauri host keeps its existing npx configuration untouched.
@@ -357,28 +368,30 @@ export function getRegistryEntry(name: string): MCPRegistryEntry | undefined {
 export function provisionFirstPartyMCPServers(): void {
   if (!hasElectronCommandHost()) return;
 
-  const entry = getRegistryEntry('abu-browser-bridge');
-  if (!entry) return;
-  const store = useMCPStore.getState();
-  const existing = store.servers[entry.name];
-  if (!existing) {
-    store.addServer({
-      name: entry.name,
+  for (const name of FIRST_PARTY_MCP_SERVERS) {
+    const entry = getRegistryEntry(name);
+    if (!entry) continue;
+    const store = useMCPStore.getState();
+    const existing = store.servers[entry.name];
+    if (!existing) {
+      store.addServer({
+        name: entry.name,
+        transport: 'stdio',
+        command: entry.command,
+        args: entry.args,
+        env: entry.env,
+        enabled: true,
+      });
+      continue;
+    }
+
+    store.updateServer(entry.name, {
       transport: 'stdio',
       command: entry.command,
       args: entry.args,
       env: entry.env,
-      enabled: true,
     });
-    return;
   }
-
-  store.updateServer(entry.name, {
-    transport: 'stdio',
-    command: entry.command,
-    args: entry.args,
-    env: entry.env,
-  });
 }
 
 /**

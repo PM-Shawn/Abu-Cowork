@@ -126,6 +126,13 @@ check_gvisor() {
   [ -z "$invalid" ] || fail "runsc 的程序文件无效，安装已停止：$invalid"
 }
 
+# The agent of the task image. Every environment starts it from a root-owned copy beside the
+# image, mounted read-only over the file in the task's own root file system.
+check_envd() {
+  if [ ! -f "$1" ] || [ -L "$1" ]; then fail '任务镜像缺少 envd 程序，安装已停止'; fi
+  [ "$(head -c 4 "$1" | od -An -tx1 | tr -d ' \n')" = 7f454c46 ] || fail '任务镜像里的 envd 不是 Linux 程序，安装已停止'
+}
+
 secure_directory() {
   python3 - "$@" <<'PYTHON'
 import os
@@ -231,13 +238,18 @@ install_linux() {
   # Entries of the task image belong to its task user. The host directories that hold the images belong to root.
   chown root:root "$work/task-rootfs" "$work/connector-rootfs"
   chmod 0755 "$work/task-rootfs" "$work/connector-rootfs"
+  check_envd "$work/task-rootfs/usr/local/bin/envd"
+  install -o root -g root -m 0755 "$work/task-rootfs/usr/local/bin/envd" "$work/envd"
   image_dir="/var/lib/abu/images/$image_version"
   version_dir="/opt/abu/versions/$release_version"
   if [ ! -d "$image_dir" ]; then
     staged_images=$(mktemp -d /var/lib/abu/images/.install.XXXXXXXX)
-    mv "$work/task-rootfs" "$work/connector-rootfs" "$staged_images/"
+    mv "$work/task-rootfs" "$work/connector-rootfs" "$work/envd" "$staged_images/"
     chmod 0755 "$staged_images"
     mv -T "$staged_images" "$image_dir"
+  elif [ ! -e "$image_dir/envd" ]; then
+    install -o root -g root -m 0755 "$work/envd" "$image_dir/.envd.install"
+    mv -Tf "$image_dir/.envd.install" "$image_dir/envd"
   fi
   printf 'ABU_IMAGE_VERSION=%s\n' "$image_version" > "$work/program/image.env"
   if [ ! -d "$version_dir" ]; then

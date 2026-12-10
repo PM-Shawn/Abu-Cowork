@@ -35,6 +35,16 @@ fn protected(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// A program the helper hands to environments: a file of its own that only its owner can change.
+fn installed_program(path: &Path, owner: u32) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if path.canonicalize()? != path || !metadata.is_file() || metadata.uid() != owner || metadata.nlink() != 1 ||
+        metadata.mode() & 0o022 != 0 || metadata.mode() & 0o111 != 0o111 {
+        return Err(io::Error::other(format!("Expected an installed program: {}", path.display())));
+    }
+    Ok(())
+}
+
 fn protected_entries(dir: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(dir)?;
     if dir.canonicalize()? != dir || !meta.is_dir() || meta.uid() != 0 || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0) {
@@ -204,11 +214,13 @@ impl Runtime {
         protected(&image)?;
         let lower = image.join("task-rootfs");
         protected(&lower)?;
+        let envd = image.join("envd");
+        installed_program(&envd, 0)?;
         configure_quota(bundle, upper_bytes)?;
         let fd_path = |file: &File| format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
         let workspace_mount = bundle.join("workspace-mount");
         let skills_mount = bundle.join("skills-mount");
-        let config = oci_config(id, workspace_mount.to_str().unwrap(), skills_mount.to_str().unwrap(), total)?;
+        let config = oci_config(id, workspace_mount.to_str().unwrap(), skills_mount.to_str().unwrap(), envd.to_str().unwrap(), total)?;
         persist(&bundle.join("config.json"), &serde_json::to_vec(&config)?)?;
         let options = format!("lowerdir={},upperdir={}/upper,workdir={}/work", lower.display(), bundle.display(), bundle.display());
         let (host, guest) = UnixStream::pair()?;
@@ -257,6 +269,28 @@ mod tests {
     fn memory_read_requires_a_live_environment() {
         let request = serde_json::from_str(r#"{"op":"memoryCurrent","envId":"missing"}"#).unwrap();
         assert!(Runtime::default().dispatch(request).is_err());
+    }
+
+    #[test]
+    fn the_agent_program_is_a_single_file_only_its_owner_can_change() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent").canonicalize().unwrap();
+        let fixture = tempfile::tempdir_in(scratch).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let envd = fixture.path().join("envd");
+        fs::write(&envd, b"program").unwrap();
+        for (mode, accepted) in [(0o755, true), (0o555, true), (0o775, false), (0o757, false), (0o644, false), (0o750, false)] {
+            fs::set_permissions(&envd, Permissions::from_mode(mode)).unwrap();
+            assert_eq!(installed_program(&envd, uid).is_ok(), accepted, "{mode:o}");
+        }
+        fs::set_permissions(&envd, Permissions::from_mode(0o755)).unwrap();
+        assert!(installed_program(&envd, uid + 1).is_err());
+        let link = fixture.path().join("link");
+        std::os::unix::fs::symlink(&envd, &link).unwrap();
+        assert!(installed_program(&link, uid).is_err());
+        fs::hard_link(&envd, fixture.path().join("second-name")).unwrap();
+        assert!(installed_program(&envd, uid).is_err());
+        assert!(installed_program(fixture.path(), uid).is_err());
+        assert!(installed_program(&fixture.path().join("missing"), uid).is_err());
     }
 
     // A recreated environment finds the upper directory owned by the task user from its first run.

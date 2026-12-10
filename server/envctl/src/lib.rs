@@ -40,6 +40,9 @@ pub enum Request {
 /// The `abu` account of the task image. It runs every process of an environment.
 pub const TASK_UID: u32 = 1000;
 pub const TASK_GID: u32 = 1000;
+/// The agent of an environment. Every start mounts the installed, root-owned program here read-only,
+/// over whatever the task left at this path in its own root file system.
+pub const ENVD_PATH: &str = "/usr/local/bin/envd";
 
 pub fn group_allowed(abu_gid: u32, primary: u32, supplementary: &[u32]) -> bool {
     primary == abu_gid || supplementary.contains(&abu_gid)
@@ -104,7 +107,7 @@ pub fn memory_limit(total: u64) -> io::Result<u64> {
     Ok((total - (1 << 30)).min(4 << 30))
 }
 
-pub fn oci_config(env_id: &Id, workspace: &str, skills: &str, total: u64) -> io::Result<serde_json::Value> {
+pub fn oci_config(env_id: &Id, workspace: &str, skills: &str, envd: &str, total: u64) -> io::Result<serde_json::Value> {
     let mut env = vec!["HOME=/home/abu".to_string(), "USER=abu".into(), "LANG=C.UTF-8".into(),
         "PATH=/home/abu/.local/bin:/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
         "NPM_CONFIG_GLOBALCONFIG=/etc/npmrc".into(), "NODE_USE_ENV_PROXY=1".into(), "PLAYWRIGHT_BROWSERS_PATH=/opt/playwright".into()];
@@ -115,7 +118,7 @@ pub fn oci_config(env_id: &Id, workspace: &str, skills: &str, total: u64) -> io:
     }
     Ok(serde_json::json!({
         "ociVersion":"1.0.2", "root":{"path":"merged","readonly":false},
-        "process":{"terminal":false,"user":{"uid":TASK_UID,"gid":TASK_GID,"additionalGids":[unsafe { libc::getegid() }]},"args":["/usr/local/bin/envd"],
+        "process":{"terminal":false,"user":{"uid":TASK_UID,"gid":TASK_GID,"additionalGids":[unsafe { libc::getegid() }]},"args":[ENVD_PATH],
             "cwd":"/workspace","env":env,"noNewPrivileges":true,
             "capabilities":{"bounding":[],"effective":[],"permitted":[],"inheritable":[],"ambient":[]}},
         "mounts":[
@@ -125,7 +128,8 @@ pub fn oci_config(env_id: &Id, workspace: &str, skills: &str, total: u64) -> io:
             {"destination":"/dev/pts","type":"devpts","source":"devpts","options":["nosuid","noexec","newinstance","ptmxmode=0666","mode=0620"]},
             {"destination":"/sys","type":"sysfs","source":"sysfs","options":["ro","nosuid","noexec","nodev"]},
             {"destination":"/workspace","type":"bind","source":workspace,"options":["bind","rw","nosuid","nodev"]},
-            {"destination":"/opt/abu-skills","type":"bind","source":skills,"options":["bind","ro","nosuid","nodev"]}
+            {"destination":"/opt/abu-skills","type":"bind","source":skills,"options":["bind","ro","nosuid","nodev"]},
+            {"destination":ENVD_PATH,"type":"bind","source":envd,"options":["bind","ro","nosuid","nodev"]}
         ],
         "linux":{"namespaces":[{"type":"pid"},{"type":"mount"},{"type":"ipc"},{"type":"uts"},{"type":"network"}],
             "cgroupsPath":format!("/system.slice/abu-envctl.service/{}",env_id.get()),

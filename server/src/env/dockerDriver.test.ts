@@ -1,6 +1,8 @@
 import { EventEmitter } from 'node:events';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { DockerDriver } from './dockerDriver';
 import { environmentLimits } from './driver';
 import { decodeFrames, encodeFrame } from './frames';
@@ -13,10 +15,21 @@ vi.mock('node:child_process', async original => ({
   spawn: boundary.attach,
 }));
 
-function fixture(rejectAttach = false) {
-  const driver = new DockerDriver('runsc', 8 * 2 ** 30, true, { volume: 'data' }, '/var/run/docker.sock');
+const dataDirs: string[] = [];
+afterEach(() => { for (const path of dataDirs.splice(0)) rmSync(path, { recursive: true }); });
+
+function fixture(rejectAttach = false, agentPlaced = true) {
+  mkdirSync(resolve('.agent'), { recursive: true });
+  const dataDir = mkdtempSync(resolve('.agent/docker-driver-'));
+  dataDirs.push(dataDir);
+  if (agentPlaced) {
+    mkdirSync(join(dataDir, 'images/v1'), { recursive: true });
+    writeFileSync(join(dataDir, 'images/v1/envd'), 'installed', { mode: 0o555 });
+  }
+  const driver = new DockerDriver('runsc', 8 * 2 ** 30, true, { volume: 'data' }, '/var/run/docker.sock', dataDir);
   const opts = { workspace: { kind: 'empty' as const, id: 'files' }, imageVersion: 'v1', limits: environmentLimits(8 * 2 ** 30) };
   const container = 'a'.repeat(64);
+  const agentSource = 'b'.repeat(64);
   const labels: Record<string, string> = {};
   const host = {
     Runtime: 'runsc', Privileged: false, CapDrop: ['CAP_ALL'], CapAdd: null, SecurityOpt: ['no-new-privileges'],
@@ -25,6 +38,7 @@ function fixture(rejectAttach = false) {
     Mounts: [
       { Type: 'volume', Source: 'data', Target: '/workspace', VolumeOptions: { Subpath: 'workspaces/files' } },
       { Type: 'volume', Source: 'data', Target: '/opt/abu-skills', ReadOnly: true, VolumeOptions: { Subpath: 'envs/example/skills' } },
+      { Type: 'volume', Source: 'data', Target: '/usr/local/bin/envd', ReadOnly: true, VolumeOptions: { Subpath: 'images/v1/envd' } },
     ],
   };
   const mounts = host.Mounts.map(m => ({ Type: 'volume', Name: 'data', Source: '/var/lib/docker/volumes/data/_data',
@@ -39,6 +53,20 @@ function fixture(rejectAttach = false) {
     if (args[0] === 'container' && args[1] === 'ls') return { stdout: status ? container : '' };
     if (args[0] === 'container' && args[1] === 'inspect') return { stdout: JSON.stringify([{ Id: container, State: { Status: status },
       Config: { Labels: labels }, HostConfig: host, Mounts: mounts, NetworkSettings: { Networks: networks } }]) };
+    // The container the driver copies the agent from carries no name and never starts.
+    if (args[0] === 'create' && !args.includes('--name')) {
+      expect(args).toEqual(['create', '--network=none', 'abu-task:v1']);
+      return { stdout: agentSource };
+    }
+    if (args[0] === 'cp') {
+      expect(args[1]).toBe(agentSource + ':/usr/local/bin/envd');
+      copyAgent(args[2]);
+      return { stdout: '' };
+    }
+    if (args.at(-1) === agentSource) {
+      expect(args).toEqual(['rm', '--force', agentSource]);
+      return { stdout: '' };
+    }
     if (args[0] === 'create') {
       args.forEach((arg, index) => {
         if (arg !== '--label') return;
@@ -67,8 +95,56 @@ function fixture(rejectAttach = false) {
     });
     return child;
   });
-  return { driver, opts, commands, labels, host, mounts, networks, setStatus(value: string) { status = value; } };
+  let copyAgent = (target: string) => { writeFileSync(target, 'from the image', { mode: 0o755 }); };
+  return { driver, opts, commands, labels, host, mounts, networks, dataDir, setStatus(value: string) { status = value; },
+    setCopy(copy: typeof copyAgent) { copyAgent = copy; } };
 }
+
+it('copies the agent out of the task image once and starts containers with that read-only copy', async () => {
+  const f = fixture(false, false);
+  const env = await f.driver.create('first', f.opts);
+  const agent = join(f.dataDir, 'images/v1/envd');
+  expect(readFileSync(agent, 'utf8')).toBe('from the image');
+  expect(statSync(agent).mode & 0o777).toBe(0o555);
+  expect(readdirSync(join(f.dataDir, 'images/v1'))).toEqual(['envd']);
+  expect(f.commands).toEqual(['container', 'create', 'cp', 'rm', 'create', 'container', 'start', 'container']);
+  expect(JSON.parse(f.labels['org.abu.binding'])).toContain('type=volume,src=data,volume-subpath=images/v1/envd,dst=/usr/local/bin/envd,readonly');
+  await env.destroy();
+  await (await f.driver.create('second', f.opts)).destroy();
+  expect(f.commands.filter(op => op === 'cp')).toHaveLength(1);
+});
+
+it.each([
+  ['a link', (target: string) => { symlinkSync('/bin/sh', target); }],
+  ['a directory', (target: string) => { mkdirSync(target); }],
+])('refuses %s in place of the agent of the task image', async (_name, copy) => {
+  const f = fixture(false, false);
+  f.setCopy(copy);
+  await expect(f.driver.create('task', f.opts)).rejects.toThrow('Invalid envd in abu-task:v1');
+  expect(f.commands).toEqual(['container', 'create', 'cp', 'rm']);
+  expect(readdirSync(join(f.dataDir, 'images/v1'))).not.toContain('envd');
+});
+
+it('refuses an agent file that others can change', async () => {
+  const f = fixture();
+  chmodSync(join(f.dataDir, 'images/v1/envd'), 0o577);
+  await expect(f.driver.create('task', f.opts)).rejects.toThrow('Invalid envd');
+  expect(f.commands).not.toContain('create');
+});
+
+it('refuses a container without the agent mount', async () => {
+  const f = fixture();
+  const env = await f.driver.create('agent', f.opts);
+  const [agent] = f.host.Mounts.splice(2, 1);
+  f.mounts.splice(2, 1);
+  await expect(f.driver.open('agent')).rejects.toThrow('Mounts');
+  f.host.Mounts.push({ ...agent, ReadOnly: false });
+  f.mounts.push({ Type: 'volume', Name: 'data', Source: '/var/lib/docker/volumes/data/_data', Destination: agent.Target, RW: true });
+  await expect(f.driver.open('agent')).rejects.toThrow('Mounts');
+  f.host.Mounts[2].ReadOnly = true;
+  f.mounts[2].RW = false;
+  await env.destroy();
+});
 
 it.each([
   ['Runtime', 'runc'], ['CapDrop', []], ['CapAdd', ['CAP_NET_ADMIN']], ['Privileged', true], ['SecurityOpt', []],

@@ -118,11 +118,25 @@ export function supportsMacOS135(loads) {
   return Number(major) < 13 || (Number(major) === 13 && (Number(minor) < 5 || (Number(minor) === 5 && Number(patch) === 0)));
 }
 
-export function validateEnvctl(path, cpu) {
+function validateProgram(path, cpu, name) {
   const info = execFileSync('file', ['-b', path], { encoding: 'utf8' });
   if (!info.startsWith('ELF 64-bit') || !info.includes('executable') || !info.includes(cpu === 'x64' ? 'x86-64' : 'ARM aarch64')) {
-    throw new Error(`Expected a Linux ${cpu} ELF executable for abu-envctl`);
+    throw new Error(`Expected a Linux ${cpu} ELF executable for ${name}`);
   }
+}
+
+export function validateEnvctl(path, cpu) {
+  validateProgram(path, cpu, 'abu-envctl');
+}
+
+// The installer copies the agent of the task image to a root-owned file that every environment starts.
+export async function validateTaskAgent(archive, cpu, stage) {
+  const listing = execFileSync('tar', ['-tf', archive], { encoding: 'utf8', maxBuffer: 64 * 1024 ** 2 });
+  const entry = listing.split('\n').find(name => name.replace(/^\.\//, '') === 'usr/local/bin/envd');
+  if (!entry) throw new Error(`Missing usr/local/bin/envd in ${basename(archive)}`);
+  const path = join(stage, `envd-${cpu}`);
+  await writeFile(path, execFileSync('tar', ['-xOf', archive, entry], { maxBuffer: 128 * 1024 ** 2 }));
+  validateProgram(path, cpu, `envd of ${basename(archive)}`);
 }
 
 // runsc starts its sentry and helper programs from gvisor-bin/ beside its own file.
@@ -255,6 +269,9 @@ async function buildRelease(stage, cn, global, key) {
     await copyFile(source, join(output, name));
     const requiredEntry = name.startsWith('abu-wsl') ? 'etc/debian_version' : 'usr/local/bin/envd';
     checkArchive(join(output, name), [requiredEntry]);
+    if (name.startsWith('abu-task-')) {
+      await validateTaskAgent(join(output, name), architectures.find(cpu => name.includes(`-linux-${cpu}-rootfs`)), stage);
+    }
   }
   if (both) {
     const archive = join(output, companion);

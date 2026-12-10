@@ -120,7 +120,7 @@ export function serverConnectorProbe(store: Pick<Store, 'dataDir'>, select = sel
     resolve: host => lookup(host, { all: true }).then(records => records.map(record => record.address), () => []),
     async stdio(connector, signal, remaining) {
       const id = `connector-${randomUUID()}`;
-      const driver = await select(signal, remaining);
+      const driver = await select(signal, remaining, store.dataDir);
       if (!driver || signal.aborted || remaining() === 0) return false;
       return driver.withProbeDirectories(store.dataDir, id, async () => {
         if (signal.aborted || remaining() === 0) return false;

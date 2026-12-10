@@ -63,6 +63,12 @@ describe('environment limits and launch arguments', () => {
       { volume: 'abu-data', subpath: 'servers/one' });
     expect(args).toContain('type=volume,src=abu-data,volume-subpath=servers/one/workspaces/files,dst=/workspace');
     expect(args).toContain('type=volume,src=abu-data,volume-subpath=servers/one/envs/task/skills,dst=/opt/abu-skills,readonly');
+    expect(args).toContain('type=volume,src=abu-data,volume-subpath=servers/one/images/v1/envd,dst=/usr/local/bin/envd,readonly');
+  });
+  it('starts every container with the agent kept beside the image, mounted read-only', () => {
+    const args = dockerCreateArgs('task', 'runc', 'v1', { kind: 'upload', id: 'files' }, 3 * gib, false, { hostDirectory: '/srv/abu' });
+    expect(args).toContain('type=bind,src=/srv/abu/images/v1/envd,dst=/usr/local/bin/envd,readonly');
+    expect(args.filter(arg => arg === '--mount')).toHaveLength(3);
   });
   it('refuses changed CPU, PID, memory and upper directory limits', () => {
     const limits = environmentLimits(3 * gib);

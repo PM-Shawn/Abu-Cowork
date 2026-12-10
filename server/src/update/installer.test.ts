@@ -179,6 +179,32 @@ describe('安装命令', () => {
     expect(install.indexOf('check_gvisor "$staged_tools"')).toBeLessThan(install.indexOf('switch_link "$staged_tools" /opt/abu/installed-tools'));
   });
 
+  it('requires the task image to carry a Linux envd program', () => {
+    const work = fixture();
+    const elf = Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.alloc(60)]);
+    writeFileSync(join(work, 'envd'), elf);
+    expect(shell('check_envd "$1"', join(work, 'envd')).status).toBe(0);
+    writeFileSync(join(work, 'script'), '#!/bin/sh\n');
+    expect(shell('check_envd "$1"', join(work, 'script')).stderr).toContain('不是 Linux 程序');
+    symlinkSync('envd', join(work, 'link'));
+    for (const name of ['link', 'missing', '.']) expect(shell('check_envd "$1"', join(work, name)).stderr).toContain('缺少 envd');
+
+    const archive = (name: string, content?: Buffer) => {
+      const tree = join(work, name);
+      mkdirSync(join(tree, 'usr/local/bin'), { recursive: true });
+      if (content) writeFileSync(join(tree, 'usr/local/bin/envd'), content);
+      expect(spawnSync('tar', ['-cf', tree + '.tar', '-C', tree, '.']).status).toBe(0);
+      return spawnSync(process.execPath, ['--input-type=module', '-e',
+        `import {validateTaskAgent} from './scripts/release-server.mjs'; await validateTaskAgent(process.argv[1], 'x64', process.argv[2])`,
+        tree + '.tar', work], { encoding: 'utf8' });
+    };
+    expect(archive('empty').stderr).toContain('Missing usr/local/bin/envd');
+    expect(archive('text', Buffer.from('#!/bin/sh\n')).stderr).toContain('Expected a Linux x64 ELF executable for envd');
+    const install = readFileSync(installer, 'utf8');
+    expect(install).toContain('install -o root -g root -m 0755 "$work/task-rootfs/usr/local/bin/envd" "$work/envd"');
+    expect(install.indexOf('check_envd "$work/task-rootfs/usr/local/bin/envd"')).toBeLessThan(install.indexOf('install -o root -g root -m 0755 "$work/task-rootfs'));
+  });
+
   it('validates every release setting before checking privileges', () => {
     const template = readFileSync(installer, 'utf8');
     const tokens = [...new Set(template.match(/@ABU_[A-Z_]+@/g))];

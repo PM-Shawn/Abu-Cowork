@@ -42,7 +42,7 @@ export interface DaemonOptions {
 }
 
 export interface RunsConfig {
-  envDriver: () => EnvDriver;
+  envDriver: (dataDir: string) => EnvDriver;
   imageVersion: string;
   workerPath: string;
   resourceDir: string;
@@ -91,7 +91,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   let link = await startLink();
   if (options.runs) {
     runs = await RunService.start({
-      store, events: () => link.events, envDriver: options.runs.envDriver(), imageVersion: options.runs.imageVersion,
+      store, events: () => link.events, envDriver: options.runs.envDriver(options.dataDir), imageVersion: options.runs.imageVersion,
       cpus: availableParallelism(), totalMemoryBytes: totalmem(),
       workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir, settings: options.runs.settings,
       deviceTools: options.runs.deviceTools, egress: (envId) => new EgressProxy(envId),

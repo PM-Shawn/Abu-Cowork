@@ -2,13 +2,14 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey,
-    endpoint::{BindOpts, presets},
+    endpoint::{BindOpts, Connection, presets},
 };
 use napi::{
     Env, Result,
     bindgen_prelude::{PromiseRaw, Uint8Array},
 };
 use napi_derive::napi;
+use tokio::{sync::{Mutex, mpsc}, task::JoinSet};
 
 use crate::{error, stream::LinkConnection};
 
@@ -37,6 +38,29 @@ pub fn generate_secret_key() -> Uint8Array {
 pub struct LinkEndpoint {
     endpoint: Endpoint,
     relay_urls: Vec<RelayUrl>,
+    connections: Mutex<Option<mpsc::Receiver<Connection>>>,
+}
+
+const ACCEPT_CAPACITY: usize = 64;
+
+async fn accept_connections(endpoint: Endpoint, connections: mpsc::Sender<Connection>) {
+    let mut handshakes = JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = endpoint.closed() => break,
+            _ = connections.closed() => break,
+            Some(result) = handshakes.join_next() => result.expect("handshake task panicked"),
+            incoming = endpoint.accept(), if handshakes.len() < ACCEPT_CAPACITY => {
+                let Some(incoming) = incoming else { break };
+                let connections = connections.clone();
+                handshakes.spawn(async move {
+                    if let Ok(connection) = incoming.await {
+                        let _ = connections.send(connection).await;
+                    }
+                });
+            }
+        }
+    }
 }
 
 #[napi]
@@ -68,10 +92,10 @@ impl LinkEndpoint {
                     )
                     .map_err(error)?;
             }
-            Ok(Self {
-                endpoint: builder.bind().await.map_err(error)?,
-                relay_urls,
-            })
+            let endpoint = builder.bind().await.map_err(error)?;
+            let (sender, receiver) = mpsc::channel(ACCEPT_CAPACITY);
+            tokio::spawn(accept_connections(endpoint.clone(), sender));
+            Ok(Self { endpoint, relay_urls, connections: Mutex::new(Some(receiver)) })
         })
     }
 
@@ -111,12 +135,17 @@ impl LinkEndpoint {
 
     #[napi]
     pub async fn accept(&self) -> Result<LinkConnection> {
-        let incoming = self.endpoint.accept().await.ok_or_else(|| error("EndpointClosed"))?;
-        incoming.await.map(LinkConnection::from).map_err(error)
+        let mut connections = self.connections.lock().await;
+        let receiver = connections.as_mut().ok_or_else(|| error("EndpointClosed"))?;
+        receiver.recv().await
+            .filter(|_| !self.endpoint.is_closed())
+            .map(LinkConnection::from)
+            .ok_or_else(|| error("EndpointClosed"))
     }
 
     #[napi]
     pub async fn close(&self) {
         self.endpoint.close().await;
+        self.connections.lock().await.take();
     }
 }

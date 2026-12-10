@@ -29,6 +29,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - run: rustup toolchain install 1.97.1 --component clippy
+      - run: rustup default 1.97.1
       - run: cargo test --locked
         working-directory: link-native
       - run: cargo clippy --locked -- -D warnings
@@ -44,7 +46,7 @@ jobs:
             Windows) export INTEROP_PYTHON=.agent/interop-venv/Scripts/python.exe ;;
             *) export INTEROP_PYTHON=.agent/interop-venv/bin/python ;;
           esac
-          "$INTEROP_PYTHON" -m pip install spake2==0.9
+          "$INTEROP_PYTHON" -m pip install spake2==0.9 cryptography==51.0.1
           node --test link-native/__test__/interop.test.cjs
       - uses: actions/upload-artifact@v4
         with:

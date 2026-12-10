@@ -1,7 +1,8 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
+import { createSocket } from 'node:dgram'
 import { createRequire } from 'node:module'
-import { expect, it } from 'vitest'
-import type { LinkStream } from '..'
+import { beforeEach, describe, expect, it } from 'vitest'
+import type { LinkEndpoint, LinkStream } from '..'
 
 const native: typeof import('..') = createRequire(import.meta.url)('@abu/link-native')
 const alpns = ['abu/1']
@@ -63,13 +64,71 @@ it('rejects a handshake with an unregistered ALPN', async () => {
   const server = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey(), bindPort: 27811 })
   const client = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey() })
   try {
-    const outcomes = await Promise.allSettled([
-      client.connect(server.endpointId, 'unregistered', { directAddrs: ['127.0.0.1:27811'] }), server.accept(),
-    ])
-    expect(outcomes.map(result => result.status)).toEqual(['rejected', 'rejected'])
+    await expect(client.connect(server.endpointId, 'unregistered', { directAddrs: ['127.0.0.1:27811'] })).rejects.toThrow()
   } finally {
     await Promise.all([server.close(), client.close()])
   }
+})
+
+it('keeps the same accept pending across a rejected ALPN handshake', async () => {
+  const server = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey(), bindPort: 27812 })
+  const client = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey() })
+  const address = { directAddrs: ['127.0.0.1:27812'] }
+  try {
+    const [inbound, outbound] = await Promise.all([
+      server.accept(),
+      (async () => {
+        await expect(client.connect(server.endpointId, 'unregistered', address)).rejects.toThrow()
+        return client.connect(server.endpointId, 'abu/1', address)
+      })(),
+    ])
+    expect(inbound.remoteEndpointId).toBe(client.endpointId)
+    expect(inbound.alpn).toBe('abu/1')
+    outbound.close(0, 'complete')
+  } finally {
+    await Promise.all([server.close(), client.close()])
+  }
+})
+
+describe('with a peer whose handshake never completes', () => {
+  let server: LinkEndpoint
+  let client: LinkEndpoint
+  let stalledConnect: Promise<unknown>
+
+  // The stalled peer reaches the server through a UDP relay that forwards its datagrams
+  // and drops every reply, so the server holds a handshake that never finishes.
+  beforeEach(async ({ onTestFinished }) => {
+    server = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey(), bindPort: 27813 })
+    onTestFinished(() => server.close())
+    client = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey() })
+    onTestFinished(() => client.close())
+    const stalled = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey() })
+    const relay = createSocket('udp4')
+    onTestFinished(() => { relay.close() })
+    await new Promise<void>(resolve => relay.bind(27815, '127.0.0.1', resolve))
+    const forwarded = new Promise<void>(resolve => {
+      relay.on('message', (datagram, from) => {
+        if (from.port === 27813) return
+        relay.send(datagram, 27813, '127.0.0.1')
+        resolve()
+      })
+    })
+    stalledConnect = stalled.connect(server.endpointId, 'abu/1', { directAddrs: ['127.0.0.1:27815'] })
+      .then(() => 'connected', (err: unknown) => err)
+    onTestFinished(async () => {
+      await stalled.close()
+      expect(await stalledConnect).toBeInstanceOf(Error)
+    })
+    await forwarded
+  })
+
+  it('accepts the next peer within two seconds', { timeout: 2_000 }, async () => {
+    const [inbound, outbound] = await Promise.all([
+      server.accept(), client.connect(server.endpointId, 'abu/1', { directAddrs: ['127.0.0.1:27813'] }),
+    ])
+    expect(inbound.remoteEndpointId).toBe(client.endpointId)
+    outbound.close(0, 'complete')
+  })
 })
 
 const utf8 = (value: string) => Buffer.from(value, 'utf8')

@@ -58,6 +58,7 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
         AND deleted_at IS NULL AND status IN ('queued', 'running', 'waiting', 'retrying')`).get(folderId);
       if (busy) throw new RpcFailure(RpcErrorCode.invalidParams, 'A task is still using the folder');
       store.db.prepare('UPDATE cloud_folders SET deleted_at = ? WHERE id = ?').run(store.now(), folderId);
+      store.db.prepare('DELETE FROM cloud_folder_puts WHERE folder_id = ?').run(folderId);
       rmSync(root, { recursive: true, force: true });
       return { ok: true as const };
     },
@@ -89,16 +90,31 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
 
     put(deviceId: string, params: PutParams) {
       const root = folderRoot(params.folderId);
+      const staging = join(store.dataDir, 'staging', 'cloud-folders');
+      const file = { path: `${params.folderId}/${params.path}`, sha256: params.sha256.toLowerCase(), size: params.size };
+      const finished = store.db.prepare(`SELECT folder_id, path, sha256, size, transfer_id FROM cloud_folder_puts
+        WHERE device_id = ? AND request_id = ?`).get(deviceId, params.clientRequestId) as
+        { folder_id: string; path: string; sha256: string; size: number; transfer_id: string } | undefined;
+      if (finished) {
+        // A repeat of a put that finished: answered as it was, and the folder is left as it is now.
+        if (finished.folder_id !== params.folderId || finished.path !== params.path || finished.sha256 !== file.sha256
+          || finished.size !== file.size) {
+          throw new RpcFailure(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request');
+        }
+        transfers.offerFinishedUpload(deviceId, finished.transfer_id, staging, file);
+        return { transferId: finished.transfer_id, kind: 'upload' as const, offset: finished.size };
+      }
       writablePath(root, params.path);
-      const transferId = transfers.offerUpload(deviceId, join(store.dataDir, 'staging', 'cloud-folders'),
-        { path: `${params.folderId}/${params.path}`, sha256: params.sha256, size: params.size }, params.clientRequestId, (stagedPath) => {
-          // Checked again: the folder may have changed while the bytes arrived.
-          const target = writablePath(folderRoot(params.folderId), params.path);
-          mkdirSync(dirname(target), { recursive: true, mode: 0o770 });
-          chmodSync(stagedPath, params.executable ? 0o770 : 0o660);
-          utimesSync(stagedPath, params.mtime / 1000, params.mtime / 1000);
-          renameSync(stagedPath, target);
-        });
+      const transferId: string = transfers.offerUpload(deviceId, staging, file, params.clientRequestId, (stagedPath) => {
+        // Checked again: the folder may have changed while the bytes arrived.
+        const target = writablePath(folderRoot(params.folderId), params.path);
+        mkdirSync(dirname(target), { recursive: true, mode: 0o770 });
+        chmodSync(stagedPath, params.executable ? 0o770 : 0o660);
+        utimesSync(stagedPath, params.mtime / 1000, params.mtime / 1000);
+        renameSync(stagedPath, target);
+        store.db.prepare(`INSERT INTO cloud_folder_puts (device_id, request_id, folder_id, path, sha256, size, transfer_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?)`).run(deviceId, params.clientRequestId, params.folderId, params.path, file.sha256, file.size, transferId);
+      });
       return { transferId, kind: 'upload' as const, offset: transfers.uploadOffset(transferId) };
     },
 

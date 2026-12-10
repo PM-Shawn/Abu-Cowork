@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, linkSync, lstatSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import { MethodRouter } from '../link/session';
-import { TransferRegistry } from '../link/transfers';
+import { TransferRegistry, TRANSFER_TTL_MS } from '../link/transfers';
 import { testStore } from '../testing/fixtures';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
 import { bulkDownload, bulkUpload, memoryBulk, openFileSession, type FileSession, type MemoryBulk } from './testing/fileServer';
@@ -69,6 +69,26 @@ describe('cloud folders', () => {
     await call('cloudFolders.delete', { folderId, clientRequestId: randomUUID() });
     expect((await call('cloudFolders.list', {})).items).toEqual([]);
     expect(existsSync(root)).toBe(false);
+  });
+
+  it('answers a repeated put that already finished with its first offer, and leaves a newer version in place', async () => {
+    const folderId = await create('Reports');
+    const root = join(fixture.store.dataDir, 'cloud-folders', folderId);
+    const first = Buffer.from('weekly report, first');
+    const request = { folderId, path: 'weekly.md', size: first.length, sha256: sha(first), mtime: MTIME, executable: false, clientRequestId: randomUUID() };
+    const offer = await call('cloudFolders.files.put', request);
+    expect(await bulkUpload(bulk, offer, first)).toEqual({ ok: true });
+    expect(await put(folderId, 'weekly.md', Buffer.from('weekly report, second'))).toEqual({ ok: true });
+
+    // The first request comes again after its transfer offer has long ended.
+    fixture.clock.advance(TRANSFER_TTL_MS + 1);
+    const again = await call('cloudFolders.files.put', request);
+    expect(again).toEqual({ ...offer, offset: first.length });
+    expect(await bulkUpload(bulk, again, Buffer.alloc(0))).toEqual({ ok: true });
+    expect(readFileSync(join(root, 'weekly.md'), 'utf8')).toBe('weekly report, second');
+    // Bytes sent to a finished put change nothing.
+    expect(await bulkUpload(bulk, again, first)).toEqual({ ok: false, reason: 'sizeMismatch' });
+    expect(readFileSync(join(root, 'weekly.md'), 'utf8')).toBe('weekly report, second');
   });
 
   it('keeps files out of links and paths that leave the folder', async () => {

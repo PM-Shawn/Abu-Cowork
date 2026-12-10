@@ -163,6 +163,19 @@ export class TransferRegistry {
     return transferId;
   }
 
+  /**
+   * Offers again an upload that finished before, under its first `transferId`: the sender is
+   * told it is complete, and bytes sent to it are refused (`sizeMismatch`). Nothing is staged.
+   */
+  offerFinishedUpload(deviceId: string, transferId: string, directory: string, file: UploadFile): void {
+    this.sweep();
+    if (this.uploads.has(transferId)) return;
+    this.uploads.set(transferId, {
+      deviceId, file: { ...file, sha256: file.sha256.toLowerCase() }, stagedPath: join(directory, transferId),
+      received: file.size, confirmed: true, active: false, expiresAt: this.now() + TRANSFER_TTL_MS,
+    });
+  }
+
   requireSpace(directory: string, bytes: number) {
     let remaining = this.available(directory);
     for (const upload of this.uploads.values()) remaining -= upload.file.size - upload.received;

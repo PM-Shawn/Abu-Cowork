@@ -233,6 +233,19 @@ CREATE TABLE cloud_folders (
   deleted_at INTEGER
 );
 
+-- Every finished cloudFolders.files.put, kept for the life of its folder: a repeated request is
+-- answered from here and changes nothing.
+CREATE TABLE cloud_folder_puts (
+  device_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  folder_id TEXT NOT NULL REFERENCES cloud_folders(id),
+  path TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  transfer_id TEXT NOT NULL,
+  PRIMARY KEY (device_id, request_id)
+);
+
 CREATE TABLE schedules (
   id TEXT PRIMARY KEY,
   definition TEXT NOT NULL,

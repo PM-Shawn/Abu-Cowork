@@ -4,9 +4,10 @@ import { methods } from '@abu/protocol';
 import response from '../../../protocol/fixtures/v1/library.files.put.response.json';
 import request from '../../../protocol/fixtures/v1/library.files.put.request.json';
 import pulled from '../../../protocol/fixtures/v1/settings.pull.response.json';
+import migration from '../../../protocol/fixtures/v1/migration.apply.request.json';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { cloudConnection } from './connection';
-import { applySettingDeletion, uploadLibraryFile } from './migrationManifest';
+import { applySettingDeletion, readTaskPreferences, uploadLibraryFile } from './migrationManifest';
 
 it('applies the v1 pulled deletion to the matching desktop model and its migration ledger', async () => {
   const original = useSettingsStore.getState();
@@ -21,6 +22,13 @@ it('applies the v1 pulled deletion to the matching desktop model and its migrati
   } finally {
     useSettingsStore.setState(original);
   }
+});
+
+it('sends preferences of the v1 migration shape, with the fields of the fixture', () => {
+  const values = readTaskPreferences(useSettingsStore.getState());
+  const { preferences } = methods['migration.apply'].params.parse({ ...migration.params, preferences: { hlc: migration.params.preferences.hlc, values } });
+  expect(preferences!.values).toEqual(values);
+  expect(Object.keys(values).sort()).toEqual(Object.keys(migration.params.preferences.values).sort());
 });
 
 it('passes the v1 server resume offset into the desktop bulk request', async () => {

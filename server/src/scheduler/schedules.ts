@@ -2,6 +2,7 @@ import { methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
 import { RpcFailure } from '../link/rpcFailure';
 import type { MethodContext, MethodRouter } from '../link/session';
+import type { FileSource } from '@/types/trigger';
 import type { SqliteSchedules, SqliteTriggers } from './stores';
 
 interface AutomationMethods {
@@ -10,10 +11,22 @@ interface AutomationMethods {
   origin(): string;
   ensureCertificate(): Promise<void>;
   sourcesChanged(): void;
+  /** Refuses a file source the server could not watch. */
+  checkSource(source: FileSource): void;
 }
 
 type ScheduleInput = z.output<typeof methods['schedules.upsert']['params']>;
 type TriggerInput = z.output<typeof methods['triggers.upsert']['params']>;
+
+/** The protocol checks a time zone's form; the server's time zone data decides whether it exists. */
+function requireTimezone(timezone: string) {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: timezone });
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    throw new RpcFailure(RpcErrorCode.invalidParams, `Unknown time zone ${timezone}`);
+  }
+}
 
 export function registerAutomationMethods(router: MethodRouter, services: AutomationMethods) {
   const { schedules, triggers } = services;
@@ -26,6 +39,7 @@ export function registerAutomationMethods(router: MethodRouter, services: Automa
     }
   }
   function saveSchedule({ schedule }: ScheduleInput, { device }: MethodContext) {
+    requireTimezone(schedule.timezone);
     requireFolder(schedule.cloudFolderId);
     schedules.upsert(schedule, device.deviceId);
     return methods['schedules.upsert'].result.parse({ schedule: schedules.require(schedule.id) });
@@ -47,11 +61,16 @@ export function registerAutomationMethods(router: MethodRouter, services: Automa
   });
 
   async function prepare({ trigger }: TriggerInput) {
+    requireTimezone(trigger.timezone);
     requireFolder(trigger.action.cloudFolderId);
-    if (trigger.source.type === 'file') requireFolder(trigger.source.cloudFolderId);
+    if (trigger.source.type === 'file') {
+      requireFolder(trigger.source.cloudFolderId);
+      services.checkSource(trigger.source);
+    }
     if (trigger.source.type === 'http') await services.ensureCertificate();
   }
   function saveTrigger({ trigger }: TriggerInput, { device, afterReply }: MethodContext) {
+    requireTimezone(trigger.timezone);
     requireFolder(trigger.action.cloudFolderId);
     if (trigger.source.type === 'file') requireFolder(trigger.source.cloudFolderId);
     triggers.upsert(trigger, device.deviceId);

@@ -1,5 +1,5 @@
 import { mkdir } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { chmodSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
@@ -136,6 +136,60 @@ it('runs one event of a trigger and five triggers at once, retrying a waiting ev
   for (let index = 0; index < MAX_WAITING_EVENTS; index += 1) service.dispatch('t1', { message: `later ${index}` });
   expect(outcomes()[0]).toEqual(['eventQueueFull', 'running']);
   held.release('Ready');
+}, 60_000);
+
+// A folder's mode refuses no reader on Windows, nor root anywhere.
+it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+  'starts with a watched folder the server may not read, and records that trigger as failed and tells the desktop', async () => {
+    fixture = await startRunFixture({ workerPath, scratch, answer: () => 'Ready' });
+    const folder = join(fixture.store.dataDir, 'cloud-folders', 'private');
+    await mkdir(folder, { recursive: true });
+    fixture.store.db.prepare('INSERT INTO cloud_folders (id,name,created_at) VALUES (?,?,?)').run('private', 'Private', 1);
+    connect();
+    const watched: Trigger = { ...trigger, id: 'watch', source: { type: 'file', cloudFolderId: 'private', path: '.', events: ['create'] } };
+    service.triggers.upsert(watched);
+    service.schedules.upsert(task);
+    chmodSync(folder, 0o000);
+    try {
+      service.start();
+      await vi.advanceTimersByTimeAsync(30_000);
+    } finally {
+      chmodSync(folder, 0o755);
+    }
+    expect(service.triggers.require('watch').runs).toEqual([expect.objectContaining({ status: 'error', error: 'watchPermissionDenied', conversationId: '' })]);
+    expect(failures()).toEqual([{ kind: 'trigger', automationId: 'watch', name: trigger.name, reason: 'watchPermissionDenied' }]);
+    expect(service.schedules.require(task.id).runs[0]?.status).toBe('running');
+  }, 60_000);
+
+it('records due occurrences as failed without a conversation while no desktop synced its settings or no model is chosen, and goes on', async () => {
+  let state: 'notSynced' | 'noModel' | 'ready' = 'notSynced';
+  fixture = await startRunFixture({
+    workerPath, scratch, answer: () => 'Ready',
+    settings: synced => state === 'notSynced' ? undefined : state === 'ready' ? synced
+      : { ...synced, settings: { ...synced.settings, activeModel: { providerId: 'test-provider', modelId: '' } } },
+  });
+  connect();
+  service.schedules.upsert(task);
+  service.triggers.upsert({ ...trigger, debounce: { enabled: false, windowSeconds: 0 } });
+  service.start();
+  await vi.advanceTimersByTimeAsync(30_000);
+  service.dispatch(trigger.id, { message: 'Alarm' });
+  state = 'noModel';
+  service.dispatch(trigger.id, { message: 'Alarm' });
+  const refused = (reason: string) => expect.objectContaining({ status: 'error', error: reason, conversationId: '' });
+  expect(service.schedules.require(task.id).runs).toEqual([refused('settingsNotSynced')]);
+  expect(service.schedules.require(task.id).nextRunAt).toBe(Date.parse('2026-03-06T01:00:00Z'));
+  expect(service.triggers.require(trigger.id).runs).toEqual([refused('noModelConfigured'), refused('settingsNotSynced')]);
+  expect(failures()).toEqual([
+    { kind: 'schedule', automationId: task.id, name: task.name, reason: 'settingsNotSynced' },
+    { kind: 'trigger', automationId: trigger.id, name: trigger.name, reason: 'settingsNotSynced' },
+    { kind: 'trigger', automationId: trigger.id, name: trigger.name, reason: 'noModelConfigured' },
+  ]);
+  expect(fixture.store.db.prepare('SELECT count(*) AS count FROM conversations').get()?.count).toBe(0);
+
+  state = 'ready';
+  service.dispatch(trigger.id, { message: 'Alarm' });
+  await until(fixture, () => service.triggers.require(trigger.id).runs[0].status === 'completed');
 }, 60_000);
 
 it('runs on Shanghai time and coalesces three missed days into one labelled catch-up conversation', async () => {

@@ -8,7 +8,7 @@ import type { LinkConnection } from '@abu/link-native';
 import { CloudClient, type CloudEvent, type CloudTransport } from '@/core/cloud/client';
 import { CloudConnection } from '@/core/cloud/connection';
 import { localCursorStorage } from '@/core/cloud/bridge';
-import { confirmMigration, installDesktopLibrarySync, readMigrationSources, syncMigrationSettings } from '@/core/cloud/migrationManifest';
+import { confirmMigration, installDesktopLibrarySync, readMigrationSources, readTaskPreferences, syncMigrationSettings } from '@/core/cloud/migrationManifest';
 import { createHlc } from '@/core/cloud/hlc';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useMCPStore } from '@/stores/mcpStore';
@@ -19,7 +19,9 @@ import { TransferRegistry } from '../link/transfers';
 import { registerDevice, type Device } from '../store/devices';
 import { createServerIdentity } from '../store/identity';
 import { testStore } from '../testing/fixtures';
-import { readMigratedConnectors, readMigratedProviders, readMigratedSitePermissions, registerMigrationMethods } from './migration';
+import {
+  readMigratedConnectors, readMigratedPreferences, readMigratedProviders, readMigratedSitePermissions, registerMigrationMethods,
+} from './migration';
 
 function sessionTransport(device: Device, deps: SessionDeps) {
   const serving: Promise<void>[] = [];
@@ -56,7 +58,7 @@ it('subscribes without offline library notifications and pulls the missed file',
   const router = new MethodRouter();
   const registry = new SessionRegistry();
   const transfers = new TransferRegistry(clock);
-  const scan = registerMigrationMethods(store, { endpointId: identity.endpointId, events, router, registry, transfers, stop: async () => {} });
+  const scan = registerMigrationMethods(store, { endpointId: identity.endpointId, events, router, registry, transfers, stop: async () => {} }, () => {});
   const { transport, serving } = sessionTransport(device, {
     store, identity, events, router, registry, idempotency: new IdempotencyCache(store),
     versions: { serverVersion: '1', protocolVersion: 1, minClientProtocol: 1, capabilities: ['library'] },
@@ -100,7 +102,9 @@ it.each(['online', 'after reconnect'] as const)('applies shared setting deletion
   const deps = { store, identity, events, router: new MethodRouter(), registry: new SessionRegistry(),
     idempotency: new IdempotencyCache(store),
     versions: { serverVersion: '1', protocolVersion: 1, minClientProtocol: 1, capabilities: ['library'] } };
-  registerMigrationMethods(store, { ...deps, endpointId: identity.endpointId, transfers: new TransferRegistry(clock), stop: async () => {} });
+  let preferencesApplied = 0;
+  registerMigrationMethods(store, { ...deps, endpointId: identity.endpointId, transfers: new TransferRegistry(clock), stop: async () => {} },
+    () => { preferencesApplied++; });
   const desktop = (name: string) => {
     const device = registerDevice(store, { type: 'desktop', name, publicKey: name, appVersion: '1', protocolVersion: 1 });
     const server = { serverId: identity.serverId, serverEndpointId: identity.endpointId, serverName: 'Cloud', deviceId: device.deviceId };
@@ -140,7 +144,9 @@ it.each(['online', 'after reconnect'] as const)('applies shared setting deletion
     await b.connection.start();
     stopSync = installDesktopLibrarySync(b.connection);
     await confirmMigration(b.connection, await readMigrationSources(), { providers: ['excluded'], connectors: ['excluded-mcp'] });
-    const provider = { ...settings.providers[0], id: 'shared', name: 'Shared', source: 'custom' as const };
+    expect(readMigratedPreferences(store)).toEqual(readTaskPreferences(useSettingsStore.getState()));
+    await vi.waitFor(() => expect(preferencesApplied).toBe(1));
+    const provider ={ ...settings.providers[0], id: 'shared', name: 'Shared', source: 'custom' as const };
     useSettingsStore.setState({ providers: [...settings.providers, provider, { ...provider, id: 'excluded' }] });
     mcp.addServer({ transport: 'http', name: 'shared-mcp', url: 'https://8.8.8.8' });
     mcp.addServer({ transport: 'http', name: 'excluded-mcp', url: 'https://8.8.8.8' });
@@ -157,7 +163,10 @@ it.each(['online', 'after reconnect'] as const)('applies shared setting deletion
     settings.updateProvider('shared', { name: 'Edited model', apiKey: 'edited-test-key' });
     mcp.updateServer('shared-mcp', { url: 'https://1.1.1.1' });
     settings.setBrowserSitePermission(site, 'denied');
+    settings.setMaxOutputTokens(4096);
     await vi.waitFor(() => {
+      expect(readMigratedPreferences(store)).toMatchObject({ maxOutputTokens: 4096 });
+      expect(preferencesApplied).toBe(2);
       expect(readMigratedProviders(store).find(value => value.id === 'shared')?.config.name).toBe('Edited model');
       expect(readMigratedProviders(store).find(value => value.id === 'shared')?.secrets.apiKey).toBe('edited-test-key');
       expect(readMigratedConnectors(store)[0].connector).toMatchObject({ url: 'https://1.1.1.1' });
@@ -173,7 +182,8 @@ it.each(['online', 'after reconnect'] as const)('applies shared setting deletion
     // The same connector ID refers to a public service on A and a local service on B.
     const connectors = aSources.connectors.map(entry => entry.id === 'private'
       ? { ...entry, definition: { transport: 'http' as const, name: 'private', url: 'https://1.1.1.1' } } : entry);
-    const copied = await syncMigrationSettings({ ...aSources, connectors }, included, {}, aClock.tick, aPort);
+    const aPreferences = readTaskPreferences(useSettingsStore.getState());
+    const copied = await syncMigrationSettings({ ...aSources, connectors, preferences: aPreferences }, included, {}, aClock.tick, aPort);
     expect(useMCPStore.getState().servers.private.config.url).toBe('http://localhost');
     const beforeDelete = await a.connection.call('settings.pull', { since: null });
     const bState = `abu-cloud-library:${identity.serverId}:${b.device.deviceId}`;
@@ -187,7 +197,7 @@ it.each(['online', 'after reconnect'] as const)('applies shared setting deletion
     }
     clock.advance(10_000);
     vi.setSystemTime(clock());
-    await syncMigrationSettings({ providers: [], connectors: [], sitePermissions: {} }, included, copied.ledger, aClock.tick, aPort);
+    await syncMigrationSettings({ providers: [], connectors: [], sitePermissions: {}, preferences: aPreferences }, included, copied.ledger, aClock.tick, aPort);
     const deletion = await a.connection.call('settings.pull', { since: beforeDelete.cursor });
     expect(deletion.changes).toContainEqual(expect.objectContaining({
       category: 'providers', id: 'shared', deleted: true, ownerDeviceId: a.device.deviceId,

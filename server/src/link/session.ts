@@ -213,9 +213,17 @@ export class Session {
     this.closed = true;
   }
 
+  /**
+   * A failed write means this device's connection is gone (it dropped while a reply or an event
+   * was on its way): the session closes and the daemon keeps serving every other session.
+   */
   private write(line: string): Promise<void> {
     if (!this.writer || this.closed) return Promise.resolve();
-    return this.writer.write(line);
+    return this.writer.write(line).catch((error: unknown) => {
+      if (this.closed) return;
+      console.warn(`[session] writing to device ${this.device.deviceId} failed, closing its session:`, error instanceof Error ? error.message : error);
+      this.close(CloseCode.normal, 'write failed');
+    });
   }
 
   private async handleLine(line: string): Promise<void> {

@@ -3867,8 +3867,13 @@ const enUS: TranslationDict = {
     removeOthersConfirmTitle: 'Remove all other devices?',
     removeOthersConfirmMessage: 'Only this computer stays. The others are disconnected at once and have to pair again to connect.',
     devicesUnavailable: 'Connect to the server to see its devices.',
+    runFailedSettingsNotSynced: 'Connect this server from your computer and bring your settings to the cloud first.',
+    runFailedNoModelConfigured: 'The cloud has no model to run with, so this did not run. Choose a model on your computer; the setting goes to the cloud by itself.',
     runFailedEventTooLarge: 'The event carried too much data and did not run. Have the sender send only what the task needs.',
     runFailedEventQueueFull: 'Too many events were waiting for the previous run to finish, so this one did not run.',
+    runFailedWatchPermissionDenied: 'The server may not read this folder, so watching stopped. Check the folder\'s permissions on the server, then pause and resume the trigger.',
+    runFailedWatchLimitReached: 'The server can watch no more folders, so watching stopped. Watch fewer folders, then pause and resume the trigger.',
+    runFailedWatchTooLarge: 'The watched folder holds too many files and folders, so watching stopped. Watch a smaller folder inside it.',
   },
 
   cloudRun: {

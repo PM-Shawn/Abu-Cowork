@@ -52705,7 +52705,14 @@ var zhCN = {
     removeOthers: "移除其他全部设备",
     removeOthersConfirmTitle: "移除其他全部设备？",
     removeOthersConfirmMessage: "只保留这台电脑，其他设备会立刻断开，要重新配对才能连接。",
-    devicesUnavailable: "连接服务器后才能查看设备。"
+    devicesUnavailable: "连接服务器后才能查看设备。",
+    runFailedSettingsNotSynced: "请先在电脑上连接这台服务器，并把设置带到云端。",
+    runFailedNoModelConfigured: "云端还没有可用的模型，这次没有运行。请在电脑上选择一个模型，设置会自动带到云端。",
+    runFailedEventTooLarge: "这次事件带来的数据太多，没有运行。请让发送方只发送任务需要的内容。",
+    runFailedEventQueueFull: "等待上一次运行结束的事件太多，这次事件没有运行。",
+    runFailedWatchPermissionDenied: "服务器没有读取这个文件夹的权限，已停止监听。请在服务器上检查文件夹权限，再暂停并重新开启这个触发器。",
+    runFailedWatchLimitReached: "服务器能同时监听的文件夹已经用完，已停止监听。请减少监听的文件夹，再暂停并重新开启这个触发器。",
+    runFailedWatchTooLarge: "监听的文件夹里文件和子文件夹太多，已停止监听。请改为监听其中更小的文件夹。"
   },
   cloudRun: {
     commandInterrupted: "服务器重启，这条命令被中断。",
@@ -57369,7 +57376,14 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     removeOthers: "Remove all other devices",
     removeOthersConfirmTitle: "Remove all other devices?",
     removeOthersConfirmMessage: "Only this computer stays. The others are disconnected at once and have to pair again to connect.",
-    devicesUnavailable: "Connect to the server to see its devices."
+    devicesUnavailable: "Connect to the server to see its devices.",
+    runFailedSettingsNotSynced: "Connect this server from your computer and bring your settings to the cloud first.",
+    runFailedNoModelConfigured: "The cloud has no model to run with, so this did not run. Choose a model on your computer; the setting goes to the cloud by itself.",
+    runFailedEventTooLarge: "The event carried too much data and did not run. Have the sender send only what the task needs.",
+    runFailedEventQueueFull: "Too many events were waiting for the previous run to finish, so this one did not run.",
+    runFailedWatchPermissionDenied: "The server may not read this folder, so watching stopped. Check the folder's permissions on the server, then pause and resume the trigger.",
+    runFailedWatchLimitReached: "The server can watch no more folders, so watching stopped. Watch fewer folders, then pause and resume the trigger.",
+    runFailedWatchTooLarge: "The watched folder holds too many files and folders, so watching stopped. Watch a smaller folder inside it."
   },
   cloudRun: {
     commandInterrupted: "The server restarted and this command was interrupted.",

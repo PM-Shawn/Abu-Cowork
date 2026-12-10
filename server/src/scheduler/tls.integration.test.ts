@@ -13,7 +13,7 @@ import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { GateClient } from '../link/gate';
 import { endpointIdOf, generateEd25519 } from '../link/keys';
 import { RpcFailure } from '../link/rpcFailure';
-import { WebhookTls } from './tls';
+import { ACME_RETRY_DELAY_MS, WebhookTls } from './tls';
 import { CloudClient } from '@/core/cloud/client';
 import { createServerIdentity } from '../store/identity';
 import { testStore } from '../testing/fixtures';
@@ -180,7 +180,7 @@ it('returns the ACME refusal to the paired desktop without saving the trigger, t
     appVersion: '0.63.0', platform: 'darwin', onReset: () => {} });
   const triggers = new SqliteTriggers(store);
   registerAutomationMethods(router, { schedules: new SqliteSchedules(store), triggers,
-    origin: () => 'https://' + host, ensureCertificate: () => manager.ensureCertificate(), sourcesChanged: () => {} });
+    origin: () => 'https://' + host, ensureCertificate: () => manager.ensureCertificate(), sourcesChanged: () => {}, checkSource: () => {} });
   const trigger = {
     id: 'monitor', name: 'Monitor', status: 'active', location: 'cloud', timezone: 'UTC',
     source: { type: 'http' }, filter: { type: 'always' }, action: { prompt: 'Report' },
@@ -195,7 +195,9 @@ it('returns the ACME refusal to the paired desktop without saving the trigger, t
     expect(await client.call('triggers.list', {})).toEqual({ items: [] });
     authority.state.denyChallenge = false;
     await expect(client.call('triggers.upsert', save)).rejects.toThrow(/DNS validation rejected/);
+    await expect(client.call('triggers.upsert', { ...save, clientRequestId: newRequestId() })).rejects.toThrow(/DNS validation rejected/);
     expect(authority.state.orders).toBe(1);
+    authority.state.now += ACME_RETRY_DELAY_MS;
     await client.call('triggers.adopt', { ...save, clientRequestId: newRequestId() });
     const { url } = await client.call('triggers.webhookUrl', { triggerId: trigger.id });
     expect(new URL(url).origin).toBe('https://' + host);
@@ -241,7 +243,7 @@ it('only orders on first demand and shares concurrent requests for a certificate
   }
 });
 
-it('returns the ACME failure and removes the challenge record before retry', async () => {
+it('returns the ACME failure, removes the challenge record, and orders again only an hour after the failure', async () => {
   const { tls, state, updates, close } = await startAuthority();
   try {
     const manager = tls();
@@ -249,9 +251,13 @@ it('returns the ACME failure and removes the challenge record before retry', asy
     await expect(manager.ensureCertificate()).rejects.toBeInstanceOf(RpcFailure);
     expect(updates.map(action => action.remove)).toEqual([false, true]);
     expect(manager.context()).toBeUndefined();
-    await expect(manager.ensureCertificate()).rejects.toThrow('DNS validation rejected');
     state.denyChallenge = false;
+    state.now += ACME_RETRY_DELAY_MS - 1;
+    await expect(manager.ensureCertificate()).rejects.toThrow('DNS validation rejected');
+    expect(state.orders).toBe(1);
+    state.now += 1;
     await manager.ensureCertificate();
+    expect(state.orders).toBe(2);
     expect(manager.context()).toBeDefined();
   } finally {
     await close();

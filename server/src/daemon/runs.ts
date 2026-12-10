@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { finished } from 'node:stream/promises';
-import { RpcErrorCode } from '@abu/protocol';
+import { RpcErrorCode, type runFailureReason } from '@abu/protocol';
 import type { DaemonMethod, DeviceToolDefinition } from '@abu/protocol/worker';
+import type { z } from 'zod';
 import { buildScheduledRunPermissionCeiling, isRunPermissionCeiling, type RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
 import { TOOL_NAMES as tools } from '@/core/tools/toolNames';
 import { format, getI18n, setLanguage } from '@/i18n';
@@ -15,13 +16,13 @@ import type { EgressProxy } from '../env/egressProxy';
 import type { EventLog } from '../link/events';
 import { RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter } from '../link/session';
-import { NotifyRouter } from '../notify/router';
+import { NotifyRouter, type NotifyKind } from '../notify/router';
 import type { Store } from '../store/store';
 import { CommandLog, readCommandLog } from './commandLog';
 import { answerFileRequest } from './envFiles';
 import { ServerGoals, LEDGER_FILENAME } from './goals';
 import { JobRecords } from './jobRecords';
-import { dequeue, enqueue, queueHead, queuePositions, slotCount } from './queue';
+import { dequeue, enqueue, firstFreshInQueue, queueHead, queuePositions, slotCount } from './queue';
 import { reclaimForStart, type PausedEnvironment } from './reclaim';
 import { commandOutputDirectory, commandOutputPath, decideInterruptedTurn, type RecoveryTexts } from './recovery';
 import { Reminders } from './reminders';
@@ -55,7 +56,8 @@ export interface RunServiceOptions {
   totalMemoryBytes: number;
   workerPath: string;
   resourceDir: string;
-  settings: () => WorkerSettings;
+  /** Read at the start of each run; undefined while no desktop has synced its settings. */
+  settings: () => WorkerSettings | undefined;
   /**
    * Tools that only run on a computer (tech plan §16): connectors the desktop keeps to
    * itself, brought to the server as definitions by `migration.apply` (W9 `listDeviceTools`).
@@ -87,7 +89,7 @@ interface RunRow {
   catchup: number;
   id: string; conversation_id: string; source: RunSource; state: RunState; waiting_for: string | null;
   state_revision: number | null; env_state: 'none' | 'running' | 'paused' | 'reclaimed'; stop_at_step_boundary: number;
-  started_at: number | null; ended_at: number | null;
+  started_at: number | null; ended_at: number | null; error: string | null;
 }
 
 interface Settled {
@@ -106,6 +108,25 @@ interface Attempt {
   started: boolean;
   stopRequested: boolean;
   settled?: Settled;
+  /** The tool result of an operation the person confirmed, in the language the attempt started with. */
+  outcomeConfirmed?: string;
+}
+
+export type RunFailureReason = z.output<typeof runFailureReason>;
+/**
+ * No desktop has synced its settings yet: `runs.error` of a run that started before then, and the
+ * error of an automation occurrence that came due before then.
+ */
+export const SETTINGS_NOT_SYNCED: RunFailureReason = 'settingsNotSynced';
+
+/** A run that cannot start for a reason the desktop words itself, from `run.state`. */
+class RunRefusal extends Error {
+  readonly reason: RunFailureReason;
+
+  constructor(reason: RunFailureReason) {
+    super(reason);
+    this.reason = reason;
+  }
 }
 
 const ACTIVE_STATES = "('queued', 'running', 'waiting')";
@@ -134,6 +155,10 @@ export class RunService {
   private readonly listeners = new Set<() => void>();
   /** Work that goes on after the call that began it: starting, finishing and stopping runs. */
   private readonly work = new Set<Promise<void>>();
+  /** Interrupted runs whose restart decision waits for synced settings; they stay `running` meanwhile. */
+  private readonly heldRecoveries = new Set<string>();
+  /** The recovery of those runs once a desktop synced its settings. */
+  private recovery: Promise<void> = Promise.resolve();
   private halted = false;
 
   private constructor(options: RunServiceOptions) {
@@ -142,9 +167,10 @@ export class RunService {
     this.runStates = new RunStateStore(options.store);
     this.notifications = new NotifyRouter(options.store, options.events);
     this.jobRecords = new JobRecords(options.store);
-    this.reminders = new Reminders(options.store, (item) => this.notifyWait(item));
+    this.reminders = new Reminders(options.store, (item) => this.remindWait(item));
     this.goals = new ServerGoals({
       store: options.store,
+      useSyncedLanguage: () => this.useSyncedLanguage(),
       enqueueRound: (request) => { this.enqueue(request); },
       hasActiveRun: (conversationId) => this.activeRun(conversationId) !== undefined,
       stopRun: (conversationId) => this.stopConversation(conversationId),
@@ -165,9 +191,17 @@ export class RunService {
 
   // ── Notifications and texts ────────────────────────────────────────────
 
+  /** Sets the daemon's language to the synced settings' one; false when no desktop has synced them. */
+  private useSyncedLanguage(): boolean {
+    const settings = this.options.settings();
+    if (!settings) return false;
+    setLanguage(settings.settings.language as LanguageSetting);
+    return true;
+  }
+
   /** Texts in the language of the synced settings. */
   private texts() {
-    setLanguage(this.options.settings().settings.language as LanguageSetting);
+    if (!this.useSyncedLanguage()) throw new Error('No desktop has synced its settings to this server');
     return getI18n().cloudRun;
   }
 
@@ -187,6 +221,53 @@ export class RunService {
 
   private notifyWait(item: PendingItem): void {
     this.notifications.notify({ kind: 'action', conversationId: item.conversationId, runId: item.runId, text: this.waitText(item) });
+  }
+
+  /**
+   * The first notice of a wait. Notices are worded in the language of the synced settings;
+   * without them the notice waits for `settingsSynced`, which finds the wait by its empty
+   * `reminded_at`, after a restart as well.
+   */
+  private announceWait(item: PendingItem): void {
+    if (!this.options.settings()) return;
+    markReminded(this.store, item, 'reminded_at');
+    this.notifyWait(item);
+  }
+
+  /** The second notice of a wait; false while no desktop has synced its settings. */
+  private remindWait(item: PendingItem): boolean {
+    if (!this.options.settings()) return false;
+    this.notifyWait(item);
+    return true;
+  }
+
+  /**
+   * A desktop synced its settings: the notices, the runs, the restart decisions and the
+   * goal work held while none were synced go on now.
+   */
+  settingsSynced(): void {
+    if (this.halted || !this.options.settings()) return;
+    this.notifications.deliverHeld(['done', 'failed'], ({ kind, conversationId }) => this.endText(kind, conversationId));
+    const waiting = this.store.db.prepare("SELECT id FROM runs WHERE state = 'waiting'").all() as Array<{ id: string }>;
+    for (const item of waiting.flatMap((run) => pendingItems(this.store, run.id))) {
+      if (item.remindedAt === null) this.announceWait(item);
+    }
+    this.reminders.scheduleAll();
+    this.goals.resumeHeld();
+    this.pump();
+    const held = new Set(this.heldRecoveries);
+    this.heldRecoveries.clear();
+    if (held.size) this.recoverHeld(held);
+  }
+
+  /** Recovers held runs one recovery after another, so a run is never recovered twice. */
+  private recoverHeld(runIds: ReadonlySet<string>): void {
+    this.recovery = this.recovery.then(async () => {
+      if (this.halted) return;
+      await this.recover(runIds);
+      this.pump();
+    });
+    this.track(this.recovery);
   }
 
   /** Runs `listener` after every change of a run's state; returns the unsubscribe. */
@@ -231,7 +312,9 @@ export class RunService {
       this.queuedPositions.set(runId, position);
       this.options.events().publishEvent('run.state', run.conversation_id, { conversationId: run.conversation_id, state, queuePosition: position });
     } else {
-      this.options.events().publishEvent('run.state', run.conversation_id, { conversationId: run.conversation_id, state });
+      this.options.events().publishEvent('run.state', run.conversation_id, {
+        conversationId: run.conversation_id, state, ...(run.error === SETTINGS_NOT_SYNCED ? { reason: SETTINGS_NOT_SYNCED } : {}),
+      });
     }
     this.changed();
   }
@@ -280,8 +363,9 @@ export class RunService {
     return runId;
   }
 
-  automationSettings() {
-    return this.options.settings().settings;
+  /** The settings automations start runs with; `undefined` until a desktop synced them. */
+  automationSettings(): Record<string, unknown> | undefined {
+    return this.options.settings()?.settings;
   }
 
   scheduledPermissionCeiling() {
@@ -325,7 +409,10 @@ export class RunService {
    */
   private pump(): void {
     while (!this.halted && this.attempts.size < this.slots()) {
-      const runId = queueHead(this.store);
+      // Without synced settings a run that resumes from its saved state (one the person
+      // answered meanwhile) stays queued for `settingsSynced`; a run that would start from
+      // its message is refused as before.
+      const runId = this.options.settings() ? queueHead(this.store) : firstFreshInQueue(this.store);
       if (!runId) return;
       const attempt = this.takeSlot(runId);
       this.track(this.startAttempt(attempt).catch((error: unknown) => this.abandonAttempt(attempt, error)));
@@ -423,6 +510,10 @@ export class RunService {
 
   private async startAttempt(attempt: Attempt): Promise<void> {
     const { runId, conversationId } = attempt;
+    // Each run starts with the settings synced at this moment.
+    const settings = this.options.settings();
+    if (!settings) throw new RunRefusal(SETTINGS_NOT_SYNCED);
+    attempt.outcomeConfirmed = this.texts().outcomeConfirmed;
     // The run's own paused environment resumes for it: it is counted as running, and its
     // processes (a background command among them) stay.
     const reclaimed = await reclaimForStart({
@@ -456,7 +547,6 @@ export class RunService {
     });
     attempt.worker = worker;
     void worker.exited.then((code) => this.track(this.finishAttempt(attempt, code)));
-    const settings = this.options.settings();
     await worker.request('worker.settings', { revision: settings.revision, settings: settings.settings });
     await worker.request('worker.start', {
       runId, conversationId,
@@ -491,8 +581,8 @@ export class RunService {
   }
 
   /**
-   * A run that could not start (its environment, its worker, its start files) ends as
-   * failed with the reason; the daemon and the other runs go on.
+   * A run that could not start (its settings, its environment, its worker, its start files)
+   * ends as failed with the reason; the daemon and the other runs go on.
    */
   private async abandonAttempt(attempt: Attempt, error: unknown): Promise<void> {
     const { runId, conversationId } = attempt;
@@ -505,7 +595,7 @@ export class RunService {
     if (this.halted) return;
     await this.pauseEnvironment(runId, conversationId);
     if (this.halted) return;
-    await this.end(runId, 'failed', `The run could not start: ${reason}${this.stderrTail(attempt)}`);
+    await this.end(runId, 'failed', error instanceof RunRefusal ? error.reason : `The run could not start: ${reason}${this.stderrTail(attempt)}`);
     if (this.halted) return;
     this.goals.onRunSettled(conversationId, 'error');
     this.changed();
@@ -559,19 +649,14 @@ export class RunService {
       this.setConversationStatus(run.conversation_id, 'waiting');
     });
     this.publishRunState(runId);
-    for (const item of items) {
-      if (item.remindedAt === null) {
-        markReminded(this.store, item, 'reminded_at');
-        this.notifyWait(item);
-      }
-      this.reminders.schedule(item);
-    }
+    for (const item of items) if (item.remindedAt === null) this.announceWait(item);
+    for (const item of pendingItems(this.store, runId)) this.reminders.schedule(item);
   }
 
   /** Ends the run: its continuation state goes, the files it made stay in the environment. */
   private async end(runId: string, state: RunState, error?: string): Promise<void> {
     const run = this.recordEnd(runId, state, error);
-    await this.afterEnd(run, state);
+    await this.afterEnd(run, state, error);
   }
 
   /** The SQLite part of `end`. */
@@ -590,7 +675,8 @@ export class RunService {
         this.store.db.prepare(`UPDATE ${history} SET outcome=?, record=json_patch(record,?)
           WHERE run_id=?`).run(status, JSON.stringify({ status, completedAt, error }), runId);
         if (history === 'schedule_runs') this.store.db.prepare('UPDATE schedule_runs SET ended_at=? WHERE run_id=?').run(completedAt, runId);
-        if (state === 'finished' || state === 'failed') {
+        // A run refused for lack of synced settings has no notice: the desktop words its history error.
+        if ((state === 'finished' || state === 'failed') && error !== SETTINGS_NOT_SYNCED) {
           const row = this.store.db.prepare('SELECT title FROM conversations WHERE id=?').get(run.conversation_id)!;
           const texts = this.texts();
           const title = run.catchup ? format(getI18n().schedule.catchupTaskName, { name: String(row.title) }) : String(row.title);
@@ -603,7 +689,7 @@ export class RunService {
   }
 
   /** What follows an ended run's record: its files go, and the person is told. */
-  private async afterEnd(run: RunRow, state: RunState): Promise<void> {
+  private async afterEnd(run: RunRow, state: RunState, error?: string): Promise<void> {
     const { id: runId, conversation_id: conversationId } = run;
     await this.runStates.discardFile(conversationId, runId);
     if (this.halted) return;
@@ -611,10 +697,25 @@ export class RunService {
     rmSync(commandOutputDirectory(this.store.dataDir, conversationId), { recursive: true, force: true });
     this.publishRunState(runId);
     this.publishQueue();
+    // A schedule or trigger run's notice goes with its history record (`recordEnd`).
     if (run.source === 'goal' || run.source === 'schedule' || run.source === 'trigger') return;
+    const kind = state === 'finished' ? 'done' : state === 'failed' ? 'failed' : undefined;
+    // A run refused for lack of synced settings has no notice: the desktop words it from `run.state`.
+    if (!kind || error === SETTINGS_NOT_SYNCED) return;
+    // Notices are worded in the language of the synced settings; without them this one
+    // waits for `settingsSynced`.
+    if (!this.options.settings()) {
+      this.notifications.hold({ kind, conversationId, runId });
+      return;
+    }
+    this.notifications.notify({ kind, conversationId, runId, text: this.endText(kind, conversationId) });
+  }
+
+  private endText(kind: NotifyKind, conversationId: string): string {
     const title = (this.store.db.prepare('SELECT title FROM conversations WHERE id = ?').get(conversationId) as { title: string }).title;
-    if (state === 'finished') this.notifications.notify({ kind: 'done', conversationId, runId, text: format(this.texts().notifyDone, { title }) });
-    if (state === 'failed') this.notifications.notify({ kind: 'failed', conversationId, runId, text: format(this.texts().notifyFailed, { title }) });
+    if (kind === 'done') return format(this.texts().notifyDone, { title });
+    if (kind === 'failed') return format(this.texts().notifyFailed, { title });
+    throw new Error(`A run's end has no ${kind} notice`);
   }
 
   // ── Worker requests ────────────────────────────────────────────────────
@@ -649,7 +750,7 @@ export class RunService {
       case 'ops.begin':
         return beginOperation(this.store, {
           runId, conversationId, toolUseId: params.toolUseId as string, toolName: params.toolName as string,
-          inputDigest: params.inputDigest as string, userText: params.userText as string,
+          inputDigest: params.inputDigest as string, userText: params.userText as string, confirmedText: attempt.outcomeConfirmed!,
         });
       case 'ops.complete':
         completeOperation(this.store, { runId, opId: params.opId as string, result: params.result });
@@ -732,7 +833,7 @@ export class RunService {
 
   /** Records the person's answer in SQLite before it returns (a refused answer throws here). */
   resolveOutcome(input: { opId: string; revision: number; choice: 'completed' | 'retry' | 'stop' }): void {
-    const { runId } = resolveOutcome(this.store, { ...input, confirmedText: this.texts().outcomeConfirmed });
+    const { runId } = resolveOutcome(this.store, input);
     if (input.choice === 'stop') this.stopRun(runId);
     else this.afterAnswer(runId);
   }
@@ -760,7 +861,11 @@ export class RunService {
     if (run.state === 'running') {
       this.store.db.prepare('UPDATE runs SET stop_at_step_boundary = 1 WHERE id = ?').run(runId);
       const attempt = this.attempts.get(runId);
-      if (!attempt) return;
+      if (!attempt) {
+        // A run whose restart decision waits for synced settings ends as stopped now.
+        if (this.heldRecoveries.delete(runId)) this.recoverHeld(new Set([runId]));
+        return;
+      }
       attempt.stopRequested = true;
       // Before `worker.start` is answered, `startAttempt` sends the abort once it is.
       if (attempt.started) this.track(this.abort(attempt));
@@ -781,8 +886,10 @@ export class RunService {
    * Runs the previous daemon left running resume from their saved state after the restart
    * decision; one that never saved its state starts over from its message.
    */
-  private async recover(): Promise<void> {
-    const interrupted = this.store.db.prepare("SELECT * FROM runs WHERE state = 'running' ORDER BY started_at").all() as unknown as RunRow[];
+  private async recover(only?: ReadonlySet<string>): Promise<void> {
+    // At start every running run; later the ones whose restart decision waited for synced settings.
+    const interrupted = (this.store.db.prepare("SELECT * FROM runs WHERE state = 'running' ORDER BY started_at").all() as unknown as RunRow[])
+      .filter((run) => !only || only.has(run.id));
     for (const run of interrupted) {
       if (run.stop_at_step_boundary) {
         // The person stopped the run before the restart.
@@ -804,6 +911,12 @@ export class RunService {
       if (status === 'suspended' && pendingItems(this.store, run.id).length > 0) {
         await this.pauseEnvironment(run.id, run.conversation_id);
         this.suspend(run.id);
+        continue;
+      }
+      // The restart decision writes its results into the conversation in the synced
+      // language; without synced settings the run stays as it is until `settingsSynced`.
+      if (!this.options.settings()) {
+        this.heldRecoveries.add(run.id);
         continue;
       }
       await this.applyRestartDecision(run);

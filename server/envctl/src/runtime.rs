@@ -1,12 +1,15 @@
-use abu_envctl::{CgroupState, Id, Request, TASK_GID, TASK_UID, Workspace, cgroup_state, checked_directory, oci_config};
+use abu_envctl::{CgroupState, Id, Request, TASK_GID, TASK_UID, Workspace, cgroup_state, checked_directory, delete_tree, oci_config, set_aside};
 use crate::relay::Relay;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs::{self, File, Permissions}, io, os::{fd::{AsRawFd, OwnedFd}, unix::{fs::{MetadataExt, PermissionsExt}, net::UnixStream}}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::Arc};
+use std::{collections::HashMap, fs::{self, File, Permissions}, io, os::{fd::{AsRawFd, OwnedFd}, unix::{fs::{MetadataExt, PermissionsExt}, net::UnixStream}}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::Arc, thread};
 
 const DATA: &str = "/var/lib/abu";
 // Only the root installer can replace the executable used by this service.
 const RUNSC: &str = "/opt/abu/bin/runsc";
 const STATE: &str = "/run/abu-envctl/runsc";
+// Bundles of deleted environments wait here, on the file system of the bundles, for their deletion.
+// An environment identifier holds no dot, so no bundle takes this name.
+const REMOVED: &str = "/var/lib/abu/envs/.removed";
 const CGROUP: &str = "/sys/fs/cgroup/system.slice/abu-envctl.service";
 
 fn command(exe: &str) -> Command {
@@ -72,11 +75,14 @@ fn ensure_task_root(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
 
 // The places the runtime mounts on, relative to the environment's root directory, and whether each is a file.
 const MOUNT_POINTS: [(&str, bool); 3] = [("workspace", false), ("opt/abu-skills", false), ("usr/local/bin/envd", true)];
+const REPLACED_PREFIX: &str = ".abu-replaced-";
 
 // The task owns its root file system and can leave a link or another kind of entry where a mount
 // belongs. Each step of the path becomes a real directory of that file system again, and the last
-// one the directory or file the mount covers. No process of the environment runs during creation,
-// and no step follows a link, so every change stays inside the mounted root.
+// one the directory or file the mount covers. An entry of another kind moves to a spare name beside
+// it and stays the task's, so the cost is the same whatever the task put below it. No process of
+// the environment runs during creation, and no step follows a link, so every change stays inside
+// the mounted root.
 fn restore_mount_point(root: &Path, relative: &str, file: bool, uid: u32, gid: u32) -> io::Result<()> {
     let mut path = root.to_owned();
     let mut parts = relative.split('/').peekable();
@@ -85,8 +91,7 @@ fn restore_mount_point(root: &Path, relative: &str, file: bool, uid: u32, gid: u
         let directory = parts.peek().is_some() || !file;
         match fs::symlink_metadata(&path) {
             Ok(found) if found.is_dir() == directory && (directory || found.is_file()) => continue,
-            Ok(found) if found.is_dir() => fs::remove_dir_all(&path)?,
-            Ok(_) => fs::remove_file(&path)?,
+            Ok(_) => { set_aside(&path, path.parent().unwrap(), REPLACED_PREFIX)?; }
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(error),
         }
@@ -155,6 +160,12 @@ struct Live { relay: Arc<Relay> }
 pub struct Runtime { live: HashMap<Id, Live> }
 pub enum Reply { Done, Attach(Arc<Relay>), Memory(CgroupState) }
 
+// Deleting a bundle takes as long as the task's files are many, so it runs on its own thread,
+// apart from the requests of other environments. What a stopped service leaves is deleted at its next start.
+fn discard(removed: PathBuf) {
+    thread::spawn(move || delete_tree(&removed).expect("Deleting a removed environment directory"));
+}
+
 pub fn prepare_service() -> io::Result<()> {
     for dir in ["/opt", "/opt/abu", DATA] { protected_entries(Path::new(dir))?; }
     protected(Path::new("/opt/abu/bin"))?;
@@ -164,6 +175,8 @@ pub fn prepare_service() -> io::Result<()> {
     }
     for dir in ["/var/lib/abu/envs", "/var/lib/abu/images", "/run/abu-envctl"] { protected(Path::new(dir))?; }
     ensure_directory(Path::new(STATE))?;
+    ensure_directory(Path::new(REMOVED))?;
+    for entry in fs::read_dir(REMOVED)? { discard(entry?.path()); }
     let cgroup = Path::new(CGROUP);
     let manager = cgroup.join(".manager");
     if !manager.try_exists()? { fs::create_dir(&manager)?; }
@@ -285,7 +298,7 @@ impl Runtime {
             let path = bundle.join(leaf);
             if path.try_exists()? && mounted(&path)? { run(command("/usr/bin/umount").arg(&path))?; }
         }
-        if destroy { fs::remove_dir_all(bundle)?; }
+        if destroy { discard(set_aside(&bundle, Path::new(REMOVED), &format!("{}.", id.get()))?); }
         Ok(())
     }
 }
@@ -368,6 +381,13 @@ mod tests {
         fs::write(kinds.join("workspace"), b"file").unwrap();
         restore(&kinds);
         assert_eq!(fs::metadata(kinds.join("usr/local/bin/envd")).unwrap().len(), 0);
+        // What the task left stays whole under a spare name beside the restored entry.
+        let spare = |dir: &Path| fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path())
+            .find(|path| path.file_name().unwrap().to_str().unwrap().starts_with(".abu-replaced-")).unwrap();
+        assert!(fs::symlink_metadata(spare(&kinds.join("usr/local/bin")).join("nested/link")).unwrap().is_symlink());
+        assert_eq!(fs::read(spare(&kinds.join("opt"))).unwrap(), b"file");
+        assert_eq!(fs::read(spare(&kinds)).unwrap(), b"file");
+        assert_eq!(fs::read_link(spare(&links.join("usr/local"))).unwrap(), outside);
 
         let empty = fixture.path().join("empty");
         fs::create_dir(&empty).unwrap();

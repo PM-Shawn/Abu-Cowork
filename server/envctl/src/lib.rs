@@ -1,5 +1,5 @@
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
-use std::{fs::{self, File, OpenOptions}, io, os::unix::fs::{MetadataExt, OpenOptionsExt}, path::Path};
+use std::{fs::{self, File, OpenOptions}, io, os::unix::fs::{MetadataExt, OpenOptionsExt}, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct Id(String);
@@ -75,6 +75,61 @@ pub fn checked_directory(base: &Path, name: &str) -> io::Result<File> {
         return Err(io::Error::other("Directory identity changed"));
     }
     Ok(opened)
+}
+
+/// Moves `entry` into `dir` under a name no entry there has and returns that name. The caller
+/// holds both directories still, and the move costs the same whatever lies below `entry`.
+pub fn set_aside(entry: &Path, dir: &Path, prefix: &str) -> io::Result<PathBuf> {
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
+    for attempt in 0..16 {
+        let spare = dir.join(format!("{prefix}{stamp}-{attempt}"));
+        match fs::symlink_metadata(&spare) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        fs::rename(entry, &spare)?;
+        return Ok(spare);
+    }
+    Err(io::Error::other(format!("No spare name in {}", dir.display())))
+}
+
+/// Deletes a directory tree of any depth and size with a fixed number of open directories:
+/// it walks down and back up through one handle and follows no link.
+pub fn delete_tree(root: &Path) -> io::Result<()> {
+    use rustix::{fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, openat, statat, unlinkat}, io::Errno};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut current = openat(CWD, root, flags, Mode::empty())?;
+    let mut depth = 0_usize;
+    loop {
+        let mut child = None;
+        let mut found = false;
+        for entry in Dir::read_from(&current)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == c"." || name == c".." { continue; }
+            found = true;
+            let directory = match entry.file_type() {
+                FileType::Unknown => FileType::from_raw_mode(statat(&current, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode) == FileType::Directory,
+                kind => kind == FileType::Directory,
+            };
+            if !directory { unlinkat(&current, name, AtFlags::empty())?; continue; }
+            match unlinkat(&current, name, AtFlags::REMOVEDIR) {
+                Ok(()) => (),
+                Err(Errno::NOTEMPTY | Errno::EXIST) => { child = Some(openat(&current, name, flags, Mode::empty())?); break; }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        match child {
+            Some(child) => { current = child; depth += 1; }
+            // A directory is left only after a pass that found it empty.
+            None if found => (),
+            None if depth == 0 => break,
+            None => { current = openat(&current, c"..", flags, Mode::empty())?; depth -= 1; }
+        }
+    }
+    drop(current);
+    fs::remove_dir(root)
 }
 
 /// Usage and limits of one environment, read from its cgroup directory.

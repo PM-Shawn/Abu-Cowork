@@ -355,6 +355,44 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     expect(await checked(other.env, ['/bin/sh', '-c', 'echo ok && ls /workspace'])).toBe('ok');
   });
 
+  it('recreates and deletes an environment at the same cost whatever tree the task left on a mount point', { timeout: 900_000 }, async () => {
+    const f = await fixture();
+    const other = await fixture();
+    // Deeper than a process may hold directories open, beside many files.
+    const prepare = [
+      'import os', 'os.remove("/usr/local/bin/envd")', 'os.mkdir("/usr/local/bin/envd")', 'os.chdir("/usr/local/bin/envd")',
+      'for i in range(200000): open("f%d" % i, "w").close()',
+      'for i in range(70000): os.mkdir("d"); os.chdir("d")',
+    ].join('\n');
+    await checked(f.env, ['python', '-c', prepare]);
+    await f.env.reclaim();
+    const requests: number[] = [];
+    let recreating = true;
+    const watching = (async () => {
+      while (recreating) {
+        const started = performance.now();
+        await other.env.memoryCurrent();
+        requests.push(performance.now() - started);
+      }
+    })();
+    const started = performance.now();
+    const restored = await f.recreate();
+    const recreated = performance.now() - started;
+    recreating = false;
+    await watching;
+    expect(recreated).toBeLessThan(15_000);
+    expect(Math.max(...requests)).toBeLessThan(5_000);
+    expect(await checked(restored, ['/bin/sh', '-c', 'head -c 4 /usr/local/bin/envd | od -An -tx1'])).toBe('7f 45 4c 46');
+    expect(await checked(restored, ['/bin/sh', '-c', 'ls -a /usr/local/bin | grep -c "^\\.abu-replaced-"'])).toBe('1');
+    const removing = performance.now();
+    await restored.destroy();
+    expect(performance.now() - removing).toBeLessThan(15_000);
+    expect(existsSync(join('/var/lib/abu/envs', f.id))).toBe(false);
+    expect(await checked(other.env, ['/bin/sh', '-c', 'echo ok'])).toBe('ok');
+    // The identifier is free at once, while the old bundle is still being deleted.
+    expect(await checked(await f.recreate(), ['/bin/sh', '-c', 'ls -a /usr/local/bin | grep -c "^\\.abu-replaced-" || true'])).toBe('0');
+  });
+
   it('enforces the 64 MiB upper directory project quota', async context => {
     const mount = await execFileAsync('findmnt', ['-no', 'OPTIONS', '-T', '/var/lib/abu/envs']);
     context.skip(!/(?:^|,)(?:pquota|prjquota)(?:,|$)/u.test(mount.stdout.trim()), 'Filesystem has no project quotas');

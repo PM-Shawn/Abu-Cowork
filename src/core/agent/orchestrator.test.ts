@@ -131,6 +131,29 @@ describe('buildSystemPromptSections compaction purpose', () => {
   });
 });
 
+describe('buildSystemPromptSections - ask rule', () => {
+  const route = { type: 'general', cleanInput: 'hi' } as Parameters<typeof buildSystemPromptSections>[0];
+  const names = async (toolContext?: Parameters<typeof buildSystemPromptSections>[5], im?: Parameters<typeof buildSystemPromptSections>[3]) =>
+    (await buildSystemPromptSections(route, 'Assistant', 'test-conv', im, 0, toolContext)).map((s) => s.name);
+
+  it('carries the ask rule in a foreground run and no unattended note', async () => {
+    const got = await names({ interactionMode: 'foreground' });
+    expect(got).toContain('ask-rule');
+    expect(got).toContain('user-facing-rules');
+    expect(got).not.toContain('unattended-run');
+  });
+
+  it('adds the unattended note for a background run with nobody present', async () => {
+    expect(await names({ interactionMode: 'background' })).toContain('unattended-run');
+  });
+
+  it('does not call an IM run unattended: the person there can answer by text', async () => {
+    const got = await names({ interactionMode: 'background' }, { platform: 'dingtalk', chatId: 'c' } as never);
+    expect(got).toContain('ask-rule');
+    expect(got).not.toContain('unattended-run');
+  });
+});
+
 describe('buildSystemPrompt - security features', () => {
   const basePrompt = '你叫阿布，测试用基础 prompt。';
   const generalRoute = routeInput('你好');
@@ -429,6 +452,29 @@ describe('buildSystemPrompt - structure', () => {
     // Note: safety anchor may reference tag names, but no actual tagged content blocks
     expect(prompt).not.toContain('## Project Rules');
     expect(prompt).not.toContain('## Your Long-term Memory');
+  });
+});
+
+describe('buildSystemPromptSections - proposal nudge stays out of the system prompt', () => {
+  it('leaves a pending proposal signal untouched and never renders it as a section', async () => {
+    const { useChatStore } = await import('@/stores/chatStore');
+    const signal = { computedAt: 1_700_000_000_000, toolCallCount: 6, hadErrors: false, usedSkill: false, triggerLevel: 'companion' as const };
+    useChatStore.setState((state) => ({
+      conversations: {
+        ...state.conversations,
+        nudged: { id: 'nudged', title: 'nudged', messages: [], createdAt: 0, updatedAt: 0, status: 'idle' as const, pendingProposalSignal: signal },
+      },
+    }));
+    const { skillLoader } = await import('../skill/loader');
+    vi.mocked(skillLoader.getAvailableSkills).mockReturnValueOnce([
+      { name: 'docx', description: 'Word documents', content: '', filePath: '/skills/docx/SKILL.md', skillDir: '/skills/docx' },
+    ]);
+    const sections = await buildSystemPromptSections(routeInput('hello'), 'base prompt', 'nudged');
+    expect(sections.map((section) => section.name)).toContain('skills-guidance');
+    expect(sections.map((section) => section.name)).not.toContain('proposal-signal');
+    expect(sections.map((section) => section.text).join('\n')).not.toContain('上一轮动作回顾');
+    // The run-start hook, not the prompt builder, takes and clears the signal.
+    expect(useChatStore.getState().conversations.nudged.pendingProposalSignal).toEqual(signal);
   });
 });
 

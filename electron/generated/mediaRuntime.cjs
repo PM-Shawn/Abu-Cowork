@@ -52287,7 +52287,8 @@ var zhCN = {
     userDeniedAccess: "用户拒绝了访问",
     pathAccessDenied: "路径访问被拒绝",
     needsAuthorization: "需要用户授权才能访问",
-    scopedRunNoWorkspaceCommand: "Error: 当前无人值守任务没有可写授权工作目录，因此不能运行写入命令。请选择完全自主档、为此任务配置工作区路径，或传入已授权目录内的绝对 `cwd`。"
+    scopedRunNoWorkspaceCommand: "Error: 当前无人值守任务没有可写授权工作目录，因此不能运行写入命令。请选择完全自主档、为此任务配置工作区路径，或传入已授权目录内的绝对 `cwd`。",
+    relativeCwdWithoutWorkspace: "Error: 工作目录“{cwd}”是相对路径，当前没有工作区可以作为它的起点。请传入绝对路径的 `cwd`，或者不传。"
   },
   queueStrip: {
     queuedHint: "已排队 · 阿布会在下轮读取",
@@ -56872,7 +56873,8 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     userDeniedAccess: "User denied access to",
     pathAccessDenied: "Path access denied",
     needsAuthorization: "User authorization required to access",
-    scopedRunNoWorkspaceCommand: "Error: this unattended run has no write-authorized working directory, so no writing command can run. Choose Full Autonomy, configure a workspace path for this task, or pass an absolute `cwd` inside an authorized directory."
+    scopedRunNoWorkspaceCommand: "Error: this unattended run has no write-authorized working directory, so no writing command can run. Choose Full Autonomy, configure a workspace path for this task, or pass an absolute `cwd` inside an authorized directory.",
+    relativeCwdWithoutWorkspace: 'Error: the working directory "{cwd}" is a relative path, and there is no workspace to take it from. Pass an absolute `cwd`, or leave it out.'
   },
   queueStrip: {
     queuedHint: "Queued · read next turn",

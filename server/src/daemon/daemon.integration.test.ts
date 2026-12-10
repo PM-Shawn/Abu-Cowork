@@ -203,8 +203,11 @@ describe('daemon runs', () => {
       port, versions: defaultVersions('0.63.0'),
       runs: { envDriver: () => env, imageVersion: 'test-image', workerPath, resourceDir },
     });
-    /** A paired desktop, connected and subscribed, that syncs its settings with `migration.apply`. */
-    const connectDesktop = async (daemon: Daemon, name: string) => {
+    /**
+     * A paired desktop, connected and subscribed, that syncs its settings with `migration.apply`,
+     * stamped at `time` so a later desktop's settings are the newer ones.
+     */
+    const connectDesktop = async (daemon: Daemon, name: string, time: number) => {
       const { store, identity } = daemon.services();
       const device = pairTestDevice(store, identity, port, name);
       const session = new CloudClient({
@@ -214,7 +217,7 @@ describe('daemon runs', () => {
       const events: CloudEvent[] = [];
       await session.subscribe(null, (event) => events.push(event));
       const deviceId = device.device.deviceId;
-      const hlc = (counter: number) => ({ time: 1_796_803_200_000, counter, deviceId });
+      const hlc = (counter: number) => ({ time, counter, deviceId });
       const sync = (apiKey: string) => session.call('migration.apply', {
         clientRequestId: crypto.randomUUID(),
         providers: [{
@@ -237,7 +240,7 @@ describe('daemon runs', () => {
 
     const first = await start();
     let running: Daemon | undefined = first;
-    const laptop = await connectDesktop(first, 'laptop');
+    const laptop = await connectDesktop(first, 'laptop', 1_796_803_200_000);
     let office: Awaited<ReturnType<typeof connectDesktop>> | undefined;
     try {
       await laptop.sync('laptop-key');
@@ -261,7 +264,7 @@ describe('daemon runs', () => {
       expect(runRow().state).toBe('running');
       expect(restarted.store.db.prepare('SELECT count(*) AS count FROM notifications').get()).toEqual({ count: 0 });
 
-      office = await connectDesktop(daemon, 'office');
+      office = await connectDesktop(daemon, 'office', 1_796_803_260_000);
       await office.sync('office-key');
       const events = office.events;
       await vi.waitFor(() => expect(events.some((event) => event.type === 'notification' && event.conversationId === 'a')).toBe(true), { timeout: 60_000 });

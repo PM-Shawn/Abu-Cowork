@@ -28812,6 +28812,7 @@ __export(hostModel_exports, {
   mediaJobSchema: () => mediaJobSchema,
   mediaMimeType: () => mediaMimeType,
   recoverMediaJob: () => recoverMediaJob,
+  redactFailureText: () => redactFailureText,
   transitionMediaJob: () => transitionMediaJob
 });
 module.exports = __toCommonJS(hostModel_exports);
@@ -52643,6 +52644,7 @@ var zhCN = {
     migrationLocalOnly: "只能在这台电脑上用",
     migrationConfirm: "带到云端",
     migrationRetry: "重新上传",
+    libraryFileError: "无法读取或更新本机的库文件。",
     thisComputer: "这台电脑",
     runLocation: "在哪里运行",
     connectServer: "连接服务器",
@@ -57285,6 +57287,7 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     migrationLocalOnly: "Only available on this computer",
     migrationConfirm: "Bring to the cloud",
     migrationRetry: "Upload again",
+    libraryFileError: "Could not read or update the local library file.",
     thisComputer: "This computer",
     runLocation: "Where to run",
     connectServer: "Connect a server",
@@ -58537,6 +58540,187 @@ function foldLog(convId, text, entries) {
   const records = readOutputManifestRecords(text, (errorKind) => logger.warn("manifest log line skipped", { convId, errorKind }));
   for (const record2 of records) applyOutputManifestRecord(entries, record2);
 }
+
+// src/core/session/shareRedactor.ts
+var PRIVATE_KEY_END = /-----END (?:RSA |OPENSSH |EC |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----/g;
+function afterLastPrivateKeyEnd(text) {
+  let end = 0;
+  PRIVATE_KEY_END.lastIndex = 0;
+  for (let match = PRIVATE_KEY_END.exec(text); match; match = PRIVATE_KEY_END.exec(text)) {
+    end = match.index + match[0].length;
+    PRIVATE_KEY_END.lastIndex = match.index + 1;
+  }
+  return end;
+}
+var RULES = [
+  {
+    kind: "anthropic-key",
+    regex: /sk-ant-[A-Za-z0-9_-]{20,}/g,
+    replace: "[REDACTED:anthropic-key]",
+    credential: true
+  },
+  {
+    kind: "openai-key",
+    // Matches sk-... but excludes sk-ant- (handled above) via negative lookahead.
+    regex: /sk-(?!ant-)[A-Za-z0-9_-]{20,}/g,
+    replace: "[REDACTED:openai-key]",
+    credential: true
+  },
+  {
+    kind: "google-api-key",
+    regex: /AIza[0-9A-Za-z_-]{35}/g,
+    replace: "[REDACTED:google-api-key]",
+    credential: true
+  },
+  {
+    kind: "aws-access-key",
+    regex: /AKIA[0-9A-Z]{16}/g,
+    replace: "[REDACTED:aws-access-key]",
+    credential: true
+  },
+  {
+    kind: "github-token",
+    regex: /gh[pousr]_[A-Za-z0-9_]{36,}/g,
+    replace: "[REDACTED:github-token]",
+    credential: true
+  },
+  {
+    kind: "slack-token",
+    regex: /xox[baprs]-[A-Za-z0-9-]{10,}/g,
+    replace: "[REDACTED:slack-token]",
+    credential: true
+  },
+  {
+    kind: "jwt",
+    // A token's first part runs to the end of its run of token characters, so
+    // only the first "eyJ" of a run can start one. The match therefore starts
+    // at the run's start and keeps the text before that "eyJ"; trying every
+    // "eyJ" of a long run would rescan the run from each of them.
+    regex: /(?<![A-Za-z0-9_-])((?:(?!eyJ)[A-Za-z0-9_-])*)eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
+    replace: (_m, prefix) => `${prefix}[REDACTED:jwt]`,
+    credential: true
+  },
+  {
+    kind: "private-key-block",
+    regex: /-----BEGIN (?:RSA |OPENSSH |EC |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |OPENSSH |EC |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----/g,
+    replace: "[REDACTED:private-key-block]",
+    credential: true,
+    searchEnd: afterLastPrivateKeyEnd
+  },
+  {
+    kind: "bearer-header",
+    // "Authorization: Bearer <token>" — replace only the token portion.
+    regex: /(Authorization:\s*Bearer\s+)([A-Za-z0-9._-]{16,})/gi,
+    replace: (_m, prefix) => `${prefix}[REDACTED:bearer]`,
+    credential: true
+  },
+  {
+    kind: "home-path-posix",
+    // /Users/<name>/ on macOS and /home/<name>/ on Linux.
+    regex: /\/(?:Users|home)\/[A-Za-z0-9._-]+(?=\/)/g,
+    replace: "~",
+    credential: false
+  },
+  {
+    kind: "home-path-windows",
+    // C:\Users\<name>\ — keep the trailing slash so paths continue to parse.
+    regex: /[A-Za-z]:\\Users\\[A-Za-z0-9._-]+(?=\\)/g,
+    replace: "~",
+    credential: false
+  }
+];
+var CREDENTIAL_RULES = RULES.filter((r) => r.credential);
+function redactCredentials(input2) {
+  return applyRules(input2, CREDENTIAL_RULES);
+}
+function applyRules(input2, rules) {
+  if (!input2) return { text: input2, count: 0, samples: [] };
+  let text = input2;
+  let count = 0;
+  const samples = [];
+  for (const rule of rules) {
+    const end = rule.searchEnd ? rule.searchEnd(text) : text.length;
+    const head = text.slice(0, end);
+    const matches = head.match(rule.regex);
+    if (matches && matches.length > 0) {
+      count += matches.length;
+      samples.push({
+        kind: rule.kind,
+        preview: matches[0].slice(0, 20)
+      });
+      text = (typeof rule.replace === "string" ? head.replace(rule.regex, rule.replace) : head.replace(rule.regex, rule.replace)) + text.slice(end);
+    }
+  }
+  return { text, count, samples };
+}
+
+// src/core/memdir/sanitize.ts
+var CONTEXTUAL_CREDENTIAL_RE = /((?:api[ _-]?key|access[ _-]?key|secret[ _-]?key|auth[ _-]?token|api[ _-]?token|token|secret|password|密钥|秘钥|凭证|令牌)\s*[:：=＝]\s*)(?!\[REDACTED)((?=[A-Za-z0-9_.+/-]*\d)(?=[A-Za-z0-9_.+/-]*[A-Za-z])[A-Za-z0-9_.+/-]{12,})/gi;
+function sanitizeMemoryText(input2) {
+  if (!input2) return { text: input2, redactions: [] };
+  const vendor = redactCredentials(input2);
+  const redactions = vendor.samples.map((s) => s.kind);
+  const text = vendor.text.replace(CONTEXTUAL_CREDENTIAL_RE, "$1[REDACTED:credential]");
+  if (text !== vendor.text) redactions.push("credential");
+  return { text, redactions };
+}
+
+// src/core/diagnostic/scrub.ts
+var REDACTED = "[REDACTED]";
+var SECRET_VALUE_PATTERNS = [
+  // OpenAI / Anthropic style: sk-... or sk-ant-...
+  /\bsk-[a-zA-Z0-9_-]{20,}/g,
+  // JWT (3 base64-url segments separated by dots, total 30+ chars)
+  /\beyJ[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9_-]{8,}\.[a-zA-Z0-9_-]{8,}/g,
+  // Bearer header
+  /\bBearer\s+[a-zA-Z0-9._\-+/=]{16,}/gi,
+  // GitHub PAT
+  /\bghp_[a-zA-Z0-9]{30,}/g,
+  // Google API key
+  /\bAIza[a-zA-Z0-9_-]{30,}/g
+];
+var SERIALIZED_SECRET_VALUE_PATTERN = /\b(api[_-]?key|access[_-]?token|token|password|secret|authorization)(["']?\s*[:=]\s*["']?)([^"',}\s]+)/gi;
+var AUTHORIZATION_HEADER_PATTERN = /\b((?:proxy-)?authorization\\?["']?\s*[:=]\s*\\?["']?)(?:(?:Bearer|Basic|Digest|Token|Negotiate|NTLM)[ \t]+)?[^\s"',}\\]+/gi;
+var FILLED_ECHO_RE = /(Filled field with \\?")(?!\[)((?:[^"\\]|\\.)*?)(\\?")/g;
+var PREVIOUS_VALUE_RE = /(\\?"previousValue\\?"\s*:\s*\\?")(?!\[)((?:[^"\\]|\\.)*?)(\\?")/g;
+function redactStringValue(s) {
+  let out = s.replace(AUTHORIZATION_HEADER_PATTERN, `$1${REDACTED}`);
+  for (const re of SECRET_VALUE_PATTERNS) {
+    out = out.replace(re, REDACTED);
+  }
+  out = out.replace(
+    SERIALIZED_SECRET_VALUE_PATTERN,
+    (_match, key, separator) => `${key}${separator}${REDACTED}`
+  );
+  out = out.replace(FILLED_ECHO_RE, `$1${REDACTED}$3`);
+  out = out.replace(PREVIOUS_VALUE_RE, `$1${REDACTED}$3`);
+  out = sanitizeMemoryText(out).text;
+  return out;
+}
+var FAILURE_TEXT_SCAN_CHARS = 4e3;
+var MIN_EXACT_SECRET_LENGTH = 8;
+var SECRET_QUERY_PARAM_PATTERN = /([?&](?:[\w.-]{0,40}(?:key|token|secret|signature|password|auth)[\w.-]{0,40}|sig)=)[^&#\s"'<>)]+/gi;
+var URL_USERINFO_PATTERN = /(\b[a-z][a-z0-9+.-]{0,20}:\/\/)[^\s/?#@"'<>]{1,400}@/gi;
+var LONE_SURROGATE_PATTERN = /[\uD800-\uDFFF]/u;
+function secretForms(secret) {
+  const forms = [secret, JSON.stringify(secret).slice(1, -1)];
+  if (!LONE_SURROGATE_PATTERN.test(secret)) {
+    const encoded = encodeURIComponent(secret);
+    forms.push(encoded, encoded.replace(/%[0-9A-F]{2}/g, (hex3) => hex3.toLowerCase()));
+  }
+  return forms;
+}
+function redactFailureText(raw, exactSecrets = []) {
+  let text = raw.slice(0, FAILURE_TEXT_SCAN_CHARS);
+  for (const candidate of exactSecrets) {
+    const secret = candidate.trim();
+    if (secret.length < MIN_EXACT_SECRET_LENGTH) continue;
+    for (const form of secretForms(secret)) text = text.split(form).join(REDACTED);
+  }
+  text = text.replace(URL_USERINFO_PATTERN, `$1${REDACTED}@`);
+  text = text.replace(SECRET_QUERY_PARAM_PATTERN, `$1${REDACTED}`);
+  return redactStringValue(text);
+}
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
   assertConversationId,
@@ -58554,5 +58738,6 @@ function foldLog(convId, text, entries) {
   mediaJobSchema,
   mediaMimeType,
   recoverMediaJob,
+  redactFailureText,
   transitionMediaJob
 });

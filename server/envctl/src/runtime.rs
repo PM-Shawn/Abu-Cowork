@@ -156,7 +156,15 @@ impl Runtime {
         let data = Path::new(DATA);
         let bundle = data.join("envs").join(id.get());
         if self.live.contains_key(&id) || Self::exists(&id)? { return Err(io::Error::other("Environment already exists")); }
+        let fresh = !bundle.try_exists()?;
         ensure_directory(&bundle)?;
+        let result = self.create_in_bundle(&id, binding, total, upper_bytes, &bundle, fresh);
+        if result.is_err() && fresh { self.remove(&id, true)?; }
+        result
+    }
+
+    fn create_in_bundle(&mut self, id: &Id, binding: Binding, total: u64, upper_bytes: u64, bundle: &Path, fresh: bool) -> io::Result<()> {
+        let data = Path::new(DATA);
         let saved = bundle.join("binding.json");
         let restoring = saved.try_exists()?;
         if restoring && serde_json::from_slice::<Binding>(&fs::read(&saved)?)? != binding {
@@ -177,24 +185,24 @@ impl Runtime {
         let workspace = checked_directory(&workspace_base, binding.workspace.id.get())?;
         let skills_path = bundle.join("skills");
         if !skills_path.try_exists()? { fs::create_dir(&skills_path)?; }
-        let skills = checked_directory(&bundle, "skills")?;
+        let skills = checked_directory(bundle, "skills")?;
         skills.set_permissions(Permissions::from_mode(0o770))?;
-        fs::set_permissions(&bundle, Permissions::from_mode(0o710))?;
+        fs::set_permissions(bundle, Permissions::from_mode(0o710))?;
         let image = data.join("images").join(binding.image.get());
         protected(&image)?;
         let lower = image.join("task-rootfs");
         protected(&lower)?;
-        configure_quota(&bundle, upper_bytes)?;
+        configure_quota(bundle, upper_bytes)?;
         let fd_path = |file: &File| format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
         let workspace_mount = bundle.join("workspace-mount");
         let skills_mount = bundle.join("skills-mount");
-        let config = oci_config(&id, workspace_mount.to_str().unwrap(), skills_mount.to_str().unwrap(), total)?;
+        let config = oci_config(id, workspace_mount.to_str().unwrap(), skills_mount.to_str().unwrap(), total)?;
         persist(&bundle.join("config.json"), &serde_json::to_vec(&config)?)?;
         let options = format!("lowerdir={},upperdir={}/upper,workdir={}/work", lower.display(), bundle.display(), bundle.display());
         let (host, guest) = UnixStream::pair()?;
         let relay = Arc::new(Relay::new(host)?);
         let mut cmd = runsc();
-        cmd.arg("create").arg("--bundle").arg(&bundle).arg(id.get())
+        cmd.arg("create").arg("--bundle").arg(bundle).arg(id.get())
             .stdin(Stdio::from(OwnedFd::from(guest.try_clone()?))).stdout(Stdio::from(OwnedFd::from(guest))).stderr(Stdio::inherit());
         let created = (|| -> io::Result<()> {
             for (source, dest) in [(&workspace, &workspace_mount), (&skills, &skills_mount)] {
@@ -210,10 +218,10 @@ impl Runtime {
             Ok(())
         })();
         if let Err(error) = created {
-            self.remove(&id, false).map_err(|cleanup| io::Error::other(format!("{error}; environment cleanup: {cleanup}")))?;
+            if !fresh { self.remove(id, false).map_err(|cleanup| io::Error::other(format!("{error}; environment cleanup: {cleanup}")))?; }
             return Err(error);
         }
-        self.live.insert(id, Live { relay });
+        self.live.insert(id.clone(), Live { relay });
         Ok(())
     }
 

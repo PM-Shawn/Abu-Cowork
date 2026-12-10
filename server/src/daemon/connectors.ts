@@ -1,9 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
-import { mkdirSync, rmSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { totalmem } from 'node:os';
-import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { methods } from '@abu/protocol';
@@ -11,7 +9,7 @@ import type { DeviceToolDefinition } from '@abu/protocol/worker';
 import type { z } from 'zod';
 import { environmentLimits, proxyEnvironment, type ExecSession } from '../env/driver';
 import { permittedAddresses } from '../env/egressProxy';
-import { selectEnvDriver } from '../env/select';
+import { selectProbeDriver } from '../env/select';
 import type { Store } from '../store/store';
 
 type ProbeMethod = typeof methods['connectors.probe'];
@@ -64,12 +62,14 @@ export function resolveDeviceToolName(store: Store, deviceId: string, workerName
 
 export function createConnectorProbe(deps: {
   resolve(host: string): Promise<string[]>;
-  stdio(connector: StdioConnector, signal: AbortSignal): Promise<boolean>;
+  stdio(connector: StdioConnector, signal: AbortSignal, remaining: () => number): Promise<boolean>;
 }): ConnectorProbe {
   const local = (reason: string): ProbeOutcome => ({ status: 'localOnly', reason });
   const ready: ProbeOutcome = { status: 'ready' };
   return async connector => {
     const abort = new AbortController();
+    const end = performance.now() + PROBE_TIMEOUT_MS;
+    const remaining = () => Math.max(0, Math.ceil(end - performance.now()));
     const deadline = Promise.withResolvers<ProbeOutcome>();
     const timer = setTimeout(() => {
       deadline.resolve(local('timeout'));
@@ -77,7 +77,9 @@ export function createConnectorProbe(deps: {
     }, PROBE_TIMEOUT_MS);
     const classify = async (): Promise<ProbeOutcome> => {
       if (connector.transport === 'stdio') {
-        return await deps.stdio(connector, abort.signal) ? ready : local('startupFailed');
+        const success = await deps.stdio(connector, abort.signal, remaining);
+        if (abort.signal.aborted || remaining() === 0) return local('timeout');
+        return success ? ready : local('startupFailed');
       }
       const url = new URL(connector.url);
       if (!['http:', 'https:'].includes(url.protocol)) return local('unsupportedAddress');
@@ -88,14 +90,14 @@ export function createConnectorProbe(deps: {
       return addresses.length > 0 && allowed.length === addresses.length ? ready : local('privateAddress');
     };
     try {
-      return await Promise.race([classify(), deadline.promise]);
+      return connector.transport === 'stdio' ? await classify() : await Promise.race([classify(), deadline.promise]);
     } finally {
       clearTimeout(timer);
     }
   };
 }
 
-export async function probeStdioSession(process: ExecSession, signal: AbortSignal): Promise<boolean> {
+export async function probeStdioSession(process: ExecSession, signal: AbortSignal, remaining = () => PROBE_TIMEOUT_MS): Promise<boolean> {
   const stdin = process.stdin;
   if (!stdin) throw new Error('Connector environment did not open stdin');
   // The SDK's stream-backed stdio transport also works on the client side of existing streams.
@@ -105,42 +107,44 @@ export async function probeStdioSession(process: ExecSession, signal: AbortSigna
   const close = () => transport.close();
   void process.exit.then(close, close);
   try {
-    return await client.connect(transport, { signal, timeout: PROBE_TIMEOUT_MS })
-      .then(() => client.listTools({}, { signal, timeout: PROBE_TIMEOUT_MS }))
+    return await client.connect(transport, { signal, timeout: remaining() })
+      .then(() => client.listTools({}, { signal, timeout: remaining() }))
       .then(() => true, () => false);
   } finally {
     await client.close();
   }
 }
 
-export function serverConnectorProbe(store: Store): ConnectorProbe {
+export function serverConnectorProbe(store: Pick<Store, 'dataDir'>, select = selectProbeDriver): ConnectorProbe {
   return createConnectorProbe({
     resolve: host => lookup(host, { all: true }).then(records => records.map(record => record.address), () => []),
-    async stdio(connector, signal) {
+    async stdio(connector, signal, remaining) {
       const id = `connector-${randomUUID()}`;
-      const workspace = join(store.dataDir, 'workspaces', id);
-      const skills = join(store.dataDir, 'envs', id, 'skills');
-      const driver = selectEnvDriver();
-      mkdirSync(workspace, { recursive: true, mode: 0o770 });
-      mkdirSync(skills, { recursive: true, mode: 0o770 });
-      try {
+      const driver = await select(signal, remaining);
+      if (!driver || signal.aborted || remaining() === 0) return false;
+      return driver.withProbeDirectories(store.dataDir, id, async () => {
+        if (signal.aborted || remaining() === 0) return false;
         const env = await driver.create(id, {
           workspace: { kind: 'empty', id },
           imageVersion: process.env.ABU_CONNECTOR_IMAGE_VERSION ?? 'connector',
           limits: environmentLimits(totalmem()),
+        }, signal).then(handle => handle, (failure: unknown) => {
+          if (signal.aborted && (failure === signal.reason || (failure instanceof Error && failure.cause === signal.reason))) {
+            return null;
+          }
+          throw failure;
         });
+        if (!env) return false;
         try {
-          if (signal.aborted) return false;
+          if (signal.aborted || remaining() === 0) return false;
           const child = env.exec([connector.command, ...connector.args ?? []], {
             cwd: '/workspace', env: { ...connector.env, ...proxyEnvironment }, stdin: true,
           });
-          return await probeStdioSession(child, signal);
+          return await probeStdioSession(child, signal, remaining);
         } finally {
           await env.destroy();
         }
-      } finally {
-        rmSync(workspace, { recursive: true, force: true });
-      }
+      });
     },
   });
 }

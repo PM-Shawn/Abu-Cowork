@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, mkdirSync, rmSync } from 'node:fs';
-import { open, stat, truncate } from 'node:fs/promises';
-import { join } from 'node:path';
-import { bulkHeaderSchema, type BulkHeader } from '@abu/protocol';
+import { createReadStream, mkdirSync, rmSync, statfsSync } from 'node:fs';
+import { open, stat } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { bulkHeaderSchema, MAX_LIBRARY_FILE_BYTES, type BulkHeader } from '@abu/protocol';
 import type { LinkConnection, LinkStream } from '@abu/link-native';
 import type { Clock } from '../store/store';
 import { LineReader } from './lines';
@@ -26,6 +26,7 @@ interface UploadFile {
 }
 
 interface Upload {
+  requestId?: string;
   deviceId: string;
   file: UploadFile;
   stagedPath: string;
@@ -44,8 +45,14 @@ export class TransferRegistry {
   private readonly uploads = new Map<string, Upload>();
   private readonly now: Clock;
 
-  constructor(now: Clock) {
+  private readonly available: (directory: string) => number;
+
+  constructor(now: Clock, available = (directory: string) => {
+    const stats = statfsSync(directory);
+    return stats.bavail * stats.bsize;
+  }) {
     this.now = now;
+    this.available = available;
   }
 
   offerDownload(deviceId: string, kind: BulkHeader['kind'], read: () => Promise<Uint8Array>): string {
@@ -62,16 +69,64 @@ export class TransferRegistry {
     return transferId;
   }
 
-  offerUpload(deviceId: string, directory: string, file: UploadFile): string {
+  cancelFileDownload(deviceId: string, transferId: string): void {
+    const download = this.downloads.get(transferId);
+    if (!download || download.deviceId !== deviceId || !('stagedPath' in download) || download.readers) {
+      throw new Error('Download cannot be cancelled');
+    }
+    rmSync(download.stagedPath, { force: true });
+    this.downloads.delete(transferId);
+  }
+
+  offerUpload(deviceId: string, directory: string, file: UploadFile, requestId?: string): string {
     this.sweep();
+    if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > MAX_LIBRARY_FILE_BYTES) {
+      throw new Error('Library file exceeds the size limit');
+    }
+    if (requestId) {
+      for (const [id, upload] of this.uploads) {
+        if (upload.deviceId !== deviceId) continue;
+        if (upload.requestId !== requestId) {
+          if (!upload.confirmed && upload.file.path === file.path
+            && (upload.file.sha256 !== file.sha256.toLowerCase() || upload.file.size !== file.size)) {
+            this.cancelUpload(deviceId, id);
+          }
+          continue;
+        }
+        if (upload.file.path !== file.path || upload.file.sha256 !== file.sha256.toLowerCase() || upload.file.size !== file.size) {
+          throw new Error('Upload request content changed');
+        }
+        return id;
+      }
+    }
     mkdirSync(directory, { recursive: true, mode: 0o700 });
+    this.requireSpace(directory, file.size);
     const transferId = randomUUID();
     this.uploads.set(transferId, {
-      deviceId, file: { ...file, sha256: file.sha256.toLowerCase() },
+      deviceId, requestId, file: { ...file, sha256: file.sha256.toLowerCase() },
       stagedPath: join(directory, transferId), received: 0, confirmed: false, active: false,
       expiresAt: this.now() + TRANSFER_TTL_MS,
     });
     return transferId;
+  }
+
+  requireSpace(directory: string, bytes: number) {
+    let remaining = this.available(directory);
+    for (const upload of this.uploads.values()) remaining -= upload.file.size - upload.received;
+    if (bytes > remaining) throw new Error('Insufficient space for the library file');
+  }
+
+  uploadOffset(transferId: string): number {
+    const upload = this.uploads.get(transferId);
+    if (!upload) throw new Error('Unknown upload');
+    return upload.received;
+  }
+
+  cancelUpload(deviceId: string, transferId: string): void {
+    const upload = this.uploads.get(transferId);
+    if (!upload || upload.deviceId !== deviceId) throw new Error('Upload cannot be cancelled');
+    this.uploads.delete(transferId);
+    rmSync(upload.stagedPath, { force: true });
   }
 
   confirmedUpload(deviceId: string, transferId: string, file: UploadFile): string | undefined {
@@ -154,7 +209,7 @@ export class TransferRegistry {
     } else {
       upload.active = true;
       try {
-        reason = await this.stageUpload(stream, rest, upload);
+        reason = await this.stageUpload(stream, rest, upload, header.transferId);
       } finally {
         upload.active = false;
       }
@@ -163,35 +218,46 @@ export class TransferRegistry {
     await stream.finish();
   }
 
-  private async stageUpload(stream: LinkStream, rest: Uint8Array, upload: Upload): Promise<string | undefined> {
-    const initialOffset = upload.received;
-    const handle = await open(upload.stagedPath, initialOffset === 0 ? 'w' : 'a', 0o600);
-    let oversized = false;
+  private async stageUpload(stream: LinkStream, rest: Uint8Array, upload: Upload, id: string): Promise<string | undefined> {
+    let retain = false;
     try {
-      for (let chunk: Uint8Array | null = rest; chunk !== null; chunk = await stream.read(CHUNK)) {
-        oversized ||= chunk.length > upload.file.size - upload.received;
-        if (!oversized && chunk.length > 0) {
+      const handle = await open(upload.stagedPath, upload.received === 0 ? 'w' : 'a', 0o600);
+      try {
+        let chunk: Uint8Array | null = rest;
+        while (chunk !== null) {
+          if (!this.uploads.has(id)) return 'cancelled';
+          if (chunk.length > upload.file.size - upload.received || upload.received + chunk.length > MAX_LIBRARY_FILE_BYTES) {
+            this.cancelUpload(upload.deviceId, id);
+            while (await stream.read(CHUNK) !== null) { /* Drain the sender before replying. */ }
+            return 'sizeMismatch';
+          }
+          this.requireSpace(dirname(upload.stagedPath), 0);
           await handle.writeFile(chunk);
           upload.received += chunk.length;
+          // A broken stream preserves its acknowledged prefix for the next connection.
+          retain = true;
+          chunk = await stream.read(CHUNK);
+          retain = false;
         }
+      } finally {
+        await handle.close();
       }
+      if ((await stat(upload.stagedPath)).size !== upload.received) throw new Error('Upload staging length changed');
+      if (upload.received < upload.file.size) {
+        retain = true;
+        return 'sizeMismatch';
+      }
+      const hash = createHash('sha256');
+      for await (const chunk of createReadStream(upload.stagedPath)) hash.update(chunk);
+      if (hash.digest('hex') !== upload.file.sha256) return 'digestMismatch';
+      upload.confirmed = true;
+      retain = true;
     } finally {
-      await handle.close();
+      if (!retain) {
+        rmSync(upload.stagedPath, { force: true });
+        this.uploads.delete(id);
+      }
     }
-    if ((await stat(upload.stagedPath)).size !== upload.received) throw new Error('Upload staging length changed');
-    if (oversized) {
-      await truncate(upload.stagedPath, initialOffset);
-      upload.received = initialOffset;
-    }
-    if (oversized || upload.received !== upload.file.size) return 'sizeMismatch';
-    const hash = createHash('sha256');
-    for await (const chunk of createReadStream(upload.stagedPath)) hash.update(chunk);
-    if (hash.digest('hex') !== upload.file.sha256) {
-      await truncate(upload.stagedPath, 0);
-      upload.received = 0;
-      return 'digestMismatch';
-    }
-    upload.confirmed = true;
   }
 
   sweep(): void {
@@ -202,9 +268,7 @@ export class TransferRegistry {
       this.downloads.delete(id);
     }
     for (const [id, upload] of this.uploads) {
-      if (upload.expiresAt > now || upload.active) continue;
-      rmSync(upload.stagedPath, { force: true });
-      this.uploads.delete(id);
+      if (upload.expiresAt <= now) this.cancelUpload(upload.deviceId, id);
     }
   }
 }

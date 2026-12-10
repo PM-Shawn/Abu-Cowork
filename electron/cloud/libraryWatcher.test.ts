@@ -1,10 +1,59 @@
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { describe, expect, it, vi } from 'vitest';
+import { libraryCategory } from '../../server/src/daemon/library';
 import { testDir } from '../../server/src/testing/fixtures';
 import { createLibraryWatcher } from './libraryWatcher.cjs';
 
 describe('desktop library files', () => {
+  it.each(['CON', 'con.txt', 'COM1', 'LPT9.md', 'name ', 'name.', 'COM¹.txt', 'conin$', 'COM1 .log'])(
+    'rejects the Windows filename %s on desktop and server', name => {
+      const dir = testDir();
+      try {
+        const path = 'skills/' + name;
+        expect(() => createLibraryWatcher(dir.path).apply(path, null, null, null)).toThrow('Path is outside');
+        expect(libraryCategory(path)).toBeUndefined();
+      } finally {
+        dir.remove();
+      }
+    },
+  );
+
+  it.each(['directory', 'symbolic link'])('rejects a parent identity change to a %s before writing', kind => {
+    const dir = testDir();
+    try {
+      const root = join(dir.path, 'library');
+      const parent = join(root, 'skills');
+      mkdirSync(parent, { recursive: true });
+      const external = join(dir.path, 'other-library');
+      const alternate = join(dir.path, 'alternate');
+      mkdirSync(external);
+      writeFileSync(join(external, 'a.md'), 'External file');
+      if (kind === 'symbolic link') symlinkSync(external, alternate, 'dir');
+      else mkdirSync(alternate);
+      const changed = fs.lstatSync(alternate);
+      const bytes = Buffer.from('a skill');
+      const digest = createHash('sha256').update(bytes).digest('hex');
+      const original = fs.lstatSync;
+      let checks = 0;
+      const spy = vi.spyOn(fs, 'lstatSync').mockImplementation(function (path, options) {
+        const stat = original(path, options);
+        if (path === parent && ++checks > 2) return changed;
+        return stat;
+      } as typeof fs.lstatSync);
+      try {
+        expect(() => createLibraryWatcher(root).apply('skills/a.md', bytes, digest, null)).toThrow('Library parent directory changed');
+        expect(fs.existsSync(join(parent, 'a.md'))).toBe(false);
+        expect(fs.readFileSync(join(external, 'a.md'), 'utf8')).toBe('External file');
+      } finally {
+        spy.mockRestore();
+      }
+    } finally {
+      dir.remove();
+    }
+  });
   it('lists only the global and project library paths and skips the generated memory index', () => {
     const dir = testDir();
     try {

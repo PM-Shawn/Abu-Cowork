@@ -9,7 +9,7 @@ import { listDevices } from '../store/devices';
 import { setSetting } from '../store/settings';
 import type { Store } from '../store/store';
 import { testStore, type ManualClock } from '../testing/fixtures';
-import { memoryCursor, newRequestId, pairTestDevice, type TestDevice } from '../testing/linkFixture';
+import { deviceWithKey, memoryCursor, newRequestId, pairTestDevice, type TestDevice } from '../testing/linkFixture';
 import { generateEd25519 } from './keys';
 import { defaultVersions, startLinkServices, type LinkServices } from './services';
 import { EVENT_RETENTION_MS } from './events';
@@ -78,6 +78,40 @@ describe('server sessions', () => {
     const stranger = pair();
     store.db.prepare('DELETE FROM devices').run();
     await expect(client(stranger).connect()).rejects.toThrow();
+  });
+
+  it('reports not paired when the server closes the connection before the control stream opens', async () => {
+    const stranger = pair();
+    store.db.prepare('DELETE FROM devices').run();
+    // The real native module, with the control stream opened only after the server's close
+    // has arrived: the order a busy computer sees when its event loop runs late.
+    const lateStream = {
+      ...native,
+      LinkEndpoint: {
+        async bind(options: Parameters<typeof native.LinkEndpoint.bind>[0]) {
+          const endpoint = await native.LinkEndpoint.bind(options);
+          return {
+            close: () => endpoint.close(),
+            async connect(...args: Parameters<typeof endpoint.connect>) {
+              const connection = await endpoint.connect(...args);
+              return {
+                close: (code: number, reason: string) => connection.close(code, reason),
+                closed: () => connection.closed(),
+                async openBi() {
+                  await connection.closed();
+                  return connection.openBi();
+                },
+              };
+            },
+          };
+        },
+      },
+    } as unknown as typeof native;
+    const late = deviceWithKey(stranger.device, stranger.seed, identity, port, lateStream);
+    devices.push(late);
+    const session = client(late);
+    await expect(session.connect()).rejects.toThrow();
+    expect(session.closeCode).toBe(CLOSE_NOT_PAIRED);
   });
 
   it('asks for session.hello before any other request', async () => {

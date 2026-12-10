@@ -65,6 +65,11 @@ export function createEventLog(store: Store): EventLog {
       const schema = events[type] as z.ZodType;
       if (!schema) throw new Error(`Unknown event type ${type}`);
       const checked = schema.parse(payload);
+      if (type === 'library.changed') {
+        const seq = currentSeq();
+        for (const listener of listeners) listener({ seq, type, payload: checked });
+        return seq;
+      }
       const result = store.db.prepare('INSERT INTO events (type, conversation_id, payload, created_at) VALUES (?, ?, ?, ?)')
         .run(type, conversationId, JSON.stringify(checked), store.now());
       const record: EventRecord = {
@@ -83,7 +88,7 @@ export function createEventLog(store: Store): EventLog {
       if (since < prunedThrough) {
         throw new RpcFailure(RpcErrorCode.eventsExpired, 'Events older than 7 days are gone; read the lists again');
       }
-      return (store.db.prepare('SELECT seq, type, conversation_id, payload FROM events WHERE seq > ? ORDER BY seq').all(since) as unknown as EventRow[])
+      return (store.db.prepare("SELECT seq, type, conversation_id, payload FROM events WHERE seq > ? AND type != 'library.changed' ORDER BY seq").all(since) as unknown as EventRow[])
         .map(toRecord);
     },
     listen(listener) {

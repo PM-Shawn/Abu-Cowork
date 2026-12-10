@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, copyFileSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, posix } from 'node:path';
-import { methods } from '@abu/protocol';
+import { isPlainPathSegment, MAX_LIBRARY_FILE_BYTES, methods } from '@abu/protocol';
 import type { z } from 'zod';
 import { compareHlc, createHlc, type Hlc } from '../../../src/core/cloud/hlc';
 import { formatMemoryIndex, MAX_MEMORY_FILES, MEMORY_INDEX_FILENAME, parseBoolField, parseFrontmatter } from '../../../src/core/memdir/types';
@@ -13,6 +13,10 @@ type FileOffer = Pick<z.output<typeof methods['library.files.put']['params']>, '
 type PullResult = z.output<typeof methods['library.pull']['result']>;
 type Change = z.output<typeof methods['library.push']['params']>['changes'][number];
 type InitialFile = FileOffer & { transferId: string };
+interface UploadReceipt extends FileOffer {
+  hlc: Hlc;
+  status: 'applied' | 'unchanged';
+}
 
 interface Entry {
   path: string;
@@ -24,8 +28,7 @@ interface Entry {
 
 export function libraryCategory(path: string): 'memory' | 'skills' | 'agents' | undefined {
   const parts = path.split('/');
-  if (parts.some(part => !part || /[\\:\0]|[. ]$/u.test(part)
-    || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu.test(part))) return;
+  if (!parts.every(isPlainPathSegment)) return;
   const category = parts[0] === 'projects' && parts.length >= 4 ? parts[2] : parts[0];
   if (parts.length < 2 || (parts[0] === 'projects' && category === 'agents')) return;
   if (category === 'memory' && parts.at(-1)?.toUpperCase() !== 'MEMORY.MD') return category;
@@ -36,15 +39,16 @@ function clientFailure(reason: string) {
   return { status: 'failed' as const, reason };
 }
 
-function digestFile(file: string): { hash: string; size: number } {
+function digestFile(file: string): { hash: string; size: number } | undefined {
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const hash = createHash('sha256');
     const buffer = Buffer.alloc(64 * 1024);
     let size = 0;
     for (let count = readSync(fd, buffer); count > 0; count = readSync(fd, buffer)) {
-      hash.update(buffer.subarray(0, count));
       size += count;
+      if (size > MAX_LIBRARY_FILE_BYTES) return;
+      hash.update(buffer.subarray(0, count));
     }
     return { hash: hash.digest('hex'), size };
   } finally {
@@ -59,6 +63,8 @@ export function createLibrary(store: Store, transfers: TransferRegistry, publish
   const localClock = createHlc('server', store.now);
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const get = store.db.prepare('SELECT path, sha256, size, hlc, deleted FROM library_entries WHERE path = ?');
+  const receipt = store.db.prepare('SELECT value FROM settings WHERE key = ? AND updated_by_device_id = ?');
+  const saveReceipt = store.db.prepare('INSERT INTO settings (key, value, updated_at, updated_by_device_id) VALUES (?, ?, ?, ?)');
   const all = store.db.prepare('SELECT path, sha256, size, hlc, deleted FROM library_entries ORDER BY change_cursor');
   const since = store.db.prepare('SELECT path, sha256, size, hlc, deleted FROM library_entries WHERE change_cursor > ? ORDER BY change_cursor');
   const latest = store.db.prepare('SELECT MAX(change_cursor) AS cursor FROM library_entries');
@@ -141,10 +147,18 @@ export function createLibrary(store: Store, transfers: TransferRegistry, publish
         const file = join(root, path);
         const st = lstatSync(file, { throwIfNoEntry: false });
         if (!st?.isFile()) continue;
+        if (st.size > MAX_LIBRARY_FILE_BYTES) {
+          prior.delete(path);
+          continue;
+        }
         const previous = hashes.get(path);
         const current = previous && previous.ino === st.ino && previous.size === st.size
           && previous.ctime === st.ctimeMs && previous.mtime === st.mtimeMs
           ? previous : digestFile(file);
+        if (!current) {
+          prior.delete(path);
+          continue;
+        }
         hashes.set(path, { ctime: st.ctimeMs, mtime: st.mtimeMs, size: current.size, ino: st.ino, hash: current.hash });
         seen.add(path);
         if (prior.get(path)?.sha256 !== current.hash) {
@@ -173,61 +187,96 @@ export function createLibrary(store: Store, transfers: TransferRegistry, publish
 
   return {
     scan,
-    offer(deviceId: string, file: FileOffer) {
+    offer(deviceId: string, file: FileOffer & { clientRequestId?: string }) {
       if (!libraryCategory(file.path)) throw new Error('Path is outside the synced library');
+      const transferId = transfers.offerUpload(deviceId, staging, file, file.clientRequestId);
       return {
-        transferId: transfers.offerUpload(deviceId, staging, file),
-        kind: 'upload' as const, offset: 0,
+        transferId, kind: 'upload' as const, offset: transfers.uploadOffset(transferId),
       };
     },
     apply(deviceId: string, change: Change | InitialFile) {
       if (!libraryCategory(change.path)) return clientFailure('invalidLibraryPath');
       if ('hlc' in change && change.hlc.deviceId !== deviceId) return clientFailure('invalidClockOwner');
+      const key = 'transferId' in change ? 'library:receipt:' + change.transferId : undefined;
+      if (key && 'transferId' in change) {
+        const saved = receipt.get(key, deviceId);
+        if (saved) {
+          const value = JSON.parse(String(saved.value)) as UploadReceipt;
+          if (value.path !== change.path || value.size !== change.size || value.sha256 !== change.sha256.toLowerCase()) {
+            return clientFailure('unconfirmedUpload');
+          }
+          return { status: value.status };
+        }
+      }
       const deleted = 'deleted' in change && change.deleted;
       const staged = 'transferId' in change
         ? transfers.confirmedUpload(deviceId, change.transferId, change) : undefined;
       if (!deleted && !staged) return clientFailure('unconfirmedUpload');
       const prior = get.get(change.path) as unknown as Entry | undefined;
-      if (!('hlc' in change) && prior?.sha256 === change.sha256.toLowerCase()) return { status: 'unchanged' as const };
       const incoming = 'hlc' in change ? change.hlc : localClock.tick();
-      if (prior && compareHlc(incoming, JSON.parse(prior.hlc) as Hlc) <= 0) return { status: 'unchanged' as const };
+      const sameContent = !('hlc' in change) && prior?.sha256 === change.sha256.toLowerCase();
+      const remember = (status: 'applied' | 'unchanged', hlc: Hlc) => {
+        if (key && 'transferId' in change) {
+          const value: UploadReceipt = { path: change.path, size: change.size, hlc, sha256: change.sha256.toLowerCase(), status };
+          saveReceipt.run(key, JSON.stringify(value), store.now(), deviceId);
+        }
+        return { status };
+      };
+      if (prior && (sameContent || compareHlc(incoming, JSON.parse(prior.hlc) as Hlc) <= 0)) {
+        return remember('unchanged', JSON.parse(prior.hlc) as Hlc);
+      }
       const target = localPath(change.path);
       if (!('transferId' in change)) {
         rmSync(target, { force: true });
-        record(change.path, null, 0, incoming, deviceId);
       } else {
         const temporary = join(dirname(target), `.abu-sync-${randomUUID()}`);
         mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
         try {
           if (!staged) throw new Error('Library upload was not staged');
+          transfers.requireSpace(dirname(target), change.size);
           copyFileSync(staged, temporary);
           renameSync(temporary, target);
         } finally {
           rmSync(temporary, { force: true });
         }
-        record(change.path, change.sha256.toLowerCase(), change.size, incoming, deviceId);
       }
+      const result = store.transaction(() => {
+        const file = 'transferId' in change ? change : null;
+        record(change.path, file?.sha256.toLowerCase() ?? null, file?.size ?? 0, incoming, deviceId);
+        return remember('applied', incoming);
+      });
       rebuildMemoryIndex(change.path);
       notify();
-      return { status: 'applied' as const };
+      return result;
     },
     pull(deviceId: string, after: Hlc | null): PullResult {
       const rows = since.all(after?.time ?? 0) as unknown as Entry[];
       const result: PullResult = { changes: [], cursor: cursor(), transfers: [] };
-      for (const row of rows) {
-        const hlc = JSON.parse(row.hlc) as Hlc;
-        if (row.sha256 === null) {
-          result.changes.push({ path: row.path, hlc, deleted: true });
-        } else {
+      let offered = false;
+      try {
+        for (const row of rows) {
+          const hlc = JSON.parse(row.hlc) as Hlc;
+          if (row.sha256 === null) {
+            result.changes.push({ path: row.path, hlc, deleted: true });
+            continue;
+          }
+          const source = localPath(row.path);
+          const size = lstatSync(source).size;
+          if (size > MAX_LIBRARY_FILE_BYTES) continue;
           mkdirSync(staging, { recursive: true, mode: 0o700 });
+          transfers.requireSpace(staging, size);
           const snapshot = join(staging, randomUUID());
-          copyFileSync(localPath(row.path), snapshot, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL);
           const transferId = transfers.offerFileDownload(deviceId, snapshot);
           result.transfers.push({ transferId, kind: 'download', offset: 0 });
+          copyFileSync(source, snapshot, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL);
+          if (lstatSync(snapshot).size !== row.size) throw new Error('Library file changed during snapshot');
           result.changes.push({ path: row.path, hlc, deleted: false, sha256: row.sha256, size: row.size, transferId });
         }
+        offered = true;
+        return result;
+      } finally {
+        if (!offered) for (const { transferId } of result.transfers) transfers.cancelFileDownload(deviceId, transferId);
       }
-      return result;
     },
   };
 }

@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./errors": "./src/errors.ts",
+    "./library-files": "./src/libraryFiles.mjs",
     "./pairing": "./src/pairing.ts",
     "./rpc": "./src/rpc.ts",
     "./version": "./src/version.ts",

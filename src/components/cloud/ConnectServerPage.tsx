@@ -10,7 +10,7 @@ import { useCloudConnection } from '@/hooks/useCloudConnection';
 import type { PairOutcome } from '@/core/cloud/connection';
 import { installCommands, pickDownloadMirror, type InstallCommands } from '@/core/cloud/install';
 import { useSettingsStore } from '@/stores/settingsStore';
-import { buildMigrationManifest, confirmMigration, migrationRequired, readMigrationSources, type CloudExclusions } from '@/core/cloud/migrationManifest';
+import { buildMigrationManifest, confirmMigration, migrationRequired, readMigrationExclusions, readMigrationSources, type CloudExclusions } from '@/core/cloud/migrationManifest';
 import { isCloudAvailable } from '@/core/cloud/bridge';
 import MigrationList from './MigrationList';
 
@@ -136,11 +136,14 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
   useEffect(() => {
     if (!pendingMigration) return;
     let active = true;
-    void readMigrationSources().then(sources => {
-      if (active) setManifest(buildMigrationManifest(sources));
+    void Promise.all([readMigrationSources(), readMigrationExclusions(connection)]).then(([sources, choices]) => {
+      if (active) {
+        setManifest(buildMigrationManifest(sources));
+        setExclusions(choices);
+      }
     });
     return () => { active = false; };
-  }, [pendingMigration]);
+  }, [pendingMigration, connection]);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();

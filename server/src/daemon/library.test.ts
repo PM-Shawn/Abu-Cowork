@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createEventLog } from '../link/events';
@@ -23,6 +23,28 @@ describe('server library', () => {
     mkdirSync(root, { recursive: true });
     writeFileSync(join(root, name), 'A memory written by the cloud worker.');
   }
+
+  it('keeps offline library changes available through pull without replaying notifications', () => {
+    const since = events.currentSeq();
+    writeMemory('travel.md');
+    library.scan();
+    expect(library.pull('desktop-a', null).changes.map(change => change.path)).toEqual(['memory/travel.md']);
+    expect(events.since(since).map(event => event.type)).not.toContain('library.changed');
+  });
+
+  it('rejects an offer above the desktop download limit', () => {
+    expect(() => library.offer('desktop-a', {
+      path: 'memory/travel.md', size: 512 * 1024 ** 2 + 1, sha256: 'a'.repeat(64),
+    })).toThrow();
+  });
+
+  it('keeps an oversized server file out of the list of downloads', () => {
+    writeMemory('large.md');
+    writeMemory('small.md');
+    truncateSync(join(fixture.store.dataDir, 'home', '.abu', 'memory', 'large.md'), 512 * 1024 ** 2 + 1);
+    library.scan();
+    expect(library.pull('desktop', null).changes.map(change => change.path)).toEqual(['memory/small.md']);
+  });
 
   it('publishes a cloud memory change and an online desktop pulls the corresponding file', async () => {
     const observed: unknown[] = [];

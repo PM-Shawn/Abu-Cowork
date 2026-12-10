@@ -1,8 +1,7 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { statSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { DockerDriver, taskRuntime } from './dockerDriver';
-import type { EnvDriver } from './driver';
+import { DockerDriver, taskRuntime, type DataMount } from './dockerDriver';
 import { envctlSocket, RunscDriver } from './runscDriver';
 import { permittedAddresses } from './egressProxy';
 
@@ -15,30 +14,64 @@ import { permittedAddresses } from './egressProxy';
  * driver to enforce the writable-layer limit. envctl applies project quotas where supported.
  * ABU_HOST_SUBNETS adds host CIDRs to the interfaces visible to the server on each connection.
  */
-export function selectEnvDriver(): EnvDriver {
+function localDriver() {
   const ctl = statSync(envctlSocket, { throwIfNoEntry: false });
   if (ctl) {
     if (!ctl.isSocket()) throw new Error('Invalid envctl socket');
     return new RunscDriver();
   }
-  const socket = '/var/run/docker.sock';
-  const info = JSON.parse(execFileSync('docker', ['--host', 'unix://' + socket, 'info', '--format', '{{json .}}'], { encoding: 'utf8' }));
+}
+
+const socket = '/var/run/docker.sock';
+const infoArgs = ['--host', 'unix://' + socket, 'info', '--format', '{{json .}}'];
+const inspectArgs = () => ['--host', 'unix://' + socket, 'container', 'inspect', '--format',
+  '{"mounts":{{json .Mounts}},"configured":{{json .HostConfig.Mounts}}}', hostname()];
+
+function configuredMount() {
+  if (process.env.ABU_DATA_VOLUME) return { volume: process.env.ABU_DATA_VOLUME };
+  if (process.env.ABU_HOST_DATA_DIR) return { hostDirectory: process.env.ABU_HOST_DATA_DIR };
+}
+
+function dockerDriver(raw: string, mount: () => DataMount) {
+  const info = JSON.parse(raw);
   const runtime = taskRuntime(process.env.ABU_TASK_RUNTIME, Object.keys(info.Runtimes));
   if (info.CgroupVersion !== '2') throw new Error('Docker requires cgroup v2');
   if (process.env.ABU_HOST_SUBNETS !== undefined) permittedAddresses([], process.env.ABU_HOST_SUBNETS.split(','));
-  const mount = process.env.ABU_DATA_VOLUME ? { volume: process.env.ABU_DATA_VOLUME } :
-    process.env.ABU_HOST_DATA_DIR ? { hostDirectory: process.env.ABU_HOST_DATA_DIR } : discoverDataMount(socket);
-  return new DockerDriver(runtime, info.MemTotal, process.env.ABU_DOCKER_STORAGE_QUOTA === '1', mount, socket);
+  return new DockerDriver(runtime, info.MemTotal, process.env.ABU_DOCKER_STORAGE_QUOTA === '1', mount(), socket);
 }
 
-function discoverDataMount(socket: string) {
+export function selectEnvDriver() {
+  const local = localDriver();
+  if (local) return local;
+  const info = execFileSync('docker', infoArgs, { encoding: 'utf8' });
+  return dockerDriver(info, () => configuredMount() ?? discoverDataMount(execFileSync('docker', inspectArgs(), { encoding: 'utf8' })));
+}
+
+export async function selectProbeDriver(signal: AbortSignal, remaining: () => number) {
+  const local = localDriver();
+  if (local) return local;
+  const query = (args: string[]) => new Promise<string | null>((resolve, reject) => {
+    const timeout = remaining();
+    if (signal.aborted || timeout <= 0) { resolve(null); return; }
+    execFile('docker', args, { signal, timeout, killSignal: 'SIGKILL', encoding: 'utf8' }, (error, stdout) => {
+      if (signal.aborted || remaining() <= 0) resolve(null);
+      else if (error) reject(error);
+      else resolve(stdout);
+    });
+  });
+  const info = await query(infoArgs);
+  if (info === null) return null;
+  const mount = configuredMount();
+  if (mount) return dockerDriver(info, () => mount);
+  const inspection = await query(inspectArgs());
+  return inspection === null ? null : dockerDriver(info, () => discoverDataMount(inspection));
+}
+
+function discoverDataMount(raw: string) {
   const { mounts, configured }: {
     mounts: { Destination: string; Type: string; Name?: string; Source: string; RW: boolean }[];
     configured: { Target: string; VolumeOptions?: { Subpath?: string } }[] | null;
-  } = JSON.parse(
-    execFileSync('docker', ['--host', 'unix://' + socket, 'container', 'inspect', '--format',
-      '{"mounts":{{json .Mounts}},"configured":{{json .HostConfig.Mounts}}}', hostname()], { encoding: 'utf8' }),
-  );
+  } = JSON.parse(raw);
   const nested = mounts.find(entry => /^\/var\/lib\/abu\/(?:workspaces|cloud-folders|envs)(?:\/|$)/u.test(entry.Destination));
   if (nested) throw new Error('Nested Docker data mount requires a single shared data source: ' + nested.Destination);
   const mount = mounts.find(entry => entry.Destination === '/var/lib/abu');

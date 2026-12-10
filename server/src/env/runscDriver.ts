@@ -1,7 +1,9 @@
 import { createConnection } from 'node:net';
 import { totalmem } from 'node:os';
 import type { Duplex } from 'node:stream';
-import { acquireEnvironment, environmentId, validateLimits, type EnvDriver } from './driver';
+import { addAbortSignal } from 'node:stream';
+import { acquireEnvironment, environmentId, validateLimits, withProbeDirectory, type EnvDriver } from './driver';
+import { join } from 'node:path';
 import { EgressProxy } from './egressProxy';
 import { attachEnvironment } from './frames';
 
@@ -38,8 +40,10 @@ export async function envctlRequest(wire: Duplex, request: Request): Promise<{ b
   }
 }
 
-async function action(request: Request) {
+async function action(request: Request, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const wire = createConnection(envctlSocket);
+  if (signal) addAbortSignal(signal, wire);
   const reply = await envctlRequest(wire, request);
   wire.end();
   return reply;
@@ -48,23 +52,28 @@ async function action(request: Request) {
 export class RunscDriver implements EnvDriver {
   private readonly proxy: (id: string) => EgressProxy;
   constructor(proxy = (id: string) => new EgressProxy(id)) { this.proxy = proxy; }
-  create(envId: string, opts: Parameters<EnvDriver['create']>[1]) {
-    return acquireEnvironment(envctlSocket + '/' + envId, () => this.createEnvironment(envId, opts));
+  withProbeDirectories<T>(dataDir: string, envId: string, run: () => Promise<T>) {
+    return withProbeDirectory(join(dataDir, 'workspaces'), envId, run);
   }
-  private async createEnvironment(envId: string, opts: Parameters<EnvDriver['create']>[1]) {
+  create(envId: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal) {
+    return acquireEnvironment(envctlSocket + '/' + envId, () => this.createEnvironment(envId, opts, signal));
+  }
+  private async createEnvironment(envId: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal) {
     environmentId(envId);
     validateLimits(opts.limits, totalmem());
     const { workspace, imageVersion, limits: { upperBytes, memoryBytes } } = opts;
+    signal?.throwIfAborted();
+    // Wait for ownership of an in-flight allocation so the probe can always delete it.
     await action({ op: 'create', envId, workspace, imageVersion, upperBytes, memoryBytes });
     let ready = false;
     try {
-      await action({ op: 'start', envId });
-      const connection = await this.connect(envId);
+      await action({ op: 'start', envId }, signal);
+      const connection = await this.connect(envId, signal);
       await connection.ready;
       ready = true;
       return connection.handle;
     } finally {
-      if (!ready) await action({ op: 'stop', envId });
+      if (!ready) await action({ op: signal ? 'delete' : 'stop', envId });
     }
   }
 
@@ -73,9 +82,11 @@ export class RunscDriver implements EnvDriver {
     return acquireEnvironment(envctlSocket + '/' + envId, async () => (await this.connect(envId)).handle);
   }
 
-  private async connect(envId: string) {
+  private async connect(envId: string, signal?: AbortSignal) {
     environmentId(envId);
+    signal?.throwIfAborted();
     const wire = createConnection(envctlSocket);
+    if (signal) addAbortSignal(signal, wire);
     await envctlRequest(wire, { op: 'exec', envId });
     const perform = async (op: string) => { await action({ op, envId }); };
     const handle = attachEnvironment(wire, {

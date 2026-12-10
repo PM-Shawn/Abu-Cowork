@@ -39,8 +39,10 @@ export function pairTestDevice(store: Store, identity: ServerIdentity, port: num
   return deviceWithKey(device, key.seed, identity, port);
 }
 
-export function deviceWithKey(device: Device, seed: Uint8Array, identity: ServerIdentity, port: number): TestDevice {
-  const host = createLinkHost(native, { deviceSeed: () => seed });
+export function deviceWithKey(
+  device: Device, seed: Uint8Array, identity: ServerIdentity, port: number, nativeModule: typeof native = native,
+): TestDevice {
+  const host = createLinkHost(nativeModule, { deviceSeed: () => seed });
   const server: PairedServer = {
     deviceId: device.deviceId,
     serverId: identity.serverId,

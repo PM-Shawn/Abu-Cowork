@@ -1,8 +1,13 @@
 import { PassThrough } from 'node:stream';
+import { mkdirSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createConnectorProbe, probeStdioSession } from './connectors';
+import { createConnectorProbe, probeStdioSession, serverConnectorProbe } from './connectors';
+import { DockerDriver } from '../env/dockerDriver';
+import type { EnvHandle } from '../env/driver';
+import { testDir } from '../testing/fixtures';
 
 describe('connector placement', () => {
   afterEach(() => vi.useRealTimers());
@@ -22,7 +27,7 @@ describe('connector placement', () => {
     await expect(probe({ transport: 'http', name: 'Public', url: 'https://example.com/mcp' })).resolves.toEqual({ status: 'ready' });
     const connector = { transport: 'stdio' as const, name: 'Package', command: 'npx', args: ['-y', '@example/server'] };
     await expect(probe(connector)).resolves.toEqual({ status: 'ready' });
-    expect(stdio).toHaveBeenCalledWith(connector, expect.any(AbortSignal));
+    expect(stdio).toHaveBeenCalledWith(connector, expect.any(AbortSignal), expect.any(Function));
   });
 
   it('tries a desktop absolute path and records a failed launch without leaking arguments', async () => {
@@ -45,13 +50,36 @@ describe('connector placement', () => {
     expect(stdio.mock.calls[0][1].aborted).toBe(true);
   });
 
-  it('returns at the deadline even when environment creation has not settled', async () => {
+  it('waits for a late environment and its destruction before reporting the timeout', async () => {
     vi.useFakeTimers();
-    const never = Promise.withResolvers<boolean>();
-    const probe = createConnectorProbe({ resolve: vi.fn(), stdio: () => never.promise });
-    const pending = probe({ transport: 'stdio', name: 'Pending environment', command: 'npx' });
-    await vi.advanceTimersByTimeAsync(60_000);
-    await expect(pending).resolves.toEqual({ status: 'localOnly', reason: 'timeout' });
+    const dir = testDir();
+    mkdirSync(join(dir.path, 'envs'));
+    mkdirSync(join(dir.path, 'workspaces'));
+    const driver = new DockerDriver('runc', 4 * 2 ** 30, false, { volume: 'data' }, 'test-socket');
+    const started = Promise.withResolvers<void>();
+    const created = Promise.withResolvers<EnvHandle>();
+    const destroyed = Promise.withResolvers<void>();
+    const destroy = vi.fn(() => destroyed.promise);
+    vi.spyOn(driver, 'create').mockImplementation(() => { started.resolve(); return created.promise; });
+    try {
+      const probe = serverConnectorProbe({ dataDir: dir.path }, async () => driver);
+      let settled = false;
+      const pending = probe({ transport: 'stdio', name: 'Pending environment', command: 'npx' });
+      void pending.then(() => { settled = true; });
+      await started.promise;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(settled).toBe(false);
+      created.resolve({ destroy } as unknown as EnvHandle);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(destroy).toHaveBeenCalledOnce();
+      expect(settled).toBe(false);
+      destroyed.resolve();
+      await expect(pending).resolves.toEqual({ status: 'localOnly', reason: 'timeout' });
+      expect(readdirSync(join(dir.path, 'workspaces'))).toEqual([]);
+      expect(readdirSync(join(dir.path, 'envs'))).toEqual([]);
+    } finally {
+      dir.remove();
+    }
   });
 
   it('initializes the MCP session and performs tools/list over the environment streams', async () => {

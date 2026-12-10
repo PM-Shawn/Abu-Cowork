@@ -21,8 +21,8 @@ export function createHlc(deviceId: string, now: () => number, restored?: Hlc, i
     observe(remote: Hlc) {
       if (!latest || compareHlc(remote, latest) > 0) latest = remote;
     },
-    tick(): Hlc {
-      const time = Math.max(0, now() + correction);
+    tick(localTime = now()): Hlc {
+      const time = Math.max(0, localTime + correction);
       latest = latest && latest.time >= time
         ? { time: latest.time, counter: latest.counter + 1, deviceId }
         : { time, counter: 0, deviceId };

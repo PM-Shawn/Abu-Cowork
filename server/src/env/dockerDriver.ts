@@ -1,9 +1,10 @@
-import { acquireEnvironment, environmentId, environmentLimits, proxyEnvironment, validateLimits, type EnvDriver, type EnvHandle, type Workspace } from './driver';
+import { acquireEnvironment, environmentId, environmentLimits, proxyEnvironment, validateLimits, withProbeDirectory, type EnvDriver, type EnvHandle, type Workspace } from './driver';
+import { mkdir } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { parseArgs, promisify } from 'node:util';
 import { get } from 'node:http';
-import { duplexPair } from 'node:stream';
+import { addAbortSignal, duplexPair } from 'node:stream';
 import { json } from 'node:stream/consumers';
 import { attachEnvironment } from './frames';
 import { EgressProxy } from './egressProxy';
@@ -14,7 +15,7 @@ export function taskRuntime(configured: string | undefined, installed: readonly 
   return configured;
 }
 
-type DataMount = { volume: string; subpath?: string } | { hostDirectory: string };
+export type DataMount = { volume: string; subpath?: string } | { hostDirectory: string };
 
 function mountSource(data: DataMount, subpath: string): string {
   if ('volume' in data) {
@@ -124,11 +125,16 @@ export class DockerDriver implements EnvDriver {
   }
 
   private async docker(...args: string[]) {
-    return (await dockerExec('docker', ['--host', 'unix://' + this.socket, ...args])).stdout.trim();
+    return this.command(args);
   }
 
-  private async inspect(id: string, expectedId?: string, expectedBinding?: string): Promise<Container> {
-    const [container]: Container[] = JSON.parse(await this.docker('container', 'inspect', environmentId(id)));
+  private async command(args: string[], signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    return (await dockerExec('docker', ['--host', 'unix://' + this.socket, ...args], { signal })).stdout.trim();
+  }
+
+  private async inspect(id: string, expectedId?: string, expectedBinding?: string, signal?: AbortSignal): Promise<Container> {
+    const [container]: Container[] = JSON.parse(await this.command(['container', 'inspect', environmentId(id)], signal));
     if (!container || container.Config.Labels?.[taskLabel] !== id || !/^[0-9a-f]{64}$/u.test(container.Id)) {
       throw new Error('Unexpected Docker container');
     }
@@ -138,9 +144,17 @@ export class DockerDriver implements EnvDriver {
     return container;
   }
 
-  create(id: string, opts: Parameters<EnvDriver['create']>[1]) {
+  create(id: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal) {
     if (handles.has(this.socket + '/' + id)) return Promise.reject(new Error('Environment already exists'));
-    return this.remember(id, () => this.createContainer(id, opts));
+    return this.remember(id, () => this.createContainer(id, opts, signal));
+  }
+
+  withProbeDirectories<T>(dataDir: string, id: string, run: () => Promise<T>) {
+    return withProbeDirectory(posix.join(dataDir, 'workspaces'), id, () =>
+      withProbeDirectory(posix.join(dataDir, 'envs'), id, async bundle => {
+        await mkdir(posix.join(bundle, 'skills'), { mode: 0o755 });
+        return await run();
+      }));
   }
 
   private remember(id: string, acquire: () => Promise<EnvHandle>) {
@@ -151,27 +165,29 @@ export class DockerDriver implements EnvDriver {
     return promise;
   }
 
-  private async createContainer(id: string, opts: Parameters<EnvDriver['create']>[1]) {
+  private async createContainer(id: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal) {
     validateLimits(opts.limits, this.total);
     const args = dockerCreateArgs(id, this.runtime, opts.imageVersion, opts.workspace, this.total, this.quota, this.mount, opts.limits.upperBytes);
     const binding = JSON.stringify(args);
     args.splice(-1, 0, '--label', taskLabel + '=' + id, '--label', bindingLabel + '=' + binding);
-    const existing = await this.docker('container', 'ls', '--all', '--quiet', '--filter', 'name=^/' + id + '$');
+    const existing = await this.command(['container', 'ls', '--all', '--quiet', '--filter', 'name=^/' + id + '$'], signal);
     let containerId: string;
     if (existing) {
-      const container = await this.inspect(id, undefined, binding);
+      const container = await this.inspect(id, undefined, binding, signal);
       if (!['created', 'exited'].includes(container.State.Status)) {
         throw new Error('Environment already exists or binding changed');
       }
       containerId = container.Id;
     } else {
+      signal?.throwIfAborted();
+      // Keep the create receipt even after cancellation so cleanup addresses the allocated container.
       containerId = await this.docker(...args);
     }
     let ready = false;
     try {
-      if (!existing) await this.inspect(id, containerId, binding);
-      await this.docker('start', containerId);
-      const handle = await this.attach(id, containerId);
+      if (!existing) await this.inspect(id, containerId, binding, signal);
+      await this.command(['start', containerId], signal);
+      const handle = await this.attach(id, containerId, signal);
       ready = true;
       return handle;
     } finally {
@@ -202,8 +218,8 @@ export class DockerDriver implements EnvDriver {
     return handle;
   }
 
-  private async attach(id: string, expectedId?: string) {
-    const { Id: containerId, State } = await this.inspect(id, expectedId);
+  private async attach(id: string, expectedId?: string, signal?: AbortSignal) {
+    const { Id: containerId, State } = await this.inspect(id, expectedId, undefined, signal);
     if (!['running', 'paused'].includes(State.Status)) throw new Error('Environment is stopped');
     const [wire, transport] = duplexPair();
     const attach = () => {
@@ -245,6 +261,7 @@ export class DockerDriver implements EnvDriver {
     }, new EgressProxy(id));
     const ready = handle.ready();
     void ready.then(undefined, error => wire.destroy(error));
+    if (signal) addAbortSignal(signal, wire);
     if (attached) { attach(); await ready; }
     return handle;
   }

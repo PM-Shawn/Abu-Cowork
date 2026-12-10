@@ -4643,6 +4643,7 @@ export interface TranslationDict {
     migrationLocalOnly: string;
     migrationConfirm: string;
     migrationRetry: string;
+    libraryFileError: string;
     thisComputer: string;
     runLocation: string;
     connectServer: string;

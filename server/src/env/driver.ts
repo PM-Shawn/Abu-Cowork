@@ -1,4 +1,6 @@
 import type { Duplex, Readable, Writable } from 'node:stream';
+import { chmod, mkdir, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 
 export interface Workspace { kind: 'upload' | 'cloudFolder' | 'empty'; id: string }
 export interface Limits { cpus: 2; memoryBytes: number; pids: 1024; upperBytes: number }
@@ -31,6 +33,18 @@ export interface EnvHandle {
 export interface EnvDriver {
   create(envId: string, opts: { workspace: Workspace; imageVersion: string; limits: Limits }): Promise<EnvHandle>;
   open(envId: string): Promise<EnvHandle>;
+}
+
+export async function withProbeDirectory<T>(base: string, id: string, run: (path: string) => Promise<T>) {
+  const path = join(base, environmentId(id));
+  await mkdir(base, { recursive: true, mode: 0o770 });
+  await mkdir(path, { mode: 0o770 });
+  try {
+    await chmod(path, 0o770);
+    return await run(path);
+  } finally {
+    await rm(path, { recursive: true });
+  }
 }
 
 const lifecycleQueue = new Map<string, Promise<void>>();

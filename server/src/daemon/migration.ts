@@ -14,8 +14,11 @@ type Item = z.output<typeof methods['migration.apply']['result']>['items'][numbe
 type FileCategory = 'memory' | 'skills' | 'agents';
 type ProviderEntry = Extract<NonNullable<MigrationParams['providers']>[number], { config: unknown }>;
 type ProviderData = Pick<ProviderEntry, 'config' | 'secrets'>;
+type SettingCategory = 'providers' | 'connectors' | 'sitePermissions';
+type Selection = NonNullable<MigrationParams['selection']>;
 
 interface SettingValue {
+  migrationId?: string;
   hlc: Hlc;
   deleted?: true;
   secretRef?: string;
@@ -75,6 +78,90 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
   `);
   const seal = (kind: string, value: unknown) => store.secrets.put(kind, Buffer.from(JSON.stringify(value)));
 
+  // An initial migration can be revised after a lost receipt. Keep the preceding
+  // owner's row and secret reference together until that choice has been resolved.
+  type Columns = Record<string, string | number | null>;
+  interface PriorVersion {
+    category: SettingCategory; id: string; owner: string; migrationId?: string;
+    hlc: Hlc; secretRef?: string; columns: Columns;
+  }
+  const previousVersions = store.db.prepare("SELECT key, value FROM settings WHERE key LIKE 'migrationHistory:%'");
+  const eraseVersion = store.db.prepare('DELETE FROM settings WHERE key = ?');
+  const restoreSetting = store.db.prepare('INSERT INTO settings (key, value, updated_at, updated_by_device_id) VALUES ($key, $value, $updated_at, $updated_by_device_id)');
+  const restoreConnector = store.db.prepare(`
+    INSERT INTO connectors (id, definition, transport, status, reason, tools, secret_ref, owner_device_id, hlc, deleted, updated_at)
+    VALUES ($id, $definition, $transport, $status, $reason, $tools, $secret_ref, $owner_device_id, $hlc, $deleted, $updated_at)
+  `);
+
+  function retainPrevious(category: SettingCategory, id: string, deviceId: string, selection?: Selection) {
+    if (!selection) return false;
+    const connector = category === 'connectors';
+    const columns = (connector
+      ? store.db.prepare('SELECT * FROM connectors WHERE id = ?').get(id)
+      : store.db.prepare('SELECT * FROM settings WHERE key = ?').get(`migration:${category}:${id}`)) as Columns | undefined;
+    if (!columns) return false;
+    const value = JSON.parse(String(connector ? columns.definition : columns.value)) as SettingValue;
+    const hlc: Hlc = connector ? JSON.parse(String(columns.hlc)) : value.hlc;
+    if (hlc.deviceId === deviceId && value.migrationId === selection.migrationId) return false;
+    const secretRef = connector ? columns.secret_ref as string | null : value.secretRef;
+    const version: PriorVersion = { category, id, owner: hlc.deviceId, migrationId: value.migrationId, hlc, secretRef: secretRef ?? undefined, columns };
+    const key = 'migrationHistory:' + JSON.stringify([category, id, hlc.deviceId, value.migrationId]);
+    const previous = getSetting.get(key);
+    if (previous) {
+      const replaced = JSON.parse(String(previous.value)) as PriorVersion;
+      if (replaced.secretRef && replaced.secretRef !== secretRef) store.secrets.delete(replaced.secretRef);
+    }
+    putSetting.run(key, JSON.stringify(version), store.now(), hlc.deviceId);
+    return true;
+  }
+
+  function withdraw(deviceId: string, selection: Selection) {
+    const key = `migration:revision:${deviceId}:${selection.migrationId}`;
+    const saved = getSetting.get(key);
+    if (saved && Number(saved.value) > selection.revision) throw new Error('Migration selection was superseded');
+    putSetting.run(key, String(selection.revision), store.now(), deviceId);
+    const retained = new Map<string, { key: string; value: PriorVersion }>();
+    for (const row of previousVersions.all()) {
+      const value = JSON.parse(String(row.value)) as PriorVersion;
+      if (value.owner === deviceId && value.migrationId === selection.migrationId && !selection[value.category].includes(value.id)) {
+        eraseVersion.run(row.key);
+        if (value.secretRef) store.secrets.delete(value.secretRef);
+        continue;
+      }
+      const itemKey = JSON.stringify([value.category, value.id]);
+      const other = retained.get(itemKey);
+      if (!other || compareHlc(value.hlc, other.value.hlc) > 0) retained.set(itemKey, { key: String(row.key), value });
+    }
+    const restore = (category: SettingCategory, id: string) => {
+      const prior = retained.get(JSON.stringify([category, id]));
+      if (!prior) return;
+      (category === 'connectors' ? restoreConnector : restoreSetting).run(prior.value.columns);
+      eraseVersion.run(prior.key);
+    };
+    for (const category of ['providers', 'sitePermissions'] as const) {
+      const prefix = `migration:${category}:`;
+      const removed = store.db.prepare(`
+        DELETE FROM settings WHERE updated_by_device_id = ? AND key LIKE ?
+          AND json_extract(value, '$.migrationId') = ?
+          AND substr(key, ?) NOT IN (SELECT value FROM json_each(?))
+        RETURNING key, value
+      `).all(deviceId, prefix + '%', selection.migrationId, prefix.length + 1, JSON.stringify(selection[category]));
+      for (const row of removed) {
+        const { secretRef } = JSON.parse(String(row.value)) as SettingValue;
+        if (secretRef) store.secrets.delete(secretRef);
+        restore(category, String(row.key).slice(prefix.length));
+      }
+    }
+    const removed = store.db.prepare(`
+      DELETE FROM connectors WHERE owner_device_id = ? AND json_extract(definition, '$.migrationId') = ?
+        AND id NOT IN (SELECT value FROM json_each(?)) RETURNING id, secret_ref
+    `).all(deviceId, selection.migrationId, JSON.stringify(selection.connectors));
+    for (const row of removed) {
+      if (typeof row.secret_ref === 'string') store.secrets.delete(row.secret_ref);
+      restore('connectors', String(row.id));
+    }
+  }
+
   return async (deviceId: string, params: MigrationParams): Promise<{ items: Item[] }> => {
     const items: Item[] = [];
     for (const category of ['memory', 'skills', 'agents'] as const satisfies readonly FileCategory[]) {
@@ -90,8 +177,11 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
     })));
 
     store.transaction(() => {
+      const selection = params.selection;
+      if (selection) withdraw(deviceId, selection);
       for (const category of ['providers', 'sitePermissions'] as const) {
         for (const entry of params[category] ?? []) {
+          if (selection && !selection[category].includes(entry.id)) throw new Error('Unselected migration item');
           const item = { id: entry.id };
           if (entry.hlc.deviceId !== deviceId) {
             items.push({ category, item, status: 'failed', reason: 'invalidClockOwner' });
@@ -104,16 +194,18 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
             items.push({ category, item, status: 'unchanged' });
             continue;
           }
-          const value: SettingValue = { hlc: entry.hlc };
+          const value: SettingValue = { hlc: entry.hlc, migrationId: selection?.migrationId };
           if (entry.deleted) value.deleted = true;
           else if ('config' in entry) value.secretRef = seal('provider', { config: entry.config, secrets: entry.secrets });
           else { value.site = entry.site; value.verdict = entry.verdict; }
+          const retained = old && retainPrevious(category, entry.id, deviceId, selection);
           putSetting.run(key, JSON.stringify(value), store.now(), deviceId);
-          if (old?.secretRef) store.secrets.delete(old.secretRef);
+          if (!retained && old?.secretRef) store.secrets.delete(old.secretRef);
           items.push({ category, item, status: 'applied' });
         }
       }
       for (const { entry, outcome } of connectors) {
+        if (selection && !selection.connectors.includes(entry.id)) throw new Error('Unselected migration connector');
         const category = 'connectors';
         const item = { id: entry.id };
         if (entry.hlc.deviceId !== deviceId) {
@@ -130,17 +222,19 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
           continue;
         }
         const connector: Connector | undefined = entry.deleted ? undefined : entry.connector;
+        const retained = old && retainPrevious(category, entry.id, deviceId, selection);
         putConnector.run(
-          entry.id, JSON.stringify(connector ? { name: connector.name, enabled: connector.enabled } : {}),
+          entry.id, JSON.stringify(connector ? { name: connector.name, enabled: connector.enabled, migrationId: selection?.migrationId } : {}),
           connector?.transport ?? '', 'ready', null, connector ? seal('connector', connector) : null,
           deviceId, JSON.stringify(entry.hlc), Number(entry.deleted === true), store.now(),
         );
-        if (old?.secret_ref) store.secrets.delete(old.secret_ref);
+        if (!retained && old?.secret_ref) store.secrets.delete(old.secret_ref);
         items.push({ category, item, status: outcome?.status ?? 'applied' });
       }
       if (params.deviceTools) {
         replaceDeviceTools(store, deviceId, params.deviceTools);
         for (const entry of params.deviceTools) {
+          if (selection) continue;
           const hosted = getConnector.get(entry.connectorId) as unknown as ConnectorRow | undefined;
           if (hosted?.owner_device_id !== deviceId || !hosted.secret_ref) continue;
           putConnector.run(entry.connectorId, '{}', '', 'ready', null, null, deviceId, hosted.hlc, 1, store.now());

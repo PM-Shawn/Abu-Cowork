@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { testStore } from '../testing/fixtures';
 import { registerDevice } from '../store/devices';
 import { listDeviceTools, resolveDeviceToolName } from './connectors';
-import { createMigration, readMigratedProviders } from './migration';
+import { createMigration, readMigratedConnectors, readMigratedProviders, readMigratedSitePermissions } from './migration';
 
 const clientRequestId = '00000000-0000-4000-8000-000000000001';
 const connector = { transport: 'http' as const, name: 'Example', url: 'https://example.com' };
@@ -23,6 +23,58 @@ describe('migration settings', () => {
     migration = createMigration(store, async () => ({ status: 'ready' }));
   });
   afterEach(() => { fixture.dispose(); vi.restoreAllMocks(); });
+
+  it('withdraws only this migration’s unselected entries and credentials after a lost reply', async () => {
+    const migrationId = '00000000-0000-4000-8000-000000000002';
+    const hlc = { time: fixture.clock(), counter: 0, deviceId: a };
+    const selected = { providers: ['mine', 'shared'], connectors: ['mcp'], sitePermissions: ['site'] };
+    const provider = { id: 'mine', hlc, config: {}, secrets: { apiKey: testCredential } };
+    await migration(a, {
+      clientRequestId, selection: { migrationId, revision: 1, ...selected }, providers: [provider, { ...provider, id: 'shared' }],
+      connectors: [{ id: 'mcp', hlc, connector }],
+      sitePermissions: [{ id: 'site', hlc, site: 'example.org', verdict: 'allowed' }],
+    });
+    await migration(b, { clientRequestId, providers: [
+      { ...provider, id: 'shared', hlc: { ...hlc, deviceId: b, counter: 1 }, secrets: { apiKey: 'other' } },
+    ] });
+    await migration(a, { clientRequestId, selection: { migrationId, revision: 2, providers: [], connectors: [], sitePermissions: [] } });
+    expect(readMigratedProviders(fixture.store)).toEqual([{ id: 'shared', config: {}, secrets: { apiKey: 'other' } }]);
+    expect(fixture.store.db.prepare('SELECT id FROM connectors WHERE deleted = 0').all()).toEqual([]);
+    expect(fixture.store.db.prepare("SELECT key FROM settings WHERE key LIKE 'migration:sitePermissions:%'").all()).toEqual([]);
+    expect(fixture.store.db.prepare('SELECT id FROM secrets').all()).toHaveLength(1);
+  });
+
+  it('preserves the latest selection when an earlier probe finishes after the retry', async () => {
+    const pending = Promise.withResolvers<{ status: 'ready' }>();
+    migration = createMigration(fixture.store, () => pending.promise);
+    const selection = { migrationId: clientRequestId, revision: 1, connectors: ['mcp'], providers: [], sitePermissions: [] };
+    const first = migration(a, { selection, clientRequestId, connectors: [
+      { id: 'mcp', hlc: { time: fixture.clock(), deviceId: a, counter: 0 }, connector },
+    ] });
+    await migration(a, { clientRequestId, selection: { ...selection, revision: 2, connectors: [] } });
+    pending.resolve({ status: 'ready' });
+    await expect(first).rejects.toThrow('superseded');
+    expect(fixture.store.db.prepare('SELECT id FROM connectors').all()).toEqual([]);
+    expect(fixture.store.db.prepare('SELECT id FROM secrets').all()).toEqual([]);
+  });
+
+  it('restores another device’s existing same-name entries when a newer migration withdraws', async () => {
+    const selection = { migrationId: clientRequestId, revision: 1, providers: ['model'], connectors: ['mcp'], sitePermissions: ['site'] };
+    for (const [device, counter] of [[b, 1], [a, 2]] as const) {
+      const hlc = { deviceId: device, time: fixture.clock(), counter };
+      await migration(device, { clientRequestId, selection,
+        providers: [{ id: 'model', config: {}, secrets: { apiKey: device }, hlc }],
+        connectors: [{ id: 'mcp', connector: { ...connector, name: device }, hlc }],
+        sitePermissions: [{ id: 'site', site: 'example.org', verdict: device === b ? 'denied' : 'allowed', hlc }],
+      });
+    }
+    expect(readMigratedProviders(fixture.store)[0].secrets.apiKey).toBe(a);
+    await migration(a, { clientRequestId, selection: { ...selection, revision: 2, providers: [], connectors: [], sitePermissions: [] } });
+    expect(readMigratedProviders(fixture.store)[0]?.secrets.apiKey).toBe(b);
+    expect(readMigratedConnectors(fixture.store)[0]?.connector.name).toBe(b);
+    expect(readMigratedSitePermissions(fixture.store)).toEqual({ 'example.org': 'denied' });
+    expect(fixture.store.db.prepare('SELECT id FROM secrets').all()).toHaveLength(2);
+  });
 
   it('encrypts provider secrets and connector credentials through the server secret box', async () => {
     const time = fixture.clock();

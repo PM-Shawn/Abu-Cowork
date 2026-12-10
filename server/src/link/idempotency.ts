@@ -49,7 +49,8 @@ export class IdempotencyCache {
       if (existing.digest !== digest) {
         return Promise.reject(new RpcFailure(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request'));
       }
-      return existing.outcome;
+      // The registry owns the offer. Its offset advances while the bytes arrive.
+      return method === 'library.files.put' ? work() : existing.outcome;
     }
     const outcome = work();
     this.entries.set(key, { digest, outcome, expiresAt: this.now() + IDEMPOTENCY_TTL_MS });

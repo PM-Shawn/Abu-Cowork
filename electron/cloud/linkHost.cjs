@@ -11,6 +11,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const net = require('node:net');
 const os = require('node:os');
+const { z } = require('zod');
 const { createDeviceKeyStore } = require('./deviceKey.cjs');
 const { createPairingHost } = require('./pairing.cjs');
 const { createLibraryWatcher } = require('./libraryWatcher.cjs');
@@ -21,7 +22,15 @@ const BULK_ALPN = 'abu-bulk/1';
 const DEFAULT_PORT = 7810;
 const READ_CHUNK = 64 * 1024;
 const MAX_LINE_BYTES = 16 * 1024 * 1024;
-const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+const { MAX_LIBRARY_FILE_BYTES } = require('../../protocol/src/libraryFiles.mjs');
+const migrationRecord = z.strictObject({
+  migrationId: z.uuidv4(), revision: z.int().positive(), epoch: z.string(), items: z.array(z.strictObject({
+    category: z.enum(['memory', 'skills', 'agents', 'providers', 'connectors', 'sitePermissions']),
+    id: z.string(), status: z.enum(['pending', 'excluded', 'applied', 'unchanged', 'ready', 'localOnly', 'failed']),
+    sha256: z.hash('sha256').optional(),
+    hlc: z.strictObject({ time: z.int().nonnegative(), counter: z.int().nonnegative(), deviceId: z.string() }).optional(),
+  })),
+});
 
 function hostError(code, message) {
   const error = new Error(message);
@@ -69,7 +78,7 @@ function validateServer(server) {
  * @param {{ deviceSeed(): Uint8Array }} options
  */
 function createLinkHost(native, options) {
-  /** @type {Map<number, { endpoint: import('@abu/link-native').LinkEndpoint, connection: import('@abu/link-native').LinkConnection, stream: import('@abu/link-native').LinkStream, buffer: Buffer, closed: boolean }>} */
+  /** @type {Map<number, { endpoint: import('@abu/link-native').LinkEndpoint, connection: import('@abu/link-native').LinkConnection, stream: import('@abu/link-native').LinkStream | null, buffer: Buffer, closed: boolean }>} */
   const links = new Map();
   let nextId = 1;
 
@@ -107,13 +116,10 @@ function createLinkHost(native, options) {
     /** Opens an `abu/1` connection and its control stream. */
     async open(server) {
       const { endpoint, connection } = await dial(server, SESSION_ALPN);
-      let stream;
-      try {
-        stream = await connection.openBi();
-      } catch (error) {
-        await endpoint.close();
-        throw hostError('closed', error instanceof Error ? error.message : String(error));
-      }
+      // Opening a stream fails only on a connection that has already ended, for instance one
+      // the server closed as soon as it saw an unpaired key. The link then has no stream and
+      // its first `read` reports the close code, as for a close that comes later.
+      const stream = await connection.openBi().catch(() => null);
       const id = nextId++;
       links.set(id, { endpoint, connection, stream, buffer: Buffer.alloc(0), closed: false });
       return id;
@@ -121,7 +127,7 @@ function createLinkHost(native, options) {
 
     async send(linkId, line) {
       const entry = links.get(linkId);
-      if (!entry || entry.closed) throw hostError('closed', 'Cloud connection is closed');
+      if (!entry || entry.closed || !entry.stream) throw hostError('closed', 'Cloud connection is closed');
       if (typeof line !== 'string' || !line.endsWith('\n') || line.indexOf('\n') !== line.length - 1) {
         throw hostError('invalid', 'Expected one NDJSON line');
       }
@@ -153,6 +159,7 @@ function createLinkHost(native, options) {
         let chunk;
         let closeCode = null;
         try {
+          if (!entry.stream) throw hostError('closed', 'The connection ended before its stream opened');
           chunk = await entry.stream.read(READ_CHUNK);
         } catch {
           // The server closed the connection (device removed, server stopped) or the
@@ -194,7 +201,7 @@ function createLinkHost(native, options) {
           const chunk = await stream.read(READ_CHUNK);
           if (chunk === null) break;
           size += chunk.length;
-          if (size > MAX_DOWNLOAD_BYTES) throw hostError('invalid', 'Transfer is larger than allowed');
+          if (size > MAX_LIBRARY_FILE_BYTES) throw hostError('invalid', 'Transfer is larger than allowed');
           chunks.push(chunk);
         }
         return new Uint8Array(Buffer.concat(chunks));
@@ -267,6 +274,7 @@ function createCloudHost({ native, dataDir, libraryRoot = path.join(os.homedir()
   const pairing = createPairingHost(native);
   const linkHost = createLinkHost(native, { deviceSeed: () => keys.load() });
   const serverFile = path.join(dataDir, 'server.json');
+  const migrationFile = path.join(dataDir, 'migration.json');
   const library = createLibraryWatcher(libraryRoot);
 
   function readServer() {
@@ -297,8 +305,26 @@ function createCloudHost({ native, dataDir, libraryRoot = path.join(os.homedir()
       case 'server.forget':
         await linkHost.closeAll();
         fs.rmSync(serverFile, { force: true });
+        fs.rmSync(migrationFile, { force: true });
         keys.forget();
         return null;
+      case 'migration.read':
+      case 'migration.save': {
+        const server = readServer();
+        if (!server || server.serverId !== request.serverId || server.deviceId !== request.deviceId) {
+          throw hostError('invalid', 'Migration belongs to another pairing');
+        }
+        const saved = fs.existsSync(migrationFile) ? JSON.parse(fs.readFileSync(migrationFile, 'utf8')) : null;
+        const previous = saved?.serverId === server.serverId && saved.deviceId === server.deviceId ? migrationRecord.parse(saved.record) : null;
+        if (action === 'migration.read') return previous;
+        const record = migrationRecord.parse(request.record);
+        if (previous && (previous.migrationId !== record.migrationId || previous.revision > record.revision)) {
+          throw hostError('invalid', 'Migration selection was superseded');
+        }
+        fs.writeFileSync(migrationFile + '.tmp', JSON.stringify({ serverId: server.serverId, deviceId: server.deviceId, record }), { mode: 0o600 });
+        fs.renameSync(migrationFile + '.tmp', migrationFile);
+        return null;
+      }
       case 'pair.connect': return pairing.connect(request);
       case 'pair.write': return pairing.write(request.socketId, request.bytes);
       case 'pair.read': return pairing.read(request.socketId);
@@ -342,6 +368,13 @@ async function cloudReply(cloudHost, payload) {
   try {
     return { ok: true, value: await cloudHost.dispatch(payload.action, payload.request || {}) };
   } catch (error) {
+    if (['library.snapshot', 'library.apply', 'bulk.upload'].includes(payload.action)) {
+      const { redactFailureText } = require('../generated/mediaRuntime.cjs');
+      const message = error instanceof Error ? error.message : String(error);
+      const paths = [error?.path, error?.dest].filter(value => typeof value === 'string');
+      console.error('[cloud]', payload.action, redactFailureText(message, paths));
+      return { ok: false, error: { code: 'libraryFileError', message: 'libraryFileError' } };
+    }
     return {
       ok: false,
       error: {

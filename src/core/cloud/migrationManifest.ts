@@ -6,7 +6,7 @@ import { useSettingsStore, type SettingsState } from '@/stores/settingsStore';
 import { expandConfigEnvVars } from '@/utils/envExpansion';
 import { resolvePluginConfiguration } from '@/core/plugin/configuration';
 import { getSecret, SECRET_KEYS } from '@/utils/secretStore';
-import { invokeCloud } from './bridge';
+import { CloudHostError, invokeCloud } from './bridge';
 import { createHlc, type Hlc } from './hlc';
 import { createLibrarySync, newLibraryState, type LibraryFile } from './librarySync';
 import type { CloudConnection } from './connection';
@@ -103,6 +103,15 @@ async function fingerprint(value: unknown): Promise<string> {
 }
 
 type LibraryState = ReturnType<typeof newLibraryState>;
+interface MigrationProgress {
+  migrationId: string;
+  revision: number;
+  epoch: string;
+  items: {
+    category: string; id: string; status: MigrationResult['items'][number]['status'] | 'pending' | 'excluded';
+    sha256?: string; hlc?: Hlc;
+  }[];
+}
 interface MigrationState {
   cloudExclusions: CloudExclusions;
   ledger: MigrationLedger;
@@ -124,6 +133,16 @@ export function migrationRequired(connection: CloudConnection): boolean {
   return !!server && !savedState(server);
 }
 
+export async function readMigrationExclusions(connection: CloudConnection): Promise<CloudExclusions> {
+  const { server } = activeServer(connection);
+  const progress = await invokeCloud<MigrationProgress | null>('migration.read', { serverId: server.serverId, deviceId: server.deviceId });
+  const excluded = progress?.items.filter(item => item.status === 'excluded') ?? [];
+  return {
+    providers: excluded.filter(item => item.category === 'providers').map(item => item.id),
+    connectors: excluded.filter(item => item.category === 'connectors').map(item => item.id),
+  };
+}
+
 function activeServer(connection: CloudConnection) {
   const { server } = connection.getSnapshot();
   const clock = connection.connectionClock();
@@ -138,8 +157,18 @@ function migrationPort(connection: CloudConnection) {
   };
 }
 
-async function upload(connection: CloudConnection, { path, sha256, size }: LibraryFile): Promise<string> {
-  const header = await connection.call('library.files.put', { path, sha256, size, clientRequestId: requestId() });
+function uploadKey(server: PairedServer, path: string) {
+  return JSON.stringify(['abu-library-upload', server.serverId, server.deviceId, path]);
+}
+
+export async function uploadLibraryFile(connection: CloudConnection, { path, sha256, size }: LibraryFile): Promise<string> {
+  const { server } = activeServer(connection);
+  const key = uploadKey(server, path);
+  const raw = localStorage.getItem(key);
+  const previous = raw ? JSON.parse(raw) as { sha256: string; size: number; clientRequestId: string } : null;
+  const clientRequestId = previous?.sha256 === sha256 && previous.size === size ? previous.clientRequestId : requestId();
+  localStorage.setItem(key, JSON.stringify({ sha256, size, clientRequestId }));
+  const header = await connection.call('library.files.put', { path, sha256, size, clientRequestId });
   const reply = await invokeCloud<{ ok: true } | { ok: false; reason: string }>('bulk.upload', { path, header });
   if (!reply.ok) throw new Error(`Library upload rejected: ${reply.reason}`);
   return header.transferId;
@@ -149,13 +178,72 @@ export async function confirmMigration(connection: CloudConnection, sources: Mig
   const { server, hello, correction } = activeServer(connection);
   const clock = createHlc(server.deviceId, Date.now, undefined, correction);
   const port = migrationPort(connection);
-  const { ledger, deviceTools } = await syncMigrationSettings(sources, cloudExclusions, {}, clock.tick, port);
+  const pairing = { serverId: server.serverId, deviceId: server.deviceId };
+  const saved = await invokeCloud<MigrationProgress | null>('migration.read', pairing);
+  for (const item of saved?.items ?? []) if (item.hlc) clock.observe(item.hlc);
+  const progress: MigrationProgress = {
+    migrationId: saved?.migrationId ?? requestId(), revision: (saved?.revision ?? 0) + 1, epoch: hello.dataEpoch, items: [],
+  };
+  const save = () => invokeCloud('migration.save', { ...pairing, record: progress });
+  const selection = {
+    migrationId: progress.migrationId,
+    revision: progress.revision,
+    providers: sources.providers.map(entry => entry.id).filter(id => !cloudExclusions.providers.includes(id)),
+    connectors: sources.connectors.map(entry => entry.id).filter(id => !cloudExclusions.connectors.includes(id)),
+    sitePermissions: Object.keys(sources.sitePermissions),
+  };
+  for (const category of ['providers', 'connectors', 'sitePermissions'] as const) {
+    const ids = category === 'sitePermissions' ? selection.sitePermissions : sources[category].map(entry => entry.id);
+    for (const id of ids) progress.items.push({ category, id, status: selection[category].includes(id) ? 'pending' : 'excluded' });
+  }
   for (const file of sources.files) {
-    const result = await port.send({ deviceTools, [fileCategory(file.path)]: [{ ...file, transferId: await upload(connection, file) }] });
-    if (result.items.some(item => item.status === 'failed')) throw new Error('Library file was rejected');
+    const previous = saved?.epoch === hello.dataEpoch && saved.items.find(item => item.id === file.path
+      && item.category === fileCategory(file.path) && item.sha256 === file.sha256);
+    progress.items.push({ category: fileCategory(file.path), id: file.path, sha256: file.sha256,
+      status: previous && ['applied', 'unchanged'].includes(previous.status) ? previous.status : 'pending' });
+  }
+  await save();
+  const { ledger, result: settings } = await syncMigrationSettings(sources, cloudExclusions, {}, clock.tick, {
+    ...port,
+    async send(options) {
+      // Persist the original edit times before sending credentials. A lost receipt cannot make
+      // an unchanged retry newer than another computer's intervening edit.
+      for (const category of ['providers', 'connectors', 'sitePermissions'] as const) {
+        for (const entry of options[category] ?? []) {
+          const item = progress.items.find(row => row.category === category && row.id === entry.id);
+          if (!item) throw new Error('Missing migration item');
+          const { hlc, ...content } = entry;
+          item.sha256 = await fingerprint(content);
+          const previous = saved?.items.find(row => row.category === category && row.id === entry.id);
+          item.hlc = previous?.hlc && previous.sha256 === item.sha256 && previous.status !== 'excluded'
+            ? previous.hlc : hlc;
+          entry.hlc = item.hlc;
+        }
+      }
+      await save();
+      return port.send(options);
+    },
+  }, selection);
+  for (const item of progress.items) {
+    const outcome = settings.items.find(row => row.category === item.category && 'id' in row.item && row.item.id === item.id);
+    if (outcome) item.status = outcome.status;
+    else if (item.category === 'connectors' && item.status !== 'excluded' && ledger.localOnly?.includes(item.id)) item.status = 'localOnly';
+  }
+  await save();
+  if (settings.items.some(item => item.status === 'failed')) throw new Error('Migration settings were rejected');
+  for (const file of sources.files) {
+    const item = progress.items.find(row => row.category === fileCategory(file.path) && row.id === file.path)!;
+    if (item.status !== 'pending') continue;
+    const result = await port.send({ [fileCategory(file.path)]: [{ ...file, transferId: await uploadLibraryFile(connection, file) }] });
+    const outcome = result.items.find(row => 'path' in row.item && row.item.path === file.path);
+    if (!outcome) throw new Error('Missing library file acknowledgement');
+    item.status = outcome.status;
+    await save();
+    if (outcome.status === 'failed') throw new Error('Library file was rejected');
+    localStorage.removeItem(uploadKey(server, file.path));
   }
   const state: MigrationState = {
-    cloudExclusions, ledger, library: { ...newLibraryState(sources.files), correction },
+    cloudExclusions, ledger, library: { ...newLibraryState(sources.files), correction, dataEpoch: hello.dataEpoch },
     settingsClock: clock.latest(), epoch: hello.dataEpoch,
   };
   localStorage.setItem(stateKey(server), JSON.stringify(state));
@@ -196,11 +284,12 @@ export function installDesktopLibrarySync(connection: CloudConnection): void {
             }
           },
           rebuildMemoryIndex: rebuildMemoryIndexAt,
-          upload: file => upload(connection, file),
+          upload: file => uploadLibraryFile(connection, file),
+          finishUpload: path => localStorage.removeItem(uploadKey(server, path)),
           pull: since => connection.call('library.pull', { since }),
           push: changes => connection.call('library.push', { changes, clientRequestId: requestId() }),
           save(state) { stored.library = state; save(); },
-        }, stored.library);
+        }, { ...stored.library, dataEpoch: stored.library.dataEpoch ?? stored.epoch });
         const connectionTime = status === 'connected' ? connection.connectionClock() : null;
         if (!connectionTime) {
           await library.capture();
@@ -230,9 +319,10 @@ export function installDesktopLibrarySync(connection: CloudConnection): void {
   }
   const schedule = () => {
     queued = true;
-    void drain().then(undefined, () => {
+    void drain().then(undefined, error => {
       settingsChanged = true;
       pullRequested = true;
+      if (error instanceof CloudHostError && error.code === 'libraryFileError') return;
       if (connection.getSnapshot().status === 'connected') reportError(new Error('Cloud library synchronization failed'));
     });
   };
@@ -255,6 +345,7 @@ export function installDesktopLibrarySync(connection: CloudConnection): void {
 export async function syncMigrationSettings(
   sources: MigrationSources, exclusions: CloudExclusions, prior: MigrationLedger, tick: () => Hlc,
   deps: { send(params: Options): Promise<MigrationResult>; probe(connector: Connector): Promise<ProbeResult> },
+  selection?: Options['selection'],
 ): Promise<{ ledger: MigrationLedger; result: MigrationResult; deviceTools: DeviceConnector[] }> {
   const providers = new Map<string, string>();
   const connectors = new Map<string, string>();
@@ -307,7 +398,8 @@ export async function syncMigrationSettings(
   }
   let tools = await fingerprint(options.deviceTools);
   const changed = tools !== prior.tools || Object.values(options).some(entries => entries !== options.deviceTools && entries.length > 0);
-  const result = changed ? await deps.send(options) : { items: [] };
+  const chosen = selection && { ...selection, connectors: selection.connectors.filter(id => !localOnly.has(id)) };
+  const result = changed || chosen ? await deps.send({ ...options, ...(chosen && { selection: chosen }) }) : { items: [] };
   let placementChanged = false;
   for (const item of result.items) {
     if (item.category === 'connectors' && item.status === 'localOnly' && 'id' in item.item) {
@@ -320,7 +412,9 @@ export async function syncMigrationSettings(
     }
   }
   if (placementChanged) {
-    await deps.send({ deviceTools: options.deviceTools });
+    await deps.send({ deviceTools: options.deviceTools, ...(chosen && {
+      selection: { ...chosen, connectors: chosen.connectors.filter(id => !localOnly.has(id)) },
+    }) });
     tools = await fingerprint(options.deviceTools);
   }
   return {

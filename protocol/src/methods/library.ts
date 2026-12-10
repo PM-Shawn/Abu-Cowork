@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { ack, empty, id, jsonObject, name, mutation, sha256, timestamp, transfer, uint } from './common.ts';
 import { filePath } from './files.ts';
+import { MAX_LIBRARY_FILE_BYTES } from '../libraryFiles.mjs';
 
 export const hlc = z.strictObject({ time: timestamp, counter: uint, deviceId: id });
 const syncEntry = { id, hlc };
@@ -54,6 +55,9 @@ const settings = z.strictObject({
 export const libraryMethods = {
   'migration.apply': {
     params: mutation({
+      selection: z.strictObject({
+        migrationId: z.uuidv4(), revision: z.int().positive(), providers: z.array(id), connectors: z.array(id), sitePermissions: z.array(id),
+      }).optional(),
       memory: z.array(migrationFile).optional(), skills: z.array(migrationFile).optional(),
       agents: z.array(migrationFile).optional(), providers: z.array(provider).optional(),
       connectors: z.array(connectorChange).optional(), sitePermissions: z.array(permissionChange).optional(),
@@ -63,8 +67,8 @@ export const libraryMethods = {
   },
   'connectors.probe': { params: mutation({ connector }), result: connectorOutcome },
   'library.files.put': {
-    params: mutation({ path: filePath, sha256, size: uint }),
-    result: transfer.extend({ kind: z.literal('upload') }),
+    params: mutation({ path: filePath, sha256, size: uint.max(MAX_LIBRARY_FILE_BYTES) }),
+    result: transfer.extend({ kind: z.literal('upload'), offset: uint.max(MAX_LIBRARY_FILE_BYTES) }),
   },
   'library.pull': {
     params: z.strictObject({ since: hlc.nullable() }),

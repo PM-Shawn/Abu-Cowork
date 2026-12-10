@@ -264,6 +264,10 @@ export class Session {
     let live = false;
     let lastSent = since;
     const send = (event: EventRecord) => {
+      if (event.type === 'library.changed') {
+        if (this.device.type === 'desktop') void this.write(eventLine(event));
+        return;
+      }
       if (event.seq <= lastSent) return;
       lastSent = event.seq;
       void this.write(eventLine(event));

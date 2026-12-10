@@ -276,6 +276,10 @@ export class CloudClient {
     if ('method' in message) {
       if (message.method !== 'event') return;
       const event = message.params as CloudEvent;
+      if (event.type === 'library.changed') {
+        this.eventListener?.(event);
+        return;
+      }
       if (this.since !== null && event.seq <= this.since) return;
       this.since = event.seq;
       this.saveCursor();

@@ -154,6 +154,26 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     expect(await checked(env, ['stat', '-c', '%a', '/'])).toBe('755');
   });
 
+  it.each(['workspace', 'home'] as const)('creates and moves files and directories under new names in %s', async root => {
+    const { env } = await fixture();
+    const at = (path: string) => ({ root, path });
+    const names = async () => (await env.file.list(at('w6-names'))).map(entry => entry.name);
+    await env.file.mkdir(at('w6-names'));
+    await env.file.write(at('w6-names/created'), Buffer.from('first'));
+    expect(await names()).toEqual(['created']);
+    await env.file.rename(at('w6-names/created'), 'w6-names/moved');
+    expect(Buffer.from(await env.file.read(at('w6-names/moved'))).toString()).toBe('first');
+    await env.file.mkdir(at('w6-names/folder'));
+    await env.file.write(at('w6-names/folder/note'), Buffer.from('nested'));
+    await env.file.rename(at('w6-names/folder'), 'w6-names/renamed');
+    expect(Buffer.from(await env.file.read(at('w6-names/renamed/note'))).toString()).toBe('nested');
+    expect(await names()).toEqual(['moved', 'renamed']);
+    await env.file.mkdir(at('w6-names/other'));
+    await expect(env.file.rename(at('w6-names/other'), 'w6-names/renamed')).rejects.toThrow(/\(os error \d+\)$/u);
+    expect(Buffer.from(await env.file.read(at('w6-names/renamed/note'))).toString()).toBe('nested');
+    expect(await names()).toEqual(['moved', 'other', 'renamed']);
+  });
+
   it('isolates files and processes between two environments', async () => {
     const a = await fixture(), b = await fixture();
     await a.env.file.write(workspace('first'), Buffer.from('first'));

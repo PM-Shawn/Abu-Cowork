@@ -210,15 +210,32 @@ impl FileRoot {
 }
 
 fn replace_entry(source: &File, old: impl AsRef<std::ffi::OsStr>, dest: &File, new: &std::ffi::OsStr, previous: Option<&File>) -> io::Result<()> {
-    let flags = if let Some(previous) = previous {
-        let stat = fs::statat(dest, new, AtFlags::SYMLINK_NOFOLLOW)?;
-        let info = previous.metadata()?;
-        if !same_file(&stat, &info) || (info.is_file() && info.nlink() != 1) { return Err(denied()); }
-        fs::RenameFlags::empty()
-    } else {
-        fs::RenameFlags::NOREPLACE
-    };
-    Ok(fs::renameat_with(source, old.as_ref(), dest, new, flags)?)
+    let Some(previous) = previous else { return create_entry(source, old.as_ref(), dest, new); };
+    let stat = fs::statat(dest, new, AtFlags::SYMLINK_NOFOLLOW)?;
+    let info = previous.metadata()?;
+    if !same_file(&stat, &info) || (info.is_file() && info.nlink() != 1) { return Err(denied()); }
+    Ok(fs::renameat(source, old.as_ref(), dest, new)?)
+}
+
+// Moves an entry to a name that must be free. linkat(2) and mkdirat(2) report EEXIST on every
+// filesystem, including the gVisor gofer mounts that reject renameat2(RENAME_NOREPLACE).
+fn create_entry(source: &File, old: &std::ffi::OsStr, dest: &File, new: &std::ffi::OsStr) -> io::Result<()> {
+    match FileType::from_raw_mode(fs::statat(source, old, AtFlags::SYMLINK_NOFOLLOW)?.st_mode) {
+        FileType::RegularFile => {
+            fs::linkat(source, old, dest, new, AtFlags::empty())?;
+            Ok(fs::unlinkat(source, old, AtFlags::empty())?)
+        }
+        FileType::Directory => {
+            // The new directory reserves the name. rename(2) moves a directory only onto an empty directory.
+            fs::mkdirat(dest, new, Mode::from_bits_truncate(0o700))?;
+            if let Err(error) = fs::renameat(source, old, dest, new) {
+                fs::unlinkat(dest, new, AtFlags::REMOVEDIR)?;
+                return Err(error.into());
+            }
+            Ok(())
+        }
+        _ => Err(denied()),
+    }
 }
 
 fn same_directory(first: &File, second: &File) -> io::Result<bool> {
@@ -238,4 +255,69 @@ fn same_file(stat: &fs::Stat, info: &std::fs::Metadata) -> bool {
 struct TempName<'a> { dir: &'a File, name: &'a str }
 impl Drop for TempName<'_> {
     fn drop(&mut self) { let _ = fs::unlinkat(self.dir, self.name, AtFlags::empty()); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    fn fixture() -> (tempfile::TempDir, File, PathBuf) {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let fixture = tempfile::tempdir_in(scratch).unwrap();
+        let dir = File::from(fs::open(fixture.path(), DIRECTORY, Mode::empty()).unwrap());
+        let path = fixture.path().to_owned();
+        (fixture, dir, path)
+    }
+
+    // The destination appears after the caller found the name free.
+    #[test]
+    fn a_new_file_name_never_replaces_an_entry_created_meanwhile() {
+        let (_fixture, dir, path) = fixture();
+        std::fs::write(path.join("source"), b"moved").unwrap();
+        std::fs::write(path.join("taken"), b"kept").unwrap();
+        std::fs::create_dir(path.join("taken-dir")).unwrap();
+        for taken in ["taken", "taken-dir"] {
+            let error = replace_entry(&dir, "source", &dir, OsStr::new(taken), None).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{taken}");
+        }
+        assert_eq!(std::fs::read(path.join("taken")).unwrap(), b"kept");
+        assert_eq!(std::fs::read(path.join("source")).unwrap(), b"moved");
+        assert_eq!(std::fs::metadata(path.join("source")).unwrap().nlink(), 1);
+    }
+
+    #[test]
+    fn a_new_directory_name_never_replaces_an_entry_created_meanwhile() {
+        let (_fixture, dir, path) = fixture();
+        std::fs::create_dir(path.join("source")).unwrap();
+        std::fs::write(path.join("source/inside"), b"moved").unwrap();
+        std::fs::write(path.join("taken"), b"kept").unwrap();
+        std::fs::create_dir(path.join("taken-dir")).unwrap();
+        for taken in ["taken", "taken-dir"] {
+            let error = replace_entry(&dir, "source", &dir, OsStr::new(taken), None).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{taken}");
+        }
+        assert_eq!(std::fs::read(path.join("taken")).unwrap(), b"kept");
+        assert!(std::fs::read_dir(path.join("taken-dir")).unwrap().next().is_none());
+        assert_eq!(std::fs::read(path.join("source/inside")).unwrap(), b"moved");
+    }
+
+    #[test]
+    fn a_failed_directory_move_releases_the_reserved_name() {
+        let (_fixture, dir, path) = fixture();
+        std::fs::create_dir(path.join("source")).unwrap();
+        let inside = File::from(fs::open(path.join("source"), DIRECTORY, Mode::empty()).unwrap());
+        assert!(replace_entry(&dir, "source", &inside, OsStr::new("nested"), None).is_err());
+        assert!(std::fs::read_dir(path.join("source")).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn a_symbolic_link_is_not_moved_to_a_new_name() {
+        let (_fixture, dir, path) = fixture();
+        std::os::unix::fs::symlink("/etc", path.join("link")).unwrap();
+        assert_eq!(replace_entry(&dir, "link", &dir, OsStr::new("free"), None).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(std::fs::symlink_metadata(path.join("free")).is_err());
+    }
 }

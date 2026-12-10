@@ -1,4 +1,4 @@
-import { statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { connect, createServer, type Server, type Socket } from 'node:net';
@@ -31,7 +31,10 @@ describe('admin socket', () => {
       expect(statSync(dir.path).gid).toBe(gid);
       expect(statSync(dir.path).mode & 0o7777).toBe(0o750);
       await promisify(execFile)(process.execPath, ['scripts/build-server.mjs']);
-      const { stdout } = await promisify(execFile)('node_modules/.bin/abu', ['devices', 'list', '--admin-socket', path]);
+      // npm links `bin` only when its target exists at install time, and a fresh install has no
+      // build yet, so the test runs the file the package declares.
+      const command = join('server', JSON.parse(readFileSync('server/package.json', 'utf8')).bin.abu);
+      const { stdout } = await promisify(execFile)(process.execPath, [command, 'devices', 'list', '--admin-socket', path]);
       expect(stdout.trim()).toBe('还没有配对的设备。');
     } finally { await socket.close(); dir.remove(); }
   });

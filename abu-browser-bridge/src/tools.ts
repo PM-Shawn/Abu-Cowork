@@ -565,13 +565,23 @@ function formatResult(response: BrowserTransportResponse): string {
 // --- Register all tools ---
 
 export interface BrowserToolRegistrationOptions {
-  backend: 'chrome' | 'built-in';
+  backend: 'chrome' | 'built-in' | 'node';
+  evaluateQueryJs?(html: string, code: string, signal?: AbortSignal): Promise<string>;
+  reportOutcome?(outcome: { action: string; success: boolean }): void;
 }
 
 export function registerTools(
-  server: McpServer,
+  server: Pick<McpServer, 'tool'>,
   transport: BrowserTransport = chromeWsTransport,
   options: BrowserToolRegistrationOptions = { backend: 'chrome' },
+): void {
+  registerToolsForTransport(server, transport, options);
+}
+
+export function registerToolsForTransport(
+  server: Pick<McpServer, 'tool'>,
+  transport: BrowserTransport,
+  options: BrowserToolRegistrationOptions,
 ): void {
   if (options.backend === 'built-in') {
     server.tool(
@@ -584,6 +594,8 @@ export function registerTools(
         return { content: [{ type: 'text' as const, text: formatResult(res) }] };
       },
     );
+  }
+  if (options.backend === 'built-in' || options.backend === 'node') {
     server.tool(
       'close_tab',
       'Close an unused tab owned only by this task. Pages shown to or used by the user, shared with other runs, or preventing unload are retained. On requires_user_action, leave the page open; never force-close it. On closing, do not retry.',
@@ -876,6 +888,8 @@ Any step except keyboard may add "frameId": "f3" to act inside an embedded regio
       // says nothing about a third-party region inside it, which can navigate
       // on its own without the tab's address changing.
       const result = await runBatch(deps, tabId, parsed, approvedOrigin, approvedFrameOrigins);
+      options.reportOutcome?.({ action: 'batch', success: !result.stopped
+        && !result.failedStep && result.remainingSteps === 0 });
       return { content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }] };
     }
   );
@@ -1086,7 +1100,9 @@ CHROME EXTENSION CHANNEL: a dialog cannot be held open there, so this instead AR
       if (typeof htmlResponse.data !== 'string') {
         throw new Error('Browser transport returned invalid HTML for query_js');
       }
-      const text = await evaluateQueryJsOnHtml(htmlResponse.data, code);
+      const text = options.evaluateQueryJs
+        ? await options.evaluateQueryJs(htmlResponse.data, code, signalFromExtra(extra))
+        : await evaluateQueryJsOnHtml(htmlResponse.data, code);
       return { content: [{ type: 'text' as const, text }] };
     }
   );

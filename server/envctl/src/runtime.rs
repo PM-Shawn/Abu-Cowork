@@ -1,4 +1,4 @@
-use abu_envctl::{Id, Request, Workspace, checked_directory, oci_config};
+use abu_envctl::{CgroupState, Id, Request, Workspace, cgroup_state, checked_directory, oci_config};
 use crate::relay::Relay;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs::{self, File, Permissions}, io, os::{fd::{AsRawFd, OwnedFd}, unix::{fs::{MetadataExt, PermissionsExt}, net::UnixStream}}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::Arc};
@@ -100,7 +100,7 @@ struct Binding { workspace: Workspace, image: Id }
 struct Live { relay: Arc<Relay> }
 #[derive(Default)]
 pub struct Runtime { live: HashMap<Id, Live> }
-pub enum Reply { Done, Attach(Arc<Relay>), Memory(u64) }
+pub enum Reply { Done, Attach(Arc<Relay>), Memory(CgroupState) }
 
 pub fn prepare_service() -> io::Result<()> {
     for dir in ["/opt", "/opt/abu", DATA] { protected_entries(Path::new(dir))?; }
@@ -132,8 +132,7 @@ impl Runtime {
             Request::Exec { env_id } => return Ok(Reply::Attach(self.live.get(&env_id).ok_or_else(|| io::Error::other("Environment has no live streams"))?.relay.clone())),
             Request::MemoryCurrent { env_id } => {
                 if !self.live.contains_key(&env_id) { return Err(io::Error::other("Unknown live environment")); }
-                let value = fs::read_to_string(Path::new(CGROUP).join(env_id.get()).join("memory.current"))?;
-                return Ok(Reply::Memory(value.trim().parse().map_err(io::Error::other)?));
+                return Ok(Reply::Memory(cgroup_state(&Path::new(CGROUP).join(env_id.get()))?));
             }
             Request::Start { env_id } => { run(runsc().args(["start", env_id.get()]))?; }
             Request::Pause { env_id } => { run(runsc().args(["pause", env_id.get()]))?; }

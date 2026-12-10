@@ -70,6 +70,31 @@ pub fn checked_directory(base: &Path, name: &str) -> io::Result<File> {
     Ok(opened)
 }
 
+/// Usage and limits of one environment, read from its cgroup directory.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CgroupState {
+    pub bytes: u64,
+    pub memory_max: String,
+    pub cpu_max: String,
+    pub pids_max: String,
+    pub oom_kills: u64,
+}
+
+pub fn cgroup_state(cgroup: &Path) -> io::Result<CgroupState> {
+    let read = |name: &str| Ok::<_, io::Error>(fs::read_to_string(cgroup.join(name))?.trim().to_owned());
+    let events = read("memory.events")?;
+    let oom_kills = events.lines().find_map(|line| line.strip_prefix("oom_kill "))
+        .ok_or_else(|| io::Error::other("Missing oom_kill counter"))?;
+    Ok(CgroupState {
+        bytes: read("memory.current")?.parse().map_err(io::Error::other)?,
+        memory_max: read("memory.max")?,
+        cpu_max: read("cpu.max")?,
+        pids_max: read("pids.max")?,
+        oom_kills: oom_kills.parse().map_err(io::Error::other)?,
+    })
+}
+
 pub fn memory_limit(total: u64) -> io::Result<u64> {
     if total <= 1 << 30 { return Err(io::Error::other("Insufficient host memory")); }
     Ok((total - (1 << 30)).min(4 << 30))

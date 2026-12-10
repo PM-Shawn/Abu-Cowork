@@ -47,6 +47,27 @@ fn memory_requests_accept_only_an_environment_identifier() {
 }
 
 #[test]
+fn reports_cgroup_usage_and_limits_from_the_environment_directory() {
+    use abu_envctl::cgroup_state;
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent");
+    fs::create_dir_all(&scratch).unwrap();
+    let fixture = tempfile::tempdir_in(scratch).unwrap();
+    let cgroup = fixture.path();
+    for (name, content) in [("memory.current", "16220160\n"), ("memory.max", "4294967296\n"), ("cpu.max", "200000 100000\n"),
+        ("pids.max", "1024\n"), ("memory.events", "low 0\nhigh 0\nmax 3\noom 2\noom_kill 1\noom_group_kill 0\n")] {
+        fs::write(cgroup.join(name), content).unwrap();
+    }
+    let state = cgroup_state(cgroup).unwrap();
+    assert_eq!(serde_json::to_value(&state).unwrap(), serde_json::json!({
+        "bytes": 16220160_u64, "memoryMax": "4294967296", "cpuMax": "200000 100000", "pidsMax": "1024", "oomKills": 1,
+    }));
+    fs::write(cgroup.join("memory.events"), "low 0\noom 2\n").unwrap();
+    assert!(cgroup_state(cgroup).is_err());
+    fs::remove_file(cgroup.join("pids.max")).unwrap();
+    assert!(cgroup_state(cgroup).is_err());
+}
+
+#[test]
 fn reads_one_bounded_json_request_and_preserves_trailing_frames() {
     use std::io::{Cursor, Read};
     use abu_envctl::read_request;

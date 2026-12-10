@@ -11,7 +11,7 @@ import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'v
 import { environmentLimits, type EnvHandle } from './driver';
 import { takeEgressDomains } from './egressProxy';
 import { packageFixture, wheelName } from './packageFixture';
-import { envctlSocket, RunscDriver } from './runscDriver';
+import { cgroupState, envctlSocket, RunscDriver } from './runscDriver';
 import { selectEnvDriver, selectProbeDriver } from './select';
 import { serverConnectorProbe } from '../daemon/connectors';
 
@@ -199,14 +199,11 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
   it('limits memory allocation and reports memory.current', async () => {
     const { env, opts, id } = await fixture();
     const observer = await fixture();
-    const cgroup = join('/sys/fs/cgroup/system.slice/abu-envctl.service', id);
-    expect((await readFile(join(cgroup, 'memory.max'), 'utf8')).trim()).toBe(String(opts.limits.memoryBytes));
-    const oomKills = async () => {
-      const events = await readFile(join(cgroup, 'memory.events'), 'utf8');
-      const value = /^oom_kill (\d+)$/mu.exec(events);
-      if (!value) throw new Error('Missing oom_kill counter');
-      return Number(value[1]);
-    };
+    // The environment's cgroup directory is 0700 root; envctl reports its limits and counters.
+    expect(await cgroupState(id)).toMatchObject({
+      memoryMax: String(opts.limits.memoryBytes), cpuMax: '200000 100000', pidsMax: String(opts.limits.pids),
+    });
+    const oomKills = async () => (await cgroupState(id)).oomKills;
     const before = await oomKills();
     expect(await env.memoryCurrent()).toBeGreaterThan(0);
     const allocation = 'import sys; blocks = [bytearray(1024*1024) for _ in range(int(sys.argv[1]) + 16)]';

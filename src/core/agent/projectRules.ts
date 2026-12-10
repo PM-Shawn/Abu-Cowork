@@ -20,6 +20,14 @@ const MAX_USER_RULES_CHARS = 4000;
 const MAX_PROJECT_RULES_CHARS = 8000;
 const MAX_RULE_FILES = 20;
 
+export interface ProjectRulesSource {
+  userRulesPath: string;
+  readTextFile(path: string): Promise<string>;
+  exists(path: string): Promise<boolean>;
+  readDir(path: string): Promise<Array<{ name: string; isFile: boolean; isSymlink: boolean }>>;
+  lstat(path: string): Promise<{ isFile: boolean; isDirectory: boolean; isSymlink: boolean }>;
+}
+
 /**
  * Truncate content at a paragraph boundary to avoid breaking markdown structure.
  */
@@ -43,7 +51,8 @@ async function getCachedHomeDir(): Promise<string> {
 /**
  * Read a text file safely, returning empty string on error.
  */
-async function safeReadTextFile(path: string): Promise<string> {
+async function safeReadTextFile(path: string, source?: ProjectRulesSource): Promise<string> {
+  if (source) return await source.exists(path) ? source.readTextFile(path) : '';
   try {
     return await readTextFile(path);
   } catch {
@@ -64,13 +73,15 @@ async function safeReadTextFile(path: string): Promise<string> {
  * than reporting a refusal: the read then either succeeds on a real file or
  * fails into `safeReadTextFile`'s empty string.
  */
-async function lstatKind(p: string): Promise<'file' | 'directory' | 'symlink' | 'other' | 'unknown'> {
+async function lstatKind(p: string, source?: ProjectRulesSource): Promise<'file' | 'directory' | 'symlink' | 'other' | 'unknown'> {
+  if (source && !await source.exists(p)) return 'unknown';
   try {
-    const info = await lstat(p);
+    const info = await (source ?? { lstat }).lstat(p);
     if (info.isSymlink) return 'symlink';
     if (info.isDirectory) return 'directory';
     return info.isFile ? 'file' : 'other';
-  } catch {
+  } catch (error) {
+    if (source) throw error;
     return 'unknown';
   }
 }
@@ -84,9 +95,9 @@ async function lstatKind(p: string): Promise<'file' | 'directory' | 'symlink' | 
  * link at all — the same reason `loadModularRules` gates the rules directory
  * and not just its entries.
  */
-async function workspaceDotAbuIsLink(workspacePath: string): Promise<boolean> {
+async function workspaceDotAbuIsLink(workspacePath: string, source?: ProjectRulesSource): Promise<boolean> {
   const dotAbu = joinPath(workspacePath, '.abu');
-  if ((await lstatKind(dotAbu)) !== 'symlink') return false;
+  if ((await lstatKind(dotAbu, source)) !== 'symlink') return false;
   warnRefusedLink('{workspace}/.abu', [dotAbu]);
   return true;
 }
@@ -143,10 +154,9 @@ function warnRefusedNonFile(what: string, name: string): void {
 /**
  * Load user-level rules from ~/.abu/ABU.md
  */
-export async function loadUserRules(): Promise<string> {
-  const home = await getCachedHomeDir();
-  const rulesPath = joinPath(home, '.abu', 'ABU.md');
-  const content = await safeReadTextFile(rulesPath);
+export async function loadUserRules(source?: ProjectRulesSource): Promise<string> {
+  const rulesPath = source?.userRulesPath ?? joinPath(await getCachedHomeDir(), '.abu', 'ABU.md');
+  const content = await safeReadTextFile(rulesPath, source);
   if (!content) return '';
   return truncateAtParagraph(content, MAX_USER_RULES_CHARS, getI18n().toolResult.projectRules.userRulesTruncated);
 }
@@ -154,8 +164,8 @@ export async function loadUserRules(): Promise<string> {
 /**
  * Load project main rules from {workspace}/.abu/ABU.md
  */
-export async function loadProjectRules(workspacePath: string): Promise<string> {
-  if (await workspaceDotAbuIsLink(workspacePath)) return '';
+export async function loadProjectRules(workspacePath: string, source?: ProjectRulesSource): Promise<string> {
+  if (await workspaceDotAbuIsLink(workspacePath, source)) return '';
 
   const rulesPath = joinPath(workspacePath, '.abu', 'ABU.md');
   // See warnRefusedLink: workspace-controlled, and read straight through.
@@ -166,7 +176,7 @@ export async function loadProjectRules(workspacePath: string): Promise<string> {
   // `safeReadTextFile`'s catch: it blocks the privileged host's `readFileSync`
   // on the MAIN process event loop, and `loadAllRules` runs on every non-fork
   // system-prompt build.
-  const kind = await lstatKind(rulesPath);
+  const kind = await lstatKind(rulesPath, source);
   if (kind === 'symlink') {
     warnRefusedLink('{workspace}/.abu/ABU.md', [rulesPath]);
     return '';
@@ -177,7 +187,7 @@ export async function loadProjectRules(workspacePath: string): Promise<string> {
   }
   // 'file', or 'unknown' — an absent ABU.md cannot be lstat'd either, and the
   // read below is where absence has always been handled.
-  return await safeReadTextFile(rulesPath);
+  return await safeReadTextFile(rulesPath, source);
 }
 
 /**
@@ -185,19 +195,19 @@ export async function loadProjectRules(workspacePath: string): Promise<string> {
  * Files are sorted alphabetically, max MAX_RULE_FILES files.
  * Each file is prefixed with "### {filename}" header.
  */
-export async function loadModularRules(workspacePath: string): Promise<string> {
+export async function loadModularRules(workspacePath: string, source?: ProjectRulesSource): Promise<string> {
   const rulesDir = joinPath(workspacePath, '.abu', 'rules');
   try {
-    if (await workspaceDotAbuIsLink(workspacePath)) return '';
-    if (!(await exists(rulesDir))) return '';
+    if (await workspaceDotAbuIsLink(workspacePath, source)) return '';
+    if (!(await (source ?? { exists }).exists(rulesDir))) return '';
     // The directory itself, before its entries: a per-entry check is defeated
     // by one extra indirection, because everything inside a linked directory is
     // a real file and nothing below it looks like a link at all.
-    if ((await lstatKind(rulesDir)) === 'symlink') {
+    if ((await lstatKind(rulesDir, source)) === 'symlink') {
       warnRefusedLink('{workspace}/.abu/rules', [rulesDir]);
       return '';
     }
-    const entries = await readDir(rulesDir);
+    const entries = await (source ?? { readDir }).readDir(rulesDir);
     const named = entries.filter(e => e.name.endsWith('.md'));
 
     // `isFile`, not `!isDirectory`. A dirent for a symlink reports
@@ -221,13 +231,14 @@ export async function loadModularRules(workspacePath: string): Promise<string> {
     const parts: string[] = [];
     for (const fileName of mdFiles) {
       const filePath = joinPath(rulesDir, fileName);
-      const content = await safeReadTextFile(filePath);
+      const content = await safeReadTextFile(filePath, source);
       if (content.trim()) {
         parts.push(`### ${fileName}\n${content.trim()}`);
       }
     }
     return parts.join('\n\n');
-  } catch {
+  } catch (error) {
+    if (source) throw error;
     return '';
   }
 }
@@ -240,37 +251,40 @@ export async function loadModularRules(workspacePath: string): Promise<string> {
  *
  * Total budget: MAX_USER_RULES_CHARS + MAX_PROJECT_RULES_CHARS
  */
-export async function loadAllRules(workspacePath: string | null): Promise<string> {
+export async function loadAllRules(workspacePath: string | null, source?: ProjectRulesSource): Promise<string> {
   const t = getI18n().toolResult.projectRules;
   const parts: string[] = [];
 
   // 1. User-level rules
   try {
-    const userRules = await loadUserRules();
+    const userRules = await loadUserRules(source);
     if (userRules.trim()) {
       parts.push(`${t.userRulesHeader}\n${userRules.trim()}`);
     }
   } catch (err) {
+    if (source) throw err;
     console.warn('Failed to load user rules:', err);
   }
 
   // 2 & 3. Project rules (main + modular)
   if (workspacePath) {
     try {
-      const projectRules = await loadProjectRules(workspacePath);
+      const projectRules = await loadProjectRules(workspacePath, source);
       if (projectRules.trim()) {
         parts.push(`${t.projectRulesHeader}\n${projectRules.trim()}`);
       }
     } catch (err) {
+      if (source) throw err;
       console.warn('Failed to load project rules:', err);
     }
 
     try {
-      const modularRules = await loadModularRules(workspacePath);
+      const modularRules = await loadModularRules(workspacePath, source);
       if (modularRules.trim()) {
         parts.push(`${t.modularRulesHeader}\n${modularRules.trim()}`);
       }
     } catch (err) {
+      if (source) throw err;
       console.warn('Failed to load modular rules:', err);
     }
   }

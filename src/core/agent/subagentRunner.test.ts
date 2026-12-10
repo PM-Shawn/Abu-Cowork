@@ -445,6 +445,8 @@ describe('subagentRunner', () => {
         'workspacePathSnapshot',
       ]);
       expect(SUBAGENT_LOOP_OPTIONS_INTENTIONALLY_LOCAL_FIELDS).toEqual([
+        'modelIdentity',
+        'continuation',
         'operationOwner',
         'signal',
         'commandConfirmCallback',

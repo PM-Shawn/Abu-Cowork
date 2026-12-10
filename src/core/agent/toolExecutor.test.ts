@@ -64,7 +64,7 @@ vi.mock('./permissionBridge', () => ({
 
 vi.mock('./ports/conversationReader', () => ({
   getConversationReader: () => ({
-    getConversation: () => ({ workspacePath: null }),
+    getConversation: () => ({ workspacePath: null, messages: [] }),
   }),
 }));
 
@@ -79,6 +79,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 import { executeToolBatch } from './toolExecutor';
 import { READ_ONLY_TOOL_ALLOWLIST } from '../permissions/readOnlyToolPolicy';
 import { setComputerUseActive } from './computerUseStatus';
+import { RuntimeContinuationFailure, RuntimeSuspended, type RuntimeToolJournal } from './runtimeContinuation';
 
 function makeToolCall(name: string, input: Record<string, unknown> = {}): ToolCall {
   return {
@@ -1090,6 +1091,54 @@ describe('executeToolBatch · concurrency-aware scheduling (isConcurrencySafe)',
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('terminates the serial batch when control verification fails before a tool', async () => {
+    const calls: ToolCall[] = ['first', 'second'].map(id => ({ id, name: 'write_file', input: {} }));
+    const invoked: string[] = [];
+    const invoker: ToolInvoker = {
+      getAllTools: () => [],
+      async executeAnyTool(_name, _input, _confirm, _permission, context) { invoked.push(context!.toolCallId!); return 'complete'; },
+      toolResultToString: result => String(result),
+    };
+    let checks = 0;
+    const continuation: RuntimeToolJournal = { records: {}, save: async () => undefined,
+      async assertActive() { if (++checks === 1) throw new TypeError('Control connection unavailable'); } };
+    await expect(executeToolBatch({ ...makeParams(calls[0], invoker), collectedToolCalls: calls, continuation }))
+      .rejects.toBeInstanceOf(RuntimeContinuationFailure);
+    expect(checks).toBe(1);
+    expect(invoked).toEqual([]);
+  });
+
+  it.each([
+    ['mixed', false, false], ['mixed', true, false], ['command', false, false], ['command', true, false],
+    ['mixed', false, true], ['mixed', true, true], ['command', false, true], ['command', true, true],
+  ] as const)('preserves execution failure over suspension (%s, reverse=%s, journal=%s)', async (strategy, reverse, journal) => {
+    const calls: ToolCall[] = ['failure', 'suspension'].map(id => ({
+      id, name: strategy === 'command' ? 'run_command' : 'read_file', input: { command: 'pwd', id },
+    }));
+    if (reverse) calls.reverse();
+    if (strategy === 'mixed') calls.push({ id: 'later', name: 'write_file', input: {} });
+    const invoked: string[] = [];
+    const invoker: ToolInvoker = {
+      failureMode: 'terminate',
+      getAllTools: () => ['read_file', 'write_file'].map(name => ({
+        name, description: '', inputSchema: { type: 'object', properties: {} },
+        isConcurrencySafe: name === 'read_file', execute: async () => '',
+      })),
+      async executeAnyTool(_name, _input, _confirm, _permission, context) {
+        const id = context!.toolCallId!;
+        invoked.push(id);
+        if (id === 'failure') throw new Error('transport unavailable');
+        if (id === 'suspension') throw new RuntimeSuspended('approval');
+        return 'complete';
+      },
+      toolResultToString: result => String(result),
+    };
+    const continuation: RuntimeToolJournal = { records: {}, save: async () => undefined };
+    const params = { ...makeParams(calls[0], invoker), collectedToolCalls: calls, ...(journal ? { continuation } : {}) };
+    await expect(executeToolBatch(params)).rejects.toBeInstanceOf(RuntimeContinuationFailure);
+    expect(invoked.toSorted()).toEqual(['failure', 'suspension']);
   });
 
   it('runs consecutive concurrency-safe calls in parallel while isolating an unsafe call as a serial boundary', async () => {

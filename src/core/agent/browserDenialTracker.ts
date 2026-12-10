@@ -92,8 +92,9 @@ export function createBrowserDenialTracker(
   onThreshold: () => void,
   threshold: number = BROWSER_DENIAL_ABORT_THRESHOLD,
   streak: BrowserDenialStreak = createBrowserDenialStreak(),
+  initiallyTripped = false,
 ): BrowserDenialTracker {
-  let tripped = false;
+  let tripped = initiallyTripped;
   return {
     reportDenial(kind: BrowserDenialKind = 'other'): void {
       if (tripped) return;

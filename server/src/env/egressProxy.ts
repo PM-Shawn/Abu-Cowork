@@ -1,4 +1,9 @@
-import { BlockList, isIP } from 'node:net';
+import { lookup } from 'node:dns/promises';
+import { once } from 'node:events';
+import { BlockList, connect, isIP } from 'node:net';
+import { networkInterfaces } from 'node:os';
+import type { Duplex } from 'node:stream';
+import { fetchThroughEgress, type EnvFetchRequest } from './egressFetch';
 
 const reserved = [
   '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16',
@@ -26,4 +31,60 @@ export function permittedAddresses(answers: readonly string[], hostSubnets: read
         blocked.check(address, family === 4 ? 'ipv4' : 'ipv6')) throw new Error('Egress address denied');
   }
   return [...answers];
+}
+
+interface Network {
+  subnets: readonly string[];
+  resolve(host: string): Promise<string[]>;
+  connect(address: string, port: number): Promise<Duplex>;
+}
+
+function hostNetwork(): Network {
+  return {
+    get subnets() {
+      const interfaces = Object.values(networkInterfaces()).flatMap(entries => (entries ?? []).flatMap(entry => entry.cidr ? [entry.cidr] : []));
+      return interfaces.concat(process.env.ABU_HOST_SUBNETS?.split(',') ?? []);
+    },
+    resolve: async host => (await lookup(host, { all: true })).map(record => record.address),
+    connect: async (address, port) => {
+      const socket = connect({ host: address, port });
+      await once(socket, 'connect');
+      return socket;
+    },
+  };
+}
+
+const visits = new Map<string, Map<string, number>>();
+export function takeEgressDomains(envId: string): Record<string, number> {
+  const counts = visits.get(envId);
+  visits.delete(envId);
+  return Object.fromEntries(counts ?? []);
+}
+
+export class EgressProxy {
+  private readonly network: Network;
+  private readonly envId: string;
+
+  constructor(envId: string, network = hostNetwork()) {
+    this.envId = envId;
+    this.network = network;
+  }
+
+  private async dial(url: URL) {
+    const host = url.hostname.replace(/^\[|\]$/gu, '');
+    const literal = isIP(host) !== 0;
+    const answers = literal ? [host] : await this.network.resolve(host);
+    const [address] = permittedAddresses(answers, this.network.subnets);
+    if (!address) return undefined;
+    const socket = await this.network.connect(address, Number(url.port || (url.protocol === 'https:' ? 443 : 80)));
+    if (literal) return socket;
+    const counts = visits.get(this.envId) ?? new Map<string, number>();
+    counts.set(host, (counts.get(host) ?? 0) + 1);
+    visits.set(this.envId, counts);
+    return socket;
+  }
+
+  fetch(input: EnvFetchRequest) {
+    return fetchThroughEgress(input, url => this.dial(url));
+  }
 }

@@ -1,4 +1,4 @@
-import type { CommandOutcome, ToolDefinition } from '../../../types';
+import type { CommandOutcome, ToolDefinition, ToolExecutionContext } from '../../../types';
 import { getPlatform, getShell, isWindows } from '../../../utils/platform';
 import { resolveCommandPython } from '../../../utils/pythonRuntime';
 import { isSandboxEnabled, isNetworkIsolationEnabled } from '../../sandbox/config';
@@ -44,6 +44,34 @@ function boundCommandOutput(stdout: string, stderr: string, rule: TruncationRule
     stdout: stdout ? truncateText(stdout, rule) : '',
     stderr: stderr ? truncateText(stderr, rule) : '',
   };
+}
+
+export function formatCommandResult(
+  output: CommandOutput & { backgroundCommandId?: string; running?: boolean },
+  context?: ToolExecutionContext,
+  recovery?: string,
+): string {
+  const { stdout, stderr } = boundCommandOutput(output.stdout.trim(), output.stderr.trim(), COMMAND_OUTPUT_RULE);
+  const commandOutcome: CommandOutcome = { exitCode: output.code };
+  const parts: string[] = recovery ? [recovery] : [];
+  const nextStart = (): number => (parts.length === 0 ? 0 : parts.join(PART_SEPARATOR).length + PART_SEPARATOR.length);
+  if (stdout) {
+    const start = nextStart() + STDOUT_HEADING.length;
+    parts.push(`${STDOUT_HEADING}${stdout}`);
+    commandOutcome.stdout = [start, start + stdout.length];
+  }
+  if (stderr) {
+    const start = nextStart() + STDERR_HEADING.length;
+    parts.push(`${STDERR_HEADING}${stderr}`);
+    commandOutcome.stderr = [start, start + stderr.length];
+  }
+  parts.push(`exit code: ${output.code}`);
+  if (output.backgroundCommandId && output.running === true) {
+    commandOutcome.background = true;
+    parts.push(`Background command id: ${output.backgroundCommandId} (still running). Use background_command_output to read later output, stop_background_command to stop it.`);
+  }
+  context?.reportMetadata?.({ commandOutcome });
+  return parts.join(PART_SEPARATOR);
 }
 
 /**
@@ -209,36 +237,7 @@ Use it for: moving/copying/renaming files (mv/cp), package management (npm/pip/b
         showSandboxBlockedToast(resolvedCommand);
       }
 
-      const { stdout, stderr } = boundCommandOutput(
-        output.stdout.trim(),
-        output.stderr.trim(),
-        COMMAND_OUTPUT_RULE,
-      );
-      const commandOutcome: CommandOutcome = { exitCode: output.code };
-      const parts: string[] = [];
-      // Where the next part starts in the joined result.
-      const nextStart = (): number => (parts.length === 0 ? 0 : parts.join(PART_SEPARATOR).length + PART_SEPARATOR.length);
-      if (appAutomationRecovery) {
-        parts.push(formatAppAutomationRecovery(appAutomationRecovery));
-      }
-      if (stdout) {
-        const start = nextStart() + STDOUT_HEADING.length;
-        parts.push(`${STDOUT_HEADING}${stdout}`);
-        commandOutcome.stdout = [start, start + stdout.length];
-      }
-      if (stderr) {
-        const start = nextStart() + STDERR_HEADING.length;
-        parts.push(`${STDERR_HEADING}${stderr}`);
-        commandOutcome.stderr = [start, start + stderr.length];
-      }
-      parts.push(`exit code: ${output.code}`);
-      if (output.backgroundCommandId && output.running === true) {
-        commandOutcome.background = true;
-        parts.push(`Background command id: ${output.backgroundCommandId} (still running). Use background_command_output to read later output, stop_background_command to stop it.`);
-      }
-
-      context?.reportMetadata?.({ commandOutcome });
-      return parts.join(PART_SEPARATOR);
+      return formatCommandResult(output, context, appAutomationRecovery ? formatAppAutomationRecovery(appAutomationRecovery) : undefined);
     } catch (err) {
       if (isTaskCommandAbortedError(err)) {
         return 'Error executing command: command was aborted before it started';

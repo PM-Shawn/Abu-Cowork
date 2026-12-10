@@ -28,7 +28,7 @@ fn main() -> io::Result<()> {
         if std::process::id() == 1 { return supervise(); }
     }
     let out = Arc::new(Mutex::new(io::stdout()));
-    let mut agent = Agent::new(Path::new("/workspace"), Path::new("/home/abu"), out.clone())?;
+    let mut agent = Agent::with_skills(Path::new("/workspace"), Path::new("/home/abu"), Path::new("/opt/abu-skills"), out.clone())?;
     agent.listen_egress(TcpListener::bind(("127.0.0.1", 3128))?);
     let mut input = io::stdin().lock();
     while let Some(frame) = Frame::read(&mut input)? {

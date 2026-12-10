@@ -33,7 +33,7 @@ export interface RuntimeHost {
   readonly transport: RuntimeHostTransport;
   readonly signal: AbortSignal;
   readonly locale: SupportedLocale;
-  readonly resourceFiles: Pick<ToolFileAccess, 'exists' | 'readTextFile' | 'readDir' | 'stat'>;
+  readonly resourceFiles: Pick<ToolFileAccess, 'exists' | 'readTextFile' | 'readDir' | 'stat'> & { lstat?: ToolFileAccess['stat'] };
   readonly continuation?: RuntimeLoopContinuation;
   readonly delegation?: RuntimeDelegatePort;
   readonly modelIdentity?: RuntimeModelIdentity;

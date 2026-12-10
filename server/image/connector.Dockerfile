@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     npm install --global bun && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /src/target/release/envd /usr/local/bin/envd
 RUN usermod -l abu -d /home/abu -m node && groupmod -n abu node && \
-    install -d -o abu -g abu /workspace /home/abu/.local && chown -R abu:abu /opt/venv && \
+    install -d -o abu -g abu /workspace /home/abu/.local && install -d /opt/abu-skills && chown -R abu:abu /opt/venv && \
     printf 'Acquire::http::Proxy "http://127.0.0.1:3128";\nAcquire::https::Proxy "http://127.0.0.1:3128";\n' > /etc/apt/apt.conf.d/90abu-proxy && \
     printf '[global]\nproxy = http://127.0.0.1:3128\n' > /etc/pip.conf && \
     printf 'proxy=http://127.0.0.1:3128\nhttps-proxy=http://127.0.0.1:3128\nprefix=/home/abu/.local\n' > /etc/npmrc && \

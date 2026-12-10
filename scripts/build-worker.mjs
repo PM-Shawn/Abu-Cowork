@@ -1,13 +1,13 @@
 /**
  * Bundle the cloud worker (server/src/worker/main.ts) into one ESM file.
  *
- * The worker runs the same agent loop as the sidecar, so it resolves `@/`,
- * redirects the same modules to the sidecar shims and refuses the same
- * modules (`@tauri-apps/*`, `src/stores/**`, `src/components/**`). The
- * metafile check below also refuses desktop-only packages that would make
- * the worker depend on a window or on Electron.
+ * The worker shares the agent loop with the sidecar. Its filesystem
+ * bindings expose the task environment and run-owned resources. The
+ * module allowlist is checked before publishing the in-memory build.
  */
 import { build } from 'esbuild';
+import * as fs from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { SIDECAR_BUILD_RESOLUTION, shimPlugin, bundleGraphGuardPlugin } from './build-sidecar.mjs';
@@ -15,19 +15,58 @@ import { SIDECAR_BUILD_RESOLUTION, shimPlugin, bundleGraphGuardPlugin } from './
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
 
-const FORBIDDEN_INPUTS = [
-  /^src\/stores\//,
-  /^src\/components\//,
-  /^node_modules\/zustand\//,
-  /^node_modules\/electron\//,
-  /^node_modules\/react\//,
-  /^node_modules\/react-dom\//,
-];
+const sharedFormats = new Set(['pluginAgentFormat', 'pluginManifestError', 'pluginSpec', 'skillDirName', 'specFields']
+  .map(name => `shared/formats/${name}.mjs`));
+const sidecarModules = new Set([
+  'agentLoopHost', 'agentRunContext', 'bootstrap', 'conversationFsNode', 'conversationRunMirror', 'conversationWriterNode',
+  'enterpriseEntitlementMirror', 'localPathBoundTools', 'localTools/index', 'portFrameCoalescer', 'portFrameSenders',
+  'protocol', 'rpcClient', 'runtimeHostContext', 'runtimeTrace', 'settingsMirror', 'settingsMirrorInstance',
+  'subagentRunContext', 'toolInvokeResult', 'usageFrame',
+  ...['abortRegistryRun', 'aiEditSnapshotsRun', 'authorizedFileOperationRun', 'authorizedPathsReaderRun', 'builtinsRun',
+    'capsPortRun', 'chatDeltaRun', 'compatEvents', 'computerToolsAxRun', 'computerUseStatusRun', 'consoleTelemetryTargetRun',
+    'conversationReaderRun', 'conversationStorageRun', 'defaultWorkspaceRun', 'delegatedMediaStoreRun', 'enterpriseCredsRun',
+    'enterpriseEntitlementRun', 'entryOrchestrationRun', 'executionPortRun', 'fileReadRecordsRun', 'i18nRun', 'langfuseRun',
+    'lifecycleHooksRun', 'logger', 'memdirExtractorRun', 'memdirPaths', 'memdirScan', 'notificationsRun', 'permissionBridgeRun',
+    'platformRun', 'pluginOsRun', 'sandboxRecoveryRun', 'scratchpadPortRun', 'selectChatAdapterRun', 'sessionDirRun',
+    'settingsReaderRun', 'skillNamePolicyRun', 'subagentRunnerRun', 'taskCommandInvokeRun', 'tauriCoreInvokeRun', 'tauriFetch',
+    'tauriPathRun', 'toolInvokerRun', 'usageSinkRun', 'userInputQueueRun', 'workspaceReaderRun'].map(name => `shims/${name}`),
+].map(name => `sidecar/src/${name}.ts`));
+const packages = new Set([
+  '@anthropic-ai/sdk', '@mozilla/readability', '@stablelib/base64', 'ansi-regex', 'balanced-match', 'boolbase', 'brace-expansion',
+  'css-select', 'css-what', 'cssom', 'diff', 'dom-serializer', 'domelementtype', 'domhandler', 'domutils', 'entities',
+  'fast-sha256', 'fflate', 'geometry-interfaces', 'htmlparser2', 'json-canonicalize', 'linkedom', 'minimatch', 'nth-check', 'semver',
+  'pdfjs-dist', 'standardwebhooks', 'strip-ansi', 'tar', 'uhyphen', 'undici', 'xlsx', 'yaml', 'zod',
+]);
+const sourceRoots = ['server/src/worker/', 'protocol/src/', 'src/core/', 'src/types/', 'src/utils/', 'src/i18n/', 'src/enterprise-modules-stub/'];
 
-export async function buildWorker({ outfile }) {
+function allowed(input) {
+  if (sharedFormats.has(input) || sidecarModules.has(input) || sourceRoots.some(prefix => input.startsWith(prefix))) return true;
+  const dependencies = input.split('node_modules/');
+  if (dependencies.shift() !== '' || !dependencies.length) return false;
+  return dependencies.every(part => packages.has(part.split('/').slice(0, part.startsWith('@') ? 2 : 1).join('/')));
+}
+
+const resourceFs = path.join(root, 'server/src/worker/hosts/workerResourceFs.ts');
+const envBridge = path.join(root, 'server/src/worker/hosts/workerEnvBridge.ts');
+const workerBindings = {
+  name: 'worker-files',
+  setup(builder) {
+    builder.onResolve({ filter: /^@tauri-apps\/plugin-fs$/ }, () => ({ path: resourceFs }));
+    builder.onResolve({ filter: /^\.\/pluginFsRun$/ }, args =>
+      args.importer === path.join(root, 'sidecar/src/shims/sessionDirRun.ts') ? { path: resourceFs } : null);
+    builder.onResolve({ filter: /(?:^|\/)fsBridge(?:\.ts)?$/ }, args => {
+      const target = args.path.startsWith('@/') ? path.resolve(root, 'src', args.path.slice(2)) : path.resolve(args.resolveDir, args.path);
+      return target.replace(/\.ts$/, '') === path.join(root, 'src/core/tools/fsBridge') ? { path: envBridge } : null;
+    });
+  },
+};
+
+export async function buildWorker({ outfile, entry = path.resolve(root, 'server/src/worker/main.ts') }) {
   const result = await build({
-    entryPoints: [path.resolve(root, 'server/src/worker/main.ts')],
+    absWorkingDir: root,
+    entryPoints: [entry],
     outfile,
+    write: false,
     bundle: true,
     platform: 'node',
     target: 'node22',
@@ -37,7 +76,7 @@ export async function buildWorker({ outfile }) {
     metafile: true,
     logLevel: 'error',
     ...SIDECAR_BUILD_RESOLUTION,
-    plugins: [shimPlugin, bundleGraphGuardPlugin],
+    plugins: [workerBindings, shimPlugin, bundleGraphGuardPlugin],
     banner: {
       js:
         "import { createRequire as __abuCreateRequire } from 'node:module';\n" +
@@ -50,8 +89,16 @@ export async function buildWorker({ outfile }) {
   });
   const forbidden = Object.keys(result.metafile.inputs)
     .map(input => path.relative(root, path.resolve(root, input)).split(path.sep).join('/'))
-    .filter(input => FORBIDDEN_INPUTS.some(pattern => pattern.test(input)));
+    .filter(input => !allowed(input));
   if (forbidden.length) throw new Error(`[build-worker] Forbidden modules in the worker bundle: ${forbidden.join(', ')}`);
+  await fs.mkdir(path.dirname(outfile), { recursive: true });
+  const staged = `${outfile}.${randomUUID()}.partial`;
+  try {
+    await fs.writeFile(staged, result.outputFiles[0].contents, { flag: 'wx' });
+    await fs.rename(staged, outfile);
+  } finally {
+    await fs.rm(staged, { force: true });
+  }
   return result.metafile;
 }
 

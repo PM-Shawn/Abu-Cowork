@@ -1,12 +1,32 @@
 import path from 'node:path';
+import { Script } from 'node:vm';
 import type { FsDirEntry, FsStat } from '@/core/tools/fsBridge';
 import { FileOperationDenied, type ToolFileAccess } from '@/core/tools/fileOperation';
-import { ENV_WORKSPACE, EnvPathNotFound, toEnvPath, type EnvFiles } from './envFiles';
+import { EnvPathNotFound, toEnvPath, type EnvFiles } from './envFiles';
+import { extractEnvDocument } from './envFileDocument';
 
 const MAX_READ_BYTES = 64 * 1024 * 1024;
 const MAX_WALK_ENTRIES = 10_000;
-const PROCESSOR_TIMEOUT_MS = 120_000;
-const PROCESSOR_OUTPUT_BYTES = 8 * 1024 * 1024;
+// Keep the regular expression under a CPU deadline. Only data crosses into this context.
+const lineSearch = new Script(`
+  const regex = new RegExp(pattern);
+  const matches = [];
+  let start = 0;
+  let characters = 0;
+  for (let number = 1; start < text.length; number++) {
+    const end = text.indexOf('\\n', start);
+    const line = text.slice(start, end === -1 ? text.length : end);
+    if (regex.test(line)) {
+      characters += line.length;
+      if (characters > 8 * 1024 * 1024) throw new Error('Search output exceeds the limit');
+      matches.push({ lineNumber: number, line });
+      if (matches.length === limit) break;
+    }
+    if (end === -1) break;
+    start = end + 1;
+  }
+  matches;
+`);
 
 function unavailable(capability: string): never {
   throw new FileOperationDenied(`The task environment does not provide ${capability}`);
@@ -96,25 +116,11 @@ export function createEnvFileAccess(env: EnvFiles, input: Readonly<Record<string
       const normalized = checked(target);
       const bytes = await readFile(normalized);
       if (bytes.includes(0)) return { searchable: false, matches: [], bytesRead: bytes.byteLength };
-      // `grep` inside the environment applies the expression under the environment's time limit.
-      const result = await env.exec(['grep', '-n', '-E', '-m', String(maxResults), '-e', pattern, '--', normalized],
-        { cwd: ENV_WORKSPACE, timeoutMs: 30_000, maxOutputBytes: PROCESSOR_OUTPUT_BYTES });
-      if (result.timedOut) throw new FileOperationDenied('File search exceeded the time limit');
-      if (result.exitCode === 1) return { searchable: true, matches: [], bytesRead: bytes.byteLength };
-      if (result.exitCode !== 0) throw new FileOperationDenied(`File search failed: ${result.stderr.trim()}`);
-      const matches = result.stdout.split('\n').filter(Boolean).map(line => {
-        const separator = line.indexOf(':');
-        return { lineNumber: Number(line.slice(0, separator)), line: line.slice(separator + 1) };
-      });
+      const matches = lineSearch.runInNewContext({ text: new TextDecoder().decode(bytes), pattern, limit: maxResults },
+        { timeout: 1000 }) as Array<{ lineNumber: number; line: string }>;
       return { searchable: true, matches, bytesRead: bytes.byteLength };
     },
-    runProcessor: async (target, program, args) => {
-      const normalized = checked(target);
-      const result = await env.exec([program, ...args.map(arg => arg ?? normalized)],
-        { cwd: path.posix.dirname(normalized), timeoutMs: PROCESSOR_TIMEOUT_MS, maxOutputBytes: PROCESSOR_OUTPUT_BYTES });
-      if (result.timedOut) throw new FileOperationDenied(`${program} exceeded the time limit`);
-      return { stdout: result.stdout, stderr: result.stderr, code: result.exitCode ?? -1 };
-    },
+    runProcessor: async target => ({ stdout: await extractEnvDocument(target, await readFile(target)), stderr: '', code: 0 }),
     processImage: async () => unavailable('image processing'),
     openDocument: async () => unavailable('open-document detection'),
     prepareDelete: async () => unavailable('deletion to the trash'),

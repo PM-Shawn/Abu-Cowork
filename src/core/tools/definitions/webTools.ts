@@ -1,4 +1,4 @@
-import type { ToolDefinition } from '../../../types';
+import type { ToolDefinition, ToolExecutionContext } from '../../../types';
 import { getTauriFetch } from '../../llm/tauriFetch';
 import { getSettingsReader } from '../../agent/ports/settingsReader';
 import { TOOL_NAMES } from '../toolNames';
@@ -148,6 +148,23 @@ export const webSearchTool: ToolDefinition = {
   isConcurrencySafe: true,
 };
 
+export async function formatHttpFetchResponse(response: Response, url: string, extract: string, context?: ToolExecutionContext): Promise<string> {
+  let page = await response.text();
+  const contentType = response.headers.get('content-type') || '';
+  if (extract === 'article' && contentType.includes('text/html')) {
+    page = await extractArticle(page, url) ?? page;
+  } else if (contentType.includes('application/json') && page.length <= 100_000) {
+    try { page = JSON.stringify(JSON.parse(page), null, 2); }
+    catch { /* Keep the original body if the server sent malformed JSON. */ }
+  }
+  const status = `HTTP ${response.status} ${response.statusText}`;
+  const body = truncateText(page, { ...HTTP_FETCH_RULE, maxChars: HTTP_FETCH_RULE.maxChars - status.length - 2 });
+  const start = status.length + 2;
+  context?.reportMetadata?.({ httpFetchOutcome: { status: response.status, statusText: response.statusText,
+    body: [start, start + body.length], truncated: body !== page } });
+  return `${status}\n\n${body}`;
+}
+
 export const httpFetchTool: ToolDefinition = {
   name: TOOL_NAMES.HTTP_FETCH,
   description: 'Send an HTTP request to any URL. Supports GET/POST/PUT/DELETE/PATCH methods. More reliable and cross-platform than running curl via run_command. Returns the HTTP status code and response body. When reading web articles, use extract="article" to automatically extract the main content, significantly reducing noise and token consumption.',
@@ -225,45 +242,7 @@ export const httpFetchTool: ToolDefinition = {
         }
       }
 
-      const MAX_RESPONSE_LENGTH = 50000;
-      let responseBody = await response.text();
-      const contentType = response.headers.get('content-type') || '';
-
-      // Cut the body here, so the recorded body range points into the result.
-      const statusLine = `HTTP ${response.status} ${response.statusText}`;
-      const withStatus = (pageBody: string): string => {
-        const bodyText = truncateText(pageBody, { ...HTTP_FETCH_RULE, maxChars: HTTP_FETCH_RULE.maxChars - statusLine.length - 2 });
-        const bodyStart = statusLine.length + 2;
-        context?.reportMetadata?.({
-          httpFetchOutcome: {
-            status: response.status,
-            statusText: response.statusText,
-            body: [bodyStart, bodyStart + bodyText.length],
-            truncated: bodyText !== pageBody,
-          },
-        });
-        return `${statusLine}\n\n${bodyText}`;
-      };
-
-      // Article extraction for HTML responses
-      if (extract === 'article' && contentType.includes('text/html')) {
-        const article = await extractArticle(responseBody, url);
-        if (article) {
-          return withStatus(article);
-        }
-        // Fallback to raw if extraction fails
-      }
-
-      // Pretty-print JSON only if response is small enough to avoid memory spikes
-      if (contentType.includes('application/json') && responseBody.length <= MAX_RESPONSE_LENGTH * 2) {
-        try {
-          responseBody = JSON.stringify(JSON.parse(responseBody), null, 2);
-        } catch {
-          // Not valid JSON despite content-type; use raw text
-        }
-      }
-
-      return withStatus(responseBody);
+      return await formatHttpFetchResponse(response, url, extract, context);
     } catch (err) {
       return `Error making HTTP request: ${err instanceof Error ? err.message : String(err)}`;
     }

@@ -29,12 +29,13 @@ pub fn command_environment(mut env: BTreeMap<String, String>) -> BTreeMap<String
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-enum Root { Workspace, Home }
+enum Root { Workspace, Home, Skills }
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 enum Request {
     Read { root: Root, path: String }, Write { root: Root, path: String },
     List { root: Root, path: String }, Remove { root: Root, path: String },
+    Mkdir { root: Root, path: String },
     Rename { root: Root, path: String, to: String }, Digest { root: Root, path: String },
     Exec { cmd: Vec<String>, cwd: String, env: BTreeMap<String, String>, #[serde(default)] stdin: bool },
     Terminate, CloseStdin, Cdp, CloseEgress,
@@ -77,19 +78,19 @@ fn input_stream<W: Write + Send + 'static>(mut writer: impl Write + Send + 'stat
 }
 
 pub struct Agent<W> {
-    workspace: FileRoot, home: FileRoot, out: Output<W>,
+    workspace: FileRoot, home: FileRoot, skills: FileRoot, out: Output<W>,
     writes: HashMap<u32, (Root, String)>, processes: Processes, tunnels: Tunnels,
     jobs: Vec<JoinHandle<io::Result<()>>>,
 }
 
 impl<W: Write + Send + 'static> Agent<W> {
-    pub fn new(workspace: &Path, home: &Path, out: Output<W>) -> io::Result<Self> {
-        Ok(Self { workspace: FileRoot::open(workspace)?, home: FileRoot::open(home)?, out,
+    pub fn with_skills(workspace: &Path, home: &Path, skills: &Path, out: Output<W>) -> io::Result<Self> {
+        Ok(Self { workspace: FileRoot::open(workspace)?, home: FileRoot::open(home)?, skills: FileRoot::open(skills)?, out,
             writes: HashMap::new(), processes: Default::default(), tunnels: Default::default(), jobs: vec![] })
     }
 
     fn root(&self, root: Root) -> &FileRoot {
-        match root { Root::Workspace => &self.workspace, Root::Home => &self.home }
+        match root { Root::Workspace => &self.workspace, Root::Home => &self.home, Root::Skills => &self.skills }
     }
 
     pub fn control(&mut self, id: u32, bytes: &[u8]) -> io::Result<()> {
@@ -97,6 +98,11 @@ impl<W: Write + Send + 'static> Agent<W> {
             Request::Read { root, path } => return emit(&self.out, 4, id, &self.root(root).read(&path)?),
             Request::List { root, path } => json!(self.root(root).list(&path)?),
             Request::Digest { root, path } => json!(self.root(root).digest(&path)?),
+            Request::Write { root: Root::Skills, .. } | Request::Mkdir { root: Root::Skills, .. } |
+            Request::Remove { root: Root::Skills, .. } | Request::Rename { root: Root::Skills, .. } => {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Skills are read-only"));
+            }
+            Request::Mkdir { root, path } => { self.root(root).mkdir(&path)?; Value::Null }
             Request::Write { root, path } => {
                 if self.writes.len() >= 32 || self.writes.contains_key(&id) { return Err(io::Error::other("Write already pending or limit reached")); }
                 self.writes.insert(id, (root, path));

@@ -3,6 +3,7 @@ import type { AgentRunParams } from '../../../../sidecar/src/agentLoopHost';
 import type { AgentLoopResult } from '@/core/agent/agentLoop';
 import type { RuntimeContinuationPort, RuntimeLoopState } from '@/core/agent/runtimeContinuation';
 import { RuntimeContinuationFailure } from '@/core/agent/runtimeContinuation';
+import type { SubagentLoopState } from '@/core/agent/subagentContinuation';
 import { snapshotConversationFileReads, restoreConversationFileReads, inspectConversationFileReads } from '@/core/tools/fileReadRecordsCore';
 import { canonicalize } from 'json-canonicalize';
 
@@ -14,6 +15,32 @@ const toolResult = z.object({ id, result: z.string(), error: z.boolean(), durati
   resultContent: z.array(z.json()).optional(), metadata: jsonRecord.optional() }).strict();
 const runResult = z.object({ reason: z.enum(['completed', 'aborted', 'error', 'max_turns', 'no_progress', 'awaiting_user', 'enqueued',
   'suspended', 'stoppedForHandoff']), error: z.string().optional() }).passthrough();
+const subagentResult = z.strictObject({
+  text: z.string(), turnCount: count, toolCallCount: count, tokenUsage: z.strictObject({ input: count, output: count }),
+  duration: z.number().nonnegative(), stopReason: z.enum(['completed', 'aborted', 'error', 'max_turns']), upstream: jsonRecord.optional(),
+});
+const toolRecord = z.strictObject({ input: jsonRecord.optional(), result: toolResult.optional() });
+const instructions = z.array(z.strictObject({ id, text: z.string() }));
+const subagentSchema = z.strictObject({
+  version: z.literal(1), agentRunId: id,
+  model: z.strictObject({ providerId: id, modelId: id, endpointDigest: id, adapterKind: id }),
+  profile: jsonRecord, requestSettings: z.strictObject({ maxOutputTokens: count, contextWindowSize: count }),
+  tools: z.array(z.object({ name: id, description: z.string(), inputSchema: jsonRecord }).catchall(z.json())),
+  systemPrompt: z.string(), messages: z.array(z.object({ id, role: z.enum(['user', 'assistant', 'system']),
+    content: z.union([z.string(), z.array(z.json())]) }).catchall(z.json())),
+  nextTurn: count, maxTurns: z.number().positive().nullable(), completedTurns: count, totalToolCalls: count,
+  totalInputTokens: count, totalOutputTokens: count, resultBuffer: z.string(), elapsedMilliseconds: z.number().nonnegative(),
+  terminalStopReason: subagentResult.shape.stopReason, consecutiveNoProgress: count, malformedToolCallRetried: z.boolean(),
+  maxOutputTokensRecoveryCount: count, usageAnchor: jsonRecord.nullable(), resumingFromTruncation: z.boolean(),
+  probedContextWindow: count.optional(), discoveredCapabilities: jsonRecord.optional(), pendingInstructions: instructions,
+  presentation: z.array(toolCall).optional(), result: subagentResult.optional(),
+  turn: z.strictObject({
+    index: count, assistantMessageId: id, modelCompleted: z.boolean(), calls: z.array(toolCall)
+      .refine(calls => new Set(calls.map(call => call.id)).size === calls.length, 'Tool identifiers must be unique'),
+    records: z.record(z.string(), toolRecord), compactionReads: z.record(z.string(), toolRecord), compactionSummary: z.string().optional(),
+    instructions, text: z.string(), shouldContinue: z.boolean(), stopReason: z.string(), sawThinking: z.boolean(), malformedToolCallSeen: z.boolean(),
+  }).optional(),
+});
 const loopSchema = z.object({
   version: z.literal(1), loopId: id,
   conversation: z.object({ id, model: z.object({ providerId: id, modelId: id }).optional(), messages: z.array(z.object({ id, role: z.enum(['user', 'assistant', 'system']), content: z.union([z.string(), z.array(z.json())]) }).passthrough()) }).passthrough(),
@@ -27,6 +54,13 @@ const loopSchema = z.object({
   teamBounds: z.object({ dispatches: count, consecutiveFailures: z.record(z.string(), count), lastFailure: z.record(z.string(), z.string()) }).strict(),
   relevantMemoriesSection: z.string(), runProbedContextWindow: z.number().positive().optional(),
   searchedTools: z.array(id).optional(),
+  delegate: z.strictObject({
+    runId: z.uuid(), input: z.object({ callId: id, agent: z.object({ name: id, systemPrompt: z.string() }).catchall(z.json()),
+      task: z.string(), parentLoopId: id }).catchall(z.json()),
+    phase: z.enum(['prepared', 'waiting', 'result_received', 'applied']), stepId: id, replyId: id, capMessageId: id, timestamp: count,
+    receipt: z.strictObject({ runId: id, callId: id, result: subagentResult, presentation: z.array(toolCall),
+      maxTurns: z.number().positive().nullable() }).optional(),
+  }).optional(),
   turn: z.object({
     assistantMessageId: id, modelCompleted: z.boolean(), calls: z.array(toolCall).refine(calls => new Set(calls.map(call => call.id)).size === calls.length, 'Tool identifiers must be unique'),
     dispatchCalls: z.array(toolCall).optional(), stepIds: z.array(z.tuple([id, id])),
@@ -47,7 +81,8 @@ const entrySchema = z.object({
 const snapshotSchema = z.object({
   version: z.literal(1), runId: id, conversationId: id, workspacePath: z.string(),
   model: z.object({ providerId: id, modelId: id }).strict(),
-  entry: entrySchema, loop: loopSchema.optional(), status: z.enum(['running', 'suspended', 'terminal']),
+  entry: entrySchema, loop: loopSchema.optional(), subagent: subagentSchema.optional(), status: z.enum(['running', 'suspended', 'terminal']),
+  dispatched: z.record(id, subagentSchema).optional(),
   result: runResult.optional(),
   fileReads: z.array(z.object({ reader: z.string(), path: z.string(), version: z.string().regex(/^[a-f0-9]{64}$/).nullable() }).strict()),
 }).strict();
@@ -79,8 +114,25 @@ function readNodeContinuationSnapshot(value: unknown, identity: NodeContinuation
     || snapshot.model.modelId !== identity.model.modelId) {
     return { valid: false as const, reason: 'Saved progress does not match the execution configuration' };
   }
+  if (snapshot.subagent && snapshot.loop?.delegate?.runId !== snapshot.subagent.agentRunId) {
+    return { valid: false as const, reason: 'Saved expert does not belong to this execution' };
+  }
   if (snapshot.loop) {
     const loop = snapshot.loop;
+    const delegate = loop.delegate;
+    if (delegate && (delegate.input.parentLoopId !== identity.runId
+      || (delegate.receipt && (delegate.receipt.runId !== delegate.runId || delegate.receipt.callId !== delegate.input.callId))
+      || (delegate.phase === 'result_received' && !delegate.receipt)
+      || (delegate.phase === 'applied' && !loop.result))) {
+      return { valid: false as const, reason: 'Saved expert does not belong to this execution' };
+    }
+    const expertTurn = snapshot.subagent?.turn;
+    if (expertTurn) {
+      const ids = new Set(expertTurn.calls.map(call => call.id));
+      if (Object.entries(expertTurn.records).some(([key, record]) => !ids.has(key) || (record.result && record.result.id !== key))) {
+        return { valid: false as const, reason: 'Invalid saved expert tool batch' };
+      }
+    }
     if (loop.loopId !== identity.runId || loop.execution.loopId !== identity.runId || loop.execution.id !== identity.runId
       || loop.conversation.id !== identity.conversationId || loop.execution.conversationId !== identity.conversationId) {
       return { valid: false as const, reason: 'Saved execution scope does not match' };
@@ -120,11 +172,20 @@ export async function createNodeContinuation(
   let pending = Promise.resolve();
   let stopRequested = false;
 
-  function save(next: NonNullable<typeof snapshot>): Promise<void> {
-    const serialized = JSON.stringify(next);
-    if (serialized !== JSON.stringify(sanitize(next))) throw new RuntimeContinuationFailure('Progress contains model credentials');
-    const state = snapshotSchema.parse(JSON.parse(serialized));
+  function save(update: Partial<NonNullable<typeof snapshot>>): Promise<void> {
+    const serialized = JSON.stringify(update);
+    if (serialized !== JSON.stringify(sanitize(update))) throw new RuntimeContinuationFailure('Progress contains model credentials');
+    const patch = snapshotSchema.partial().parse(JSON.parse(serialized));
     pending = pending.then(async () => {
+      const state = snapshotSchema.parse({ ...snapshot, ...patch,
+        dispatched: patch.dispatched ? { ...snapshot?.dispatched, ...patch.dispatched } : snapshot?.dispatched });
+      if (patch.loop && state.dispatched) {
+        const turn = patch.loop.turn;
+        for (const id of Object.keys(state.dispatched)) {
+          if (!turn?.calls.some(call => call.id === id) || turn.records[id]?.result) delete state.dispatched[id];
+        }
+        if (!Object.keys(state.dispatched).length) delete state.dispatched;
+      }
       const saved = await port.save(revision, state);
       if (!/^[1-9][0-9]*$/.test(saved.revision) || BigInt(saved.revision) <= BigInt(revision)) {
         throw new RuntimeContinuationFailure('Progress revision did not advance');
@@ -139,13 +200,28 @@ export async function createNodeContinuation(
   return {
     entry: snapshot?.entry as unknown as NodeContinuationEntry | undefined,
     /** Rounds of the latest saved progress. */
-    roundsUsed: (): number => snapshot?.loop?.turnCount ?? restored?.turnCount ?? 0,
+    roundsUsed: (): number => (snapshot?.loop?.turnCount ?? restored?.turnCount ?? 0) + (snapshot?.subagent?.completedTurns ?? 0),
+    subagent(runId: string, callId?: string) {
+      const prepared = callId ? snapshot?.loop?.turn?.calls.some(call => call.id === callId && call.name === 'delegate_to_agent')
+        : snapshot?.loop?.delegate?.runId === runId;
+      if (!prepared) throw new RuntimeContinuationFailure('Expert progress requires its saved delegation');
+      return {
+        get restored() { return (callId ? snapshot?.dispatched?.[callId] : snapshot?.subagent) as unknown as SubagentLoopState | undefined; },
+        assertActive: port.assertActive,
+        async save(state: SubagentLoopState) {
+          if (!snapshot || state.agentRunId !== runId) throw new RuntimeContinuationFailure('Expert identity changed');
+          const subagent = state as unknown as z.infer<typeof subagentSchema>;
+          await save({ status: 'running', ...(callId ? { dispatched: { [callId]: subagent } } : { subagent }),
+            fileReads: snapshotConversationFileReads(identity.conversationId) });
+        },
+      };
+    },
     loop: {
       restored,
       ...(port.assertActive ? { assertActive: () => port.assertActive!() } : {}),
       async save(state: RuntimeLoopState): Promise<void> {
         if (!snapshot) throw new RuntimeContinuationFailure('Execution entry must be saved before progress');
-        await save({ ...snapshot, status: 'running', loop: state as unknown as z.infer<typeof loopSchema>, fileReads: snapshotConversationFileReads(identity.conversationId) });
+        await save({ status: 'running', loop: state as unknown as z.infer<typeof loopSchema>, fileReads: snapshotConversationFileReads(identity.conversationId) });
       },
     },
     async start(entry: NodeContinuationEntry): Promise<void> {
@@ -158,10 +234,10 @@ export async function createNodeContinuation(
       await pending;
       if (!snapshot) throw new RuntimeContinuationFailure('Execution progress is unavailable');
       if (status === 'terminal' && !result) throw new RuntimeContinuationFailure('Terminal execution requires its result');
-      await save({ ...snapshot, status, result: result ? runResult.parse(result) : undefined, fileReads: snapshotConversationFileReads(identity.conversationId) });
+      await save({ status, result: result ? runResult.parse(result) : undefined, fileReads: snapshotConversationFileReads(identity.conversationId) });
       if (status === 'suspended' && stopRequested) {
         const cancelled: AgentLoopResult = { reason: 'aborted' };
-        await save({ ...snapshot, status: 'terminal', result: runResult.parse(cancelled) });
+        await save({ status: 'terminal', result: runResult.parse(cancelled) });
         return cancelled;
       }
       return result;

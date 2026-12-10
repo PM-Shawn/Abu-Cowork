@@ -1,18 +1,35 @@
 import { z } from 'zod';
 import { ack, base64, empty, id, jsonObject, jsonValue, sha256, uint } from './methods/common.ts';
-import { permissionMode } from './methods/tasks.ts';
+import { permissionMode, taskEvents } from './methods/tasks.ts';
 import { ProtocolError } from './errors.ts';
 
 // The daemon and one worker talk over the worker's stdio with NDJSON JSON-RPC 2.0.
 // Requests flow both ways; `run.lines` is the only notification.
 
-const waitKind = z.enum(['approval', 'question', 'localStep', 'login', 'verification', 'payment']);
+const waitKind = z.enum(['approval', 'question', 'localStep', 'login', 'verification', 'payment', 'outcome']);
 const stopReason = z.enum([
   'completed', 'aborted', 'error', 'max_turns', 'no_progress', 'awaiting_user', 'enqueued', 'suspended', 'stoppedForHandoff',
 ]);
-const envPath = z.strictObject({ root: z.enum(['workspace', 'home']), path: z.string() });
+const envPath = z.strictObject({ root: z.enum(['workspace', 'home', 'skills']), path: z.string() });
 const dirEntry = z.strictObject({ name: z.string().min(1), kind: z.enum(['file', 'directory', 'symlink', 'other']) });
 const externalEffect = z.enum(['none', 'always', 'perCall']);
+const toolResult = z.union([z.string(), z.array(z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('text'), text: z.string() }),
+  z.strictObject({
+    type: z.literal('image'),
+    source: z.strictObject({ type: z.literal('base64'), media_type: id, data: z.base64() }),
+    outputRef: z.strictObject({ relPath: id, basename: z.string().optional(), sizeBytes: uint.optional() }).optional(),
+  }),
+]))]);
+const headers = z.record(z.string(), z.string());
+export const FETCH_BODY_BYTES = 10 * 1024 * 1024;
+const fetchBody = z.base64().max(Math.ceil(FETCH_BODY_BYTES / 3) * 4).refine(
+  data => data.length * 3 / 4 - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0) <= FETCH_BODY_BYTES,
+);
+const execParams = z.strictObject({
+  toolUseId: id, cmd: z.array(z.string()).min(1), cwd: id, env: headers,
+  stdin: base64.optional(), timeoutMs: z.int().positive(), maxOutputBytes: z.int().positive(),
+});
 
 export const deviceTool = z.strictObject({
   name: id,
@@ -47,13 +64,17 @@ const fileParams = z.discriminatedUnion('op', [
   z.strictObject({ op: z.literal('rename'), path: envPath, to: envPath }),
   z.strictObject({ op: z.literal('remove'), path: envPath }),
   z.strictObject({ op: z.literal('digest'), path: envPath }),
+  z.strictObject({ op: z.literal('mkdir'), path: envPath }),
 ]);
-const fileResult = z.union([
-  z.strictObject({ data: z.base64() }),
-  z.strictObject({ entries: z.array(dirEntry) }),
-  z.strictObject({ sha256 }),
-  ack,
+const fileResults = {
+  read: z.strictObject({ data: z.base64() }), list: z.strictObject({ entries: z.array(dirEntry) }),
+  digest: z.strictObject({ sha256 }), write: ack, rename: ack, remove: ack, mkdir: ack,
+};
+const fileResult = z.union([fileResults.read, fileResults.list, fileResults.digest, ack]);
+const cdpParams = z.discriminatedUnion('op', [
+  z.strictObject({ op: z.literal('read') }), z.strictObject({ op: z.literal('write'), data: base64 }),
 ]);
+const cdpResults = { read: z.strictObject({ data: base64.nullable() }), write: ack };
 
 const questionAnswer = z.strictObject({ header: z.string(), question: z.string(), selected: z.array(z.string()) });
 
@@ -83,14 +104,7 @@ export const daemonMethods = {
     result: z.strictObject({ answers: z.array(questionAnswer) }).nullable(),
   },
   'env.exec': {
-    params: z.strictObject({
-      cmd: z.array(z.string()).min(1),
-      cwd: z.string().min(1),
-      env: z.record(z.string(), z.string()),
-      stdin: base64.optional(),
-      timeoutMs: z.int().positive(),
-      maxOutputBytes: z.int().positive(),
-    }),
+    params: execParams,
     result: z.strictObject({
       exitCode: z.int().nullable(),
       stdout: z.string(),
@@ -100,13 +114,27 @@ export const daemonMethods = {
     }),
   },
   'env.file': { params: fileParams, result: fileResult },
+  'env.fetch': {
+    params: z.strictObject({ toolUseId: id, method: id, url: id.max(2000), headers, body: fetchBody.optional() }),
+    result: z.strictObject({ status: z.int().min(100).max(599), headers, body: fetchBody, finalUrl: id }),
+  },
+  'env.job.start': { params: execParams.extend({ background: z.literal(true) }), result: z.strictObject({ jobId: id }) },
+  'env.job.read': {
+    params: z.strictObject({ jobId: id, offset: uint }),
+    result: z.strictObject({ output: z.string(), nextOffset: uint, done: z.boolean(), exitCode: z.int().nullable(),
+      status: z.enum(['running', 'stopping', 'completed', 'failed', 'stopped', 'interrupted']),
+      interrupted: z.boolean(), truncated: z.boolean() }),
+  },
+  'env.job.stop': { params: z.strictObject({ jobId: id }), result: ack },
+  'env.cdp': {
+    params: cdpParams, result: z.union([cdpResults.read, cdpResults.write]),
+  },
   'ops.begin': {
     params: z.strictObject({ toolUseId: id, toolName: id, inputDigest: sha256, userText: z.string().min(1) }),
-    // `completed` carries the stored result when this tool use already finished in an
-    // earlier attempt; the worker returns it instead of executing the tool again.
-    result: z.strictObject({ opId: id, completed: z.strictObject({ result: jsonValue }).optional() }),
+    result: z.discriminatedUnion('kind', [z.strictObject({ kind: z.literal('execute'), opId: id }),
+      z.strictObject({ kind: z.literal('completed'), result: toolResult })]),
   },
-  'ops.complete': { params: z.strictObject({ opId: id, result: jsonValue }), result: ack },
+  'ops.complete': { params: z.strictObject({ opId: id, result: toolResult }), result: ack },
   'wait.enter': { params: z.strictObject({ kind: waitKind, toolUseId: id, detail: jsonObject }), result: ack },
   'localStep.invoke': {
     params: z.strictObject({ deviceId: id, tool: id, input: jsonObject, reason: z.string() }),
@@ -121,8 +149,15 @@ export const daemonMethods = {
 /** Notifications a worker sends to the daemon. */
 export const workerNotifications = {
   // Raw `messages.jsonl` lines appended since `fromLine` (zero-based line index).
-  'run.lines': z.strictObject({ conversationId: id, fromLine: uint, lines: z.array(jsonObject).min(1) }),
+  'run.lines': taskEvents['conversation.lines'].extend({ lines: taskEvents['conversation.lines'].shape.lines.min(1) }),
 };
+
+const jsonrpc = z.literal('2.0');
+export const workerInboundMessage = z.union([
+  z.strictObject({ jsonrpc, id: z.union([id, z.int()]), method: z.enum(Object.keys(workerMethods) as [WorkerMethod, ...WorkerMethod[]]), params: jsonObject }),
+  z.strictObject({ jsonrpc, id, result: jsonValue }),
+  z.strictObject({ jsonrpc, id, error: z.strictObject({ code: z.int(), message: z.string(), data: jsonValue.optional() }) }),
+]);
 
 export type WorkerMethod = keyof typeof workerMethods;
 export type DaemonMethod = keyof typeof daemonMethods;
@@ -137,6 +172,9 @@ export const WORKER_ERROR_CODES = {
   revisionConflict: -32040,
   /** `env.file` addressed a path that does not exist. */
   notFound: -32041,
+  opUndecided: -32042,
+  outcomeUnknown: -32043,
+  requestDenied: -32044,
 } as const;
 
 /** Worker process exit codes. Every settled run, `suspended` included, exits with `settled`. */
@@ -144,6 +182,7 @@ export const WORKER_EXIT_CODES = {
   settled: 0,
   failed: 1,
   revisionConflict: 2,
+  protocolFailure: 2,
 } as const;
 
 const methodSchemas = new Map<string, { params: z.ZodType; result: z.ZodType }>(
@@ -158,10 +197,13 @@ export function parseWorkerParams(method: string, params: unknown): unknown {
   return parsed.data;
 }
 
-export function parseWorkerResult(method: string, result: unknown): unknown {
+export function parseWorkerResult(method: string, result: unknown, params?: unknown): unknown {
   const schemas = methodSchemas.get(method);
   if (!schemas) throw new ProtocolError(`Unknown worker method: ${method}`);
-  const parsed = schemas.result.safeParse(result);
+  let schema = schemas.result;
+  if (params !== undefined && method === 'env.file') schema = fileResults[fileParams.parse(params).op];
+  if (params !== undefined && method === 'env.cdp') schema = cdpResults[cdpParams.parse(params).op];
+  const parsed = schema.safeParse(result);
   if (!parsed.success) throw new ProtocolError(`Invalid result for ${method}`, { cause: parsed.error });
   return parsed.data;
 }

@@ -2,12 +2,26 @@ use envd::{agent::{Agent, command_environment}, frames::Frame};
 use std::{collections::BTreeMap, io::Cursor, path::Path, sync::{Arc, Mutex}};
 
 #[test]
+fn mkdir_uses_the_root_and_skills_are_read_only() {
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let fixture = tempfile::tempdir_in(scratch).unwrap();
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let mut agent = Agent::with_skills(fixture.path(), fixture.path(), fixture.path(), output).unwrap();
+    agent.control(1, br#"{"op":"mkdir","root":"workspace","path":"a/b"}"#).unwrap();
+    assert!(fixture.path().join("a/b").is_dir());
+    assert!(agent.control(2, br#"{"op":"mkdir","root":"skills","path":"c"}"#).is_err());
+    assert!(agent.control(3, br#"{"op":"write","root":"skills","path":"new"}"#).is_err());
+    assert!(agent.control(4, br#"{"op":"list","root":"skills","path":"a"}"#).is_ok());
+}
+
+#[test]
 fn file_and_command_channels_use_real_files_and_processes() {
     let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent");
     std::fs::create_dir_all(&scratch).unwrap();
     let fixture = tempfile::tempdir_in(scratch).unwrap();
     let output = Arc::new(Mutex::new(Vec::new()));
-    let mut agent = Agent::new(fixture.path(), fixture.path(), output.clone()).unwrap();
+    let mut agent = Agent::with_skills(fixture.path(), fixture.path(), fixture.path(), output.clone()).unwrap();
     agent.control(1, br#"{"op":"write","root":"workspace","path":"doc"}"#).unwrap();
     agent.receive(Frame { channel: 4, id: 1, bytes: b"hello".to_vec() }).unwrap();
     agent.control(2, br#"{"op":"read","root":"workspace","path":"doc"}"#).unwrap();
@@ -38,7 +52,7 @@ fn standard_input_and_termination_address_the_requested_process() {
     std::fs::create_dir_all(&scratch).unwrap();
     let fixture = tempfile::tempdir_in(scratch).unwrap();
     let output = Arc::new(Mutex::new(Vec::new()));
-    let mut agent = Agent::new(fixture.path(), fixture.path(), output.clone()).unwrap();
+    let mut agent = Agent::with_skills(fixture.path(), fixture.path(), fixture.path(), output.clone()).unwrap();
     let start = br#"{"op":"exec","cmd":["/bin/cat"],"cwd":"/","stdin":true,"env":{}}"#;
     agent.control(7, start).unwrap();
     assert!(agent.control(7, start).is_err());

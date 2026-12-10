@@ -40,7 +40,7 @@ describe('externalOps', () => {
       await Promise.resolve();
       expect(log.map(entry => entry.method)).toEqual(['ops.begin']);
       expect(ran).toBe(false);
-      release({ opId: 'op-1' });
+      release({ kind: 'execute', opId: 'op-1' });
       await expect(pending).resolves.toBe('HTTP 201 Created');
       expect(ran).toBe(true);
       expect(log).toEqual([
@@ -63,7 +63,7 @@ describe('externalOps', () => {
     it('returns the stored result of a completed operation and does not run the tool again', async () => {
       const log: Recorded[] = [];
       let ran = false;
-      const result = await runExternalOperation(daemon({ 'ops.begin': async () => ({ opId: 'op-1', completed: { result: 'HTTP 201 Created' } }) }, log), call, async () => {
+      const result = await runExternalOperation(daemon({ 'ops.begin': async () => ({ kind: 'completed', result: 'HTTP 201 Created' }) }, log), call, async () => {
         ran = true;
         return 'sent twice';
       });
@@ -75,7 +75,7 @@ describe('externalOps', () => {
     it('fails the run when the result cannot be recorded', async () => {
       const log: Recorded[] = [];
       const pending = runExternalOperation(daemon({
-        'ops.begin': async () => ({ opId: 'op-1' }),
+        'ops.begin': async () => ({ kind: 'execute', opId: 'op-1' }),
         'ops.complete': async () => { throw new Error('disk full'); },
       }, log), call, async () => 'sent');
       await expect(pending).rejects.toBeInstanceOf(RuntimeContinuationFailure);
@@ -102,11 +102,9 @@ describe('externalOps', () => {
       expect(isExternalBrowserAction(enter)).toBe(true);
     });
 
-    it('does not count ordinary clicks and keys', () => {
-      expect(isExternalBrowserAction({ kind: 'click', target: { tagName: 'button', type: 'button', inForm: true } })).toBe(false);
-      expect(isExternalBrowserAction({ kind: 'click', target: { tagName: 'a', inForm: false } })).toBe(false);
-      expect(isExternalBrowserAction({ kind: 'press', key: 'Enter', target: { tagName: 'input', inForm: false } })).toBe(false);
-      expect(isExternalBrowserAction({ kind: 'press', key: 'a', target: { tagName: 'input', inForm: true } })).toBe(false);
+    it('records clicks and keys that can trigger scripted requests', () => {
+      expect(isExternalBrowserAction({ kind: 'click', target: { tagName: 'a', inForm: false } })).toBe(true);
+      expect(isExternalBrowserAction({ kind: 'press', key: 'a', target: { tagName: 'input', inForm: true } })).toBe(true);
       expect(isExternalBrowserAction({ kind: 'other' })).toBe(false);
     });
 
@@ -114,7 +112,7 @@ describe('externalOps', () => {
       const log: Recorded[] = [];
       const order: string[] = [];
       const answers = {
-        'ops.begin': async () => { order.push('begin'); return { opId: 'op-1' }; },
+        'ops.begin': async () => { order.push('begin'); return { kind: 'execute', opId: 'op-1' }; },
         'ops.complete': async () => { order.push('complete'); return { ok: true }; },
       };
       const browserCall = { toolUseId: 'tool-2', toolName: 'browser_click', input: { ref: 'e5' } };
@@ -123,11 +121,11 @@ describe('externalOps', () => {
       expect(order).toEqual(['begin', 'click', 'complete', 'begin', 'press', 'complete']);
     });
 
-    it('records a later non-GET navigation after the action', async () => {
+    it('records the action before a scripted navigation', async () => {
       const log: Recorded[] = [];
       const order: string[] = [];
       const answers = {
-        'ops.begin': async () => { order.push('begin'); return { opId: 'op-1' }; },
+        'ops.begin': async () => { order.push('begin'); return { kind: 'execute', opId: 'op-1' }; },
         'ops.complete': async () => { order.push('complete'); return { ok: true }; },
       };
       const result = await runBrowserAction(daemon(answers, log), { toolUseId: 'tool-4', toolName: 'browser_click', input: { ref: 'e9' } },
@@ -138,14 +136,13 @@ describe('externalOps', () => {
           return 'clicked';
         });
       expect(result).toBe('clicked');
-      expect(order).toEqual(['click', 'begin', 'complete']);
-      expect(log[0]).toMatchObject({ method: 'ops.begin', params: { userText: 'POST https://example.com/cart' } });
+      expect(order).toEqual(['begin', 'click', 'complete']);
     });
 
     it('records nothing for an action that sends only GET navigations', async () => {
       const log: Recorded[] = [];
       await runBrowserAction(daemon({}, log), { toolUseId: 'tool-5', toolName: 'browser_click', input: {} },
-        { kind: 'click', target: { tagName: 'a', inForm: false } }, async observe => {
+        { kind: 'other' }, async observe => {
           observe({ method: 'GET', url: 'https://example.com/page' });
           return 'clicked';
         });

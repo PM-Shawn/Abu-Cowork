@@ -33,6 +33,7 @@ export interface DaemonChannel {
   notify(method: 'run.lines', params: unknown): void;
   /** Routes one response line from the daemon. */
   receive(message: { id: string; result?: unknown; error?: { code: number; message: string; data?: unknown } }): void;
+  close(): void;
   /** Requests still waiting for the daemon. */
   readonly pending: number;
   /** Resolves once no request is waiting. */
@@ -46,11 +47,11 @@ export interface DaemonChannel {
  */
 export function createDaemonChannel(options: {
   write(message: unknown): void;
-  onRevisionConflict(): void;
+  fatal(error: unknown): void;
 }): DaemonChannel {
   let counter = 0;
-  let conflicted = false;
-  const waiting = new Map<string, { method: string; resolve(value: unknown): void; reject(error: Error): void }>();
+  let closed = false;
+  const waiting = new Map<string, { method: string; params: unknown; resolve(value: unknown): void; reject(error: Error): void }>();
   const idleWaiters: Array<() => void> = [];
   function settleIdle(): void {
     if (waiting.size) return;
@@ -58,36 +59,44 @@ export function createDaemonChannel(options: {
   }
   return {
     request(method, params) {
-      if (conflicted) return Promise.reject(new Error('A newer attempt owns this run'));
+      if (closed) return Promise.reject(new Error('The daemon input is closed'));
       // Validate the form that crosses the pipe: absent optional fields are dropped by JSON.
-      const parsed = parseWorkerParams(method, JSON.parse(JSON.stringify(params)));
+      const parsed = Promise.resolve().then(() => parseWorkerParams(method, JSON.parse(JSON.stringify(params))));
       counter += 1;
       const id = `sq-${counter}`;
-      return new Promise((resolve, reject) => {
+      return parsed.then(valid => new Promise<Result<typeof method>>((resolve, reject) => {
+        if (closed) { reject(new Error('The daemon input is closed')); return; }
         waiting.set(id, {
-          method,
+          method, params: valid,
           resolve: value => resolve(value as never),
           reject,
         });
-        options.write({ jsonrpc: '2.0', id, method, params: parsed });
-      });
+        options.write({ jsonrpc: '2.0', id, method, params: valid });
+      }), error => { options.fatal(error); throw error; });
     },
     notify(method, params) {
-      options.write({ jsonrpc: '2.0', method, params: parseWorkerNotification(method, params) });
+      const result = Promise.resolve().then(() => parseWorkerNotification(method, params));
+      void result.then(valid => options.write({ jsonrpc: '2.0', method, params: valid }), options.fatal);
     },
     receive(message) {
       const entry = waiting.get(message.id);
       if (!entry) throw new Error(`Response to an unknown request: ${message.id}`);
       waiting.delete(message.id);
       const { error } = message;
-      if (error && entry.method === 'state.save' && error.code === WORKER_ERROR_CODES.revisionConflict) {
-        conflicted = true;
-        options.onRevisionConflict();
+      if (error) {
+        const failure = new DaemonRequestError(entry.method, error.code, error.message, error.data);
+        if (entry.method === 'ops.complete' || (entry.method === 'ops.begin' && error.code === WORKER_ERROR_CODES.opUndecided)
+          || (entry.method === 'state.save' && error.code === WORKER_ERROR_CODES.revisionConflict)) options.fatal(failure);
+        entry.reject(failure);
+      } else {
+        entry.resolve(parseWorkerResult(entry.method, message.result, entry.params));
       }
-      const outcome = error
-        ? Promise.reject(new DaemonRequestError(entry.method, error.code, error.message, error.data))
-        : Promise.resolve().then(() => parseWorkerResult(entry.method, message.result));
-      outcome.then(entry.resolve, entry.reject);
+      settleIdle();
+    },
+    close() {
+      closed = true;
+      for (const entry of waiting.values()) entry.reject(new Error('The daemon input is closed'));
+      waiting.clear();
       settleIdle();
     },
     get pending() { return waiting.size; },

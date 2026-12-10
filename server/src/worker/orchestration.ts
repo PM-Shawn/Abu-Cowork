@@ -1,6 +1,6 @@
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
-import type { Conversation, ToolExecutionContext } from '@/types';
+import type { Conversation, Skill, ToolExecutionContext } from '@/types';
 import type { RuntimeHost } from '@/core/agent/runtimeHost';
 import type { RuntimeModelIdentity } from '@/core/agent/runtimeModelIdentity';
 import type { OrchestrationResources } from '@/core/agent/orchestrationResources';
@@ -11,10 +11,13 @@ import { loadAllRules, type ProjectRulesSource } from '@/core/agent/projectRules
 import { createOrchestrator } from '@/core/agent/orchestratorCore';
 import { createEntryOrchestration } from '@/core/agent/entryOrchestrationCore';
 import { runtimeHostContext } from '../../../sidecar/src/runtimeHostContext';
-import { ENV_WORKSPACE, isEnvPath, type EnvFiles } from './hosts/envFiles';
+import { ENV_SKILLS_DIR, ENV_WORKSPACE, isEnvPath, withEnvSkillFiles, type EnvFiles } from './hosts/envFiles';
 
-/** Where the daemon puts the run's skill files inside the task environment. */
-export const ENV_SKILLS_DIR = '/opt/abu-skills';
+function environmentSkill<T extends Skill | undefined | null>(skill: T): T {
+  if (!skill || skill.source === 'project' || skill.source === 'project-standard') return skill;
+  const skillDir = path.posix.join(ENV_SKILLS_DIR, skill.name);
+  return { ...skill, skillDir, filePath: path.posix.join(skillDir, path.basename(skill.filePath)) };
+}
 
 function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
@@ -88,18 +91,20 @@ export async function createWorkerOrchestrationResources(input: WorkerOrchestrat
   const { homeDir } = host.directories;
   const skills = new SkillLoader();
   const agents = new AgentRegistry();
-  await runtimeHostContext.run(host, async () => {
-    await skills.discoverSkills(null, projectKey);
+  const skillHost = { ...host, resourceFiles: withEnvSkillFiles(host.resourceFiles, env) };
+  await runtimeHostContext.run(skillHost, async () => {
+    await skills.discoverWorkspaceSkills(ENV_WORKSPACE, projectKey);
     await agents.discoverAgents();
   });
   const rules = createRuleSource(homeDir, env);
   return {
     skills: {
-      getSkill: name => skills.getSkill(name),
+      fileReferenceRoot: ENV_SKILLS_DIR,
+      getSkill: name => environmentSkill(skills.getSkill(name)),
       getAvailableSkills: () => skills.getAvailableSkills(),
-      refreshSkill: name => runtimeHostContext.run(host, () => skills.refreshSkill(name)),
-      loadSkill: name => runtimeHostContext.run(host, () => skills.loadSkill(name)),
-      listSupportingFiles: name => runtimeHostContext.run(host, () => skills.listSupportingFiles(name)),
+      refreshSkill: name => runtimeHostContext.run(skillHost, async () => environmentSkill(await skills.refreshSkill(name))),
+      loadSkill: name => runtimeHostContext.run(skillHost, async () => environmentSkill(await skills.loadSkill(name))),
+      listSupportingFiles: name => runtimeHostContext.run(skillHost, () => skills.listSupportingFiles(name)),
     },
     agents: {
       getAgent: name => agents.getAgent(name),
@@ -139,9 +144,9 @@ export async function createWorkerOrchestrationResources(input: WorkerOrchestrat
     now: () => new Date(),
     getCapabilities: () => ({
       toolNames: new Set(host.toolInvoker.getAllTools().map(tool => tool.name)),
-      directDelegation: false,
+      directDelegation: true,
       skillsDir: ENV_SKILLS_DIR,
-      agentsDir: path.join(homeDir, '.abu', 'agents'),
+      agentsDir: ENV_SKILLS_DIR,
     }),
     strictResourceReads: true,
   };

@@ -922,7 +922,6 @@ describe('isVisionUnsupportedError', () => {
 // bytes (which precede the history and would re-bill the whole conversation
 // on every change) and never persisted to chatStore.
 describe('buildVolatileContextTail', () => {
-
   it('returns undefined when there is nothing to inject', () => {
     expect(buildVolatileContextTail({})).toBeUndefined();
     expect(buildVolatileContextTail({ todoState: '', relevantMemoriesSection: '' })).toBeUndefined();

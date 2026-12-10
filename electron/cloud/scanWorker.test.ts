@@ -69,6 +69,17 @@ describe('folder scan before a cloud task', () => {
     expect(scan.excluded).toEqual([{ path: '.env.production', reason: 'sensitive' }, { path: '.ssh', reason: 'sensitive' }]);
   });
 
+  it('sends Keynote decks named .key and leaves out every other .key file', async () => {
+    await fs.writeFile(path.join(root, 'deck.key'), Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]));
+    await fs.mkdir(path.join(root, 'old deck.key'));
+    await fs.writeFile(path.join(root, 'old deck.key', 'index.apxl'), '<xml/>');
+    await fs.writeFile(path.join(root, 'server.key'), '-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n');
+    await fs.writeFile(path.join(root, 'empty.key'), '');
+    const scan = await scanFolder(root);
+    expect(scan.files.map((file: { path: string }) => file.path)).toEqual(['deck.key', 'old deck.key/index.apxl']);
+    expect(scan.excluded).toEqual([{ path: 'empty.key', reason: 'sensitive' }, { path: 'server.key', reason: 'sensitive' }]);
+  });
+
   it('names a file written in NFD by its NFC form and keeps the name the disk spells', async () => {
     const nfd = 'Cafe\u0301.txt';
     await fs.writeFile(path.join(root, nfd), 'menu');

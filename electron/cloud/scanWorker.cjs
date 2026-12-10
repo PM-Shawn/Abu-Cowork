@@ -54,6 +54,25 @@ async function hashFile(absolute, size) {
   return { sha256: whole.digest('hex'), chunks };
 }
 
+/**
+ * What `isExcludedFromUpload` needs to know of the entry at `absolute`: its kind and, for a
+ * `.key` file, its first bytes (a Keynote deck is a zip file).
+ */
+async function uploadEntry(absolute, stat, relative) {
+  const { KEY_HEAD_BYTES, needsKeyHead } = require('../../src/core/cloud/uploadExclusions.ts');
+  if (stat.isDirectory()) return { kind: 'directory' };
+  if (!stat.isFile()) return { kind: 'other' };
+  if (!needsKeyHead(relative)) return { kind: 'file' };
+  const handle = await fs.open(absolute, 'r');
+  try {
+    const head = Buffer.alloc(KEY_HEAD_BYTES);
+    const { bytesRead } = await handle.read(head, 0, KEY_HEAD_BYTES, 0);
+    return { kind: 'file', head: head.subarray(0, bytesRead) };
+  } finally {
+    await handle.close();
+  }
+}
+
 async function scan(root, platform, onProgress) {
   const { isExcludedFromUpload } = require('../../src/core/cloud/uploadExclusions.ts');
   if (!path.isAbsolute(root)) throw new Error('The folder path must be absolute');
@@ -72,12 +91,12 @@ async function scan(root, platform, onProgress) {
       const relative = localPath.normalize('NFC');
       if (names.has(relative)) throw new Error(`Two files are named ${relative}`);
       names.add(relative);
-      if (isExcludedFromUpload(relative)) {
+      const absolute = path.join(directory, name);
+      const stat = await fs.lstat(absolute);
+      if (isExcludedFromUpload(relative, await uploadEntry(absolute, stat, relative))) {
         excluded.push({ path: relative, reason: 'sensitive' });
         continue;
       }
-      const absolute = path.join(directory, name);
-      const stat = await fs.lstat(absolute);
       if (stat.isDirectory()) {
         await walk(absolute, localPath);
       } else if (stat.isSymbolicLink()) {
@@ -143,4 +162,4 @@ if (!isMainThread && workerData?.root) {
     .then((result) => parentPort.postMessage({ type: 'done', scan: result }));
 }
 
-module.exports = { scanFolder, linkStaysInFolder, CHUNK_BYTES };
+module.exports = { scanFolder, linkStaysInFolder, uploadEntry, CHUNK_BYTES };

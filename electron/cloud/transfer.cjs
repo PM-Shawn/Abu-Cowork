@@ -11,7 +11,7 @@
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { CHUNK_BYTES, linkStaysInFolder, scanFolder } = require('./scanWorker.cjs');
+const { CHUNK_BYTES, linkStaysInFolder, scanFolder, uploadEntry } = require('./scanWorker.cjs');
 
 const READ_CHUNK = 256 * 1024;
 const MAX_ACK_BYTES = 4096;
@@ -308,8 +308,11 @@ function createTransferHost(options) {
   async function describeFile(request) {
     const { isExcludedFromUpload } = require('../../src/core/cloud/uploadExclusions.ts');
     const absolute = absoluteFolder(request.path);
-    if (isExcludedFromUpload(absolute.split(path.sep).filter(Boolean).join('/'))) throw hostError('excluded', 'This file is never sent to the cloud');
     const stat = await fs.lstat(absolute);
+    const relative = absolute.split(path.sep).filter(Boolean).join('/');
+    if (isExcludedFromUpload(relative, await uploadEntry(absolute, stat, relative))) {
+      throw hostError('excluded', 'This file is never sent to the cloud');
+    }
     if (!stat.isFile()) throw hostError('invalid', 'Only a file can be added to a cloud folder');
     const file = {
       name: path.basename(absolute).normalize('NFC'), size: stat.size, sha256: await digestFile(absolute),

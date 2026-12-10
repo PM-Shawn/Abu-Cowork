@@ -4,7 +4,7 @@ import { readTextFile, readDir, exists, lstat } from '@tauri-apps/plugin-fs';
 import { homeDir, appDataDir, resolve, resolveResource } from '@tauri-apps/api/path';
 import type { Skill, SkillMetadata, SkillHookEntry, SkillSource } from '../../types';
 import { joinPath, getParentDir, normalizeSeparators } from '../../utils/pathUtils';
-import { sanitizePath } from '../memdir/paths';
+import { resolveProjectKey } from '../memdir/projectKey';
 import { pluginSkillLocations } from '../plugin/skillRoots';
 import { scanPluginPackage } from '../plugin/fsOps';
 import { isEnterpriseModuleActive } from '../enterprise/entitlement';
@@ -165,7 +165,7 @@ export class SkillLoader {
   private nameClaims: Array<{ name: string; source: SkillSource }> = [];
   /** Skills the first-win rule dropped, with the source they came from. */
   private shadowed: Skill[] = [];
-  /** Last workspace this loader was discovered against (null = global-only). */
+  /** Last workspace path this loader was discovered against. */
   private currentWorkspace: string | null = null;
 
   /**
@@ -176,6 +176,8 @@ export class SkillLoader {
    *   WITH workspacePath:
    *     1. {workspace}/.abu/skills/              (project, git-shareable)
    *     2. {workspace}/.agents/skills/           (project-standard)
+   *
+   *   WITH projectKey or workspacePath:
    *     3. ~/.abu/projects/<key>/skills/         (workspace-auto, agent-written)
    *     4. ~/.abu/projects/<key>/skills/drafts/ (draft, pending review)
    *
@@ -184,11 +186,9 @@ export class SkillLoader {
    *     6. ~/.agents/skills/                     (standard cross-client)
    *     7. ~/.abu/plugin-packages/…/skills/      (plugin, below the user's own)
    *     8. <resource>/builtin-skills/            (bundled)
-   *
-   * With `workspacePath=null`, steps 1-4 are skipped and the loader
-   * returns only the global + builtin set.
    */
-  async discoverSkills(workspacePath?: string | null): Promise<SkillMetadata[]> {
+  async discoverSkills(workspacePath?: string | null, projectKey?: string): Promise<SkillMetadata[]> {
+    const key = resolveProjectKey(workspacePath, projectKey);
     this.skills.clear();
     this.nameClaims = [];
     this.shadowed = [];
@@ -231,16 +231,13 @@ export class SkillLoader {
         { path: joinPath(workspacePath, '.abu/skills'), source: 'project' },
         { path: joinPath(workspacePath, '.agents/skills'), source: 'project-standard' },
       );
-      // Agent auto-write + drafts land under ~/.abu/projects/<sanitized>/, aligned
-      // with the memdir key-sanitization convention so memory + skills share the
-      // same per-workspace namespace on disk.
-      //
+    }
+    if (key !== undefined) {
       // NOTE: drafts dir is "drafts" (visible), not ".drafts" (hidden). Tauri's
       // fs plugin glob scopes ($HOME/**) follow Unix glob rules where **
       // does not traverse dot-prefixed directories — a hidden drafts/ dir
       // would be read-blocked at the capability layer. The visible name lets
       // $HOME/.abu/** cover it without per-path capability entries.
-      const key = sanitizePath(normalizeSeparators(workspacePath));
       dirs.push(
         { path: joinPath(home, '.abu/projects', key, 'skills'), source: 'workspace-auto' },
         { path: joinPath(home, '.abu/projects', key, 'skills/drafts'), source: 'draft' },

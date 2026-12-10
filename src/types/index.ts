@@ -966,6 +966,12 @@ export interface ToolDefinition {
     required?: string[];
   };
   execute: (input: Record<string, unknown>, context?: ToolExecutionContext) => Promise<ToolResult>;
+  /** External operations must be recorded before execution. Defaults to 'none'. */
+  externalEffect?: 'none' | 'always' | 'perCall';
+  /** Where the tool can execute. Defaults to 'server'. */
+  location?: 'server' | 'device';
+  /** Identifies the device selected for a device tool. */
+  deviceId?: string;
   /** Runtime-only contract, not part of the model-facing input schema.
    * Computer-use presentation also requires ordered batch/status handling.
    * Host Gate owns approval-aware time/step limits; the executor adds no timer

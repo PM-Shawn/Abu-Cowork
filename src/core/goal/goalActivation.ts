@@ -1,7 +1,9 @@
+import { getGoalActivationStore, resetGoalActivationStoreForTest } from './goalActivationStore';
+
 /**
  * Whether a conversation's goal may start automatic rounds right now.
  *
- * Deliberately process-local and never persisted: the map is empty on every
+ * Desktop activation is process-local: the map is empty on every
  * app start, so a goal restored from disk is always disarmed and can only run
  * again after the user resumes it ("opening a conversation does not authorize
  * spending" — same rule as DSH's goal driver). Any unexpected event (run
@@ -39,11 +41,12 @@ export interface GoalActivation {
   retry?: GoalRetry;
   /** While armed: automatic retries made since the last run that did not fail. */
   retriesUsed?: number;
+  /** Time the user was notified about sustained retries in this streak. */
+  retryNotifiedAt?: number;
 }
 
 type Listener = (conversationId: string) => void;
 
-const activations = new Map<string, GoalActivation>();
 const listeners = new Set<Listener>();
 
 function notify(conversationId: string): void {
@@ -53,7 +56,7 @@ function notify(conversationId: string): void {
 /** Activation for the conversation's CURRENT goal; a stale entry for another goal reads as disarmed-by-restart. */
 export function getGoalActivation(conversationId: string, goalId: string | undefined): GoalActivation | undefined {
   if (!goalId) return undefined;
-  const entry = activations.get(conversationId);
+  const entry = getGoalActivationStore().get(conversationId);
   if (entry && entry.goalId === goalId) return entry;
   return { goalId, armed: false, disarmReason: 'restart' };
 }
@@ -63,7 +66,7 @@ export function isGoalArmed(conversationId: string, goalId: string | undefined):
 }
 
 export function armGoal(conversationId: string, goalId: string, now: number): void {
-  activations.set(conversationId, { goalId, armed: true, armedAt: now });
+  getGoalActivationStore().set(conversationId, { goalId, armed: true, armedAt: now });
   notify(conversationId);
 }
 
@@ -72,6 +75,7 @@ export function armGoal(conversationId: string, goalId: string, now: number): vo
  * restart the count from `now`. 0 when the goal is not armed.
  */
 export function takeArmedElapsed(conversationId: string, goalId: string, now: number): number {
+  const activations = getGoalActivationStore();
   const entry = activations.get(conversationId);
   if (!entry || entry.goalId !== goalId || !entry.armed || entry.armedAt === undefined) return 0;
   const elapsed = Math.max(0, now - entry.armedAt);
@@ -81,6 +85,7 @@ export function takeArmedElapsed(conversationId: string, goalId: string, now: nu
 
 /** Stop counting working time for an armed goal until `startArmedClock`. */
 export function suspendArmedClock(conversationId: string, goalId: string): void {
+  const activations = getGoalActivationStore();
   const entry = activations.get(conversationId);
   if (!entry || entry.goalId !== goalId || !entry.armed || entry.armedAt === undefined) return;
   const next: GoalActivation = { ...entry };
@@ -90,6 +95,7 @@ export function suspendArmedClock(conversationId: string, goalId: string): void 
 
 /** Count working time from `now` for an armed goal whose clock is suspended. */
 export function startArmedClock(conversationId: string, goalId: string, now: number): void {
+  const activations = getGoalActivationStore();
   const entry = activations.get(conversationId);
   if (!entry || entry.goalId !== goalId || !entry.armed || entry.armedAt !== undefined) return;
   activations.set(conversationId, { ...entry, armedAt: now });
@@ -101,6 +107,7 @@ export function startArmedClock(conversationId: string, goalId: string, now: num
  * or until the goal is armed or disarmed again.
  */
 export function setGoalRetry(conversationId: string, goalId: string, retry: GoalRetry | undefined): void {
+  const activations = getGoalActivationStore();
   const entry = activations.get(conversationId);
   if (!entry || entry.goalId !== goalId || !entry.armed) return;
   if (!retry && !entry.retry) return;
@@ -117,17 +124,28 @@ export function setGoalRetry(conversationId: string, goalId: string, retry: Goal
 
 /** A run did not fail: the next failure starts the retry sequence over. */
 export function resetGoalRetries(conversationId: string, goalId: string): void {
+  const activations = getGoalActivationStore();
   const entry = activations.get(conversationId);
   if (!entry || entry.goalId !== goalId || !entry.armed) return;
   if (!entry.retry && entry.retriesUsed === undefined) return;
   const next: GoalActivation = { ...entry };
   delete next.retry;
   delete next.retriesUsed;
+  delete next.retryNotifiedAt;
   activations.set(conversationId, next);
   notify(conversationId);
 }
 
+export function markGoalRetryNotified(conversationId: string, goalId: string, at: number): boolean {
+  const activations = getGoalActivationStore();
+  const entry = activations.get(conversationId);
+  if (!entry || entry.goalId !== goalId || !entry.armed || entry.retryNotifiedAt !== undefined) return false;
+  activations.set(conversationId, { ...entry, retryNotifiedAt: at });
+  return true;
+}
+
 export function disarmGoal(conversationId: string, goalId: string, reason: GoalDisarmReason): void {
+  const activations = getGoalActivationStore();
   const entry = activations.get(conversationId);
   if (entry && entry.goalId === goalId && !entry.armed && entry.disarmReason === reason) return;
   activations.set(conversationId, { goalId, armed: false, disarmReason: reason });
@@ -135,7 +153,9 @@ export function disarmGoal(conversationId: string, goalId: string, reason: GoalD
 }
 
 export function clearGoalActivation(conversationId: string): void {
-  if (!activations.delete(conversationId)) return;
+  const activations = getGoalActivationStore();
+  if (!activations.get(conversationId)) return;
+  activations.delete(conversationId);
   notify(conversationId);
 }
 
@@ -147,5 +167,5 @@ export function subscribeGoalActivation(listener: Listener): () => void {
 
 /** Test-only reset. */
 export function resetGoalActivationsForTest(): void {
-  activations.clear();
+  resetGoalActivationStoreForTest();
 }

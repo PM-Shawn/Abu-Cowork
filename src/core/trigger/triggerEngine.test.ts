@@ -9,6 +9,12 @@ import { setMigratedBrowserSettings } from '@/test/migratedBrowserSettings';
  * minimal mocking — focusing on the event handling path.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { watch } from '@tauri-apps/plugin-fs';
+import { installDesktopRunPorts } from '@/core/ports/desktopPorts';
+import { installNotifier, type Notifier } from '@/core/ports/notifier';
+import { installRunLauncher, type RunLauncher } from '@/core/ports/runLauncher';
 import { useTriggerStore } from '../../stores/triggerStore';
 import { useChatStore } from '../../stores/chatStore';
 import type { Trigger, TriggerEventPayload } from '../../types/trigger';
@@ -73,6 +79,10 @@ vi.mock('../im/pluginRegistry', () => ({
 
 // Import after mocks
 import { resolveTriggerBindAddress, triggerEngine } from './triggerEngine';
+import { installChannelReader, type ChannelReader } from './channelReaderPort';
+import { installDesktopTriggerPorts } from './desktopPorts';
+import { getTriggerHost } from './triggerHostPort';
+import { installTriggerStore, type TriggerStore } from './triggerStorePort';
 import { resolveTriggerCallbacks } from './triggerPermission';
 import { useIMChannelStore } from '../../stores/imChannelStore';
 import { notifyTriggerCompleted } from '../../utils/notifications';
@@ -134,13 +144,15 @@ describe('resolveTriggerBindAddress', () => {
 describe('TriggerEngine', () => {
   beforeEach(() => {
     vi.useFakeTimers();
+    installDesktopRunPorts();
+    installDesktopTriggerPorts();
     runAgentLoopMock.mockClear();
     runAgentLoopMock.mockResolvedValue({ reason: 'completed' });
     createAuthorizationScopeMock.mockClear();
     createAuthorizationScopeMock.mockReturnValue('scope-trigger-test');
     disposeAuthorizationScopeMock.mockClear();
     // Reset stores
-    useTriggerStore.setState({ triggers: {}, triggerOrder: [] });
+    useTriggerStore.setState({ triggers: {} });
     useChatStore.setState({
       conversations: {},
       activeConversationId: null,
@@ -152,6 +164,110 @@ describe('TriggerEngine', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('records and launches a trigger run through the installed ports', async () => {
+    const now = 1_700_000_000_000;
+    vi.setSystemTime(now);
+    const trigger = makeTrigger({
+      id: 'trigger-port',
+      output: {
+        enabled: true,
+        target: 'im_channel',
+        outputChannelId: 'port-channel',
+        extractMode: 'last_message',
+      },
+    });
+    const get = vi.fn((id: string) => id === trigger.id ? trigger : undefined);
+    const appendRun = vi.fn<TriggerStore['appendRun']>();
+    const updateRun = vi.fn<TriggerStore['updateRun']>();
+    const resolveApprovalTarget = vi.fn<ChannelReader['resolveApprovalTarget']>(() => null);
+    const startRun = vi.fn<RunLauncher['startRun']>().mockResolvedValue({ reason: 'completed' });
+    const notify = vi.fn<Notifier['notify']>();
+    installTriggerStore({
+      list: () => [trigger],
+      get,
+      upsert: vi.fn(),
+      remove: vi.fn(),
+      appendRun,
+      updateRun,
+    });
+    installChannelReader({ get: () => undefined, resolveApprovalTarget });
+    installRunLauncher({ startRun });
+    installNotifier({ notify });
+
+    await triggerEngine.handleEvent(trigger.id, { data: { source: 'port' } });
+
+    expect(get).toHaveBeenCalledWith(trigger.id);
+    expect(appendRun).toHaveBeenCalledWith(expect.objectContaining({
+      id: expect.any(String),
+      triggerId: trigger.id,
+      status: 'running',
+      startedAt: now,
+      eventSummary: '{"source":"port"}',
+    }));
+    const [run] = appendRun.mock.calls[0]!;
+    expect(updateRun).toHaveBeenNthCalledWith(1, run.id, {
+      status: 'completed',
+      completedAt: now,
+    });
+    expect(updateRun).toHaveBeenNthCalledWith(2, run.id, { outputStatus: 'pending' });
+    expect(updateRun).toHaveBeenNthCalledWith(3, run.id, { outputStatus: 'sent', outputSentAt: now });
+    expect(useChatStore.getState().conversations[run.conversationId]?.triggerId).toBe(trigger.id);
+    expect(resolveApprovalTarget).toHaveBeenCalledWith(trigger.output);
+    expect(startRun).toHaveBeenCalledWith({
+      conversationId: run.conversationId,
+      message: 'Do something with {\n  "source": "port"\n}',
+      hidden: true,
+      source: 'trigger',
+    });
+    expect(notify).toHaveBeenCalledWith({ kind: 'done', conversationId: run.conversationId, text: trigger.name });
+  });
+
+  it('keeps a queued trigger run pending completion by the host', async () => {
+    const trigger = makeTrigger({ id: 'trigger-port-queued' });
+    useTriggerStore.setState({ triggers: { [trigger.id]: trigger } });
+    installRunLauncher({ startRun: () => Promise.resolve({ reason: 'queued' }) });
+    const notify = vi.fn<Notifier['notify']>();
+    installNotifier({ notify });
+
+    await triggerEngine.handleEvent(trigger.id, { data: {} });
+
+    expect(useTriggerStore.getState().triggers[trigger.id]?.runs[0]).toMatchObject({ status: 'running' });
+    expect(notify).not.toHaveBeenCalled();
+    expect(disposeAuthorizationScopeMock).toHaveBeenCalledWith('scope-trigger-test');
+  });
+
+  it('forwards desktop HTTP events and returns the listener cleanup', async () => {
+    const onEvent = vi.fn();
+    const stop = vi.fn();
+    vi.mocked(invoke).mockResolvedValueOnce(18080);
+    vi.mocked(listen).mockResolvedValueOnce(stop);
+
+    const http = await getTriggerHost().startHttpSource(onEvent);
+    const listener = vi.mocked(listen).mock.lastCall?.[1];
+    listener?.({
+      event: 'trigger-http-event',
+      id: 1,
+      payload: { triggerId: 'webhook', payload: { message: 'test' } },
+    });
+    http.stop();
+
+    expect(invoke).toHaveBeenCalledWith('start_trigger_server', { port: 18080, bindAddr: '127.0.0.1' });
+    expect(http.port).toBe(18080);
+    expect(onEvent).toHaveBeenCalledWith('webhook', { data: { message: 'test' } });
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it('normalizes desktop file removals before delivering them to the trigger engine', async () => {
+    const onEvent = vi.fn();
+    const filePath = '/workspace/logs/alert.log';
+    await getTriggerHost().watchFiles('/workspace/logs', onEvent);
+    const listener = vi.mocked(watch).mock.lastCall?.[1];
+    listener?.({ type: { remove: { kind: 'file' } }, paths: [filePath], attrs: {} });
+    listener?.({ type: 'any', paths: [filePath], attrs: {} });
+
+    expect(onEvent).toHaveBeenCalledExactlyOnceWith({ type: 'delete', paths: [filePath] });
   });
 
   // ── Filter matching ──

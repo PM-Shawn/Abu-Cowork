@@ -37,6 +37,40 @@ description: Test skill ${name}
 Body content for ${name}.
 `;
 
+describe('SkillLoader project keys', () => {
+  const projectKey = 'cloud-folder-42';
+  const workspace = '/mnt/task';
+  const projectSkillDir = `/Users/testuser/.abu/projects/${projectKey}/skills`;
+
+  it('loads skills and drafts by project key and retains workspace skill precedence', async () => {
+    const workspaceSkillDir = `${workspace}/.abu/skills`;
+    stubFs({
+      [workspaceSkillDir]: ['shared'],
+      [projectSkillDir]: ['shared', 'auto', 'drafts'],
+      [`${projectSkillDir}/drafts`]: ['pending'],
+    }, {
+      [`${workspaceSkillDir}/shared/SKILL.md`]: SKILL_TEMPLATE('shared'),
+      [`${projectSkillDir}/shared/SKILL.md`]: SKILL_TEMPLATE('shared'),
+      [`${projectSkillDir}/auto/SKILL.md`]: SKILL_TEMPLATE('auto'),
+      [`${projectSkillDir}/drafts/pending/SKILL.md`]: SKILL_TEMPLATE('pending'),
+    });
+    const loader = new SkillLoader();
+    await loader.discoverSkills(workspace, projectKey);
+    expect(loader.getSkill('shared')?.source).toBe('project');
+    expect(loader.getSkill('auto')?.source).toBe('workspace-auto');
+    expect(loader.getSkill('pending')?.source).toBe('draft');
+    expect(loader.getCurrentWorkspace()).toBe(workspace);
+
+    await loader.discoverSkills(null, projectKey);
+    expect(loader.getSkill('shared')?.source).toBe('workspace-auto');
+    expect(loader.getCurrentWorkspace()).toBeNull();
+
+    await loader.discoverSkills(workspace);
+    expect(loader.getSkill('shared')?.source).toBe('project');
+    expect(loader.getSkill('auto')).toBeUndefined();
+  });
+});
+
 describe('SkillLoader plugin component locations', () => {
   it('loads only recorded custom skills, retaining user precedence on name collisions', async () => {
     const home = '/home/plugin-a2-test';

@@ -43,6 +43,16 @@ describe('getMemoryDir', () => {
     expect(dir).toContain('/memory');
     expect(dir).not.toContain(' '); // should be sanitized
   });
+
+  it('uses a supplied project key for memory paths even when the workspace is mounted elsewhere', async () => {
+    const root = '/Users/testuser/.abu/projects/cloud-folder-42/memory';
+    expect(await getMemoryDir('/mnt/task', 'cloud-folder-42')).toBe(root);
+    expect(await getMemoryEntrypoint(null, 'cloud-folder-42')).toBe(`${root}/MEMORY.md`);
+  });
+
+  it.each(['', '..', '../other', 'project\\other'])('rejects invalid project key %j', async (key) => {
+    await expect(getMemoryDir(null, key)).rejects.toThrow('Invalid project key');
+  });
 });
 
 describe('getMemoryEntrypoint', () => {

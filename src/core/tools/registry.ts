@@ -1960,7 +1960,7 @@ export async function checkToolApproval(
       // generic.
       let browserUploadDialogLabel: string | undefined;
       let browserUploadFileCount: number | undefined;
-      if (uploadsFile(name) && gate.outcome !== 'deny') {
+      if (uploadsFile(name) && gate.outcome === 'allow') {
         const resolved = await resolveUploadFiles(input, {
           checkReadPath: (candidate) =>
             checkReadPath(candidate, toolContext?.authorizationScopeId),
@@ -2238,12 +2238,12 @@ export async function checkToolApproval(
         const freshGate = evaluateBrowserPermissionGate({ ...gateFacts,
           configured: configuredFor(getSettingsReader().getSnapshot().browserPermissionConfigV2),
         });
-        if (freshGate.outcome === 'deny') return refuseBrowser(freshGate.denialReason ?? 'policy-denied');
+        if (freshGate.outcome !== 'allow') return refuseBrowser(freshGate.denialReason ?? 'high-risk-site');
         if (freshGate.ask && !consented) return refuseBrowser('approval-refused');
         return null;
       };
 
-      if (gate.outcome === 'deny') {
+      if (gate.outcome !== 'allow') {
         /**
          * Reached either straight away (a standing-configuration refusal) or
          * AFTER an ask that was approved and still could not pass — the
@@ -2260,7 +2260,7 @@ export async function checkToolApproval(
          * `user-cancelled`) are counted at their own sites above; reaching them
          * here means no ask happened at all, which is the no-channel case.
          */
-        const reason = gate.denialReason as BrowserDenialReasonCode;
+        const reason = gate.denialReason ?? 'high-risk-site';
         const decision = await refuseBrowser(reason);
         return reason === 'approval-refused' ? refusedByHuman(decision) : decision;
       }

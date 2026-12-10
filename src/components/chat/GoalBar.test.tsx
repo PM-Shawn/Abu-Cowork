@@ -28,6 +28,7 @@ import { useChatStore } from '@/stores/chatStore';
 import type { Conversation, Message } from '@/types';
 import { disarmGoal, isGoalArmed, resetGoalActivationsForTest, setGoalRetry } from '@/core/goal/goalActivation';
 import { createConversationGoal, getGoal } from '@/core/goal/goalService';
+import { installDesktopGoalPorts } from '@/core/goal/desktopPorts';
 import type { GoalState } from '@/core/goal/goalTypes';
 import { passSettleInterval } from '@/test/dsWindows';
 import GoalBar from './GoalBar';
@@ -62,6 +63,7 @@ describe('GoalBar', () => {
   let previousLanguage: ReturnType<typeof getLanguageSetting>;
 
   beforeEach(() => {
+    installDesktopGoalPorts();
     previousLanguage = getLanguageSetting();
     initLanguage('en-US');
     vi.clearAllMocks();

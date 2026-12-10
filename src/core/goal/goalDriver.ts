@@ -1,12 +1,14 @@
-import { useChatStore } from '@/stores/chatStore';
-import { onDispatchSettled, runAgentLoopDispatched, type AgentLoopDispatchResult } from '@/core/agent/agentLoopRunner';
+import type { AgentLoopResult } from '@/core/agent/agentLoop';
+import { getConversationReader } from '@/core/agent/ports/conversationReader';
 import { isConversationRunningInSidecar } from '@/core/agent/sidecarRunPredicate';
 import { getQueuedInputs } from '@/core/agent/userInputQueue';
+import { getNotifier } from '@/core/ports/notifier';
+import { getRunLauncher, startRun } from '@/core/ports/runLauncher';
 import { TOOL_NAMES } from '@/core/tools/toolNames';
 import { getI18n, format } from '@/i18n';
-import { notifyGoalBlocked } from '@/utils/notifications';
 import type { Conversation, Message } from '@/types';
-import { getGoalActivation, isGoalArmed, resetGoalRetries, setGoalRetry } from './goalActivation';
+import { getGoalActivation, isGoalArmed, markGoalRetryNotified, resetGoalRetries, setGoalRetry } from './goalActivation';
+import type { GoalRetryPolicy } from './goalActivationStore';
 import { isGoalEligibleConversation } from './goalAuthority';
 import { buildGoalRoundPrompt } from './goalPrompt';
 import {
@@ -31,16 +33,13 @@ import {
  * queued user follow-up are done), decide whether the conversation's goal
  * gets another automatic round.
  *
- * One round = one independent run via `runAgentLoopDispatched(..., {
- * requireNewRun })` — the same path the max-turns "continue" card and the
- * scheduler use — so the per-run turn cap, no-progress guard, crash
- * checkpoint and execution panel all keep working per round, and nothing in
- * the agent loop's own stop logic changes.
+ * Each round starts a fresh run through the launcher, with its own turn cap,
+ * progress checks and checkpoint.
  *
  * A round that ends in an error is retried after GOAL_RETRY_DELAYS_MS (one
  * wait per attempt) unless the error cannot succeed on a retry; once the
- * attempts are spent the goal is DISARMED (it stays active; the user resumes
- * it). The user pressing Stop pauses it.
+ * attempts are spent the desktop disarms the goal and the server continues
+ * at the final interval. The user pressing Stop pauses it.
  */
 
 // ── Pure decision ────────────────────────────────────────────────────────
@@ -54,16 +53,19 @@ export type GoalSettleDecision =
   | { kind: 'block'; code: GoalBlockedCode }
   | { kind: 'continue' };
 
+type GoalRunResult = AgentLoopResult | { reason: 'suspended' | 'stoppedForHandoff'; stopReason?: undefined; upstream?: undefined };
+
 export interface GoalSettleInput {
   goal: GoalState | undefined;
   armed: boolean;
-  reason: AgentLoopDispatchResult['reason'];
+  reason: GoalRunResult['reason'];
   eligible: boolean;
   isTeam: boolean;
   /** `reason: 'error'` only: whether running again could succeed. */
   retryable: boolean;
   /** Automatic retries already made since the last round that did not fail. */
   retriesUsed: number;
+  retryPolicy?: GoalRetryPolicy;
 }
 
 /**
@@ -71,7 +73,7 @@ export interface GoalSettleInput {
  * rejected as invalid (4xx other than timeout / rate limit) or one too large
  * to send fails the same way every time.
  */
-export function isRetryableRunError(result: Pick<AgentLoopDispatchResult, 'stopReason' | 'upstream'>): boolean {
+export function isRetryableRunError(result: Pick<AgentLoopResult, 'stopReason' | 'upstream'>): boolean {
   if (result.stopReason === 'payload_too_large') return false;
   const status = result.upstream?.status;
   if (status === undefined) return true;
@@ -94,11 +96,16 @@ export function decideAfterSettle(input: GoalSettleInput): GoalSettleDecision {
     // A trusted tool is waiting on the user (plan approval, recovery choice).
     // Stay armed; the run that follows the user's answer settles again.
     case 'awaiting_user':
+    case 'suspended':
+    case 'stoppedForHandoff':
       return { kind: 'wait' };
     case 'aborted':
       return { kind: 'pause' };
     case 'error': {
-      const delayMs = GOAL_RETRY_DELAYS_MS[input.retriesUsed];
+      const retryIndex = input.retryPolicy === 'every15Min'
+        ? Math.min(input.retriesUsed, GOAL_RETRY_DELAYS_MS.length - 1)
+        : input.retriesUsed;
+      const delayMs = GOAL_RETRY_DELAYS_MS[retryIndex];
       if (!input.retryable || !input.eligible || delayMs === undefined || goal.roundsStarted >= goal.maxRounds) {
         return { kind: 'disarm', reason: 'run-error' };
       }
@@ -144,16 +151,30 @@ export function summarizeRoundMessages(messages: readonly Message[]): { hadToolC
 const inFlightRounds = new Map<string, { goalId: string; startIndex: number }>();
 
 /** Start the next round after `delayMs`, unless the goal was paused, resumed or cleared meanwhile. */
-function scheduleRetry(conversationId: string, goalId: string, attempt: number, delayMs: number): void {
+function scheduleRetry(
+  conversationId: string, goalId: string, attempt: number, delayMs: number, hostManagesRetryTimer: boolean,
+): void {
   const at = Date.now() + delayMs;
   suspendConversationGoalClock(conversationId);
   setGoalRetry(conversationId, goalId, { attempt, at });
-  setTimeout(() => {
-    const pending = getGoalActivation(conversationId, goalId)?.retry;
-    if (!pending || pending.attempt !== attempt || pending.at !== at) return;
-    setGoalRetry(conversationId, goalId, undefined);
-    void startNextRound(conversationId);
-  }, delayMs);
+  if (!hostManagesRetryTimer) {
+    setTimeout(() => { void startPendingGoalRetry(conversationId, goalId, attempt, at); }, delayMs);
+  }
+}
+
+/** Start a due retry from the saved activation, including after a host restart. */
+export async function startPendingGoalRetry(conversationId: string, goalId: string, attempt: number, at: number): Promise<void> {
+  const pending = getGoalActivation(conversationId, goalId)?.retry;
+  if (!pending || pending.attempt !== attempt || pending.at !== at || at > Date.now()) return;
+  setGoalRetry(conversationId, goalId, undefined);
+  if (attempt > GOAL_RETRY_DELAYS_MS.length && markGoalRetryNotified(conversationId, goalId, at)) {
+    getNotifier().notify({
+      kind: 'retrying',
+      conversationId,
+      text: getI18n().chat.goal.notifyRetrying,
+    });
+  }
+  await startNextRound(conversationId);
 }
 
 function blockedMessage(code: GoalBlockedCode, goal: GoalState): string {
@@ -176,17 +197,24 @@ function canStartRoundNow(conversationId: string, conversation: Conversation): b
 }
 
 async function startNextRound(conversationId: string): Promise<void> {
-  const conversation = useChatStore.getState().conversations[conversationId];
+  const conversation = getConversationReader().getConversation(conversationId);
   const goal = conversation?.goal;
   if (!conversation || !goal || goal.phase !== 'active' || !isGoalArmed(conversationId, goal.id)) return;
   if (!canStartRoundNow(conversationId, conversation)) return;
+  getRunLauncher();
 
   const started = startConversationGoalRound(conversationId, goalRef(goal));
   if (!started.ok) return;
   const round = started.goal.roundsStarted;
   inFlightRounds.set(conversationId, { goalId: started.goal.id, startIndex: conversation.messages.length });
   try {
-    await runAgentLoopDispatched(conversationId, buildGoalRoundPrompt(started.goal, round), {
+    await startRun({
+      conversationId,
+      message: buildGoalRoundPrompt(started.goal, round),
+      hidden: true,
+      source: 'goal',
+      ...(conversation.permissionMode ? { permissionMode: conversation.permissionMode } : {}),
+    }, {
       requireNewRun: true,
       initiatedBy: 'user',
       goalRound: { goalId: started.goal.id, revision: started.goal.revision, round },
@@ -201,10 +229,15 @@ async function startNextRound(conversationId: string): Promise<void> {
   }
 }
 
-/** Handle one settled dispatch. Exported for tests; production wires it through installGoalDriver. */
-export function handleDispatchSettled(conversationId: string, result: AgentLoopDispatchResult): void {
-  if (result.reason === 'enqueued') return;
-  const conversation = useChatStore.getState().conversations[conversationId];
+/** Handle one settled run. Hosts can manage retry timers using the stored activation. */
+export function handleDispatchSettled(
+  conversationId: string,
+  result: GoalRunResult,
+  retryPolicy: GoalRetryPolicy = 'stopAfter3',
+  hostManagesRetryTimer = false,
+): void {
+  if (result.reason === 'enqueued' || result.reason === 'suspended' || result.reason === 'stoppedForHandoff') return;
+  const conversation = getConversationReader().getConversation(conversationId);
   const inFlight = inFlightRounds.get(conversationId);
   inFlightRounds.delete(conversationId);
   let goal = conversation?.goal;
@@ -238,6 +271,7 @@ export function handleDispatchSettled(conversationId: string, result: AgentLoopD
     isTeam: Boolean(conversation.teamId),
     retryable: isRetryableRunError(result),
     retriesUsed: getGoalActivation(conversationId, goal.id)?.retriesUsed ?? 0,
+    retryPolicy,
   });
 
   switch (decision.kind) {
@@ -248,7 +282,7 @@ export function handleDispatchSettled(conversationId: string, result: AgentLoopD
       disarmConversationGoal(conversationId, decision.reason);
       return;
     case 'retry':
-      scheduleRetry(conversationId, goal.id, decision.attempt, decision.delayMs);
+      scheduleRetry(conversationId, goal.id, decision.attempt, decision.delayMs, hostManagesRetryTimer);
       return;
     case 'pause':
       pauseConversationGoal(conversationId, goalRef(goal));
@@ -257,7 +291,11 @@ export function handleDispatchSettled(conversationId: string, result: AgentLoopD
       const blocked = blockConversationGoal(conversationId, goalRef(goal), { code: decision.code, message: blockedMessage(decision.code, goal) });
       // The round's own completion notice was held back while the goal was
       // driving; this is the one that tells the user it stopped.
-      if (blocked.ok) void notifyGoalBlocked(format(getI18n().chat.goal.notifyBlockedTitle, { objective: goal.objective }), conversationId);
+      if (blocked.ok) getNotifier().notify({
+        kind: 'goalStopped',
+        conversationId,
+        text: format(getI18n().chat.goal.notifyBlockedTitle, { objective: goal.objective }),
+      });
       return;
     }
     case 'continue':
@@ -276,20 +314,7 @@ export function kickGoalDriver(conversationId: string): void {
   setTimeout(() => { void startNextRound(conversationId); }, 0);
 }
 
-let uninstall: (() => void) | undefined;
-
-/** Register the driver on the dispatch seam. Idempotent; call once at app start. */
-export function installGoalDriver(): () => void {
-  if (!uninstall) uninstall = onDispatchSettled(handleDispatchSettled);
-  return () => {
-    uninstall?.();
-    uninstall = undefined;
-  };
-}
-
 /** Test-only reset. */
 export function resetGoalDriverForTest(): void {
   inFlightRounds.clear();
-  uninstall?.();
-  uninstall = undefined;
 }

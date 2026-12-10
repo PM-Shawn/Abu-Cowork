@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { immer } from 'zustand/middleware/immer';
+import { generateId } from '@/lib/utils';
 import type {
   Trigger,
   TriggerRun,
@@ -16,10 +17,6 @@ import type {
   QuietHoursConfig,
 } from '../types/trigger';
 import { useIMChannelStore } from './imChannelStore';
-
-function generateId(): string {
-  return Date.now().toString(36) + Math.random().toString(36).substring(2, 8);
-}
 
 const MAX_RUNS_PER_TRIGGER = 20;
 
@@ -45,6 +42,7 @@ interface TriggerState {
 
 interface TriggerActions {
   // CRUD
+  upsert: (trigger: Trigger) => void;
   createTrigger: (data: {
     name: string;
     description?: string;
@@ -76,6 +74,8 @@ interface TriggerActions {
   setTriggerStatus: (id: string, status: TriggerStatus) => void;
 
   // Run tracking
+  appendRun: (run: TriggerRun) => void;
+  updateRun: (id: string, patch: Partial<TriggerRun>) => void;
   startRun: (triggerId: string, conversationId: string, eventSummary?: string) => string;
   completeRun: (triggerId: string, runId: string) => void;
   errorRun: (triggerId: string, runId: string, error: string) => void;
@@ -105,6 +105,12 @@ export const useTriggerStore = create<TriggerStore>()(
       editorTemplateDefaults: null,
 
       // CRUD
+      upsert: (trigger) => {
+        set((state) => {
+          state.triggers[trigger.id] = trigger;
+        });
+      },
+
       createTrigger: (data) => {
         const id = generateId();
         const now = Date.now();
@@ -125,9 +131,7 @@ export const useTriggerStore = create<TriggerStore>()(
           runs: [],
           totalRuns: 0,
         };
-        set((state) => {
-          state.triggers[id] = trigger;
-        });
+        get().upsert(trigger);
         return id;
       },
 
@@ -169,25 +173,42 @@ export const useTriggerStore = create<TriggerStore>()(
       },
 
       // Run tracking
-      startRun: (triggerId, conversationId, eventSummary) => {
-        const runId = generateId();
+      appendRun: (run) => {
         set((state) => {
-          const trigger = state.triggers[triggerId];
+          const trigger = state.triggers[run.triggerId];
           if (!trigger) return;
-          const run: TriggerRun = {
-            id: runId,
-            triggerId,
-            conversationId,
-            startedAt: Date.now(),
-            status: 'running',
-            eventSummary,
-          };
           trigger.runs.unshift(run);
           if (trigger.runs.length > MAX_RUNS_PER_TRIGGER) {
             trigger.runs = trigger.runs.slice(0, MAX_RUNS_PER_TRIGGER);
           }
           trigger.totalRuns += 1;
           trigger.lastTriggeredAt = run.startedAt;
+        });
+      },
+
+      updateRun: (id, patch) => {
+        set((state) => {
+          for (const trigger of Object.values(state.triggers)) {
+            const run = trigger.runs.find((record) => record.id === id);
+            if (!run) continue;
+            Object.assign(run, patch);
+            if (patch.completedAt !== undefined && (patch.status === 'completed' || patch.status === 'error')) {
+              trigger.updatedAt = patch.completedAt;
+            }
+            return;
+          }
+        });
+      },
+
+      startRun: (triggerId, conversationId, eventSummary) => {
+        const runId = generateId();
+        get().appendRun({
+          id: runId,
+          triggerId,
+          conversationId,
+          startedAt: Date.now(),
+          status: 'running',
+          eventSummary,
         });
         return runId;
       },
@@ -220,25 +241,15 @@ export const useTriggerStore = create<TriggerStore>()(
       },
 
       addSkippedRun: (triggerId, status, eventSummary) => {
-        set((state) => {
-          const trigger = state.triggers[triggerId];
-          if (!trigger) return;
-          const now = Date.now();
-          const run: TriggerRun = {
-            id: generateId(),
-            triggerId,
-            conversationId: '',
-            startedAt: now,
-            completedAt: now,
-            status,
-            eventSummary,
-          };
-          trigger.runs.unshift(run);
-          if (trigger.runs.length > MAX_RUNS_PER_TRIGGER) {
-            trigger.runs = trigger.runs.slice(0, MAX_RUNS_PER_TRIGGER);
-          }
-          trigger.totalRuns += 1;
-          trigger.lastTriggeredAt = now;
+        const now = Date.now();
+        get().appendRun({
+          id: generateId(),
+          triggerId,
+          conversationId: '',
+          startedAt: now,
+          completedAt: now,
+          status,
+          eventSummary,
         });
       },
 

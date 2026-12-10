@@ -1,46 +1,20 @@
-import { useScheduleStore } from '../../stores/scheduleStore';
-import { useChatStore } from '../../stores/chatStore';
-import { useToastStore } from '../../stores/toastStore';
-import { isIncompleteReason } from '../agent/agentLoop';
 import { BROWSER_DENIAL_ABORT_CAUSE } from '../agent/browserDenialTracker';
-import { runAgentLoopDispatched } from '../agent/agentLoopRunner';
-import {
-  notifyScheduledTaskCompleted,
-  notifyScheduledTaskError,
-  notifyScheduledTeamRunUnconfirmed,
-} from '../../utils/notifications';
-import { getVisibleTeamById } from '../../stores/teamStore';
+import { getNotifier } from '@/core/ports/notifier';
+import { startRun } from '@/core/ports/runLauncher';
+import { getScheduleStore, type ScheduleRunRecord } from './scheduleStorePort';
+import { getSchedulerHost } from './schedulerHostPort';
+import { getTeamReader } from './teamReaderPort';
 import { getI18n, format } from '../../i18n';
 import type { ScheduledTask } from '../../types/schedule';
 import type { PermissionMode } from '../permissions/permissionMode';
 import type { ConfirmationInfo, FilePermissionCallback } from '../tools/registry';
-import {
-  createAuthorizationScope,
-  disposeAuthorizationScope,
-  scopedAuthorizeWorkspace,
-} from '../tools/pathSafety';
-import { getSettingsReader } from '../agent/ports/settingsReader';
 import { TOOL_NAMES } from '../tools/toolNames';
-import { outputSender } from '../im/outputSender';
-import { isImOutputChannelEnabled, resolveUnattendedImTarget } from '../im/approvalTarget';
 import type { AbuMessage, MessageColor, OutputContext } from '../im/adapters/types';
-import { getToolInvoker } from '../agent/ports/toolInvoker';
-import { waitForBuiltinBrowserTools } from '../browser/builtinBrowserRuntime';
 import { buildScheduledRunPermissionCeiling } from '../permissions/runPermissionCeiling';
-import { createUnattendedConfirmation } from '../permissions/unattendedConfirmation';
-import {
-  buildSchedulerDriftSignal,
-  getBrowserSignalCursor,
-  safeRecordSchedulerDriftSignal,
-} from '../observability/browserSignals';
 import {
   browserRunReportOutcomeFor,
   type BrowserRunReportSnapshot,
 } from '../observability/browserRunReport';
-import {
-  appendBrowserRunReportMessage,
-  buildUnattendedBrowserReport,
-} from '../observability/browserRunReportEmitter';
 import {
   deriveUnattendedRunOutcome,
   formatUnattendedOutcomeSummary,
@@ -56,7 +30,7 @@ const MAX_REPORTED_DENIALS = 5;
  *  fallback registry.ts applies for a conversation carrying no mode of its
  *  own. `undefined` on the task means "follow settings", not "strictest". */
 function resolveEffectivePermissionMode(task: ScheduledTask): PermissionMode {
-  return task.permissionMode ?? getSettingsReader().getSnapshot().permissionMode;
+  return task.permissionMode ?? getSchedulerHost().getPermissionMode();
 }
 
 /** Same wording chat's PermissionModeChip uses — no scheduler-only vocabulary. */
@@ -120,8 +94,9 @@ function resolveScheduledRunPermissions(
   // (outside the workspace, risky commands, browser actions), not about
   // capping the workspace itself to read-only. Unlike the old TriggerCapability
   // tiers this model has no read-only rung, so there is nothing to restrict here.
+  const host = getSchedulerHost();
   if (task.workspacePath) {
-    scopedAuthorizeWorkspace(authorizationScopeId, task.workspacePath);
+    host.authorizeWorkspace(authorizationScopeId, task.workspacePath);
   }
 
   // Deduplicated: an agent retrying the same blocked action ten times should
@@ -142,7 +117,7 @@ function resolveScheduledRunPermissions(
     guessing a channel would route a 3am approval for someone's signed-in
     banking session into a chat they never chose.
   */
-  const imTarget = resolveUnattendedImTarget(task);
+  const imTarget = host.resolveApprovalTarget(task);
 
   return {
     // One seam for "an unattended run needs approval" (see
@@ -150,7 +125,7 @@ function resolveScheduledRunPermissions(
     // closure per entry point. The recorder below turns a refusal into a
     // user-readable line; the IM round-trip is what can now turn it into an
     // approval instead.
-    commandConfirmCallback: createUnattendedConfirmation({
+    commandConfirmCallback: host.createConfirmation({
       source: 'scheduler',
       ...(conversationId !== undefined ? { conversationId } : {}),
       ...(imTarget !== null ? { imTarget } : {}),
@@ -261,15 +236,14 @@ class SchedulerEngine {
   }
 
   private tick() {
-    const store = useScheduleStore.getState();
-    const dueTasks = store.getDueTasks(Date.now());
+    const now = Date.now();
+    const dueTasks = getScheduleStore().list().filter(
+      (task) => task.status === 'active' && task.nextRunAt !== undefined && task.nextRunAt <= now
+        && !task.runs.some((run) => run.status === 'running'),
+    );
 
     for (const task of dueTasks) {
-      if (!this.runningTasks.has(task.id)) {
-        // Mark as running synchronously to prevent next tick from double-starting
-        this.runningTasks.add(task.id);
-        this.executeTask(task);
-      }
+      void this.runTask(task, task.catchupPending === true);
     }
   }
 
@@ -277,10 +251,11 @@ class SchedulerEngine {
    *  instead of quietly burning money (product decision 2026-09-01). */
   private autoPauseTeamScheduleAfterRepeatedFailures(task: ScheduledTask): void {
     if (!task.teamId) return;
-    const fresh = useScheduleStore.getState().tasks[task.id];
+    const store = getScheduleStore();
+    const fresh = store.get(task.id);
     if (fresh && countLeadingErrorRuns(fresh.runs) >= 2) {
-      useScheduleStore.getState().pauseTask(task.id);
-      notifyScheduledTaskError(format(getI18n().schedule.teamAutoPaused, { name: task.name }));
+      store.upsert({ ...fresh, status: 'paused', nextRunAt: undefined, catchupPending: undefined, updatedAt: Date.now() });
+      getSchedulerHost().notifyTaskError(format(getI18n().schedule.teamAutoPaused, { name: task.name }));
     }
   }
 
@@ -289,15 +264,27 @@ class SchedulerEngine {
    *  the run delivers, instead of letting the skipped confirmation pass silently. */
   private notifyStrictTeamSkippedConfirmation(task: ScheduledTask): void {
     if (!task.teamId) return;
-    const team = getVisibleTeamById(task.teamId);
+    const team = getTeamReader().get(task.teamId);
     if (!team || team.requirePlanApproval !== true) return;
     const message = format(getI18n().schedule.teamPlanUnconfirmed, { name: task.name, team: team.name });
-    notifyScheduledTeamRunUnconfirmed(message);
-    useToastStore.getState().addToast({ type: 'info', title: message });
+    const host = getSchedulerHost();
+    host.notifyTeamRunUnconfirmed(message);
+    host.showToast({ type: 'info', title: message });
   }
 
-  private async executeTask(task: ScheduledTask) {
+  private async runTask(task: ScheduledTask, catchup: boolean) {
+    if (this.runningTasks.has(task.id)) return;
+    this.runningTasks.add(task.id);
+    try {
+      await this.executeTask(task, catchup);
+    } finally {
+      this.runningTasks.delete(task.id);
+    }
+  }
+
+  private async executeTask(task: ScheduledTask, catchup: boolean) {
     console.log(`[Scheduler] Executing task: ${task.name} (${task.id})`);
+    const host = getSchedulerHost();
 
     // F1.4 (batch 1, observation only): planned-vs-actual trigger drift.
     // `task.nextRunAt` must be read here, before completeRun/errorRun
@@ -310,39 +297,31 @@ class SchedulerEngine {
     // today (ConversationMeta.totalCost is declared but never written), so
     // this batch reports drift only rather than inventing a ledger.
     if (typeof task.nextRunAt === 'number') {
-      const plannedAt = task.nextRunAt;
-      safeRecordSchedulerDriftSignal(() => buildSchedulerDriftSignal(task.id, plannedAt, Date.now()));
+      host.recordDrift(task.id, task.nextRunAt, Date.now());
     }
 
-    const chatStore = useChatStore.getState();
-    const scheduleStore = useScheduleStore.getState();
-
-    // Create a new conversation for this run (skipActivate to avoid disturbing user)
-    // 交给团队 (design §2.7): the run is an ordinary scheduled conversation
-    // pinned to the team, so its leader takes the prompt with the same
-    // unattended envelope every scheduled run gets.
-    const conversationId = chatStore.createConversation(
-      task.workspacePath ?? null,
-      { scheduledTaskId: task.id, projectId: task.projectId, skipActivate: true, ...(task.teamId ? { teamId: task.teamId } : {}) }
-    );
-    // Selects the standard/smart/autonomous strategy `registry.ts` applies to
-    // every tool call in this run. `task.permissionMode` is undefined for a
-    // "follow settings" task — passing that through leaves the conversation's
-    // mode unset, which is exactly the fallback registry.ts already reads
-    // from the global settings mode.
-    chatStore.setConversationPermissionMode(conversationId, task.permissionMode);
-
-    // Set conversation title
-    const timeStr = new Date().toLocaleString('zh-CN', {
+    const scheduleStore = getScheduleStore();
+    const startedAt = Date.now();
+    const taskLabel = catchup ? format(getI18n().schedule.catchupTaskName, { name: task.name }) : task.name;
+    const outputTask = catchup ? { ...task, name: taskLabel } : task;
+    const timeStr = new Date(startedAt).toLocaleString('zh-CN', {
       month: '2-digit',
       day: '2-digit',
       hour: '2-digit',
       minute: '2-digit',
     });
-    chatStore.renameConversation(conversationId, `[定时] ${task.name} - ${timeStr}`);
+    const conversationId = host.createConversation(task, `[定时] ${taskLabel} - ${timeStr}`);
 
     // Start run tracking
-    const runId = scheduleStore.startRun(task.id, conversationId);
+    const run: ScheduleRunRecord = {
+      id: startedAt.toString(36) + Math.random().toString(36).substring(2, 8),
+      scheduledTaskId: task.id,
+      conversationId,
+      startedAt,
+      status: 'running',
+      ...(catchup ? { catchup: true } : {}),
+    };
+    scheduleStore.appendRun(run);
 
     // Build the prompt
     let prompt = task.prompt;
@@ -350,7 +329,7 @@ class SchedulerEngine {
       prompt = `/${task.skillName} ${prompt}`;
     }
 
-    const authorizationScopeId = createAuthorizationScope(
+    const authorizationScopeId = host.createAuthorizationScope(
       resolveEffectivePermissionMode(task) === 'autonomous'
         ? { shell: 'full' }
         : undefined,
@@ -365,7 +344,7 @@ class SchedulerEngine {
      * same task landing in the same conversation. Slicing by conversation
      * alone would let last night's actions into tonight's report.
      */
-    const browserSignalCursor = getBrowserSignalCursor();
+    const browserSignalCursor = host.getBrowserSignalCursor();
     /**
      * What the card will say the run's ending was. Starts at 'error' so an
      * exception thrown anywhere below still produces an honest card rather
@@ -424,7 +403,7 @@ class SchedulerEngine {
        * authority. Widening it while a run is in flight is a different (and
        * much larger) security question than this bug.
        */
-      const browserReadiness = await waitForBuiltinBrowserTools({
+      const browserReadiness = await host.waitForBrowserTools({
         timeoutMs: BUILTIN_BROWSER_READY_TIMEOUT_MS,
       });
       if (browserReadiness === 'not-ready') {
@@ -433,15 +412,19 @@ class SchedulerEngine {
           `[Scheduler] Built-in browser not ready within ${BUILTIN_BROWSER_READY_TIMEOUT_MS}ms — running without browser tools: ${task.name}`,
         );
       }
-      const runPermissionCeiling = buildScheduledRunPermissionCeiling(
-        getToolInvoker().getAllTools().map((tool) => tool.name),
-      );
+      const runPermissionCeiling = buildScheduledRunPermissionCeiling(host.getToolNames());
       // Builder output is deeply frozen. AgentLoopOptions predates immutable
       // rosters and types this field as mutable, but no consumer mutates it;
       // keep the exact frozen host snapshot at both authorization boundaries.
       const allowedTools = runPermissionCeiling.allowedTools as string[];
 
-      const result = await runAgentLoopDispatched(conversationId, prompt, {
+      const result = await startRun({
+        conversationId,
+        message: prompt,
+        hidden: false,
+        source: 'schedule',
+        ...(task.permissionMode ? { permissionMode: task.permissionMode } : {}),
+      }, {
         commandConfirmCallback: permissions.commandConfirmCallback,
         filePermissionCallback: permissions.filePermissionCallback,
         blockedTools: permissions.blockedTools,
@@ -458,10 +441,12 @@ class SchedulerEngine {
         initiatedBy: 'automation',
       });
 
+      if (result.reason === 'queued') return;
+
       const abortedByBrowserDenials =
         result.reason === 'aborted' && result.abortCause === BROWSER_DENIAL_ABORT_CAUSE;
       reportOutcome = browserRunReportOutcomeFor(result.reason, abortedByBrowserDenials);
-      report = buildUnattendedBrowserReport({
+      report = host.buildBrowserReport({
         conversationId,
         sinceSeq: browserSignalCursor,
         outcome: reportOutcome,
@@ -479,11 +464,11 @@ class SchedulerEngine {
       // output, so they skip the ANSWER below — but not the summary: F7.)
       if (result.reason === 'completed' || result.reason === 'max_turns') {
         const incomplete = result.reason === 'max_turns';
-        useScheduleStore.getState().completeRun(task.id, runId);
+        scheduleStore.updateRun(run.id, { status: 'completed', completedAt: Date.now() });
 
         // Push results to IM channel if configured
         if (task.outputChannelId) {
-          await this.pushToIMChannel(task, conversationId, runOutcome);
+          await this.pushToIMChannel(outputTask, conversationId, runOutcome);
           outcomePushed = true;
         }
         this.notifyStrictTeamSkippedConfirmation(task);
@@ -491,18 +476,14 @@ class SchedulerEngine {
         const t = getI18n();
         if (incomplete) {
           // Delivered, but warn the cap was reached.
-          useToastStore.getState().addToast({
+          host.showToast({
             type: 'info',
-            title: format(t.schedule.taskCompleted, { name: task.name }),
+            title: format(t.schedule.taskCompleted, { name: taskLabel }),
             message: 'Reached the turn limit — result may be incomplete',
           });
           console.log(`[Scheduler] Task hit turn limit (partial result delivered): ${task.name}`);
         } else {
-          notifyScheduledTaskCompleted(task.name);
-          useToastStore.getState().addToast({
-            type: 'success',
-            title: format(t.schedule.taskCompleted, { name: task.name }),
-          });
+          getNotifier().notify({ kind: 'scheduleDone', conversationId, text: taskLabel });
           console.log(`[Scheduler] Task completed: ${task.name}`);
         }
       } else {
@@ -528,7 +509,7 @@ class SchedulerEngine {
           permissions.getDenials(),
           resolveEffectivePermissionMode(task),
         );
-        useScheduleStore.getState().errorRun(task.id, runId, errorMsg);
+        scheduleStore.updateRun(run.id, { status: 'error', completedAt: Date.now(), error: errorMsg });
         /**
          * F7 — the ending reaches the user WHERE THEY ARE.
          *
@@ -542,34 +523,34 @@ class SchedulerEngine {
          * machine.
          */
         if (task.outputChannelId) {
-          await this.pushOutcomeToIMChannel(task, runOutcome);
+          await this.pushOutcomeToIMChannel(outputTask, runOutcome);
           outcomePushed = true;
         }
-        if (result.reason === 'error' || isIncompleteReason(result.reason)) {
-          notifyScheduledTaskError(task.name);
+        if (result.reason === 'error' || result.reason === 'no_progress' || result.reason === 'awaiting_user') {
+          host.notifyTaskError(taskLabel);
         }
         this.autoPauseTeamScheduleAfterRepeatedFailures(task);
         const t = getI18n();
-        useToastStore.getState().addToast({
+        host.showToast({
           type: result.reason === 'aborted' ? 'info' : 'error',
-          title: format(result.reason === 'aborted' ? t.schedule.taskCompleted : t.schedule.taskError, { name: task.name }),
+          title: format(result.reason === 'aborted' ? t.schedule.taskCompleted : t.schedule.taskError, { name: taskLabel }),
           message: result.reason === 'aborted' ? undefined : errorMsg.slice(0, 100),
         });
         console.log(`[Scheduler] Task ${result.reason}: ${task.name}`, result.error ?? '');
       }
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
-      useScheduleStore.getState().errorRun(task.id, runId, errorMsg);
+      scheduleStore.updateRun(run.id, { status: 'error', completedAt: Date.now(), error: errorMsg });
       // Same F7 reasoning as the else branch above. `reportOutcome` is still
       // the 'error' it was initialized to, which is exactly what this is.
-      report = buildUnattendedBrowserReport({
+      report = host.buildBrowserReport({
         conversationId,
         sinceSeq: browserSignalCursor,
         outcome: reportOutcome,
       });
       if (task.outputChannelId && !outcomePushed) {
         await this.pushOutcomeToIMChannel(
-          task,
+          outputTask,
           deriveUnattendedRunOutcome({
             reason: 'error',
             abortedByBrowserDenials: false,
@@ -579,12 +560,12 @@ class SchedulerEngine {
         );
         // No latch here: this IS the last statement that can push.
       }
-      notifyScheduledTaskError(task.name);
+      host.notifyTaskError(taskLabel);
       this.autoPauseTeamScheduleAfterRepeatedFailures(task);
       const t = getI18n();
-      useToastStore.getState().addToast({
+      host.showToast({
         type: 'error',
-        title: format(t.schedule.taskError, { name: task.name }),
+        title: format(t.schedule.taskError, { name: taskLabel }),
         message: errorMsg.slice(0, 100),
       });
       console.error(`[Scheduler] Task error: ${task.name}`, err);
@@ -606,24 +587,22 @@ class SchedulerEngine {
        * because the IM summary is derived from it and has to go out before
        * this line appends the card. Same object, both surfaces.
        */
-      appendBrowserRunReportMessage({ conversationId, report: report ?? null });
-      disposeAuthorizationScope(authorizationScopeId);
-      this.runningTasks.delete(task.id);
+      host.appendBrowserReport({ conversationId, report: report ?? null });
+      host.disposeAuthorizationScope(authorizationScopeId);
     }
   }
 
   async runNow(taskId: string) {
-    const store = useScheduleStore.getState();
-    const task = store.tasks[taskId];
+    const task = getScheduleStore().get(taskId);
     if (!task) {
       console.warn(`[Scheduler] Task not found: ${taskId}`);
       return;
     }
-    if (this.runningTasks.has(taskId)) {
+    if (this.runningTasks.has(taskId) || task.runs.some((run) => run.status === 'running')) {
       console.warn(`[Scheduler] Task already running: ${taskId}`);
       return;
     }
-    await this.executeTask(task);
+    await this.runTask(task, false);
   }
 
   isTaskRunning(taskId: string): boolean {
@@ -648,7 +627,7 @@ class SchedulerEngine {
       extractMode: 'last_message' as const,
     };
 
-    const answer = outputSender.buildMessage(conversationId, baseOutput, context);
+    const answer = getSchedulerHost().output.buildMessage(conversationId, baseOutput, context);
     /**
      * F7 — the ending goes in front of the answer, then a blank line.
      *
@@ -691,7 +670,7 @@ class SchedulerEngine {
       would be ignored by the newest, chattiest thing pushed to it — a failing
       task now speaks on EVERY tick.
     */
-    if (!isImOutputChannelEnabled(task.outputChannelId)) {
+    if (!getSchedulerHost().isOutputChannelEnabled(task.outputChannelId)) {
       console.warn(`[Scheduler] Outcome push skipped — channel disabled: ${task.name}`);
       return;
     }
@@ -752,9 +731,10 @@ class SchedulerEngine {
     }
 
     // Send to all targets
+    const output = getSchedulerHost().output;
     const results = await Promise.allSettled(
       targets.map((t) =>
-        outputSender.send(
+        output.send(
           { ...baseOutput, outputChatId: t.id },
           message,
           undefined,
@@ -776,7 +756,7 @@ class SchedulerEngine {
       // the failure NOTICE failed is noise stacked on noise.
       if (!options.quiet) {
         const t = getI18n();
-        useToastStore.getState().addToast({
+        getSchedulerHost().showToast({
           type: 'error',
           title: format(t.schedule.taskCompleted, { name: task.name }),
           message: t.schedule.outputPushFailed,

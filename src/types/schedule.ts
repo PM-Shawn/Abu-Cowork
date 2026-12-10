@@ -24,6 +24,8 @@ export interface ScheduledTask {
   description?: string;
   prompt: string;
   schedule: ScheduleConfig;
+  /** IANA time zone selected when the task was created. Legacy tasks use local time. */
+  timezone?: string;
   status: ScheduledTaskStatus;
   /** Optional skill binding */
   skillName?: string;
@@ -58,6 +60,8 @@ export interface ScheduledTask {
   updatedAt: number;
   lastRunAt?: number;
   nextRunAt?: number;
+  /** The next automatic run represents missed occurrences from a restart. */
+  catchupPending?: true;
   /** Recent run history (max 20) */
   runs: ScheduledTaskRun[];
   totalRuns: number;
@@ -72,4 +76,5 @@ export interface ScheduledTaskRun {
   completedAt?: number;
   status: ScheduledRunStatus;
   error?: string;
+  catchup?: true;
 }

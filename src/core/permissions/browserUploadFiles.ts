@@ -32,6 +32,9 @@
  */
 
 import { getBaseName, normalizeSeparators } from '../../utils/pathUtils';
+import { formatBytes } from '@/utils/formatFileSize';
+
+export { formatBytes } from '@/utils/formatFileSize';
 
 /**
  * Per-file and per-call ceilings.
@@ -421,14 +424,4 @@ export function summarizeUploadFiles(files: readonly ApprovedUploadFile[]): stri
   if (files.length < 2) return listed;
   const total = files.reduce((sum, f) => sum + f.size, 0);
   return `${listed} — ${formatBytes(total)}`;
-}
-
-/** Sizes a person reads, in the one spelling both locales use. */
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-  const kb = bytes / 1024;
-  if (kb < 1024) return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} KB`;
-  const mb = kb / 1024;
-  return `${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB`;
 }

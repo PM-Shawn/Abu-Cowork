@@ -23,11 +23,8 @@
  * identical `~/.abu/...` paths for the same workspace — the shell and the
  * sidecar both read/write the same memory files across different runs.
  *
- * `sanitizePath`/`djb2Hash`/directory-composition logic is copied
- * VERBATIM from the real `paths.ts` (not reimplemented from scratch) to
- * guarantee byte-identical output paths on both sides of the process
- * boundary — see that file for the canonical version this must stay in
- * sync with.
+ * Project key resolution is shared with `src/core/memdir/paths.ts` so both
+ * processes use the same project directory for each workspace.
  *
  * Only `getMemoryDir` is implemented — `getMemoryEntrypoint`/`isMemoryPath`
  * aren't reachable from `subagentLoop.ts`'s call path (verified: it only
@@ -36,8 +33,9 @@
  * speculatively duplicated.
  */
 import { resolveHomeDir } from '../bootstrap';
+import { resolveProjectKey } from '@/core/memdir/projectKey';
 
-const MAX_SANITIZED_LENGTH = 200;
+export { sanitizePath } from '@/core/memdir/projectKey';
 
 // joinPath/normalizeSeparators copied verbatim from src/utils/pathUtils.ts
 // rather than imported: that module ALSO has an unrelated function
@@ -58,29 +56,10 @@ export function joinPath(...segments: string[]): string {
     .replace(/\/{2,}/g, '/');
 }
 
-function djb2Hash(s: string): number {
-  let hash = 5381;
-  for (let i = 0; i < s.length; i++) {
-    hash = ((hash << 5) + hash + s.charCodeAt(i)) | 0;
-  }
-  return hash;
-}
-
-/** Verbatim copy of paths.ts's sanitizePath — must stay byte-identical. */
-export function sanitizePath(name: string): string {
-  const sanitized = name.replace(/[^a-zA-Z0-9]/g, '-');
-  if (sanitized.length <= MAX_SANITIZED_LENGTH) {
-    return sanitized;
-  }
-  const hash = Math.abs(djb2Hash(name)).toString(36);
-  return `${sanitized.slice(0, MAX_SANITIZED_LENGTH)}-${hash}`;
-}
-
-export async function getMemoryDir(workspacePath?: string | null): Promise<string> {
+export async function getMemoryDir(workspacePath?: string | null, projectKey?: string): Promise<string> {
+  const key = resolveProjectKey(workspacePath, projectKey);
   const home = resolveHomeDir();
-  if (workspacePath) {
-    const normalized = normalizeSeparators(workspacePath);
-    const key = sanitizePath(normalized);
+  if (key !== undefined) {
     return joinPath(home, '.abu', 'projects', key, 'memory');
   }
   return joinPath(home, '.abu', 'memory');

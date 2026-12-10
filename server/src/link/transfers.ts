@@ -149,6 +149,12 @@ export class TransferRegistry {
         if (upload.file.path !== file.path || upload.file.sha256 !== file.sha256.toLowerCase() || upload.file.size !== file.size) {
           throw new Error('Upload request content changed');
         }
+        // Its bytes went to the owner (`onConfirmed`), which offers it again only when it no
+        // longer holds them: the file is sent again from its start.
+        if (upload.confirmed && upload.onConfirmed) {
+          this.uploads.delete(id);
+          continue;
+        }
         return id;
       }
     }

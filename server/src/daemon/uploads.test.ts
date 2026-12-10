@@ -145,6 +145,23 @@ describe('uploads', () => {
     expect((await begin([fileEntry('video.bin', large), fileEntry('zeros.bin', zeros)], requestId)).missing).toEqual([]);
   });
 
+  it('takes a lost chunk again under the request that sent it first, from its start', async () => {
+    const bytes = Buffer.from('notes');
+    const requestId = randomUUID();
+    const started = await begin([fileEntry('notes.txt', bytes)], requestId);
+    const putRequest = randomUUID();
+    expect(await send(bulk, await put(started.uploadId, sha(bytes), putRequest), bytes)).toEqual({ ok: true });
+    rmSync(join(fixture.store.dataDir, 'uploads', started.uploadId, 'chunks', sha(bytes)));
+    await expect(commit(started.uploadId)).rejects.toThrow();
+    expect((await begin([fileEntry('notes.txt', bytes)], requestId)).missing).toEqual([sha(bytes)]);
+
+    const again = await put(started.uploadId, sha(bytes), putRequest);
+    expect(again.offset).toBe(0);
+    expect(await send(bulk, again, bytes)).toEqual({ ok: true });
+    const { workspaceId } = await commit(started.uploadId);
+    expect(readFileSync(join(workspace(workspaceId), 'notes.txt'), 'utf8')).toBe('notes');
+  });
+
   it('checks the digest of each whole file at commit', async () => {
     const bytes = Buffer.from('report');
     const wrong = { ...fileEntry('report.md', bytes), sha256: sha('other') };

@@ -35,7 +35,9 @@ export function dequeue(store: Store, runId: string): void {
 }
 
 export function queueHead(store: Store): string | undefined {
-  const row = store.db.prepare('SELECT run_id FROM run_queue ORDER BY enqueued_seq LIMIT 1').get() as { run_id: string } | undefined;
+  const row = store.db.prepare(`SELECT q.run_id FROM run_queue q WHERE NOT EXISTS (
+    SELECT 1 FROM runs r JOIN settings s ON s.key='handoff:mirror-reservation:' || r.conversation_id WHERE r.id=q.run_id
+  ) ORDER BY q.enqueued_seq LIMIT 1`).get() as { run_id: string } | undefined;
   return row?.run_id;
 }
 

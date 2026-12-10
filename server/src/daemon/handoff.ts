@@ -15,7 +15,7 @@ import type { MethodRouter, Session } from '../link/session';
 import type { Store } from '../store/store';
 import type { RunService } from './runs';
 import { conversationDirectory, RUN_STATE_FILENAME } from './runState';
-import { checkMirrorQuota, conversationEntry, mirrorFitsQuota, mirrorStorageSize, PENDING_MIRROR_PREFIX, recordMirrorCursor, writeConversationFile } from './mirrors';
+import { checkMirrorQuota, conversationEntry, conversationFileSize, mirrorFitsQuota, mirrorStorageSize, PENDING_MIRROR_PREFIX, recordMirrorCursor, writeConversationFile } from './mirrors';
 import { workspaceDirectory } from './workspaces';
 
 type Bundle = z.output<typeof methods['handoff.toCloud']['params']>['package'];
@@ -56,12 +56,15 @@ export function pendingHandoff(store: Store, id: string) {
   return row && { id: String(row.value), deviceId: String(row.updated_by_device_id) };
 }
 
+export function activeHandoff(store: Store, id: string) {
+  return store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(reservationKey(id)) && pendingHandoff(store, id);
+}
+
 function alreadyHandled(): never {
   throw new RpcFailure(RpcErrorCode.alreadyHandled, 'The conversation location has already changed');
 }
 
-/** Saves the portable parts before the daemon deletes the run continuation. */
-export function finishHandoffStep(store: Store, id: string): void {
+function portableStep(store: Store, id: string, ledger: string) {
   const dir = conversationDirectory(store.dataDir, id);
   const saved = read(dir, RUN_STATE_FILENAME);
   if (!saved) return;
@@ -69,7 +72,6 @@ export function finishHandoffStep(store: Store, id: string): void {
   if (!loop) return;
   const plannedSteps = loop.execution.plannedSteps;
   const turn = loop.turn;
-  let ledger = read(dir, 'messages.jsonl') ?? '';
   if (turn) {
     const message = loop.conversation.messages.find(item => item.id === turn.assistantMessageId);
     if (!message) throw new Error('Missing the assistant message of the waiting step');
@@ -78,30 +80,31 @@ export function finishHandoffStep(store: Store, id: string): void {
       ...(turn.records[call.id]?.result?.resultContent && { resultContent: turn.records[call.id].result!.resultContent }),
     }));
     ledger += JSON.stringify({ ...message, isStreaming: false, toolCalls, toolCallsForContext: toolCalls }) + '\n';
-    writeConversationFile(dir, 'messages.jsonl', ledger);
   }
-  writeConversationFile(dir, 'handoff-plan.json', JSON.stringify({ todos: plannedSteps, plannedSteps, ledgerChars: ledger.length }));
+  return { ledger, plan: { todos: plannedSteps, plannedSteps, ledgerChars: ledger.length } };
 }
 
 export function registerHandoffMethods(router: MethodRouter, store: Store, service: () => RunService, events: EventLog,
   changes: (id: string) => Promise<Changes>) {
-  function bundle(id: string): Bundle {
+  function bundle(id: string, preparing = false): Bundle {
     const dir = conversationDirectory(store.dataDir, id);
     const meta = service().goals.reader.getIndexEntry(id);
     if (!meta) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
     const jsonFile = (name: string) => JSON.parse(read(dir, name) ?? 'null');
-    const ledger = read(dir, 'messages.jsonl') ?? '';
+    const currentLedger = read(dir, 'messages.jsonl') ?? '';
+    const step = preparing && service().activeRun(id) ? portableStep(store, id, currentLedger) : undefined;
+    const ledger = step?.ledger ?? currentLedger;
     const snapshot = read(dir, 'stream-snapshot.json');
     const { messages } = projectLedger({ ledgerText: ledger, snapshotText: snapshot });
     const storedIndex = jsonFile('index.json');
     const entry = { ...(storedIndex && conversationEntry(id, storedIndex)), ...meta,
       messageCount: messages.length, lastUserMessageAt: lastUserMessageAt(messages) ?? null };
-    const savedPlan = jsonFile('handoff-plan.json');
+    const savedPlan = step?.plan ?? jsonFile('handoff-plan.json');
     const laterMessages = savedPlan?.ledgerChars > 0 && savedPlan.ledgerChars <= ledger.length
       ? projectLedger({ ledgerText: ledger.slice(savedPlan.ledgerChars) }).messages : messages;
     const latestSteps = laterMessages.findLast(message => Array.isArray(message.plannedSteps))?.plannedSteps;
     const plan = latestSteps ? { todos: latestSteps, plannedSteps: latestSteps } : savedPlan ?? { todos: [], plannedSteps: [] };
-    const queuedInputs = service().pendingHandoffInputs(id);
+    const queuedInputs = preparing ? service().transferableInputs(id) : service().pendingHandoffInputs(id);
     return methods['handoff.toCloud'].params.shape.package.parse({
       formatVersion: 1, files: { 'index.json': { version: 1, entries: { [id]: entry } }, 'messages.jsonl': ledger,
         'checkpoint.json': jsonFile('checkpoint.json'), 'stream-snapshot.json': snapshot && JSON.parse(snapshot) },
@@ -111,10 +114,21 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     });
   }
 
-  router.register('handoff.readCopy', ({ conversationId: id }, { device }) => {
+  const copies = new WeakMap<Session, Map<string, { data: Buffer; nextOffset: number }>>();
+  router.register('handoff.readCopy', ({ conversationId: id, offset }, { device, session }) => {
     const owned = store.db.prepare("SELECT id FROM conversations WHERE id=? AND location='cloud' AND origin_device_id=? AND deleted_at IS NULL").get(id, device.deviceId);
     if (!owned) throw new RpcFailure(RpcErrorCode.notFound, 'This computer has no cloud copy of the conversation');
-    return bundle(id).files;
+    const active = copies.get(session) ?? new Map<string, { data: Buffer; nextOffset: number }>();
+    if (!offset && !active.has(id) && active.size >= PENDING_LIMIT) throw new RpcFailure(RpcErrorCode.invalidRequest, 'Too many open conversation copies');
+    const snapshot = offset === 0 ? { data: Buffer.from(JSON.stringify(bundle(id).files)), nextOffset: 0 } : active.get(id);
+    if (!snapshot || snapshot.nextOffset !== offset) throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid copy offset');
+    const part = snapshot.data.subarray(offset, offset + HANDOFF_CHUNK_BYTES);
+    snapshot.nextOffset += part.length;
+    const nextOffset = snapshot.nextOffset < snapshot.data.length ? snapshot.nextOffset : null;
+    if (nextOffset === null) active.delete(id);
+    else active.set(id, snapshot);
+    copies.set(session, active);
+    return { data: part.toString('base64'), nextOffset };
   });
 
   router.register('handoff.toCloud', (params, { device }) => {
@@ -157,37 +171,63 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     return { ok: true };
   });
 
-  async function ready(id: string, requestId: string) {
-    if (pendingHandoff(store, id)?.id !== requestId) return;
+  async function stage(id: string, requestId: string) {
+    if (pendingHandoff(store, id)?.id !== requestId) return false;
+    if (store.db.prepare('SELECT value FROM settings WHERE key=?').get(readyKey(id))?.value === 'staged') return true;
     const directory = conversationDirectory(store.dataDir, id);
     const files = mirrorStorageSize(directory) <= HANDOFF_LIMIT_BYTES ? await changes(id) : null;
     const pending = pendingHandoff(store, id);
-    if (pending?.id !== requestId) return;
+    if (pending?.id !== requestId) return false;
     const identity = { conversationId: id, deviceId: pending.deviceId, requestId };
     const bytes = mirrorStorageSize(directory);
-    const payload = files && bytes <= HANDOFF_LIMIT_BYTES
-      ? JSON.stringify(handoffPayload.parse({ ...identity, package: bundle(id), changes: files })) : null;
+    if (hasUnknownOutcome(id)) throw new RpcFailure(RpcErrorCode.invalidParams, getI18n().cloudRun.deviceOutcomeUnknown);
+    const packet = files && bytes <= HANDOFF_LIMIT_BYTES ? bundle(id, true) : null;
+    const payload = packet && JSON.stringify(handoffPayload.parse({ ...identity, package: packet, changes: files }));
+    const reserved = packet ? bytes - conversationFileSize(directory, 'messages.jsonl') + Buffer.byteLength(packet.files['messages.jsonl']) : bytes;
+    if (payload === null || Buffer.byteLength(payload) > HANDOFF_LIMIT_BYTES || !mirrorFitsQuota(store, pending.deviceId, id, reserved)) {
+      throw new RpcFailure(RpcErrorCode.diskFull, 'The conversation package exceeds its storage limit');
+    }
+    const data = Buffer.from(payload);
     store.transaction(() => {
-      const fits = payload !== null && Buffer.byteLength(payload) <= HANDOFF_LIMIT_BYTES && mirrorFitsQuota(store, pending.deviceId, id, bytes);
-      const save = store.db.prepare('INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,?,?,?)');
-      if (fits) {
-        const data = Buffer.from(payload);
-        const insert = store.db.prepare('INSERT INTO handoff_packages(conversation_id,offset,data) VALUES (?,?,?)');
-        for (let offset = 0; offset < data.length; offset += HANDOFF_CHUNK_BYTES) {
-          insert.run(id, offset, data.subarray(offset, offset + HANDOFF_CHUNK_BYTES));
-        }
-        save.run(reservationKey(id), String(bytes), store.now(), pending.deviceId);
+      store.db.prepare('DELETE FROM handoff_packages WHERE conversation_id=?').run(id);
+      const insert = store.db.prepare('INSERT INTO handoff_packages(conversation_id,offset,data) VALUES (?,?,?)');
+      for (let offset = 0; offset < data.length; offset += HANDOFF_CHUNK_BYTES) {
+        insert.run(id, offset, data.subarray(offset, offset + HANDOFF_CHUNK_BYTES));
       }
-      save.run(readyKey(id), fits ? 'ready' : 'diskFull', store.now(), pending.deviceId);
+      const update = store.db.prepare('UPDATE settings SET value=? WHERE key=?');
+      update.run(String(reserved), reservationKey(id));
+      update.run('staged', readyKey(id));
     });
-    events.publishEvent('handoff.pendingChanged', id, identity);
+    return true;
   }
 
   const preparations = new Map<string, Promise<void>>();
   function prepare(id: string, requestId: string) {
     const token = JSON.stringify([id, requestId]);
     if (!preparations.has(token)) {
-      const work = service().stopForHandoff(id).then(() => ready(id, requestId)).finally(() => preparations.delete(token));
+      const publish = (state: 'ready' | 'diskFull' | 'failed', message?: string) => {
+        const pending = pendingHandoff(store, id);
+        if (pending?.id !== requestId) return;
+        store.transaction(() => {
+          if (state !== 'ready') {
+            store.db.prepare('DELETE FROM handoff_packages WHERE conversation_id=?').run(id);
+            store.db.prepare('DELETE FROM settings WHERE key=?').run(reservationKey(id));
+          }
+          store.db.prepare('UPDATE settings SET value=? WHERE key=?').run(state === 'failed' ? JSON.stringify({ message }) : state, readyKey(id));
+        });
+        events.publishEvent('handoff.pendingChanged', id, { conversationId: id, deviceId: pending.deviceId, requestId });
+      };
+      let staged: Promise<boolean> | undefined;
+      const reserve = () => staged ??= stage(id, requestId).then(undefined, (error: unknown) => {
+        const full = error instanceof Error && (('code' in error && (error.code === 'ENOSPC' || error.code === 'SQLITE_FULL' || error.code === RpcErrorCode.diskFull))
+          || ('errcode' in error && typeof error.errcode === 'number' && (error.errcode & 255) === 13));
+        if (full) publish('diskFull');
+        else publish('failed', error instanceof Error ? error.message : String(error));
+        return false;
+      });
+      const work = service().stopForHandoff(id, reserve).then(stopped => {
+        if (stopped) publish('ready');
+      }).finally(() => preparations.delete(token));
       preparations.set(token, work);
     }
     return preparations.get(token)!;
@@ -195,7 +235,9 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
 
   function readyState(id: string) {
     const row = store.db.prepare('SELECT value FROM settings WHERE key=?').get(readyKey(id));
-    return (row?.value ?? 'preparing') as 'preparing' | 'ready' | 'diskFull';
+    const value = String(row?.value ?? 'preparing');
+    if (value.startsWith('{')) return { state: 'failed' as const, message: z.object({ message: z.string() }).parse(JSON.parse(value)).message };
+    return { state: value === 'staged' ? 'preparing' as const : z.enum(['preparing', 'ready', 'diskFull']).parse(value) };
   }
 
   router.register('handoff.pending', ({ after }, { device, afterReply }) => {
@@ -206,8 +248,8 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       const conversationId = String(row.key).slice(prefix.length);
       const requestId = String(row.value);
       const state = readyState(conversationId);
-      if (state === 'preparing') afterReply(() => { void prepare(conversationId, requestId); });
-      return { conversationId, requestId, state };
+      if (state.state === 'preparing') afterReply(() => { void prepare(conversationId, requestId); });
+      return { conversationId, requestId, ...state };
     });
     return { items, nextAfter: rows.length > PENDING_PAGE_SIZE ? items[items.length - 1].conversationId : null };
   });
@@ -218,7 +260,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     if (pending?.deviceId !== device.deviceId || pending.id !== requestId) {
       throw new RpcFailure(RpcErrorCode.notFound, 'No pending transfer matches this request');
     }
-    const state = readyState(id);
+    const { state } = readyState(id);
     if (state === 'diskFull') throw new RpcFailure(RpcErrorCode.diskFull, 'The conversation package exceeds its storage limit');
     if (state !== 'ready') throw new RpcFailure(RpcErrorCode.notFound, 'The conversation package is not ready');
     if (offset >= HANDOFF_LIMIT_BYTES || offset % HANDOFF_CHUNK_BYTES !== 0) {
@@ -235,20 +277,27 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     return { data: Buffer.from(row.data).toString('base64'), nextOffset: row.more ? offset + HANDOFF_CHUNK_BYTES : null };
   });
 
+  function hasUnknownOutcome(id: string) {
+    return store.db.prepare(`SELECT 1 FROM external_ops WHERE conversation_id=? AND
+      (state='uncertain' OR (state='started' AND (tool_name GLOB 'device_*' OR tool_name IN ('computer','read_device_file')))) LIMIT 1`).get(id);
+  }
+
   router.register('handoff.toDevice.request', ({ conversationId: id, deviceId, clientRequestId, locationRevision: expected }, context) => {
     const row = store.db.prepare('SELECT location,workspace_kind FROM conversations WHERE id=? AND deleted_at IS NULL').get(id);
     if (!row || row.location !== 'cloud' || pendingHandoff(store, id) || expected !== locationRevision(store, id)) alreadyHandled();
     if (row.workspace_kind === 'cloudFolder') throw new RpcFailure(RpcErrorCode.invalidParams, 'A cloud folder stays on the server');
     if (deviceId !== context.device.deviceId || context.device.type !== 'desktop') throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid receiving computer');
-    const uncertain = store.db.prepare("SELECT id FROM external_ops WHERE conversation_id=? AND state='uncertain'").get(id);
-    if (uncertain) throw new RpcFailure(RpcErrorCode.invalidParams, 'Resolve the pending operation before moving the conversation');
+    if (hasUnknownOutcome(id)) throw new RpcFailure(RpcErrorCode.invalidParams, getI18n().cloudRun.deviceOutcomeUnknown);
     const count = store.db.prepare('SELECT count(*) AS total FROM settings WHERE key LIKE ? AND updated_by_device_id=?')
       .get(key('') + '%', deviceId);
     if (Number(count?.total) >= PENDING_LIMIT) throw new RpcFailure(RpcErrorCode.diskFull, 'This computer has reached its pending conversation transfer limit');
     const bytes = mirrorStorageSize(conversationDirectory(store.dataDir, id));
     if (bytes > HANDOFF_LIMIT_BYTES) throw new RpcFailure(RpcErrorCode.diskFull, 'The conversation package exceeds its storage limit');
     checkMirrorQuota(store, deviceId, id, bytes);
-    store.db.prepare('INSERT INTO settings (key,value,updated_by_device_id,updated_at) VALUES (?,?,?,?)').run(key(id), clientRequestId, deviceId, store.now());
+    const insert = store.db.prepare('INSERT INTO settings (key,value,updated_by_device_id,updated_at) VALUES (?,?,?,?)');
+    insert.run(key(id), clientRequestId, deviceId, store.now());
+    insert.run(readyKey(id), 'preparing', deviceId, store.now());
+    insert.run(reservationKey(id), String(bytes), deviceId, store.now());
     context.afterReply(() => { void prepare(id, clientRequestId); });
     return { ok: true };
   });
@@ -258,7 +307,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       if (requestId) return { ok: true };
       alreadyHandled();
     }
-    if (!requestId && store.db.prepare('SELECT value FROM settings WHERE key=?').get(readyKey(id))) alreadyHandled();
+    if (!requestId && readyState(id).state === 'ready') alreadyHandled();
     clearHandoff(store, id);
     service().cancelHandoff(id);
     return { ok: true };
@@ -269,8 +318,12 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       WHERE s.key=? AND s.value=? AND c.location='device' AND c.device_id=? AND c.deleted_at IS NULL`)
       .get(id, completedKey(id), requestId, device.deviceId);
     if (completed) return { ok: true };
-    if (!pending || pending.deviceId !== device.deviceId || pending.id !== requestId || readyState(id) !== 'ready' || service().activeRun(id)) alreadyHandled();
+    if (!pending || pending.deviceId !== device.deviceId || pending.id !== requestId || readyState(id).state !== 'ready' || service().activeRun(id)) alreadyHandled();
     checkMirrorQuota(store, device.deviceId, id, mirrorStorageSize(conversationDirectory(store.dataDir, id)));
+    const chunks = store.db.prepare('SELECT data FROM handoff_packages WHERE conversation_id=? ORDER BY offset').all(id);
+    const { package: packet } = handoffPayload.parse(JSON.parse(Buffer.concat(chunks.map(row => row.data as Uint8Array)).toString('utf8')));
+    const directory = conversationDirectory(store.dataDir, id);
+    writeConversationFile(directory, 'messages.jsonl', packet.files['messages.jsonl']);
     service().goals.activations.delete(id);
     service().clearHandoffInputs(id);
     store.db.prepare("UPDATE conversations SET location='device',device_id=?,status='stopped',updated_at=? WHERE id=?").run(device.deviceId, store.now(), id);

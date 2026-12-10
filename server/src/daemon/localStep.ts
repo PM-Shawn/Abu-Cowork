@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { daemonMethods, type DeviceToolDefinition } from '@abu/protocol/worker';
 import { methods } from '@abu/protocol';
+import type { z } from 'zod';
 import { getI18n } from '@/i18n';
 import type { SessionRegistry } from '../link/session';
 import type { Store } from '../store/store';
@@ -57,7 +58,13 @@ export function publishDeviceStepDenied(store: Store, events: EventLog, approval
   });
 }
 
-export async function invokeLocalStep(store: Store, sessions: SessionRegistry, conversationId: string, raw: unknown, runId?: string) {
+type DeviceReply = z.output<typeof methods['localStep.run']['result']>;
+function deviceResult(name: string, result: Extract<DeviceReply, { result: unknown }>['result']) {
+  if (Array.isArray(result)) return [{ type: 'text', text: name }, ...result];
+  return `[${name}] ${typeof result === 'string' ? result : JSON.stringify(result)}`;
+}
+
+export async function invokeLocalStep(store: Store, sessions: SessionRegistry, conversationId: string, raw: unknown, runId?: string, onLate?: () => void) {
   const params = daemonMethods['localStep.invoke'].params.parse(raw);
   const { toolUseId, argsSha256, deviceId } = params;
   if (externalInputDigest(params.input) !== argsSha256) throw new Error('Device tool input digest mismatch');
@@ -68,13 +75,27 @@ export async function invokeLocalStep(store: Store, sessions: SessionRegistry, c
   if (decision === 'deny') return { result: getI18n().commandConfirm.userCancelled };
   const session = sessions.remoteSession(deviceId);
   if (!session) return { deferred: true as const };
+  const operation = runId && store.db.prepare("SELECT id, revision FROM external_ops WHERE run_id=? AND tool_use_id=? AND input_digest=? AND state='started'")
+    .get(runId, toolUseId, argsSha256);
   const result = await session.requestDevice('localStep.run', {
     clientRequestId: randomUUID(), stepId: runId ? JSON.stringify([runId, toolUseId]) : toolUseId, conversationId, deviceId, tool, input: params.input,
     runId, toolUseId, argsSha256, reason: params.reason, ...(decision === 'allow' && params.approved?.toolUseId === toolUseId &&
       params.approved.argsSha256 === argsSha256 ? { approved: { toolUseId, argsSha256 } } : {}),
-  });
+  }, operation ? reply => {
+    if (reply instanceof Error || 'deferred' in reply) {
+      // A deferred reply can also follow revoked consent after execution. Only a definitive receipt releases the wait.
+      store.db.prepare(`UPDATE external_ops SET result=? WHERE id=? AND
+        ((state='started' AND revision=?) OR (state='uncertain' AND revision=?))`)
+        .run(JSON.stringify(reply instanceof Error ? { error: reply.message } : reply), operation.id, operation.revision, Number(operation.revision) + 1);
+      return;
+    }
+    const completed = 'result' in reply;
+    const changed = store.db.prepare(`UPDATE external_ops SET state=?,resolution=?,result=?,completed_at=?,revision=revision+1
+      WHERE id=? AND ((state='started' AND revision=?) OR (state='uncertain' AND revision=?))`)
+      .run(completed ? 'completed' : 'resolved', completed ? null : 'retry', completed ? JSON.stringify(deviceResult(session.device.name, reply.result)) : null,
+        store.now(), operation.id, operation.revision, Number(operation.revision) + 1);
+    if (changed.changes) onLate?.();
+  } : undefined);
   if (!('result' in result)) return result;
-  const name = session.device.name;
-  if (Array.isArray(result.result)) return { result: [{ type: 'text', text: name }, ...result.result] };
-  return { result: `[${name}] ${typeof result.result === 'string' ? result.result : JSON.stringify(result.result)}` };
+  return { result: deviceResult(session.device.name, result.result) };
 }

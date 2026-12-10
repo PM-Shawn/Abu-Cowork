@@ -21,7 +21,7 @@ import { answerFileRequest } from './envFiles';
 import { ServerGoals, LEDGER_FILENAME } from './goals';
 import { JobRecords } from './jobRecords';
 import { builtinDeviceTools, invokeLocalStep, lookupDeviceApproval, publishDeviceStepDenied } from './localStep';
-import { finishHandoffStep, pendingHandoff } from './handoff';
+import { activeHandoff as pendingHandoff } from './handoff';
 import type { SessionRegistry } from '../link/session';
 import { dequeue, enqueue, queueHead, queuePositions, slotCount } from './queue';
 import { reclaimForStart, type PausedEnvironment } from './reclaim';
@@ -112,6 +112,7 @@ interface Attempt {
   /** The worker answered `worker.start`; before that a stop waits for it. */
   started: boolean;
   stopRequested: boolean;
+  lateDeviceOutcome?: boolean;
   settled?: Settled;
 }
 
@@ -136,6 +137,7 @@ export class RunService {
   /** Background commands per environment, for the environment instance this daemon runs. */
   private readonly envJobs = new Map<string, EnvBackgroundJobs>();
   private readonly attempts = new Map<string, Attempt>();
+  private readonly handoffBoundaries = new Map<string, () => Promise<boolean>>();
   private readonly handles = new Map<string, EnvHandle>();
   private readonly queuedPositions = new Map<string, number>();
   private readonly listeners = new Set<() => void>();
@@ -228,32 +230,46 @@ export class RunService {
     return methods['tasks.create'].params.shape.model.parse(model ?? this.options.settings().settings.activeModel);
   }
 
-  async stopForHandoff(id: string): Promise<void> {
+  transferableInputs(id: string) {
+    const remaining = this.pendingHandoffInputs(id);
     const run = this.activeRun(id);
-    if (!run) return;
-    if (run.state === 'queued' || run.state === 'waiting') {
-      const ended = this.store.transaction(() => {
-        if (run.state === 'queued' && run.started_at === null && (run.source === 'user' || run.source === 'handoff')) {
-          const start = JSON.parse(readFileSync(startFilePath(this.store.dataDir, id, run.id), 'utf8')) as StartFile;
-          const timestamp = Number(this.store.db.prepare('SELECT enqueued_at FROM run_queue WHERE run_id=?').get(run.id)!.enqueued_at);
-          this.setHandoffQueue(id, [{ id: run.id, text: start.message, timestamp, hidden: start.hidden }, ...this.handoffQueue(id)]);
-        }
-        return this.recordEnd(run.id, 'stoppedForHandoff');
-      });
-      await this.afterEnd(ended, 'stoppedForHandoff');
-      return;
+    if (run?.state === 'queued' && run.started_at === null && (run.source === 'user' || run.source === 'handoff')) {
+      const start = JSON.parse(readFileSync(startFilePath(this.store.dataDir, id, run.id), 'utf8')) as StartFile;
+      const timestamp = Number(this.store.db.prepare('SELECT enqueued_at FROM run_queue WHERE run_id=?').get(run.id)!.enqueued_at);
+      if (!start.hidden) return [{ id: run.id, text: start.message, timestamp }, ...remaining];
     }
-    const attempt = this.attempts.get(run.id);
-    const stopped = new Promise<void>(resolve => {
-      const off = this.onChange(() => {
-        if (this.activeRun(id)?.state === 'running' && pendingHandoff(this.store, id)) return;
-        off();
-        resolve();
-      });
-    });
-    if (attempt?.started && attempt.worker?.running()) await attempt.worker.request('worker.stopAtStepBoundary', { runId: run.id });
-    await stopped;
-    if (pendingHandoff(this.store, id) && this.activeRun(id)?.state === 'waiting') await this.stopForHandoff(id);
+    return remaining;
+  }
+
+  async stopForHandoff(id: string, reserve: () => Promise<boolean>): Promise<boolean> {
+    const requestId = pendingHandoff(this.store, id)?.id;
+    const current = () => requestId && pendingHandoff(this.store, id)?.id === requestId;
+    if (!current()) return false;
+    if (this.activeRun(id)?.state === 'running') {
+      this.handoffBoundaries.set(id, reserve);
+      try {
+        await new Promise<void>(resolve => {
+          const off = this.onChange(() => {
+            if (this.activeRun(id)?.state === 'running' && current()) return;
+            off();
+            resolve();
+          });
+        });
+      } finally {
+        if (this.handoffBoundaries.get(id) === reserve) this.handoffBoundaries.delete(id);
+      }
+    }
+    if (!current() || !await reserve() || !current()) {
+      this.pump();
+      return false;
+    }
+    const run = this.activeRun(id);
+    if (run) {
+      if (run.state === 'running') throw new Error('The worker passed its handoff boundary');
+      const ended = this.recordEnd(run.id, 'stoppedForHandoff');
+      await this.afterEnd(ended, 'stoppedForHandoff');
+    }
+    return true;
   }
 
   cancelHandoff(id: string): void {
@@ -263,6 +279,7 @@ export class RunService {
       this.track(attempt.worker.request('worker.cancelStopAtStepBoundary', { runId: attempt.runId }).then(() => {}));
     }
     this.startNextHandoffInput(id);
+    this.pump();
     this.changed();
   }
 
@@ -545,7 +562,6 @@ export class RunService {
       deviceTools: attempt.deviceTools,
     });
     attempt.started = true;
-    if (pendingHandoff(this.store, conversationId) && worker.running()) await worker.request('worker.stopAtStepBoundary', { runId });
     // A stop that came while the worker was starting.
     if (attempt.stopRequested) await this.abort(attempt);
   }
@@ -601,7 +617,11 @@ export class RunService {
     } else if (settled?.stopReason === 'suspended') {
       await this.pauseEnvironment(runId, conversationId);
       if (this.halted) return;
-      this.suspend(runId);
+      if (attempt.stopRequested) await this.end(runId, 'stopped');
+      else if (attempt.lateDeviceOutcome && !pendingItems(this.store, runId).length) {
+        this.store.db.prepare("UPDATE runs SET state='waiting' WHERE id=?").run(runId);
+        this.requeue(runId);
+      } else this.suspend(runId);
     } else if (!settled && startedOperations(this.store, runId).length > 0) {
       // The worker ended with an external operation in flight: as after a restart, the
       // person says whether it happened, and the run keeps its continuation state.
@@ -653,7 +673,6 @@ export class RunService {
   /** The SQLite part of `end`. */
   private recordEnd(runId: string, state: RunState, error?: string): RunRow {
     const run = this.run(runId);
-    if (pendingHandoff(this.store, run.conversation_id)) finishHandoffStep(this.store, run.conversation_id);
     this.store.transaction(() => {
       this.store.db.prepare('UPDATE runs SET state = ?, waiting_for = NULL, ended_at = ?, error = ? WHERE id = ?').run(state, this.store.now(), error ?? null, runId);
       dequeue(this.store, runId);
@@ -691,6 +710,14 @@ export class RunService {
         return this.runStates.load(conversationId, runId);
       case 'state.save': {
         const revision = await this.runStates.save(conversationId, runId, params.expectedRevision as number, params.state as Record<string, unknown>);
+        const snapshot = params.state as { status: string; loop?: { turn?: unknown; result?: unknown; delegate?: unknown } };
+        const boundary = this.handoffBoundaries.get(conversationId);
+        if (boundary && snapshot.status === 'running' && snapshot.loop && !snapshot.loop.turn && !snapshot.loop.result && !snapshot.loop.delegate) {
+          if (await boundary() && this.handoffBoundaries.get(conversationId) === boundary && pendingHandoff(this.store, conversationId)) {
+            await attempt.worker!.request('worker.stopAtStepBoundary', { runId });
+          }
+          this.changed();
+        }
         return { revision, stopRequested: attempt.stopRequested };
       }
       case 'approvals.lookup':
@@ -719,6 +746,8 @@ export class RunService {
         completeOperation(this.store, { runId, opId: params.opId as string, result: params.result });
         return { ok: true };
       case 'wait.enter':
+        if (params.kind === 'outcome' && attempt.lateDeviceOutcome
+          && ['completed', 'resolved'].includes(operationState(this.store, String(params.toolUseId)) ?? '')) return { ok: true };
         if (params.kind === 'localStep') {
           const detail = params.detail as Record<string, unknown>;
           const device = this.store.db.prepare('SELECT name FROM devices WHERE id=?').get(String(detail.deviceId));
@@ -733,7 +762,10 @@ export class RunService {
           throw new WorkerRequestFailure(-32602, 'This device tool was not offered to the run');
         }
         return this.options.deviceSessions
-          ? invokeLocalStep(this.store, this.options.deviceSessions(), conversationId, params, runId)
+          ? invokeLocalStep(this.store, this.options.deviceSessions(), conversationId, params, runId, () => {
+            attempt.lateDeviceOutcome = true;
+            this.afterAnswer(runId);
+          })
           : { deferred: true };
       case 'run.settled':
         attempt.settled = params as unknown as Settled;
@@ -819,9 +851,14 @@ export class RunService {
   }
 
   /** `tasks.stop`: a running run is aborted by its worker, a queued or waiting one ends now. */
-  stopConversation(conversationId: string): void {
-    const run = this.activeRun(conversationId);
-    if (run) this.stopRun(run.id);
+  stopConversation(conversationId: string): HandoffInput[] {
+    return this.store.transaction(() => {
+      const inputs = this.pendingHandoffInputs(conversationId);
+      this.clearHandoffInputs(conversationId);
+      const run = this.activeRun(conversationId);
+      if (run) this.stopRun(run.id);
+      return inputs;
+    });
   }
 
   /**
@@ -941,8 +978,8 @@ export function registerRunMethods(router: MethodRouter, runs: () => RunService)
   // as its change, so these handlers return once the change is written; the work that
   // follows a stop goes on after the answer.
   router.register('tasks.stop', ({ conversationId }) => {
-    runs().stopConversation(conversationId);
-    return { ok: true };
+    const queuedInputs = runs().stopConversation(conversationId);
+    return { ok: true, ...(queuedInputs.length && { queuedInputs }) };
   });
   router.register('goals.continue', ({ conversationId }) => {
     runs().goals.continueGoal(conversationId);

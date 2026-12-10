@@ -9,6 +9,7 @@ import type { z } from 'zod';
 import { watchRemoteControl } from './remoteControl';
 import { watchConversationMirrors } from './conversationMirror';
 import { APP_VERSION } from '@/utils/version';
+import { restoreDequeuedUserInput } from '@/core/agent/userInputQueue';
 import { getPlatform } from '@/utils/platform';
 import {
   CloudHostError,
@@ -148,7 +149,8 @@ export class CloudConnection {
       return;
     }
     this.update({ server });
-    await this.connect();
+    const completed = this.deps.onConnected && import('./handoff').then(module => module.resumeCompletedHandoffs());
+    await Promise.all([completed, this.connect()]);
   }
 
   /** Connects now; while offline this also cuts the wait before the next attempt. */
@@ -280,7 +282,14 @@ export class CloudConnection {
     return client;
   }
 
-  call: CloudClient['call'] = (method, params) => this.connected().call(method, params);
+  call: CloudClient['call'] = async (method, params) => {
+    const result = await this.connected().call(method, params);
+    if (method === 'tasks.stop' && 'queuedInputs' in result && Array.isArray(result.queuedInputs) && params && 'conversationId' in params) {
+      for (const input of [...result.queuedInputs].reverse()) restoreDequeuedUserInput(params.conversationId, input);
+    }
+    return result;
+  };
+  prepareCall: CloudClient['prepareCall'] = (method, params) => this.connected().prepareCall(method, params);
 
   connectionClock() {
     const client = this.client;

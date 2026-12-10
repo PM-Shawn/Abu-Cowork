@@ -1,9 +1,8 @@
-import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
 import { appDataDir, join } from '@tauri-apps/api/path';
-import { encodeLine, events, methods } from '@abu/protocol';
+import { events, methods } from '@abu/protocol';
 import { z } from 'zod';
 import { useChatStore } from '@/stores/chatStore';
+import { useToastStore } from '@/stores/toastStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
 import { armGoal, clearGoalActivation, isGoalArmed } from '@/core/goal/goalActivation';
@@ -14,7 +13,8 @@ import { createConversationPaths } from '@/core/session/conversationPaths';
 import { rendererConversationFs as fs } from '@/core/session/conversationFsRenderer';
 import { projectLedger } from '@/core/session/ledgerReader';
 import { ACTIVE_RUN_STATES } from '@/core/session/loadedMessageSanitizer';
-import { clearInputQueue, getQueuedInputs } from '@/core/agent/userInputQueue';
+import { findHandoffRunSessions, runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
+import { getQueuedInputs, removeQueuedInput, restoreDequeuedUserInput, setQueueReadOnly } from '@/core/agent/userInputQueue';
 import { createLogger } from '@/core/logging/logger';
 import { beginConversationHandoff, isConversationHandoffActive } from './localDispatchHandoff';
 import { parseNamespacedToolName } from '@/core/mcp/toolName';
@@ -26,27 +26,10 @@ import { invokeCloud, showCloudDiskFull } from './bridge';
 import { allowConversationMirror, readConversationFiles } from './conversationMirror';
 import { unfinishedUploads, uploadPreparedFolder, type CloudTaskDeps } from './uploadPlan';
 import type { UploadRecord } from './uploadRecords';
+import { stopHandoffContinuation, useHandoffStore, type IncomingMove, type HandoffState, type InstalledMove, type OutgoingMove } from './handoffStore';
 import { turnRecorder, writeBack } from './writeBack';
 
-export type HandoffState = 'waitingForCloudBoundary' | 'uploading' | 'checkingLocation' | 'cloud' | 'waitingForDeviceBoundary' | 'writingBack' | 'needsFolder' | 'device';
-interface OutgoingMove { serverId: string; deviceId: string; armed?: string }
-interface IncomingMove { serverId: string; deviceId: string; requestId: string }
-interface InstalledMove extends IncomingMove {
-  completeId: string;
-  completed?: boolean;
-  dispatchingIndex?: number;
-}
-interface HandoffStore {
-  conversations: Record<string, HandoffState>;
-  outgoing: Record<string, OutgoingMove>;
-  incoming: Record<string, IncomingMove>;
-  installed: Record<string, InstalledMove>;
-}
-export const useHandoffStore = create<HandoffStore>()(persist(() => ({ conversations: {}, outgoing: {}, incoming: {}, installed: {} }), {
-  name: 'abu-cloud-handoff', version: 2,
-  migrate: (stored, version) => version < 2 ? { outgoing: (stored as Partial<HandoffStore>).outgoing ?? {}, incoming: {}, installed: {} } : stored,
-  partialize: ({ outgoing, incoming, installed }) => ({ outgoing, incoming, installed }),
-}));
+export { useHandoffStore, type HandoffState };
 const logger = createLogger('cloud-handoff');
 const controlLineBytes = 16 * 1024 * 1024;
 const installedDetails = z.strictObject({
@@ -62,6 +45,8 @@ const cancellations = new Map<string, () => void>();
 type Ready = z.output<typeof events['handoff.ready']>;
 const readyPackages = new Map<string, Ready>();
 const writing = new Map<string, Promise<void>>();
+const downloads = new Map<string, Promise<void>>();
+let pendingRead: Promise<void> = Promise.resolve();
 const refreshing = new Map<string, Promise<void>>();
 const dirtyCopies = new Set<string>();
 function state(id: string, value: HandoffState) {
@@ -93,21 +78,20 @@ function queuedMessages(id: string) {
 }
 
 function checkedCloudRequest(params: z.input<typeof methods['handoff.toCloud']['params']>) {
-  const checked = methods['handoff.toCloud'].params.parse(params);
-  const line = encodeLine({ jsonrpc: '2.0', id: Number.MAX_SAFE_INTEGER, method: 'handoff.toCloud', params: checked });
-  if (new TextEncoder().encode(line).byteLength > controlLineBytes) throw new Error(getI18n().cloudRun.handoffConversationTooLarge);
-  return checked;
+  const request = cloudConnection.prepareCall('handoff.toCloud', params);
+  if (new TextEncoder().encode(request.line).byteLength > controlLineBytes) throw new Error(getI18n().cloudRun.handoffConversationTooLarge);
+  return request;
 }
 
 async function setReadOnly(id: string, readOnly: boolean) {
-  const meta = (await loadIndex()).entries[id];
-  if (!meta) throw new Error('Missing conversation index entry');
-  await updateIndexEntry({ ...meta, readOnly });
-  await flushIndex();
   useChatStore.setState(s => {
     if (s.conversations[id]) s.conversations[id].readOnly = readOnly;
     if (s.conversationIndex[id]) s.conversationIndex[id].readOnly = readOnly;
   });
+  const meta = (await loadIndex()).entries[id];
+  if (!meta) throw new Error('Missing conversation index entry');
+  await updateIndexEntry({ ...meta, readOnly });
+  await flushIndex();
 }
 
 export function packConversation(value: unknown) {
@@ -129,13 +113,17 @@ function deps(): CloudTaskDeps {
   if (!snapshot.server || snapshot.status !== 'connected') throw new Error('The server is offline');
   const { serverId, deviceId } = snapshot.server;
   const call: CloudTaskDeps['call'] = (method, params) => {
-    const current = cloudConnection.getSnapshot();
-    if (current.status !== 'connected' || current.server?.serverId !== serverId || current.server.deviceId !== deviceId) {
-      throw new Error('The paired server changed during the handoff');
-    }
+    requirePair(serverId, deviceId);
     return cloudConnection.call(method, params);
   };
   return { serverId, deviceId, call, host: invokeCloud, newRequestId: () => crypto.randomUUID() };
+}
+
+function requirePair(serverId: string, deviceId: string): void {
+  const current = cloudConnection.getSnapshot();
+  if (current.status !== 'connected' || current.server?.serverId !== serverId || current.server.deviceId !== deviceId) {
+    throw new Error('The paired server changed during the handoff');
+  }
 }
 
 function claim(id: string): string {
@@ -153,8 +141,13 @@ export function refreshCloudCopy(id: string): Promise<void> {
   if (existing) return existing;
   const work = (async () => {
     while (dirtyCopies.delete(id) && !requests.has(id)) {
-      const files = await deps().call('handoff.readCopy', { conversationId: id });
-      if (requests.has(id)) return;
+      const host = deps();
+      const json = await readChunks(offset => host.call('handoff.readCopy', { conversationId: id, offset }));
+      const current = cloudConnection.getSnapshot();
+      const entryBeforeInstall = useChatStore.getState().conversationIndex[id];
+      if (json === null || requests.has(id) || !entryBeforeInstall?.readOnly || entryBeforeInstall.importedFrom ||
+          current.server?.serverId !== host.serverId || current.server.deviceId !== host.deviceId) return;
+      const files = methods['handoff.toCloud'].params.shape.package.shape.files.parse(JSON.parse(json));
       await installFiles(id, files);
       const messages = projectLedger({ ledgerText: files['messages.jsonl'], snapshotText: files['stream-snapshot.json'] && JSON.stringify(files['stream-snapshot.json']) }).messages;
       const old = useChatStore.getState().conversationIndex[id];
@@ -170,6 +163,23 @@ export function refreshCloudCopy(id: string): Promise<void> {
   })().finally(() => refreshing.delete(id));
   refreshing.set(id, work);
   return work;
+}
+
+async function readChunks(read: (offset: number) => Promise<{ data: string; nextOffset: number | null } | null>, limit = Infinity) {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let json = '';
+  let offset = 0;
+  for (;;) {
+    const part = await read(offset);
+    if (!part) return null;
+    const bytes = base64ToUint8Array(part.data);
+    offset += bytes.length;
+    if (!bytes.length || bytes.length > 8 * 1024 ** 2 || offset > limit || (part.nextOffset !== null && part.nextOffset !== offset)) {
+      throw new Error('Invalid handoff package length');
+    }
+    json += decoder.decode(bytes, { stream: part.nextOffset !== null });
+    if (part.nextOffset === null) return json;
+  }
 }
 
 export async function handoffToCloud(conversationId: string, signal?: AbortSignal): Promise<void> {
@@ -204,7 +214,6 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
       armed = current.goal.id;
       clearGoalActivation(conversationId);
     }
-    const { findHandoffRunSessions } = await import('@/core/agent/agentLoopRunner');
     const { request } = await import('@/core/sidecar/sidecarManager');
     const permissions = await import('@/core/agent/permissionBridge');
     const item = (await host.call('conversations.list', {})).items.find(item => item.id === conversationId);
@@ -248,27 +257,43 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
     const base = { conversationId, clientRequestId: token, locationRevision: item?.locationRevision ?? 0,
       origin: { deviceId: host.deviceId, ...(meta.workspacePath && { path: meta.workspacePath }) },
       package: packConversation({ formatVersion: 1, files, goal: meta.goal ? { state: meta.goal, armed: Boolean(armed) } : null,
-        todos: plan, plannedSteps: plan, permissionMode, queuedInputs: queuedMessages(conversationId) }) };
-    let params = checkedCloudRequest(base);
+        todos: plan, plannedSteps: plan, permissionMode }) };
     let upload: UploadRecord | undefined;
+    let uploadId: string | undefined;
     if (meta.workspacePath) {
       upload = (await unfinishedUploads(host)).find(record => record.handoffConversationId === conversationId && record.scan.root === meta.workspacePath)
         ?? await host.host<UploadRecord>('upload.prepare', { serverId: host.serverId, root: meta.workspacePath, handoffConversationId: conversationId,
           task: { model: meta.model ?? settings.activeModel, permissionMode, message: 'Continue the conversation.' } });
       const result = await uploadPreparedFolder(host, upload, () => {});
       if (result.status === 'noSpace') throw new Error(`The server needs ${result.neededBytes} more bytes`);
-      params = checkedCloudRequest({ ...base, uploadId: result.uploadId, package: { ...base.package, queuedInputs: queuedMessages(conversationId) } });
+      uploadId = result.uploadId;
     }
     signal?.throwIfAborted();
-    setOutgoing(conversationId, { serverId: host.serverId, deviceId: host.deviceId, armed });
-    await setReadOnly(conversationId, true);
-    await host.call('handoff.toCloud', params).then(undefined, async (error: unknown) => {
-      await setReadOnly(conversationId, false);
-      setOutgoing(conversationId);
+    requirePair(host.serverId, host.deviceId);
+    const queuedInputs = queuedMessages(conversationId);
+    const prepared = checkedCloudRequest({ ...base, uploadId, package: { ...base.package, queuedInputs } });
+    const queuedIds = queuedInputs?.map(item => item.id) ?? [];
+    setQueueReadOnly(conversationId, getI18n().cloudRun.localDispatchUnavailable);
+    setOutgoing(conversationId, { serverId: host.serverId, deviceId: host.deviceId, armed, queuedIds });
+    let sent = false;
+    try {
+      await setReadOnly(conversationId, true);
+      signal?.throwIfAborted();
+      requirePair(host.serverId, host.deviceId);
+      const receipt = prepared.send();
+      sent = true;
+      await receipt;
+    } catch (error) {
+      if (!sent || error instanceof CloudRpcError) {
+        await setReadOnly(conversationId, false);
+        setOutgoing(conversationId);
+        setQueueReadOnly(conversationId);
+      }
       throw error;
-    });
+    }
     moved = true;
-    clearInputQueue(conversationId);
+    setQueueReadOnly(conversationId);
+    for (const id of queuedIds) removeQueuedInput(conversationId, id);
     state(conversationId, 'cloud');
     setOutgoing(conversationId);
     requests.delete(conversationId);
@@ -330,7 +355,6 @@ export async function cancelHandoff(conversationId: string): Promise<void> {
     if (!token) return;
     requests.delete(conversationId);
     try {
-      const { findHandoffRunSessions } = await import('@/core/agent/agentLoopRunner');
       const { request } = await import('@/core/sidecar/sidecarManager');
       await Promise.all(findHandoffRunSessions(conversationId).map(run => request('agent.cancelStopAtStepBoundary', { runId: run.runId })));
     } finally {
@@ -392,12 +416,12 @@ async function installMoveBack(id: string, chosenFolder?: string): Promise<void>
 }
 
 async function completeInstalled(id: string, move: InstalledMove) {
-  const host = deps();
-  if (move.serverId !== host.serverId || move.deviceId !== host.deviceId) throw new Error('The installed package belongs to another server or computer');
+  const paired = cloudConnection.getSnapshot().server;
+  if (move.serverId !== paired?.serverId || move.deviceId !== paired.deviceId) throw new Error('The installed package belongs to another server or computer');
   const detailsPath = await installedDetailsPath(id);
   const details = installedDetails.parse(JSON.parse(await fs.readTextFile(detailsPath)));
   if (!move.completed) {
-    await host.call('handoff.toDevice.complete', { conversationId: id, requestId: move.requestId, clientRequestId: move.completeId });
+    await deps().call('handoff.toDevice.complete', { conversationId: id, requestId: move.requestId, clientRequestId: move.completeId });
     useHandoffStore.setState(s => ({ installed: { ...s.installed, [id]: { ...move, completed: true } } }));
   }
   const meta = (await loadIndex()).entries[id];
@@ -415,10 +439,10 @@ async function completeInstalled(id: string, move: InstalledMove) {
     await flushWrites();
   }
   const initiatedBy = localMoveBackRequests.has(move.requestId) ? 'user' : 'automation';
-  const { runAgentLoopDispatched } = await import('@/core/agent/agentLoopRunner');
   const markDispatching = (index: number) => {
     useHandoffStore.setState(s => ({ installed: { ...s.installed, [id]: { ...s.installed[id], dispatchingIndex: index } } }));
   };
+  const remainingFrom = () => useHandoffStore.getState().installed[id]?.remainingFrom;
   async function canContinueTurn(handoffMessageId: string, index: number): Promise<boolean> {
     const prior = messages.find(message => message.id === handoffMessageId);
     const pending = prior?.runId === handoffMessageId && (prior.runState === 'pending' ||
@@ -431,28 +455,38 @@ async function completeInstalled(id: string, move: InstalledMove) {
     return !mayHaveRun && (!prior || pending);
   }
   async function continueTurn(text: string, handoffMessageId: string, index: number, hiddenHandoffMessage = false) {
-    if (!await canContinueTurn(handoffMessageId, index)) return;
+    if (!await canContinueTurn(handoffMessageId, index)) {
+      const prior = messages.find(message => message.id === handoffMessageId);
+      if (prior?.runState === 'interrupted' && !prior.runInterruptCause) stopHandoffContinuation(id, index + 1);
+      return;
+    }
+    if (remainingFrom() !== undefined) return;
     const result = await runAgentLoopDispatched(id, text, { handoffMessageId, loopId: handoffMessageId, hiddenHandoffMessage, initiatedBy, requireNewRun: true,
       handoffHasMoreInputs: index < details.queuedInputs.length, onHandoffDispatchReady: () => markDispatching(index) });
     if (result.reason === 'error' && !result.messageTaken) throw new Error(result.error);
+    if (result.reason === 'aborted') stopHandoffContinuation(id, index + 1);
     await flushWrites();
   }
   for (const [index, input] of details.queuedInputs.entries()) {
+    if (remainingFrom() !== undefined) break;
     await continueTurn(input.text, `handoff-${move.requestId}-${index}`, index);
   }
   const continuationId = `handoff-${move.requestId}-continue`;
   const continuationIndex = details.queuedInputs.length;
-  if (details.armed) {
+  const remainingIndex = remainingFrom();
+  if (remainingIndex !== undefined) {
+    for (const item of details.queuedInputs.slice(remainingIndex).reverse()) restoreDequeuedUserInput(id, item);
+  } else if (details.armed) {
     const { goalId, roundsStarted } = details.armed;
     const goal = useChatStore.getState().conversationIndex[id]?.goal;
-    if (await canContinueTurn(continuationId, continuationIndex)) {
+    if (await canContinueTurn(continuationId, continuationIndex) && remainingFrom() === undefined) {
       armGoal(id, goalId, Date.now());
       await startNextRound(id, { handoffMessageId: continuationId, loopId: continuationId, initiatedBy,
         roundAlreadyCounted: goal?.id === goalId && goal.roundsStarted > roundsStarted,
         onHandoffDispatchReady: () => markDispatching(continuationIndex) });
       await flushWrites();
       await flushIndex();
-    } else if (goal?.id === goalId && goal.phase === 'active' && !isGoalArmed(id, goalId)
+    } else if (remainingFrom() === undefined && goal?.id === goalId && goal.phase === 'active' && !isGoalArmed(id, goalId)
       && messages.some(message => message.id === continuationId && message.runState === 'completed'
         && message.goalRound?.goalId === goalId && message.goalRound.round === goal.roundsStarted)) {
       armGoal(id, goalId, Date.now());
@@ -523,23 +557,34 @@ export async function receiveHandoffReady(value: unknown) {
   return finishMoveBack(ready.conversationId);
 }
 
-const recoveries = new Map<string, Promise<void>>();
-
-export function resumePendingHandoffs(): Promise<void> {
-  const host = deps();
-  const key = JSON.stringify([host.serverId, host.deviceId]);
-  const previous = recoveries.get(key) ?? Promise.resolve();
-  const recover = () => recoverPending(host);
-  const work = previous.then(recover, recover).finally(() => {
-    if (recoveries.get(key) === work) recoveries.delete(key);
-  });
-  recoveries.set(key, work);
+function resumeInstallation(id: string, move: InstalledMove): Promise<void> {
+  const existing = writing.get(id);
+  if (existing) return existing;
+  const work = completeInstalled(id, move).finally(() => writing.delete(id));
+  writing.set(id, work);
   return work;
 }
 
-async function recoverPending(host: CloudTaskDeps): Promise<void> {
+export async function resumeCompletedHandoffs() {
+  const paired = cloudConnection.getSnapshot().server;
+  await Promise.all(Object.entries(useHandoffStore.getState().installed)
+    .filter(([, move]) => move.completed && move.serverId === paired?.serverId && move.deviceId === paired.deviceId)
+    .map(([id, move]) => resumeInstallation(id, move)));
+}
+
+export function resumePendingHandoffs(): Promise<void> {
+  const completed = resumeCompletedHandoffs();
+  if (cloudConnection.getSnapshot().status !== 'connected') return completed;
+  const host = deps();
+  const hasOutgoing = Object.values(useHandoffStore.getState().outgoing).some(move => move.serverId === host.serverId && move.deviceId === host.deviceId);
+  const outgoing = hasOutgoing ? reconcileOutgoing(host) : undefined;
+  return Promise.all([completed, outgoing, recoverPending(host, hasOutgoing)]).then(() => {});
+}
+
+async function recoverPending(host: CloudTaskDeps, checkingOutgoing: boolean): Promise<void> {
   const incomingAtStart = Object.entries(useHandoffStore.getState().incoming);
   const missing = new Map(incomingAtStart);
+  const readyItems: { conversationId: string; requestId: string }[] = [];
   let after: string | null = null;
   do {
     const page: z.output<typeof methods['handoff.pending']['result']> = await host.call('handoff.pending', after === null ? {} : { after });
@@ -548,64 +593,71 @@ async function recoverPending(host: CloudTaskDeps): Promise<void> {
     }
     for (const item of page.items) {
       if (missing.get(item.conversationId)?.requestId === item.requestId) missing.delete(item.conversationId);
-      await recoverItem(item);
+      if (!await authorizeIncomingHandoff({ ...item, deviceId: host.deviceId })) continue;
+      requests.set(item.conversationId, item.requestId);
+      if (item.state === 'ready') readyItems.push(item);
+      else {
+        state(item.conversationId, 'waitingForDeviceBoundary');
+        if (item.state === 'diskFull') {
+          showCloudDiskFull();
+          await cancelHandoff(item.conversationId);
+        } else if (item.state === 'failed') {
+          useToastStore.getState().addToast({ type: 'error', title: item.message });
+          await cancelHandoff(item.conversationId);
+        }
+      }
     }
     after = page.nextAfter;
   } while (after !== null);
-  async function recoverItem(item: z.output<typeof methods['handoff.pending']['result']>['items'][number]) {
-    if (!await authorizeIncomingHandoff({ ...item, deviceId: host.deviceId })) return;
-    const { conversationId, requestId } = item;
-    requests.set(conversationId, requestId);
-    if (item.state === 'diskFull') {
-      showCloudDiskFull();
-      state(conversationId, 'waitingForDeviceBoundary');
-      await cancelHandoff(conversationId);
-    } else if (item.state === 'ready') {
+  function recoverItem({ conversationId, requestId }: typeof readyItems[number]) {
+    const key = JSON.stringify([host.serverId, host.deviceId, conversationId, requestId]);
+    const active = writing.get(conversationId) ?? downloads.get(key);
+    if (active) return active;
+    const work = (async () => {
       const identity = { conversationId, requestId, deviceId: host.deviceId };
-      const decoder = new TextDecoder('utf-8', { fatal: true });
-      let json = '';
-      let offset = 0;
-      for (;;) {
-        if (!matchesIncomingHandoff(identity, deps())) return;
-        const part = await host.call('handoff.pending.read', { conversationId, requestId, offset });
-        const bytes = base64ToUint8Array(part.data);
-        offset += bytes.length;
-        if (!bytes.length || offset > 64 * 1024 ** 2 || (part.nextOffset !== null && part.nextOffset !== offset)) {
-          throw new Error('Invalid handoff package length');
-        }
-        json += decoder.decode(bytes, { stream: part.nextOffset !== null });
-        if (part.nextOffset === null) break;
-      }
-      if (!matchesIncomingHandoff(identity, deps())) return;
+      const json = await readChunks(offset => {
+        const read = () => matchesIncomingHandoff(identity, deps()) ? host.call('handoff.pending.read', { conversationId, requestId, offset }) : null;
+        const chunk = pendingRead.then(read, read);
+        pendingRead = chunk.then(() => {}, () => {});
+        return chunk;
+      }, 64 * 1024 ** 2);
+      if (json === null || !matchesIncomingHandoff(identity, deps())) return;
       const ready = events['handoff.ready'].parse(JSON.parse(json));
       if (ready.conversationId !== conversationId || ready.requestId !== requestId || ready.deviceId !== host.deviceId) {
         throw new Error('The handoff package belongs to another request');
       }
       await receiveHandoffReady(ready);
-    } else state(conversationId, 'waitingForDeviceBoundary');
+    })().finally(() => downloads.delete(key));
+    downloads.set(key, work);
+    return work;
   }
-  const { items: conversations } = await host.call('conversations.list', {});
+  const installs: Promise<void>[] = [];
   for (const [id, move] of Object.entries(useHandoffStore.getState().installed)) {
-    if (move.serverId === host.serverId && move.deviceId === host.deviceId && !writing.has(id)) {
-      const work = completeInstalled(id, move).finally(() => writing.delete(id));
-      writing.set(id, work);
-      await work;
+    if (move.serverId === host.serverId && move.deviceId === host.deviceId && !move.completed) {
+      installs.push(resumeInstallation(id, move));
     }
   }
   for (const [id, move] of missing) {
     if (useHandoffStore.getState().incoming[id]?.requestId !== move.requestId) continue;
+    if (useHandoffStore.getState().installed[id]?.requestId === move.requestId) continue;
     if (move.serverId !== host.serverId || move.deviceId !== host.deviceId) continue;
     if (requests.get(id) === move.requestId) requests.delete(id);
     localMoveBackRequests.delete(move.requestId);
     setIncoming(id);
     state(id, 'cloud');
   }
+  await Promise.all([...installs, ...readyItems.map(recoverItem), !checkingOutgoing && reconcileOutgoing(host)]);
+}
+
+async function reconcileOutgoing(host: CloudTaskDeps) {
+  const { items: conversations } = await host.call('conversations.list', {});
   for (const [id, move] of Object.entries(useHandoffStore.getState().outgoing)) {
     if (move.serverId !== host.serverId || move.deviceId !== host.deviceId || requests.has(id)) continue;
     const location = conversations.find(item => item.id === id);
     const onDevice = !location || (location.location === 'device' && location.deviceId === host.deviceId);
     await setReadOnly(id, !onDevice);
-    if (!onDevice) clearInputQueue(id);
+    setQueueReadOnly(id);
+    if (!onDevice) for (const queuedId of move.queuedIds) removeQueuedInput(id, queuedId);
     if (onDevice && move.armed) armGoal(id, move.armed, Date.now());
     state(id, onDevice ? 'device' : 'cloud');
     setOutgoing(id);

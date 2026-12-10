@@ -1,7 +1,8 @@
 import { expect, it, vi } from 'vitest';
 import { allowConversationMirror, mirrorConversation, recordFirstConnection, watchConversationMirrors } from './conversationMirror';
 import * as storage from '@/core/session/conversationStorage';
-import type { CloudClient } from './client';
+import { CloudRpcError, type CloudClient } from './client';
+import { RpcErrorCode } from '@abu/protocol';
 
 it('keeps the first connection time separate for distinct server and device identities', () => {
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -11,12 +12,10 @@ it('keeps the first connection time separate for distinct server and device iden
     expect(recordFirstConnection({ ...endpoint, serverId: 'one:two', deviceId: 'three' })).toBe(100);
     vi.setSystemTime(200);
     expect(recordFirstConnection({ ...endpoint, serverId: 'one', deviceId: 'two:three' })).toBe(200);
-    localStorage.setItem('abu-cloud-mirror-start:paired:desktop', '50');
-    expect(recordFirstConnection({ ...endpoint, serverId: 'paired', deviceId: 'desktop' })).toBe(50);
   } finally { vi.useRealTimers(); }
 });
 
-it('uses the local pairing time and local grants before reading or uploading a mirror', async () => {
+it('checks local grants and continues with the next mirror after diskFull', async () => {
   vi.useFakeTimers();
   const server = { serverId: 'server', deviceId: 'office', serverEndpointId: 'paired', serverName: 'Office' };
   const meta = (id: string, createdAt: number) => ({ id, title: id, createdAt, updatedAt: createdAt, messageCount: 0 });
@@ -24,8 +23,11 @@ it('uses the local pairing time and local grants before reading or uploading a m
     private: meta('private', 1), moved: meta('moved', 2), fresh: meta('fresh', 101),
   } });
   const controller = new AbortController();
-  const call = vi.fn(async (method: string, _params: unknown) => method === 'conversations.list'
-    ? { items: [{ id: 'private', location: 'device', deviceId: 'office', receivedLines: 0 }] } : { ok: true });
+  const call = vi.fn(async (method: string, params: { id?: string }) => {
+    if (params.id === 'moved') throw new CloudRpcError(RpcErrorCode.diskFull, 'Mirror quota exceeded');
+    return method === 'conversations.list'
+      ? { items: [{ id: 'private', location: 'device', deviceId: 'office', receivedLines: 0 }] } : { ok: true };
+  });
   vi.stubGlobal('__ABU_SHELL__', { cloud: async () => ({ ok: true, value: null }) });
   try {
     vi.setSystemTime(100);

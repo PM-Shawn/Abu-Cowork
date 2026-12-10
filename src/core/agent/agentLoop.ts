@@ -3268,6 +3268,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
       }
 
       // The step's tool results are recorded; a handoff request sends no further model request.
+      if (continueLoop) await saveProgress();
       const stoppedForHandoff = handoff.requested || options?.handoffRequested?.() === true;
       if (stoppedForHandoff) continueLoop = false;
 
@@ -3396,7 +3397,6 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
         }
       }
       resumedTurn = undefined;
-      if (continueLoop) await saveProgress();
     } catch (err) {
       if (isRuntimeControlSignal(err) || checkpointWriting) {
         clearLoopContext(loopId);

@@ -43,6 +43,7 @@ import { useBackgroundCommandStore } from '@/stores/backgroundCommandStore';
 import { isTauriEnv } from '@/utils/tauriEnv';
 import { ensureConversationModelUsable } from './sendModelGuard';
 import ChatInput from './ChatInput';
+import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { focusComposer, focusComposerAfterPageChange, focusComposerFromWindow } from './composerFocus';
 import { ConversationBranchOrigin } from './ConversationBranchOrigin';
 import { getComposerDraftKey, getComposerDraftScopeForEnterpriseMode, readComposerDraft } from '@/stores/composerDraftStore';
@@ -236,6 +237,7 @@ export default function ChatView({
 }: ChatViewProps) {
   const activeConvId = useChatStore((s) => s.activeConversationId);
   const activeConv = useActiveConversation();
+  const sendingToCloud = useHandoffStore(s => Boolean(activeConvId && s.outgoing[activeConvId]));
   const imageRequestIds = activeConv?.messages.flatMap(message => message.imageEditRequest ? [message.imageEditRequest.id] : []).join(',') ?? '';
   useEffect(() => {
     if (activeConvId && imageRequestIds) void refreshMediaJobs(activeConvId);
@@ -1906,9 +1908,11 @@ export default function ChatView({
           {activeConv.goal && <GoalBar key={activeConv.id} conversationId={activeConv.id} />}
           {/* Staged mid-task messages — cancellable pills at the composer's
               top-right edge; they enter the transcript when the loop drains them */}
-          <QueuedMessagesStrip conversationId={activeConv.id} />
+          <QueuedMessagesStrip conversationId={activeConv.id} locked={sendingToCloud} localReadOnly={activeConv.readOnly} />
           {activeConv.appBinding && appBindingShown(activeConv.appBinding, appsLabOn) && <ConversationAppNotice binding={activeConv.appBinding} />}
-          <ChatInput variant="chat" onSend={handleSend} />
+          {(sendingToCloud || (activeConv.readOnly && !activeConv.importedFrom))
+            ? <p role="status" className="text-ui text-label-secondary">{t.cloudRun.localDispatchUnavailable}</p>
+            : <ChatInput variant="chat" onSend={handleSend} />}
           <div className="mt-2 flex items-center justify-center gap-3 overflow-hidden whitespace-nowrap">
             <UsageChip conversationId={activeConv.id} />
             <p className="truncate text-caption text-label-tertiary">

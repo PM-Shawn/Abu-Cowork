@@ -3881,6 +3881,7 @@ const zhCN: TranslationDict = {
     movedToCloud: '已将对话交给云端继续。',
     handoffConversationTooLarge: '这个对话太大，暂时不能交给云端继续。',
     handoffQueuedDeviceInput: '排队中的消息需要使用这台电脑。请处理或移除这条消息后，再将对话交给云端。',
+    deviceOutcomeUnknown: '这一步在原电脑上的结果还不确定。请确认结果后再移回对话。',
     movedToDevice: '已将对话移回这台电脑。',
     stepNotExecuted: '这一步还没有执行，对话已移到另一个位置。',
     localDispatchUnavailable: '此对话正在切换运行位置，或只能在云端运行。',

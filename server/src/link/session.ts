@@ -179,6 +179,7 @@ export class Session {
   private presenceAt: number | null = null;
   private requestSequence = 0;
   private readonly requests = new Map<string, { resolve(value: unknown): void; reject(reason: Error): void }>();
+  private readonly lateReplies = new Map<string, (value: unknown) => void>();
 
   acceptsRemoteControl(): boolean {
     return this.hasCurrentPresence() && this.presence.allowRemoteControl;
@@ -189,13 +190,22 @@ export class Session {
       this.presenceAt !== null && this.deps.store.now() - this.presenceAt < 60_000;
   }
 
-  async requestDevice<M extends 'localStep.run' | Extract<RpcMethod, `remote.${string}`>>(method: M, params: Params<M>): Promise<Result<M>> {
+  async requestDevice<M extends 'localStep.run' | Extract<RpcMethod, `remote.${string}`>>(method: M, params: Params<M>,
+    onLate?: (result: Result<M> | Error) => void): Promise<Result<M>> {
     if (!this.acceptsRemoteControl()) throw new RpcFailure(RpcErrorCode.invalidParams, 'This computer is unavailable');
     const id = `device-${++this.requestSequence}`;
     const response = Promise.withResolvers<unknown>();
     this.requests.set(id, response);
     const timeout = setTimeout(() => {
-      if (method === 'localStep.run') response.resolve({ deferred: true });
+      if (onLate) {
+        this.requests.delete(id);
+        this.lateReplies.set(id, value => {
+          if (value instanceof Error) return onLate(value);
+          const result = methods[method].result.safeParse(value);
+          onLate(result.success ? result.data as Result<M> : result.error);
+        });
+        response.reject(Object.assign(new Error('The result on the original computer is still unknown'), { code: WORKER_ERROR_CODES.outcomeUnknown }));
+      } else if (method === 'localStep.run') response.resolve({ deferred: true });
       else response.reject(new RpcFailure(RpcErrorCode.invalidParams, 'This step needs the original computer'));
     }, 60_000);
     try {
@@ -256,6 +266,7 @@ export class Session {
   }
 
   dispose(): void {
+    this.lateReplies.clear();
     for (const request of this.requests.values()) request.reject(Object.assign(new Error('Computer disconnected before answering'), { code: WORKER_ERROR_CODES.outcomeUnknown }));
     if (this.greeted) touchDevice(this.deps.store, this.device.deviceId, true);
     this.unsubscribe?.();
@@ -279,6 +290,12 @@ export class Session {
       return;
     }
     if (!('method' in message)) {
+      if (typeof message.id === 'string' && this.lateReplies.has(message.id)) {
+        const late = this.lateReplies.get(message.id)!;
+        late('result' in message ? message.result : new Error(message.error.message));
+        this.lateReplies.delete(message.id);
+        return;
+      }
       const pending = typeof message.id === 'string' ? this.requests.get(message.id) : undefined;
       if (pending && 'error' in message) pending.reject(new RpcFailure(RpcErrorCode.invalidParams, message.error.message));
       else if (pending && 'result' in message) pending.resolve(message.result);

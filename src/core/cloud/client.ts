@@ -217,6 +217,24 @@ export class CloudClient {
     return this.request(method, params);
   }
 
+  prepareCall<M extends RpcMethod>(method: M, params: Params<M>) {
+    if (!this.link || this.state !== 'connected') throw new CloudDisconnectedError();
+    return this.prepareRequest(this.link, method, params);
+  }
+
+  private prepareRequest<M extends RpcMethod>(link: CloudLink, method: M, params: Params<M>) {
+    const id = this.nextId++;
+    const checked = methods[method].params.parse(params) as Record<string, never>;
+    const line = encodeLine({ jsonrpc: '2.0', id, method, params: checked });
+    let sent = false;
+    return { line, send: () => {
+      if (this.link !== link) throw new CloudDisconnectedError();
+      if (sent) throw new Error('Cloud request already sent');
+      sent = true;
+      return this.sendRequest(link, id, method, line);
+    } };
+  }
+
   onDeviceRequest<M extends DeviceRequest>(method: M, handler: (params: Params<M>) => Promise<Result<M>>): () => void {
     this.handlers.set(method, handler);
     return () => { if (this.handlers.get(method) === handler) this.handlers.delete(method); };
@@ -272,18 +290,24 @@ export class CloudClient {
   private request<M extends RpcMethod>(method: M, params: Params<M>): Promise<Result<M>> {
     const link = this.link;
     if (!link) return Promise.reject(new CloudDisconnectedError());
-    const id = this.nextId++;
-    const checked = methods[method].params.parse(params) as Record<string, never>;
+    return this.prepareRequest(link, method, params).send();
+  }
+
+  private sendRequest<M extends RpcMethod>(link: CloudLink, id: number, method: M, line: string): Promise<Result<M>> {
+    const timeout = method === 'handoff.toCloud' ? setTimeout(() => {
+      if (this.link === link) this.close();
+    }, 60_000) : undefined;
     return new Promise<Result<M>>((resolve, reject) => {
       this.pending.set(id, {
         resolve: (value) => resolve(methods[method].result.parse(value) as Result<M>),
         reject,
       });
-      link.send(encodeLine({ jsonrpc: '2.0', id, method, params: checked })).catch((error: Error) => {
+      link.send(line).catch((error: Error) => {
         this.pending.delete(id);
         reject(error);
+        if (method === 'handoff.toCloud' && this.link === link) this.close();
       });
-    });
+    }).finally(() => clearTimeout(timeout));
   }
 
   private async receive(link: CloudLink): Promise<void> {
@@ -348,12 +372,12 @@ export class CloudClient {
     if (typeof message.id !== 'number') return;
     const pending = this.pending.get(message.id);
     if (!pending) return;
-    this.pending.delete(message.id);
     if ('error' in message) {
       const detail = message.error.code === RpcErrorCode.diskFull ? this.options.onDiskFull?.() : undefined;
       pending.reject(new CloudRpcError(message.error.code, detail ?? message.error.message));
     }
     else pending.resolve(message.result);
+    this.pending.delete(message.id);
   }
 
   private failPending(error: Error = new CloudDisconnectedError()): void {

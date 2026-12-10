@@ -1,8 +1,9 @@
 import { z } from 'zod';
-import { ack, empty, id, jsonObject, jsonValue, mutation, timestamp, transfer, uint } from './common.ts';
+import { ack, base64, empty, id, jsonObject, jsonValue, mutation, timestamp, transfer, uint } from './common.ts';
 
 export const permissionMode = z.enum(['standard', 'smart', 'autonomous']);
 export const taskOrigin = z.strictObject({ deviceId: id, path: z.string().min(1).optional() });
+export const handoffQueuedInput = z.strictObject({ id, text: z.string().min(1), timestamp: uint });
 
 const runState = z.enum(['queued', 'uploading', 'running', 'waiting', 'retrying', 'finished', 'failed', 'stopped']);
 const waitingFor = z.enum(['approval', 'question', 'localStep', 'login', 'verification', 'payment', 'outcome']);
@@ -75,6 +76,10 @@ export const taskMethods = {
     params: mutation({ id, index: jsonObject, ledgerFromLine: uint, lines, checkpoint: jsonObject.nullable() }),
     result: ack,
   },
+  'conversations.mirror.chunk': {
+    params: mutation({ transferId: z.uuidv4(), offset: uint, data: base64.max(8 * 1024 ** 2), last: z.boolean() }),
+    result: ack,
+  },
   'tasks.create': {
     params: mutation({
       message: z.string().min(1),
@@ -89,7 +94,7 @@ export const taskMethods = {
     params: mutation({ conversationId: id, message: z.string().min(1) }),
     result: ack,
   },
-  'tasks.stop': { params: conversationMutation, result: ack },
+  'tasks.stop': { params: conversationMutation, result: ack.extend({ queuedInputs: z.array(handoffQueuedInput).optional() }) },
   'goals.continue': { params: conversationMutation, result: ack },
   'approvals.decide': {
     params: mutation({ approvalId: id, revision: uint, allow: z.boolean() }),

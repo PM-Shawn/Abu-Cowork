@@ -8,7 +8,8 @@ import * as permissions from '@/core/agent/permissionBridge';
 import { deriveRunInteractionMode } from '@/core/agent/runInteractionMode';
 import { clearGoalActivation, isGoalArmed } from '@/core/goal/goalActivation';
 import * as goals from '@/core/goal/goalDriver';
-import { drainQueuedInputs, enqueueUserInput, getQueuedInputs } from '@/core/agent/userInputQueue';
+import { drainQueuedInputs, enqueueUserInput, getQueuedInputs, removeQueuedInput } from '@/core/agent/userInputQueue';
+import { CloudRpcError } from './client';
 import { trackLocalDispatch } from './localDispatchHandoff';
 import { cancelHandoff, getHandoffDeviceConnectors, handoffToCloud, moveBackToThisComputer, receiveHandoffReady, resumePendingHandoffs, useHandoffStore } from './handoff';
 import readyFixture from '../../../protocol/fixtures/v1/handoff.ready.event.json';
@@ -16,7 +17,7 @@ import toCloudFixture from '../../../protocol/fixtures/v1/handoff.toCloud.reques
 
 const env = vi.hoisted(() => ({
   call: vi.fn(), request: vi.fn(), findRunSessionForConversation: vi.fn(), updateIndexEntry: vi.fn(), atomicWriteText: vi.fn(),
-  dispatch: vi.fn(),
+  dispatch: vi.fn(), status: 'connected', serverId: 'server',
   readConversationFiles: vi.fn(),
   loadIndex: vi.fn(),
   loadMessages: vi.fn(),
@@ -29,7 +30,10 @@ const packetFiles = () => ({
   'stream-snapshot.json': null, 'checkpoint.json': null,
 });
 vi.mock('./connection', () => ({ cloudConnection: {
-  call: env.call, getSnapshot: () => ({ status: 'connected', server: { deviceId: 'office', serverId: 'server' } }),
+  call: env.call, getSnapshot: () => ({ status: env.status, server: { deviceId: 'office', serverId: env.serverId } }),
+  prepareCall: (method: string, params: unknown) => ({
+    line: JSON.stringify({ jsonrpc: '2.0', id: 9, method, params }) + '\n', send: () => env.call(method, params),
+  }),
 } }));
 vi.mock('@/core/agent/agentLoopRunner', () => ({
   findHandoffRunSessions: () => [env.findRunSessionForConversation()].filter(Boolean), runAgentLoopDispatched: env.dispatch,
@@ -53,6 +57,8 @@ vi.mock('@/core/session/conversationFsRenderer', () => ({ rendererConversationFs
 } }));
 
 beforeEach(() => {
+  env.status = 'connected';
+  env.serverId = 'server';
   vi.clearAllMocks();
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(readyFixture.params.payload.package.files['index.json'].entries['conversation-1'].updatedAt);
@@ -68,7 +74,7 @@ beforeEach(() => {
   env.call.mockImplementation(async (method: string) => {
     if (method === 'conversations.list') return { items: [] };
     if (method === 'handoff.pending') return { items: [], nextAfter: null };
-    if (method === 'handoff.readCopy') return packetFiles();
+    if (method === 'handoff.readCopy') return { data: Buffer.from(JSON.stringify(packetFiles())).toString('base64'), nextOffset: null };
     return { ok: true };
   });
 });
@@ -107,13 +113,66 @@ it('shows the disk-space notice and cancels the matching pending move', async ()
   if (toast) useToastStore.getState().removeToast(toast.id);
 });
 
-it('restores local writing and queued messages if sending fails', async () => {
+it('restores local writing and queued messages after an explicit rejection', async () => {
   enqueueUserInput('notes', 'Check the numbers');
-  env.call.mockResolvedValueOnce({ items: [] }).mockRejectedValueOnce(new Error('Transport closed'));
-  await expect(handoffToCloud('notes')).rejects.toThrow('Transport closed');
+  env.call.mockResolvedValueOnce({ items: [] }).mockRejectedValueOnce(new CloudRpcError(-32602, 'Rejected'));
+  await expect(handoffToCloud('notes')).rejects.toThrow('Rejected');
   expect(env.updateIndexEntry).toHaveBeenLastCalledWith(expect.objectContaining({ readOnly: false }));
   expect(useHandoffStore.getState().conversations.notes).toBe('device');
   expect(getQueuedInputs('notes').map(item => item.text)).toEqual(['Check the numbers']);
+});
+
+it.each([true, false])('reconciles a lost acknowledgement with server ownership (accepted=%s)', async accepted => {
+  enqueueUserInput('notes', 'Check the numbers');
+  env.call.mockResolvedValueOnce({ items: [] }).mockRejectedValueOnce(new Error('Transport closed'));
+  await expect(handoffToCloud('notes')).rejects.toThrow('Transport closed');
+  expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(true);
+  expect(useHandoffStore.getState().outgoing.notes).toBeDefined();
+  env.call.mockImplementation(async method => {
+    if (method === 'conversations.list') return { items: accepted ? [{ id: 'notes', location: 'cloud' }] : [] };
+    return { items: [], nextAfter: null };
+  });
+  await resumePendingHandoffs();
+  expect(useHandoffStore.getState().outgoing.notes).toBeUndefined();
+  expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(accepted);
+  expect(getQueuedInputs('notes')).toHaveLength(accepted ? 0 : 1);
+});
+
+it('locks additions and withdrawals while saving the outgoing snapshot', async () => {
+  enqueueUserInput('notes', 'First');
+  const [first] = getQueuedInputs('notes');
+  env.updateIndexEntry.mockImplementationOnce(async () => {
+    expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(true);
+    expect(() => removeQueuedInput('notes', first.id)).toThrow();
+    expect(() => enqueueUserInput('notes', 'Second')).toThrow();
+    enqueueUserInput('notes', 'Local system event', true);
+  });
+  await handoffToCloud('notes');
+  expect(getQueuedInputs('notes')).toMatchObject([{ text: 'Local system event' }]);
+});
+
+it('keeps the snapshot on this computer when pairing changes before sending', async () => {
+  enqueueUserInput('notes', 'Check the numbers');
+  env.readConversationFiles.mockImplementationOnce(async () => { env.serverId = 'other'; return packetFiles(); });
+  await expect(handoffToCloud('notes')).rejects.toThrow('The paired server changed');
+  expect(env.call).not.toHaveBeenCalledWith('handoff.toCloud', expect.anything());
+  expect(getQueuedInputs('notes')).toMatchObject([{ text: 'Check the numbers' }]);
+});
+
+it.each(['aborted', 'user stop'])('returns the remaining queue and skips automatic continuation after %s', async reason => {
+  const requestId = readyFixture.params.payload.requestId;
+  useHandoffStore.setState({ incoming: { notes: { requestId, serverId: 'server', deviceId: 'office' } } });
+  env.dispatch.mockImplementationOnce(async (_id, _text, options) => {
+    options.onHandoffDispatchReady();
+    if (reason === 'user stop') useChatStore.getState().cancelStreaming('notes');
+    return { reason: reason === 'user stop' ? 'completed' : 'aborted', messageTaken: true };
+  });
+  await receiveHandoffReady({ ...readyFixture.params.payload, deviceId: 'office', conversationId: 'notes', changes: [],
+    package: { ...readyFixture.params.payload.package, files: packetFiles(), queuedInputs: [
+      { id: 'a', text: 'Check', timestamp: 1 }, { id: 'b', text: 'Publish', timestamp: 2 },
+    ] } });
+  expect(env.dispatch).toHaveBeenCalledTimes(1);
+  expect(getQueuedInputs('notes')).toMatchObject([{ id: 'b', text: 'Publish', timestamp: 2 }]);
 });
 
 it('transfers local follow-ups in order and clears them on confirmation', async () => {
@@ -126,11 +185,83 @@ it('transfers local follow-ups in order and clears them on confirmation', async 
   expect(getQueuedInputs('notes')).toEqual([]);
 });
 
+it('accepts exactly 16 MiB with the request ID that will be sent', async () => {
+  const files = { ...packetFiles(), 'messages.jsonl': '' };
+  env.readConversationFiles.mockResolvedValue(files);
+  await handoffToCloud('notes');
+  const [, params] = env.call.mock.calls.find(([method]) => method === 'handoff.toCloud')!;
+  const bytes = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'handoff.toCloud', params }) + '\n');
+  files['messages.jsonl'] = 'x'.repeat(16 * 1024 ** 2 - bytes);
+  useChatStore.setState({ conversationIndex: { notes: env.meta } });
+  await handoffToCloud('notes');
+  files['messages.jsonl'] += 'x';
+  useChatStore.setState({ conversationIndex: { notes: env.meta } });
+  await expect(handoffToCloud('notes')).rejects.toThrow(getI18n().cloudRun.handoffConversationTooLarge);
+});
+
+it('resumes an acknowledged local installation while the server is offline', async () => {
+  const requestId = 'local';
+  useHandoffStore.setState({ incoming: { notes: { serverId: 'server', deviceId: 'office', requestId } } });
+  env.dispatch.mockRejectedValueOnce(new Error('Renderer exited'));
+  await expect(receiveHandoffReady({ ...readyFixture.params.payload, conversationId: 'notes', deviceId: 'office', requestId, changes: [],
+    package: { ...readyFixture.params.payload.package, files: packetFiles() } })).rejects.toThrow('Renderer exited');
+  expect(useHandoffStore.getState().installed.notes.completed).toBe(true);
+  env.call.mockClear();
+  env.status = 'offline';
+  await resumePendingHandoffs();
+  expect(env.dispatch).toHaveBeenCalledTimes(2);
+  expect(useHandoffStore.getState().installed.notes).toBeUndefined();
+  expect(env.call).not.toHaveBeenCalled();
+});
+
+it('installs the next page while another local continuation is waiting', async () => {
+  const ids = ['notes', 'second'];
+  const incoming = Object.fromEntries(ids.map(id => [id, { requestId: id, deviceId: 'office', serverId: 'server' }]));
+  useHandoffStore.setState({ incoming });
+  const entries = Object.fromEntries(ids.map(id => [id, { ...env.meta, id }]));
+  env.loadIndex.mockResolvedValue({ version: 1, entries });
+  env.call.mockImplementation(async (method, params) => {
+    if (method === 'handoff.pending') {
+      const id = params.after ? 'second' : 'notes';
+      return { items: [{ conversationId: id, requestId: id, state: 'ready' }], nextAfter: params.after ? null : id };
+    }
+    if (method === 'handoff.pending.read') {
+      const id = params.conversationId;
+      const value = { ...readyFixture.params.payload, deviceId: 'office', conversationId: id, requestId: id, changes: [],
+        package: { ...readyFixture.params.payload.package, files: { ...packetFiles(), 'index.json': { version: 1, entries: { [id]: entries[id] } } } } };
+      return { data: Buffer.from(JSON.stringify(value)).toString('base64'), nextOffset: null };
+    }
+    return method === 'conversations.list' ? { items: [] } : { ok: true };
+  });
+  const first = Promise.withResolvers<void>();
+  const second = Promise.withResolvers<void>();
+  env.dispatch.mockImplementation(async id => {
+    if (id === 'notes') await first.promise;
+    else second.resolve();
+    return { reason: 'completed' };
+  });
+  const recovered = resumePendingHandoffs();
+  try { await second.promise; } finally { first.resolve(); await recovered; }
+  expect(env.call.mock.calls.filter(([method]) => method === 'handoff.toDevice.complete')).toHaveLength(2);
+});
+
 it('keeps a queued team confirmation and its local authorization on this computer', async () => {
   enqueueUserInput('notes', 'Continue the team task', false, 'confirmation-1', true);
   await expect(handoffToCloud('notes')).rejects.toThrow('A queued message needs this computer.');
   expect(env.call).not.toHaveBeenCalledWith('handoff.toCloud', expect.anything());
   expect(getQueuedInputs('notes')).toMatchObject([{ text: 'Continue the team task', teamConfirmationRetryId: 'confirmation-1', continuesTeamTask: true }]);
+});
+
+it('keeps a queued image edit and its captured source on this computer', async () => {
+  enqueueUserInput('notes', 'Change the title', false, undefined, undefined, {
+    schemaVersion: 1, id: 'edit', messageId: 'm', scope: 'local', conversationId: 'notes', sourceArtifactId: 'image',
+    sourceCaptureId: 'capture', sourceDigest: 'a'.repeat(64), prompt: 'Change the title', comments: [], markup: [], region: [],
+    attachmentRefs: [{ kind: 'source', fileRef: { originalPath: '/source.png', captureId: 'capture', contentDigest: 'a'.repeat(64) },
+      mimeType: 'image/png', width: 100, height: 100, byteLength: 100 }], backendId: 'images', capabilityVersion: '1',
+  });
+  await expect(handoffToCloud('notes')).rejects.toThrow(getI18n().cloudRun.handoffQueuedDeviceInput);
+  expect(env.call).not.toHaveBeenCalledWith('handoff.toCloud', expect.anything());
+  expect(getQueuedInputs('notes')).toMatchObject([{ imageEditRequest: { id: 'edit', sourceCaptureId: 'capture' } }]);
 });
 
 it('lists device-only connectors used by the conversation before handoff', async () => {
@@ -171,6 +302,7 @@ it.each([
     env.call.mockResolvedValueOnce({ items: [{ conversationId: 'earlier', requestId: 'different-request', state: 'preparing' }], nextAfter: 'earlier' })
       .mockResolvedValueOnce({ ok: true })
       .mockResolvedValueOnce({ items: [{ conversationId: id, requestId: ready.requestId, state: 'ready' }], nextAfter: null })
+      .mockResolvedValueOnce({ items: [] })
       .mockResolvedValueOnce({ data: bytes.subarray(0, 20).toString('base64'), nextOffset: 20 })
       .mockResolvedValueOnce({ data: bytes.subarray(20).toString('base64'), nextOffset: null });
     await resumePendingHandoffs();

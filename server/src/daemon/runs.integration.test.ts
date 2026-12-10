@@ -71,6 +71,61 @@ const RM = { id: 'call-rm', name: 'run_command', input: { command: 'rm -f note.t
 const WRITE = (content: string, file = 'note.txt') => ({ id: `call-write-${content}`, name: 'write_file', input: { path: file, content } });
 
 describe('RunService', () => {
+  it.each([false, true])('reserves the package at a running step boundary before stopping (disk full: %s)', async full => {
+    const first = heldAnswer();
+    const fixture = await open({ answer: (_call, index) => index === 0 ? first.promise : 'Finished after writing' });
+    const router = new MethodRouter();
+    registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+    const desk = await openFileSession(fixture.store, { router });
+    const conversationId = 'writing';
+    const requestId = newRequestId();
+    const changed = Promise.withResolvers<void>();
+    const off = fixture.events.listen(event => { if (event.type === 'handoff.pendingChanged') changed.resolve(); });
+    try {
+      fixture.createConversation(conversationId);
+      fixture.service.enqueue({ conversationId, source: 'user', message: 'Write the note', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 1);
+      if (full) {
+        fixture.store.db.function('disk_full', () => { throw Object.assign(new Error('Disk full'), { code: 'ENOSPC' }); });
+        fixture.store.db.exec('CREATE TEMP TRIGGER full_stage BEFORE INSERT ON handoff_packages BEGIN SELECT disk_full(); END');
+      }
+      await desk.client.call('handoff.toDevice.request', { conversationId, deviceId: desk.device.deviceId, clientRequestId: requestId });
+      first.release({ calls: [WRITE('complete')] });
+      await changed.promise;
+      if (full) {
+        expect(await desk.client.call('handoff.pending', {})).toMatchObject({ items: [{ state: 'diskFull' }] });
+        await until(fixture, stateIs(fixture, conversationId, 'finished'));
+        expect(fixture.model.calls).toHaveLength(2);
+      } else {
+        const part = await desk.client.call('handoff.pending.read', { conversationId, requestId, offset: 0 });
+        const returned = handoffPayload.parse(JSON.parse(Buffer.from(part.data, 'base64').toString()));
+        expect(returned.package.files['messages.jsonl']).toContain('call-write-complete');
+        expect(runOf(fixture, conversationId).state).toBe('stoppedForHandoff');
+        expect(fixture.model.calls).toHaveLength(1);
+      }
+      expect(await fs.readFile(path.join(workspaceOf(fixture, conversationId), 'note.txt'), 'utf8')).toBe('complete');
+    } finally { off(); first.release('Finished'); await desk.close(); }
+  }, 60_000);
+  it('returns unprocessed handoff inputs when stopping a waiting cloud conversation', async () => {
+    const fixture = await open({ answer: () => 'Finished' });
+    const router = new MethodRouter();
+    registerRunMethods(router, () => fixture.service);
+    const desk = await openFileSession(fixture.store, { router });
+    try {
+      const id = 'notes';
+      fixture.createConversation(id);
+      await fs.mkdir(path.join(fixture.store.dataDir, 'conversations', id), { recursive: true });
+      fixture.store.db.exec("INSERT INTO runs(id,conversation_id,source,state,waiting_for,started_at) VALUES ('r','notes','user','waiting','question',1)");
+      const remaining = [{ id: 'second', text: 'Check the totals', timestamp: 2 }];
+      fixture.service.queueHandoffInputs(id, remaining, 'Continue');
+      const stop = { conversationId: id, clientRequestId: newRequestId() };
+      expect(await desk.client.call('tasks.stop', stop)).toEqual({ ok: true, queuedInputs: remaining });
+      expect(await desk.client.call('tasks.stop', stop)).toEqual({ ok: true, queuedInputs: remaining });
+      expect(fixture.service.pendingHandoffInputs(id)).toEqual([]);
+      fixture.service.enqueue({ conversationId: id, source: 'user', message: 'Start over', hidden: false });
+      await until(fixture, stateIs(fixture, id, 'finished'));
+    } finally { await desk.close(); }
+  });
   it.each([false, true])('preserves transferred follow-up order (move back before processing: %s)', async moveBack => {
     const held = heldAnswer();
     const fixture = await open({ answer: (_call, index) => moveBack && index === 0 ? held.promise : 'Done.' });

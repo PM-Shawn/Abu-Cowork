@@ -1,12 +1,13 @@
 import { appDataDir } from '@tauri-apps/api/path';
 import { listen } from '@tauri-apps/api/event';
-import { methods } from '@abu/protocol';
+import { methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
 import { createConversationPaths } from '@/core/session/conversationPaths';
 import { rendererConversationFs as fs } from '@/core/session/conversationFsRenderer';
 import { loadIndex } from '@/core/session/conversationStorage';
 import type { ConversationMeta } from '@/core/session/conversationWriter';
-import type { CloudClient, PairedServer } from './client';
+import { CloudRpcError, type CloudClient, type PairedServer } from './client';
+import { uint8ArrayToBase64 } from '@/utils/base64';
 import { invokeCloud } from './bridge';
 
 type Mirror = z.output<typeof methods['conversations.mirror']['params']>;
@@ -30,9 +31,28 @@ export async function mirrorConversation(call: CloudClient['call'], data: Mirror
   let offset = cursor.received ?? 0;
   if (offset > data.lines.length) throw new Error('The local conversation ledger is shorter than its mirror');
   do {
-    const lines = data.lines.slice(offset, offset + 64);
-    await call('conversations.mirror', { id: data.id, index: data.index, ledgerFromLine: offset, lines,
-      checkpoint: data.checkpoint, clientRequestId: crypto.randomUUID() });
+    const lines: Mirror['lines'] = [];
+    const params = { id: data.id, index: data.index, ledgerFromLine: offset, lines, checkpoint: data.checkpoint, clientRequestId: crypto.randomUUID() };
+    const encoder = new TextEncoder();
+    const budget = 8 * 1024 ** 2;
+    let size = encoder.encode(JSON.stringify({ jsonrpc: '2.0', id: Number.MAX_SAFE_INTEGER, method: 'conversations.mirror', params }) + '\n').length;
+    for (let index = offset; index < data.lines.length; index++) {
+      const lineBytes = encoder.encode(JSON.stringify(data.lines[index])).length + Number(lines.length > 0);
+      if (lines.length && size + lineBytes > budget) break;
+      lines.push(data.lines[index]);
+      size += lineBytes;
+      if (size >= budget) break;
+    }
+    if (size <= budget) await call('conversations.mirror', params);
+    else {
+      const bytes = encoder.encode(JSON.stringify(params));
+      const transferId = crypto.randomUUID();
+      const chunkSize = 6 * 1024 ** 2 - 1024;
+      for (let start = 0; start < bytes.length; start += chunkSize) {
+        await call('conversations.mirror.chunk', { transferId, offset: start, clientRequestId: crypto.randomUUID(),
+          data: uint8ArrayToBase64(bytes.subarray(start, start + chunkSize)), last: start + chunkSize >= bytes.length });
+      }
+    }
     offset += lines.length;
   } while (offset < data.lines.length);
 }
@@ -55,9 +75,7 @@ export function recordFirstConnection(server: PairedServer): number {
   const key = 'abu-cloud-mirror-pair:' + JSON.stringify([serverId, deviceId]);
   const saved = localStorage.getItem(key);
   if (saved !== null) return Number(saved);
-  // A legacy key with exactly one separator identifies the pair unambiguously.
-  const legacy = serverId.includes(':') || deviceId.includes(':') ? null : localStorage.getItem(`abu-cloud-mirror-start:${serverId}:${deviceId}`);
-  const connectedAt = Number(legacy ?? Date.now());
+  const connectedAt = Date.now();
   localStorage.setItem(key, String(connectedAt));
   return connectedAt;
 }
@@ -90,7 +108,9 @@ export async function watchConversationMirrors(client: CloudClient, server: Pair
           lines.pop();
           await mirrorConversation(client.call.bind(client), { id: meta.id, index: files['index.json'],
             lines: lines.filter(Boolean).map(line => JSON.parse(line)), checkpoint: files['checkpoint.json'] },
-          { connectedAt, received: item?.receivedLines, locallyApproved: true });
+          { connectedAt, received: item?.receivedLines, locallyApproved: true }).then(undefined, (error: unknown) => {
+            if (!(error instanceof CloudRpcError && error.code === RpcErrorCode.diskFull)) throw error;
+          });
         }
       }
     } finally { syncing = false; }

@@ -1,12 +1,12 @@
 import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { RpcErrorCode } from '@abu/protocol';
+import { methods, RpcErrorCode } from '@abu/protocol';
 import { z } from 'zod';
 import { isConversationId } from '@/core/session/conversationPaths';
 import type { EventLog } from '../link/events';
 import { RpcFailure } from '../link/rpcFailure';
-import type { MethodRouter } from '../link/session';
+import type { MethodRouter, MethodContext } from '../link/session';
 import type { Store } from '../store/store';
 import { conversationDirectory } from './runState';
 
@@ -35,7 +35,8 @@ export function mirrorFitsQuota(store: Store, deviceId: string, id: string, byte
   }
   const reserved = store.db.prepare('SELECT sum(CAST(value AS INTEGER)) AS bytes FROM settings WHERE key LIKE ? AND key<>? AND updated_by_device_id=?')
     .get(PENDING_MIRROR_PREFIX + '%', PENDING_MIRROR_PREFIX + id, deviceId);
-  return bytes + Number(reserved?.bytes ?? 0) <= MIRROR_LIMIT_BYTES;
+  const staging = store.db.prepare('SELECT sum(length(data)) AS bytes FROM mirror_chunks WHERE device_id=?').get(deviceId);
+  return bytes + Number(reserved?.bytes ?? 0) + Number(staging?.bytes ?? 0) <= MIRROR_LIMIT_BYTES;
 }
 
 export function checkMirrorQuota(store: Store, deviceId: string, id: string, bytes: number): void {
@@ -114,7 +115,7 @@ export function writeConversationFile(directory: string, name: string, contents:
 }
 
 export function registerMirrorMethods(router: MethodRouter, store: Store, events: EventLog): void {
-  router.register('conversations.mirror', ({ id, index, ledgerFromLine, lines, checkpoint }, { device }) => {
+  function append({ id, index, ledgerFromLine, lines, checkpoint }: z.output<typeof methods['conversations.mirror']['params']>, { device }: MethodContext) {
     const meta = conversationEntry(id, index);
     const current = store.db.prepare('SELECT id, location, device_id, deleted_at, updated_at FROM conversations WHERE id = ? COLLATE NOCASE').get(id);
     if (device.type !== 'desktop' || (!current && meta.createdAt <= device.pairedAt) ||
@@ -128,20 +129,18 @@ export function registerMirrorMethods(router: MethodRouter, store: Store, events
     const ledger = join(directory, ledgerName);
     const fileBytes = conversationFileSize(directory, ledgerName);
     const overlap = Math.min(received - ledgerFromLine, lines.length);
-    let committedBytes = cursor?.ledger_bytes;
-    if (committedBytes === null || overlap) {
-      const count = committedBytes === null ? received : ledgerFromLine + overlap;
-      const scanned = scanLedger(ledger, committedBytes === null ? fileBytes : Number(committedBytes), count,
+    const offset = Number(cursor?.ledger_bytes ?? 0);
+    if (overlap) {
+      const count = ledgerFromLine + overlap;
+      const scanned = scanLedger(ledger, offset, count,
         (read, line, start, end) => {
           if (line >= ledgerFromLine && line < ledgerFromLine + overlap && !isDeepStrictEqual(lines[line - ledgerFromLine], read(start, end))) {
             throw new RpcFailure(RpcErrorCode.invalidParams, 'Conversation lines disagree with the saved mirror');
           }
         });
       if (scanned.lines !== count) throw new Error('The mirror ledger is shorter than its recorded cursor');
-      committedBytes ??= scanned.offset;
     }
-    if (ledgerFromLine + lines.length < received) return { ok: true };
-    const offset = Number(committedBytes ?? 0);
+    if (ledgerFromLine + lines.length < received) return { ok: true as const };
     if (fileBytes < offset) throw new Error('The mirror ledger is shorter than its recorded cursor');
     const added = lines.slice(overlap).map(line => JSON.stringify(line) + '\n').join('');
     const nextBytes = offset + Buffer.byteLength(added);
@@ -166,6 +165,26 @@ export function registerMirrorMethods(router: MethodRouter, store: Store, events
     const receivedLines = received + lines.length - overlap;
     saveCursor(store, id, device.deviceId, receivedLines, nextBytes);
     if (added) events.publishEvent('conversation.mirrorChanged', id, { conversationId: id, receivedLines });
-    return { ok: true };
+    return { ok: true as const };
+  }
+  router.register('conversations.mirror', (params, context) => {
+    // The desktop sends its mirrors in order. A new batch supersedes any unfinished upload.
+    store.db.prepare('DELETE FROM mirror_chunks WHERE device_id=?').run(context.device.deviceId);
+    return append(params, context);
+  });
+  router.register('conversations.mirror.chunk', ({ offset, transferId, last, data }, context) => {
+    const { deviceId } = context.device;
+    const clear = store.db.prepare('DELETE FROM mirror_chunks WHERE device_id=?');
+    if (!offset) clear.run(deviceId);
+    const staged = store.db.prepare('SELECT max(offset+length(data)) AS end FROM mirror_chunks WHERE device_id=? AND transfer_id=?').get(deviceId, transferId);
+    if (Number(staged?.end ?? 0) !== offset) throw new RpcFailure(RpcErrorCode.invalidParams, 'Missing mirror chunk');
+    const chunk = Buffer.from(data, 'base64');
+    checkMirrorQuota(store, deviceId, '', chunk.length);
+    store.db.prepare('INSERT INTO mirror_chunks VALUES(?,?,?,?)').run(deviceId, transferId, offset, chunk);
+    if (!last) return { ok: true };
+    const rows = store.db.prepare('SELECT data FROM mirror_chunks WHERE device_id=? ORDER BY offset').all(deviceId);
+    const params = methods['conversations.mirror'].params.parse(JSON.parse(Buffer.concat(rows.map(row => row.data as Uint8Array)).toString('utf8')));
+    clear.run(deviceId);
+    return append(params, context);
   });
 }

@@ -4719,6 +4719,7 @@ export interface TranslationDict {
     movedToCloud: string;
     handoffConversationTooLarge: string;
     handoffQueuedDeviceInput: string;
+    deviceOutcomeUnknown: string;
     movedToDevice: string;
     stepNotExecuted: string;
     localDispatchUnavailable: string;

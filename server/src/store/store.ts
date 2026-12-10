@@ -59,10 +59,10 @@ export function openStore(path: string, now: Clock = Date.now): Store {
       db.exec(savepoint ? `RELEASE SAVEPOINT ${savepoint}` : 'COMMIT');
       return result;
     } catch (error) {
-      if (savepoint) {
+      if (savepoint && db.isTransaction) {
         db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
         db.exec(`RELEASE SAVEPOINT ${savepoint}`);
-      } else db.exec('ROLLBACK');
+      } else if (db.isTransaction) db.exec('ROLLBACK');
       if (onRollback) return onRollback(error);
       throw error;
     } finally {

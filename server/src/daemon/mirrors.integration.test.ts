@@ -7,6 +7,28 @@ import { newRequestId } from '../testing/linkFixture';
 import { registerMirrorMethods } from './mirrors';
 import { conversationDirectory } from './runState';
 import { openFileSession } from './testing/fileServer';
+import { mirrorConversation } from '@/core/cloud/conversationMirror';
+
+it('transfers oversized UTF-8 ledger lines in bounded requests and commits complete lines', async () => {
+  const { store, clock, dispose } = testStore();
+  const desktop = await openFileSession(store, {});
+  registerMirrorMethods(desktop.router, store, desktop.events);
+  const id = 'large';
+  const createdAt = clock() + 1;
+  const lines = [1, 2].map(i => ({ id: String(i), role: 'user' as const, content: '报告'.repeat(1500000), timestamp: createdAt }));
+  const sizes: number[] = [];
+  const entry = { id, title: id, createdAt, updatedAt: createdAt };
+  try {
+    await mirrorConversation((method, params) => {
+      sizes.push(Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: 100, method, params })) + 1);
+      return desktop.client.call(method, params);
+    }, { id, index: { version: 1, entries: { [id]: entry } }, lines, checkpoint: null },
+    { connectedAt: createdAt - 1 });
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(8 * 1024 ** 2);
+    expect(readFileSync(join(conversationDirectory(store.dataDir, id), 'messages.jsonl'), 'utf8')).toBe(lines.map(line => JSON.stringify(line) + '\n').join(''));
+  } finally { await desktop.close(); dispose(); }
+  // Moves more than 8 MiB through the real link: 0.8 s alone, past 5 s at a load average of 38.
+}, 30_000);
 
 it('accepts only contiguous lines from the owning computer after pairing', async () => {
   const { store, clock, dispose } = testStore();
@@ -32,7 +54,6 @@ it('accepts only contiguous lines from the owning computer after pairing', async
     await expect(send(laptop.client, 1, [2])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
     await expect(send(desktop.client, 0, [3])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
     await send(desktop.client, 0, [1, 2]);
-    store.db.prepare('UPDATE conversation_mirrors SET ledger_bytes=NULL WHERE conversation_id=?').run(id);
     await send(desktop.client, 1, [2]);
     expect(statSync(ledger).ino).toBe(inode);
     const extended = readFileSync(ledger, 'utf8');

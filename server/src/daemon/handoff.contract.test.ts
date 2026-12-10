@@ -10,13 +10,82 @@ import { registerHandoffMethods } from './handoff';
 import { conversationDirectory } from './runState';
 import { openFileSession } from './testing/fileServer';
 import { startRunFixture } from './testing/runFixture';
+import { beginOperation, enterWait } from './waits';
+import { getI18n } from '@/i18n';
 
 type PendingPage = z.output<typeof methods['handoff.pending']['result']>;
 type PendingChunk = z.output<typeof methods['handoff.pending.read']['result']>;
 
+it('blocks move back when a delivered step becomes uncertain during preparation', async () => {
+  const scratch = join(process.cwd(), '.agent', 'daemon-run-tests');
+  await mkdir(scratch, { recursive: true });
+  const fixture = await startRunFixture({ scratch, workerPath: join(scratch, 'worker.mjs'), answer: () => 'Finished' });
+  const router = new MethodRouter();
+  const scan = Promise.withResolvers<[]>();
+  registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, () => scan.promise);
+  const office = await openFileSession(fixture.store, { router, events: fixture.events });
+  const event = Promise.withResolvers<void>();
+  const off = fixture.events.listen(record => { if (record.type === 'handoff.pendingChanged') event.resolve(); });
+  const request = () => office.client.call('handoff.toDevice.request', { conversationId: 'notes', deviceId: office.device.deviceId, clientRequestId: newRequestId() });
+  try {
+    fixture.createConversation('notes');
+    await request();
+    fixture.store.db.exec("INSERT INTO runs(id,conversation_id,source,state,waiting_for,started_at) VALUES ('run','notes','user','waiting','outcome',1)");
+    beginOperation(fixture.store, { conversationId: 'notes', runId: 'run', toolUseId: 'send', toolName: 'send_notice', userText: 'Send notice', inputDigest: 'a'.repeat(64) });
+    enterWait(fixture.store, { conversationId: 'notes', runId: 'run', toolUseId: 'send', kind: 'outcome', detail: { userText: 'Send notice' } });
+    scan.resolve([]);
+    await event.promise;
+    const page = await office.client.call('handoff.pending', {});
+    expect(page.items).toMatchObject([{ state: 'failed', message: getI18n().cloudRun.deviceOutcomeUnknown }]);
+    expect(fixture.service.activeRun('notes')?.waiting_for).toBe('outcome');
+    await office.client.call('handoff.cancel', { conversationId: 'notes', requestId: page.items[0].requestId, clientRequestId: newRequestId() });
+    await expect(request()).rejects.toThrow(getI18n().cloudRun.deviceOutcomeUnknown);
+  } finally { scan.resolve([]); off(); await office.close(); await fixture.close(); }
+});
+
+it.each(['ENOSPC', 'SQLITE_FULL', 'SQLite page limit'])('reports %s on the second chunk and keeps the pending question answerable', async code => {
+  const scratch = join(process.cwd(), '.agent', 'daemon-run-tests');
+  await mkdir(scratch, { recursive: true });
+  const fixture = await startRunFixture({ scratch, workerPath: join(scratch, 'worker.mjs'), answer: () => 'Finished' });
+  const router = new MethodRouter();
+  registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+  const office = await openFileSession(fixture.store, { router, events: fixture.events });
+  const id = 'notes', db = fixture.store.db;
+  const event = Promise.withResolvers<void>();
+  const off = fixture.events.listen(record => { if (record.type === 'handoff.pendingChanged') event.resolve(); });
+  try {
+    fixture.createConversation(id);
+    db.exec("INSERT INTO runs(id,conversation_id,source,state,waiting_for,started_at) VALUES ('run','notes','user','waiting','question',1)");
+    db.exec("INSERT INTO questions(id,run_id,conversation_id,tool_use_id,prompt,revision,state,created_at) VALUES ('q','run','notes','ask','{}',0,'pending',1)");
+    const directory = conversationDirectory(fixture.store.dataDir, id);
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, 'messages.jsonl'), JSON.stringify({ id: 'large', role: 'user', timestamp: 1, content: 'x'.repeat(10 * 1024 ** 2) }) + '\n');
+    if (code === 'SQLite page limit') {
+      const pages = Number(db.prepare('PRAGMA page_count').get()!.page_count);
+      const pageSize = Number(db.prepare('PRAGMA page_size').get()!.page_size);
+      db.exec(`PRAGMA max_page_count=${pages + Math.floor(9 * 1024 ** 2 / pageSize)}`);
+    }
+    const fault = vi.fn(() => {
+      if (code === 'SQLite page limit') return null;
+      throw Object.assign(new Error('Storage full'), { code, ...(code === 'SQLITE_FULL' && { errcode: 13 }) });
+    });
+    db.function('fail_chunk', fault);
+    db.exec('CREATE TEMP TRIGGER fail_second BEFORE INSERT ON handoff_packages WHEN NEW.offset>0 BEGIN SELECT fail_chunk(); END');
+    const requestId = newRequestId();
+    await office.client.call('handoff.toDevice.request', { conversationId: id, deviceId: office.device.deviceId, clientRequestId: requestId });
+    await event.promise;
+    expect(fault).toHaveBeenCalledOnce();
+    expect(await office.client.call('handoff.pending', {})).toMatchObject({ items: [{ requestId, state: 'diskFull' }] });
+    expect(db.prepare('SELECT count(*) AS n FROM handoff_packages').get()).toEqual({ n: 0 });
+    expect(db.prepare("SELECT key FROM settings WHERE key LIKE 'handoff:mirror-reservation:%'").all()).toEqual([]);
+    expect(fixture.service.activeRun(id)?.waiting_for).toBe('question');
+    expect(db.prepare('SELECT state,revision FROM questions').get()).toEqual({ state: 'pending', revision: 0 });
+  } finally { off(); await office.close(); await fixture.close(); }
+});
+
 it('returns the latest cloud plan and index through paged handoff reads', () => verifyPagedHandoff('Finished', 1));
 
-it('returns an 18 MiB handoff across three bounded control replies', () => verifyPagedHandoff('报告'.repeat(3 * 1024 * 1024), 3), 60_000);
+it('reads an 18 MiB cloud copy and pending handoff in three bounded replies each', () => verifyPagedHandoff('报告'.repeat(3 * 1024 * 1024), 3), 60_000);
 
 async function verifyPagedHandoff(content: string, expectedChunks: number) {
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -40,6 +109,17 @@ async function verifyPagedHandoff(content: string, expectedChunks: number) {
     await writeFile(join(directory, 'index.json'), JSON.stringify({ version: 1, entries: { [conversationId]: entry } }));
     const message = { id: 'reply', role: 'assistant', timestamp: entry.updatedAt + 1, content, plannedSteps };
     await writeFile(join(directory, 'messages.jsonl'), packet.files['messages.jsonl'] + JSON.stringify(message) + '\n');
+    fixture.store.db.prepare('UPDATE conversations SET origin_device_id=? WHERE id=?').run(office.device.deviceId, conversationId);
+    const copies: Buffer[] = [];
+    let copyOffset: number | null = 0;
+    do {
+      const chunk: PendingChunk = await office.client.call('handoff.readCopy', { conversationId, offset: copyOffset });
+      copies.push(Buffer.from(chunk.data, 'base64'));
+      expect(copies.at(-1)!.length).toBeLessThanOrEqual(8 * 1024 ** 2);
+      copyOffset = chunk.nextOffset;
+    } while (copyOffset !== null);
+    expect(copies).toHaveLength(expectedChunks);
+    expect(JSON.parse(Buffer.concat(copies).toString())['messages.jsonl']).toBe(packet.files['messages.jsonl'] + JSON.stringify(message) + '\n');
     const requestId = newRequestId();
     await office.client.call('handoff.toDevice.request', { conversationId, clientRequestId: requestId, deviceId: office.device.deviceId });
     expect(await sent.promise).toEqual({ conversationId, requestId, deviceId: office.device.deviceId });
@@ -136,6 +216,8 @@ it('reports a storage limit both before stopping and if the ledger grows during 
     await expect(request(newRequestId())).rejects.toMatchObject({ code: RpcErrorCode.diskFull });
     await expect(office.client.call('handoff.pending', {})).resolves.toEqual({ items: [], nextAfter: null });
     await truncate(ledger, 0);
+    fixture.store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,waiting_for,started_at) VALUES ('run',?,'user','waiting','question',1)").run(conversationId);
+    fixture.store.db.prepare("INSERT INTO questions(id,run_id,conversation_id,tool_use_id,prompt,revision,state,created_at) VALUES ('question','run',?,'ask','{}',0,'pending',1)").run(conversationId);
     const requestId = newRequestId();
     await request(requestId);
     await preparing.promise;
@@ -145,6 +227,8 @@ it('reports a storage limit both before stopping and if the ledger grows during 
     await expect(office.client.call('handoff.pending', {})).resolves.toEqual({ items: [{ conversationId, requestId, state: 'diskFull' }], nextAfter: null });
     await expect(office.client.call('handoff.pending.read', { conversationId, requestId, offset: 0 })).rejects.toMatchObject({ code: RpcErrorCode.diskFull });
     expect(fixture.store.db.prepare('SELECT count(*) AS count FROM handoff_packages').get()).toEqual({ count: 0 });
+    expect(fixture.service.activeRun(conversationId)?.waiting_for).toBe('question');
+    expect(fixture.store.db.prepare("SELECT state FROM questions WHERE id='question'").get()?.state).toBe('pending');
   } finally {
     off();
     prepared.resolve([]);

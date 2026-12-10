@@ -1,6 +1,5 @@
 import { chmodSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { openStore, SCHEMA_VERSION } from './store';
 import { getSetting, setSetting } from './settings';
@@ -15,7 +14,7 @@ const TABLES = [
   'background_jobs', 'goal_state', 'uploads', 'upload_chunks', 'file_manifests', 'cloud_folders', 'schedules',
   'schedule_runs', 'triggers', 'trigger_runs', 'notifications', 'push_registrations',
   'library_entries', 'browser_logins', 'connectors', 'device_connectors', 'shares', 'storage_usage', 'updates',
-  'backups', 'events', 'gate_operations', 'request_results', 'handoff_packages',
+  'backups', 'events', 'gate_operations', 'request_results', 'handoff_packages', 'mirror_chunks',
 ];
 
 describe('store', () => {
@@ -103,30 +102,6 @@ describe('store', () => {
       const second = openStore(path, manualClock());
       expect(getSetting(second, 'concurrency')).toBe('2');
       second.close();
-    });
-
-    it('preserves a version 1 pending package and reduces its saved event to a notification', () => {
-      const dir = testDir();
-      dirs.push(dir);
-      const path = join(dir.path, 'abu.db');
-      const old = new DatabaseSync(path);
-      old.exec(readFileSync(new URL('../../migrations/0001_init.sql', import.meta.url), 'utf8'));
-      old.exec('PRAGMA user_version = 1');
-      old.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('notes','Notes','cloud','stopped',1,1)");
-      const identity = { conversationId: 'notes', deviceId: 'desktop', requestId: 'request' };
-      const payload = JSON.stringify({ ...identity, package: { title: '报告' } });
-      old.prepare('INSERT INTO settings VALUES (?,?,?,?)').run('handoff:ready:notes', payload, 1, identity.deviceId);
-      old.prepare('INSERT INTO events(type,conversation_id,payload,created_at) VALUES (?,?,?,?)').run('handoff.ready', 'notes', payload, 1);
-      old.close();
-      const store = openStore(path, manualClock());
-      try {
-        expect(store.db.prepare('SELECT value FROM settings WHERE key=?').get('handoff:ready:notes')).toEqual({ value: 'ready' });
-        const chunk = store.db.prepare('SELECT data FROM handoff_packages WHERE conversation_id=? AND offset=0').get('notes');
-        expect(Buffer.from(chunk?.data as Uint8Array).toString()).toBe(payload);
-        expect(store.db.prepare('SELECT type,payload FROM events').get()).toEqual({ type: 'handoff.pendingChanged', payload: JSON.stringify(identity) });
-      } finally {
-        store.close();
-      }
     });
 
     it('refuses a database written by a newer schema', () => {

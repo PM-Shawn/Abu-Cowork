@@ -90,7 +90,7 @@ function pathIsWithin(target: string, root: string): boolean {
   return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
-function continuationPort(daemon: DaemonChannel, options: WorkerRunOptions): RuntimeContinuationPort {
+function continuationPort(daemon: DaemonChannel, options: WorkerRunOptions, flushBoundary: () => Promise<void>): RuntimeContinuationPort {
   return {
     async assertActive() {
       if (options.handoffRequested()) requestStopAtStepBoundary(options.start.conversationId);
@@ -101,6 +101,8 @@ function continuationPort(daemon: DaemonChannel, options: WorkerRunOptions): Run
       return loaded && { revision: String(loaded.revision), state: loaded.state };
     },
     async save(expectedRevision, state) {
+      const snapshot = state as { status: string; loop?: { turn?: unknown; result?: unknown; delegate?: unknown } };
+      if (snapshot.status === 'running' && snapshot.loop && !snapshot.loop.turn && !snapshot.loop.result && !snapshot.loop.delegate) await flushBoundary();
       const saved = await daemon.request('state.save', { expectedRevision: Number(expectedRevision), state: state as never });
       return { revision: String(saved.revision), stopRequested: saved.stopRequested };
     },
@@ -114,7 +116,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
   const baseModel = Object.freeze({ providerId: start.model.providerId, modelId: start.model.modelId });
   const entrySettings: SettingsState = { ...options.settings.reader.getSnapshot(), activeModel: baseModel };
   const modelIdentity = Object.freeze(resolveRuntimeModelIdentity(entrySettings, baseModel));
-  const continuation = await createNodeContinuation(continuationPort(daemon, options), {
+  const continuation = await createNodeContinuation(continuationPort(daemon, options, drain), {
     runId, conversationId, workspacePath: ENV_WORKSPACE, model: baseModel,
   }, redactor.value);
   if (start.mode === 'resume' && !continuation.entry) {

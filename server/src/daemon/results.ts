@@ -183,7 +183,8 @@ export const MAX_PENDING_DOWNLOADS = 64;
 
 /**
  * Offers a file of a task's folder for download, served from a handle opened read-only now:
- * the computer gets the file as it was when it asked, and nothing is copied on the server.
+ * the computer gets the file as it was when it asked, and nothing is copied on the server. A
+ * file written over in place afterwards is not sent: its download stops as `changed`.
  */
 export async function offerFolderFile(transfers: TransferRegistry, deviceId: string, root: string, path: string) {
   const folders = namesInside(root, path);
@@ -195,7 +196,15 @@ export async function offerFolderFile(transfers: TransferRegistry, deviceId: str
     throw new RpcFailure(RpcErrorCode.invalidParams, 'Too many downloads are waiting');
   }
   const { handle, size } = await openInFolder(root, folders, name, path);
-  return { transferId: transfers.offerHandleDownload(deviceId, handle, size), kind: 'download' as const, offset: 0 };
+  // The digest the file has now: a download that finds other bytes stops (`BULK_CLOSE_CHANGED`).
+  let sha256: string | null = null;
+  try {
+    sha256 = await digestHandle(handle, size);
+  } finally {
+    if (sha256 === null) await handle.close();
+  }
+  if (sha256 === null) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} changed while it was read`);
+  return { transferId: transfers.offerHandleDownload(deviceId, handle, size, sha256), kind: 'download' as const, offset: 0 };
 }
 
 interface ManifestRow { path: string; kind: 'file' | 'symlink'; size: number; sha256: string; executable: number; link_target: string | null }

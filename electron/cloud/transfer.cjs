@@ -210,7 +210,7 @@ function createNativePublisher(createNativeFileSession) {
  *   dataDir: string,
  *   records: ReturnType<typeof import('./uploadRecords.cjs').createUploadRecords>,
  *   publisher: ReturnType<typeof createNativePublisher>,
- *   openBulk: (server: object) => Promise<{ openStream(): Promise<{ write(b: Uint8Array): Promise<void>, finish(): Promise<void>, read(n: number): Promise<Uint8Array | null> }>, close(): Promise<void> }>,
+ *   openBulk: (server: object) => Promise<{ openStream(): Promise<{ write(b: Uint8Array): Promise<void>, finish(): Promise<void>, read(n: number): Promise<Uint8Array | null> }>, closed(): Promise<{ code: number, reason: string } | null>, close(): Promise<void> }>,
  *   pairedServerId: () => string | null,
  *   chooseFolder: () => Promise<string | null>,
  *   copies: ReturnType<typeof import('./writeBackCopies.cjs').createWriteBackCopies>,
@@ -242,14 +242,20 @@ function createTransferHost(options) {
    * still the current one, so a transfer header never goes to another server.
    */
   async function stream(server) {
+    return (await streamOn(server)).channel;
+  }
+
+  /** `stream`, with the connection it is on. */
+  async function streamOn(server) {
     requirePaired(server);
     if (bulk && bulk.serverId !== server.serverId) await closeBulk();
     bulk ??= { serverId: server.serverId, connection: openBulk(server) };
     const entry = bulk;
-    const channel = await (await entry.connection).openStream();
+    const connection = await entry.connection;
+    const channel = await connection.openStream();
     if (bulk !== entry) throw hostError('invalid', 'The connection to the server was closed');
     requirePaired(server);
-    return channel;
+    return { channel, connection };
   }
 
   /** Closes the connection; the next transfer dials again. */
@@ -383,16 +389,28 @@ function createTransferHost(options) {
     await fs.mkdir(path.dirname(final), { recursive: true, mode: 0o700 });
     const partial = `${final}.part`;
     const offset = (await lstatOrNull(partial))?.size ?? 0;
-    const channel = await stream(server);
+    const { channel, connection } = await streamOn(server);
     await channel.write(Buffer.from(JSON.stringify({ transferId: header.transferId, kind: 'download', offset }) + '\n'));
     const handle = await fs.open(partial, offset === 0 ? 'w' : 'a', 0o600);
+    let changed = false;
     try {
-      for (let chunk = await channel.read(READ_CHUNK); chunk !== null; chunk = await channel.read(READ_CHUNK)) {
-        await handle.write(chunk);
+      try {
+        for (let chunk = await channel.read(READ_CHUNK); chunk !== null; chunk = await channel.read(READ_CHUNK)) {
+          await handle.write(chunk);
+        }
+      } catch (error) {
+        // The server stops a download whose file was written over after it was offered.
+        if ((await connection.closed())?.reason !== protocol().BULK_CLOSE_CHANGED.reason) throw error;
+        changed = true;
       }
       await handle.sync();
     } finally {
       await handle.close();
+    }
+    if (changed) {
+      // What arrived belongs to no version of the file: none of it is resumed from.
+      await fs.rm(partial);
+      throw hostError('changed', 'The file changed on the server after it was offered');
     }
     if (await digestFile(partial) !== sha256) {
       await fs.rm(partial);

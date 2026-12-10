@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, mkdirSync, rmSync, statfsSync } from 'node:fs';
 import { open, stat, type FileHandle } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { bulkHeaderSchema, MAX_LIBRARY_FILE_BYTES, MAX_SPEED_TEST_BYTES, type BulkHeader } from '@abu/protocol';
+import { BULK_CLOSE_CHANGED, bulkHeaderSchema, MAX_LIBRARY_FILE_BYTES, MAX_SPEED_TEST_BYTES, type BulkHeader } from '@abu/protocol';
 import type { LinkConnection, LinkStream } from '@abu/link-native';
 import type { Clock } from '../store/store';
 import { LineReader } from './lines';
@@ -21,11 +21,11 @@ interface DownloadOffer {
 }
 /**
  * What a download serves: bytes it reads when asked, a staged copy it removes when it ends, or
- * a file opened read-only when it was offered (`handle`), whose bytes are served from that
- * handle and which is closed when the offer ends.
+ * a file opened read-only when it was offered (`handle`), whose `size` bytes are served from
+ * that handle as long as they still hold `sha256`, and which is closed when the offer ends.
  */
 type Download = DownloadOffer & ({ read: () => Promise<Uint8Array> } | { stagedPath: string; readers: number }
-  | { handle: FileHandle; size: number; readers: number });
+  | { handle: FileHandle; size: number; sha256: string; readers: number });
 
 interface UploadFile {
   path: string;
@@ -105,11 +105,14 @@ export class TransferRegistry {
     return transferId;
   }
 
-  /** Offers a file opened read-only; the registry closes the handle when the offer ends. */
-  offerHandleDownload(deviceId: string, handle: FileHandle, size: number): string {
+  /**
+   * Offers the first `size` bytes of a file opened read-only, which held `sha256` when it was
+   * offered; the registry closes the handle when the offer ends.
+   */
+  offerHandleDownload(deviceId: string, handle: FileHandle, size: number, sha256: string): string {
     this.sweep();
     const transferId = randomUUID();
-    this.downloads.set(transferId, { deviceId, kind: 'download', handle, size, readers: 0, expiresAt: this.now() + TRANSFER_TTL_MS });
+    this.downloads.set(transferId, { deviceId, kind: 'download', handle, size, sha256, readers: 0, expiresAt: this.now() + TRANSFER_TTL_MS });
     return transferId;
   }
 
@@ -234,7 +237,14 @@ export class TransferRegistry {
         download.readers++;
         try {
           if (header.offset > download.size) throw new Error('Bulk offset is past the end of the transfer');
-          if (!await this.sendFrom(download.handle, header.offset, stream, () => this.downloads.get(header.transferId) === download)) return;
+          const sent = await this.sendChecked(download, header.offset, stream, () => this.downloads.get(header.transferId) === download);
+          if (sent === 'ended') return;
+          if (sent === 'changed') {
+            // The file was written over after it was offered: what was sent is not the file
+            // listed, and the stream is never finished, so the computer keeps none of it.
+            connection.close(BULK_CLOSE_CHANGED.code, BULK_CLOSE_CHANGED.reason);
+            return;
+          }
           await stream.finish();
         } finally {
           download.readers--;
@@ -316,6 +326,28 @@ export class TransferRegistry {
       await stream.write(bytes.subarray(0, bytesRead));
       position += bytesRead;
     }
+  }
+
+  /**
+   * Writes an offered file from `offset` up to the size it had when it was offered, hashing it
+   * from its start as it goes: the bytes before `offset` are read for the hash only. 'changed'
+   * when the file holds fewer bytes or another digest than it was offered with, 'ended' when the
+   * offer ended on the way.
+   */
+  private async sendChecked(download: { handle: FileHandle; size: number; sha256: string }, offset: number, stream: LinkStream,
+    offered: () => boolean): Promise<'sent' | 'changed' | 'ended'> {
+    const hash = createHash('sha256');
+    const bytes = Buffer.alloc(CHUNK);
+    for (let position = 0; position < download.size;) {
+      if (!offered()) return 'ended';
+      const { bytesRead } = await download.handle.read(bytes, 0, Math.min(CHUNK, download.size - position), position);
+      if (bytesRead === 0) return 'changed';
+      const read = bytes.subarray(0, bytesRead);
+      hash.update(read);
+      if (position + bytesRead > offset) await stream.write(read.subarray(Math.max(0, offset - position)));
+      position += bytesRead;
+    }
+    return hash.digest('hex') === download.sha256 ? 'sent' : 'changed';
   }
 
   /** Ends a download offer: a staged copy is removed, an open file closed. */

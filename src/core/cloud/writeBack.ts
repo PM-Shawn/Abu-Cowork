@@ -105,6 +105,7 @@ export async function writeBack(deps: WriteBackDeps, conversationId: string, roo
   await deps.host('writeBack.save', { serverId: deps.serverId, record });
 
   const loopId = deps.newRequestId();
+  let changed = false;
   if (pending.length > 0) await deps.recorder.begin(conversationId, loopId, root);
   try {
     for (const change of pending) {
@@ -116,8 +117,18 @@ export async function writeBack(deps: WriteBackDeps, conversationId: string, roo
       };
       await deps.host('writeBack.save', { serverId: deps.serverId, record });
     }
+  } catch (error) {
+    // A result was written over on the server after the list was read (`BULK_CLOSE_CHANGED`).
+    if (!(error instanceof Error) || (error as Error & { code?: unknown }).code !== 'changed') throw error;
+    changed = true;
   } finally {
     if (pending.length > 0) await deps.recorder.end(loopId, root);
+  }
+  if (changed) {
+    // The list no longer tells what the server holds: the write-back starts again from a new
+    // one, and what it already wrote is found in place.
+    await deps.host('writeBack.forget', { serverId: deps.serverId, clientRequestId: record.clientRequestId });
+    return writeBack(deps, conversationId, root);
   }
 
   const applied = record.changes.map((change) => record!.outcomes[change.path]);

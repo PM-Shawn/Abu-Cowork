@@ -226,7 +226,8 @@ describe('task results', () => {
         const before = openFiles();
         await expect(openInFolder(task.root, ['reports'], 'secret.txt', 'reports/secret.txt')).rejects.toThrow('reports is not inside a folder');
         await expect(task.results.get('desktop-a', task.id, 'reports/secret.txt')).rejects.toThrow();
-        expect(openFiles()).toBe(before);
+        // Files closed meanwhile elsewhere in the process may lower the count; none opened here stays open.
+        expect(openFiles()).toBeLessThanOrEqual(before);
         expect(task.transfers.pendingFileDownloads('desktop-a')).toBe(0);
       } finally {
         task.dispose();
@@ -258,6 +259,51 @@ describe('task results', () => {
         }
       } finally {
         await bulk.close();
+        task.dispose();
+      }
+    });
+
+    it('stops a download as changed when the file was written over in place after the offer', async () => {
+      const task = taskFolder({});
+      const bulk = memoryBulk(task.transfers, 'desktop-a');
+      try {
+        writeFileSync(join(task.root, 'report.txt'), 'first');
+        const offer = await task.results.get('desktop-a', task.id, 'report.txt');
+        // Same file, same length, other bytes.
+        writeFileSync(join(task.root, 'report.txt'), 'fresh');
+        await expect(bulkDownload(bulk, offer)).rejects.toThrow('closed');
+        expect(await bulk.closed()).toEqual({ code: 1, reason: 'changed' });
+        expect(task.transfers.pendingFileDownloads('desktop-a')).toBe(0);
+      } finally {
+        await bulk.close();
+        task.dispose();
+      }
+    });
+
+    it('sends no more than the size offered, and stops as changed when the file shrank', async () => {
+      const task = taskFolder({});
+      const offered = async (later: string) => {
+        writeFileSync(join(task.root, 'report.txt'), 'first');
+        const offer = await task.results.get('desktop-a', task.id, 'report.txt');
+        writeFileSync(join(task.root, 'report.txt'), later);
+        return offer;
+      };
+      try {
+        const grown = memoryBulk(task.transfers, 'desktop-a');
+        try {
+          // Bytes added after the offer are not sent: what is sent is the file offered.
+          expect(Buffer.from(await bulkDownload(grown, await offered('first and more'))).toString()).toBe('first');
+        } finally {
+          await grown.close();
+        }
+        const shrunk = memoryBulk(task.transfers, 'desktop-a');
+        try {
+          await expect(bulkDownload(shrunk, await offered('fir'))).rejects.toThrow('closed');
+          expect(await shrunk.closed()).toEqual({ code: 1, reason: 'changed' });
+        } finally {
+          await shrunk.close();
+        }
+      } finally {
         task.dispose();
       }
     });

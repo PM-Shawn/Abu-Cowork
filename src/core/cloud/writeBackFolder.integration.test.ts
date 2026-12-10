@@ -98,6 +98,28 @@ describe('folders a write-back may change', () => {
     expect(await fs.readFile(path.join(elsewhere, 'report.txt'), 'utf8')).toBe('cloud');
   });
 
+  it('asks for the list again and writes the newer version when a result is written over on the server during its download', async () => {
+    const task = await server.task({ base: {}, files: { 'report.txt': 'first' } });
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app') });
+    app.chooseFor(task.conversationId, local);
+    const deps = app.writeBackDeps();
+    let overwritten = false;
+    const call = (async (method: string, params: unknown) => {
+      const answer = await deps.call(method as never, params as never);
+      if (method === 'results.get' && !overwritten) {
+        overwritten = true;
+        // The task writes into the same file after the computer was offered it.
+        await fs.writeFile(path.join(task.root, 'report.txt'), 'fresh');
+      }
+      return answer;
+    }) as typeof deps.call;
+
+    expect(await writeBack({ ...deps, call }, task.conversationId, local)).toMatchObject({ status: 'done', root: local });
+    expect(overwritten).toBe(true);
+    expect(await fs.readFile(path.join(local, 'report.txt'), 'utf8')).toBe('fresh');
+    expect((await fs.readdir(local)).sort()).toEqual(['notes.txt', 'report.txt']);
+  });
+
   it('keeps a version the person saved before the delete, under its own name and with nothing hidden left behind', async () => {
     const task = await server.task({ base: { 'notes.txt': 'notes' }, files: {} });
     app = startDeskApp(server, { appData: path.join(server.dir, 'app') });

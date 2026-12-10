@@ -215,6 +215,8 @@ function createLinkHost(native, options) {
       const entry = { endpoint, connection, closed: false };
       return {
         openStream: () => connection.openBi(),
+        /** The server's code and reason once it closed the connection; null when this side closed it. */
+        closed: () => connection.closed(),
         close: () => finish(entry),
       };
     },

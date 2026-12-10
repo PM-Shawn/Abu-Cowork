@@ -42,6 +42,12 @@ export interface BulkHeader {
   offset: number;
 }
 export const bulkHeaderSchema: z.ZodType<BulkHeader> = transfer;
+/**
+ * Why the server closed an `abu-bulk/1` connection in the middle of a download: the file no
+ * longer holds the content it had when it was offered. The computer asks for the list of
+ * results again.
+ */
+export const BULK_CLOSE_CHANGED = { code: 1, reason: 'changed' } as const;
 
 const rpcMethods = new Map<string, MethodSchemas>(Object.entries({ ...methods, ...futureMethods }));
 const eventSchemas = new Map<string, z.ZodType>(Object.entries(events));

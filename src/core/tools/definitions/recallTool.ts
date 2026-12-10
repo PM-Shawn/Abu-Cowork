@@ -265,17 +265,20 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
       let contentHits: Array<{ meta: (typeof conversationIndex)[string]; hit: SearchHit }> = [];
       if (queryTokens.length > 0 && openConversations) {
         const phrases = [query, ...(queryTokens.length > 1 ? queryTokens.slice(0, 4) : [])];
-        const strictSearch = (q: string, l: number) => catalogSearch(q, l, { strict: true });
-        try {
-          const results = await Promise.all(
-            phrases.map((p) => searchConversationHits(p, conversationIndex, limit, context?.conversationId, strictSearch)),
-          );
-          contentHits = keepIndexedHits(results.flat().map((r) => r.hit), conversationIndex, limit);
-        } catch {
-          // The catalog could not be searched: the titles below still match, and the result says
-          // the text was not searched rather than that nothing was found.
-          textSearchFailed = true;
-        }
+        const strictSearch = async (q: string, l: number): Promise<SearchHit[]> => {
+          try {
+            return await catalogSearch(q, l, { strict: true });
+          } catch {
+            // The catalog could not be searched: the titles below still match, and the result says
+            // the text was not searched rather than that nothing was found.
+            textSearchFailed = true;
+            return [];
+          }
+        };
+        const results = await Promise.all(
+          phrases.map((p) => searchConversationHits(p, conversationIndex, limit, context?.conversationId, strictSearch)),
+        );
+        contentHits = keepIndexedHits(results.flat().map((r) => r.hit), conversationIndex, limit);
       }
       const hitIds = new Set(contentHits.map((h) => h.meta.id));
 

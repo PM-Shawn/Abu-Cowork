@@ -77,7 +77,7 @@
  *    autostart place, and one whose every program is read and writes nothing
  *    there: a program that writes no file (`cat`, `grep`, `ls`, `tac`,
  *    `shellcheck`, `otool`, `codesign -dv`, `vim -R`, `vim -M`, `view +42`,
- *    `Get-*`, `Select-Object`, …), a modeled one whose targets
+ *    `qlmanage -p`, `Get-*`, `Select-Object`, …), a modeled one whose targets
  *    all lie elsewhere (`cp <place> /tmp/`, `| tee /tmp/x`, `tar czf out.tgz
  *    <place>`), or text that only mentions the place (heredoc and here-string
  *    bodies fed to a program that does not run them, `git` / `gh` message
@@ -1696,6 +1696,11 @@ function writesNothing(stage: Stage, context: LineContext): boolean {
   if (context.reading === 'posix') {
     // `fd -x <command>` runs a command for every file it finds.
     if (program === 'fd') return !words.slice(1).some((word) => /^(?:-x|-X|--exec(?:-batch)?)$/.test(shellValue(word, 'posix')));
+    // `qlmanage -p` only shows a Quick Look preview; its other modes write thumbnails and caches.
+    if (program === 'qlmanage') {
+      const options = words.slice(1).map((word) => shellValue(word, 'posix')).filter((value) => value.startsWith('-'));
+      return options.length > 0 && options.every((value) => value === '-p');
+    }
     return NON_WRITERS_POSIX.has(program) || NON_WRITERS_POSIX_ONLY.has(program) || readOnlyEditor(program, words, 'posix');
   }
   return NON_WRITERS_WINDOWS.has(program) || NON_WRITING_VERBS.test(program) || NON_WRITERS_POSIX.has(program) || readOnlyEditor(program, words, context.reading);

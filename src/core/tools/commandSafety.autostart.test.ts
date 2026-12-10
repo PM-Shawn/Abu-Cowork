@@ -1776,5 +1776,24 @@ describe('commandSafety · start-at-sign-in locations', () => {
         expect(autostartCommand(`Get-ChildItem "${STARTUP}"`)).toBeNull();
       });
     });
+
+    describe('qlmanage -p only shows a preview', () => {
+      it.each([
+        `qlmanage -p ${PLIST}`,
+        'qlmanage -p ~/.zshrc 2>/dev/null',
+      ])('[macOS] keeps dev\'s verdict: %s', (command) => {
+        on('macos');
+        expect(autostartCommand(command)).toBeNull();
+        expect(analyzeCommand(command).level).toBe('safe');
+      });
+
+      it.each([
+        `qlmanage -t -o ~/Library/LaunchAgents ${PLIST}`,
+        `qlmanage -t ${PLIST}`,
+      ])('[macOS] asks for the thumbnail forms, which write files: %s', (command) => {
+        on('macos');
+        expect(autostartCommand(command)?.level).toBe('warn');
+      });
+    });
   });
 });

@@ -2,7 +2,7 @@ import { createConnection } from 'node:net';
 import { totalmem } from 'node:os';
 import type { Duplex } from 'node:stream';
 import { addAbortSignal } from 'node:stream';
-import { acquireEnvironment, environmentId, validateLimits, withProbeDirectory, type EnvDriver } from './driver';
+import { acquireEnvironment, environmentId, validateLimits, withProbeDirectory, type EnvDriver, type RuntimeEnvDriver } from './driver';
 import { join } from 'node:path';
 import { EgressProxy } from './egressProxy';
 import { attachEnvironment } from './frames';
@@ -49,7 +49,9 @@ async function action(request: Request, signal?: AbortSignal) {
   return reply;
 }
 
-export class RunscDriver implements EnvDriver {
+export class RunscDriver implements RuntimeEnvDriver {
+  /** envctl runs its environments on this host. */
+  readonly totalMemoryBytes = totalmem();
   private readonly proxy: (id: string) => EgressProxy;
   constructor(proxy = (id: string) => new EgressProxy(id)) { this.proxy = proxy; }
   withProbeDirectories<T>(dataDir: string, envId: string, run: () => Promise<T>) {
@@ -60,7 +62,7 @@ export class RunscDriver implements EnvDriver {
   }
   private async createEnvironment(envId: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal) {
     environmentId(envId);
-    validateLimits(opts.limits, totalmem());
+    validateLimits(opts.limits, this.totalMemoryBytes);
     const { workspace, imageVersion, limits: { upperBytes, memoryBytes } } = opts;
     signal?.throwIfAborted();
     // Wait for ownership of an in-flight allocation so the probe can always delete it.

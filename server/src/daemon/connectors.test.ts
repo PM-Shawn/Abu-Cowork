@@ -6,11 +6,14 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createConnectorProbe, probeStdioSession, serverConnectorProbe } from './connectors';
 import { DockerDriver } from '../env/dockerDriver';
-import type { EnvHandle } from '../env/driver';
+import { environmentLimits, validateLimits, type EnvHandle, type Limits } from '../env/driver';
 import { testDir } from '../testing/fixtures';
 
 describe('connector placement', () => {
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
 
   it.each(['http://localhost:8080/mcp', 'http://192.168.1.20/mcp'])('classifies %s as local without starting it', async url => {
     const exec = vi.fn();
@@ -48,6 +51,41 @@ describe('connector placement', () => {
     await vi.advanceTimersByTimeAsync(60_000);
     await expect(pending).resolves.toEqual({ status: 'localOnly', reason: 'timeout' });
     expect(stdio.mock.calls[0][1].aborted).toBe(true);
+  });
+
+  it('marks a connector local when its probe fails for any reason, so the rest of a migration goes on', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const stdio = vi.fn(async () => { throw new RangeError('Invalid environment limits'); });
+    const probe = createConnectorProbe({ resolve: vi.fn(), stdio });
+    await expect(probe({ transport: 'stdio', name: 'Bridge', command: 'npx' })).resolves.toEqual({
+      status: 'localOnly', reason: 'probeFailed',
+    });
+    await expect(probe({ transport: 'http', name: 'Broken', url: 'not an address' })).resolves.toEqual({
+      status: 'localOnly', reason: 'probeFailed',
+    });
+    expect(error).toHaveBeenCalledTimes(2);
+  });
+
+  it('sizes the probe environment against the memory the Docker runtime has, which can be less than the host has', async () => {
+    const dir = testDir();
+    // Docker Desktop runs containers in a virtual machine with less memory than the computer.
+    const runtimeMemory = 3 * 2 ** 30 + 12_345;
+    const driver = new DockerDriver('runc', runtimeMemory, false, { volume: 'data' }, 'test-socket');
+    const sized = Promise.withResolvers<Limits>();
+    vi.spyOn(driver, 'create').mockImplementation(async (_id, opts) => {
+      sized.resolve(opts.limits);
+      throw new Error('Stop after sizing');
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const probe = serverConnectorProbe({ dataDir: dir.path }, async () => driver);
+      await probe({ transport: 'stdio', name: 'Bridge', command: 'npx' });
+      const limits = await sized.promise;
+      expect(limits).toEqual(environmentLimits(runtimeMemory));
+      expect(() => validateLimits(limits, driver.totalMemoryBytes)).not.toThrow();
+    } finally {
+      dir.remove();
+    }
   });
 
   it('waits for a late environment and its destruction before reporting the timeout', async () => {

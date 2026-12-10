@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { PassThrough, type Duplex } from 'node:stream';
-import type { DirEntry, EnvDriver, EnvHandle, EnvPath, ExecSession } from '../../env/driver';
+import type { DirEntry, EnvDriver, EnvHandle, EnvPath, ExecSession, Limits, RuntimeEnvDriver } from '../../env/driver';
 
 // A task environment for daemon tests on a machine without envctl or Docker: three
 // directories stand in for `/workspace`, `/home/abu` and the read-only
@@ -29,11 +29,15 @@ function notFound(error: NodeJS.ErrnoException): never {
   throw error;
 }
 
-export class LocalEnvDriver implements EnvDriver {
+export class LocalEnvDriver implements RuntimeEnvDriver {
   readonly root: string;
   readonly environments = new Map<string, LocalEnvironment>();
   /** Lifecycle actions in order, as `action:envId`. */
   readonly log: string[] = [];
+  /** The limits each environment was last created with. */
+  readonly limits = new Map<string, Limits>();
+  /** The memory of the runtime these environments stand in for. */
+  totalMemoryBytes = 8 * 2 ** 30;
   memoryBytes: number;
   private readonly onExec: () => void;
 
@@ -44,7 +48,9 @@ export class LocalEnvDriver implements EnvDriver {
     this.onExec = onExec;
   }
 
-  async create(envId: string): Promise<EnvHandle> {
+  /** Tests that drive environments directly create them without options. */
+  async create(envId: string, opts?: Parameters<EnvDriver['create']>[1]): Promise<EnvHandle> {
+    if (opts) this.limits.set(envId, opts.limits);
     const existing = this.environments.get(envId);
     if (existing && existing.state !== 'reclaimed') throw new Error('Environment already exists');
     const workspace = path.join(this.root, envId, 'workspace');

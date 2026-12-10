@@ -2,7 +2,10 @@
   "compilerOptions": {
     "tsBuildInfoFile": "../node_modules/.tmp/tsconfig.server.tsbuildinfo",
     "target": "ES2023",
-    "lib": ["ES2023"],
+    // The renderer's shared types (`@/types`, reached through the ledger reader) refer to DOM
+    // and React types, so the server program checks them with the renderer's libraries.
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
     "module": "ESNext",
     "moduleResolution": "bundler",
     "types": ["node", "vite/client"],
@@ -12,7 +15,9 @@
     "moduleDetection": "force",
     "noEmit": true,
     "paths": {
-      "@/*": ["../src/*"]
+      "@/*": ["../src/*"],
+      "@enterprise-modules": ["../src/enterprise-modules-stub"],
+      "@enterprise-modules/*": ["../src/enterprise-modules-stub/*"]
     },
     "strict": true,
     "noUnusedLocals": true,

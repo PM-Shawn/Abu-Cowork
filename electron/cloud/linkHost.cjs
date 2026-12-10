@@ -1,0 +1,262 @@
+'use strict';
+
+/**
+ * Main-process side of the cloud connection (tech plan §6, §8.1): the iroh endpoint that
+ * carries this computer's device key, the `abu/1` control stream the renderer's CloudClient
+ * speaks JSON-RPC over, bulk downloads on `abu-bulk/1`, and the IPC actions the renderer uses
+ * for pairing and for the paired server's record.
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+const dns = require('node:dns/promises');
+const net = require('node:net');
+const { createDeviceKeyStore } = require('./deviceKey.cjs');
+const { createPairingHost } = require('./pairing.cjs');
+
+const CLOUD_CHANNEL = 'abu:cloud';
+const SESSION_ALPN = 'abu/1';
+const BULK_ALPN = 'abu-bulk/1';
+const DEFAULT_PORT = 7810;
+const READ_CHUNK = 64 * 1024;
+const MAX_LINE_BYTES = 16 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+
+function hostError(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+/** `host`, `host:port`, `[v6]` or `[v6]:port`, as `src/core/cloud/pairing.ts` reads it. */
+function splitAddress(input) {
+  const text = String(input).trim();
+  const bracketed = /^\[([0-9a-fA-F:.]+)\](?::(\d{1,5}))?$/.exec(text);
+  const plain = /^([^\s:/[\]]+)(?::(\d{1,5}))?$/.exec(text);
+  const match = bracketed || plain;
+  if (!match) throw hostError('invalid', 'Invalid server address');
+  const port = match[2] === undefined ? DEFAULT_PORT : Number(match[2]);
+  if (port < 1 || port > 65535) throw hostError('invalid', 'Invalid server port');
+  return { host: match[1], port };
+}
+
+/** iroh dials socket addresses, so a host name is resolved first. */
+async function directAddresses(ownAddress) {
+  const { host, port } = splitAddress(ownAddress);
+  const addresses = net.isIP(host) ? [{ address: host, family: net.isIP(host) }] : await dns.lookup(host, { all: true });
+  return addresses.map(({ address, family }) => (family === 6 ? `[${address}]:${port}` : `${address}:${port}`));
+}
+
+function validateServer(server) {
+  if (!server || typeof server !== 'object') throw hostError('invalid', 'Missing server record');
+  for (const key of ['deviceId', 'serverId', 'serverName', 'serverEndpointId']) {
+    if (typeof server[key] !== 'string' || server[key].length === 0) throw hostError('invalid', `Server record lacks ${key}`);
+  }
+  if (server.primaryRelay !== undefined && !/^https:\/\//.test(server.primaryRelay)) throw hostError('invalid', 'Invalid relay address');
+  if (server.ownAddress !== undefined) splitAddress(server.ownAddress);
+  return {
+    deviceId: server.deviceId,
+    serverId: server.serverId,
+    serverName: server.serverName,
+    serverEndpointId: server.serverEndpointId,
+    ...(server.primaryRelay === undefined ? {} : { primaryRelay: server.primaryRelay }),
+    ...(server.ownAddress === undefined ? {} : { ownAddress: server.ownAddress }),
+  };
+}
+
+/**
+ * @param {typeof import('@abu/link-native')} native
+ * @param {{ deviceSeed(): Uint8Array }} options
+ */
+function createLinkHost(native, options) {
+  /** @type {Map<number, { endpoint: import('@abu/link-native').LinkEndpoint, connection: import('@abu/link-native').LinkConnection, stream: import('@abu/link-native').LinkStream, buffer: Buffer, closed: boolean }>} */
+  const links = new Map();
+  let nextId = 1;
+
+  async function dial(server, alpn) {
+    const checked = validateServer(server);
+    const relayUrls = checked.primaryRelay ? [checked.primaryRelay] : [];
+    const endpoint = await native.LinkEndpoint.bind({
+      secretKey: options.deviceSeed(),
+      relayUrls,
+      alpns: [],
+      disableRelay: relayUrls.length === 0,
+    });
+    const directAddrs = checked.ownAddress ? await directAddresses(checked.ownAddress) : [];
+    let connection;
+    try {
+      connection = await endpoint.connect(checked.serverEndpointId, alpn, {
+        directAddrs,
+        ...(checked.primaryRelay ? { relayUrl: checked.primaryRelay } : {}),
+      });
+    } catch (error) {
+      await endpoint.close();
+      throw hostError('unreachable', error instanceof Error ? error.message : String(error));
+    }
+    return { endpoint, connection };
+  }
+
+  async function finish(entry) {
+    if (entry.closed) return;
+    entry.closed = true;
+    entry.connection.close(0, 'closed');
+    await entry.endpoint.close();
+  }
+
+  return {
+    /** Opens an `abu/1` connection and its control stream. */
+    async open(server) {
+      const { endpoint, connection } = await dial(server, SESSION_ALPN);
+      const stream = await connection.openBi();
+      const id = nextId++;
+      links.set(id, { endpoint, connection, stream, buffer: Buffer.alloc(0), closed: false });
+      return id;
+    },
+
+    async send(linkId, line) {
+      const entry = links.get(linkId);
+      if (!entry || entry.closed) throw hostError('closed', 'Cloud connection is closed');
+      if (typeof line !== 'string' || !line.endsWith('\n') || line.indexOf('\n') !== line.length - 1) {
+        throw hostError('invalid', 'Expected one NDJSON line');
+      }
+      await entry.stream.write(Buffer.from(line, 'utf8'));
+    },
+
+    /** Complete lines received so far, waiting for at least one; null once the connection ended. */
+    async read(linkId) {
+      const entry = links.get(linkId);
+      if (!entry || entry.closed) return null;
+      for (;;) {
+        const lines = [];
+        let newline;
+        while ((newline = entry.buffer.indexOf(0x0a)) >= 0) {
+          lines.push(entry.buffer.subarray(0, newline + 1).toString('utf8'));
+          entry.buffer = entry.buffer.subarray(newline + 1);
+        }
+        if (lines.length > 0) return lines;
+        if (entry.buffer.length > MAX_LINE_BYTES) throw hostError('invalid', 'Server line exceeds the size limit');
+        let chunk;
+        try {
+          chunk = await entry.stream.read(READ_CHUNK);
+        } catch {
+          // The server closed the connection (device removed, server stopped) or the
+          // network dropped it: either way the session is over.
+          chunk = null;
+        }
+        if (chunk === null) {
+          links.delete(linkId);
+          await finish(entry);
+          return null;
+        }
+        entry.buffer = Buffer.concat([entry.buffer, chunk]);
+      }
+    },
+
+    async close(linkId) {
+      const entry = links.get(linkId);
+      if (!entry) return;
+      links.delete(linkId);
+      await finish(entry);
+    },
+
+    /** Downloads a transfer the server offered over `abu/1`. */
+    async download(server, header) {
+      if (!header || typeof header.transferId !== 'string' || typeof header.kind !== 'string'
+        || !Number.isInteger(header.offset) || header.offset < 0) {
+        throw hostError('invalid', 'Invalid transfer header');
+      }
+      const { endpoint, connection } = await dial(server, BULK_ALPN);
+      const entry = { endpoint, connection, closed: false };
+      try {
+        const stream = await connection.openBi();
+        await stream.write(Buffer.from(`${JSON.stringify({ transferId: header.transferId, kind: header.kind, offset: header.offset })}\n`));
+        const chunks = [];
+        let size = 0;
+        for (;;) {
+          const chunk = await stream.read(READ_CHUNK);
+          if (chunk === null) break;
+          size += chunk.length;
+          if (size > MAX_DOWNLOAD_BYTES) throw hostError('invalid', 'Transfer is larger than allowed');
+          chunks.push(chunk);
+        }
+        return new Uint8Array(Buffer.concat(chunks));
+      } finally {
+        await finish(entry);
+      }
+    },
+
+    async closeAll() {
+      const entries = [...links.values()];
+      links.clear();
+      await Promise.all(entries.map(finish));
+    },
+  };
+}
+
+/**
+ * The `abu:cloud` IPC actions.
+ * @param {{ native: typeof import('@abu/link-native'), dataDir: string, secrets: { get(key: string): string | null, set(key: string, value: string): void, delete(key: string): void } }} options
+ */
+function createCloudHost({ native, dataDir, secrets }) {
+  const keys = createDeviceKeyStore(secrets, native);
+  const pairing = createPairingHost(native);
+  const linkHost = createLinkHost(native, { deviceSeed: () => keys.load() });
+  const serverFile = path.join(dataDir, 'server.json');
+
+  function readServer() {
+    if (!fs.existsSync(serverFile)) return null;
+    return validateServer(JSON.parse(fs.readFileSync(serverFile, 'utf8')));
+  }
+
+  async function devicePublicKey() {
+    const endpoint = await native.LinkEndpoint.bind({ secretKey: keys.load(), relayUrls: [], alpns: [], disableRelay: true });
+    const id = endpoint.endpointId;
+    await endpoint.close();
+    return id;
+  }
+
+  async function dispatch(action, request = {}) {
+    switch (action) {
+      case 'device.publicKey': return devicePublicKey();
+      case 'server.get': return readServer();
+      case 'server.save': {
+        const record = validateServer(request.server);
+        fs.mkdirSync(dataDir, { recursive: true });
+        const temporary = `${serverFile}.tmp`;
+        fs.writeFileSync(temporary, JSON.stringify(record), { mode: 0o600 });
+        fs.renameSync(temporary, serverFile);
+        return record;
+      }
+      case 'server.forget':
+        await linkHost.closeAll();
+        fs.rmSync(serverFile, { force: true });
+        keys.forget();
+        return null;
+      case 'pair.connect': return pairing.connect(request);
+      case 'pair.write': return pairing.write(request.socketId, request.bytes);
+      case 'pair.read': return pairing.read(request.socketId);
+      case 'pair.close': return pairing.close(request.socketId);
+      case 'pair.spake2Start': return pairing.spake2Start(request.password, request.channel);
+      case 'pair.spake2Finish': return pairing.spake2Finish(request.handshakeId, request.peerMessage);
+      case 'pair.checkConfirmation': return pairing.checkConfirmation(request.handshakeId, request.peerConfirmation);
+      case 'pair.seal': return pairing.seal(request.handshakeId, request.plaintext);
+      case 'pair.unseal': return pairing.unseal(request.handshakeId, request.nonce, request.ciphertext);
+      case 'pair.dispose': return pairing.dispose(request.handshakeId);
+      case 'link.open': return linkHost.open(request.server);
+      case 'link.send': return linkHost.send(request.linkId, request.line);
+      case 'link.read': return linkHost.read(request.linkId);
+      case 'link.close': return linkHost.close(request.linkId);
+      case 'bulk.download': return linkHost.download(request.server, request.header);
+      default: throw hostError('invalid', 'Cloud: unsupported action');
+    }
+  }
+
+  async function dispose() {
+    pairing.disposeAll();
+    await linkHost.closeAll();
+  }
+
+  return { dispatch, dispose };
+}
+
+module.exports = { CLOUD_CHANNEL, createCloudHost, createLinkHost, splitAddress };

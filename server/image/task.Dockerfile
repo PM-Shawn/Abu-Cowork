@@ -10,6 +10,8 @@ FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4f
 COPY server/image/debian.sources /etc/apt/sources.list.d/debian.sources
 COPY server/image/task-requirements.txt /opt/task-requirements.txt
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+# The index pip downloads from during the build; every file is still checked against its hash in task-requirements.txt.
+ARG PIP_INDEX_URL=https://pypi.org/simple
 # The task user owns every entry of the root file system, `/` included, so dpkg, pip and npm
 # can create, replace and remove entries in any directory without privileges. One layer
 # installs the software and changes the owner, so the change does not store a second copy.

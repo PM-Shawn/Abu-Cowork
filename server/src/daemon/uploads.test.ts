@@ -1,13 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import { TransferRegistry } from '../link/transfers';
 import { testStore } from '../testing/fixtures';
 import { bulkUpload as send, memoryBulk, openFileSession, type FileSession, type MemoryBulk } from './testing/fileServer';
 import { MethodRouter } from '../link/session';
-import { CHUNK_BYTES, createUploads, registerUploadMethods, RESERVED_BYTES } from './uploads';
+import { CHUNK_BYTES, createUploads, IDLE_SWEEP_MS, registerUploadMethods, RESERVED_BYTES, UPLOAD_IDLE_MS } from './uploads';
 
 const GIB = 1024 ** 3;
 const sha = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
@@ -261,6 +261,35 @@ describe('uploads', () => {
     expect(existsSync(workspace(unused.uploadId))).toBe(false);
     expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM file_manifests WHERE workspace_id = ?').get(unused.uploadId)).toEqual({ count: 0 });
     await expect(put(idle.uploadId, sha(Buffer.from('more')))).rejects.toMatchObject({ code: RpcErrorCode.notFound });
+  });
+
+  it('removes an idle upload within the hour while no computer asks anything, until it is stopped', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const uploads = createUploads(fixture.store, new TransferRegistry(fixture.clock, () => available), () => available);
+      const notes = Buffer.from('notes');
+      const begin = (name: string) => {
+        const answer = uploads.begin('desktop-a', { files: [fileEntry(name, notes)], clientRequestId: randomUUID() } as never);
+        if (!('uploadId' in answer)) throw new Error('The upload did not start');
+        return answer;
+      };
+      const idle = begin('notes.txt');
+      const kept = begin('kept.txt');
+      fixture.store.db.prepare('UPDATE uploads SET last_active_at = ? WHERE id = ?').run(fixture.clock() - UPLOAD_IDLE_MS, idle.uploadId);
+      const ids = () => (fixture.store.db.prepare('SELECT id FROM uploads').all() as Array<{ id: string }>).map((row) => row.id);
+
+      vi.advanceTimersByTime(IDLE_SWEEP_MS - 1);
+      expect(ids()).toContain(idle.uploadId);
+      vi.advanceTimersByTime(1);
+      expect(ids()).toEqual([kept.uploadId]);
+
+      uploads.stop();
+      fixture.store.db.prepare('UPDATE uploads SET last_active_at = ? WHERE id = ?').run(fixture.clock() - UPLOAD_IDLE_MS, kept.uploadId);
+      vi.advanceTimersByTime(IDLE_SWEEP_MS);
+      expect(ids()).toEqual([kept.uploadId]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('commits a folder whose chunks filled the space it was sent into, moving each chunk into its file', async () => {

@@ -25,7 +25,7 @@ import { libraryStagingDirectory } from './library';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
 import { holdWorkingFolder } from './heldFolder';
 import { createResults, registerResultMethods } from './results';
-import { createUploads, registerUploadMethods } from './uploads';
+import { createUploads, registerUploadMethods, type Uploads } from './uploads';
 import { createTasks, markWriteBackPending, registerTaskMethods } from './workspaces';
 import { readWorkerSettings } from './workerSettings';
 import { AutomationService } from '../scheduler/timer';
@@ -127,9 +127,13 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       ensureCertificate: async () => { if (!options.webhookOrigin) await tls.ensureCertificate(); },
     });
   }
+  /** The uploads of the running link services; each start of them replaces it. */
+  let uploads: Uploads | null = null;
   const startLink = async () => {
     const started = await startLinkServices({ store, identity, versions: options.versions, bindPort: options.port, gate: () => gate, browser: () => browser });
-    registerUploadMethods(started.router, createUploads(store, started.transfers));
+    uploads?.stop();
+    uploads = createUploads(store, started.transfers);
+    registerUploadMethods(started.router, uploads);
     registerResultMethods(started.router, createResults(store, started.transfers));
     registerCloudFolderMethods(started.router, createCloudFolders(store, started.transfers));
     if (options.runs) {
@@ -274,6 +278,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       await entry.close();
       await pairing.close();
       await link.stop();
+      uploads?.stop();
       store.close();
       holdWorkingFolder(startedIn);
     },

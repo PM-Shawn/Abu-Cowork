@@ -22,6 +22,8 @@ export const RESERVED_BYTES = 5 * 1024 ** 3;
 export const MAX_UNFINISHED_UPLOADS = 10;
 /** An unfinished upload no one has touched for this long is removed, with what it kept. */
 export const UPLOAD_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
+/** How often idle uploads are looked for while no computer asks anything. */
+export const IDLE_SWEEP_MS = 60 * 60 * 1000;
 const MAX_NAME_BYTES = 255;
 const MAX_PATH_BYTES = 4096;
 
@@ -260,6 +262,8 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
     }
   }
   removeIdleUploads();
+  const idleSweep = setInterval(removeIdleUploads, IDLE_SWEEP_MS);
+  idleSweep.unref();
 
   /** Moves a confirmed chunk out of staging and records it. */
   function keepChunk(uploadId: string, digest: string, size: number, stagedPath: string): void {
@@ -272,6 +276,11 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
   }
 
   return {
+    /** Ends the hourly look for idle uploads; the link services that served them have stopped. */
+    stop(): void {
+      clearInterval(idleSweep);
+    },
+
     /** What the computer shows before sending; nothing is recorded (tech plan §11.1). */
     estimate(deviceId: string, params: EstimateParams): EstimateResult {
       return {

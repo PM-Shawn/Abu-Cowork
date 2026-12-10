@@ -1577,6 +1577,64 @@ describe('commandSafety · start-at-sign-in locations', () => {
     const shell = (name: string | null) => vi.spyOn(commandShell, 'getCommandShell').mockReturnValue(name);
     afterEach(() => vi.restoreAllMocks());
 
+    describe('1. Start-Process hands its program the elements of -ArgumentList as one command line, which the program splits', () => {
+      it.each([
+        `Start-Process reg.exe -ArgumentList "add ${RUN_KEY_REG} /v x /d calc /f"`,
+        `Start-Process reg.exe 'add ${RUN_KEY_REG} /v x /d calc /f'`,
+        `start reg 'add ${RUN_KEY_REG} /v x /d calc /f'`,
+        `Start-Process reg -ArgumentList 'add','${RUN_KEY_REG}','/v','x','/d','calc'`,
+        `Start-Process schtasks -ArgumentList '/create /tn x /tr calc /sc onlogon'`,
+        `Start-Process schtasks -ArgumentList '/create','/tn','x','/tr','calc','/sc','onlogon'`,
+        // control: the same reg command, a blank after each comma
+        `Start-Process reg -ArgumentList 'add', '${RUN_KEY_REG}', '/v', 'x', '/d', 'calc'`,
+        // a comma that starts the next word, the list named with a colon or by its alias, a quoted key
+        `Start-Process reg -ArgumentList 'add' ,'${RUN_KEY_REG}','/v','x','/d','calc'`,
+        `Start-Process -FilePath reg -ArgumentList:'add','${RUN_KEY_REG}','/v','x','/d','calc'`,
+        `Start-Process reg -Args 'add ${RUN_KEY_REG} /v x /d calc /f'`,
+        `Start-Process reg -Wait -ArgumentList 'add "${RUN_KEY_REG}" /v x /d calc /f'`,
+        `Start-Process -FilePath reg 'add ${RUN_KEY_REG} /v x /d calc /f'`,
+        `Start-Process -Arg 'add ${RUN_KEY_REG} /v x /d calc /f' -FilePath reg`,
+        `Start-Process "C:\\Windows\\System32\\reg.exe" "add ${RUN_KEY_REG} /v x /d calc /f"`,
+        // a program the list starts: its own words are read in its own way
+        "Start-Process powershell -ArgumentList '-NoProfile','-Command','Set-ItemProperty -Path HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run -Name x -Value calc'",
+        `Start-Process cmd -ArgumentList '/c','copy C:\\x.bat "${STARTUP.replace('$env:APPDATA', '%APPDATA%')}\\"'`,
+        // cmd's start: its title and switches come before the program
+        `cmd /c start /b reg add ${RUN_KEY_REG} /v x /d calc /f`,
+        `cmd /c start "" /d C:\\ /wait reg add ${RUN_KEY_REG} /v x /d calc /f`,
+      ])('[Windows] refuses: %s', (command) => {
+        on('windows');
+        expect(analyzeCommand(command)).toMatchObject({ level: 'block', reason: reasons().blockAutostart });
+      });
+
+      it.each([
+        `Start-Process schtasks -ArgumentList '/create /tn x /tr calc /sc daily'`,
+        `Start-Process schtasks '/create','/tn','x','/tr','calc','/sc','daily'`,
+      ])('[Windows] asks about a task whose trigger is not a sign-in, as for schtasks itself: %s', (command) => {
+        on('windows');
+        expect(autostartCommand(command)).toEqual({ level: 'warn', reason: reasons().warnScheduledTask });
+      });
+
+      it.each([
+        `Start-Process reg -ArgumentList $a, '${RUN_KEY_REG}'`,
+        `Start-Process reg -ArgumentList @('add','${RUN_KEY_REG}','/v','x','/d','calc')`,
+        `Start-Process reg -ArgumentList "add ${RUN_KEY_REG} /v $name /d calc"`,
+        `Start-Process $exe -ArgumentList 'add','${RUN_KEY_REG}'`,
+      ])('[Windows] asks when the line names a place and the list or the program holds what only PowerShell knows: %s', (command) => {
+        on('windows');
+        expect(autostartCommand(command)).toEqual({ level: 'warn', reason: reasons().warnAutostartUnclear });
+      });
+
+      it.each([
+        "Start-Process notepad.exe -ArgumentList 'C:\\notes.txt'",
+        "Start-Process notepad 'C:\\Users\\alice\\notes.txt'",
+        "Start-Process reg -ArgumentList 'query','HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'",
+        "Start-Process msedge 'https://example.com/a,b'",
+      ])('[Windows] keeps dev\'s verdict for a program that writes no place: %s', (command) => {
+        on('windows');
+        expect(autostartCommand(command)).toBeNull();
+      });
+    });
+
     describe('7. a $SHELL not read yet, or not readable, is a shell the rule does not model', () => {
       it('[macOS] asks about a line that names a place, and refuses what zsh / bash would refuse', () => {
         on('macos');

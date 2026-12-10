@@ -100,7 +100,9 @@
  * included), line continuations, arithmetic, `case` patterns and `[[ … ]]`
  * tests, so none of them hides the rest of the line. `sh -c`, `bash -s` and
  * a heredoc, `bash <(echo …)`, `source /dev/stdin`, `cmd /c`,
- * `powershell -Command` / `-EncodedCommand`, `iex`, `Start-Process`, osascript's `do shell
+ * `powershell -Command` / `-EncodedCommand`, `iex`, `Start-Process` (the
+ * elements of its `-ArgumentList` joined into the program's command line,
+ * which the program splits as Windows programs do), osascript's `do shell
  * script` hand their script to the reading of that shell, and command
  * substitutions, subshells, groups and script blocks are judged as commands of
  * their own. When `$SHELL` is another shell (fish, `pwsh`,
@@ -1394,6 +1396,27 @@ const POWERSHELL_SWITCHES = new Set([
 ]);
 
 interface PowerShellArgs { named: Array<{ name: string; value: string | null }>; positional: string[] }
+
+/** Start-Process's parameters by their aliases (`-Args`), and those that take no value. */
+const START_PROCESS_PARAMETERS = [
+  'filepath', 'argumentlist', 'workingdirectory', 'credential', 'verb', 'windowstyle', 'environment',
+  'redirectstandardinput', 'redirectstandardoutput', 'redirectstandarderror', 'wait', 'nonewwindow', 'passthru',
+  'loaduserprofile', 'usenewenvironment',
+];
+const START_PROCESS_ALIASES: Record<string, string> = {
+  path: 'filepath', pspath: 'filepath', args: 'argumentlist', rsi: 'redirectstandardinput', rso: 'redirectstandardoutput',
+  rse: 'redirectstandarderror', nnw: 'nonewwindow', lup: 'loaduserprofile',
+};
+const START_PROCESS_SWITCHES = new Set(['wait', 'nonewwindow', 'passthru', 'loaduserprofile', 'usenewenvironment']);
+
+/** The Start-Process parameter a name binds to, as PowerShell binds it: an alias, or the one parameter it begins; `null` for none or several. */
+function startProcessParameter(name: string): string | null {
+  const lower = name.toLowerCase();
+  if (START_PROCESS_ALIASES[lower]) return START_PROCESS_ALIASES[lower];
+  if (START_PROCESS_PARAMETERS.includes(lower)) return lower;
+  const matches = START_PROCESS_PARAMETERS.filter((parameter) => parameter.startsWith(lower));
+  return matches.length === 1 ? matches[0] : null;
+}
 
 function powerShellArgs(words: string[]): PowerShellArgs {
   const result: PowerShellArgs = { named: [], positional: [] };
@@ -2791,20 +2814,47 @@ function judgeHandedScript(stage: Stage, index: number, stages: Stage[], context
     return true;
   }
   if (stage.program === 'start-process') {
-    // `Start-Process <file> [-ArgumentList] <args>`: judged as `<file> <args>`.
-    let file: string | undefined;
-    const argumentList: string[] = [];
-    for (let at = 0; at < rest.length; at++) {
-      const word = rest[at];
-      if (/^-FilePath$/i.test(word)) file = rest[++at];
-      else if (/^-(?:WindowStyle|Verb|WorkingDirectory|RedirectStandard\w+|Credential)$/i.test(word)) at++;
-      else if (/^-(?:ArgumentList|Wait|NoNewWindow|PassThru|UseNewEnvironment|LoadUserProfile)$/i.test(word)) continue;
-      else if (file === undefined) file = word;
-      else argumentList.push(word.replace(/,$/, ''));
+    if (reading === 'cmd') {
+      // cmd's `start ["title"] [/d <dir>] [/b /wait /min …] <program> <arguments>`.
+      let at = /^"/.test(rest[0] ?? '') ? 1 : 0;
+      while (at < rest.length && /^\//.test(rest[at])) at += /^\/(?:d|node|affinity)$/i.test(rest[at]) ? 2 : 1;
+      if (at >= rest.length) return false;
+      const inner = parseStage(rest.slice(at).join(' '), context);
+      judgeStage(inner, 0, [inner], context);
+      return true;
     }
+    // `Start-Process [-FilePath] <file> [[-ArgumentList] <string[]>]`: PowerShell joins the elements of the list
+    // with blanks into the program's command line, which the program splits as Windows programs do (`cmd` reading).
+    const bound = new Map<string, string>();
+    const unnamed: string[] = [];
+    for (let at = 0; at < rest.length; at++) {
+      const parameter = /^-([A-Za-z]+)(?::([\s\S]*))?$/.exec(rest[at]);
+      const name = parameter ? startProcessParameter(parameter[1]) : null;
+      if (parameter && name === null) findings.unclear = true;
+      if (parameter && (name === null || START_PROCESS_SWITCHES.has(name))) continue;
+      let value = parameter ? parameter[2] || rest[++at] : rest[at];
+      // An array goes on past a comma, with or without blanks (`'a','b'`, `'a', 'b'`, `'a' ,'b'`).
+      while (value !== undefined && at + 1 < rest.length && (value.endsWith(',') || rest[at + 1].startsWith(','))) value += rest[++at];
+      if (value === undefined) continue;
+      if (name) bound.set(name, value);
+      else unnamed.push(value);
+    }
+    // Named parameters bind first; the words left bind to -FilePath, then to -ArgumentList.
+    for (const name of ['filepath', 'argumentlist']) {
+      if (!bound.has(name) && unnamed.length > 0) bound.set(name, unnamed.shift() as string);
+    }
+    const file = bound.get('filepath');
+    const list = bound.get('argumentlist');
     if (file === undefined) return false;
-    const inner = parseStage([file, ...argumentList].join(' '), context);
-    judgeStage(inner, 0, [inner], context);
+    const elements = list === undefined ? [] : cutAtBare(list, reading, (at) => (list[at] === ',' ? 1 : 0));
+    // An element with a part only PowerShell knows (`$a`, `"… $name …"`, `@(…)`) may hold blanks, which the
+    // program splits on: where its arguments start is not given.
+    if (elements.some((element) => pathValue(element, reading).includes(COMPUTED))) findings.unclear = true;
+    const program = shellValue(file, reading);
+    const commandLine = [/\s/.test(program) ? `"${program}"` : program, ...elements.map((element) => shellValue(element, reading))].join(' ');
+    const asRun = nested(context, 'cmd');
+    const inner = parseStage(commandLine, asRun);
+    judgeStage(inner, 0, [inner], asRun);
     return true;
   }
   if (stage.program === 'invoke-expression') {

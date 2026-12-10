@@ -144,6 +144,8 @@ export class RunService {
   private readonly listeners = new Set<() => void>();
   /** Work that goes on after the call that began it: starting, finishing and stopping runs. */
   private readonly work = new Set<Promise<void>>();
+  /** Outcome waits whose first notice waits for synced settings (they have no `reminded_at`). */
+  private readonly heldOutcomes = new Set<string>();
   private halted = false;
 
   private constructor(options: RunServiceOptions) {
@@ -152,9 +154,10 @@ export class RunService {
     this.runStates = new RunStateStore(options.store);
     this.notifications = new NotifyRouter(options.store, options.events);
     this.jobRecords = new JobRecords(options.store);
-    this.reminders = new Reminders(options.store, (item) => this.notifyWait(item));
+    this.reminders = new Reminders(options.store, (item) => this.remindWait(item));
     this.goals = new ServerGoals({
       store: options.store,
+      useSyncedLanguage: () => this.useSyncedLanguage(),
       enqueueRound: (request) => { this.enqueue(request); },
       hasActiveRun: (conversationId) => this.activeRun(conversationId) !== undefined,
       stopRun: (conversationId) => this.stopConversation(conversationId),
@@ -175,11 +178,17 @@ export class RunService {
 
   // ── Notifications and texts ────────────────────────────────────────────
 
+  /** Sets the daemon's language to the synced settings' one; false when no desktop has synced them. */
+  private useSyncedLanguage(): boolean {
+    const settings = this.options.settings();
+    if (!settings) return false;
+    setLanguage(settings.settings.language as LanguageSetting);
+    return true;
+  }
+
   /** Texts in the language of the synced settings. */
   private texts() {
-    const settings = this.options.settings();
-    if (!settings) throw new Error('No desktop has synced its settings to this server');
-    setLanguage(settings.settings.language as LanguageSetting);
+    if (!this.useSyncedLanguage()) throw new Error('No desktop has synced its settings to this server');
     return getI18n().cloudRun;
   }
 
@@ -199,6 +208,42 @@ export class RunService {
 
   private notifyWait(item: PendingItem): void {
     this.notifications.notify({ kind: 'action', conversationId: item.conversationId, runId: item.runId, text: this.waitText(item) });
+  }
+
+  /**
+   * The first notice of a wait. Notices are worded in the language of the synced settings;
+   * without them the notice waits for `settingsSynced`, which finds an approval or a
+   * question by its empty `reminded_at` and an outcome in `heldOutcomes`.
+   */
+  private announceWait(item: PendingItem): void {
+    if (!this.options.settings()) {
+      if (item.kind === 'outcome') this.heldOutcomes.add(item.id);
+      return;
+    }
+    markReminded(this.store, item, 'reminded_at');
+    this.notifyWait(item);
+  }
+
+  /** The second notice of a wait; false while no desktop has synced its settings. */
+  private remindWait(item: PendingItem): boolean {
+    if (!this.options.settings()) return false;
+    this.notifyWait(item);
+    return true;
+  }
+
+  /**
+   * A desktop synced its settings: the wait notices and the goal work held while none
+   * were synced go on now.
+   */
+  settingsSynced(): void {
+    if (this.halted || !this.options.settings()) return;
+    const waiting = this.store.db.prepare("SELECT id FROM runs WHERE state = 'waiting'").all() as Array<{ id: string }>;
+    for (const item of waiting.flatMap((run) => pendingItems(this.store, run.id))) {
+      if (item.kind === 'outcome' ? this.heldOutcomes.has(item.id) : item.remindedAt === null) this.announceWait(item);
+    }
+    this.heldOutcomes.clear();
+    this.reminders.scheduleAll();
+    this.goals.resumeHeld();
   }
 
   /** Runs `listener` after every change of a run's state; returns the unsubscribe. */
@@ -547,13 +592,8 @@ export class RunService {
       this.setConversationStatus(run.conversation_id, 'waiting');
     });
     this.publishRunState(runId);
-    for (const item of items) {
-      if (item.remindedAt === null) {
-        markReminded(this.store, item, 'reminded_at');
-        this.notifyWait(item);
-      }
-      this.reminders.schedule(item);
-    }
+    for (const item of items) if (item.remindedAt === null) this.announceWait(item);
+    for (const item of pendingItems(this.store, runId)) this.reminders.schedule(item);
   }
 
   /** Ends the run: its continuation state goes, the files it made stay in the environment. */

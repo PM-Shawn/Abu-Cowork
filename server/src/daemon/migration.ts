@@ -345,7 +345,11 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
   return Object.assign(migrate, { prepare, commit });
 }
 
-export function registerMigrationMethods(store: Store, link: LinkServices): () => void {
+/**
+ * `preferencesApplied` runs after the reply to a `migration.apply` that stored a desktop's
+ * preferences, so work held until a desktop synced its settings goes on.
+ */
+export function registerMigrationMethods(store: Store, link: LinkServices, preferencesApplied: () => void): () => void {
   const library = createLibrary(store, link.transfers, link.events.publishEvent);
   const probe = serverConnectorProbe(store);
   const migrate = createMigration(store, probe, library, cursor => link.events.publishEvent('settings.changed', null, { cursor }));
@@ -363,7 +367,9 @@ export function registerMigrationMethods(store: Store, link: LinkServices): () =
   }, (params, context, probed) => {
     const deviceId = desktop(context);
     if (params.memory?.length || params.skills?.length || params.agents?.length) library.scan();
-    return migrate.commit(deviceId, params, probed);
+    const result = migrate.commit(deviceId, params, probed);
+    if (result.items.some(({ category, status }) => category === 'preferences' && status === 'applied')) context.afterReply(preferencesApplied);
+    return result;
   });
   link.router.register('settings.pull', ({ since }, context) => {
     desktop(context);

@@ -58,7 +58,7 @@ it('subscribes without offline library notifications and pulls the missed file',
   const router = new MethodRouter();
   const registry = new SessionRegistry();
   const transfers = new TransferRegistry(clock);
-  const scan = registerMigrationMethods(store, { endpointId: identity.endpointId, events, router, registry, transfers, stop: async () => {} });
+  const scan = registerMigrationMethods(store, { endpointId: identity.endpointId, events, router, registry, transfers, stop: async () => {} }, () => {});
   const { transport, serving } = sessionTransport(device, {
     store, identity, events, router, registry, idempotency: new IdempotencyCache(store),
     versions: { serverVersion: '1', protocolVersion: 1, minClientProtocol: 1, capabilities: ['library'] },
@@ -102,7 +102,9 @@ it.each(['online', 'after reconnect'] as const)('applies shared setting deletion
   const deps = { store, identity, events, router: new MethodRouter(), registry: new SessionRegistry(),
     idempotency: new IdempotencyCache(store),
     versions: { serverVersion: '1', protocolVersion: 1, minClientProtocol: 1, capabilities: ['library'] } };
-  registerMigrationMethods(store, { ...deps, endpointId: identity.endpointId, transfers: new TransferRegistry(clock), stop: async () => {} });
+  let preferencesApplied = 0;
+  registerMigrationMethods(store, { ...deps, endpointId: identity.endpointId, transfers: new TransferRegistry(clock), stop: async () => {} },
+    () => { preferencesApplied++; });
   const desktop = (name: string) => {
     const device = registerDevice(store, { type: 'desktop', name, publicKey: name, appVersion: '1', protocolVersion: 1 });
     const server = { serverId: identity.serverId, serverEndpointId: identity.endpointId, serverName: 'Cloud', deviceId: device.deviceId };
@@ -143,7 +145,8 @@ it.each(['online', 'after reconnect'] as const)('applies shared setting deletion
     stopSync = installDesktopLibrarySync(b.connection);
     await confirmMigration(b.connection, await readMigrationSources(), { providers: ['excluded'], connectors: ['excluded-mcp'] });
     expect(readMigratedPreferences(store)).toEqual(readTaskPreferences(useSettingsStore.getState()));
-    const provider = { ...settings.providers[0], id: 'shared', name: 'Shared', source: 'custom' as const };
+    await vi.waitFor(() => expect(preferencesApplied).toBe(1));
+    const provider ={ ...settings.providers[0], id: 'shared', name: 'Shared', source: 'custom' as const };
     useSettingsStore.setState({ providers: [...settings.providers, provider, { ...provider, id: 'excluded' }] });
     mcp.addServer({ transport: 'http', name: 'shared-mcp', url: 'https://8.8.8.8' });
     mcp.addServer({ transport: 'http', name: 'excluded-mcp', url: 'https://8.8.8.8' });
@@ -163,6 +166,7 @@ it.each(['online', 'after reconnect'] as const)('applies shared setting deletion
     settings.setMaxOutputTokens(4096);
     await vi.waitFor(() => {
       expect(readMigratedPreferences(store)).toMatchObject({ maxOutputTokens: 4096 });
+      expect(preferencesApplied).toBe(2);
       expect(readMigratedProviders(store).find(value => value.id === 'shared')?.config.name).toBe('Edited model');
       expect(readMigratedProviders(store).find(value => value.id === 'shared')?.secrets.apiKey).toBe('edited-test-key');
       expect(readMigratedConnectors(store)[0].connector).toMatchObject({ url: 'https://1.1.1.1' });

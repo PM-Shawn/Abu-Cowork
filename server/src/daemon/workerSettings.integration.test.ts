@@ -2,14 +2,18 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readTaskPreferences } from '@/core/cloud/migrationManifest';
+import { kickGoalDriver, resetGoalDriverForTest } from '@/core/goal/goalDriver';
+import { createConversationGoal } from '@/core/goal/goalService';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { registerDevice, removeDevices } from '../store/devices';
 import type { ModelCall } from '../worker/testing/fakeModelServer';
 import { listDeviceTools } from './connectors';
 import { createMigration } from './migration';
+import { REMINDER_DELAY_MS } from './reminders';
+import { pendingItems } from './waits';
 import { readWorkerSettings } from './workerSettings';
-import { runOf, runStates, script, startRunFixture, stateIs, until, type RunFixture } from './testing/runFixture';
+import { heldAnswer, runOf, runsOf, runStates, script, startRunFixture, stateIs, until, type RunFixture } from './testing/runFixture';
 
 // Runs read their settings and computer-only tools from what the desktops synced through
 // the real `migration.apply`, at the moment each run starts, with real worker processes
@@ -20,6 +24,8 @@ const workerPath = path.join(scratch, 'worker.mjs');
 const START = new Date('2026-12-10T08:00:00Z');
 const REQUEST_ID = '00000000-0000-4000-8000-000000000001';
 const CHINESE_REPLIES = '请始终使用简体中文回复';
+const MINUTE = 60_000;
+const RM = { id: 'call-rm', name: 'run_command', input: { command: 'rm -f note.txt' } };
 const fixtures: RunFixture[] = [];
 
 beforeAll(async () => {
@@ -30,6 +36,7 @@ beforeAll(async () => {
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
   vi.setSystemTime(START);
+  resetGoalDriverForTest();
 });
 
 afterEach(async () => {
@@ -102,6 +109,15 @@ async function unhandledDuring(body: () => Promise<void>): Promise<string[]> {
     process.off('unhandledRejection', record);
   }
   return reasons;
+}
+
+function notificationKinds(fixture: RunFixture, conversationId: string): string[] {
+  return (fixture.store.db.prepare('SELECT kind FROM notifications WHERE conversation_id = ? ORDER BY rowid').all(conversationId) as Array<{ kind: string }>)
+    .map((row) => row.kind);
+}
+
+function runStatesOf(fixture: RunFixture, conversationId: string): string[] {
+  return runsOf(fixture.store, conversationId).map((run) => run.state);
 }
 
 async function runTask(fixture: RunFixture, conversationId: string, message: string): Promise<void> {
@@ -193,6 +209,103 @@ describe('worker settings from the desktops', () => {
 
     await computer.preferences(preferences());
     await runTask(fixture, 'a', 'TASK_B');
+    expect(fixture.model.authorizations).toEqual(['Bearer synced-key-1']);
+  }, 60_000);
+});
+
+describe('notices and goal retries while no desktop has synced its settings', () => {
+  it('holds the two-hour reminder of a wait after every desktop was removed and sends it once a desktop syncs', async () => {
+    const fixture = await open({ TASK_A: [{ calls: [RM] }, 'Removed.'] });
+    const laptop = desktop(fixture, 'laptop');
+    await laptop.provider('synced-key-1');
+    await laptop.preferences(preferences());
+    fixture.createConversation('a');
+    fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+    await until(fixture, stateIs(fixture, 'a', 'waiting'));
+    expect(notificationKinds(fixture, 'a')).toEqual(['action']);
+
+    removeDevices(fixture.store, [laptop.deviceId]);
+    const unhandled = await unhandledDuring(async () => {
+      await vi.advanceTimersByTimeAsync(REMINDER_DELAY_MS + 60 * MINUTE);
+    });
+    expect(unhandled).toEqual([]);
+    expect(notificationKinds(fixture, 'a')).toEqual(['action']);
+    expect(runOf(fixture, 'a').state).toBe('waiting');
+
+    const office = desktop(fixture, 'office');
+    await office.provider('synced-key-2');
+    await office.preferences(preferences());
+    fixture.service.settingsSynced();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(notificationKinds(fixture, 'a')).toEqual(['action', 'action']);
+    expect(fixture.published.filter((event) => event.type === 'notification').at(-1)?.payload)
+      .toMatchObject({ kind: 'action', text: '等你确认：rm -f note.txt' });
+
+    const [item] = pendingItems(fixture.store, runOf(fixture, 'a').id);
+    fixture.service.decideApproval({ approvalId: item.id, revision: 0, allow: true, deviceId: office.deviceId });
+    await until(fixture, stateIs(fixture, 'a', 'finished'));
+    expect(fixture.model.authorizations).toEqual(['Bearer synced-key-1', 'Bearer synced-key-2']);
+  }, 60_000);
+
+  it('holds the notice of a wait that begins after every desktop was removed, and reminds two hours after it goes out', async () => {
+    const first = heldAnswer();
+    const fixture = await open({ TASK_A: [() => first.promise, 'Removed.'] });
+    const laptop = desktop(fixture, 'laptop');
+    await laptop.provider('synced-key-1');
+    await laptop.preferences(preferences());
+    fixture.createConversation('a');
+    fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+    await until(fixture, () => fixture.model.calls.length === 1);
+
+    removeDevices(fixture.store, [laptop.deviceId]);
+    const unhandled = await unhandledDuring(async () => {
+      first.release({ calls: [RM] });
+      await until(fixture, stateIs(fixture, 'a', 'waiting'));
+      await vi.advanceTimersByTimeAsync(3 * 60 * MINUTE);
+    });
+    expect(unhandled).toEqual([]);
+    expect(notificationKinds(fixture, 'a')).toEqual([]);
+
+    const office = desktop(fixture, 'office');
+    await office.provider('synced-key-2');
+    await office.preferences(preferences());
+    fixture.service.settingsSynced();
+    fixture.service.settingsSynced();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(notificationKinds(fixture, 'a')).toEqual(['action']);
+    await vi.advanceTimersByTimeAsync(REMINDER_DELAY_MS - 1);
+    expect(notificationKinds(fixture, 'a')).toEqual(['action']);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(notificationKinds(fixture, 'a')).toEqual(['action', 'action']);
+  }, 60_000);
+
+  it('holds a goal retry with no notice while no desktop has synced its settings, and retries once a desktop syncs', async () => {
+    const fixture = await open({ '<goal_round': ['Round two done.'] });
+    const laptop = desktop(fixture, 'laptop');
+    await laptop.provider('synced-key-1');
+    fixture.createConversation('g', 'Goal');
+    expect(createConversationGoal('g', { objective: 'GOAL_OBJECTIVE', maxRounds: 2 }).ok).toBe(true);
+
+    const unhandled = await unhandledDuring(async () => {
+      kickGoalDriver('g');
+      await until(fixture, stateIs(fixture, 'g', 'failed'));
+      // Past the 1, 5 and 15 minute retries and into the 15-minute ones, whose start has a notice.
+      await vi.advanceTimersByTimeAsync((1 + 5 + 15 + 15 + 15) * MINUTE);
+    });
+    expect(unhandled).toEqual([]);
+    expect(runStatesOf(fixture, 'g')).toEqual(['failed']);
+    expect(runOf(fixture, 'g').error).toBe('settingsNotSynced');
+    expect(notificationKinds(fixture, 'g')).toEqual([]);
+
+    await laptop.preferences(preferences());
+    fixture.service.settingsSynced();
+    // The failed round counts from now: its first retry comes a minute later.
+    await vi.advanceTimersByTimeAsync(MINUTE - 1);
+    expect(runStatesOf(fixture, 'g')).toEqual(['failed']);
+    await vi.advanceTimersByTimeAsync(1);
+    await until(fixture, () => runStatesOf(fixture, 'g').join() === 'failed,finished');
+    await until(fixture, () => notificationKinds(fixture, 'g').length > 0);
+    expect(notificationKinds(fixture, 'g')).toEqual(['goalStopped']);
     expect(fixture.model.authorizations).toEqual(['Bearer synced-key-1']);
   }, 60_000);
 });

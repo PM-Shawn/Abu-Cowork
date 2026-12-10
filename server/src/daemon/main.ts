@@ -98,7 +98,8 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       egress: (envId) => new EgressProxy(envId),
     });
   }
-  let scanLibrary = registerMigrationMethods(store, link);
+  const settingsSynced = () => runs?.settingsSynced();
+  let scanLibrary = registerMigrationMethods(store, link, settingsSynced);
   const librarySweep = setInterval(() => scanLibrary(), 1_000);
   librarySweep.unref();
   const entry: PairEntry = await pairing.startEntry(options.port, undefined, store.now);
@@ -180,7 +181,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
         // The endpoint is bound with its relay list, so it is bound again with the new one.
         await link.stop();
         link = await startLink();
-        scanLibrary = registerMigrationMethods(store, link);
+        scanLibrary = registerMigrationMethods(store, link, settingsSynced);
         await options.extend?.(services());
         return { relay: config.relayUrl };
       }

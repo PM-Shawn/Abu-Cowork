@@ -20,7 +20,7 @@ import { CommandLog, readCommandLog } from './commandLog';
 import { answerFileRequest } from './envFiles';
 import { ServerGoals, LEDGER_FILENAME } from './goals';
 import { JobRecords } from './jobRecords';
-import { dequeue, enqueue, queueHead, queuePositions, slotCount } from './queue';
+import { dequeue, enqueue, firstFreshInQueue, queueHead, queuePositions, slotCount } from './queue';
 import { reclaimForStart, type PausedEnvironment } from './reclaim';
 import { commandOutputDirectory, commandOutputPath, decideInterruptedTurn, type RecoveryTexts } from './recovery';
 import { Reminders } from './reminders';
@@ -102,6 +102,8 @@ interface Attempt {
   started: boolean;
   stopRequested: boolean;
   settled?: Settled;
+  /** The tool result of an operation the person confirmed, in the language the attempt started with. */
+  outcomeConfirmed?: string;
 }
 
 type RunFailureReason = NonNullable<z.output<(typeof events)['run.state']>['reason']>;
@@ -236,8 +238,8 @@ export class RunService {
   }
 
   /**
-   * A desktop synced its settings: the notices, the restart decisions and the goal work
-   * held while none were synced go on now.
+   * A desktop synced its settings: the notices, the runs, the restart decisions and the
+   * goal work held while none were synced go on now.
    */
   settingsSynced(): void {
     if (this.halted || !this.options.settings()) return;
@@ -249,6 +251,7 @@ export class RunService {
     this.heldOutcomes.clear();
     this.reminders.scheduleAll();
     this.goals.resumeHeld();
+    this.pump();
     const held = new Set(this.heldRecoveries);
     this.heldRecoveries.clear();
     if (held.size) this.recoverHeld(held);
@@ -382,7 +385,10 @@ export class RunService {
    */
   private pump(): void {
     while (!this.halted && this.attempts.size < this.slots()) {
-      const runId = queueHead(this.store);
+      // Without synced settings a run that resumes from its saved state (one the person
+      // answered meanwhile) stays queued for `settingsSynced`; a run that would start from
+      // its message is refused as before.
+      const runId = this.options.settings() ? queueHead(this.store) : firstFreshInQueue(this.store);
       if (!runId) return;
       const attempt = this.takeSlot(runId);
       this.track(this.startAttempt(attempt).catch((error: unknown) => this.abandonAttempt(attempt, error)));
@@ -483,6 +489,7 @@ export class RunService {
     // Each run starts with the settings synced at this moment.
     const settings = this.options.settings();
     if (!settings) throw new RunRefusal(SETTINGS_NOT_SYNCED);
+    attempt.outcomeConfirmed = this.texts().outcomeConfirmed;
     // The run's own paused environment resumes for it: it is counted as running, and its
     // processes (a background command among them) stay.
     const reclaimed = await reclaimForStart({
@@ -694,7 +701,7 @@ export class RunService {
       case 'ops.begin':
         return beginOperation(this.store, {
           runId, conversationId, toolUseId: params.toolUseId as string, toolName: params.toolName as string,
-          inputDigest: params.inputDigest as string, userText: params.userText as string,
+          inputDigest: params.inputDigest as string, userText: params.userText as string, confirmedText: attempt.outcomeConfirmed!,
         });
       case 'ops.complete':
         completeOperation(this.store, { runId, opId: params.opId as string, result: params.result });
@@ -777,7 +784,7 @@ export class RunService {
 
   /** Records the person's answer in SQLite before it returns (a refused answer throws here). */
   resolveOutcome(input: { opId: string; revision: number; choice: 'completed' | 'retry' | 'stop' }): void {
-    const { runId } = resolveOutcome(this.store, { ...input, confirmedText: this.texts().outcomeConfirmed });
+    const { runId } = resolveOutcome(this.store, input);
     if (input.choice === 'stop') this.stopRun(runId);
     else this.afterAnswer(runId);
   }

@@ -210,11 +210,10 @@ export function answerQuestion(store: Store, input: { questionId: string; revisi
   });
 }
 
-export function resolveOutcome(store: Store, input: { opId: string; revision: number; choice: 'completed' | 'retry' | 'stop'; confirmedText: string }): { runId: string; conversationId: string } {
+export function resolveOutcome(store: Store, input: { opId: string; revision: number; choice: 'completed' | 'retry' | 'stop' }): { runId: string; conversationId: string } {
   return store.transaction(() => {
-    const result = input.choice === 'completed' ? JSON.stringify(input.confirmedText) : null;
-    const changed = store.db.prepare(`UPDATE external_ops SET state = 'resolved', resolution = ?, result = ?, revision = revision + 1, completed_at = ?
-      WHERE id = ? AND revision = ? AND state = 'uncertain'`).run(input.choice, result, store.now(), input.opId, input.revision);
+    const changed = store.db.prepare(`UPDATE external_ops SET state = 'resolved', resolution = ?, revision = revision + 1, completed_at = ?
+      WHERE id = ? AND revision = ? AND state = 'uncertain'`).run(input.choice, store.now(), input.opId, input.revision);
     if (changed.changes === 0) settleFailure(store, 'external_ops', input.opId, 'Operation');
     return runOf(store, 'external_ops', input.opId);
   });
@@ -228,10 +227,13 @@ export function cancelPending(store: Store, runId: string): void {
 }
 
 /**
- * `ops.begin`: a completed operation (or one the person confirmed) hands back its result,
- * one the person chose to run again starts over, and one nobody decided is refused.
+ * `ops.begin`: a completed operation hands back its result, one the person confirmed hands
+ * back `confirmedText` (worded in the language the resumed run has), one the person chose
+ * to run again starts over, and one nobody decided is refused.
  */
-export function beginOperation(store: Store, input: { runId: string; conversationId: string; toolUseId: string; toolName: string; inputDigest: string; userText: string }): { kind: 'execute'; opId: string } | { kind: 'completed'; result: unknown } {
+export function beginOperation(store: Store, input: {
+  runId: string; conversationId: string; toolUseId: string; toolName: string; inputDigest: string; userText: string; confirmedText: string;
+}): { kind: 'execute'; opId: string } | { kind: 'completed'; result: unknown } {
   return store.transaction(() => {
     const row = store.db.prepare('SELECT * FROM external_ops WHERE tool_use_id = ?').get(input.toolUseId) as unknown as OpRow | undefined;
     if (!row) {
@@ -243,9 +245,8 @@ export function beginOperation(store: Store, input: { runId: string; conversatio
     if (row.conversation_id !== input.conversationId || row.input_digest !== input.inputDigest) {
       throw new WorkerRequestFailure(-32602, 'This tool use was recorded with another input');
     }
-    if (row.state === 'completed' || (row.state === 'resolved' && row.resolution === 'completed')) {
-      return { kind: 'completed', result: JSON.parse(row.result!) as unknown };
-    }
+    if (row.state === 'completed') return { kind: 'completed', result: JSON.parse(row.result!) as unknown };
+    if (row.state === 'resolved' && row.resolution === 'completed') return { kind: 'completed', result: input.confirmedText };
     if (row.state === 'resolved' && row.resolution === 'retry') {
       store.db.prepare(`UPDATE external_ops SET state = 'started', resolution = NULL, result = NULL, completed_at = NULL,
         revision = revision + 1, started_at = ? WHERE id = ?`).run(store.now(), row.id);

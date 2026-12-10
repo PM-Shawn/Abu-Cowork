@@ -16,7 +16,7 @@ import { readWorkerSettings } from './workerSettings';
 import type { EnvDriver, EnvHandle } from '../env/driver';
 import { LocalEnvDriver } from './testing/localEnvDriver';
 import {
-  heldAnswer, runOf, runsOf, runStates, script, startRunFixture, stateIs, until, type RunFixture,
+  heldAnswer, PAGE_URL, runOf, runsOf, runStates, script, startRunFixture, stateIs, toolResults, until, type RunFixture,
 } from './testing/runFixture';
 
 // Runs read their settings and computer-only tools from what the desktops synced through
@@ -356,5 +356,41 @@ describe('notices and goal retries while no desktop has synced its settings', ()
     fixture.service.settingsSynced();
     expect(notificationKinds(fixture, 'a')).toEqual(['done']);
     expect(fixture.published.filter((event) => event.type === 'notification').at(-1)?.payload).toMatchObject({ kind: 'done', runId: runOf(fixture, 'a').id });
+  }, 60_000);
+
+  it('takes the answer about a web request after every desktop was removed, and goes on with it once a desktop syncs', async () => {
+    let answered = false;
+    const fixture = await open({ TASK_A: [{ calls: [{ id: 'call-pay', name: 'http_fetch', input: { url: `${PAGE_URL}/pay`, extract: 'raw' } }] }, 'Done.'] }, {
+      page: () => {
+        if (answered) return 'SECOND_PAGE_MARKER';
+        answered = true;
+        return null;
+      },
+    });
+    const laptop = desktop(fixture, 'laptop');
+    await laptop.provider('synced-key-1');
+    await laptop.preferences(preferences());
+    fixture.createConversation('a');
+    fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+    await until(fixture, stateIs(fixture, 'a', 'waiting'));
+    const [item] = pendingItems(fixture.store, runOf(fixture, 'a').id);
+    expect(item.kind).toBe('outcome');
+
+    removeDevices(fixture.store, [laptop.deviceId]);
+    fixture.service.resolveOutcome({ opId: item.id, revision: item.revision, choice: 'completed' });
+    await vi.advanceTimersByTimeAsync(60 * MINUTE);
+    expect(pendingItems(fixture.store, runOf(fixture, 'a').id)).toEqual([]);
+    expect(runOf(fixture, 'a').state).toBe('queued');
+    expect(notificationKinds(fixture, 'a')).toEqual(['action']);
+
+    const office = desktop(fixture, 'office');
+    await office.provider('synced-key-2');
+    await office.preferences(preferences());
+    fixture.service.settingsSynced();
+    await until(fixture, stateIs(fixture, 'a', 'finished'));
+    expect(toolResults(fixture.model.calls[1]).http_fetch).toContain('用户确认这一步已经完成。');
+    expect(fixture.model.pages).toHaveLength(1);
+    expect(fixture.model.authorizations).toEqual(['Bearer synced-key-1', 'Bearer synced-key-2']);
+    expect(notificationKinds(fixture, 'a')).toEqual(['action', 'done']);
   }, 60_000);
 });

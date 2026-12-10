@@ -2,7 +2,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import * as fs from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { PassThrough } from 'node:stream';
+import { createServer } from 'node:http';
+import { duplexPair, PassThrough } from 'node:stream';
 import { EnvBackgroundJobs } from '../env/backgroundJobs';
 import path from 'node:path';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -445,6 +446,54 @@ describe('worker', () => {
     expect(toolResults(run.model.calls[1]).http_fetch).toMatch(/denied/i);
   }, 20_000);
 
+  it.each([
+    { name: 'http_fetch', input: { url: `https://example.org/${'中'.repeat(300)}` } },
+    { name: 'open_report', input: { path: 'x' } },
+    { name: 'run_command', input: { command: 'pwd', background: 'yes' } },
+    { name: 'background_command_output', input: { id: '', tail_lines: 1 } },
+    { name: 'stop_background_command', input: { id: null } },
+  ])('returns invalid $name arguments before recording or dispatching the tool', async ({ name, input }) => {
+    const run = await fixture((_call, index) => index ? 'Finished.' : { calls: [{ id: 'bad-input', name, input }] });
+    const deviceTools = [{ name: 'open_report', description: 'Open a report', deviceId: 'device', location: 'device' as const,
+      externalEffect: 'always' as const, inputSchema: { type: 'object', properties: { path: { type: 'string', minLength: 2 } }, required: ['path'] } }];
+    const attempt = await launch(run.options({ start: { deviceTools } }));
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(methods(attempt)).not.toContain('ops.begin');
+    for (const method of ['env.fetch', 'localStep.invoke', 'env.exec', 'env.job.start', 'env.job.read', 'env.job.stop']) {
+      expect(requestsOf(attempt, method)).toEqual([]);
+    }
+    expect(toolResults(run.model.calls[1])).toMatchObject({ [name]: expect.stringMatching(/^Error:/) });
+  }, 20_000);
+
+  it.each([700, 201])('records the HTTP %i response and returns it to the model', async status => {
+    const oversized = status === 201;
+    const requests: string[] = [];
+    const origin = createServer((req, res) => {
+      requests.push(`${req.method} ${req.url}`);
+      req.resume();
+      res.writeHead(status).end(oversized ? Buffer.alloc(11 * 1024 * 1024, 'a') : 'remote reply');
+    });
+    const run = await fixture((_call, index) => index ? 'Finished.' : { calls: [{ id: 'post', name: 'http_fetch',
+      input: { url: 'http://public.example/orders', method: 'POST', body: 'order' } }] });
+    const attempt = await launch(run.options({ network: {
+      subnets: [], resolve: async () => ['1.1.1.1'], connect: async () => {
+        const [client, server] = duplexPair();
+        origin.emit('connection', server);
+        return client;
+      },
+    } }));
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(requests).toEqual(['POST /orders']);
+    const result = toolResults(run.model.calls[1]).http_fetch;
+    expect(result).toContain(`HTTP ${status}`);
+    if (oversized) {
+      expect(result).toMatch(/truncated/i);
+      expect(result).toMatch(/processed the request/i);
+    } else expect(result).toContain('remote reply');
+    expect(requestsOf(attempt, 'ops.complete')).toEqual([{ opId: 'op-1', result }]);
+    expect(requestsOf(attempt, 'wait.enter')).toEqual([]);
+  }, 20_000);
+
   it('does not send a web request when ops.begin fails, and ends the run with an error', async () => {
     const run = await fixture((_call, index) => index === 0
       ? { calls: [{ id: 'call-fetch', name: 'http_fetch', input: { url: `${run.model.pageUrl}/orders` } }] }
@@ -562,10 +611,11 @@ describe('worker', () => {
     expect(JSON.stringify(requestsOf(attempt, 'run.lines'))).toContain('LOCAL_RESULT_MARKER');
   }, 20_000);
 
-  it('waits for the computer when it defers a device step', async () => {
-    const run = await fixture(() => ({ calls: [{ id: 'call-local', name: 'open_local_file', input: { path: '/Users/me/report.xlsx' } }] }));
+  it('resumes a deferred device operation and executes it once when the computer is online', async () => {
+    const run = await fixture((_call, index) => index ? 'Opened.' : { calls: [{ id: 'call-local', name: 'open_local_file', input: { path: '/Users/me/report.xlsx' } }] });
     const deviceTools = [{
       name: 'open_local_file', description: 'Open a file on the computer', location: 'device' as const, deviceId: 'device-1',
+      externalEffect: 'always' as const,
       inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
     }];
     const attempt = await launch(run.options({ start: { deviceTools }, localStep: () => ({ deferred: true }) }));
@@ -576,6 +626,19 @@ describe('worker', () => {
       kind: 'localStep', toolUseId: 'call-local',
       detail: { deviceId: 'device-1', tool: 'open_local_file', input: { path: '/Users/me/report.xlsx' }, reason: 'Run open_local_file on the computer' },
     }]);
+    expect(requestsOf(attempt, 'ops.begin')).toMatchObject([{ toolUseId: 'call-local' }]);
+    expect(requestsOf(attempt, 'ops.complete')).toEqual([]);
+    expect(run.store.operations.has('call-local')).toBe(false);
+    const beginReplies: unknown[] = [];
+    const resumed = await launch(run.options({ start: { deviceTools, mode: 'resume', message: undefined },
+      observeReply: (method, result) => { if (method === 'ops.begin') beginReplies.push(result); },
+      localStep: () => ({ result: 'Opened on device' }) }));
+    expect(await settle(resumed), resumed.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(requestsOf(resumed, 'ops.begin')).toMatchObject([{ toolUseId: 'call-local' }]);
+    expect(beginReplies).toEqual([{ kind: 'execute', opId: run.store.operations.get('call-local')?.opId }]);
+    expect(requestsOf(resumed, 'localStep.invoke')).toHaveLength(1);
+    expect(requestsOf(resumed, 'ops.complete')).toEqual([{ opId: run.store.operations.get('call-local')?.opId, result: 'Opened on device' }]);
+    expect(toolResults(run.model.calls[1]).open_local_file).toBe('Opened on device');
   }, 20_000);
 
   it('reads and stops a background command through the environment', async () => {

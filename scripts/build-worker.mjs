@@ -15,13 +15,18 @@ import { SIDECAR_BUILD_RESOLUTION, shimPlugin, bundleGraphGuardPlugin } from './
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
 
+// shared/formats: read agent, skill and plugin metadata shared by the desktop and worker.
 const sharedFormats = new Set(['pluginAgentFormat', 'pluginManifestError', 'pluginSpec', 'skillDirName', 'specFields']
   .map(name => `shared/formats/${name}.mjs`));
+// sidecar/src: run the shared agent loop, mirror settings, exchange RPC frames and persist conversations.
 const sidecarModules = new Set([
-  'agentLoopHost', 'agentRunContext', 'bootstrap', 'conversationFsNode', 'conversationRunMirror', 'conversationWriterNode',
-  'enterpriseEntitlementMirror', 'localPathBoundTools', 'localTools/index', 'portFrameCoalescer', 'portFrameSenders',
+  'agentLoopHost', 'agentRunContext', 'bootstrap', 'conversationRunMirror',
+  'conversationFsNode', 'conversationWriterNode', // Read and publish the conversation ledger and its snapshots.
+  'localTools/index', // Register tool definitions consumed by the shared loop.
+  'enterpriseEntitlementMirror', 'localPathBoundTools', 'portFrameCoalescer', 'portFrameSenders',
   'protocol', 'rpcClient', 'runtimeHostContext', 'runtimeTrace', 'settingsMirror', 'settingsMirrorInstance',
   'subagentRunContext', 'toolInvokeResult', 'usageFrame',
+  // sidecar/src/shims: bind shared runtime ports, including ledger reads, memory scans and delegated media storage.
   ...['abortRegistryRun', 'aiEditSnapshotsRun', 'authorizedFileOperationRun', 'authorizedPathsReaderRun', 'builtinsRun',
     'capsPortRun', 'chatDeltaRun', 'compatEvents', 'computerToolsAxRun', 'computerUseStatusRun', 'consoleTelemetryTargetRun',
     'conversationReaderRun', 'conversationStorageRun', 'defaultWorkspaceRun', 'delegatedMediaStoreRun', 'enterpriseCredsRun',
@@ -32,12 +37,27 @@ const sidecarModules = new Set([
     'tauriPathRun', 'toolInvokerRun', 'usageSinkRun', 'userInputQueueRun', 'workspaceReaderRun'].map(name => `shims/${name}`),
 ].map(name => `sidecar/src/${name}.ts`));
 const packages = new Set([
-  '@anthropic-ai/sdk', '@mozilla/readability', '@stablelib/base64', 'ansi-regex', 'balanced-match', 'boolbase', 'brace-expansion',
-  'css-select', 'css-what', 'cssom', 'diff', 'dom-serializer', 'domelementtype', 'domhandler', 'domutils', 'entities',
-  'fast-sha256', 'fflate', 'geometry-interfaces', 'htmlparser2', 'json-canonicalize', 'linkedom', 'minimatch', 'nth-check', 'semver',
-  'pdfjs-dist', 'standardwebhooks', 'strip-ansi', 'tar', 'uhyphen', 'undici', 'xlsx', 'yaml', 'zod',
+  // Model and HTTP clients, including their authentication and transport dependencies.
+  '@anthropic-ai/sdk', 'undici', 'standardwebhooks', '@stablelib/base64', 'fast-sha256',
+  // Validate device tool inputs and protocol messages, and hash canonical operation arguments.
+  '@cfworker/json-schema', 'zod', 'json-canonicalize',
+  // Extract article text from HTML, including DOM, selector and CSS dependencies.
+  '@mozilla/readability', 'linkedom', 'htmlparser2', 'dom-serializer', 'domelementtype', 'domhandler', 'domutils',
+  'entities', 'css-select', 'css-what', 'cssom', 'boolbase', 'nth-check', 'uhyphen',
+  // Read documents and archives supplied as task-environment bytes.
+  'fflate', 'geometry-interfaces', 'pdfjs-dist', 'tar', 'xlsx',
+  // Parse resource metadata, match paths, compare text and format command output.
+  'yaml', 'semver', 'minimatch', 'balanced-match', 'brace-expansion', 'diff', 'ansi-regex', 'strip-ansi',
 ]);
-const sourceRoots = ['server/src/worker/', 'protocol/src/', 'src/core/', 'src/types/', 'src/utils/', 'src/i18n/', 'src/enterprise-modules-stub/'];
+const sourceRoots = [
+  'server/src/worker/', // Worker entry point and hosts for tools, run resources and conversation artifacts.
+  'protocol/src/', // Schemas for messages crossing the daemon pipe.
+  'src/core/', // Shared agent loop, model adapters, tool implementations and session logic.
+  'src/types/', // Domain types and constants referenced by the shared runtime.
+  'src/utils/', // Shared helpers for text, paths and platform conventions.
+  'src/i18n/', // Locale selection and translated tool results.
+  'src/enterprise-modules-stub/', // Personal-mode defaults used by the open-source build.
+];
 
 function allowed(input) {
   if (sharedFormats.has(input) || sidecarModules.has(input) || sourceRoots.some(prefix => input.startsWith(prefix))) return true;

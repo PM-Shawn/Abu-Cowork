@@ -148,7 +148,9 @@ export const webSearchTool: ToolDefinition = {
   isConcurrencySafe: true,
 };
 
-export async function formatHttpFetchResponse(response: Response, url: string, extract: string, context?: ToolExecutionContext): Promise<string> {
+type HttpFetchResponse = Pick<Response, 'status' | 'statusText' | 'headers' | 'text'> & { truncated?: boolean };
+
+export async function formatHttpFetchResponse(response: HttpFetchResponse, url: string, extract: string, context?: ToolExecutionContext): Promise<string> {
   let page = await response.text();
   const contentType = response.headers.get('content-type') || '';
   if (extract === 'article' && contentType.includes('text/html')) {
@@ -158,11 +160,14 @@ export async function formatHttpFetchResponse(response: Response, url: string, e
     catch { /* Keep the original body if the server sent malformed JSON. */ }
   }
   const status = `HTTP ${response.status} ${response.statusText}`;
-  const body = truncateText(page, { ...HTTP_FETCH_RULE, maxChars: HTTP_FETCH_RULE.maxChars - status.length - 2 });
-  const start = status.length + 2;
+  const heading = response.truncated
+    ? `${status}\nThe remote server processed the request. The response body was truncated to 10 MiB.`
+    : status;
+  const start = heading.length + 2;
+  const body = truncateText(page, { ...HTTP_FETCH_RULE, maxChars: HTTP_FETCH_RULE.maxChars - start });
   context?.reportMetadata?.({ httpFetchOutcome: { status: response.status, statusText: response.statusText,
-    body: [start, start + body.length], truncated: body !== page } });
-  return `${status}\n\n${body}`;
+    body: [start, start + body.length], truncated: response.truncated === true || body !== page } });
+  return `${heading}\n\n${body}`;
 }
 
 export const httpFetchTool: ToolDefinition = {

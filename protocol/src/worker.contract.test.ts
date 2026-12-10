@@ -73,7 +73,7 @@ describe('worker protocol rules', () => {
 
   it('accepts 10 MiB of HTTP body and rejects the next byte in either direction', () => {
     const params = { toolUseId: 'tool', method: 'POST', url: 'https://example.org/', headers: {} };
-    const result = { status: 200, finalUrl: params.url, headers: {} };
+    const result = { status: 200, finalUrl: params.url, headers: {}, truncated: false };
     const limit = 10 * 1024 * 1024;
     const body = Buffer.alloc(limit).toString('base64');
     const oversized = Buffer.alloc(limit + 1).toString('base64');
@@ -81,6 +81,18 @@ describe('worker protocol rules', () => {
     expect(() => parseWorkerResult('env.fetch', { ...result, body })).not.toThrow();
     expect(() => parseWorkerParams('env.fetch', { ...params, body: oversized })).toThrow(ProtocolError);
     expect(() => parseWorkerResult('env.fetch', { ...result, body: oversized })).toThrow(ProtocolError);
+  });
+
+  it('requires a three-digit integer status and a truncation flag for env.fetch', () => {
+    const response = { finalUrl: 'https://example.org/', headers: {}, body: '' };
+    for (const status of [100, 700, 999]) {
+      const result = { ...response, status, truncated: false };
+      expect(parseWorkerResult('env.fetch', result)).toEqual(result);
+    }
+    for (const status of [99, 1000, 201.5]) {
+      expect(() => parseWorkerResult('env.fetch', { ...response, status, truncated: true })).toThrow(ProtocolError);
+    }
+    expect(() => parseWorkerResult('env.fetch', { ...response, status: 201 })).toThrow(ProtocolError);
   });
 
   it('validates completed tool results and conversation lines', () => {

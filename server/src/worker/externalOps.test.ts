@@ -95,6 +95,15 @@ describe('externalOps', () => {
     const submit: BrowserAction = { kind: 'click', target: { tagName: 'BUTTON', type: 'submit', inForm: true } };
     const enter: BrowserAction = { kind: 'press', key: 'Enter', target: { tagName: 'INPUT', type: 'text', inForm: true } };
 
+    it('rejects an incomplete browser action before recording it', async () => {
+      const log: Recorded[] = [];
+      const action = { kind: 'press', target: enter.target } as BrowserAction;
+      const result = await runBrowserAction(daemon({}, log), { toolUseId: 'press', toolName: 'browser_press', input: {} }, action,
+        async () => { throw new Error('Unexpected browser dispatch'); });
+      expect(result).toMatch(/^Error:/);
+      expect(log).toEqual([]);
+    });
+
     it('counts a click on a submit button and Enter in a form field as external operations', () => {
       expect(isExternalBrowserAction(submit)).toBe(true);
       expect(isExternalBrowserAction({ kind: 'click', target: { tagName: 'button', inForm: true } })).toBe(true);

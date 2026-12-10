@@ -54,6 +54,7 @@ export interface WorkerRequest {
 }
 
 export interface AttemptOptions {
+  network?: ConstructorParameters<typeof EgressProxy>[1];
   workerPath: string;
   workerArgs?: string[];
   dataDir: string;
@@ -63,6 +64,7 @@ export interface AttemptOptions {
   settings: Record<string, unknown>;
   start: Omit<WorkerStartParams, 'hidden'> & { hidden?: boolean };
   onSpawn?(attempt: WorkerAttempt): void;
+  observeReply?(method: string, result: Json): void;
   /** Answers `localStep.invoke`; a test without device tools leaves it out. */
   localStep?(params: Params): Json;
   /** Runs before the default answer of a request; a returned value replaces it. */
@@ -196,7 +198,7 @@ function backgroundEnvironment(environment: TestEnvironment): Pick<EnvHandle, 'e
 /** Starts one attempt: a fresh worker process given settings and its start request. */
 export async function startAttempt(options: AttemptOptions): Promise<WorkerAttempt> {
   const { store, environment } = options;
-  const proxy = new EgressProxy(options.start.envId);
+  const proxy = new EgressProxy(options.start.envId, options.network);
   const jobs = store.jobs ??= new EnvBackgroundJobs(backgroundEnvironment(environment), store.jobRecords);
   const child = spawn(process.execPath, [...(options.workerArgs ?? []), options.workerPath], {
     cwd: options.dataDir,
@@ -318,7 +320,10 @@ export async function startAttempt(options: AttemptOptions): Promise<WorkerAttem
       return;
     }
     await answer(request.method, request.params).then(
-      result => send({ jsonrpc: '2.0', id, result }),
+      result => {
+        options.observeReply?.(request.method, result);
+        send({ jsonrpc: '2.0', id, result });
+      },
       (error: unknown) => {
         const code = error instanceof Error && 'code' in error && typeof error.code === 'number' ? error.code : -32603;
         send({ jsonrpc: '2.0', id, error: { code, message: error instanceof Error ? error.message : String(error) } });

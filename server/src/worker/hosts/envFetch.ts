@@ -1,8 +1,18 @@
 import { STATUS_CODES } from 'node:http';
-import { FETCH_BODY_BYTES } from '@abu/protocol/worker';
+import { z } from 'zod';
+import { daemonMethods, FETCH_BODY_BYTES } from '@abu/protocol/worker';
 import { formatHttpFetchResponse, httpFetchTool } from '@/core/tools/definitions/webTools';
 import type { ToolDefinition } from '@/types';
 import type { DaemonChannel } from '../daemonChannel';
+import { runExternalOperation } from '../externalOps';
+
+const fetchInput = z.strictObject({
+  url: z.string(),
+  method: z.string().toUpperCase().pipe(z.enum(['GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'PATCH'])).default('GET'),
+  headers: z.record(z.string().regex(/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/u), z.string().regex(/^[\t\x20-\x7e\x80-\xff]*$/u)).default({}),
+  body: z.string().optional(),
+  extract: z.enum(['article', 'raw']).default('article'),
+});
 
 export function createEnvFetchTool(daemon: Pick<DaemonChannel, 'request'>): ToolDefinition {
   return {
@@ -10,23 +20,25 @@ export function createEnvFetchTool(daemon: Pick<DaemonChannel, 'request'>): Tool
     execute: async (input, context) => {
       const toolUseId = context?.toolCallId;
       if (!toolUseId) throw new Error('HTTP request requires a tool identity');
-      if (typeof input.url !== 'string' || input.url.length > 2000 || !URL.canParse(input.url)) return 'Error: Invalid HTTP URL';
-      const url = new URL(input.url);
+      const parsed = fetchInput.safeParse(input);
+      if (!parsed.success) return `Error: Invalid HTTP arguments: ${parsed.error.issues[0].message}`;
+      const { method, headers, body, extract } = parsed.data;
+      if (!URL.canParse(parsed.data.url)) return 'Error: Invalid HTTP URL';
+      const url = new URL(parsed.data.url);
       if (url.username || url.password || !['http:', 'https:'].includes(url.protocol)) return 'Error: Invalid HTTP destination';
-      const method = typeof input.method === 'string' ? input.method.toUpperCase() : 'GET';
-      if (!['GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'PATCH'].includes(method)) return 'Error: Unsupported HTTP method';
-      if (input.body !== undefined && (typeof input.body !== 'string' || Buffer.byteLength(input.body) > FETCH_BODY_BYTES)) {
+      if (body !== undefined && (Buffer.byteLength(body) > FETCH_BODY_BYTES || method === 'GET' || method === 'HEAD')) {
         return 'Error: Invalid HTTP request body';
       }
-      if (input.headers !== undefined && (typeof input.headers !== 'object' || !input.headers || Array.isArray(input.headers)
-        || Object.values(input.headers).some(value => typeof value !== 'string'))) return 'Error: Invalid HTTP headers';
-      const result = await daemon.request('env.fetch', { toolUseId, method, url: url.href, headers: (input.headers ?? {}) as Record<string, string>,
-        ...(typeof input.body === 'string' && !['GET', 'HEAD'].includes(method) ? { body: Buffer.from(input.body).toString('base64') } : {}) });
-      const body = Buffer.from(result.body, 'base64');
-      const response = new Response(body.length ? body : null, {
-        headers: result.headers, status: result.status, statusText: STATUS_CODES[result.status] ?? '',
+      const request = daemonMethods['env.fetch'].params.safeParse({ toolUseId, method, headers, url: url.href,
+        ...(body === undefined ? {} : { body: Buffer.from(body).toString('base64') }) });
+      if (!request.success) return `Error: Invalid HTTP request: ${request.error.issues[0].message}`;
+      return runExternalOperation(daemon, { toolUseId, toolName: httpFetchTool.name, input }, async () => {
+        const result = await daemon.request('env.fetch', request.data);
+        return formatHttpFetchResponse({
+          status: result.status, statusText: STATUS_CODES[result.status] ?? '', headers: new Headers(result.headers),
+          truncated: result.truncated, text: async () => new TextDecoder().decode(Buffer.from(result.body, 'base64')),
+        }, result.finalUrl, extract, context);
       });
-      return formatHttpFetchResponse(response, result.finalUrl, typeof input.extract === 'string' ? input.extract : 'article', context);
     },
   };
 }

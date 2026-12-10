@@ -13,11 +13,10 @@ import {
 } from '@/core/tools/definitions/fileTools';
 import { runCommandTool } from '@/core/tools/definitions/commandTools';
 import { createEnvFetchTool } from './envFetch';
-import { createEnvJobTools, runEnvCommand, startEnvJob } from './envJobs';
+import { commandInput, createEnvJobTools, runEnvCommand, startEnvJob } from './envJobs';
 import { askUserQuestionTool } from '@/core/tools/definitions/askUserQuestionTool';
 import type { DeviceToolDefinition } from '@abu/protocol/worker';
 import type { DaemonChannel } from '../daemonChannel';
-import { runExternalOperation } from '../externalOps';
 import { decideApproval, type WaitDetail } from '../waits';
 import { createLocalStepTools } from '../localStepTools';
 import { ENV_WORKSPACE, type EnvFiles } from './envFiles';
@@ -64,7 +63,7 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
     },
   });
   const fetchTool = createEnvFetchTool(options.daemon);
-  catalog.set(fetchTool.name, { ...fetchTool, externalEffect: 'always', location: 'server' });
+  catalog.set(fetchTool.name, fetchTool);
   for (const tool of createEnvJobTools(options.daemon)) catalog.set(tool.name, tool);
   catalog.set(askUserQuestionTool.name, { ...askUserQuestionTool, externalEffect: 'none', location: 'server' });
   for (const tool of createLocalStepTools(options.daemon, options.deviceTools)) {
@@ -84,7 +83,9 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
 
   async function gate(name: string, input: Record<string, unknown>, toolUseId: string): Promise<Gate> {
     if (name !== runCommandTool.name) return { decision: 'allow' };
-    const command = typeof input.command === 'string' ? input.command : '';
+    const parsed = commandInput.safeParse(input);
+    if (!parsed.success) return { decision: 'deny', reason: `Error: Invalid command arguments: ${parsed.error.issues[0].message}` };
+    const { command } = parsed.data;
     const analysis = analyzeCommand(command);
     const t = getI18n();
     if (analysis.level === 'block') return { decision: 'deny', reason: `Error: ${t.commandConfirm.blocked}: ${analysis.reason}` };
@@ -141,9 +142,6 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
           const cancelled = getI18n().commandConfirm.userCancelled;
           return approval.reason ? `${cancelled}: ${approval.reason}` : cancelled;
         }
-      }
-      if (tool.externalEffect === 'always' || tool.externalEffect === 'perCall') {
-        return runExternalOperation(options.daemon, { toolUseId, toolName: name, input }, () => execute(tool, input, context));
       }
       return execute(tool, input, context);
     },

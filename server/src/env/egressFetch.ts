@@ -99,16 +99,21 @@ export async function fetchThroughEgress(input: EnvFetchRequest, dial: (target: 
           res.destroy();
           continue;
         }
-        if (Number(res.headers['content-length']) > FETCH_BODY_BYTES) throw new Error('Response body exceeds 10 MiB');
         const chunks: Buffer[] = [];
         let size = 0;
+        let truncated = false;
         unknown = status < 400;
         for await (const chunk of res) {
+          const remaining = FETCH_BODY_BYTES - size;
+          if (chunk.length > remaining) {
+            chunks.push(chunk.subarray(0, remaining));
+            truncated = true;
+            break;
+          }
           size += chunk.length;
-          if (size > FETCH_BODY_BYTES) { unknown = false; throw new Error('Response body exceeds 10 MiB'); }
           chunks.push(chunk);
         }
-        return { status, finalUrl: url.href, body: Buffer.concat(chunks).toString('base64'),
+        return { status, truncated, finalUrl: url.href, body: Buffer.concat(chunks).toString('base64'),
           headers: Object.fromEntries(Object.entries(res.headers).flatMap(([k, v]) => v === undefined ? [] : [[k, Array.isArray(v) ? v.join(', ') : v]])) };
       } finally { socket.destroy(); }
     }

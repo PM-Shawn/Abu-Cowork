@@ -1,21 +1,26 @@
 import path from 'node:path';
 import stripAnsi from 'strip-ansi';
+import { z } from 'zod';
+import { daemonMethods } from '@abu/protocol/worker';
 import { backgroundCommandOutputTool, stopBackgroundCommandTool } from '@/core/tools/definitions/backgroundCommandTools';
 import { formatCommandResult } from '@/core/tools/definitions/commandTools';
 import type { ToolDefinition, ToolExecutionContext } from '@/types';
 import type { DaemonChannel, DaemonResult } from '../daemonChannel';
-import { ENV_WORKSPACE, toEnvPath, type EnvFiles } from './envFiles';
+import { ENV_WORKSPACE, isEnvPath, type EnvFiles } from './envFiles';
 
 type Daemon = Pick<DaemonChannel, 'request'>;
 
+export const commandInput = z.strictObject({
+  command: z.string().refine(value => value.trim().length > 0 && !value.includes('\0'), 'Invalid command'),
+  cwd: z.string().default('.').transform(value => path.posix.resolve(ENV_WORKSPACE, value))
+    .refine(value => isEnvPath(value) && !value.includes('\0'), 'Invalid command directory'),
+  timeout: z.number().default(30),
+  background: z.boolean().optional(),
+});
+
 function commandOptions(input: Record<string, unknown>, toolUseId: string) {
-  if (typeof input.command !== 'string' || !input.command.trim()) throw new TypeError('A command is required');
-  if (input.cwd !== undefined && typeof input.cwd !== 'string') throw new TypeError('Invalid command directory');
-  const cwd = path.posix.resolve(ENV_WORKSPACE, input.cwd || '.');
-  toEnvPath(cwd);
-  const seconds = input.timeout ?? 30;
-  if (typeof seconds !== 'number' || !Number.isFinite(seconds)) throw new TypeError('Invalid timeout');
-  return { toolUseId, cmd: ['/bin/sh', '-c', input.command], cwd, env: {}, timeoutMs: Math.round(Math.min(300, Math.max(1, seconds)) * 1000),
+  const { command, cwd, timeout } = commandInput.parse(input);
+  return { toolUseId, cmd: ['/bin/sh', '-c', command], cwd, env: {}, timeoutMs: Math.round(Math.min(300, Math.max(1, timeout)) * 1000),
     maxOutputBytes: 1024 * 1024 };
 }
 
@@ -47,18 +52,20 @@ export function createEnvJobTools(daemon: Daemon): ToolDefinition[] {
     description: 'Read a task environment background command by id. Returns status, exit code and recent output lines.',
     inputSchema: { ...backgroundCommandOutputTool.inputSchema, required: ['id'] },
     execute: async input => {
-      if (typeof input.id !== 'string' || !input.id) throw new TypeError('A background command id is required');
-      const tail = input.tail_lines ?? 200;
-      if (typeof tail !== 'number' || !Number.isSafeInteger(tail) || tail < 1) throw new RangeError('Invalid tail_lines');
-      const result = await daemon.request('env.job.read', { jobId: input.id, offset: 0 });
-      return `id: ${input.id}\n${describeOutput(result, tail)}`;
+      const params = daemonMethods['env.job.read'].params.safeParse({ jobId: input.id, offset: 0 });
+      if (!params.success) return 'Error: A background command id is required';
+      const tail = input.tail_lines === undefined ? 200 : input.tail_lines;
+      if (typeof tail !== 'number' || !Number.isSafeInteger(tail) || tail < 1) return 'Error: Invalid tail_lines';
+      const result = await daemon.request('env.job.read', params.data);
+      return `id: ${params.data.jobId}\n${describeOutput(result, tail)}`;
     },
   }, {
     ...stopBackgroundCommandTool, location: 'server', externalEffect: 'none',
     execute: async input => {
-      if (typeof input.id !== 'string' || !input.id) throw new TypeError('A background command id is required');
-      await daemon.request('env.job.stop', { jobId: input.id });
-      return `Stop requested for background command ${input.id}.`;
+      const params = daemonMethods['env.job.stop'].params.safeParse({ jobId: input.id });
+      if (!params.success) return 'Error: A background command id is required';
+      await daemon.request('env.job.stop', params.data);
+      return `Stop requested for background command ${params.data.jobId}.`;
     },
   }];
 }

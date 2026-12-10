@@ -116,7 +116,7 @@ export const daemonMethods = {
   'env.file': { params: fileParams, result: fileResult },
   'env.fetch': {
     params: z.strictObject({ toolUseId: id, method: id, url: id.max(2000), headers, body: fetchBody.optional() }),
-    result: z.strictObject({ status: z.int().min(100).max(599), headers, body: fetchBody, finalUrl: id }),
+    result: z.strictObject({ status: z.int().min(100).max(999), headers, body: fetchBody, finalUrl: id, truncated: z.boolean() }),
   },
   'env.job.start': { params: execParams.extend({ background: z.literal(true) }), result: z.strictObject({ jobId: id }) },
   'env.job.read': {
@@ -135,6 +135,8 @@ export const daemonMethods = {
       z.strictObject({ kind: z.literal('completed'), result: toolResult })]),
   },
   'ops.complete': { params: z.strictObject({ opId: id, result: toolResult }), result: ack },
+  // For localStep the daemon saves the wait and deletes this toolUseId's started record
+  // together, before acknowledging. Nothing reached the device; ops.begin can execute on resume.
   'wait.enter': { params: z.strictObject({ kind: waitKind, toolUseId: id, detail: jsonObject }), result: ack },
   'localStep.invoke': {
     params: z.strictObject({ deviceId: id, tool: id, input: jsonObject, reason: z.string() }),

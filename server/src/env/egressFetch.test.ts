@@ -57,11 +57,11 @@ it('requires TLS authentication over the socket dialed for the original HTTPS ho
   expect(connect).toHaveBeenCalledWith('1.1.1.1', 443);
 });
 
-it('drops credentials when redirected to a different origin and bounds response bytes', async () => {
+it('drops credentials when redirected to a different origin', async () => {
   const observed: Array<string | undefined> = [];
   const origin = createServer((req, res) => {
     observed.push(req.headers.authorization);
-    if (req.url === '/next') res.writeHead(200, { 'content-length': 11 * 1024 * 1024 }).end();
+    if (req.url === '/next') res.writeHead(200).end('done');
     else res.writeHead(302, { location: 'http://second.example/next' }).end();
   });
   const proxy = new EgressProxy('fetch-redirect', { subnets: [], resolve: async () => ['1.1.1.1'], connect: async () => {
@@ -70,6 +70,28 @@ it('drops credentials when redirected to a different origin and bounds response 
     return client;
   } });
   await expect(proxy.fetch({ ...input, url: 'http://first.example/', headers: { Authorization: 'fixture' } }))
-    .rejects.toMatchObject({ code: -32044 });
+    .resolves.toMatchObject({ status: 200, truncated: false });
   expect(observed).toEqual(['fixture', undefined]);
+});
+
+it.each([
+  { length: 10, declared: false, truncated: false },
+  { length: 11, declared: true, truncated: true },
+  { length: 11, declared: false, truncated: true },
+])('retains the first 10 MiB of a $length MiB response with declared=$declared', async ({ length, declared, truncated }) => {
+  const mib = 1024 * 1024;
+  const body = Buffer.concat([Buffer.alloc(9 * mib, 'a'), Buffer.alloc((length - 9) * mib, 'b')]);
+  const origin = createServer((_req, res) => {
+    res.writeHead(201, declared ? { 'content-length': body.length } : {});
+    res.write(body.subarray(0, 9 * mib));
+    res.end(body.subarray(9 * mib));
+  });
+  const proxy = new EgressProxy('large', { subnets: [], resolve: async () => ['1.1.1.1'], connect: async () => {
+    const [client, server] = duplexPair();
+    origin.emit('connection', server);
+    return client;
+  } });
+  const result = await proxy.fetch({ ...input, method: 'POST', url: 'http://public.example/orders', body: 'YQ==' });
+  expect(result).toMatchObject({ status: 201, truncated });
+  expect(Buffer.from(result.body, 'base64').equals(body.subarray(0, 10 * mib))).toBe(true);
 });

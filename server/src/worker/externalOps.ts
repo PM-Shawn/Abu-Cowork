@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import { canonicalize } from 'json-canonicalize';
+import { z } from 'zod';
 import type { ToolResult } from '@/types';
 import { RuntimeContinuationFailure } from '@/core/agent/runtimeContinuation';
-import { WORKER_ERROR_CODES } from '@abu/protocol/worker';
+import { daemonMethods, WORKER_ERROR_CODES } from '@abu/protocol/worker';
 import { isDaemonError, type DaemonChannel } from './daemonChannel';
 import { enterWait } from './waits';
 
@@ -32,12 +33,6 @@ function recordingFailure(cause: unknown): never {
   throw new RuntimeContinuationFailure('External operation could not be recorded', { cause });
 }
 
-async function begin(daemon: Pick<DaemonChannel, 'request'>, call: ExternalCall, userText: string) {
-  return daemon.request('ops.begin', {
-    toolUseId: call.toolUseId, toolName: call.toolName, inputDigest: externalInputDigest(call.input), userText,
-  }).then(undefined, recordingFailure);
-}
-
 /**
  * Records the operation before it runs and its result before the loop saves
  * progress. A result the daemon already holds for this call is reused, so a
@@ -45,7 +40,11 @@ async function begin(daemon: Pick<DaemonChannel, 'request'>, call: ExternalCall,
  */
 export async function runExternalOperation(daemon: Pick<DaemonChannel, 'request'>, call: ExternalCall,
   execute: () => Promise<ToolResult>): Promise<ToolResult> {
-  const operation = await begin(daemon, call, describeExternalCall(call));
+  const params = daemonMethods['ops.begin'].params.safeParse({
+    toolUseId: call.toolUseId, toolName: call.toolName, inputDigest: externalInputDigest(call.input), userText: describeExternalCall(call),
+  });
+  if (!params.success) return `Error: Invalid operation: ${params.error.issues[0].message}`;
+  const operation = await daemon.request('ops.begin', params.data).then(undefined, recordingFailure);
   if (operation.kind === 'completed') return operation.result;
   const result = await execute().then(undefined, (error: unknown) => {
     if (isDaemonError(error, WORKER_ERROR_CODES.outcomeUnknown)) {
@@ -59,19 +58,17 @@ export async function runExternalOperation(daemon: Pick<DaemonChannel, 'request'
 }
 
 /** The element a browser action acts on. */
-export interface BrowserTarget {
-  tagName: string;
-  /** The `type` attribute as written, if any. */
-  type?: string;
-  /** Whether the element belongs to a form. */
-  inForm: boolean;
-}
+const browserTarget = z.object({ tagName: z.string().min(1), type: z.string().optional(), inForm: z.boolean() });
+export type BrowserTarget = z.infer<typeof browserTarget>;
 
-export type BrowserAction =
-  | { kind: 'click'; target: BrowserTarget }
-  | { kind: 'press'; key: string; target: BrowserTarget }
-  | { kind: 'submit' }
-  | { kind: 'other' };
+const browserAction = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('click'), target: browserTarget }),
+  z.object({ kind: z.literal('press'), key: z.string().min(1), target: browserTarget }),
+  z.object({ kind: z.literal('submit') }),
+  z.object({ kind: z.literal('other') }),
+]);
+export type BrowserAction = z.infer<typeof browserAction>;
+const browserInput = z.record(z.string(), z.json());
 
 /** A navigation the page made while an action ran. */
 export interface BrowserNavigation {
@@ -87,6 +84,7 @@ export function isExternalBrowserAction(action: BrowserAction): boolean {
 /** Reserve an external action before dispatching its browser event. */
 export async function runBrowserAction(daemon: Pick<DaemonChannel, 'request'>, call: ExternalCall, action: BrowserAction,
   execute: (observeNavigation: (navigation: BrowserNavigation) => void) => Promise<ToolResult>): Promise<ToolResult> {
+  if (!browserAction.safeParse(action).success || !browserInput.safeParse(call.input).success) return 'Error: Invalid browser action';
   if (isExternalBrowserAction(action)) return runExternalOperation(daemon, call, () => execute(() => {}));
   return execute(() => {});
 }

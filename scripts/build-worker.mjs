@@ -30,7 +30,7 @@ export async function buildWorker({ outfile }) {
     outfile,
     bundle: true,
     platform: 'node',
-    target: 'node22',
+    target: 'node24',
     format: 'esm',
     sourcemap: false,
     minify: false,

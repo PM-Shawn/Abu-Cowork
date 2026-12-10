@@ -105,16 +105,15 @@ def _names_in(path: str) -> list[tuple[str, int, int]]:
         else:
             faces = [TTFont(path, lazy=True, fontNumber=0)]
     # A file that is not a font or whose header is damaged: TTLibError, or struct.error / AssertionError
-    # from the header parser, or MemoryError when the damaged header announces an impossible size.
-    # OSError: the file cannot be opened (a link to nothing, no permission).
-    except (TTLibError, struct.error, AssertionError, MemoryError, OSError):
+    # from the header parser. OSError: the file cannot be opened (a link to nothing, no permission).
+    except (TTLibError, struct.error, AssertionError, OSError):
         return out
     for index, face in enumerate(faces):
         try:
             records = face["name"].names
-        # The name table is damaged or cut short (TTLibError or struct.error; AssertionError from the table
-        # loader of older fontTools, the pinned 4.63 included), or the font has none (KeyError).
-        except (TTLibError, struct.error, AssertionError, KeyError):
+        # The name table is cut short (struct.error), or lies past the end of the file (AssertionError from
+        # the table loader of the pinned fontTools 4.63), or the font has none (KeyError).
+        except (struct.error, AssertionError, KeyError):
             continue
         style = ""
         for rec in records:
@@ -209,7 +208,6 @@ def _single_face(path: str, index: int) -> str:
 def setup_matplotlib_cjk(role: str = "sans") -> str | None:
     """Make matplotlib draw Chinese. Returns the font family used, or None (then Chinese text shows as boxes)."""
     import matplotlib
-    from fontTools.ttLib import TTLibError
     from matplotlib import font_manager
 
     matplotlib.rcParams["axes.unicode_minus"] = False
@@ -221,8 +219,8 @@ def setup_matplotlib_cjk(role: str = "sans") -> str | None:
             path = _single_face(hit[0], hit[1])
             font_manager.fontManager.addfont(path)
             family = font_manager.FontProperties(fname=path).get_name()
-        except (RuntimeError, TTLibError):
-            continue    # a font file matplotlib (RuntimeError from FreeType) or fontTools cannot load: try the next font
+        except RuntimeError:
+            continue    # a font file FreeType cannot load (matplotlib raises RuntimeError): try the next font
         matplotlib.rcParams["font.family"] = "sans-serif"
         matplotlib.rcParams["font.sans-serif"] = [family, "DejaVu Sans"]
         return family

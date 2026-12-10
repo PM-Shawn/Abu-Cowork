@@ -41,7 +41,7 @@
  *    does not give into a folder that holds a place (the home folder,
  *    `~/Library`, `~/.config`), given as a path or relative to a known working
  *    folder (`rsync -a dotfiles/ ~/`, `tar x -C ~`, `cd ~ && unzip x.zip`,
- *    a folder copied whole as `~/Library` (`cp -r src/Library ~`),
+ *    a folder copied whole as `~/Library` (`cp -r src/Library ~`), `patch -d ~`,
  *    `git pull` or `echo x > "$f"` in the home folder), with a reason of its
  *    own, as the line need not name a place; when a stage that is not a read
  *    (a write, a link, a removal, a program it does not model) is given a path
@@ -2074,11 +2074,15 @@ function judgeStage(stage: Stage, index: number, stages: Stage[], context: LineC
       return;
     }
     case 'patch': {
+      // `-d <dir>` runs patch in that folder: the file given, or the files the patch names (under names the text
+      // does not give), are there; without `-d`, in the working folder.
+      const folder = optionValue(args, /^(?:-d|--directory)$/, reading, '-d');
+      const there = (word: string) => (folder === undefined || isAbsolutePath(pathValue(word, reading)) ? word : joinWord(folder, shellValue(word, reading)));
       const files = positional(args, new Set(['-i', '-p', '-d', '-o', '-r', '-B', '-D', '-F', '-V', '-z', '--input', '--directory', '--output']), reading);
       const out = optionValue(args, /^(?:-o|--output)$/, reading);
-      if (out) writes(out, context);
-      if (files[0]) writes(files[0], context);
-      else if (!out) findings.unclear = true;
+      if (out) writes(there(out), context);
+      if (files[0]) writes(there(files[0]), context);
+      else if (!out) writesInto(folder ?? '.', context);
       return;
     }
     case 'plutil':

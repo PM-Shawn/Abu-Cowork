@@ -1705,6 +1705,44 @@ describe('commandSafety · start-at-sign-in locations', () => {
       });
     });
 
+    describe('5. patch writes the files its patch names in the folder of -d, else the working folder', () => {
+      it.each([
+        ['patch -d ~ -p1 < /tmp/x.patch', undefined],
+        ['cd ~ && patch -p1 < /tmp/x.patch', undefined],
+        ['patch -d ~/Library -p1 < /tmp/x.patch', undefined],
+        ['patch --directory=$HOME -p1 -i /tmp/x.patch', undefined],
+        ['patch -p1 < /tmp/x.patch', '/Users/alice'],
+      ] as const)('[macOS] asks as git apply does there: %s (cwd %s)', (command, cwd) => {
+        on('macos');
+        expect(autostartCommand(command, { cwd })).toEqual({ level: 'warn', reason: reasons().warnWritesInAutostartHolder });
+        expect(analyzeCommand(command, { cwd }).level).toBe('warn');
+      });
+
+      it('[macOS] the control: git apply in the home folder asks', () => {
+        on('macos');
+        expect(autostartCommand('git apply -p1 /tmp/x.patch', { cwd: '/Users/alice' }))
+          .toEqual({ level: 'warn', reason: reasons().warnWritesInAutostartHolder });
+      });
+
+      it.each([
+        ['patch -d ~ .zshrc < /tmp/x.patch', undefined],
+        ['patch -d ~/Library/LaunchAgents -p1 < /tmp/x.patch', undefined],
+        ['patch -p1 < /tmp/x.patch', '/Users/alice/Library/LaunchAgents'],
+      ] as const)('[macOS] refuses where the file or the folder is a place: %s (cwd %s)', (command, cwd) => {
+        on('macos');
+        expect(autostartCommand(command, { cwd })?.level).toBe('block');
+      });
+
+      it.each([
+        ['patch -p1 < /tmp/x.patch', '/Users/alice/proj'],
+        ['patch -d /Users/alice/proj -p1 < /tmp/x.patch', undefined],
+        ['patch -d ~/proj notes.txt < /tmp/x.patch', undefined],
+      ] as const)('[macOS] keeps dev\'s verdict elsewhere: %s (cwd %s)', (command, cwd) => {
+        on('macos');
+        expect(autostartCommand(command, { cwd })).toBeNull();
+      });
+    });
+
     describe('7. a $SHELL not read yet, or not readable, is a shell the rule does not model', () => {
       it('[macOS] asks about a line that names a place, and refuses what zsh / bash would refuse', () => {
         on('macos');

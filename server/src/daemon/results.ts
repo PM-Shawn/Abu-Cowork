@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { constants, createReadStream, lstatSync, readlinkSync } from 'node:fs';
-import { lstat, open, readdir, readlink } from 'node:fs/promises';
+import { constants, createReadStream, lstatSync, readdirSync, readlinkSync, type Stats } from 'node:fs';
+import { type FileHandle, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isPortableName, MAX_EXCLUDED_NAME_BYTES, methods, portablePathKey, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
@@ -74,9 +74,10 @@ const byPath = (left: { path: string }, right: { path: string }) => (left.path <
 export async function listFolder(root: string): Promise<FolderListing> {
   const entries = new Map<string, FolderEntry>();
   const excluded: HeldBack[] = [];
-  async function walk(directory: string, prefix: string): Promise<void> {
+  async function walk(folders: string[], prefix: string): Promise<void> {
+    const listed = new Map(heldEntries(root, folders).map((entry) => [entry.name, entry]));
     const spellings = new Map<string, string[]>();
-    for (const name of await readdir(directory)) {
+    for (const name of listed.keys()) {
       const key = portablePathKey(name);
       spellings.set(key, [...(spellings.get(key) ?? []), name]);
     }
@@ -91,11 +92,9 @@ export async function listFolder(root: string): Promise<FolderListing> {
         excluded.push({ path, reason: 'unportableName' });
         continue;
       }
-      const absolute = join(directory, names[0]);
-      const stat = await lstat(absolute);
-      if (stat.isDirectory()) await walk(absolute, path);
-      else if (stat.isSymbolicLink()) {
-        const target = await readlink(absolute);
+      const { name, stat, target } = listed.get(names[0])!;
+      if (stat.isDirectory()) await walk([...folders, name], path);
+      else if (stat.isSymbolicLink() && target !== undefined) {
         if (!linkStaysInFolder(path, target)) excluded.push({ path, reason: 'linkOutside' });
         else {
           entries.set(path, { kind: 'symlink', size: Buffer.byteLength(target), sha256: createHash('sha256').update(target).digest('hex'),
@@ -104,14 +103,79 @@ export async function listFolder(root: string): Promise<FolderListing> {
       } else if (stat.isFile() && stat.nlink > 1) {
         excluded.push({ path, reason: 'hardLink' });
       } else if (stat.isFile()) {
-        entries.set(path, { kind: 'file', size: stat.size, sha256: await digestFile(absolute), executable: (stat.mode & 0o100) !== 0 });
+        const file = await readInFolder(root, folders, name, path);
+        entries.set(path, { kind: 'file', size: file.size, sha256: file.sha256, executable: (file.mode & 0o100) !== 0 });
       } else {
         excluded.push({ path, reason: 'special' });
       }
     }
   }
-  await walk(root, '');
+  await walk([], '');
   return { entries, excluded: excluded.sort(byPath) };
+}
+
+/** An entry of a folder as it stood when it was listed: its name on disk, what it is and, for a link, its target. */
+export interface HeldEntry { name: string; stat: Stats; target?: string }
+
+/**
+ * The entries of the folder `folders` names below `root`, read in that folder held
+ * (`inFolder`): a folder on the way that a task turned into a link is never followed.
+ */
+export function heldEntries(root: string, folders: readonly string[]): HeldEntry[] {
+  return inFolder(root, folders, () => readdirSync('.').map((name) => {
+    const stat = lstatSync(name);
+    return { name, stat, ...(stat.isSymbolicLink() ? { target: readlinkSync(name) } : {}) };
+  }));
+}
+
+/**
+ * Opens the regular file `name` of the folder `folders` names below `root` read-only, without
+ * following a link at its place, and checks that the file opened is the one now at that place
+ * inside `root`, so no folder on the way was a link out of it. A file with another hard link
+ * may share its content with a file outside the folder (§11.1) and is refused as well. `path`
+ * names the file in the failure.
+ */
+export async function openInFolder(root: string, folders: readonly string[], name: string, path: string)
+  : Promise<{ handle: FileHandle; size: number; mode: number }> {
+  // A pipe put in its place does not hold the open.
+  const handle = await open(join(root, ...folders, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  let checked = false;
+  try {
+    const opened = await handle.stat({ bigint: true });
+    const here = inFolder(root, folders, () => lstatSync(name, { bigint: true, throwIfNoEntry: false }));
+    if (!opened.isFile() || opened.nlink > 1n || !here || here.ino !== opened.ino || here.dev !== opened.dev) {
+      throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a file`);
+    }
+    checked = true;
+    return { handle, size: Number(opened.size), mode: Number(opened.mode) };
+  } finally {
+    if (!checked) await handle.close();
+  }
+}
+
+/** The SHA-256 of `size` bytes read from `handle` at its start; null when it holds fewer. */
+export async function digestHandle(handle: FileHandle, size: number): Promise<string | null> {
+  const hash = createHash('sha256');
+  const bytes = Buffer.alloc(1024 * 1024);
+  for (let position = 0; position < size;) {
+    const { bytesRead } = await handle.read(bytes, 0, Math.min(bytes.length, size - position), position);
+    if (bytesRead === 0) return null;
+    hash.update(bytes.subarray(0, bytesRead));
+    position += bytesRead;
+  }
+  return hash.digest('hex');
+}
+
+/** Reads a file of the folder through `openInFolder`: its size, mode and digest. */
+export async function readInFolder(root: string, folders: readonly string[], name: string, path: string) {
+  const file = await openInFolder(root, folders, name, path);
+  try {
+    const sha256 = await digestHandle(file.handle, file.size);
+    if (sha256 === null) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} changed while it was read`);
+    return { size: file.size, mode: file.mode, sha256 };
+  } finally {
+    await file.handle.close();
+  }
 }
 
 /** The file downloads one computer may have offered and not yet finished at a time. */
@@ -124,25 +188,14 @@ export const MAX_PENDING_DOWNLOADS = 64;
 export async function offerFolderFile(transfers: TransferRegistry, deviceId: string, root: string, path: string) {
   const folders = namesInside(root, path);
   const name = folders.pop()!;
-  const absolute = join(root, ...folders, name);
-  const stat = lstatSync(absolute, { throwIfNoEntry: false });
+  const stat = inFolder(root, folders, () => lstatSync(name, { throwIfNoEntry: false }));
   if (!stat) throw new RpcFailure(RpcErrorCode.notFound, 'File not found');
-  // A file with another hard link may share its content with a file outside the folder (§11.1).
   if (!stat.isFile() || stat.nlink > 1) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a file`);
   if (transfers.pendingFileDownloads(deviceId) >= MAX_PENDING_DOWNLOADS) {
     throw new RpcFailure(RpcErrorCode.invalidParams, 'Too many downloads are waiting');
   }
-  // No link is followed and a pipe put in its place does not hold the open.
-  const handle = await open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  const opened = await handle.stat({ bigint: true });
-  // The open followed the path as it was then: the file opened is the one now at that place
-  // in the folder, so no folder on the way was a link out of it.
-  const here = inFolder(root, folders, () => lstatSync(name, { bigint: true, throwIfNoEntry: false }));
-  if (!opened.isFile() || opened.nlink > 1n || !here || here.ino !== opened.ino || here.dev !== opened.dev) {
-    await handle.close();
-    throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a file`);
-  }
-  return { transferId: transfers.offerHandleDownload(deviceId, handle, Number(opened.size)), kind: 'download' as const, offset: 0 };
+  const { handle, size } = await openInFolder(root, folders, name, path);
+  return { transferId: transfers.offerHandleDownload(deviceId, handle, size), kind: 'download' as const, offset: 0 };
 }
 
 interface ManifestRow { path: string; kind: 'file' | 'symlink'; size: number; sha256: string; executable: number; link_target: string | null }

@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, constants, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, unlinkSync, utimesSync } from 'node:fs';
-import { lstat, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
@@ -9,8 +8,8 @@ import { RpcFailure } from '../link/rpcFailure';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
 import { inFolder } from './heldFolder';
-import { digestFile, offerFolderFile } from './results';
-import { nameKey, namesInside, resolveInside, workspaceDirectory } from './workspaces';
+import { heldEntries, offerFolderFile, readInFolder } from './results';
+import { nameKey, namesInside, workspaceDirectory } from './workspaces';
 
 type PutParams = z.output<(typeof methods)['cloudFolders.files.put']['params']>;
 type FolderFile = z.input<(typeof methods)['cloudFolders.files.list']['result']>['items'][number];
@@ -92,22 +91,22 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
 
     async files(folderId: string, path?: string): Promise<FolderFile[]> {
       const root = folderRoot(folderId);
-      const start = path ? resolveInside(root, path) : root;
-      const stat = await lstat(start).catch((error: NodeJS.ErrnoException) => {
-        if (error.code === 'ENOENT') throw new RpcFailure(RpcErrorCode.notFound, 'Folder not found');
-        throw error;
-      });
-      if (!stat.isDirectory()) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a folder`);
+      if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) throw new RpcFailure(RpcErrorCode.notFound, 'Folder not found');
+      const start = path ? namesInside(root, path) : [];
+      if (path && !inFolder(root, start.slice(0, -1), () => lstatSync(start.at(-1)!)).isDirectory()) {
+        throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a folder`);
+      }
       const items: FolderFile[] = [];
-      async function walk(directory: string, prefix: string): Promise<void> {
-        for (const name of (await readdir(directory)).sort()) {
-          const absolute = join(directory, name);
+      // Each folder is read held and each file opened where it was listed (`heldEntries`,
+      // `readInFolder`): a folder a task turned into a link meanwhile is never followed.
+      async function walk(folders: string[], prefix: string): Promise<void> {
+        for (const { name, stat } of heldEntries(root, folders).sort((left, right) => (left.name < right.name ? -1 : 1))) {
           const relative = prefix ? `${prefix}/${nameKey(name)}` : nameKey(name);
-          const entry = await lstat(absolute);
-          if (entry.isDirectory()) await walk(absolute, relative);
-          else if (entry.isFile() && entry.nlink === 1) {
-            items.push({ path: relative, size: entry.size, sha256: await digestFile(absolute), mtime: Math.floor(entry.mtimeMs),
-              executable: (entry.mode & 0o100) !== 0 });
+          if (stat.isDirectory()) await walk([...folders, name], relative);
+          else if (stat.isFile() && stat.nlink === 1) {
+            const file = await readInFolder(root, folders, name, relative);
+            items.push({ path: relative, size: file.size, sha256: file.sha256, mtime: Math.floor(stat.mtimeMs),
+              executable: (file.mode & 0o100) !== 0 });
           }
         }
       }

@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, linkSync, mkdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { MAX_EXCLUDED_NAME_BYTES, methods, RpcErrorCode } from '@abu/protocol';
 import { TransferRegistry, TRANSFER_TTL_MS } from '../link/transfers';
 import { testStore } from '../testing/fixtures';
-import { createResults, MAX_PENDING_DOWNLOADS, shownName } from './results';
+import { createResults, heldEntries, MAX_PENDING_DOWNLOADS, openInFolder, readInFolder, shownName } from './results';
 import { bulkDownload, memoryBulk } from './testing/fileServer';
 import { markWriteBackPending, workspaceDirectory } from './workspaces';
 
@@ -190,6 +190,44 @@ describe('task results', () => {
           applied: [{ path: 'notes.txt', outcome: 'written', newSha256: sha('cloud again') }] });
         expect(task.pending()).toBe(false);
         expect(await task.results.changes(task.id)).toEqual({ revision: 2, changes: [], excluded: [] });
+      } finally {
+        task.dispose();
+      }
+    });
+  });
+
+  describe('a folder on the way turned into a link out of the task folder', () => {
+    /** The files this process has open. */
+    const openFiles = () => readdirSync('/dev/fd').length;
+
+    it.skipIf(process.platform === 'win32')('reads no folder and no file through it', async () => {
+      const task = taskFolder({});
+      try {
+        const outside = join(task.store.dataDir, 'outside');
+        mkdirSync(outside);
+        writeFileSync(join(outside, 'secret.txt'), 'secret');
+        symlinkSync(outside, join(task.root, 'reports'));
+        expect(() => heldEntries(task.root, ['reports'])).toThrow('reports is not inside a folder');
+        await expect(readInFolder(task.root, ['reports'], 'secret.txt', 'reports/secret.txt')).rejects.toThrow('reports is not inside a folder');
+        // Listed as a link out of the folder; nothing below it is read.
+        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [{ name: 'reports', reason: 'linkOutside' }] });
+      } finally {
+        task.dispose();
+      }
+    });
+
+    it.skipIf(process.platform === 'win32')('closes the file it opened through it', async () => {
+      const task = taskFolder({});
+      try {
+        const outside = join(task.store.dataDir, 'outside');
+        mkdirSync(outside);
+        writeFileSync(join(outside, 'secret.txt'), 'secret');
+        symlinkSync(outside, join(task.root, 'reports'));
+        const before = openFiles();
+        await expect(openInFolder(task.root, ['reports'], 'secret.txt', 'reports/secret.txt')).rejects.toThrow('reports is not inside a folder');
+        await expect(task.results.get('desktop-a', task.id, 'reports/secret.txt')).rejects.toThrow();
+        expect(openFiles()).toBe(before);
+        expect(task.transfers.pendingFileDownloads('desktop-a')).toBe(0);
       } finally {
         task.dispose();
       }

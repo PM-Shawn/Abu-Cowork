@@ -71,6 +71,20 @@ describe('cloud folders', () => {
     expect(existsSync(root)).toBe(false);
   });
 
+  it.skipIf(process.platform === 'win32')('lists nothing through a folder that a link out of the cloud folder took the place of', async () => {
+    const folderId = await create('Contracts');
+    const root = join(fixture.store.dataDir, 'cloud-folders', folderId);
+    expect(await put(folderId, 'notes.md', Buffer.from('notes'))).toEqual({ ok: true });
+    const outside = join(fixture.store.dataDir, 'outside');
+    mkdirSync(join(outside, 'deep'), { recursive: true });
+    writeFileSync(join(outside, 'deep', 'secret.md'), 'secret');
+    symlinkSync(outside, join(root, 'clients'));
+    expect((await call('cloudFolders.files.list', { folderId })).items.map((item: { path: string }) => item.path)).toEqual(['notes.md']);
+    await expect(call('cloudFolders.files.list', { folderId, path: 'clients' })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    await expect(call('cloudFolders.files.list', { folderId, path: 'clients/deep' })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    await expect(call('cloudFolders.files.get', { folderId, path: 'clients/deep/secret.md' })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+  });
+
   it('answers a repeated put that already finished with its first offer, and leaves a newer version in place', async () => {
     const folderId = await create('Reports');
     const root = join(fixture.store.dataDir, 'cloud-folders', folderId);

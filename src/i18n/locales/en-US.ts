@@ -3434,6 +3434,7 @@ const enUS: TranslationDict = {
     pathAccessDenied: 'Path access denied',
     needsAuthorization: 'User authorization required to access',
     scopedRunNoWorkspaceCommand: 'Error: this unattended run has no write-authorized working directory, so no writing command can run. Choose Full Autonomy, configure a workspace path for this task, or pass an absolute `cwd` inside an authorized directory.',
+    relativeCwdWithoutWorkspace: 'Error: the working directory "{cwd}" is a relative path, and there is no workspace to take it from. Pass an absolute `cwd`, or leave it out.',
   },
 
   queueStrip: {

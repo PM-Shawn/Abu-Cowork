@@ -4255,6 +4255,8 @@ export interface TranslationDict {
     pathAccessDenied: string;
     needsAuthorization: string;
     scopedRunNoWorkspaceCommand: string;
+    /** A command's `cwd` is relative and there is no workspace to take it from; `{cwd}` is the value given. */
+    relativeCwdWithoutWorkspace: string;
   };
 
   // Mid-task queued-message staging strip above the composer

@@ -14,7 +14,8 @@
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
-import { runCommandTool } from './commandTools';
+import { commandWorkingFolder, runCommandTool } from './commandTools';
+import { format, getI18n } from '../../../i18n';
 import { getWorkspaceReader } from '../../agent/ports/workspaceReader';
 import { getAuthorizedPathsReader } from '../../agent/ports/authorizedPathsReader';
 import { isSandboxEnabled, isNetworkIsolationEnabled } from '../../sandbox/config';
@@ -220,6 +221,31 @@ describe('runCommandTool', () => {
   it('prefers an explicit input.cwd over the workspace path', async () => {
     await runCommandTool.execute({ command: 'pwd', cwd: '/explicit' }, { workspacePath: '/ws' });
     expect(shellPayload().cwd).toBe('/explicit');
+  });
+
+  // #855 re-check 8, item 2: the safety check (`registry.ts`) and the spawn use this one absolute folder.
+  it.each([
+    ['Library/LaunchAgents', '/Users/alice', '/Users/alice/Library/LaunchAgents'],
+    ['./sub/../other', '/ws/proj', '/ws/proj/other'],
+    ['..', '/ws/proj', '/ws'],
+  ])('runs a relative cwd %s in the workspace %s, as one absolute path', async (cwd, workspacePath, expected) => {
+    expect(commandWorkingFolder({ cwd }, { workspacePath })).toEqual({ cwd: expected });
+    await runCommandTool.execute({ command: 'pwd', cwd }, { workspacePath });
+    expect(shellPayload().cwd).toBe(expected);
+  });
+
+  it('[Windows] runs a relative cwd in the workspace, and an absolute one as given', async () => {
+    vi.mocked(isWindows).mockReturnValue(true);
+    const startup = 'AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup';
+    await runCommandTool.execute({ command: 'Copy-Item C:\\x.bat .', cwd: startup }, { workspacePath: 'C:\\Users\\alice' });
+    expect(shellPayload().cwd).toBe('C:/Users/alice/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup');
+    expect(commandWorkingFolder({ cwd: 'D:\\proj' }, { workspacePath: 'C:\\Users\\alice' })).toEqual({ cwd: 'D:\\proj' });
+  });
+
+  it('refuses a relative cwd when there is no workspace, and runs nothing', async () => {
+    const result = await runCommandTool.execute({ command: 'pwd', cwd: 'Library/LaunchAgents' }, undefined);
+    expect(result).toBe(format(getI18n().toolErrors.relativeCwdWithoutWorkspace, { cwd: 'Library/LaunchAgents' }));
+    expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'run_shell_command')).toHaveLength(0);
   });
 
   it('clamps timeout to a minimum of 1 second', async () => {

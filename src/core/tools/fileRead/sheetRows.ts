@@ -135,6 +135,19 @@ function cellValue(type: string | undefined, v: string | undefined, inline: stri
   }
 }
 
+/**
+ * Whether a cell holds a value: its `<v>` or inline text is not empty and, for a shared string, neither
+ * is the string it points to. A formula whose result is empty text holds none: Excel writes it as
+ * `<c t="str"><f>…</f><v></v></c>`, openpyxl as `<f>…</f><v></v>`, and SheetJS writes an empty text
+ * cell as a shared string that is empty. Decided from the text, without `cellValue`, so the same check
+ * serves the rows a read builds and the rows past them.
+ */
+function holdsValue(type: string | undefined, v: string | undefined, inline: string | undefined, strings: readonly string[]): boolean {
+  if (type === 'inlineStr') return Boolean(inline);
+  if (!v) return false;
+  return type !== 's' || Boolean(strings[Number(v)]);
+}
+
 function readSheet(
   bytes: Uint8Array | undefined,
   part: string,
@@ -196,11 +209,9 @@ function readSheet(
         inline = undefined;
       } else if (name === 'v' && cell) {
         inV = true;
-        rowHasValue = true;
         v = '';
       } else if (name === 'is' && cell) {
         inInline = true;
-        rowHasValue = true;
         inline = '';
       } else if (inInline && name === 'rPh') inPhonetic++;
       else if (inInline && name === 't') inText++;
@@ -218,6 +229,7 @@ function readSheet(
       else if (name === 'rPh' && inInline) inPhonetic--;
       else if (name === 't' && inInline) inText--;
       else if (name === 'c' && cell) {
+        if (holdsValue(cell.type, v, inline, strings)) rowHasValue = true;
         if (building) {
           const value = cellValue(cell.type, v, inline, strings, part);
           const column = cell.column;

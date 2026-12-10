@@ -111,6 +111,28 @@ describe('readSheetRows', () => {
   });
 });
 
+describe('readSheetRows counts only rows whose cells hold a value', () => {
+  it('does not count a row whose cells are an empty value or an empty inline string, in the rows it builds and past them', () => {
+    const empty = (n: number) => `<row r="${n}"><c r="A${n}" t="str"><f>""</f><v></v></c><c r="B${n}"><f>B1</f><v/></c><c r="C${n}" t="inlineStr"><is><t></t></is></c></row>`;
+    const rows = '<row r="1"><c r="A1"><v>1</v></c></row>' + Array.from({ length: 799 }, (_, i) => empty(i + 2)).join('');
+    expect(read(sheet(rows), undefined, 500)).toEqual({ name: 'S', rows: [['1']], totalRows: 1 });
+    // A value past the rows it builds still counts.
+    expect(read(sheet(rows + '<row r="801"><c r="A801" t="str"><f>"x"</f><v>x</v></c></row>'), undefined, 500).totalRows).toBe(801);
+  });
+
+  it('matches SheetJS on rows of empty text cells SheetJS wrote, each a shared string that is empty', async () => {
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([['a', 'b'], ['', ''], ['', '']]), 'S');
+    const bytes = new Uint8Array(XLSX.write(workbook, { type: 'array', bookType: 'xlsx', bookSST: true }) as ArrayBuffer);
+    const entries = unzipSync(bytes);
+    expect(new TextDecoder().decode(entries['xl/sharedStrings.xml'])).toContain('<si><t></t></si>');
+    const manifest = readOfficeManifest(entries)!;
+    const [ours] = readSheetRows(entries, manifest.sheets!, manifest.sharedStrings, 500);
+    expect(ours).toEqual({ name: 'S', rows: [['a', 'b']], totalRows: 1 });
+    expect((await sheetJsRows(bytes))[0].rows).toEqual(ours.rows);
+  });
+});
+
 describe('readSheetRows on a workbook SheetJS wrote, with its XML rewritten another valid way', () => {
   const bytes = () => {
     const workbook = XLSX.utils.book_new();

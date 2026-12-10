@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { strToU8, unzipSync, zipSync } from 'fflate';
 import * as XLSX from 'xlsx';
 import type { ToolExecutionContext } from '@/types';
@@ -95,6 +97,43 @@ describe('the two readers of a workbook show the same values', () => {
     const { xml, sheetJs } = await bothReaders(workbook(`${dimension}<sheetData>${data}</sheetData>`));
     expect(xml).toEqual([['', '', '1', 'TRUE'], [], ['', '', '', '#N/A']]);
     expect(sheetJs).toEqual(xml);
+  });
+});
+
+describe('formula cells whose result is empty text add no rows', () => {
+  const HEAD = '<row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c><c r="B1" t="inlineStr"><is><t>Amount</t></is></c></row>'
+    + '<row r="2"><c r="A2" t="inlineStr"><is><t>alpha</t></is></c><c r="B2"><v>10</v></c></row>'
+    + '<row r="3"><c r="A3" t="inlineStr"><is><t>beta</t></is></c><c r="B3"><v>20</v></c></row>';
+  const DATA = [['Name', 'Amount'], ['alpha', '10'], ['beta', '20']];
+
+  // Excel writes a formula whose result is "" as a string cell with an empty value.
+  it.each([700, 300])('written by hand the way Excel writes them: =IF(A{n}="","",A{n}) in B4:B%i', async (last) => {
+    const formulas = Array.from({ length: last - 3 }, (_, i) => i + 4)
+      .map((n) => `<row r="${n}"><c r="B${n}" t="str"><f>IF(A${n}="","",A${n})</f><v></v></c></row>`).join('');
+    const bytes = workbook(`<sheetData>${HEAD}${formulas}</sheetData>`);
+    const entries = unzipSync(bytes);
+    const manifest = readOfficeManifest(entries)!;
+    expect(readSheetRows(entries, manifest.sheets ?? [], manifest.sharedStrings, 500)[0]).toEqual({ name: 'S', rows: DATA, totalRows: 3 });
+    expect((await sheetJsRows(bytes))[0].rows).toEqual(DATA);
+    const text = await textOfRead(bytes);
+    expect(text).toContain("Sheets: 'S' 3 rows × 2 columns.");
+    expect(text).toContain('=== Sheet: S ===\nName\tAmount\nalpha\t10\nbeta\t20');
+    expect(text).not.toMatch(/left out|more rows omitted/);
+  });
+
+  // Made with openpyxl 3.1.5 (the bundled Python's), which saves a formula with an empty <v>:
+  //   ws.append(['Name', 'Amount']); ws.append(['alpha', 10]); ws.append(['beta', 20])
+  //   for n in range(4, 701): ws[f'B{n}'] = f'=IF(A{n}="","",A{n})'
+  // in a sheet titled "Data".
+  it('in a workbook openpyxl wrote with =IF(A{n}="","",A{n}) in B4:B700', async () => {
+    const bytes = new Uint8Array(readFileSync(join(__dirname, '__fixtures__', 'formula-blanks.xlsx')));
+    const sheet = unzipSync(bytes)['xl/worksheets/sheet1.xml'];
+    expect(new TextDecoder().decode(sheet)).toContain('<row r="700"><c r="B700"><f>IF(A700="","",A700)</f><v></v></c></row>');
+    expect((await sheetJsRows(bytes))[0].rows).toEqual(DATA);
+    const text = await textOfRead(bytes);
+    expect(text).toContain("Sheets: 'Data' 3 rows × 2 columns.");
+    expect(text).toContain('=== Sheet: Data ===\nName\tAmount\nalpha\t10\nbeta\t20');
+    expect(text).not.toMatch(/left out|more rows omitted/);
   });
 });
 

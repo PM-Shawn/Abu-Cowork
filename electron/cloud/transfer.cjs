@@ -611,31 +611,60 @@ function createTransferHost(options) {
   }
 
   /**
-   * Deletes a file or link the cloud task deleted, while it still holds `expectedSha256`. The
-   * entry is first moved to a hidden name beside it and checked there, so a version the person
-   * saves meanwhile lands under the free name and is never the one deleted; an entry that
-   * differs goes back where it was. What it held is kept in the write-back's turn before it is
-   * deleted, so the delete can be undone.
+   * Deletes a file or link the cloud task deleted, while it still holds `expectedSha256`. What
+   * it holds is first kept in the write-back's turn, so the delete can be undone; when that
+   * fails the failure is the answer and the entry stays where it is. The entry is then moved to
+   * a hidden name beside it, recorded before the move (`addRemoval`), and checked there, so a
+   * version the person saves meanwhile lands under the free name and is never the one deleted;
+   * an entry that differs goes back where it was and its kept copy is dropped.
    */
   async function remove(root, request, turn) {
     const expected = sha256Of(request.expectedSha256);
     const absolute = await existingPath(root, relativePath(request.path));
     if (absolute === null) return { removed: true };
+    const current = await inspectEntry(absolute);
+    if (current.kind !== 'file' && current.kind !== 'symlink') return { removed: current.kind === 'absent' };
+    if (current.sha256 !== expected || !(await keepBefore(turn, root, absolute, ABSENT, { kind: current.kind, sha256: expected }))) {
+      return { removed: false };
+    }
     const hidden = path.join(path.dirname(absolute), `.abu-cloud-remove.${randomUUID()}`);
+    records.addRemoval({ hidden, original: absolute, conversationId: turn.conversationId, loopId: turn.loopId });
     const moved = await fs.rename(absolute, hidden).then(() => true, (error) => {
       if (error.code === 'ENOENT') return false;
       throw error;
     });
-    if (!moved) return { removed: true };
+    if (!moved) {
+      records.forgetRemoval(hidden);
+      return { removed: true };
+    }
     const entry = await inspectEntry(hidden);
-    if ((entry.kind === 'file' || entry.kind === 'symlink') && entry.sha256 === expected
-      && (await keepBefore(turn, root, absolute, ABSENT, { kind: entry.kind, sha256: expected }, hidden))) {
+    if ((entry.kind === 'file' || entry.kind === 'symlink') && entry.sha256 === expected) {
       await fs.unlink(hidden);
+      records.forgetRemoval(hidden);
       return { removed: true };
     }
     await putBack(hidden, absolute, entry);
+    await dropKept(turn, absolute);
+    records.forgetRemoval(hidden);
     return { removed: false };
   }
+
+  /**
+   * Deletes the app stopped in the middle of (`addRemoval`): an entry still under its hidden
+   * name goes back under its own name, and the copy its turn kept for the delete is dropped,
+   * so the write-back takes the file up again. Runs once, before the first write-back action.
+   */
+  async function recoverRemovals() {
+    for (const removal of records.removals()) {
+      const entry = await inspectEntry(removal.hidden);
+      if (entry.kind !== 'absent') {
+        await putBack(removal.hidden, removal.original, entry);
+        await dropKept({ conversationId: removal.conversationId, loopId: removal.loopId }, removal.original);
+      }
+      records.forgetRemoval(removal.hidden);
+    }
+  }
+  let recovered = null;
 
   /** Moves an entry back from its hidden name; a name taken meanwhile is never replaced. */
   async function putBack(hidden, absolute, entry) {
@@ -657,6 +686,7 @@ function createTransferHost(options) {
   }
 
   async function dispatch(action, request, server) {
+    if (action.startsWith('writeBack.')) await (recovered ??= recoverRemovals());
     switch (action) {
       // The preview before sending: what would be sent, with nothing kept to resume.
       case 'upload.scan': return schemas().folderScanSchema.parse(await scanRoot(absoluteFolder(request.root)));

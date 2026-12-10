@@ -2,7 +2,10 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { sha, startDeskApp, startDeskServer, type DeskApp, type DeskServer } from '@/test/cloudDesktop';
+import { createConversationPaths } from '@/core/session/conversationPaths';
 import { chooseWriteBackFolder, writeBack, writeBackPending } from './writeBack';
+
+const LOOP = '10000000-0000-4000-8000-000000000002';
 
 // Which folders a write-back may change: only the one this computer sent the task from or the
 // one the person picked in the main process's dialog. A folder the renderer names is checked
@@ -110,5 +113,41 @@ describe('folders a write-back may change', () => {
     expect(await app.host.dispatch('writeBack.remove', request(task.conversationId, local), { serverId: server.session.identity.serverId }))
       .toEqual({ removed: true });
     expect(await fs.readdir(local)).toEqual([]);
+  });
+
+  it('leaves the file in place and answers with the failure when what it holds cannot be kept for undoing', async () => {
+    const task = await server.task({ base: { 'notes.txt': 'notes' }, files: {} });
+    const appData = path.join(server.dir, 'app');
+    app = startDeskApp(server, { appData });
+    app.chooseFor(task.conversationId, local);
+    // A file where the turn keeps its copies: the copy cannot be written.
+    const turn = path.join(createConversationPaths(appData).changesDir(task.conversationId), LOOP, 'write-back');
+    await fs.mkdir(turn, { recursive: true });
+    await fs.writeFile(path.join(turn, 'before'), 'in the way');
+
+    await expect(app.host.dispatch('writeBack.remove', { ...request(task.conversationId, local), loopId: LOOP },
+      { serverId: server.session.identity.serverId })).rejects.toMatchObject({ code: 'EEXIST' });
+    expect(await fs.readdir(local)).toEqual(['notes.txt']);
+    expect(await fs.readFile(path.join(local, 'notes.txt'), 'utf8')).toBe('notes');
+    expect(app.records.removals()).toEqual([]);
+  });
+
+  it('puts an entry left under its hidden name back under its own name when the app stopped in the middle of a delete', async () => {
+    const task = await server.task({ base: { 'notes.txt': 'notes' }, files: {} });
+    const appData = path.join(server.dir, 'app');
+    app = startDeskApp(server, { appData });
+    app.chooseFor(task.conversationId, local);
+    const original = path.join(local, 'notes.txt');
+    const hidden = path.join(local, '.abu-cloud-remove.10000000-0000-4000-8000-000000000003');
+    // What a delete leaves when the app stops after moving the file aside and before deleting it.
+    app.records.addRemoval({ hidden, original, conversationId: task.conversationId, loopId: LOOP });
+    await fs.rename(original, hidden);
+    await app.close();
+
+    app = startDeskApp(server, { appData });
+    expect(await app.host.dispatch('writeBack.inspect', { ...request(task.conversationId, local), paths: ['notes.txt'] },
+      { serverId: server.session.identity.serverId })).toMatchObject({ rootExists: true, files: { 'notes.txt': { kind: 'file', sha256: sha('notes') } } });
+    expect(await fs.readdir(local)).toEqual(['notes.txt']);
+    expect(app.records.removals()).toEqual([]);
   });
 });

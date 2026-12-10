@@ -5,8 +5,8 @@
  * written back, one row per `clientRequestId`. SQLite in WAL mode with full synchronization, so
  * a record written before the computer slept or the app quit is there when it comes back.
  * Every row is checked against `src/core/cloud/uploadRecords.ts` when it is read and written.
- * Beside them, the last upload speed measured to each server (tech plan §11.1) and the folder
- * each task's results may be written into.
+ * Beside them, the last upload speed measured to each server (tech plan §11.1), the folder
+ * each task's results may be written into and the write-back deletes in progress.
  */
 
 const fs = require('node:fs');
@@ -48,6 +48,12 @@ function createUploadRecords(dataDir) {
         device TEXT NOT NULL,
         inode TEXT NOT NULL,
         PRIMARY KEY (server_id, conversation_id)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS removals (
+        hidden TEXT PRIMARY KEY,
+        original TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        loop_id TEXT NOT NULL
       ) STRICT;
     `);
     db.exec(`PRAGMA user_version = ${VERSION}; COMMIT;`);
@@ -103,6 +109,22 @@ function createUploadRecords(dataDir) {
       db.prepare(`INSERT INTO write_back_folders (server_id, conversation_id, root, device, inode) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT (server_id, conversation_id) DO UPDATE SET root = excluded.root, device = excluded.device, inode = excluded.inode`)
         .run(serverId, conversationId, root, String(stat.dev), String(stat.ino));
+    },
+    /**
+     * A delete in progress: the entry at `original` is moved to `hidden` and deleted there, for
+     * the write-back turn `loopId` of `conversationId`. Written before the move and forgotten
+     * after the delete, so a row left at start names an entry to move back.
+     */
+    addRemoval({ hidden, original, conversationId, loopId }) {
+      db.prepare('INSERT INTO removals (hidden, original, conversation_id, loop_id) VALUES (?, ?, ?, ?)')
+        .run(hidden, original, conversationId, loopId);
+    },
+    removals() {
+      return db.prepare('SELECT hidden, original, conversation_id, loop_id FROM removals ORDER BY rowid').all()
+        .map((row) => ({ hidden: row.hidden, original: row.original, conversationId: row.conversation_id, loopId: row.loop_id }));
+    },
+    forgetRemoval(hidden) {
+      db.prepare('DELETE FROM removals WHERE hidden = ?').run(hidden);
     },
     close() {
       db.close();

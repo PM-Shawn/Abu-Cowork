@@ -10,6 +10,13 @@ const maxLength = 64 * 1024 * 1024 + 5;
 // envd admits 128 tunnels. It frees a tunnel's slot before it writes that tunnel's close reply and
 // handles one close at a time, so an open event finds at most 128 tunnels open or closing here.
 const maxTunnels = 128;
+// envd answers file requests, terminate and closeEgress one at a time, in the order it reads them.
+// The largest of them moves 64 MiB through the socket and the environment's disk; at 1 MiB/s, far
+// below the storage the server supports, that takes 64 seconds. The period is about twice that and
+// runs for the oldest unanswered request only. An environment that stays silent for the whole
+// period is disconnected, which ends its run through the ordinary disconnect path.
+export const replyDeadlineMs = 120_000;
+const deadlineCommands = new Set(['terminate', 'closeEgress']);
 
 function checkLength(length: number) {
   if (length < 5 || length > maxLength) throw new RangeError('Invalid frame length');
@@ -76,9 +83,38 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
   function control(id: number, op: string, args = {}) {
     send(0, id, Buffer.from(JSON.stringify({ ...args, op })));
   }
+  // Requests that wait for a reply, oldest first. The timer runs for the oldest one, and not at
+  // all while the environment is paused: a frozen environment answers after it resumes.
+  const awaited = new Set<{ op: string }>();
+  let deadline: NodeJS.Timeout | undefined;
+  let paused = false;
+  function watchOldest() {
+    clearTimeout(deadline);
+    deadline = undefined;
+    const [oldest] = awaited;
+    if (!oldest || paused || closed) return;
+    deadline = setTimeout(() => {
+      disconnect(new Error(`Environment did not answer ${oldest.op} within ${replyDeadlineMs / 1000} seconds`));
+    }, replyDeadlineMs);
+    deadline.unref();
+  }
+  function awaitReply(op: string) {
+    const entry = { op };
+    awaited.add(entry);
+    if (awaited.size === 1) watchOldest();
+    return () => {
+      const [oldest] = awaited;
+      if (awaited.delete(entry) && oldest === entry) watchOldest();
+    };
+  }
   function command(id: number, op: string, done: Done) {
     if (closed) { done(closed); return; }
     const queue = controls.get(id) ?? [];
+    if (deadlineCommands.has(op)) {
+      const answered = awaitReply(op);
+      const finish = done;
+      done = error => { answered(); finish(error); };
+    }
     queue.push(done);
     controls.set(id, queue);
     control(id, op);
@@ -129,6 +165,8 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
   function disconnect(error: Error) {
     if (closed) return;
     closed = error;
+    awaited.clear();
+    watchOldest();
     for (const resume of pendingReads.values()) resume();
     for (const receiver of requests.values()) receiver.fail(error);
     requests.clear();
@@ -156,7 +194,7 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
         }
         const tunnel = duplex(id, 6, 'closeEgress');
         // A failed tunnel closes alone: the stream destroys itself, which sends closeEgress.
-        tunnel.on('error', error => process.emitWarning('Egress tunnel closed: ' + error.message));
+        tunnel.on('error', error => { if (!closed) process.emitWarning('Egress tunnel closed: ' + error.message); });
         tunnels.set(id, tunnel);
         proxy.accept(tunnel);
         return;
@@ -244,9 +282,11 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
     return new Promise((resolve, reject) => {
       if (bytes && bytes.length > maxLength - 5) throw new RangeError('File exceeds frame limit');
       const id = allocate();
+      const answered = awaitReply(op);
       requests.set(id, {
-        fail: reject,
+        fail(error) { answered(); reject(error); },
         frame(frame) {
+          answered();
           requests.delete(id);
           if (op === 'read' && frame.channel === 4) resolve(frame.payload as T);
           else if (op !== 'read' && frame.channel === 0) resolve(JSON.parse(frame.payload.toString()).result);
@@ -259,6 +299,22 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
   }
   return {
     ...lifecycle,
+    async pause() {
+      paused = true;
+      watchOldest();
+      try {
+        await lifecycle.pause();
+      } catch (error) {
+        paused = false;
+        watchOldest();
+        throw error;
+      }
+    },
+    async resume() {
+      await lifecycle.resume();
+      paused = false;
+      watchOldest();
+    },
     ready: () => new Promise<void>((resolve, reject) => {
       command(allocate(), 'attach', error => {
         if (error) { reject(error); return; }

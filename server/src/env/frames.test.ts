@@ -1,8 +1,8 @@
 import { duplexPair } from 'node:stream';
 import { EventEmitter, once } from 'node:events';
 import { text } from 'node:stream/consumers';
-import { expect, it, vi } from 'vitest';
-import { attachEnvironment, decodeFrames, encodeFrame } from './frames';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { attachEnvironment, decodeFrames, encodeFrame, replyDeadlineMs } from './frames';
 import { EgressProxy } from './egressProxy';
 
 function fixture(proxy = new EgressProxy('task-a')) {
@@ -90,6 +90,78 @@ it('counts tunnels that wait for their close reply against the tunnel limit', as
   await expect(pending).rejects.toThrow('Invalid egress stream');
   expect(streams).toHaveLength(129);
   expect(streams.every(stream => stream.destroyed)).toBe(true);
+});
+
+describe('reply deadline', () => {
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }); });
+  afterEach(() => { vi.useRealTimers(); });
+  const settled = async (promise: Promise<unknown>) => {
+    let state = 'pending';
+    promise.then(() => { state = 'resolved'; }, () => { state = 'rejected'; });
+    await vi.advanceTimersByTimeAsync(0);
+    return state;
+  };
+
+  it('gives each queued file request the full period after the request before it was answered', async () => {
+    const { env, requests, send, waitFor } = fixture();
+    const first = env.file.read({ root: 'home', path: 'first' });
+    const second = env.file.digest({ root: 'home', path: 'second' });
+    await waitFor(2);
+    await vi.advanceTimersByTimeAsync(replyDeadlineMs - 1);
+    send(4, requests[0].id, 'first');
+    expect(Buffer.from(await first).toString()).toBe('first');
+    await vi.advanceTimersByTimeAsync(replyDeadlineMs - 1);
+    expect(await settled(second)).toBe('pending');
+    const failure = expect(second).rejects.toThrow('Environment did not answer digest');
+    await vi.advanceTimersByTimeAsync(1);
+    await failure;
+    await expect(env.file.list({ root: 'home', path: '' })).rejects.toThrow('did not answer digest');
+  });
+
+  it('stops counting while the environment is paused', async () => {
+    const { env, waitFor } = fixture();
+    const pending = env.file.list({ root: 'home', path: '' });
+    await waitFor(1);
+    await vi.advanceTimersByTimeAsync(replyDeadlineMs - 1);
+    await env.pause();
+    await vi.advanceTimersByTimeAsync(replyDeadlineMs * 10);
+    expect(await settled(pending)).toBe('pending');
+    await env.resume();
+    await vi.advanceTimersByTimeAsync(replyDeadlineMs - 1);
+    expect(await settled(pending)).toBe('pending');
+    const failure = expect(pending).rejects.toThrow('Environment did not answer list');
+    await vi.advanceTimersByTimeAsync(1);
+    await failure;
+  });
+
+  it('disconnects an environment that leaves a tunnel close unanswered', async () => {
+    const proxy = new EgressProxy('unanswered');
+    const streams: import('node:stream').Duplex[] = [];
+    vi.spyOn(proxy, 'accept').mockImplementation(stream => { streams.push(stream); });
+    const { env, requests, send, waitFor } = fixture(proxy);
+    send(0, 0x80000001, '{"event":"egressOpen"}');
+    const probe = env.file.read({ root: 'workspace', path: 'note' });
+    await waitFor(1);
+    send(4, requests[0].id, 'available');
+    await probe;
+    streams[0].destroy();
+    await waitFor(2);
+    expect(JSON.parse(requests[1].payload.toString())).toEqual({ op: 'closeEgress' });
+    await vi.advanceTimersByTimeAsync(replyDeadlineMs);
+    await expect(env.file.read({ root: 'workspace', path: 'note' })).rejects.toThrow('Environment did not answer closeEgress');
+  });
+
+  it('disconnects an environment that leaves a terminate request unanswered', async () => {
+    const { env, waitFor } = fixture();
+    const job = env.exec(['sleep', '60'], { cwd: '/', env: {} });
+    const exit = expect(job.exit).rejects.toThrow('Environment did not answer terminate');
+    await waitFor(1);
+    const terminated = expect(job.terminate()).rejects.toThrow('Environment did not answer terminate');
+    await waitFor(2);
+    await vi.advanceTimersByTimeAsync(replyDeadlineMs);
+    await terminated;
+    await exit;
+  });
 });
 
 it('streams acknowledged stdin and CDP using the assigned request IDs', async () => {

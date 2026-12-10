@@ -12,6 +12,12 @@ import type { Clock } from '../store/store';
 
 const DAY_MS = 86_400_000;
 const RENEWAL_WINDOW_MS = 30 * DAY_MS;
+/**
+ * After a failed order, saving a webhook trigger answers with that failure for an hour and
+ * orders nothing: Let's Encrypt allows 5 failed validations per host and hour, and repeated
+ * saves would otherwise spend them and lock the address out.
+ */
+export const ACME_RETRY_DELAY_MS = 60 * 60_000;
 const bundleSchema = z.strictObject({ key: z.string(), cert: z.string() });
 type CertificateBundle = z.infer<typeof bundleSchema>;
 
@@ -64,6 +70,8 @@ export class WebhookTls {
   private readonly certificates = new Map<string, Certificate>();
   private readonly issuing = new Map<string, Promise<void>>();
   private readonly renewalAttempts = new Map<string, number>();
+  /** The last failed order of each host, while it answers new requests. */
+  private readonly failures = new Map<string, { at: number; detail: string }>();
 
   constructor(options: WebhookTlsOptions) {
     this.options = options;
@@ -81,10 +89,19 @@ export class WebhookTls {
   async ensureCertificate(): Promise<void> {
     const address = this.options.address();
     if (!address) throw new RpcFailure(RpcErrorCode.invalidParams, 'A registered server address is required for webhook callbacks');
+    const now = this.options.now();
+    if (currentlyValid(this.load(address.host), now)) return;
+    const failure = this.failures.get(address.host);
+    if (failure && now - failure.at < ACME_RETRY_DELAY_MS) {
+      throw new RpcFailure(RpcErrorCode.internalError, `Webhook certificate request failed: ${failure.detail}`);
+    }
     try {
-      if (!currentlyValid(this.load(address.host), this.options.now())) await this.issue(address);
+      await this.issue(address);
+      this.failures.delete(address.host);
     } catch (error) {
-      throw new RpcFailure(RpcErrorCode.internalError, `Webhook certificate request failed: ${errorDetail(error)}`);
+      const detail = errorDetail(error);
+      this.failures.set(address.host, { at: now, detail });
+      throw new RpcFailure(RpcErrorCode.internalError, `Webhook certificate request failed: ${detail}`);
     }
   }
 

@@ -3,17 +3,11 @@
 const { createHash, randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { isPlainPathSegment } = require('../../protocol/src/libraryFiles.mjs');
+const { libraryCategory } = require('../../protocol/src/libraryFiles.mjs');
 
 function category(relative) {
   if (typeof relative !== 'string') return undefined;
-  const parts = relative.split('/');
-  if (!parts.every(isPlainPathSegment)) return undefined;
-  const project = parts[0] === 'projects';
-  if (parts.length < (project ? 4 : 2)) return undefined;
-  const scope = parts[project ? 2 : 0];
-  if (scope === 'memory' && parts.at(-1).toUpperCase() !== 'MEMORY.MD') return scope;
-  if (scope === 'skills' || (!project && scope === 'agents')) return scope;
+  return libraryCategory(relative);
 }
 
 function createLibraryWatcher(root) {

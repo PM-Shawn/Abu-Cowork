@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, copyFileSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, posix } from 'node:path';
-import { isPlainPathSegment, MAX_LIBRARY_FILE_BYTES, methods } from '@abu/protocol';
+import { libraryCategory, MAX_LIBRARY_FILE_BYTES, methods } from '@abu/protocol';
 import type { z } from 'zod';
 import { compareHlc, createHlc, type Hlc } from '../../../src/core/cloud/hlc';
 import { formatMemoryIndex, MAX_MEMORY_FILES, MEMORY_INDEX_FILENAME, parseBoolField, parseFrontmatter } from '../../../src/core/memdir/types';
@@ -25,15 +25,6 @@ interface Entry {
   size: number;
   hlc: string;
   deleted: number;
-}
-
-export function libraryCategory(path: string): 'memory' | 'skills' | 'agents' | undefined {
-  const parts = path.split('/');
-  if (!parts.every(isPlainPathSegment)) return;
-  const category = parts[0] === 'projects' && parts.length >= 4 ? parts[2] : parts[0];
-  if (parts.length < 2 || (parts[0] === 'projects' && category === 'agents')) return;
-  if (category === 'memory' && parts.at(-1)?.toUpperCase() !== 'MEMORY.MD') return category;
-  if (category === 'skills' || category === 'agents') return category;
 }
 
 function clientFailure(reason: string) {

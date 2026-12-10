@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { methods, RpcErrorCode, taskPreferences, type RpcMethod } from '@abu/protocol';
+import { libraryCategory, methods, RpcErrorCode, taskPreferences, type RpcMethod } from '@abu/protocol';
 import type { z } from 'zod';
 import { compareHlc, type Hlc } from '../../../src/core/cloud/hlc';
 import type { LinkServices } from '../link/services';
@@ -8,7 +8,7 @@ import { RpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
 import { clockAheadReason } from './clockAhead';
 import { replaceDeviceTools, serverConnectorProbe, type Connector, type ConnectorProbe } from './connectors';
-import { createLibrary, libraryCategory, type Library } from './library';
+import { createLibrary, type Library } from './library';
 
 type Params<M extends RpcMethod> = z.output<(typeof methods)[M]['params']>;
 type MigrationParams = Params<'migration.apply'>;

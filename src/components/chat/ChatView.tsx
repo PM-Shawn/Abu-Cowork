@@ -42,7 +42,7 @@ import { useToastStore } from '@/stores/toastStore';
 import { useBackgroundCommandStore } from '@/stores/backgroundCommandStore';
 import { isTauriEnv } from '@/utils/tauriEnv';
 import { ensureConversationModelUsable } from './sendModelGuard';
-import ChatInput from './ChatInput';
+import ChatInput, { type CloudSendOptions } from './ChatInput';
 import { focusComposer, focusComposerAfterPageChange, focusComposerFromWindow } from './composerFocus';
 import { ConversationBranchOrigin } from './ConversationBranchOrigin';
 import { getComposerDraftKey, getComposerDraftScopeForEnterpriseMode, readComposerDraft } from '@/stores/composerDraftStore';
@@ -90,6 +90,12 @@ import TeamAvatar from '@/components/team/TeamAvatar';
 import AppHome, { AppHomeScenes } from './AppHome';
 import ConversationAppBadge from './ConversationAppBadge';
 import ConversationAppNotice from './ConversationAppNotice';
+import ConversationLocationBadge from '@/components/cloud/ConversationLocationBadge';
+import CloudTaskStatus from '@/components/cloud/CloudTaskStatusCard';
+import { cloudConnection } from '@/core/cloud/connection';
+import { CloudDisconnectedError } from '@/core/cloud/client';
+import { sendCloudTaskFromConversation } from '@/core/cloud/cloudTaskRuntime';
+import { useCloudTaskStore, useIsCloudConversation } from '@/stores/cloudTaskStore';
 import { appBindingShown, useAppsLabOn, useSelectedApp } from '@/stores/appStore';
 import { GENERAL_APP_ID } from '@/types/app';
 import {
@@ -236,6 +242,8 @@ export default function ChatView({
 }: ChatViewProps) {
   const activeConvId = useChatStore((s) => s.activeConversationId);
   const activeConv = useActiveConversation();
+  const cloudSnapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
+  const activeConvIsCloud = useIsCloudConversation(activeConvId);
   const imageRequestIds = activeConv?.messages.flatMap(message => message.imageEditRequest ? [message.imageEditRequest.id] : []).join(',') ?? '';
   useEffect(() => {
     if (activeConvId && imageRequestIds) void refreshMediaJobs(activeConvId);
@@ -870,12 +878,52 @@ export default function ChatView({
     highlightFadeTimerRef.current = setTimeout(() => setHighlightedMessageId(null), 2600);
   }, [pendingSearchJump, activeConvId, leaveTurnAnchor, messageCount]);
 
+  const sendToCloud = async (text: string, cloudOptions: CloudSendOptions | undefined, onAccepted?: () => void): Promise<boolean | void> => {
+    if (!cloudOptions) {
+      if (!activeConv) throw new Error('A cloud message needs its conversation');
+      const cloudId = useCloudTaskStore.getState().links[activeConv.id];
+      // The task is still being sent: the message stays in the composer until the task exists.
+      if (!cloudId) return false;
+      try {
+        await cloudConnection.call('tasks.send', { conversationId: cloudId, message: text, clientRequestId: crypto.randomUUID() });
+      } catch (error) {
+        if (!(error instanceof CloudDisconnectedError)) throw error;
+        useToastStore.getState().addToast({ type: 'error', title: t.cloud.serverOffline, message: t.cloud.serverOfflineHint });
+        return false;
+      }
+      useChatStore.getState().addMessage(activeConv.id, { id: crypto.randomUUID(), role: 'user', content: text, timestamp: Date.now() });
+      onAccepted?.();
+      return;
+    }
+    const { localFolderPath } = cloudOptions;
+    const convId = createConversation(localFolderPath);
+    const conversation = useChatStore.getState().conversations[convId];
+    const settings = useSettingsStore.getState();
+    const model = conversation?.model ?? settings.activeModel;
+    const messageId = crypto.randomUUID();
+    useChatStore.getState().addMessage(convId, { id: messageId, role: 'user', content: text, timestamp: Date.now() });
+    onAccepted?.();
+    if (!settings.sidebarCollapsed) settings.toggleSidebar();
+    scrollToLatest('auto');
+    void sendCloudTaskFromConversation(cloudConnection, convId, {
+      task: {
+        message: text,
+        permissionMode: conversation?.permissionMode ?? settings.permissionMode,
+        model: { providerId: model.providerId, modelId: model.modelId },
+      },
+      localFolderPath,
+      ...(cloudOptions.cloudFolderId ? { cloudFolderId: cloudOptions.cloudFolderId } : {}),
+      messageId,
+    });
+  };
+
   const handleSend = async (
     text: string,
     images?: ImageAttachment[],
     workspacePath?: string | null,
     onAccepted?: () => void,
     imageEditDraft?: ImageEditDraft,
+    cloudOptions?: CloudSendOptions,
   ) => {
     // Goal mode: /goal is handled here, before any dispatch — never sent to the
     // model. Every form but `/goal <objective>` ends here and needs no model;
@@ -892,6 +940,9 @@ export default function ChatView({
     // default). Returning false hands the text back to the composer — opening
     // settings used to swallow whatever the user had typed.
     if (!ensureConversationModelUsable(activeConv ?? undefined, t.chat)) return false;
+    // A cloud task runs on the server: the text goes there as typed, and this conversation
+    // shows its upload, its state and its results.
+    if (cloudOptions || (activeConv && activeConvIsCloud)) return sendToCloud(text, cloudOptions, onAccepted);
     let imageEdit: MediaJobRecord | undefined;
     let imageAccepted = false;
     try {
@@ -1613,6 +1664,9 @@ export default function ChatView({
           </span>
         )}
         {activeConv.appBinding && appBindingShown(activeConv.appBinding, appsLabOn) && !isRenamingTitle && <ConversationAppBadge binding={activeConv.appBinding} />}
+        {!isRenamingTitle && (activeConvIsCloud || cloudSnapshot.server !== null) && (
+          <ConversationLocationBadge location={activeConvIsCloud ? 'cloud' : 'local'} />
+        )}
         {titleTeamLeader && !isRenamingTitle && (
           <span
             data-testid="chat-title-team-badge"
@@ -1908,6 +1962,13 @@ export default function ChatView({
               top-right edge; they enter the transcript when the loop drains them */}
           <QueuedMessagesStrip conversationId={activeConv.id} />
           {activeConv.appBinding && appBindingShown(activeConv.appBinding, appsLabOn) && <ConversationAppNotice binding={activeConv.appBinding} />}
+          {activeConvIsCloud && (
+            <CloudTaskStatus
+              key={activeConv.id}
+              conversationId={activeConv.id}
+              onRunHere={(text) => { void runAgentLoopDispatched(activeConv.id, text, { initiatedBy: 'user' }); }}
+            />
+          )}
           <ChatInput variant="chat" onSend={handleSend} />
           <div className="mt-2 flex items-center justify-center gap-3 overflow-hidden whitespace-nowrap">
             <UsageChip conversationId={activeConv.id} />

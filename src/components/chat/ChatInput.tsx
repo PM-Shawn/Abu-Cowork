@@ -1,4 +1,4 @@
-import { memo, useState, useRef, useEffect, useLayoutEffect, useMemo, useCallback, useId, type ComponentProps, type Ref } from 'react';
+import { memo, useState, useRef, useEffect, useLayoutEffect, useMemo, useCallback, useContext, useId, useSyncExternalStore, type ComponentProps, type Ref } from 'react';
 import { createPortal } from 'react-dom';
 import { InlineSkillInput, type InlineSkillInputHandle } from '@/components/chat/InlineSkillInput';
 import { splitInputCommand, mergeDraftPrefill } from '@/utils/inputCommand';
@@ -76,9 +76,13 @@ import { generateAttachmentId, SUPPORTED_IMAGE_TYPES, sniffImageMediaType, IMAGE
 import { fitImageToDimension } from '@/utils/imageCompress';
 import { admissionMaxDimension } from '@/core/llm/imagePolicy';
 import PermissionDialog from '@/components/common/PermissionDialog';
-import FolderSelector from '@/components/common/FolderSelector';
+import FolderSelector, { type CloudFolderOption } from '@/components/common/FolderSelector';
 import RunLocationSelect from '@/components/cloud/RunLocationSelect';
+import { ConnectedCloudPreSend } from '@/components/cloud/CloudPreSendBar';
 import { isCloudAvailable } from '@/core/cloud/bridge';
+import { useRunLocationStore } from '@/stores/runLocationStore';
+import { CloudConnectionContext } from '@/hooks/useCloudConnection';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import PromoteToProjectHint from '@/components/chat/PromoteToProjectHint';
 import PermissionModeChip from '@/components/chat/PermissionModeChip';
 import { serializeReferences } from '@/utils/referenceSerializer';
@@ -156,6 +160,12 @@ export function shouldShowWorkspaceContextBar(
   return variant === 'welcome' && !boundWorkspacePath;
 }
 
+/** A new task sent to the cloud: with a cloud folder, a folder of this computer, or neither. */
+export interface CloudSendOptions {
+  cloudFolderId?: string;
+  localFolderPath: string | null;
+}
+
 interface ChatInputProps {
   variant: 'welcome' | 'chat';
   /**
@@ -173,6 +183,7 @@ interface ChatInputProps {
     workspacePath?: string | null,
     onAccepted?: () => void,
     imageEditDraft?: ImageEditDraft,
+    cloudOptions?: CloudSendOptions,
   ) => void | Promise<boolean | void>;
   disabled?: boolean;
   /** Custom placeholder from scenario guide (welcome variant only) */
@@ -882,6 +893,20 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
   // effect that re-syncs when the active conv changes (e.g. user clicks
   // a different project's "+" while welcome is already mounted).
   const [pendingFolder, setPendingFolder] = useState<string | null>(null);
+  const [selectedCloudFolder, setSelectedCloudFolder] = useState<CloudFolderOption | null>(null);
+  const [cloudSpaceBlocked, setCloudSpaceBlocked] = useState(false);
+  const [cloudHasLocalOnly, setCloudHasLocalOnly] = useState(false);
+  const cloudAvailable = isCloudAvailable();
+  const runLocation = useRunLocationStore((s) => s.lastRunLocation);
+  const setLastRunLocation = useRunLocationStore((s) => s.setLastRunLocation);
+  const cloudFolders = useCloudTaskStore((s) => s.cloudFolders);
+  const pendingPermissionMode = useChatStore((s) => s.pendingPermissionMode);
+  const globalPermissionMode = useSettingsStore((s) => s.permissionMode);
+  const effectivePermissionMode = pendingPermissionMode ?? globalPermissionMode;
+  const cloud = useContext(CloudConnectionContext);
+  const cloudSnapshot = useSyncExternalStore(cloud.subscribe, cloud.getSnapshot);
+  // The run location shows 「云端」 only while a server is paired (RunLocationSelect).
+  const isCloudNewTask = isWelcome && cloudAvailable && cloudSnapshot.server !== null && runLocation === 'cloud';
   const [localWorkspace, setLocalWorkspace] = useState<string | null>(() => {
     const convId = useChatStore.getState().activeConversationId;
     const conv = convId ? useChatStore.getState().conversations[convId] : null;
@@ -1396,6 +1421,7 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
 
   // Welcome-only: folder & permission handlers
   const handleSelectFolder = (folderPath: string) => {
+    setSelectedCloudFolder(null);
     if (hasPermission(folderPath, 'read')) {
       setLocalWorkspace(folderPath);
     } else {
@@ -1403,8 +1429,17 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
     }
   };
 
+  const handleSelectCloudFolder = (folder: CloudFolderOption) => {
+    setLocalWorkspace(null);
+    setSelectedCloudFolder(folder);
+    setCloudSpaceBlocked(false);
+    setLastRunLocation('cloud');
+  };
+
   const handleClearWorkspace = () => {
     setLocalWorkspace(null);
+    setSelectedCloudFolder(null);
+    setCloudSpaceBlocked(false);
   };
 
   const handleAllowPermission = (duration: PermissionDuration) => {
@@ -1764,8 +1799,12 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
     focusComposerFromWindow();
   };
 
-  const handleSend = () => {
+  const handleSend = (sendMode?: 'forceLocal' | 'confirmLocalOnly') => {
     const trimmed = text.trim();
+    if (isCloudNewTask && sendMode !== 'forceLocal') {
+      if (cloudSpaceBlocked) return;
+      if (cloudHasLocalOnly && sendMode !== 'confirmLocalOnly') return;
+    }
     if (imageEditEntry) {
       if (disabled || !canSendImageDraft({ ...imageEditEntry.draft, prompt: text })) return;
       if (images.length || files.length || references.length || selectedSkill || selectedAgent) {
@@ -1942,19 +1981,20 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
       selectedAgent,
     };
     let sendResult: void | Promise<boolean | void>;
+    const cloudSendOptions: CloudSendOptions | undefined = isCloudNewTask && sendMode !== 'forceLocal'
+      ? (selectedCloudFolder ? { cloudFolderId: selectedCloudFolder.id, localFolderPath: null } : { localFolderPath: localWorkspace })
+      : undefined;
+    // Release the lock at acceptance: once the message is in the transcript it
+    // can never be handed back (see shouldRestoreComposerAfterDispatch), so
+    // double-send protection is no longer needed and holding on would drop
+    // sends made while the run is still executing. finishPendingSend is
+    // idempotent — the .finally below stays as the release path for
+    // never-accepted sends.
+    const onAccepted = () => finishPendingSend();
     try {
-      sendResult = onSend(
-        message,
-        images.length > 0 ? images : undefined,
-        isWelcome ? localWorkspace : undefined,
-        // Release the lock at acceptance: once the message is in the
-        // transcript it can never be handed back (see
-        // shouldRestoreComposerAfterDispatch), so double-send protection is no
-        // longer needed and holding on would drop sends made while the run is
-        // still executing. finishPendingSend is idempotent — the .finally
-        // below stays as the release path for never-accepted sends.
-        () => finishPendingSend(),
-      );
+      sendResult = cloudSendOptions
+        ? onSend(message, undefined, cloudSendOptions.localFolderPath, onAccepted, undefined, cloudSendOptions)
+        : onSend(message, images.length > 0 ? images : undefined, isWelcome ? localWorkspace : undefined, onAccepted);
     } catch (error) {
       finishPendingSend();
       restoreInput(sentDraft, sentDraftKey);
@@ -2251,6 +2291,25 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
           <ManagedProviderOfflineBar provider={effProvider} conversationId={activeConv?.id ?? null} />
         )}
 
+        {isCloudNewTask && (
+          <ConnectedCloudPreSend
+            localFolderPath={localWorkspace}
+            hasCloudFolder={selectedCloudFolder !== null}
+            permissionMode={effectivePermissionMode}
+            model={effModel}
+            canSend={hasContent && !disabled}
+            onSpaceBlockedChange={setCloudSpaceBlocked}
+            onLocalOnlyChange={setCloudHasLocalOnly}
+            onContinueSend={() => handleSend('confirmLocalOnly')}
+            onUseThisComputer={() => {
+              setSelectedCloudFolder(null);
+              setCloudSpaceBlocked(false);
+              setLastRunLocation('local');
+              if (hasContent && !disabled) handleSend('forceLocal');
+            }}
+          />
+        )}
+
         {/* Input Card */}
         <div
           {...dropTargetProps}
@@ -2362,7 +2421,7 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
 
                 {voiceControl}
 
-                <SendButton ref={sendButtonRef} label={sendTooltip} disabled={!hasContent} onSend={sendFromButton} />
+                <SendButton ref={sendButtonRef} label={sendTooltip} disabled={!hasContent || (isCloudNewTask && (cloudSpaceBlocked || cloudHasLocalOnly))} onSend={sendFromButton} />
               </div>
             </div>
           ) : (
@@ -2442,12 +2501,24 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
             data-abu-workspace-context
             className="mt-2 flex min-h-10 items-center gap-2 rounded-panel bg-fill px-2 py-1"
           >
-            {isCloudAvailable() && <RunLocationSelect />}
+            {cloudAvailable && (
+              <RunLocationSelect
+                onLocationChange={(next) => {
+                  if (next === 'local') {
+                    setSelectedCloudFolder(null);
+                    setCloudSpaceBlocked(false);
+                  }
+                }}
+              />
+            )}
             <FolderSelector
               currentPath={localWorkspace}
               recentPaths={recentPaths}
               onSelect={handleSelectFolder}
               onClear={handleClearWorkspace}
+              cloudFolders={cloudAvailable ? cloudFolders : undefined}
+              selectedCloudFolder={selectedCloudFolder}
+              onSelectCloudFolder={cloudAvailable ? handleSelectCloudFolder : undefined}
               appearance="context-bar"
               className="min-w-0 max-w-full"
             />

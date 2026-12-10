@@ -51,6 +51,8 @@ import { useChatStore, useActiveConversation } from '@/stores/chatStore';
 import { initNetworkProxy } from '@/core/sandbox/config';
 import { startSidecar } from '@/core/sidecar/sidecarManager';
 import { startClientLifecycle } from '@/core/app/clientLifecycle';
+import { isCloudAvailable } from '@/core/cloud/bridge';
+import { startCloudTaskWatch } from '@/core/cloud/cloudTaskRuntime';
 
 // Initialize platform detection at module load time (before any component renders)
 // so that isWindows()/isMacOS() return correct values immediately
@@ -324,6 +326,10 @@ function App() {
   const [pendingAnnouncements, setPendingAnnouncements] = useState<AnnouncementItem[]>([]);
   useDeepLinkEnroll();
   useEffect(() => startClientLifecycle(), []);
+  useEffect(() => {
+    if (!isCloudAvailable()) return;
+    return startCloudTaskWatch();
+  }, []);
   const hasRunningAgent = useChatStore((s) =>
     Object.values(s.conversations).some((c) => c.status === 'running')
   );

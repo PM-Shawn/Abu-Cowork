@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useI18n } from '@/i18n';
 import { Button } from '@/components/ds/button';
 import { InlineMessage } from '@/components/ds/inline-message';
@@ -8,7 +8,9 @@ import { Tag } from '@/components/ds/tag';
 import SettingsSectionHeader from '@/components/settings/SettingsSectionHeader';
 import { useCloudConnection } from '@/hooks/useCloudConnection';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { createCloudTaskDeps } from '@/core/cloud/cloudTaskRuntime';
 import ConnectServerPage from './ConnectServerPage';
+import CloudFoldersPanel from './CloudFoldersPanel';
 import DevicesPanel from './DevicesPanel';
 
 /** 「设置 → 云端」: the server this computer is connected to, and its devices. */
@@ -18,6 +20,10 @@ export default function CloudSettings() {
   const openSystemSettings = useSettingsStore((state) => state.openSystemSettings);
   const [connectOpen, setConnectOpen] = useState(false);
   const { status, server } = snapshot;
+  const folderDeps = useMemo(
+    () => (status === 'connected' && server ? createCloudTaskDeps(connection) : null),
+    [connection, status, server],
+  );
 
   return (
     <div className="space-y-6" data-testid="cloud-settings">
@@ -68,7 +74,10 @@ export default function CloudSettings() {
       )}
 
       {status === 'connected' && server && (
-        <DevicesPanel connection={connection} thisDeviceId={server.deviceId} revision={snapshot.revision} />
+        <>
+          {folderDeps && <CloudFoldersPanel deps={folderDeps} revision={snapshot.revision} />}
+          <DevicesPanel connection={connection} thisDeviceId={server.deviceId} revision={snapshot.revision} />
+        </>
       )}
       {server && status !== 'connected' && status !== 'loading' && (
         <p className="text-ui-sm text-label-secondary">{t.cloud.devicesUnavailable}</p>

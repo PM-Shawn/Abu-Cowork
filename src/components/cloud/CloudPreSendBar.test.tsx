@@ -1,0 +1,142 @@
+// @vitest-environment happy-dom
+/// <reference types="@testing-library/jest-dom" />
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { DesignSystemProvider } from '@/components/ds/provider';
+import { setLanguage } from '@/i18n';
+import type { FolderScan } from '@/core/cloud/uploadRecords';
+import CloudPreSendBar from './CloudPreSendBar';
+
+const SAMPLE_SCAN: FolderScan = {
+  root: '/Users/demo/work',
+  totalBytes: 10 * 1024 * 1024,
+  files: [
+    {
+      path: 'report.docx',
+      localPath: '/Users/demo/work/report.docx',
+      kind: 'file',
+      size: 10 * 1024 * 1024,
+      sha256: 'a'.repeat(64),
+      mtime: 1_796_860_800_000,
+      executable: false,
+      chunks: ['a'.repeat(64), 'b'.repeat(64), 'c'.repeat(64)],
+    },
+  ],
+  excluded: [
+    { path: '.env', reason: 'sensitive' },
+    { path: 'certs/server.pem', reason: 'sensitive' },
+  ],
+};
+
+describe('CloudPreSendBar', () => {
+  beforeEach(() => {
+    setLanguage('zh-CN');
+  });
+
+  afterEach(() => {
+    cleanup();
+    setLanguage('system');
+  });
+
+  it('shows upload size, estimated time, and expandable non-selectable excluded files', () => {
+    render(
+      <DesignSystemProvider>
+        <CloudPreSendBar
+          scan={SAMPLE_SCAN}
+          scanning={null}
+          freeBytes={100 * 1024 * 1024}
+          bytesPerSecond={2 * 1024 * 1024}
+          permissionMode="smart"
+          localOnlyConnectors={[]}
+          canSend
+          onContinueSend={vi.fn()}
+          onUseThisComputer={vi.fn()}
+        />
+      </DesignSystemProvider>,
+    );
+
+    expect(screen.getByText(/上传大小/)).toHaveTextContent('10.0 MB');
+    expect(screen.getByText(/预计时间/)).toHaveTextContent('约 5 秒');
+
+    const toggle = screen.getByRole('button', { name: /不上传的文件/ });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText('.env')).toBeInTheDocument();
+    expect(screen.getByText('certs/server.pem')).toBeInTheDocument();
+    // Excluded files cannot be individually toggled.
+    expect(screen.queryByRole('checkbox')).toBeNull();
+  });
+
+  it('shows both folder size and server free space when folder does not fit', () => {
+    render(
+      <DesignSystemProvider>
+        <CloudPreSendBar
+          scan={SAMPLE_SCAN}
+          scanning={null}
+          freeBytes={4 * 1024 * 1024}
+          bytesPerSecond={2 * 1024 * 1024}
+          permissionMode="smart"
+          localOnlyConnectors={[]}
+          canSend={false}
+          onContinueSend={vi.fn()}
+          onUseThisComputer={vi.fn()}
+        />
+      </DesignSystemProvider>,
+    );
+
+    const notice = screen.getByTestId('cloud-no-space-notice');
+    expect(notice).toHaveTextContent('10.0 MB');
+    expect(notice).toHaveTextContent('4.0 MB');
+  });
+
+  it('shows waiting hint when permission mode is standard', () => {
+    render(
+      <DesignSystemProvider>
+        <CloudPreSendBar
+          scan={null}
+          scanning={null}
+          freeBytes={null}
+          bytesPerSecond={2 * 1024 * 1024}
+          permissionMode="standard"
+          localOnlyConnectors={[]}
+          canSend
+          onContinueSend={vi.fn()}
+          onUseThisComputer={vi.fn()}
+        />
+      </DesignSystemProvider>,
+    );
+
+    expect(screen.getByText('需要你确认时，任务会停下等你回来')).toBeInTheDocument();
+  });
+
+  it('lists local-only connectors with Continue sending and Use this computer actions', () => {
+    const onContinueSend = vi.fn();
+    const onUseThisComputer = vi.fn();
+    render(
+      <DesignSystemProvider>
+        <CloudPreSendBar
+          scan={null}
+          scanning={null}
+          freeBytes={null}
+          bytesPerSecond={2 * 1024 * 1024}
+          permissionMode="smart"
+          localOnlyConnectors={[{ id: 'c1', name: '本地数据库' }, { id: 'c2', name: '财务插件' }]}
+          canSend
+          onContinueSend={onContinueSend}
+          onUseThisComputer={onUseThisComputer}
+        />
+      </DesignSystemProvider>,
+    );
+
+    expect(screen.getByText(/本地数据库/)).toBeInTheDocument();
+    expect(screen.getByText(/财务插件/)).toBeInTheDocument();
+    expect(screen.getByText(/只能在这台电脑上用/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '继续发送' }));
+    expect(onContinueSend).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: '改用这台电脑' }));
+    expect(onUseThisComputer).toHaveBeenCalledTimes(1);
+  });
+});

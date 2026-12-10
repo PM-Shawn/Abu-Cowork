@@ -1,0 +1,169 @@
+// @vitest-environment happy-dom
+/// <reference types="@testing-library/jest-dom" />
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render as renderBare, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import type { ReactElement } from 'react';
+import { DesignSystemProvider } from '@/components/ds/provider';
+import { getI18n, setLanguage } from '@/i18n';
+import type { CloudConnection, CloudSnapshot } from '@/core/cloud/connection';
+import { CloudConnectionContext } from '@/hooks/useCloudConnection';
+import { useChatStore } from '@/stores/chatStore';
+import { useWorkspaceStore } from '@/stores/workspaceStore';
+import { usePermissionStore } from '@/stores/permissionStore';
+import { useSettingsStore } from '@/stores/settingsStore';
+import { DEFAULT_RUN_LOCATION, useRunLocationStore } from '@/stores/runLocationStore';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { clearAllComposerDrafts } from '@/stores/composerDraftStore';
+import ChatInput from './ChatInput';
+
+const SERVER = { deviceId: 'd1', serverId: 's1', serverName: '我的服务器', serverEndpointId: 'e1' };
+
+function connectedCloud(callImpl: (method: string, params: Record<string, unknown>) => Promise<unknown>) {
+  const snapshot: CloudSnapshot = { status: 'connected', server: SERVER, revision: 1 };
+  const connection = {
+    subscribe: () => () => {},
+    getSnapshot: () => snapshot,
+    start: vi.fn(async () => {}),
+    onEvent: vi.fn(() => () => {}),
+    call: vi.fn(callImpl),
+    connectionClock: () => ({ hello: { capabilities: [] }, correction: 0 }),
+  } as unknown as CloudConnection;
+  return connection;
+}
+
+describe('ChatInput cloud workspace bar', () => {
+  beforeAll(() => {
+    Element.prototype.hasPointerCapture ??= () => false;
+    Element.prototype.releasePointerCapture ??= () => undefined;
+    Element.prototype.scrollIntoView ??= () => undefined;
+  });
+
+  beforeEach(() => {
+    setLanguage('zh-CN');
+    clearAllComposerDrafts();
+    useChatStore.setState({
+      conversations: {},
+      conversationIndex: {},
+      activeConversationId: null,
+      pendingPermissionMode: undefined,
+    });
+    useWorkspaceStore.setState({ currentPath: null, recentPaths: ['/Users/demo/big-folder'] });
+    usePermissionStore.setState({ persistedGrants: {}, sessionGrants: {} });
+    usePermissionStore.getState().grantPermission('/Users/demo/big-folder', ['read', 'write', 'execute'], 'always');
+    useSettingsStore.setState({ permissionMode: 'smart' });
+    useRunLocationStore.setState({ lastRunLocation: DEFAULT_RUN_LOCATION });
+    useCloudTaskStore.setState({ sends: {}, links: {}, uploadRequests: {} });
+    useCloudTaskStore.getState().setCloudFolders([
+      { id: 'cf-1', name: '每周资料', createdAt: 1_796_860_800_000 },
+    ]);
+  });
+
+  afterEach(() => {
+    cleanup();
+    delete (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__;
+    useCloudTaskStore.setState({ sends: {}, links: {}, uploadRequests: {}, cloudFolders: [] });
+    setLanguage('system');
+  });
+
+  function renderComposer(ui: ReactElement, connection: CloudConnection) {
+    return renderBare(
+      <DesignSystemProvider>
+        <CloudConnectionContext.Provider value={connection}>{ui}</CloudConnectionContext.Provider>
+      </DesignSystemProvider>,
+    );
+  }
+
+  it('places run location before folder selector and switches to 云端 without uploading when a cloud folder is picked', async () => {
+    const user = userEvent.setup();
+    const hostMock = vi.fn(async () => ({ ok: true, value: null }));
+    (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: hostMock };
+    const connection = connectedCloud(async (method) => {
+      if (method === 'cloudFolders.list') return { items: [{ id: 'cf-1', name: '每周资料', createdAt: 1_796_860_800_000 }] };
+      return { ok: true };
+    });
+
+    renderComposer(<ChatInput variant="welcome" onSend={vi.fn()} />, connection);
+
+    const runLoc = screen.getByRole('combobox', { name: '在哪里运行' });
+    const folderBtn = screen.getByRole('button', { name: getI18n().folder.loadFolder });
+    expect(runLoc.compareDocumentPosition(folderBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(runLoc).toHaveTextContent('这台电脑');
+
+    await user.click(folderBtn);
+    const cloudFolderItem = await screen.findByRole('menuitemradio', { name: /每周资料/ });
+    await user.click(cloudFolderItem);
+
+    await waitFor(() => expect(screen.getByRole('combobox', { name: '在哪里运行' })).toHaveTextContent('云端'));
+    expect(useRunLocationStore.getState().lastRunLocation).toBe('cloud');
+    // Picking a cloud folder does not trigger local folder scanning/upload.
+    expect(hostMock).not.toHaveBeenCalledWith('upload.prepare', expect.anything());
+  });
+
+  it('blocks sending and shows both sizes when the chosen local folder exceeds server free space', async () => {
+    const user = userEvent.setup();
+    const scanRecord = {
+      kind: 'upload',
+      clientRequestId: '00000000-0000-4000-8000-000000000001',
+      serverId: 's1',
+      scan: {
+        root: '/Users/demo/big-folder',
+        totalBytes: 20 * 1024 * 1024,
+        files: [
+          {
+            path: 'large.bin',
+            localPath: '/Users/demo/big-folder/large.bin',
+            kind: 'file',
+            size: 20 * 1024 * 1024,
+            sha256: 'a'.repeat(64),
+            mtime: 1_796_860_800_000,
+            executable: false,
+            chunks: ['a'.repeat(64), 'b'.repeat(64), 'c'.repeat(64), 'd'.repeat(64), 'e'.repeat(64)],
+          },
+        ],
+        excluded: [],
+      },
+      task: { message: 'scan', permissionMode: 'smart', model: { providerId: 'p', modelId: 'm' } },
+      commitRequestId: '00000000-0000-4000-8000-000000000002',
+      createRequestId: '00000000-0000-4000-8000-000000000003',
+      putRequestIds: {},
+      uploadId: null,
+      confirmed: [],
+      state: 'uploading',
+    };
+    const hostMock = vi.fn(async (action: string) => {
+      if (action === 'upload.prepare') return { ok: true, value: scanRecord };
+      if (action === 'upload.forget') return { ok: true, value: null };
+      return { ok: true, value: null };
+    });
+    (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: hostMock };
+    const connection = connectedCloud(async (method) => {
+      if (method === 'uploads.begin') {
+        return { uploadId: 'u1', missing: [], freeBytes: 5 * 1024 * 1024, capacityKind: 'disk' };
+      }
+      if (method === 'cloudFolders.list') return { items: [] };
+      return { ok: true };
+    });
+
+    useRunLocationStore.setState({ lastRunLocation: 'cloud' });
+    const onSend = vi.fn();
+    renderComposer(<ChatInput variant="welcome" onSend={onSend} />, connection);
+
+    // Pick local folder.
+    await user.click(screen.getByRole('button', { name: getI18n().folder.loadFolder }));
+    await user.click(await screen.findByRole('menuitemradio', { name: /big-folder/ }));
+
+    // Shows both needed and free sizes.
+    const noSpace = await screen.findByTestId('cloud-no-space-notice');
+    expect(noSpace).toHaveTextContent('20.0 MB');
+    expect(noSpace).toHaveTextContent('5.0 MB');
+
+    // Type a message and verify Send is disabled and does not fire onSend.
+    const textbox = screen.getByRole('textbox');
+    fireEvent.change(textbox, { target: { value: '请处理这个文件夹' } });
+    const sendBtn = screen.getByRole('button', { name: /发送/ });
+    expect(sendBtn).toBeDisabled();
+    fireEvent.click(sendBtn);
+    expect(onSend).not.toHaveBeenCalled();
+  });
+});

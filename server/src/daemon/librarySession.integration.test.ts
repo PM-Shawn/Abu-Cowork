@@ -1,17 +1,49 @@
+// @vitest-environment happy-dom
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
 import type { LinkConnection } from '@abu/link-native';
-import { CloudClient, type CloudEvent } from '@/core/cloud/client';
+import { CloudClient, type CloudEvent, type CloudTransport } from '@/core/cloud/client';
+import { CloudConnection } from '@/core/cloud/connection';
+import { ipcPairingHost, localCursorStorage } from '@/core/cloud/bridge';
+import { confirmMigration, installDesktopLibrarySync, readMigrationSources, syncMigrationSettings } from '@/core/cloud/migrationManifest';
+import { createHlc } from '@/core/cloud/hlc';
+import { useSettingsStore } from '@/stores/settingsStore';
+import { useMCPStore } from '@/stores/mcpStore';
 import { createEventLog } from '../link/events';
 import { IdempotencyCache } from '../link/idempotency';
-import { MethodRouter, Session, SessionRegistry } from '../link/session';
+import { MethodRouter, Session, SessionRegistry, type SessionDeps } from '../link/session';
 import { TransferRegistry } from '../link/transfers';
-import { registerDevice } from '../store/devices';
+import { registerDevice, type Device } from '../store/devices';
 import { createServerIdentity } from '../store/identity';
 import { testStore } from '../testing/fixtures';
-import { registerMigrationMethods } from './migration';
+import { readMigratedConnectors, readMigratedProviders, readMigratedSitePermissions, registerMigrationMethods } from './migration';
+
+function sessionTransport(device: Device, deps: SessionDeps) {
+  const serving: Promise<void>[] = [];
+  let disconnect: () => void;
+  const transport: CloudTransport = { open: async () => {
+    const requests = new PassThrough({ objectMode: true });
+    const responses = new PassThrough({ objectMode: true });
+    const input = requests[Symbol.asyncIterator]();
+    const output = responses[Symbol.asyncIterator]();
+    const stream = {
+      read: async () => (await input.next()).value ?? null,
+      write: async (bytes: Uint8Array) => { responses.write(Buffer.from(bytes).toString()); },
+    };
+    const session = new Session({ acceptBi: async () => stream } as unknown as LinkConnection, device, deps);
+    serving.push(session.run().finally(() => session.dispose()));
+    disconnect = () => { requests.end(); responses.end(); };
+    return {
+      send: async line => { requests.write(Buffer.from(line)); },
+      read: async () => { const next = await output.next(); return next.done ? { closeCode: null } : [next.value as string]; },
+      close: disconnect,
+    };
+  } };
+  return { transport, serving, disconnect: () => disconnect() };
+}
 
 it('subscribes without offline library notifications and pulls the missed file', async () => {
   const fixture = testStore();
@@ -25,27 +57,14 @@ it('subscribes without offline library notifications and pulls the missed file',
   const registry = new SessionRegistry();
   const transfers = new TransferRegistry(clock);
   const scan = registerMigrationMethods(store, { endpointId: identity.endpointId, events, router, registry, transfers, stop: async () => {} });
-  const requests = new PassThrough({ objectMode: true });
-  const responses = new PassThrough({ objectMode: true });
-  const input = requests[Symbol.asyncIterator]();
-  const output = responses[Symbol.asyncIterator]();
-  const stream = {
-    read: async () => (await input.next()).value ?? null,
-    write: async (bytes: Uint8Array) => { responses.write(Buffer.from(bytes).toString()); },
-  };
-  const session = new Session({ acceptBi: async () => stream } as unknown as LinkConnection, device, {
+  const { transport, serving } = sessionTransport(device, {
     store, identity, events, router, registry, idempotency: new IdempotencyCache(clock),
     versions: { serverVersion: '1', protocolVersion: 1, minClientProtocol: 1, capabilities: ['library'] },
   });
-  const serving = session.run();
   const client = new CloudClient({
     server: { serverId: identity.serverId, serverEndpointId: identity.endpointId, serverName: 'Cloud', deviceId: device.deviceId },
     appVersion: '1', platform: 'darwin', onReset: () => {}, cursor: { load: () => null, save: () => {} },
-    transport: { open: async () => ({
-      send: async line => { requests.write(Buffer.from(line)); },
-      read: async () => { const next = await output.next(); return next.done ? { closeCode: null } : [next.value as string]; },
-      close: () => { requests.end(); responses.end(); },
-    }) },
+    transport,
   });
   try {
     const root = join(store.dataDir, 'home', '.abu', 'memory');
@@ -65,11 +84,159 @@ it('subscribes without offline library notifications and pulls the missed file',
     expect(events.currentSeq()).toBe(0);
   } finally {
     client.close();
-    requests.end();
-    responses.end();
-    await serving;
-    session.dispose();
+    await Promise.all(serving);
     fixture.dispose();
     vi.useRealTimers();
+  }
+});
+
+it.each(['online', 'after reconnect'] as const)('applies shared setting deletions %s and preserves device-only and excluded items', async mode => {
+  const fixture = testStore();
+  const { store, clock } = fixture;
+  vi.useFakeTimers();
+  vi.setSystemTime(clock());
+  const identity = createServerIdentity(store);
+  const events = createEventLog(store);
+  const deps = { store, identity, events, router: new MethodRouter(), registry: new SessionRegistry(),
+    idempotency: new IdempotencyCache(clock),
+    versions: { serverVersion: '1', protocolVersion: 1, minClientProtocol: 1, capabilities: ['library'] } };
+  registerMigrationMethods(store, { ...deps, endpointId: identity.endpointId, transfers: new TransferRegistry(clock), stop: async () => {} });
+  const desktop = (name: string) => {
+    const device = registerDevice(store, { type: 'desktop', name, publicKey: name, appVersion: '1', protocolVersion: 1 });
+    const server = { serverId: identity.serverId, serverEndpointId: identity.endpointId, serverName: 'Cloud', deviceId: device.deviceId };
+    const link = sessionTransport(device, deps);
+    const connection = new CloudConnection({
+      transport: link.transport, loadServer: async () => server, saveServer: async record => record,
+      describeDevice: async () => ({ name, publicKey: name }), forgetServer: async () => null, pairingHost: ipcPairingHost,
+      cursor: () => localCursorStorage(name), zones: { cn: null, global: null }, appVersion: '1', platform: () => 'linux',
+      newRequestId: () => crypto.randomUUID(),
+    });
+    return { connection, device, serving: link.serving, disconnect: link.disconnect };
+  };
+  const a = desktop('A');
+  const b = desktop('B');
+  const settings = useSettingsStore.getState();
+  const mcp = useMCPStore.getState();
+  const site = 'https://site.example';
+  const edited = 'https://edited.example';
+  const editedTwice = 'https://twice.example';
+  const errors: Error[] = [];
+  const keyringWrite = Promise.withResolvers<void>();
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'secret_get' && (args as { key: string }).key === 'provider:shared') return 'previous-test-key';
+    if (command === 'secret_set') await keyringWrite.promise;
+    return null;
+  });
+  vi.stubGlobal('reportError', (error: Error) => errors.push(error));
+  vi.stubGlobal('navigator', { locks: { request: (_name: string, work: () => unknown) => Promise.resolve(work()) } });
+  vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string) => {
+    if (action === 'library.snapshot') return { ok: true, value: [] };
+    if (action === 'migration.read' || action === 'migration.save') return { ok: true, value: null };
+    throw new Error('Unexpected host request ' + action);
+  } });
+  let stopSync: (() => Promise<void>) | undefined;
+  try {
+    await a.connection.start();
+    await b.connection.start();
+    stopSync = installDesktopLibrarySync(b.connection);
+    await confirmMigration(b.connection, await readMigrationSources(), { providers: ['excluded'], connectors: ['excluded-mcp'] });
+    const provider = { ...settings.providers[0], id: 'shared', name: 'Shared', source: 'custom' as const };
+    useSettingsStore.setState({ providers: [...settings.providers, provider, { ...provider, id: 'excluded' }] });
+    mcp.addServer({ transport: 'http', name: 'shared-mcp', url: 'https://8.8.8.8' });
+    mcp.addServer({ transport: 'http', name: 'excluded-mcp', url: 'https://8.8.8.8' });
+    mcp.addServer({ transport: 'http', name: 'private', url: 'http://localhost' });
+    settings.setBrowserSitePermission(site, 'allowed');
+    settings.setBrowserSitePermission(edited, 'allowed');
+    settings.setBrowserSitePermission(editedTwice, 'allowed');
+    await vi.waitFor(() => {
+      expect(errors).toEqual([]);
+      expect(readMigratedProviders(store).map(value => value.id)).toContain('shared');
+      expect(readMigratedConnectors(store).map(value => value.id)).toEqual(['shared-mcp']);
+      expect(readMigratedSitePermissions(store)[edited]).toBe('allowed');
+    });
+    settings.updateProvider('shared', { name: 'Edited model', apiKey: 'edited-test-key' });
+    mcp.updateServer('shared-mcp', { url: 'https://1.1.1.1' });
+    settings.setBrowserSitePermission(site, 'denied');
+    await vi.waitFor(() => {
+      expect(readMigratedProviders(store).find(value => value.id === 'shared')?.config.name).toBe('Edited model');
+      expect(readMigratedProviders(store).find(value => value.id === 'shared')?.secrets.apiKey).toBe('edited-test-key');
+      expect(readMigratedConnectors(store)[0].connector).toMatchObject({ url: 'https://1.1.1.1' });
+      expect(readMigratedSitePermissions(store)[site]).toBe('denied');
+    });
+    const aClock = createHlc(a.device.deviceId, clock);
+    const aPort: Parameters<typeof syncMigrationSettings>[4] = {
+      send: params => a.connection.call('migration.apply', { ...params, clientRequestId: crypto.randomUUID() }),
+      probe: connector => a.connection.call('connectors.probe', { connector, clientRequestId: crypto.randomUUID() }),
+    };
+    const included = { providers: [], connectors: [] };
+    const aSources = await readMigrationSources();
+    // The same connector ID refers to a public service on A and a local service on B.
+    const connectors = aSources.connectors.map(entry => entry.id === 'private'
+      ? { ...entry, definition: { transport: 'http' as const, name: 'private', url: 'https://1.1.1.1' } } : entry);
+    const copied = await syncMigrationSettings({ ...aSources, connectors }, included, {}, aClock.tick, aPort);
+    expect(useMCPStore.getState().servers.private.config.url).toBe('http://localhost');
+    const beforeDelete = await a.connection.call('settings.pull', { since: null });
+    const bState = `abu-cloud-library:${identity.serverId}:${b.device.deviceId}`;
+    await vi.waitFor(() => expect(JSON.parse(localStorage.getItem(bState)!).settingsCursor).toBe(beforeDelete.cursor));
+    const seen: CloudEvent[] = [];
+    b.connection.onEvent(event => seen.push(event));
+    if (mode === 'after reconnect') {
+      b.disconnect();
+      await vi.waitFor(() => expect(b.connection.getSnapshot().status).toBe('offline'));
+      settings.updateProvider('shared', { name: 'Earlier offline edit' });
+    }
+    clock.advance(10_000);
+    vi.setSystemTime(clock());
+    await syncMigrationSettings({ providers: [], connectors: [], sitePermissions: {} }, included, copied.ledger, aClock.tick, aPort);
+    const deletion = await a.connection.call('settings.pull', { since: beforeDelete.cursor });
+    expect(deletion.changes).toContainEqual(expect.objectContaining({
+      category: 'providers', id: 'shared', deleted: true, ownerDeviceId: a.device.deviceId,
+      hlc: expect.objectContaining({ time: clock(), deviceId: a.device.deviceId }),
+    }));
+    if (mode === 'after reconnect') {
+      expect(useSettingsStore.getState().browserSitePermissions[site]).toBe('denied');
+      clock.advance(10);
+      vi.setSystemTime(clock());
+      settings.setBrowserSitePermission(edited, 'denied');
+      settings.setBrowserSitePermission(editedTwice, 'denied');
+      settings.setBrowserSitePermission(editedTwice, 'allowed');
+      clock.advance(1_000);
+      vi.setSystemTime(clock());
+      await b.connection.connect();
+    }
+    await vi.waitFor(() => {
+      expect(useSettingsStore.getState().providers.map(entry => entry.id)).not.toContain('shared');
+      expect(useMCPStore.getState().servers['shared-mcp']).toBeUndefined();
+      expect(useSettingsStore.getState().browserSitePermissions[site]).toBeUndefined();
+      expect(useSettingsStore.getState().browserSitePermissions[edited]).toBe(mode === 'online' ? undefined : 'denied');
+      expect(readMigratedSitePermissions(store)[edited]).toBe(mode === 'online' ? undefined : 'denied');
+      expect(readMigratedSitePermissions(store)[editedTwice]).toBe(mode === 'online' ? undefined : 'allowed');
+    });
+    expect(useSettingsStore.getState().providers.map(entry => entry.id)).toContain('excluded');
+    expect(Object.keys(useMCPStore.getState().servers)).toEqual(expect.arrayContaining(['private', 'excluded-mcp']));
+    expect(useMCPStore.getState().servers.private.config.url).toBe('http://localhost');
+    expect(store.db.prepare('SELECT owner_device_id FROM device_connectors WHERE connector_id = ?').get('private'))
+      .toMatchObject({ owner_device_id: b.device.deviceId });
+    expect(events.since(0)).toEqual([]);
+    expect(seen.some(event => event.type === 'settings.changed' && (event.payload as { cursor: number }).cursor === deletion.cursor))
+      .toBe(mode === 'online');
+    const final = await a.connection.call('settings.pull', { since: null });
+    expect(final.changes.find(change => change.category === 'providers' && change.id === 'shared')).toMatchObject({
+      deleted: true, ownerDeviceId: a.device.deviceId,
+    });
+    expect(errors).toEqual([]);
+  } finally {
+    keyringWrite.resolve();
+    await stopSync?.();
+    a.connection.stop();
+    b.connection.stop();
+    await Promise.all([...a.serving, ...b.serving]);
+    localStorage.clear();
+    useSettingsStore.setState(settings);
+    useMCPStore.setState(mcp);
+    vi.unstubAllGlobals();
+    vi.mocked(invoke).mockReset();
+    vi.useRealTimers();
+    fixture.dispose();
   }
 });

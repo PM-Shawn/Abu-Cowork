@@ -65,7 +65,7 @@ export function createEventLog(store: Store): EventLog {
       const schema = events[type] as z.ZodType;
       if (!schema) throw new Error(`Unknown event type ${type}`);
       const checked = schema.parse(payload);
-      if (type === 'library.changed') {
+      if (type === 'library.changed' || type === 'settings.changed') {
         const seq = currentSeq();
         for (const listener of listeners) listener({ seq, type, payload: checked });
         return seq;

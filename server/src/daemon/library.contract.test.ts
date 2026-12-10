@@ -2,11 +2,12 @@ import { expect, it } from 'vitest';
 import { methods } from '@abu/protocol';
 import migration from '../../../protocol/fixtures/v1/migration.apply.request.json';
 import upload from '../../../protocol/fixtures/v1/library.files.put.request.json';
+import pulled from '../../../protocol/fixtures/v1/settings.pull.response.json';
 import { testStore } from '../testing/fixtures';
 import { TransferRegistry } from '../link/transfers';
 import { registerDevice } from '../store/devices';
 import { createLibrary } from './library';
-import { createMigration, readMigratedProviders } from './migration';
+import { createMigration, pullSettingChanges, readMigratedProviders } from './migration';
 
 it('accepts the v1 upload offer and the selected settings from the migration fixture', async () => {
   const fixture = testStore();
@@ -20,11 +21,15 @@ it('accepts the v1 upload offer and the selected settings from the migration fix
     const header = library.offer(owner, offer);
     expect(library.offer(owner, offer)).toEqual(header);
     expect(methods['library.files.put'].result.parse(header)).toMatchObject({ offset: 0 });
-    const result = await createMigration(fixture.store, async () => ({ status: 'ready' }), library)(owner, request);
+    const migrate = createMigration(fixture.store, async () => ({ status: 'ready' }), library);
+    const result = await migrate(owner, request);
     expect(methods['migration.apply'].result.parse(result).items).toContainEqual({
       category: 'memory', item: { path: request.memory![0].path }, status: 'failed', reason: 'unconfirmedUpload',
     });
     expect(readMigratedProviders(fixture.store).map(entry => entry.id)).toEqual(request.selection!.providers);
+    const { id, hlc } = pulled.result.changes[0];
+    await migrate(owner, { clientRequestId: request.clientRequestId, providers: [{ id, hlc, deleted: true }] });
+    expect(pullSettingChanges(fixture.store, 1)).toEqual(pulled.result);
   } finally {
     fixture.dispose();
   }

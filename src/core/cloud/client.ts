@@ -276,7 +276,7 @@ export class CloudClient {
     if ('method' in message) {
       if (message.method !== 'event') return;
       const event = message.params as CloudEvent;
-      if (event.type === 'library.changed') {
+      if (event.type === 'library.changed' || event.type === 'settings.changed') {
         this.eventListener?.(event);
         return;
       }

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { testStore } from '../testing/fixtures';
 import { registerDevice } from '../store/devices';
 import { listDeviceTools, resolveDeviceToolName } from './connectors';
-import { createMigration, readMigratedConnectors, readMigratedProviders, readMigratedSitePermissions } from './migration';
+import { createMigration, pullSettingChanges, readMigratedConnectors, readMigratedProviders, readMigratedSitePermissions } from './migration';
 
 const clientRequestId = '00000000-0000-4000-8000-000000000001';
 const connector = { transport: 'http' as const, name: 'Example', url: 'https://example.com' };
@@ -119,6 +119,18 @@ describe('migration settings', () => {
     expect(row()).toMatchObject({ owner_device_id: b, deleted: 1 });
   });
 
+  it('delivers a newly received deletion behind another item’s HLC exactly once per cursor', async () => {
+    const hlc = { time: fixture.clock(), counter: 0, deviceId: a };
+    await migration(b, { clientRequestId, providers: [{ id: 'other', hlc: { ...hlc, time: hlc.time + 100, deviceId: b },
+      config: {}, secrets: {} }] });
+    const initial = pullSettingChanges(fixture.store, null);
+    await migration(a, { clientRequestId, sitePermissions: [{ id: 'older', hlc, deleted: true }] });
+    const pull = pullSettingChanges(fixture.store, initial.cursor);
+    expect(pull.changes).toEqual([{ category: 'sitePermissions', id: 'older', hlc, ownerDeviceId: a, deleted: true }]);
+    await migration(a, { clientRequestId, sitePermissions: [{ id: 'older', hlc, site: 'older', verdict: 'allowed' }] });
+    expect(pullSettingChanges(fixture.store, pull.cursor)).toEqual({ cursor: pull.cursor, changes: [] });
+  });
+
   it('replaces only the sending desktop’s local tools and returns device-targeted worker definitions', async () => {
     await migration(a, { clientRequestId, deviceTools: [{
       connectorId: 'local', name: 'Local', reason: 'userExcluded',
@@ -143,6 +155,31 @@ describe('migration settings', () => {
     await migration(b, { clientRequestId, deviceTools: [] });
     await migration(a, { clientRequestId, deviceTools: [] });
     expect(listDeviceTools(fixture.store)).toEqual([]);
+  });
+
+  it('preserves a device-owned localOnly connector row across another desktop’s update and deletion', async () => {
+    const hlc = { time: fixture.clock(), deviceId: a, counter: 0 };
+    fixture.store.db.prepare(`
+      INSERT INTO connectors (id, definition, transport, status, owner_device_id, hlc, updated_at)
+      VALUES ('private', '{}', 'stdio', 'localOnly', ?, ?, ?)
+    `).run(a, JSON.stringify(hlc), hlc.time);
+    const row = () => fixture.store.db.prepare("SELECT * FROM connectors WHERE id = 'private'").get();
+    const original = row();
+    for (const change of [{ connector }, { deleted: true as const }]) {
+      await migration(b, { clientRequestId, connectors: [{ id: 'private', hlc: { ...hlc, deviceId: b, counter: 1 }, ...change }] });
+      expect(row()).toEqual(original);
+    }
+  });
+
+  it('omits an existing device-only placement from the first settings pull', async () => {
+    const hlc = { time: fixture.clock(), deviceId: a, counter: 0 };
+    await migration(a, { clientRequestId, deviceTools: [{ connectorId: 'private', name: 'Local', reason: 'localOnly', tools: [] }] });
+    // Earlier migrations retired the shared copy with an empty definition.
+    fixture.store.db.prepare(`
+      INSERT INTO connectors (id, definition, transport, status, owner_device_id, hlc, deleted, updated_at)
+      VALUES (?, '{}', '', 'ready', ?, ?, 1, ?)
+    `).run('private', a, JSON.stringify(hlc), hlc.time);
+    expect(pullSettingChanges(fixture.store, null).changes).toEqual([]);
   });
 
   it('exposes only migrated live model services to the cloud settings reader', async () => {

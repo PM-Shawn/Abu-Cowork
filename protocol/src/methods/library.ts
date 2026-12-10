@@ -81,9 +81,16 @@ export const libraryMethods = {
     }),
   },
   'settings.get': { params: empty, result: settings },
+  'settings.pull': {
+    params: z.strictObject({ since: uint.nullable() }),
+    result: z.strictObject({ cursor: uint, changes: z.array(z.strictObject({
+      ...syncEntry, category: z.enum(['providers', 'connectors', 'sitePermissions']), ownerDeviceId: id, deleted: z.boolean(),
+    })) }),
+  },
   'settings.patch': { params: mutation(settings.partial().shape), result: settings },
 };
 
 export const libraryEvents = {
   'library.changed': z.strictObject({ cursor: hlc }),
+  'settings.changed': z.strictObject({ cursor: uint }),
 };

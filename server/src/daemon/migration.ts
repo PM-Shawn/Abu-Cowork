@@ -19,6 +19,7 @@ type Selection = NonNullable<MigrationParams['selection']>;
 
 interface SettingValue {
   migrationId?: string;
+  revision?: number;
   hlc: Hlc;
   deleted?: true;
   secretRef?: string;
@@ -27,6 +28,7 @@ interface SettingValue {
 }
 
 interface ConnectorRow {
+  status: string;
   hlc: string;
   secret_ref: string | null;
   owner_device_id: string | null;
@@ -60,14 +62,53 @@ export function readMigratedConnectors(store: Store): { id: string; connector: C
   }));
 }
 
-export function createMigration(store: Store, probe: ConnectorProbe, library?: Library) {
+const cursorKey = 'migration:settingsCursor';
+
+function settingsCursor(store: Store): number {
+  return Number(store.db.prepare('SELECT value FROM settings WHERE key = ?').get(cursorKey)?.value ?? 0);
+}
+
+export function pullSettingChanges(store: Store, since: number | null): z.output<typeof methods['settings.pull']['result']> {
+  return store.transaction(() => {
+    // Revision zero includes settings written before incremental pulls were introduced.
+    const after = since ?? -1;
+    const changes: z.output<typeof methods['settings.pull']['result']>['changes'] = [];
+    for (const category of ['providers', 'sitePermissions'] as const) {
+      const prefix = `migration:${category}:`;
+      for (const row of store.db.prepare(`
+        SELECT key, value, updated_by_device_id FROM settings
+        WHERE key GLOB ? AND coalesce(json_extract(value, '$.revision'), 0) > ? ORDER BY key
+      `).all(prefix + '*', after)) {
+        const value = JSON.parse(String(row.value)) as SettingValue;
+        changes.push({ category, id: String(row.key).slice(prefix.length), hlc: value.hlc,
+          ownerDeviceId: String(row.updated_by_device_id), deleted: value.deleted === true });
+      }
+    }
+    for (const row of store.db.prepare(`
+      SELECT id, hlc, owner_device_id, deleted FROM connectors
+      WHERE status = 'ready' AND coalesce(json_extract(definition, '$.revision'), 0) > ?
+        AND json_extract(definition, '$.deviceOnly') IS NOT 1
+        AND NOT (deleted = 1 AND json_extract(definition, '$.revision') IS NULL AND EXISTS (
+          SELECT 1 FROM device_connectors AS local
+          WHERE local.connector_id = connectors.id AND local.owner_device_id = connectors.owner_device_id
+        ))
+      ORDER BY id
+    `).all(after)) {
+      changes.push({ category: 'connectors', id: String(row.id), hlc: JSON.parse(String(row.hlc)) as Hlc,
+        ownerDeviceId: String(row.owner_device_id), deleted: row.deleted === 1 });
+    }
+    return { changes, cursor: settingsCursor(store) };
+  });
+}
+
+export function createMigration(store: Store, probe: ConnectorProbe, library?: Library, publish?: (cursor: number) => void) {
   const putSetting = store.db.prepare(`
     INSERT INTO settings (key, value, updated_at, updated_by_device_id) VALUES (?, ?, ?, ?)
     ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at,
       updated_by_device_id = excluded.updated_by_device_id
   `);
   const getSetting = store.db.prepare('SELECT value FROM settings WHERE key = ?');
-  const getConnector = store.db.prepare('SELECT hlc, secret_ref, owner_device_id FROM connectors WHERE id = ?');
+  const getConnector = store.db.prepare('SELECT hlc, secret_ref, status, owner_device_id FROM connectors WHERE id = ?');
   const putConnector = store.db.prepare(`
     INSERT INTO connectors (id, definition, transport, status, reason, secret_ref, owner_device_id, hlc, deleted, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -115,7 +156,7 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
     return true;
   }
 
-  function withdraw(deviceId: string, selection: Selection) {
+  function withdraw(deviceId: string, selection: Selection, revision: () => number) {
     const key = `migration:revision:${deviceId}:${selection.migrationId}`;
     const saved = getSetting.get(key);
     if (saved && Number(saved.value) > selection.revision) throw new Error('Migration selection was superseded');
@@ -135,6 +176,9 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
     const restore = (category: SettingCategory, id: string) => {
       const prior = retained.get(JSON.stringify([category, id]));
       if (!prior) return;
+      const column = category === 'connectors' ? 'definition' : 'value';
+      const metadata = JSON.parse(String(prior.value.columns[column])) as SettingValue;
+      prior.value.columns[column] = JSON.stringify({ ...metadata, revision: revision() });
       (category === 'connectors' ? restoreConnector : restoreSetting).run(prior.value.columns);
       eraseVersion.run(prior.key);
     };
@@ -176,9 +220,13 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
       entry, outcome: entry.deleted ? undefined : await probe(entry.connector),
     })));
 
+    let changed: number | undefined;
     store.transaction(() => {
+      // Delivery order belongs to the server. An offline edit can arrive with an older HLC
+      // than the last change pulled for an unrelated item.
+      const revision = () => changed ??= settingsCursor(store) + 1;
       const selection = params.selection;
-      if (selection) withdraw(deviceId, selection);
+      if (selection) withdraw(deviceId, selection, revision);
       for (const category of ['providers', 'sitePermissions'] as const) {
         for (const entry of params[category] ?? []) {
           if (selection && !selection[category].includes(entry.id)) throw new Error('Unselected migration item');
@@ -194,7 +242,7 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
             items.push({ category, item, status: 'unchanged' });
             continue;
           }
-          const value: SettingValue = { hlc: entry.hlc, migrationId: selection?.migrationId };
+          const value: SettingValue = { hlc: entry.hlc, migrationId: selection?.migrationId, revision: revision() };
           if (entry.deleted) value.deleted = true;
           else if ('config' in entry) value.secretRef = seal('provider', { config: entry.config, secrets: entry.secrets });
           else { value.site = entry.site; value.verdict = entry.verdict; }
@@ -213,7 +261,8 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
           continue;
         }
         const old = getConnector.get(entry.id) as unknown as ConnectorRow | undefined;
-        if (old && compareHlc(entry.hlc, JSON.parse(old.hlc) as Hlc) <= 0) {
+        if (old && ((old.status === 'localOnly' && old.owner_device_id !== deviceId)
+          || compareHlc(entry.hlc, JSON.parse(old.hlc) as Hlc) <= 0)) {
           items.push({ category, item, status: 'unchanged' });
           continue;
         }
@@ -224,7 +273,7 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
         const connector: Connector | undefined = entry.deleted ? undefined : entry.connector;
         const retained = old && retainPrevious(category, entry.id, deviceId, selection);
         putConnector.run(
-          entry.id, JSON.stringify(connector ? { name: connector.name, enabled: connector.enabled, migrationId: selection?.migrationId } : {}),
+          entry.id, JSON.stringify({ name: connector?.name, enabled: connector?.enabled, migrationId: selection?.migrationId, revision: revision() }),
           connector?.transport ?? '', 'ready', null, connector ? seal('connector', connector) : null,
           deviceId, JSON.stringify(entry.hlc), Number(entry.deleted === true), store.now(),
         );
@@ -237,11 +286,13 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
           if (selection) continue;
           const hosted = getConnector.get(entry.connectorId) as unknown as ConnectorRow | undefined;
           if (hosted?.owner_device_id !== deviceId || !hosted.secret_ref) continue;
-          putConnector.run(entry.connectorId, '{}', '', 'ready', null, null, deviceId, hosted.hlc, 1, store.now());
+          putConnector.run(entry.connectorId, '{"deviceOnly":true}', '', 'ready', null, null, deviceId, hosted.hlc, 1, store.now());
           store.secrets.delete(hosted.secret_ref);
         }
       }
+      if (changed !== undefined) putSetting.run(cursorKey, String(changed), store.now(), deviceId);
     });
+    if (changed !== undefined) publish?.(changed);
     return { items };
   };
 }
@@ -249,7 +300,7 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
 export function registerMigrationMethods(store: Store, link: LinkServices): () => void {
   const library = createLibrary(store, link.transfers, link.events.publishEvent);
   const probe = serverConnectorProbe(store);
-  const migrate = createMigration(store, probe, library);
+  const migrate = createMigration(store, probe, library, cursor => link.events.publishEvent('settings.changed', null, { cursor }));
   const desktop = ({ device }: MethodContext) => {
     if (device.type !== 'desktop') throw new RpcFailure(RpcErrorCode.invalidRequest, 'Library access requires a paired desktop');
     return device.deviceId;
@@ -262,6 +313,10 @@ export function registerMigrationMethods(store: Store, link: LinkServices): () =
     const deviceId = desktop(context);
     if (params.memory?.length || params.skills?.length || params.agents?.length) library.scan();
     return migrate(deviceId, params);
+  });
+  link.router.register('settings.pull', ({ since }, context) => {
+    desktop(context);
+    return pullSettingChanges(store, since);
   });
   link.router.register('library.files.put', (params, context) => library.offer(desktop(context), params));
   link.router.register('library.pull', (params, context) => {

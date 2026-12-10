@@ -60,6 +60,35 @@ describe('migration manifest and settings', () => {
     }));
   });
 
+  it('sends added and edited providers, connectors and site permissions and skips excluded deletions', async () => {
+    const clock = createHlc('desktop', () => 500);
+    const send = vi.fn(async () => ({ items: [] }));
+    const deps = { send, probe: async () => ({ status: 'ready' as const }) };
+    const included = { providers: [], connectors: [] };
+    const empty = { ...scope, providers: [], connectors: [], sitePermissions: {} };
+    const initial = await syncMigrationSettings(empty, included, {}, clock.tick, deps);
+    const added = await syncMigrationSettings(scope, included, initial.ledger, clock.tick, deps);
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({
+      providers: scope.providers.map(({ id }) => expect.objectContaining({ id })),
+      connectors: [expect.objectContaining({ connector: scope.connectors[0].definition })],
+      sitePermissions: [expect.objectContaining({ id: 'example.com', verdict: 'allowed' })],
+    }));
+    const edited = { ...scope, providers: [{ ...scope.providers[0], secrets: { apiKey: 'new-test-key' } }, scope.providers[1]],
+      connectors: [{ ...scope.connectors[0], definition: { ...scope.connectors[0].definition, url: 'https://changed.example' } }],
+      sitePermissions: { 'example.com': 'denied' as const } };
+    const next = await syncMigrationSettings(edited, included, added.ledger, clock.tick, deps);
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({
+      providers: [expect.objectContaining({ id: 'provider-a', secrets: edited.providers[0].secrets })],
+      connectors: [expect.objectContaining({ connector: edited.connectors[0].definition })],
+      sitePermissions: [expect.objectContaining({ id: 'example.com', verdict: 'denied' })],
+    }));
+    await syncMigrationSettings(empty, { providers: ['provider-a'], connectors: ['connector-a'] }, next.ledger, clock.tick, deps);
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({
+      providers: [expect.objectContaining({ id: 'provider-b', deleted: true })], connectors: [],
+      sitePermissions: [expect.objectContaining({ id: 'example.com', deleted: true })],
+    }));
+  });
+
   it('keeps stdio credentials out of the probe and local-only migration', async () => {
     const clock = createHlc('desktop', () => 500);
     const send = vi.fn(async () => ({ items: [] }));

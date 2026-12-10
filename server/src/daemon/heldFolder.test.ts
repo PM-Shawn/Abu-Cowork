@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { testDir, type TestDir } from '../testing/fixtures';
-import { inFolder } from './heldFolder';
+import { holdWorkingFolder, inFolder } from './heldFolder';
 
 // A task changes its folder while the daemon works in it: a folder the daemon checked may be
 // replaced by a link out of the task's folder between the check and the change.
@@ -46,5 +46,21 @@ describe('work in a held folder', () => {
     expect(() => inFolder(root, ['docs'], () => { throw new Error('Work failed'); })).toThrow('Work failed');
     inFolder(root, ['docs'], () => undefined);
     expect(process.cwd()).toBe(before);
+  });
+
+  it('returns to the daemon\'s own folder when the folder the process stood in was renamed meanwhile', () => {
+    const before = process.cwd();
+    const home = join(dir.path, 'data');
+    const elsewhere = join(dir.path, 'elsewhere');
+    mkdirSync(home);
+    mkdirSync(elsewhere);
+    try {
+      holdWorkingFolder(home);
+      process.chdir(elsewhere);
+      inFolder(root, [], () => renameSync(elsewhere, join(dir.path, 'renamed')));
+      expect(process.cwd()).toBe(realpathSync(home));
+    } finally {
+      holdWorkingFolder(before);
+    }
   });
 });

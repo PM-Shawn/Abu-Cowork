@@ -23,6 +23,7 @@ import { registerRunMethods, RunService } from './runs';
 import { registerMigrationMethods } from './migration';
 import { libraryStagingDirectory } from './library';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
+import { holdWorkingFolder } from './heldFolder';
 import { createResults, registerResultMethods } from './results';
 import { createUploads, registerUploadMethods } from './uploads';
 import { createTasks, markWriteBackPending, registerTaskMethods } from './workspaces';
@@ -83,6 +84,9 @@ function gateFor(store: Store, identity: ServerIdentity): GateClient | undefined
 export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const adminGid = prepareAdminDirectory(options.adminSocket, options.adminGroup);
   mkdirSync(options.dataDir, { recursive: true, mode: 0o750 });
+  // Work in a task's folder returns here, a folder no task can move (`inFolder`).
+  const startedIn = process.cwd();
+  holdWorkingFolder(options.dataDir);
   const store = openStore(join(options.dataDir, 'abu.db'));
   rmSync(libraryStagingDirectory(store), { recursive: true, force: true });
   // Offers live in memory: staged downloads and unfinished folder files of a previous run are
@@ -271,6 +275,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       await pairing.close();
       await link.stop();
       store.close();
+      holdWorkingFolder(startedIn);
     },
   };
 }

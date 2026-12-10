@@ -4,6 +4,16 @@ import { RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
 import { nameKey } from './workspaces';
 
+/** The process's own working folder, to which every held folder returns: no task can move it. */
+let home = process.cwd();
+
+/** Makes `folder`, an absolute path, the process's own working folder; the daemon's data folder. */
+export function holdWorkingFolder(folder: string): void {
+  if (!isAbsolute(folder)) throw new Error('The working folder is named by an absolute path');
+  process.chdir(folder);
+  home = process.cwd();
+}
+
 /**
  * Runs `work` with the process's working folder held on the folder `folders` names below
  * `root`, so a name `work` uses alone acts in that folder even when a task moves it or puts a
@@ -17,7 +27,6 @@ import { nameKey } from './workspaces';
  */
 export function inFolder<T>(root: string, folders: readonly string[], work: () => T, options: { create?: boolean } = {}): T {
   if (!isAbsolute(root)) throw new Error('A held folder is named from an absolute root');
-  const previous = process.cwd();
   try {
     process.chdir(root);
     let expected = realpathSync(root);
@@ -44,6 +53,6 @@ export function inFolder<T>(root: string, folders: readonly string[], work: () =
     if (result instanceof Promise) throw new Error('Work in a held folder is synchronous');
     return result;
   } finally {
-    process.chdir(previous);
+    process.chdir(home);
   }
 }

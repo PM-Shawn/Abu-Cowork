@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
@@ -20,20 +20,31 @@ export function workspaceDirectory(dataDir: string, kind: WorkspaceKind, id: str
   return join(dataDir, kind === 'cloudFolder' ? 'cloud-folders' : 'workspaces', environmentId(id));
 }
 
+/** The name a path compares by: two names that are one name in NFC are the same file. */
+export function nameKey(name: string): string {
+  return name.normalize('NFC');
+}
+
 /**
- * The absolute path of `path` inside `root`, where every folder on the way is a real folder:
- * a link the task made can't lead a read or a write out of the task's folder.
+ * The absolute path of an existing `path` inside `root`, each name matched by `nameKey`, so a
+ * name the computer spells in NFC finds the file the task spelled in NFD. Every folder on the
+ * way is a real folder, so a link the task made can't lead a read or a write out of the task's
+ * folder; a name that matches two entries is refused.
  */
-export function pathInside(root: string, path: string): string {
+export function resolveInside(root: string, path: string): string {
   const parts = path.split('/');
   let current = root;
-  for (const part of parts.slice(0, -1)) {
-    current = join(current, part);
-    const stat = lstatSync(current, { throwIfNoEntry: false });
-    if (!stat) throw new RpcFailure(RpcErrorCode.notFound, 'File not found');
-    if (!stat.isDirectory()) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not inside a folder`);
-  }
-  return join(current, parts[parts.length - 1]);
+  parts.forEach((part, index) => {
+    const key = nameKey(part);
+    const names = readdirSync(current).filter((name) => nameKey(name) === key);
+    if (names.length === 0) throw new RpcFailure(RpcErrorCode.notFound, 'File not found');
+    if (names.length > 1) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} names more than one file`);
+    current = join(current, names[0]);
+    if (index < parts.length - 1 && !lstatSync(current).isDirectory()) {
+      throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not inside a folder`);
+    }
+  });
+  return current;
 }
 
 /**

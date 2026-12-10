@@ -49,6 +49,11 @@ export type WriteBackResult =
 
 type Placed = { placed: true; path: string } | { placed: false };
 
+/** Two paths name one file: they compare in NFC, as the server lists them. */
+function sameName(left: string, right: string): boolean {
+  return left.normalize('NFC') === right.normalize('NFC');
+}
+
 async function savedRecord(deps: WriteBackDeps, conversationId: string): Promise<WriteBackRecord | undefined> {
   const records = await deps.host<WriteBackRecord[]>('writeBack.list', { serverId: deps.serverId });
   return records.find((record) => record.conversationId === conversationId);
@@ -105,6 +110,10 @@ async function writeFile(deps: WriteBackDeps, record: WriteBackRecord, loopId: s
   const base = change.kind === 'created' ? null : change.baseSha256;
 
   if (change.kind === 'deleted') {
+    // The same file written under another spelling of its name: deleting it would delete what was just written.
+    if (record.changes.some((other) => other.kind !== 'deleted' && sameName(other.path, change.path))) {
+      return { applied: { path: change.path, outcome: 'skipped' } };
+    }
     // §11.2 step 4: delete only what the computer still has as it was uploaded.
     if (local.kind === 'absent') return { applied: { path: change.path, outcome: 'deleted' } };
     if ((local.kind === 'file' || local.kind === 'symlink') && local.sha256 === base) {

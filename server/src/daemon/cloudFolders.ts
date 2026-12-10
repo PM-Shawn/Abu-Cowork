@@ -9,7 +9,7 @@ import { RpcFailure } from '../link/rpcFailure';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
 import { digestFile, offerFolderFile } from './results';
-import { pathInside, workspaceDirectory } from './workspaces';
+import { nameKey, resolveInside, workspaceDirectory } from './workspaces';
 
 type PutParams = z.output<(typeof methods)['cloudFolders.files.put']['params']>;
 type FolderFile = z.input<(typeof methods)['cloudFolders.files.list']['result']>['items'][number];
@@ -64,7 +64,7 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
 
     async files(folderId: string, path?: string): Promise<FolderFile[]> {
       const root = folderRoot(folderId);
-      const start = path ? pathInside(root, path) : root;
+      const start = path ? resolveInside(root, path) : root;
       const stat = await lstat(start).catch((error: NodeJS.ErrnoException) => {
         if (error.code === 'ENOENT') throw new RpcFailure(RpcErrorCode.notFound, 'Folder not found');
         throw error;
@@ -74,7 +74,7 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
       async function walk(directory: string, prefix: string): Promise<void> {
         for (const name of (await readdir(directory)).sort()) {
           const absolute = join(directory, name);
-          const relative = prefix ? `${prefix}/${name}` : name;
+          const relative = prefix ? `${prefix}/${nameKey(name)}` : nameKey(name);
           const entry = await lstat(absolute);
           if (entry.isDirectory()) await walk(absolute, relative);
           else if (entry.isFile()) {
@@ -107,7 +107,7 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
     },
 
     removeFile(folderId: string, path: string) {
-      const target = pathInside(folderRoot(folderId), path);
+      const target = resolveInside(folderRoot(folderId), path);
       const stat = lstatSync(target, { throwIfNoEntry: false });
       if (!stat) throw new RpcFailure(RpcErrorCode.notFound, 'File not found');
       if (!stat.isFile()) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a file`);

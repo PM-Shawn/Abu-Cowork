@@ -113,36 +113,49 @@ function asideRelative(relative, attempt) {
 }
 
 /**
+ * The entry of `directory` that is `name`, as the disk spells it: names compare in NFC, the way
+ * the server lists them (macOS may keep a name in NFD; Windows and Linux compare byte for
+ * byte). Null when there is none; two entries that are one name in NFC are refused.
+ */
+async function diskName(directory, name) {
+  const wanted = name.normalize('NFC');
+  const names = (await fs.readdir(directory)).filter((entry) => entry.normalize('NFC') === wanted);
+  if (names.length > 1) throw hostError('blocked', 'Two files of the folder have this name');
+  return names[0] ?? null;
+}
+
+/**
  * The folder that holds `relative` below `root`, where each folder on the way is a real
  * folder; missing ones are made when `create` is set. Null when one is missing otherwise.
  */
 async function parentInside(root, relative, create) {
   let current = root;
   for (const part of relative.split('/').slice(0, -1)) {
-    current = path.join(current, part);
-    const stat = await fs.lstat(current).catch((error) => {
-      if (error.code === 'ENOENT') return null;
-      throw error;
-    });
-    if (stat === null) {
+    const spelled = await diskName(current, part);
+    current = path.join(current, spelled ?? part);
+    if (spelled === null) {
       if (!create) return null;
       await fs.mkdir(current);
-    } else if (!stat.isDirectory()) {
+    } else if (!(await fs.lstat(current)).isDirectory()) {
       throw hostError('blocked', 'A file or link stands where a folder is expected');
     }
   }
   return current;
 }
 
+/** The absolute path of `relative` as the disk spells it, or null when nothing is there. */
+async function existingPath(root, relative) {
+  const parent = await parentInside(root, relative, false);
+  if (parent === null) return null;
+  const name = await diskName(parent, path.basename(relative));
+  return name === null ? null : path.join(parent, name);
+}
+
 /** What the computer's folder holds at a path. */
 async function inspectFile(root, relative) {
-  const parent = await parentInside(root, relative, false);
-  if (parent === null) return { kind: 'absent' };
-  const absolute = path.join(parent, path.basename(relative));
-  const stat = await fs.lstat(absolute).catch((error) => {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  });
+  const absolute = await existingPath(root, relative);
+  if (absolute === null) return { kind: 'absent' };
+  const stat = await lstatOrNull(absolute);
   if (stat === null) return { kind: 'absent' };
   if (stat.isSymbolicLink()) {
     const linkTarget = (await fs.readlink(absolute)).split(path.sep).join('/');
@@ -422,7 +435,7 @@ function createTransferHost(options) {
     const relative = relativePath(request.path);
     const size = (await fs.lstat(staged)).size;
     const directory = await parentInside(root, relative, true);
-    const name = path.basename(relative);
+    const name = (await diskName(directory, path.basename(relative))) ?? path.basename(relative);
     if (request.how === 'create' || request.how === 'replace') {
       const selection = await publisher.select(directory, name, staged);
       try {
@@ -470,7 +483,7 @@ function createTransferHost(options) {
     const target = request.linkTarget;
     if (typeof target !== 'string' || !linkStaysInFolder(relative, target)) throw hostError('invalid', 'The link leaves the folder');
     const directory = await parentInside(root, relative, true);
-    const name = path.basename(relative);
+    const name = (await diskName(directory, path.basename(relative))) ?? path.basename(relative);
     const create = (candidate) => fs.symlink(target, path.join(directory, candidate)).then(() => true, (error) => {
       if (error.code === 'EEXIST') return false;
       throw error;
@@ -504,7 +517,7 @@ function createTransferHost(options) {
     const current = await inspectFile(root, relative);
     if (current.kind === 'absent') return { removed: true };
     if ((current.kind !== 'file' && current.kind !== 'symlink') || current.sha256 !== sha256Of(request.expectedSha256)) return { removed: false };
-    await fs.unlink(path.join(root, relative));
+    await fs.unlink(await existingPath(root, relative));
     return { removed: true };
   }
 

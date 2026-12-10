@@ -44,6 +44,11 @@ export const fileChanges = z.array(z.discriminatedUnion('kind', [
   z.strictObject({ ...changeFields, kind: z.literal('deleted'), baseSha256: sha256, newSha256: z.null().optional() }),
 ]).refine((change) => !('linkTarget' in change) || change.linkTarget === undefined ||
   linkStaysInFolder(change.path, change.linkTarget), { message: 'Expected a link target inside the folder' }));
+/**
+ * A path of the task folder that is not listed as a result, with why: two names that are one
+ * name in NFC.
+ */
+export const excludedResult = z.strictObject({ path: filePath, reason: z.enum(['nameConflict']) });
 const appliedFile = z.discriminatedUnion('outcome', [
   z.strictObject({ path: filePath, outcome: z.literal('written'), newSha256: sha256 }),
   z.strictObject({ path: filePath, outcome: z.enum(['deleted', 'savedAside', 'skipped']), newSha256: sha256.optional() }),
@@ -71,7 +76,7 @@ export const fileMethods = {
   'uploads.commit': { params: mutation({ uploadId: id }), result: z.strictObject({ workspaceId: id }) },
   'results.changes': {
     params: z.strictObject({ conversationId: id }),
-    result: z.strictObject({ changes: fileChanges }),
+    result: z.strictObject({ changes: fileChanges, excluded: z.array(excludedResult) }),
   },
   'results.get': {
     params: z.strictObject({ conversationId: id, path: filePath }),

@@ -8,9 +8,11 @@ import type { MethodRouter } from '../link/session';
 import { RpcFailure } from '../link/rpcFailure';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
-import { pathInside, workspaceDirectory } from './workspaces';
+import { nameKey, resolveInside, workspaceDirectory } from './workspaces';
 
-type Change = z.input<(typeof methods)['results.changes']['result']>['changes'][number];
+type ChangesResult = z.input<(typeof methods)['results.changes']['result']>;
+type Change = ChangesResult['changes'][number];
+export type ExcludedResult = ChangesResult['excluded'][number];
 type AppliedParams = z.output<(typeof methods)['results.applied']['params']>;
 
 /** What a folder holds at a path, as the upload manifest records it. */
@@ -40,16 +42,32 @@ export async function digestFile(path: string): Promise<string> {
   return hash.digest('hex');
 }
 
+export interface FolderListing {
+  /** Regular files and the links that stay inside, by their path in NFC. */
+  entries: Map<string, FolderEntry>;
+  /** Paths the folder holds that are not listed, with why; nothing at or below them counts as deleted. */
+  excluded: ExcludedResult[];
+}
+
+const byPath = (left: { path: string }, right: { path: string }) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
+
 /**
- * Regular files and the links that stay inside, by relative path. A link out of the folder and
- * anything else (a socket, a device) stays on the server.
+ * What a task's folder holds, by path in NFC. A link out of the folder and anything else (a
+ * socket, a device) stays on the server; names that are one name in NFC are held back together.
  */
-export async function listFolder(root: string): Promise<Map<string, FolderEntry>> {
+export async function listFolder(root: string): Promise<FolderListing> {
   const entries = new Map<string, FolderEntry>();
+  const excluded: ExcludedResult[] = [];
   async function walk(directory: string, prefix: string): Promise<void> {
-    for (const name of (await readdir(directory)).sort()) {
-      const absolute = join(directory, name);
-      const path = prefix ? `${prefix}/${name}` : name;
+    const spellings = new Map<string, string[]>();
+    for (const name of await readdir(directory)) spellings.set(nameKey(name), [...(spellings.get(nameKey(name)) ?? []), name]);
+    for (const [key, names] of [...spellings].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))) {
+      const path = prefix ? `${prefix}/${key}` : key;
+      if (names.length > 1) {
+        excluded.push({ path, reason: 'nameConflict' });
+        continue;
+      }
+      const absolute = join(directory, names[0]);
       const stat = await lstat(absolute);
       if (stat.isDirectory()) await walk(absolute, path);
       else if (stat.isSymbolicLink()) {
@@ -63,12 +81,12 @@ export async function listFolder(root: string): Promise<Map<string, FolderEntry>
     }
   }
   await walk(root, '');
-  return entries;
+  return { entries, excluded: excluded.sort(byPath) };
 }
 
 /** Copies a file of a task's folder to staging and offers it for download. */
 export async function offerFolderFile(store: Store, transfers: TransferRegistry, deviceId: string, root: string, path: string) {
-  const absolute = pathInside(root, path);
+  const absolute = resolveInside(root, path);
   const stat = lstatSync(absolute, { throwIfNoEntry: false });
   if (!stat) throw new RpcFailure(RpcErrorCode.notFound, 'File not found');
   if (!stat.isFile()) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a file`);
@@ -93,12 +111,13 @@ export function createResults(store: Store, transfers: TransferRegistry) {
 
   return {
     /** The task folder compared with its base: what the computer that sent it last has (§11.2). */
-    async changes(conversationId: string): Promise<Change[]> {
+    async changes(conversationId: string): Promise<ChangesResult> {
       const workspace = conversation(conversationId);
       if (workspace.kind === 'cloudFolder') throw new RpcFailure(RpcErrorCode.invalidParams, 'A cloud folder stays on the server');
-      const current = await listFolder(workspace.root);
+      const { entries: current, excluded } = await listFolder(workspace.root);
       const base = new Map((store.db.prepare('SELECT path, kind, size, sha256, executable, link_target FROM file_manifests WHERE workspace_id = ?')
-        .all(workspace.id) as unknown as ManifestRow[]).map((row) => [row.path, row]));
+        .all(workspace.id) as unknown as ManifestRow[]).map((row) => [nameKey(row.path), row]));
+      const held = (path: string) => excluded.some((entry) => path === entry.path || path.startsWith(`${entry.path}/`));
       const changes: Change[] = [];
       for (const [path, entry] of current) {
         const written = { path, size: entry.size, executable: entry.executable, newSha256: entry.sha256,
@@ -110,9 +129,11 @@ export function createResults(store: Store, transfers: TransferRegistry) {
         }
       }
       for (const [path, previous] of base) {
-        if (!current.has(path)) changes.push({ path, kind: 'deleted', baseSha256: previous.sha256, size: previous.size, executable: previous.executable === 1 });
+        if (!current.has(path) && !held(path)) {
+          changes.push({ path, kind: 'deleted', baseSha256: previous.sha256, size: previous.size, executable: previous.executable === 1 });
+        }
       }
-      return changes.sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
+      return { changes: changes.sort(byPath), excluded };
     },
 
     get(deviceId: string, conversationId: string, path: string) {
@@ -129,14 +150,14 @@ export function createResults(store: Store, transfers: TransferRegistry) {
       const remove = store.db.prepare('DELETE FROM file_manifests WHERE workspace_id = ? AND path = ?');
       for (const file of params.applied) {
         if (file.outcome === 'written') {
-          const absolute = pathInside(workspace.root, file.path);
+          const absolute = resolveInside(workspace.root, file.path);
           const stat = lstatSync(absolute, { throwIfNoEntry: false });
           if (!stat || !(stat.isFile() || stat.isSymbolicLink())) throw new RpcFailure(RpcErrorCode.invalidParams, `${file.path} is not in the task folder`);
           const linkTarget = stat.isSymbolicLink() ? readlinkSync(absolute) : null;
-          upsert.run(workspace.id, file.path, linkTarget === null ? 'file' : 'symlink', stat.size, file.newSha256.toLowerCase(),
+          upsert.run(workspace.id, nameKey(file.path), linkTarget === null ? 'file' : 'symlink', stat.size, file.newSha256.toLowerCase(),
             Math.floor(stat.mtimeMs), linkTarget === null && (stat.mode & 0o100) !== 0 ? 1 : 0, linkTarget);
         } else if (file.outcome === 'deleted') {
-          remove.run(workspace.id, file.path);
+          remove.run(workspace.id, nameKey(file.path));
         }
       }
       store.db.prepare('UPDATE conversations SET write_back_pending = 0 WHERE id = ?').run(params.conversationId);
@@ -148,7 +169,7 @@ export function createResults(store: Store, transfers: TransferRegistry) {
 export type Results = ReturnType<typeof createResults>;
 
 export function registerResultMethods(router: MethodRouter, results: Results): void {
-  router.register('results.changes', async (params) => ({ changes: await results.changes(params.conversationId) }));
+  router.register('results.changes', (params) => results.changes(params.conversationId));
   router.register('results.get', (params, context) => results.get(context.device.deviceId, params.conversationId, params.path));
   router.register('results.applied', (params) => results.applied(params));
 }

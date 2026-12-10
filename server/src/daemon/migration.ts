@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { methods, RpcErrorCode, taskPreferences, type RpcMethod } from '@abu/protocol';
 import type { z } from 'zod';
 import { compareHlc, type Hlc } from '../../../src/core/cloud/hlc';
@@ -80,20 +81,50 @@ function preferenceIssues(error: z.ZodError): string {
 const preferencesItem = { id: 'values' };
 
 /**
- * The preferences of the paired desktop that changed them last; each desktop keeps its own
- * copy, and a removed desktop's copy no longer counts. Undefined until a desktop sent one.
+ * One desktop's copy of its preferences: the time of the copy, and each item with the time
+ * this desktop last changed it. An item the desktop unset keeps its time and has no value.
+ */
+interface PreferencesCopy {
+  hlc: Hlc;
+  items: Record<string, { hlc: Hlc; value?: unknown }>;
+}
+
+/**
+ * The copy `values` makes of a desktop's preferences: an item that changed from `previous`,
+ * or was unset since, takes `hlc`; an item that did not change keeps its time. A desktop's
+ * first copy takes `hlc` for every item.
+ */
+function nextPreferencesCopy(previous: PreferencesCopy | undefined, hlc: Hlc, values: Record<string, unknown>): PreferencesCopy {
+  const items: PreferencesCopy['items'] = {};
+  for (const [key, value] of Object.entries(values)) {
+    const before = previous?.items[key];
+    items[key] = before && 'value' in before && isDeepStrictEqual(before.value, value) ? before : { hlc, value };
+  }
+  for (const [key, before] of Object.entries(previous?.items ?? {})) {
+    if (!(key in values)) items[key] = 'value' in before ? { hlc } : before;
+  }
+  return { hlc, items };
+}
+
+/**
+ * The preferences runs take: each item from the paired desktop that changed it last. Each
+ * desktop keeps its own copy, and a removed desktop's copy no longer counts. Undefined until
+ * a desktop sent one.
  */
 export function readMigratedPreferences(store: Store): Record<string, unknown> | undefined {
   const rows = store.db.prepare(`
     SELECT settings.value FROM settings JOIN devices ON settings.key = ? || devices.id
     WHERE devices.removed_at IS NULL
   `).all(preferencesPrefix) as { value: string }[];
-  let latest: { hlc: Hlc; values: Record<string, unknown> } | undefined;
+  if (!rows.length) return undefined;
+  const latest = new Map<string, { hlc: Hlc; value?: unknown }>();
   for (const row of rows) {
-    const entry = JSON.parse(row.value) as { hlc: Hlc; values: Record<string, unknown> };
-    if (!latest || compareHlc(entry.hlc, latest.hlc) > 0) latest = entry;
+    for (const [key, item] of Object.entries((JSON.parse(row.value) as PreferencesCopy).items)) {
+      const other = latest.get(key);
+      if (!other || compareHlc(item.hlc, other.hlc) > 0) latest.set(key, item);
+    }
   }
-  return latest?.values;
+  return Object.fromEntries([...latest].flatMap(([key, item]) => ('value' in item ? [[key, item.value]] : [])));
 }
 
 const cursorKey = 'migration:settingsCursor';
@@ -340,7 +371,8 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
         }
       }
       if (params.preferences) {
-        // Each desktop's copy is its own; runs take the copy changed last, so nothing is pulled back.
+        // Each desktop's copy is its own; runs take each item from the desktop that changed it
+        // last, so nothing is pulled back.
         const { hlc, values } = params.preferences;
         const key = preferencesPrefix + deviceId;
         const row = getSetting.get(key) as { value: string } | undefined;
@@ -352,10 +384,11 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
           items.push({ category: 'preferences', item: preferencesItem, status: 'failed', reason: ahead });
         } else if (!checked.success) {
           items.push({ category: 'preferences', item: preferencesItem, status: 'failed', reason: `invalidPreferences: ${preferenceIssues(checked.error)}` });
-        } else if (row && compareHlc(hlc, (JSON.parse(row.value) as { hlc: Hlc }).hlc) <= 0) {
+        } else if (row && compareHlc(hlc, (JSON.parse(row.value) as PreferencesCopy).hlc) <= 0) {
           items.push({ category: 'preferences', item: preferencesItem, status: 'unchanged' });
         } else {
-          putSetting.run(key, JSON.stringify({ hlc, values }), store.now(), deviceId);
+          const previous = row ? JSON.parse(row.value) as PreferencesCopy : undefined;
+          putSetting.run(key, JSON.stringify(nextPreferencesCopy(previous, hlc, checked.data)), store.now(), deviceId);
           items.push({ category: 'preferences', item: preferencesItem, status: 'applied' });
         }
       }

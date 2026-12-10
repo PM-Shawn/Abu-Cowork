@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { testStore } from '../testing/fixtures';
-import { registerDevice } from '../store/devices';
+import { registerDevice, removeDevices } from '../store/devices';
 import { listDeviceTools, resolveDeviceToolName } from './connectors';
 import {
   createMigration, pullSettingChanges, readMigratedConnectors, readMigratedPreferences, readMigratedProviders, readMigratedSitePermissions,
@@ -261,6 +261,49 @@ describe('migration settings', () => {
       expect(result.items).toEqual([{ category: 'preferences', item: { id: 'values' }, status: 'failed', reason: expect.stringContaining(key) }]);
       expect(result.items[0]).toMatchObject({ reason: expect.stringMatching(/^invalidPreferences: /) });
       expect(readMigratedPreferences(fixture.store)).toEqual(values);
+    });
+
+    describe('taken item by item from the desktop that changed each one last', () => {
+      const send = (deviceId: string, time: number, sent: Record<string, unknown>) =>
+        migration(deviceId, { clientRequestId, preferences: { hlc: { time, counter: 0, deviceId }, values: sent as Record<string, never> } });
+
+      it('keeps the content check desktop A turned off when desktop B then changes only the model', async () => {
+        const time = fixture.clock();
+        await send(a, time, values);
+        await send(b, time + 1, values);
+        await send(a, time + 2, { ...values, safety: { enableContentGuard: false, bypass: [] } });
+        // Desktop B still holds the content check it had; only its model changed.
+        await send(b, time + 3, { ...values, activeModel: { providerId: 'p', modelId: 'other' } });
+        expect(readMigratedPreferences(fixture.store)).toEqual({
+          ...values, safety: { enableContentGuard: false, bypass: [] }, activeModel: { providerId: 'p', modelId: 'other' },
+        });
+      });
+
+      it('takes a whole first copy at its own time, so a desktop paired later sets every item', async () => {
+        const time = fixture.clock();
+        await send(a, time, { ...values, safety: { enableContentGuard: false, bypass: [] } });
+        await send(b, time + 1, values);
+        expect(readMigratedPreferences(fixture.store)).toEqual(values);
+      });
+
+      it('leaves out an item the desktop that changed it last unset, and counts a removed desktop no longer', async () => {
+        const time = fixture.clock();
+        await send(a, time, values);
+        await send(b, time + 1, { ...values, agentMaxTurns: 50, maxOutputTokens: 4096 });
+        const { agentMaxTurns: _unset, ...withoutTurns } = values;
+        await send(a, time + 2, withoutTurns);
+        expect(readMigratedPreferences(fixture.store)).toEqual({ ...withoutTurns, maxOutputTokens: 4096 });
+        removeDevices(fixture.store, [b]);
+        expect(readMigratedPreferences(fixture.store)).toEqual(withoutTurns);
+      });
+
+      it('answers a copy no newer than the one it holds as unchanged and changes nothing', async () => {
+        const time = fixture.clock();
+        await send(a, time + 5, values);
+        const stale = await send(a, time + 4, { ...values, maxOutputTokens: 1 });
+        expect(stale.items).toEqual([{ category: 'preferences', item: { id: 'values' }, status: 'unchanged' }]);
+        expect(readMigratedPreferences(fixture.store)).toEqual(values);
+      });
     });
   });
 });

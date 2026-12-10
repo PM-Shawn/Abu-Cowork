@@ -120,7 +120,7 @@ import { calculateTurnCost } from '../llm/costTracker';
 import { formatPlannedStepsForPrompt } from './plannedStepsPrompt';
 import { formatGoalForPrompt } from '../goal/goalPrompt';
 import { getBuiltinSearchConfig } from '../capabilities';
-import { resolveAgentModelCapabilities, resolveCapabilities, computeReasoningParams } from '../llm/modelCapabilities';
+import { resolveAgentModelCapabilities, resolveCapabilities, computeReasoningParams, type ReasoningRequestParams } from '../llm/modelCapabilities';
 import { probeContextWindow } from '../llm/contextWindowProbe';
 import { localServerKind } from '../llm/localProvider';
 import { adapterKindFor, usageProtocolFor } from '../llm/adapterKind';
@@ -141,6 +141,7 @@ import {
   classifyTools,
   buildDeferredToolsSummary,
   promoteSearchedDeferredTools,
+  promoteToolToSession,
 } from '../tools/toolSearch';
 import { resolveEffectiveLlmCreds } from '../enterprise/llm-resolver';
 import { createLogger } from '../logging/logger';
@@ -728,17 +729,19 @@ export type AgentLoopExitReason =
   /** A handoff request ended the run once the current step's tool results were recorded. */
   | 'stoppedForHandoff';
 
-/** Conversations whose running loop stops at the next step boundary. */
-const stopAtStepBoundary = new Set<string>();
+type StepBoundaryControl = { requested: boolean };
+const runningSteps = new Map<string, StepBoundaryControl>();
 
 /** Ask the conversation's running loop to stop after its current step, without another model request. */
 export function requestStopAtStepBoundary(conversationId: string): void {
-  stopAtStepBoundary.add(conversationId);
+  const control = runningSteps.get(conversationId);
+  if (control) control.requested = true;
 }
 
 /** Withdraw a stop request that the loop has not acted on yet. */
 export function cancelStopAtStepBoundary(conversationId: string): void {
-  stopAtStepBoundary.delete(conversationId);
+  const control = runningSteps.get(conversationId);
+  if (control) control.requested = false;
 }
 
 /** Terminated by a safety guard rather than finishing the task — the result may
@@ -881,12 +884,23 @@ export function shouldComputeProposalSignal(
 }
 
 export async function runAgentLoop(conversationId: string, userMessage: string, options?: AgentLoopOptions): Promise<AgentLoopResult> {
+  const handoff = { requested: false };
+  try {
+    return await runAgentLoopWithControl(conversationId, userMessage, options, handoff);
+  } finally {
+    if (runningSteps.get(conversationId) === handoff) runningSteps.delete(conversationId);
+  }
+}
+
+async function runAgentLoopWithControl(conversationId: string, userMessage: string, options: AgentLoopOptions | undefined, handoff: StepBoundaryControl): Promise<AgentLoopResult> {
   const settingsReader = options?.settingsReader ?? getSettingsReader();
   const continuation = options?.continuation;
   const restored = continuation?.restored;
-  if (restored && (restored.conversation.id !== conversationId || restored.loopId !== options?.loopId)) {
+  if (restored && (restored.conversation.id !== conversationId || restored.execution.conversationId !== conversationId
+    || restored.loopId !== options?.loopId || restored.execution.loopId !== restored.loopId)) {
     throw new RuntimeContinuationFailure('Execution progress belongs to another run');
   }
+  if (restored?.result) return restored.result;
 
   // ── Concurrency guard: one live loop per conversation ────────────────────
   // The entry sequence below (clearAbortController → getAbortController)
@@ -931,6 +945,7 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
     }
   }
 
+  runningSteps.set(conversationId, handoff);
   if (options?.prePersistedUserMessageId) {
     options.onMessageTaken?.(options.prePersistedUserMessageId);
   }
@@ -1022,7 +1037,7 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
     // Persist the user's input first so the chat history isn't an orphan warning.
     // Use raw userMessage (orchestrator hasn't run); skill metadata is intentionally omitted —
     // the user needs to configure a key before any skill/agent routing takes effect.
-    if (!options?.prePersistedUserMessageId) {
+    if (!restored && !options?.prePersistedUserMessageId) {
       const userContent = await buildUserMessageContent(conversationId, userMessage, options?.images);
       const userMessageId = options?.imageEditRequest?.messageId ?? generateId();
       chatDelta.addMessage(conversationId, {
@@ -1050,10 +1065,15 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
   }
 
   // Create TaskExecution for this agent loop (after apiKey check to avoid leaking executions)
-  const execution = executionPort.createExecution(conversationId, loopId);
+  let execution = executionPort.createExecution(conversationId, loopId);
   if (restored) {
     if (restored.execution.id !== execution.id) throw new RuntimeContinuationFailure('Execution identity changed');
-    Object.assign(execution, structuredClone(restored.execution));
+    const savedExecution = structuredClone(restored.execution);
+    if (restored.turn && !restored.turn.modelCompleted && restored.turn.stepIds.length) {
+      const partialSteps = new Set(restored.turn.stepIds.map(([, stepId]) => stepId));
+      savedExecution.steps = savedExecution.steps.filter(step => !partialSteps.has(step.id));
+    }
+    Object.assign(execution, savedExecution);
     restoreRunBounds(options?.teamTaskId ?? loopId, restored.teamBounds);
   }
 
@@ -1127,12 +1147,18 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
       precomputeToolContext,
     );
   } catch (error) {
+    if (abortController.signal.aborted) {
+      abortRegistry.clearAbortController(conversationId, abortController);
+      executionPort.cancelExecution(execution.id);
+      chatDelta.setConversationStatus(conversationId, 'idle');
+      return { reason: 'aborted' };
+    }
     // Routing runs BEFORE the user message is persisted (it produces the
     // cleanInput the message is built from), so a failure here used to escape
     // as an unhandled rejection with the user's input never reaching the
     // transcript — it just disappeared. Persist the raw input and explain,
     // same shape as the missing-API-key path above.
-    if (!options?.prePersistedUserMessageId) {
+    if (!restored && !options?.prePersistedUserMessageId) {
       const userContent = await buildUserMessageContent(conversationId, userMessage, options?.images);
       const userMessageId = options?.imageEditRequest?.messageId ?? generateId();
       chatDelta.addMessage(conversationId, {
@@ -1157,7 +1183,15 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
     return { reason: 'error', error: detail, messageTaken: true };
   }
   const { route, systemPromptSections } = orchestration;
-  if (route.team?.requirePlanApproval && precomputeToolContext.interactionMode !== 'background') {
+  if (route.type === 'delegate' && route.delegateAgent && Boolean(continuation) !== Boolean(options?.delegation)) {
+    abortRegistry.clearAbortController(conversationId, abortController);
+    executionPort.cancelExecution(execution.id);
+    chatDelta.setConversationStatus(conversationId, 'idle');
+    throw new RuntimeContinuationFailure(continuation
+      ? 'Durable delegation requires its execution host'
+      : 'Durable delegation requires progress storage');
+  }
+  if (!restored && route.team?.requirePlanApproval && precomputeToolContext.interactionMode !== 'background') {
     setPlanMode(conversationId, 'planning');
   }
   options?.runtimeEvent?.('agent_route_selected', {
@@ -1367,14 +1401,12 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
     const delegateAgent = route.delegateAgent;
     const taskText = route.cleanInput;
     const delegation = options?.delegation;
-    if (restored?.delegate && !delegation) throw new RuntimeContinuationFailure('Saved delegation requires its execution host');
-    if (delegation && !continuation) throw new RuntimeContinuationFailure('Durable delegation requires progress storage');
     let delegateState: RuntimeDelegateState | undefined = restored?.delegate ? structuredClone(restored.delegate) : undefined;
     const saveDelegate = async (result?: AgentLoopResult): Promise<void> => {
       if (!delegation || !continuation || !delegateState) return;
       const conversation = getConversationReader().getConversation(conversationId);
       if (!conversation) throw new RuntimeContinuationFailure('Delegated conversation is unavailable');
-      const [saved] = await Promise.allSettled([continuation.save({
+      const [saved] = await Promise.allSettled([Promise.resolve().then(() => continuation.save({
         version: 1, loopId, conversation: structuredClone(conversation), execution: structuredClone(execution),
         turnCount: 0, maxTurns: null, consecutiveNoProgress: 0, semanticToolHistory: [], usageAnchor: null,
         maxOutputTokensRecoveryCount: 0, malformedToolCallRetried: false,
@@ -1382,8 +1414,11 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
         browserDenials: { ...browserDenialStreak, tripped: browserDenials.tripped },
         teamBounds: getRunBounds(options?.teamTaskId ?? loopId), relevantMemoriesSection: '',
         delegate: structuredClone(delegateState), ...(result ? { result } : {}),
-      })]);
-      if (saved.status === 'rejected') throw new RuntimeContinuationFailure('Delegate progress could not be saved', { cause: saved.reason });
+      }))]);
+      if (saved.status === 'rejected') {
+        if (isRuntimeControlSignal(saved.reason)) throw saved.reason;
+        throw new RuntimeContinuationFailure('Delegate progress could not be saved', { cause: saved.reason });
+      }
     };
 
     chatDelta.setAgentStatus(conversationId, 'tool-calling', TOOL_NAMES.DELEGATE_TO_AGENT, delegateAgent.name);
@@ -1667,28 +1702,41 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
         chatDelta.finishStreaming(conversationId, delegateCapMsgId);
       }
 
+      const outcomeReason = handoff.requested ? 'stoppedForHandoff' : delegateExitReason;
       eventRouter.route({
         type: 'done',
         loopId,
-        reason: delegateExitReason === 'max_turns' ? 'max_turns' : 'delegate_complete',
+        reason: outcomeReason === 'completed' ? 'delegate_complete' : outcomeReason,
       });
+      if (outcomeReason === 'stoppedForHandoff') {
+        execution = executionPort.getExecutionByLoopId(loopId)!;
+        await emitHook({ type: 'agentEnd', timestamp: Date.now(), conversationId, agentName: delegateAgent.name, loopId, reason: 'stoppedForHandoff' });
+      }
       persistExecutionSnapshot(conversationId, loopId);
       chatDelta.setAgentStatus(conversationId, 'idle');
-      chatDelta.setConversationStatus(conversationId, delegateHitCap ? 'idle' : 'completed');
+      chatDelta.setConversationStatus(conversationId, delegateHitCap || outcomeReason === 'stoppedForHandoff' ? 'idle' : 'completed');
       // A completed or turn-limited delegate made successful provider calls.
       recordProviderCallOutcome(getActiveProvider(settingsForModel)?.id, { ok: true, at: Date.now() });
-      if (!delegateHitCap) notifyTaskCompleted(convTitle, conversationId);
+      if (outcomeReason === 'completed') notifyTaskCompleted(convTitle, conversationId);
       if (delegateState) delegateState.phase = 'applied';
-      await saveDelegate({ reason: delegateExitReason });
-      return { reason: delegateExitReason };
+      await saveDelegate({ reason: outcomeReason });
+      return { reason: outcomeReason };
     } catch (err) {
       subagentCleanup();
       if (err instanceof RuntimeSuspended) {
         // The waiting delegate state was saved before the host suspended the run.
         abortRegistry.clearAbortController(conversationId);
+        chatDelta.removeActiveAgent(conversationId, delegateAgent.name);
+        chatDelta.setAgentStatus(conversationId, 'idle');
+        chatDelta.setConversationStatus(conversationId, 'idle');
         return { reason: 'suspended' };
       }
-      if (isRuntimeControlSignal(err)) throw err;
+      if (isRuntimeControlSignal(err)) {
+        abortRegistry.clearAbortController(conversationId, abortController);
+        chatDelta.setAgentStatus(conversationId, 'idle');
+        chatDelta.setConversationStatus(conversationId, 'idle');
+        throw err;
+      }
       chatDelta.removeActiveAgent(conversationId, delegateAgent.name);
       chatDelta.setAgentStatus(conversationId, 'idle');
       // Treat retry-layer cancellation sentinel (LLMError code='cancelled', thrown
@@ -1835,7 +1883,9 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
     logger.warn('Phase 2 relevant-memory injection failed', { err });
   }
 
-  let resumedTurn = restored?.turn;
+  let resumedTurn = restored?.turn && structuredClone(restored.turn);
+  const searchedTools = new Set(restored?.searchedTools);
+  for (const name of searchedTools) promoteToolToSession(name, conversationId);
   let checkpointWriting = false;
   const saveProgress = async (turn?: RuntimeTurnState, result?: AgentLoopResult): Promise<void> => {
     if (!continuation) return;
@@ -1850,6 +1900,7 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
       browserDenials: { ...browserDenialStreak, tripped: browserDenials.tripped },
       teamBounds: getRunBounds(options?.teamTaskId ?? loopId), relevantMemoriesSection, runProbedContextWindow,
       ...(turn ? { turn: structuredClone(turn) } : {}),
+      ...(searchedTools.size ? { searchedTools: [...searchedTools] } : {}),
       ...(result ? { result: structuredClone(result) } : {}),
     }))]);
     if (saved.status === 'rejected') {
@@ -1991,26 +2042,36 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
       toolCalls: [],
       loopId,
     });
-    if (!resumedTurn) addPlaceholder();
+    if (resumedTurn && !resumedTurn.modelCompleted) {
+      chatDelta.flushTokens(conversationId, assistantMsgId);
+      chatDelta.deleteMessagesFrom(conversationId, assistantMsgId);
+    }
+    if (!resumedTurn?.modelCompleted) addPlaceholder();
 
     chatDelta.setAgentStatus(conversationId, 'thinking');
 
-    const collectedToolCalls: ToolCall[] = structuredClone(resumedTurn?.calls ?? []);
-    const toolCallToStepId: Map<string, string> = new Map(resumedTurn?.stepIds ?? []);
-    let collectedThinking = resumedTurn?.thinking ?? '';
+    const completedTurn = resumedTurn?.modelCompleted ? resumedTurn : undefined;
+    const collectedToolCalls: ToolCall[] = completedTurn?.calls ?? [];
+    let dispatchCalls = completedTurn?.dispatchCalls;
+    const toolCallToStepId: Map<string, string> = new Map(completedTurn?.stepIds);
+    let collectedThinking = completedTurn?.thinking ?? '';
     let finalUsage: TokenUsage | undefined;
     let thinkingEndTime: number | undefined;  // Track when thinking ends
-    let lastStopReason = resumedTurn?.stopReason ?? '';
-    let malformedToolCallSeen = resumedTurn?.malformedToolCallSeen ?? false;
+    let lastStopReason = completedTurn?.stopReason ?? '';
+    let malformedToolCallSeen = completedTurn?.malformedToolCallSeen ?? false;
     let modelSupportsVision = false;
     let streamFlushTimer: ReturnType<typeof setInterval> | null = null;
-    if (resumedTurn) continueLoop = resumedTurn.continueLoop;
-    const toolRecords = resumedTurn?.records ?? {};
+    if (resumedTurn) continueLoop = completedTurn?.continueLoop ?? false;
+    const toolRecords = completedTurn?.records ?? {};
     let modelCompleted = resumedTurn?.modelCompleted ?? false;
+    let modelRequestStarted = false;
+    let compaction = resumedTurn?.compaction;
     const turnProgress = (modelCompleted: boolean): RuntimeTurnState => ({
       assistantMessageId: assistantMsgId, modelCompleted, calls: collectedToolCalls,
+      ...(dispatchCalls ? { dispatchCalls } : {}),
       stepIds: [...toolCallToStepId], records: toolRecords, thinking: collectedThinking,
       stopReason: lastStopReason, malformedToolCallSeen, continueLoop,
+      ...(compaction ? { compaction } : {}),
     });
 
     try {
@@ -2279,15 +2340,23 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
       // stopped).
       const compactBeforeRequest = async (
         budgetWindowSize: number,
-        requestOptions: Pick<typeof baseChatOptions, 'maxTokens' | 'enableThinking' | 'thinkingBudget' | 'reasoningEffort'>,
+        requestOptions: ReasoningRequestParams,
         retainTokens: number,
       ): Promise<boolean> => {
-        const reserveForOutput = requestOptions.maxTokens;
+        const { maxTokens, enableThinking, thinkingBudget, reasoningEffort } = requestOptions;
+        if (continuation) {
+          compaction ??= { budgetWindowSize, retainTokens, maxTokens, enableThinking, thinkingBudget, reasoningEffort, reads: [] };
+        }
+        const reserveForOutput = maxTokens;
         const budget = computeInputBudget(budgetWindowSize, reserveForOutput).inputBudget;
         chatDelta.setIsCompressing(conversationId, true, loopId);
         let marker: Message | null;
         try {
           marker = await compactHistory({
+            summaryProgress: compaction && { text: compaction.summary, async save(text) {
+              compaction!.summary = text;
+              await saveProgress(turnProgress(false));
+            } },
             history: historyMessages,
             inputBudget: budget,
             retainTokens,
@@ -2295,7 +2364,7 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
             loopId,
             summary: {
               adapter,
-              chatOptions: { ...baseChatOptions, ...requestOptions },
+              chatOptions: { ...baseChatOptions, maxTokens, enableThinking, thinkingBudget, reasoningEffort },
               conversationId,
               providerInstanceId: activeProvider?.id ?? 'unknown',
               signal: abortController.signal,
@@ -2307,17 +2376,27 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
               reserveForOutput,
               toolTokens,
             ).messages,
-            readFile: readRestoredFile,
+            readFile: async path => {
+              const previous = compaction?.reads.find(read => read.path === path);
+              if (previous) return previous.content;
+              const content = await readRestoredFile(path);
+              if (compaction) {
+                compaction.reads.push({ path, content });
+                await saveProgress(turnProgress(false));
+              }
+              return content;
+            },
             now: () => Date.now(),
           });
         } catch (err) {
-          if (!abortController.signal.aborted) {
+          if (!isRuntimeControlSignal(err) && !abortController.signal.aborted) {
             placeBeforePlaceholder(createFailedCompactBoundaryMarker({ source: 'auto', loopId, timestamp: Date.now() }));
           }
           throw err;
         } finally {
           chatDelta.setIsCompressing(conversationId, false);
         }
+        compaction = undefined;
         if (!marker) return false;
         usageAnchor = null;
         placeBeforePlaceholder(marker);
@@ -2339,7 +2418,10 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
       // The fixed part is everything but the conversation category.
       const fixedPartOf = (estimate: ReturnType<typeof estimateRequest>) => estimate.total - estimate.weights.conversation;
       let requestEstimate = measureView();
-      if (
+      if (compaction) {
+        await compactBeforeRequest(compaction.budgetWindowSize, compaction, compaction.retainTokens);
+        requestEstimate = measureView();
+      } else if (
         fixedPartOf(requestEstimate) < inputBudget
         && measureInputTokens(requestEstimate.total, measurementContext(), usageAnchor) >= inputBudget * COMPACTION_TRIGGER_RATIO
         && await compactBeforeRequest(contextWindowSize, baseChatOptions, Math.floor(inputBudget * RETAINED_TAIL_RATIO))
@@ -2686,6 +2768,7 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
       const genStartTime = Date.now();
 
       // Execute with retry and context-too-long recovery
+      modelRequestStarted = true;
       try {
         await withRetry(
           chatFn,
@@ -2889,10 +2972,12 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
 
         // 按工具的 inputSchema 修复写错形状的参数（档案打开该护栏时）；修不好的
         // 原样交给工具，由工具把错误返回给模型
-        const dispatchToolCalls = resumedTurn?.modelCompleted
-          ? collectedToolCalls
+        const dispatchToolCalls = completedTurn
+          ? dispatchCalls ?? collectedToolCalls
           : repairToolCallsForProfile(collectedToolCalls, tools, modelProfile, logger);
-        collectedToolCalls.splice(0, collectedToolCalls.length, ...dispatchToolCalls);
+        if (continuation && dispatchToolCalls.some((call, index) => call !== collectedToolCalls[index])) {
+          dispatchCalls = dispatchToolCalls;
+        }
         if (continuation?.assertActive) await checkRuntimeActive(() => continuation.assertActive!(), abortController.signal);
         await saveProgress(turnProgress(true));
         const batchResult = await executeToolBatch({
@@ -2917,7 +3002,7 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
           toolInvoker,
           settingsReader: entrySettingsReader,
           parallelToolCalls: modelProfile.capabilities.parallelToolCalls,
-          continuation: continuation ? { records: toolRecords, assertActive: continuation.assertActive, save: () => saveProgress(turnProgress(true)) } : undefined,
+          continuation: continuation ? { records: toolRecords, assertActive: continuation.assertActive && (() => continuation.assertActive!()), save: () => saveProgress(turnProgress(true)) } : undefined,
         });
         if (batchResult.requiresUserRecovery) {
           awaitingUserRecovery = true;
@@ -2930,11 +3015,12 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
             && observation
             && !observation.error
           ) {
-            promoteSearchedDeferredTools(
+            const promoted = promoteSearchedDeferredTools(
               toolCall.input,
               deferredTools,
               conversationId,
             );
+            if (continuation) for (const name of promoted) searchedTools.add(name);
           }
         });
         semanticToolHistory.push(
@@ -3172,7 +3258,7 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
       }
 
       // The step's tool results are recorded; a handoff request sends no further model request.
-      const stoppedForHandoff = continueLoop && stopAtStepBoundary.has(conversationId);
+      const stoppedForHandoff = handoff.requested;
       if (stoppedForHandoff) continueLoop = false;
 
       if (!continueLoop) {
@@ -3190,7 +3276,7 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
         }
         chatDelta.finishStreaming(conversationId, assistantMsgId);
         abortRegistry.clearAbortController(conversationId);
-        const endReason = awaitingUserRecovery
+        const endReason = stoppedForHandoff ? 'stoppedForHandoff' : awaitingUserRecovery
           ? 'awaiting_user'
           : noProgressAborted || malformedToolCallGaveUp
           ? 'no_progress'
@@ -3201,6 +3287,7 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
         recordProviderCallOutcome(getActiveProvider(settingsForModel)?.id, { ok: true, at: Date.now() });
         // Complete the TaskExecution
         eventRouter.route({ type: 'done', loopId, reason: endReason });
+        if (stoppedForHandoff) execution = executionPort.getExecutionByLoopId(loopId)!;
         persistExecutionSnapshot(conversationId, loopId);
         // Emit agentEnd hook
         await emitHook({
@@ -3230,7 +3317,6 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
         // no_progress is a soft stop (visible marker, status completed) like maxTurns.
         if (stoppedForHandoff) {
           exitReason = 'stoppedForHandoff';
-          stopAtStepBoundary.delete(conversationId);
         } else if (awaitingUserRecovery) {
           exitReason = 'awaiting_user';
         } else if (maxTokensRecoveryExhausted) {
@@ -3311,7 +3397,10 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
           throw new RuntimeContinuationFailure('Execution progress could not be saved', { cause: err });
         }
         if (!(err instanceof RuntimeSuspended)) throw err;
-        await saveProgress(turnProgress(modelCompleted));
+        // An interrupted stream resumes from the checkpoint preceding the request.
+        if (modelCompleted || !modelRequestStarted || compaction) await saveProgress(turnProgress(modelCompleted));
+        chatDelta.setAgentStatus(conversationId, 'idle');
+        chatDelta.setConversationStatus(conversationId, 'idle');
         return { reason: 'suspended' };
       }
       // Handle abort errors gracefully.
@@ -3549,7 +3638,7 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
   const result: AgentLoopResult = exitReason === 'error'
     ? { reason: 'error', error: exitError, messageTaken: true, ...(exitUpstream ? { upstream: exitUpstream } : {}) }
     : { reason: exitReason, error: exitError,
-      ...(exitReason === 'aborted' && browserDenials.tripped ? { abortCause: BROWSER_DENIAL_ABORT_CAUSE } : {}) };
+      ...(continuation && exitReason === 'aborted' && browserDenials.tripped ? { abortCause: BROWSER_DENIAL_ABORT_CAUSE } : {}) };
   await saveProgress(undefined, result);
   if (!options?.teamTaskId) clearRunBounds(loopId);
   abortController.signal.removeEventListener('abort', endComputerUseTaskOnAbort);

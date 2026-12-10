@@ -806,6 +806,23 @@ describe('executeToolBatch · scoped abort ownership', () => {
     mocks.emitHook.mockResolvedValue({ blocked: false });
   });
 
+  it('reports a scoped tool error after desktop cancellation', async () => {
+    const started = Promise.withResolvers<void>();
+    const underlying = Promise.withResolvers<string>();
+    const params = makeParams(makeToolCall('server__slow_tool'), makeInvoker(vi.fn(() => {
+      started.resolve();
+      return underlying.promise;
+    })));
+    params.toolContext.authorizationScopeId = 'scope';
+    const batch = executeToolBatch(params);
+    await started.promise;
+    params.abortController.abort();
+    underlying.reject(new Error('closed'));
+    await batch;
+    expect(mocks.emitHook).toHaveBeenCalledWith(expect.objectContaining({ type: 'postToolCall', error: true, result: 'Error: closed' }));
+    expect(mocks.updateToolCall.mock.calls.flat()).toContain('Error: closed');
+  });
+
   it('keeps a scoped batch pending until an already-started underlying tool really settles', async () => {
     let settleTool!: (value: string) => void;
     const underlying = new Promise<string>((resolve) => {

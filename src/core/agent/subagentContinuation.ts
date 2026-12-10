@@ -28,10 +28,10 @@ export interface SubagentTurnState {
 export interface SubagentLoopState {
   version: 1;
   agentRunId: string;
-  model: { providerId: string; modelId: string; baseUrl: string; adapterKind: string };
+  model: { providerId: string; modelId: string; endpointDigest: string; adapterKind: string };
   profile: ModelProfile;
   requestSettings: Pick<SettingsState, 'maxOutputTokens' | 'contextWindowSize'>;
-  tools: Array<Omit<ToolDefinition, 'execute'>>;
+  tools: Array<Omit<ToolDefinition, 'execute' | 'isConcurrencySafe'> & { isConcurrencySafe?: boolean }>;
   systemPrompt: string;
   messages: Message[];
   nextTurn: number;

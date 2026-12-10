@@ -5,6 +5,14 @@ import { useChatStore } from '@/stores/chatStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { resetCalibration } from '@/core/context/tokenEstimator';
 import * as adapters from '@/core/llm/selectChatAdapter';
+import * as notifications from '@/utils/notifications';
+import * as entry from './entryOrchestration';
+import { getPlanMode } from './planMode';
+import { getAbortRegistry } from './ports/abortRegistry';
+import { resetSessionPromotions } from '@/core/tools/toolSearch';
+import { toolSearchTool } from '@/core/tools/definitions/toolSearchTool';
+import { desktopOrchestrationResources } from './desktopOrchestrationResources';
+import { registerHook, type AgentEndEvent } from './lifecycleHooks';
 import { cancelStopAtStepBoundary, requestStopAtStepBoundary, runAgentLoop } from './agentLoop';
 import { getToolInvoker, setToolInvoker, type ToolInvoker } from './ports/toolInvoker';
 import { applyExecutionWithId, getExecutionPort, setExecutionPort } from './ports/executionPort';
@@ -25,6 +33,8 @@ type Chat = (messages: unknown, options: unknown, onEvent: (event: StreamEvent) 
 
 const TOOL_NAMES = ['one', 'two', 'three'] as const;
 const route = { type: 'general' as const, name: 'abu', cleanInput: 'run three tools' };
+const expert = { name: 'expert', description: 'specialist', systemPrompt: 'help', tools: ['one'], filePath: '/agents/expert/AGENT.md' };
+const delegateRoute = { type: 'delegate' as const, name: 'expert', cleanInput: 'check the report', delegateAgent: expert };
 
 const emit = (events: StreamEvent[]): Chat => async (_messages, _options, onEvent) => {
   events.forEach(onEvent);
@@ -69,12 +79,13 @@ describe('agent loop continuation', () => {
     };
   }
 
-  function run(loopId: string, store: RuntimeLoopContinuation) {
+  function run(loopId: string, store: RuntimeLoopContinuation, delegation?: RuntimeDelegatePort) {
     return runAgentLoop(conversationId, 'run three tools', {
       loopId,
       orchestration: { route, systemPromptSections: [] },
       commandConfirmCallback: confirm,
       continuation: store,
+      delegation,
     });
   }
 
@@ -168,6 +179,7 @@ describe('agent loop continuation', () => {
     const result = await run('loop-suspend', continuation());
 
     expect(result).toEqual({ reason: 'suspended' });
+    expect(useChatStore.getState().conversations[conversationId].status).toBe('idle');
     expect(executed).toEqual(['one']);
     const saved = saves.at(-1)!;
     expect(saved.result).toBeUndefined();
@@ -202,7 +214,11 @@ describe('agent loop continuation', () => {
   });
 
   it('sends the interrupted model request again on resume', async () => {
-    chat.mockRejectedValueOnce(new RuntimeSuspended('process stopped'));
+    chat.mockImplementationOnce(async (_messages, _options, send) => {
+      send({ type: 'text', text: 'unfinished response' });
+      send({ type: 'tool_use', id: 'discarded', name: 'one', input: { target: 'one' } });
+      throw new RuntimeSuspended('process stopped');
+    });
     const first = await run('loop-model-retry', continuation());
     expect(first).toEqual({ reason: 'suspended' });
     const interrupted = saves.at(-1)!;
@@ -214,6 +230,10 @@ describe('agent loop continuation', () => {
     expect(result.reason).toBe('completed');
     expect(chat).toHaveBeenCalledTimes(3);
     expect(executed).toEqual(['one', 'two', 'three']);
+    expect(JSON.stringify(interrupted)).not.toContain('discarded');
+    expect(JSON.stringify(interrupted)).not.toContain('unfinished response');
+    expect(JSON.stringify(saves.at(-1))).not.toContain('discarded');
+    expect(JSON.stringify(saves.at(-1))).not.toContain('unfinished response');
     expect(userMessages()).toHaveLength(1);
     const assistantIds = useChatStore.getState().conversations[conversationId].messages
       .filter(message => message.role === 'assistant').map(message => message.id);
@@ -233,6 +253,204 @@ describe('agent loop continuation', () => {
     expect(chat).toHaveBeenCalledTimes(1);
   });
 
+  it('returns the saved final result before starting another run', async () => {
+    const notify = vi.spyOn(notifications, 'notifyTaskCompleted').mockResolvedValue(undefined);
+    const delegation = { read: vi.fn(), wait: vi.fn() };
+    chat.mockImplementationOnce(threeTools).mockImplementation(finalText);
+    const result = await run('final', continuation(), delegation);
+    const final = saves.at(-1)!;
+    const counts = [chat.mock.calls.length, executed.length, notify.mock.calls.length, saves.length];
+    await expect(run('final', continuation(final), delegation)).resolves.toEqual(result);
+    expect(delegation.read).not.toHaveBeenCalled();
+    expect([chat.mock.calls.length, executed.length, notify.mock.calls.length, saves.length]).toEqual(counts);
+    await expect(run('final', continuation({ ...final, execution: { ...final.execution, loopId: 'different-run' } })))
+      .rejects.toThrow(RuntimeContinuationFailure);
+  });
+
+  it('resumes an earlier unfinished checkpoint containing a partial tool call', async () => {
+    chat.mockRejectedValueOnce(new RuntimeSuspended('restart')).mockImplementationOnce(threeTools).mockImplementation(finalText);
+    await run('partial', continuation());
+    const saved = structuredClone(saves.at(-1)!);
+    saved.turn!.calls.push({ id: 'legacy-partial', name: 'one', input: { target: 'one' } });
+    saved.turn!.stepIds.push(['legacy-partial', 'partial-step']);
+    saved.execution.steps.push({ id: 'partial-step', type: 'tool', toolName: 'one', status: 'running', startTime: 1,
+      executionId: saved.execution.id, toolInput: { target: 'one' }, source: 'agent', label: 'one', detailBlocks: [] });
+    await run('partial', continuation(saved));
+    expect(executed).toEqual(['one', 'two', 'three']);
+    expect(JSON.stringify(saves.at(-1))).not.toContain('partial-step');
+  });
+
+  it('calls execution control on its owning host before tools', async () => {
+    class Host implements RuntimeLoopContinuation {
+      restored = undefined;
+      #checks = 0;
+      get checks() { return this.#checks; }
+      async assertActive() { this.#checks++; }
+      async save(state: RuntimeLoopState) { saves.push(state); }
+    }
+    const host = new Host();
+    chat.mockImplementationOnce(threeTools).mockImplementation(finalText);
+    await expect(run('host', host)).resolves.toMatchObject({ reason: 'completed' });
+    expect(host.checks).toBeGreaterThanOrEqual(5);
+    expect(executed).toEqual(['one', 'two', 'three']);
+  });
+
+  it('releases the conversation when cancelled during prompt preparation', async () => {
+    vi.spyOn(desktopOrchestrationResources, 'loadSoul').mockImplementationOnce(async () => {
+      getAbortRegistry().getAbortController(conversationId).abort();
+      return '';
+    });
+    await expect(runAgentLoop(conversationId, 'first')).resolves.toEqual({ reason: 'aborted' });
+    expect(getAbortRegistry().hasAbortController(conversationId)).toBe(false);
+    expect(useChatStore.getState().conversations[conversationId].status).toBe('idle');
+    expect(JSON.stringify(useChatStore.getState().conversations[conversationId].messages)).not.toContain('**Error:**');
+    chat.mockImplementation(finalText);
+    await expect(run('next', continuation())).resolves.toMatchObject({ reason: 'completed' });
+  });
+
+  it.each(['provider', 'route'])('keeps one user message after a resumed %s failure', async failure => {
+    chat.mockRejectedValueOnce(new RuntimeSuspended('waiting'));
+    await run('startup', continuation());
+    if (failure === 'provider') useSettingsStore.setState({ providers: [] });
+    else vi.spyOn(entry, 'precomputeOrchestration').mockRejectedValueOnce(new Error('route failed'));
+    const result = await runAgentLoop(conversationId, 'run three tools', {
+      loopId: 'startup', continuation: continuation(saves.at(-1)),
+    });
+    expect(result).toMatchObject({ reason: 'error', error: failure === 'provider' ? 'Model unavailable' : 'route failed' });
+    expect(userMessages()).toHaveLength(1);
+  });
+
+  it('preserves approved team planning on resume', async () => {
+    chat.mockRejectedValueOnce(new RuntimeSuspended('waiting')).mockImplementation(finalText);
+    await run('team', continuation());
+    const saved = saves.at(-1)!;
+    const team = { teamId: 'team', teamName: 'team', leader: expert, members: [], requirePlanApproval: true };
+    await runAgentLoop(conversationId, 'run three tools', {
+      loopId: 'team', continuation: continuation({ ...saved, planMode: 'approved' }),
+      orchestration: { route: { ...route, team }, systemPromptSections: [] },
+    });
+    expect(getPlanMode(conversationId)).toBe('approved');
+  });
+
+  it('hands off after final text and lets the next run complete', async () => {
+    chat.mockImplementationOnce(async (...args) => {
+      requestStopAtStepBoundary(conversationId);
+      await finalText(...args);
+    }).mockImplementationOnce(threeTools).mockImplementation(finalText);
+    const first = await run('first', continuation());
+    const second = await run('second', continuation());
+    expect([first.reason, second.reason]).toEqual(['stoppedForHandoff', 'completed']);
+  });
+
+  it('records handoff after a direct delegate returns', async () => {
+    const notify = vi.spyOn(notifications, 'notifyTaskCompleted');
+    const delegation: RuntimeDelegatePort = {
+      read: async state => {
+        requestStopAtStepBoundary(conversationId);
+        return { runId: state.runId, callId: state.input.callId, maxTurns: null, presentation: [],
+          result: { text: 'ready', toolCallCount: 0, turnCount: 1, tokenUsage: { input: 0, output: 0 }, duration: 1, stopReason: 'completed' } };
+      },
+      wait: vi.fn(),
+    };
+    const result = await runAgentLoop(conversationId, '@expert check', {
+      orchestration: { route: delegateRoute, systemPromptSections: [] }, delegation, continuation: continuation(),
+    });
+    expect(result.reason).toBe('stoppedForHandoff');
+    expect(saves.at(-1)?.execution.status).toBe('stoppedForHandoff');
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('offers the tools found by the original search on the next model request (resume=%s)', async resume => {
+    const rare = Array.from({ length: 6 }, (_, i) => ({ ...tools[0], name: 'rare_' + i, description: 'rare catalog' }));
+    const invoke = vi.fn<ToolInvoker['executeAnyTool']>().mockResolvedValue('found');
+    setToolInvoker({ getAllTools: () => [toolSearchTool, ...rare], toolResultToString: String, executeAnyTool: invoke });
+    chat.mockImplementationOnce(emit([
+      { type: 'tool_use', id: 'search', name: 'tool_search', input: { query: 'rare', max_results: '1' } },
+      { type: 'done', stopReason: 'tool_use' },
+    ]));
+    const modelTools = () => (chat.mock.calls.at(-1)![1] as { tools: ToolDefinition[] }).tools.map(t => t.name);
+    if (resume) {
+      chat.mockRejectedValueOnce(new RuntimeSuspended('restart'));
+      await expect(run('search', continuation())).resolves.toEqual({ reason: 'suspended' });
+      const afterSearch = saves.find(state => state.turn?.records.search?.result);
+      expect(afterSearch?.turn?.calls[0].input.max_results).toBe('1');
+      expect(afterSearch?.turn?.records.search.input?.max_results).toBe(1);
+      const modelReply = saves.find(state => state.turn?.modelCompleted);
+      expect(modelReply?.turn?.dispatchCalls?.[0].input.max_results).toBe(1);
+      resetSessionPromotions(conversationId);
+      chat.mockImplementation(finalText);
+      await run('search', continuation(saves.at(-1)));
+    } else {
+      chat.mockImplementation(finalText);
+      await runAgentLoop(conversationId, 'find', { orchestration: { route, systemPromptSections: [] } });
+    }
+    expect(invoke.mock.calls[0][1]).toMatchObject({ max_results: 1 });
+    expect(modelTools().filter(name => name.startsWith('rare_')).sort()).toEqual(rare.slice(0, 5).map(t => t.name));
+    resetSessionPromotions(conversationId);
+  });
+
+  it('resumes compaction at the second file read', async () => {
+    const { contextWindowSize, maxOutputTokens } = settings;
+    const fileReads: unknown[] = [];
+    try {
+      useSettingsStore.setState({ contextWindowSize: 40000, maxOutputTokens: 2048 });
+      for (const [index, name] of ['a', 'b', 'tail'].entries()) {
+        useChatStore.getState().addMessage(conversationId, {
+          id: 'history-' + name, role: 'assistant', content: 'Historical information. '.repeat(4000), timestamp: index,
+          ...(name === 'tail' ? {} : { toolCalls: [{ id: 'read-' + name, name: 'read_file', input: { path: '/work/' + name }, result: 'previous text' }] }),
+        });
+      }
+      setToolInvoker({ ...getToolInvoker(), executeAnyTool: async (_name, input, _confirm, _permission, context) => {
+        fileReads.push(input.path);
+        if (fileReads.length === 2) throw new RuntimeSuspended('approval');
+        context?.reportMetadata?.({ fileReadOutcome: { kind: 'text', startLine: 1, lineCount: 1, totalLines: 1, bodyStart: 0 } });
+        return 'restored file';
+      } });
+      chat.mockImplementation(finalText);
+      expect(await run('compact', continuation())).toEqual({ reason: 'suspended' });
+      const waiting = saves.at(-1)!;
+      expect(waiting.conversation.messages.some(m => m.compactBoundary)).toBe(false);
+      await expect(run('compact', continuation(waiting))).resolves.toMatchObject({ reason: 'completed' });
+      expect(fileReads).toEqual(['/work/b', '/work/a', '/work/a']);
+      expect(chat).toHaveBeenCalledTimes(2);
+    } finally {
+      useSettingsStore.setState({ contextWindowSize, maxOutputTokens });
+    }
+  });
+
+  it('keeps the desktop result shape when browser denial stops the next turn', async () => {
+    setToolInvoker({ ...getToolInvoker(), executeAnyTool: async (_name, _input, _confirm, _permission, context) => {
+      context?.reportBrowserDenial?.();
+      context?.reportBrowserDenial?.();
+      return 'denied';
+    } });
+    chat.mockImplementationOnce(emit([
+      { type: 'tool_use', id: 'one', name: 'one', input: {} }, { type: 'done', stopReason: 'tool_use' },
+    ]));
+    const result = await runAgentLoop(conversationId, 'check', {
+      orchestration: { route, systemPromptSections: [] }, authorizationScopeId: 'scope',
+    });
+    expect(result.reason).toBe('aborted');
+    expect(result).not.toHaveProperty('abortCause');
+  });
+
+  it('requires durable child storage before delegating', async () => {
+    const child = vi.spyOn(runner, 'runSubagent').mockRejectedValue(new RuntimeSuspended('waiting'));
+    await expect(runAgentLoop(conversationId, '@expert check', {
+      orchestration: { route: delegateRoute, systemPromptSections: [] }, continuation: continuation(),
+    })).rejects.toThrow(RuntimeContinuationFailure);
+    expect(child).not.toHaveBeenCalled();
+  });
+
+  it('reports a synchronous delegate save failure as a continuation failure', async () => {
+    const delegation: RuntimeDelegatePort = { read: vi.fn(), wait: vi.fn() };
+    await expect(runAgentLoop(conversationId, '@expert check', {
+      orchestration: { route: delegateRoute, systemPromptSections: [] }, delegation,
+      continuation: { restored: undefined, save() { throw new Error('storage unavailable'); } },
+    })).rejects.toThrow(RuntimeContinuationFailure);
+    expect(delegation.read).not.toHaveBeenCalled();
+  });
+
   it('rejects saved progress that belongs to another conversation or loop', async () => {
     chat.mockImplementationOnce(threeTools).mockImplementation(finalText);
     await run('loop-owner', continuation());
@@ -246,24 +464,29 @@ describe('agent loop continuation', () => {
   });
 
   it('stops for handoff after every tool of the current step is recorded', async () => {
+    const ends: string[] = [];
+    const unregister = registerHook<AgentEndEvent>('agentEnd', event => { ends.push(event.reason); });
+    const complete = vi.spyOn(getExecutionPort(), 'completeExecution');
     chat.mockImplementationOnce(threeTools).mockImplementation(finalText);
     onToolStart = (name) => {
       if (name === 'one') requestStopAtStepBoundary(conversationId);
     };
 
-    const result = await run('loop-handoff', continuation());
+    const result = await run('loop-handoff', continuation()).finally(unregister);
 
     expect(result.reason).toBe('stoppedForHandoff');
+    expect(ends).toEqual(['stoppedForHandoff']);
+    expect(complete).not.toHaveBeenCalled();
     expect(executed).toEqual(['one', 'two', 'three']);
     expect(chat).toHaveBeenCalledTimes(1);
     expect(toolCall('three')).toMatchObject({ result: 'three done for three' });
     expect(saves.at(-1)!.result?.reason).toBe('stoppedForHandoff');
+    expect(saves.at(-1)!.execution.status).toBe('stoppedForHandoff');
   });
 
   it('keeps the delegated agent\'s progress while the parent waits and does not restart it on resume', async () => {
     const runSubagent = vi.spyOn(runner, 'runSubagent');
-    const expert = { name: 'expert', description: 'specialist', systemPrompt: 'help', tools: ['one'], filePath: '/agents/expert/AGENT.md' };
-    const delegateRoute = { type: 'delegate' as const, name: 'expert', cleanInput: 'check the report', delegateAgent: expert };
+    const notify = vi.spyOn(notifications, 'notifyTaskCompleted');
     let receipt: RuntimeDelegateReceipt | null = null;
     const delegation: RuntimeDelegatePort = {
       read: vi.fn(async () => receipt),
@@ -280,6 +503,7 @@ describe('agent loop continuation', () => {
 
     expect(first).toEqual({ reason: 'suspended' });
     const waiting = saves.at(-1)!;
+    expect(useChatStore.getState().conversations[conversationId].status).toBe('idle');
     expect(waiting.delegate).toMatchObject({ phase: 'waiting', input: { agent: expert, task: 'check the report' } });
     expect(delegation.wait).toHaveBeenCalledOnce();
 
@@ -299,6 +523,13 @@ describe('agent loop continuation', () => {
     const reply = useChatStore.getState().conversations[conversationId].messages.find(message => message.id === waiting.delegate!.replyId);
     expect(reply?.content).toBe('expert done');
     expect(saves.at(-1)!.delegate?.phase).toBe('applied');
+    const reads = vi.mocked(delegation.read).mock.calls.length;
+    const notificationsBeforeResume = notify.mock.calls.length;
+    await expect(runDelegate(continuation(saves.at(-1)))).resolves.toEqual(result);
+    expect(delegation.read).toHaveBeenCalledTimes(reads);
+    expect(notify).toHaveBeenCalledTimes(notificationsBeforeResume);
+    expect(chat).not.toHaveBeenCalled();
+    expect(executed).toEqual([]);
   });
 
   it('continues normally when the handoff request is cancelled', async () => {

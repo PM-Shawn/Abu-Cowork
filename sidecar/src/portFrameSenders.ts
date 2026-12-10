@@ -466,13 +466,13 @@ export function createFrameExecutionPort(
       return execution;
     },
 
-    cancelExecution: (execId) => {
+    cancelExecution: (execId, reason) => {
       const exec = executions.get(execId);
       if (exec) {
-        exec.status = 'cancelled';
+        exec.status = reason ?? 'cancelled';
         exec.endTime = Date.now();
       }
-      pushExecFrame(execId, 'cancelExecution', [execId]);
+      pushExecFrame(execId, 'cancelExecution', reason ? [execId, reason] : [execId]);
     },
 
     getExecutionByLoopId: (loopId) => executions.get(loopId),

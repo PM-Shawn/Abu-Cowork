@@ -428,7 +428,7 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
       const control = executionInterruption(err, tc.id);
       if (control) throw control;
       // Re-throw AbortError so outer catch handles cancellation properly
-      if (abortController.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      if ((params.continuation && abortController.signal.aborted) || (err instanceof Error && err.name === 'AbortError')) {
         toolSpan.end({ output: '[aborted]', level: 'ERROR', statusMessage: 'aborted' });
         throw err;
       }

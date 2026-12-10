@@ -92,7 +92,7 @@ vi.mock('../../stores/discoveredCapabilitiesStore', () => ({
 }));
 
 vi.mock('../enterprise/llm-resolver', () => ({
-  resolveEffectiveLlmCreds: () => ({ apiKey: 'sk-test', baseUrl: undefined }),
+  resolveEffectiveLlmCreds: (_apiKey: string, baseUrl?: string) => ({ apiKey: 'sk-test', baseUrl }),
 }));
 
 const mockReadDelegatedMedia = vi.fn();
@@ -1859,6 +1859,49 @@ describe('subagent max_tokens recovery (integration)', () => {
     const done = () => emits([{ type: 'text', text: 'completed' }, { type: 'done', stopReason: 'end_turn' }] as StreamEvent[]);
     const invoker = (executeAnyTool: ToolInvoker['executeAnyTool']): ToolInvoker => ({
       failureMode: 'terminate', getAllTools: () => mockGetAllTools(), executeAnyTool, toolResultToString: value => String(value),
+    });
+
+    it('keeps endpoint credentials out of serialized progress and detects endpoint changes', async () => {
+      const provider = { id: 'p1', apiFormat: 'anthropic' as const, baseUrl: 'https://example.invalid/?token=REVIEW_ONLY', models: [] };
+      mockGetActiveProvider.mockReturnValue(provider);
+      let saved: SubagentLoopState | undefined;
+      const options = { agent, task: 'task', agentRunId: 'endpoint', signal: new AbortController().signal };
+      await expect(runSubagentLoop({ ...options, continuation: { restored: undefined,
+        async save(state) { saved = structuredClone(state); }, async assertActive() { throw new RuntimeSuspended('waiting'); },
+      } })).rejects.toThrow(RuntimeSuspended);
+      expect(saved?.model.providerId).toBe('p1');
+      expect(JSON.stringify(saved)).not.toContain('REVIEW_ONLY');
+      const legacy = JSON.parse(JSON.stringify(saved));
+      delete legacy.model.endpointDigest;
+      legacy.model.baseUrl = provider.baseUrl;
+      mockClaudeChat.mockImplementationOnce(done());
+      await expect(runSubagentLoop({ ...options, continuation: { restored: legacy, async save(state) {
+        expect(JSON.stringify(state)).not.toContain('REVIEW_ONLY');
+      } } })).resolves.toMatchObject({ stopReason: 'completed' });
+      expect(mockClaudeChat.mock.calls[0][1]).toMatchObject({ baseUrl: provider.baseUrl });
+      mockGetActiveProvider.mockReturnValue({ ...provider, baseUrl: 'https://other.invalid' });
+      await expect(runSubagentLoop({ ...options, continuation: { restored: saved, async save() {} } })).rejects.toThrow(RuntimeContinuationFailure);
+    });
+
+    it('resumes a JSON snapshot with the production run_command definition', async () => {
+      const { runCommandTool } = await import('../tools/definitions/commandTools');
+      mockGetAllTools.mockReturnValue([runCommandTool]);
+      let serialized = '';
+      const options = { agent, task: 'task', agentRunId: 'command', signal: new AbortController().signal };
+      await expect(runSubagentLoop({ ...options, continuation: { restored: undefined,
+        async save(state) { serialized = JSON.stringify(state); }, async assertActive() { throw new RuntimeSuspended('control'); },
+      } })).rejects.toThrow(RuntimeSuspended);
+      const restored: SubagentLoopState = JSON.parse(serialized);
+      expect(restored.tools.map(tool => tool.name)).toContain('run_command');
+      mockClaudeChat.mockImplementationOnce(done());
+      await expect(runSubagentLoop({ ...options, continuation: { restored, async save() {} } })).resolves.toMatchObject({ stopReason: 'completed' });
+    });
+
+    it('omits the durable assistant message id for desktop subagent tools', async () => {
+      mockClaudeChat.mockImplementationOnce(calls()).mockImplementationOnce(done());
+      await runSubagentLoop({ agent, task: 'task' });
+      expect(mockExecuteAnyTool).toHaveBeenCalled();
+      expect(mockExecuteAnyTool.mock.calls[0][4]).not.toHaveProperty('assistantMessageId');
     });
 
     it('resumes the original tool batch and retains completed results and prepared inputs', async () => {

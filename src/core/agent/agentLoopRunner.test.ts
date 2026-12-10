@@ -230,6 +230,7 @@ function dispatchSettingsSnapshot() {
 const getSettingsSnapshotMock = vi.fn().mockReturnValue({ agentMaxTurns: 200 });
 vi.mock('./ports/settingsReader', () => ({
   getSettingsReader: () => ({ getSnapshot: () => getSettingsSnapshotMock() }),
+  setSettingsReader: vi.fn(),
 }));
 
 const getConversationMock = vi.fn();
@@ -367,6 +368,7 @@ const onPlanModeChangeMock = vi.fn((cb: (conversationId: string, mode: string | 
 });
 const getPlanModeMock = vi.fn().mockReturnValue('off');
 vi.mock('./planMode', () => ({
+  applyPlanModeState: vi.fn(),
   setPlanMode: vi.fn(),
   clearPlanMode: (...a: unknown[]) => clearPlanModeMock(...a),
   onPlanModeChange: (...a: [(conversationId: string, mode: string | null) => void]) => onPlanModeChangeMock(...a),
@@ -498,6 +500,7 @@ vi.mock('../../stores/taskExecutionStore', () => ({
 
 vi.mock('../../i18n', () => ({
   getI18n: () => ({
+    chatDefaults: { newConversationTitle: 'New conversation' },
     chat: {
       sidecarInterrupted: '连接中断，可点重试',
       sidecarUnavailable: '后台服务恢复期间无法确认本次任务状态。阿布已停止等待且不会自动重跑，但无法确认原任务是否仍在执行；请先检查已有结果，再决定是否重试。',
@@ -5249,6 +5252,67 @@ describe('agentLoopRunner', () => {
       expect(sidecarRequestMock).toHaveBeenCalledTimes(1);
       expect(agentStartRequestMock).toHaveBeenCalledTimes(1);
       expect(runAgentLoopMock).not.toHaveBeenCalled();
+    });
+
+    it.each(['suspended', 'stoppedForHandoff'] as const)('persists the %s sidecar terminal on the user message', async reason => {
+      const { runAgentLoopDispatched } = await importFresh();
+      const host = await import('../../../sidecar/src/agentLoopHost');
+      const rpc = await import('../../../sidecar/src/rpcClient');
+      const { useChatStore, waitForConversationPersistence } = await vi.importActual<typeof import('../../stores/chatStore')>('../../stores/chatStore');
+      const storage = await import('../session/conversationStorage');
+      const append = vi.spyOn(storage, 'appendMessage').mockResolvedValue(undefined);
+      const replace = vi.spyOn(storage, 'replaceMessageByIdStrict').mockResolvedValue(undefined);
+      waitForConversationPersistenceMock.mockImplementation(waitForConversationPersistence);
+      useChatStore.setState({ conversations: { 'conv-1': {
+        id: 'conv-1', title: 'Task', messages: [], status: 'idle', createdAt: 1, updatedAt: 1,
+      } } });
+      chatStoreAddMessageMock.mockImplementation(useChatStore.getState().addMessage);
+      chatStoreUpdateUserMessageRunMock.mockImplementation(useChatStore.getState().updateUserMessageRun);
+      const send = vi.spyOn(rpc, 'sendNotification').mockImplementation((method, value) => {
+        handlerFor(onSidecarNotification, method)(value);
+      });
+      agentStartRequestMock.mockImplementationOnce(async params => await host.handleAgentStart(params));
+      let hostResponse: Promise<unknown> | undefined;
+      sidecarRequestMock.mockImplementationOnce((_method, params) => {
+        hostResponse = host.handleAgentRun(params);
+        return hostResponse;
+      });
+      runAgentLoopMock.mockResolvedValueOnce({ reason });
+      const result = await runAgentLoopDispatched('conv-1', 'hello');
+      await expect(hostResponse).resolves.toEqual({ reason });
+      expect(result).toEqual({ reason });
+      expect(send).toHaveBeenCalledWith('agent.terminal', expect.objectContaining({ state: reason }));
+      const stage = reason === 'suspended' ? 'suspended' : 'stopped_for_handoff';
+      expect(traceRuntimeEventMock).toHaveBeenCalledWith('renderer.agent_run_' + stage, expect.objectContaining({ stage, outcome: reason }));
+      const message = useChatStore.getState().conversations['conv-1'].messages[0];
+      expect(message).toMatchObject({ role: 'user', runState: reason });
+      expect(message.runEndedAt !== undefined).toBe(reason === 'stoppedForHandoff');
+      expect(replace).toHaveBeenCalledWith('conv-1', expect.objectContaining({ id: message.id, runState: reason }));
+      replace.mockRestore();
+      append.mockRestore();
+      send.mockRestore();
+    });
+
+    it.each(['suspended', 'stoppedForHandoff'] as const)('preserves %s across raw and replayed RPC responses', async reason => {
+      const { runAgentLoopDispatched } = await importFresh();
+      sidecarRequestMock.mockResolvedValueOnce({ reason })
+        .mockRejectedValueOnce(new Error('response lost')).mockResolvedValueOnce({ reason });
+      for (const message of ['raw', 'replay']) {
+        await expect(runAgentLoopDispatched('conv-1', message)).resolves.toEqual({ reason });
+        expect(chatStoreUpdateUserMessageRunMock).toHaveBeenLastCalledWith('conv-1', expect.any(String), { state: reason });
+      }
+      expect(sidecarRequestMock).toHaveBeenCalledTimes(3);
+    });
+
+    it.each(['suspended', 'stoppedForHandoff'] as const)('preserves %s on an in-process user message', async reason => {
+      const { runAgentLoopDispatched } = await importFresh();
+      getSidecarStatusMock.mockReturnValue('stopped');
+      runAgentLoopMock.mockImplementationOnce(async (_id, _message, options) => {
+        options.onMessageTaken('local-user');
+        return { reason };
+      });
+      await expect(runAgentLoopDispatched('conv-1', 'hello')).resolves.toEqual({ reason });
+      expect(chatStoreUpdateUserMessageRunMock).toHaveBeenLastCalledWith('conv-1', 'local-user', { state: reason });
     });
 
     it('settles from agent.terminal when the RPC response is lost, without surfacing an error or rerunning', async () => {

@@ -8,6 +8,7 @@
 
 import type { StreamEvent, Message, SubagentDefinition, SubagentStopReason, TokenUsage, ToolCall, ToolDefinition, ToolExecutionContext, ToolExecutionMetadata, ToolResultContent, UpstreamErrorDetails } from '../../types';
 import { canonicalize } from 'json-canonicalize';
+import { sha256Hex } from '../session/turnUndoRecord';
 import type { IMContext } from './orchestrator';
 import type { LLMAdapter } from '../llm/adapter';
 import { LLMError, formatLlmDisplayError, normalizeUpstreamErrorDetails } from '../llm/adapter';
@@ -104,7 +105,7 @@ import {
 } from '../subagent/delegatedUserTurnMaterializer';
 import { preflightDelegatedMedia, type DelegatedMediaFailureReason } from '../subagent/delegatedMediaPreflight';
 import { checkRuntimeActive, isRuntimeControlSignal, RuntimeContinuationFailure, RuntimeSuspended } from './runtimeContinuation';
-import type { SubagentLoopContinuation, SubagentTurnState } from './subagentContinuation';
+import type { SubagentLoopContinuation, SubagentLoopState, SubagentTurnState } from './subagentContinuation';
 import { SubagentPresentation } from './subagentPresentation';
 
 const logger = createLogger('subagentLoop');
@@ -638,6 +639,20 @@ export interface SubagentLoopOptions {
   workspaceReader?: WorkspaceReader;
 }
 
+async function savedModelIdentity(model: RuntimeModelIdentity | SubagentLoopState['model']): Promise<SubagentLoopState['model']> {
+  if (!('baseUrl' in model)) return model;
+  const { providerId, modelId, adapterKind, baseUrl } = model;
+  return { providerId, modelId, adapterKind, endpointDigest: await sha256Hex(new TextEncoder().encode(baseUrl)) };
+}
+
+function savedToolDefinition(tool: ToolDefinition) {
+  const { name, description, descriptionByFamily, inputSchema, execution, ui, isConcurrencySafe } = tool;
+  return { name, description, inputSchema,
+    ...(descriptionByFamily && { descriptionByFamily }), ...(execution && { execution }), ...(ui && { ui }),
+    ...(typeof isConcurrencySafe === 'boolean' && { isConcurrencySafe }),
+  };
+}
+
 function warnPatternsWithoutKnownTool(agentName: string, fieldName: 'tools' | 'disallowedTools', patterns: string[], tools: ToolDefinition[]): void {
   const unknown = patterns.filter((pattern) =>
     !tools.some((tool) => matchesToolName(tool.name, pattern)),
@@ -667,7 +682,8 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
     tokenUsage: { input: totalInputTokens, output: totalOutputTokens }, duration: restored.elapsedMilliseconds / 1000,
   }) : result;
   if (restored?.result) {
-    const [saved] = await Promise.allSettled([Promise.resolve().then(() => continuation!.save(restored))]);
+    const model = await savedModelIdentity(restored.model);
+    const [saved] = await Promise.allSettled([Promise.resolve().then(() => continuation!.save({ ...restored, model }))]);
     if (saved.status === 'rejected') throw new RuntimeContinuationFailure('Subagent result could not be saved', { cause: saved.reason });
     return new SubagentResult(restored.result);
   }
@@ -748,7 +764,8 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
   });
   const modelIdentity = options.modelIdentity ?? { providerId: startupProvider?.id ?? settings.activeModel.providerId,
     modelId: effectiveModelId, baseUrl: startupProvider?.baseUrl ?? '', adapterKind };
-  if (restored && canonicalize(restored.model) !== canonicalize(modelIdentity)) {
+  const savedModel = continuation && await savedModelIdentity(modelIdentity);
+  if (restored && canonicalize(await savedModelIdentity(restored.model)) !== canonicalize(savedModel)) {
     throw new RuntimeContinuationFailure('Subagent execution model changed');
   }
   if (restored?.discoveredCapabilities) {
@@ -921,9 +938,7 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
     const tools = restored ? restored.tools.map(definition => {
       const tool = availableTools.find(candidate => candidate.name === definition.name);
       if (!tool) throw new RuntimeContinuationFailure('A saved subagent tool is unavailable');
-      const { execute, ...currentDefinition } = tool;
-      void execute;
-      if (canonicalize(definition) !== canonicalize(currentDefinition)) throw new RuntimeContinuationFailure('A saved subagent tool definition changed');
+      if (canonicalize(definition) !== canonicalize(savedToolDefinition(tool))) throw new RuntimeContinuationFailure('A saved subagent tool definition changed');
       return tool;
     }) : availableTools;
     // The resolver always strips orchestration tools from sub-agents to prevent recursive
@@ -1016,11 +1031,11 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
     let currentTurn = restored?.turn ? structuredClone(restored.turn) : undefined;
     const presentation = new SubagentPresentation(restored?.presentation);
     saveProgress = async (result?: SubagentResult) => {
-      if (!continuation) return;
+      if (!continuation || !savedModel) return;
       const snapshot = {
-        version: 1 as const, agentRunId: options.agentRunId!, model: modelIdentity, profile: startupProfile,
+        version: 1 as const, agentRunId: options.agentRunId!, model: savedModel, profile: startupProfile,
         requestSettings: { maxOutputTokens: settings.maxOutputTokens, contextWindowSize: settings.contextWindowSize },
-        tools: tools.map(({ execute, ...definition }) => { void execute; return definition; }),
+        tools: tools.map(savedToolDefinition),
         systemPrompt, messages: structuredClone(messages), nextTurn, maxTurns: Number.isFinite(maxTurns) ? maxTurns : null,
         completedTurns, totalToolCalls, totalInputTokens, totalOutputTokens, resultBuffer,
         elapsedMilliseconds: Date.now() - startTime, terminalStopReason, consecutiveNoProgress,
@@ -1593,7 +1608,7 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
             agentRunId: options.agentRunId,
             teamApprovalDispatch: options.teamApprovalDispatch,
             toolCallId: tc.id,
-            assistantMessageId,
+            ...(continuation ? { assistantMessageId } : {}),
             loopId: options.parentLoopId,
             agentName: agent.name,
             interactionMode: resolveSubagentInteractionMode(options),

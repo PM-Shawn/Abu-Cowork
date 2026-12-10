@@ -8,6 +8,7 @@ import type { getRunBounds } from '../team/teamRunBounds';
 import type { AgentLoopResult } from './agentLoop';
 import type { BrowserDenialStreak } from './browserDenialTracker';
 import type { RuntimeDelegateState } from './runtimeDelegation';
+import type { ReasoningRequestParams } from '../llm/modelCapabilities';
 
 export interface RuntimeToolResult {
   id: string;
@@ -27,12 +28,20 @@ export interface RuntimeTurnState {
   assistantMessageId: string;
   modelCompleted: boolean;
   calls: ToolCall[];
+  /** Present when schema repair changed an input before dispatch. */
+  dispatchCalls?: ToolCall[];
   stepIds: Array<[string, string]>;
   records: Record<string, RuntimeToolRecord>;
   thinking: string;
   stopReason: string;
   malformedToolCallSeen: boolean;
   continueLoop: boolean;
+  compaction?: ReasoningRequestParams & {
+    budgetWindowSize: number;
+    retainTokens: number;
+    summary?: string;
+    reads: Array<{ path: string; content: string | null }>;
+  };
 }
 
 export interface RuntimeLoopState {
@@ -53,6 +62,7 @@ export interface RuntimeLoopState {
   teamBounds: ReturnType<typeof getRunBounds>;
   relevantMemoriesSection: string;
   runProbedContextWindow?: number;
+  searchedTools?: string[];
   turn?: RuntimeTurnState;
   delegate?: RuntimeDelegateState;
   result?: AgentLoopResult;

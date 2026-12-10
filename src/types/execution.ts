@@ -159,7 +159,7 @@ export interface ExecutionStep {
 
 // --- Task Execution ---
 
-export type ExecutionStatus = 'running' | 'completed' | 'error' | 'cancelled';
+export type ExecutionStatus = 'running' | 'completed' | 'error' | 'cancelled' | 'stoppedForHandoff';
 
 /**
  * Planned Step - AI-generated execution plan item

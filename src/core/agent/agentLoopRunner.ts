@@ -120,6 +120,9 @@ import {
 import { degradeDeltaFramesForMediaFailure } from '../subagent/mediaTransportFailure';
 import {
   areAgentRunTerminalsEqual,
+  AGENT_LOOP_EXIT_REASONS,
+  terminalStateForAgentLoopResult,
+  settledRunTraceStage,
   isAgentRunTerminal,
   sanitizeReceivedAgentRunTerminal,
   type AgentRunTerminal,
@@ -241,15 +244,6 @@ export function agentStartAckBudgetMs(encodedBytes: number, ledgerWatermarkBytes
     + startedMib(ledgerWatermarkBytes) * AGENT_START_ACK_MS_PER_MIB;
 }
 const MAX_REATTACH_UNAVAILABLE_CHECKS = 3;
-const AGENT_LOOP_EXIT_REASONS = new Set<AgentLoopExitReason>([
-  'completed',
-  'aborted',
-  'error',
-  'max_turns',
-  'no_progress',
-  'awaiting_user',
-  'enqueued',
-]);
 
 function warnFailedAgentResult(params: {
   runId: string;
@@ -3536,11 +3530,7 @@ async function runSingleAgentLoopDispatchedWithOwnership(
             )
           : undefined;
         useChatStore.getState().updateUserMessageRun(conversationId, localUserMessageId, {
-          state: result.reason === 'aborted'
-            ? 'interrupted'
-            : result.reason === 'error'
-              ? 'failed'
-              : 'completed',
+          state: terminalStateForAgentLoopResult(result),
           ...(error ? { error } : {}),
           ...(upstream ? { errorDetails: upstream } : {}),
         });
@@ -3935,13 +3925,14 @@ async function runSingleAgentLoopDispatchedWithOwnership(
       };
     }
 
+    const stage = settledRunTraceStage(terminal.result);
     const eventName = terminal.state === 'interrupted'
       ? 'renderer.agent_run_aborted'
-      : 'renderer.agent_run_completed';
+      : 'renderer.agent_run_' + stage;
     traceRuntimeEvent(eventName, {
       runId,
       executionPath: 'sidecar',
-      stage: terminal.state === 'interrupted' ? 'interrupted_terminal' : 'completed',
+      stage: terminal.state === 'interrupted' ? 'interrupted_terminal' : stage,
       outcome: terminal.result.reason,
       durationMs: Date.now() - runtimeStartedAt,
       firstFrameMs: session.firstDeltaAt === undefined
@@ -3950,7 +3941,7 @@ async function runSingleAgentLoopDispatchedWithOwnership(
     });
     updateSessionMessageState(
       session,
-      terminal.state === 'interrupted' ? 'interrupted' : 'completed',
+      terminal.state,
     );
     await waitForConversationPersistence(conversationId);
     return terminal.result.reason === 'aborted'
@@ -4006,10 +3997,11 @@ async function runSingleAgentLoopDispatchedWithOwnership(
       });
       return abortedResultForSession(session);
     }
-    traceRuntimeEvent('renderer.agent_run_completed', {
+    const stage = settledRunTraceStage(raw);
+    traceRuntimeEvent('renderer.agent_run_' + stage, {
       runId,
       executionPath: 'sidecar',
-      stage: 'completed',
+      stage,
       outcome: raw.reason,
       durationMs: Date.now() - runtimeStartedAt,
       firstFrameMs: session.firstDeltaAt === undefined
@@ -4027,7 +4019,7 @@ async function runSingleAgentLoopDispatchedWithOwnership(
     }
     updateSessionMessageState(
       session,
-      raw.reason === 'aborted' ? 'interrupted' : raw.reason === 'error' ? 'failed' : 'completed',
+      terminalStateForAgentLoopResult(raw),
       raw.error,
       raw.upstream,
     );
@@ -4137,11 +4129,7 @@ async function runSingleAgentLoopDispatchedWithOwnership(
           }
           updateSessionMessageState(
             session,
-            replayResult.reason === 'aborted'
-              ? 'interrupted'
-              : replayResult.reason === 'error'
-                ? 'failed'
-                : 'completed',
+            terminalStateForAgentLoopResult(replayResult),
             replayResult.error,
             replayResult.upstream,
           );

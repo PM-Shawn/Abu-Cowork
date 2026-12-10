@@ -564,7 +564,8 @@ export class EventRouter {
     const { loopId } = event;
     const execution = this.deps.executionStore.getExecutionByLoopId(loopId);
     if (execution) {
-      this.deps.executionStore.completeExecution(execution.id);
+      if (event.reason === 'stoppedForHandoff') this.deps.executionStore.cancelExecution(execution.id, event.reason);
+      else this.deps.executionStore.completeExecution(execution.id);
     }
   }
 

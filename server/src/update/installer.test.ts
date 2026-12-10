@@ -1,0 +1,215 @@
+import { spawnSync } from 'node:child_process';
+import { generateKeyPairSync, sign, createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, symlinkSync, statSync } from 'node:fs';
+import { resolve, join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+
+const installer = resolve('server/install/install.sh');
+const scratch = resolve('.agent');
+const directories: string[] = [];
+
+function fixture() {
+  mkdirSync(scratch, { recursive: true });
+  const directory = mkdtempSync(join(scratch, 'installer-test-'));
+  directories.push(directory);
+  return directory;
+}
+
+function shell(code: string, ...args: string[]) {
+  const source = readFileSync(installer, 'utf8').split('\n').slice(0, -2).join('\n');
+  return spawnSync('sh', ['-c', `${source}\nset -eu\n${code}`, 'installer-test', ...args], { encoding: 'utf8' });
+}
+
+afterEach(() => {
+  for (const path of directories.splice(0)) rmSync(path, { recursive: true, force: true });
+});
+
+describe('安装命令', () => {
+  it.each([
+    ['abu:x:999:998::/var/lib/abu/home:/usr/sbin/nologin', 0],
+    ['abu:x:1000:998::/var/lib/abu/home:/usr/sbin/nologin', 1],
+    ['abu:x:0:998::/var/lib/abu/home:/usr/sbin/nologin', 1],
+    ['abu:x:999:0::/var/lib/abu/home:/usr/sbin/nologin', 1],
+    ['abu:x:999:998::/home/abu:/usr/sbin/nologin', 1],
+    ['abu:x:999:998::/var/lib/abu/home:/bin/sh', 1],
+  ])('checks the existing service account %s', (record, status) => {
+    expect(shell('printf "%s\\n" "$1" | check_account_record 998 101 999', record).status).toBe(status);
+  });
+
+  it('allows internal Lima links and refuses links outside the private tree', () => {
+    const directory = fixture();
+    const tree = join(directory, 'lima');
+    mkdirSync(join(tree, 'bin'), { recursive: true });
+    writeFileSync(join(tree, 'bin', 'limactl'), '', { mode: 0o755 });
+    symlinkSync('bin/limactl', join(tree, 'tool'));
+    expect(shell('check_lima_tree "$1"', tree).status).toBe(0);
+    symlinkSync('..', join(tree, 'outside'));
+    expect(shell('check_lima_tree "$1"', tree).stderr).toContain('安装目录外');
+  });
+  it('refuses a missing guest digest, a non-ELF helper and an unresolved release marker', () => {
+    const verify = (expression: string) => spawnSync(process.execPath, ['--input-type=module', '-e',
+      `import * as release from './scripts/release-server.mjs'; await ${expression}`, fixture()],
+    { encoding: 'utf8' });
+    for (const [call, message] of [
+      ['release.checkReleaseText("@ABU_DOWNLOAD_CN@", "install.sh")', 'Unresolved placeholder'],
+      ['release.prepareGuestImages({images:["x86_64","aarch64"].map(arch => ({arch,location:"https://example.invalid/latest/img"}))})', 'versioned Debian'],
+      ['release.validateEnvctl("server/install/install.sh", "x64")', 'ELF executable'],
+    ]) {
+      const result = verify(call);
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain(message);
+    }
+  });
+
+  it('requires exactly one supported minimum macOS version', () => {
+    const check = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import {supportsMacOS135} from './scripts/release-server.mjs';
+      console.log(JSON.stringify(['13.0', '13.5', '13.5.1', '14.0', ''].map(v => supportsMacOS135('    minos ' + v))));
+    `], { encoding: 'utf8' });
+    expect(check.status, check.stderr).toBe(0);
+    expect(JSON.parse(check.stdout)).toEqual([true, true, false, false, false]);
+  });
+
+  it('verifies both pinned guest images before publishing their mirror locations', () => {
+    const assets = fixture();
+    const output = fixture();
+    const images = [['amd64', 'x86_64'], ['arm64', 'aarch64']].map(([cpu, arch]) => {
+      const name = `debian-12-genericcloud-${cpu}-20261130-2678.qcow2`;
+      writeFileSync(join(assets, name), cpu);
+      return { arch, location: 'https://example.invalid/upstream/' + name, digest: 'sha512:' + createHash('sha512').update(cpu).digest('hex') };
+    });
+    const run = () => spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import {prepareGuestImages} from './scripts/release-server.mjs';
+      const config = { images: JSON.parse(process.argv[1]) };
+      await prepareGuestImages(config, process.argv[2], process.argv[3], 'https://example.invalid/release');
+      console.log(config.images.map(i => i.location).join('\\n'));
+    `, JSON.stringify(images), assets, output], { encoding: 'utf8' });
+    const valid = run();
+    expect(valid.status, valid.stderr).toBe(0);
+    expect(valid.stdout.trim().split('\n')).toEqual(images.map(i => i.location.replace('/upstream/', '/release/')));
+    images[1].digest = images[0].digest;
+    expect(run().stderr).toContain('Invalid Debian image');
+  });
+
+  it('leaves the published manifest intact when a required root filesystem is missing', () => {
+    const path = resolve('.agent/release/latest.json');
+    const before = existsSync(path) ? readFileSync(path) : null;
+    const assets = fixture();
+    const keyPath = join(assets, 'release.pem');
+    const { privateKey } = generateKeyPairSync('ed25519');
+    writeFileSync(keyPath, privateKey.export({ type: 'pkcs8', format: 'pem' }));
+    const result = spawnSync(process.execPath, ['scripts/release-server.mjs', '--arch', 'x64', '--envctl', keyPath, '--assets', assets],
+      { encoding: 'utf8', env: { ...process.env, ABU_RELEASE_SIGNING_KEY: keyPath, ABU_DOWNLOAD_BASES: 'https://example.invalid/cn,https://example.invalid/global' } });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/abu-task-[\d.]+-linux-x64-rootfs/);
+    expect(existsSync(path) ? readFileSync(path) : null).toEqual(before);
+  });
+  it.each([
+    ['25.0.5', 'volume', 'abu-data', true, '', false, '25.0.5'],
+    ['26.0.0', 'volume', 'anonymous-id', false, '', false, '命名卷'],
+    ['26.0.0', 'volume', 'abu-data', true, 'different-volume', false, '命名卷'],
+    ['26.0.0', 'volume', 'abu-data', true, 'abu-data', true, ''],
+    ['28.5.2', 'bind', '/srv/abu', true, '', true, ''],
+  ] as const)('validates Docker %s and %s %s', (version, type, source, explicit, expectedVolume, accepted, message) => {
+    const file = readFileSync('server/docker/server.Dockerfile', 'utf8');
+    const entry = file.split("COPY <<'ENTRYPOINT' /usr/local/bin/abu-container\n")[1].split('mkdir -p "$HOME"')[0];
+    const target = '/var/lib/abu';
+    const inspect = {
+      Mounts: [{ Type: type, Source: source, Name: type === 'volume' ? source : '', Destination: target, RW: true }],
+      HostConfig: { Mounts: null, Binds: explicit ? [source + ':' + target] : null },
+    };
+    const script = `docker() {
+      case "$1" in
+        info) printf '%s' "$TEST_INFO" ;;
+        inspect|container) printf '%s' "$TEST_INSPECT" ;;
+        *) return 3 ;;
+      esac
+    }
+    ${entry}`;
+    const result = spawnSync('sh', ['-c', script], { encoding: 'utf8', env: {
+      ...process.env, ABU_TASK_RUNTIME: 'runsc', ABU_DATA_VOLUME: expectedVolume, ABU_HOST_DATA_DIR: '', TEST_INSPECT: JSON.stringify(inspect),
+      TEST_INFO: JSON.stringify({ ServerVersion: version, CgroupVersion: '2', Runtimes: { runsc: {} } }),
+    } });
+    expect(result.status === 0).toBe(accepted);
+    expect(result.stderr).toContain(message);
+  });
+  it('rejects an existing directory link and an unexpected directory owner', () => {
+    const work = fixture();
+    mkdirSync(join(work, 'home'));
+    symlinkSync('home', join(work, 'link'));
+    const { uid, gid } = statSync(work);
+    const check = (name: string, owner: number) => shell(
+      'secure_directory "$1" "$2" "$3" "$4" 0750', work, name, String(owner), String(gid));
+    expect(check('link', uid).status).not.toBe(0);
+    expect(check('home', uid + 1).stderr).toContain('属主');
+    expect(check('home', uid).status).toBe(0);
+  });
+
+  it('validates every release setting before checking privileges', () => {
+    const template = readFileSync(installer, 'utf8');
+    const tokens = [...new Set(template.match(/@ABU_[A-Z_]+@/g))];
+    for (const missing of tokens) {
+      const script = tokens.reduce((source, token) => token === missing ? source : source.replaceAll(token, 'fixture'), template);
+      const result = spawnSync('sh', ['-s'], { input: script, encoding: 'utf8' });
+      expect(result.stderr).toContain('发布版本');
+    }
+  });
+
+  it.each([
+    ['Linux 处理器', 'Linux 1 3584 37 15 5.6 yes no', '处理器需要至少 2 核，目前 1 核'],
+    ['Linux 内存', 'Linux 2 3583 37 15 5.6 yes no', '内存需要至少 3.5 GiB，目前 3583 MiB'],
+    ['磁盘总容量', 'Linux 2 3584 36 15 5.6 yes no', '磁盘总容量需要至少 37 GiB，目前 36 GiB'],
+    ['磁盘剩余空间', 'Linux 2 3584 37 14 5.6 yes no', '磁盘剩余空间需要至少 15 GiB，目前 14 GiB'],
+    ['Linux 内核', 'Linux 2 3584 37 15 5.5.9 yes no', 'Linux 内核需要至少 5.6，目前 5.5.9'],
+    ['cgroup v2', 'Linux 2 3584 37 15 5.6 no no', '需要 cgroup v2，目前未启用'],
+    ['macOS 版本', 'Darwin 2 5632 37 15 13.4 no no', 'macOS 需要至少 13.5，目前 13.4'],
+    ['macOS 宿主内存', 'Darwin 2 5631 37 15 13.5 no no', '内存需要至少 5.5 GiB，目前 5631 MiB'],
+  ])('拒绝不满足要求的%s', (_name, args, message) => {
+    const result = shell('check_hardware "$@"', ...args.split(' '));
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(message);
+  });
+
+  it('接受最低配置及已经过宿主内存检查的 Linux', () => {
+    expect(shell('check_hardware Linux 2 3584 37 15 5.6 yes no').status).toBe(0);
+    expect(shell('check_hardware Linux 2 3000 37 15 6.1 yes yes').status).toBe(0);
+    expect(shell('check_hardware Darwin 2 5632 37 15 13.5 no no').status).toBe(0);
+  });
+
+  it('截断下载时不会执行任何安装代码', () => {
+    const marker = join(fixture(), 'started');
+    const source = readFileSync(installer, 'utf8')
+      .replace(/@ABU_[A-Z_]+@/g, 'fixture')
+      .replace('  [ "$(id -u)"', '  touch "$ABU_TEST_MARKER"\n  exit 0\n  [ "$(id -u)"');
+    expect(source).toContain('touch "$ABU_TEST_MARKER"');
+    expect(source).toMatch(/\nmain "\$@" 'ABU_INSTALL_COMPLETE'\n$/);
+    const call = source.lastIndexOf('\nmain "$@"') + 1;
+    for (const end of [source.indexOf('touch'), call, call + 4, call + 9, source.length - 2]) {
+      spawnSync('sh', ['-s'], { input: source.slice(0, end), env: { ...process.env, ABU_TEST_MARKER: marker } });
+      expect(existsSync(marker)).toBe(false);
+    }
+    const complete = spawnSync('sh', ['-s'], { input: source, env: { ...process.env, ABU_TEST_MARKER: marker } });
+    expect(complete.status).toBe(0);
+    expect(existsSync(marker)).toBe(true);
+  });
+
+  it('验证签名及下载文件，并拒绝签名错误和 sha256 不符', () => {
+    const directory = fixture();
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const key = publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+    const payload = 'Abu';
+    const name = 'test.tar.zst';
+    const manifest = JSON.stringify({ version: '1.0.0', files: { [name]: {
+      size: payload.length, sha256: createHash('sha256').update(payload).digest('hex'), version: '1.0.0',
+    } } });
+    writeFileSync(join(directory, 'latest.json'), manifest);
+    writeFileSync(join(directory, 'latest.json.sig'), sign(null, Buffer.from(manifest), privateKey));
+    writeFileSync(join(directory, name), payload);
+    const verify = () => shell('work="$1"; public_key="$2"; verify_manifest "$work"; verify_file "$work/$3" "$3"', directory, key, name);
+    expect(verify().status).toBe(0);
+    writeFileSync(join(directory, name), 'Bad');
+    expect(verify().stderr).toContain('SHA-256 校验失败');
+    writeFileSync(join(directory, 'latest.json'), `${manifest}\n`);
+    expect(verify().stderr).toContain('签名验证失败');
+  });
+});

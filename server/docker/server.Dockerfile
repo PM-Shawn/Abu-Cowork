@@ -1,0 +1,61 @@
+# Build from .agent/release with --build-context release=.agent/release.
+FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
+ARG TARGETARCH
+ARG ABU_VERSION
+ADD --checksum=sha256:1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570 https://download.docker.com/linux/debian/gpg /etc/apt/keyrings/docker.asc
+RUN chmod 0644 /etc/apt/keyrings/docker.asc \
+    && apt-get update && apt-get install -y --no-install-recommends ca-certificates jq zstd \
+    && echo 'deb [signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian bookworm stable' > /etc/apt/sources.list.d/docker.list \
+    && apt-get update && apt-get install -y --no-install-recommends 'docker-ce-cli=5:28.5.2-1~debian.12~bookworm' \
+    && rm -rf /var/lib/apt/lists/* && groupadd --system abu
+RUN --mount=type=bind,from=release,target=/release \
+    case "$TARGETARCH" in amd64) arch=x64;; arm64) arch=arm64;; *) exit 1;; esac \
+    && mkdir -p /opt/abu/current /var/lib/abu /run/abu \
+    && tar --zstd -xf "/release/abu-server-${ABU_VERSION}-linux-${arch}.tar.zst" -C /opt/abu/current \
+    && rm -r /opt/abu/current/supervisor /opt/abu/current/node \
+    && ln -s /usr/local /opt/abu/current/node \
+    && ln -s /opt/abu/current/bin/abu /usr/local/bin/abu
+COPY <<'ENTRYPOINT' /usr/local/bin/abu-container
+#!/bin/sh
+set -eu
+
+case "${ABU_TASK_RUNTIME:-}" in
+  runsc|runc) ;;
+  *) printf '%s\n' 'ABU_TASK_RUNTIME 需要设为 runsc 或 runc。' >&2; exit 1 ;;
+esac
+export DOCKER_HOST=unix:///var/run/docker.sock
+unset DOCKER_CONTEXT
+info=$(docker info --format '{{json .}}')
+version=$(printf '%s' "$info" | jq -er '.ServerVersion')
+printf '%s' "$version" | jq -Re 'capture("^(?<major>[0-9]+)\\.[0-9]+").major | tonumber >= 26' >/dev/null ||
+  { printf 'Docker Engine 需要至少 26.0，目前 %s。\n' "$version" >&2; exit 1; }
+printf '%s' "$info" | jq -e --arg runtime "$ABU_TASK_RUNTIME" '.CgroupVersion == "2" and (.Runtimes | has($runtime))' >/dev/null ||
+  { printf 'Docker 需要 cgroup v2 和已注册的 %s 运行时。\n' "$ABU_TASK_RUNTIME" >&2; exit 1; }
+docker container inspect --format '{{json .}}' "$(hostname)" |
+  jq -e --arg volume "${ABU_DATA_VOLUME:-}" --arg directory "${ABU_HOST_DATA_DIR:-}" '
+    .HostConfig as $config | "/var/lib/abu" as $target |
+    .Mounts[] | select(.Destination == $target and .RW) |
+    .Type as $type | (if $type == "volume" then .Name else .Source end) as $source |
+    select(($type == "volume" and ($source | length) > 0) or ($type == "bind" and ($source | startswith("/")))) |
+    select(($volume == "" or ($type == "volume" and $volume == $source)) and
+           ($directory == "" or ($type == "bind" and $directory == $source))) |
+    any($config.Mounts[]?; .Target == $target and .Source == $source and .Type == $type) or
+    any($config.Binds[]? | split(":"); .[0] == $source and .[1] == $target)
+  ' >/dev/null ||
+  { printf '%s\n' '请为 /var/lib/abu 指定可写的命名卷或宿主绝对路径。' >&2; exit 1; }
+# Let the driver use the inspected mount, including its volume subpath.
+unset ABU_DATA_VOLUME ABU_HOST_DATA_DIR
+
+mkdir -p "$HOME"
+(
+  if status=$(abu status --wait) && [ "$(printf '%s' "$status" | jq -er .devices)" -eq 0 ]; then
+    abu pair --print-current
+    printf '%s\n' '使用自己的地址时，请同时转发 7810 端口的 TCP 和 UDP。'
+  fi
+) &
+exec abu daemon
+ENTRYPOINT
+ENV HOME=/var/lib/abu/home
+VOLUME ["/var/lib/abu"]
+EXPOSE 7810/tcp 7810/udp
+ENTRYPOINT ["/bin/sh", "/usr/local/bin/abu-container"]

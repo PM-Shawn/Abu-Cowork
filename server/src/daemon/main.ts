@@ -15,7 +15,8 @@ import type { ServerVersions } from '../link/session';
 import { AdminError, prepareAdminDirectory, startAdminSocket, type AdminHandler, type AdminSocket } from './adminSocket';
 
 export const DEFAULT_DATA_DIR = '/var/lib/abu';
-export const DEFAULT_ADMIN_SOCKET = '/run/abu/admin.sock';
+// `/run/abu` belongs to abu-envctl (root, mode 1770), so the daemon keeps its own directory.
+export const DEFAULT_ADMIN_SOCKET = '/run/abu-admin/admin.sock';
 /** Expired pairing codes and old events are cleared this often. */
 const SWEEP_INTERVAL_MS = 30_000;
 

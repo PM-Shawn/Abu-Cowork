@@ -85,6 +85,35 @@ describe('RunService', () => {
         { conversationId: 'c', state: 'finished' },
       ]);
     }, 60_000);
+
+    it('gives an expert that a run delegates to no slot of its own: on 4 cores 8 GB a second run starts beside it', async () => {
+      const expert = heldAnswer();
+      const second = heldAnswer();
+      const fixture = await open({
+        cpus: 4, totalMemoryBytes: 8 * GIB,
+        answer: script({
+          // The parent's later request carries the delegated task text as well.
+          SUB_TASK: [() => expert.promise, 'A done.'],
+          TASK_A: [{ calls: [{ id: 'call-delegate', name: 'delegate_to_agent', input: { type: 'writer', task: 'SUB_TASK Write the summary.' } }] }],
+          TASK_B: [() => second.promise],
+          TASK_C: ['C done.'],
+        }),
+      });
+      for (const id of ['a', 'b', 'c']) fixture.createConversation(id);
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 2);
+      fixture.service.enqueue({ conversationId: 'b', source: 'user', message: 'TASK_B', hidden: false });
+      fixture.service.enqueue({ conversationId: 'c', source: 'user', message: 'TASK_C', hidden: false });
+      await until(fixture, stateIs(fixture, 'b', 'running'));
+      expect(runsOf(fixture.store, 'a').map((run) => run.state)).toEqual(['running']);
+      expect(runStates(fixture.published, 'c').at(-1)).toEqual({ conversationId: 'c', state: 'queued', queuePosition: 0 });
+
+      expert.release('Summary written.');
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      expect(toolResults(fixture.model.calls.at(-1)!).delegate_to_agent).toContain('Summary written.');
+      second.release('B done.');
+      await until(fixture, stateIs(fixture, 'c', 'finished'));
+    }, 60_000);
   });
 
   describe('waits', () => {

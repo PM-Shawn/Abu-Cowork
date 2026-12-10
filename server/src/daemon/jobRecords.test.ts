@@ -74,3 +74,14 @@ it('writes a record at once when its command ends or the record goes', async () 
   records.delete('bg-1');
   expect(new JobRecords(store).get('bg-1')).toBeUndefined();
 });
+
+it('writes what changed when the run service halts, and nothing a command does after that', () => {
+  const records = new JobRecords(store);
+  const row = { scope: 'c1', status: 'running' as const, settleOrder: 0, jobId: 'bg-1', toolUseId: 't', output: 'x', nextOffset: 1, done: false, interrupted: false, exitCode: null };
+  records.set('bg-1', row);
+  records.close();
+  expect(new JobRecords(store).get('bg-1')).toEqual(row);
+  // The command ends after the halt: the next service reads the record the halt left.
+  records.set('bg-1', { ...row, status: 'completed', done: true, exitCode: 0 });
+  expect(new JobRecords(store).get('bg-1')).toEqual(row);
+});

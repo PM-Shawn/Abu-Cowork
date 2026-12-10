@@ -13,6 +13,7 @@ export class JobRecords {
   private readonly rows = new Map<string, EnvJobRecord>();
   private readonly dirty = new Set<string>();
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private closed = false;
 
   constructor(store: Store) {
     this.store = store;
@@ -44,11 +45,20 @@ export class JobRecords {
     this.flush();
   }
 
+  /**
+   * Writes every changed record and stops writing: a halted run service leaves the table
+   * as a stopped daemon process would, while the commands go on in their environments.
+   */
+  close(): void {
+    this.flush();
+    this.closed = true;
+  }
+
   /** Writes every changed record now. */
   flush(): void {
     clearTimeout(this.timer);
     this.timer = undefined;
-    if (!this.dirty.size) return;
+    if (this.closed || !this.dirty.size) return;
     this.store.transaction(() => {
       for (const id of this.dirty) {
         const row = this.rows.get(id);

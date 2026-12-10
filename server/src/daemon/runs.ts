@@ -709,7 +709,7 @@ export class RunService {
     this.goals.stop();
     await Promise.allSettled([...this.starting]);
     await Promise.all([...this.attempts.values()].map((attempt) => attempt.worker?.kill()));
-    this.jobRecords.flush();
+    this.jobRecords.close();
   }
 }
 

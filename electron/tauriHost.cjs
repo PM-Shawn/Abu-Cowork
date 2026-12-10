@@ -1970,8 +1970,12 @@ function registerTauriHost(app, options = {}) {
     dataDir: path.join(abuAppDataDir(app), 'cloud'),
     libraryRoot: path.join(app.getPath('home'), '.abu'),
     secrets: deviceSecrets,
+    onScanProgress: (progress) => emitEvent('cloud-scan-progress', progress),
   });
   app.on('will-quit', () => { void cloudHost.dispose(); });
+  // A computer that slept lost its cloud connection: the renderer connects again and resumes
+  // the uploads and write-backs its records keep (tech plan §11.1).
+  powerMonitor.on('resume', () => emitEvent('cloud-power-resume', null));
   ipcMain.handle(CLOUD_CHANNEL, (e, payload) => {
     assertTrustedMainIpcSender(e);
     return cloudReply(cloudHost, payload);

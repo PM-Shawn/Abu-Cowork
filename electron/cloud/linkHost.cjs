@@ -209,6 +209,16 @@ function createLinkHost(native, options) {
       }
     },
 
+    /** An `abu-bulk/1` connection whose streams carry one transfer each. */
+    async bulk(server) {
+      const { endpoint, connection } = await dial(server, BULK_ALPN);
+      const entry = { endpoint, connection, closed: false };
+      return {
+        openStream: () => connection.openBi(),
+        close: () => finish(entry),
+      };
+    },
+
     async upload(server, header, openFile) {
       if (!header || typeof header.transferId !== 'string' || header.kind !== 'upload'
         || !Number.isSafeInteger(header.offset) || header.offset < 0) {
@@ -266,13 +276,33 @@ function createLinkHost(native, options) {
 
 /**
  * The `abu:cloud` IPC actions.
- * @param {{ native: typeof import('@abu/link-native'), appVersion: string, dataDir: string, libraryRoot?: string, secrets: { get(key: string): string | null, set(key: string, value: string): void } }} options
+ * `publisher` writes results into the computer's folders (default: the native helper's
+ * no-overwrite publication); `onScanProgress` hears how far a folder scan got.
+ * @param {{ native: typeof import('@abu/link-native'), appVersion: string, dataDir: string, libraryRoot?: string, secrets: { get(key: string): string | null, set(key: string, value: string): void }, publisher?: ReturnType<typeof import('./transfer.cjs').createNativePublisher>, platform?: string, onScanProgress?: (progress: { root: string, files: number, bytes: number }) => void }} options
  */
 function createCloudHost(options) {
   const { dataDir, secrets, libraryRoot = path.join(os.homedir(), '.abu') } = options;
   let linkHost;
   let pairing;
   let registering = false;
+  let transfers;
+  let transferRecords;
+  function transferHost() {
+    if (!transfers) {
+      const { createNativePublisher, createTransferHost } = require('./transfer.cjs');
+      const { createUploadRecords } = require('./uploadRecords.cjs');
+      transferRecords = createUploadRecords(dataDir);
+      transfers = createTransferHost({
+        dataDir,
+        records: transferRecords,
+        publisher: options.publisher ?? createNativePublisher(require('../nativeHelperManager.cjs').createNativeFileSession),
+        openBulk: (server) => links().bulk(server),
+        platform: options.platform,
+        onScanProgress: options.onScanProgress,
+      });
+    }
+    return transfers;
+  }
   function deviceSeed() {
     return createDeviceKeyStore(secrets, options.native).load();
   }
@@ -390,12 +420,19 @@ function createCloudHost(options) {
         fs.renameSync(migrationFile + '.tmp', migrationFile);
         return null;
       }
-      default: throw hostError('invalid', 'Cloud: unsupported action');
+      default: {
+        if (!['upload.', 'writeBack.', 'file.'].some((prefix) => action.startsWith(prefix))) throw hostError('invalid', 'Cloud: unsupported action');
+        const server = readServer();
+        if (!server || server.serverId !== request.serverId) throw hostError('invalid', 'Unknown paired server');
+        return transferHost().dispatch(action, request, server);
+      }
     }
   }
 
   async function dispose() {
     pairing?.disposeAll();
+    await transfers?.dispose();
+    transferRecords?.close();
     await linkHost?.closeAll();
   }
 

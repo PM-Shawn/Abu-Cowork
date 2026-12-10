@@ -1,0 +1,446 @@
+import { createHash, randomUUID } from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import path from 'node:path';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetGoalDriverForTest } from '@/core/goal/goalDriver';
+import { buildWorker } from '../../../scripts/build-worker.mjs';
+import { createTransferHost } from '../../../electron/cloud/transfer.cjs';
+import { createUploadRecords } from '../../../electron/cloud/uploadRecords.cjs';
+import { MethodRouter } from '../../../server/src/link/session';
+import { TransferRegistry } from '../../../server/src/link/transfers';
+import { createCloudFolders, registerCloudFolderMethods } from '../../../server/src/daemon/cloudFolders';
+import { createResults, registerResultMethods } from '../../../server/src/daemon/results';
+import { memoryBulk, openFileSession, type FileSession, type MemoryBulk } from '../../../server/src/daemon/testing/fileServer';
+import { runOf, script, startRunFixture, stateIs, until, type RunFixture } from '../../../server/src/daemon/testing/runFixture';
+import { pendingItems } from '../../../server/src/daemon/waits';
+import { createUploads, registerUploadMethods } from '../../../server/src/daemon/uploads';
+import { createTasks, registerTaskMethods } from '../../../server/src/daemon/workspaces';
+import type { CloudAction } from './bridge';
+import { addFilesToCloudFolder, createCloudFolder, listCloudFolderFiles, saveCloudFolderFile } from './cloudFolders';
+import { prepareCloudTask, resumeCloudTasks, sendCloudTask, startCloudTask, type CloudTaskDeps } from './uploadPlan';
+import { pendingWriteBacks, saveResultFile, writeBack, writeBackPending, type WriteBackDeps, type WriteBackRecorder } from './writeBack';
+
+// A cloud task from this computer and back: the Electron main process's transfer host (folder
+// scan in a worker thread, SQLite records, `abu-bulk/1` streams) and the renderer's steps,
+// against the real server methods, RunService, worker processes, SQLite and file system.
+// The bulk connection is in memory and served by the real transfer registry; the native
+// helper's no-overwrite rename is the file-system publisher below (the helper itself is
+// covered by electron/filePublication.native.test.cjs).
+
+const scratch = path.join(process.cwd(), '.agent', 'cloud-desktop-tests');
+const workerPath = path.join(scratch, 'worker.mjs');
+const GIB = 1024 ** 3;
+const sha = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
+const TASK = { permissionMode: 'standard' as const, model: { providerId: 'test-provider', modelId: 'test-model' } };
+
+beforeAll(async () => {
+  await fs.mkdir(scratch, { recursive: true });
+  await buildWorker({ outfile: workerPath });
+}, 60_000);
+
+interface PublisherWrite { directory: string; name: string; replace: boolean; mode: number | undefined }
+
+/** Publishes the way the native helper does: a staging file, then a rename that never replaces unless asked. */
+function filePublisher(writes: PublisherWrite[]) {
+  return {
+    async select(directory: string, name: string, sourcePath: string) {
+      const target = path.join(directory, name);
+      const exists = await fs.lstat(target).then(() => true, (error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return false;
+        throw error;
+      });
+      return {
+        exists,
+        async write({ size, replace, mode }: { size: number; replace: boolean; mode?: number }) {
+          writes.push({ directory, name, replace, mode });
+          const staging = path.join(directory, `.abu-cloud-save.${randomUUID()}`);
+          await fs.copyFile(sourcePath, staging);
+          if ((await fs.stat(staging)).size !== size) throw new Error('Size mismatch');
+          if (mode !== undefined) await fs.chmod(staging, mode);
+          if (replace) await fs.rename(staging, target);
+          else {
+            await fs.link(staging, target);
+            await fs.unlink(staging);
+          }
+        },
+        release: async () => {},
+      };
+    },
+  };
+}
+
+/** Keeps each file's content before the write-back changes it, and puts it back on undo. */
+function undoRecorder() {
+  const before = new Map<string, Buffer | null>();
+  const turns: string[] = [];
+  const recorder: WriteBackRecorder = {
+    begin: async (conversationId) => { turns.push(conversationId); },
+    capture: async (_conversationId, _loopId, absolutePath) => {
+      if (before.has(absolutePath)) return;
+      before.set(absolutePath, await fs.readFile(absolutePath).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      }));
+    },
+    end: async () => {},
+  };
+  return {
+    recorder, turns, before,
+    async undo() {
+      for (const [file, content] of before) {
+        if (content === null) await fs.rm(file);
+        else await fs.writeFile(file, content);
+      }
+    },
+  };
+}
+
+describe('cloud tasks from this computer', () => {
+  let fixture: RunFixture;
+  let session: FileSession;
+  let transfers: TransferRegistry;
+  let hosts: Array<ReturnType<typeof createTransferHost>>;
+  let recordSets: Array<ReturnType<typeof createUploadRecords>>;
+  let bulks: MemoryBulk[];
+  let home: string;
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    vi.setSystemTime(new Date('2026-12-10T08:00:00Z'));
+    resetGoalDriverForTest();
+    hosts = [];
+    recordSets = [];
+    bulks = [];
+    home = await fs.realpath(await fs.mkdtemp(path.join(scratch, 'home-')));
+  });
+
+  afterEach(async () => {
+    for (const host of hosts) await host.dispose();
+    for (const records of recordSets) records.close();
+    for (const bulk of bulks) await bulk.close();
+    await session?.close();
+    await fixture?.close();
+    vi.useRealTimers();
+  });
+
+  async function open(answer: Parameters<typeof startRunFixture>[0]['answer'], available = 64 * GIB) {
+    fixture = await startRunFixture({ workerPath, scratch, answer, mountWorkspaces: true });
+    transfers = new TransferRegistry(() => fixture.store.now(), () => available);
+    const router = new MethodRouter();
+    registerUploadMethods(router, createUploads(fixture.store, transfers, () => available));
+    registerTaskMethods(router, createTasks(fixture.store, () => fixture.service));
+    registerResultMethods(router, createResults(fixture.store, transfers));
+    registerCloudFolderMethods(router, createCloudFolders(fixture.store, transfers));
+    session = await openFileSession(fixture.store, { router, events: fixture.events });
+  }
+
+  /** The Electron main process as it is after the app starts: records on disk, no connection yet. */
+  function startApp(options: { platform?: string; writes?: PublisherWrite[]; fail?: (action: string, request: Record<string, unknown>) => void } = {}) {
+    const records = createUploadRecords(path.join(home, 'app-data'));
+    recordSets.push(records);
+    const host = createTransferHost({
+      dataDir: path.join(home, 'app-data'), records, publisher: filePublisher(options.writes ?? []), platform: options.platform ?? process.platform,
+      openBulk: async () => {
+        const bulk = memoryBulk(transfers, session.device.deviceId);
+        bulks.push(bulk);
+        return bulk;
+      },
+    });
+    hosts.push(host);
+    const calls: Array<{ action: string; request: Record<string, unknown> }> = [];
+    const server = { serverId: session.identity.serverId };
+    const deps: CloudTaskDeps = {
+      call: session.client.call.bind(session.client),
+      // The renderer reaches the main process through IPC: requests and answers are copies.
+      host: async <T,>(action: CloudAction, request: Record<string, unknown>) => {
+        calls.push({ action, request });
+        options.fail?.(action, request);
+        return structuredClone(await host.dispatch(action, structuredClone(request), server)) as T;
+      },
+      serverId: server.serverId,
+      deviceId: session.device.deviceId,
+      newRequestId: () => randomUUID(),
+    };
+    return { deps, calls, records };
+  }
+
+  function writeBackDeps(deps: CloudTaskDeps, recorder: WriteBackRecorder): WriteBackDeps {
+    return { ...deps, recorder, join: (root, relative) => path.join(root, ...relative.split('/')) };
+  }
+
+  /** Runs the conversation to its end, allowing every command it asks for. */
+  async function settle(conversationId: string) {
+    for (;;) {
+      await until(fixture, stateIs(fixture, conversationId, 'waiting', 'finished', 'failed'));
+      const run = runOf(fixture, conversationId);
+      if (run.state !== 'waiting') return run.state;
+      const [item] = pendingItems(fixture.store, run.id);
+      fixture.service.decideApproval({ approvalId: item.id, revision: item.revision, allow: true, deviceId: session.device.deviceId });
+    }
+  }
+
+  async function folder(files: Record<string, string | { content: string; mode?: number } | { link: string }>) {
+    const root = path.join(home, 'Reports');
+    for (const [relative, value] of Object.entries(files)) {
+      const absolute = path.join(root, relative);
+      await fs.mkdir(path.dirname(absolute), { recursive: true });
+      if (typeof value === 'string') await fs.writeFile(absolute, value);
+      else if ('link' in value) await fs.symlink(value.link, absolute);
+      else {
+        await fs.writeFile(absolute, value.content);
+        if (value.mode !== undefined) await fs.chmod(absolute, value.mode);
+      }
+    }
+    return root;
+  }
+
+  /** The folder a conversation's task works in, on the server. */
+  const workspace = (conversationId: string) => {
+    const row = fixture.store.db.prepare('SELECT workspace_id FROM conversations WHERE id = ?').get(conversationId) as { workspace_id: string };
+    return path.join(fixture.root, 'data', 'workspaces', row.workspace_id);
+  };
+  const read = (file: string) => fs.readFile(file, 'utf8');
+  const mode = async (file: string) => (await fs.stat(file)).mode & 0o777;
+
+  it('sends a folder without its sensitive files, writes the results back in the four ways, and updates directly the second time', async () => {
+    const CLOUD_EDIT = [
+      "printf 'cloud notes' > notes.txt", "printf 'cloud a' > a.txt", "printf 'cloud b' > b.txt", 'echo cloud >> bin/run.sh',
+      'rm old.txt edited-old.txt', 'mkdir -p sub', "printf 'new' > sub/new.txt", 'ln -s ../notes.txt sub/link.txt',
+    ].join(' && ');
+    await open(script({
+      TASK_FOLDER: [{ calls: [{ id: 'edit', name: 'run_command', input: { command: CLOUD_EDIT } }] }, 'Done.',
+        { calls: [{ id: 'edit-2', name: 'run_command', input: { command: "printf 'cloud notes 2' > notes.txt" } }] }, 'Done again.'],
+    }));
+    const root = await folder({
+      'notes.txt': { content: 'notes', mode: 0o640 },
+      'bin/run.sh': { content: '#!/bin/sh\necho ran\n', mode: 0o755 },
+      'a.txt': 'a', 'b.txt': 'b', 'old.txt': 'old', 'edited-old.txt': 'eo',
+      'latest.txt': { link: 'notes.txt' }, 'outside.txt': { link: '../../secrets.txt' },
+      '.env': 'TOKEN=1', '.ssh/id_rsa': 'key', 'certs/server.pem': 'pem',
+    });
+    const writes: PublisherWrite[] = [];
+    const app = startApp({ writes });
+
+    const prepared = await prepareCloudTask(app.deps, { root, task: { message: 'TASK_FOLDER', ...TASK } });
+    expect(prepared.scan.excluded).toEqual([
+      { path: '.env', reason: 'sensitive' },
+      { path: '.ssh', reason: 'sensitive' },
+      { path: 'certs/server.pem', reason: 'sensitive' },
+      { path: 'outside.txt', reason: 'linkOutside' },
+    ]);
+    const sent = await sendCloudTask(app.deps, prepared);
+    expect(sent).toMatchObject({ status: 'created', queuePosition: 0 });
+    if (sent.status !== 'created') throw new Error('not created');
+    const { conversationId } = sent;
+    expect(await app.records.list('upload', session.identity.serverId)).toEqual([]);
+
+    const uploaded = workspace(conversationId);
+    expect((await fs.readdir(uploaded)).sort()).toEqual(['a.txt', 'b.txt', 'bin', 'edited-old.txt', 'latest.txt', 'notes.txt', 'old.txt']);
+    expect(await fs.readlink(path.join(uploaded, 'latest.txt'))).toBe('notes.txt');
+    expect((await fs.stat(path.join(uploaded, 'bin/run.sh'))).mode & 0o111).not.toBe(0);
+    expect(await settle(conversationId)).toBe('finished');
+
+    // The person kept working on the computer meanwhile.
+    await fs.writeFile(path.join(root, 'a.txt'), 'a local');
+    await fs.writeFile(path.join(root, 'b.txt'), 'b local');
+    await fs.writeFile(path.join(root, 'b（云端）.txt'), 'older copy');
+    await fs.writeFile(path.join(root, 'b（云端 2）.txt'), 'older copy 2');
+    await fs.writeFile(path.join(root, 'edited-old.txt'), 'eo local');
+
+    expect(await pendingWriteBacks(app.deps)).toEqual([{ conversationId, root }]);
+    const undo = undoRecorder();
+    const [result] = await writeBackPending(writeBackDeps(app.deps, undo.recorder));
+    expect(result).toEqual({
+      status: 'done', conversationId, root,
+      applied: [
+        { path: 'a.txt', outcome: 'savedAside' },
+        { path: 'b.txt', outcome: 'savedAside' },
+        { path: 'bin/run.sh', outcome: 'written', newSha256: sha('#!/bin/sh\necho ran\ncloud\n') },
+        { path: 'edited-old.txt', outcome: 'skipped' },
+        { path: 'notes.txt', outcome: 'written', newSha256: sha('cloud notes') },
+        { path: 'old.txt', outcome: 'deleted' },
+        { path: 'sub/link.txt', outcome: 'written', newSha256: sha('../notes.txt') },
+        { path: 'sub/new.txt', outcome: 'written', newSha256: sha('new') },
+      ],
+      asideNames: { 'a.txt': 'a（云端）.txt', 'b.txt': 'b（云端 3）.txt' },
+    });
+    // Unchanged here: written in place, permissions as they were.
+    expect(await read(path.join(root, 'notes.txt'))).toBe('cloud notes');
+    expect(await mode(path.join(root, 'notes.txt'))).toBe(0o640);
+    expect(await mode(path.join(root, 'bin/run.sh'))).toBe(0o755);
+    expect(await read(path.join(root, 'sub/new.txt'))).toBe('new');
+    expect(await fs.readlink(path.join(root, 'sub/link.txt'))).toBe('../notes.txt');
+    // Changed here too: nothing overwritten, the cloud version beside it.
+    expect(await read(path.join(root, 'a.txt'))).toBe('a local');
+    expect(await read(path.join(root, 'a（云端）.txt'))).toBe('cloud a');
+    expect(await read(path.join(root, 'b（云端）.txt'))).toBe('older copy');
+    expect(await read(path.join(root, 'b（云端 2）.txt'))).toBe('older copy 2');
+    expect(await read(path.join(root, 'b（云端 3）.txt'))).toBe('cloud b');
+    // Deleted in the cloud: gone when unchanged here, kept when changed.
+    await expect(fs.lstat(path.join(root, 'old.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await read(path.join(root, 'edited-old.txt'))).toBe('eo local');
+    // Files never sent stay as they are.
+    expect(await read(path.join(root, '.env'))).toBe('TOKEN=1');
+    expect(writes.every((write) => !write.replace || write.mode !== undefined)).toBe(true);
+    expect(await pendingWriteBacks(app.deps)).toEqual([]);
+    expect(await app.records.list('writeBack', session.identity.serverId)).toEqual([]);
+
+    // The write-back is one turn of changes that undo restores.
+    expect(undo.turns).toEqual([conversationId]);
+    expect([...undo.before.keys()].sort()).toEqual(['bin/run.sh', 'notes.txt', 'old.txt', 'sub/link.txt', 'sub/new.txt'].map((file) => path.join(root, file)));
+    await undo.undo();
+    expect(await read(path.join(root, 'notes.txt'))).toBe('notes');
+    expect(await read(path.join(root, 'old.txt'))).toBe('old');
+    await fs.writeFile(path.join(root, 'notes.txt'), 'cloud notes');
+
+    // The second round compares with the first write-back: the same file is updated in place.
+    await session.client.call('tasks.send', { conversationId, message: 'TASK_FOLDER again', clientRequestId: randomUUID() });
+    expect(await settle(conversationId)).toBe('finished');
+    writes.length = 0;
+    const second = await writeBack(writeBackDeps(app.deps, undoRecorder().recorder), conversationId, root);
+    // A file saved aside keeps its base, so it is listed again; the copy beside it already holds that version.
+    expect(second).toMatchObject({ status: 'done', asideNames: { 'a.txt': 'a（云端）.txt', 'b.txt': 'b（云端 3）.txt' } });
+    expect(writes.map((write) => write.name)).toEqual(['notes.txt']);
+    expect(second.status === 'done' && second.applied.find((file) => file.path === 'notes.txt')).toEqual({ path: 'notes.txt', outcome: 'written', newSha256: sha('cloud notes 2') });
+    expect(await read(path.join(root, 'notes.txt'))).toBe('cloud notes 2');
+    await expect(fs.lstat(path.join(root, 'notes（云端）.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
+  }, 120_000);
+
+  it('goes on with an upload the computer stopped in the middle of, sending only the chunks the server does not have', async () => {
+    await open(script({ TASK_BIG: ['Done.'] }));
+    const big = Buffer.alloc(9 * 1024 * 1024 + 5);
+    for (let index = 0; index < big.length; index++) big[index] = (index * 7 + 3) % 251;
+    const root = await folder({ 'small.txt': 'small' });
+    await fs.writeFile(path.join(root, 'big.bin'), big);
+
+    let chunks = 0;
+    const first = startApp({ fail: (action) => {
+      if (action === 'upload.chunk' && ++chunks === 3) throw new Error('The computer went to sleep');
+    } });
+    const prepared = await prepareCloudTask(first.deps, { root, task: { message: 'TASK_BIG', ...TASK } });
+    expect(prepared.scan.files.find((file) => file.path === 'big.bin')?.chunks).toHaveLength(3);
+    await expect(sendCloudTask(first.deps, prepared)).rejects.toThrow('The computer went to sleep');
+
+    // The app quits and starts again; its records still hold the upload.
+    for (const host of hosts) await host.dispose();
+    for (const records of recordSets) records.close();
+    recordSets = [];
+    hosts = [];
+    const again = startApp();
+    const [unfinished] = await again.records.list('upload', session.identity.serverId);
+    expect(unfinished.confirmed).toHaveLength(2);
+    const results = await resumeCloudTasks(again.deps);
+    expect(results).toMatchObject([{ result: { status: 'created' } }]);
+    const resent = again.calls.filter((call) => call.action === 'upload.chunk').map((call) => call.request.chunkSha256);
+    expect(resent).toHaveLength(2);
+    expect(resent.some((digest) => unfinished.confirmed.includes(digest as string))).toBe(false);
+    const created = results[0].result;
+    if (created.status !== 'created') throw new Error('not created');
+    expect((await fs.readFile(path.join(workspace(created.conversationId), 'big.bin'))).equals(big)).toBe(true);
+    expect(await again.records.list('upload', session.identity.serverId)).toEqual([]);
+  }, 120_000);
+
+  it('does not send a folder larger than the server has room for, and says both numbers', async () => {
+    await open(script({}), 5 * GIB + 10);
+    const root = await folder({ 'report.txt': '0123456789abcdefghij' });
+    const app = startApp();
+    const prepared = await prepareCloudTask(app.deps, { root, task: { message: 'TASK_FULL', ...TASK } });
+    expect(await sendCloudTask(app.deps, prepared)).toEqual({ status: 'noSpace', neededBytes: 20, freeBytes: 10 });
+    expect(app.calls.some((call) => call.action === 'upload.chunk')).toBe(false);
+    const [kept] = await app.records.list('upload', session.identity.serverId);
+    expect(kept).toMatchObject({ state: 'noSpace', space: { neededBytes: 20, freeBytes: 10 } });
+    expect(await resumeCloudTasks(app.deps)).toEqual([]);
+  }, 60_000);
+
+  it('goes on with a write-back the app quit in the middle of, writing no file twice', async () => {
+    await open(script({ TASK_THREE: [{ calls: [{ id: 'edit', name: 'run_command', input: {
+      command: "printf 'X' > x.txt && printf 'Y' > y.txt && printf 'Z' > z.txt",
+    } }] }, 'Done.'] }));
+    const root = await folder({ 'x.txt': 'x', 'y.txt': 'y', 'z.txt': 'z' });
+    const first = startApp();
+    const sent = await sendCloudTask(first.deps, await prepareCloudTask(first.deps, { root, task: { message: 'TASK_THREE', ...TASK } }));
+    if (sent.status !== 'created') throw new Error('not created');
+    expect(await settle(sent.conversationId)).toBe('finished');
+
+    // Quits after y.txt is in place, before its outcome is kept.
+    let saves = 0;
+    const quitting = startApp({ fail: (action) => {
+      if (action === 'writeBack.save' && ++saves === 3) throw new Error('The app quit');
+    } });
+    await expect(writeBack(writeBackDeps(quitting.deps, undoRecorder().recorder), sent.conversationId, root)).rejects.toThrow('The app quit');
+    expect(await read(path.join(root, 'x.txt'))).toBe('X');
+    expect(await read(path.join(root, 'y.txt'))).toBe('Y');
+    expect(await read(path.join(root, 'z.txt'))).toBe('z');
+
+    for (const host of hosts) await host.dispose();
+    for (const records of recordSets) records.close();
+    recordSets = [];
+    hosts = [];
+    const writes: PublisherWrite[] = [];
+    const again = startApp({ writes });
+    const result = await writeBack(writeBackDeps(again.deps, undoRecorder().recorder), sent.conversationId, root);
+    expect(result).toMatchObject({ status: 'done', applied: [
+      { path: 'x.txt', outcome: 'written' }, { path: 'y.txt', outcome: 'written' }, { path: 'z.txt', outcome: 'written' },
+    ] });
+    expect(writes.map((write) => write.name)).toEqual(['z.txt']);
+    expect(await read(path.join(root, 'z.txt'))).toBe('Z');
+    expect(await pendingWriteBacks(again.deps)).toEqual([]);
+  }, 120_000);
+
+  it('asks where to put the results when the folder is gone, then writes them where the person picked', async () => {
+    await open(script({ TASK_GONE: [{ calls: [{ id: 'edit', name: 'run_command', input: { command: "printf 'cloud' > notes.txt" } }] }, 'Done.'] }));
+    const root = await folder({ 'notes.txt': 'notes' });
+    const app = startApp();
+    const sent = await sendCloudTask(app.deps, await prepareCloudTask(app.deps, { root, task: { message: 'TASK_GONE', ...TASK } }));
+    if (sent.status !== 'created') throw new Error('not created');
+    expect(await settle(sent.conversationId)).toBe('finished');
+    await fs.rename(root, path.join(home, 'Moved'));
+
+    const deps = writeBackDeps(app.deps, undoRecorder().recorder);
+    expect(await writeBackPending(deps)).toEqual([{ status: 'needsFolder', conversationId: sent.conversationId }]);
+    const picked = path.join(home, 'Picked');
+    await fs.mkdir(picked);
+    expect(await writeBack(deps, sent.conversationId, picked)).toMatchObject({ status: 'done', root: picked, asideNames: {} });
+    expect(await read(path.join(picked, 'notes.txt'))).toBe('cloud');
+    expect(await read(path.join(home, 'Moved', 'notes.txt'))).toBe('notes');
+  }, 60_000);
+
+  it('sends files from a Windows computer without executable bits and writes back without changing permissions', async () => {
+    await open(script({ TASK_WIN: [{ calls: [{ id: 'edit', name: 'run_command', input: { command: "printf 'cloud' > tool.sh" } }] }, 'Done.'] }));
+    const root = await folder({ 'tool.sh': { content: 'echo tool', mode: 0o755 } });
+    const writes: PublisherWrite[] = [];
+    const app = startApp({ platform: 'win32', writes });
+    const prepared = await prepareCloudTask(app.deps, { root, task: { message: 'TASK_WIN', ...TASK } });
+    expect(prepared.scan.files).toMatchObject([{ path: 'tool.sh', executable: false }]);
+    const sent = await sendCloudTask(app.deps, prepared);
+    if (sent.status !== 'created') throw new Error('not created');
+    expect((await fs.stat(path.join(workspace(sent.conversationId), 'tool.sh'))).mode & 0o111).toBe(0);
+    expect(await settle(sent.conversationId)).toBe('finished');
+
+    expect(await writeBack(writeBackDeps(app.deps, undoRecorder().recorder), sent.conversationId, root)).toMatchObject({ status: 'done' });
+    expect(writes).toEqual([{ directory: root, name: 'tool.sh', replace: true, mode: undefined }]);
+  }, 60_000);
+
+  it('saves a result of a task without a folder, and fills a cloud folder from this computer', async () => {
+    await open(script({ TASK_EMPTY: [{ calls: [{ id: 'edit', name: 'run_command', input: { command: "printf 'made' > made.txt" } }] }, 'Done.'] }));
+    const app = startApp();
+    const created = await startCloudTask(app.deps, { task: { message: 'TASK_EMPTY', ...TASK } });
+    expect(await settle(created.conversationId)).toBe('finished');
+    const { changes } = await session.client.call('results.changes', { conversationId: created.conversationId });
+    const downloads = path.join(home, 'Downloads');
+    await fs.mkdir(downloads);
+    await fs.writeFile(path.join(downloads, 'made.txt'), 'mine');
+    expect(await saveResultFile(app.deps, { conversationId: created.conversationId, change: changes[0], folder: downloads })).toBe('made（云端）.txt');
+    expect(await read(path.join(downloads, 'made（云端）.txt'))).toBe('made');
+    expect(await read(path.join(downloads, 'made.txt'))).toBe('mine');
+
+    const material = await folder({ 'data.csv': 'a,b', '.env': 'TOKEN=1' });
+    const folderId = await createCloudFolder(app.deps, 'Material');
+    const added = await addFilesToCloudFolder(app.deps, folderId, [path.join(material, 'data.csv')]);
+    expect(added).toMatchObject([{ name: 'data.csv', sha256: sha('a,b') }]);
+    await expect(addFilesToCloudFolder(app.deps, folderId, [path.join(material, '.env')])).rejects.toMatchObject({ code: 'excluded' });
+    expect(await listCloudFolderFiles(app.deps, folderId)).toMatchObject([{ path: 'data.csv', sha256: sha('a,b') }]);
+    expect(await saveCloudFolderFile(app.deps, { folderId, path: 'data.csv', sha256: sha('a,b'), executable: false, folder: downloads })).toBe('data.csv');
+    expect(await read(path.join(downloads, 'data.csv'))).toBe('a,b');
+  }, 60_000);
+});

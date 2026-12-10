@@ -597,6 +597,9 @@ const CLOUD_ACTIONS = new Set([
   'device.describe', 'server.get', 'server.forget', 'pair.register',
   'link.open', 'link.send', 'link.read', 'link.close', 'bulk.download', 'bulk.upload',
   'library.snapshot', 'library.apply', 'migration.read', 'migration.save',
+  'upload.prepare', 'upload.list', 'upload.update', 'upload.chunk', 'upload.forget',
+  'writeBack.list', 'writeBack.save', 'writeBack.forget', 'writeBack.inspect', 'writeBack.download',
+  'writeBack.place', 'writeBack.link', 'writeBack.remove', 'file.describe', 'file.send', 'file.save',
 ]);
 
 // Cloud server connection (electron/cloud/linkHost.cjs); the host validates every request.

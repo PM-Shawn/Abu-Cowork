@@ -1,0 +1,534 @@
+'use strict';
+
+/**
+ * The bytes and files of cloud tasks, in the main process (tech plan §11): a folder's chunks go
+ * up over `abu-bulk/1`, results come down into staging and are put in place in the computer's
+ * folder without overwriting a file the person changed. The renderer drives the steps over
+ * `abu:cloud`; each request is checked here against the records this process keeps, so a page
+ * can only send the files of a folder it scanned and only write inside the task's folder.
+ */
+
+const { createHash, randomBytes, randomUUID } = require('node:crypto');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { CHUNK_BYTES, linkStaysInFolder, scanFolder } = require('./scanWorker.cjs');
+
+const READ_CHUNK = 256 * 1024;
+const MAX_ACK_BYTES = 4096;
+const MAX_ASIDE_NAMES = 1000;
+const SHA256 = /^[0-9a-f]{64}$/u;
+
+function hostError(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+function schemas() {
+  return require('../../src/core/cloud/uploadRecords.ts');
+}
+
+function protocol() {
+  return require('../../protocol/src/index.ts');
+}
+
+/** A canonical relative path: slash separated, no empty, `.` or `..` parts. */
+function relativePath(value) {
+  if (typeof value !== 'string' || value === '' || value.startsWith('/') || value.includes('\\') || value.includes('\u0000')
+    || /^[a-z]:/iu.test(value) || value.split('/').some((part) => part === '' || part === '.' || part === '..')) {
+    throw hostError('invalid', 'Invalid relative path');
+  }
+  return value;
+}
+
+function absoluteFolder(value) {
+  if (typeof value !== 'string' || !path.isAbsolute(value) || value.includes('\u0000')) throw hostError('invalid', 'Invalid folder');
+  return path.resolve(value);
+}
+
+function sha256Of(value) {
+  if (typeof value !== 'string' || !SHA256.test(value)) throw hostError('invalid', 'Invalid sha256');
+  return value;
+}
+
+function conversationFolder(value) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9-]{1,128}$/u.test(value)) throw hostError('invalid', 'Invalid conversation');
+  return value;
+}
+
+async function digestFile(file) {
+  const hash = createHash('sha256');
+  const handle = await fs.open(file, 'r');
+  try {
+    for await (const chunk of handle.createReadStream()) hash.update(chunk);
+  } finally {
+    await handle.close();
+  }
+  return hash.digest('hex');
+}
+
+const linkDigest = (target) => createHash('sha256').update(target).digest('hex');
+
+async function lstatOrNull(file) {
+  try {
+    return await fs.lstat(file);
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+/** The server's one-line answer to an upload stream: `{ok: true}` or `{ok: false, reason}`. */
+async function readAck(channel) {
+  let reply = Buffer.alloc(0);
+  for (let chunk = await channel.read(MAX_ACK_BYTES); chunk !== null; chunk = await channel.read(MAX_ACK_BYTES)) {
+    reply = Buffer.concat([reply, chunk]);
+    if (reply.length > MAX_ACK_BYTES) throw hostError('invalid', 'Invalid upload acknowledgement');
+  }
+  const line = reply.toString('utf8');
+  if (!line.endsWith('\n') || line.indexOf('\n') !== line.length - 1) throw hostError('invalid', 'Invalid upload acknowledgement');
+  const result = JSON.parse(line);
+  if (result?.ok !== true && (result?.ok !== false || typeof result.reason !== 'string')) throw hostError('invalid', 'Invalid upload acknowledgement');
+  return result;
+}
+
+/** 「名（云端）.ext」, then 「名（云端 2）.ext」, 「名（云端 3）.ext」... (tech plan §11.2 step 3). */
+function asideName(name, attempt) {
+  const extension = path.extname(name);
+  const stem = extension ? name.slice(0, -extension.length) : name;
+  return `${stem}（云端${attempt === 1 ? '' : ` ${attempt}`}）${extension}`;
+}
+
+/** The aside name of `relative`, in the same folder. */
+function asideRelative(relative, attempt) {
+  const parent = path.posix.dirname(relative);
+  const name = asideName(path.posix.basename(relative), attempt);
+  return parent === '.' ? name : `${parent}/${name}`;
+}
+
+/**
+ * The folder that holds `relative` below `root`, where each folder on the way is a real
+ * folder; missing ones are made when `create` is set. Null when one is missing otherwise.
+ */
+async function parentInside(root, relative, create) {
+  let current = root;
+  for (const part of relative.split('/').slice(0, -1)) {
+    current = path.join(current, part);
+    const stat = await fs.lstat(current).catch((error) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (stat === null) {
+      if (!create) return null;
+      await fs.mkdir(current);
+    } else if (!stat.isDirectory()) {
+      throw hostError('blocked', 'A file or link stands where a folder is expected');
+    }
+  }
+  return current;
+}
+
+/** What the computer's folder holds at a path. */
+async function inspectFile(root, relative) {
+  const parent = await parentInside(root, relative, false);
+  if (parent === null) return { kind: 'absent' };
+  const absolute = path.join(parent, path.basename(relative));
+  const stat = await fs.lstat(absolute).catch((error) => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (stat === null) return { kind: 'absent' };
+  if (stat.isSymbolicLink()) {
+    const linkTarget = (await fs.readlink(absolute)).split(path.sep).join('/');
+    return { kind: 'symlink', linkTarget, sha256: linkDigest(linkTarget) };
+  }
+  if (stat.isFile()) return { kind: 'file', sha256: await digestFile(absolute), size: stat.size, mode: stat.mode & 0o777 };
+  return { kind: 'other' };
+}
+
+/** No-overwrite publication through the native helper (`file_publication.rs`). */
+function createNativePublisher(createNativeFileSession) {
+  return {
+    async select(directory, name, sourcePath) {
+      const folder = { path: directory, purpose: 'traverse', followFinalSymlink: false };
+      const source = { path: sourcePath, purpose: 'read', followFinalSymlink: false };
+      const session = createNativeFileSession([folder, source]);
+      try {
+        const parent = await session.request('observe', folder);
+        const input = await session.request('observe', source);
+        const target = await session.request('publication-target', { reference: parent.reference, name });
+        if (typeof target?.exists !== 'boolean') throw new Error('Invalid native publication target');
+        return {
+          exists: target.exists,
+          async write({ size, replace, mode }) {
+            const result = await session.request('publication-write', {
+              reference: parent.reference, sourceReference: input.reference, size, replace,
+              stagingName: `.abu-cloud-save.${randomBytes(32).toString('hex')}`, ...(mode === undefined ? {} : { mode }),
+            });
+            if (result?.published !== true) throw new Error('Invalid native publication result');
+          },
+          release: () => session.release(),
+        };
+      } catch (error) {
+        await session.release();
+        throw error;
+      }
+    },
+  };
+}
+
+/**
+ * @param {{
+ *   dataDir: string,
+ *   records: ReturnType<typeof import('./uploadRecords.cjs').createUploadRecords>,
+ *   publisher: ReturnType<typeof createNativePublisher>,
+ *   openBulk: (server: object) => Promise<{ openStream(): Promise<{ write(b: Uint8Array): Promise<void>, finish(): Promise<void>, read(n: number): Promise<Uint8Array | null> }>, close(): Promise<void> }>,
+ *   platform?: string,
+ *   scan?: typeof scanFolder,
+ *   onScanProgress?: (progress: { root: string, files: number, bytes: number }) => void,
+ * }} options
+ */
+function createTransferHost(options) {
+  const { dataDir, records, publisher, openBulk, platform = process.platform, scan = scanFolder, onScanProgress = () => {} } = options;
+  const stagingRoot = path.join(dataDir, 'writeback');
+  let bulk = null;
+
+  async function stream(server) {
+    bulk ??= await openBulk(server);
+    return bulk.openStream();
+  }
+
+  /**
+   * A transfer that failed may have lost its connection (the computer slept): the next one
+   * dials again. The failure itself reaches the renderer, which resumes from its records.
+   */
+  async function overBulk(work) {
+    try {
+      return await work();
+    } catch (error) {
+      const ended = bulk;
+      bulk = null;
+      await ended?.close();
+      throw error;
+    }
+  }
+
+  function uploadRecord(server, clientRequestId) {
+    const record = records.get('upload', clientRequestId);
+    if (!record || record.serverId !== server.serverId) throw hostError('invalid', 'Unknown cloud upload');
+    return record;
+  }
+
+  function writeBackRecord(server, clientRequestId) {
+    const record = records.get('writeBack', clientRequestId);
+    if (!record || record.serverId !== server.serverId) throw hostError('invalid', 'Unknown cloud write-back');
+    return record;
+  }
+
+  /** The bytes of one chunk of the scanned folder, checked against the digest it had. */
+  async function readChunk(record, digest) {
+    for (const file of record.scan.files) {
+      const index = file.chunks.indexOf(digest);
+      if (index < 0) continue;
+      const offset = index * CHUNK_BYTES;
+      const length = Math.min(CHUNK_BYTES, file.size - offset);
+      const bytes = Buffer.alloc(length);
+      const handle = await fs.open(path.join(record.scan.root, file.localPath), 'r');
+      try {
+        let filled = 0;
+        while (filled < length) {
+          const { bytesRead } = await handle.read(bytes, filled, length - filled, offset + filled);
+          if (bytesRead === 0) break;
+          filled += bytesRead;
+        }
+        if (filled !== length) throw hostError('sourceChanged', `${file.path} changed after it was read`);
+      } finally {
+        await handle.close();
+      }
+      if (createHash('sha256').update(bytes).digest('hex') !== digest) throw hostError('sourceChanged', `${file.path} changed after it was read`);
+      return bytes;
+    }
+    throw hostError('invalid', 'The chunk is not part of the upload');
+  }
+
+  async function sendChunk(server, request) {
+    const record = uploadRecord(server, request.clientRequestId);
+    const digest = sha256Of(request.chunkSha256);
+    const header = protocol().bulkHeaderSchema.parse(request.header);
+    if (header.kind !== 'upload') throw hostError('invalid', 'Invalid upload header');
+    const bytes = await readChunk(record, digest);
+    if (header.offset > bytes.length) throw hostError('invalid', 'Invalid upload offset');
+    const channel = await stream(server);
+    await channel.write(Buffer.from(JSON.stringify({ transferId: header.transferId, kind: 'upload', offset: header.offset }) + '\n'));
+    for (let offset = header.offset; offset < bytes.length; offset += READ_CHUNK) {
+      await channel.write(bytes.subarray(offset, Math.min(offset + READ_CHUNK, bytes.length)));
+    }
+    await channel.finish();
+    return readAck(channel);
+  }
+
+  function stagedPath(group, digest) {
+    return path.join(stagingRoot, conversationFolder(group), sha256Of(digest));
+  }
+
+  /**
+   * Downloads a file into `final`, resuming a partial download, and checks its digest. A file
+   * already there was checked when it arrived.
+   */
+  async function download(server, headerValue, final, sha256) {
+    if ((await lstatOrNull(final))?.isFile()) return null;
+    const header = protocol().bulkHeaderSchema.parse(headerValue);
+    if (header.kind !== 'download') throw hostError('invalid', 'Invalid download header');
+    await fs.mkdir(path.dirname(final), { recursive: true, mode: 0o700 });
+    const partial = `${final}.part`;
+    const offset = (await lstatOrNull(partial))?.size ?? 0;
+    const channel = await stream(server);
+    await channel.write(Buffer.from(JSON.stringify({ transferId: header.transferId, kind: 'download', offset }) + '\n'));
+    const handle = await fs.open(partial, offset === 0 ? 'w' : 'a', 0o600);
+    try {
+      for (let chunk = await channel.read(READ_CHUNK); chunk !== null; chunk = await channel.read(READ_CHUNK)) {
+        await handle.write(chunk);
+      }
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    if (await digestFile(partial) !== sha256) {
+      await fs.rm(partial);
+      throw hostError('digestMismatch', 'The downloaded file does not match its digest');
+    }
+    await fs.rename(partial, final);
+    return null;
+  }
+
+  /** Files the person picked to add to a cloud folder, by the token `cloudFolder.describe` gave. */
+  const pickedFiles = new Map();
+
+  /** Reads one file the person picked; the sensitive files of §11.1 are refused. */
+  async function describeFile(request) {
+    const { isExcludedFromUpload } = require('../../src/core/cloud/uploadExclusions.ts');
+    const absolute = absoluteFolder(request.path);
+    if (isExcludedFromUpload(absolute.split(path.sep).filter(Boolean).join('/'))) throw hostError('excluded', 'This file is never sent to the cloud');
+    const stat = await fs.lstat(absolute);
+    if (!stat.isFile()) throw hostError('invalid', 'Only a file can be added to a cloud folder');
+    const file = {
+      name: path.basename(absolute).normalize('NFC'), size: stat.size, sha256: await digestFile(absolute),
+      mtime: Math.floor(stat.mtimeMs), executable: platform !== 'win32' && (stat.mode & 0o111) !== 0,
+    };
+    const token = randomUUID();
+    pickedFiles.set(token, { ...file, absolute });
+    return { token, ...file };
+  }
+
+  /** Sends a picked file whole to the offer `cloudFolders.files.put` made. */
+  async function sendFile(server, request) {
+    const picked = pickedFiles.get(request.token);
+    if (!picked) throw hostError('invalid', 'Unknown picked file');
+    const header = protocol().bulkHeaderSchema.parse(request.header);
+    if (header.kind !== 'upload') throw hostError('invalid', 'Invalid upload header');
+    const handle = await fs.open(picked.absolute, 'r');
+    try {
+      const stat = await handle.stat();
+      if (stat.size !== picked.size || header.offset > stat.size) throw hostError('sourceChanged', `${picked.name} changed after it was read`);
+      const channel = await stream(server);
+      await channel.write(Buffer.from(JSON.stringify({ transferId: header.transferId, kind: 'upload', offset: header.offset }) + '\n'));
+      const buffer = Buffer.alloc(READ_CHUNK);
+      for (let position = header.offset; position < picked.size;) {
+        const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, picked.size - position), position);
+        if (bytesRead === 0) throw hostError('sourceChanged', `${picked.name} changed after it was read`);
+        await channel.write(buffer.subarray(0, bytesRead));
+        position += bytesRead;
+      }
+      await channel.finish();
+      return readAck(channel);
+    } finally {
+      await handle.close();
+    }
+  }
+
+  /** The permissions a new file gets; Windows keeps the folder's own rules. */
+  function newFileMode(executable) {
+    if (platform === 'win32') return undefined;
+    return executable ? 0o755 : 0o644;
+  }
+
+  async function asideNameFree(directory, name) {
+    const wanted = name.normalize('NFC');
+    return !(await fs.readdir(directory)).some((entry) => entry.normalize('NFC') === wanted);
+  }
+
+  /**
+   * Puts a downloaded file in the computer's folder. `create` writes a name that is free,
+   * `replace` a file still holding `expectedSha256`, `aside` the first free 「（云端）」 name.
+   * `placed: false` tells that the folder changed meanwhile; nothing was written.
+   */
+  async function place(request, staged) {
+    const root = absoluteFolder(request.root);
+    const relative = relativePath(request.path);
+    const size = (await fs.lstat(staged)).size;
+    const directory = await parentInside(root, relative, true);
+    const name = path.basename(relative);
+    if (request.how === 'create' || request.how === 'replace') {
+      const selection = await publisher.select(directory, name, staged);
+      try {
+        if (request.how === 'create') {
+          if (selection.exists) return { placed: false };
+          await selection.write({ size, replace: false, mode: newFileMode(request.executable === true) });
+          return { placed: true, path: relative };
+        }
+        if (!selection.exists) return { placed: false };
+        // Read after the selection: the helper refuses the rename if the file changes from here on.
+        const current = await inspectFile(root, relative);
+        if (current.kind !== 'file' || current.sha256 !== sha256Of(request.expectedSha256)) return { placed: false };
+        await selection.write({ size, replace: true, mode: platform === 'win32' ? undefined : current.mode });
+        return { placed: true, path: relative };
+      } finally {
+        await selection.release();
+      }
+    }
+    if (request.how !== 'aside') throw hostError('invalid', 'Invalid placement');
+    const digest = sha256Of(request.sha256);
+    for (let attempt = 1; attempt <= MAX_ASIDE_NAMES; attempt++) {
+      const candidate = asideRelative(relative, attempt);
+      if (!(await asideNameFree(directory, path.basename(candidate)))) {
+        // A copy of this very version is already beside it (an earlier write-back).
+        const existing = await inspectFile(root, candidate);
+        if (existing.kind === 'file' && existing.sha256 === digest) return { placed: true, path: candidate };
+        continue;
+      }
+      const selection = await publisher.select(directory, path.basename(candidate), staged);
+      try {
+        if (selection.exists) continue;
+        await selection.write({ size, replace: false, mode: newFileMode(request.executable === true) });
+        return { placed: true, path: candidate };
+      } finally {
+        await selection.release();
+      }
+    }
+    throw hostError('blocked', 'No free name for the cloud copy');
+  }
+
+  /** The link counterpart of `place`; a link never overwrites a name either. */
+  async function placeLink(request) {
+    const root = absoluteFolder(request.root);
+    const relative = relativePath(request.path);
+    const target = request.linkTarget;
+    if (typeof target !== 'string' || !linkStaysInFolder(relative, target)) throw hostError('invalid', 'The link leaves the folder');
+    const directory = await parentInside(root, relative, true);
+    const name = path.basename(relative);
+    const create = (candidate) => fs.symlink(target, path.join(directory, candidate)).then(() => true, (error) => {
+      if (error.code === 'EEXIST') return false;
+      throw error;
+    });
+    if (request.how === 'create') return (await create(name)) ? { placed: true, path: relative } : { placed: false };
+    if (request.how === 'replace') {
+      const current = await inspectFile(root, relative);
+      if (current.kind !== 'symlink' || current.sha256 !== sha256Of(request.expectedSha256)) return { placed: false };
+      const temporary = `.abu-cloud-link.${randomUUID()}`;
+      await fs.symlink(target, path.join(directory, temporary));
+      await fs.rename(path.join(directory, temporary), path.join(directory, name));
+      return { placed: true, path: relative };
+    }
+    if (request.how !== 'aside') throw hostError('invalid', 'Invalid placement');
+    for (let attempt = 1; attempt <= MAX_ASIDE_NAMES; attempt++) {
+      const candidate = asideRelative(relative, attempt);
+      if (!(await asideNameFree(directory, path.basename(candidate)))) {
+        const existing = await inspectFile(root, candidate);
+        if (existing.kind === 'symlink' && existing.linkTarget === target) return { placed: true, path: candidate };
+        continue;
+      }
+      if (await create(path.basename(candidate))) return { placed: true, path: candidate };
+    }
+    throw hostError('blocked', 'No free name for the cloud copy');
+  }
+
+  /** Deletes a file or link the cloud task deleted, while it still holds `expectedSha256`. */
+  async function remove(request) {
+    const root = absoluteFolder(request.root);
+    const relative = relativePath(request.path);
+    const current = await inspectFile(root, relative);
+    if (current.kind === 'absent') return { removed: true };
+    if ((current.kind !== 'file' && current.kind !== 'symlink') || current.sha256 !== sha256Of(request.expectedSha256)) return { removed: false };
+    await fs.unlink(path.join(root, relative));
+    return { removed: true };
+  }
+
+  async function dispatch(action, request, server) {
+    switch (action) {
+      case 'upload.prepare': {
+        const { cloudTaskRequestSchema, uploadRecordSchema } = schemas();
+        const root = absoluteFolder(request.root);
+        const task = cloudTaskRequestSchema.parse(request.task);
+        const scanned = await scan(root, { platform, onProgress: (progress) => onScanProgress({ root, ...progress }) });
+        return records.put(uploadRecordSchema.parse({
+          kind: 'upload', clientRequestId: randomUUID(), serverId: server.serverId, scan: scanned, task,
+          commitRequestId: randomUUID(), createRequestId: randomUUID(), putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
+        }));
+      }
+      case 'upload.list': return records.list('upload', server.serverId);
+      case 'upload.update': {
+        const record = uploadRecord(server, request.clientRequestId);
+        return records.put({ ...record, ...schemas().uploadPatchSchema.parse(request.patch) });
+      }
+      case 'upload.chunk': return overBulk(() => sendChunk(server, request));
+      case 'upload.forget':
+        uploadRecord(server, request.clientRequestId);
+        records.remove('upload', request.clientRequestId);
+        return null;
+      case 'writeBack.list': return records.list('writeBack', server.serverId);
+      case 'writeBack.save': {
+        const record = schemas().writeBackRecordSchema.parse(request.record);
+        if (record.serverId !== server.serverId) throw hostError('invalid', 'The write-back belongs to another server');
+        absoluteFolder(record.root);
+        conversationFolder(record.conversationId);
+        return records.put(record);
+      }
+      case 'writeBack.forget': {
+        const record = writeBackRecord(server, request.clientRequestId);
+        records.remove('writeBack', record.clientRequestId);
+        await fs.rm(path.join(stagingRoot, record.conversationId), { recursive: true, force: true });
+        return null;
+      }
+      case 'writeBack.inspect': {
+        const root = absoluteFolder(request.root);
+        if (!Array.isArray(request.paths)) throw hostError('invalid', 'Invalid paths');
+        const rootExists = await fs.stat(root).then((stat) => stat.isDirectory(), (error) => {
+          if (error.code === 'ENOENT') return false;
+          throw error;
+        });
+        const files = {};
+        if (rootExists) for (const relative of request.paths) files[relativePath(relative)] = await inspectFile(root, relative);
+        return { rootExists, files };
+      }
+      case 'writeBack.download':
+        return overBulk(() => download(server, request.header, stagedPath(request.conversationId, request.sha256), request.sha256));
+      case 'writeBack.place': return place(request, stagedPath(request.conversationId, request.sha256));
+      case 'writeBack.link': return placeLink(request);
+      case 'writeBack.remove': return remove(request);
+      case 'file.describe': return describeFile(request);
+      case 'file.send': return overBulk(() => sendFile(server, request));
+      case 'file.save': {
+        // One file into a folder the person picked, beside any file of the same name.
+        if (typeof request.name !== 'string' || request.name.includes('/')) throw hostError('invalid', 'Invalid file name');
+        const staged = stagedPath(request.group, request.sha256);
+        await overBulk(() => download(server, request.header, staged, request.sha256));
+        const placement = { root: request.folder, path: relativePath(request.name), sha256: request.sha256, executable: request.executable };
+        const created = await place({ ...placement, how: 'create' }, staged);
+        const placed = created.placed ? created : await place({ ...placement, how: 'aside' }, staged);
+        await fs.rm(staged);
+        return placed;
+      }
+      default: throw hostError('invalid', 'Cloud: unsupported action');
+    }
+  }
+
+  async function dispose() {
+    const open = bulk;
+    bulk = null;
+    await open?.close();
+  }
+
+  return { dispatch, dispose };
+}
+
+module.exports = { asideName, createNativePublisher, createTransferHost, hostError };

@@ -1,0 +1,230 @@
+/**
+ * Results back to the computer (tech plan §11.2, S6). Each file the cloud task created,
+ * changed or deleted is compared with the folder now: unchanged since the upload, it is
+ * written (and can be undone like any turn's changes); changed here too, the cloud version goes
+ * beside it as 「原文件名（云端）.扩展名」 and nothing is overwritten. Every file's outcome is
+ * kept as it happens, so a write-back the app quit in the middle of goes on without writing a
+ * file twice; `results.applied` then makes this folder the server's new base.
+ */
+import { beginTurn, endTurn } from '@/core/session/turnChanges';
+import { snapshotBeforeAiEdit } from '@/utils/aiEditSnapshots';
+import { resumeCloudTasks, type CloudTaskDeps } from './uploadPlan';
+import type { AppliedFile, FileChange, WriteBackRecord } from './uploadRecords';
+
+/** What the computer's folder holds at a path (`writeBack.inspect`). */
+export type LocalFile =
+  | { kind: 'absent' }
+  | { kind: 'file'; sha256: string; size: number; mode: number }
+  | { kind: 'symlink'; linkTarget: string; sha256: string }
+  | { kind: 'other' };
+
+/** Keeps a file as it is before the write-back changes it, for undo (`TurnUndoDialog`). */
+export interface WriteBackRecorder {
+  begin(conversationId: string, loopId: string, root: string): Promise<void>;
+  capture(conversationId: string, loopId: string, absolutePath: string): Promise<void>;
+  end(loopId: string, root: string): Promise<void>;
+}
+
+/** The write-back as one turn of the conversation's changes. */
+export const turnRecorder: WriteBackRecorder = {
+  begin: (conversationId, loopId, root) => beginTurn(conversationId, loopId, root),
+  capture: (conversationId, loopId, absolutePath) => snapshotBeforeAiEdit(absolutePath, { loopId, conversationId }),
+  end: (loopId, root) => endTurn(loopId, { workspacePath: root }),
+};
+
+export interface WriteBackDeps extends CloudTaskDeps {
+  recorder: WriteBackRecorder;
+  /** Joins the folder and a relative path the way this computer writes paths. */
+  join: (root: string, relative: string) => string;
+}
+
+export type WriteBackResult =
+  /** The folder the task came from is gone: the person picks where the results go (S6). */
+  | { status: 'needsFolder'; conversationId: string }
+  | { status: 'done'; conversationId: string; root: string; applied: AppliedFile[]; asideNames: Record<string, string> };
+
+type Placed = { placed: true; path: string } | { placed: false };
+
+async function savedRecord(deps: WriteBackDeps, conversationId: string): Promise<WriteBackRecord | undefined> {
+  const records = await deps.host<WriteBackRecord[]>('writeBack.list', { serverId: deps.serverId });
+  return records.find((record) => record.conversationId === conversationId);
+}
+
+/**
+ * Writes the results of `conversationId` into `root` (the folder it was sent from, or one the
+ * person picked). Resumes the write-back the records hold for the conversation.
+ */
+export async function writeBack(deps: WriteBackDeps, conversationId: string, root: string): Promise<WriteBackResult> {
+  let record = await savedRecord(deps, conversationId);
+  if (!record) {
+    const { changes } = await deps.call('results.changes', { conversationId });
+    record = { kind: 'writeBack', clientRequestId: deps.newRequestId(), serverId: deps.serverId, conversationId, root, changes, outcomes: {}, asideNames: {} };
+  } else if (record.root !== root) {
+    record = { ...record, root };
+  }
+  const pending = record.changes.filter((change) => !record!.outcomes[change.path]);
+  const inspected = await deps.host<{ rootExists: boolean; files: Record<string, LocalFile> }>('writeBack.inspect', {
+    serverId: deps.serverId, root, paths: pending.map((change) => change.path),
+  });
+  if (!inspected.rootExists) {
+    await deps.host('writeBack.save', { serverId: deps.serverId, record });
+    return { status: 'needsFolder', conversationId };
+  }
+  await deps.host('writeBack.save', { serverId: deps.serverId, record });
+
+  const loopId = deps.newRequestId();
+  if (pending.length > 0) await deps.recorder.begin(conversationId, loopId, root);
+  try {
+    for (const change of pending) {
+      const outcome = await writeFile(deps, record, loopId, change, inspected.files[change.path]);
+      record = {
+        ...record,
+        outcomes: { ...record.outcomes, [change.path]: outcome.applied },
+        asideNames: outcome.asideName ? { ...record.asideNames, [change.path]: outcome.asideName } : record.asideNames,
+      };
+      await deps.host('writeBack.save', { serverId: deps.serverId, record });
+    }
+  } finally {
+    if (pending.length > 0) await deps.recorder.end(loopId, root);
+  }
+
+  const applied = record.changes.map((change) => record!.outcomes[change.path]);
+  await deps.call('results.applied', { conversationId, applied, clientRequestId: record.clientRequestId });
+  await deps.host('writeBack.forget', { serverId: deps.serverId, clientRequestId: record.clientRequestId });
+  return { status: 'done', conversationId, root, applied, asideNames: record.asideNames };
+}
+
+async function writeFile(deps: WriteBackDeps, record: WriteBackRecord, loopId: string, change: FileChange, local: LocalFile)
+  : Promise<{ applied: AppliedFile; asideName?: string }> {
+  const { conversationId, root } = record;
+  const absolute = deps.join(root, change.path);
+  const base = change.kind === 'created' ? null : change.baseSha256;
+
+  if (change.kind === 'deleted') {
+    // §11.2 step 4: delete only what the computer still has as it was uploaded.
+    if (local.kind === 'absent') return { applied: { path: change.path, outcome: 'deleted' } };
+    if ((local.kind === 'file' || local.kind === 'symlink') && local.sha256 === base) {
+      await deps.recorder.capture(conversationId, loopId, absolute);
+      const { removed } = await deps.host<{ removed: boolean }>('writeBack.remove', { serverId: deps.serverId, root, path: change.path, expectedSha256: base });
+      if (removed) return { applied: { path: change.path, outcome: 'deleted' } };
+    }
+    return { applied: { path: change.path, outcome: 'skipped' } };
+  }
+
+  const isLink = change.linkTarget !== undefined;
+  const localSha = local.kind === 'file' || local.kind === 'symlink' ? local.sha256 : null;
+  const sameKind = local.kind === (isLink ? 'symlink' : 'file');
+  // Written before the app stopped, or the same content already here.
+  if (sameKind && localSha === change.newSha256) return { applied: { path: change.path, outcome: 'written', newSha256: change.newSha256 } };
+
+  if (!isLink) {
+    const offer = await deps.call('results.get', { conversationId, path: change.path });
+    await deps.host('writeBack.download', { serverId: deps.serverId, conversationId, path: change.path, sha256: change.newSha256, header: offer });
+  }
+  const put = (how: 'create' | 'replace' | 'aside') => deps.host<Placed>(isLink ? 'writeBack.link' : 'writeBack.place', {
+    serverId: deps.serverId, conversationId, root, path: change.path, sha256: change.newSha256, how,
+    executable: change.executable, ...(isLink ? { linkTarget: change.linkTarget } : {}), ...(how === 'replace' ? { expectedSha256: base } : {}),
+  });
+
+  // §11.2 step 2: the computer's file is as it was uploaded, or there is no file of that name
+  // (a new file, or a folder the person picked in place of the one that is gone).
+  if (local.kind === 'absent' || (sameKind && localSha === base)) {
+    await deps.recorder.capture(conversationId, loopId, absolute);
+    const placed = await put(local.kind === 'absent' ? 'create' : 'replace');
+    if (placed.placed) return { applied: { path: change.path, outcome: 'written', newSha256: change.newSha256 } };
+  }
+  // §11.2 step 3: changed here as well; the cloud version goes beside it.
+  const aside = await put('aside');
+  if (!aside.placed) throw new Error('The cloud copy could not be saved');
+  return { applied: { path: change.path, outcome: 'savedAside' }, asideName: aside.path };
+}
+
+/**
+ * Conversations whose results this computer still has to write back, for when it connects
+ * (tech plan §11.2: a computer that was offline checks on its next connection).
+ */
+export async function pendingWriteBacks(deps: CloudTaskDeps): Promise<Array<{ conversationId: string; root: string }>> {
+  const { items } = await deps.call('conversations.list', {});
+  return items.filter((item) => item.writeBackPending && item.origin?.deviceId === deps.deviceId && item.origin.path)
+    .map((item) => ({ conversationId: item.id, root: item.origin!.path! }));
+}
+
+/** Writes back every pending conversation; those whose folder is gone come back as `needsFolder`. */
+export async function writeBackPending(deps: WriteBackDeps): Promise<WriteBackResult[]> {
+  const results: WriteBackResult[] = [];
+  for (const { conversationId, root } of await pendingWriteBacks(deps)) results.push(await writeBack(deps, conversationId, root));
+  return results;
+}
+
+/** Everything this computer left unfinished: uploads that stopped, then results not yet written back. */
+export async function resumeCloudWork(deps: WriteBackDeps) {
+  const uploads = await resumeCloudTasks(deps);
+  const writeBacks = await writeBackPending(deps);
+  return { uploads, writeBacks };
+}
+
+export interface CloudTaskWatch {
+  connection: {
+    subscribe(listener: () => void): () => void;
+    getSnapshot(): { status: string; revision: number; server: unknown };
+    connect(): Promise<void>;
+  };
+  /** The computer woke up (`cloud-power-resume` from the main process). */
+  onPowerResume(listener: () => void): () => void;
+  /** `resumeCloudWork` with the current connection's deps, and what to do with its results. */
+  resume(): Promise<void>;
+}
+
+/**
+ * Resumes unfinished cloud work each time the connection comes up, and connects at once when
+ * the computer wakes up instead of waiting for the next scheduled attempt. Returns the stop.
+ */
+export function watchCloudTasks(watch: CloudTaskWatch): () => void {
+  let handled = -1;
+  let running: Promise<void> | null = null;
+  let again = false;
+  const run = () => {
+    if (running) {
+      again = true;
+      return;
+    }
+    running = watch.resume().finally(() => {
+      running = null;
+      if (again) {
+        again = false;
+        run();
+      }
+    });
+  };
+  const check = () => {
+    const snapshot = watch.connection.getSnapshot();
+    if (snapshot.status !== 'connected' || snapshot.revision === handled) return;
+    handled = snapshot.revision;
+    run();
+  };
+  const stopConnection = watch.connection.subscribe(check);
+  const stopPower = watch.onPowerResume(() => {
+    if (watch.connection.getSnapshot().server) void watch.connection.connect();
+  });
+  check();
+  return () => {
+    stopConnection();
+    stopPower();
+  };
+}
+
+/**
+ * 「保存到电脑」 for a task without a folder: one result file into a folder the person picked,
+ * beside any file of the same name.
+ */
+export async function saveResultFile(deps: CloudTaskDeps, input: { conversationId: string; change: FileChange; folder: string }) {
+  const { conversationId, change, folder } = input;
+  if (change.kind === 'deleted' || change.linkTarget !== undefined) throw new Error('Only a result file can be saved');
+  const offer = await deps.call('results.get', { conversationId, path: change.path });
+  const placed = await deps.host<Placed>('file.save', {
+    serverId: deps.serverId, group: conversationId, sha256: change.newSha256, header: offer,
+    folder, name: change.path.split('/').pop()!, executable: change.executable,
+  });
+  if (!placed.placed) throw new Error('The result could not be saved');
+  return placed.path;
+}

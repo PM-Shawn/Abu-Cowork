@@ -1,0 +1,75 @@
+import { randomUUID } from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { asideName, createTransferHost } from './transfer.cjs';
+import { createUploadRecords } from './uploadRecords.cjs';
+
+const scratch = path.join(process.cwd(), '.agent', 'cloud-transfer-tests');
+const SHA = 'b'.repeat(64);
+const server = { serverId: 'server-1' };
+
+describe('cloud transfer host checks', () => {
+  let dataDir: string;
+  let records: ReturnType<typeof createUploadRecords>;
+  let host: ReturnType<typeof createTransferHost>;
+
+  beforeEach(async () => {
+    await fs.mkdir(scratch, { recursive: true });
+    dataDir = await fs.realpath(await fs.mkdtemp(path.join(scratch, 'host-')));
+    records = createUploadRecords(path.join(dataDir, 'app'));
+    host = createTransferHost({
+      dataDir: path.join(dataDir, 'app'), records,
+      publisher: { select: async () => { throw new Error('No write expected'); } },
+      openBulk: async () => { throw new Error('No connection expected'); },
+    });
+  });
+
+  afterEach(async () => {
+    await host.dispose();
+    records.close();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+
+  it.each(['../a', '/etc/passwd', 'a/../../b', 'C:/Windows/x', 'a\\b', 'a//b', './a'])('refuses to write the result path %s', async (relative) => {
+    await expect(host.dispatch('writeBack.place', { root: dataDir, path: relative, conversationId: 'c-1', sha256: SHA, how: 'create' }, server))
+      .rejects.toMatchObject({ code: 'invalid' });
+    await expect(host.dispatch('writeBack.remove', { root: dataDir, path: relative, expectedSha256: SHA }, server))
+      .rejects.toMatchObject({ code: 'invalid' });
+  });
+
+  it('refuses a folder that is not absolute and a link that leaves the folder', async () => {
+    await expect(host.dispatch('writeBack.inspect', { root: 'Reports', paths: [] }, server)).rejects.toMatchObject({ code: 'invalid' });
+    await expect(host.dispatch('writeBack.link', { root: dataDir, path: 'a/link', linkTarget: '../../outside', how: 'create' }, server))
+      .rejects.toMatchObject({ code: 'invalid' });
+  });
+
+  it('writes no file through a link standing where a folder is expected', async () => {
+    await fs.mkdir(path.join(dataDir, 'outside'));
+    await fs.mkdir(path.join(dataDir, 'root'));
+    await fs.symlink('../outside', path.join(dataDir, 'root', 'sub'));
+    await expect(host.dispatch('writeBack.link', { root: path.join(dataDir, 'root'), path: 'sub/link', linkTarget: 'x', how: 'create' }, server))
+      .rejects.toMatchObject({ code: 'blocked' });
+    expect(await fs.readdir(path.join(dataDir, 'outside'))).toEqual([]);
+  });
+
+  it('sends only chunks of an upload this computer prepared for the same server', async () => {
+    await expect(host.dispatch('upload.chunk', { clientRequestId: randomUUID(), chunkSha256: SHA, header: { transferId: 't', kind: 'upload', offset: 0 } }, server))
+      .rejects.toMatchObject({ code: 'invalid' });
+    const root = path.join(dataDir, 'folder');
+    await fs.mkdir(root);
+    await fs.writeFile(path.join(root, 'a.txt'), 'a');
+    const prepared = await host.dispatch('upload.prepare', { root, task: { message: 'm', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } } }, server);
+    await expect(host.dispatch('upload.chunk', { clientRequestId: prepared.clientRequestId, chunkSha256: SHA, header: { transferId: 't', kind: 'upload', offset: 0 } }, server))
+      .rejects.toMatchObject({ code: 'invalid' });
+    await expect(host.dispatch('upload.update', { clientRequestId: prepared.clientRequestId, patch: { state: 'created' } }, { serverId: 'server-2' }))
+      .rejects.toMatchObject({ code: 'invalid' });
+    await expect(host.dispatch('upload.update', { clientRequestId: prepared.clientRequestId, patch: { scan: prepared.scan } }, server)).rejects.toThrow();
+  });
+
+  it('names the cloud copies 「（云端）」, then 「（云端 2）」, 「（云端 3）」', () => {
+    expect(asideName('report.docx', 1)).toBe('report（云端）.docx');
+    expect(asideName('report.docx', 2)).toBe('report（云端 2）.docx');
+    expect(asideName('Makefile', 3)).toBe('Makefile（云端 3）');
+  });
+});

@@ -1,0 +1,171 @@
+/**
+ * Starting a task in the cloud (tech plan §11.1, S3): the folder is scanned in the main
+ * process, sent in 4 MiB chunks the server does not have yet, committed, and only then the task
+ * is queued. Every step is kept in the main process's records, so an upload that stopped (the
+ * computer slept, the app quit) goes on from where it was with `resumeCloudTasks`.
+ */
+import { RpcErrorCode } from '@abu/protocol';
+import { CloudRpcError, type CloudClient } from './client';
+import type { CloudAction } from './bridge';
+import type { CloudTaskRequest, FolderScan, UploadPatch, UploadRecord } from './uploadRecords';
+
+export { UPLOAD_EXCLUDED_NAMES } from './uploadExclusions';
+
+/** What a cloud task needs from the connection and from the main process. */
+export interface CloudTaskDeps {
+  call: CloudClient['call'];
+  host: <T>(action: CloudAction, request: Record<string, unknown>) => Promise<T>;
+  serverId: string;
+  deviceId: string;
+  newRequestId: () => string;
+}
+
+export interface UploadProgress {
+  phase: 'uploading' | 'committing' | 'creating';
+  sentBytes: number;
+  totalBytes: number;
+}
+
+export type SendResult =
+  | { status: 'created'; conversationId: string; queuePosition: number }
+  /** The folder is larger than the server's free space; both numbers are shown (S3). */
+  | { status: 'noSpace'; neededBytes: number; freeBytes: number };
+
+/** A chunk the server would not take: the folder changed, or the bytes arrived damaged. */
+export class UploadChunkError extends Error {
+  readonly reason: string;
+
+  constructor(reason: string) {
+    super(`The server did not accept a chunk: ${reason}`);
+    this.name = 'UploadChunkError';
+    this.reason = reason;
+  }
+}
+
+/** Whether a folder of `totalBytes` fits in what the server has left. */
+export function checkSpace(totalBytes: number, freeBytes: number): { fits: true } | { fits: false; neededBytes: number; freeBytes: number } {
+  return totalBytes <= freeBytes ? { fits: true } : { fits: false, neededBytes: totalBytes, freeBytes };
+}
+
+/** Seconds to send `totalBytes` at the last measured speed to this server. */
+export function estimateUploadSeconds(totalBytes: number, bytesPerSecond: number): number {
+  if (!(bytesPerSecond > 0)) throw new Error('An upload speed must be positive');
+  return Math.ceil(totalBytes / bytesPerSecond);
+}
+
+/** The file count, size and left-out files the person sees before sending. */
+export function describeScan(scan: FolderScan) {
+  return {
+    fileCount: scan.files.filter((file) => file.kind === 'file').length,
+    totalBytes: scan.totalBytes,
+    excluded: scan.excluded,
+  };
+}
+
+/** Scans the folder and keeps the task to send with it; nothing goes to the server yet. */
+export function prepareCloudTask(deps: CloudTaskDeps, input: { root: string; task: CloudTaskRequest }): Promise<UploadRecord> {
+  return deps.host<UploadRecord>('upload.prepare', { serverId: deps.serverId, root: input.root, task: input.task });
+}
+
+function chunkSizes(scan: FolderScan): Map<string, number> {
+  const sizes = new Map<string, number>();
+  for (const file of scan.files) {
+    file.chunks.forEach((digest, index) => sizes.set(digest, Math.min(4 * 1024 * 1024, file.size - index * 4 * 1024 * 1024)));
+  }
+  return sizes;
+}
+
+/**
+ * Sends a prepared folder and starts its task. Called again with the same record (after a
+ * failure, a restart or the computer waking up), it asks the server what is still missing and
+ * sends only that.
+ */
+export async function sendCloudTask(deps: CloudTaskDeps, prepared: UploadRecord, onProgress: (progress: UploadProgress) => void = () => {}): Promise<SendResult> {
+  let record = prepared;
+  const update = async (patch: UploadPatch) => {
+    record = await deps.host<UploadRecord>('upload.update', { serverId: deps.serverId, clientRequestId: record.clientRequestId, patch });
+  };
+  const { scan } = record;
+  const sizes = chunkSizes(scan);
+  const begun = await deps.call('uploads.begin', {
+    files: scan.files.map(({ localPath: _local, ...file }) => file) as never,
+    clientRequestId: record.clientRequestId,
+  });
+  const space = checkSpace(scan.totalBytes, begun.freeBytes);
+  if (!space.fits) {
+    await update({ uploadId: begun.uploadId, state: 'noSpace', space: { neededBytes: space.neededBytes, freeBytes: space.freeBytes } });
+    return { status: 'noSpace', neededBytes: space.neededBytes, freeBytes: space.freeBytes };
+  }
+  const missing = new Set(begun.missing);
+  await update({ uploadId: begun.uploadId, state: 'uploading', confirmed: [...sizes.keys()].filter((digest) => !missing.has(digest)) });
+  const sent = () => record.confirmed.reduce((sum, digest) => sum + (sizes.get(digest) ?? 0), 0);
+  onProgress({ phase: 'uploading', sentBytes: sent(), totalBytes: scan.totalBytes });
+
+  for (const digest of begun.missing) {
+    let putRequestId = record.putRequestIds[digest];
+    if (!putRequestId) {
+      putRequestId = deps.newRequestId();
+      await update({ putRequestIds: { ...record.putRequestIds, [digest]: putRequestId } });
+    }
+    let offer;
+    try {
+      offer = await deps.call('uploads.put', { uploadId: begun.uploadId, chunkSha256: digest, clientRequestId: putRequestId });
+    } catch (error) {
+      // The server saved this chunk after the last record here: nothing more to send for it.
+      if (!(error instanceof CloudRpcError) || error.code !== RpcErrorCode.alreadyHandled) throw error;
+      offer = null;
+    }
+    if (offer) {
+      const ack = await deps.host<{ ok: boolean; reason?: string }>('upload.chunk', {
+        serverId: deps.serverId, clientRequestId: record.clientRequestId, chunkSha256: digest, header: offer,
+      });
+      if (!ack.ok) throw new UploadChunkError(ack.reason ?? 'unknown');
+    }
+    await update({ confirmed: [...record.confirmed, digest] });
+    onProgress({ phase: 'uploading', sentBytes: sent(), totalBytes: scan.totalBytes });
+  }
+
+  onProgress({ phase: 'committing', sentBytes: scan.totalBytes, totalBytes: scan.totalBytes });
+  await deps.call('uploads.commit', { uploadId: begun.uploadId, clientRequestId: record.commitRequestId });
+  onProgress({ phase: 'creating', sentBytes: scan.totalBytes, totalBytes: scan.totalBytes });
+  const created = await deps.call('tasks.create', {
+    ...record.task,
+    workspace: { kind: 'upload', uploadId: begun.uploadId },
+    origin: { deviceId: deps.deviceId, path: scan.root },
+    clientRequestId: record.createRequestId,
+  });
+  await deps.host('upload.forget', { serverId: deps.serverId, clientRequestId: record.clientRequestId });
+  return { status: 'created', conversationId: created.conversationId, queuePosition: created.queuePosition };
+}
+
+/** Uploads this computer started and has not finished, for the list of tasks being sent. */
+export function unfinishedUploads(deps: CloudTaskDeps): Promise<UploadRecord[]> {
+  return deps.host<UploadRecord[]>('upload.list', { serverId: deps.serverId });
+}
+
+/**
+ * Goes on with every upload that stopped. A folder that did not fit stays as it is until the
+ * person sends it again or gives it up (`forgetUpload`).
+ */
+export async function resumeCloudTasks(deps: CloudTaskDeps, onProgress: (record: UploadRecord, progress: UploadProgress) => void = () => {}) {
+  const results: Array<{ record: UploadRecord; result: SendResult }> = [];
+  for (const record of await unfinishedUploads(deps)) {
+    if (record.state !== 'uploading') continue;
+    results.push({ record, result: await sendCloudTask(deps, record, (progress) => onProgress(record, progress)) });
+  }
+  return results;
+}
+
+export function forgetUpload(deps: CloudTaskDeps, record: UploadRecord): Promise<null> {
+  return deps.host<null>('upload.forget', { serverId: deps.serverId, clientRequestId: record.clientRequestId });
+}
+
+/** A task without a folder from this computer: a new empty folder, or a cloud folder. */
+export function startCloudTask(deps: CloudTaskDeps, input: { task: CloudTaskRequest; cloudFolderId?: string }) {
+  return deps.call('tasks.create', {
+    ...input.task,
+    workspace: input.cloudFolderId ? { kind: 'cloudFolder', cloudFolderId: input.cloudFolderId } : { kind: 'empty' },
+    origin: { deviceId: deps.deviceId },
+    clientRequestId: deps.newRequestId(),
+  });
+}

@@ -1,0 +1,101 @@
+/**
+ * What this computer keeps about cloud task transfers until they finish: a folder being sent
+ * (`upload`) and results being written back (`writeBack`). The Electron main process stores
+ * them in SQLite (`electron/cloud/uploadRecords.cjs`) and checks every read and write against
+ * these schemas. Relative imports only: the main process loads this file directly.
+ */
+import { z } from 'zod';
+import { methods } from '../../../protocol/src/index.ts';
+
+const sha256 = z.string().regex(/^[0-9a-f]{64}$/u);
+const requestId = z.uuidv4();
+const uint = z.int().nonnegative();
+
+/** A file of the manifest, with the name as the disk spells it (macOS may keep it NFD). */
+export const scannedFileSchema = z.strictObject({
+  path: z.string().min(1),
+  localPath: z.string().min(1),
+  kind: z.enum(['file', 'symlink']),
+  size: uint,
+  sha256,
+  mtime: uint,
+  executable: z.boolean(),
+  chunks: z.array(sha256),
+  linkTarget: z.string().min(1).optional(),
+});
+export type ScannedFile = z.infer<typeof scannedFileSchema>;
+
+export const excludedFileSchema = z.strictObject({
+  path: z.string().min(1),
+  reason: z.enum(['sensitive', 'linkOutside', 'special']),
+});
+export type ExcludedFile = z.infer<typeof excludedFileSchema>;
+
+export const folderScanSchema = z.strictObject({
+  root: z.string().min(1),
+  files: z.array(scannedFileSchema),
+  excluded: z.array(excludedFileSchema),
+  totalBytes: uint,
+});
+export type FolderScan = z.infer<typeof folderScanSchema>;
+
+const createParams = methods['tasks.create'].params.shape;
+export const cloudTaskRequestSchema = z.strictObject({
+  message: createParams.message,
+  permissionMode: createParams.permissionMode,
+  model: createParams.model,
+});
+export type CloudTaskRequest = z.infer<typeof cloudTaskRequestSchema>;
+
+export const uploadStateSchema = z.enum(['uploading', 'noSpace', 'created']);
+
+export const uploadRecordSchema = z.strictObject({
+  kind: z.literal('upload'),
+  /** The `uploads.begin` request; it names the record. */
+  clientRequestId: requestId,
+  serverId: z.string().min(1),
+  scan: folderScanSchema,
+  task: cloudTaskRequestSchema,
+  commitRequestId: requestId,
+  createRequestId: requestId,
+  /** One request per chunk, kept so a repeat resumes the same server offer. */
+  putRequestIds: z.record(sha256, requestId),
+  uploadId: z.string().min(1).nullable(),
+  /** Chunks the server confirmed. */
+  confirmed: z.array(sha256),
+  state: uploadStateSchema,
+  space: z.strictObject({ neededBytes: uint, freeBytes: uint }).optional(),
+  workspaceId: z.string().min(1).optional(),
+  conversationId: z.string().min(1).optional(),
+  queuePosition: uint.optional(),
+});
+export type UploadRecord = z.infer<typeof uploadRecordSchema>;
+
+/** The fields the renderer changes as an upload moves on; the rest are fixed when it starts. */
+export const uploadPatchSchema = uploadRecordSchema.pick({
+  putRequestIds: true, uploadId: true, confirmed: true, state: true, space: true, workspaceId: true, conversationId: true, queuePosition: true,
+}).partial().strict();
+export type UploadPatch = z.infer<typeof uploadPatchSchema>;
+
+export const fileChangeSchema = methods['results.changes'].result.shape.changes.element;
+export type FileChange = z.infer<typeof fileChangeSchema>;
+export const appliedFileSchema = methods['results.applied'].params.shape.applied.element;
+export type AppliedFile = z.infer<typeof appliedFileSchema>;
+
+export const writeBackRecordSchema = z.strictObject({
+  kind: z.literal('writeBack'),
+  /** The `results.applied` request; one write-back of one conversation. */
+  clientRequestId: requestId,
+  serverId: z.string().min(1),
+  conversationId: z.string().min(1),
+  root: z.string().min(1),
+  changes: z.array(fileChangeSchema),
+  /** What happened to each file so far, by path; a file listed here is never written again. */
+  outcomes: z.record(z.string(), appliedFileSchema),
+  /** Names of the files saved beside the originals, by path. */
+  asideNames: z.record(z.string(), z.string()),
+});
+export type WriteBackRecord = z.infer<typeof writeBackRecordSchema>;
+
+export const transferRecordSchema = z.discriminatedUnion('kind', [uploadRecordSchema, writeBackRecordSchema]);
+export type TransferRecord = z.infer<typeof transferRecordSchema>;

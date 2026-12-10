@@ -43,7 +43,8 @@ export type GateAction =
   | { type: 'registerServer' }
   | { type: 'addDevice'; endpointId: string }
   | { type: 'removeDevice'; endpointId: string }
-  | { type: 'registerDomain'; host: string; endpointId: string; generation: number };
+  | { type: 'registerDomain'; host: string; endpointId: string; generation: number }
+  | { type: 'acme'; host: string; generation: number; value: string; remove: boolean };
 
 export interface SignedGateRequest {
   message: string;
@@ -127,6 +128,10 @@ export class GateClient {
     const body = await this.post('/v1/domains', addressKey, { type: 'registerDomain', host, endpointId, generation });
     if (typeof body.gateEndpointId !== 'string') throw new Error('abu-gate answered a domain registration without gateEndpointId');
     return body.gateEndpointId;
+  }
+
+  async updateAcmeChallenge(addressKey: Ed25519Key, host: string, generation: number, value: string, remove: boolean): Promise<void> {
+    await this.post('/v1/acme', addressKey, { type: 'acme', host, generation, value, remove });
   }
 
   /** Registers a pairing channel; the returned socket carries the desktop's frames once it joins. */

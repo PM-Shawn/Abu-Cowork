@@ -6,6 +6,7 @@
  */
 import { channelGroup, type CompatibilityResult, type methods } from '@abu/protocol';
 import type { z } from 'zod';
+import type { AutomationSession } from './scheduleLocation';
 import { APP_VERSION } from '@/utils/version';
 import { getPlatform } from '@/utils/platform';
 import {
@@ -104,6 +105,7 @@ export class CloudConnection {
   private readonly listeners = new Set<() => void>();
   private readonly eventListeners = new Set<(event: CloudEvent) => void>();
   private client: CloudClient | null = null;
+  private automations: (AutomationSession & { capabilities: readonly string[] }) | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private attempts = 0;
   private started = false;
@@ -184,8 +186,10 @@ export class CloudConnection {
     client.onStateChange((next) => {
       if (next === 'disconnected' && this.client === client) this.ended(client);
     });
-    this.update({ status: 'connected' });
-    this.bumpRevision();
+    if (client.hello) {
+      this.automations = { serverId: server.serverId, call: client.call.bind(client), capabilities: client.hello.capabilities };
+    }
+    this.update({ status: 'connected', revision: this.snapshot.revision + 1 });
     try {
       await client.subscribe(null, (event) => {
         for (const listener of this.eventListeners) listener(event);
@@ -268,6 +272,9 @@ export class CloudConnection {
     return client?.state === 'connected' && client.hello
       ? { hello: client.hello, correction: client.clockCorrection } : null;
   }
+
+  automationSession = (): (AutomationSession & { capabilities: readonly string[] }) | null =>
+    this.snapshot.status === 'connected' && this.client?.state === 'connected' ? this.automations : null;
 
   async listDevices(): Promise<DeviceItem[]> {
     return (await this.connected().call('devices.list', {})).items;

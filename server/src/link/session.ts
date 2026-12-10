@@ -57,10 +57,11 @@ export class MethodRouter {
   }
 
   /**
-   * A mutation whose change depends on asynchronous work (a connector probe): `prepare` runs
-   * before the request's database transaction and changes nothing; `commit` makes the change
-   * inside that transaction from what `prepare` found, so a repeated request gets the recorded
-   * answer.
+   * A mutation whose change depends on asynchronous work (a connector probe, a certificate
+   * order): `prepare` runs before the request's database transaction and changes no request
+   * state; `commit` makes the change inside that transaction from what `prepare` found. A
+   * repeated request that already has a recorded answer gets that answer without preparing
+   * again, and a refusal from `prepare` is recorded as the request's answer.
    */
   registerPrepared<M extends RpcMethod, P>(
     method: M,
@@ -275,17 +276,17 @@ export class Session {
       return device;
     };
     const context: MethodContext = { device: currentDevice(), session: this, afterReply: (work) => deferred.push(work) };
+    const invoke = () => {
+      const result = handler(params as never, context);
+      return result instanceof Promise ? result.then(value => schemas.result.parse(value)) : schemas.result.parse(result);
+    };
     const prepare = this.deps.router.preparation(method);
-    if (prepare) {
+    if (!prepare) return this.deps.idempotency.run(context.device.deviceId, method, params, invoke);
+    return this.deps.idempotency.runPrepared(context.device.deviceId, method, params, async () => {
       context.prepared = await prepare(params as never, context);
       // The device can be removed while the preparation waits.
       context.device = currentDevice();
-    }
-    const { device } = context;
-    return this.deps.idempotency.run(device.deviceId, method, params, () => {
-      const result = handler(params as never, context);
-      return result instanceof Promise ? result.then(value => schemas.result.parse(value)) : schemas.result.parse(result);
-    });
+    }, invoke);
   }
 
   private hello(rawParams: Record<string, unknown>): unknown {

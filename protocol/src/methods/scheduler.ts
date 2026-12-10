@@ -60,10 +60,9 @@ const triggerSource = z.discriminatedUnion('type', [
   }),
 ]);
 const quietTime = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/u);
-const triggerRun = z.strictObject({
+const triggerRunFields = {
   ...runFields,
   triggerId: id,
-  status: z.enum(['running', 'completed', 'error', 'filtered', 'debounced']),
   eventSummary: z.string().optional(),
   outputStatus: z.enum(['pending', 'sent', 'failed']).optional(),
   outputError: z.string().optional(),
@@ -76,7 +75,11 @@ const triggerRun = z.strictObject({
     sessionWebhook: z.string().optional(),
     extra: jsonObject.optional(),
   }).optional(),
-});
+};
+const triggerRun = z.discriminatedUnion('status', [
+  z.strictObject({ ...triggerRunFields, status: z.enum(['running', 'completed', 'error']) }),
+  z.strictObject({ ...triggerRunFields, status: z.enum(['filtered', 'debounced']), conversationId: z.string() }),
+]);
 const trigger = z.strictObject({
   ...automationFields,
   source: triggerSource,
@@ -131,7 +134,7 @@ const cloudTrigger = trigger.extend({ location: z.literal('cloud') }).refine(
 export const schedulerMethods = {
   'schedules.list': { params: empty, result: z.strictObject({ items: z.array(schedule) }) },
   'schedules.upsert': { params: mutation({ schedule: cloudSchedule }), result: z.strictObject({ schedule: cloudSchedule }) },
-  'schedules.delete': { params: mutation({ scheduleId: id }), result: ack },
+  'schedules.delete': { params: mutation({ scheduleId: id, releasedOnly: z.literal(true).optional() }), result: ack },
   'schedules.pause': { params: mutation({ scheduleId: id, paused: z.boolean() }), result: ack },
   'schedules.adopt': { params: mutation({ schedule: cloudSchedule }), result: z.strictObject({ schedule: cloudSchedule }) },
   'schedules.release': {
@@ -140,7 +143,7 @@ export const schedulerMethods = {
   },
   'triggers.list': { params: empty, result: z.strictObject({ items: z.array(trigger) }) },
   'triggers.upsert': { params: mutation({ trigger: cloudTrigger }), result: z.strictObject({ trigger: cloudTrigger }) },
-  'triggers.delete': { params: mutation({ triggerId: id }), result: ack },
+  'triggers.delete': { params: mutation({ triggerId: id, releasedOnly: z.literal(true).optional() }), result: ack },
   'triggers.pause': { params: mutation({ triggerId: id, paused: z.boolean() }), result: ack },
   'triggers.adopt': { params: mutation({ trigger: cloudTrigger }), result: z.strictObject({ trigger: cloudTrigger }) },
   'triggers.release': {

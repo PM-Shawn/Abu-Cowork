@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { immer } from 'zustand/middleware/immer';
 import type {
+  AutomationHandover,
   ScheduledTask,
   ScheduledTaskRun,
   ScheduleConfig,
@@ -47,6 +48,10 @@ function updateRunRecord(task: ScheduledTask, runId: string, patch: Partial<Sche
 
 interface ScheduleState {
   tasks: Record<string, ScheduledTask>;
+  cloudTasks: Record<string, ScheduledTask>;
+  desktopHistory: Record<string, ScheduledTask>;
+  pendingAdoptions: Record<string, AutomationHandover<ScheduledTask>>;
+  pendingReleases: Record<string, AutomationHandover<ScheduledTask>>;
   // UI state (not persisted)
   activeTaskId: string | null;
   selectedTaskId: string | null;
@@ -101,6 +106,12 @@ interface ScheduleActions {
   ) => void;
   deleteTask: (id: string) => void;
   upsertTask: (task: ScheduledTask) => void;
+  beginAdoption: (handover: AutomationHandover<ScheduledTask>) => void;
+  finishAdoption: (id: string) => void;
+  receiveCloudTask: (task: ScheduledTask) => void;
+  beginRelease: (handover: AutomationHandover<ScheduledTask>) => void;
+  finishRelease: (id: string) => void;
+  receiveDeviceTask: (task: ScheduledTask) => void;
 
   // Control
   pauseTask: (id: string) => void;
@@ -131,6 +142,10 @@ export const useScheduleStore = create<ScheduleStore>()(
   persist(
     immer((set, get) => ({
       tasks: {},
+      cloudTasks: {},
+      desktopHistory: {},
+      pendingAdoptions: {},
+      pendingReleases: {},
       activeTaskId: null,
       selectedTaskId: null,
       showEditor: false,
@@ -219,6 +234,31 @@ export const useScheduleStore = create<ScheduleStore>()(
         set((state) => { state.tasks[task.id] = task; });
       },
 
+      beginAdoption: (handover) => set((state) => { state.pendingAdoptions[handover.definition.id] = handover; }),
+      finishAdoption: (id) => set((state) => { delete state.pendingAdoptions[id]; }),
+      receiveCloudTask: (task) => set((state) => {
+        const desktop = state.tasks[task.id];
+        if (desktop) state.desktopHistory[task.id] = desktop;
+        delete state.tasks[task.id];
+        delete state.pendingAdoptions[task.id];
+        state.cloudTasks[task.id] = task;
+      }),
+      beginRelease: (handover) => set((state) => { state.pendingReleases[handover.definition.id] = handover; }),
+      finishRelease: (id) => set((state) => { delete state.pendingReleases[id]; }),
+      receiveDeviceTask: (task) => set((state) => {
+        const history = state.desktopHistory[task.id];
+        state.tasks[task.id] = {
+          ...task,
+          nextRunAt: task.status === 'active' ? computeTaskNextRunAt(task, Date.now()) : undefined,
+          runs: history?.runs ?? [],
+          totalRuns: history?.totalRuns ?? 0,
+          lastRunAt: history?.lastRunAt,
+          catchupPending: undefined,
+        };
+        delete state.desktopHistory[task.id];
+        delete state.cloudTasks[task.id];
+      }),
+
       deleteTask: (id) => {
         set((state) => {
           delete state.tasks[id];
@@ -271,7 +311,7 @@ export const useScheduleStore = create<ScheduleStore>()(
 
       appendRun: (run) => {
         set((state) => {
-          const task = state.tasks[run.scheduledTaskId];
+          const task = state.tasks[run.scheduledTaskId] ?? state.desktopHistory[run.scheduledTaskId];
           if (!task) return;
           task.runs.unshift(run);
           // Keep only last MAX_RUNS_PER_TASK
@@ -286,7 +326,8 @@ export const useScheduleStore = create<ScheduleStore>()(
 
       updateRun: (runId, patch) => {
         set((state) => {
-          const task = Object.values(state.tasks).find((item) => item.runs.some((run) => run.id === runId));
+          const task = Object.values(state.tasks).find((item) => item.runs.some((run) => run.id === runId))
+            ?? Object.values(state.desktopHistory).find((item) => item.runs.some((run) => run.id === runId));
           if (task) updateRunRecord(task, runId, patch, patch.completedAt ?? Date.now());
         });
       },
@@ -320,9 +361,9 @@ export const useScheduleStore = create<ScheduleStore>()(
 
       // Query
       getDueTasks: (now) => {
-        const { tasks } = get();
+        const { tasks, pendingAdoptions } = get();
         return Object.values(tasks).filter(
-          (t) => t.status === 'active' && t.nextRunAt != null && t.nextRunAt <= now
+          (t) => !pendingAdoptions[t.id] && t.status === 'active' && t.nextRunAt != null && t.nextRunAt <= now
         );
       },
 
@@ -360,8 +401,14 @@ export const useScheduleStore = create<ScheduleStore>()(
     })),
     {
       name: 'abu-schedule',
-      version: 7,
+      version: 8,
       migrate(persisted: unknown, version: number) {
+        if (version < 8) {
+          const state = persisted as Partial<ScheduleState>;
+          state.desktopHistory ??= {};
+          state.pendingAdoptions ??= {};
+          state.pendingReleases ??= {};
+        }
         // v6→v7: Existing schedules keep process time. Catchup flags are optional.
         if (version < 7) { /* no transform needed */ }
         // v5→v6: ScheduledTask.teamId added (optional; a team-pinned scheduled
@@ -399,6 +446,9 @@ export const useScheduleStore = create<ScheduleStore>()(
       },
       partialize: (state) => ({
         tasks: state.tasks,
+        desktopHistory: state.desktopHistory,
+        pendingAdoptions: state.pendingAdoptions,
+        pendingReleases: state.pendingReleases,
       }),
       onRehydrateStorage: () => (state) => {
         if (!state) return;

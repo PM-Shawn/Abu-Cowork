@@ -18,8 +18,14 @@ import { installTeamReader } from './teamReaderPort';
 
 export function installSchedulerDesktopPorts(): void {
   installScheduleStore({
-    list: () => Object.values(useScheduleStore.getState().tasks),
-    get: (id) => useScheduleStore.getState().tasks[id],
+    list: () => {
+      const { tasks, pendingAdoptions } = useScheduleStore.getState();
+      return Object.values(tasks).filter((task) => !pendingAdoptions[task.id]);
+    },
+    get: (id) => {
+      const { tasks, pendingAdoptions } = useScheduleStore.getState();
+      return pendingAdoptions[id] ? undefined : tasks[id];
+    },
     upsert: (task) => useScheduleStore.getState().upsertTask(task),
     remove: (id) => useScheduleStore.getState().deleteTask(id),
     appendRun: (run) => useScheduleStore.getState().appendRun(run),

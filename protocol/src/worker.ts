@@ -48,6 +48,11 @@ const startParams = z.strictObject({
   message: z.string().min(1).optional(),
   hidden: z.boolean().default(false),
   permissionMode,
+  runPermissionCeiling: z.union([
+    z.strictObject({ version: z.literal(1), source: z.literal('scheduler'), capability: z.literal('scheduled'), allowedTools: z.array(id) }),
+    z.strictObject({ version: z.literal(1), source: z.literal('trigger'), capability: z.enum(['read_tools', 'safe_tools', 'full']) }),
+    z.strictObject({ version: z.literal(1), source: z.literal('trigger'), capability: z.literal('custom'), allowedTools: z.array(id).min(1), allowedCommands: z.array(z.string()).optional() }),
+  ]).optional(),
   model: z.strictObject({ providerId: id, modelId: id }),
   goal: z.strictObject({ goalId: id, revision: uint, round: uint }).optional(),
   projectKey: id.optional(),

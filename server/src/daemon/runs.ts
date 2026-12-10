@@ -4,6 +4,8 @@ import { dirname, join } from 'node:path';
 import { finished } from 'node:stream/promises';
 import { RpcErrorCode } from '@abu/protocol';
 import type { DaemonMethod, DeviceToolDefinition } from '@abu/protocol/worker';
+import { buildScheduledRunPermissionCeiling, isRunPermissionCeiling, type RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
+import { TOOL_NAMES as tools } from '@/core/tools/toolNames';
 import { format, getI18n, setLanguage } from '@/i18n';
 import type { LanguageSetting } from '@/i18n/types';
 import { EnvBackgroundJobs } from '../env/backgroundJobs';
@@ -70,6 +72,8 @@ export interface EnqueueRequest {
   hidden: boolean;
   goal?: { goalId: string; revision: number; round: number };
   createdByDeviceId?: string | null;
+  runPermissionCeiling?: RunPermissionCeiling;
+  catchup?: boolean;
 }
 
 interface StartFile {
@@ -79,6 +83,8 @@ interface StartFile {
 }
 
 interface RunRow {
+  run_permission_ceiling: string | null;
+  catchup: number;
   id: string; conversation_id: string; source: RunSource; state: RunState; waiting_for: string | null;
   state_revision: number | null; env_state: 'none' | 'running' | 'paused' | 'reclaimed'; stop_at_step_boundary: number;
   started_at: number | null; ended_at: number | null;
@@ -246,24 +252,44 @@ export class RunService {
   // ── Queue ──────────────────────────────────────────────────────────────
 
   /** Queues a new run of the conversation; it starts when a slot is free. */
-  enqueue(request: EnqueueRequest): string {
-    const conversation = this.store.db.prepare('SELECT id FROM conversations WHERE id = ? AND deleted_at IS NULL').get(request.conversationId);
-    if (!conversation) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
-    if (this.activeRun(request.conversationId)) throw new RpcFailure(RpcErrorCode.invalidParams, 'The conversation already has a run');
+  enqueue(request: EnqueueRequest, prepare?: (runId: string) => void): string {
+    if (request.source === 'schedule' || request.source === 'trigger') {
+      const source = request.source === 'schedule' ? 'scheduler' : 'trigger';
+      if (!isRunPermissionCeiling(request.runPermissionCeiling) || request.runPermissionCeiling.source !== source) {
+        throw new Error('An automation run requires its own permission ceiling');
+      }
+    }
     const runId = randomUUID();
     const path = startFilePath(this.store.dataDir, request.conversationId, runId);
-    mkdirSync(dirname(path), { recursive: true });
     const start: StartFile = { message: request.message, hidden: request.hidden, ...(request.goal ? { goal: request.goal } : {}) };
-    writeFileSync(path, JSON.stringify(start), { mode: 0o600 });
     this.store.transaction(() => {
-      this.store.db.prepare(`INSERT INTO runs (id, conversation_id, source, state, env_state, created_by_device_id)
-        VALUES (?, ?, ?, 'queued', 'none', ?)`).run(runId, request.conversationId, request.source, request.createdByDeviceId ?? null);
+      prepare?.(runId);
+      const conversation = this.store.db.prepare('SELECT id FROM conversations WHERE id = ? AND deleted_at IS NULL').get(request.conversationId);
+      if (!conversation) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
+      if (this.activeRun(request.conversationId)) throw new RpcFailure(RpcErrorCode.invalidParams, 'The conversation already has a run');
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, JSON.stringify(start), { mode: 0o600 });
+      this.store.db.prepare(`INSERT INTO runs (id, conversation_id, source, state, env_state, created_by_device_id, run_permission_ceiling, catchup)
+        VALUES (?, ?, ?, 'queued', 'none', ?, ?, ?)`).run(runId, request.conversationId, request.source, request.createdByDeviceId ?? null,
+          request.runPermissionCeiling ? JSON.stringify(request.runPermissionCeiling) : null, Number(request.catchup === true));
       enqueue(this.store, runId);
       this.setConversationStatus(request.conversationId, 'queued');
     });
     this.publishRunState(runId);
     this.pump();
     return runId;
+  }
+
+  automationSettings() {
+    return this.options.settings().settings;
+  }
+
+  scheduledPermissionCeiling() {
+    return buildScheduledRunPermissionCeiling([
+      tools.READ_FILE, tools.WRITE_FILE, tools.EDIT_FILE, tools.LIST_DIRECTORY, tools.SEARCH_FILES, tools.FIND_FILES,
+      tools.RUN_COMMAND, tools.HTTP_FETCH, tools.BACKGROUND_COMMAND_OUTPUT, tools.STOP_BACKGROUND_COMMAND,
+      tools.ASK_USER_QUESTION, tools.DELEGATE_TO_AGENT, ...this.options.deviceTools().map(tool => tool.name),
+    ]);
   }
 
   /** A waiting run whose waits are all answered goes back into the queue and resumes. */
@@ -412,6 +438,13 @@ export class RunService {
     if (!conversation.permission_mode || !conversation.model) throw new Error(`Conversation ${conversationId} has no permission mode or model`);
     const resume = this.runStates.revision(runId) > 0;
     const start = JSON.parse(readFileSync(startFilePath(this.store.dataDir, conversationId, runId), 'utf8')) as StartFile;
+    const persisted = this.run(runId).run_permission_ceiling;
+    const ceiling: unknown = persisted === null ? undefined : JSON.parse(persisted);
+    if (attempt.source === 'schedule' || attempt.source === 'trigger') {
+      if (!isRunPermissionCeiling(ceiling) || ceiling.source !== (attempt.source === 'schedule' ? 'scheduler' : 'trigger')) {
+        throw new Error('The stored automation permission ceiling is missing or invalid');
+      }
+    }
     const worker = spawnWorker({
       workerPath: this.options.workerPath, dataDir: this.store.dataDir, resourceDir: this.options.resourceDir,
       handler: {
@@ -432,6 +465,7 @@ export class RunService {
       ...(resume ? {} : { message: start.message }),
       hidden: resume ? false : start.hidden,
       permissionMode: conversation.permission_mode,
+      ...(ceiling === undefined ? {} : { runPermissionCeiling: ceiling }),
       model: JSON.parse(conversation.model) as { providerId: string; modelId: string },
       ...(start.goal ? { goal: start.goal } : {}),
       envId: conversationId,
@@ -549,6 +583,21 @@ export class RunService {
       this.runStates.clearRevision(runId);
       cancelPending(this.store, runId);
       this.setConversationStatus(run.conversation_id, state);
+      const history = run.source === 'schedule' ? 'schedule_runs' : run.source === 'trigger' ? 'trigger_runs' : undefined;
+      if (history) {
+        const status = state === 'finished' ? 'completed' : 'error';
+        const completedAt = this.store.now();
+        this.store.db.prepare(`UPDATE ${history} SET outcome=?, record=json_patch(record,?)
+          WHERE run_id=?`).run(status, JSON.stringify({ status, completedAt, error }), runId);
+        if (history === 'schedule_runs') this.store.db.prepare('UPDATE schedule_runs SET ended_at=? WHERE run_id=?').run(completedAt, runId);
+        if (state === 'finished' || state === 'failed') {
+          const row = this.store.db.prepare('SELECT title FROM conversations WHERE id=?').get(run.conversation_id)!;
+          const texts = this.texts();
+          const title = run.catchup ? format(getI18n().schedule.catchupTaskName, { name: String(row.title) }) : String(row.title);
+          this.notifications.notify({ kind: state === 'finished' ? 'scheduleDone' : 'failed', conversationId: run.conversation_id,
+            runId, text: format(state === 'finished' ? texts.notifyDone : texts.notifyFailed, { title }) });
+        }
+      }
     });
     return run;
   }
@@ -562,7 +611,7 @@ export class RunService {
     rmSync(commandOutputDirectory(this.store.dataDir, conversationId), { recursive: true, force: true });
     this.publishRunState(runId);
     this.publishQueue();
-    if (run.source === 'goal') return;
+    if (run.source === 'goal' || run.source === 'schedule' || run.source === 'trigger') return;
     const title = (this.store.db.prepare('SELECT title FROM conversations WHERE id = ?').get(conversationId) as { title: string }).title;
     if (state === 'finished') this.notifications.notify({ kind: 'done', conversationId, runId, text: format(this.texts().notifyDone, { title }) });
     if (state === 'failed') this.notifications.notify({ kind: 'failed', conversationId, runId, text: format(this.texts().notifyFailed, { title }) });

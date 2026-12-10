@@ -10,9 +10,9 @@ fn validates_all_identifiers_and_refuses_extra_arguments() {
     for json in [
         r#"{"op":"pause","envId":"safe","path":"/etc"}"#,
         r#"{"op":"exec","envId":"safe","cmd":"sh"}"#,
-        r#"{"op":"create","envId":"ok","imageVersion":"../v","workspace":{"kind":"empty","id":"ok"}}"#,
-        r#"{"op":"create","envId":"ok","imageVersion":"v1","workspace":{"kind":"upload","id":"../w"}}"#,
-        r#"{"op":"create","envId":"ok","imageVersion":"v1","workspace":{"kind":"other","id":"ok"}}"#,
+        r#"{"op":"create","envId":"ok","imageVersion":"../v","workspace":{"kind":"empty","id":"ok"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
+        r#"{"op":"create","envId":"ok","imageVersion":"v1","workspace":{"kind":"upload","id":"../w"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
+        r#"{"op":"create","envId":"ok","imageVersion":"v1","workspace":{"kind":"other","id":"ok"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
     ] {
         assert!(serde_json::from_str::<Request>(json).is_err(), "{json}");
     }
@@ -20,7 +20,49 @@ fn validates_all_identifiers_and_refuses_extra_arguments() {
     for op in ["start", "exec", "resume", "stop", "delete"] {
         assert!(serde_json::from_value::<Request>(serde_json::json!({"op":op,"envId":"task-1"})).is_ok());
     }
-    assert!(serde_json::from_str::<Request>(r#"{"op":"create","envId":"task-1","imageVersion":"v1","workspace":{"kind":"upload","id":"files"}}"#).is_ok());
+    assert!(serde_json::from_str::<Request>(r#"{"op":"create","envId":"task-1","imageVersion":"v1","workspace":{"kind":"upload","id":"files"},"memoryBytes":4294967296,"upperBytes":67108864}"#).is_ok());
+}
+
+#[test]
+fn validates_creation_limits_against_host_memory_before_creation() {
+    use abu_envctl::validate_limits;
+    for upper in [64 << 20, 20 << 30] { validate_limits(3 << 30, 2 << 30, upper).unwrap(); }
+    for upper in [0, (64 << 20) - 1, (20 << 30) + 1] {
+        assert!(validate_limits(3 << 30, 2 << 30, upper).is_err());
+    }
+    assert!(validate_limits(3 << 30, 4 << 30, 64 << 20).is_err());
+}
+
+#[test]
+fn memory_requests_accept_only_an_environment_identifier() {
+    for request in [
+        r#"{"op":"memoryCurrent","envId":"../other"}"#,
+        r#"{"op":"memoryCurrent","envId":"safe","path":"memory.max"}"#,
+        r#"{"op":"memoryCurrent","envId":"safe","value":10}"#,
+        r#"{"op":"memoryCurrent"}"#,
+    ] {
+        assert!(serde_json::from_str::<Request>(request).is_err());
+    }
+    assert!(serde_json::from_str::<Request>(r#"{"op":"memoryCurrent","envId":"task-1"}"#).is_ok());
+}
+
+#[test]
+fn reads_one_bounded_json_request_and_preserves_trailing_frames() {
+    use std::io::{Cursor, Read};
+    use abu_envctl::read_request;
+    let json = br#"{"op":"exec","envId":"task"}"#;
+    let mut bytes = json.to_vec();
+    bytes.resize(4096, b' ');
+    bytes.extend_from_slice(b"\nframe");
+    let mut reader = Cursor::new(&bytes);
+    assert!(matches!(read_request(&mut reader).unwrap(), Request::Exec { .. }));
+    let mut tail = Vec::new();
+    reader.read_to_end(&mut tail).unwrap();
+    assert_eq!(tail, b"frame");
+    bytes.insert(4096, b' ');
+    for invalid in [bytes.as_slice(), b"\n", json, b"[]\n", b"junk\n"] {
+        assert!(read_request(Cursor::new(invalid)).is_err());
+    }
 }
 
 #[test]

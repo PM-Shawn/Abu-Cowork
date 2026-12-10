@@ -1,0 +1,74 @@
+import { duplexPair } from 'node:stream';
+import { createConnection, type Socket } from 'node:net';
+import { totalmem } from 'node:os';
+import { expect, it, vi } from 'vitest';
+import { envctlRequest, envctlSocket, RunscDriver } from './runscDriver';
+import { environmentLimits } from './driver';
+import { decodeFrames, encodeFrame } from './frames';
+
+vi.mock('node:net', async original => ({ ...await original<typeof import('node:net')>(), createConnection: vi.fn() }));
+
+it('sends one JSON line and preserves envd bytes following a fragmented reply', async () => {
+  const [wire, input] = duplexPair();
+  const sent: Buffer[] = [];
+  input.on('data', bytes => sent.push(bytes));
+  const result = envctlRequest(wire, { op: 'exec', envId: 'task' });
+  input.write(Buffer.from([0, 0]));
+  input.write(Buffer.concat([Buffer.from([0, 11]), Buffer.from('{"ok":true}frames')]));
+  await result;
+  expect(Buffer.concat(sent).toString()).toBe('{"op":"exec","envId":"task"}\n');
+  expect(wire.read(6)?.toString()).toBe('frames');
+  input.end();
+  wire.end();
+});
+
+it.each([Buffer.from([0, 0, 0, 0]), Buffer.from([1, 0, 0, 0]), Buffer.from([0, 0, 0, 8, 1]),
+  Buffer.concat([Buffer.from([0, 0, 0, 18]), Buffer.from('{"error":"denied"}')])])('rejects invalid or unsuccessful replies', async bytes => {
+  const [wire, input] = duplexPair();
+  input.resume();
+  const result = envctlRequest(wire, { op: 'pause', envId: 'task' });
+  input.end(bytes);
+  await expect(result).rejects.toThrow();
+});
+
+it('rejects oversized requests before sending any bytes', async () => {
+  const [wire, peer] = duplexPair();
+  await expect(envctlRequest(wire, { op: 'create', envId: 'a'.repeat(4096) })).rejects.toThrow('4096');
+  expect(peer.readableLength).toBe(0);
+});
+
+it('creates through envctl with the requested quota and uses a separate connection for each lifecycle request', async () => {
+  const operations: Record<string, unknown>[] = [];
+  vi.mocked(createConnection).mockImplementation((path: unknown) => {
+    expect(path).toBe(envctlSocket);
+    const [client, peer] = duplexPair();
+    peer.once('data', bytes => {
+      expect(bytes.at(-1)).toBe(10);
+      const req = JSON.parse(bytes.toString());
+      operations.push(req);
+      const response = Buffer.from(JSON.stringify(req.op === 'memoryCurrent' ? { ok: true, bytes: 9876 } : { ok: true }));
+      const size = Buffer.alloc(4);
+      size.writeUInt32BE(response.length);
+      peer.write(Buffer.concat([size, response]));
+      if (req.op === 'exec') {
+        peer.on('data', buffer => {
+          for (const frame of decodeFrames(buffer).frames) {
+            peer.write(encodeFrame({ channel: 0, id: frame.id, payload: Buffer.from('{"result":null}') }));
+          }
+        });
+      } else peer.end();
+    });
+    return client as Socket;
+  });
+  const limits = { ...environmentLimits(totalmem()), upperBytes: 64 * 2 ** 20 };
+  const workspace = { kind: 'empty' as const, id: 'files' };
+  const env = await new RunscDriver().create('task', { workspace, limits, imageVersion: 'v2' });
+  expect(operations[0]).toEqual({ op: 'create', envId: 'task', workspace, imageVersion: 'v2',
+    memoryBytes: limits.memoryBytes, upperBytes: limits.upperBytes });
+  await env.pause();
+  expect(await env.memoryCurrent()).toBe(9876);
+  await env.resume();
+  await env.reclaim();
+  await env.destroy();
+  expect(operations.map(request => request.op)).toEqual(['create', 'start', 'exec', 'pause', 'memoryCurrent', 'resume', 'stop', 'delete']);
+});

@@ -1,14 +1,16 @@
-FROM rust:1.97-alpine AS builder
+FROM rust:1.97-alpine@sha256:3c38f3f82c2f3d73da3b38e18d279393a04cb43ddded0e35088a8c3324d40900 AS builder
 ENV RUSTFLAGS="-C target-feature=+crt-static"
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY server/envd/ ./
 RUN cargo build --locked --release --bin envd
 
-FROM node:24-bookworm-slim
+FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
+COPY server/image/debian.sources /etc/apt/sources.list.d/debian.sources
+COPY server/image/connector-requirements.txt /opt/connector-requirements.txt
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git python3 python3-venv pipx && \
-    python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir uv && \
-    npm install --global bun && rm -rf /var/lib/apt/lists/*
+    python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir --only-binary=:all: --require-hashes -r /opt/connector-requirements.txt && \
+    npm install --global bun@1.4.5 && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /src/target/release/envd /usr/local/bin/envd
 RUN usermod -l abu -d /home/abu -m node && groupmod -n abu node && \
     install -d -o abu -g abu /workspace /home/abu/.local && chown -R abu:abu /opt/venv && \

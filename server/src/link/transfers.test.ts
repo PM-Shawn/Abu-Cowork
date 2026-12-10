@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createLibrary } from '../daemon/library';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { manualClock, testDir, testStore, type TestDir } from '../testing/fixtures';
 import { SPEED_TEST_DEADLINE_MS, TransferRegistry, TRANSFER_TTL_MS } from './transfers';
 
@@ -132,10 +132,11 @@ describe('speed tests', () => {
 
   /**
    * Sends the test data of a speed test, `blocks` blocks of 64 MiB, each read moving the clock
-   * on by `step` ms. Tells how many blocks the server read, its reply and whether it closed the
-   * connection.
+   * on by `step` ms, and the read of its end by `endStep` ms. Tells how many blocks the server
+   * read, its reply and whether it closed the connection.
    */
-  async function speedTest(transfers: TransferRegistry, clock: ReturnType<typeof manualClock>, transferId: string, blocks: number, step = 0) {
+  async function speedTest(transfers: TransferRegistry, clock: ReturnType<typeof manualClock>, transferId: string, blocks: number, step = 0,
+    endStep = 0) {
     const header = Buffer.from(JSON.stringify({ kind: 'upload', transferId, offset: 0 }) + '\n');
     let read = 0;
     let headerSent = false;
@@ -147,7 +148,10 @@ describe('speed tests', () => {
           headerSent = true;
           return header;
         }
-        if (read === blocks) return null;
+        if (read === blocks) {
+          clock.advance(endStep);
+          return null;
+        }
         read++;
         clock.advance(step);
         return BLOCK;
@@ -180,6 +184,51 @@ describe('speed tests', () => {
     const transfers = new TransferRegistry(clock);
     const result = await speedTest(transfers, clock, transfers.offerSpeedTest(deviceId), 10, SPEED_TEST_DEADLINE_MS / 4);
     expect(result).toEqual({ read: 5, reply: { ok: false, reason: 'expired' }, closed: true });
+  });
+
+  it('answers expired when the end of the test data arrives after the deadline', async () => {
+    const clock = manualClock();
+    const transfers = new TransferRegistry(clock);
+    // The one block is read in time; the end of the stream arrives past the deadline.
+    const result = await speedTest(transfers, clock, transfers.offerSpeedTest(deviceId), 1, 0, SPEED_TEST_DEADLINE_MS + 1);
+    expect(result).toEqual({ read: 1, reply: { ok: false, reason: 'expired' }, closed: true });
+  });
+
+  it('answers expired and closes the connection at the deadline while a read is still waiting', async () => {
+    vi.useFakeTimers();
+    try {
+      const transfers = new TransferRegistry(manualClock());
+      const header = Buffer.from(JSON.stringify({ kind: 'upload', transferId: transfers.offerSpeedTest(deviceId), offset: 0 }) + '\n');
+      let headerSent = false;
+      const replies: Uint8Array[] = [];
+      let closed = false;
+      const stream = {
+        read: async () => {
+          if (headerSent) return new Promise<Uint8Array | null>(() => {});
+          headerSent = true;
+          return header;
+        },
+        write: async (chunk: Uint8Array) => { replies.push(chunk); },
+        finish: async () => {},
+      };
+      let accepted = false;
+      const connection = {
+        acceptBi: async () => {
+          if (accepted || closed) throw end;
+          accepted = true;
+          return stream;
+        },
+        close: () => { closed = true; },
+      };
+      const serving = transfers.serve(connection, deviceId, () => {});
+      await vi.advanceTimersByTimeAsync(SPEED_TEST_DEADLINE_MS);
+      await serving;
+      expect({ reply: JSON.parse(Buffer.concat(replies).toString('utf8')) as unknown, closed }).toEqual({
+        reply: { ok: false, reason: 'expired' }, closed: true,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('keeps one unused speed test offer for each computer', async () => {

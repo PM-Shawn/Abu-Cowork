@@ -325,7 +325,8 @@ export class TransferRegistry {
   /**
    * Reads the test data to its end and answers; the computer times the whole exchange. Data past
    * `MAX_SPEED_TEST_BYTES` or a test still sending after `SPEED_TEST_DEADLINE_MS` is not read
-   * on: the answer is a refusal and the connection is closed. False when it was closed.
+   * on: the answer is a refusal and the connection is closed, which ends a read still waiting.
+   * The time is checked after every read, the end of the data included. False when it was closed.
    */
   private async receiveSpeedTest(stream: LinkStream, rest: Uint8Array, header: BulkHeader,
     connection: Pick<LinkConnection, 'close'>): Promise<boolean> {
@@ -333,15 +334,21 @@ export class TransferRegistry {
     const started = this.now();
     let received = rest.length;
     let reason: string | undefined = header.offset !== 0 ? 'offsetMismatch' : received > MAX_SPEED_TEST_BYTES ? 'sizeMismatch' : undefined;
-    while (!reason) {
-      if (this.now() - started > SPEED_TEST_DEADLINE_MS) {
-        reason = 'expired';
-        break;
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<'expired'>((resolve) => { timer = setTimeout(() => resolve('expired'), SPEED_TEST_DEADLINE_MS); });
+    try {
+      while (!reason) {
+        const chunk = await Promise.race([stream.read(CHUNK), deadline]);
+        if (chunk === 'expired' || this.now() - started > SPEED_TEST_DEADLINE_MS) {
+          reason = 'expired';
+          break;
+        }
+        if (chunk === null) break;
+        received += chunk.length;
+        if (received > MAX_SPEED_TEST_BYTES) reason = 'sizeMismatch';
       }
-      const chunk = await stream.read(CHUNK);
-      if (chunk === null) break;
-      received += chunk.length;
-      if (received > MAX_SPEED_TEST_BYTES) reason = 'sizeMismatch';
+    } finally {
+      clearTimeout(timer);
     }
     await stream.write(Buffer.from(JSON.stringify(reason ? { ok: false, reason } : { ok: true }) + '\n'));
     await stream.finish();

@@ -3856,6 +3856,23 @@ const zhCN: TranslationDict = {
     devicesUnavailable: '连接服务器后才能查看设备。',
   },
 
+  cloudRun: {
+    commandInterrupted: '服务器重启，这条命令被中断。',
+    commandOutputBefore: '中断前已经收到的输出：',
+    commandNoOutput: '中断前没有收到输出。',
+    toolInterrupted: '服务器重启，这一步被中断，没有得到结果。',
+    outcomeConfirmed: '用户确认这一步已经完成。',
+    notifyDone: '任务完成了：{title}',
+    notifyFailed: '任务没有完成：{title}',
+    notifyApproval: '等你确认：{summary}',
+    notifyQuestion: '等你回答：{summary}',
+    notifyLocalStep: '下一步需要这台电脑：{summary}',
+    notifyLogin: '需要你登录：{summary}',
+    notifyVerification: '需要你完成验证：{summary}',
+    notifyPayment: '需要你完成支付：{summary}',
+    notifyOutcome: '不确定这一步有没有完成：{summary}',
+  },
+
   voiceInput: {
     title: '语音',
     description: '在输入框用麦克风说话，本地识别成文字插入草稿。音频不离开本机，也不会自动发送。',

@@ -4692,6 +4692,25 @@ export interface TranslationDict {
     devicesUnavailable: string;
   };
 
+  // Written by the server: tool results it records for a run and the texts
+  // of its notifications to the person.
+  cloudRun: {
+    commandInterrupted: string;
+    commandOutputBefore: string;
+    commandNoOutput: string;
+    toolInterrupted: string;
+    outcomeConfirmed: string;
+    notifyDone: string;
+    notifyFailed: string;
+    notifyApproval: string;
+    notifyQuestion: string;
+    notifyLocalStep: string;
+    notifyLogin: string;
+    notifyVerification: string;
+    notifyPayment: string;
+    notifyOutcome: string;
+  };
+
   // Tool runtime result strings (execute() returns/success/error messages).
   // These are UI-facing: rendered in ToolCallsGroup and also fed back to the
   // LLM, so they go through i18n (resolved at execution time by the current

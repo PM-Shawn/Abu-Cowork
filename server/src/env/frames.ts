@@ -7,6 +7,9 @@ import type { EgressProxy } from './egressProxy';
 // 0 control JSON, 1 stdout, 2 stderr, 3 stdin, 4 file bytes, 5 CDP, 6 egress.
 export interface EnvFrame { channel: number; id: number; payload: Buffer }
 const maxLength = 64 * 1024 * 1024 + 5;
+// envd admits 128 tunnels. It frees a tunnel's slot before it writes that tunnel's close reply and
+// handles one close at a time, so an open event finds at most 128 tunnels open or closing here.
+const maxTunnels = 128;
 
 function checkLength(length: number) {
   if (length < 5 || length > maxLength) throw new RangeError('Invalid frame length');
@@ -148,7 +151,9 @@ export function attachEnvironment(wire: Duplex, lifecycle: Lifecycle, proxy: Egr
       const msg: Control = JSON.parse(payload.toString());
       if (!msg || typeof msg !== 'object' || Array.isArray(msg)) throw new Error('Invalid environment control message');
       if (msg.event === 'egressOpen') {
-        if (id < 0x80000000 || tunnels.has(id) || closingTunnels.has(id) || tunnels.size >= 128) throw new Error('Invalid egress stream');
+        if (id < 0x80000000 || tunnels.has(id) || closingTunnels.has(id) || tunnels.size + closingTunnels.size > maxTunnels) {
+          throw new Error('Invalid egress stream');
+        }
         const tunnel = duplex(id, 6, 'closeEgress');
         // A failed tunnel closes alone: the stream destroys itself, which sends closeEgress.
         tunnel.on('error', error => process.emitWarning('Egress tunnel closed: ' + error.message));

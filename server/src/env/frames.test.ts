@@ -69,6 +69,29 @@ it.each(['open first', 'ack first'])('keeps the environment connected at the tun
   fromGuest.end();
 });
 
+it('counts tunnels that wait for their close reply against the tunnel limit', async () => {
+  const proxy = new EgressProxy('closing');
+  const streams: import('node:stream').Duplex[] = [];
+  vi.spyOn(proxy, 'accept').mockImplementation(stream => { streams.push(stream); });
+  const { env, requests, send, waitFor } = fixture(proxy);
+  const first = 0x80000000;
+  for (let n = 0; n < 128; n++) send(0, first + n, '{"event":"egressOpen"}');
+  const probe = env.file.read({ root: 'workspace', path: 'note' });
+  await waitFor(1);
+  send(4, requests[0].id, 'available');
+  await probe;
+  const pending = env.file.read({ root: 'workspace', path: 'note' });
+  streams[0].destroy();
+  streams[1].destroy();
+  await waitFor(4);
+  // envd frees a slot before it writes the close reply, so one tunnel above its own limit is in order.
+  send(0, first + 128, '{"event":"egressOpen"}');
+  send(0, first + 129, '{"event":"egressOpen"}');
+  await expect(pending).rejects.toThrow('Invalid egress stream');
+  expect(streams).toHaveLength(129);
+  expect(streams.every(stream => stream.destroyed)).toBe(true);
+});
+
 it('streams acknowledged stdin and CDP using the assigned request IDs', async () => {
   const { env, requests, send, waitFor } = fixture();
   const job = env.exec(['cat'], { cwd: '/', env: {}, stdin: true });

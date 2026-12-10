@@ -70,6 +70,7 @@ describe('cloud tasks', () => {
 
   async function upload(files: Array<{ entry: ReturnType<typeof fileEntry>; bytes: Buffer }>) {
     const started = await session.client.call('uploads.begin', { files: files.map((file) => file.entry), clientRequestId: randomUUID() });
+    if ('noSpace' in started) throw new Error('The folder does not fit');
     for (const { bytes } of files) {
       const offer = await session.client.call('uploads.put', { uploadId: started.uploadId, chunkSha256: sha(bytes), clientRequestId: randomUUID() });
       expect(await bulkUpload(bulk, offer, bytes)).toEqual({ ok: true });

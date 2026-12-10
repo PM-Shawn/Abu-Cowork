@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { linkSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { RpcErrorCode } from '@abu/protocol';
-import { TransferRegistry } from '../link/transfers';
+import { TransferRegistry, TRANSFER_TTL_MS } from '../link/transfers';
 import { testStore } from '../testing/fixtures';
-import { createResults } from './results';
+import { createResults, MAX_PENDING_DOWNLOADS } from './results';
+import { bulkDownload, memoryBulk } from './testing/fileServer';
 import { markWriteBackPending, workspaceDirectory } from './workspaces';
 
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
@@ -129,6 +130,42 @@ describe('task results', () => {
           applied: [{ path: 'notes.txt', outcome: 'written', newSha256: sha('cloud again') }] });
         expect(task.pending()).toBe(false);
         expect(await task.results.changes(task.id)).toEqual({ revision: 2, changes: [], excluded: [] });
+      } finally {
+        task.dispose();
+      }
+    });
+  });
+
+  describe('downloads', () => {
+    it('serves a result as it was when the computer asked, without copying it on the server', async () => {
+      const task = taskFolder({});
+      const bulk = memoryBulk(task.transfers, 'desktop-a');
+      try {
+        writeFileSync(join(task.root, 'report.txt'), 'first');
+        const offer = await task.results.get('desktop-a', task.id, 'report.txt');
+        // The task writes a new version in its place after the offer.
+        writeFileSync(join(task.root, 'next.txt'), 'second');
+        renameSync(join(task.root, 'next.txt'), join(task.root, 'report.txt'));
+        expect(Buffer.from(await bulkDownload(bulk, offer)).toString()).toBe('first');
+        expect(existsSync(join(task.store.dataDir, 'staging'))).toBe(false);
+        // A download can be read again from an offset while it is offered.
+        expect(Buffer.from(await bulkDownload(bulk, { ...offer, offset: 2 })).toString()).toBe('rst');
+      } finally {
+        await bulk.close();
+        task.dispose();
+      }
+    });
+
+    it('offers at most 64 downloads to one computer at a time', async () => {
+      const task = taskFolder({});
+      try {
+        writeFileSync(join(task.root, 'report.txt'), 'report');
+        for (let index = 0; index < MAX_PENDING_DOWNLOADS; index++) await task.results.get('desktop-a', task.id, 'report.txt');
+        await expect(task.results.get('desktop-a', task.id, 'report.txt')).rejects.toThrow('Too many downloads are waiting');
+        await expect(task.results.get('desktop-b', task.id, 'report.txt')).resolves.toMatchObject({ kind: 'download' });
+        // Offers end after 10 minutes, and their files are closed.
+        task.clock.advance(TRANSFER_TTL_MS + 1);
+        await expect(task.results.get('desktop-a', task.id, 'report.txt')).resolves.toMatchObject({ kind: 'download' });
       } finally {
         task.dispose();
       }

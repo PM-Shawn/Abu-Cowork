@@ -56,8 +56,14 @@ describe('uploads', () => {
     fixture.dispose();
   });
 
-  const begin = (files: unknown[], clientRequestId = randomUUID()) =>
+  const beginAnswer = (files: unknown[], clientRequestId = randomUUID()) =>
     session.client.call('uploads.begin', { files, clientRequestId } as never);
+  /** An upload that fits. */
+  async function begin(files: unknown[], clientRequestId = randomUUID()) {
+    const answer = await beginAnswer(files, clientRequestId);
+    if ('noSpace' in answer) throw new Error('The folder does not fit');
+    return answer;
+  }
   const put = (uploadId: string, chunkSha256: string, clientRequestId = randomUUID()) =>
     session.client.call('uploads.put', { uploadId, chunkSha256, clientRequestId });
   const commit = (uploadId: string, clientRequestId = randomUUID()) => session.client.call('uploads.commit', { uploadId, clientRequestId });
@@ -171,11 +177,64 @@ describe('uploads', () => {
 
   it('reports the free space as the available space less 5 GiB', async () => {
     available = RESERVED_BYTES + GIB;
-    expect((await begin([fileEntry('a.txt', Buffer.from('a'))])).freeBytes).toBe(GIB);
+    const started = await begin([fileEntry('a.txt', Buffer.from('a'))]);
+    expect(started).toMatchObject({ freeBytes: GIB, capacityKind: 'disk' });
     available = 4 * GIB;
-    const started = await begin([fileEntry('b.txt', Buffer.from('b'))]);
-    expect(started).toMatchObject({ freeBytes: 0, capacityKind: 'disk' });
     await expect(put(started.uploadId, started.missing[0])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+  });
+
+  it('answers that a folder does not fit and keeps nothing of it, counting an entry for each file and folder', async () => {
+    available = RESERVED_BYTES;
+    const files = [fileEntry('a.txt', Buffer.from('a')), fileEntry('empty/b.txt', Buffer.alloc(0))];
+    // Two files, the folder `empty` and the folder itself.
+    expect(await beginAnswer(files)).toEqual({ noSpace: true, neededBytes: 1 + 4 * 4096, freeBytes: 0, capacityKind: 'disk' });
+    expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM uploads').get()).toEqual({ count: 0 });
+    expect(readdirSync(join(fixture.store.dataDir, 'uploads'))).toEqual([]);
+  });
+
+  it('keeps at most 10 unfinished uploads for each computer', async () => {
+    const bytes = Buffer.from('x');
+    const requestId = randomUUID();
+    const started = [await begin([fileEntry('0.txt', bytes)], requestId)];
+    for (let index = 1; index < 10; index++) started.push(await begin([fileEntry(`${index}.txt`, bytes)]));
+    await expect(begin([fileEntry('one-more.txt', bytes)])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    // An upload asked for again is no new one, and another computer has its own count.
+    expect(await begin([fileEntry('0.txt', bytes)], requestId)).toEqual(started[0]);
+    const other = await openFileSession(fixture.store, { router: session.router, name: 'other' });
+    try {
+      expect(await other.client.call('uploads.begin', { files: [fileEntry('a.txt', bytes)], clientRequestId: randomUUID() } as never))
+        .toMatchObject({ missing: [sha(bytes)] });
+    } finally { await other.close(); }
+    // A folder that became a task's leaves room for another.
+    await uploadAll(started[0].uploadId, [{ bytes }], started[0].missing);
+    await commit(started[0].uploadId);
+    await expect(begin([fileEntry('one-more.txt', bytes)])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    fixture.store.db.prepare("UPDATE uploads SET target_id = 'task' WHERE id = ?").run(started[0].uploadId);
+    expect(await begin([fileEntry('one-more.txt', bytes)])).toMatchObject({ missing: [sha(bytes)] });
+  });
+
+  it('removes an upload no one has touched for 7 days, with its folder, its record and what it kept in memory', async () => {
+    const notes = Buffer.from('notes');
+    const idle = await begin([fileEntry('notes.txt', notes), fileEntry('more.txt', Buffer.from('more'))]);
+    expect(await send(bulk, await put(idle.uploadId, sha(notes)), notes)).toEqual({ ok: true });
+    const unused = await begin([fileEntry('notes.txt', notes)]);
+    await uploadAll(unused.uploadId, [{ bytes: notes }], unused.missing);
+    await commit(unused.uploadId);
+    fixture.clock.advance(6 * 24 * 60 * 60 * 1000);
+    const active = await begin([fileEntry('active.txt', notes)]);
+    fixture.clock.advance(24 * 60 * 60 * 1000 + 1);
+
+    await begin([fileEntry('later.txt', notes)]);
+    const ids = (fixture.store.db.prepare('SELECT id FROM uploads').all() as Array<{ id: string }>).map((row) => row.id);
+    expect(ids).toContain(active.uploadId);
+    expect(ids).not.toContain(idle.uploadId);
+    expect(ids).not.toContain(unused.uploadId);
+    expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM upload_chunks WHERE upload_id = ?').get(idle.uploadId)).toEqual({ count: 0 });
+    expect(existsSync(join(fixture.store.dataDir, 'uploads', idle.uploadId))).toBe(false);
+    // The folder no task took is removed with its manifest.
+    expect(existsSync(workspace(unused.uploadId))).toBe(false);
+    expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM file_manifests WHERE workspace_id = ?').get(unused.uploadId)).toEqual({ count: 0 });
+    await expect(put(idle.uploadId, sha(Buffer.from('more')))).rejects.toMatchObject({ code: RpcErrorCode.notFound });
   });
 
   it('commits a folder whose chunks filled the space it was sent into, moving each chunk into its file', async () => {

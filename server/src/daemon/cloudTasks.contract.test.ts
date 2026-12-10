@@ -7,6 +7,8 @@ import applied from '../../../protocol/fixtures/v1/results.applied.request.json'
 import changed from '../../../protocol/fixtures/v1/results.changes.response.json';
 import gotten from '../../../protocol/fixtures/v1/results.get.response.json';
 import estimated from '../../../protocol/fixtures/v1/uploads.estimate.response.json';
+import beginRequest from '../../../protocol/fixtures/v1/uploads.begin.request.json';
+import noSpace from '../../../protocol/fixtures/v1/noSpace/uploads.begin.response.json';
 import { MethodRouter } from '../link/session';
 import { TransferRegistry } from '../link/transfers';
 import { testStore } from '../testing/fixtures';
@@ -78,6 +80,20 @@ it('lists the shared results and takes the shared receipt from the computer the 
 
   expect(await session.client.call('results.applied', methods['results.applied'].params.parse(applied.params))).toEqual({ ok: true });
   expect((await session.client.call('conversations.list', {})).items).toMatchObject([{ id: conversationId, writeBackPending: false }]);
+});
+
+it('answers a folder that does not fit with the shared noSpace response and keeps nothing of it', async () => {
+  const full = testStore();
+  const router = new MethodRouter();
+  registerUploadMethods(router, createUploads(full.store, new TransferRegistry(full.clock, () => RESERVED_BYTES), () => RESERVED_BYTES));
+  const computer = await openFileSession(full.store, { router });
+  try {
+    expect(await computer.client.call('uploads.begin', methods['uploads.begin'].params.parse(beginRequest.params))).toEqual(noSpace.result);
+    expect(full.store.db.prepare('SELECT COUNT(*) AS count FROM uploads').get()).toEqual({ count: 0 });
+  } finally {
+    await computer.close();
+    full.dispose();
+  }
 });
 
 it('answers the space before sending and offers the speed test as the shared response', async () => {

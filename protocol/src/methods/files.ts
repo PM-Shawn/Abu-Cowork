@@ -69,9 +69,16 @@ export const fileMethods = {
     params: z.strictObject({ speedTest: z.boolean() }),
     result: z.strictObject({ freeBytes: uint, capacityKind: z.enum(['disk', 'plan']), speedTest: uploadTransfer.optional() }),
   },
+  /**
+   * A folder that does not fit in the free space (`uploadSpaceNeeded`) is answered with
+   * `noSpace` and the space it needs; nothing of a new upload is kept then.
+   */
   'uploads.begin': {
     params: mutation({ files: z.array(uploadFile) }),
-    result: z.strictObject({ uploadId: id, missing: z.array(sha256), freeBytes: uint, capacityKind: z.enum(['disk', 'plan']) }),
+    result: z.union([
+      z.strictObject({ uploadId: id, missing: z.array(sha256), freeBytes: uint, capacityKind: z.enum(['disk', 'plan']) }),
+      z.strictObject({ noSpace: z.literal(true), neededBytes: uint, freeBytes: uint, capacityKind: z.enum(['disk', 'plan']) }),
+    ]),
   },
   'uploads.put': { params: mutation({ uploadId: id, chunkSha256: sha256 }), result: uploadTransfer },
   'uploads.commit': { params: mutation({ uploadId: id }), result: z.strictObject({ workspaceId: id }) },

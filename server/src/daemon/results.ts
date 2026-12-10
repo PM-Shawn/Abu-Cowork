@@ -1,6 +1,6 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, lstatSync, mkdirSync, readlinkSync } from 'node:fs';
-import { copyFile, lstat, readdir, readlink } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { constants, createReadStream, lstatSync, readlinkSync } from 'node:fs';
+import { lstat, open, readdir, readlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
@@ -91,18 +91,30 @@ export async function listFolder(root: string): Promise<FolderListing> {
   return { entries, excluded: excluded.sort(byPath) };
 }
 
-/** Copies a file of a task's folder to staging and offers it for download. */
-export async function offerFolderFile(store: Store, transfers: TransferRegistry, deviceId: string, root: string, path: string) {
+/** The file downloads one computer may have offered and not yet finished at a time. */
+export const MAX_PENDING_DOWNLOADS = 64;
+
+/**
+ * Offers a file of a task's folder for download, served from a handle opened read-only now:
+ * the computer gets the file as it was when it asked, and nothing is copied on the server.
+ */
+export async function offerFolderFile(transfers: TransferRegistry, deviceId: string, root: string, path: string) {
   const absolute = resolveInside(root, path);
   const stat = lstatSync(absolute, { throwIfNoEntry: false });
   if (!stat) throw new RpcFailure(RpcErrorCode.notFound, 'File not found');
   // A file with another hard link may share its content with a file outside the folder (§11.1).
   if (!stat.isFile() || stat.nlink > 1) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a file`);
-  const staging = join(store.dataDir, 'staging', 'downloads');
-  mkdirSync(staging, { recursive: true, mode: 0o700 });
-  const staged = join(staging, randomUUID());
-  await copyFile(absolute, staged);
-  return { transferId: transfers.offerFileDownload(deviceId, staged), kind: 'download' as const, offset: 0 };
+  if (transfers.pendingFileDownloads(deviceId) >= MAX_PENDING_DOWNLOADS) {
+    throw new RpcFailure(RpcErrorCode.invalidParams, 'Too many downloads are waiting');
+  }
+  // No link is followed and a pipe put in its place does not hold the open.
+  const handle = await open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const opened = await handle.stat();
+  if (!opened.isFile() || opened.nlink > 1) {
+    await handle.close();
+    throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a file`);
+  }
+  return { transferId: transfers.offerHandleDownload(deviceId, handle, opened.size), kind: 'download' as const, offset: 0 };
 }
 
 interface ManifestRow { path: string; kind: 'file' | 'symlink'; size: number; sha256: string; executable: number; link_target: string | null }
@@ -151,7 +163,7 @@ export function createResults(store: Store, transfers: TransferRegistry) {
 
     async get(deviceId: string, conversationId: string, path: string) {
       const workspace = conversation(conversationId);
-      return { ...(await offerFolderFile(store, transfers, deviceId, workspace.root, path)), revision: workspace.revision };
+      return { ...(await offerFolderFile(transfers, deviceId, workspace.root, path)), revision: workspace.revision };
     },
 
     /**

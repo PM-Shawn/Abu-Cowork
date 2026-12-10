@@ -115,14 +115,13 @@ export async function sendCloudTask(deps: CloudTaskDeps, prepared: UploadRecord,
     files: scan.files.map(({ localPath: _local, ...file }) => file) as never,
     clientRequestId: record.clientRequestId,
   });
-  const missing = new Set(begun.missing);
-  const received = new Set([...sizes.keys()].filter((digest) => !missing.has(digest)));
-  const space = checkSpace(scan.files, received, begun.freeBytes);
-  if (!space.fits) {
-    await update({ uploadId: begun.uploadId, state: 'noSpace', space: { neededBytes: space.neededBytes, freeBytes: space.freeBytes } });
-    return { status: 'noSpace', neededBytes: space.neededBytes, freeBytes: space.freeBytes };
+  // The server checks the space with the rule `checkSpace` uses, counting what it already holds.
+  if ('noSpace' in begun) {
+    await update({ state: 'noSpace', space: { neededBytes: begun.neededBytes, freeBytes: begun.freeBytes } });
+    return { status: 'noSpace', neededBytes: begun.neededBytes, freeBytes: begun.freeBytes };
   }
-  await update({ uploadId: begun.uploadId, state: 'uploading', confirmed: [...received] });
+  const missing = new Set(begun.missing);
+  await update({ uploadId: begun.uploadId, state: 'uploading', confirmed: [...sizes.keys()].filter((digest) => !missing.has(digest)) });
   const sent = () => record.confirmed.reduce((sum, digest) => sum + (sizes.get(digest) ?? 0), 0);
   onProgress({ phase: 'uploading', sentBytes: sent(), totalBytes: scan.totalBytes });
 

@@ -5,8 +5,11 @@ import applied from '../../../protocol/fixtures/v1/results.applied.request.json'
 import changed from '../../../protocol/fixtures/v1/results.changes.response.json';
 import gotten from '../../../protocol/fixtures/v1/results.get.response.json';
 import estimated from '../../../protocol/fixtures/v1/uploads.estimate.response.json';
+import beginRequest from '../../../protocol/fixtures/v1/uploads.begin.request.json';
+import noSpace from '../../../protocol/fixtures/v1/noSpace/uploads.begin.response.json';
 import type { CloudAction } from './bridge';
-import { estimateUpload, type CloudTaskDeps } from './uploadPlan';
+import { checkSpace, estimateUpload, sendCloudTask, type CloudTaskDeps } from './uploadPlan';
+import { uploadRecordSchema } from './uploadRecords';
 import { pendingWriteBacks, writeBack } from './writeBack';
 
 function deps(results: Record<string, unknown>, answers: Partial<Record<CloudAction, unknown>>) {
@@ -60,6 +63,29 @@ it('writes the v1 results back and sends the v1 receipt naming their revision', 
   expect(hostCalls.find((call) => call.action === 'writeBack.download')?.request.header).toEqual({ transferId: 'transfer-3', kind: 'writeBack', offset: 0 });
   const receipt = rpcCalls.find((call) => call.method === 'results.applied')?.params;
   expect(methods['results.applied'].params.parse(receipt)).toMatchObject({ conversationId: applied.params.conversationId, revision: changed.result.revision });
+});
+
+it('keeps the v1 upload as having no space and sends nothing when the server answers noSpace', async () => {
+  const answer = methods['uploads.begin'].result.parse(noSpace.result);
+  const files = methods['uploads.begin'].params.parse(beginRequest.params).files;
+  const prepared = uploadRecordSchema.parse({
+    kind: 'upload', clientRequestId: beginRequest.params.clientRequestId, serverId: 'server-1',
+    scan: { root: '/Users/me/Reports', files: files.map((file) => ({ ...file, localPath: `/Users/me/Reports/${file.path}` })), totalBytes: 3, excluded: [] },
+    task: { message: 'Summarise the notes', permissionMode: 'standard', model: { providerId: 'provider-1', modelId: 'model-1' } },
+    commitRequestId: '00000000-0000-4000-8000-000000000202', createRequestId: '00000000-0000-4000-8000-000000000203',
+    putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
+  });
+  const { value, hostCalls, rpcCalls } = deps({ 'uploads.begin': answer }, {});
+  value.host = async <T,>(action: CloudAction, request: Record<string, unknown>) => {
+    hostCalls.push({ action, request });
+    return { ...prepared, ...(request.patch as object) } as T;
+  };
+  expect(await sendCloudTask(value, prepared)).toEqual({ status: 'noSpace', neededBytes: noSpace.result.neededBytes, freeBytes: 0 });
+  expect(hostCalls).toEqual([{ action: 'upload.update', request: { serverId: 'server-1', clientRequestId: prepared.clientRequestId,
+    patch: { state: 'noSpace', space: { neededBytes: noSpace.result.neededBytes, freeBytes: 0 } } } }]);
+  expect(rpcCalls.map((call) => call.method)).toEqual(['uploads.begin']);
+  // The computer's own check before sending comes to the same number.
+  expect(checkSpace(prepared.scan.files, new Set(), 0)).toEqual({ fits: false, neededBytes: noSpace.result.neededBytes, freeBytes: 0 });
 });
 
 it('passes the v1 speed test offer to the main process and reports the v1 free space', async () => {

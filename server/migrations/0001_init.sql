@@ -202,7 +202,8 @@ CREATE TABLE uploads (
   state TEXT NOT NULL CHECK (state IN ('open', 'committing', 'committed', 'aborted')),
   total_bytes INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
-  committed_at INTEGER
+  committed_at INTEGER,
+  last_active_at INTEGER NOT NULL
 );
 
 CREATE TABLE upload_chunks (

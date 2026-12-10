@@ -103,7 +103,7 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
     },
 
     get(deviceId: string, folderId: string, path: string) {
-      return offerFolderFile(store, transfers, deviceId, folderRoot(folderId), path);
+      return offerFolderFile(transfers, deviceId, folderRoot(folderId), path);
     },
 
     removeFile(folderId: string, path: string) {

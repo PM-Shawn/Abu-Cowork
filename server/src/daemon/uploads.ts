@@ -14,6 +14,13 @@ import { workspaceDirectory } from './workspaces';
 export const CHUNK_BYTES = UPLOAD_CHUNK_BYTES;
 /** Space the system keeps for itself; a folder must fit in what is left. */
 export const RESERVED_BYTES = 5 * 1024 ** 3;
+/**
+ * Uploads one computer may keep unfinished: open, being committed, or committed and not yet
+ * taken by a task. One more is refused until one of them is finished or removed.
+ */
+export const MAX_UNFINISHED_UPLOADS = 10;
+/** An unfinished upload no one has touched for this long is removed, with what it kept. */
+export const UPLOAD_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_NAME_BYTES = 255;
 const MAX_PATH_BYTES = 4096;
 
@@ -226,6 +233,32 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
     }
   }
 
+  const UNFINISHED = "(state IN ('open', 'committing') OR (state = 'committed' AND target_id IS NULL))";
+
+  function touch(uploadId: string): void {
+    store.db.prepare('UPDATE uploads SET last_active_at = ? WHERE id = ?').run(store.now(), uploadId);
+  }
+
+  /**
+   * Removes the unfinished uploads no one has touched for `UPLOAD_IDLE_MS`: the upload folder,
+   * a folder committed for no task and its manifest, the records and what is kept in memory.
+   */
+  function removeIdleUploads(): void {
+    const idle = store.db.prepare(`SELECT id FROM uploads WHERE ${UNFINISHED} AND last_active_at <= ?`)
+      .all(store.now() - UPLOAD_IDLE_MS) as Array<{ id: string }>;
+    for (const { id } of idle) {
+      if (committing.has(id)) continue;
+      removeUploadDirectory(id);
+      rmSync(workspaceDirectory(store.dataDir, 'upload', id), { recursive: true, force: true });
+      store.transaction(() => {
+        store.db.prepare('DELETE FROM upload_chunks WHERE upload_id = ?').run(id);
+        store.db.prepare('DELETE FROM file_manifests WHERE workspace_id = ?').run(id);
+        store.db.prepare('DELETE FROM uploads WHERE id = ?').run(id);
+      });
+    }
+  }
+  removeIdleUploads();
+
   /** Moves a confirmed chunk out of staging and records it. */
   function keepChunk(uploadId: string, digest: string, size: number, stagedPath: string): void {
     const chunks = join(directory(uploadId), 'chunks');
@@ -233,6 +266,7 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
     renameSync(stagedPath, join(chunks, digest));
     store.db.prepare('INSERT OR IGNORE INTO upload_chunks (upload_id, sha256, size, received_at) VALUES (?, ?, ?, ?)')
       .run(uploadId, digest, size, store.now());
+    touch(uploadId);
   }
 
   return {
@@ -244,7 +278,14 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       };
     },
 
+    /**
+     * Starts an upload, or tells what an upload begun with the same request still needs. A
+     * folder that does not fit in the free space is answered with `noSpace`, and nothing of a
+     * new one is kept (`uploadSpaceNeeded`).
+     */
     begin(deviceId: string, params: BeginParams): BeginResult {
+      removeIdleUploads();
+      const free = freeBytes();
       const existing = store.db.prepare('SELECT id, device_id, state, total_bytes FROM uploads WHERE client_request_id = ?')
         .get(params.clientRequestId) as UploadRow | undefined;
       if (existing) {
@@ -252,17 +293,25 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
         // A commit that failed: the upload opens again and asks for what it lost.
         if (existing.state === 'committing' && !committing.has(existing.id)) settleCommit(existing.id);
         const { state } = upload(deviceId, existing.id);
-        return { uploadId: existing.id, missing: state === 'open' ? missing(existing.id) : [], freeBytes: freeBytes(), capacityKind: 'disk' };
+        touch(existing.id);
+        if (state !== 'open') return { uploadId: existing.id, missing: [], freeBytes: free, capacityKind: 'disk' };
+        const neededBytes = uploadSpaceNeeded(manifest(existing.id), received(existing.id));
+        if (neededBytes > free) return { noSpace: true, neededBytes, freeBytes: free, capacityKind: 'disk' };
+        return { uploadId: existing.id, missing: missing(existing.id), freeBytes: free, capacityKind: 'disk' };
       }
       const files = normalizeManifest(params.files);
+      const neededBytes = uploadSpaceNeeded(files, new Set());
+      if (neededBytes > free) return { noSpace: true, neededBytes, freeBytes: free, capacityKind: 'disk' };
+      const { count } = store.db.prepare(`SELECT COUNT(*) AS count FROM uploads WHERE device_id = ? AND ${UNFINISHED}`).get(deviceId) as { count: number };
+      if (count >= MAX_UNFINISHED_UPLOADS) invalid(`A computer keeps at most ${MAX_UNFINISHED_UPLOADS} unfinished uploads`);
       const uploadId = randomUUID();
       mkdirSync(directory(uploadId), { recursive: true, mode: 0o700 });
       writeFileSync(join(directory(uploadId), 'manifest.json'), JSON.stringify(files), { mode: 0o600 });
       manifests.set(uploadId, files);
       const total = files.reduce((sum, file) => sum + (file.kind === 'file' ? file.size : 0), 0);
-      store.db.prepare(`INSERT INTO uploads (id, client_request_id, device_id, purpose, target_id, state, total_bytes, created_at)
-        VALUES (?, ?, ?, 'task', NULL, 'open', ?, ?)`).run(uploadId, params.clientRequestId, deviceId, total, store.now());
-      return { uploadId, missing: missing(uploadId), freeBytes: freeBytes(), capacityKind: 'disk' };
+      store.db.prepare(`INSERT INTO uploads (id, client_request_id, device_id, purpose, target_id, state, total_bytes, created_at, last_active_at)
+        VALUES (?, ?, ?, 'task', NULL, 'open', ?, ?, ?)`).run(uploadId, params.clientRequestId, deviceId, total, store.now(), store.now());
+      return { uploadId, missing: missing(uploadId), freeBytes: free, capacityKind: 'disk' };
     },
 
     put(deviceId: string, params: PutParams): Transfer {
@@ -273,6 +322,7 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       if (size === undefined) invalid('The chunk is not part of the upload');
       if (received(row.id).has(digest)) throw new RpcFailure(RpcErrorCode.alreadyHandled, 'The chunk is already saved');
       if (size > freeBytes()) invalid('Not enough space on the server');
+      touch(row.id);
       const transferId = transfers.offerUpload(deviceId, join(directory(row.id), 'staging'), { path: digest, sha256: digest, size },
         params.clientRequestId, (stagedPath) => keepChunk(row.id, digest, size, stagedPath));
       return { transferId, kind: 'upload', offset: transfers.uploadOffset(transferId) };
@@ -297,6 +347,7 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       if (absent.length > 0) invalid(`${absent.length} chunks have not arrived`);
       if (uploadSpaceNeeded(manifest(uploadId), received(uploadId)) > freeBytes()) invalid('Not enough space on the server');
       committing.add(uploadId);
+      touch(uploadId);
       try {
         store.db.prepare("UPDATE uploads SET state = 'committing' WHERE id = ? AND state = 'open'").run(uploadId);
         await assembleFolder(uploadId);

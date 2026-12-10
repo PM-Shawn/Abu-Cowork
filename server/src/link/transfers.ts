@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, mkdirSync, rmSync, statfsSync } from 'node:fs';
-import { open, stat } from 'node:fs/promises';
+import { open, stat, type FileHandle } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { bulkHeaderSchema, MAX_LIBRARY_FILE_BYTES, MAX_SPEED_TEST_BYTES, type BulkHeader } from '@abu/protocol';
 import type { LinkConnection, LinkStream } from '@abu/link-native';
@@ -17,7 +17,13 @@ interface DownloadOffer {
   kind: BulkHeader['kind'];
   expiresAt: number;
 }
-type Download = DownloadOffer & ({ read: () => Promise<Uint8Array> } | { stagedPath: string; readers: number });
+/**
+ * What a download serves: bytes it reads when asked, a staged copy it removes when it ends, or
+ * a file opened read-only when it was offered (`handle`), whose bytes are served from that
+ * handle and which is closed when the offer ends.
+ */
+type Download = DownloadOffer & ({ read: () => Promise<Uint8Array> } | { stagedPath: string; readers: number }
+  | { handle: FileHandle; size: number; readers: number });
 
 interface UploadFile {
   path: string;
@@ -71,13 +77,9 @@ export class TransferRegistry {
     return this.downloads.has(transferId);
   }
 
-  /** Withdraws every transfer of a removed device, its staged files included. */
+  /** Withdraws every transfer of a removed device, its staged files and open files included. */
   revoke(deviceId: string): void {
-    for (const [id, download] of this.downloads) {
-      if (download.deviceId !== deviceId) continue;
-      if ('stagedPath' in download) rmSync(download.stagedPath, { force: true });
-      this.downloads.delete(id);
-    }
+    for (const [id, download] of this.downloads) if (download.deviceId === deviceId) this.endDownload(id, download);
     for (const [id, upload] of this.uploads) if (upload.deviceId === deviceId) this.cancelUpload(deviceId, id);
     for (const [id, test] of this.speedTests) if (test.deviceId === deviceId) this.speedTests.delete(id);
   }
@@ -95,6 +97,22 @@ export class TransferRegistry {
     const transferId = randomUUID();
     this.downloads.set(transferId, { deviceId, kind: 'download', stagedPath, readers: 0, expiresAt: this.now() + TRANSFER_TTL_MS });
     return transferId;
+  }
+
+  /** Offers a file opened read-only; the registry closes the handle when the offer ends. */
+  offerHandleDownload(deviceId: string, handle: FileHandle, size: number): string {
+    this.sweep();
+    const transferId = randomUUID();
+    this.downloads.set(transferId, { deviceId, kind: 'download', handle, size, readers: 0, expiresAt: this.now() + TRANSFER_TTL_MS });
+    return transferId;
+  }
+
+  /** The file downloads a device has been offered and not yet seen end. */
+  pendingFileDownloads(deviceId: string): number {
+    this.sweep();
+    let count = 0;
+    for (const download of this.downloads.values()) if (download.deviceId === deviceId && 'readers' in download) count++;
+    return count;
   }
 
   cancelFileDownload(deviceId: string, transferId: string): void {
@@ -187,21 +205,25 @@ export class TransferRegistry {
         connection.close(1, 'unknown transfer');
         return;
       }
+      if ('handle' in download) {
+        download.readers++;
+        try {
+          if (header.offset > download.size) throw new Error('Bulk offset is past the end of the transfer');
+          if (!await this.sendFrom(download.handle, header.offset, stream, () => this.downloads.get(header.transferId) === download)) return;
+        } finally {
+          download.readers--;
+          if (download.readers === 0 && this.downloads.get(header.transferId) !== download) void download.handle.close();
+        }
+        await stream.finish();
+        continue;
+      }
       if ('stagedPath' in download) {
         download.readers++;
         try {
           const file = await open(download.stagedPath, 'r');
           try {
             if (header.offset > (await file.stat()).size) throw new Error('Bulk offset is past the end of the transfer');
-            const bytes = Buffer.alloc(CHUNK);
-            let offset = header.offset;
-            for (;;) {
-              if (this.downloads.get(header.transferId) !== download) return;
-              const { bytesRead } = await file.read(bytes, 0, bytes.length, offset);
-              if (bytesRead === 0) break;
-              await stream.write(bytes.subarray(0, bytesRead));
-              offset += bytesRead;
-            }
+            if (!await this.sendFrom(file, header.offset, stream, () => this.downloads.get(header.transferId) === download)) return;
           } finally {
             await file.close();
           }
@@ -253,6 +275,26 @@ export class TransferRegistry {
     }
     await stream.write(Buffer.from(JSON.stringify(reason ? { ok: false, reason } : { ok: true }) + '\n'));
     await stream.finish();
+  }
+
+  /** Writes a file from `offset` to its end; false when the offer ended on the way. */
+  private async sendFrom(file: FileHandle, offset: number, stream: LinkStream, offered: () => boolean): Promise<boolean> {
+    const bytes = Buffer.alloc(CHUNK);
+    for (let position = offset; ;) {
+      if (!offered()) return false;
+      const { bytesRead } = await file.read(bytes, 0, bytes.length, position);
+      if (bytesRead === 0) return true;
+      await stream.write(bytes.subarray(0, bytesRead));
+      position += bytesRead;
+    }
+  }
+
+  /** Ends a download offer: a staged copy is removed, an open file closed. */
+  private endDownload(transferId: string, download: Download): void {
+    this.downloads.delete(transferId);
+    if ('stagedPath' in download) rmSync(download.stagedPath, { force: true });
+    // A handle being read is closed by its last reader (`serve`).
+    if ('handle' in download && download.readers === 0) void download.handle.close();
   }
 
   /** Reads the test data to its end and answers; the computer times the whole exchange. */
@@ -312,8 +354,7 @@ export class TransferRegistry {
     const now = this.now();
     for (const [id, download] of this.downloads) {
       if (download.expiresAt > now || ('readers' in download && download.readers > 0)) continue;
-      if ('stagedPath' in download) rmSync(download.stagedPath, { force: true });
-      this.downloads.delete(id);
+      this.endDownload(id, download);
     }
     for (const [id, upload] of this.uploads) {
       if (upload.expiresAt <= now) this.cancelUpload(upload.deviceId, id);

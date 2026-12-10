@@ -104,14 +104,14 @@ export const libraryMethods = {
       failed: z.array(z.strictObject({ path: filePath, status: z.literal('failed'), reason: id })).optional(),
     }),
   },
-  'settings.get': { params: empty, result: settings },
+  'settings.get': { params: empty, result: settings.extend({ backupKeySet: z.boolean() }) },
   'settings.pull': {
     params: z.strictObject({ since: uint.nullable() }),
     result: z.strictObject({ cursor: uint, changes: z.array(z.strictObject({
       ...syncEntry, category: z.enum(['providers', 'connectors', 'sitePermissions']), ownerDeviceId: id, deleted: z.boolean(),
     })) }),
   },
-  'settings.patch': { params: mutation(settings.partial().shape), result: settings },
+  'settings.patch': { params: mutation(settings.partial().shape), result: settings.extend({ backupKeySet: z.boolean() }) },
 };
 
 export const libraryEvents = {

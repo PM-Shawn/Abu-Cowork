@@ -139,6 +139,20 @@ it('attaches, pauses and reuses the same writable container after reclaim', asyn
   await restored.destroy();
 });
 
+it('destroys a reclaimed, verified container by ID without starting it and accepts a repeated deletion', async () => {
+  const { driver, opts, commands, labels } = fixture();
+  const handle = await driver.create('remove-reclaimed', opts);
+  await handle.reclaim();
+  labels['org.abu.environment'] = 'another';
+  await expect(driver.destroy('remove-reclaimed')).rejects.toThrow('Unexpected Docker container');
+  expect(commands).not.toContain('rm');
+  labels['org.abu.environment'] = 'remove-reclaimed';
+  await driver.destroy('remove-reclaimed');
+  await driver.destroy('remove-reclaimed');
+  expect(commands.filter(op => op === 'rm')).toHaveLength(1);
+  expect(commands.filter(op => op === 'start')).toHaveLength(1);
+});
+
 it('rejects live duplicates, changed bindings and containers owned by another application', async () => {
   const { driver, opts, labels } = fixture();
   const env = await driver.create('task', opts);

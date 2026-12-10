@@ -1,0 +1,173 @@
+'use strict';
+
+const fs = require('node:fs');
+const fsp = fs.promises;
+const path = require('node:path');
+const { createHash, randomUUID } = require('node:crypto');
+const { Parser, Header } = require('tar');
+const { z } = require('zod');
+
+const ownedName = z.string().regex(/^Abu-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.abubackup$/);
+const filters = [{ name: 'Abu', extensions: ['abubackup'] }];
+
+async function inspectArchive(file) {
+  const metadata = [];
+  const names = ['format.json', 'identity.age', 'payload.age'];
+  let index = 0;
+  let eof = false;
+  const parser = new Parser({ strict: true, onReadEntry(entry) {
+    if (entry.path !== names[index++] || entry.type !== 'File') throw new Error('Invalid backup member');
+    if (index <= 2) {
+      if (entry.size > 16384) throw new Error('Backup metadata exceeds its size limit');
+      const chunks = [];
+      entry.on('data', chunk => chunks.push(chunk));
+      entry.on('end', () => metadata.push(Buffer.concat(chunks)));
+    }
+    entry.resume();
+  } });
+  parser.on('ignoredEntry', () => { throw new Error('Unexpected backup member'); });
+  parser.on('eof', () => { eof = true; });
+  const first = Buffer.alloc(512);
+  if ((await file.read(first, 0, first.length, 0)).bytesRead !== 512 || !new Header(first).cksumValid) throw new Error('Invalid backup header');
+  const hash = createHash('sha256');
+  const buffer = Buffer.alloc(256 * 1024);
+  let size = 0;
+  for (;;) {
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, size);
+    if (!bytesRead) break;
+    const chunk = Buffer.from(buffer.subarray(0, bytesRead));
+    parser.write(chunk);
+    hash.update(chunk);
+    size += bytesRead;
+  }
+  parser.end();
+  if (!eof || index !== 3 || metadata.length !== 2) throw new Error('Incomplete backup');
+  return { size, sha256: hash.digest('hex'), format: JSON.parse(metadata[0]), encryptedIdentity: new Uint8Array(metadata[1]) };
+}
+
+function createBackupHost(dataDir, links, dialogs) {
+  const archives = new Map();
+  const destinations = new Map();
+  const dialog = () => dialogs ?? require('electron').dialog;
+  const directoryRecord = (server, token) => path.join(dataDir, 'backup-directory-' + createHash('sha256')
+    .update(JSON.stringify([server.serverId, server.deviceId, z.uuid().parse(token)])).digest('hex') + '.json');
+  const copyRecord = (server, directory, name) => path.join(dataDir, 'backup-copy-' + createHash('sha256')
+    .update(JSON.stringify([server.serverId, server.deviceId, directory, name])).digest('hex') + '.json');
+  async function directoryFor(server, token) {
+    const record = JSON.parse(await fsp.readFile(directoryRecord(server, token), 'utf8'));
+    if (record.token !== token || await fsp.realpath(record.directory) !== record.directory) throw new Error('Backup directory changed');
+    const stat = await fsp.stat(record.directory);
+    if (stat.dev !== record.dev || stat.ino !== record.ino) throw new Error('Backup directory changed');
+    return record.directory;
+  }
+  return {
+    async dispatch(action, request, server) {
+      const title = request.title;
+      if (title !== undefined) z.string().max(200).parse(title);
+      if (action === 'backup.choose') {
+        const token = randomUUID();
+        if (request.mode === 'manual') {
+          const chosen = await dialog().showSaveDialog({ title, defaultPath: 'Abu.abubackup', filters });
+          if (chosen.canceled) return null;
+          destinations.set(token, { serverId: server.serverId, path: chosen.filePath });
+          return { token, path: chosen.filePath };
+        }
+        if (request.mode !== 'auto') throw new Error('Invalid backup destination');
+        const chosen = await dialog().showOpenDialog({ title, properties: ['openDirectory'] });
+        if (chosen.canceled) return null;
+        const directory = await fsp.realpath(chosen.filePaths[0]);
+        const { dev, ino } = await fsp.stat(directory);
+        const record = directoryRecord(server, token);
+        const stage = record + '.' + token;
+        await fsp.writeFile(stage, JSON.stringify({ token, directory, dev, ino }), { flag: 'wx', mode: 0o600, flush: true });
+        await fsp.rename(stage, record);
+        return { token, path: directory };
+      }
+      if (action === 'backup.receive') {
+        const transfer = require('../../protocol/src/index.ts').methods['backup.download'].result.parse(request.transfer);
+        if (transfer.offset !== 0) throw new Error('Invalid backup download offset');
+        const manual = destinations.get(request.token);
+        if (manual && manual.serverId !== server.serverId) throw new Error('Unknown backup destination');
+        destinations.delete(request.token);
+        const name = 'Abu-' + randomUUID() + '.abubackup';
+        const destination = manual?.path ?? path.join(await directoryFor(server, request.token), name);
+        const stage = path.join(path.dirname(destination), '.' + randomUUID() + '.partial');
+        const file = await fsp.open(stage, 'wx', 0o600);
+        try {
+          const hash = createHash('sha256');
+          let size = 0;
+          try {
+            const { kind, offset, transferId } = transfer;
+            await links().download(server, { kind, offset, transferId }, async chunk => {
+              size += chunk.length;
+              if (size > transfer.size) throw new Error('Backup exceeds its advertised size');
+              hash.update(chunk);
+              await file.writeFile(chunk);
+            });
+            if (size !== transfer.size || hash.digest('hex') !== transfer.sha256.toLowerCase()) throw new Error('Backup size or SHA-256 does not match');
+            await file.sync();
+          } finally { await file.close(); }
+          if (manual) await fsp.rename(stage, destination);
+          else {
+            const { dev, ino } = await fsp.stat(stage);
+            const receipt = copyRecord(server, path.dirname(destination), name);
+            await fsp.writeFile(receipt, JSON.stringify({ dev, ino, sha256: transfer.sha256.toLowerCase() }), { flag: 'wx', mode: 0o600, flush: true });
+            await fsp.link(stage, destination);
+          }
+          return { name: path.basename(destination), path: destination };
+        } finally { await fsp.rm(stage, { force: true }); }
+      }
+      if (action === 'backup.remove') {
+        const directory = await directoryFor(server, request.token);
+        const name = ownedName.parse(request.name);
+        const target = path.join(directory, name);
+        const receipt = copyRecord(server, directory, name);
+        if (!fs.existsSync(receipt)) return;
+        const saved = JSON.parse(await fsp.readFile(receipt, 'utf8'));
+        const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+        if (!stat?.isFile() || saved.dev !== stat.dev || saved.ino !== stat.ino || saved.sha256 !== request.sha256.toLowerCase()) return;
+        const hash = createHash('sha256');
+        for await (const chunk of fs.createReadStream(target)) hash.update(chunk);
+        const current = fs.lstatSync(target, { throwIfNoEntry: false });
+        if (current?.ino === stat.ino && current.dev === stat.dev && current.ctimeMs === stat.ctimeMs &&
+            hash.digest('hex') === saved.sha256) {
+          await fsp.unlink(target);
+          await fsp.unlink(receipt);
+        }
+        return;
+      }
+      if (action === 'backup.open') {
+        const chosen = await dialog().showOpenDialog({ title, filters, properties: ['openFile'] });
+        if (chosen.canceled) return null;
+        const file = await fsp.open(chosen.filePaths[0], 'r');
+        const token = randomUUID();
+        try {
+          if (!(await file.stat()).isFile()) throw new Error('Expected a backup file');
+          const metadata = await inspectArchive(file);
+          archives.set(token, { file, serverId: server.serverId, sha256: metadata.sha256 });
+          return { token, path: chosen.filePaths[0], ...metadata };
+        } finally { if (!archives.has(token)) await file.close(); }
+      }
+      const archive = archives.get(request.token);
+      if (!archive || archive.serverId !== server.serverId) throw new Error('Unknown restore file');
+      if (action === 'backup.upload') {
+        const header = require('../../protocol/src/index.ts').bulkHeaderSchema.parse(request.header);
+        if (header.kind !== 'restore') throw new Error('Invalid restore transfer');
+        const result = await links().upload(server, header, async () => archive.file, archive.sha256);
+        if (!result.ok) throw new Error(result.reason);
+        return;
+      }
+      if (action !== 'backup.close') throw new Error('Unknown backup action');
+      archives.delete(request.token);
+      await archive.file.close();
+    },
+    async close() {
+      const files = [...archives.values()];
+      archives.clear();
+      destinations.clear();
+      await Promise.all(files.map(({ file }) => file.close()));
+    },
+  };
+}
+
+module.exports = { createBackupHost, inspectArchive };

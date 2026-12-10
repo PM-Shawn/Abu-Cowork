@@ -4,6 +4,7 @@ import { useScheduleStore } from '@/stores/scheduleStore';
 import { useToastStore } from '@/stores/toastStore';
 import { useTriggerStore } from '@/stores/triggerStore';
 import { isCloudAvailable } from './bridge';
+import { observeBackupConnection } from './backupCopy';
 import { CloudDisconnectedError } from './client';
 import { cloudConnection } from './connection';
 import { runFailureText } from './runFailure';
@@ -18,6 +19,7 @@ export function reportAutomationError(error: unknown): void {
 
 export function startAutomationConnection(): void {
   if (!isCloudAvailable()) return;
+  observeBackupConnection(cloudConnection);
   let revision = -1;
   let serverId: string | undefined;
   const refresh = () => {

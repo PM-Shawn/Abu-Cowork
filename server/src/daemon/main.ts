@@ -1,11 +1,12 @@
-import { mkdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { once } from 'node:events';
 import { availableParallelism, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { PAIR_TCP_PORT } from '@abu/protocol';
 import { listDevices } from '../store/devices';
 import { createServerIdentity, setPrimaryRelay, type ServerIdentity } from '../store/identity';
-import { getSetting, setSetting } from '../store/settings';
+import { deleteSetting, getSetting, setSetting } from '../store/settings';
 import { openStore, type Store } from '../store/store';
 import { removePairedDevices } from '../link/coreMethods';
 import { GateClient, selfDeployedGate } from '../link/gate';
@@ -29,6 +30,16 @@ import { WebhookTls } from '../scheduler/tls';
 import { createWebhookHandler, createWebhookServer } from '../scheduler/webhooks';
 import { RpcFailure } from '../link/rpcFailure';
 import { RpcErrorCode } from '@abu/protocol';
+import { DockerDriver } from '../env/dockerDriver';
+import { environmentId } from '../env/driver';
+import { fileBytes, notifyLowSpace, registerManagementSettings, registerStorageMethods, startStorageMonitor, storageUsage } from './storage';
+import { registerBackupSettings, runAutoBackup } from '../backup/auto';
+import { recoverRestore, restoreBackup, undoRestore } from '../backup/restore';
+import { createBackup, listBackups } from '../backup/create';
+import { reportUpdateHealth } from '../update/check';
+import { UpdateManager } from '../update/manager';
+import { registerBackupOperations } from '../backup/operations';
+import type { MethodContext } from '../link/session';
 
 export const DEFAULT_DATA_DIR = '/var/lib/abu';
 // `/run/abu` belongs to abu-envctl (root, mode 1770), so the daemon keeps its own directory.
@@ -54,6 +65,8 @@ export interface DaemonOptions {
   /** Task runs: the queue, worker processes and their environments. */
   runs?: RunsConfig;
   webhookOrigin?: string;
+  updateTrial?: boolean;
+  restart?: () => void;
   acmeDirectoryUrl?: string;
 }
 
@@ -83,20 +96,41 @@ function gateFor(store: Store, identity: ServerIdentity): GateClient | undefined
 }
 
 export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
+  let trialPending = options.updateTrial === true;
+  const trialReady = trialPending ? Promise.withResolvers<void>() : undefined;
+  if (trialPending && !options.runs) throw new Error('An update trial requires the task runtime');
   const adminGid = prepareAdminDirectory(options.adminSocket, options.adminGroup);
   mkdirSync(options.dataDir, { recursive: true, mode: 0o750 });
+  recoverRestore(options.dataDir);
   const store = openStore(join(options.dataDir, 'abu.db'));
   rmSync(libraryStagingDirectory(store), { recursive: true, force: true });
   const identity = createServerIdentity(store);
   let gate = gateFor(store, identity);
+  async function registerRestoredAddress() {
+    const relay = gate;
+    if (!relay || getSetting(store, 'addressRegistrationPending') !== 'true') return;
+    await relay.registerServer();
+    const generation = Number(getSetting(store, 'addressGeneration'));
+    const endpoint = await relay.registerDomain(identity.addressKey, identity.addressLabel + '.' + relay.config.zone, identity.endpointId, generation);
+    if (gate === relay) store.transaction(() => {
+      setSetting(store, 'gateEndpointId', endpoint);
+      deleteSetting(store, 'addressRegistrationPending');
+    });
+  }
   const pairing = new PairingService({
     store,
     identity,
     versions: options.versions,
     gate: () => gate,
     primaryRelay: () => gate?.config.relayUrl,
+    trialReady: trialReady?.promise,
   });
   let runs: RunService | undefined;
+  let restoring = false;
+  let freezingUpdate = false;
+  let changingRelay = false;
+  const driver = options.runs?.envDriver();
+  let stopStorage: (() => Promise<void>) | undefined;
   let automation: AutomationService | undefined;
   const address = () => gate && ({
     host: identity.addressLabel + '.' + gate.config.zone, addressKey: identity.addressKey,
@@ -110,8 +144,11 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     return 'https://' + registered.host;
   };
   const webhooks = {
-    tokenHash: (id: string) => automation?.triggers.tokenHash(id),
-    dispatch: async (id: string, payload: unknown) => { automation!.dispatch(id, payload); },
+    tokenHash: (id: string) => restoring || freezingUpdate || trialPending ? undefined : automation?.triggers.tokenHash(id),
+    dispatch: async (id: string, payload: unknown) => {
+      if (restoring || freezingUpdate || trialPending) throw new Error('Server maintenance in progress');
+      automation!.dispatch(id, payload);
+    },
     now: store.now,
   };
   const browser = createWebhookHandler({ ...webhooks, context: () => tls.context() });
@@ -123,30 +160,61 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     });
   }
   const startLink = async () => {
-    const started = await startLinkServices({ store, identity, versions: options.versions, bindPort: options.port, gate: () => gate, browser: () => browser });
+    const started = await startLinkServices({ store, identity, versions: options.versions, bindPort: options.port,
+      gate: () => gate, browser: () => browser, trialPending: () => trialPending });
     if (options.runs) registerRunMethods(started.router, () => runs!);
     if (automation) registerAutomations(started, automation);
+    registerManagementSettings(started.router, store, availableParallelism(), totalmem());
+    registerBackupSettings(started.router, store);
     return started;
   };
   let link = await startLink();
+  let pauseDispatch = false, pauseAtBoundary = false;
+  const updates = new UpdateManager({ store, events: () => link.events, version: options.versions.serverVersion,
+    beforeSnapshot: async () => {
+      if (restoring || changingRelay) throw new AdminError('服务器正在处理其他管理操作');
+      freezingUpdate = true;
+      await freezeWriters();
+    },
+    setUpdatePause: (paused, atBoundary = false) => {
+      pauseDispatch = paused;
+      pauseAtBoundary = atBoundary;
+      runs?.setUpdatePause(paused, atBoundary);
+    } });
+  updates.register(link.router);
   const localWebhook = options.runs && options.webhookOrigin ? createWebhookServer(webhooks) : undefined;
-  if (options.runs) {
+  if (options.runs && driver) {
     runs = await RunService.start({
-      store, events: () => link.events, envDriver: options.runs.envDriver(), imageVersion: options.runs.imageVersion,
+      store, events: () => link.events, envDriver: driver, imageVersion: options.runs.imageVersion,
       cpus: availableParallelism(), totalMemoryBytes: totalmem(),
       workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir,
       // What the paired desktops synced, read again for each run.
       settings: () => readWorkerSettings(store), deviceTools: () => listDeviceTools(store),
       egress: (envId) => new EgressProxy(envId),
-    });
+    }, pauseDispatch || !!options.updateTrial);
+    runs.setUpdatePause(pauseDispatch || !!options.updateTrial, pauseAtBoundary);
     automation = new AutomationService(store, runs, () => link.events);
     registerAutomations(link, automation);
-    automation.start();
+    if (!trialPending) automation.start();
     if (localWebhook) {
       localWebhook.listen(7811, '127.0.0.1');
       await once(localWebhook, 'listening');
     }
   }
+  const registerStorage = () => {
+    if (!runs || !driver) {
+      link.router.register('storage.usage', () => storageUsage(store));
+      return;
+    }
+    const service = runs;
+    const cleanDeleted = registerStorageMethods(link.router, store, service, driver);
+    stopStorage = startStorageMonitor(store, link.events, {
+      cleanDeleted, failRun: (id, reason) => service.failForDisk(id, reason),
+      upperBytes: id => driver instanceof DockerDriver ? driver.writableBytes(id) :
+        Promise.resolve(fileBytes(join(store.dataDir, 'envs', environmentId(id), 'upper'))),
+    });
+  };
+  registerStorage();
   const settingsSynced = () => runs?.settingsSynced();
   let scanLibrary = registerMigrationMethods(store, link, settingsSynced);
   const librarySweep = setInterval(() => scanLibrary(), 1_000);
@@ -165,6 +233,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   let renewal: Promise<void> | undefined;
   let certificateRenewalError: string | null = null;
   const sweep = setInterval(() => {
+    if (trialPending) return;
     if (!renewal && automation && !options.webhookOrigin &&
         store.db.prepare("SELECT 1 FROM triggers WHERE location='cloud' AND webhook_secret_id IS NOT NULL LIMIT 1").get()) {
       renewal = Promise.allSettled([tls.renewIfDue()]).then(([result]) => {
@@ -173,7 +242,10 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       }).finally(() => { renewal = undefined; });
     }
     if (cleaning) return;
-    cleaning = Promise.allSettled([pairing.sweep(), flushGateOperations(store, gate)]).then(results => {
+    cleaning = Promise.allSettled([pairing.sweep(), flushGateOperations(store, gate), registerRestoredAddress(), runAutoBackup(store, {
+      productVersion: options.versions.serverVersion, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      onLowSpace: bytes => notifyLowSpace(store, link.events, bytes),
+    })]).then(results => {
       const failure = results.find(result => result.status === 'rejected');
       cleanupFailures = failure ? cleanupFailures + 1 : 0;
       cleanupError = failure ? String(failure.reason) : null;
@@ -183,9 +255,65 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     pruneRequestResults(store);
   }, SWEEP_INTERVAL_MS);
   sweep.unref();
+  const updateTimer = setInterval(() => {
+    if (trialPending) return;
+    void updates.poll().then(undefined, error => console.error('[daemon] update check failed:', error));
+  }, SWEEP_INTERVAL_MS);
+  updateTimer.unref();
 
-  const handler: AdminHandler = async (method, params) => {
+  async function freezeWriters(context?: MethodContext) {
+    clearInterval(librarySweep);
+    clearInterval(sweep);
+    clearInterval(updateTimer);
+    automation?.stop();
+    await link.registry.quiesce(context);
+    await stopStorage?.();
+    await cleaning;
+    await renewal;
+    await runs?.halt();
+    await Promise.all([entry.close(), pairing.close()]);
+    if (localWebhook?.listening) await new Promise<void>((resolve, reject) => localWebhook.close(err => err ? reject(err) : resolve()));
+  }
+
+  const lifecycle = (afterReply: (work: () => void) => void, context?: MethodContext) => ({
+    async stopRuns() {
+      if (!options.restart) throw new AdminError('当前服务器启动方式不支持恢复后重启');
+      if (!runs && store.db.prepare("SELECT 1 FROM runs WHERE env_state!='none' LIMIT 1").get()) {
+        throw new AdminError('恢复备份需要启动任务环境服务');
+      }
+      if (changingRelay || restoring || freezingUpdate || ['waitingForTasks', 'downloading', 'installing'].includes(updates.status().state)) {
+        throw new AdminError('服务器正在处理其他管理操作');
+      }
+      restoring = true;
+      let ready = false;
+      try {
+        await updates.stop();
+        await freezeWriters(context);
+        await runs?.disposeRestoreEnvironments();
+        ready = true;
+      } finally { if (!ready) afterReply(options.restart); }
+    },
+    restart() { afterReply(options.restart!); },
+  });
+  const registerBackups = () => registerBackupOperations(link.router, store, link.transfers, context => lifecycle(context.afterReply, context));
+  registerBackups();
+  const manage: AdminHandler = async (method, params, afterReply) => {
+    if (restoring) throw new AdminError('服务器正在恢复备份');
     switch (method) {
+      case 'update.status': return updates.status();
+      case 'update.start': {
+        if (params.mode !== 'whenIdle' && params.mode !== 'now') throw new AdminError('更新方式无效');
+        return updates.start(params.mode);
+      }
+      case 'update.cancel': return updates.cancel();
+      case 'backup.undoRestore': return { dataEpoch: await undoRestore(store, lifecycle(afterReply)) };
+      case 'backup.restore': {
+        if (typeof params.file !== 'string' || typeof params.identity !== 'string' || !params.identity.startsWith('AGE-SECRET-KEY-1')) throw new AdminError('备份文件或 age 身份格式错误');
+        return { dataEpoch: await restoreBackup(store, params.file, params.identity, lifecycle(afterReply)) };
+      }
+      case 'storage.usage': return storageUsage(store);
+      case 'backup.list': return listBackups(store);
+      case 'backup.create': return createBackup(store, 'manual', { productVersion: options.versions.serverVersion });
       case 'status':
         return {
           version: options.versions.serverVersion,
@@ -238,23 +366,55 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
         setPrimaryRelay(store, config.relayUrl);
         gate = next;
         // The endpoint is bound with its relay list, so it is bound again with the new one.
+        await stopStorage?.();
         await link.stop();
         link = await startLink();
+        updates.register(link.router);
+        registerBackups();
+        registerStorage();
         scanLibrary = registerMigrationMethods(store, link, settingsSynced);
         await options.extend?.(services());
         return { relay: config.relayUrl };
       }
     }
   };
+  const handler: AdminHandler = async (method, params, afterReply) => {
+    if (freezingUpdate || restoring || trialPending) throw new AdminError('服务器正在处理其他管理操作');
+    if (method === 'backup.restore' || method === 'backup.undoRestore') return manage(method, params, afterReply);
+    if (method === 'config.setRelay') {
+      if (changingRelay || restoring) throw new AdminError('服务器正在处理其他管理操作');
+      changingRelay = true;
+    }
+    const finish = link.registry.beginActivity();
+    try { return await manage(method, params, afterReply); }
+    finally {
+      finish();
+      if (method === 'config.setRelay') changingRelay = false;
+    }
+  };
   const admin: AdminSocket = await startAdminSocket(options.adminSocket, handler, adminGid);
+  if (options.updateTrial && options.runs) {
+    await reportUpdateHealth({ store, link, ...options.runs });
+    // Both supervisors remove this marker only after committing a successful trial.
+    const pending = join(options.dataDir, 'update', 'pending');
+    const signal = AbortSignal.timeout(120_000);
+    while (existsSync(pending)) await delay(100, undefined, { signal });
+    trialPending = false;
+    automation?.start();
+    runs?.setUpdatePause(pauseDispatch, pauseAtBoundary);
+    trialReady?.resolve();
+  }
 
   return {
     services,
     async stop() {
       clearInterval(librarySweep);
       clearInterval(sweep);
+      clearInterval(updateTimer);
+      await stopStorage?.();
+      await updates.stop();
       automation?.stop();
-      if (localWebhook) await new Promise<void>((resolve, reject) => localWebhook.close(err => err ? reject(err) : resolve()));
+      if (localWebhook?.listening) await new Promise<void>((resolve, reject) => localWebhook.close(err => err ? reject(err) : resolve()));
       await cleaning;
       await renewal;
       await admin.close();
@@ -281,6 +441,8 @@ export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: stri
   };
   return {
     dataDir: args.dataDir ?? env.ABU_DATA_DIR ?? DEFAULT_DATA_DIR,
+    updateTrial: env.ABU_UPDATE_TRIAL === '1',
+    restart: () => process.exit(1),
     webhookOrigin: env.ABU_WEBHOOK_ORIGIN,
     acmeDirectoryUrl: env.ABU_ACME_DIRECTORY_URL,
     adminSocket: args.adminSocket ?? env.ABU_ADMIN_SOCKET ?? DEFAULT_ADMIN_SOCKET,

@@ -99,6 +99,7 @@ export const notifyKind = z.enum(['done', 'action', 'failed', 'scheduleDone', 'r
  */
 export const runFailureReason = z.enum([
   'settingsNotSynced', 'noModelConfigured',
+  'writableLimit', 'lowSpace', 'workspaceUnreadable',
   'eventTooLarge', 'eventQueueFull', 'watchPermissionDenied', 'watchLimitReached', 'watchTooLarge',
 ]);
 

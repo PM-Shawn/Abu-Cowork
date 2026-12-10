@@ -320,7 +320,9 @@ describe('notices and goal retries while no desktop has synced its settings', ()
     const gate = heldAnswer();
     const pausing: { started: boolean; driver?: EnvDriver } = { started: false };
     const fixture = await open({ TASK_A: ['A done.'] }, {
-      driver: { imageVersion: 'test-image', envDriver: { create: (envId, opts) => pausing.driver!.create(envId, opts), open: (envId) => pausing.driver!.open(envId) } },
+      driver: { imageVersion: 'test-image', envDriver: {
+        create: (envId, opts) => pausing.driver!.create(envId, opts), open: envId => pausing.driver!.open(envId), destroy: envId => pausing.driver!.destroy(envId),
+      } },
     });
     const local = new LocalEnvDriver(path.join(fixture.root, 'own-env'));
     // The run's environment pauses only after the server has begun to stop.
@@ -329,7 +331,7 @@ describe('notices and goal retries while no desktop has synced its settings', ()
       await gate.promise;
       await handle.pause();
     } });
-    pausing.driver = { create: async (envId) => wrap(await local.create(envId)), open: async (envId) => wrap(await local.open(envId)) };
+    pausing.driver = { create: async envId => wrap(await local.create(envId)), open: async envId => wrap(await local.open(envId)), destroy: envId => local.destroy(envId) };
     const laptop = desktop(fixture, 'laptop');
     await laptop.provider('synced-key-1');
     await laptop.preferences(preferences());
@@ -356,6 +358,31 @@ describe('notices and goal retries while no desktop has synced its settings', ()
     fixture.service.settingsSynced();
     expect(notificationKinds(fixture, 'a')).toEqual(['done']);
     expect(fixture.published.filter((event) => event.type === 'notification').at(-1)?.payload).toMatchObject({ kind: 'done', runId: runOf(fixture, 'a').id });
+  }, 60_000);
+
+  it('keeps a task running across a restart with no desktop left, and ends it as failed with the reason the storage check gives', async () => {
+    const cut = heldAnswer();
+    const fixture = await open({ TASK_A: [() => cut.promise] });
+    try {
+      const laptop = desktop(fixture, 'laptop');
+      await laptop.provider('synced-key-1');
+      await laptop.preferences(preferences());
+      fixture.createConversation('a');
+      const id = fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 1);
+
+      removeDevices(fixture.store, [laptop.deviceId]);
+      await fixture.restart();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(runOf(fixture, 'a')).toMatchObject({ state: 'running', error: null });
+
+      await fixture.service.failForDisk(id, 'workspaceUnreadable');
+      expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: 'workspaceUnreadable' });
+      expect(runStates(fixture.published, 'a').at(-1)).toMatchObject({ state: 'failed', reason: 'workspaceUnreadable' });
+      expect(fixture.model.calls).toHaveLength(1);
+    } finally {
+      cut.release('Cut off.');
+    }
   }, 60_000);
 
   it('takes the answer about a web request after every desktop was removed, and goes on with it once a desktop syncs', async () => {

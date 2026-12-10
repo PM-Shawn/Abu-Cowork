@@ -31,10 +31,12 @@ printf '%s' "$version" | jq -Re 'capture("^(?<major>[0-9]+)\\.[0-9]+").major | t
   { printf 'Docker Engine 需要至少 26.0，目前 %s。\n' "$version" >&2; exit 1; }
 printf '%s' "$info" | jq -e --arg runtime "$ABU_TASK_RUNTIME" '.CgroupVersion == "2" and (.Runtimes | has($runtime))' >/dev/null ||
   { printf 'Docker 需要 cgroup v2 和已注册的 %s 运行时。\n' "$ABU_TASK_RUNTIME" >&2; exit 1; }
+export ABU_DATA_DIR="$(node -p 'require("node:path").resolve(process.env.ABU_DATA_DIR || "/var/lib/abu")')"
 docker container inspect --format '{{json .}}' "$(hostname)" |
-  jq -e --arg volume "${ABU_DATA_VOLUME:-}" --arg directory "${ABU_HOST_DATA_DIR:-}" '
-    .HostConfig as $config | "/var/lib/abu" as $target |
-    .Mounts[] | select(.Destination == $target and .RW) |
+  jq -e --arg volume "${ABU_DATA_VOLUME:-}" --arg directory "${ABU_HOST_DATA_DIR:-}" --arg data "$ABU_DATA_DIR" '
+    .HostConfig as $config |
+    [.Mounts[] | .Destination as $target | select($data == $target or ($data | startswith(($target | rtrimstr("/")) + "/")))] |
+    max_by(.Destination | length) | select(.RW) | .Destination as $target |
     .Type as $type | (if $type == "volume" then .Name else .Source end) as $source |
     select(($type == "volume" and ($source | length) > 0) or ($type == "bind" and ($source | startswith("/")))) |
     select(($volume == "" or ($type == "volume" and $volume == $source)) and
@@ -42,11 +44,16 @@ docker container inspect --format '{{json .}}' "$(hostname)" |
     any($config.Mounts[]?; .Target == $target and .Source == $source and .Type == $type) or
     any($config.Binds[]? | split(":"); .[0] == $source and .[1] == $target)
   ' >/dev/null ||
-  { printf '%s\n' '请为 /var/lib/abu 指定可写的命名卷或宿主绝对路径。' >&2; exit 1; }
+  { printf '请为 %s 指定可写的命名卷或宿主绝对路径。\n' "$ABU_DATA_DIR" >&2; exit 1; }
 # Let the driver use the inspected mount, including its volume subpath.
 unset ABU_DATA_VOLUME ABU_HOST_DATA_DIR
 
 mkdir -p "$HOME"
+node /opt/abu/current/bin/abu-docker-update.mjs recover
+if [ -n "${ABU_DOCKER_TRIAL_VERSION:-}" ] && [ -f "$ABU_DATA_DIR/update/pending" ] &&
+   jq -e --arg version "$ABU_DOCKER_TRIAL_VERSION" '.to == $version' "$ABU_DATA_DIR/update/pending" >/dev/null; then
+  export ABU_UPDATE_TRIAL=1
+fi
 (
   if status=$(abu status --wait) && [ "$(printf '%s' "$status" | jq -er .devices)" -eq 0 ]; then
     abu pair --print-current

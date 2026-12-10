@@ -1,9 +1,9 @@
 import { execFileSync, fork, type ChildProcess } from 'node:child_process';
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { basename, dirname, join } from 'node:path';
 import { connect } from 'node:net';
-import { restoreUpdateSnapshot, syncFile } from './install';
+import { parseEnv } from 'node:util';
+import { markActivated, restoreUpdateSnapshot, syncFile, versionId } from './install';
 
 const STARTUP_TIMEOUT_MS = 120_000;
 const RESTORE_EXIT = 75;
@@ -34,6 +34,11 @@ function pendingMarker(data: string): string {
 
 function completeTrial(data: string): void {
   const pending = pendingMarker(data);
+  const marker = readFileSync(pending, 'utf8');
+  if (marker) {
+    const { to } = JSON.parse(marker);
+    rmSync(join(data, 'update', 'release-' + versionId(to)), { recursive: true, force: true });
+  }
   unlinkSync(pending);
   syncFile(dirname(pending));
 }
@@ -105,29 +110,45 @@ export function restorePendingVersion(install: string, data: string, log = conso
   } finally { closeSync(fd); }
 }
 
+function checkingTrial(install: string, data: string) {
+  const pending = pendingMarker(data);
+  if (existsSync(join(data, 'update/activating'))) markActivated(data);
+  if (!existsSync(pending)) return false;
+  const current = realpathSync(join(install, 'current'));
+  const previous = join(install, 'previous');
+  const marker = readFileSync(pending, 'utf8');
+  const oldVersion = marker ? JSON.parse(marker).from : undefined;
+  if ((oldVersion && basename(current) === oldVersion)
+      || (existsSync(previous) && current === realpathSync(previous))) {
+    restoreUpdateSnapshot(install, data);
+    completeTrial(data);
+    return false;
+  }
+  return true;
+}
+
 export async function supervise(install: string, data: string, systemd: boolean): Promise<number> {
   const pending = pendingMarker(data);
   const current = join(install, 'current');
-  const previous = join(install, 'previous');
-  let checking = existsSync(pending);
-  if (checking) {
-    const marker = readFileSync(pending, 'utf8');
-    const oldVersion = marker ? JSON.parse(marker).from : undefined;
-    if ((oldVersion && basename(realpathSync(current)) === oldVersion)
-        || (existsSync(previous) && realpathSync(current) === realpathSync(previous))) {
-      restoreUpdateSnapshot(install, data);
-      completeTrial(data);
-      checking = false;
-    }
-  }
   let stopping = false;
 
   const start = async (trial: boolean) => {
     const version = realpathSync(current);
+    const envFile = join(version, 'image.env');
+    const imageVersion = existsSync(envFile) ? parseEnv(readFileSync(envFile, 'utf8')).ABU_ENV_IMAGE_VERSION : process.env.ABU_ENV_IMAGE_VERSION;
     const child = fork(join(version, 'bin', 'abu-server.mjs'), ['daemon'], {
       cwd: version,
       execPath: join(version, 'node', 'bin', 'node'),
-      env: { ...process.env, ABU_DATA_DIR: data, ABU_RESOURCE_DIR: process.env.ABU_RESOURCE_DIR ?? join(version, 'resources') },
+      env: { ...process.env, ABU_DATA_DIR: data, ABU_RESOURCE_DIR: process.env.ABU_RESOURCE_DIR ?? join(version, 'resources'),
+        ABU_ENV_IMAGE_VERSION: imageVersion, ABU_UPDATE_TRIAL: trial ? '1' : '0' },
+    });
+    let restarting = false;
+    child.on('message', message => {
+      if (!stopping && message && typeof message === 'object' && 'type' in message &&
+          message.type === 'abu:restart') {
+        restarting = true;
+        child.kill('SIGTERM');
+      }
     });
     const finished = new Promise<number>((done) => {
       child.once('exit', (code) => done(code ?? 1));
@@ -150,23 +171,28 @@ export async function supervise(install: string, data: string, systemd: boolean)
           return RESTORE_EXIT;
         }
       }
-      return await finished;
+      const code = await finished;
+      return restarting && !stopping ? 'restart' : code;
     } finally {
       process.off('SIGTERM', stop);
       process.off('SIGINT', stop);
     }
   };
 
-  const code = await start(checking);
-  if (checking && code === RESTORE_EXIT && existsSync(pending)) {
-    if (systemd) return RESTORE_EXIT;
-    restoreCurrent(install, data);
-    return start(false);
+  for (;;) {
+    const checking = checkingTrial(install, data);
+    const code = await start(checking);
+    if (code === 'restart') continue;
+    if (checking && code === RESTORE_EXIT && existsSync(pending)) {
+      if (systemd) return RESTORE_EXIT;
+      restoreCurrent(install, data);
+      continue;
+    }
+    return code === RESTORE_EXIT ? 1 : code;
   }
-  return code === RESTORE_EXIT ? 1 : code;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   const install = process.env.ABU_INSTALL_DIR ?? '/opt/abu';
   const data = process.env.ABU_DATA_DIR ?? '/var/lib/abu';
   const restartRestoredServices = () => execFileSync('systemctl', ['--no-block', 'restart', 'abu-envctl.service', 'abu.service']);
@@ -174,6 +200,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const probe = connect('/run/abu/envctl.sock');
     probe.once('connect', () => probe.destroy())
       .once('error', () => { process.exitCode = 1; });
+  } else if (process.argv[2] === '--recover-data') {
+    checkingTrial(install, data);
   } else if (process.argv[2] === '--restore-install') {
     if (restoreInstalledTools(install)) restartRestoredServices();
   } else if (process.argv[2] === '--restore-current') {

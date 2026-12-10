@@ -42,7 +42,7 @@ export const adminMethods = {
   'storage.usage': {
     params: empty,
     result: z.strictObject({
-      conversations: z.array(z.strictObject({ conversationId: id, bytes: uint })),
+      conversations: z.array(z.strictObject({ conversationId: id, title: z.string(), bytes: uint })),
       cloudFolders: uint,
       backups: uint,
       freeBytes: uint,

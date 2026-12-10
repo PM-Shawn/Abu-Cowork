@@ -135,7 +135,7 @@ describe('daemon runs', () => {
     const daemon = await startDaemon({
       dataDir: join(dir.path, 'data'), adminSocket: socket, adminGroup: execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim(),
       port, versions: defaultVersions('0.63.0'),
-      runs: { envDriver: () => new LocalEnvDriver(join(dir.path, 'env')), imageVersion: 'test-image', workerPath, resourceDir },
+      runs: { envDriver: () => new LocalEnvDriver(join(dir.path, 'env'), { dataDir: join(dir.path, 'data') }), imageVersion: 'test-image', workerPath, resourceDir },
     });
     const { store, identity } = daemon.services();
     const desktop = pairTestDevice(store, identity, port);
@@ -148,8 +148,9 @@ describe('daemon runs', () => {
       await session.subscribe(null, (event) => events.push(event));
       const deviceId = desktop.device.deviceId;
       const hlc = (counter: number) => ({ time: 1_796_803_200_000, counter, deviceId });
-      // A cloud conversation and its first run, as the task methods will create them.
+      // A cloud conversation with its empty workspace folder and its first run, as the task methods will create them.
       const task = (conversationId: string, message: string) => {
+        mkdirSync(join(store.dataDir, 'workspaces', conversationId), { recursive: true });
         store.db.prepare(`INSERT INTO conversations (id, title, location, workspace_kind, permission_mode, model, status, created_at, updated_at)
           VALUES (?, 'Report', 'cloud', 'empty', 'standard', ?, 'idle', ?, ?)`)
           .run(conversationId, JSON.stringify({ providerId: 'test-provider', modelId: 'test-model' }), store.now(), store.now());
@@ -202,7 +203,7 @@ describe('daemon runs', () => {
     const model = await startFakeModel(script({ TASK_A: [() => cut.promise, 'A done.'] }));
     const socket = join(dir.path, 'admin.sock');
     // The task environments outlive the daemon, as the containers of a real server do.
-    const env = new LocalEnvDriver(join(dir.path, 'env'));
+    const env = new LocalEnvDriver(join(dir.path, 'env'), { dataDir: join(dir.path, 'data') });
     const start = () => startDaemon({
       dataDir: join(dir.path, 'data'), adminSocket: socket, adminGroup: execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim(),
       port, versions: defaultVersions('0.63.0'),
@@ -250,6 +251,7 @@ describe('daemon runs', () => {
     try {
       await laptop.sync('laptop-key');
       const { store } = first.services();
+      mkdirSync(join(store.dataDir, 'workspaces', 'a'), { recursive: true });
       store.db.prepare(`INSERT INTO conversations (id, title, location, workspace_kind, permission_mode, model, status, created_at, updated_at)
         VALUES ('a', 'Report', 'cloud', 'empty', 'standard', ?, 'idle', ?, ?)`)
         .run(JSON.stringify({ providerId: 'test-provider', modelId: 'test-model' }), store.now(), store.now());

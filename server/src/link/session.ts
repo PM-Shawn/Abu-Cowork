@@ -6,7 +6,7 @@ import { getSetting } from '../store/settings';
 import type { Store } from '../store/store';
 import type { ServerIdentity } from '../store/identity';
 import type { EventLog, EventRecord } from './events';
-import { IdempotencyCache } from './idempotency';
+import { IdempotencyCache, type RecordResult } from './idempotency';
 import { LineReader, LineWriter } from './lines';
 import { RpcFailure } from './rpcFailure';
 import { TransferRegistry } from './transfers';
@@ -38,6 +38,8 @@ export interface MethodContext {
   afterReply(work: () => void): void;
   /** What the method's preparation found (`MethodRouter.registerPrepared`). */
   prepared?: unknown;
+  /** Identifies this request while a restore waits for the other requests to finish. */
+  finishActivity?: () => void;
 }
 
 type Params<M extends RpcMethod> = z.output<(typeof methods)[M]['params']>;
@@ -45,16 +47,27 @@ type Result<M extends RpcMethod> = z.input<(typeof methods)[M]['result']>;
 export type MethodHandler<M extends RpcMethod> = (params: Params<M>, context: MethodContext) =>
   Params<M> extends { clientRequestId: string } ? Result<M> : Result<M> | Promise<Result<M>>;
 type MethodPreparation = (params: never, context: MethodContext) => Promise<unknown>;
+type DurableHandler<M extends RpcMethod> = (params: Params<M>, context: MethodContext,
+  record: (target: Store, result: Result<M>) => void) => Promise<void>;
+type RegisteredDurableHandler = (params: never, context: MethodContext, record: RecordResult) => Promise<void>;
 
 /** Methods a session answers after `session.hello`; later work packages register theirs here. */
 export class MethodRouter {
   private readonly handlers = new Map<string, MethodHandler<RpcMethod>>();
   private readonly preparations = new Map<string, MethodPreparation>();
+  private readonly durable = new Map<string, RegisteredDurableHandler>();
 
   register<M extends RpcMethod>(method: M, handler: MethodHandler<M>): void {
-    if (this.handlers.has(method)) throw new Error(`Method ${method} is already registered`);
+    if (this.handlers.has(method) || this.durable.has(method)) throw new Error(`Method ${method} is already registered`);
     this.handlers.set(method, handler as unknown as MethodHandler<RpcMethod>);
   }
+
+  registerDurable<M extends RpcMethod>(method: M, handler: DurableHandler<M>): void {
+    if (this.handlers.has(method) || this.durable.has(method)) throw new Error(`Method ${method} is already registered`);
+    this.durable.set(method, handler);
+  }
+
+  durableHandler(method: string) { return this.durable.get(method); }
 
   /**
    * A mutation whose change depends on asynchronous work (a connector probe, a certificate
@@ -85,6 +98,37 @@ export class MethodRouter {
 export class SessionRegistry {
   private readonly byDevice = new Map<string, Set<Session>>();
   private readonly bulk = new Map<string, Set<LinkConnection>>();
+  private readonly activities = new Map<() => void, Promise<void>>();
+  private readonly forwarded = new Set<LinkConnection>();
+  private draining = false;
+
+  private readonly trialPending?: () => boolean;
+
+  constructor(trialPending?: () => boolean) { this.trialPending = trialPending; }
+
+  get quiescing(): boolean { return this.draining || !!this.trialPending?.(); }
+
+  beginActivity(): () => void {
+    const done = Promise.withResolvers<void>();
+    const finish = () => { this.activities.delete(finish); done.resolve(); };
+    this.activities.set(finish, done.promise);
+    return finish;
+  }
+
+  addForwarded(connection: LinkConnection): () => void {
+    this.forwarded.add(connection);
+    return () => { this.forwarded.delete(connection); };
+  }
+
+  async quiesce(context?: MethodContext): Promise<void> {
+    if (this.draining) throw new RpcFailure(RpcErrorCode.requestConflict, 'Server maintenance in progress');
+    this.draining = true;
+    for (const connections of this.bulk.values()) {
+      for (const connection of connections) connection.close(CloseCode.shutdown, 'server maintenance');
+    }
+    for (const connection of this.forwarded) connection.close(CloseCode.shutdown, 'server maintenance');
+    await Promise.all([...this.activities].filter(([finish]) => finish !== context?.finishActivity).map(([, done]) => done));
+  }
 
   addConnection(deviceId: string, connection: LinkConnection): () => void {
     const connections = this.bulk.get(deviceId) ?? new Set<LinkConnection>();
@@ -181,7 +225,8 @@ export class Session {
     for (;;) {
       const line = await reader.next();
       if (line === null || this.closed) return;
-      void this.handleLine(line);
+      const finish = this.deps.registry.beginActivity();
+      void this.handleLine(line, finish).finally(finish);
     }
   }
 
@@ -208,7 +253,7 @@ export class Session {
   }
 
   dispose(): void {
-    if (this.greeted) touchDevice(this.deps.store, this.device.deviceId, true);
+    if (this.greeted && !this.deps.registry.quiescing && this.deps.store.db.isOpen) touchDevice(this.deps.store, this.device.deviceId, true);
     this.unsubscribe?.();
     this.closed = true;
   }
@@ -226,7 +271,7 @@ export class Session {
     });
   }
 
-  private async handleLine(line: string): Promise<void> {
+  private async handleLine(line: string, finishActivity: () => void): Promise<void> {
     if (this.ending) return;
     let message;
     try {
@@ -238,6 +283,10 @@ export class Session {
       return;
     }
     if (!('method' in message)) return;
+    if (this.deps.registry.quiescing) {
+      if ('id' in message) await this.write(errorReply(message.id, RpcErrorCode.requestConflict, 'Server maintenance in progress'));
+      return;
+    }
     if (this.greeted) touchDevice(this.deps.store, this.device.deviceId);
     if (message.method === 'session.presence' && !('id' in message)) {
       if (!this.greeted) return;
@@ -253,7 +302,7 @@ export class Session {
     const { id, method } = message;
     const deferred: Array<() => void> = [];
     try {
-      const result = await this.dispatch(method, message.params ?? {}, deferred);
+      const result = await this.dispatch(method, message.params ?? {}, deferred, finishActivity);
       await this.write(encodeLine({ jsonrpc: '2.0', id, result: result as never }));
     } catch (error) {
       if (error instanceof RpcFailure) {
@@ -267,12 +316,13 @@ export class Session {
     for (const work of deferred) work();
   }
 
-  private async dispatch(method: string, rawParams: Record<string, unknown>, deferred: Array<() => void>): Promise<unknown> {
+  private async dispatch(method: string, rawParams: Record<string, unknown>, deferred: Array<() => void>, finishActivity: () => void): Promise<unknown> {
     if (method === 'session.hello') return this.hello(rawParams);
     if (!this.greeted) throw new RpcFailure(RpcErrorCode.helloRequired, 'Send session.hello first');
     if (method === 'events.subscribe') return this.subscribe(rawParams, deferred);
     const handler = this.deps.router.get(method);
-    if (!handler) throw new RpcFailure(RpcErrorCode.methodNotFound, `${method} is not available on this server`);
+    const durable = this.deps.router.durableHandler(method);
+    if (!handler && !durable) throw new RpcFailure(RpcErrorCode.methodNotFound, `${method} is not available on this server`);
     const schemas = methods[method as RpcMethod];
     const params = schemas.params.parse(rawParams) as Record<string, unknown>;
     const currentDevice = () => {
@@ -283,9 +333,17 @@ export class Session {
       }
       return device;
     };
-    const context: MethodContext = { device: currentDevice(), session: this, afterReply: (work) => deferred.push(work) };
+    const context: MethodContext = { device: currentDevice(), session: this, afterReply: (work) => deferred.push(work), finishActivity };
+    if (durable) {
+      return this.deps.idempotency.runDurable(context.device.deviceId, method, params, async (record: RecordResult) => {
+        await durable(params as never, context, (target, result) => {
+          currentDevice();
+          record(target, schemas.result.parse(result));
+        });
+      }, finishActivity);
+    }
     const invoke = () => {
-      const result = handler(params as never, context);
+      const result = handler!(params as never, context);
       return result instanceof Promise ? result.then(value => schemas.result.parse(value)) : schemas.result.parse(result);
     };
     const prepare = this.deps.router.preparation(method);
@@ -407,6 +465,10 @@ export class LinkServer {
   }
 
   private async route(connection: LinkConnection): Promise<void> {
+    if (this.deps.registry.quiescing) {
+      connection.close(CloseCode.shutdown, 'server maintenance');
+      return;
+    }
     const remote = connection.remoteEndpointId;
     const gate = this.deps.gateEndpointId();
     if (connection.alpn === ALPN.http) {
@@ -414,7 +476,9 @@ export class LinkServer {
         connection.close(CloseCode.notPaired, 'not the connection service');
         return;
       }
-      await this.deps.http(connection);
+      const finish = this.deps.registry.beginActivity();
+      const remove = this.deps.registry.addForwarded(connection);
+      try { await this.deps.http(connection); } finally { remove(); finish(); }
       return;
     }
     if (remote === gate) {
@@ -427,12 +491,14 @@ export class LinkServer {
       return;
     }
     if (connection.alpn === ALPN.bulk) {
+      const finish = this.deps.registry.beginActivity();
       const unregister = this.deps.registry.addConnection(device.deviceId, connection);
       try {
         await this.deps.transfers.serve(connection, device.deviceId, () => touchDevice(this.deps.store, device.deviceId));
       } finally {
         unregister();
-        touchDevice(this.deps.store, device.deviceId, true);
+        finish();
+        if (!this.deps.registry.quiescing) touchDevice(this.deps.store, device.deviceId, true);
       }
       return;
     }

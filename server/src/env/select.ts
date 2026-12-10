@@ -1,6 +1,7 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { statSync } from 'node:fs';
 import { hostname } from 'node:os';
+import { posix } from 'node:path';
 import { DockerDriver, taskRuntime, type DataMount } from './dockerDriver';
 import { envctlSocket, RunscDriver } from './runscDriver';
 import { permittedAddresses } from './egressProxy';
@@ -47,7 +48,7 @@ export function selectEnvDriver() {
   return dockerDriver(info, () => configuredMount() ?? discoverDataMount(execFileSync('docker', inspectArgs(), { encoding: 'utf8' })));
 }
 
-export async function selectProbeDriver(signal: AbortSignal, remaining: () => number) {
+export async function selectProbeDriver(signal: AbortSignal, remaining: () => number, dataDir?: string) {
   const local = localDriver();
   if (local) return local;
   const query = (args: string[]) => new Promise<string | null>((resolve, reject) => {
@@ -64,21 +65,24 @@ export async function selectProbeDriver(signal: AbortSignal, remaining: () => nu
   const mount = configuredMount();
   if (mount) return dockerDriver(info, () => mount);
   const inspection = await query(inspectArgs());
-  return inspection === null ? null : dockerDriver(info, () => discoverDataMount(inspection));
+  return inspection === null ? null : dockerDriver(info, () => discoverDataMount(inspection, dataDir));
 }
 
-function discoverDataMount(raw: string) {
+function discoverDataMount(raw: string, directory = process.env.ABU_DATA_DIR ?? '/var/lib/abu') {
   const { mounts, configured }: {
     mounts: { Destination: string; Type: string; Name?: string; Source: string; RW: boolean }[];
     configured: { Target: string; VolumeOptions?: { Subpath?: string } }[] | null;
   } = JSON.parse(raw);
-  const nested = mounts.find(entry => /^\/var\/lib\/abu\/(?:workspaces|cloud-folders|envs)(?:\/|$)/u.test(entry.Destination));
+  const data = posix.resolve(directory);
+  const nested = mounts.find(entry => /^(?:workspaces|cloud-folders|envs)(?:\/|$)/u.test(posix.relative(data, entry.Destination)));
   if (nested) throw new Error('Nested Docker data mount requires a single shared data source: ' + nested.Destination);
-  const mount = mounts.find(entry => entry.Destination === '/var/lib/abu');
+  const mount = mounts.filter(entry => data === entry.Destination || data.startsWith(posix.join(entry.Destination, '/')))
+    .sort((a, b) => b.Destination.length - a.Destination.length)[0];
+  const suffix = mount && posix.relative(mount.Destination, data);
   if (mount?.RW && mount.Type === 'volume' && mount.Name) {
     const subpath = configured?.find(spec => spec.Target === mount.Destination)?.VolumeOptions?.Subpath;
-    return { volume: mount.Name, subpath };
+    return { volume: mount.Name, subpath: [subpath, suffix].filter(Boolean).join('/') || undefined };
   }
-  if (mount?.RW && mount.Type === 'bind') return { hostDirectory: mount.Source };
-  throw new Error('Docker server requires a writable data volume or bind mount at /var/lib/abu');
+  if (mount?.RW && mount.Type === 'bind') return { hostDirectory: posix.join(mount.Source, suffix) };
+  throw new Error('Docker server requires a writable data volume or bind mount for ' + data);
 }

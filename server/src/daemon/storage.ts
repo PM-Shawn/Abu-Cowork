@@ -40,6 +40,7 @@ export function registerManagementSettings(router: MethodRouter, store: Store, c
     return {
       concurrency: slotCount(store, cpus, memory), autoUpdate: getSetting(store, 'autoUpdate') === 'true',
       autoBackup: autoCopyDevice(store) !== undefined,
+      backupKeySet: getSetting(store, 'backupRecipient') !== undefined,
       allowRemoteControl: local ? local.value === 'true' : session.presence.allowRemoteControl,
     };
   };
@@ -113,7 +114,7 @@ function conversationBytes(data: string, row: Conversation) {
 
 export function storageUsage(store: Store) {
   const { dataDir, db } = store;
-  const rows = db.prepare('SELECT id, workspace_kind, workspace_id FROM conversations WHERE deleted_at IS NULL ORDER BY id').all() as Conversation[];
+  const rows = db.prepare('SELECT id, title, workspace_kind, workspace_id FROM conversations WHERE deleted_at IS NULL ORDER BY id').all() as (Conversation & { title: string })[];
   function measured(scope: string, id: string, read: () => number): number | undefined {
     try { return read(); } catch (error) {
       if (!isUnreadableEntry(error)) throw error;
@@ -126,7 +127,7 @@ export function storageUsage(store: Store) {
       const size = conversationBytes(dataDir, row);
       return size.ledgerBytes + size.upperBytes + size.workspaceBytes;
     });
-    return bytes === undefined ? [] : [{ conversationId: row.id, bytes }];
+    return bytes === undefined ? [] : [{ conversationId: row.id, title: row.title, bytes }];
   });
   const folders = children(dataDir, 'cloud-folders').flatMap(id => {
     const bytes = measured('cloudFolder', id, () => fileBytes(join(dataDir, 'cloud-folders', id), { required: true, checkReadableFiles: true }));
@@ -210,8 +211,8 @@ export function checkDiskSpace(store: Store, events: EventLog, freeBytes: number
   notifyLowSpace(store, events, freeBytes, totalBytes);
 }
 
-export function notifyLowSpace(store: Store, events: EventLog, freeBytes: number, totalBytes: number): void {
-  if (freeBytes >= 10 * gib && freeBytes >= totalBytes * 0.1) return;
+export function notifyLowSpace(store: Store, events: EventLog, freeBytes: number, totalBytes?: number): void {
+  if (totalBytes !== undefined && freeBytes >= 10 * gib && freeBytes >= totalBytes * 0.1) return;
   store.transaction(() => {
     const now = store.now();
     const claim = store.db.prepare(`INSERT INTO settings(key,value,updated_at) VALUES('storageLowNotifiedAt',?,?)
@@ -222,7 +223,8 @@ export function notifyLowSpace(store: Store, events: EventLog, freeBytes: number
 }
 
 type Sample = { runId: string; upperBytes: number; workspaceBytes: number };
-type DiskFailure = { runId: string; reason: 'writableLimit' | 'lowSpace' | '任务文件夹里有无法读取的内容' };
+export type DiskFailureReason = 'writableLimit' | 'lowSpace' | 'workspaceUnreadable';
+type DiskFailure = { runId: string; reason: DiskFailureReason };
 
 export function diskPressureFailures(current: Sample[], previous: ReadonlyMap<string, number>, freeBytes: number): DiskFailure[] {
   const failures: DiskFailure[] = [];
@@ -264,7 +266,7 @@ export function registerStorageMethods(router: MethodRouter, store: Store, runs:
       }
       const environment = store.db.prepare("SELECT 1 FROM runs WHERE conversation_id=? AND env_state!='none' LIMIT 1").get(id);
       if (environment) {
-        await (await driver.open(id)).destroy();
+        await driver.destroy(id);
         store.db.prepare("UPDATE runs SET env_state='none' WHERE conversation_id=?").run(id);
       }
       deleteConversationFiles(store, id);
@@ -285,9 +287,12 @@ export function startStorageMonitor(store: Store, events: EventLog, options: {
     const disk = statfsSync(store.dataDir);
     const freeBytes = disk.bavail * disk.bsize;
     checkDiskSpace(store, events, freeBytes, disk.blocks * disk.bsize);
+    // Only runs with a running environment are measured. Every driver mounts the workspace
+    // folder and creates no environment without it, so a folder missing here was removed
+    // after the environment was created.
     const rows = store.db.prepare(`
       SELECT r.id AS runId,c.id,c.workspace_kind,c.workspace_id FROM runs r
-      JOIN conversations c ON c.id=r.conversation_id WHERE r.state='running' ORDER BY r.id
+      JOIN conversations c ON c.id=r.conversation_id WHERE r.state='running' AND r.env_state='running' ORDER BY r.id
     `).all() as (Conversation & { runId: string })[];
     const samples: Sample[] = [];
     for (const row of rows) {
@@ -299,7 +304,7 @@ export function startStorageMonitor(store: Store, events: EventLog, options: {
       } catch (error) {
         if (!isUnreadableEntry(error)) throw error;
         if (store.db.prepare("SELECT 1 FROM runs WHERE id=? AND state='running'").get(row.runId)) {
-          await options.failRun(row.runId, '任务文件夹里有无法读取的内容');
+          await options.failRun(row.runId, 'workspaceUnreadable');
         }
       }
     }

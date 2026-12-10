@@ -184,7 +184,7 @@ function createLinkHost(native, options) {
     },
 
     /** Downloads a transfer the server offered over `abu/1`. */
-    async download(server, header) {
+    async download(server, header, writeChunk) {
       if (!header || typeof header.transferId !== 'string' || typeof header.kind !== 'string'
         || !Number.isInteger(header.offset) || header.offset < 0) {
         throw hostError('invalid', 'Invalid transfer header');
@@ -199,6 +199,10 @@ function createLinkHost(native, options) {
         for (;;) {
           const chunk = await stream.read(READ_CHUNK);
           if (chunk === null) break;
+          if (writeChunk) {
+            await writeChunk(chunk);
+            continue;
+          }
           size += chunk.length;
           if (size > MAX_LIBRARY_FILE_BYTES) throw hostError('invalid', 'Transfer is larger than allowed');
           chunks.push(chunk);
@@ -209,8 +213,8 @@ function createLinkHost(native, options) {
       }
     },
 
-    async upload(server, header, openFile) {
-      if (!header || typeof header.transferId !== 'string' || header.kind !== 'upload'
+    async upload(server, header, openFile, expectedDigest) {
+      if (!header || typeof header.transferId !== 'string' || !['upload', 'restore'].includes(header.kind)
         || !Number.isSafeInteger(header.offset) || header.offset < 0) {
         throw hostError('invalid', 'Invalid upload header');
       }
@@ -223,16 +227,20 @@ function createLinkHost(native, options) {
         try {
           const stream = await connection.openBi();
           await stream.write(Buffer.from(JSON.stringify({
-            transferId: header.transferId, kind: 'upload', offset: header.offset,
+            transferId: header.transferId, kind: header.kind, offset: header.offset,
           }) + '\n'));
           const buffer = Buffer.alloc(READ_CHUNK);
-          let position = header.offset;
+          const hash = header.kind === 'restore' ? require('node:crypto').createHash('sha256') : undefined;
+          let position = hash ? 0 : header.offset;
           for (;;) {
             const { bytesRead } = await source.read(buffer, 0, buffer.length, position);
             if (bytesRead === 0) break;
-            await stream.write(buffer.subarray(0, bytesRead));
+            const chunk = buffer.subarray(0, bytesRead);
+            hash?.update(chunk);
+            if (position + bytesRead > header.offset) await stream.write(chunk.subarray(Math.max(0, header.offset - position)));
             position += bytesRead;
           }
+          if (hash && hash.digest('hex') !== expectedDigest) throw hostError('invalid', 'Backup archive SHA-256 mismatch');
           await stream.finish();
           let reply = Buffer.alloc(0);
           for (let chunk = await stream.read(4096); chunk !== null; chunk = await stream.read(4096)) {
@@ -252,7 +260,7 @@ function createLinkHost(native, options) {
           await finish(entry);
         }
       } finally {
-        await source.close();
+        if (header.kind === 'upload') await source.close();
       }
     },
 
@@ -282,6 +290,7 @@ function createCloudHost(options) {
   const serverFile = path.join(dataDir, 'server.json');
   const migrationFile = path.join(dataDir, 'migration.json');
   const library = createLibraryWatcher(libraryRoot);
+  const backups = require('./backup.cjs').createBackupHost(dataDir, links, options.dialog);
 
   function readServer() {
     if (!fs.existsSync(serverFile)) return null;
@@ -335,12 +344,18 @@ function createCloudHost(options) {
   }
 
   async function dispatch(action, request = {}) {
+    if (action.startsWith('backup.')) {
+      const server = readServer();
+      if (!server || request.serverId !== server.serverId) throw hostError('invalid', 'Unknown paired server');
+      return backups.dispatch(action, request, server);
+    }
     switch (action) {
       case 'device.describe': return describeDevice();
       case 'server.get': return readServer();
       case 'server.forget':
         if (registering) throw hostError('invalid', 'Pairing in progress');
         await linkHost?.closeAll();
+        await backups.close();
         fs.rmSync(serverFile, { force: true });
         fs.rmSync(migrationFile, { force: true });
         return null;
@@ -369,6 +384,7 @@ function createCloudHost(options) {
         const server = pairedTarget(request, ['header', 'path']);
         const header = require('../../protocol/src/index.ts').bulkHeaderSchema.parse(request.header);
         if (Buffer.byteLength(header.transferId) > 1024) throw hostError('invalid', 'Invalid transfer id');
+        if (header.kind !== 'upload') throw hostError('invalid', 'Expected library upload');
         return links().upload(server, header, () => library.openForUpload(request.path));
       }
       case 'library.snapshot': return library.snapshot();
@@ -395,6 +411,7 @@ function createCloudHost(options) {
   }
 
   async function dispose() {
+    await backups.close();
     pairing?.disposeAll();
     await linkHost?.closeAll();
   }

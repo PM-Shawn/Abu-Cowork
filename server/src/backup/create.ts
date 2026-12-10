@@ -23,7 +23,11 @@ import {
 } from './format';
 import { version } from '../../../package.json';
 
-export interface BackupOptions { productVersion?: string; availableBytes?: (dir: string) => number }
+export interface BackupOptions {
+  productVersion?: string;
+  availableBytes?: (dir: string) => number;
+  onRecorded?: (backup: BackupRecord) => void;
+}
 type BackupKind = 'auto' | 'manual';
 export interface BackupRecord { id: string; kind: BackupKind; path: string; size: number; sha256: string; createdAt: number }
 const fields = 'id, kind, path, bytes AS size, file_sha256 AS sha256, created_at AS createdAt';
@@ -112,7 +116,7 @@ function snapshotDatabase(store: Store, path: string, portable: boolean, runsDir
       DELETE FROM pairing_codes; DELETE FROM push_registrations; DELETE FROM events;
       DELETE FROM secrets WHERE id IN (SELECT id FROM excluded_secrets) OR kind IN ('endpointKey','pairPassword');
       DELETE FROM gate_operations; DELETE FROM request_results; DELETE FROM backups;
-      DELETE FROM settings WHERE key IN ('eventsPrunedThrough','autoBackup','backupAutoAttemptDay','storageLowNotifiedAt');
+      DELETE FROM settings WHERE key IN ('eventsPrunedThrough','autoBackup','backupAutoAttemptDay','storageLowNotifiedAt','addressRegistrationPending','restoreEnvironmentCleanup');
       COMMIT;
       VACUUM;
     `);
@@ -269,6 +273,7 @@ async function writeBackup(store: Store, kind: BackupKind, options: BackupOption
     await pipeline(Readable.from(createTar({ cwd: scratch, portable: true, noMtime: true, strict: true }, [...outerMembers])),
       createWriteStream(pending, { flags: 'wx', mode: 0o600, flush: true }));
     const size = statSync(pending).size, digest = await hashFile(pending);
+    const result = { id, kind, path, size, sha256: digest, createdAt };
     renameSync(pending, path);
     const dirFd = openSync(area, 'r');
     try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
@@ -278,9 +283,10 @@ async function writeBackup(store: Store, kind: BackupKind, options: BackupOption
         store.db.prepare('INSERT INTO backups(id,kind,path,bytes,file_sha256,manifest_sha256,created_at) VALUES(?,?,?,?,?,?,?)')
           .run(id, kind, path, size, digest, info.manifestSha256, createdAt);
         measureBackupUsage(store, kind === 'auto' ? 'auto' : 'staging');
+        options.onRecorded?.(result);
       });
       recorded = true;
     } finally { if (!recorded && existsSync(path)) rmSync(path); }
-    return { id, kind, path, size, sha256: digest, createdAt };
+    return result;
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }

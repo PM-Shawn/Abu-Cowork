@@ -1,4 +1,4 @@
-import { acquireEnvironment, environmentId, environmentLimits, proxyEnvironment, validateLimits, withProbeDirectory, type EnvDriver, type EnvHandle, type Workspace } from './driver';
+import { acquireEnvironment, destroyEnvironment, environmentId, environmentLimits, proxyEnvironment, validateLimits, withProbeDirectory, type EnvDriver, type EnvHandle, type Workspace } from './driver';
 import { mkdir } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
@@ -128,6 +128,13 @@ export class DockerDriver implements EnvDriver {
     return this.command(args);
   }
 
+  async writableBytes(id: string): Promise<number> {
+    const container = await this.inspect(id);
+    const value = Number(await this.command(['container', 'inspect', '--size', '--format', '{{.SizeRw}}', container.Id]));
+    if (!Number.isSafeInteger(value) || value < 0) throw new Error('Invalid Docker writable layer size');
+    return value;
+  }
+
   private async command(args: string[], signal?: AbortSignal) {
     signal?.throwIfAborted();
     return (await dockerExec('docker', ['--host', 'unix://' + this.socket, ...args], { signal })).stdout.trim();
@@ -216,6 +223,20 @@ export class DockerDriver implements EnvDriver {
     const container = await this.inspect(id, containerIds.get(cached));
     if (!['running', 'paused'].includes(container.State.Status)) throw new Error('Environment is stopped');
     return handle;
+  }
+
+  destroy(id: string): Promise<void> {
+    environmentId(id);
+    const key = this.socket + '/' + id;
+    const owner = handles.get(key);
+    return destroyEnvironment(key, async () => {
+      const found = await this.docker('container', 'ls', '--all', '--quiet', '--filter', 'name=^/' + id + '$');
+      if (found) {
+        const container = await this.inspect(id);
+        await this.docker('rm', '--force', container.Id);
+      }
+      if (handles.get(key) === owner) handles.delete(key);
+    });
   }
 
   private async attach(id: string, expectedId?: string, signal?: AbortSignal) {

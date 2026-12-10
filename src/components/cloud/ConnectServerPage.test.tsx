@@ -79,6 +79,9 @@ describe('ConnectServerPage', () => {
     renderPage(connection);
     await submitCode('K7M2-9QXA-P4TB');
     await waitFor(() => expect(pair).toHaveBeenCalledWith('K7M2-9QXA-P4TB', null));
+    // The switch is disabled while the pairing is in flight; the outcome shows once it ends.
+    expect(await screen.findByText('配对码已过期')).toBeInTheDocument();
+    expect(screen.getByRole('switch', { name: '使用自己的地址' })).toBeEnabled();
 
     fireEvent.click(screen.getByRole('switch', { name: '使用自己的地址' }));
     fireEvent.change(screen.getByLabelText('地址'), { target: { value: '100.64.0.5' } });

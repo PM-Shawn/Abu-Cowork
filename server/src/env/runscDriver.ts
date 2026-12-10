@@ -1,8 +1,9 @@
 import { createConnection } from 'node:net';
+import { lstatSync } from 'node:fs';
 import { totalmem } from 'node:os';
 import type { Duplex } from 'node:stream';
 import { addAbortSignal } from 'node:stream';
-import { acquireEnvironment, environmentId, validateLimits, withProbeDirectory, type EnvDriver } from './driver';
+import { acquireEnvironment, destroyEnvironment, environmentId, validateLimits, withProbeDirectory, type EnvDriver } from './driver';
 import { join } from 'node:path';
 import { EgressProxy } from './egressProxy';
 import { attachEnvironment } from './frames';
@@ -80,6 +81,15 @@ export class RunscDriver implements EnvDriver {
   open(envId: string) {
     // A paused environment handles its queued handshake as soon as it resumes.
     return acquireEnvironment(envctlSocket + '/' + envId, async () => (await this.connect(envId)).handle);
+  }
+
+  destroy(envId: string): Promise<void> {
+    environmentId(envId);
+    return destroyEnvironment(envctlSocket + '/' + envId, async () => {
+      const root = '/var/lib/abu/envs';
+      if (!lstatSync(root).isDirectory()) throw new Error('Invalid environment directory');
+      if (lstatSync(join(root, envId), { throwIfNoEntry: false })) await action({ op: 'delete', envId });
+    });
   }
 
   private async connect(envId: string, signal?: AbortSignal) {

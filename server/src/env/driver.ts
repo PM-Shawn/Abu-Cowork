@@ -35,6 +35,8 @@ export interface EnvHandle {
 export interface EnvDriver {
   create(envId: string, opts: { workspace: Workspace; imageVersion: string; limits: Limits }): Promise<EnvHandle>;
   open(envId: string): Promise<EnvHandle>;
+  /** Removes a running or reclaimed environment. A repeated deletion succeeds. */
+  destroy(envId: string): Promise<void>;
 }
 
 export async function withProbeDirectory<T>(base: string, id: string, run: (path: string) => Promise<T>) {
@@ -63,6 +65,13 @@ async function serialize<T>(key: string, action: () => Promise<T>): Promise<T> {
     if (lifecycleQueue.get(key) === promise) lifecycleQueue.delete(key);
     resolve();
   }
+}
+
+export function destroyEnvironment(key: string, remove: () => Promise<void>): Promise<void> {
+  return serialize(key, async () => {
+    await remove();
+    currentOwner.delete(key);
+  });
 }
 
 // Recreating a reclaimed environment can reuse its runtime identifier.

@@ -8,13 +8,19 @@ import { createServerIdentity } from '../store/identity';
 import { RunStateStore } from '../daemon/runState';
 import { createPairingCode } from '../store/pairingCodes';
 import { deviceByPublicKey, registerDevice } from '../store/devices';
-import { getSetting } from '../store/settings';
+import { getSetting, setSetting } from '../store/settings';
 import { openStore } from '../store/store';
 import { testDir, testStore } from '../testing/fixtures';
 import { createPayload, removeManualBackup } from './create';
 import { checkRestoreSpace, prepareRestoreDatabase, recoverRestore, undoRestore } from './restore';
 import { unpackPayload } from './verify';
 import { dataSize, stagingMarker } from './format';
+
+function savedEnvironments(store: ReturnType<typeof testStore>['store']) {
+  const insert = store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,env_state) VALUES(?,?,'user','finished',?)");
+  for (const state of ['paused', 'reclaimed', 'running']) insert.run(state, state, state);
+  setSetting(store, 'restoreEnvironmentCleanup', 'reclaimed');
+}
 
 it('verifies the portable database and the final complete ledger line in the streamed payload', async () => {
   const { store, dispose } = testStore();
@@ -57,6 +63,7 @@ it('installs a verified undo payload, removes newer workspace files, and retains
   try {
     const server = createServerIdentity(store);
     const epoch = getSetting(store, 'dataEpoch');
+    savedEnvironments(store);
     const workspaces = join(dir.path, 'workspaces');
     mkdirSync(workspaces);
     writeFileSync(join(workspaces, 'before'), 'restored');
@@ -74,6 +81,8 @@ it('installs a verified undo payload, removes newer workspace files, and retains
     try {
       expect(createServerIdentity(reopened).endpointId).toBe(server.endpointId);
       expect(getSetting(reopened, 'dataEpoch')).toBe(next);
+      expect(reopened.db.prepare("SELECT env_state, COUNT(*) AS n FROM runs GROUP BY env_state").all()).toEqual([{ env_state: 'none', n: 3 }]);
+      expect(getSetting(reopened, 'restoreEnvironmentCleanup')).toBeUndefined();
     } finally { reopened.close(); }
   } finally { if (store.db.isOpen) store.close(); dir.remove(); }
 });
@@ -117,6 +126,7 @@ it('preserves the shared device connector while binding the verified database to
   try {
     createServerIdentity(source.store);
     const identity = createServerIdentity(target.store);
+    savedEnvironments(source.store);
     target.store.db.exec("INSERT INTO settings(key,value,updated_at) VALUES('storageLowNotifiedAt','20',20)");
     const device = { name: 'Desktop', publicKey: 'same', type: 'desktop' as const, appVersion: '1', protocolVersion: 1 };
     const shared = registerDevice(target.store, device);
@@ -135,6 +145,8 @@ it('preserves the shared device connector while binding the verified database to
     const copy = openStore(join(verified, 'abu.db'), target.clock);
     try {
       expect(copy.db.prepare("SELECT updated_at FROM settings WHERE key='storageLowNotifiedAt'").get()?.updated_at).toBe(20);
+      expect(copy.db.prepare("SELECT env_state, COUNT(*) AS n FROM runs GROUP BY env_state").all()).toEqual([{ env_state: 'none', n: 3 }]);
+      expect(getSetting(copy, 'restoreEnvironmentCleanup')).toBeUndefined();
       expect(deviceByPublicKey(copy, 'same')?.deviceId).toBe(shared.deviceId);
       expect(copy.db.prepare('SELECT connector_id FROM device_connectors WHERE owner_device_id=?').get(shared.deviceId)?.connector_id).toBe('printer');
       expect(deviceByPublicKey(copy, 'repaired')?.deviceId).toBe(paired.deviceId);

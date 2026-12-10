@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useI18n } from '@/i18n';
 import { Button } from '@/components/ds/button';
 import { InlineMessage } from '@/components/ds/inline-message';
@@ -12,7 +12,6 @@ import { useSettingsStore } from '@/stores/settingsStore';
 import ConnectServerPage from './ConnectServerPage';
 import DevicesPanel from './DevicesPanel';
 import CloudManagement from './CloudManagement';
-import { observeBackupConnection } from '@/core/cloud/backupCopy';
 
 /** 「设置 → 云端」: the server this computer is connected to, and its devices. */
 export default function CloudSettings() {
@@ -21,7 +20,6 @@ export default function CloudSettings() {
   const openSystemSettings = useSettingsStore((state) => state.openSystemSettings);
   const [connectOpen, setConnectOpen] = useState(false);
   const { status, server } = snapshot;
-  useEffect(() => { observeBackupConnection(connection); }, [connection]);
 
   return (
     <div className="space-y-6" data-testid="cloud-settings">

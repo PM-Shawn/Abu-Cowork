@@ -8,6 +8,10 @@ import { resolveWorkerPath } from '../cli/main';
 import { DAEMON_REQUIRED_ENV, REQUIRED_DAEMON_ENV_VARS, WORKER_FILENAME, daemonOptionsFrom } from '../daemon/main';
 
 const root = resolve('.');
+const testRelease = {
+  cn: 'https://cn.example.invalid/abu', global: 'https://global.example.invalid/abu',
+  key: 'MCowBQYDK2VwAyEA11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=',
+};
 const scratchBase = resolve('.agent');
 const cleanupPaths: string[] = [];
 
@@ -31,7 +35,7 @@ describe('server release and installer contract', () => {
   beforeAll(async () => {
     stage = createScratchDir('release-contract-');
     program = join(stage, 'program');
-    await bundlePrograms(program);
+    await bundlePrograms(program, testRelease);
 
     mkdirSync(join(program, 'node', 'bin'), { recursive: true });
     symlinkSync(process.execPath, join(program, 'node', 'bin', 'node'));
@@ -86,6 +90,46 @@ describe('server release and installer contract', () => {
     }
     const buildWorkerSource = readFileSync(resolve('scripts/build-worker.mjs'), 'utf8');
     expect(buildWorkerSource).toContain(`'server/dist/${workerName}'`);
+  });
+
+  it('pins the release public key in both the daemon and the host verifier', () => {
+    for (const name of ['bin/abu-server.mjs', 'supervisor/abu-update.mjs']) {
+      const bundled = readFileSync(join(program, name), 'utf8');
+      expect(bundled).toContain(testRelease.key);
+      expect(bundled).toContain(testRelease.cn);
+      expect(bundled).toContain(testRelease.global);
+      expect(bundled).not.toContain('__ABU_RELEASE_PUBLIC_KEY__');
+    }
+    expect(programEntries('arm64')).toContain('supervisor/abu-update.mjs');
+  });
+
+  it('enters each packaged helper through the installed directory symlink', { timeout: SPAWN_TIMEOUT_MS }, () => {
+    const tools = join(stage, 'installed-tools');
+    symlinkSync(join(program, 'supervisor'), tools);
+    const update = spawnSync(process.execPath, [join(tools, 'abu-update.mjs')], {
+      input: Buffer.alloc(1025), encoding: 'utf8',
+    });
+    expect(update.status, update.stderr).toBe(1);
+    expect(update.stderr).toContain('Update request exceeds 1024 bytes');
+
+    const empty = join(stage, 'uninstalled');
+    mkdirSync(empty);
+    const supervisor = spawnSync(process.execPath, [join(tools, 'abu-supervisor.mjs')], {
+      encoding: 'utf8', env: { ...process.env, ABU_INSTALL_DIR: empty, ABU_DATA_DIR: empty },
+    });
+    expect(supervisor.status, supervisor.stderr).toBe(1);
+    expect(supervisor.stderr).toContain(join(empty, 'current'));
+
+    const current = join(stage, 'current');
+    symlinkSync(program, current);
+    const docker = spawnSync(process.execPath, [join(current, 'bin/abu-docker-update.mjs'), 'unknown'], { encoding: 'utf8' });
+    expect(docker.status, docker.stderr).toBe(1);
+    expect(docker.stderr).toContain('Unknown Docker update operation');
+    const imported = spawnSync(process.execPath, ['--input-type=module', '--eval', 'for (const file of process.argv.slice(1)) await import(file)',
+      join(tools, 'abu-update.mjs'), join(tools, 'abu-supervisor.mjs'), join(current, 'bin/abu-docker-update.mjs')], {
+      input: Buffer.alloc(1025), encoding: 'utf8',
+    });
+    expect(imported.status, imported.stderr).toBe(0);
   });
 
   it('builds the offline release layout and launches bin/abu with ABU_RESOURCE_DIR', { timeout: SPAWN_TIMEOUT_MS }, () => {

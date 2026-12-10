@@ -2,7 +2,7 @@ import { createHash, randomUUID, verify, type KeyObject } from 'node:crypto';
 import { chmod, lstat, mkdir, mkdtemp, open, readdir, readlink, rename, rm, writeFile } from 'node:fs/promises';
 import { createReadStream, existsSync } from 'node:fs';
 import { totalmem } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { extract } from 'tar';
 import gt from 'semver/functions/gt.js';
@@ -15,16 +15,20 @@ import { getSetting } from '../store/settings';
 import { spawnWorker } from '../daemon/workerProcess';
 import { environmentLimits } from '../env/driver';
 import { selectProbeDriver } from '../env/select';
-import { waitingForTasks } from './install';
+import { syncFile, waitingForTasks } from './install';
 
 const releaseId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$/u);
 const fileName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/u);
+const image = z.string().regex(/^[a-z0-9][a-z0-9.:-]*(?:\/[a-z0-9][a-z0-9._-]*)+@sha256:[0-9a-f]{64}$/u);
+const images = z.strictObject({ server: image, task: image, connector: image });
+export type ContainerImages = z.infer<typeof images>;
 const release = z.object({
   version: releaseId, imageVersion: releaseId,
+  containers: z.strictObject({ x64: images.optional(), arm64: images.optional() }).optional(),
   files: z.record(z.string().min(1), z.strictObject({ version: releaseId, size: z.int().nonnegative(), sha256: z.string().regex(/^[0-9a-f]{64}$/u) })),
 });
-type Release = z.infer<typeof release>;
-type Download = (url: URL) => Promise<Response>;
+export type Release = z.infer<typeof release>;
+export type Download = (url: URL) => Promise<Response>;
 
 async function readReleaseFile(base: URL, name: string, get: Download, limit: number) {
   const response = await get(new URL(name, base));
@@ -39,13 +43,24 @@ async function readReleaseFile(base: URL, name: string, get: Download, limit: nu
   return Buffer.concat(chunks);
 }
 
-export async function fetchUpdate(base: URL, publicKey: KeyObject, get: Download = fetch): Promise<Release> {
+export async function signedUpdate(base: URL, publicKey: KeyObject, get: Download = fetch) {
   if (publicKey.type !== 'public' || publicKey.asymmetricKeyType !== 'ed25519') throw new Error('Expected the pinned Ed25519 release public key');
   const [bytes, signature] = await Promise.all([
     readReleaseFile(base, 'latest.json', get, 2 ** 20), readReleaseFile(base, 'latest.json.sig', get, 64),
   ]);
   if (!verify(null, bytes, publicKey, signature)) throw new Error('Invalid release manifest signature');
-  return release.parse(JSON.parse(bytes.toString('utf8')));
+  return { manifest: release.parse(JSON.parse(bytes.toString('utf8'))), bytes, signature };
+}
+
+export async function fetchUpdate(base: URL, publicKey: KeyObject, get: Download = fetch): Promise<Release> {
+  return (await signedUpdate(base, publicKey, get)).manifest;
+}
+
+export function releaseArtifacts(version: string, architecture: string) {
+  if (architecture !== 'x64' && architecture !== 'arm64') throw new Error('Unsupported release architecture');
+  return (['server', 'task', 'connector'] as const).map(kind => ({
+    kind, name: `abu-${kind}-${version}-linux-${architecture}${kind === 'server' ? '' : '-rootfs'}.tar.zst`,
+  }));
 }
 
 export async function stageArtifact(directory: string, base: URL, manifest: Release, name: string, get: Download = fetch) {
@@ -81,7 +96,11 @@ type Status = z.output<typeof methods['update.status']['result']>;
 
 type HealthMessage = { type: 'abu:healthy' };
 
-function sendHealth(message: HealthMessage): Promise<void> {
+function sendHealth(message: HealthMessage, dataDir: string): Promise<void> {
+  if (process.env.ABU_DOCKER_TRIAL && !process.send) {
+    const trial = z.uuid().parse(process.env.ABU_DOCKER_TRIAL);
+    return writeFile(join(dataDir, 'update', 'healthy-' + trial), '', { flush: true });
+  }
   return new Promise((resolve, reject) => {
     if (!process.send) throw new Error('Missing supervisor IPC channel');
     process.send(message, error => error ? reject(error) : resolve());
@@ -90,7 +109,7 @@ function sendHealth(message: HealthMessage): Promise<void> {
 
 export async function reportUpdateHealth(input: {
   store: Store; link: Pick<LinkServices, 'endpointId'>; workerPath: string; resourceDir: string; imageVersion: string;
-}, { select = selectProbeDriver, send = sendHealth } = {}) {
+}, { select = selectProbeDriver, send = (message: HealthMessage) => sendHealth(message, input.store.dataDir) } = {}) {
   const { store, link, workerPath, resourceDir, imageVersion } = input;
   if (store.db.prepare('PRAGMA user_version').get()?.user_version !== SCHEMA_VERSION) {
     throw new Error('Database migration is incomplete');
@@ -123,7 +142,7 @@ export async function reportUpdateHealth(input: {
       await worker.kill();
     }
     signal.throwIfAborted();
-    const driver = await select(signal, remaining);
+    const driver = await select(signal, remaining, store.dataDir);
     if (!driver || !remaining()) throw new Error('Task environment driver selection timed out');
     const id = 'health-' + randomUUID();
     await driver.withProbeDirectories(store.dataDir, id, async () => {
@@ -171,16 +190,16 @@ export async function installVerifiedRelease(input: {
   try {
     const imageStage = await mkdtemp(join(input.images, '.release-'));
     try {
-      for (const kind of ['server', 'task', 'connector'] as const) {
+      for (const { kind, name } of releaseArtifacts(manifest.version, input.architecture)) {
         const program = kind === 'server';
-        const name = `abu-${kind}-${manifest.version}-linux-${input.architecture}${program ? '' : '-rootfs'}.tar.zst`;
         const archive = await stageArtifact(stage, input.base, manifest, name, input.get);
         const cwd = program ? join(stage, 'program') : join(imageStage, kind + '-rootfs');
         await mkdir(cwd, { mode: 0o755 });
         await extract({ file: archive, cwd, zstd: true, strict: true, preserveOwner: !program && process.getuid?.() === 0 });
+        await rm(archive);
       }
       const program = join(stage, 'program');
-      await writeFile(join(program, 'image.env'), 'ABU_IMAGE_VERSION=' + manifest.imageVersion + '\n', { mode: 0o644, flush: true });
+      await writeFile(join(program, 'image.env'), 'ABU_ENV_IMAGE_VERSION=' + manifest.imageVersion + '\n', { mode: 0o644, flush: true });
       await chmod(imageStage, 0o755);
       const missing: [string, string][] = [];
       for (const [src, dest] of [[imageStage, join(input.images, manifest.imageVersion)], [program, join(versions, manifest.version)]]) {
@@ -189,21 +208,25 @@ export async function installVerifiedRelease(input: {
           if (await releaseDigest(dest) !== await releaseDigest(src)) throw new Error('Installed release SHA-256 mismatch: ' + dest);
         } else missing.push([src, dest]);
       }
-      for (const [src, dest] of missing) await rename(src, dest);
+      for (const [src, dest] of missing) {
+        syncFile(src);
+        await rename(src, dest);
+        syncFile(dirname(dest));
+      }
     } finally { await rm(imageStage, { recursive: true, force: true }); }
   } finally { await rm(stage, { recursive: true, force: true }); }
 }
 
 export class UpdateService {
   private readonly store: Store;
-  private readonly events: EventLog;
+  private readonly events: () => EventLog;
   private readonly version: string;
   private nextCheck = 0;
   private checking?: Promise<void>;
 
-  constructor(store: Store, events: EventLog, version: string) {
+  constructor(store: Store, events: EventLog | (() => EventLog), version: string) {
     this.store = store;
-    this.events = events;
+    this.events = typeof events === 'function' ? events : () => events;
     this.version = version;
   }
 
@@ -215,12 +238,12 @@ export class UpdateService {
     return methods['update.status'].result.parse({ ...last, error: last.error ?? undefined });
   }
 
-  private record(state: Status['state'], target: string) {
+  record(state: Status['state'], target: string, error?: string) {
     return this.store.transaction(() => {
-      const status = { state, fromVersion: this.version, toVersion: target };
-      this.store.db.prepare('INSERT INTO updates(id,from_version,to_version,state,started_at) VALUES(?,?,?,?,?)')
-        .run(randomUUID(), this.version, target, state, this.store.now());
-      this.events.publishEvent('update.status', null, status);
+      const status = { state, fromVersion: this.version, toVersion: target, ...(error ? { error } : {}) };
+      this.store.db.prepare('INSERT INTO updates(id,from_version,to_version,state,started_at,error) VALUES(?,?,?,?,?,?)')
+        .run(randomUUID(), this.version, target, state, this.store.now(), error ?? null);
+      this.events().publishEvent('update.status', null, status);
       return status;
     });
   }
@@ -241,7 +264,7 @@ export class UpdateService {
       await this.checking;
     }
     const status = this.status();
-    const automatic = status.state === 'available' && getSetting(this.store, 'autoUpdate') === 'true';
+    const automatic = status.state === 'available' && !status.error && getSetting(this.store, 'autoUpdate') === 'true';
     if ((automatic || status.state === 'waitingForTasks') && !waitingForTasks(this.store)) return this.request();
     return status;
   }

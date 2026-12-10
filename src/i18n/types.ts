@@ -4706,6 +4706,8 @@ export interface TranslationDict {
     removeOthersConfirmMessage: string;
     devicesUnavailable: string;
     runFailedSettingsNotSynced: string;
+    writableLimit: string;
+    workspaceUnreadable: string;
     runFailedNoModelConfigured: string;
     runFailedEventTooLarge: string;
     runFailedEventQueueFull: string;
@@ -4725,6 +4727,8 @@ export interface TranslationDict {
       status: Record<'available' | 'waitingForTasks' | 'rolledBack', string>;
       password: string;
       passwordHelp: string;
+      wrongPassword: string;
+      currentPassword: string;
       createBackup: string;
       autoBackup: string;
       localBackup: string;

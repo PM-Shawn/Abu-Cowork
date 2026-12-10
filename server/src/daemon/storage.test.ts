@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
+import { environmentLimits } from '../env/driver';
 import { createEventLog } from '../link/events';
 import { MethodRouter } from '../link/session';
 import { LocalEnvDriver } from './testing/localEnvDriver';
@@ -34,7 +35,7 @@ it('continues measuring other runs when a listed workspace entry disappears', as
   const { store } = setup();
   for (const id of ['one', 'two']) {
     store.db.prepare("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES(?,'','cloud','running',0,0)").run(id);
-    store.db.prepare("INSERT INTO runs(id,conversation_id,source,state) VALUES(?,?,'user','running')").run(id, id);
+    store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,env_state) VALUES(?,?,'user','running','running')").run(id, id);
     mkdirSync(join(store.dataDir, 'workspaces', id), { recursive: true });
   }
   const workspace = join(store.dataDir, 'workspaces/one');
@@ -46,13 +47,45 @@ it('continues measuring other runs when a listed workspace entry disappears', as
     const upperBytes = vi.fn(async () => 0);
     const stop = startStorageMonitor(store, createEventLog(store), { failRun, upperBytes, cleanDeleted: async () => {} });
     await stop();
-    expect(failRun.mock.calls).toEqual([['one', '任务文件夹里有无法读取的内容']]);
+    expect(failRun.mock.calls).toEqual([['one', 'workspaceUnreadable']]);
     expect(upperBytes).toHaveBeenCalledWith('two');
   } finally {
     scanFault.directory = '';
     vi.useRealTimers();
   }
-});
+}, 30_000);
+
+it('measures the workspace a local test environment writes in, where the real drivers mount it, and fails no run', async () => {
+  const { store } = setup();
+  const driver = new LocalEnvDriver(join(store.dataDir, 'testing-environments'), { dataDir: store.dataDir });
+  const conversation = store.db.prepare("INSERT INTO conversations(id,title,location,workspace_kind,workspace_id,status,created_at,updated_at) VALUES(?,'','cloud',?,?,'running',0,0)");
+  conversation.run('one', 'empty', null);
+  conversation.run('two', 'cloudFolder', 'shared');
+  const run = store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,env_state) VALUES(?,?,'user','running','running')");
+  run.run('one', 'one');
+  run.run('two', 'two');
+  const options = (workspace: { kind: 'empty' | 'cloudFolder'; id: string }) => ({ workspace, imageVersion: '1', limits: environmentLimits(4 * gib) });
+  // As with the real drivers, an environment needs its folder to exist.
+  await expect(driver.create('one', options({ kind: 'empty', id: 'one' }))).rejects.toThrow('ENOENT');
+  mkdirSync(join(store.dataDir, 'workspaces', 'one'), { recursive: true });
+  mkdirSync(join(store.dataDir, 'cloud-folders', 'shared'), { recursive: true });
+  await (await driver.create('one', options({ kind: 'empty', id: 'one' }))).file.write({ root: 'workspace', path: 'note.txt' }, Buffer.from('report'));
+  await (await driver.create('two', options({ kind: 'cloudFolder', id: 'shared' }))).file.write({ root: 'workspace', path: 'data.csv' }, Buffer.from('a,b'));
+  expect(readFileSync(join(store.dataDir, 'workspaces', 'one', 'note.txt'), 'utf8')).toBe('report');
+  expect(readFileSync(join(store.dataDir, 'cloud-folders', 'shared', 'data.csv'), 'utf8')).toBe('a,b');
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  try {
+    const failRun = vi.fn(async () => {});
+    const upperBytes = vi.fn(async () => 0);
+    const stop = startStorageMonitor(store, createEventLog(store), { failRun, upperBytes, cleanDeleted: async () => {} });
+    await stop();
+    expect(failRun).not.toHaveBeenCalled();
+    expect(upperBytes.mock.calls).toEqual([['one'], ['two']]);
+  } finally {
+    vi.useRealTimers();
+    for (const id of ['one', 'two']) await driver.destroy(id);
+  }
+}, 30_000);
 
 it('counts conversations, shared cloud folders and backups separately and keeps symlinks inside the accounting boundary', () => {
   const { store } = setup();
@@ -139,7 +172,7 @@ it('selects runs above their writable limit and the largest measured growth when
   expect(diskPressureFailures(current.slice(1), new Map(), 4 * gib)).toEqual([]);
 });
 
-it('releases a completed environment before removing its conversation through the registered method', async () => {
+it.each(['paused', 'reclaimed'] as const)('releases a %s environment before removing its conversation through the registered method', async state => {
   const { store } = setup();
   const driver = new LocalEnvDriver(join(store.dataDir, 'testing-environments'));
   const runs = await RunService.start({
@@ -149,9 +182,10 @@ it('releases a completed environment before removing its conversation through th
   });
   try {
     store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('one','','cloud','finished',0,0)");
-    store.db.exec("INSERT INTO runs(id,conversation_id,source,state,env_state) VALUES ('r','one','user','finished','paused')");
+    store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,env_state) VALUES ('r','one','user','finished',?)").run(state);
     const handle = await driver.create('one');
     await handle.pause();
+    if (state === 'reclaimed') await handle.reclaim();
     const router = new MethodRouter();
     const cleanDeleted = registerStorageMethods(router, store, runs, driver);
     const params = { id: 'one', clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' };
@@ -163,12 +197,47 @@ it('releases a completed environment before removing its conversation through th
   } finally { await runs.halt(); }
 });
 
+it('finishes interrupted environment disposal before restarting tasks and keeps workspace files', async () => {
+  const { store } = setup();
+  const root = join(store.dataDir, 'environments');
+  const driver = new LocalEnvDriver(root);
+  const options = { store, envDriver: driver, imageVersion: '1', cpus: 2, totalMemoryBytes: 4 * gib,
+    workerPath: '', resourceDir: root, events: () => createEventLog(store), settings: () => undefined, deviceTools: () => [],
+    egress: () => { throw new Error('Unexpected task'); } };
+  const runs = await RunService.start(options);
+  const insert = store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,env_state) VALUES(?,?,'user','finished',?)");
+  for (const state of ['paused', 'reclaimed', 'running']) insert.run(state, state, state);
+  await (await driver.create('paused')).pause();
+  await (await driver.create('reclaimed')).reclaim();
+  await driver.create('running');
+  mkdirSync(join(store.dataDir, 'workspaces'));
+  writeFileSync(join(store.dataDir, 'workspaces', 'result'), 'saved file');
+  await runs.halt();
+  const destroy = driver.destroy.bind(driver);
+  driver.destroy = async id => {
+    await destroy(id);
+    if (id === 'reclaimed') throw new Error('Receipt lost');
+  };
+  await expect(runs.disposeRestoreEnvironments()).rejects.toThrow('Receipt lost');
+  expect(store.db.prepare("SELECT env_state FROM runs WHERE id='paused'").get()?.env_state).toBe('none');
+  expect(store.db.prepare("SELECT env_state FROM runs WHERE id='running'").get()?.env_state).toBe('running');
+  driver.destroy = destroy;
+  const reopened = await RunService.start(options);
+  try {
+    expect(store.db.prepare("SELECT env_state FROM runs WHERE id='reclaimed'").get()?.env_state).toBe('none');
+  } finally { await reopened.halt(); }
+  await reopened.disposeRestoreEnvironments();
+  expect(driver.environments.size).toBe(0);
+  expect(store.db.prepare("SELECT id FROM runs WHERE env_state!='none'").all()).toEqual([]);
+  expect(readFileSync(join(store.dataDir, 'workspaces', 'result'), 'utf8')).toBe('saved file');
+});
+
 it('reports the hardware concurrency default and persists changes to concurrency and automatic updates', async () => {
   const { store } = setup();
   const router = new MethodRouter();
   registerManagementSettings(router, store, 6, 12 * gib);
   const context = { device: { deviceId: 'desktop' }, session: { presence: { allowRemoteControl: false } } } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
-  expect(await router.get('settings.get')!({}, context)).toEqual({ concurrency: 3, autoUpdate: false, autoBackup: false, allowRemoteControl: false });
+  expect(await router.get('settings.get')!({}, context)).toEqual({ concurrency: 3, autoUpdate: false, autoBackup: false, backupKeySet: false, allowRemoteControl: false });
   await router.get('settings.patch')!({ concurrency: 2, autoUpdate: true, clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' }, context);
   const again = new MethodRouter();
   registerManagementSettings(again, store, 6, 12 * gib);

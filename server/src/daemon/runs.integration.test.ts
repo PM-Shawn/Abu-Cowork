@@ -63,7 +63,38 @@ const RM = { id: 'call-rm', name: 'run_command', input: { command: 'rm -f note.t
 const WRITE = (content: string, file = 'note.txt') => ({ id: `call-write-${content}`, name: 'write_file', input: { path: file, content } });
 
 describe('RunService', () => {
+  it('ends the selected run with the disk reason and allows queued work to proceed', async () => {
+    const held = heldAnswer();
+    const fixture = await open({ answer: script({ TASK_A: [() => held.promise], TASK_B: ['Finished.'] }) });
+    fixture.createConversation('a');
+    fixture.createConversation('b');
+    const id = fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+    await until(fixture, () => fixture.model.calls.length === 1);
+    fixture.service.enqueue({ conversationId: 'b', source: 'user', message: 'TASK_B', hidden: false });
+    await fixture.service.failForDisk(id, 'lowSpace');
+    held.release({ calls: [WRITE('CURRENT_STEP')] });
+    await until(fixture, stateIs(fixture, 'b', 'finished'));
+    expect(await fs.readFile(path.join(workspaceOf(fixture, 'a'), 'note.txt'), 'utf8')).toBe('CURRENT_STEP');
+    expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: 'lowSpace' });
+    expect(runStates(fixture.published, 'a').at(-1)).toMatchObject({ state: 'failed', reason: 'lowSpace' });
+  }, 60_000);
+
   describe('queue', () => {
+    it('resumes after an update from the completed step with its tool result', async () => {
+      const held = heldAnswer();
+      const fixture = await open({ answer: script({ TASK_A: [() => held.promise, 'Finished.'] }) });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 1);
+      fixture.service.setUpdatePause(true, true);
+      held.release({ calls: [WRITE('REPORT')] });
+      await until(fixture, stateIs(fixture, 'a', 'queued'));
+      expect(fixture.model.calls).toHaveLength(1);
+      await fixture.restart();
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      expect(fixture.model.calls).toHaveLength(2);
+      expect(toolResults(fixture.model.calls[1]).write_file).toBeDefined();
+    }, 60_000);
     it('runs one task at a time on 2 cores 4 GB, pushes queue positions as they change, and starts the next run while one waits', async () => {
       const first = heldAnswer();
       const fixture = await open({ answer: script({
@@ -451,6 +482,7 @@ describe('RunService', () => {
       return {
         create: async (envId) => wrap(change.create ? await change.create(envId, await local.create(envId)) : await local.create(envId)),
         open: async (envId) => wrap(await local.open(envId)),
+        destroy: envId => local.destroy(envId),
       };
     }
 
@@ -492,7 +524,7 @@ describe('RunService', () => {
         answer: script({ TASK_A: ['A done.'] }),
         driver: {
           imageVersion: 'test-image',
-          envDriver: { create: (envId, opts) => created.create(envId, opts), open: (envId) => created.open(envId) },
+          envDriver: { create: (envId, opts) => created.create(envId, opts), open: envId => created.open(envId), destroy: envId => created.destroy(envId) },
         },
       });
       // The worker is spawned right after the environment exists; the stop comes before it answers.
@@ -518,7 +550,9 @@ describe('RunService', () => {
       const opened: { driver?: EnvDriver } = {};
       const fixture = await open({
         answer: script({ TASK_B: ['B done.'] }),
-        driver: { imageVersion: 'test-image', envDriver: { create: (envId, opts) => opened.driver!.create(envId, opts), open: (envId) => opened.driver!.open(envId) } },
+        driver: { imageVersion: 'test-image', envDriver: {
+          create: (envId, opts) => opened.driver!.create(envId, opts), open: envId => opened.driver!.open(envId), destroy: envId => opened.driver!.destroy(envId),
+        } },
       });
       opened.driver = localDriver(fixture, {
         create: (envId, handle) => {
@@ -640,7 +674,9 @@ describe('RunService', () => {
       const pausing: { started: boolean; driver?: EnvDriver } = { started: false };
       const fixture = await open({
         answer: script({ TASK_A: ['A done.'] }),
-        driver: { imageVersion: 'test-image', envDriver: { create: (envId, opts) => pausing.driver!.create(envId, opts), open: (envId) => pausing.driver!.open(envId) } },
+        driver: { imageVersion: 'test-image', envDriver: {
+          create: (envId, opts) => pausing.driver!.create(envId, opts), open: envId => pausing.driver!.open(envId), destroy: envId => pausing.driver!.destroy(envId),
+        } },
       });
       pausing.driver = localDriver(fixture, {
         pause: async (handle) => {

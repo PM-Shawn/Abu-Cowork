@@ -9,7 +9,7 @@ import { createGzip } from 'node:zlib';
 import { z } from 'zod';
 import { packKey } from '../link/keys';
 import { createServerIdentity } from '../store/identity';
-import { getSetting, setSetting } from '../store/settings';
+import { deleteSetting, getSetting, setSetting } from '../store/settings';
 import { openStore, type Store } from '../store/store';
 import { createPayload } from './create';
 import { mergeSnapshotDevices } from './devices';
@@ -17,7 +17,11 @@ import { dataSize, diskAvailable, measureBackupUsage, payloadRoots, requireSpace
 import { unpackPayload, verifyBackup } from './verify';
 import { version } from '../../../package.json';
 
-export interface RestoreLifecycle { stopRuns(): Promise<void>; restart(): void | Promise<void> }
+export interface RestoreLifecycle {
+  stopRuns(): Promise<void>;
+  restart(): void | Promise<void>;
+  onPrepared?(target: Store, dataEpoch: string): void;
+}
 
 export function checkRestoreSpace(store: Store, size: number, originalSize: number, availableBytes = diskAvailable): void {
   if (!Number.isSafeInteger(size) || !Number.isSafeInteger(originalSize) || size <= 0 || originalSize < 0) throw new Error('Invalid restore size');
@@ -139,7 +143,7 @@ function preserveServer(store: Store, staged: Store): void {
   }
 }
 
-export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: boolean): string {
+export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: boolean, onPrepared?: RestoreLifecycle['onPrepared']): string {
   const staged = openStore(join(stagedDir, 'abu.db'), store.now);
   try {
     staged.db.exec('PRAGMA trusted_schema=OFF');
@@ -147,14 +151,24 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
     staged.transaction(() => {
       if (undo) mergeSnapshotDevices(store.db, staged.db);
       else preserveServer(store, staged);
+      staged.db.exec("UPDATE runs SET env_state='none' WHERE env_state!='none'");
+      deleteSetting(staged, 'restoreEnvironmentCleanup');
       const generation = Math.max(Number(getSetting(store, 'addressGeneration')), Number(getSetting(staged, 'addressGeneration'))) + 1;
       if (!Number.isSafeInteger(generation)) throw new Error('Invalid server address generation');
       setSetting(staged, 'addressGeneration', String(generation));
+      if (getSetting(staged, 'relayUrl')) setSetting(staged, 'addressRegistrationPending', 'true');
+      else deleteSetting(staged, 'addressRegistrationPending');
       setSetting(staged, 'dataEpoch', epoch);
       staged.db.prepare("DELETE FROM storage_usage WHERE scope='backup'").run();
       for (const bucket of ['auto', 'undo', 'staging'] as const) measureBackupUsage(staged, bucket, store.dataDir);
+      staged.db.exec('DELETE FROM request_results');
+      const saveReceipt = staged.db.prepare('INSERT INTO request_results(device_id,request_id,digest,result,created_at) VALUES(?,?,?,?,?)');
+      for (const row of store.db.prepare('SELECT device_id,request_id,digest,result,created_at FROM request_results').iterate()) {
+        saveReceipt.run(row.device_id, row.request_id, row.digest, row.result, row.created_at);
+      }
       if (staged.db.prepare('PRAGMA main.foreign_key_check').get()) throw new Error('Broken database reference in backup');
       createServerIdentity(staged);
+      onPrepared?.(staged, epoch);
     });
     return epoch;
   } finally { staged.close(); }
@@ -196,7 +210,7 @@ async function restore(store: Store, lifecycle: RestoreLifecycle, archive?: { fi
       let recover: (() => void) | undefined;
       try {
         if (archive) await saveUndo(store, work);
-        epoch = prepareRestoreDatabase(store, staged, !archive);
+        epoch = prepareRestoreDatabase(store, staged, !archive, lifecycle.onPrepared);
         store.close();
         recover = switchData(dir, staged);
       } finally {

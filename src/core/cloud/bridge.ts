@@ -12,6 +12,7 @@ import { useToastStore } from '@/stores/toastStore';
 export type CloudAction =
   | 'device.describe' | 'server.get' | 'server.forget' | 'pair.register'
   | 'link.open' | 'link.send' | 'link.read' | 'link.close' | 'bulk.download' | 'bulk.upload'
+  | 'backup.choose' | 'backup.receive' | 'backup.remove' | 'backup.open' | 'backup.upload' | 'backup.close'
   | 'library.snapshot' | 'library.apply' | 'migration.read' | 'migration.save';
 
 type CloudReply = { ok: true; value: unknown } | { ok: false; error: { code: string; message: string } };

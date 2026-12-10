@@ -35,7 +35,8 @@ it('keeps current and previous versions when removing older releases seven days 
   } finally { dispose(); }
 });
 
-it.each(['early exit', '120 seconds without a health report', 'power loss before version activation', 'power loss after the version link was restored'])(
+it.each(['early exit', '120 seconds without a health report', 'power loss before version activation',
+  'power loss after version activation before pending', 'power loss after the version link was restored'])(
   'recovers a pending update after %s with the same supervisor, the previous database and a new data epoch', async fault => {
   const { dir, store } = testStore();
   const install = join(dir.path, 'opt');
@@ -63,8 +64,9 @@ it.each(['early exit', '120 seconds without a health report', 'power loss before
     updateSnapshot(store, '1.0.0', '1.0.1');
     removeDevices(store, [old.deviceId]);
     const added = registerDevice(store, { ...device, publicKey: 'new' });
-    markPendingUpdate(store.dataDir, '1.0.0', '1.0.1');
-    expect(existsSync(join(store.dataDir, 'update/pending'))).toBe(true);
+    const marker = fault === 'power loss before version activation' || fault === 'power loss after version activation before pending' ? 'activating' : 'pending';
+    markPendingUpdate(store.dataDir, '1.0.0', '1.0.1', marker);
+    expect(existsSync(join(store.dataDir, 'update', marker))).toBe(true);
     if (fault !== 'power loss before version activation') activateUpdate(install, '1.0.0', '1.0.1');
     setSetting(store, 'dataEpoch', 'during');
     setSetting(store, 'concurrency', '999');

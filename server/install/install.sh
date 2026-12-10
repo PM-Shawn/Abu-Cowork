@@ -273,7 +273,7 @@ install_linux() {
   systemctl daemon-reload
   systemctl enable abu-envctl.service abu.service
   if [ -n "$old_dir" ] && [ "$old_dir" != "$version_dir" ]; then
-    [ ! -e /var/lib/abu/update/pending ] || fail '服务器已有更新正在试运行'
+    [ ! -e /var/lib/abu/update/pending ] && [ ! -e /var/lib/abu/update/activating ] || fail '服务器已有更新正在试运行'
     switch_link "$old_dir" /opt/abu/previous
     switch_link "$(readlink /opt/abu/installed-tools)" /opt/abu/previous-tools
     switch_link "$version_dir" /opt/abu/install-trial
@@ -283,6 +283,7 @@ install_linux() {
   if [ -L /opt/abu/install-trial ]; then trial=yes; fi
   switch_link "$staged_tools" /opt/abu/installed-tools
   switch_link "$version_dir" /opt/abu/current
+  systemctl enable --now abu-update.socket abu-update-prune.timer
   switch_link /opt/abu/current/bin/abu /usr/local/bin/abu
   if ! systemctl restart abu-envctl.service abu.service; then
     systemctl start abu-install-recovery.service
@@ -305,6 +306,20 @@ switch_link() {
 }
 
 write_service() {
+  printf '%s\n' '[Unit]' 'Description=Install a verified Abu server update' \
+    '[Socket]' 'ListenStream=/run/abu-update.sock' 'SocketGroup=abu' 'SocketMode=0660' 'Accept=yes' 'MaxConnections=1' \
+    '[Install]' 'WantedBy=sockets.target' > "$work/abu-update.socket"
+  printf '%s\n' '[Unit]' 'Description=Verify and activate the signed Abu release' \
+    '[Service]' 'StandardInput=socket' 'StandardOutput=socket' 'StandardError=journal' 'RuntimeMaxSec=30min' \
+    'RuntimeDirectory=abu-install' 'RuntimeDirectoryMode=0700' 'RuntimeDirectoryPreserve=yes' \
+    'ExecStart=/usr/bin/flock -n /run/abu-install/lock /usr/bin/flock /run/abu-recovery.lock /opt/abu/bin/node /opt/abu/installed-tools/abu-update.mjs' > "$work/abu-update@.service"
+  printf '%s\n' '[Unit]' 'Description=Remove older healthy Abu releases' \
+    '[Service]' 'Type=oneshot' 'RuntimeDirectory=abu-install' 'RuntimeDirectoryMode=0700' 'RuntimeDirectoryPreserve=yes' \
+    'ExecStart=/usr/bin/flock /run/abu-install/lock /usr/bin/flock /run/abu-recovery.lock /opt/abu/bin/node /opt/abu/installed-tools/abu-update.mjs --prune' > "$work/abu-update-prune.service"
+  printf '%s\n' '[Timer]' 'OnCalendar=daily' 'Persistent=true' '[Install]' 'WantedBy=timers.target' > "$work/abu-update-prune.timer"
+  for unit in abu-update.socket abu-update@.service abu-update-prune.service abu-update-prune.timer; do
+    install -m 0644 "$work/$unit" "/etc/systemd/system/$unit"
+  done
   install -d -m 0755 /etc/systemd/system/abu-envctl.service.d
   printf '%s\n' '[Unit]' 'OnFailure=abu-install-recovery.service' > "$work/recovery.conf"
   install -m 0644 "$work/recovery.conf" /etc/systemd/system/abu-envctl.service.d/recovery.conf
@@ -316,8 +331,9 @@ write_service() {
     'Wants=network-online.target' 'Requires=abu-envctl.service' 'OnFailure=abu-install-recovery.service' \
     '[Service]' 'User=abu' 'Group=abu' 'Type=exec' 'Restart=on-failure' 'OOMScoreAdjust=-900' 'KillMode=mixed' \
     'RuntimeDirectory=abu-admin' 'RuntimeDirectoryMode=0750' \
-    "Environment=ABU_ADMIN_SOCKET=/run/abu-admin/admin.sock ABU_SUPERVISOR_SYSTEMD=1 HOME=/var/lib/abu/home ABU_ENV_IMAGE_VERSION=$image_version" \
+    "Environment=ABU_ADMIN_SOCKET=/run/abu-admin/admin.sock ABU_SUPERVISOR_SYSTEMD=1 ABU_MIRROR=${mirror:-global} HOME=/var/lib/abu/home ABU_ENV_IMAGE_VERSION=$image_version" \
     'EnvironmentFile=-/opt/abu/current/image.env' \
+    'ExecStartPre=+/usr/bin/flock /run/abu-recovery.lock /usr/sbin/runuser -u abu -- /opt/abu/bin/node /opt/abu/bin/abu-supervisor.mjs --recover-data' \
     'ExecStartPre=/usr/bin/timeout 30 /bin/sh -c "until /opt/abu/bin/node /opt/abu/bin/abu-supervisor.mjs --probe-envctl; do sleep 1; done"' \
     'ExecStart=/opt/abu/bin/node /opt/abu/bin/abu-supervisor.mjs' \
     'ExecStopPost=+/usr/bin/flock /run/abu-recovery.lock /opt/abu/bin/node /opt/abu/bin/abu-supervisor.mjs --restore-current' \

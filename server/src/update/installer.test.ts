@@ -105,18 +105,22 @@ describe('安装命令', () => {
     expect(existsSync(path) ? readFileSync(path) : null).toEqual(before);
   });
   it.each([
-    ['25.0.5', 'volume', 'abu-data', true, '', false, '25.0.5'],
-    ['26.0.0', 'volume', 'anonymous-id', false, '', false, '命名卷'],
-    ['26.0.0', 'volume', 'abu-data', true, 'different-volume', false, '命名卷'],
-    ['26.0.0', 'volume', 'abu-data', true, 'abu-data', true, ''],
-    ['28.5.2', 'bind', '/srv/abu', true, '', true, ''],
-  ] as const)('validates Docker %s and %s %s', (version, type, source, explicit, expectedVolume, accepted, message) => {
+    ['25.0.5', 'volume', 'abu-data', true, '', false, '25.0.5', undefined],
+    ['26.0.0', 'volume', 'anonymous-id', false, '', false, '命名卷', undefined],
+    ['26.0.0', 'volume', 'abu-data', true, 'different-volume', false, '命名卷', undefined],
+    ['26.0.0', 'volume', 'abu-data', true, 'abu-data', true, '', undefined],
+    ['28.5.2', 'bind', '/srv/abu', true, '', true, '', undefined],
+    ['28.5.2', 'volume', 'tenant-data', true, 'tenant-data', true, '', { mount: '/srv/sites', data: '/srv/sites/one', subpath: 'tenants' }],
+  ] as const)('validates Docker %s and %s %s', (version, type, source, explicit, expectedVolume, accepted, message, custom) => {
     const file = readFileSync('server/docker/server.Dockerfile', 'utf8');
     const entry = file.split("COPY <<'ENTRYPOINT' /usr/local/bin/abu-container\n")[1].split('mkdir -p "$HOME"')[0];
-    const target = '/var/lib/abu';
+    const target = custom?.mount ?? '/var/lib/abu';
     const inspect = {
       Mounts: [{ Type: type, Source: source, Name: type === 'volume' ? source : '', Destination: target, RW: true }],
-      HostConfig: { Mounts: null, Binds: explicit ? [source + ':' + target] : null },
+      HostConfig: {
+        Mounts: custom ? [{ Type: type, Source: source, Target: target, VolumeOptions: { Subpath: custom.subpath } }] : null,
+        Binds: explicit && !custom ? [source + ':' + target] : null,
+      },
     };
     const script = `docker() {
       case "$1" in
@@ -127,7 +131,8 @@ describe('安装命令', () => {
     }
     ${entry}`;
     const result = spawnSync('sh', ['-c', script], { encoding: 'utf8', env: {
-      ...process.env, ABU_TASK_RUNTIME: 'runsc', ABU_DATA_VOLUME: expectedVolume, ABU_HOST_DATA_DIR: '', TEST_INSPECT: JSON.stringify(inspect),
+      ...process.env, ABU_TASK_RUNTIME: 'runsc', ABU_DATA_VOLUME: expectedVolume, ABU_DATA_DIR: custom?.data ?? target,
+      ABU_HOST_DATA_DIR: '', TEST_INSPECT: JSON.stringify(inspect),
       TEST_INFO: JSON.stringify({ ServerVersion: version, CgroupVersion: '2', Runtimes: { runsc: {} } }),
     } });
     expect(result.status === 0).toBe(accepted);

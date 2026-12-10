@@ -9,7 +9,7 @@ import gt from 'semver/functions/gt.js';
 import type { Store } from '../store/store';
 import { mergeSnapshotDevices } from '../backup/devices';
 
-function versionId(id: string): string {
+export function versionId(id: string): string {
   if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:[.-][a-zA-Z0-9.-]+)?$/u.test(id)) throw new Error('Invalid update version');
   return id;
 }
@@ -44,7 +44,7 @@ export function updateSnapshot(store: Store, from: string, to: string): string {
   if (from === to || waitingForTasks(store)) throw new Error('Cannot snapshot this update while tasks are running or versions match');
   const update = join(store.dataDir, 'update');
   mkdirSync(update, { recursive: true, mode: 0o700 });
-  if (existsSync(join(update, 'pending'))) throw new Error('An update is already pending');
+  if (existsSync(join(update, 'pending')) || existsSync(join(update, 'activating'))) throw new Error('An update is already pending');
   const stage = mkdtempSync(join(update, '.snapshot-'));
   const snapshot = join(update, 'snapshot-' + from);
   try {
@@ -72,7 +72,7 @@ function replaceLink(root: string, stage: string, name: string, version: string)
 }
 
 /** The daemon owns this marker and its snapshot across systemd restarts. */
-export function markPendingUpdate(data: string, from: string, to: string): void {
+export function markPendingUpdate(data: string, from: string, to: string, marker: 'pending' | 'activating' = 'pending'): void {
   versionId(from);
   versionId(to);
   const update = join(data, 'update');
@@ -81,9 +81,15 @@ export function markPendingUpdate(data: string, from: string, to: string): void 
   const stage = mkdtempSync(join(update, '.pending-'));
   try {
     writeFileSync(join(stage, 'marker'), JSON.stringify({ from, to }), { mode: 0o600, flush: true });
-    linkSync(join(stage, 'marker'), join(update, 'pending'));
+    linkSync(join(stage, 'marker'), join(update, marker));
     syncFile(update);
   } finally { rmSync(stage, { recursive: true, force: true }); }
+}
+
+export function markActivated(data: string) {
+  const update = join(data, 'update');
+  renameSync(join(update, 'activating'), join(update, 'pending'));
+  syncFile(update);
 }
 
 /** The privileged helper only changes names inside the root-owned installation directory. */
@@ -111,6 +117,14 @@ export function restoreUpdateSnapshot(install: string, data: string): void {
   versionId(to);
   const current = realpathSync(join(install, 'current'));
   if (basename(current) !== from || dirname(current) !== realpathSync(join(install, 'versions'))) throw new Error('Update snapshot version mismatch');
+  restoreSnapshotData(data, from, to);
+}
+
+export function restoreSnapshotData(data: string, from: string, to: string) {
+  versionId(from);
+  versionId(to);
+  const marker = JSON.parse(readFileSync(join(data, 'update/pending'), 'utf8'));
+  if (marker.from !== from || marker.to !== to) throw new Error('Update snapshot version mismatch');
   const snapshot = join(data, 'update', 'snapshot-' + from);
   const stage = mkdtempSync(join(data, '.restore-update-'));
   try {

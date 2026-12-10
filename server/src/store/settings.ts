@@ -3,7 +3,8 @@ import type { Store } from './store';
 /** Keys the server itself keeps in `settings` (task brief §6.6). */
 export type ServerSettingKey =
   | 'dataEpoch' | 'addressGeneration' | 'gateEndpointId' | 'relayUrl' | 'concurrency'
-  | 'autoUpdate' | 'autoBackup' | 'backupRecipient' | 'backupIdentityFile' | 'eventsPrunedThrough';
+  | 'autoUpdate' | 'autoBackup' | 'backupRecipient' | 'backupIdentityFile' | 'eventsPrunedThrough' | 'addressRegistrationPending'
+  | 'restoreEnvironmentCleanup';
 
 export function getSetting(store: Store, key: ServerSettingKey): string | undefined {
   const row = store.db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined;

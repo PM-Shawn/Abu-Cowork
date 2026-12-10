@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { PassThrough, type Duplex } from 'node:stream';
-import type { DirEntry, EnvDriver, EnvHandle, EnvPath, ExecSession } from '../../env/driver';
+import type { DirEntry, EnvDriver, EnvHandle, EnvPath, ExecSession, Workspace } from '../../env/driver';
+import { environmentId } from '../../env/driver';
 
 // A task environment for daemon tests on a machine without envctl or Docker: three
 // directories stand in for `/workspace`, `/home/abu` and the read-only
@@ -36,21 +37,27 @@ export class LocalEnvDriver implements EnvDriver {
   readonly log: string[] = [];
   memoryBytes: number;
   private readonly onExec: () => void;
+  private readonly dataDir: string | undefined;
 
-  /** `onExec` runs after each command starts. */
-  constructor(root: string, memoryBytes = 0, onExec: () => void = () => {}) {
+  /**
+   * `onExec` runs after each command starts. With `dataDir`, `/workspace` is the folder the
+   * real drivers mount there (`workspaces/<id>` or `cloud-folders/<id>` of the data
+   * directory), so the daemon's storage checks read the files the task writes; as with the
+   * real drivers, the folder must exist before the environment is created.
+   */
+  constructor(root: string, options: { memoryBytes?: number; onExec?: () => void; dataDir?: string } = {}) {
     this.root = root;
-    this.memoryBytes = memoryBytes;
-    this.onExec = onExec;
+    this.memoryBytes = options.memoryBytes ?? 0;
+    this.onExec = options.onExec ?? (() => {});
+    this.dataDir = options.dataDir;
   }
 
-  async create(envId: string): Promise<EnvHandle> {
+  async create(envId: string, opts?: Parameters<EnvDriver['create']>[1]): Promise<EnvHandle> {
     const existing = this.environments.get(envId);
     if (existing && existing.state !== 'reclaimed') throw new Error('Environment already exists');
-    const workspace = path.join(this.root, envId, 'workspace');
+    const workspace = await this.workspacePath(envId, opts?.workspace);
     const home = path.join(this.root, envId, 'home');
     const skills = path.join(this.root, envId, 'skills');
-    await fs.mkdir(workspace, { recursive: true });
     await fs.mkdir(home, { recursive: true });
     await fs.mkdir(skills, { recursive: true });
     const environment: LocalEnvironment = existing ?? { workspace, home, skills, state: 'running', memoryBytes: this.memoryBytes, creations: 0, processes: new Set() };
@@ -65,6 +72,26 @@ export class LocalEnvDriver implements EnvDriver {
     const environment = this.environments.get(envId);
     if (!environment || environment.state === 'reclaimed') throw new Error('Environment is stopped');
     return this.handle(envId, environment);
+  }
+
+  private async workspacePath(envId: string, workspace: Workspace | undefined): Promise<string> {
+    if (this.dataDir === undefined) {
+      const own = path.join(this.root, envId, 'workspace');
+      await fs.mkdir(own, { recursive: true });
+      return own;
+    }
+    if (!workspace) throw new Error('An environment over the data directory needs its workspace');
+    const mounted = path.join(this.dataDir, workspace.kind === 'cloudFolder' ? 'cloud-folders' : 'workspaces', environmentId(workspace.id));
+    // Docker refuses a missing bind source and envctl opens the folder without creating it.
+    if (!(await fs.lstat(mounted)).isDirectory()) throw new Error(`The workspace is no directory: ${mounted}`);
+    return mounted;
+  }
+
+  async destroy(envId: string): Promise<void> {
+    environmentId(envId);
+    for (const child of this.environments.get(envId)?.processes ?? []) child.kill('SIGKILL');
+    await fs.rm(path.join(this.root, envId), { recursive: true, force: true });
+    this.environments.delete(envId);
   }
 
   private hostPath(environment: LocalEnvironment, value: string): string {
@@ -153,10 +180,7 @@ export class LocalEnvDriver implements EnvDriver {
         this.log.push(`reclaim:${envId}`);
       },
       memoryCurrent: async () => environment.memoryBytes,
-      destroy: async () => {
-        await fs.rm(path.join(this.root, envId), { recursive: true, force: true });
-        this.environments.delete(envId);
-      },
+      destroy: () => this.destroy(envId),
     };
   }
 }

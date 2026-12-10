@@ -3,18 +3,20 @@ import { execFileSync } from 'node:child_process';
 import { createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { native } from '../link/native';
+import { RpcFailure } from '../link/rpcFailure';
 import { z } from 'zod';
 
 const MAX_REQUEST_BYTES = 64 * 1024;
 
 export const adminRequest = z.strictObject({
   id: z.int().nonnegative(),
-  method: z.enum(['status', 'pair.new', 'pair.current', 'devices.list', 'devices.remove', 'config.setRelay']),
+  method: z.enum(['status', 'pair.new', 'pair.current', 'devices.list', 'devices.remove', 'config.setRelay',
+    'storage.usage', 'update.status', 'update.start', 'update.cancel', 'backup.create', 'backup.list', 'backup.restore', 'backup.undoRestore']),
   params: z.record(z.string(), z.unknown()).default({}),
 });
 export type AdminRequest = z.infer<typeof adminRequest>;
 export type AdminMethod = AdminRequest['method'];
-export type AdminHandler = (method: AdminMethod, params: Record<string, unknown>) => Promise<unknown>;
+export type AdminHandler = (method: AdminMethod, params: Record<string, unknown>, afterReply: (work: () => void) => void) => Promise<unknown>;
 
 /** Expected refusals (unknown device, bad address) reach the command as their message. */
 export class AdminError extends Error {
@@ -107,12 +109,16 @@ export async function startAdminSocket(path: string, handler: AdminHandler, gid:
 
 async function answer(socket: Socket, line: string, handler: AdminHandler): Promise<void> {
   const request = adminRequest.parse(JSON.parse(line));
+  const deferred: Array<() => void> = [];
   let reply: Record<string, unknown>;
   try {
-    reply = { id: request.id, result: await handler(request.method, request.params) };
+    reply = { id: request.id, result: await handler(request.method, request.params, work => deferred.push(work)) };
   } catch (error) {
-    if (!(error instanceof AdminError)) console.error(`[admin] ${request.method} failed:`, error);
-    reply = { id: request.id, error: { message: error instanceof AdminError ? error.message : `${request.method} failed; see the server log` } };
+    const expected = error instanceof AdminError || error instanceof RpcFailure;
+    if (!expected) console.error(`[admin] ${request.method} failed:`, error);
+    reply = { id: request.id, error: { message: expected ? error.message : `${request.method} failed; see the server log` } };
   }
-  if (!socket.destroyed) socket.write(`${JSON.stringify(reply)}\n`);
+  const finished = () => { for (const work of deferred) work(); };
+  if (socket.destroyed) finished();
+  else socket.write(`${JSON.stringify(reply)}\n`, finished);
 }

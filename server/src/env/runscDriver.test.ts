@@ -1,12 +1,17 @@
 import { duplexPair } from 'node:stream';
 import { createConnection, type Socket } from 'node:net';
 import { totalmem } from 'node:os';
+import { lstatSync } from 'node:fs';
 import { expect, it, vi } from 'vitest';
 import { envctlRequest, envctlSocket, RunscDriver } from './runscDriver';
 import { environmentLimits } from './driver';
 import { decodeFrames, encodeFrame } from './frames';
 
 vi.mock('node:net', async original => ({ ...await original<typeof import('node:net')>(), createConnection: vi.fn() }));
+vi.mock('node:fs', async original => {
+  const fs = await original<typeof import('node:fs')>();
+  return { ...fs, lstatSync: vi.fn(fs.lstatSync) };
+});
 
 it('sends one JSON line and preserves envd bytes following a fragmented reply', async () => {
   const [wire, input] = duplexPair();
@@ -71,4 +76,11 @@ it('creates through envctl with the requested quota and uses a separate connecti
   await env.reclaim();
   await env.destroy();
   expect(operations.map(request => request.op)).toEqual(['create', 'start', 'exec', 'pause', 'memoryCurrent', 'resume', 'stop', 'delete']);
+  vi.mocked(lstatSync).mockImplementation(path => path === '/var/lib/abu/envs/gone' ? undefined : { isDirectory: () => true } as ReturnType<typeof lstatSync>);
+  try {
+    const driver = new RunscDriver();
+    await driver.destroy('kept');
+    await driver.destroy('gone');
+    expect(operations.slice(8)).toEqual([{ op: 'delete', envId: 'kept' }]);
+  } finally { vi.mocked(lstatSync).mockRestore(); }
 });

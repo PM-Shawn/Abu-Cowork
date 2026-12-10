@@ -12,6 +12,7 @@ use std::time::UNIX_EPOCH;
 
 const MAX_TARGETS: usize = 10_000;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
+const REMOTE_READ_BYTES: usize = 50 * 1024 * 1024;
 const MAX_MEDIA_CHUNK_BYTES: u64 = 1024 * 1024;
 const MAX_STREAM_WRITE_BYTES: u64 = 200 * 1024 * 1024;
 const MAX_SESSIONS: usize = 128;
@@ -60,6 +61,22 @@ fn image_pixels(width: u32, height: u32) -> Result<u64, HelperError> {
 fn refused() -> HelperError { HelperError::not_executed("file-operation-refused", "File operation is no longer authorized or its target changed") }
 fn io_error(error: io::Error) -> HelperError {
     HelperError::not_executed("file-operation-io", format!("File operation failed: {error}"))
+}
+fn read_limit(params: &Value) -> usize {
+    if params.get("remoteDeviceRead") == Some(&Value::Bool(true)) { REMOTE_READ_BYTES } else { MAX_BYTES }
+}
+
+fn read_bounded(reader: &mut impl Read, limit: usize, cancelled: &AtomicBool) -> Result<Vec<u8>, HelperError> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        check(cancelled)?;
+        let remaining = chunk.len().min(limit - bytes.len() + 1);
+        let count = reader.read(&mut chunk[..remaining]).map_err(io_error)?;
+        if count == 0 { return Ok(bytes); }
+        if count > limit - bytes.len() { return Err(refused()); }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
 }
 fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str, HelperError> {
     value.get(field).and_then(Value::as_str).filter(|text| !text.is_empty() && text.len() <= 32_768)
@@ -301,23 +318,15 @@ impl Observation {
         if self.media_info(cancelled)? != expected { return Err(refused()); }
         Ok(json!({ "base64": STANDARD.encode(bytes) }))
     }
-    fn read_bytes(&self, cancelled: &AtomicBool) -> Result<Vec<u8>, HelperError> {
+    fn read_bytes(&self, limit: usize, cancelled: &AtomicBool) -> Result<Vec<u8>, HelperError> {
         if self.target.purpose != "read" || !self.resolved.is_file
             || (self.resolved.is_symlink && !self.target.follow) { return Err(refused()); }
         let file = self.resolved.file.as_ref().ok_or_else(refused)?;
         check(cancelled)?;
-        if file.metadata().map_err(io_error)?.len() > MAX_BYTES as u64 { return Err(refused()); }
+        if file.metadata().map_err(io_error)?.len() > limit as u64 { return Err(refused()); }
         let mut reader = file.try_clone().map_err(io_error)?;
         reader.seek(SeekFrom::Start(0)).map_err(io_error)?;
-        let mut bytes = Vec::new();
-        let mut chunk = [0u8; 64 * 1024];
-        loop {
-            check(cancelled)?;
-            let count = reader.read(&mut chunk).map_err(io_error)?;
-            if count == 0 { break; }
-            if bytes.len() + count > MAX_BYTES { return Err(refused()); }
-            bytes.extend_from_slice(&chunk[..count]);
-        }
+        let bytes = read_bounded(&mut reader, limit, cancelled)?;
         self.validate(cancelled)?;
         Ok(bytes)
     }
@@ -598,7 +607,7 @@ impl Session {
                 || (output.resolved.is_symlink && !output.target.follow) { return Err(refused()); }
         }
         if self.observation(reference)?.target.purpose != "read" { return Err(refused()); }
-        let input = self.observation(reference)?.read_bytes(&self.cancelled)?;
+        let input = self.observation(reference)?.read_bytes(read_limit(params), &self.cancelled)?;
         let mut reader = image::ImageReader::new(io::Cursor::new(input)).with_guessed_format().map_err(io_error)?;
         let input_format = reader.format().ok_or_else(refused)?;
         let output_format = match operation {
@@ -890,7 +899,7 @@ impl Session {
                 self.searches.insert(pattern.to_owned(), compiled);
             }
             let observation = self.observation(reference)?;
-            let bytes = observation.read_bytes(&self.cancelled)?;
+            let bytes = observation.read_bytes(read_limit(params), &self.cancelled)?;
             let total = self.search_bytes.checked_add(bytes.len()).filter(|total| *total <= MAX_BYTES).ok_or_else(refused)?;
             let content = std::str::from_utf8(&bytes).ok().filter(|_| !bytes.contains(&0));
             let Some(content) = content else {
@@ -939,7 +948,7 @@ impl Session {
                     "mtime": metadata.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map(|time| time.as_millis() as u64) }))
             }
             "read" => {
-                let bytes = observation.read_bytes(&self.cancelled)?;
+                let bytes = observation.read_bytes(read_limit(params), &self.cancelled)?;
                 Ok(json!({ "bytes": bytes }))
             }
             "media-info" => observation.media_info(&self.cancelled),
@@ -1007,6 +1016,20 @@ pub(crate) fn handle(params: &Value) -> Result<Value, HelperError> {
         return Ok(json!({ "session": id.to_string() }));
     }
     sessions.get_mut(&id).ok_or_else(refused)?.run(params)
+}
+
+#[cfg(test)]
+mod device_read_tests {
+    use super::*;
+    #[test]
+    fn remote_read_stops_when_input_grows_past_the_limit() {
+        let cancelled = AtomicBool::new(false);
+        let limit = read_limit(&json!({"remoteDeviceRead": true}));
+        assert_eq!(limit, 50 * 1024 * 1024);
+        let mut input = io::repeat(1).take((limit + 1) as u64);
+        assert!(read_bounded(&mut input, limit, &cancelled).is_err());
+        assert_eq!(read_bounded(&mut io::Cursor::new([1, 2]), 2, &cancelled).unwrap(), [1, 2]);
+    }
 }
 
 #[cfg(all(test, target_os = "windows"))]

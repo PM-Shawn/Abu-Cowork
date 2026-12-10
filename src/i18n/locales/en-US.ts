@@ -3877,6 +3877,8 @@ const enUS: TranslationDict = {
     notifyQuestion: 'Waiting for your answer: {summary}',
     notifyLocalStep: 'The next step needs this computer: {summary}',
     movedToCloud: 'The conversation moved to the cloud.',
+    handoffConversationTooLarge: 'This conversation is too large to continue in the cloud.',
+    handoffQueuedDeviceInput: 'A queued message needs this computer. Process or remove it before moving the conversation to the cloud.',
     movedToDevice: 'The conversation moved to this computer.',
     stepNotExecuted: 'This step has not run. The conversation moved to another location.',
     localDispatchUnavailable: 'This conversation is moving or can only run in the cloud.',

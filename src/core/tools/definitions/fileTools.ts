@@ -1,6 +1,7 @@
 import { readTextFile, readFile as readBinFile, writeTextFile, readDir, exists, stat } from '../fsBridge';
 import { invoke } from '@tauri-apps/api/core';
-import type { ToolDefinition, ToolResultContent } from '../../../types';
+import type { ToolDefinition, ToolExecutionContext, ToolResult, ToolResultContent } from '../../../types';
+import { withDeviceReadAccess, type ReadFileAccess } from '@/core/tools/fileOperationHost';
 import { isWindows } from '../../../utils/platform';
 import { ensureParentDir, normalizeSeparators } from '../../../utils/pathUtils';
 import { isSandboxEnabled, isNetworkIsolationEnabled } from '../../sandbox/config';
@@ -113,8 +114,14 @@ export const readFileTool: ToolDefinition = {
     },
     required: ['path'],
   },
-  execute: async (input, context) => {
-    const io = context?.files ?? { readFile: readBinFile, readTextFile, stat, exists };
+  execute: (input, context) => context?.remoteDeviceRead && !context.files
+    ? withDeviceReadAccess(input.path as string, context.abortSignal, files => readFileContent(input, context, files))
+    : readFileContent(input, context, context?.files),
+  isConcurrencySafe: true,
+};
+
+async function readFileContent(input: Record<string, unknown>, context?: ToolExecutionContext, files?: ReadFileAccess): Promise<ToolResult> {
+    const io = files ?? { readFile: readBinFile, readTextFile, stat, exists };
     const filePath = input.path as string;
     const ext = getFileExtension(filePath);
     const offset = typeof input.offset === 'number' ? Math.max(0, Math.floor(input.offset)) : undefined;
@@ -160,9 +167,9 @@ export const readFileTool: ToolDefinition = {
           return format(getI18n().toolResult.file.imageSkipNoVision, { path: filePath, mediaType });
         }
         const bytes = new Uint8Array(await io.readFile(filePath));
-        const needsNativeResize = Boolean(context?.files && bytes.length > 2 * 1024 * 1024);
+        const needsNativeResize = Boolean(files && bytes.length > 2 * 1024 * 1024);
         const resizedBytes = needsNativeResize
-          ? await context!.files!.processImage(filePath, null, 'fit-width', { width: 1280 }) : null;
+          ? await files!.processImage(filePath, null, 'fit-width', { width: 1280 }) : null;
         if (needsNativeResize && !(resizedBytes instanceof Uint8Array)) throw new Error('Image processing returned no bytes');
         const { data, resized } = resizedBytes instanceof Uint8Array
           ? { data: uint8ArrayToBase64(resizedBytes), resized: true }
@@ -181,8 +188,8 @@ export const readFileTool: ToolDefinition = {
 
       // --- PDF files: extract text ---
       if (ext === '.pdf') {
-        if (context?.files) {
-          const output = await context.files.runProcessor(filePath, isWindows() ? 'python' : 'python3',
+        if (files) {
+          const output = await files.runProcessor(filePath, isWindows() ? 'python' : 'python3',
             ['-c', PDFPLUMBER_SCRIPT, null]);
           return await documentText(output.code === 0 ? output.stdout : `Error reading PDF file: ${output.stderr}`);
         }
@@ -231,13 +238,13 @@ export const readFileTool: ToolDefinition = {
 
       // --- Office documents: extract text via Python ---
       if (OFFICE_EXTENSIONS.has(ext)) {
-        return await documentText(await extractOfficeText(filePath, ext, context));
+        return await documentText(await extractOfficeText(filePath, ext, context, files));
       }
 
       // --- Archives: list contents ---
       if (ARCHIVE_EXTENSIONS.has(ext) || filePath.endsWith('.tar.gz')) {
         const archiveExt = filePath.endsWith('.tar.gz') ? '.tar.gz' : ext;
-        return await documentText(await listArchiveContents(filePath, archiveExt, context));
+        return await documentText(await listArchiveContents(filePath, archiveExt, context, files));
       }
 
       // --- Text files: read as UTF-8 with size gating and pagination ---
@@ -284,9 +291,7 @@ export const readFileTool: ToolDefinition = {
     } catch (err) {
       return `Error reading file: ${err instanceof Error ? err.message : String(err)}`;
     }
-  },
-  isConcurrencySafe: true,
-};
+}
 
 /**
  * Ensure an HTML document declares UTF-8 so browsers/webviews don't fall back to a

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { RpcErrorCode } from '@abu/protocol';
@@ -13,6 +13,86 @@ import { conversationDirectory } from './runState';
 const indexSchema = z.object({ version: z.literal(1), entries: z.record(z.string(), z.object({
   id: z.string(), title: z.string(), createdAt: z.int().nonnegative(), updatedAt: z.int().nonnegative(),
 }).passthrough()) });
+
+const MIRROR_LIMIT_BYTES = 2 * 1024 ** 3;
+const ledgerName = 'messages.jsonl';
+const mirrorFiles = [ledgerName, 'index.json', 'checkpoint.json', 'stream-snapshot.json', 'handoff-plan.json'];
+export const PENDING_MIRROR_PREFIX = 'handoff:mirror-reservation:';
+
+export function conversationFileSize(directory: string, name: string): number {
+  return statSync(join(directory, name), { throwIfNoEntry: false })?.size ?? 0;
+}
+
+export function mirrorStorageSize(directory: string): number {
+  return mirrorFiles.reduce((total, name) => total + conversationFileSize(directory, name), 0);
+}
+
+export function mirrorFitsQuota(store: Store, deviceId: string, id: string, bytes: number): boolean {
+  const others = store.db.prepare('SELECT conversation_id FROM conversation_mirrors WHERE device_id=? AND conversation_id<>?');
+  for (const row of others.iterate(deviceId, id)) {
+    bytes += mirrorStorageSize(conversationDirectory(store.dataDir, String(row.conversation_id)));
+    if (bytes > MIRROR_LIMIT_BYTES) return false;
+  }
+  const reserved = store.db.prepare('SELECT sum(CAST(value AS INTEGER)) AS bytes FROM settings WHERE key LIKE ? AND key<>? AND updated_by_device_id=?')
+    .get(PENDING_MIRROR_PREFIX + '%', PENDING_MIRROR_PREFIX + id, deviceId);
+  return bytes + Number(reserved?.bytes ?? 0) <= MIRROR_LIMIT_BYTES;
+}
+
+export function checkMirrorQuota(store: Store, deviceId: string, id: string, bytes: number): void {
+  if (!mirrorFitsQuota(store, deviceId, id, bytes)) {
+    throw new RpcFailure(RpcErrorCode.diskFull, 'This computer has reached its conversation mirror storage limit');
+  }
+}
+
+function scanLedger(file: string, bytes: number, count: number, check?: (read: (start: number, end: number) => unknown, line: number, start: number, end: number) => void) {
+  if (bytes === 0 || count === 0) return { lines: 0, offset: 0 };
+  const fd = openSync(file, 'r');
+  const chunk = Buffer.alloc(64 * 1024);
+  let lines = 0;
+  let lineStart = 0;
+  let offset = 0;
+  const read = (start: number, end: number) => {
+    const data = Buffer.alloc(end - start);
+    if (readSync(fd, data, 0, data.length, start) !== data.length) throw new Error('The mirror ledger changed during validation');
+    return JSON.parse(data.toString('utf8')) as unknown;
+  };
+  try {
+    while (offset < bytes && lines < count) {
+      const length = readSync(fd, chunk, 0, Math.min(chunk.length, bytes - offset), offset);
+      if (!length) throw new Error('The mirror ledger is shorter than its recorded cursor');
+      const data = chunk.subarray(0, length);
+      for (let newline = data.indexOf(10); newline >= 0 && lines < count; newline = data.indexOf(10, newline + 1)) {
+        const lineEnd = offset + newline;
+        if (lineEnd > lineStart) {
+          check?.(read, lines, lineStart, lineEnd);
+          lines++;
+        }
+        lineStart = lineEnd + 1;
+      }
+      offset += length;
+    }
+    if (lines < count && lineStart < bytes) {
+      check?.(read, lines, lineStart, bytes);
+      return { lines: lines + 1, offset: bytes };
+    }
+    return { lines, offset: lineStart };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function recordMirrorCursor(store: Store, id: string, deviceId: string): void {
+  const directory = conversationDirectory(store.dataDir, id);
+  const bytes = conversationFileSize(directory, ledgerName);
+  const { lines } = scanLedger(join(directory, ledgerName), bytes, Infinity);
+  saveCursor(store, id, deviceId, lines, bytes);
+}
+
+function saveCursor(store: Store, id: string, deviceId: string, lines: number, bytes: number): void {
+  store.db.prepare(`INSERT INTO conversation_mirrors (conversation_id,device_id,received_lines,updated_at,ledger_bytes)
+    VALUES (?,?,?,?,?) ON CONFLICT(conversation_id,device_id) DO UPDATE SET received_lines=excluded.received_lines,
+    updated_at=excluded.updated_at,ledger_bytes=excluded.ledger_bytes`).run(id, deviceId, lines, store.now(), bytes);
+}
 
 export function conversationEntry(id: string, index: unknown) {
   const parsed = indexSchema.safeParse(index);
@@ -41,32 +121,51 @@ export function registerMirrorMethods(router: MethodRouter, store: Store, events
         (current && (current.id !== id || current.location !== 'device' || current.device_id !== device.deviceId || current.deleted_at !== null))) {
       throw new RpcFailure(RpcErrorCode.invalidParams, 'This computer cannot mirror that conversation');
     }
-    const cursor = store.db.prepare('SELECT received_lines FROM conversation_mirrors WHERE conversation_id = ? AND device_id = ?').get(id, device.deviceId);
+    const cursor = store.db.prepare('SELECT received_lines,ledger_bytes FROM conversation_mirrors WHERE conversation_id=? AND device_id=?').get(id, device.deviceId);
     const received = Number(cursor?.received_lines ?? 0);
     if (ledgerFromLine > received) throw new RpcFailure(RpcErrorCode.invalidParams, 'Missing conversation lines');
     const directory = conversationDirectory(store.dataDir, id);
-    const ledger = join(directory, 'messages.jsonl');
-    const previous = existsSync(ledger) ? readFileSync(ledger, 'utf8').split('\n').filter(Boolean).slice(0, received) : [];
-    if (previous.length !== received) throw new Error('The mirror ledger is shorter than its recorded cursor');
+    const ledger = join(directory, ledgerName);
+    const fileBytes = conversationFileSize(directory, ledgerName);
     const overlap = Math.min(received - ledgerFromLine, lines.length);
-    if (lines.slice(0, overlap).some((line, i) => !isDeepStrictEqual(line, JSON.parse(previous[ledgerFromLine + i])))) {
-      throw new RpcFailure(RpcErrorCode.invalidParams, 'Conversation lines disagree with the saved mirror');
+    let committedBytes = cursor?.ledger_bytes;
+    if (committedBytes === null || overlap) {
+      const count = committedBytes === null ? received : ledgerFromLine + overlap;
+      const scanned = scanLedger(ledger, committedBytes === null ? fileBytes : Number(committedBytes), count,
+        (read, line, start, end) => {
+          if (line >= ledgerFromLine && line < ledgerFromLine + overlap && !isDeepStrictEqual(lines[line - ledgerFromLine], read(start, end))) {
+            throw new RpcFailure(RpcErrorCode.invalidParams, 'Conversation lines disagree with the saved mirror');
+          }
+        });
+      if (scanned.lines !== count) throw new Error('The mirror ledger is shorter than its recorded cursor');
+      committedBytes ??= scanned.offset;
     }
     if (ledgerFromLine + lines.length < received) return { ok: true };
-    const added = lines.slice(overlap);
+    const offset = Number(committedBytes ?? 0);
+    if (fileBytes < offset) throw new Error('The mirror ledger is shorter than its recorded cursor');
+    const added = lines.slice(overlap).map(line => JSON.stringify(line) + '\n').join('');
+    const nextBytes = offset + Buffer.byteLength(added);
+    const updateMeta = !current || meta.updatedAt >= Number(current.updated_at);
+    const indexText = JSON.stringify(index);
+    const checkpointText = checkpoint === null ? null : JSON.stringify(checkpoint);
+    const bytes = updateMeta
+      ? nextBytes + Buffer.byteLength(indexText) + Buffer.byteLength(checkpointText ?? '') + conversationFileSize(directory, 'stream-snapshot.json') + conversationFileSize(directory, 'handoff-plan.json')
+      : mirrorStorageSize(directory) - fileBytes + nextBytes;
+    checkMirrorQuota(store, device.deviceId, id, bytes);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    if (added.length) writeConversationFile(directory, 'messages.jsonl', [...previous, ...added.map(line => JSON.stringify(line))].join('\n') + '\n');
-    if (!current || meta.updatedAt >= Number(current.updated_at)) {
-      writeConversationFile(directory, 'index.json', JSON.stringify(index));
-      writeConversationFile(directory, 'checkpoint.json', checkpoint && JSON.stringify(checkpoint));
+    // A crash before the SQLite commit can leave an uncommitted suffix in the file.
+    if (fileBytes > offset) truncateSync(ledger, offset);
+    if (added) appendFileSync(ledger, added, { mode: 0o600, flush: true });
+    if (updateMeta) {
+      writeConversationFile(directory, 'index.json', indexText);
+      writeConversationFile(directory, 'checkpoint.json', checkpointText);
       store.db.prepare(`INSERT INTO conversations (id,title,location,device_id,status,created_at,updated_at)
         VALUES (?,?,'device',?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,status=excluded.status,updated_at=excluded.updated_at`)
         .run(id, meta.title, device.deviceId, meta.status === 'running' ? 'running' : 'finished', meta.createdAt, meta.updatedAt);
     }
-    store.db.prepare(`INSERT INTO conversation_mirrors (conversation_id,device_id,received_lines,updated_at)
-      VALUES (?,?,?,?) ON CONFLICT(conversation_id,device_id) DO UPDATE SET received_lines=excluded.received_lines,updated_at=excluded.updated_at`)
-      .run(id, device.deviceId, received + added.length, store.now());
-    if (added.length) events.publishEvent('conversation.lines', id, { conversationId: id, fromLine: received, lines: added });
+    const receivedLines = received + lines.length - overlap;
+    saveCursor(store, id, device.deviceId, receivedLines, nextBytes);
+    if (added) events.publishEvent('conversation.mirrorChanged', id, { conversationId: id, receivedLines });
     return { ok: true };
   });
 }

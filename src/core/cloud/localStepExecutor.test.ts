@@ -1,8 +1,14 @@
-import { expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { openLocalStepRecords } from '../../../electron/cloud/localStepRecords.cjs';
 import { createLocalStepExecutor, digestLocalStepInput } from './localStepExecutor';
 import request from '../../../protocol/fixtures/v1/localStep.run.request.json';
 import { readFileTool } from '@/core/tools/definitions/fileTools';
 import type { ToolFileAccess } from '@/core/tools/fileOperation';
+
+let db: ReturnType<typeof openLocalStepRecords>;
+beforeEach(() => { db = openLocalStepRecords(':memory:'); });
+afterEach(() => db.close());
+const journal = { serverId: 'server', records: async (action: string, params: Record<string, unknown>) => db.dispatch(action, params) };
 
 it('rejects a device file over 50 MiB before reading any content', async () => {
   const files = { exists: async () => true, stat: async () => ({ size: 50 * 1024 ** 2 + 1 }) };
@@ -14,6 +20,7 @@ it('binds the answer to the exact request and shares the result between concurre
   let allowed = false;
   const writes: string[] = [];
   const run = createLocalStepExecutor({
+    ...journal,
     deviceId: 'device-1', allowed: () => allowed,
     execute: async (params, confirm) => {
       const path = String(params.input.path);
@@ -39,7 +46,7 @@ it('binds the answer to the exact request and shares the result between concurre
 it('releases only the denied confirmation on its original computer', async () => {
   const released: string[] = [];
   const firstClosed = Promise.withResolvers<void>();
-  const run = createLocalStepExecutor({ deviceId: 'device-1', allowed: () => true, execute: async (params, confirm) => {
+  const run = createLocalStepExecutor({ ...journal, deviceId: 'device-1', allowed: () => true, execute: async (params, confirm) => {
     try {
       return await confirm('Read?') ? 'read' : 'declined';
     } finally { released.push(params.toolUseId); firstClosed.resolve(); }
@@ -62,7 +69,7 @@ it('releases only the denied confirmation on its original computer', async () =>
 
 it('releases completed results and open confirmations at the end of their own run', async () => {
   const closed: string[] = [];
-  const run = createLocalStepExecutor({ deviceId: 'device-1', allowed: () => true, execute: async (params, confirm, signal) => {
+  const run = createLocalStepExecutor({ ...journal, deviceId: 'device-1', allowed: () => true, execute: async (params, confirm, signal) => {
     signal.addEventListener('abort', () => closed.push(params.toolUseId));
     if (params.toolUseId !== 'completed') await confirm('Read?');
     return 'contents';
@@ -80,10 +87,11 @@ it('releases completed results and open confirmations at the end of their own ru
   expect(closed).toEqual(['completed', 'waiting', 'other']);
 });
 
-it('asks again when an approval arrives on a new connection', async () => {
+it('reopens an unfinished confirmation and replays a completed result across connections', async () => {
   let executed = 0;
-  const connect = () => createLocalStepExecutor({ deviceId: 'device-1', allowed: () => true, execute: async (_params, confirm) => {
+  const connect = () => createLocalStepExecutor({ ...journal, deviceId: 'device-1', allowed: () => true, execute: async (_params, confirm, _signal, beforeExecution) => {
     if (!await confirm('Read this file?')) return 'declined';
+    await beforeExecution();
     executed++;
     return 'contents';
   } });
@@ -99,4 +107,8 @@ it('asks again when an approval arrives on a new connection', async () => {
   expect(await next.invoke(approved)).toEqual({ result: 'contents' });
   expect(executed).toBe(1);
   next.dispose();
+  const reconnected = connect();
+  expect(await reconnected.invoke(approved)).toEqual({ result: 'contents' });
+  expect(executed).toBe(1);
+  reconnected.dispose();
 });

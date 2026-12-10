@@ -10,6 +10,7 @@ import { getI18n } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
 
 export type CloudAction =
+  | 'localStep.lookup' | 'localStep.begin' | 'localStep.complete'
   | 'interruptions.list' | 'interruptions.dismiss' | 'mirror.watch'
   | 'device.describe' | 'server.get' | 'server.forget' | 'pair.register'
   | 'link.open' | 'link.send' | 'link.read' | 'link.close' | 'bulk.download' | 'bulk.upload'
@@ -18,6 +19,12 @@ export type CloudAction =
   | 'upload.prepare' | 'upload.list' | 'upload.update' | 'upload.chunk' | 'upload.forget'
   | 'writeBack.list' | 'writeBack.save' | 'writeBack.forget' | 'writeBack.inspect' | 'writeBack.download'
   | 'writeBack.place' | 'writeBack.link' | 'writeBack.remove' | 'file.describe' | 'file.send' | 'file.save';
+
+export function showCloudDiskFull(): string {
+  const title = getI18n().diagnostic.errMap.permDiskFull;
+  useToastStore.getState().addToast({ type: 'error', title });
+  return title;
+}
 
 type CloudReply = { ok: true; value: unknown } | { ok: false; error: { code: string; message: string } };
 

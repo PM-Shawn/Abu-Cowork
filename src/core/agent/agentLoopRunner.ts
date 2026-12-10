@@ -3452,6 +3452,8 @@ async function runSingleAgentLoopDispatchedWithOwnership(
   // foreground snapshot is task-scoped, so an in-process run, a sidecar run,
   // and any safe pre-commit fallback must all use this exact same identifier.
   const ownedLoopId = options?.loopId ?? generateRunId();
+  const existingHandoffMessage = options?.handoffMessageId && entryConversation?.messages.find(message =>
+    message.id === options?.handoffMessageId && message.runId === ownedLoopId && message.role === 'user');
   options = { ...options, loopId: ownedLoopId };
   if (isInteractiveDesktop(options, entryConversation)) {
     try {
@@ -3511,6 +3513,7 @@ async function runSingleAgentLoopDispatchedWithOwnership(
     // Environment choice (web preview / unit tests): there is no desktop
     // process bridge, so the loop runs in this renderer. Not a failure
     // fallback — Electron never reaches this branch (#549).
+    options.onHandoffDispatchReady?.();
     await ensureBuiltinBrowserRuntime();
     // The loop registers its own run, so this venue begins the record last
     // before handing over to it.
@@ -3520,7 +3523,8 @@ async function runSingleAgentLoopDispatchedWithOwnership(
       const result = await runAgentLoop(
         conversationId,
         userMessage,
-        rendererRuntimeOptions({ ...options, ...(teamTask ? { teamTaskId: teamTask.taskId } : {}) }, (messageId) => {
+        rendererRuntimeOptions({ ...options, ...(teamTask ? { teamTaskId: teamTask.taskId } : {}),
+          ...(existingHandoffMessage ? { prePersistedUserMessageId: existingHandoffMessage.id } : {}) }, (messageId) => {
           ownership.messageTaken = true;
           localUserMessageId = messageId;
           if (messageId) {
@@ -3583,7 +3587,7 @@ async function runSingleAgentLoopDispatchedWithOwnership(
   ensureHandlersRegistered();
 
   const runId = ownedLoopId;
-  const clientMessageId = options?.imageEditRequest?.messageId ?? `msg-${runId}`;
+  const clientMessageId = options?.imageEditRequest?.messageId ?? options?.handoffMessageId ?? `msg-${runId}`;
   logger.debug('agent-loop path selected', { path: 'sidecar', runId, conversationId });
   const runtimeStartedAt = Date.now();
   startRuntimeRun(runId, 'sidecar', 'local_message_persisting', conversationId);
@@ -3593,7 +3597,9 @@ async function runSingleAgentLoopDispatchedWithOwnership(
   const shellAbortController = abortRegistry.getAbortController(conversationId);
   options?.onAbortControllerReady?.(shellAbortController);
   const shellChatDelta = getChatDelta();
-  useChatStore.getState().addMessage(conversationId, {
+  if (existingHandoffMessage) {
+    useChatStore.getState().updateUserMessageRun(conversationId, clientMessageId, { state: 'pending' });
+  } else useChatStore.getState().addMessage(conversationId, {
     id: clientMessageId,
     clientMessageId,
     runId,
@@ -3699,6 +3705,7 @@ async function runSingleAgentLoopDispatchedWithOwnership(
     // Browser readiness and prompt preparation happen only after the user
     // message is visible and durable, so either operation can fail without
     // making the user's input disappear.
+    options?.onHandoffDispatchReady?.();
     await ensureBuiltinBrowserRuntime();
     params = await buildAgentRunParams(
       runId,
@@ -4542,7 +4549,7 @@ async function runDispatchedTurns(
   let queuedInputInFlight: ReturnType<typeof dequeueNextUserInput>;
 
   try {
-    while (dispatchBarriers.size === 0 && !isConversationHandoffActive(conversationId) && (
+    while (!options?.handoffHasMoreInputs && dispatchBarriers.size === 0 && !isConversationHandoffActive(conversationId) && (
       previousResult.reason === 'completed'
       || previousResult.reason === 'max_turns'
       || previousResult.reason === 'no_progress'

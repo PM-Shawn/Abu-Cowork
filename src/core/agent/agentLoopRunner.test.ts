@@ -615,6 +615,7 @@ describe('agentLoopRunner', () => {
   // later importFresh() only re-evaluates (~10-400 ms).
   beforeAll(async () => {
     await import('./agentLoopRunner');
+    await import('../../../sidecar/src/agentLoopHost');
   });
 
   beforeEach(() => {
@@ -7646,6 +7647,27 @@ describe('agentLoopRunner', () => {
         expect(routedRow).toBeGreaterThan(-1);
         expect(order.slice(routedRow, point)).toContain('barrier');
         expect(order.filter((entry) => entry === 'history-point')).toHaveLength(1);
+      });
+
+      it('reuses the pending handoff row and its run identity before starting the sidecar', async () => {
+        const { runAgentLoopDispatched } = await importFresh();
+        const id = 'handoff-existing-turn';
+        const content = 'Check the numbers';
+        getConversationMock.mockReturnValue({ id: 'conv-1', title: 't', status: 'idle', messages: [
+          { id, role: 'user', content, timestamp: 1, runId: id, clientMessageId: id, runState: 'pending' },
+        ] });
+        const onHandoffDispatchReady = vi.fn();
+
+        await expect(runAgentLoopDispatched('conv-1', content, { handoffMessageId: id, loopId: id, onHandoffDispatchReady }))
+          .resolves.toEqual({ reason: 'completed' });
+
+        expect(chatStoreAddMessageMock).not.toHaveBeenCalled();
+        expect(chatStoreUpdateUserMessageRunMock).toHaveBeenCalledWith('conv-1', id, { state: 'pending' });
+        expect(waitForConversationPersistenceMock.mock.invocationCallOrder[0]).toBeLessThan(onHandoffDispatchReady.mock.invocationCallOrder[0]);
+        expect(onHandoffDispatchReady.mock.invocationCallOrder[0]).toBeLessThan(agentStartRequestMock.mock.invocationCallOrder[0]);
+        expect(agentStartRequestMock.mock.calls[0][0]).toMatchObject({
+          runId: id, clientMessageId: id, options: { prePersistedUserMessageId: id },
+        });
       });
 
       it('agent.run carries three ids and nothing else', async () => {

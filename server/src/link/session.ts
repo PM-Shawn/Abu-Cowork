@@ -194,13 +194,17 @@ export class Session {
     const id = `device-${++this.requestSequence}`;
     const response = Promise.withResolvers<unknown>();
     this.requests.set(id, response);
+    const timeout = setTimeout(() => {
+      if (method === 'localStep.run') response.resolve({ deferred: true });
+      else response.reject(new RpcFailure(RpcErrorCode.invalidParams, 'This step needs the original computer'));
+    }, 60_000);
     try {
-      const [, result] = await Promise.all([
-        this.write(encodeLine({ jsonrpc: '2.0', id, method, params: methods[method].params.parse(params) as never })),
-        response.promise,
-      ]);
+      const line = encodeLine({ jsonrpc: '2.0', id, method, params: methods[method].params.parse(params) as never });
+      void this.write(line).then(undefined, response.reject);
+      const result = await response.promise;
       return methods[method].result.parse(result) as Result<M>;
     } finally {
+      clearTimeout(timeout);
       this.requests.delete(id);
     }
   }
@@ -276,7 +280,7 @@ export class Session {
     }
     if (!('method' in message)) {
       const pending = typeof message.id === 'string' ? this.requests.get(message.id) : undefined;
-      if (pending && 'error' in message) pending.reject(new Error(message.error.message));
+      if (pending && 'error' in message) pending.reject(new RpcFailure(RpcErrorCode.invalidParams, message.error.message));
       else if (pending && 'result' in message) pending.resolve(message.result);
       return;
     }
@@ -388,7 +392,8 @@ export class Session {
       }
       if (event.seq <= lastSent) return;
       lastSent = event.seq;
-      if (event.type === 'localStep.denied' && (event.payload as { deviceId: string }).deviceId !== this.device.deviceId) return;
+      if ((event.type === 'localStep.denied' || event.type === 'handoff.pendingChanged') &&
+          (event.payload as { deviceId: string }).deviceId !== this.device.deviceId) return;
       void this.write(eventLine(event));
     };
     const stop = this.deps.events.listen((event) => (live ? send(event) : queued.push(event)));

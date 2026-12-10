@@ -15,15 +15,24 @@ export const useRemoteControlStore = create<RemoteControlState & RemoteControlAc
   partialize: ({ allowRemoteControl }) => ({ allowRemoteControl }),
 }));
 
-export function watchRemoteControl(client: CloudClient, deviceId: string): () => void {
+export function watchRemoteControl(client: CloudClient, deviceId: string, serverId: string): () => void {
   const allowed = () => useRemoteControlStore.getState().allowRemoteControl === true;
-  const executor = createLocalStepExecutor({ deviceId, allowed, execute: executeDeviceTool });
+  let consent = new AbortController();
+  const executor = createLocalStepExecutor({ serverId, deviceId, allowed, execute: (params, confirm, signal, beforeExecution) =>
+    executeDeviceTool(params, confirm, AbortSignal.any([signal, consent.signal]), beforeExecution) });
   const offRequest = client.onDeviceRequest('localStep.run', executor.invoke);
   const offFinished = client.onDeviceRunFinished(executor.releaseRun);
   const offDenied = client.onDeviceStepDenied(executor.deny);
-  const check = () => { if (!allowed()) throw new Error('Remote control is disabled on this computer'); };
-  const local = async (id: string) => {
-    check();
+  const check = (signal: AbortSignal) => {
+    signal.throwIfAborted();
+    if (!allowed()) throw new Error('Remote control is disabled on this computer');
+  };
+  const currentConsent = () => {
+    check(consent.signal);
+    return consent.signal;
+  };
+  const local = async (id: string, signal: AbortSignal) => {
+    check(signal);
     const { useChatStore } = await import('@/stores/chatStore');
     const { useHandoffStore } = await import('./handoff');
     const chat = useChatStore.getState();
@@ -31,23 +40,32 @@ export function watchRemoteControl(client: CloudClient, deviceId: string): () =>
     const conversation = useChatStore.getState().conversations[id];
     const phase = useHandoffStore.getState().conversations[id];
     if (!conversation || conversation.readOnly || (phase && phase !== 'device')) throw new Error('Conversation is unavailable on this computer');
-    check();
+    check(signal);
   };
-  const send = async (id: string, message: string) => {
+  const send = async (id: string, message: string, signal: AbortSignal) => {
     const runner = await import('@/core/agent/agentLoopRunner');
-    await local(id);
+    await local(id, signal);
+    check(signal);
+    let controller: AbortController | undefined;
+    const revoke = () => controller?.abort(signal.reason);
+    signal.addEventListener('abort', revoke, { once: true });
     const started = new Promise<void>((resolve, reject) => {
-      void runner.runAgentLoopDispatched(id, message, { initiatedBy: 'automation', onAbortControllerReady: () => resolve() })
+      void runner.runAgentLoopDispatched(id, message, { initiatedBy: 'automation', onAbortControllerReady: ready => {
+        controller = ready;
+        if (signal.aborted) { revoke(); reject(signal.reason); }
+        else resolve();
+      } }).finally(() => signal.removeEventListener('abort', revoke))
         .then(result => { if (result.reason === 'error') reject(new Error(result.error)); else resolve(); }, reject);
     });
     await started;
   };
   const handlers = [
     client.onDeviceRequest('remote.task.create', async params => {
+      const signal = currentConsent();
       const { useChatStore } = await import('@/stores/chatStore');
       const { useSettingsStore } = await import('@/stores/settingsStore');
       const { PERMISSION_MODES } = await import('@/core/permissions/permissionMode');
-      check();
+      check(signal);
       if (params.origin.deviceId !== deviceId || params.workspace.kind !== 'empty') throw new Error('This workspace is unavailable on the target computer');
       if (PERMISSION_MODES.indexOf(params.permissionMode) > PERMISSION_MODES.indexOf(useSettingsStore.getState().permissionMode)) {
         throw new Error('The requested permission mode exceeds the permission mode on this computer');
@@ -59,27 +77,31 @@ export function watchRemoteControl(client: CloudClient, deviceId: string): () =>
         if (!checked.allowed || !checked.resolvedPath) throw new Error('This computer has not authorized the requested folder');
         workspace = checked.resolvedPath;
       }
-      check();
+      check(signal);
       const chat = useChatStore.getState();
       const id = chat.createConversation(workspace, { skipActivate: true });
       chat.setConversationModel(id, params.model);
       chat.setConversationPermissionMode(id, params.permissionMode);
-      await send(id, params.message);
+      await send(id, params.message, signal);
       return { conversationId: id, queuePosition: 0 };
     }),
     client.onDeviceRequest('remote.task.send', async params => {
-      await send(params.conversationId, params.message);
+      await send(params.conversationId, params.message, currentConsent());
       return { ok: true };
     }),
     client.onDeviceRequest('remote.task.stop', async params => {
+      const signal = currentConsent();
       const { findRunSessionForConversation } = await import('@/core/agent/agentLoopRunner');
-      await local(params.conversationId);
+      await local(params.conversationId, signal);
+      check(signal);
       findRunSessionForConversation(params.conversationId)?.shellAbortController.abort();
       return { ok: true };
     }),
     client.onDeviceRequest('remote.approval.decide', async params => {
+      const signal = currentConsent();
       const bridge = await import('@/core/agent/ports/approvalBridge');
-      await local(params.conversationId);
+      await local(params.conversationId, signal);
+      check(signal);
       for (const kind of ['command', 'file-permission'] as const) {
         const item = kind === 'command' ? bridge.getSnapshot('command') : bridge.getSnapshot('file-permission');
         if (item?.conversationId === params.conversationId && item.id === params.approvalId && params.revision === 0) {
@@ -90,15 +112,20 @@ export function watchRemoteControl(client: CloudClient, deviceId: string): () =>
       throw new Error('This approval is no longer pending');
     }),
     client.onDeviceRequest('remote.handoff', async ({ conversationId }) => {
+      const signal = currentConsent();
       const { handoffToCloud } = await import('./handoff');
-      await local(conversationId);
-      await handoffToCloud(conversationId);
+      await local(conversationId, signal);
+      check(signal);
+      await handoffToCloud(conversationId, signal);
       return { ok: true };
     }),
   ];
   const publish = () => client.sendPresence(allowed());
   const offStore = useRemoteControlStore.subscribe(() => {
-    if (!allowed()) executor.dispose();
+    if (!allowed()) {
+      consent.abort(new Error('Remote control is disabled on this computer'));
+      executor.dispose();
+    } else if (consent.signal.aborted) consent = new AbortController();
     void publish();
   });
   void publish();
@@ -109,6 +136,7 @@ export function watchRemoteControl(client: CloudClient, deviceId: string): () =>
   });
   const timer = setInterval(() => { void publish(); }, 20_000);
   return () => {
+    consent.abort(new Error('Remote connection closed'));
     clearInterval(timer);
     for (const off of handlers) off();
     offRequest();

@@ -1,9 +1,35 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { SessionRegistry } from '../link/session';
 import { testStore } from '../testing/fixtures';
 import { openFileSession } from './testing/fileServer';
 import { builtinDeviceTools, invokeLocalStep } from './localStep';
 import { externalInputDigest } from '../worker/externalOps';
+
+it('defers a device step after sixty seconds without a reply', async () => {
+  vi.useFakeTimers();
+  const { store, dispose } = testStore();
+  const registry = new SessionRegistry();
+  const desktop = await openFileSession(store, { name: 'Office', registry });
+  const received = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<{ result: string }>();
+  desktop.client.onDeviceRequest('localStep.run', () => { received.resolve(); return reply.promise; });
+  try {
+    await desktop.client.sendPresence(true);
+    await desktop.client.call('session.hello', { deviceId: desktop.device.deviceId, appVersion: '1', platform: 'darwin',
+      protocolVersion: 1, minServerProtocol: 1, capabilities: [] });
+    const input = { path: '/Documents/notes' };
+    const pending = invokeLocalStep(store, registry, 'conversation-1', { deviceId: desktop.device.deviceId,
+      tool: 'read_device_file', input, reason: 'Read notes', toolUseId: 'read-1', argsSha256: externalInputDigest(input) });
+    await received.promise;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await Promise.race([pending, Promise.resolve('still waiting')])).toEqual({ deferred: true });
+  } finally {
+    reply.resolve({ result: 'late' });
+    await desktop.close();
+    dispose();
+    vi.useRealTimers();
+  }
+});
 
 it('requires current consent and routes a device tool only to its own computer', async () => {
   const { store, dispose, clock } = testStore();

@@ -559,6 +559,10 @@ function deactivateAllSkills(conversationId: string, loopId: string): void {
 export interface AgentLoopOptions {
   handoffRequested?: () => boolean;
   hiddenHandoffMessage?: boolean;
+  handoffMessageId?: string;
+  handoffHasMoreInputs?: boolean;
+  /** Renderer callback before handoff preparation can execute a Skill command. */
+  onHandoffDispatchReady?: () => void;
   imageEditRequest?: import('@/types/media').ImageEditRequest;
   modelIdentity?: RuntimeModelIdentity;
   /** Trusted persistent host; never supplied through ordinary run JSON. */
@@ -1042,11 +1046,12 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
     // the user needs to configure a key before any skill/agent routing takes effect.
     if (!restored && !options?.prePersistedUserMessageId) {
       const userContent = await buildUserMessageContent(conversationId, userMessage, options?.images);
-      const userMessageId = options?.imageEditRequest?.messageId ?? generateId();
+      const userMessageId = options?.imageEditRequest?.messageId ?? options?.handoffMessageId ?? generateId();
       chatDelta.addMessage(conversationId, {
         id: userMessageId,
         role: 'user',
         content: userContent,
+        ...(options?.hiddenHandoffMessage ? { isSystem: true } : {}),
         ...(options?.imageEditRequest ? { imageEditRequest: options.imageEditRequest } : {}),
         timestamp: Date.now(),
         loopId,
@@ -1163,11 +1168,12 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
     // same shape as the missing-API-key path above.
     if (!restored && !options?.prePersistedUserMessageId) {
       const userContent = await buildUserMessageContent(conversationId, userMessage, options?.images);
-      const userMessageId = options?.imageEditRequest?.messageId ?? generateId();
+      const userMessageId = options?.imageEditRequest?.messageId ?? options?.handoffMessageId ?? generateId();
       chatDelta.addMessage(conversationId, {
         id: userMessageId,
         role: 'user',
         content: userContent,
+        ...(options?.hiddenHandoffMessage ? { isSystem: true } : {}),
         ...(options?.imageEditRequest ? { imageEditRequest: options.imageEditRequest } : {}),
         timestamp: Date.now(),
         loopId,
@@ -1345,12 +1351,13 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
   // Resumed progress already holds the user message in its saved conversation.
   if (!options?.prePersistedUserMessageId && !restored) {
     const userContent = await buildUserMessageContent(conversationId, route.cleanInput, options?.images);
-    const userMessageId = options?.imageEditRequest?.messageId ?? generateId();
+    const userMessageId = options?.imageEditRequest?.messageId ?? options?.handoffMessageId ?? generateId();
 
     chatDelta.addMessage(conversationId, {
       id: userMessageId,
       role: 'user',
       content: userContent,
+      ...(options?.hiddenHandoffMessage ? { isSystem: true } : {}),
       ...(options?.imageEditRequest ? { imageEditRequest: options.imageEditRequest } : {}),
       timestamp: Date.now(),
       loopId,

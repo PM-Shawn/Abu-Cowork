@@ -125,6 +125,7 @@ export const taskEvents = {
     message: 'Queued runs carry a queue position and waiting runs carry a reason and the item they wait on',
   }),
   'conversation.lines': z.strictObject({ conversationId: id, fromLine: uint, lines }),
+  'conversation.mirrorChanged': z.strictObject({ conversationId: id, receivedLines: uint }),
   notification: z.strictObject({
     notificationId: id,
     conversationId: id,

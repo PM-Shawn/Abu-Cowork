@@ -4,18 +4,20 @@ import type { z } from 'zod';
 import { sha256Hex } from '@/core/session/turnUndoRecord';
 import { getI18n } from '@/i18n';
 import type { ToolResult } from '@/types';
+import { invokeCloud } from './bridge';
 
 type Params = z.output<typeof methods['localStep.run']['params']>;
 type Reply = z.output<typeof methods['localStep.run']['result']>;
 type Denial = z.output<typeof events['localStep.denied']>;
 type Confirm = (summary: string) => Promise<boolean>;
-type Execute = (params: Params, confirm: Confirm, signal: AbortSignal) => Promise<ToolResult>;
+type Execute = (params: Params, confirm: Confirm, signal: AbortSignal, beforeExecution: () => Promise<void>) => Promise<ToolResult>;
+type StepRecords = (action: 'localStep.lookup' | 'localStep.begin' | 'localStep.complete', params: Record<string, unknown>) => Promise<unknown>;
 
 export function digestLocalStepInput(input: Params['input']): Promise<string> {
   return sha256Hex(new TextEncoder().encode(canonicalize(input)));
 }
 
-export const executeDeviceTool: Execute = async (params, confirm, signal) => {
+export const executeDeviceTool: Execute = async (params, confirm, signal, beforeExecution) => {
   const { executeAnyTool, getToolInventory } = await import('@/core/tools/registry');
   const { createAuthorizationScope, scopedAuthorizeWorkspace, disposeAuthorizationScope } = await import('@/core/tools/pathSafety');
   const name = params.tool === 'read_device_file' ? 'read_file' : params.tool;
@@ -34,14 +36,15 @@ export const executeDeviceTool: Execute = async (params, confirm, signal) => {
       scopedAuthorizeWorkspace(request.teamAuthorizationScopeId ?? scope, request.path, [request.capability]);
       return true;
     }, { conversationId: params.conversationId, toolCallId: params.toolUseId, authorizationScopeId: scope,
-      remoteDeviceRead: params.tool === 'read_device_file', abortSignal: signal });
+      remoteDeviceRead: params.tool === 'read_device_file', abortSignal: signal }, beforeExecution);
   } finally {
     disposeAuthorizationScope(scope);
   }
 };
 
 /** Each confirmation resumes the same permission check, including its pinned file and scope. */
-export function createLocalStepExecutor(options: { deviceId: string; allowed(): boolean; execute: Execute }) {
+export function createLocalStepExecutor(options: { serverId: string; deviceId: string; allowed(): boolean; execute: Execute; records?: StepRecords }) {
+  const record = options.records ?? invokeCloud;
   interface Attempt {
     tool: string;
     digest: string;
@@ -96,6 +99,7 @@ export function createLocalStepExecutor(options: { deviceId: string; allowed(): 
     const prior = calls.get(key);
     if (prior && prior.tool === tool && prior.digest === argsSha256) {
       if (prior.answer && approved?.toolUseId === toolUseId && approved.argsSha256 === argsSha256) {
+        // Enabling remote control trusts the paired server to verify the user's decision in its database.
         const answer = prior.answer;
         delete prior.answer;
         prior.reply = Promise.race([nextReply(prior), prior.completion]);
@@ -107,12 +111,26 @@ export function createLocalStepExecutor(options: { deviceId: string; allowed(): 
     const controller = new AbortController();
     let offer!: (value: Reply) => void;
     const offered = new Promise<Reply>(resolve => { offer = resolve; });
-    const completion = Promise.resolve().then(() => options.execute(params, async summary => {
-      if (!options.allowed() || controller.signal.aborted) return false;
-      const answer = new Promise<boolean>(resolve => { attempt.answer = resolve; });
-      attempt.offer({ approvalRequired: { toolName: tool, summary } });
-      return await answer && options.allowed() && !controller.signal.aborted;
-    }, controller.signal)).then(result => methods['localStep.run'].result.parse({ result }));
+    const identity = { serverId: options.serverId, deviceId, conversationId, tool, toolUseId, argsSha256 };
+    const completion = (async (): Promise<Reply> => {
+      const saved = await record('localStep.lookup', identity);
+      if (controller.signal.aborted || !options.allowed()) return { deferred: true };
+      if (saved !== null) return methods['localStep.run'].result.parse(saved);
+      let started = false;
+      const result = await options.execute(params, async summary => {
+        if (!options.allowed() || controller.signal.aborted) return false;
+        const answer = new Promise<boolean>(resolve => { attempt.answer = resolve; });
+        attempt.offer({ approvalRequired: { toolName: tool, summary } });
+        return await answer && options.allowed() && !controller.signal.aborted;
+      }, controller.signal, async () => {
+        controller.signal.throwIfAborted();
+        await record('localStep.begin', identity);
+        started = true;
+      });
+      const reply = methods['localStep.run'].result.parse({ result });
+      if (started || !controller.signal.aborted) await record('localStep.complete', { ...identity, reply });
+      return options.allowed() && !controller.signal.aborted ? reply : { deferred: true };
+    })();
     const attempt: Attempt = {
       tool, digest: argsSha256, controller, reply: Promise.race([offered, completion]), offer, completion,
     };

@@ -17,8 +17,16 @@ interface MirrorData {
   checkpoint: Mirror['checkpoint'];
 }
 
-export async function mirrorConversation(call: CloudClient['call'], data: MirrorData, cursor: { connectedAt: number; received?: number }): Promise<void> {
-  if (cursor.received === undefined && data.index.entries[data.id].createdAt <= cursor.connectedAt) return;
+export function allowConversationMirror(serverId: string, deviceId: string, id: string): void {
+  localStorage.setItem(mirrorGrantKey(serverId, deviceId, id), '1');
+}
+
+function mirrorGrantKey(serverId: string, deviceId: string, id: string) {
+  return 'abu-cloud-mirror-grant:' + JSON.stringify([serverId, deviceId, id]);
+}
+
+export async function mirrorConversation(call: CloudClient['call'], data: MirrorData, cursor: { connectedAt: number; received?: number; locallyApproved?: boolean }): Promise<void> {
+  if (!cursor.locallyApproved && !(data.index.entries[data.id].createdAt > cursor.connectedAt)) return;
   let offset = cursor.received ?? 0;
   if (offset > data.lines.length) throw new Error('The local conversation ledger is shorter than its mirror');
   do {
@@ -42,10 +50,20 @@ export async function readConversationFiles(meta: ConversationMeta) {
   };
 }
 
-export async function watchConversationMirrors(client: CloudClient, server: PairedServer, signal: AbortSignal): Promise<void> {
-  const key = `abu-cloud-mirror-start:${server.serverId}:${server.deviceId}`;
-  const connectedAt = Number(localStorage.getItem(key) ?? Date.now());
+export function recordFirstConnection(server: PairedServer): number {
+  const { serverId, deviceId } = server;
+  const key = 'abu-cloud-mirror-pair:' + JSON.stringify([serverId, deviceId]);
+  const saved = localStorage.getItem(key);
+  if (saved !== null) return Number(saved);
+  // A legacy key with exactly one separator identifies the pair unambiguously.
+  const legacy = serverId.includes(':') || deviceId.includes(':') ? null : localStorage.getItem(`abu-cloud-mirror-start:${serverId}:${deviceId}`);
+  const connectedAt = Number(legacy ?? Date.now());
   localStorage.setItem(key, String(connectedAt));
+  return connectedAt;
+}
+
+export async function watchConversationMirrors(client: CloudClient, server: PairedServer, signal: AbortSignal): Promise<void> {
+  const connectedAt = recordFirstConnection(server);
   let requested = false;
   let syncing = false;
   const sync = async () => {
@@ -63,14 +81,16 @@ export async function watchConversationMirrors(client: CloudClient, server: Pair
           if (signal.aborted) return;
           const item = known.get(meta.id);
           if (item && (item.location !== 'device' || item.deviceId !== server.deviceId)) continue;
-          if (item?.receivedLines === undefined && meta.createdAt <= connectedAt) continue;
+          const granted = localStorage.getItem(mirrorGrantKey(server.serverId, server.deviceId, meta.id)) === '1';
+          if (!granted && !(meta.createdAt > connectedAt)) continue;
+          if (!granted) allowConversationMirror(server.serverId, server.deviceId, meta.id);
           const files = await readConversationFiles(meta);
           const lines = files['messages.jsonl'].split('\n');
           // A writer can still be appending the last line.
           lines.pop();
           await mirrorConversation(client.call.bind(client), { id: meta.id, index: files['index.json'],
             lines: lines.filter(Boolean).map(line => JSON.parse(line)), checkpoint: files['checkpoint.json'] },
-          { connectedAt, received: item?.receivedLines });
+          { connectedAt, received: item?.receivedLines, locallyApproved: true });
         }
       }
     } finally { syncing = false; }

@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { getI18n } from '@/i18n';
 import { join } from 'node:path';
-import { methods, RpcErrorCode } from '@abu/protocol';
+import { handoffPayload, methods, RpcErrorCode } from '@abu/protocol';
 import { z } from 'zod';
 import { sanitizeGoalState } from '@/core/goal/goalTypes';
 import { getGoalConversationPort } from '@/core/goal/goalConversationPort';
@@ -11,11 +11,11 @@ import { lastUserMessageAt } from '@/core/session/conversationActivity';
 import type { RuntimeLoopState } from '@/core/agent/runtimeContinuation';
 import type { EventLog } from '../link/events';
 import { RpcFailure } from '../link/rpcFailure';
-import type { MethodRouter } from '../link/session';
+import type { MethodRouter, Session } from '../link/session';
 import type { Store } from '../store/store';
 import type { RunService } from './runs';
 import { conversationDirectory, RUN_STATE_FILENAME } from './runState';
-import { conversationEntry, writeConversationFile } from './mirrors';
+import { checkMirrorQuota, conversationEntry, mirrorFitsQuota, mirrorStorageSize, PENDING_MIRROR_PREFIX, recordMirrorCursor, writeConversationFile } from './mirrors';
 import { workspaceDirectory } from './workspaces';
 
 type Bundle = z.output<typeof methods['handoff.toCloud']['params']>['package'];
@@ -23,7 +23,18 @@ type Changes = z.output<typeof methods['results.changes']['result']>['changes'];
 const continuation = 'The conversation has moved. Continue from the last completed step without repeating completed work.';
 const key = (id: string) => 'handoff:pending:' + id;
 const readyKey = (id: string) => 'handoff:ready:' + id;
+const reservationKey = (id: string) => PENDING_MIRROR_PREFIX + id;
 const revisionKey = (id: string) => 'handoff:revision:' + id;
+const completedKey = (id: string) => 'handoff:completed:' + id;
+const PENDING_LIMIT = 20;
+const PENDING_PAGE_SIZE = 5;
+const HANDOFF_LIMIT_BYTES = 64 * 1024 ** 2;
+const HANDOFF_CHUNK_BYTES = 8 * 1024 ** 2;
+
+function clearHandoff(store: Store, id: string): void {
+  store.db.prepare('DELETE FROM handoff_packages WHERE conversation_id=?').run(id);
+  store.db.prepare('DELETE FROM settings WHERE key IN (?,?,?)').run(key(id), readyKey(id), reservationKey(id));
+}
 
 export function locationRevision(store: Store, id: string): number {
   return Number(store.db.prepare('SELECT value FROM settings WHERE key=?').get(revisionKey(id))?.value ?? 0);
@@ -90,11 +101,13 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       ? projectLedger({ ledgerText: ledger.slice(savedPlan.ledgerChars) }).messages : messages;
     const latestSteps = laterMessages.findLast(message => Array.isArray(message.plannedSteps))?.plannedSteps;
     const plan = latestSteps ? { todos: latestSteps, plannedSteps: latestSteps } : savedPlan ?? { todos: [], plannedSteps: [] };
+    const queuedInputs = service().pendingHandoffInputs(id);
     return methods['handoff.toCloud'].params.shape.package.parse({
       formatVersion: 1, files: { 'index.json': { version: 1, entries: { [id]: entry } }, 'messages.jsonl': ledger,
         'checkpoint.json': jsonFile('checkpoint.json'), 'stream-snapshot.json': snapshot && JSON.parse(snapshot) },
       goal: meta.goal ? { state: meta.goal, armed: service().goals.activations.get(id)?.armed === true } : null,
       todos: plan.todos, plannedSteps: plan.plannedSteps, permissionMode: meta.permissionMode,
+      ...(queuedInputs.length ? { queuedInputs } : {}),
     });
   }
 
@@ -140,43 +153,86 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     increaseRevision(store, id, device.deviceId);
     getGoalConversationPort().setGoal(id, goal || undefined);
     if (goal) service().goals.activations.set(id, { goalId: goal.id, armed: packet.goal!.armed });
-    service().enqueue({ conversationId: id, source: 'handoff', message: continuation, hidden: true, createdByDeviceId: device.deviceId });
+    service().queueHandoffInputs(id, packet.queuedInputs ?? [], continuation);
     return { ok: true };
   });
 
   async function ready(id: string, requestId: string) {
     if (pendingHandoff(store, id)?.id !== requestId) return;
-    const files = await changes(id);
+    const directory = conversationDirectory(store.dataDir, id);
+    const files = mirrorStorageSize(directory) <= HANDOFF_LIMIT_BYTES ? await changes(id) : null;
     const pending = pendingHandoff(store, id);
     if (pending?.id !== requestId) return;
-    const payload = { conversationId: id, deviceId: pending.deviceId, requestId, package: bundle(id), changes: files };
+    const identity = { conversationId: id, deviceId: pending.deviceId, requestId };
+    const bytes = mirrorStorageSize(directory);
+    const payload = files && bytes <= HANDOFF_LIMIT_BYTES
+      ? JSON.stringify(handoffPayload.parse({ ...identity, package: bundle(id), changes: files })) : null;
     store.transaction(() => {
-      store.db.prepare('INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,?,?,?)')
-        .run(readyKey(id), JSON.stringify(payload), store.now(), pending.deviceId);
-      events.publishEvent('handoff.ready', id, payload);
+      const fits = payload !== null && Buffer.byteLength(payload) <= HANDOFF_LIMIT_BYTES && mirrorFitsQuota(store, pending.deviceId, id, bytes);
+      const save = store.db.prepare('INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,?,?,?)');
+      if (fits) {
+        const data = Buffer.from(payload);
+        const insert = store.db.prepare('INSERT INTO handoff_packages(conversation_id,offset,data) VALUES (?,?,?)');
+        for (let offset = 0; offset < data.length; offset += HANDOFF_CHUNK_BYTES) {
+          insert.run(id, offset, data.subarray(offset, offset + HANDOFF_CHUNK_BYTES));
+        }
+        save.run(reservationKey(id), String(bytes), store.now(), pending.deviceId);
+      }
+      save.run(readyKey(id), fits ? 'ready' : 'diskFull', store.now(), pending.deviceId);
     });
+    events.publishEvent('handoff.pendingChanged', id, identity);
   }
 
   const preparations = new Map<string, Promise<void>>();
   function prepare(id: string, requestId: string) {
-    if (!preparations.has(requestId)) {
-      const work = service().stopForHandoff(id).then(() => ready(id, requestId)).finally(() => preparations.delete(requestId));
-      preparations.set(requestId, work);
+    const token = JSON.stringify([id, requestId]);
+    if (!preparations.has(token)) {
+      const work = service().stopForHandoff(id).then(() => ready(id, requestId)).finally(() => preparations.delete(token));
+      preparations.set(token, work);
     }
-    return preparations.get(requestId)!;
+    return preparations.get(token)!;
   }
 
-  router.register('handoff.pending', (_params, { device, afterReply }) => {
+  function readyState(id: string) {
+    const row = store.db.prepare('SELECT value FROM settings WHERE key=?').get(readyKey(id));
+    return (row?.value ?? 'preparing') as 'preparing' | 'ready' | 'diskFull';
+  }
+
+  router.register('handoff.pending', ({ after }, { device, afterReply }) => {
     const prefix = key('');
-    const rows = store.db.prepare("SELECT key,value FROM settings WHERE substr(key,1,?)=? AND updated_by_device_id=?")
-      .all(prefix.length, prefix, device.deviceId);
-    return { items: rows.map(row => {
+    const rows = store.db.prepare(`SELECT key,value FROM settings WHERE key LIKE ? AND key>? AND updated_by_device_id=?
+      ORDER BY key LIMIT ?`).all(prefix + '%', key(after ?? ''), device.deviceId, PENDING_PAGE_SIZE + 1);
+    const items = rows.slice(0, PENDING_PAGE_SIZE).map(row => {
       const conversationId = String(row.key).slice(prefix.length);
       const requestId = String(row.value);
-      const saved = store.db.prepare('SELECT value FROM settings WHERE key=?').get(readyKey(conversationId));
-      if (!saved) afterReply(() => { void prepare(conversationId, requestId); });
-      return { conversationId, requestId, ready: saved ? JSON.parse(String(saved.value)) : null };
-    }) };
+      const state = readyState(conversationId);
+      if (state === 'preparing') afterReply(() => { void prepare(conversationId, requestId); });
+      return { conversationId, requestId, state };
+    });
+    return { items, nextAfter: rows.length > PENDING_PAGE_SIZE ? items[items.length - 1].conversationId : null };
+  });
+
+  const reading = new WeakSet<Session>();
+  router.register('handoff.pending.read', ({ conversationId: id, requestId, offset }, { device, session, afterReply }) => {
+    const pending = pendingHandoff(store, id);
+    if (pending?.deviceId !== device.deviceId || pending.id !== requestId) {
+      throw new RpcFailure(RpcErrorCode.notFound, 'No pending transfer matches this request');
+    }
+    const state = readyState(id);
+    if (state === 'diskFull') throw new RpcFailure(RpcErrorCode.diskFull, 'The conversation package exceeds its storage limit');
+    if (state !== 'ready') throw new RpcFailure(RpcErrorCode.notFound, 'The conversation package is not ready');
+    if (offset >= HANDOFF_LIMIT_BYTES || offset % HANDOFF_CHUNK_BYTES !== 0) {
+      throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid conversation package offset');
+    }
+    if (reading.has(session)) throw new RpcFailure(RpcErrorCode.invalidRequest, 'Wait for the previous conversation package chunk');
+    const row = store.db.prepare(`SELECT data,EXISTS(SELECT 1 FROM handoff_packages WHERE conversation_id=? AND offset=?) AS more
+      FROM handoff_packages WHERE conversation_id=? AND offset=?`).get(id, offset + HANDOFF_CHUNK_BYTES, id, offset);
+    if (!(row?.data instanceof Uint8Array) || !row.data.byteLength) {
+      throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid conversation package offset');
+    }
+    reading.add(session);
+    afterReply(() => { reading.delete(session); });
+    return { data: Buffer.from(row.data).toString('base64'), nextOffset: row.more ? offset + HANDOFF_CHUNK_BYTES : null };
   });
 
   router.register('handoff.toDevice.request', ({ conversationId: id, deviceId, clientRequestId, locationRevision: expected }, context) => {
@@ -186,27 +242,44 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     if (deviceId !== context.device.deviceId || context.device.type !== 'desktop') throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid receiving computer');
     const uncertain = store.db.prepare("SELECT id FROM external_ops WHERE conversation_id=? AND state='uncertain'").get(id);
     if (uncertain) throw new RpcFailure(RpcErrorCode.invalidParams, 'Resolve the pending operation before moving the conversation');
+    const count = store.db.prepare('SELECT count(*) AS total FROM settings WHERE key LIKE ? AND updated_by_device_id=?')
+      .get(key('') + '%', deviceId);
+    if (Number(count?.total) >= PENDING_LIMIT) throw new RpcFailure(RpcErrorCode.diskFull, 'This computer has reached its pending conversation transfer limit');
+    const bytes = mirrorStorageSize(conversationDirectory(store.dataDir, id));
+    if (bytes > HANDOFF_LIMIT_BYTES) throw new RpcFailure(RpcErrorCode.diskFull, 'The conversation package exceeds its storage limit');
+    checkMirrorQuota(store, deviceId, id, bytes);
     store.db.prepare('INSERT INTO settings (key,value,updated_by_device_id,updated_at) VALUES (?,?,?,?)').run(key(id), clientRequestId, deviceId, store.now());
     context.afterReply(() => { void prepare(id, clientRequestId); });
     return { ok: true };
   });
-  router.register('handoff.cancel', ({ conversationId: id }, context) => {
-    if (pendingHandoff(store, id)?.deviceId !== context.device.deviceId) alreadyHandled();
-    if (store.db.prepare('SELECT value FROM settings WHERE key=?').get(readyKey(id))) alreadyHandled();
-    store.db.prepare('DELETE FROM settings WHERE key=?').run(key(id));
+  router.register('handoff.cancel', ({ conversationId: id, requestId }, context) => {
+    const pending = pendingHandoff(store, id);
+    if (!pending || pending.deviceId !== context.device.deviceId || (requestId && pending.id !== requestId)) {
+      if (requestId) return { ok: true };
+      alreadyHandled();
+    }
+    if (!requestId && store.db.prepare('SELECT value FROM settings WHERE key=?').get(readyKey(id))) alreadyHandled();
+    clearHandoff(store, id);
     service().cancelHandoff(id);
     return { ok: true };
   });
   router.register('handoff.toDevice.complete', ({ conversationId: id, requestId }, { device }) => {
     const pending = pendingHandoff(store, id);
-    const ready = store.db.prepare('SELECT value FROM settings WHERE key=?').get(readyKey(id));
-    if (!pending || pending.deviceId !== device.deviceId || pending.id !== requestId || !ready || service().activeRun(id)) alreadyHandled();
+    const completed = store.db.prepare(`SELECT 1 FROM settings s JOIN conversations c ON c.id=?
+      WHERE s.key=? AND s.value=? AND c.location='device' AND c.device_id=? AND c.deleted_at IS NULL`)
+      .get(id, completedKey(id), requestId, device.deviceId);
+    if (completed) return { ok: true };
+    if (!pending || pending.deviceId !== device.deviceId || pending.id !== requestId || readyState(id) !== 'ready' || service().activeRun(id)) alreadyHandled();
+    checkMirrorQuota(store, device.deviceId, id, mirrorStorageSize(conversationDirectory(store.dataDir, id)));
     service().goals.activations.delete(id);
+    service().clearHandoffInputs(id);
     store.db.prepare("UPDATE conversations SET location='device',device_id=?,status='stopped',updated_at=? WHERE id=?").run(device.deviceId, store.now(), id);
-    store.db.prepare('DELETE FROM settings WHERE key IN (?,?)').run(key(id), readyKey(id));
+    store.db.prepare(`INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,?,?,?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at,updated_by_device_id=excluded.updated_by_device_id`)
+      .run(completedKey(id), requestId, store.now(), device.deviceId);
+    clearHandoff(store, id);
     increaseRevision(store, id, device.deviceId);
-    const ledger = read(conversationDirectory(store.dataDir, id), 'messages.jsonl') ?? '';
-    store.db.prepare('INSERT OR REPLACE INTO conversation_mirrors VALUES (?,?,?,?)').run(id, device.deviceId, ledger.split('\n').filter(Boolean).length, store.now());
+    recordMirrorCursor(store, id, device.deviceId);
     return { ok: true };
   });
 }

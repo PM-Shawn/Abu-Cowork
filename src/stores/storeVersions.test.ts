@@ -29,6 +29,7 @@ const PERSISTED_STORES = [
   { key: 'abu-voice-input', minVersion: 1 },
   { key: 'abu-render-memory', minVersion: 1 },
   { key: 'abu-run-location', minVersion: 1 },
+  { key: 'abu-cloud-handoff', minVersion: 2 },
 ] as const;
 
 // Import all stores to trigger persist initialization
@@ -59,6 +60,7 @@ beforeAll(async () => {
   await import('./appDraftStore');
   await import('./renderMemoryStore');
   await import('./runLocationStore');
+  await import('@/core/cloud/handoff');
 }, 120_000); // Store imports trigger on-the-fly transforms; under v8 coverage instrumentation a cold cache exceeds 30s, so allow a generous ceiling (inline timeout overrides global hookTimeout)
 
 describe('Store version compliance', () => {

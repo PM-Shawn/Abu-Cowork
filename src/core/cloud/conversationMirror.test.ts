@@ -1,6 +1,48 @@
-import { expect, it } from 'vitest';
-import { mirrorConversation } from './conversationMirror';
+import { expect, it, vi } from 'vitest';
+import { allowConversationMirror, mirrorConversation, recordFirstConnection, watchConversationMirrors } from './conversationMirror';
+import * as storage from '@/core/session/conversationStorage';
 import type { CloudClient } from './client';
+
+it('keeps the first connection time separate for distinct server and device identities', () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const endpoint = { serverEndpointId: 'endpoint', serverName: 'Office' };
+  try {
+    vi.setSystemTime(100);
+    expect(recordFirstConnection({ ...endpoint, serverId: 'one:two', deviceId: 'three' })).toBe(100);
+    vi.setSystemTime(200);
+    expect(recordFirstConnection({ ...endpoint, serverId: 'one', deviceId: 'two:three' })).toBe(200);
+    localStorage.setItem('abu-cloud-mirror-start:paired:desktop', '50');
+    expect(recordFirstConnection({ ...endpoint, serverId: 'paired', deviceId: 'desktop' })).toBe(50);
+  } finally { vi.useRealTimers(); }
+});
+
+it('uses the local pairing time and local grants before reading or uploading a mirror', async () => {
+  vi.useFakeTimers();
+  const server = { serverId: 'server', deviceId: 'office', serverEndpointId: 'paired', serverName: 'Office' };
+  const meta = (id: string, createdAt: number) => ({ id, title: id, createdAt, updatedAt: createdAt, messageCount: 0 });
+  using index = vi.spyOn(storage, 'loadIndex').mockResolvedValue({ version: 1, entries: {
+    private: meta('private', 1), moved: meta('moved', 2), fresh: meta('fresh', 101),
+  } });
+  const controller = new AbortController();
+  const call = vi.fn(async (method: string, _params: unknown) => method === 'conversations.list'
+    ? { items: [{ id: 'private', location: 'device', deviceId: 'office', receivedLines: 0 }] } : { ok: true });
+  vi.stubGlobal('__ABU_SHELL__', { cloud: async () => ({ ok: true, value: null }) });
+  try {
+    vi.setSystemTime(100);
+    expect(recordFirstConnection(server)).toBe(100);
+    vi.setSystemTime(200);
+    allowConversationMirror('other', 'office', 'private');
+    allowConversationMirror('server', 'office', 'moved');
+    await watchConversationMirrors({ call } as unknown as CloudClient, server, controller.signal);
+    expect(index).toHaveBeenCalledOnce();
+    expect(call.mock.calls.filter(([method]) => method === 'conversations.mirror').map(([, params]) => params))
+      .toEqual([expect.objectContaining({ id: 'moved' }), expect.objectContaining({ id: 'fresh' })]);
+  } finally {
+    controller.abort();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});
 
 it('sends physical ledger lines after the acknowledged cursor and skips older conversations', async () => {
   const calls: unknown[] = [];
@@ -15,5 +57,7 @@ it('sends physical ledger lines after the acknowledged cursor and skips older co
   expect(calls).toEqual([expect.objectContaining({ id: 'notes', ledgerFromLine: 1, lines: [data.lines[1]] })]);
   calls.length = 0;
   await mirrorConversation(call, data, { connectedAt: 20, received: 1 });
+  expect(calls).toEqual([]);
+  await mirrorConversation(call, data, { connectedAt: 20, received: 1, locallyApproved: true });
   expect(calls).toEqual([expect.objectContaining({ ledgerFromLine: 1, lines: [data.lines[1]] })]);
 });

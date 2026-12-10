@@ -1,7 +1,8 @@
 import { chmodSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
-import { openStore } from './store';
+import { openStore, SCHEMA_VERSION } from './store';
 import { getSetting, setSetting } from './settings';
 import { enqueueRun } from './queue';
 import { createPairingCode, finishPairingCode, PAIRING_CODE_TTL_MS } from './pairingCodes';
@@ -14,7 +15,7 @@ const TABLES = [
   'background_jobs', 'goal_state', 'uploads', 'upload_chunks', 'file_manifests', 'cloud_folders', 'schedules',
   'schedule_runs', 'triggers', 'trigger_runs', 'notifications', 'push_registrations',
   'library_entries', 'browser_logins', 'connectors', 'device_connectors', 'shares', 'storage_usage', 'updates',
-  'backups', 'events', 'gate_operations', 'request_results',
+  'backups', 'events', 'gate_operations', 'request_results', 'handoff_packages',
 ];
 
 describe('store', () => {
@@ -77,7 +78,7 @@ describe('store', () => {
         expect(registerDevice(store, params)).toEqual(original);
       } finally { dispose(); }
     });
-    it('creates the tables of schema version 1 on an empty database', () => {
+    it('creates the tables of the current schema on an empty database', () => {
       const dir = testDir();
       dirs.push(dir);
       const store = openStore(join(dir.path, 'abu.db'), manualClock());
@@ -85,7 +86,7 @@ describe('store', () => {
       const names = (store.db.prepare(
         "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
       ).all() as { name: string }[]).map((row) => row.name);
-      expect(version.user_version).toBe(1);
+      expect(version.user_version).toBe(SCHEMA_VERSION);
       expect(names).toEqual([...TABLES].sort());
       store.close();
     });
@@ -104,14 +105,38 @@ describe('store', () => {
       second.close();
     });
 
+    it('preserves a version 1 pending package and reduces its saved event to a notification', () => {
+      const dir = testDir();
+      dirs.push(dir);
+      const path = join(dir.path, 'abu.db');
+      const old = new DatabaseSync(path);
+      old.exec(readFileSync(new URL('../../migrations/0001_init.sql', import.meta.url), 'utf8'));
+      old.exec('PRAGMA user_version = 1');
+      old.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('notes','Notes','cloud','stopped',1,1)");
+      const identity = { conversationId: 'notes', deviceId: 'desktop', requestId: 'request' };
+      const payload = JSON.stringify({ ...identity, package: { title: '报告' } });
+      old.prepare('INSERT INTO settings VALUES (?,?,?,?)').run('handoff:ready:notes', payload, 1, identity.deviceId);
+      old.prepare('INSERT INTO events(type,conversation_id,payload,created_at) VALUES (?,?,?,?)').run('handoff.ready', 'notes', payload, 1);
+      old.close();
+      const store = openStore(path, manualClock());
+      try {
+        expect(store.db.prepare('SELECT value FROM settings WHERE key=?').get('handoff:ready:notes')).toEqual({ value: 'ready' });
+        const chunk = store.db.prepare('SELECT data FROM handoff_packages WHERE conversation_id=? AND offset=0').get('notes');
+        expect(Buffer.from(chunk?.data as Uint8Array).toString()).toBe(payload);
+        expect(store.db.prepare('SELECT type,payload FROM events').get()).toEqual({ type: 'handoff.pendingChanged', payload: JSON.stringify(identity) });
+      } finally {
+        store.close();
+      }
+    });
+
     it('refuses a database written by a newer schema', () => {
       const dir = testDir();
       dirs.push(dir);
       const path = join(dir.path, 'abu.db');
       const store = openStore(path, manualClock());
-      store.db.exec('PRAGMA user_version = 2');
+      store.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
       store.close();
-      expect(() => openStore(path, manualClock())).toThrow(/schema version 2/);
+      expect(() => openStore(path, manualClock())).toThrow(`schema version ${SCHEMA_VERSION + 1}`);
     });
   });
 

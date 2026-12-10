@@ -1,8 +1,9 @@
 import { z } from 'zod';
-import { ack, empty, id, jsonObject, jsonValue, mutation, sha256, uint } from './common.ts';
+import { ack, base64, id, jsonObject, jsonValue, mutation, sha256, uint } from './common.ts';
 import { fileChanges } from './files.ts';
 import { permissionMode, taskMethods, taskOrigin } from './tasks.ts';
 
+export const handoffQueuedInput = z.strictObject({ id, text: z.string().min(1), timestamp: uint });
 const handoffPackage = z.strictObject({
   formatVersion: z.literal(1),
   files: z.strictObject({
@@ -14,10 +15,12 @@ const handoffPackage = z.strictObject({
   goal: z.strictObject({ state: jsonObject, armed: z.boolean() }).nullable(),
   todos: z.array(jsonObject),
   plannedSteps: z.array(jsonObject),
+  queuedInputs: z.array(handoffQueuedInput).optional(),
   permissionMode,
 });
 const conversationMutation = mutation({ conversationId: id });
-const ready = z.strictObject({ conversationId: id, deviceId: id, requestId: id, package: handoffPackage, changes: fileChanges });
+const handoffIdentity = { conversationId: id, deviceId: id, requestId: id };
+export const handoffPayload = z.strictObject({ ...handoffIdentity, package: handoffPackage, changes: fileChanges });
 export const localStepIdentity = { toolUseId: id, argsSha256: sha256 };
 export const localStepFields = {
   ...localStepIdentity, deviceId: id, tool: id, input: jsonObject, reason: z.string().min(1),
@@ -35,11 +38,15 @@ export const handoffMethods = {
   },
   'handoff.toDevice.request': { params: mutation({ conversationId: id, deviceId: id, locationRevision: uint.default(0) }), result: ack },
   'handoff.toDevice.complete': { params: mutation({ conversationId: id, requestId: id }), result: ack },
-  'handoff.cancel': { params: conversationMutation, result: ack },
+  'handoff.cancel': { params: mutation({ conversationId: id, requestId: id.optional() }), result: ack },
   'handoff.readCopy': { params: z.strictObject({ conversationId: id }), result: handoffPackage.shape.files },
-  'handoff.pending': { params: empty, result: z.strictObject({ items: z.array(z.strictObject({
-    conversationId: id, requestId: id, ready: ready.nullable(),
-  })) }) },
+  'handoff.pending': { params: z.strictObject({ after: id.optional() }), result: z.strictObject({ items: z.array(z.strictObject({
+    conversationId: id, requestId: id, state: z.enum(['preparing', 'ready', 'diskFull']),
+  })), nextAfter: id.nullable() }) },
+  'handoff.pending.read': {
+    params: z.strictObject({ conversationId: id, requestId: id, offset: uint }),
+    result: z.strictObject({ data: base64, nextOffset: uint.nullable() }),
+  },
   'localStep.run': {
     params: mutation({
       stepId: id, conversationId: id, runId: id.optional(), ...localStepFields,
@@ -54,6 +61,7 @@ export const handoffMethods = {
 };
 
 export const handoffEvents = {
-  'handoff.ready': ready,
+  'handoff.ready': handoffPayload,
+  'handoff.pendingChanged': z.strictObject(handoffIdentity),
   'localStep.denied': z.strictObject({ conversationId: id, runId: id, deviceId: id, toolName: id, ...localStepIdentity }),
 };

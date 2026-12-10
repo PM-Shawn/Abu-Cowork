@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { finished } from 'node:stream/promises';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import type { DaemonMethod, DeviceToolDefinition } from '@abu/protocol/worker';
+import type { z } from 'zod';
 import { format, getI18n, setLanguage } from '@/i18n';
 import type { LanguageSetting } from '@/i18n/types';
 import { EnvBackgroundJobs } from '../env/backgroundJobs';
@@ -85,6 +86,10 @@ interface StartFile {
   goal?: { goalId: string; revision: number; round: number };
 }
 
+type HandoffInput = NonNullable<z.output<typeof methods['handoff.toCloud']['params']>['package']['queuedInputs']>[number];
+interface HandoffTurn extends HandoffInput { hidden?: boolean }
+const handoffQueuePrefix = 'handoff:queue:';
+
 interface RunRow {
   id: string; conversation_id: string; source: RunSource; state: RunState; waiting_for: string | null;
   state_revision: number | null; env_state: 'none' | 'running' | 'paused' | 'reclaimed'; stop_at_step_boundary: number;
@@ -159,6 +164,9 @@ export class RunService {
     const service = new RunService(options);
     service.goals.install();
     await service.recover();
+    const pendingTransfers = service.store.db.prepare('SELECT key FROM settings WHERE substr(key,1,?)=?')
+      .all(handoffQueuePrefix.length, handoffQueuePrefix);
+    for (const row of pendingTransfers) service.startNextHandoffInput(String(row.key).slice(handoffQueuePrefix.length));
     service.goals.restore();
     service.reminders.scheduleAll();
     service.pump();
@@ -224,7 +232,15 @@ export class RunService {
     const run = this.activeRun(id);
     if (!run) return;
     if (run.state === 'queued' || run.state === 'waiting') {
-      await this.end(run.id, 'stoppedForHandoff');
+      const ended = this.store.transaction(() => {
+        if (run.state === 'queued' && run.started_at === null && (run.source === 'user' || run.source === 'handoff')) {
+          const start = JSON.parse(readFileSync(startFilePath(this.store.dataDir, id, run.id), 'utf8')) as StartFile;
+          const timestamp = Number(this.store.db.prepare('SELECT enqueued_at FROM run_queue WHERE run_id=?').get(run.id)!.enqueued_at);
+          this.setHandoffQueue(id, [{ id: run.id, text: start.message, timestamp, hidden: start.hidden }, ...this.handoffQueue(id)]);
+        }
+        return this.recordEnd(run.id, 'stoppedForHandoff');
+      });
+      await this.afterEnd(ended, 'stoppedForHandoff');
       return;
     }
     const attempt = this.attempts.get(run.id);
@@ -246,7 +262,46 @@ export class RunService {
     if (attempt?.started && attempt.worker?.running()) {
       this.track(attempt.worker.request('worker.cancelStopAtStepBoundary', { runId: attempt.runId }).then(() => {}));
     }
+    this.startNextHandoffInput(id);
     this.changed();
+  }
+
+  private handoffQueue(id: string): HandoffTurn[] {
+    const row = this.store.db.prepare('SELECT value FROM settings WHERE key=?').get(handoffQueuePrefix + id);
+    return row ? JSON.parse(String(row.value)) as HandoffTurn[] : [];
+  }
+
+  private setHandoffQueue(id: string, turns: HandoffTurn[]): void {
+    if (turns.length) this.store.db.prepare(`INSERT INTO settings(key,value,updated_at) VALUES(?,?,?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`)
+      .run(handoffQueuePrefix + id, JSON.stringify(turns), this.store.now());
+    else this.store.db.prepare('DELETE FROM settings WHERE key=?').run(handoffQueuePrefix + id);
+  }
+
+  pendingHandoffInputs(id: string): HandoffInput[] {
+    return this.handoffQueue(id).filter(turn => !turn.hidden).map(({ id, text, timestamp }) => ({ id, text, timestamp }));
+  }
+
+  clearHandoffInputs(id: string): void {
+    this.setHandoffQueue(id, []);
+  }
+
+  queueHandoffInputs(id: string, inputs: HandoffInput[], continuation: string): void {
+    this.setHandoffQueue(id, [...inputs, { id: randomUUID(), text: continuation, timestamp: this.store.now(), hidden: true }]);
+    this.startNextHandoffInput(id);
+  }
+
+  private startNextHandoffInput(id: string): boolean {
+    if (this.halted || pendingHandoff(this.store, id) || this.activeRun(id)) return false;
+    const [turn, ...remaining] = this.handoffQueue(id);
+    if (!turn) return false;
+    this.store.transaction(() => {
+      const row = this.store.db.prepare('SELECT origin_device_id FROM conversations WHERE id=?').get(id);
+      this.setHandoffQueue(id, remaining);
+      this.enqueue({ conversationId: id, source: 'handoff', message: turn.text, hidden: Boolean(turn.hidden),
+        createdByDeviceId: typeof row?.origin_device_id === 'string' ? row.origin_device_id : null });
+    });
+    return true;
   }
 
   private setConversationStatus(conversationId: string, status: RunState): void {
@@ -293,7 +348,9 @@ export class RunService {
     const conversation = this.store.db.prepare("SELECT id FROM conversations WHERE id = ? AND location = 'cloud' AND deleted_at IS NULL").get(request.conversationId);
     if (!conversation) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
     if (pendingHandoff(this.store, request.conversationId)) throw new RpcFailure(RpcErrorCode.alreadyHandled, 'This conversation is moving');
-    if (this.activeRun(request.conversationId)) throw new RpcFailure(RpcErrorCode.invalidParams, 'The conversation already has a run');
+    if (this.activeRun(request.conversationId) || (request.source !== 'handoff' && this.handoffQueue(request.conversationId).length)) {
+      throw new RpcFailure(RpcErrorCode.invalidParams, 'The conversation already has a run');
+    }
     const runId = randomUUID();
     const path = startFilePath(this.store.dataDir, request.conversationId, runId);
     mkdirSync(dirname(path), { recursive: true });
@@ -524,7 +581,7 @@ export class RunService {
     if (this.halted) return;
     await this.end(runId, 'failed', `The run could not start: ${reason}${this.stderrTail(attempt)}`);
     if (this.halted) return;
-    this.goals.onRunSettled(conversationId, 'error');
+    if (!this.startNextHandoffInput(conversationId)) this.goals.onRunSettled(conversationId, 'error');
     this.changed();
     this.pump();
   }
@@ -559,7 +616,9 @@ export class RunService {
       if (settled) await this.end(runId, TERMINAL_BY_REASON[settled.stopReason] ?? 'finished', settled.error);
       else await this.end(runId, 'failed', `The worker exited with code ${code}${this.stderrTail(attempt)}`);
       if (this.halted) return;
-      if (!pendingHandoff(this.store, conversationId)) this.goals.onRunSettled(conversationId, settled ? settled.stopReason : 'error');
+      if (!pendingHandoff(this.store, conversationId) && !this.startNextHandoffInput(conversationId)) {
+        this.goals.onRunSettled(conversationId, settled ? settled.stopReason : 'error');
+      }
     }
     if (this.halted) return;
     this.changed();

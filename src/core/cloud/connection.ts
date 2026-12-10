@@ -7,6 +7,7 @@
 import { channelGroup, type CompatibilityResult, type methods } from '@abu/protocol';
 import type { z } from 'zod';
 import { watchRemoteControl } from './remoteControl';
+import { watchConversationMirrors } from './conversationMirror';
 import { APP_VERSION } from '@/utils/version';
 import { getPlatform } from '@/utils/platform';
 import {
@@ -16,6 +17,7 @@ import {
   loadPairedServer,
   localCursorStorage,
   registerServer,
+  showCloudDiskFull,
 } from './bridge';
 import {
   CLOSE_NOT_PAIRED,
@@ -162,6 +164,7 @@ export class CloudConnection {
       platform: this.deps.platform(),
       cursor: this.deps.cursor(server.serverId),
       onReset: () => this.bumpRevision(),
+      onDiskFull: showCloudDiskFull,
     });
     this.client = client;
     this.update({ status: 'connecting', reason: undefined });
@@ -195,7 +198,11 @@ export class CloudConnection {
         if (event.type === 'handoff.ready' && this.deps.onConnected) {
           void import('./handoff').then(({ receiveHandoffReady }) => receiveHandoffReady(event.payload));
         }
-        if (event.type === 'conversation.lines' && event.conversationId && this.deps.onConnected) {
+        if (event.type === 'handoff.pendingChanged' && this.deps.onConnected &&
+            (event.payload as { deviceId: string }).deviceId === server.deviceId) {
+          void import('./handoff').then(({ resumePendingHandoffs }) => resumePendingHandoffs());
+        }
+        if ((event.type === 'conversation.lines' || event.type === 'conversation.mirrorChanged') && event.conversationId && this.deps.onConnected) {
           const id = event.conversationId;
           void import('./handoff').then(({ refreshCloudCopy }) => refreshCloudCopy(id));
         }
@@ -332,9 +339,9 @@ function hostPlatform(): Platform {
 
 export const cloudConnection = new CloudConnection({
   onConnected: (client, server) => {
-    const stopRemote = watchRemoteControl(client, server.deviceId);
+    const stopRemote = watchRemoteControl(client, server.deviceId, server.serverId);
     const controller = new AbortController();
-    void import('./conversationMirror').then(({ watchConversationMirrors }) => watchConversationMirrors(client, server, controller.signal));
+    void watchConversationMirrors(client, server, controller.signal);
     return () => { controller.abort(); stopRemote(); };
   },
   register: registerServer,

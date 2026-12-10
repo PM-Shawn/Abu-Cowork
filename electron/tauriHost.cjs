@@ -154,6 +154,7 @@ const {
 } = require('./computerUsePermissionHost.cjs');
 const { MICROPHONE_CHANNEL, createMicrophoneHost } = require('./microphonePermissions.cjs');
 const { SPEECH_CHANNEL, SPEECH_EVENT_CHANNEL, createSpeechHost } = require('./speechHost.cjs');
+const { CLOUD_CHANNEL, cloudReply, createCloudHost } = require('./cloud/linkHost.cjs');
 // guiHost.cjs (GUI-families slice) — same lazy-back-require pattern as
 // browserHost.cjs: it needs emitEvent/getMainWindow/requestAppExit from this
 // module, required lazily inside its own function bodies.
@@ -1960,6 +1961,23 @@ function registerTauriHost(app, options = {}) {
         },
       };
     }
+  });
+
+  // Cloud server: pairing, the device key and the iroh connection (electron/cloud/).
+  const cloudHost = createCloudHost({
+    native: require('@abu/link-native'),
+    dataDir: path.join(abuAppDataDir(app), 'cloud'),
+    secrets: {
+      get: (key) => secretDispatch('secret_get', { key }),
+      set: (key, value) => secretDispatch('secret_set', { key, value }),
+      delete: (key) => secretDispatch('secret_delete', { key }),
+      unreadable: (key) => secretDispatch('secret_failed_keys').includes(key),
+    },
+  });
+  app.on('will-quit', () => { void cloudHost.dispose(); });
+  ipcMain.handle(CLOUD_CHANNEL, (e, payload) => {
+    assertTrustedMainIpcSender(e);
+    return cloudReply(cloudHost, payload);
   });
 
   ipcMain.handle(APP_PAGE_CHANNEL, async (e, payload) => {

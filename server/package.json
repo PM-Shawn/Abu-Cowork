@@ -1,0 +1,20 @@
+{
+  "name": "@abu/server",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "abu": "./dist/abu.mjs"
+  },
+  "scripts": {
+    "build": "node ../scripts/build-server.mjs"
+  },
+  "dependencies": {
+    "@abu/link-native": "file:../link-native",
+    "@scure/base": "2.5.1",
+    "qrcode": "1.5.4"
+  }
+}

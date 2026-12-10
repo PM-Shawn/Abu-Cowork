@@ -1,0 +1,74 @@
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import initSql from '../../migrations/0001_init.sql?raw';
+import { createSecretBox, type SecretBox } from './secrets';
+
+export const SCHEMA_VERSION = 1;
+const MIGRATIONS: readonly string[] = [initSql];
+
+export type Clock = () => number;
+
+export interface Store {
+  readonly db: DatabaseSync;
+  /** Directory holding `abu.db`; the rest of the server data lives beside it (tech plan §3.4). */
+  readonly dataDir: string;
+  readonly now: Clock;
+  readonly secrets: SecretBox;
+  transaction<T>(fn: () => T): T;
+  close(): void;
+}
+
+function migrate(db: DatabaseSync): void {
+  const { user_version: current } = db.prepare('PRAGMA user_version').get() as { user_version: number };
+  if (current > SCHEMA_VERSION) {
+    throw new Error(`Database has schema version ${current}; this server supports up to ${SCHEMA_VERSION}`);
+  }
+  for (let version = current + 1; version <= SCHEMA_VERSION; version++) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(MIGRATIONS[version - 1]);
+      db.exec(`PRAGMA user_version = ${version}`);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+}
+
+export function openStore(path: string, now: Clock = Date.now): Store {
+  const dataDir = dirname(path);
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(path);
+  db.exec('PRAGMA journal_mode = WAL');
+  db.exec('PRAGMA synchronous = FULL');
+  db.exec('PRAGMA busy_timeout = 5000');
+  migrate(db);
+
+  let depth = 0;
+  const transaction = <T>(fn: () => T): T => {
+    if (depth > 0) return fn();
+    db.exec('BEGIN IMMEDIATE');
+    depth++;
+    try {
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    } finally {
+      depth--;
+    }
+  };
+
+  return {
+    db,
+    dataDir,
+    now,
+    secrets: createSecretBox(db, dataDir, now),
+    transaction,
+    close: () => db.close(),
+  };
+}

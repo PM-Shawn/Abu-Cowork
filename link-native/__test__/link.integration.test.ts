@@ -60,6 +60,46 @@ it('authenticates both endpoint IDs and transfers 16 MiB in each direction on lo
   await expect(server.accept()).rejects.toThrow('EndpointClosed')
 })
 
+it('reports the code and reason the peer closed with', async () => {
+  const server = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey(), bindPort: 27816 })
+  const client = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey() })
+  try {
+    const [outbound, inbound] = await Promise.all([
+      client.connect(server.endpointId, 'abu/1', { directAddrs: ['127.0.0.1:27816'] }), server.accept(),
+    ])
+    inbound.close(4002, 'device removed')
+    expect(await outbound.closed()).toEqual({ code: 4002, reason: 'device removed' })
+    expect(await inbound.closed()).toBeNull()
+  } finally {
+    await Promise.all([server.close(), client.close()])
+  }
+})
+
+it('releases its port on close while it, its connections and their streams are still referenced', async () => {
+  const first = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey(), bindPort: 27814 })
+  const client = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey() })
+  const id = first.endpointId
+  const [outbound, inbound] = await Promise.all([
+    client.connect(id, 'abu/1', { directAddrs: ['127.0.0.1:27814'] }), first.accept(),
+  ])
+  const stream = await outbound.openBi()
+  await stream.write(utf8('x'))
+  const peer = await inbound.acceptBi()
+  expect(await peer.read(16)).toEqual(new Uint8Array(utf8('x')))
+  await Promise.all([first.close(), client.close()])
+
+  expect(first.endpointId).toBe(id)
+  expect(inbound.remoteEndpointId).toBe(client.endpointId)
+  expect(inbound.alpn).toBe('abu/1')
+  await expect(first.connect(id, 'abu/1', { directAddrs: ['127.0.0.1:27814'] })).rejects.toThrow('EndpointClosed')
+  await expect(inbound.acceptBi()).rejects.toThrow('EndpointClosed')
+  await expect(peer.read(16)).rejects.toThrow('EndpointClosed')
+  await expect(stream.write(utf8('y'))).rejects.toThrow('EndpointClosed')
+  expect(await inbound.closed()).toBeNull()
+  const second = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey(), bindPort: 27814 })
+  await second.close()
+})
+
 it('rejects a handshake with an unregistered ALPN', async () => {
   const server = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey(), bindPort: 27811 })
   const client = await native.LinkEndpoint.bind({ ...opts, secretKey: native.generateSecretKey() })

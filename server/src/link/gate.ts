@@ -101,6 +101,7 @@ export class GateClient {
   private async post(path: string, key: Ed25519Key, action: GateAction): Promise<Record<string, unknown>> {
     const response = await this.fetchImpl(`${this.config.managementUrl}${path}`, {
       method: 'POST',
+      signal: AbortSignal.timeout(10_000),
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(signGateRequest(key, this.config.zone, this.now(), action)),
     });

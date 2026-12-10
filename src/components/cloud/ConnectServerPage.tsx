@@ -7,12 +7,13 @@ import { Switch } from '@/components/ds/switch';
 import { TextField } from '@/components/ds/text-field';
 import { AppIcons } from '@/components/ds/icons';
 import { useCloudConnection } from '@/hooks/useCloudConnection';
-import type { PairOutcome } from '@/core/cloud/connection';
+import { OFFICIAL_ZONES, type PairOutcome } from '@/core/cloud/connection';
 import { installCommands, pickDownloadMirror, type InstallCommands } from '@/core/cloud/install';
 import { useSettingsStore } from '@/stores/settingsStore';
 
 /** The command that prints a new pairing code on the server. */
 const NEW_CODE_COMMAND = 'abu pair';
+const officialRouteUnavailable = !OFFICIAL_ZONES.cn && !OFFICIAL_ZONES.global;
 
 function CommandBlock({ label, command }: { label: string; command: string }) {
   const { t } = useI18n();
@@ -43,6 +44,10 @@ function Outcome({ outcome, serverName }: { outcome: PairOutcome; serverName: st
   const { t } = useI18n();
   const openSystemSettings = useSettingsStore((state) => state.openSystemSettings);
   switch (outcome.kind) {
+    case 'failed':
+      return <InlineMessage tone="danger">{outcome.reason}</InlineMessage>;
+    case 'routeUnavailable':
+      return officialRouteUnavailable ? null : <InlineMessage tone="warning">{t.cloud.routeUnavailable}</InlineMessage>;
     case 'paired':
       return <InlineMessage tone="success">{format(t.cloud.connectedTo, { name: serverName })}</InlineMessage>;
     case 'expired':
@@ -95,6 +100,7 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<PairOutcome | null>(null);
+  const [failure, setFailure] = useState('');
   const pairing = useRef(false);
   const codeId = useId();
   const addressId = useId();
@@ -108,6 +114,7 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
     setShownOpen(open);
     if (open) {
       setCode('');
+      setFailure('');
       setOutcome(null);
     }
   }
@@ -127,8 +134,11 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
     pairing.current = true;
     setBusy(true);
     setOutcome(null);
+    setFailure('');
     try {
-      setOutcome(await connection.pair(code, useOwnAddress ? address : null));
+      const [reply] = await Promise.allSettled([connection.pair(code, useOwnAddress ? address : null)]);
+      if (reply.status === 'fulfilled') setOutcome(reply.value);
+      else setFailure(reply.reason instanceof Error ? reply.reason.message : String(reply.reason));
     } finally {
       pairing.current = false;
       setBusy(false);
@@ -167,7 +177,10 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
             </div>
           )}
           <p className="text-ui-sm text-label-secondary">{t.cloud.requirements}</p>
-          <p className="text-ui text-label">{t.cloud.routeNote}</p>
+          <p className="text-ui text-label">
+            <span>{t.cloud.routeNote}</span>
+            {officialRouteUnavailable && <span className="block">{t.cloud.routeUnavailable}</span>}
+          </p>
         </section>
 
         <form id={codeId + '-form'} onSubmit={(event) => void submit(event)} aria-labelledby={codeId + '-code'} className="space-y-3">
@@ -209,6 +222,7 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
             {outcome?.kind === 'invalidCode' && <p id={codeErrorId} className="text-ui-sm text-danger">{t.cloud.codeInvalid}</p>}
           </div>
           {outcome && <Outcome outcome={outcome} serverName={snapshot.server?.serverName ?? ''} />}
+          {failure && <InlineMessage tone="danger">{failure}</InlineMessage>}
         </form>
       </div>
     </Dialog>

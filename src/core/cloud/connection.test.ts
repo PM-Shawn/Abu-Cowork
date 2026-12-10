@@ -7,11 +7,9 @@ const SERVER: PairedServer = { deviceId: 'd1', serverId: 's1', serverName: 'Offi
 
 function deps(overrides: Partial<CloudConnectionDeps> = {}): CloudConnectionDeps {
   return {
-    describeDevice: async () => ({ publicKey: 'k', name: 'Mac' }),
+    register: async () => ({ kind: 'offline' }),
     loadServer: async () => SERVER,
-    saveServer: async (server) => server,
     forgetServer: async () => null,
-    pairingHost: {} as CloudConnectionDeps['pairingHost'],
     transport: { open: async () => { throw new CloudHostError('unreachable', 'no route'); } },
     cursor: () => ({ load: () => null, save: () => {} }),
     zones: { cn: null, global: null },
@@ -73,18 +71,33 @@ describe('CloudConnection', () => {
     expect(connection.getSnapshot()).toEqual({ status: 'unpaired', server: null, revision: 0 });
   });
 
+  it('exposes a stored device key failure when opening a paired server', async () => {
+    const connection = new CloudConnection(deps({ transport: { open: async () => { throw new CloudHostError('unknown', 'System keychain is locked'); } } }));
+    await connection.start();
+    expect(connection.getSnapshot()).toMatchObject({ status: 'failed', reason: 'System keychain is locked' });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   describe('pair', () => {
+    it('reports offline when registration succeeds and the session cannot connect', async () => {
+      const connection = new CloudConnection(deps({
+        register: async () => ({ kind: 'paired', server: SERVER, compatibility: 'ok' }),
+      }));
+      expect(await connection.pair('K7M2-9QXA-P4TB', '127.0.0.1')).toEqual({ kind: 'offline' });
+      expect(connection.getSnapshot().server).toEqual(SERVER);
+      connection.stop();
+    });
     it('reads the code and the address before reaching the network', async () => {
-      const describeDevice = vi.fn(async () => ({ publicKey: 'k', name: 'Mac' }));
-      const connection = new CloudConnection(deps({ loadServer: async () => null, describeDevice }));
+      const register = vi.fn<CloudConnectionDeps['register']>();
+      const connection = new CloudConnection(deps({ loadServer: async () => null, register }));
       expect(await connection.pair('K7M2-9QX', '127.0.0.1')).toEqual({ kind: 'invalidCode' });
       expect(await connection.pair('K7M2-9QXA-P4TB', 'http://server/')).toEqual({ kind: 'invalidAddress' });
-      expect(describeDevice).not.toHaveBeenCalled();
+      expect(register).not.toHaveBeenCalled();
     });
 
     it('refuses Abu\'s route while this build has no connection service for the code\'s group', async () => {
       const connection = new CloudConnection(deps({ loadServer: async () => null }));
-      await expect(connection.pair('K7M2-9QXA-P4TB', null)).rejects.toThrow('not configured');
+      expect(await connection.pair('K7M2-9QXA-P4TB', null)).toEqual({ kind: 'routeUnavailable' });
     });
   });
 });

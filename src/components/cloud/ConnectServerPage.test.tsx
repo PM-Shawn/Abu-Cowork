@@ -93,6 +93,21 @@ describe('ConnectServerPage', () => {
     expect(screen.queryByText('已连接服务器「办公室服务器」')).toBeNull();
   });
 
+  it('explains how to connect when the official route is unavailable', async () => {
+    renderPage(connectionAnswering({ kind: 'routeUnavailable' }).connection);
+    expect(screen.getByText('暂时无法通过阿布的线路连接。请打开「使用自己的地址」。')).toBeInTheDocument();
+    await submitCode('K7M2-9QXA-P4TB');
+    expect(await screen.findByText('暂时无法通过阿布的线路连接。请打开「使用自己的地址」。')).toBeInTheDocument();
+  });
+
+  it('shows the system keychain error reported during pairing', async () => {
+    const { connection, pair } = connectionAnswering({ kind: 'offline' });
+    pair.mockRejectedValueOnce(new Error('System keychain is locked'));
+    renderPage(connection);
+    await submitCode('K7M2-9QXA-P4TB');
+    expect(await screen.findByText('System keychain is locked')).toBeInTheDocument();
+  });
+
   it('asks to update the desktop app when the server is too new for it, and opens the update check', async () => {
     useSettingsStore.setState({ systemSettingsOpen: false });
     renderPage(connectionAnswering({ kind: 'clientTooOld' }).connection);

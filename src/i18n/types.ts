@@ -4645,6 +4645,7 @@ export interface TranslationDict {
     copy: string;
     copied: string;
     routeNote: string;
+    routeUnavailable: string;
     ownAddress: string;
     ownAddressWindowsNote: string;
     address: string;

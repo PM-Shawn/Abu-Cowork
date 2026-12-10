@@ -632,13 +632,15 @@ export class RunService {
     this.afterAnswer(runId);
   }
 
-  async resolveOutcome(input: { opId: string; revision: number; choice: 'completed' | 'retry' | 'stop' }): Promise<void> {
+  /**
+   * Records the person's answer in SQLite before it returns (a refused answer throws here);
+   * the promise covers what a stop does afterwards.
+   */
+  resolveOutcome(input: { opId: string; revision: number; choice: 'completed' | 'retry' | 'stop' }): Promise<void> {
     const { runId } = resolveOutcome(this.store, { ...input, confirmedText: this.texts().outcomeConfirmed });
-    if (input.choice === 'stop') {
-      await this.stopRun(runId);
-      return;
-    }
+    if (input.choice === 'stop') return this.stopRun(runId);
     this.afterAnswer(runId);
+    return Promise.resolve();
   }
 
   private afterAnswer(runId: string): void {
@@ -649,24 +651,29 @@ export class RunService {
   }
 
   /** `tasks.stop`: a running run is aborted by its worker, a queued or waiting one ends now. */
-  async stopConversation(conversationId: string): Promise<void> {
+  stopConversation(conversationId: string): Promise<void> {
     const run = this.activeRun(conversationId);
-    if (!run) return;
-    await this.stopRun(run.id);
+    if (!run) return Promise.resolve();
+    return this.stopRun(run.id);
   }
 
-  private async stopRun(runId: string): Promise<void> {
+  /**
+   * Records the stop before it returns: the running attempt is marked, or a queued or
+   * waiting run ends in SQLite (`end` writes its row before its first await). The promise
+   * covers the worker's abort and the cleanup that follow.
+   */
+  private stopRun(runId: string): Promise<void> {
     const run = this.run(runId);
     const attempt = this.attempts.get(runId);
     if (run.state === 'running' && attempt) {
       attempt.stopRequested = true;
-      if (attempt.worker) await attempt.worker.request('worker.abort', { runId });
-      return;
+      return attempt.worker ? attempt.worker.request('worker.abort', { runId }).then(() => undefined) : Promise.resolve();
     }
-    if (run.state !== 'queued' && run.state !== 'waiting') return;
-    await this.end(runId, 'stopped');
-    if (run.source === 'goal') this.goals.onRunSettled(run.conversation_id, 'aborted');
-    this.pump();
+    if (run.state !== 'queued' && run.state !== 'waiting') return Promise.resolve();
+    return this.end(runId, 'stopped').then(() => {
+      if (run.source === 'goal') this.goals.onRunSettled(run.conversation_id, 'aborted');
+      this.pump();
+    });
   }
 
   // ── Restart ────────────────────────────────────────────────────────────
@@ -742,8 +749,11 @@ export class RunService {
 
 /** The session methods that act on runs (tech plan §8.3). */
 export function registerRunMethods(router: MethodRouter, runs: () => RunService): void {
-  router.register('tasks.stop', async ({ conversationId }) => {
-    await runs().stopConversation(conversationId);
+  // A request with a `clientRequestId` records its answer in the same SQLite transaction
+  // as its change, so these handlers return once the change is written; the work that
+  // follows a stop goes on after the answer.
+  router.register('tasks.stop', ({ conversationId }) => {
+    void runs().stopConversation(conversationId);
     return { ok: true };
   });
   router.register('goals.continue', ({ conversationId }) => {
@@ -758,8 +768,8 @@ export function registerRunMethods(router: MethodRouter, runs: () => RunService)
     runs().answerQuestion({ questionId, revision, answer, deviceId: context.device.deviceId });
     return { ok: true };
   });
-  router.register('outcomes.resolve', async ({ opId, revision, choice }) => {
-    await runs().resolveOutcome({ opId, revision, choice });
+  router.register('outcomes.resolve', ({ opId, revision, choice }) => {
+    void runs().resolveOutcome({ opId, revision, choice });
     return { ok: true };
   });
 }

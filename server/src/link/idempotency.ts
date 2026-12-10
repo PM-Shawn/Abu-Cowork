@@ -1,10 +1,14 @@
 import { createHash } from 'node:crypto';
 import { RpcErrorCode } from '@abu/protocol';
-import type { Clock } from '../store/store';
+import type { Store } from '../store/store';
 import { RpcFailure } from './rpcFailure';
 
 /** How long a `clientRequestId` keeps its answer (tech plan §8.1, "幂等"). */
 export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+
+export function pruneRequestResults(store: Store): void {
+  store.db.prepare('DELETE FROM request_results WHERE created_at <= ?').run(store.now() - IDEMPOTENCY_TTL_MS);
+}
 
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
@@ -19,11 +23,7 @@ function digestOf(method: string, params: Record<string, unknown>): string {
   return createHash('sha256').update(JSON.stringify([method, canonical(content)])).digest('hex');
 }
 
-interface Entry {
-  digest: string;
-  outcome: Promise<unknown>;
-  expiresAt: number;
-}
+type Outcome = { result: unknown } | { error: { code: RpcErrorCode; message: string } };
 
 /**
  * Answers a repeated mutating request with the first answer: the same `clientRequestId` with the
@@ -31,33 +31,36 @@ interface Entry {
  * `requestConflict` error.
  */
 export class IdempotencyCache {
-  private readonly entries = new Map<string, Entry>();
-  private readonly now: Clock;
+  private readonly store: Store;
 
-  constructor(now: Clock) {
-    this.now = now;
+  constructor(store: Store) {
+    this.store = store;
   }
 
-  run(deviceId: string, method: string, params: Record<string, unknown>, work: () => Promise<unknown>): Promise<unknown> {
+  run(deviceId: string, method: string, params: Record<string, unknown>, work: () => unknown): unknown {
     const clientRequestId = params.clientRequestId;
     if (typeof clientRequestId !== 'string') return work();
-    this.sweep();
-    const key = `${deviceId}\n${clientRequestId}`;
     const digest = digestOf(method, params);
-    const existing = this.entries.get(key);
-    if (existing) {
-      if (existing.digest !== digest) {
-        return Promise.reject(new RpcFailure(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request'));
+    const { db, now } = this.store;
+    const outcome: Outcome = this.store.transaction(() => {
+      pruneRequestResults(this.store);
+      const existing = db.prepare('SELECT digest,result FROM request_results WHERE device_id=? AND request_id=?').get(deviceId, clientRequestId);
+      if (existing) {
+        if (existing.digest !== digest) throw new RpcFailure(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request');
+        return JSON.parse(String(existing.result)) as Outcome;
       }
-      return existing.outcome;
-    }
-    const outcome = work();
-    this.entries.set(key, { digest, outcome, expiresAt: this.now() + IDEMPOTENCY_TTL_MS });
-    return outcome;
-  }
-
-  private sweep(): void {
-    const now = this.now();
-    for (const [key, entry] of this.entries) if (entry.expiresAt <= now) this.entries.delete(key);
+      const reply = this.store.transaction<Outcome>(() => {
+        const result = work();
+        if (result instanceof Promise) throw new Error('A request mutation must finish inside its database transaction');
+        return { result };
+      }, error => {
+        if (!(error instanceof RpcFailure)) throw error;
+        return { error: { code: error.code, message: error.message } };
+      });
+      db.prepare('INSERT INTO request_results VALUES (?,?,?,?,?)').run(deviceId, clientRequestId, digest, JSON.stringify(reply), now());
+      return reply;
+    });
+    if ('error' in outcome) throw new RpcFailure(outcome.error.code, outcome.error.message);
+    return outcome.result;
   }
 }

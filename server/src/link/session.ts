@@ -1,7 +1,7 @@
 import { ALPN, decodeLine, encodeLine, methods, ProtocolError, RpcErrorCode, type RpcMethod } from '@abu/protocol';
 import type { LinkConnection, LinkEndpoint } from '@abu/link-native';
 import type { z } from 'zod';
-import { deviceByPublicKey, getDevice, recordDeviceSeen, type Device } from '../store/devices';
+import { deviceByPublicKey, getDevice, recordDeviceSeen, touchDevice, type Device } from '../store/devices';
 import { getSetting } from '../store/settings';
 import type { Store } from '../store/store';
 import type { ServerIdentity } from '../store/identity';
@@ -16,7 +16,7 @@ const MAX_LINE_BYTES = 16 * 1024 * 1024;
 /** Connection close codes the desktop reads. */
 export const CloseCode = { normal: 0, notPaired: 4001, removed: 4002, protocol: 4003, shutdown: 4004 } as const;
 /** How long a session that ends itself waits for the device to read its last reply. */
-const ENDING_GRACE_MS = 1000;
+const ENDING_GRACE_MS = 250;
 
 export interface ServerVersions {
   serverVersion: string;
@@ -40,7 +40,8 @@ export interface MethodContext {
 
 type Params<M extends RpcMethod> = z.output<(typeof methods)[M]['params']>;
 type Result<M extends RpcMethod> = z.input<(typeof methods)[M]['result']>;
-export type MethodHandler<M extends RpcMethod> = (params: Params<M>, context: MethodContext) => Result<M> | Promise<Result<M>>;
+export type MethodHandler<M extends RpcMethod> = (params: Params<M>, context: MethodContext) =>
+  Params<M> extends { clientRequestId: string } ? Result<M> : Result<M> | Promise<Result<M>>;
 
 /** Methods a session answers after `session.hello`; later work packages register theirs here. */
 export class MethodRouter {
@@ -59,6 +60,17 @@ export class MethodRouter {
 /** Open sessions by device, so removing a device closes its connections at once. */
 export class SessionRegistry {
   private readonly byDevice = new Map<string, Set<Session>>();
+  private readonly bulk = new Map<string, Set<LinkConnection>>();
+
+  addConnection(deviceId: string, connection: LinkConnection): () => void {
+    const connections = this.bulk.get(deviceId) ?? new Set<LinkConnection>();
+    this.bulk.set(deviceId, connections);
+    connections.add(connection);
+    return () => {
+      connections.delete(connection);
+      if (!connections.size) this.bulk.delete(deviceId);
+    };
+  }
 
   add(session: Session): void {
     const sessions = this.byDevice.get(session.device.deviceId) ?? new Set();
@@ -72,8 +84,9 @@ export class SessionRegistry {
     if (sessions?.size === 0) this.byDevice.delete(session.device.deviceId);
   }
 
-  closeDevice(deviceId: string, code: number, reason: string): void {
-    for (const session of this.byDevice.get(deviceId) ?? []) session.close(code, reason);
+  closeDevice(deviceId: string, code: number, reason: string, except?: Session): void {
+    for (const session of this.byDevice.get(deviceId) ?? []) if (session !== except) session.close(code, reason);
+    for (const connection of this.bulk.get(deviceId) ?? []) connection.close(code, reason);
   }
 
   sessions(): Session[] {
@@ -81,7 +94,7 @@ export class SessionRegistry {
   }
 
   connectedDeviceIds(): Set<string> {
-    return new Set(this.byDevice.keys());
+    return new Set([...this.byDevice.keys(), ...this.bulk.keys()]);
   }
 }
 
@@ -122,6 +135,14 @@ export class Session {
   private greeted = false;
   private unsubscribe: (() => void) | undefined;
   private closed = false;
+  private ending = false;
+
+  beginRemoval(): void {
+    this.ending = true;
+    this.unsubscribe?.();
+    const deadline = setTimeout(() => this.connection.close(CloseCode.removed, 'device removed'), 900);
+    deadline.unref();
+  }
 
   constructor(connection: LinkConnection, device: Device, deps: SessionDeps) {
     this.connection = connection;
@@ -163,6 +184,7 @@ export class Session {
   }
 
   dispose(): void {
+    if (this.greeted) touchDevice(this.deps.store, this.device.deviceId, true);
     this.unsubscribe?.();
     this.closed = true;
   }
@@ -173,6 +195,7 @@ export class Session {
   }
 
   private async handleLine(line: string): Promise<void> {
+    if (this.ending) return;
     let message;
     try {
       message = decodeLine(line);
@@ -183,6 +206,7 @@ export class Session {
       return;
     }
     if (!('method' in message)) return;
+    if (this.greeted) touchDevice(this.deps.store, this.device.deviceId);
     if (message.method === 'session.presence' && !('id' in message)) {
       if (!this.greeted) return;
       const params = methods['session.presence'].params.parse(message.params);
@@ -225,8 +249,10 @@ export class Session {
       throw new RpcFailure(RpcErrorCode.invalidRequest, 'This device was removed');
     }
     const context: MethodContext = { device, session: this, afterReply: (work) => deferred.push(work) };
-    const result = await this.deps.idempotency.run(device.deviceId, method, params, async () => handler(params as never, context));
-    return schemas.result.parse(result);
+    return this.deps.idempotency.run(device.deviceId, method, params, () => {
+      const result = handler(params as never, context);
+      return result instanceof Promise ? result.then(value => schemas.result.parse(value)) : schemas.result.parse(result);
+    });
   }
 
   private hello(rawParams: Record<string, unknown>): unknown {
@@ -355,7 +381,13 @@ export class LinkServer {
       return;
     }
     if (connection.alpn === ALPN.bulk) {
-      await this.deps.transfers.serve(connection, device.deviceId);
+      const unregister = this.deps.registry.addConnection(device.deviceId, connection);
+      try {
+        await this.deps.transfers.serve(connection, device.deviceId, () => touchDevice(this.deps.store, device.deviceId));
+      } finally {
+        unregister();
+        touchDevice(this.deps.store, device.deviceId, true);
+      }
       return;
     }
     if (connection.alpn !== ALPN.session) {

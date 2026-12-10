@@ -1,4 +1,6 @@
-import { statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { connect, createServer, type Server, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -8,18 +10,40 @@ import { native } from '../link/native';
 import { defaultVersions } from '../link/services';
 import { testDir, type TestDir } from '../testing/fixtures';
 import { memoryCursor, pairTestDevice } from '../testing/linkFixture';
-import { mayAdminister } from './adminSocket';
+import { mayAdminister, prepareAdminDirectory, startAdminSocket } from './adminSocket';
 import { startDaemon, type Daemon } from './main';
 
 describe('admin socket', () => {
   const servers: Server[] = [];
 
-  it('lets root, the daemon account and members of its group in, and nobody else', () => {
-    const daemon = { uid: 990, gid: 990 };
-    expect(mayAdminister({ uid: 0, gid: 0, groups: [0] }, daemon)).toBe(true);
-    expect(mayAdminister({ uid: 990, gid: 990, groups: [990] }, daemon)).toBe(true);
-    expect(mayAdminister({ uid: 1000, gid: 1000, groups: [1000, 27, 990] }, daemon)).toBe(true);
-    expect(mayAdminister({ uid: 1000, gid: 1000, groups: [1000, 27] }, daemon)).toBe(false);
+  it('runs the npm abu management command against a group-owned admin socket', async () => {
+    const dir = testDir();
+    const path = join(dir.path, 'admin.sock');
+    const group = execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim();
+    const gid = prepareAdminDirectory(path, group);
+    const socket = await startAdminSocket(path, async method => {
+      expect(method).toBe('devices.list');
+      return [];
+    }, gid);
+    try {
+      expect(statSync(path).gid).toBe(gid);
+      expect(statSync(path).mode & 0o7777).toBe(0o660);
+      expect(statSync(dir.path).gid).toBe(gid);
+      expect(statSync(dir.path).mode & 0o7777).toBe(0o750);
+      await promisify(execFile)(process.execPath, ['scripts/build-server.mjs']);
+      // npm links `bin` only when its target exists at install time, and a fresh install has no
+      // build yet, so the test runs the file the package declares.
+      const command = join('server', JSON.parse(readFileSync('server/package.json', 'utf8')).bin.abu);
+      const { stdout } = await promisify(execFile)(process.execPath, [command, 'devices', 'list', '--admin-socket', path]);
+      expect(stdout.trim()).toBe('还没有配对的设备。');
+    } finally { await socket.close(); dir.remove(); }
+  });
+
+  it('allows root and the configured administrative group under an ordinary daemon account', () => {
+    expect(mayAdminister({ uid: 0, gid: 0, groups: [] }, 990)).toBe(true);
+    expect(mayAdminister({ uid: 501, gid: 990, groups: [] }, 990)).toBe(true);
+    expect(mayAdminister({ uid: 501, gid: 20, groups: [990] }, 990)).toBe(true);
+    expect(mayAdminister({ uid: 501, gid: 20, groups: [20] }, 990)).toBe(false);
   });
 
   it('reads the connecting process from the kernel', async () => {
@@ -48,16 +72,18 @@ describe('admin socket', () => {
     beforeEach(async () => {
       dir = testDir();
       socket = join(dir.path, 'admin.sock');
-      daemon = await startDaemon({ dataDir: join(dir.path, 'data'), adminSocket: socket, port, versions: defaultVersions('0.63.0') });
+      daemon = await startDaemon({ dataDir: join(dir.path, 'data'), adminSocket: socket, adminGroup: execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim(), port, versions: defaultVersions('0.63.0') });
     });
 
     afterEach(async () => {
-      await daemon.stop();
+      await daemon?.stop();
       dir.remove();
     });
 
     it('opens the socket to its owner and group only and shows the first pairing code', async () => {
       expect(statSync(socket).mode & 0o777).toBe(0o660);
+      expect(statSync(dir.path).mode & 0o777).toBe(0o750);
+      expect(statSync(socket).gid).toBe(process.getgid!());
       const current = await adminCall(socket, 'pair.current') as { code: string };
       expect(current.code).toMatch(/^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/);
       const replaced = await adminCall(socket, 'pair.new') as { code: string };

@@ -36,7 +36,7 @@ const fs = require('node:fs');
 const crypto = require('node:crypto');
 const { abuAppDataDir, resourceRoot, REPO_ROOT } = require('./appEnv.cjs');
 const { isTauriTransitionBuild } = require('./releaseMetadata.cjs');
-const { initSecretStore, secretDispatch } = require('./secretStore.cjs');
+const { initSecretStore, secretDispatch, deviceSecrets } = require('./secretStore.cjs');
 const { runTauriMigration, resolveTauriAppDataDir } = require('./tauriMigration.cjs');
 const {
   GET_CHANNEL: TAURI_LOCAL_STORAGE_GET,
@@ -1965,14 +1965,10 @@ function registerTauriHost(app, options = {}) {
 
   // Cloud server: pairing, the device key and the iroh connection (electron/cloud/).
   const cloudHost = createCloudHost({
-    native: require('@abu/link-native'),
+    get native() { return require('../link-native/index.cjs'); },
+    appVersion: app.getVersion(),
     dataDir: path.join(abuAppDataDir(app), 'cloud'),
-    secrets: {
-      get: (key) => secretDispatch('secret_get', { key }),
-      set: (key, value) => secretDispatch('secret_set', { key, value }),
-      delete: (key) => secretDispatch('secret_delete', { key }),
-      unreadable: (key) => secretDispatch('secret_failed_keys').includes(key),
-    },
+    secrets: deviceSecrets,
   });
   app.on('will-quit', () => { void cloudHost.dispose(); });
   ipcMain.handle(CLOUD_CHANNEL, (e, payload) => {

@@ -15,6 +15,7 @@ const USAGE = [
   '  abu status [--wait]         查看服务器状态；--wait 等待服务器就绪',
   '  abu config set relay <地址> 使用自己部署的连接服务',
   '  abu daemon                  运行服务器（由系统服务启动）',
+  '  abu daemon --admin-group <组名>  指定管理套接字的用户组，默认使用 abu',
   '',
   '选项：--data-dir <目录>、--admin-socket <路径>、--port <端口>；也可以用环境变量 ABU_DATA_DIR、ABU_ADMIN_SOCKET、ABU_PORT。',
 ].join('\n');
@@ -51,6 +52,7 @@ export async function main(argv: string[]): Promise<number> {
     options: {
       'data-dir': { type: 'string' },
       'admin-socket': { type: 'string' },
+      'admin-group': { type: 'string', default: 'abu' },
       port: { type: 'string' },
       'print-current': { type: 'boolean' },
       wait: { type: 'boolean' },
@@ -68,7 +70,7 @@ export async function main(argv: string[]): Promise<number> {
   switch (command) {
     case 'daemon': {
       const daemon = await startDaemon(daemonOptionsFrom(process.env, {
-        dataDir: values['data-dir'], adminSocket: values['admin-socket'], port: values.port,
+        dataDir: values['data-dir'], adminSocket: values['admin-socket'], adminGroup: values['admin-group'], port: values.port,
       }, __ABU_SERVER_VERSION__, fileURLToPath(new URL('./worker.mjs', import.meta.url))));
       const stop = () => { void daemon.stop().then(() => process.exit(0)); };
       process.once('SIGTERM', stop);

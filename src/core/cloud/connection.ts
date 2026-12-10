@@ -10,14 +10,11 @@ import { APP_VERSION } from '@/utils/version';
 import { getPlatform } from '@/utils/platform';
 import {
   CloudHostError,
-  describeDevice,
   forgetPairedServer,
-  ipcPairingHost,
   ipcTransport,
   loadPairedServer,
   localCursorStorage,
-  savePairedServer,
-  type DeviceIdentity,
+  registerServer,
 } from './bridge';
 import {
   CLOSE_NOT_PAIRED,
@@ -30,18 +27,17 @@ import {
   type PairedServer,
 } from './client';
 import {
-  pairTargetFor,
-  pairWithServer,
+  OFFICIAL_ZONES,
   parseAddress,
   parsePairingCode,
   type OfficialZones,
-  type PairingSocketHost,
 } from './pairing';
 
 export type CloudStatus =
   | 'loading'
   | 'unpaired'
   | 'connecting'
+  | 'failed'
   | 'connected'
   /** The server cannot be reached; the connection is tried again on a schedule. */
   | 'offline'
@@ -52,12 +48,15 @@ export type CloudStatus =
 
 export interface CloudSnapshot {
   status: CloudStatus;
+  reason?: string;
   server: PairedServer | null;
   /** Grows whenever lists read earlier may be out of date (a new connection, a reset). */
   revision: number;
 }
 
 export type PairOutcome =
+  | { kind: 'routeUnavailable' }
+  | { kind: 'failed'; reason: string }
   | { kind: 'paired' }
   | { kind: 'invalidCode' }
   | { kind: 'invalidAddress' }
@@ -69,17 +68,15 @@ export type PairOutcome =
 export type DeviceItem = z.output<(typeof methods)['devices.list']['result']>['items'][number];
 
 /** Abu's own connection domains for the two gate groups; empty until the project registers them. */
-export const OFFICIAL_ZONES: OfficialZones = { cn: null, global: null };
+export { OFFICIAL_ZONES };
 
 /** Waits between attempts while the server is offline: 1 s, 2 s, 5 s, 10 s, then every 30 s. */
 export const RECONNECT_DELAYS_MS = [1_000, 2_000, 5_000, 10_000, 30_000] as const;
 
 export interface CloudConnectionDeps {
-  describeDevice(): Promise<DeviceIdentity>;
+  register: typeof registerServer;
   loadServer(): Promise<PairedServer | null>;
-  saveServer(server: PairedServer): Promise<PairedServer>;
   forgetServer(): Promise<null>;
-  pairingHost: PairingSocketHost;
   transport: CloudTransport;
   cursor(serverId: string): CursorStorage;
   zones: OfficialZones;
@@ -165,13 +162,15 @@ export class CloudConnection {
       onReset: () => this.bumpRevision(),
     });
     this.client = client;
-    this.update({ status: 'connecting' });
+    this.update({ status: 'connecting', reason: undefined });
     let state;
     try {
       state = await client.connect();
     } catch (error) {
-      // A server that cannot be reached, or one that closed the connection, is an expected
-      // state of this page: anything else is a fault and propagates.
+      if (error instanceof CloudHostError && !isConnectionLoss(error) && error.code !== 'invalid') {
+        if (this.client === client) this.update({ status: 'failed', reason: error.message });
+        return;
+      }
       if (!isConnectionLoss(error)) throw error;
       if (this.client === client) this.ended(client);
       return;
@@ -234,29 +233,11 @@ export class CloudConnection {
     if (!code) return { kind: 'invalidCode' };
     if (ownAddress !== null && !parseAddress(ownAddress)) return { kind: 'invalidAddress' };
     if (ownAddress === null && !this.deps.zones[channelGroup(code.channel)]) {
-      throw new Error(`Abu's connection service for the ${channelGroup(code.channel)} group is not configured in this build`);
+      return { kind: 'routeUnavailable' };
     }
-    const device = await this.deps.describeDevice();
-    const result = await pairWithServer(this.deps.pairingHost, {
-      code,
-      target: pairTargetFor(code.channel, ownAddress, this.deps.zones),
-      device: {
-        devicePublicKey: device.publicKey,
-        name: device.name,
-        appVersion: this.deps.appVersion,
-        clientRequestId: this.deps.newRequestId(),
-      },
-    });
+    const result = await this.deps.register(codeText, ownAddress);
     if (result.kind !== 'paired') return { kind: result.kind };
-    const { registration } = result;
-    const server = await this.deps.saveServer({
-      deviceId: registration.deviceId,
-      serverId: registration.serverId,
-      serverName: registration.serverName,
-      serverEndpointId: registration.serverEndpointId,
-      ...(registration.primaryRelay === undefined ? {} : { primaryRelay: registration.primaryRelay }),
-      ...(ownAddress === null ? {} : { ownAddress: ownAddress.trim() }),
-    });
+    const { server } = result;
     this.clearRetry();
     this.client?.close();
     this.client = null;
@@ -267,7 +248,11 @@ export class CloudConnection {
       return { kind: result.compatibility };
     }
     await this.connect();
-    return { kind: 'paired' };
+    const { status } = this.snapshot;
+    if (status === 'failed') return { kind: 'failed', reason: this.snapshot.reason! };
+    if (status === 'connected') return { kind: 'paired' };
+    if (status === 'clientTooOld' || status === 'serverTooOld') return { kind: status };
+    return { kind: 'offline' };
   }
 
   private connected(): CloudClient {
@@ -287,8 +272,20 @@ export class CloudConnection {
   /** Removes a device; removing this computer also forgets the server here. */
   async removeDevice(deviceId: string): Promise<void> {
     const client = this.connected();
-    await client.call('devices.remove', { deviceId, clientRequestId: this.deps.newRequestId() });
-    if (deviceId === this.snapshot.server?.deviceId) await this.forgetLocally();
+    const self = deviceId === this.snapshot.server?.deviceId;
+    let stop: (() => void) | undefined;
+    const forgotten = self && new Promise<void>((resolve) => {
+      stop = this.subscribe(() => {
+        if (this.snapshot.status === 'unpaired' || this.snapshot.status === 'offline') resolve();
+      });
+    });
+    try {
+      await client.call('devices.remove', { deviceId, clientRequestId: this.deps.newRequestId() });
+      if (forgotten) {
+        await forgotten;
+        if (this.snapshot.status === 'offline') await this.forgetLocally();
+      }
+    } finally { stop?.(); }
   }
 
   /** Removes every device except this computer. */
@@ -314,11 +311,9 @@ function hostPlatform(): Platform {
 }
 
 export const cloudConnection = new CloudConnection({
-  describeDevice,
+  register: registerServer,
   loadServer: loadPairedServer,
-  saveServer: savePairedServer,
   forgetServer: forgetPairedServer,
-  pairingHost: ipcPairingHost,
   transport: ipcTransport,
   cursor: localCursorStorage,
   zones: OFFICIAL_ZONES,

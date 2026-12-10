@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex as SyncMutex, RwLock, Weak};
 
-use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream};
+use iroh::endpoint::{Connection, ConnectionError, ReadError, RecvStream, SendStream};
 use napi::{Env, Result, bindgen_prelude::{PromiseRaw, Uint8Array}};
 use napi_derive::napi;
 use tokio::sync::Mutex;
@@ -148,7 +148,10 @@ impl LinkStream {
         }
         let mut recv = self.0.recv.lock().await;
         let chunk = recv.as_mut().ok_or_else(|| error("EndpointClosed"))?
-            .read_chunk(max as usize).await.map_err(error)?;
+            .read_chunk(max as usize).await.map_err(|reason| match reason {
+                ReadError::ConnectionLost(_) => error("ConnectionLost"),
+                other => error(other),
+            })?;
         Ok(chunk.map(|bytes| bytes.to_vec().into()))
     }
 }

@@ -1,8 +1,6 @@
 /**
- * Desktop side of pairing (tech plan §6): join the channel named by the pairing code,
- * run SPAKE2 through the main process, send the sealed `pair.register` and read the
- * server's answer. The socket and the SPAKE2 keys stay in the main process
- * (`electron/cloud/pairing.cjs`); every frame is validated here.
+ * Desktop pairing exchange run by the main process. It validates the frame sequence,
+ * confirms the peer's key and reads the authenticated registration.
  */
 import {
   channelGroup,
@@ -17,7 +15,7 @@ import {
   PROTOCOL_VERSION,
   type CompatibilityResult,
   type PairFrame,
-} from '@abu/protocol';
+} from '../../../protocol/src/index.ts';
 import type { z } from 'zod';
 
 export type PairRegistration = z.infer<(typeof methods)['pair.register']['result']>;
@@ -52,6 +50,8 @@ export interface OfficialZones {
   cn: string | null;
   global: string | null;
 }
+
+export const OFFICIAL_ZONES: OfficialZones = { cn: null, global: null };
 
 export interface PairTarget {
   host: string;
@@ -203,6 +203,7 @@ export async function pairWithServer(host: PairingSocketHost, input: {
     if (reply === null || reply.t !== 'sealed') throw new Error('Expected the sealed registration result');
     const plaintext = await host.unseal(handshakeId, bytes(reply.nonce), bytes(reply.ciphertext));
     const message = decodeLine(new TextDecoder().decode(plaintext));
+    if ('error' in message && message.id === 1) throw new Error(message.error.message);
     if (!('result' in message) || message.id !== 1) throw new Error('Expected the pair.register result');
     const registration = methods['pair.register'].result.parse(message.result);
     const compatibility = checkCompatibility(

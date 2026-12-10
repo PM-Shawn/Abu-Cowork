@@ -59,7 +59,7 @@ export function registerDevice(store: Store, device: NewDevice): Device {
     const now = store.now();
     const previous = store.db.prepare('SELECT id, removed_at FROM devices WHERE public_key = ?').get(device.publicKey) as
       { id: string; removed_at: number | null } | undefined;
-    if (previous && previous.removed_at === null) throw new Error('Device is already paired');
+    if (previous && previous.removed_at === null) return getDevice(store, previous.id)!;
     if (previous) store.db.prepare('DELETE FROM devices WHERE id = ?').run(previous.id);
     const id = randomUUID();
     store.db.prepare(`
@@ -76,7 +76,8 @@ export function getDevice(store: Store, deviceId: string): Device | undefined {
 }
 
 export function deviceByPublicKey(store: Store, publicKey: string): Device | undefined {
-  const row = store.db.prepare('SELECT * FROM devices WHERE public_key = ? AND removed_at IS NULL').get(publicKey) as DeviceRow | undefined;
+  const row = store.db.prepare(`SELECT * FROM devices WHERE public_key = ? AND removed_at IS NULL
+    AND NOT EXISTS (SELECT 1 FROM gate_operations WHERE device_id=devices.id AND action='add')`).get(publicKey) as DeviceRow | undefined;
   return row && fromRow(row);
 }
 
@@ -105,14 +106,18 @@ export function removeDevices(store: Store, deviceIds: string[]): Device[] {
 }
 
 export function recordDeviceSeen(store: Store, deviceId: string, platform: string | null, appVersion: string, protocolVersion: number): void {
+  const now = store.now();
   store.db.prepare(`
     UPDATE devices SET last_seen_at = ?, platform = COALESCE(?, platform), app_version = ?, protocol_version = ?
     WHERE id = ? AND removed_at IS NULL
-  `).run(store.now(), platform, appVersion, protocolVersion, deviceId);
+      AND (last_seen_at IS NULL OR last_seen_at <= ? OR platform IS NOT COALESCE(?, platform) OR app_version <> ? OR protocol_version <> ?)
+  `).run(now, platform, appVersion, protocolVersion, deviceId, now - 60_000, platform, appVersion, protocolVersion);
 }
 
-export function touchDevice(store: Store, deviceId: string): void {
-  store.db.prepare('UPDATE devices SET last_seen_at = ? WHERE id = ? AND removed_at IS NULL').run(store.now(), deviceId);
+export function touchDevice(store: Store, deviceId: string, disconnect = false): void {
+  const now = store.now();
+  store.db.prepare(`UPDATE devices SET last_seen_at=? WHERE id=? AND removed_at IS NULL
+    AND (? OR last_seen_at IS NULL OR last_seen_at <= ?)`).run(now, deviceId, Number(disconnect), now - 60_000);
 }
 
 export class UnknownDeviceError extends Error {

@@ -60,7 +60,7 @@ export async function startLinkServices(input: {
     events,
     router,
     registry,
-    idempotency: new IdempotencyCache(input.store.now),
+    idempotency: new IdempotencyCache(input.store),
     transfers,
     gateEndpointId: () => getSetting(input.store, 'gateEndpointId'),
     http: createHttpConnectionHandler(input.browser ?? (() => undefined)),

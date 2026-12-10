@@ -148,7 +148,11 @@ export class CloudClient {
       throw error;
     }
     this.link = link;
-    const receiving = this.receive(link);
+    const receiving = this.receive(link).then(undefined, (error: Error) => {
+      if (this.link !== link) return;
+      this.failPending(error);
+      this.close();
+    });
     let hello: HelloResult;
     try {
       hello = await this.request('session.hello', {
@@ -288,8 +292,8 @@ export class CloudClient {
     else pending.resolve(message.result);
   }
 
-  private failPending(): void {
-    for (const pending of this.pending.values()) pending.reject(new CloudDisconnectedError());
+  private failPending(error: Error = new CloudDisconnectedError()): void {
+    for (const pending of this.pending.values()) pending.reject(error);
     this.pending.clear();
   }
 }

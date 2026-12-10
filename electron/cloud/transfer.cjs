@@ -697,6 +697,7 @@ function createTransferHost(options) {
         if (picked !== null) records.setFolder(server.serverId, conversationId, picked);
         return picked;
       }
+      case 'writeBack.folder': return records.folder(server.serverId, conversationFolder(request.conversationId))?.root ?? null;
       case 'writeBack.list': return records.list('writeBack', server.serverId);
       case 'writeBack.save': {
         const record = schemas().writeBackRecordSchema.parse(request.record);

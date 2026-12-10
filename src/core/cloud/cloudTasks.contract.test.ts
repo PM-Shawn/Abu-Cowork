@@ -35,7 +35,7 @@ it('finds the v1 conversations this computer has to write back', async () => {
   const result = methods['conversations.list'].result.parse(listed.result);
   expect(result.items.find((item) => item.status === 'queued')).toMatchObject({ queuePosition: 0 });
   expect(result.items.find((item) => item.status === 'waiting')).toMatchObject({ waitingFor: 'approval' });
-  const { value } = deps({ 'conversations.list': result }, {});
+  const { value } = deps({ 'conversations.list': result }, { 'writeBack.folder': null });
   expect(await pendingWriteBacks(value)).toEqual([{ conversationId: 'conversation-1', root: '/Users/me/Reports' }]);
 });
 

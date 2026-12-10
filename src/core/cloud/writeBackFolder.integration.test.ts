@@ -2,7 +2,7 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { sha, startDeskApp, startDeskServer, type DeskApp, type DeskServer } from '@/test/cloudDesktop';
-import { chooseWriteBackFolder, writeBack } from './writeBack';
+import { chooseWriteBackFolder, writeBack, writeBackPending } from './writeBack';
 
 // Which folders a write-back may change: only the one this computer sent the task from or the
 // one the person picked in the main process's dialog. A folder the renderer names is checked
@@ -84,6 +84,15 @@ describe('folders a write-back may change', () => {
     await expect(app.host.dispatch('writeBack.remove', request(task.conversationId, local), { serverId: server.session.identity.serverId }))
       .rejects.toMatchObject({ code: 'invalid' });
     expect(await fs.readFile(path.join(local, 'notes.txt'), 'utf8')).toBe('notes');
+  });
+
+  it('writes pending results at the next connection into the folder the person picked in place of the one the task came from', async () => {
+    const task = await server.task({ base: {}, files: { 'report.txt': 'cloud' } });
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app'), chooseFolder: async () => elsewhere });
+    await chooseWriteBackFolder(app.deps, task.conversationId);
+
+    expect(await writeBackPending(app.writeBackDeps())).toEqual([expect.objectContaining({ status: 'done', root: elsewhere })]);
+    expect(await fs.readFile(path.join(elsewhere, 'report.txt'), 'utf8')).toBe('cloud');
   });
 
   it('keeps a version the person saved before the delete, under its own name and with nothing hidden left behind', async () => {

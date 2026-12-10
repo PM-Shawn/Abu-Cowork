@@ -181,12 +181,19 @@ async function writeFile(deps: WriteBackDeps, record: WriteBackRecord, loopId: s
 
 /**
  * Conversations whose results this computer still has to write back, for when it connects
- * (tech plan §11.2: a computer that was offline checks on its next connection).
+ * (tech plan §11.2: a computer that was offline checks on its next connection). Each goes to
+ * the folder the main process holds for it (the one the person picked last, else the one the
+ * task came from), and to the folder the task came from when the main process holds none.
  */
 export async function pendingWriteBacks(deps: CloudTaskDeps): Promise<Array<{ conversationId: string; root: string }>> {
   const { items } = await deps.call('conversations.list', {});
-  return items.filter((item) => item.writeBackPending && item.origin?.deviceId === deps.deviceId && item.origin.path)
-    .map((item) => ({ conversationId: item.id, root: item.origin!.path! }));
+  const pending = items.filter((item) => item.writeBackPending && item.origin?.deviceId === deps.deviceId && item.origin.path);
+  const roots: Array<{ conversationId: string; root: string }> = [];
+  for (const item of pending) {
+    const chosen = await deps.host<string | null>('writeBack.folder', { serverId: deps.serverId, conversationId: item.id });
+    roots.push({ conversationId: item.id, root: chosen ?? item.origin!.path! });
+  }
+  return roots;
 }
 
 /**

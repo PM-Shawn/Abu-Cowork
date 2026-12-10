@@ -196,6 +196,39 @@ describe('migration settings', () => {
     expect(readMigratedProviders(fixture.store).map(({ id }) => id)).toEqual(['included']);
   });
 
+  it('fails a setting, a connector and preferences stamped more than an hour after the server time, and keeps what it holds', async () => {
+    const now = fixture.clock();
+    const hour = 60 * 60 * 1000;
+    const honest = { time: now, counter: 0, deviceId: a };
+    const ahead = { time: now + hour + 1, counter: 0, deviceId: a };
+    await migration(a, {
+      clientRequestId,
+      providers: [{ id: 'p', hlc: honest, config: { name: 'Kept' }, secrets: {} }],
+      sitePermissions: [{ id: 's', hlc: honest, site: 's', verdict: 'allowed' }],
+      connectors: [{ id: 'c', hlc: honest, connector }],
+      preferences: { hlc: honest, values: { language: 'zh-CN' } },
+    });
+    const result = await migration(a, {
+      clientRequestId,
+      providers: [{ id: 'p', hlc: ahead, deleted: true }],
+      sitePermissions: [{ id: 's', hlc: ahead, site: 's', verdict: 'denied' }],
+      connectors: [{ id: 'c', hlc: ahead, deleted: true }],
+      preferences: { hlc: ahead, values: { language: 'en-US' } },
+    });
+    expect(result.items.map(({ category, status }) => [category, status])).toEqual([
+      ['providers', 'failed'], ['sitePermissions', 'failed'], ['connectors', 'failed'], ['preferences', 'failed'],
+    ]);
+    for (const item of result.items) expect(item).toMatchObject({ reason: expect.stringMatching(/^clockAhead: /) });
+    expect(readMigratedProviders(fixture.store).map(({ id }) => id)).toEqual(['p']);
+    expect(readMigratedSitePermissions(fixture.store)).toEqual({ s: 'allowed' });
+    expect(readMigratedConnectors(fixture.store).map(({ id }) => id)).toEqual(['c']);
+    expect(readMigratedPreferences(fixture.store)).toEqual({ language: 'zh-CN' });
+
+    const atLimit = { time: now + hour, counter: 0, deviceId: a };
+    const accepted = await migration(a, { clientRequestId, preferences: { hlc: atLimit, values: { language: 'en-US' } } });
+    expect(accepted.items).toEqual([{ category: 'preferences', item: { id: 'values' }, status: 'applied' }]);
+  });
+
   describe('preferences', () => {
     const values = {
       language: 'zh-CN', activeModel: { providerId: 'p', modelId: 'm' }, maxOutputTokens: 2048, contextWindowSize: 64000,

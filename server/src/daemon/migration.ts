@@ -5,6 +5,7 @@ import type { LinkServices } from '../link/services';
 import type { MethodContext } from '../link/session';
 import { RpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
+import { clockAheadReason } from './clockAhead';
 import { replaceDeviceTools, serverConnectorProbe, type Connector, type ConnectorProbe } from './connectors';
 import { createLibrary, libraryCategory, type Library } from './library';
 
@@ -273,6 +274,11 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
             items.push({ category, item, status: 'failed', reason: 'invalidClockOwner' });
             continue;
           }
+          const ahead = clockAheadReason(entry.hlc, store.now());
+          if (ahead) {
+            items.push({ category, item, status: 'failed', reason: ahead });
+            continue;
+          }
           const key = `migration:${category}:${entry.id}`;
           const row = getSetting.get(key) as { value: string } | undefined;
           const old = row ? JSON.parse(row.value) as SettingValue : undefined;
@@ -296,6 +302,11 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
         const item = { id: entry.id };
         if (entry.hlc.deviceId !== deviceId) {
           items.push({ category, item, status: 'failed', reason: 'invalidClockOwner' });
+          continue;
+        }
+        const ahead = clockAheadReason(entry.hlc, store.now());
+        if (ahead) {
+          items.push({ category, item, status: 'failed', reason: ahead });
           continue;
         }
         const old = getConnector.get(entry.id) as unknown as ConnectorRow | undefined;
@@ -334,8 +345,11 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
         const key = preferencesPrefix + deviceId;
         const row = getSetting.get(key) as { value: string } | undefined;
         const checked = taskPreferences.safeParse(values);
+        const ahead = clockAheadReason(hlc, store.now());
         if (hlc.deviceId !== deviceId) {
           items.push({ category: 'preferences', item: preferencesItem, status: 'failed', reason: 'invalidClockOwner' });
+        } else if (ahead) {
+          items.push({ category: 'preferences', item: preferencesItem, status: 'failed', reason: ahead });
         } else if (!checked.success) {
           items.push({ category: 'preferences', item: preferencesItem, status: 'failed', reason: `invalidPreferences: ${preferenceIssues(checked.error)}` });
         } else if (row && compareHlc(hlc, (JSON.parse(row.value) as { hlc: Hlc }).hlc) <= 0) {

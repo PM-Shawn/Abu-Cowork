@@ -8,6 +8,7 @@ import { formatMemoryIndex, MAX_MEMORY_FILES, MEMORY_INDEX_FILENAME, parseBoolFi
 import type { EventLog } from '../link/events';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
+import { clockAheadReason } from './clockAhead';
 
 type FileOffer = Pick<z.output<typeof methods['library.files.put']['params']>, 'path' | 'sha256' | 'size'>;
 type PullResult = z.output<typeof methods['library.pull']['result']>;
@@ -197,6 +198,8 @@ export function createLibrary(store: Store, transfers: TransferRegistry, publish
     apply(deviceId: string, change: Change | InitialFile) {
       if (!libraryCategory(change.path)) return clientFailure('invalidLibraryPath');
       if ('hlc' in change && change.hlc.deviceId !== deviceId) return clientFailure('invalidClockOwner');
+      const ahead = 'hlc' in change ? clockAheadReason(change.hlc, store.now()) : undefined;
+      if (ahead) return clientFailure(ahead);
       const key = 'transferId' in change ? 'library:receipt:' + change.transferId : undefined;
       if (key && 'transferId' in change) {
         const saved = receipt.get(key, deviceId);

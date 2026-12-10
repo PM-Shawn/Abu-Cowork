@@ -70,6 +70,22 @@ describe('folders a write-back may change', () => {
     expect(await fs.readFile(path.join(elsewhere, 'notes.txt'), 'utf8')).toBe('notes');
   });
 
+  it('asks for a folder again when another folder of the same name took the place of the chosen one', async () => {
+    const task = await server.task({ base: { 'notes.txt': 'notes' }, files: { 'notes.txt': 'cloud' } });
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app'), chooseFolder: async () => local });
+    await chooseWriteBackFolder(app.deps, task.conversationId);
+    await fs.rename(local, path.join(server.dir, 'moved'));
+    await fs.mkdir(local);
+    await fs.writeFile(path.join(local, 'notes.txt'), 'notes');
+
+    expect(await app.host.dispatch('writeBack.inspect', { ...request(task.conversationId, local), paths: [] },
+      { serverId: server.session.identity.serverId })).toMatchObject({ rootExists: false });
+    expect(await writeBack(app.writeBackDeps(), task.conversationId, local)).toEqual({ status: 'needsFolder', conversationId: task.conversationId });
+    await expect(app.host.dispatch('writeBack.remove', request(task.conversationId, local), { serverId: server.session.identity.serverId }))
+      .rejects.toMatchObject({ code: 'invalid' });
+    expect(await fs.readFile(path.join(local, 'notes.txt'), 'utf8')).toBe('notes');
+  });
+
   it('keeps a version the person saved before the delete, under its own name and with nothing hidden left behind', async () => {
     const task = await server.task({ base: { 'notes.txt': 'notes' }, files: {} });
     app = startDeskApp(server, { appData: path.join(server.dir, 'app') });

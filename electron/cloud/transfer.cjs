@@ -465,13 +465,17 @@ function createTransferHost(options) {
    * The folder a write-back of `request.conversationId` may change: the one this computer sent
    * the task from (`upload.created`) or the one the person picked (`writeBack.chooseFolder`).
    * The renderer's `root` only has to name it. Null when it is not that folder, or when the
-   * folder is gone or has become a link.
+   * folder is gone, has become a link or is another folder under the same name.
    */
   async function chosenRoot(server, request) {
     const root = absoluteFolder(request.root);
-    if (records.folder(server.serverId, conversationFolder(request.conversationId)) !== root) return null;
-    const stat = await lstatOrNull(root);
-    return stat?.isDirectory() ? root : null;
+    const chosen = records.folder(server.serverId, conversationFolder(request.conversationId));
+    if (chosen?.root !== root) return null;
+    const stat = await fs.lstat(root, { bigint: true }).catch((error) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    return stat?.isDirectory() && String(stat.dev) === chosen.device && String(stat.ino) === chosen.inode ? root : null;
   }
 
   async function writeBackRoot(server, request) {

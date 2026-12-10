@@ -45,6 +45,8 @@ function createUploadRecords(dataDir) {
         server_id TEXT NOT NULL,
         conversation_id TEXT NOT NULL,
         root TEXT NOT NULL,
+        device TEXT NOT NULL,
+        inode TEXT NOT NULL,
         PRIMARY KEY (server_id, conversation_id)
       ) STRICT;
     `);
@@ -86,14 +88,21 @@ function createUploadRecords(dataDir) {
     },
     /**
      * The folder a task's results may be written into: the one this computer sent it from, or
-     * the one the person picked for it. Null when there is none.
+     * the one the person picked for it, with the identity (`device`, `inode`) it had then, so a
+     * folder of the same name put in its place is not taken for it. Null when there is none.
      */
     folder(serverId, conversationId) {
-      return db.prepare('SELECT root FROM write_back_folders WHERE server_id = ? AND conversation_id = ?').get(serverId, conversationId)?.root ?? null;
+      const row = db.prepare('SELECT root, device, inode FROM write_back_folders WHERE server_id = ? AND conversation_id = ?')
+        .get(serverId, conversationId);
+      return row ? { root: row.root, device: row.device, inode: row.inode } : null;
     },
+    /** Registers `root` as it is now: a folder, never a link. */
     setFolder(serverId, conversationId, root) {
-      db.prepare(`INSERT INTO write_back_folders (server_id, conversation_id, root) VALUES (?, ?, ?)
-        ON CONFLICT (server_id, conversation_id) DO UPDATE SET root = excluded.root`).run(serverId, conversationId, root);
+      const stat = fs.lstatSync(root, { bigint: true });
+      if (!stat.isDirectory()) throw new Error('A write-back folder is a folder');
+      db.prepare(`INSERT INTO write_back_folders (server_id, conversation_id, root, device, inode) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (server_id, conversation_id) DO UPDATE SET root = excluded.root, device = excluded.device, inode = excluded.inode`)
+        .run(serverId, conversationId, root, String(stat.dev), String(stat.ino));
     },
     close() {
       db.close();

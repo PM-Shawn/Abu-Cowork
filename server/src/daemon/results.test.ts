@@ -3,10 +3,10 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, linkSync, mkdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { RpcErrorCode } from '@abu/protocol';
+import { MAX_EXCLUDED_NAME_BYTES, methods, RpcErrorCode } from '@abu/protocol';
 import { TransferRegistry, TRANSFER_TTL_MS } from '../link/transfers';
 import { testStore } from '../testing/fixtures';
-import { createResults, MAX_PENDING_DOWNLOADS } from './results';
+import { createResults, MAX_PENDING_DOWNLOADS, shownName } from './results';
 import { bulkDownload, memoryBulk } from './testing/fileServer';
 import { markWriteBackPending, workspaceDirectory } from './workspaces';
 
@@ -75,7 +75,7 @@ describe('task results', () => {
         symlinkSync('../../outside.txt', join(task.root, 'out.txt'));
         execFileSync('mkfifo', [join(task.root, 'pipe')]);
         expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [
-          { path: 'linked.txt', reason: 'hardLink' }, { path: 'out.txt', reason: 'linkOutside' }, { path: 'pipe', reason: 'special' },
+          { name: 'linked.txt', reason: 'hardLink' }, { name: 'out.txt', reason: 'linkOutside' }, { name: 'pipe', reason: 'special' },
         ] });
         await expect(task.results.get('desktop-a', task.id, 'linked.txt')).rejects.toThrow('linked.txt is not a file');
       } finally {
@@ -92,14 +92,30 @@ describe('task results', () => {
         writeFileSync(join(task.root, 'draft.'), 'new');
         writeFileSync(join(task.root, 'a:b.txt'), 'new');
         writeFileSync(join(task.root, 'kept.txt'), 'z');
-        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [
-          { path: 'AUX', reason: 'unportableName' }, { path: 'CON.txt', reason: 'unportableName' },
-          { path: 'a:b.txt', reason: 'unportableName' }, { path: 'draft.', reason: 'unportableName' },
+        const listed = await task.results.changes(task.id);
+        expect(listed).toEqual({ revision: 1, changes: [], excluded: [
+          { name: 'AUX', reason: 'unportableName' }, { name: 'CON.txt', reason: 'unportableName' },
+          { name: 'a:b.txt', reason: 'unportableName' }, { name: 'draft.', reason: 'unportableName' },
         ] });
+        // What the computer receives passes the protocol's check, though no computer can write these names.
+        expect(methods['results.changes'].result.parse(listed)).toEqual(listed);
         await expect(task.results.get('desktop-a', task.id, 'CON.txt')).rejects.toThrow('CON.txt is not a name every computer can hold');
       } finally {
         task.dispose();
       }
+    });
+
+    // A path this long fits only on a disk whose paths may pass 1024 bytes (Linux, where tasks run).
+    it('shows a held-back path longer than the protocol takes cut short', () => {
+      const held = [...['报', '告', '书', '稿', '表'].map((character) => character.repeat(80)), 'x:y.txt'].join('/');
+      const name = shownName(held);
+      expect(Buffer.byteLength(held)).toBeGreaterThan(MAX_EXCLUDED_NAME_BYTES);
+      expect(Buffer.byteLength(name)).toBeLessThanOrEqual(MAX_EXCLUDED_NAME_BYTES);
+      expect(name.endsWith('…') && held.startsWith(name.slice(0, -1))).toBe(true);
+      expect(Buffer.byteLength(shownName(held.slice(0, -1)))).toBeGreaterThan(MAX_EXCLUDED_NAME_BYTES - 6);
+      expect(shownName('a:b.txt')).toBe('a:b.txt');
+      expect(methods['results.changes'].result.parse({ revision: 1, changes: [], excluded: [{ name, reason: 'unportableName' }] }))
+        .toEqual({ revision: 1, changes: [], excluded: [{ name, reason: 'unportableName' }] });
     });
 
     it('does not list a base file as deleted when the name held back above it differs only in case', async () => {
@@ -107,7 +123,7 @@ describe('task results', () => {
       try {
         mkdirSync(join(task.root, 'aux'));
         writeFileSync(join(task.root, 'aux', 'notes.txt'), 'y');
-        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [{ path: 'aux', reason: 'unportableName' }] });
+        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [{ name: 'aux', reason: 'unportableName' }] });
       } finally {
         task.dispose();
       }
@@ -120,7 +136,7 @@ describe('task results', () => {
         writeFileSync(join(task.root, 'Report.txt'), 'one');
         writeFileSync(join(task.root, 'report.txt'), 'two');
         expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [
-          { path: 'Report.txt', reason: 'nameConflict' }, { path: 'report.txt', reason: 'nameConflict' },
+          { name: 'Report.txt', reason: 'nameConflict' }, { name: 'report.txt', reason: 'nameConflict' },
         ] });
       } finally {
         task.dispose();
@@ -133,7 +149,7 @@ describe('task results', () => {
       try {
         writeFileSync(join(task.root, NFC), 'one');
         writeFileSync(join(task.root, NFD), 'two');
-        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [{ path: NFC, reason: 'nameConflict' }] });
+        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [{ name: NFC, reason: 'nameConflict' }] });
       } finally {
         task.dispose();
       }

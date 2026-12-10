@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants, createReadStream, lstatSync, readlinkSync } from 'node:fs';
 import { lstat, open, readdir, readlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { isPortableName, methods, portablePathKey, RpcErrorCode } from '@abu/protocol';
+import { isPortableName, MAX_EXCLUDED_NAME_BYTES, methods, portablePathKey, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
 import type { MethodRouter } from '../link/session';
 import { RpcFailure } from '../link/rpcFailure';
@@ -14,6 +14,8 @@ import { nameKey, namesInside, resolveInside, workspaceDirectory } from './works
 type ChangesResult = z.input<(typeof methods)['results.changes']['result']>;
 type Change = ChangesResult['changes'][number];
 export type ExcludedResult = ChangesResult['excluded'][number];
+/** A path the folder holds back, with why; it may be a name no computer can write. */
+export interface HeldBack { path: string; reason: ExcludedResult['reason'] }
 type AppliedParams = z.output<(typeof methods)['results.applied']['params']>;
 
 /** What a folder holds at a path, as the upload manifest records it. */
@@ -47,7 +49,18 @@ export interface FolderListing {
   /** Regular files and the links that stay inside, by their path in NFC. */
   entries: Map<string, FolderEntry>;
   /** Paths the folder holds that are not listed, with why; nothing at or below them counts as deleted. */
-  excluded: ExcludedResult[];
+  excluded: HeldBack[];
+}
+
+/** How a held-back path is shown: whole, or cut to `MAX_EXCLUDED_NAME_BYTES` with 「…」 at its end. */
+export function shownName(path: string): string {
+  if (Buffer.byteLength(path) <= MAX_EXCLUDED_NAME_BYTES) return path;
+  let shown = '';
+  for (const character of path) {
+    if (Buffer.byteLength(shown + character + '…') > MAX_EXCLUDED_NAME_BYTES) break;
+    shown += character;
+  }
+  return `${shown}…`;
 }
 
 const byPath = (left: { path: string }, right: { path: string }) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
@@ -60,7 +73,7 @@ const byPath = (left: { path: string }, right: { path: string }) => (left.path <
  */
 export async function listFolder(root: string): Promise<FolderListing> {
   const entries = new Map<string, FolderEntry>();
-  const excluded: ExcludedResult[] = [];
+  const excluded: HeldBack[] = [];
   async function walk(directory: string, prefix: string): Promise<void> {
     const spellings = new Map<string, string[]>();
     for (const name of await readdir(directory)) {
@@ -178,7 +191,8 @@ export function createResults(store: Store, transfers: TransferRegistry) {
           changes.push({ path, kind: 'deleted', baseSha256: previous.sha256, size: previous.size, executable: previous.executable === 1 });
         }
       }
-      return { revision: workspace.revision, changes: changes.sort(byPath), excluded };
+      return { revision: workspace.revision, changes: changes.sort(byPath),
+        excluded: excluded.map((entry) => ({ name: shownName(entry.path), reason: entry.reason })) };
     },
 
     async get(deviceId: string, conversationId: string, path: string) {

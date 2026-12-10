@@ -44,13 +44,21 @@ export const fileChanges = z.array(z.discriminatedUnion('kind', [
   z.strictObject({ ...changeFields, kind: z.literal('deleted'), baseSha256: sha256, newSha256: z.null().optional() }),
 ]).refine((change) => !('linkTarget' in change) || change.linkTarget === undefined ||
   linkStaysInFolder(change.path, change.linkTarget), { message: 'Expected a link target inside the folder' }));
+/** The longest name of an excluded result, in UTF-8 bytes. */
+export const MAX_EXCLUDED_NAME_BYTES = 1024;
+const utf8 = new TextEncoder();
 /**
- * A path of the task folder that stays on the server, with why: names a computer may hold as
+ * An entry of the task folder that stays on the server, with why: names a computer may hold as
  * one file (`portablePathKey`), a file with another hard link, a link out of the folder, neither
- * file, folder nor link, or a name not every computer can hold (`isPortableName`).
+ * file, folder nor link, or a name not every computer can hold (`isPortableName`). `name` is its
+ * path in the folder, cut to `MAX_EXCLUDED_NAME_BYTES`, for showing only: it may be a name no
+ * computer can write, so it is never checked as a path and never used for a file operation.
  */
-export const excludedResult = z.strictObject({ path: filePath,
-  reason: z.enum(['nameConflict', 'hardLink', 'linkOutside', 'special', 'unportableName']) });
+export const excludedResult = z.strictObject({
+  name: z.string().min(1).refine((name) => utf8.encode(name).length <= MAX_EXCLUDED_NAME_BYTES,
+    { message: `Expected at most ${MAX_EXCLUDED_NAME_BYTES} bytes` }),
+  reason: z.enum(['nameConflict', 'hardLink', 'linkOutside', 'special', 'unportableName']),
+});
 const resultRevision = uint;
 const appliedFile = z.discriminatedUnion('outcome', [
   z.strictObject({ path: filePath, outcome: z.literal('written'), newSha256: sha256 }),

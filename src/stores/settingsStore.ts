@@ -2005,7 +2005,7 @@ export const useSettingsStore = create<SettingsStore>()(
       // in this source file, so that a seeded localStorage entry can never
       // drift from the app's own version. A constant here would break it.
       name: 'abu-settings',
-      version: 56,
+      version: 57,
       // The default is `createJSONStorage(() => localStorage)`; this is the
       // same thing with a per-field merge and a read-back confirmation for the
       // browser authorization fields (S18). See `settingsStateStorage`.
@@ -2958,11 +2958,11 @@ export const useSettingsStore = create<SettingsStore>()(
           }
         }
 
-        // V56: the four office-document skills (docx, xlsx, pptx, pdf) are on by
-        // default, so the pre-delivery check they carry runs. Stores older than 56
+        // V57: the four office-document skills (docx, xlsx, pptx, pdf) are on by
+        // default, so the pre-delivery check they carry runs. Stores older than 57
         // had them in the default disabled list, so drop them from it once; a
-        // choice made from V56 on is kept.
-        if (version < 56 && Array.isArray(state.disabledSkills)) {
+        // choice made from V57 on is kept.
+        if (version < 57 && Array.isArray(state.disabledSkills)) {
           const officeSkills = new Set(['docx', 'xlsx', 'pptx', 'pdf']);
           state.disabledSkills = (state.disabledSkills as unknown[]).filter(
             (name) => !(typeof name === 'string' && officeSkills.has(name)),

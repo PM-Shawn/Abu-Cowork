@@ -1044,7 +1044,7 @@ describe('settingsStore labs flags', () => {
     });
   });
 
-  describe('v56 migration (office-document skills on by default)', () => {
+  describe('v57 migration (office-document skills on by default)', () => {
     const getMigrate = () =>
       (useSettingsStore as unknown as {
         persist: { getOptions: () => { migrate: (data: unknown, version: number) => Record<string, unknown> } };
@@ -1058,21 +1058,21 @@ describe('settingsStore labs flags', () => {
       expect(disabled).toContain('canvas-design');
     });
 
-    it.each([7, 30, 55])('a store at version %i loses the four office skills and keeps the rest', (version) => {
+    it.each([7, 30, 55, 56])('a store at version %i loses the four office skills and keeps the rest', (version) => {
       const migrated = getMigrate()({
         disabledSkills: ['alert-sop', 'docx', 'canvas-design', 'pdf', 'pptx', 'xlsx', 'my-own-skill'],
       }, version);
       expect(migrated.disabledSkills).toEqual(['alert-sop', 'canvas-design', 'my-own-skill']);
     });
 
-    it('a store older than 7 ends without them too (V7 writes the old default, V56 removes four)', () => {
+    it('a store older than 7 ends without them too (V7 writes the old default, V57 removes four)', () => {
       const migrated = getMigrate()({}, 6);
       for (const name of OFFICE) expect(migrated.disabledSkills).not.toContain(name);
       expect(migrated.disabledSkills).toContain('canvas-design');
     });
 
-    it('a store at version 56 keeps a deliberate choice to disable one', () => {
-      const migrated = getMigrate()({ disabledSkills: ['docx'] }, 56);
+    it('a store at version 57 keeps a deliberate choice to disable one', () => {
+      const migrated = getMigrate()({ disabledSkills: ['docx'] }, 57);
       expect(migrated.disabledSkills).toEqual(['docx']);
     });
 

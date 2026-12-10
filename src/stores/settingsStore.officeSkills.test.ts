@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useSettingsStore, __resetBrowserConfigPersistenceForTests } from './settingsStore';
 
 /**
- * V56 (docx, xlsx, pptx and pdf skills on by default), driven through a real rehydrate of a stored
+ * V57 (docx, xlsx, pptx and pdf skills on by default), driven through a real rehydrate of a stored
  * blob rather than by calling migrate on its own. The unit cases for migrate itself sit in
  * settingsStore.test.ts.
  */
@@ -42,8 +42,9 @@ beforeEach(async () => {
 });
 afterEach(async () => { await drained(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-describe('V56 office skills on by default: hydrate a stored profile', () => {
-  it.each([30, 55])('a V%i profile with the old default list comes up with the four skills on and is saved at 56', async (version) => {
+describe('V57 office skills on by default: hydrate a stored profile', () => {
+  // V56 is the image-generation watermark step; a V56 profile still has the old default list
+  it.each([30, 55, 56])('a V%i profile with the old default list comes up with the four skills on and is saved at 57', async (version) => {
     await hydrateFrom(version, { disabledSkills: [...OLD_DEFAULT] });
     expect(useSettingsStore.getState().disabledSkills).toEqual(NEW_DEFAULT);
     // The blob may stay at the old version on disk until the next write; that is safe because the
@@ -58,8 +59,8 @@ describe('V56 office skills on by default: hydrate a stored profile', () => {
     expect(disabled).toContain('canvas-design');
   });
 
-  it('a V56 profile is not touched: a user who turned docx off keeps it off', async () => {
-    await hydrateFrom(56, { disabledSkills: ['docx', 'my-skill'] });
+  it('a V57 profile is not touched: a user who turned docx off keeps it off', async () => {
+    await hydrateFrom(57, { disabledSkills: ['docx', 'my-skill'] });
     expect(useSettingsStore.getState().disabledSkills).toEqual(['docx', 'my-skill']);
   });
 
@@ -86,13 +87,13 @@ describe('V56 office skills on by default: hydrate a stored profile', () => {
   });
 });
 
-describe('V56 migrate: damaged and repeated input', () => {
+describe('V57 migrate: damaged and repeated input', () => {
   it('running it twice gives the same list as running it once', () => {
     const once = migrate()({ disabledSkills: [...OLD_DEFAULT] }, 55);
     const twice = migrate()(structuredClone(once), 55);
     expect(twice.disabledSkills).toEqual(once.disabledSkills);
     // a copy re-labelled as version 55 by an older build is cleaned again, which is the documented trade-off
-    expect(migrate()(structuredClone(once), 56).disabledSkills).toEqual(once.disabledSkills);
+    expect(migrate()(structuredClone(once), 57).disabledSkills).toEqual(once.disabledSkills);
   });
 
   it('removes every copy of a name that appears twice', () => {

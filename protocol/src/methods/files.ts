@@ -49,6 +49,7 @@ export const fileChanges = z.array(z.discriminatedUnion('kind', [
  * NFC, a file with another hard link, a link out of the folder, or neither file, folder nor link.
  */
 export const excludedResult = z.strictObject({ path: filePath, reason: z.enum(['nameConflict', 'hardLink', 'linkOutside', 'special']) });
+const resultRevision = uint;
 const appliedFile = z.discriminatedUnion('outcome', [
   z.strictObject({ path: filePath, outcome: z.literal('written'), newSha256: sha256 }),
   z.strictObject({ path: filePath, outcome: z.enum(['deleted', 'savedAside', 'skipped']), newSha256: sha256.optional() }),
@@ -74,16 +75,21 @@ export const fileMethods = {
   },
   'uploads.put': { params: mutation({ uploadId: id, chunkSha256: sha256 }), result: uploadTransfer },
   'uploads.commit': { params: mutation({ uploadId: id }), result: z.strictObject({ workspaceId: id }) },
+  /** `revision` counts the runs whose results the folder holds; each run that ends adds one. */
   'results.changes': {
     params: z.strictObject({ conversationId: id }),
-    result: z.strictObject({ changes: fileChanges, excluded: z.array(excludedResult) }),
+    result: z.strictObject({ revision: resultRevision, changes: fileChanges, excluded: z.array(excludedResult) }),
   },
   'results.get': {
     params: z.strictObject({ conversationId: id, path: filePath }),
-    result: transfer.extend({ kind: z.enum(['download', 'writeBack']) }),
+    result: transfer.extend({ kind: z.enum(['download', 'writeBack']), revision: resultRevision }),
   },
+  /**
+   * Taken only from the computer the task came from. A receipt for an earlier `revision` than
+   * the current one is answered as handled and changes nothing.
+   */
   'results.applied': {
-    params: mutation({ conversationId: id, applied: z.array(appliedFile) }),
+    params: mutation({ conversationId: id, revision: resultRevision, applied: z.array(appliedFile) }),
     result: ack,
   },
   'cloudFolders.list': { params: empty, result: z.strictObject({ items: z.array(cloudFolder) }) },

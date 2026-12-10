@@ -89,6 +89,8 @@ export const writeBackRecordSchema = z.strictObject({
   serverId: z.string().min(1),
   conversationId: z.string().min(1),
   root: z.string().min(1),
+  /** The revision of the results `changes` lists; the receipt names it. */
+  revision: z.number().int().nonnegative(),
   changes: z.array(fileChangeSchema),
   /** What happened to each file so far, by path; a file listed here is never written again. */
   outcomes: z.record(z.string(), appliedFileSchema),

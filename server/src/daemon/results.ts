@@ -109,16 +109,21 @@ interface ManifestRow { path: string; kind: 'file' | 'symlink'; size: number; sh
 
 export function createResults(store: Store, transfers: TransferRegistry) {
   function conversation(conversationId: string) {
-    const row = store.db.prepare('SELECT workspace_kind, workspace_id FROM conversations WHERE id = ? AND deleted_at IS NULL')
-      .get(conversationId) as { workspace_kind: 'upload' | 'cloudFolder' | 'empty' | null; workspace_id: string | null } | undefined;
+    const row = store.db.prepare(`SELECT workspace_kind, workspace_id, origin_device_id, result_revision FROM conversations
+      WHERE id = ? AND deleted_at IS NULL`).get(conversationId) as {
+        workspace_kind: 'upload' | 'cloudFolder' | 'empty' | null; workspace_id: string | null; origin_device_id: string | null; result_revision: number;
+      } | undefined;
     if (!row) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
     const kind = row.workspace_kind ?? 'empty';
     const id = row.workspace_id ?? conversationId;
-    return { kind, id, root: workspaceDirectory(store.dataDir, kind, id) };
+    return { kind, id, root: workspaceDirectory(store.dataDir, kind, id), originDeviceId: row.origin_device_id, revision: row.result_revision };
   }
 
   return {
-    /** The task folder compared with its base: what the computer that sent it last has (§11.2). */
+    /**
+     * The task folder compared with its base: what the computer that sent it last has (§11.2).
+     * The revision is read first, so a run that ends while the folder is read makes it old.
+     */
     async changes(conversationId: string): Promise<ChangesResult> {
       const workspace = conversation(conversationId);
       if (workspace.kind === 'cloudFolder') throw new RpcFailure(RpcErrorCode.invalidParams, 'A cloud folder stays on the server');
@@ -141,17 +146,25 @@ export function createResults(store: Store, transfers: TransferRegistry) {
           changes.push({ path, kind: 'deleted', baseSha256: previous.sha256, size: previous.size, executable: previous.executable === 1 });
         }
       }
-      return { changes: changes.sort(byPath), excluded };
+      return { revision: workspace.revision, changes: changes.sort(byPath), excluded };
     },
 
-    get(deviceId: string, conversationId: string, path: string) {
-      return offerFolderFile(store, transfers, deviceId, conversation(conversationId).root, path);
+    async get(deviceId: string, conversationId: string, path: string) {
+      const workspace = conversation(conversationId);
+      return { ...(await offerFolderFile(store, transfers, deviceId, workspace.root, path)), revision: workspace.revision };
     },
 
-    /** The computer wrote the results back: its copy is the base for the next comparison. */
-    applied(params: AppliedParams) {
+    /**
+     * The computer the task came from wrote the results of `revision` back: its copy is the base
+     * for the next comparison. A receipt for an earlier revision changes nothing.
+     */
+    applied(deviceId: string, params: AppliedParams) {
       const workspace = conversation(params.conversationId);
       if (workspace.kind === 'cloudFolder') throw new RpcFailure(RpcErrorCode.invalidParams, 'A cloud folder stays on the server');
+      if (workspace.originDeviceId !== deviceId) {
+        throw new RpcFailure(RpcErrorCode.invalidParams, 'Only the computer the task came from writes its results back');
+      }
+      if (params.revision !== workspace.revision) return { ok: true as const };
       const upsert = store.db.prepare(`INSERT INTO file_manifests (workspace_id, path, kind, size, sha256, mtime, executable, link_target)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (workspace_id, path) DO UPDATE SET kind = excluded.kind, size = excluded.size,
         sha256 = excluded.sha256, mtime = excluded.mtime, executable = excluded.executable, link_target = excluded.link_target`);
@@ -179,5 +192,5 @@ export type Results = ReturnType<typeof createResults>;
 export function registerResultMethods(router: MethodRouter, results: Results): void {
   router.register('results.changes', (params) => results.changes(params.conversationId));
   router.register('results.get', (params, context) => results.get(context.device.deviceId, params.conversationId, params.path));
-  router.register('results.applied', (params) => results.applied(params));
+  router.register('results.applied', (params, context) => results.applied(context.device.deviceId, params));
 }

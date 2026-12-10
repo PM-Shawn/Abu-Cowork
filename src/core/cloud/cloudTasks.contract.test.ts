@@ -1,10 +1,13 @@
 import { expect, it } from 'vitest';
 import { methods } from '@abu/protocol';
 import listed from '../../../protocol/fixtures/v1/conversations.list.response.json';
+import applied from '../../../protocol/fixtures/v1/results.applied.request.json';
+import changed from '../../../protocol/fixtures/v1/results.changes.response.json';
+import gotten from '../../../protocol/fixtures/v1/results.get.response.json';
 import estimated from '../../../protocol/fixtures/v1/uploads.estimate.response.json';
 import type { CloudAction } from './bridge';
 import { estimateUpload, type CloudTaskDeps } from './uploadPlan';
-import { pendingWriteBacks } from './writeBack';
+import { pendingWriteBacks, writeBack } from './writeBack';
 
 function deps(results: Record<string, unknown>, answers: Partial<Record<CloudAction, unknown>>) {
   const hostCalls: Array<{ action: CloudAction; request: Record<string, unknown> }> = [];
@@ -31,6 +34,32 @@ it('finds the v1 conversations this computer has to write back', async () => {
   expect(result.items.find((item) => item.status === 'waiting')).toMatchObject({ waitingFor: 'approval' });
   const { value } = deps({ 'conversations.list': result }, {});
   expect(await pendingWriteBacks(value)).toEqual([{ conversationId: 'conversation-1', root: '/Users/me/Reports' }]);
+});
+
+it('writes the v1 results back and sends the v1 receipt naming their revision', async () => {
+  const listedResults = methods['results.changes'].result.parse(changed.result);
+  const offer = methods['results.get'].result.parse(gotten.result);
+  const base = (path: string) => listedResults.changes.find((change) => change.path === path && change.kind !== 'created') as { baseSha256: string };
+  const { value, hostCalls, rpcCalls } = deps({ 'results.changes': listedResults, 'results.get': offer, 'results.applied': { ok: true } }, {
+    'writeBack.list': [],
+    'writeBack.inspect': { rootExists: true, files: {
+      'report.md': { kind: 'absent' }, 'links/current.txt': { kind: 'absent' },
+      'notes.txt': { kind: 'file', sha256: 'f'.repeat(64), size: 3, mode: 0o644 },
+      'old.txt': { kind: 'file', sha256: base('old.txt').baseSha256, size: 0, mode: 0o644 },
+    } },
+    'writeBack.place': { placed: true, path: 'notes（云端）.txt' },
+    'writeBack.link': { placed: true, path: 'links/current.txt' },
+    'writeBack.remove': { removed: true },
+  });
+  const writeBackDeps = {
+    ...value, newRequestId: () => applied.params.clientRequestId,
+    recorder: { begin: async () => {}, capture: async () => {}, end: async () => {} }, join: (root: string, path: string) => `${root}/${path}`,
+  };
+  await writeBack(writeBackDeps, applied.params.conversationId, '/Users/me/Reports');
+
+  expect(hostCalls.find((call) => call.action === 'writeBack.download')?.request.header).toEqual({ transferId: 'transfer-3', kind: 'writeBack', offset: 0 });
+  const receipt = rpcCalls.find((call) => call.method === 'results.applied')?.params;
+  expect(methods['results.applied'].params.parse(receipt)).toMatchObject({ conversationId: applied.params.conversationId, revision: changed.result.revision });
 });
 
 it('passes the v1 speed test offer to the main process and reports the v1 free space', async () => {

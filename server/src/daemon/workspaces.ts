@@ -49,10 +49,11 @@ export function resolveInside(root: string, path: string): string {
 
 /**
  * A run of a task whose folder came from a computer ended: that computer has results to write
- * back (tech plan §11.2). Runs in the transaction that records the end.
+ * back (tech plan §11.2). Each end is a new revision of the results: a receipt for an earlier
+ * list of them changes nothing. Runs in the transaction that records the end.
  */
 export function markWriteBackPending(store: Store, conversationId: string): void {
-  store.db.prepare(`UPDATE conversations SET write_back_pending = 1
+  store.db.prepare(`UPDATE conversations SET write_back_pending = 1, result_revision = result_revision + 1
     WHERE id = ? AND workspace_kind = 'upload' AND origin_device_id IS NOT NULL`).run(conversationId);
 }
 

@@ -1,7 +1,8 @@
 /**
  * Results back to the computer (tech plan §11.2, S6). Each file the cloud task created,
  * changed or deleted is compared with the folder now: unchanged since the upload, it is
- * written (and can be undone like any turn's changes); changed here too, the cloud version goes
+ * written (and can be undone like any turn's changes: the main process keeps every file it
+ * overwrites, deletes or creates in the turn, at any size); changed here too, the cloud version goes
  * beside it as 「原文件名（云端）.扩展名」 and nothing is overwritten. Every file's outcome is
  * kept as it happens, so a write-back the app quit in the middle of goes on without writing a
  * file twice; `results.applied` then makes this folder the server's new base.
@@ -49,6 +50,14 @@ export type WriteBackResult =
 
 type Placed = { placed: true; path: string } | { placed: false };
 
+/** A run that ended during the write-back changed the results it was writing. */
+export class ResultsChangedError extends Error {
+  constructor() {
+    super('The cloud task changed its results during the write-back');
+    this.name = 'ResultsChangedError';
+  }
+}
+
 /** Two paths name one file: they compare in NFC, as the server lists them. */
 function sameName(left: string, right: string): boolean {
   return left.normalize('NFC') === right.normalize('NFC');
@@ -64,10 +73,18 @@ async function savedRecord(deps: WriteBackDeps, conversationId: string): Promise
  * person picked). Resumes the write-back the records hold for the conversation.
  */
 export async function writeBack(deps: WriteBackDeps, conversationId: string, root: string): Promise<WriteBackResult> {
+  const listed = await deps.call('results.changes', { conversationId });
   let record = await savedRecord(deps, conversationId);
+  if (record && record.revision !== listed.revision) {
+    // A later run changed the results: the receipt of this list would change nothing on the server.
+    await deps.host('writeBack.forget', { serverId: deps.serverId, clientRequestId: record.clientRequestId });
+    record = undefined;
+  }
   if (!record) {
-    const { changes } = await deps.call('results.changes', { conversationId });
-    record = { kind: 'writeBack', clientRequestId: deps.newRequestId(), serverId: deps.serverId, conversationId, root, changes, outcomes: {}, asideNames: {} };
+    record = {
+      kind: 'writeBack', clientRequestId: deps.newRequestId(), serverId: deps.serverId, conversationId, root,
+      revision: listed.revision, changes: listed.changes, outcomes: {}, asideNames: {},
+    };
   } else if (record.root !== root) {
     record = { ...record, root };
   }
@@ -98,7 +115,7 @@ export async function writeBack(deps: WriteBackDeps, conversationId: string, roo
   }
 
   const applied = record.changes.map((change) => record!.outcomes[change.path]);
-  await deps.call('results.applied', { conversationId, applied, clientRequestId: record.clientRequestId });
+  await deps.call('results.applied', { conversationId, revision: record.revision, applied, clientRequestId: record.clientRequestId });
   await deps.host('writeBack.forget', { serverId: deps.serverId, clientRequestId: record.clientRequestId });
   return { status: 'done', conversationId, root, applied, asideNames: record.asideNames, loopId: pending.length > 0 ? loopId : null };
 }
@@ -118,7 +135,9 @@ async function writeFile(deps: WriteBackDeps, record: WriteBackRecord, loopId: s
     if (local.kind === 'absent') return { applied: { path: change.path, outcome: 'deleted' } };
     if ((local.kind === 'file' || local.kind === 'symlink') && local.sha256 === base) {
       await deps.recorder.capture(conversationId, loopId, absolute);
-      const { removed } = await deps.host<{ removed: boolean }>('writeBack.remove', { serverId: deps.serverId, conversationId, root, path: change.path, expectedSha256: base });
+      const { removed } = await deps.host<{ removed: boolean }>('writeBack.remove', {
+        serverId: deps.serverId, conversationId, loopId, root, path: change.path, expectedSha256: base,
+      });
       if (removed) return { applied: { path: change.path, outcome: 'deleted' } };
     }
     return { applied: { path: change.path, outcome: 'skipped' } };
@@ -131,11 +150,13 @@ async function writeFile(deps: WriteBackDeps, record: WriteBackRecord, loopId: s
   if (sameKind && localSha === change.newSha256) return { applied: { path: change.path, outcome: 'written', newSha256: change.newSha256 } };
 
   if (!isLink) {
-    const offer = await deps.call('results.get', { conversationId, path: change.path });
-    await deps.host('writeBack.download', { serverId: deps.serverId, conversationId, path: change.path, sha256: change.newSha256, header: offer });
+    const { revision, ...header } = await deps.call('results.get', { conversationId, path: change.path });
+    // A later run changed the results; the next write-back starts from the new list.
+    if (revision !== record.revision) throw new ResultsChangedError();
+    await deps.host('writeBack.download', { serverId: deps.serverId, conversationId, path: change.path, sha256: change.newSha256, header });
   }
   const put = (how: 'create' | 'replace' | 'aside') => deps.host<Placed>(isLink ? 'writeBack.link' : 'writeBack.place', {
-    serverId: deps.serverId, conversationId, root, path: change.path, sha256: change.newSha256, how,
+    serverId: deps.serverId, conversationId, loopId, root, path: change.path, sha256: change.newSha256, how,
     executable: change.executable, ...(isLink ? { linkTarget: change.linkTarget } : {}), ...(how === 'replace' ? { expectedSha256: base } : {}),
   });
 
@@ -247,9 +268,9 @@ export function chooseSaveFolder(deps: CloudTaskDeps): Promise<string | null> {
 export async function saveResultFile(deps: CloudTaskDeps, input: { conversationId: string; change: FileChange; folder: string }) {
   const { conversationId, change, folder } = input;
   if (change.kind === 'deleted' || change.linkTarget !== undefined) throw new Error('Only a result file can be saved');
-  const offer = await deps.call('results.get', { conversationId, path: change.path });
+  const { revision: _revision, ...header } = await deps.call('results.get', { conversationId, path: change.path });
   const placed = await deps.host<Placed>('file.save', {
-    serverId: deps.serverId, group: conversationId, sha256: change.newSha256, header: offer,
+    serverId: deps.serverId, group: conversationId, sha256: change.newSha256, header,
     folder, name: change.path.split('/').pop()!, executable: change.executable,
   });
   if (!placed.placed) throw new Error('The result could not be saved');

@@ -3,16 +3,21 @@ import { execFileSync } from 'node:child_process';
 import { linkSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { RpcErrorCode } from '@abu/protocol';
 import { TransferRegistry } from '../link/transfers';
 import { testStore } from '../testing/fixtures';
 import { createResults } from './results';
-import { workspaceDirectory } from './workspaces';
+import { markWriteBackPending, workspaceDirectory } from './workspaces';
 
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
 const NFC = 'Café.txt';
 const NFD = NFC.normalize('NFD');
+const REQUEST = '10000000-0000-4000-8000-000000000001';
 
-/** A finished cloud task whose folder came from `desktop-a`, with `base` as the uploaded manifest. */
+/**
+ * A cloud task whose folder came from `desktop-a`, with `base` as the uploaded manifest, after
+ * its first run ended (results revision 1).
+ */
 function taskFolder(base: Record<string, string>) {
   const db = testStore();
   const id = 'weekly-report';
@@ -24,8 +29,11 @@ function taskFolder(base: Record<string, string>) {
   }
   const root = workspaceDirectory(db.store.dataDir, 'upload', id);
   mkdirSync(root, { recursive: true });
+  markWriteBackPending(db.store, id);
   const transfers = new TransferRegistry(db.clock);
-  return { ...db, id, root, transfers, results: createResults(db.store, transfers) };
+  const pending = () => (db.store.db.prepare('SELECT write_back_pending FROM conversations WHERE id = ?').get(id) as { write_back_pending: number })
+    .write_back_pending === 1;
+  return { ...db, id, root, transfers, pending, results: createResults(db.store, transfers) };
 }
 
 describe('task results', () => {
@@ -34,7 +42,7 @@ describe('task results', () => {
       const task = taskFolder({ [NFC]: 'sample' });
       try {
         writeFileSync(join(task.root, NFD), 'sample');
-        expect(await task.results.changes(task.id)).toEqual({ changes: [], excluded: [] });
+        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [] });
       } finally {
         task.dispose();
       }
@@ -45,13 +53,14 @@ describe('task results', () => {
       try {
         writeFileSync(join(task.root, NFD), 'changed');
         expect(await task.results.changes(task.id)).toEqual({
+          revision: 1,
           changes: [{ path: NFC, kind: 'modified', baseSha256: sha('sample'), newSha256: sha('changed'), size: 7, executable: false }],
           excluded: [],
         });
-        await expect(task.results.get('desktop-a', task.id, NFC)).resolves.toMatchObject({ kind: 'download', offset: 0 });
-        task.results.applied({ conversationId: task.id, clientRequestId: '10000000-0000-4000-8000-000000000001',
+        await expect(task.results.get('desktop-a', task.id, NFC)).resolves.toMatchObject({ kind: 'download', offset: 0, revision: 1 });
+        task.results.applied('desktop-a', { conversationId: task.id, revision: 1, clientRequestId: REQUEST,
           applied: [{ path: NFC, outcome: 'written', newSha256: sha('changed') }] });
-        expect(await task.results.changes(task.id)).toEqual({ changes: [], excluded: [] });
+        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [] });
       } finally {
         task.dispose();
       }
@@ -64,7 +73,7 @@ describe('task results', () => {
         linkSync(join(task.dir.path, 'outside.txt'), join(task.root, 'linked.txt'));
         symlinkSync('../../outside.txt', join(task.root, 'out.txt'));
         execFileSync('mkfifo', [join(task.root, 'pipe')]);
-        expect(await task.results.changes(task.id)).toEqual({ changes: [], excluded: [
+        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [
           { path: 'linked.txt', reason: 'hardLink' }, { path: 'out.txt', reason: 'linkOutside' }, { path: 'pipe', reason: 'special' },
         ] });
         await expect(task.results.get('desktop-a', task.id, 'linked.txt')).rejects.toThrow('linked.txt is not a file');
@@ -79,7 +88,47 @@ describe('task results', () => {
       try {
         writeFileSync(join(task.root, NFC), 'one');
         writeFileSync(join(task.root, NFD), 'two');
-        expect(await task.results.changes(task.id)).toEqual({ changes: [], excluded: [{ path: NFC, reason: 'nameConflict' }] });
+        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [{ path: NFC, reason: 'nameConflict' }] });
+      } finally {
+        task.dispose();
+      }
+    });
+  });
+
+  describe('receipts of a write-back', () => {
+    it('takes a receipt only from the computer the task came from', async () => {
+      const task = taskFolder({ 'notes.txt': 'notes' });
+      try {
+        writeFileSync(join(task.root, 'notes.txt'), 'cloud');
+        expect(() => task.results.applied('desktop-b', { conversationId: task.id, revision: 1, clientRequestId: REQUEST,
+          applied: [{ path: 'notes.txt', outcome: 'written', newSha256: sha('cloud') }] })).toThrow(expect.objectContaining({ code: RpcErrorCode.invalidParams }));
+        expect(task.pending()).toBe(true);
+        expect((await task.results.changes(task.id)).changes).toMatchObject([{ path: 'notes.txt', kind: 'modified' }]);
+      } finally {
+        task.dispose();
+      }
+    });
+
+    it('answers a receipt for an earlier list of results as handled and keeps the newer results pending', async () => {
+      const task = taskFolder({ 'notes.txt': 'notes' });
+      try {
+        writeFileSync(join(task.root, 'notes.txt'), 'cloud');
+        const listed = await task.results.changes(task.id);
+        // A later run of the conversation ended while the computer wrote the first list back.
+        writeFileSync(join(task.root, 'notes.txt'), 'cloud again');
+        markWriteBackPending(task.store, task.id);
+
+        expect(task.results.applied('desktop-a', { conversationId: task.id, revision: listed.revision, clientRequestId: REQUEST,
+          applied: [{ path: 'notes.txt', outcome: 'written', newSha256: sha('cloud') }] })).toEqual({ ok: true });
+        expect(task.pending()).toBe(true);
+        expect(await task.results.changes(task.id)).toEqual({ revision: 2, excluded: [], changes: [
+          { path: 'notes.txt', kind: 'modified', baseSha256: sha('notes'), newSha256: sha('cloud again'), size: 11, executable: false },
+        ] });
+
+        task.results.applied('desktop-a', { conversationId: task.id, revision: 2, clientRequestId: '10000000-0000-4000-8000-000000000002',
+          applied: [{ path: 'notes.txt', outcome: 'written', newSha256: sha('cloud again') }] });
+        expect(task.pending()).toBe(false);
+        expect(await task.results.changes(task.id)).toEqual({ revision: 2, changes: [], excluded: [] });
       } finally {
         task.dispose();
       }

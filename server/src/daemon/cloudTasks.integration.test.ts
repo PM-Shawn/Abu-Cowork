@@ -129,7 +129,8 @@ describe('cloud tasks', () => {
     expect(Buffer.from(await bulkDownload(bulk, offer)).equals(ran)).toBe(true);
     await expect(session.client.call('results.get', { conversationId, path: 'missing.txt' })).rejects.toMatchObject({ code: RpcErrorCode.notFound });
 
-    await session.client.call('results.applied', { conversationId, clientRequestId: randomUUID(), applied: [
+    expect(offer.revision).toBe(1);
+    await session.client.call('results.applied', { conversationId, revision: offer.revision, clientRequestId: randomUUID(), applied: [
       { path: 'notes.txt', outcome: 'written', newSha256: sha('changed') },
       { path: 'old.txt', outcome: 'deleted' },
       { path: 'ran.txt', outcome: 'savedAside' },

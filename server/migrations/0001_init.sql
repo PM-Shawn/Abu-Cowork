@@ -86,6 +86,7 @@ CREATE TABLE conversations (
   model TEXT,
   status TEXT NOT NULL,
   write_back_pending INTEGER NOT NULL DEFAULT 0,
+  result_revision INTEGER NOT NULL DEFAULT 0 CHECK (result_revision >= 0),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   deleted_at INTEGER

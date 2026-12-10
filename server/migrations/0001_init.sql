@@ -86,7 +86,6 @@ CREATE TABLE conversations (
   model TEXT,
   status TEXT NOT NULL,
   write_back_pending INTEGER NOT NULL DEFAULT 0,
-  result_revision INTEGER NOT NULL DEFAULT 0 CHECK (result_revision >= 0),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   deleted_at INTEGER
@@ -199,11 +198,10 @@ CREATE TABLE uploads (
   device_id TEXT NOT NULL,
   purpose TEXT NOT NULL CHECK (purpose IN ('task', 'handoff', 'cloudFolder')),
   target_id TEXT,
-  state TEXT NOT NULL CHECK (state IN ('open', 'committing', 'committed', 'aborted')),
+  state TEXT NOT NULL CHECK (state IN ('open', 'committed', 'aborted')),
   total_bytes INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
-  committed_at INTEGER,
-  last_active_at INTEGER NOT NULL
+  committed_at INTEGER
 );
 
 CREATE TABLE upload_chunks (
@@ -231,19 +229,6 @@ CREATE TABLE cloud_folders (
   name TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   deleted_at INTEGER
-);
-
--- Every finished cloudFolders.files.put, kept for the life of its folder: a repeated request is
--- answered from here and changes nothing.
-CREATE TABLE cloud_folder_puts (
-  device_id TEXT NOT NULL,
-  request_id TEXT NOT NULL,
-  folder_id TEXT NOT NULL REFERENCES cloud_folders(id),
-  path TEXT NOT NULL,
-  sha256 TEXT NOT NULL,
-  size INTEGER NOT NULL,
-  transfer_id TEXT NOT NULL,
-  PRIMARY KEY (device_id, request_id)
 );
 
 CREATE TABLE schedules (

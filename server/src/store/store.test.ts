@@ -79,7 +79,7 @@ describe('store', () => {
         expect(registerDevice(store, params)).toEqual(original);
       } finally { dispose(); }
     });
-    it('creates the tables of schema version 3 on an empty database', () => {
+    it('creates the tables of schema version 4 on an empty database', () => {
       const dir = testDir();
       dirs.push(dir);
       const store = openStore(join(dir.path, 'abu.db'), manualClock());
@@ -87,7 +87,7 @@ describe('store', () => {
       const names = (store.db.prepare(
         "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
       ).all() as { name: string }[]).map((row) => row.name);
-      expect(version.user_version).toBe(3);
+      expect(version.user_version).toBe(4);
       expect(names).toEqual([...TABLES].sort());
       store.close();
     });
@@ -103,7 +103,7 @@ describe('store', () => {
         VALUES ('op', 'r', 'c', 't', 'http_fetch', 'd', 'uncertain', 0, 0)`).run();
       old.close();
       const store = openStore(path, manualClock());
-      expect(store.db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 3 });
+      expect(store.db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 4 });
       expect(store.db.prepare('SELECT id, reminded_at FROM external_ops').all()).toEqual([{ id: 'op', reminded_at: null }]);
       expect(store.db.prepare('SELECT run_permission_ceiling FROM runs').all()).toEqual([]);
       store.close();
@@ -128,9 +128,9 @@ describe('store', () => {
       dirs.push(dir);
       const path = join(dir.path, 'abu.db');
       const store = openStore(path, manualClock());
-      store.db.exec('PRAGMA user_version = 4');
+      store.db.exec('PRAGMA user_version = 5');
       store.close();
-      expect(() => openStore(path, manualClock())).toThrow(/schema version 4/);
+      expect(() => openStore(path, manualClock())).toThrow(/schema version 5/);
     });
   });
 

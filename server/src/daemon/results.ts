@@ -157,7 +157,12 @@ export function createResults(store: Store, transfers: TransferRegistry) {
       const { entries: current, excluded } = await listFolder(workspace.root);
       const base = new Map((store.db.prepare('SELECT path, kind, size, sha256, executable, link_target FROM file_manifests WHERE workspace_id = ?')
         .all(workspace.id) as unknown as ManifestRow[]).map((row) => [nameKey(row.path), row]));
-      const held = (path: string) => excluded.some((entry) => path === entry.path || path.startsWith(`${entry.path}/`));
+      // Compared as a computer compares names (`portablePathKey`), as a write-back does.
+      const heldKeys = excluded.map((entry) => portablePathKey(entry.path));
+      const held = (path: string) => {
+        const key = portablePathKey(path);
+        return heldKeys.some((heldKey) => key === heldKey || key.startsWith(`${heldKey}/`));
+      };
       const changes: Change[] = [];
       for (const [path, entry] of current) {
         const written = { path, size: entry.size, executable: entry.executable, newSha256: entry.sha256,

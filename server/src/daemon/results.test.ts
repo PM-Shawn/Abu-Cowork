@@ -102,6 +102,17 @@ describe('task results', () => {
       }
     });
 
+    it('does not list a base file as deleted when the name held back above it differs only in case', async () => {
+      const task = taskFolder({ 'AUX/notes.txt': 'y' });
+      try {
+        mkdirSync(join(task.root, 'aux'));
+        writeFileSync(join(task.root, 'aux', 'notes.txt'), 'y');
+        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [{ path: 'aux', reason: 'unportableName' }] });
+      } finally {
+        task.dispose();
+      }
+    });
+
     // Only a disk that compares names with their case (Linux, where tasks run) holds both at once.
     it.runIf(process.platform === 'linux')('holds back two names that differ only in case, and does not list the base file as deleted', async () => {
       const task = taskFolder({ 'Report.txt': 'sample' });

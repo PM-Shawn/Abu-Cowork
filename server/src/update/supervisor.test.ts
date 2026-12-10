@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readlinkSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { restoreCurrent, restoreInstalledTools, restorePendingVersion, supervise, waitForStartup } from './supervisor';
@@ -117,6 +117,31 @@ describe('supervisor startup', () => {
       expect(readlinkSync(join(install, 'current'))).toBe('versions/old');
       expect(existsSync(witness)).toBe(true);
       expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('passes ABU_DATA_DIR and the active version ABU_RESOURCE_DIR to the daemon', async () => {
+    mkdirSync(resolve('.agent'), { recursive: true });
+    const root = mkdtempSync(resolve('.agent/supervisor-env-'));
+    try {
+      const install = join(root, 'opt');
+      const data = join(root, 'data');
+      const witness = join(root, 'env.json');
+      const versionDir = join(install, 'versions', '1.0.0');
+      mkdirSync(join(versionDir, 'bin'), { recursive: true });
+      mkdirSync(join(versionDir, 'node', 'bin'), { recursive: true });
+      mkdirSync(join(versionDir, 'resources', 'builtin-skills'), { recursive: true });
+      symlinkSync(process.execPath, join(versionDir, 'node', 'bin', 'node'));
+      writeFileSync(join(versionDir, 'bin', 'abu-server.mjs'),
+        `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(witness)}, JSON.stringify({ dataDir: process.env.ABU_DATA_DIR, resourceDir: process.env.ABU_RESOURCE_DIR }));`);
+      symlinkSync('versions/1.0.0', join(install, 'current'));
+
+      await expect(supervise(install, data, false)).resolves.toBe(0);
+      const passed = JSON.parse(readFileSync(witness, 'utf8')) as { dataDir: string; resourceDir: string };
+      expect(passed.dataDir).toBe(data);
+      expect(passed.resourceDir).toBe(realpathSync(join(versionDir, 'resources')));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

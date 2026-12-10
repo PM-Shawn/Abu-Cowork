@@ -33,6 +33,12 @@ import { RpcErrorCode } from '@abu/protocol';
 export const DEFAULT_DATA_DIR = '/var/lib/abu';
 // `/run/abu` belongs to abu-envctl (root, mode 1770), so the daemon keeps its own directory.
 export const DEFAULT_ADMIN_SOCKET = '/run/abu-admin/admin.sock';
+export const WORKER_FILENAME = 'abu-worker.mjs';
+export const DAEMON_REQUIRED_ENV = {
+  envImageVersion: 'ABU_ENV_IMAGE_VERSION',
+  resourceDir: 'ABU_RESOURCE_DIR',
+} as const;
+export const REQUIRED_DAEMON_ENV_VARS = Object.values(DAEMON_REQUIRED_ENV);
 /** Expired pairing codes and old events are cleared this often. */
 const SWEEP_INTERVAL_MS = 30_000;
 
@@ -283,9 +289,9 @@ export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: stri
     versions: defaultVersions(serverVersion),
     runs: {
       envDriver: selectEnvDriver,
-      imageVersion: required('ABU_ENV_IMAGE_VERSION'),
+      imageVersion: required(DAEMON_REQUIRED_ENV.envImageVersion),
       workerPath,
-      resourceDir: required('ABU_RESOURCE_DIR'),
+      resourceDir: required(DAEMON_REQUIRED_ENV.resourceDir),
     },
   };
 }

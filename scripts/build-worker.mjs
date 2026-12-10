@@ -123,7 +123,7 @@ export async function buildWorker({ outfile, entry = path.resolve(root, 'server/
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const outfile = path.resolve(root, process.argv[2] ?? 'server/dist/worker.mjs');
+  const outfile = path.resolve(root, process.argv[2] ?? 'server/dist/abu-worker.mjs');
   buildWorker({ outfile }).then(() => console.log(`[build-worker] ${path.relative(root, outfile)} built`), (error) => {
     console.error('[build-worker] build failed:', error);
     process.exit(1);

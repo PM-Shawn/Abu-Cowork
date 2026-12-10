@@ -23,6 +23,8 @@ const SERVER = path.join(REPO_ROOT, 'server', 'dist', 'abu.mjs');
 // The same server built to speak protocol 2 and to accept only protocol 2 clients.
 const NEWER_SERVER = path.join(REPO_ROOT, 'server', 'dist', 'abu-protocol-2.mjs');
 const PORT = 27880;
+const ADMIN_GROUP = execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim();
+const ENV_IMAGE_VERSION = 'v0-test';
 const ROUTE_NOTE = '服务器装好后会通过阿布的线路和你的电脑连接，不需要设置网络。对话和文件经过加密，阿布看不到。想让这台电脑只通过自己的线路连接服务器，打开「使用自己的地址」。';
 const CODE_PATTERN = /[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}/;
 
@@ -34,22 +36,33 @@ function serverDir(): { dataDir: string; socket: string } {
   return { dataDir: path.join(dataRoot!.rootDir, 'srv'), socket: path.join(dataRoot!.rootDir, 'srv', 'admin.sock') };
 }
 
+function serverEnv(): NodeJS.ProcessEnv {
+  const { dataDir, socket } = serverDir();
+  return {
+    ...process.env,
+    ABU_DATA_DIR: dataDir,
+    ABU_ADMIN_SOCKET: socket,
+    ABU_PORT: String(PORT),
+    ABU_ENV_IMAGE_VERSION: ENV_IMAGE_VERSION,
+    ABU_RESOURCE_DIR: REPO_ROOT,
+  };
+}
+
 /** Runs the `abu` command against the test server and returns what it printed. */
 function abu(...args: string[]): string {
-  const { dataDir, socket } = serverDir();
   return execFileSync(process.execPath, [SERVER, ...args], {
     cwd: REPO_ROOT,
-    env: { ...process.env, ABU_DATA_DIR: dataDir, ABU_ADMIN_SOCKET: socket, ABU_PORT: String(PORT) },
+    env: serverEnv(),
     encoding: 'utf8',
   });
 }
 
 function startServer(program = SERVER): void {
-  const { dataDir, socket } = serverDir();
+  const { dataDir } = serverDir();
   fs.mkdirSync(dataDir, { recursive: true });
-  daemon = spawn(process.execPath, [program, 'daemon'], {
+  daemon = spawn(process.execPath, [program, 'daemon', '--admin-group', ADMIN_GROUP], {
     cwd: REPO_ROOT,
-    env: { ...process.env, ABU_DATA_DIR: dataDir, ABU_ADMIN_SOCKET: socket, ABU_PORT: String(PORT) },
+    env: serverEnv(),
     stdio: 'ignore',
   });
   abu('status', '--wait');

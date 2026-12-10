@@ -7,7 +7,8 @@ import type { PromptVariant } from './types';
  * persona. Abu keeps its planning rules and adds those operational rules, plus
  * the one habit the tool-selection eval showed for this family: a detour
  * through get_system_info / find_files / list_directory before the tool that
- * does the work.
+ * does the work. Read-before-edit is not repeated here: the edit_file
+ * description states it for every family.
  */
 const DEEPSEEK_FAMILY_NOTES = `
 ## Working notes for this model
@@ -19,8 +20,7 @@ const DEEPSEEK_FAMILY_NOTES = `
 - Keep the thinking before the first tool call short: decide which tool, then call it.
 
 ### Files
-- Read a file before editing it, unless you created or edited it earlier in this session.
-- edit_file for a targeted change, with old_content copied exactly from read_file output; write_file only for a new file or when the user asked to replace the whole file.
+- edit_file for a targeted change; write_file only for a new file or when the user asked to replace the whole file.
 - Read a text file with read_file, with offset and limit for a long one; do not cat it through run_command.
 
 ### Commands

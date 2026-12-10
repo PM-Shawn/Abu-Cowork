@@ -91,7 +91,8 @@ describe('branch files through the Electron host and real filesystem', () => {
     const checksums = await publish(prepared);
     const copied = path.join(root, 'conversations/child/results/branch-1.txt');
     expect(await fs.promises.readFile(copied, 'utf8')).toBe('Complete result\n');
-    expect((await fs.promises.stat(original)).ino).not.toBe((await fs.promises.stat(copied)).ino);
+    // NTFS file ids exceed 2^53; a Number ino can round two different files to one value.
+    expect((await fs.promises.stat(original, { bigint: true })).ino).not.toBe((await fs.promises.stat(copied, { bigint: true })).ino);
     expect(checksums).toEqual([{ relPath: 'results/branch-1.txt', size: 16, sha256: crypto.createHash('sha256').update('Complete result\n').digest('hex') }]);
     await fs.promises.rm(path.join(root, 'conversations/source'), { recursive: true });
     expect(await fs.promises.readFile(copied, 'utf8')).toBe('Complete result\n');

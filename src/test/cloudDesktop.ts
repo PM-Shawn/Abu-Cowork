@@ -10,7 +10,7 @@ import { createCloudFolders, registerCloudFolderMethods } from '../../server/src
 import { createResults, registerResultMethods } from '../../server/src/daemon/results';
 import { memoryBulk, openFileSession, type FileSession, type MemoryBulk } from '../../server/src/daemon/testing/fileServer';
 import { createUploads, registerUploadMethods } from '../../server/src/daemon/uploads';
-import { workspaceDirectory } from '../../server/src/daemon/workspaces';
+import { createTasks, registerTaskMethods, workspaceDirectory } from '../../server/src/daemon/workspaces';
 import { testStore } from '../../server/src/testing/fixtures';
 import type { CloudAction } from '@/core/cloud/bridge';
 import type { CloudTaskDeps } from '@/core/cloud/uploadPlan';
@@ -75,6 +75,7 @@ export async function startDeskServer(available = 64 * 1024 ** 3): Promise<DeskS
   registerUploadMethods(router, createUploads(db.store, transfers, () => available));
   registerResultMethods(router, createResults(db.store, transfers));
   registerCloudFolderMethods(router, createCloudFolders(db.store, transfers));
+  registerTaskMethods(router, createTasks(db.store, () => { throw new Error('No run expected'); }));
   const session = await openFileSession(db.store, { router });
   return {
     store: db.store, clock: db.clock, dir: db.dir.path, transfers, session,

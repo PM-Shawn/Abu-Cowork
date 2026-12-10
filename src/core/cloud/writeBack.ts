@@ -86,7 +86,9 @@ export async function writeBack(deps: WriteBackDeps, conversationId: string, roo
       revision: listed.revision, changes: listed.changes, outcomes: {}, asideNames: {},
     };
   } else if (record.root !== root) {
-    record = { ...record, root };
+    // A folder picked in place of the old one: what was written there is not here, so every
+    // result is written again from the start.
+    record = { ...record, root, outcomes: {}, asideNames: {} };
   }
   const pending = record.changes.filter((change) => !record!.outcomes[change.path]);
   const inspected = await deps.host<{ rootExists: boolean; files: Record<string, LocalFile> }>('writeBack.inspect', {
@@ -183,10 +185,19 @@ export async function pendingWriteBacks(deps: CloudTaskDeps): Promise<Array<{ co
     .map((item) => ({ conversationId: item.id, root: item.origin!.path! }));
 }
 
-/** Writes back every pending conversation; those whose folder is gone come back as `needsFolder`. */
+/**
+ * Writes back every pending conversation; those whose folder is gone come back as `needsFolder`.
+ * A kept write-back the server no longer waits for (its receipt was taken before the app could
+ * forget it, or the conversation is gone) is forgotten first.
+ */
 export async function writeBackPending(deps: WriteBackDeps): Promise<WriteBackResult[]> {
+  const pending = await pendingWriteBacks(deps);
+  const waiting = new Set(pending.map((item) => item.conversationId));
+  for (const record of await deps.host<WriteBackRecord[]>('writeBack.list', { serverId: deps.serverId })) {
+    if (!waiting.has(record.conversationId)) await deps.host('writeBack.forget', { serverId: deps.serverId, clientRequestId: record.clientRequestId });
+  }
   const results: WriteBackResult[] = [];
-  for (const { conversationId, root } of await pendingWriteBacks(deps)) results.push(await writeBack(deps, conversationId, root));
+  for (const { conversationId, root } of pending) results.push(await writeBack(deps, conversationId, root));
   return results;
 }
 

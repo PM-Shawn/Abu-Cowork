@@ -36,6 +36,8 @@ export interface WorkerProcess {
   request(method: WorkerMethod, params: Record<string, unknown>): Promise<unknown>;
   /** The last lines the worker wrote to stderr. */
   stderr(): string;
+  /** False once the process exited; its unanswered requests are then refused. */
+  running(): boolean;
   kill(): Promise<number>;
 }
 
@@ -105,6 +107,7 @@ export function spawnWorker(launch: WorkerLaunch): WorkerProcess {
   return {
     exited,
     stderr: () => stderr,
+    running: () => running,
     request(method, params) {
       if (!running) return Promise.reject(new Error(`The worker exited before ${method}`));
       const id = ++sequence;

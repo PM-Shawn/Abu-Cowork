@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { finished } from 'node:stream/promises';
 import { RpcErrorCode } from '@abu/protocol';
@@ -15,6 +15,7 @@ import { RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter } from '../link/session';
 import { NotifyRouter } from '../notify/router';
 import type { Store } from '../store/store';
+import { CommandLog, readCommandLog } from './commandLog';
 import { answerFileRequest } from './envFiles';
 import { ServerGoals, LEDGER_FILENAME } from './goals';
 import { JobRecords } from './jobRecords';
@@ -79,7 +80,8 @@ interface StartFile {
 
 interface RunRow {
   id: string; conversation_id: string; source: RunSource; state: RunState; waiting_for: string | null;
-  state_revision: number | null; env_state: 'none' | 'running' | 'paused' | 'reclaimed'; started_at: number | null; ended_at: number | null;
+  state_revision: number | null; env_state: 'none' | 'running' | 'paused' | 'reclaimed'; stop_at_step_boundary: number;
+  started_at: number | null; ended_at: number | null;
 }
 
 interface Settled {
@@ -94,6 +96,8 @@ interface Attempt {
   source: RunSource;
   handle?: EnvHandle;
   worker?: WorkerProcess;
+  /** The worker answered `worker.start`; before that a stop waits for it. */
+  started: boolean;
   stopRequested: boolean;
   settled?: Settled;
 }
@@ -122,7 +126,8 @@ export class RunService {
   private readonly handles = new Map<string, EnvHandle>();
   private readonly queuedPositions = new Map<string, number>();
   private readonly listeners = new Set<() => void>();
-  private readonly starting = new Set<Promise<void>>();
+  /** Work that goes on after the call that began it: starting, finishing and stopping runs. */
+  private readonly work = new Set<Promise<void>>();
   private halted = false;
 
   private constructor(options: RunServiceOptions) {
@@ -136,7 +141,7 @@ export class RunService {
       store: options.store,
       enqueueRound: (request) => { this.enqueue(request); },
       hasActiveRun: (conversationId) => this.activeRun(conversationId) !== undefined,
-      stopRun: (conversationId) => { void this.stopConversation(conversationId); },
+      stopRun: (conversationId) => this.stopConversation(conversationId),
       notifier: this.notifications.notifier((conversationId) => this.activeRun(conversationId)?.id),
     });
   }
@@ -279,16 +284,25 @@ export class RunService {
   }
 
   /**
-   * Starts queued runs while slots are free. `startAttempt` takes its run off the queue
-   * and holds its slot before its first await, so each pass sees the next run.
+   * Keeps `promise` until it settles, so `halt()` waits for it. Each promise handed here
+   * handles the failures of its own run; a rejection that still reaches this point (the
+   * database itself failing) ends the daemon.
+   */
+  private track(promise: Promise<void>): void {
+    this.work.add(promise);
+    void promise.finally(() => this.work.delete(promise));
+  }
+
+  /**
+   * Starts queued runs while slots are free. `takeSlot` takes the run off the queue and
+   * holds its slot at once, so each pass sees the next run.
    */
   private pump(): void {
     while (!this.halted && this.attempts.size < this.slots()) {
       const runId = queueHead(this.store);
       if (!runId) return;
-      const starting = this.startAttempt(runId);
-      this.starting.add(starting);
-      void starting.finally(() => this.starting.delete(starting));
+      const attempt = this.takeSlot(runId);
+      this.track(this.startAttempt(attempt).catch((error: unknown) => this.abandonAttempt(attempt, error)));
     }
   }
 
@@ -365,10 +379,11 @@ export class RunService {
     return existsSync(path) ? statSync(path).size : 0;
   }
 
-  private async startAttempt(runId: string): Promise<void> {
+  /** The run leaves the queue and holds a slot as `running`. */
+  private takeSlot(runId: string): Attempt {
     const run = this.run(runId);
     const conversationId = run.conversation_id;
-    const attempt: Attempt = { runId, conversationId, source: run.source, stopRequested: false };
+    const attempt: Attempt = { runId, conversationId, source: run.source, started: false, stopRequested: false };
     this.attempts.set(runId, attempt);
     this.store.transaction(() => {
       dequeue(this.store, runId);
@@ -377,12 +392,21 @@ export class RunService {
     });
     this.publishRunState(runId);
     this.publishQueue();
+    return attempt;
+  }
 
+  private async startAttempt(attempt: Attempt): Promise<void> {
+    const { runId, conversationId } = attempt;
+    // The run's own paused environment resumes for it: it is counted as running, and its
+    // processes (a background command among them) stay.
     const reclaimed = await reclaimForStart({
-      running: this.attempts.size - 1, totalMemoryBytes: this.options.totalMemoryBytes, paused: this.pausedEnvironments(),
+      running: this.attempts.size - 1, totalMemoryBytes: this.options.totalMemoryBytes,
+      paused: this.pausedEnvironments().filter((environment) => environment.conversationId !== conversationId),
     });
+    if (this.halted) return;
     if (reclaimed.length) this.changed();
     attempt.handle = await this.environment(conversationId, runId);
+    if (this.halted) return;
 
     const conversation = this.store.db.prepare('SELECT permission_mode, model FROM conversations WHERE id = ?').get(conversationId) as { permission_mode: string | null; model: string | null };
     if (!conversation.permission_mode || !conversation.model) throw new Error(`Conversation ${conversationId} has no permission mode or model`);
@@ -398,7 +422,7 @@ export class RunService {
       },
     });
     attempt.worker = worker;
-    void worker.exited.then((code) => this.finishAttempt(attempt, code));
+    void worker.exited.then((code) => this.track(this.finishAttempt(attempt, code)));
     const settings = this.options.settings();
     await worker.request('worker.settings', { revision: settings.revision, settings: settings.settings });
     await worker.request('worker.start', {
@@ -413,32 +437,80 @@ export class RunService {
       envId: conversationId,
       deviceTools: this.options.deviceTools(),
     });
-    if (attempt.stopRequested) await worker.request('worker.abort', { runId });
+    attempt.started = true;
+    // A stop that came while the worker was starting.
+    if (attempt.stopRequested) await this.abort(attempt);
+  }
+
+  /** Asks the worker to stop at its next step boundary; a worker that exits meanwhile has stopped. */
+  private async abort(attempt: Attempt): Promise<void> {
+    const worker = attempt.worker!;
+    await worker.request('worker.abort', { runId: attempt.runId }).then(undefined, (error: unknown) => {
+      if (worker.running()) throw error;
+    });
+  }
+
+  /** The last lines the worker wrote to stderr, as the end of a failure's reason. */
+  private stderrTail(attempt: Attempt): string {
+    const stderr = attempt.worker?.stderr().trim().split('\n').slice(-5).join('\n') ?? '';
+    return stderr ? `: ${stderr}` : '';
+  }
+
+  /**
+   * A run that could not start (its environment, its worker, its start files) ends as
+   * failed with the reason; the daemon and the other runs go on.
+   */
+  private async abandonAttempt(attempt: Attempt, error: unknown): Promise<void> {
+    const { runId, conversationId } = attempt;
+    // The worker's exit, or the halt, already ended this attempt.
+    if (this.halted || this.attempts.get(runId) !== attempt) return;
+    const reason = error instanceof Error ? error.message : String(error);
+    console.error(`[runs] run ${runId} could not start:`, error);
+    this.attempts.delete(runId);
+    await attempt.worker?.kill();
+    if (this.halted) return;
+    await this.pauseEnvironment(runId, conversationId);
+    if (this.halted) return;
+    await this.end(runId, 'failed', `The run could not start: ${reason}${this.stderrTail(attempt)}`);
+    if (this.halted) return;
+    this.goals.onRunSettled(conversationId, 'error');
+    this.changed();
+    this.pump();
   }
 
   private async finishAttempt(attempt: Attempt, code: number): Promise<void> {
-    if (this.halted) return;
     const { runId, conversationId } = attempt;
+    if (this.halted || this.attempts.get(runId) !== attempt) return;
     this.attempts.delete(runId);
     const run = this.run(runId);
-    if (run.state === 'running') {
-      const settled = attempt.settled;
-      if (code === 0 && settled?.stopReason === 'suspended') {
-        await this.pauseEnvironment(runId, conversationId);
-        this.suspend(runId);
-      } else {
-        await this.pauseEnvironment(runId, conversationId);
-        if (code === 0 && settled) {
-          await this.end(runId, TERMINAL_BY_REASON[settled.stopReason] ?? 'finished', settled.error);
-        } else {
-          const stderr = attempt.worker?.stderr().trim().split('\n').slice(-5).join('\n') ?? '';
-          await this.end(runId, 'failed', `The worker exited with code ${code}${stderr ? `: ${stderr}` : ''}`);
-        }
-        this.goals.onRunSettled(conversationId, settled && code === 0 ? settled.stopReason : 'error');
-      }
+    // A worker aborted before its agent loop began reports the abort as an error: the
+    // person stopped the run, so it ends as stopped.
+    const settled = code === 0 && attempt.settled
+      ? (attempt.stopRequested && attempt.settled.stopReason === 'error' ? { stopReason: 'aborted', roundsUsed: attempt.settled.roundsUsed } : attempt.settled)
+      : undefined;
+    if (run.state !== 'running') {
+      await this.pauseEnvironment(runId, conversationId);
+    } else if (settled?.stopReason === 'suspended') {
+      await this.pauseEnvironment(runId, conversationId);
+      if (this.halted) return;
+      this.suspend(runId);
+    } else if (!settled && startedOperations(this.store, runId).length > 0) {
+      // The worker ended with an external operation in flight: as after a restart, the
+      // person says whether it happened, and the run keeps its continuation state.
+      await this.applyRestartDecision(run);
+      if (this.halted) return;
+      await this.pauseEnvironment(runId, conversationId);
+      if (this.halted) return;
+      this.suspend(runId);
     } else {
       await this.pauseEnvironment(runId, conversationId);
+      if (this.halted) return;
+      if (settled) await this.end(runId, TERMINAL_BY_REASON[settled.stopReason] ?? 'finished', settled.error);
+      else await this.end(runId, 'failed', `The worker exited with code ${code}${this.stderrTail(attempt)}`);
+      if (this.halted) return;
+      this.goals.onRunSettled(conversationId, settled ? settled.stopReason : 'error');
     }
+    if (this.halted) return;
     this.changed();
     this.pump();
   }
@@ -464,16 +536,28 @@ export class RunService {
 
   /** Ends the run: its continuation state goes, the files it made stay in the environment. */
   private async end(runId: string, state: RunState, error?: string): Promise<void> {
+    const run = this.recordEnd(runId, state, error);
+    await this.afterEnd(run, state);
+  }
+
+  /** The SQLite part of `end`. */
+  private recordEnd(runId: string, state: RunState, error?: string): RunRow {
     const run = this.run(runId);
-    const conversationId = run.conversation_id;
     this.store.transaction(() => {
       this.store.db.prepare('UPDATE runs SET state = ?, waiting_for = NULL, ended_at = ?, error = ? WHERE id = ?').run(state, this.store.now(), error ?? null, runId);
       dequeue(this.store, runId);
       this.runStates.clearRevision(runId);
       cancelPending(this.store, runId);
-      this.setConversationStatus(conversationId, state);
+      this.setConversationStatus(run.conversation_id, state);
     });
+    return run;
+  }
+
+  /** What follows an ended run's record: its files go, and the person is told. */
+  private async afterEnd(run: RunRow, state: RunState): Promise<void> {
+    const { id: runId, conversation_id: conversationId } = run;
     await this.runStates.discardFile(conversationId, runId);
+    if (this.halted) return;
     rmSync(startFilePath(this.store.dataDir, conversationId, runId), { force: true });
     rmSync(commandOutputDirectory(this.store.dataDir, conversationId), { recursive: true, force: true });
     this.publishRunState(runId);
@@ -488,6 +572,8 @@ export class RunService {
 
   private async answer(attempt: Attempt, method: DaemonMethod | string, params: Record<string, unknown>): Promise<unknown> {
     const { runId, conversationId } = attempt;
+    // A halted service answers nothing more, as a stopped daemon would not; its workers are being killed.
+    if (this.halted) throw new WorkerRequestFailure(-32603, 'The server is stopping');
     switch (method) {
       case 'state.load':
         return this.runStates.load(conversationId, runId);
@@ -550,15 +636,13 @@ export class RunService {
     });
     if (session.stdin) session.stdin.end(Buffer.from(params.stdin as string, 'base64'));
     // What the command printed is kept per tool use, so a restart can show it.
-    const path = commandOutputPath(this.store.dataDir, attempt.conversationId, params.toolUseId as string);
-    mkdirSync(dirname(path), { recursive: true });
-    const record = createWriteStream(path, { flags: 'w', mode: 0o600 });
     const limit = params.maxOutputBytes as number;
+    const log = new CommandLog(commandOutputPath(this.store.dataDir, attempt.conversationId, params.toolUseId as string), limit, () => !this.halted);
     const output = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
     let bytes = 0;
     let truncated = false;
     const collect = (target: Buffer[]) => (chunk: Buffer) => {
-      record.write(chunk);
+      log.append(chunk);
       const room = limit - bytes;
       if (room <= 0) { truncated = true; return; }
       if (chunk.length > room) truncated = true;
@@ -575,8 +659,7 @@ export class RunService {
     }, params.timeoutMs as number);
     const exitCode = await session.exit.finally(() => clearTimeout(timer));
     await Promise.all([finished(session.stdout), finished(session.stderr)]);
-    record.end();
-    await finished(record);
+    log.flush();
     return {
       exitCode: timedOut ? null : exitCode,
       stdout: Buffer.concat(output.stdout).toString('utf8'),
@@ -598,15 +681,11 @@ export class RunService {
     this.afterAnswer(runId);
   }
 
-  /**
-   * Records the person's answer in SQLite before it returns (a refused answer throws here);
-   * the promise covers what a stop does afterwards.
-   */
-  resolveOutcome(input: { opId: string; revision: number; choice: 'completed' | 'retry' | 'stop' }): Promise<void> {
+  /** Records the person's answer in SQLite before it returns (a refused answer throws here). */
+  resolveOutcome(input: { opId: string; revision: number; choice: 'completed' | 'retry' | 'stop' }): void {
     const { runId } = resolveOutcome(this.store, { ...input, confirmedText: this.texts().outcomeConfirmed });
-    if (input.choice === 'stop') return this.stopRun(runId);
-    this.afterAnswer(runId);
-    return Promise.resolve();
+    if (input.choice === 'stop') this.stopRun(runId);
+    else this.afterAnswer(runId);
   }
 
   private afterAnswer(runId: string): void {
@@ -617,29 +696,34 @@ export class RunService {
   }
 
   /** `tasks.stop`: a running run is aborted by its worker, a queued or waiting one ends now. */
-  stopConversation(conversationId: string): Promise<void> {
+  stopConversation(conversationId: string): void {
     const run = this.activeRun(conversationId);
-    if (!run) return Promise.resolve();
-    return this.stopRun(run.id);
+    if (run) this.stopRun(run.id);
   }
 
   /**
-   * Records the stop before it returns: the running attempt is marked, or a queued or
-   * waiting run ends in SQLite (`end` writes its row before its first await). The promise
-   * covers the worker's abort and the cleanup that follow.
+   * Writes the stop to SQLite before it returns: a running run is marked to stop at its
+   * next step boundary (a restart then ends it as stopped), a queued or waiting run ends.
+   * The worker's abort and the cleanup go on afterwards.
    */
-  private stopRun(runId: string): Promise<void> {
+  private stopRun(runId: string): void {
     const run = this.run(runId);
-    const attempt = this.attempts.get(runId);
-    if (run.state === 'running' && attempt) {
+    if (run.state === 'running') {
+      this.store.db.prepare('UPDATE runs SET stop_at_step_boundary = 1 WHERE id = ?').run(runId);
+      const attempt = this.attempts.get(runId);
+      if (!attempt) return;
       attempt.stopRequested = true;
-      return attempt.worker ? attempt.worker.request('worker.abort', { runId }).then(() => undefined) : Promise.resolve();
+      // Before `worker.start` is answered, `startAttempt` sends the abort once it is.
+      if (attempt.started) this.track(this.abort(attempt));
+      return;
     }
-    if (run.state !== 'queued' && run.state !== 'waiting') return Promise.resolve();
-    return this.end(runId, 'stopped').then(() => {
+    if (run.state !== 'queued' && run.state !== 'waiting') return;
+    this.recordEnd(runId, 'stopped');
+    this.track(this.afterEnd(run, 'stopped').then(() => {
+      if (this.halted) return;
       if (run.source === 'goal') this.goals.onRunSettled(run.conversation_id, 'aborted');
       this.pump();
-    });
+    }));
   }
 
   // ── Restart ────────────────────────────────────────────────────────────
@@ -651,6 +735,13 @@ export class RunService {
   private async recover(): Promise<void> {
     const interrupted = this.store.db.prepare("SELECT * FROM runs WHERE state = 'running' ORDER BY started_at").all() as unknown as RunRow[];
     for (const run of interrupted) {
+      if (run.stop_at_step_boundary) {
+        // The person stopped the run before the restart.
+        await this.pauseEnvironment(run.id, run.conversation_id);
+        await this.end(run.id, 'stopped');
+        this.goals.onRunSettled(run.conversation_id, 'aborted');
+        continue;
+      }
       const saved = await this.runStates.load(run.conversation_id, run.id);
       const status = saved?.state.status;
       if (status === 'terminal') {
@@ -666,25 +757,7 @@ export class RunService {
         this.suspend(run.id);
         continue;
       }
-      const started = startedOperations(this.store, run.id);
-      if (saved) {
-        const decision = decideInterruptedTurn({
-          state: saved.state,
-          operation: (toolUseId) => operationState(this.store, toolUseId),
-          waiting: (toolUseId) => waitsForPerson(this.store, run.id, toolUseId),
-          commandOutput: (toolUseId) => {
-            const path = commandOutputPath(this.store.dataDir, run.conversation_id, toolUseId);
-            return existsSync(path) ? readFileSync(path, 'utf8') : undefined;
-          },
-          texts: this.recoveryTexts(),
-        });
-        if (decision.changed) await this.runStates.replace(run.conversation_id, run.id, saved.revision, decision.state);
-      }
-      if (started.length) {
-        this.store.transaction(() => {
-          for (const operation of started) markUncertain(this.store, operation.id);
-        });
-      }
+      await this.applyRestartDecision(run);
       if (pendingItems(this.store, run.id).length > 0) {
         await this.pauseEnvironment(run.id, run.conversation_id);
         this.suspend(run.id);
@@ -700,15 +773,41 @@ export class RunService {
   }
 
   /**
+   * The restart decision (tech plan §13) for a run whose worker ended mid-step: each tool
+   * of the current step without a result gets the result its case calls for, and each
+   * external operation that started and never completed becomes uncertain, for the person.
+   */
+  private async applyRestartDecision(run: RunRow): Promise<void> {
+    const started = startedOperations(this.store, run.id);
+    const saved = await this.runStates.load(run.conversation_id, run.id);
+    if (saved) {
+      const decision = decideInterruptedTurn({
+        state: saved.state,
+        operation: (toolUseId) => operationState(this.store, toolUseId),
+        waiting: (toolUseId) => waitsForPerson(this.store, run.id, toolUseId),
+        commandOutput: (toolUseId) => readCommandLog(commandOutputPath(this.store.dataDir, run.conversation_id, toolUseId)),
+        texts: this.recoveryTexts(),
+      });
+      if (decision.changed) await this.runStates.replace(run.conversation_id, run.id, saved.revision, decision.state);
+    }
+    if (started.length) {
+      this.store.transaction(() => {
+        for (const operation of started) markUncertain(this.store, operation.id);
+      });
+    }
+  }
+
+  /**
    * Stops every worker without recording an outcome, the way a killed daemon leaves its
-   * runs. Tests use it to restart the service over the same records.
+   * runs, after the work already under way reaches a point it can stop at. Tests use it
+   * to restart the service over the same records.
    */
   async halt(): Promise<void> {
     this.halted = true;
     this.reminders.stop();
     this.goals.stop();
-    await Promise.allSettled([...this.starting]);
     await Promise.all([...this.attempts.values()].map((attempt) => attempt.worker?.kill()));
+    while (this.work.size) await Promise.allSettled([...this.work]);
     this.jobRecords.close();
   }
 }
@@ -719,7 +818,7 @@ export function registerRunMethods(router: MethodRouter, runs: () => RunService)
   // as its change, so these handlers return once the change is written; the work that
   // follows a stop goes on after the answer.
   router.register('tasks.stop', ({ conversationId }) => {
-    void runs().stopConversation(conversationId);
+    runs().stopConversation(conversationId);
     return { ok: true };
   });
   router.register('goals.continue', ({ conversationId }) => {
@@ -735,7 +834,7 @@ export function registerRunMethods(router: MethodRouter, runs: () => RunService)
     return { ok: true };
   });
   router.register('outcomes.resolve', ({ opId, revision, choice }) => {
-    void runs().resolveOutcome({ opId, revision, choice });
+    runs().resolveOutcome({ opId, revision, choice });
     return { ok: true };
   });
 }

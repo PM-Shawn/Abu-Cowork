@@ -1,12 +1,18 @@
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RpcErrorCode } from '@abu/protocol';
 import { createConversationGoal } from '@/core/goal/goalService';
 import { kickGoalDriver, resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
+import type { EnvDriver, EnvHandle } from '../env/driver';
+import { MethodRouter } from '../link/session';
+import { RECOVERED_OUTPUT_BYTES } from './commandLog';
 import { REMINDER_DELAY_MS } from './reminders';
+import { registerRunMethods } from './runs';
+import { LocalEnvDriver } from './testing/localEnvDriver';
 import { completeOperation, pendingItems } from './waits';
 import {
   GIB, heldAnswer, PAGE_URL, runOf, runsOf, runStates, script, startRunFixture, stateIs, toolResults, until, type RunFixture,
@@ -159,8 +165,10 @@ describe('RunService', () => {
       fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
       await until(fixture, stateIs(fixture, 'a', 'waiting'));
       expect(existsSync(fixture.runState('a'))).toBe(true);
-      await fixture.service.stopConversation('a');
+      fixture.service.stopConversation('a');
+      // The stop is in SQLite when the call returns; the files and the event follow.
       expect(runOf(fixture, 'a').state).toBe('stopped');
+      await until(fixture, () => runStates(fixture.published, 'a').at(-1)?.state === 'stopped');
       expect(existsSync(fixture.runState('a'))).toBe(false);
       expect(pendingItems(fixture.store, runOf(fixture, 'a').id)).toEqual([]);
       expect(await fs.readFile(path.join(workspaceOf(fixture, 'a'), 'note.txt'), 'utf8')).toBe('KEPT_MARKER');
@@ -173,7 +181,7 @@ describe('RunService', () => {
       fixture.createConversation('a');
       fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
       await until(fixture, () => fixture.model.calls.length === 2);
-      await fixture.service.stopConversation('a');
+      fixture.service.stopConversation('a');
       held.release('Too late.');
       await until(fixture, stateIs(fixture, 'a', 'stopped'));
       expect(existsSync(fixture.runState('a'))).toBe(false);
@@ -329,9 +337,10 @@ describe('RunService', () => {
         expect(notifications(fixture, 'a').map((row) => row.kind)).toEqual(['action']);
         pageBody.release('PAGE_BODY_MARKER');
 
-        await fixture.service.resolveOutcome({ opId: item.id, revision: item.revision, choice });
+        fixture.service.resolveOutcome({ opId: item.id, revision: item.revision, choice });
         if (choice === 'stop') {
           expect(runOf(fixture, 'a').state).toBe('stopped');
+          await until(fixture, () => runStates(fixture.published, 'a').at(-1)?.state === 'stopped');
           expect(existsSync(fixture.runState('a'))).toBe(false);
           return;
         }
@@ -366,7 +375,7 @@ describe('RunService', () => {
       expect(item).toMatchObject({ kind: 'outcome', summary: `GET ${PAGE_URL}/pay` });
       expect(fixture.model.pages).toHaveLength(1);
 
-      await fixture.service.resolveOutcome({ opId: item.id, revision: item.revision, choice: 'completed' });
+      fixture.service.resolveOutcome({ opId: item.id, revision: item.revision, choice: 'completed' });
       await until(fixture, stateIs(fixture, 'a', 'finished'));
       expect(toolResults(fixture.model.calls[1]).http_fetch).toContain('The user confirmed that this step was completed.');
       expect(fixture.model.pages).toHaveLength(1);
@@ -430,4 +439,238 @@ describe('RunService', () => {
       expect(fixture.published.filter((event) => event.type === 'notification').map((event) => (event.payload as { kind: string }).kind)).toEqual(['retrying']);
     }, 90_000);
   });
+
+  describe('stops, failures and halts', () => {
+    /** A local environment driver whose handles the test can change. */
+    function localDriver(fixture: RunFixture, change: { create?: (envId: string, handle: EnvHandle) => EnvHandle | Promise<EnvHandle>; pause?: (handle: EnvHandle) => Promise<void> }): EnvDriver {
+      const local = new LocalEnvDriver(path.join(fixture.root, 'own-env'));
+      const wrap = (handle: EnvHandle): EnvHandle => ({ ...handle, pause: change.pause ? () => change.pause!(handle) : handle.pause });
+      return {
+        create: async (envId) => wrap(change.create ? await change.create(envId, await local.create(envId)) : await local.create(envId)),
+        open: async (envId) => wrap(await local.open(envId)),
+      };
+    }
+
+    /** Rejections nobody handled while `body` ran. */
+    async function unhandledDuring(body: () => Promise<void>): Promise<string[]> {
+      const reasons: string[] = [];
+      const record = (reason: unknown) => { reasons.push(reason instanceof Error ? reason.message : String(reason)); };
+      process.on('unhandledRejection', record);
+      try {
+        await body();
+      } finally {
+        process.off('unhandledRejection', record);
+      }
+      return reasons;
+    }
+
+    it('writes the stop of a running run before tasks.stop answers, so a restart right after ends the run as stopped', async () => {
+      const held = heldAnswer();
+      const fixture = await open({ answer: script({ TASK_A: [{ calls: [WRITE('ONE')] }, () => held.promise, 'Not reached.'] }) });
+      const router = new MethodRouter();
+      registerRunMethods(router, () => fixture.service);
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 2);
+
+      expect(router.get('tasks.stop')!({ conversationId: 'a', clientRequestId: STOP_REQUEST } as never, {} as never)).toEqual({ ok: true });
+      expect(fixture.store.db.prepare('SELECT stop_at_step_boundary FROM runs WHERE id = ?').get(runOf(fixture, 'a').id)).toEqual({ stop_at_step_boundary: 1 });
+      // The daemon is killed right after it answered.
+      await fixture.restart();
+      await until(fixture, stateIs(fixture, 'a', 'stopped'));
+      expect(fixture.model.calls).toHaveLength(2);
+      expect(await fs.readFile(path.join(workspaceOf(fixture, 'a'), 'note.txt'), 'utf8')).toBe('ONE');
+    }, 60_000);
+
+    it('stops a run whose worker is still starting once the worker answers worker.start, with no rejection left unhandled', async () => {
+      const opened: { fixture?: RunFixture; answered?: unknown } = {};
+      const router = new MethodRouter();
+      const fixture = opened.fixture = await open({
+        answer: script({ TASK_A: ['A done.'] }),
+        driver: {
+          imageVersion: 'test-image',
+          envDriver: { create: (envId, opts) => created.create(envId, opts), open: (envId) => created.open(envId) },
+        },
+      });
+      // The worker is spawned right after the environment exists; the stop comes before it answers.
+      const created = localDriver(fixture, {
+        create: (_envId, handle) => {
+          setImmediate(() => { opened.answered = router.get('tasks.stop')!({ conversationId: 'a', clientRequestId: STOP_REQUEST } as never, {} as never); });
+          return handle;
+        },
+      });
+      registerRunMethods(router, () => fixture.service);
+      fixture.createConversation('a');
+      const unhandled = await unhandledDuring(async () => {
+        fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+        await until(fixture, stateIs(fixture, 'a', 'stopped', 'finished', 'failed'));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(opened.answered).toEqual({ ok: true });
+      expect(fixture.store.db.prepare('SELECT state, error FROM runs WHERE id = ?').get(runOf(fixture, 'a').id)).toEqual({ state: 'stopped', error: null });
+      expect(unhandled).toEqual([]);
+    }, 60_000);
+
+    it('ends a run whose environment cannot be created as failed with the reason, and starts the next run in its slot', async () => {
+      const opened: { driver?: EnvDriver } = {};
+      const fixture = await open({
+        answer: script({ TASK_B: ['B done.'] }),
+        driver: { imageVersion: 'test-image', envDriver: { create: (envId, opts) => opened.driver!.create(envId, opts), open: (envId) => opened.driver!.open(envId) } },
+      });
+      opened.driver = localDriver(fixture, {
+        create: (envId, handle) => {
+          if (envId === 'a') throw new Error('ENVIRONMENT_CREATE_FAILED');
+          return handle;
+        },
+      });
+      fixture.createConversation('a', 'Broken');
+      fixture.createConversation('b');
+      const unhandled = await unhandledDuring(async () => {
+        fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+        fixture.service.enqueue({ conversationId: 'b', source: 'user', message: 'TASK_B', hidden: false });
+        await until(fixture, stateIs(fixture, 'b', 'finished'));
+      });
+      expect(unhandled).toEqual([]);
+      expect(fixture.store.db.prepare('SELECT state, error FROM runs WHERE id = ?').get(runOf(fixture, 'a').id))
+        .toEqual({ state: 'failed', error: 'The run could not start: ENVIRONMENT_CREATE_FAILED' });
+      expect(notifications(fixture, 'a').map((row) => row.kind)).toEqual(['failed']);
+    }, 60_000);
+
+    it('waits for the person when the worker dies with an external operation in flight, and goes on with the answer', async () => {
+      const pageBody = heldAnswer();
+      const fixture = await open({
+        answer: script({ TASK_A: [{ calls: [{ id: 'call-fetch', name: 'http_fetch', input: { url: `${PAGE_URL}/orders`, extract: 'raw' } }] }, 'Done.'] }),
+        page: () => pageBody.promise.then(String),
+      });
+      fixture.createConversation('a', 'Orders');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, () => fixture.model.pages.length === 1);
+      killWorker();
+      await until(fixture, stateIs(fixture, 'a', 'waiting', 'failed'));
+      const run = runOf(fixture, 'a');
+      expect(run).toMatchObject({ state: 'waiting', waiting_for: 'outcome', error: null });
+      expect(fixture.store.db.prepare("SELECT state FROM external_ops WHERE tool_use_id = 'call-fetch'").get()).toEqual({ state: 'uncertain' });
+      expect(existsSync(fixture.runState('a'))).toBe(true);
+      pageBody.release('PAGE_BODY_MARKER');
+
+      const [item] = pendingItems(fixture.store, run.id);
+      fixture.service.resolveOutcome({ opId: item.id, revision: item.revision, choice: 'completed' });
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      expect(toolResults(fixture.model.calls[1]).http_fetch).toContain('The user confirmed that this step was completed.');
+      expect(fixture.model.pages).toHaveLength(1);
+    }, 60_000);
+
+    it('ends a run whose worker dies with no external operation in flight as failed with the exit code', async () => {
+      const held = heldAnswer();
+      const fixture = await open({ answer: script({ TASK_A: [() => held.promise] }) });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 1);
+      killWorker();
+      await until(fixture, stateIs(fixture, 'a', 'failed', 'waiting'));
+      expect(runOf(fixture, 'a').error).toMatch(/^The worker exited with code -1/);
+      held.release('Too late.');
+    }, 60_000);
+
+    it('resumes a run in its own paused environment on 2 cores 4 GB, with its background command still running', async () => {
+      const opened: { fixture?: RunFixture } = {};
+      const jobId = () => /Background command id: (\S+)/.exec(toolResults(opened.fixture!.model.calls[1]).run_command)![1];
+      const fixture = opened.fixture = await open({
+        environmentMemory: 0.75 * GIB,
+        answer: script({ TASK_A: [
+          { calls: [{ id: 'call-bg', name: 'run_command', input: { command: 'echo BG_MARKER; sleep 30', background: true } }] },
+          { calls: [RM] },
+          () => ({ calls: [{ id: 'call-read', name: 'background_command_output', input: { id: jobId() } }] }),
+          'Done.',
+        ] }),
+      });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, stateIs(fixture, 'a', 'waiting'));
+      const [item] = pendingItems(fixture.store, runOf(fixture, 'a').id);
+      fixture.service.decideApproval({ approvalId: item.id, revision: 0, allow: true, deviceId: 'laptop' });
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      expect(fixture.env.log).toEqual(['create:a', 'pause:a', 'resume:a', 'pause:a']);
+      const output = toolResults(fixture.model.calls[3]).background_command_output;
+      expect(output).toContain('BG_MARKER');
+      expect(output).not.toContain('The server interrupted this command.');
+      for (const child of fixture.env.environments.get('a')!.processes) child.kill('SIGKILL');
+    }, 60_000);
+
+    it('keeps only the last maxOutputBytes of what a command printed in its log', async () => {
+      const held = heldAnswer();
+      const fixture = await open({ answer: script({ TASK_A: [
+        { calls: [{ id: 'call-big', name: 'run_command', input: { command: "head -c 6000000 /dev/zero | tr '\\0' a; printf END_MARKER" } }] },
+        () => held.promise,
+      ] }) });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 2);
+      const log = path.join(fixture.root, 'data', 'conversations', 'a', 'command-output', 'call-big.log');
+      // run_command asks for 1 MiB of output (server/src/worker/hosts/envJobs.ts).
+      expect(statSync(log).size).toBe(1024 * 1024);
+      expect((await fs.readFile(log, 'utf8')).endsWith('aaaEND_MARKER')).toBe(true);
+      held.release('Done.');
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+    }, 60_000);
+
+    it('starts after a restart over a command log larger than it reads back, and shows the end of it', async () => {
+      const fixture = await open({ answer: script({ TASK_A: [{ calls: [{ id: 'call-long', name: 'run_command', input: { command: 'sleep 30' } }] }, 'Noted.'] }) });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, () => fixture.env.environments.get('a')?.processes.size === 1);
+      await fixture.service.halt();
+      // A log three times what the restart reads back (as left by a daemon of another limit).
+      const log = path.join(fixture.root, 'data', 'conversations', 'a', 'command-output', 'call-long.log');
+      writeFileSync(log, `START_MARKER${'b'.repeat(3 * RECOVERED_OUTPUT_BYTES)}TAIL_MARKER`);
+      await fixture.restart();
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      const result = toolResults(fixture.model.calls[1]).run_command;
+      expect(result).toContain('The server restarted and this command was interrupted.');
+      expect(result).toContain('TAIL_MARKER');
+      expect(result).not.toContain('START_MARKER');
+      for (const child of fixture.env.environments.get('a')!.processes) child.kill('SIGKILL');
+    }, 60_000);
+
+    it('writes nothing about a run that settles while the service halts; the next service ends it', async () => {
+      const gate = heldAnswer();
+      const pausing: { started: boolean; driver?: EnvDriver } = { started: false };
+      const fixture = await open({
+        answer: script({ TASK_A: ['A done.'] }),
+        driver: { imageVersion: 'test-image', envDriver: { create: (envId, opts) => pausing.driver!.create(envId, opts), open: (envId) => pausing.driver!.open(envId) } },
+      });
+      pausing.driver = localDriver(fixture, {
+        pause: async (handle) => {
+          pausing.started = true;
+          await gate.promise;
+          await handle.pause();
+        },
+      });
+      fixture.createConversation('a', 'Report');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      const deadline = performance.now() + 30_000;
+      while (!pausing.started && performance.now() < deadline) await new Promise((resolve) => setImmediate(resolve));
+      expect(pausing.started).toBe(true);
+
+      const halting = fixture.service.halt();
+      gate.release('go');
+      await halting;
+      expect(runOf(fixture, 'a').state).toBe('running');
+      expect(notifications(fixture, 'a')).toEqual([]);
+      expect(runStates(fixture.published, 'a').map((payload) => payload.state)).toEqual(['queued', 'running']);
+
+      await fixture.restart();
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      expect(notifications(fixture, 'a').map((row) => row.kind)).toEqual(['done']);
+    }, 60_000);
+  });
 });
+
+const STOP_REQUEST = '00000000-0000-4000-8000-000000000001';
+
+/** Kills the one worker process of the test, as the kernel would. */
+function killWorker(): void {
+  const pids = execFileSync('pgrep', ['-f', workerPath], { encoding: 'utf8' }).trim().split('\n').map(Number);
+  expect(pids).toHaveLength(1);
+  process.kill(pids[0], 'SIGKILL');
+}

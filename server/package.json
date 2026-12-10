@@ -19,6 +19,7 @@
     "import-meta-resolve": "4.2.0",
     "mvdan-sh": "0.10.1",
     "playwright-core": "1.61.1",
+    "qrcode": "1.5.4",
     "shell-quote": "1.12.0"
   }
 }

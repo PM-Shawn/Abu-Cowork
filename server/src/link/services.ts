@@ -1,5 +1,5 @@
 import { ALPN, CAPABILITIES, MIN_CLIENT_PROTOCOL, PROTOCOL_VERSION } from '@abu/protocol';
-import { LinkEndpoint } from '@abu/link-native';
+import { native } from './native';
 import type { ServerIdentity } from '../store/identity';
 import { getSetting } from '../store/settings';
 import type { Store } from '../store/store';
@@ -38,7 +38,7 @@ export async function startLinkServices(input: {
 }): Promise<LinkServices> {
   const gate = input.gate();
   const relayUrls = gate ? [gate.config.relayUrl] : [];
-  const endpoint = await LinkEndpoint.bind({
+  const endpoint = await native.LinkEndpoint.bind({
     secretKey: input.identity.endpointKey.seed,
     relayUrls,
     alpns: [ALPN.session, ALPN.bulk, ALPN.http],

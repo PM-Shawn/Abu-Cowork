@@ -1,7 +1,7 @@
 import { randomInt, timingSafeEqual } from 'node:crypto';
 import { createServer, type Server, type Socket } from 'node:net';
 import { decodeLine, encodeLine, methods, type PairFrame } from '@abu/protocol';
-import { openPairMessage, sealPairMessage, spake2Finish, spake2Start } from '@abu/link-native';
+import { native } from './native';
 import { registerDevice } from '../store/devices';
 import { activeChannels, activePairingCode, createPairingCode, currentPairingCode, expirePairingCodes, finishPairingCode, type ActiveCode } from '../store/pairingCodes';
 import type { Store } from '../store/store';
@@ -70,8 +70,8 @@ export async function runServerHandshake(deps: PairingDeps, code: ActiveCode, fr
   try {
     const clientMessage = Buffer.from(expectFrame(first, 'spake2').message, 'base64');
     const { idA, idB } = pairIdentities(code.channel);
-    const { state, message } = spake2Start('B', new TextEncoder().encode(code.password), idA, idB);
-    const keys = spake2Finish(state, clientMessage);
+    const { state, message } = native.spake2Start('B', new TextEncoder().encode(code.password), idA, idB);
+    const keys = native.spake2Finish(state, clientMessage);
     await frames.writePair({ t: 'spake2', message: Buffer.from(message).toString('base64') });
 
     const confirm = expectFrame(await frames.readPair(FRAME_TIMEOUT_MS), 'confirm');
@@ -83,7 +83,7 @@ export async function runServerHandshake(deps: PairingDeps, code: ActiveCode, fr
       return outcome;
     }
 
-    const plaintext = openPairMessage(keys.sealKey, 'toServer', Buffer.from(sealed.nonce, 'base64'), Buffer.from(sealed.ciphertext, 'base64'));
+    const plaintext = native.openPairMessage(keys.sealKey, 'toServer', Buffer.from(sealed.nonce, 'base64'), Buffer.from(sealed.ciphertext, 'base64'));
     const request = decodeLine(new TextDecoder().decode(plaintext));
     if (!('method' in request) || request.method !== 'pair.register' || !('id' in request)) {
       throw new Error('Expected a pair.register request');
@@ -112,7 +112,7 @@ export async function runServerHandshake(deps: PairingDeps, code: ActiveCode, fr
       protocolVersion: deps.versions.protocolVersion,
       minClientProtocol: deps.versions.minClientProtocol,
     });
-    const reply = sealPairMessage(keys.sealKey, 'toClient', new TextEncoder().encode(encodeLine({ jsonrpc: '2.0', id: request.id, result })));
+    const reply = native.sealPairMessage(keys.sealKey, 'toClient', new TextEncoder().encode(encodeLine({ jsonrpc: '2.0', id: request.id, result })));
     await frames.writePair({ t: 'confirm', confirmation: Buffer.from(keys.confirmation).toString('base64') });
     await frames.writePair({ t: 'sealed', nonce: Buffer.from(reply.nonce).toString('base64'), ciphertext: Buffer.from(reply.ciphertext).toString('base64') });
     frames.end();

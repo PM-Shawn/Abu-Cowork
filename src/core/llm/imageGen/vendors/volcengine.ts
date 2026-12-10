@@ -34,8 +34,9 @@ export function classifyVolcengineError(body: string): VolcengineErrorKind | und
     const parsed = JSON.parse(body) as { error?: { code?: unknown; message?: unknown } };
     if (typeof parsed?.error?.code === 'string') code = parsed.error.code;
     if (typeof parsed?.error?.message === 'string') message = parsed.error.message;
-  } catch {
-    // not JSON; fall back to scanning the text
+  } catch (err) {
+    // JSON.parse throws SyntaxError for a body that is not JSON: scan the text instead.
+    if (!(err instanceof SyntaxError)) throw err;
   }
   const text = code || body;
   if (/SetLimitExceeded/.test(text)) {

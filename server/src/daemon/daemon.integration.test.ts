@@ -3,7 +3,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { connect, createServer, type Server, type Socket } from 'node:net';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CloudClient, type CloudEvent } from '@/core/cloud/client';
 import { readTaskPreferences } from '@/core/cloud/migrationManifest';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -22,27 +22,32 @@ import { heldAnswer, script } from './testing/runFixture';
 describe('admin socket', () => {
   const servers: Server[] = [];
 
-  it('runs the npm abu management command against a group-owned admin socket', async () => {
-    const dir = testDir();
-    const path = join(dir.path, 'admin.sock');
-    const group = execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim();
-    const gid = prepareAdminDirectory(path, group);
-    const socket = await startAdminSocket(path, async method => {
-      expect(method).toBe('devices.list');
-      return [];
-    }, gid);
-    try {
-      expect(statSync(path).gid).toBe(gid);
-      expect(statSync(path).mode & 0o7777).toBe(0o660);
-      expect(statSync(dir.path).gid).toBe(gid);
-      expect(statSync(dir.path).mode & 0o7777).toBe(0o750);
+  describe('npm abu command', () => {
+    beforeAll(async () => {
       await promisify(execFile)(process.execPath, ['scripts/build-server.mjs']);
-      // npm links `bin` only when its target exists at install time, and a fresh install has no
-      // build yet, so the test runs the file the package declares.
-      const command = join('server', JSON.parse(readFileSync('server/package.json', 'utf8')).bin.abu);
-      const { stdout } = await promisify(execFile)(process.execPath, [command, 'devices', 'list', '--admin-socket', path]);
-      expect(stdout.trim()).toBe('还没有配对的设备。');
-    } finally { await socket.close(); dir.remove(); }
+    });
+
+    it('runs the npm abu management command against a group-owned admin socket', async () => {
+      const dir = testDir();
+      const path = join(dir.path, 'admin.sock');
+      const group = execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim();
+      const gid = prepareAdminDirectory(path, group);
+      const socket = await startAdminSocket(path, async method => {
+        expect(method).toBe('devices.list');
+        return [];
+      }, gid);
+      try {
+        expect(statSync(path).gid).toBe(gid);
+        expect(statSync(path).mode & 0o7777).toBe(0o660);
+        expect(statSync(dir.path).gid).toBe(gid);
+        expect(statSync(dir.path).mode & 0o7777).toBe(0o750);
+        // npm links `bin` only when its target exists at install time, and a fresh install has no
+        // build yet, so the test runs the file the package declares.
+        const command = join('server', JSON.parse(readFileSync('server/package.json', 'utf8')).bin.abu);
+        const { stdout } = await promisify(execFile)(process.execPath, [command, 'devices', 'list', '--admin-socket', path]);
+        expect(stdout.trim()).toBe('还没有配对的设备。');
+      } finally { await socket.close(); dir.remove(); }
+    });
   });
 
   it('allows root and the configured administrative group under an ordinary daemon account', () => {

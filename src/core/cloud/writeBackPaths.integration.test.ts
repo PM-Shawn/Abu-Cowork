@@ -85,4 +85,32 @@ describe('write-back of names in another Unicode spelling', () => {
     ] });
     expect(await fs.readFile(path.join(local, NFC), 'utf8')).toBe('sample');
   });
+
+  it('does not delete the computer\'s file for a created and a deleted entry that differ only in case', async () => {
+    // The task renamed Report.txt to report.txt: on macOS and Windows both name one file.
+    const task = await server.task({ base: { 'Report.txt': 'sample' }, files: { 'report.txt': 'renamed' } });
+    await fs.writeFile(path.join(local, 'Report.txt'), 'sample');
+    const real = server.session.client.call.bind(server.session.client);
+    const call = (async (method: string, params: Record<string, unknown>) => {
+      if (method !== 'results.changes') return real(method as never, params as never);
+      const listed = await real('results.changes', params as never);
+      // The list a Linux server sends, whatever disk this test runs on.
+      return {
+        ...listed,
+        changes: [
+          { path: 'Report.txt', kind: 'deleted', baseSha256: sha('sample'), size: 6, executable: false },
+          { path: 'report.txt', kind: 'created', newSha256: sha('renamed'), size: 7, executable: false },
+        ],
+      };
+    }) as CloudTaskDeps['call'];
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app'), call });
+    app.chooseFor(task.conversationId, local);
+
+    const result = await writeBack(app.writeBackDeps(), task.conversationId, local);
+
+    expect(result).toMatchObject({ status: 'done' });
+    expect(result.status === 'done' && result.applied.find((file) => file.path === 'Report.txt')).toEqual({ path: 'Report.txt', outcome: 'skipped' });
+    const contents = await Promise.all((await fs.readdir(local)).map((name) => fs.readFile(path.join(local, name), 'utf8')));
+    expect(contents.sort()).toEqual(['renamed', 'sample']);
+  });
 });

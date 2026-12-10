@@ -45,10 +45,12 @@ export const fileChanges = z.array(z.discriminatedUnion('kind', [
 ]).refine((change) => !('linkTarget' in change) || change.linkTarget === undefined ||
   linkStaysInFolder(change.path, change.linkTarget), { message: 'Expected a link target inside the folder' }));
 /**
- * A path of the task folder that stays on the server, with why: two names that are one name in
- * NFC, a file with another hard link, a link out of the folder, or neither file, folder nor link.
+ * A path of the task folder that stays on the server, with why: names a computer may hold as
+ * one file (`portablePathKey`), a file with another hard link, a link out of the folder, neither
+ * file, folder nor link, or a name not every computer can hold (`isPortableName`).
  */
-export const excludedResult = z.strictObject({ path: filePath, reason: z.enum(['nameConflict', 'hardLink', 'linkOutside', 'special']) });
+export const excludedResult = z.strictObject({ path: filePath,
+  reason: z.enum(['nameConflict', 'hardLink', 'linkOutside', 'special', 'unportableName']) });
 const resultRevision = uint;
 const appliedFile = z.discriminatedUnion('outcome', [
   z.strictObject({ path: filePath, outcome: z.literal('written'), newSha256: sha256 }),

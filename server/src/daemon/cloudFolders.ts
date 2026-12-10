@@ -1,15 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, lstatSync, mkdirSync, renameSync, rmSync, utimesSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, renameSync, rmSync, unlinkSync, utimesSync } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
 import type { MethodRouter } from '../link/session';
 import { RpcFailure } from '../link/rpcFailure';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
+import { inFolder } from './heldFolder';
 import { digestFile, offerFolderFile } from './results';
-import { nameKey, resolveInside, workspaceDirectory } from './workspaces';
+import { nameKey, namesInside, resolveInside, workspaceDirectory } from './workspaces';
 
 type PutParams = z.output<(typeof methods)['cloudFolders.files.put']['params']>;
 type FolderFile = z.input<(typeof methods)['cloudFolders.files.list']['result']>['items'][number];
@@ -106,12 +107,16 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
       }
       writablePath(root, params.path);
       const transferId: string = transfers.offerUpload(deviceId, staging, file, params.clientRequestId, (stagedPath) => {
-        // Checked again: the folder may have changed while the bytes arrived.
-        const target = writablePath(folderRoot(params.folderId), params.path);
-        mkdirSync(dirname(target), { recursive: true, mode: 0o770 });
         chmodSync(stagedPath, params.executable ? 0o770 : 0o660);
         utimesSync(stagedPath, params.mtime / 1000, params.mtime / 1000);
-        renameSync(stagedPath, target);
+        const folders = params.path.split('/');
+        const name = folders.pop()!;
+        // Checked again in the folder held: a task may have changed it while the bytes arrived.
+        inFolder(folderRoot(params.folderId), folders, () => {
+          const existing = lstatSync(name, { throwIfNoEntry: false });
+          if (existing && !existing.isFile()) throw new RpcFailure(RpcErrorCode.invalidParams, `${params.path} is not a file`);
+          renameSync(stagedPath, name);
+        }, { create: true });
         store.db.prepare(`INSERT INTO cloud_folder_puts (device_id, request_id, folder_id, path, sha256, size, transfer_id)
           VALUES (?, ?, ?, ?, ?, ?, ?)`).run(deviceId, params.clientRequestId, params.folderId, params.path, file.sha256, file.size, transferId);
       });
@@ -123,11 +128,15 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
     },
 
     removeFile(folderId: string, path: string) {
-      const target = resolveInside(folderRoot(folderId), path);
-      const stat = lstatSync(target, { throwIfNoEntry: false });
-      if (!stat) throw new RpcFailure(RpcErrorCode.notFound, 'File not found');
-      if (!stat.isFile()) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a file`);
-      rmSync(target);
+      const root = folderRoot(folderId);
+      const folders = namesInside(root, path);
+      const name = folders.pop()!;
+      inFolder(root, folders, () => {
+        const stat = lstatSync(name, { throwIfNoEntry: false });
+        if (!stat) throw new RpcFailure(RpcErrorCode.notFound, 'File not found');
+        if (!stat.isFile()) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a file`);
+        unlinkSync(name);
+      });
       return { ok: true as const };
     },
   };

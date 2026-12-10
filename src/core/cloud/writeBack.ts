@@ -7,6 +7,7 @@
  * kept as it happens, so a write-back the app quit in the middle of goes on without writing a
  * file twice; `results.applied` then makes this folder the server's new base.
  */
+import { portablePathKey } from '@abu/protocol';
 import { beginTurn, endTurn } from '@/core/session/turnChanges';
 import { snapshotBeforeAiEdit } from '@/utils/aiEditSnapshots';
 import { resumeCloudTasks, type CloudTaskDeps } from './uploadPlan';
@@ -58,9 +59,12 @@ export class ResultsChangedError extends Error {
   }
 }
 
-/** Two paths name one file: they compare in NFC, as the server lists them. */
+/**
+ * Two paths a computer may hold as one file (`portablePathKey`): the server's list compares
+ * them the same way, and macOS and Windows find either through the other.
+ */
 function sameName(left: string, right: string): boolean {
-  return left.normalize('NFC') === right.normalize('NFC');
+  return portablePathKey(left) === portablePathKey(right);
 }
 
 async function savedRecord(deps: WriteBackDeps, conversationId: string): Promise<WriteBackRecord | undefined> {

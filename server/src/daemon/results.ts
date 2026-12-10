@@ -2,13 +2,14 @@ import { createHash } from 'node:crypto';
 import { constants, createReadStream, lstatSync, readlinkSync } from 'node:fs';
 import { lstat, open, readdir, readlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { methods, RpcErrorCode } from '@abu/protocol';
+import { isPortableName, methods, portablePathKey, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
 import type { MethodRouter } from '../link/session';
 import { RpcFailure } from '../link/rpcFailure';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
-import { nameKey, resolveInside, workspaceDirectory } from './workspaces';
+import { inFolder } from './heldFolder';
+import { nameKey, namesInside, resolveInside, workspaceDirectory } from './workspaces';
 
 type ChangesResult = z.input<(typeof methods)['results.changes']['result']>;
 type Change = ChangesResult['changes'][number];
@@ -53,19 +54,28 @@ const byPath = (left: { path: string }, right: { path: string }) => (left.path <
 
 /**
  * What a task's folder holds, by path in NFC. A link out of the folder, a file with another
- * hard link and anything else (a socket, a device) stay on the server, and so do names that are
- * one name in NFC; each is listed as excluded.
+ * hard link and anything else (a socket, a device) stay on the server, and so do names a
+ * computer may hold as one file (`portablePathKey`) and names not every computer can hold
+ * (`isPortableName`), with what is below them; each is listed as excluded.
  */
 export async function listFolder(root: string): Promise<FolderListing> {
   const entries = new Map<string, FolderEntry>();
   const excluded: ExcludedResult[] = [];
   async function walk(directory: string, prefix: string): Promise<void> {
     const spellings = new Map<string, string[]>();
-    for (const name of await readdir(directory)) spellings.set(nameKey(name), [...(spellings.get(nameKey(name)) ?? []), name]);
-    for (const [key, names] of [...spellings].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))) {
-      const path = prefix ? `${prefix}/${key}` : key;
+    for (const name of await readdir(directory)) {
+      const key = portablePathKey(name);
+      spellings.set(key, [...(spellings.get(key) ?? []), name]);
+    }
+    for (const names of [...spellings.keys()].sort().map((key) => spellings.get(key)!)) {
+      const at = (name: string) => (prefix ? `${prefix}/${nameKey(name)}` : nameKey(name));
       if (names.length > 1) {
-        excluded.push({ path, reason: 'nameConflict' });
+        for (const path of new Set(names.map(at))) excluded.push({ path, reason: 'nameConflict' });
+        continue;
+      }
+      const path = at(names[0]);
+      if (!isPortableName(nameKey(names[0]))) {
+        excluded.push({ path, reason: 'unportableName' });
         continue;
       }
       const absolute = join(directory, names[0]);
@@ -99,7 +109,9 @@ export const MAX_PENDING_DOWNLOADS = 64;
  * the computer gets the file as it was when it asked, and nothing is copied on the server.
  */
 export async function offerFolderFile(transfers: TransferRegistry, deviceId: string, root: string, path: string) {
-  const absolute = resolveInside(root, path);
+  const folders = namesInside(root, path);
+  const name = folders.pop()!;
+  const absolute = join(root, ...folders, name);
   const stat = lstatSync(absolute, { throwIfNoEntry: false });
   if (!stat) throw new RpcFailure(RpcErrorCode.notFound, 'File not found');
   // A file with another hard link may share its content with a file outside the folder (§11.1).
@@ -109,12 +121,15 @@ export async function offerFolderFile(transfers: TransferRegistry, deviceId: str
   }
   // No link is followed and a pipe put in its place does not hold the open.
   const handle = await open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  const opened = await handle.stat();
-  if (!opened.isFile() || opened.nlink > 1) {
+  const opened = await handle.stat({ bigint: true });
+  // The open followed the path as it was then: the file opened is the one now at that place
+  // in the folder, so no folder on the way was a link out of it.
+  const here = inFolder(root, folders, () => lstatSync(name, { bigint: true, throwIfNoEntry: false }));
+  if (!opened.isFile() || opened.nlink > 1n || !here || here.ino !== opened.ino || here.dev !== opened.dev) {
     await handle.close();
     throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a file`);
   }
-  return { transferId: transfers.offerHandleDownload(deviceId, handle, opened.size), kind: 'download' as const, offset: 0 };
+  return { transferId: transfers.offerHandleDownload(deviceId, handle, Number(opened.size)), kind: 'download' as const, offset: 0 };
 }
 
 interface ManifestRow { path: string; kind: 'file' | 'symlink'; size: number; sha256: string; executable: number; link_target: string | null }
@@ -163,6 +178,10 @@ export function createResults(store: Store, transfers: TransferRegistry) {
 
     async get(deviceId: string, conversationId: string, path: string) {
       const workspace = conversation(conversationId);
+      // The list holds such a name back: no computer writes it, under the same rule.
+      if (!path.split('/').every(isPortableName)) {
+        throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a name every computer can hold`);
+      }
       return { ...(await offerFolderFile(transfers, deviceId, workspace.root, path)), revision: workspace.revision };
     },
 

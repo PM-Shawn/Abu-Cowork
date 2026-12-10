@@ -83,6 +83,39 @@ describe('task results', () => {
       }
     });
 
+    it('holds back names a computer cannot hold, with what is below them, and does not list their base files as deleted', async () => {
+      const task = taskFolder({ 'CON.txt': 'x', 'AUX/notes.txt': 'y', 'kept.txt': 'z' });
+      try {
+        writeFileSync(join(task.root, 'CON.txt'), 'changed');
+        mkdirSync(join(task.root, 'AUX'));
+        writeFileSync(join(task.root, 'AUX', 'notes.txt'), 'changed');
+        writeFileSync(join(task.root, 'draft.'), 'new');
+        writeFileSync(join(task.root, 'a:b.txt'), 'new');
+        writeFileSync(join(task.root, 'kept.txt'), 'z');
+        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [
+          { path: 'AUX', reason: 'unportableName' }, { path: 'CON.txt', reason: 'unportableName' },
+          { path: 'a:b.txt', reason: 'unportableName' }, { path: 'draft.', reason: 'unportableName' },
+        ] });
+        await expect(task.results.get('desktop-a', task.id, 'CON.txt')).rejects.toThrow('CON.txt is not a name every computer can hold');
+      } finally {
+        task.dispose();
+      }
+    });
+
+    // Only a disk that compares names with their case (Linux, where tasks run) holds both at once.
+    it.runIf(process.platform === 'linux')('holds back two names that differ only in case, and does not list the base file as deleted', async () => {
+      const task = taskFolder({ 'Report.txt': 'sample' });
+      try {
+        writeFileSync(join(task.root, 'Report.txt'), 'one');
+        writeFileSync(join(task.root, 'report.txt'), 'two');
+        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [
+          { path: 'Report.txt', reason: 'nameConflict' }, { path: 'report.txt', reason: 'nameConflict' },
+        ] });
+      } finally {
+        task.dispose();
+      }
+    });
+
     // Only a disk that compares names byte for byte (Linux, where tasks run) holds both spellings at once.
     it.runIf(process.platform === 'linux')('holds back two names that are one name in NFC, and does not list the base file as deleted', async () => {
       const task = taskFolder({ [NFC]: 'sample' });

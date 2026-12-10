@@ -32,9 +32,14 @@ export function nameKey(name: string): string {
  * folder; a name that matches two entries is refused.
  */
 export function resolveInside(root: string, path: string): string {
+  return join(root, ...namesInside(root, path));
+}
+
+/** The names of an existing `path` inside `root` as the disk spells them (`resolveInside`). */
+export function namesInside(root: string, path: string): string[] {
   const parts = path.split('/');
   let current = root;
-  parts.forEach((part, index) => {
+  return parts.map((part, index) => {
     const key = nameKey(part);
     const names = readdirSync(current).filter((name) => nameKey(name) === key);
     if (names.length === 0) throw new RpcFailure(RpcErrorCode.notFound, 'File not found');
@@ -43,8 +48,8 @@ export function resolveInside(root: string, path: string): string {
     if (index < parts.length - 1 && !lstatSync(current).isDirectory()) {
       throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not inside a folder`);
     }
+    return names[0];
   });
-  return current;
 }
 
 /**

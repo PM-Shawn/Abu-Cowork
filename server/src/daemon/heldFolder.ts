@@ -1,0 +1,49 @@
+import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
+import { RpcErrorCode } from '@abu/protocol';
+import { RpcFailure } from '../link/rpcFailure';
+import { nameKey } from './workspaces';
+
+/**
+ * Runs `work` with the process's working folder held on the folder `folders` names below
+ * `root`, so a name `work` uses alone acts in that folder even when a task moves it or puts a
+ * link in its place meanwhile: the working folder is a handle on the folder itself, as a
+ * directory descriptor is for `openat`, which Node does not offer. Each step is checked after it
+ * is taken: the folder entered is the one at the expected place inside `root`, never a folder a
+ * link led to. `work` is synchronous and names entries by their single name only; no other
+ * code of the process runs while the folder is held, and every path the daemon uses elsewhere
+ * is absolute. A task's folder is mounted into its environment, so the folder can be moved
+ * inside it and never out of it.
+ */
+export function inFolder<T>(root: string, folders: readonly string[], work: () => T, options: { create?: boolean } = {}): T {
+  if (!isAbsolute(root)) throw new Error('A held folder is named from an absolute root');
+  const previous = process.cwd();
+  try {
+    process.chdir(root);
+    let expected = realpathSync(root);
+    if (process.cwd() !== expected) throw new Error('The root folder moved while it was used');
+    for (const name of folders) {
+      if (name === '' || name === '.' || name === '..' || name.includes('/') || name.includes('\u0000')) {
+        throw new RpcFailure(RpcErrorCode.invalidParams, `${name} is not a folder name`);
+      }
+      let stat = lstatSync(name, { throwIfNoEntry: false });
+      if (!stat && options.create) {
+        mkdirSync(name, { mode: 0o770 });
+        stat = lstatSync(name);
+      }
+      if (!stat) throw new RpcFailure(RpcErrorCode.notFound, 'File not found');
+      if (!stat.isDirectory()) throw new RpcFailure(RpcErrorCode.invalidParams, `${name} is not inside a folder`);
+      process.chdir(name);
+      expected = join(expected, name);
+      // A link put in place between the check and the step leads elsewhere.
+      if (nameKey(process.cwd()) !== nameKey(expected)) {
+        throw new RpcFailure(RpcErrorCode.invalidParams, `${name} changed while it was used`);
+      }
+    }
+    const result = work();
+    if (result instanceof Promise) throw new Error('Work in a held folder is synchronous');
+    return result;
+  } finally {
+    process.chdir(previous);
+  }
+}

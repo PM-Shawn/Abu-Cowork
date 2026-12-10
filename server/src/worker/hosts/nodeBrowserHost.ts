@@ -13,8 +13,10 @@ import { createNodeBrowserTemporary } from './nodeBrowserTemporary';
 import { ENV_WORKSPACE, type EnvFiles } from './envFiles';
 import type { DaemonChannel } from '../daemonChannel';
 import { externalInputDigest } from '../externalOps';
-import { decideApproval, enterWait } from '../waits';
-import { inspectBrowserWait, requestBrowserVerification } from './browserWait';
+import { decideApproval, type BrowserHandoffKind } from '../waits';
+import { inspectBrowserWait } from './browserWait';
+import { createBrowserLoginHistory, createBrowserLoginState } from './browserLoginState';
+import { BrowserHandoffRequired, type BrowserTakeover } from './browserTakeover';
 import { evaluateCloudBrowserAction } from './browserPolicy';
 import { createNodeBrowserPage, type NodeBrowserPage, type NodeBrowserDialogOpening } from './nodeBrowserPage';
 import type { RuntimeBrowserDialogReceipt } from '@/core/browser/runtimeBrowserOperation';
@@ -32,6 +34,7 @@ interface Tab {
   resource: NodeBrowserPage;
   network: NetworkBinding;
   busy: boolean;
+  loginHistory: ReturnType<typeof createBrowserLoginHistory>;
   readers?: { invocation: NodeBrowserInvocation; count: number };
   activeOperation?: { action: string; invocation: NodeBrowserInvocation; endActivation(): void; closePrevented?(): void };
   nativeOpening?: NodeBrowserDialogOpening;
@@ -51,6 +54,7 @@ export async function createNodeBrowserHost(options: {
   conversationId: string;
   env: EnvFiles;
   daemon: Pick<DaemonChannel, 'request'>;
+  takeover: BrowserTakeover;
   config(): unknown;
   mode: PermissionMode;
   ceiling: RunPermissionCeiling | null;
@@ -61,6 +65,7 @@ export async function createNodeBrowserHost(options: {
   const failed = (error: RuntimeCapabilityFailure) => { failure ??= error; options.notifyFailure(error); };
   const directory = await createNodeBrowserTemporary(options.env);
   const lifecycle = await createNodeBrowserLifecycle({ ...options, artifactsDir: directory });
+  const logins = createBrowserLoginState(lifecycle.context, options.daemon);
   const resources = new Set<NodeBrowserPage>();
   async function releaseResources(): Promise<void> {
     const results = await Promise.allSettled([...resources].map(async resource => {
@@ -210,7 +215,8 @@ export async function createNodeBrowserHost(options: {
   async function register(resource: NodeBrowserPage, created: boolean): Promise<Tab> {
     lifecycle.assertActive();
     if (tabs.size >= 16) throw new RuntimeCapabilityFailure('This browser has reached its tab limit');
-    const tab: Tab = { id: ++tabSequence, resource, network: await network.bind(resource, created), busy: false, dialogWaiters: new Set() };
+    const tab: Tab = { id: ++tabSequence, resource, network: await network.bind(resource, created), busy: false, dialogWaiters: new Set(),
+      loginHistory: createBrowserLoginHistory(() => resource.session.send('Page.getNavigationHistory')) };
     tabs.set(tab.id, tab);
     currentTab ??= tab.id;
     resource.observeDialogs(opening => {
@@ -286,12 +292,20 @@ export async function createNodeBrowserHost(options: {
     return url === 'about:blank' || resolveBrowserPermissionConfig(options.config(), 'browse',
       [{ origin: normalizeBrowserOrigin(url), embeddedIn: parent ? normalizeBrowserOrigin(parent) : null }]).decision === 'allow';
   }
-  async function handoff(tab: Tab, kind: 'login' | 'verification' | 'payment', toolUseId: string) {
+  async function handoff(tab: Tab, kind: BrowserHandoffKind, toolUseId: string) {
     const url = new URL(tab.resource.page.url());
     const targetId = tab.network.nativeId;
-    return enterWait(options.daemon, kind, toolUseId, { site: url.hostname, origin: url.origin, targetId });
+    const site = await tab.loginHistory.site(url.href) ?? (await options.daemon.request('browser.login.load', { url: url.origin })).site;
+    if (tab.resource.page.url() !== url.href) throw new RuntimeCapabilityFailure('The browser navigation changed');
+    if (kind === 'login') await logins.invalidate(site);
+    if (tab.resource.page.url() !== url.href) throw new RuntimeCapabilityFailure('The browser navigation changed');
+    const allowed = await options.takeover.wait(tab.resource.page, kind, toolUseId, { site, origin: url.origin, targetId });
+    if (!allowed) return 'The person declined the browser step.';
+    logins.completed(site);
+    return 'The person completed the browser step.';
   }
   async function authorize(name: string, input: Record<string, unknown>, context: ToolExecutionContext): Promise<AuthorizedBrowserCall | string> {
+    if (options.takeover.waiting) return 'The browser is with the person.';
     const toolUseId = context.toolCallId!;
     const navigation = (name === 'abu-browser__create_tab' || name === 'abu-browser__navigate') && typeof input.url === 'string';
     const listing = ['abu-browser__get_tabs', 'abu-browser__list_tabs', 'abu-browser__get_downloads', 'abu-browser__connection_status'].includes(name);
@@ -331,6 +345,7 @@ export async function createNodeBrowserHost(options: {
     };
   }
   async function requestVerification(input: Record<string, unknown>, context?: ToolExecutionContext) {
+    if (options.takeover.waiting) return 'The browser is with the person.';
     if (!context?.toolCallId || (input.reason !== 'login' && input.reason !== 'verification')) throw new Error('Invalid browser verification request');
     const tab = tabFor(input);
     const url = new URL(tab.resource.page.url());
@@ -346,7 +361,7 @@ export async function createNodeBrowserHost(options: {
     }
     if (tab.resource.page.url() !== url.href) return 'Error: The displayed page changed';
     if (gate.outcome === 'pauseForPayment') return handoff(tab, 'payment', context.toolCallId);
-    return requestBrowserVerification(options.daemon, { url: url.href, targetId: tab.network.nativeId }, input, context.toolCallId);
+    return handoff(tab, input.reason, context.toolCallId);
   }
   async function dom(tab: Tab, action: string, payload: Record<string, unknown>, invocation: NodeBrowserInvocation) {
     const record = tab.resource.resolve(typeof payload.frameId === 'string' ? payload.frameId : 'f0');
@@ -482,18 +497,32 @@ export async function createNodeBrowserHost(options: {
             invocation.signal.addEventListener('abort', stop, { once: true });
             try {
               invocation.signal.throwIfAborted();
+              let loginSite: string | undefined;
               if (mode === 'goto') {
                 const url = new URL(String(payload.url));
                 if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new RuntimeCapabilityFailure('Navigation requires an HTTP(S) URL without credentials');
                 if (url.origin !== invocation.authorization.expectedOrigin) throw new RuntimeCapabilityFailure('Navigation destination changed after approval');
+                loginSite = await logins.restore(url.href);
+                invocation.signal.throwIfAborted();
                 tab.network.approvedNavigation(url.href);
                 await page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: Math.min(timeoutMs ?? 30_000, 120_000) });
-              } else if (mode === 'back') await page.goBack({ waitUntil: 'domcontentloaded', timeout: 30_000 });
-              else if (mode === 'forward') await page.goForward({ waitUntil: 'domcontentloaded', timeout: 30_000 });
-              else if (mode === 'reload') await page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 });
-              else throw new RuntimeCapabilityFailure('Unknown browser navigation mode');
+              } else {
+                const offset = mode === 'back' ? -1 : mode === 'forward' ? 1 : 0;
+                const destination = await tab.loginHistory.destination(page.url(), offset);
+                invocation.signal.throwIfAborted();
+                const navigationOptions = { waitUntil: 'domcontentloaded', timeout: 30_000 } as const;
+                if (mode === 'back') await page.goBack(navigationOptions);
+                else if (mode === 'forward') await page.goForward(navigationOptions);
+                else if (mode === 'reload') await page.reload(navigationOptions);
+                else throw new RuntimeCapabilityFailure('Unknown browser navigation mode');
+                if (destination) {
+                  const origin = normalizeBrowserOrigin(destination.url);
+                  if (origin) loginSite = destination.site ?? (await options.daemon.request('browser.login.load', { url: origin })).site;
+                }
+              }
               const landed = normalizeBrowserOrigin(page.url());
               if (!visible(page.url()) && landed !== invocation.authorization.expectedOrigin) throw new RuntimeCapabilityFailure('Navigation ended on an unapproved website');
+              if (loginSite) await tab.loginHistory.remember(page.url(), loginSite);
               data = { tabId: tab.id, url: page.url(), title: await page.title() };
             } finally { invocation.signal.removeEventListener('abort', stop); }
           } else if (action === 'close_tab') {
@@ -575,10 +604,15 @@ export async function createNodeBrowserHost(options: {
           }
           if (['navigate', 'click', 'keyboard'].includes(action) && !tab.resource.page.isClosed()) {
             const wait = await inspectBrowserWait(tab.resource.page);
-            if (wait) return handoff(tab, wait, invocation.toolUseId);
+            if (wait) {
+              invocation.operation.recordAction(action, true);
+              throw new BrowserHandoffRequired(async () => JSON.stringify({ tabId: tab.id,
+                message: await handoff(tab, wait, invocation.toolUseId) }));
+            }
           }
           return { success: true, data };
         } catch (cause) {
+          if (cause instanceof BrowserHandoffRequired) throw cause;
           if (invocation.signal.aborted && cause === invocation.signal.reason) return { success: false, error: 'Browser action cancelled.' };
           if (cause instanceof NodeBrowserActionError) return { success: false, error: cause.message };
           throw cause instanceof RuntimeCapabilityFailure ? cause : new RuntimeCapabilityFailure('Native browser action failed', { cause });
@@ -596,8 +630,10 @@ export async function createNodeBrowserHost(options: {
   };
   const host = Object.freeze({ backend, authorize, requestVerification, close(): Promise<void> {
     closing ??= (async () => {
+      const results: PromiseSettledResult<unknown>[] = [];
+      if (!options.signal.aborted && lifecycle.browser.isConnected()) results.push(...await Promise.allSettled([logins.refresh()]));
       network.beginClosing();
-      const results: PromiseSettledResult<unknown>[] = await Promise.allSettled([lifecycle.close()]);
+      results.push(...await Promise.allSettled([lifecycle.close()]));
       downloads.browserClosed();
       for (const tab of tabs.values()) if (tab.dialog) clearTimeout(tab.dialog.timer);
       results.push(...await Promise.allSettled([...owned]));

@@ -7,6 +7,7 @@ import { text } from 'node:stream/consumers';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { chromium } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { environmentLimits, type EnvHandle } from './driver';
 import { takeEgressDomains } from './egressProxy';
@@ -14,6 +15,7 @@ import { packageFixture, wheelName } from './packageFixture';
 import { envctlSocket, RunscDriver } from './runscDriver';
 import { selectEnvDriver, selectProbeDriver } from './select';
 import { serverConnectorProbe } from '../daemon/connectors';
+import { cdpTransport } from '../worker/hosts/nodeBrowserLifecycle';
 
 const execFileAsync = promisify(execFile);
 const workspaceBase = '/var/lib/abu/workspaces';
@@ -82,8 +84,55 @@ async function checked(env: EnvHandle, cmd: string[], vars?: Record<string, stri
   return result.stdout.trim();
 }
 
+async function checkBrowserIsolation(env: EnvHandle) {
+  const pipe = env.cdp();
+  await mkdir('.agent', { recursive: true });
+  const browser = await chromium.connectOverCDP(cdpTransport(pipe), { noDefaults: true, timeout: 30_000, artifactsDir: resolve('.agent') });
+  try {
+    expect(browser.version()).toMatch(/^\d+\./u);
+    expect(await checked(env, ['id', '-un'])).toBe('abu');
+    expect(await checked(env, ['sh', '-c', 'cat /proc/self/status'])).toMatch(/^CapEff:\s+0+$/mu);
+    expect(await checked(env, ['stat', '-c', '%u %a', '/home/abu-browser'])).toBe('1001 700');
+    const denied = await run(env, ['ls', '/home/abu-browser/profile']);
+    expect(denied.code).toBeGreaterThan(0);
+    expect(denied.stderr).toContain('Permission denied');
+    const pid = await checked(env, ['pgrep', '-u', '1001', '-o', '-f', '--', '--remote-debugging-pipe']);
+    const flags = await checked(env, ['cat', '/proc/' + pid + '/cmdline']);
+    expect(flags.split('\0')).toContain('--user-data-dir=/home/abu-browser/profile');
+    expect(flags).not.toContain('--remote-debugging-port');
+    const descriptor = await run(env, ['readlink', '-v', '/proc/' + pid + '/fd/3']);
+    expect(descriptor.code).toBeGreaterThan(0);
+    expect(descriptor.stderr).toContain('Permission denied');
+    expect((await run(env, ['curl', '--noproxy', '*', '--silent', 'http://127.0.0.1:9222/json/version'])).code).toBe(7);
+    const library = await checked(env, ['find', '/opt/abu-browser-libs', '-name', 'libnss3.so', '-print', '-quit']);
+    expect(library).toContain('libnss3.so');
+    expect(await checked(env, ['stat', '-c', '%u', library])).toBe('0');
+    const write = await run(env, ['sh', '-c', ': >> "$1"', 'sh', library]);
+    expect(write.code).toBeGreaterThan(0);
+    expect(write.stderr).toContain('Permission denied');
+
+    const directory = '.abu/browser-downloads/fixture';
+    await env.file.mkdir(home(directory));
+    const page = await browser.newPage({ acceptDownloads: true });
+    const session = await page.context().newCDPSession(page);
+    const { targetInfo } = await session.send('Target.getTargetInfo');
+    await session.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', eventsEnabled: true,
+      browserContextId: targetInfo.browserContextId, downloadPath: '/home/abu/' + directory });
+    await page.setContent('<a download="file.txt" href="data:text/plain,downloaded">Download</a>');
+    const pending = page.waitForEvent('download');
+    await page.getByRole('link').click();
+    expect(await (await pending).failure()).toBeNull();
+    const [entry] = await env.file.list(home(directory));
+    expect(Buffer.from(await env.file.read(home(directory + '/' + entry.name))).toString()).toBe('downloaded');
+    await env.file.remove(home(directory + '/' + entry.name));
+  } finally {
+    await browser.close();
+    pipe.destroy();
+  }
+}
+
 it.runIf(process.platform === 'linux' && process.env.ABU_TEST_DOCKER_SERVER === '1')(
-  'reads the documented server volume workspace from its sibling task container', async () => {
+  'reads the documented server volume workspace and isolates Chromium from task commands', { timeout: 120_000 }, async () => {
     const docker = ['--host', 'unix:///var/run/docker.sock'];
     const mounts = await execFileAsync('docker', [...docker, 'container', 'inspect', '--format', '{{json .Mounts}}', hostname()]);
     expect(JSON.parse(mounts.stdout)).toContainEqual(expect.objectContaining({
@@ -110,6 +159,7 @@ it.runIf(process.platform === 'linux' && process.env.ABU_TEST_DOCKER_SERVER === 
       limits: environmentLimits(Number(stdout.trim())) });
     try {
       expect(Buffer.from(await env.file.read(workspace('origin'))).toString()).toBe('abu-data workspace');
+      await checkBrowserIsolation(env);
     } finally {
       await env.destroy();
     }
@@ -152,6 +202,10 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     expect(await checked(env, ['id', '-u'])).toBe('1000');
     expect(await checked(env, ['ls', '/'])).toContain('workspace');
     expect(await checked(env, ['stat', '-c', '%a', '/'])).toBe('755');
+  });
+
+  it('serves Chromium over envd while protecting its files and pipe from task commands', async () => {
+    await checkBrowserIsolation((await fixture()).env);
   });
 
   it('isolates files and processes between two environments', async () => {
@@ -255,7 +309,7 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     expect(await readFile(join(dir, 'progress'), 'utf8')).toBe('continued');
   });
 
-  it('opens a paused environment after the controlling process exits', async () => {
+  it('reattaches after the controller exits, preserves its background command and opens a new Chromium CDP session', async () => {
     const dir = await mkdtemp(join(workspaceBase, 'w6-restart-'));
     const id = basename(dir);
     await chmod(dir, 0o770);
@@ -264,14 +318,24 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     await build({ stdin: { contents: `
       import {RunscDriver} from './server/src/env/runscDriver';
       import {environmentLimits} from './server/src/env/driver';
+      import {cdpTransport} from './server/src/worker/hosts/nodeBrowserLifecycle';
+      import {chromium} from 'playwright-core';
+      import {once} from 'node:events';
       import {totalmem} from 'node:os';
       const [id,imageVersion]=process.argv.slice(2);
       const env=await new RunscDriver().create(id,{workspace:{kind:'empty',id},imageVersion,limits:environmentLimits(totalmem())});
-      await env.file.write({root:'home',path:'before-pause'},Buffer.from('retained'));
-      await env.pause();
-      process.exit(0);
-    `, resolveDir: process.cwd() }, outfile: module, platform: 'node', bundle: true, format: 'esm' });
-    await execFileAsync(process.execPath, [module, id, imageVersion]);
+      try {
+        await env.file.write({root:'home',path:'before-pause'},Buffer.from('retained'));
+        const browser=await chromium.connectOverCDP(cdpTransport(env.cdp()),{noDefaults:true,artifactsDir:process.argv[4],timeout:30000});
+        await browser.newPage();
+        const command=env.exec(['sh','-c','echo $$; exec cat'],{cwd:'/workspace',env:{},stdin:true});
+        const [pid]=await once(command.stdout,'data');
+        await env.file.write({root:'home',path:'background-pid'},pid);
+        await env.pause();
+        process.kill(process.pid,'SIGKILL');
+      } finally { await env.destroy(); }
+    `, resolveDir: process.cwd() }, outfile: module, platform: 'node', bundle: true, packages: 'external', format: 'esm' });
+    await expect(execFileAsync(process.execPath, [module, id, imageVersion, scratch])).rejects.toMatchObject({ signal: 'SIGKILL' });
     const reopened = await driver.open(id);
     onTestFinished(async () => { await reopened.destroy(); });
     let completed = false;
@@ -281,6 +345,16 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     expect(completed).toBe(false);
     await reopened.resume();
     expect(Buffer.from(await saved).toString()).toBe('retained');
+    const pid = Buffer.from(await reopened.file.read(home('background-pid'))).toString().trim();
+    expect(pid).toMatch(/^\d+$/u);
+    expect(await checked(reopened, ['kill', '-0', pid])).toBe('');
+    expect((await run(reopened, ['pgrep', '-u', '1001', '-f', '--', '--remote-debugging-pipe'])).code).toBe(1);
+    const browser = await chromium.connectOverCDP(cdpTransport(reopened.cdp()), { noDefaults: true, artifactsDir: scratch, timeout: 30_000 });
+    try {
+      const page = await browser.newPage();
+      await page.setContent('<title>Reattached</title>');
+      expect(await page.title()).toBe('Reattached');
+    } finally { await browser.close(); }
   });
 
   it('retains installed Python packages and home files after reclaim and recreation', async () => {

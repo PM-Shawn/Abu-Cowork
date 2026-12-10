@@ -9,7 +9,6 @@ fn validates_all_identifiers_and_refuses_extra_arguments() {
     }
     for json in [
         r#"{"op":"pause","envId":"safe","path":"/etc"}"#,
-        r#"{"op":"exec","envId":"safe","cmd":"sh"}"#,
         r#"{"op":"create","envId":"ok","imageVersion":"../v","workspace":{"kind":"empty","id":"ok"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
         r#"{"op":"create","envId":"ok","imageVersion":"v1","workspace":{"kind":"upload","id":"../w"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
         r#"{"op":"create","envId":"ok","imageVersion":"v1","workspace":{"kind":"other","id":"ok"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
@@ -17,10 +16,23 @@ fn validates_all_identifiers_and_refuses_extra_arguments() {
         assert!(serde_json::from_str::<Request>(json).is_err(), "{json}");
     }
     assert!(serde_json::from_str::<Request>(r#"{"op":"pause","envId":"a-123"}"#).is_ok());
-    for op in ["start", "exec", "resume", "stop", "delete"] {
+    for op in ["start", "resume", "stop", "delete"] {
         assert!(serde_json::from_value::<Request>(serde_json::json!({"op":op,"envId":"task-1"})).is_ok());
     }
     assert!(serde_json::from_str::<Request>(r#"{"op":"create","envId":"task-1","imageVersion":"v1","workspace":{"kind":"upload","id":"files"},"memoryBytes":4294967296,"upperBytes":67108864}"#).is_ok());
+}
+
+#[test]
+fn exec_requires_isolated_accounts() {
+    for request in [
+        r#"{"op":"exec","envId":"task"}"#,
+        r#"{"op":"exec","envId":"task","isolatedAccounts":false}"#,
+        r#"{"op":"exec","envId":"task","isolatedAccounts":"true"}"#,
+        r#"{"op":"exec","envId":"task","isolatedAccounts":true,"cmd":"sh"}"#,
+    ] {
+        assert!(serde_json::from_str::<Request>(request).is_err(), "{request}");
+    }
+    assert!(serde_json::from_str::<Request>(r#"{"op":"exec","envId":"task","isolatedAccounts":true}"#).is_ok());
 }
 
 #[test]
@@ -50,7 +62,7 @@ fn memory_requests_accept_only_an_environment_identifier() {
 fn reads_one_bounded_json_request_and_preserves_trailing_frames() {
     use std::io::{Cursor, Read};
     use abu_envctl::read_request;
-    let json = br#"{"op":"exec","envId":"task"}"#;
+    let json = br#"{"op":"exec","envId":"task","isolatedAccounts":true}"#;
     let mut bytes = json.to_vec();
     bytes.resize(4096, b' ');
     bytes.extend_from_slice(b"\nframe");

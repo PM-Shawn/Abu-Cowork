@@ -18,9 +18,11 @@ function canonical(value: unknown): unknown {
   return value;
 }
 
-function digestOf(method: string, params: Record<string, unknown>): string {
+function digestOf(store: Store, method: string, params: Record<string, unknown>): string {
   const { clientRequestId: _omitted, ...content } = params;
-  return createHash('sha256').update(JSON.stringify([method, canonical(content)])).digest('hex');
+  const serialized = JSON.stringify([method, canonical(content)]);
+  if (method === 'browser.takeover.input') return store.secrets.browserInputDigest(serialized);
+  return createHash('sha256').update(serialized).digest('hex');
 }
 
 type Outcome = { result: unknown } | { error: { code: RpcErrorCode; message: string } };
@@ -32,12 +34,27 @@ type Outcome = { result: unknown } | { error: { code: RpcErrorCode; message: str
  */
 export class IdempotencyCache {
   private readonly store: Store;
+  private readonly preparing = new Map<string, { digest: string; result: Promise<unknown> }>();
 
   constructor(store: Store) {
     this.store = store;
   }
 
   async runPrepared(deviceId: string, method: string, params: Record<string, unknown>, prepare: () => Promise<void>, work: () => unknown) {
+    const key = JSON.stringify([deviceId, params.clientRequestId]);
+    const digest = digestOf(this.store, method, params);
+    const pending = this.preparing.get(key);
+    if (pending) {
+      if (pending.digest !== digest) throw new RpcFailure(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request');
+      return pending.result;
+    }
+    const result = this.prepareAndCommit(deviceId, method, params, prepare, work);
+    this.preparing.set(key, { digest, result });
+    try { return await result; }
+    finally { this.preparing.delete(key); }
+  }
+
+  private async prepareAndCommit(deviceId: string, method: string, params: Record<string, unknown>, prepare: () => Promise<void>, work: () => unknown) {
     const cached = this.store.db.prepare('SELECT 1 FROM request_results WHERE device_id=? AND request_id=? AND created_at>?')
       .get(deviceId, String(params.clientRequestId), this.store.now() - IDEMPOTENCY_TTL_MS);
     if (!cached) {
@@ -51,7 +68,7 @@ export class IdempotencyCache {
   run(deviceId: string, method: string, params: Record<string, unknown>, work: () => unknown): unknown {
     const clientRequestId = params.clientRequestId;
     if (typeof clientRequestId !== 'string') return work();
-    const digest = digestOf(method, params);
+    const digest = digestOf(this.store, method, params);
     const { db, now } = this.store;
     const outcome: Outcome = this.store.transaction(() => {
       pruneRequestResults(this.store);

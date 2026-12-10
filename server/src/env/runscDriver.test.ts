@@ -12,11 +12,11 @@ it('sends one JSON line and preserves envd bytes following a fragmented reply', 
   const [wire, input] = duplexPair();
   const sent: Buffer[] = [];
   input.on('data', bytes => sent.push(bytes));
-  const result = envctlRequest(wire, { op: 'exec', envId: 'task' });
+  const result = envctlRequest(wire, { op: 'exec', envId: 'task', isolatedAccounts: true });
   input.write(Buffer.from([0, 0]));
   input.write(Buffer.concat([Buffer.from([0, 11]), Buffer.from('{"ok":true}frames')]));
   await result;
-  expect(Buffer.concat(sent).toString()).toBe('{"op":"exec","envId":"task"}\n');
+  expect(Buffer.concat(sent).toString()).toBe('{"op":"exec","envId":"task","isolatedAccounts":true}\n');
   expect(wire.read(6)?.toString()).toBe('frames');
   input.end();
   wire.end();
@@ -63,6 +63,7 @@ it('creates through envctl with the requested quota and uses a separate connecti
   const limits = { ...environmentLimits(totalmem()), upperBytes: 64 * 2 ** 20 };
   const workspace = { kind: 'empty' as const, id: 'files' };
   const env = await new RunscDriver().create('task', { workspace, limits, imageVersion: 'v2' });
+  expect(operations[2]).toEqual({ op: 'exec', envId: 'task', isolatedAccounts: true });
   expect(operations[0]).toEqual({ op: 'create', envId: 'task', workspace, imageVersion: 'v2',
     memoryBytes: limits.memoryBytes, upperBytes: limits.upperBytes });
   await env.pause();

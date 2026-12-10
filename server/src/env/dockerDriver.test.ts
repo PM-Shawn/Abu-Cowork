@@ -17,9 +17,9 @@ function fixture(rejectAttach = false) {
   const driver = new DockerDriver('runsc', 8 * 2 ** 30, true, { volume: 'data' }, '/var/run/docker.sock');
   const opts = { workspace: { kind: 'empty' as const, id: 'files' }, imageVersion: 'v1', limits: environmentLimits(8 * 2 ** 30) };
   const container = 'a'.repeat(64);
-  const labels: Record<string, string> = {};
+  const labels: Record<string, string> = { 'org.abu.isolated-accounts': '1' };
   const host = {
-    Runtime: 'runsc', Privileged: false, CapDrop: ['CAP_ALL'], CapAdd: null, SecurityOpt: ['no-new-privileges'],
+    Runtime: 'runsc', Privileged: false, CapDrop: ['CAP_ALL'], CapAdd: ['CAP_SETUID', 'CAP_SETGID', 'CAP_KILL'], SecurityOpt: ['no-new-privileges'],
     NetworkMode: 'none', NanoCpus: 2e9, Memory: opts.limits.memoryBytes, MemorySwap: opts.limits.memoryBytes,
     PidsLimit: 1024, StorageOpt: { size: '20g' },
     Mounts: [
@@ -38,7 +38,8 @@ function fixture(rejectAttach = false) {
     commands.push(args[0]);
     if (args[0] === 'container' && args[1] === 'ls') return { stdout: status ? container : '' };
     if (args[0] === 'container' && args[1] === 'inspect') return { stdout: JSON.stringify([{ Id: container, State: { Status: status },
-      Config: { Labels: labels }, HostConfig: host, Mounts: mounts, NetworkSettings: { Networks: networks } }]) };
+      Config: { Labels: labels, User: '0:0', WorkingDir: '/', Entrypoint: ['/usr/local/bin/envd'], Cmd: null },
+      HostConfig: host, Mounts: mounts, NetworkSettings: { Networks: networks } }]) };
     if (args[0] === 'create') {
       args.forEach((arg, index) => {
         if (arg !== '--label') return;
@@ -100,6 +101,13 @@ it('checks mounted subpaths, effective access and attached networks on open', as
   Object.assign(f.networks, { bridge: {} });
   await expect(f.driver.open('mounts')).rejects.toThrow('Network');
   await env.destroy();
+});
+
+it('refuses an image without the account-isolating envd before starting it', async () => {
+  const f = fixture();
+  delete f.labels['org.abu.isolated-accounts'];
+  await expect(f.driver.create('legacy', f.opts)).rejects.toThrow('isolated accounts image');
+  expect(f.commands).not.toContain('start');
 });
 
 it('checks a paused container before establishing a new attachment', async () => {

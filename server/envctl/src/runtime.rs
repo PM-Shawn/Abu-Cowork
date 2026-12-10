@@ -96,7 +96,7 @@ fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
-struct Binding { workspace: Workspace, image: Id }
+struct Binding { workspace: Workspace, image: Id, isolated_accounts: bool }
 struct Live { relay: Arc<Relay> }
 #[derive(Default)]
 pub struct Runtime { live: HashMap<Id, Live> }
@@ -127,9 +127,9 @@ impl Runtime {
                 if pages <= 0 || page_size <= 0 { return Err(io::Error::other("Cannot determine host memory")); }
                 let total = pages as u64 * page_size as u64;
                 abu_envctl::validate_limits(total, memory_bytes, upper_bytes)?;
-                self.create(env_id, Binding { workspace, image: image_version }, total, upper_bytes)?;
+                self.create(env_id, Binding { workspace, image: image_version, isolated_accounts: true }, total, upper_bytes)?;
             }
-            Request::Exec { env_id } => return Ok(Reply::Attach(self.live.get(&env_id).ok_or_else(|| io::Error::other("Environment has no live streams"))?.relay.clone())),
+            Request::Exec { env_id, .. } => return Ok(Reply::Attach(self.live.get(&env_id).ok_or_else(|| io::Error::other("Environment has no live streams"))?.relay.clone())),
             Request::MemoryCurrent { env_id } => {
                 if !self.live.contains_key(&env_id) { return Err(io::Error::other("Unknown live environment")); }
                 let value = fs::read_to_string(Path::new(CGROUP).join(env_id.get()).join("memory.current"))?;
@@ -192,6 +192,8 @@ impl Runtime {
         protected(&image)?;
         let lower = image.join("task-rootfs");
         protected(&lower)?;
+        let image_kind = fs::read_to_string(lower.join("opt/abu-env-kind"))?;
+        if !matches!(image_kind.trim_end(), "task" | "connector") { return Err(io::Error::other("Unsupported environment image")); }
         configure_quota(bundle, upper_bytes)?;
         let fd_path = |file: &File| format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
         let workspace_mount = bundle.join("workspace-mount");

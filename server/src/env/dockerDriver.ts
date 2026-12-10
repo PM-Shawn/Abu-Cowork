@@ -16,6 +16,7 @@ export function taskRuntime(configured: string | undefined, installed: readonly 
 }
 
 export type DataMount = { volume: string; subpath?: string } | { hostDirectory: string };
+const supervisorCapabilities = ['SETUID', 'SETGID', 'KILL'];
 
 function mountSource(data: DataMount, subpath: string): string {
   if ('volume' in data) {
@@ -42,7 +43,8 @@ export function dockerCreateArgs(
   return [
     'create', '--interactive', '--name', environmentId(id), `--runtime=${runtime}`, '--network=none',
     `--cpus=${cpus}`, `--pids-limit=${pids}`, `--memory=${memoryBytes}`, `--memory-swap=${memoryBytes}`,
-    '--cap-drop=ALL', '--security-opt=no-new-privileges', ...(supportsQuota ? ['--storage-opt=size=' + (upperBytes === 20 * 2 ** 30 ? '20g' : upperBytes)] : []),
+    '--user=0:0', '--cap-drop=ALL', ...supervisorCapabilities.map(cap => '--cap-add=' + cap),
+    '--security-opt=no-new-privileges', ...(supportsQuota ? ['--storage-opt=size=' + (upperBytes === 20 * 2 ** 30 ? '20g' : upperBytes)] : []),
     '--mount', `${mountSource(data, `${folder}/${environmentId(workspace.id)}`)},dst=/workspace`,
     '--mount', `${mountSource(data, `envs/${id}/skills`)},dst=/opt/abu-skills,readonly`,
     ...Object.entries(proxyEnvironment).flatMap(([key, value]) => ['--env', `${key}=${value}`]),
@@ -61,7 +63,7 @@ interface ConfiguredMount {
 interface Container {
   Id: string;
   State: { Status: string };
-  Config: { Labels: Record<string, string> };
+  Config: { Labels: Record<string, string>; User: string; WorkingDir: string; Entrypoint: string[]; Cmd: string[] | null };
   HostConfig: {
     Runtime: string; Privileged: boolean; CapDrop: string[] | null; CapAdd: string[] | null; SecurityOpt: string[] | null;
     NetworkMode: string; Memory: number; MemorySwap: number; NanoCpus: number; PidsLimit: number;
@@ -85,7 +87,13 @@ function verifyConfig(container: Container, runtime: string) {
   check('Runtime', host.Runtime === runtime && host.Runtime === values.runtime);
   check('Privileged', host.Privileged === false);
   check('CapDrop', host.CapDrop?.length === 1 && ['ALL', 'CAP_ALL'].includes(host.CapDrop[0]));
-  check('CapAdd', !host.CapAdd?.length);
+  check('CapAdd', host.CapAdd?.length === supervisorCapabilities.length &&
+    supervisorCapabilities.every(cap => host.CapAdd?.some(entry => entry === cap || entry === 'CAP_' + cap)));
+  check('User', container.Config.User === '0:0' && values.user === '0:0');
+  check('WorkingDir', container.Config.WorkingDir === '/');
+  check('isolated accounts image', container.Config.Labels['org.abu.isolated-accounts'] === '1');
+  check('Entrypoint', container.Config.Entrypoint?.length === 1 && container.Config.Entrypoint[0] === '/usr/local/bin/envd' &&
+    !container.Config.Cmd?.length);
   check('SecurityOpt', host.SecurityOpt?.length === 1 && ['no-new-privileges', 'no-new-privileges:true'].includes(host.SecurityOpt[0]));
   check('NetworkMode', host.NetworkMode === 'none');
   const networks = Object.keys(container.NetworkSettings.Networks ?? {});

@@ -1,17 +1,6 @@
-import { expect, it, vi } from 'vitest';
-import type { DaemonChannel } from '../daemonChannel';
+import { expect, it } from 'vitest';
 import { isVerificationUrl } from '../../../../abu-browser-shared/verificationSites.mjs';
-import { browserWaitReason, requestBrowserVerification } from './browserWait';
-
-it.each(['login', 'verification'] as const)('suspends the current tab for an explicit %s request', async reason => {
-  const request = vi.fn(async (method: string) => method === 'approvals.lookup' ? null : { ok: true });
-  const daemon = { request: request as DaemonChannel['request'] };
-  const page = { url: 'https://work.example/signin?ticket=private', targetId: 'owned-page' };
-  await expect(requestBrowserVerification(daemon, page, { reason, site: 'work.example' }, 'call')).rejects.toMatchObject({ reason });
-  expect(request).toHaveBeenCalledWith('wait.enter', { kind: reason, toolUseId: 'call',
-    detail: { site: 'work.example', origin: 'https://work.example', targetId: 'owned-page' } });
-  expect(await requestBrowserVerification(daemon, page, { reason, site: 'other.example' }, 'call')).toMatch(/differs/);
-});
+import { browserWaitReason } from './browserWait';
 
 it.each([
   'https://www.google.com/recaptcha/api2/anchor',

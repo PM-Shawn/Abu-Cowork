@@ -67,6 +67,7 @@ const sourceRoots = [
 
 function allowed(input) {
   if (input.startsWith('abu-browser-bridge/node_modules/zod/') || input.startsWith('abu-browser-bridge/node_modules/ws/')) return true;
+  if (input === 'server/src/daemon/screencast.ts') return true;
   if (sharedFormats.has(input) || sidecarModules.has(input) || sourceRoots.some(prefix => input.startsWith(prefix))) return true;
   const dependencies = input.split('node_modules/');
   if (dependencies.shift() !== '' || !dependencies.length) return false;

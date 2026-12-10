@@ -137,31 +137,34 @@ export class BrowserLogins {
   }
 
   /** Settle once with the final snapshot, or without one when the takeover is cancelled. */
-  beginTakeover(site: string, before: StorageState): (after?: StorageState, visitedOrigins?: readonly string[]) => void {
+  beginTakeover(site: string, before: StorageState | (() => StorageState)) {
     const family = this.read(site)?.family;
     const group = this.captures.get(site) ?? new Set<symbol>();
     const token = Symbol();
     this.captures.set(site, group.add(token));
-    return (after, visitedOrigins = []) => {
-      if (!group.delete(token)) return;
-      if (!group.size) this.captures.delete(site);
-      if (!after) return;
-      this.store.transaction(() => {
+    return (after?: StorageState, visitedOrigins: readonly string[] = []): AppliedLogin | undefined => {
+      if (!group.has(token)) return;
+      const login = after && this.store.transaction(() => {
         const current = this.read(site);
         if (family !== undefined && current?.family !== family) return;
-        this.replace(site, current?.ref, {
-          family: current?.family ?? randomUUID(), generation: randomUUID(), state: selectLoginState(site, before, after, visitedOrigins),
-        });
+        const version = { family: current?.family ?? randomUUID(), generation: randomUUID(),
+          state: selectLoginState(site, typeof before === 'function' ? before() : before, after, visitedOrigins) };
+        const ref = this.replace(site, current?.ref, version);
+        return { ...version, ref };
       });
+      group.delete(token);
+      if (!group.size) this.captures.delete(site);
+      return login;
     };
   }
 
-  private replace(site: string, oldRef: string | undefined, version: LoginVersion): void {
+  private replace(site: string, oldRef: string | undefined, version: LoginVersion): string {
     const ref = this.store.secrets.put('browser-login:' + site, Buffer.from(JSON.stringify(version)));
     this.store.db.prepare(`INSERT INTO browser_logins (site, state_ref, updated_at) VALUES (?, ?, ?)
       ON CONFLICT(site) DO UPDATE SET state_ref = excluded.state_ref, updated_at = excluded.updated_at, invalid_at = NULL`)
       .run(site, ref, this.store.now());
     if (oldRef) this.store.secrets.delete(oldRef);
+    return ref;
   }
 
   invalidate(site: string, ref: string): void {

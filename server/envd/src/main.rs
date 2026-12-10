@@ -1,5 +1,5 @@
 use envd::{agent::Agent, frames::Frame};
-use std::{io, net::TcpListener, path::Path, sync::{Arc, Mutex}};
+use std::{io, net::TcpListener, sync::{Arc, Mutex}};
 
 #[cfg(target_os = "linux")]
 fn supervise() -> io::Result<()> {
@@ -28,6 +28,11 @@ fn main() -> io::Result<()> {
         if std::process::id() == 1 { return supervise(); }
     }
     let out = Arc::new(Mutex::new(io::stdout()));
+    #[cfg(target_os = "linux")]
+    let mut agent = Agent::installed(out.clone())?;
+    #[cfg(not(target_os = "linux"))]
+    use std::path::Path;
+    #[cfg(not(target_os = "linux"))]
     let mut agent = Agent::with_skills(Path::new("/workspace"), Path::new("/home/abu"), Path::new("/opt/abu-skills"), out.clone())?;
     agent.listen_egress(TcpListener::bind(("127.0.0.1", 3128))?);
     let mut input = io::stdin().lock();

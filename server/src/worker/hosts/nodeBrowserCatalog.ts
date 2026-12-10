@@ -17,6 +17,7 @@ import { assertNodeBrowserUploadArguments } from './nodeBrowserFiles';
 import type { DaemonChannel } from '../daemonChannel';
 import { externalInputDigest, runExternalOperation } from '../externalOps';
 import { classifyBrowserTool } from '@/core/permissions/browserToolPolicy';
+import { BrowserHandoffRequired } from './browserTakeover';
 
 export interface NodeBrowserInvocation {
   readonly authorization: RuntimeBrowserAuthorization;
@@ -163,6 +164,11 @@ export async function createNodeBrowserCatalog(options: {
     }, async error => {
       await Promise.all(invocation.observations);
       throw invocation.failed ? invocation.failure : error;
+    }).then(undefined, async error => {
+      if (!(error instanceof BrowserHandoffRequired)) throw error;
+      const result = await error.complete();
+      await operation.finish(result, true);
+      return result;
     }).catch(async error => {
       if (error instanceof RuntimeSuspended) throw error;
       let failure: unknown = error;

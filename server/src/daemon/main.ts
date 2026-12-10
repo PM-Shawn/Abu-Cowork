@@ -22,6 +22,7 @@ import { registerRunMethods, RunService } from './runs';
 import { readWorkerSettings } from './workerSettings';
 import { listDeviceTools } from './connectors';
 import { BrowserLogins, registerBrowserLoginMethods } from './browserLogins';
+import { registerBrowserTakeoverMethods } from './browserTakeover';
 import { registerMigrationMethods } from './migration';
 import { libraryStagingDirectory } from './library';
 import { AutomationService } from '../scheduler/timer';
@@ -121,7 +122,10 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const startLink = async () => {
     const started = await startLinkServices({ store, identity, versions: options.versions, bindPort: options.port, gate: () => gate, browser: () => browser });
     registerBrowserLoginMethods(started.router, browserLogins);
-    if (options.runs) registerRunMethods(started.router, () => runs!);
+    if (options.runs) {
+      registerRunMethods(started.router, () => runs!);
+      registerBrowserTakeoverMethods(started.router, () => runs!, started.transfers);
+    }
     if (automation) registerAutomations(started, automation);
     return started;
   };
@@ -129,7 +133,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const localWebhook = options.runs && options.webhookOrigin ? createWebhookServer(webhooks) : undefined;
   if (options.runs) {
     runs = await RunService.start({
-      store, events: () => link.events, envDriver: options.runs.envDriver(), imageVersion: options.runs.imageVersion,
+      store, browserLogins, events: () => link.events, envDriver: options.runs.envDriver(), imageVersion: options.runs.imageVersion,
       cpus: availableParallelism(), totalMemoryBytes: totalmem(),
       workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir,
       settings: () => readWorkerSettings(store), deviceTools: () => listDeviceTools(store), egress: (envId) => new EgressProxy(envId),

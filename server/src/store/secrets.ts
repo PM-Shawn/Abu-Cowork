@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -8,6 +8,7 @@ const NONCE_BYTES = 12;
 const TAG_BYTES = 16;
 
 export interface SecretBox {
+  browserInputDigest(content: string): string;
   put(kind: string, plaintext: Uint8Array): string;
   get(id: string): Uint8Array;
   delete(id: string): void;
@@ -48,6 +49,10 @@ export function createSecretBox(db: DatabaseSync, dataDir: string, now: () => nu
   const masterKey = () => (key ??= loadMasterKey(dataDir));
 
   return {
+    browserInputDigest(content) {
+      const digestKey = createHmac('sha256', masterKey()).update('abu/browser-input-digest/v1').digest();
+      return createHmac('sha256', digestKey).update(content).digest('hex');
+    },
     put(kind, plaintext) {
       const id = randomUUID();
       const nonce = randomBytes(NONCE_BYTES);

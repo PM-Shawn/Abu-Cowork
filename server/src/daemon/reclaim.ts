@@ -17,12 +17,12 @@ export interface PausedEnvironment {
 }
 
 /** Stops paused environments as needed; returns the conversations whose environment was reclaimed. */
-export async function reclaimForStart(input: { running: number; totalMemoryBytes: number; paused: PausedEnvironment[] }): Promise<string[]> {
+export async function reclaimForStart(input: { running: number; totalMemoryBytes: number; paused: PausedEnvironment[]; residentBytes?: number }): Promise<string[]> {
   const limit = environmentLimits(input.totalMemoryBytes).memoryBytes;
   const budget = input.totalMemoryBytes - HEADROOM_BYTES;
   const paused = [...input.paused].sort((a, b) => a.pausedAt - b.pausedAt);
   const usage = await Promise.all(paused.map((environment) => environment.memoryCurrent()));
-  let total = (input.running + 1) * limit + usage.reduce((sum, bytes) => sum + bytes, 0);
+  let total = (input.running + 1) * limit + (input.residentBytes ?? 0) + usage.reduce((sum, bytes) => sum + bytes, 0);
   const reclaimed: string[] = [];
   for (const [index, environment] of paused.entries()) {
     if (total <= budget) break;

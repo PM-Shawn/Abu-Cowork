@@ -29,11 +29,21 @@ impl Kind {
 #[serde(deny_unknown_fields)]
 pub struct Workspace { pub kind: Kind, pub id: Id }
 
+#[derive(Debug)]
+pub struct IsolatedAccounts;
+
+impl<'de> Deserialize<'de> for IsolatedAccounts {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if bool::deserialize(deserializer)? { Ok(Self) }
+        else { Err(D::Error::custom("Isolated task and browser accounts are required")) }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum Request {
     Create { env_id: Id, workspace: Workspace, image_version: Id, upper_bytes: u64, memory_bytes: u64 },
-    Start { env_id: Id }, Exec { env_id: Id }, Pause { env_id: Id }, Resume { env_id: Id },
+    Start { env_id: Id }, Exec { env_id: Id, isolated_accounts: IsolatedAccounts }, Pause { env_id: Id }, Resume { env_id: Id },
     Stop { env_id: Id }, Delete { env_id: Id }, MemoryCurrent { env_id: Id },
 }
 
@@ -86,9 +96,10 @@ pub fn oci_config(env_id: &Id, workspace: &str, skills: &str, total: u64) -> io:
     }
     Ok(serde_json::json!({
         "ociVersion":"1.0.2", "root":{"path":"merged","readonly":false},
-        "process":{"terminal":false,"user":{"uid":1000,"gid":1000,"additionalGids":[unsafe { libc::getegid() }]},"args":["/usr/local/bin/envd"],
-            "cwd":"/workspace","env":env,"noNewPrivileges":true,
-            "capabilities":{"bounding":[],"effective":[],"permitted":[],"inheritable":[],"ambient":[]}},
+        "process":{"terminal":false,"user":{"uid":0,"gid":0,"additionalGids":[unsafe { libc::getegid() }]},"args":["/usr/local/bin/envd"],
+            "cwd":"/","env":env,"noNewPrivileges":true,
+            "capabilities":{"bounding":["CAP_SETUID","CAP_SETGID","CAP_KILL"],"effective":["CAP_SETUID","CAP_SETGID","CAP_KILL"],
+                "permitted":["CAP_SETUID","CAP_SETGID","CAP_KILL"],"inheritable":[],"ambient":[]}},
         "mounts":[
             {"destination":"/proc","type":"proc","source":"proc","options":["nosuid","noexec","nodev"]},
             {"destination":"/dev","type":"tmpfs","source":"tmpfs","options":["nosuid","mode=755","size=65536k"]},

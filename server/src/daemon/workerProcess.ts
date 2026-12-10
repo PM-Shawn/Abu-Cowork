@@ -98,7 +98,7 @@ export function spawnWorker(launch: WorkerLaunch): WorkerProcess {
       return;
     }
     const reply = replies.get(message.id as number);
-    if (!reply) throw new Error(`Unexpected worker reply: ${line}`);
+    if (!reply) throw new Error('Unexpected worker reply ID');
     replies.delete(message.id as number);
     if (message.error) reply.reject(new Error(`${reply.method} was refused: ${message.error.message}`));
     else reply.resolve(parseWorkerResult(reply.method, message.result));

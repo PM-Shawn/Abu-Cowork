@@ -6,13 +6,14 @@ import type { SettingsState } from '@/stores/settingsStore';
 import { requestStopAtStepBoundary } from '@/core/agent/agentLoop';
 import { setSkillNamePolicy } from '@/core/skill/skillNamePolicy';
 import type { SupportedLocale } from '@/i18n/types';
-import { parseWorkerParams, parseWorkerResult, workerInboundMessage, WORKER_EXIT_CODES, type WorkerStartParams } from '@abu/protocol/worker';
+import { parseWorkerParams, parseWorkerResult, workerInboundMessage, WORKER_ERROR_CODES, WORKER_EXIT_CODES, type WorkerStartParams } from '@abu/protocol/worker';
 import { decodeRpcLine, flushAndExit, writeLine, RpcError } from '../../../sidecar/src/protocol';
 import { createSettingsMirror } from '../../../sidecar/src/settingsMirrorInstance';
 import { createDaemonChannel } from './daemonChannel';
 import { createNodeSecretRedactor } from './hosts/nodeSecretRedactor';
 import { ENV_WORKSPACE } from './hosts/envFiles';
 import { runWorkerAttempt, type WorkerOutcome } from './hosts/workerRuntimeHost';
+import { createBrowserTakeover } from './hosts/browserTakeover';
 
 // One worker process runs one attempt of one run. stdout carries protocol
 // lines only; every diagnostic goes to stderr with model credentials removed.
@@ -57,7 +58,11 @@ let execution: Promise<void> | undefined;
 let inbound = Promise.resolve();
 
 function write(message: unknown): void {
-  if (!terminating) writeLine(redactor.value(message));
+  if (terminating) return;
+  if (message && typeof message === 'object' && 'method' in message
+    && (message.method === 'env.cdp' || message.method === 'browser.frame' || message.method === 'browser.login.refresh')) {
+    writeLine(message);
+  } else writeLine(redactor.value(message));
 }
 
 function terminateProtocol(error: unknown): void {
@@ -69,6 +74,7 @@ function terminateProtocol(error: unknown): void {
 }
 
 const daemon = createDaemonChannel({ write, fatal: terminateProtocol });
+const browserTakeover = createBrowserTakeover(daemon, lifetime.signal);
 
 function applySettings(revision: number, partial: Record<string, unknown>): void {
   const merged = { ...(current ?? {}), ...partial } as SettingsState;
@@ -99,7 +105,7 @@ async function execute(params: WorkerStartParams): Promise<void> {
   await fs.mkdir(directories.tempDir, { recursive: true });
   const outcome = await runWorkerAttempt({
     start: params, settings, locale: locale!, directories, daemon, redactor, signal: lifetime.signal, log,
-    handoffRequested: () => handoffRequested,
+    handoffRequested: () => handoffRequested, browserTakeover,
   }).then(undefined, (error: unknown): WorkerOutcome => {
     log('[worker] run failed', error);
     return { stopReason: 'error', roundsUsed: 0, error: error instanceof Error ? error.message : String(error) };
@@ -108,7 +114,8 @@ async function execute(params: WorkerStartParams): Promise<void> {
 }
 
 async function dispatch(method: string, raw: unknown): Promise<unknown> {
-  const params = parseWorkerParams(method, raw) as Record<string, unknown>;
+  const parsed = parseWorkerParams(method, raw);
+  const params = parsed as Record<string, unknown>;
   switch (method) {
     case 'worker.settings':
       applySettings(params.revision as number, params.settings as Record<string, unknown>);
@@ -132,6 +139,11 @@ async function dispatch(method: string, raw: unknown): Promise<unknown> {
       if (!start || params.runId !== start.runId) throw new RpcError(-32602, 'Request belongs to another run');
       lifetime.abort(new Error('The run was stopped'));
       return { ok: true };
+    case 'worker.browser.open': return browserTakeover.open(parsed as Parameters<typeof browserTakeover.open>[0]);
+    case 'worker.browser.serve': return browserTakeover.serve(parsed as Parameters<typeof browserTakeover.serve>[0]);
+    case 'worker.browser.input': return browserTakeover.input(parsed as Parameters<typeof browserTakeover.input>[0]);
+    case 'worker.browser.snapshot': return browserTakeover.snapshot(parsed as Parameters<typeof browserTakeover.snapshot>[0]);
+    case 'worker.browser.close': return browserTakeover.close(parsed as Parameters<typeof browserTakeover.close>[0]);
     default:
       throw new RpcError(-32601, `Method not found: ${method}`);
   }
@@ -144,6 +156,17 @@ input.on('line', raw => {
     const message = workerInboundMessage.parse(decodeRpcLine(raw));
     if ('method' in message) {
       if (Buffer.byteLength(raw) > 16 * 1024 * 1024) throw new RpcError(-32600, 'Request exceeds the size limit');
+      if (message.method.startsWith('worker.browser.')) {
+        // Browser commands await CDP replies and frames travel in the opposite direction.
+        void dispatch(message.method, message.params).then(result => {
+          const parsed = parseWorkerResult(message.method, result);
+          if (!terminating) writeLine({ jsonrpc: '2.0', id: message.id, result: parsed });
+        }, () => {
+          write({ jsonrpc: '2.0', id: message.id, error: { code: WORKER_ERROR_CODES.requestDenied,
+            message: 'The browser handoff command could not be completed' } });
+        }).then(undefined, terminateProtocol);
+        return;
+      }
       const result = parseWorkerResult(message.method, await dispatch(message.method, message.params));
       write({ jsonrpc: '2.0', id: message.id, result });
     } else daemon.receive(message);

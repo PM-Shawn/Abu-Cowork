@@ -12,6 +12,12 @@ function paused(conversationId: string, pausedAt: number, bytes: number, reclaim
 }
 
 describe('reclaimForStart', () => {
+  it('counts live browser pages without reclaiming their environments', async () => {
+    const reclaimed: string[] = [];
+    const limits = { running: 0, totalMemoryBytes: 4 * GIB, residentBytes: 0.4 * GIB,
+      paused: [paused('paused', 1, 0.3 * GIB, reclaimed)] };
+    expect(await reclaimForStart(limits)).toEqual(['paused']);
+  });
   it('on 2 cores 4 GB stops the environment paused longest before the next run starts', async () => {
     const reclaimed: string[] = [];
     // (0 + 1) × 3 GiB + 0.4 + 0.3 GiB > 4 − 0.5 GiB: the older one goes, then it fits.

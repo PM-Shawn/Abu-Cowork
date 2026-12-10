@@ -35,6 +35,7 @@ import type { PortFrame } from '../../../../sidecar/src/portFrameCoalescer';
 import { loadMessages } from '../../../../sidecar/src/shims/conversationStorageRun';
 import type { DaemonChannel } from '../daemonChannel';
 import { answerQuestion } from '../waits';
+import type { BrowserTakeover } from './browserTakeover';
 import { createWorkerOrchestrationResources, orchestrateEntry } from '../orchestration';
 import { createNodeContinuation } from './nodeContinuation';
 import { createNodeConversationPersistence } from './nodeConversationPersistence';
@@ -79,6 +80,7 @@ export interface WorkerRunOptions {
   signal: AbortSignal;
   log(message: string): void;
   handoffRequested(): boolean;
+  browserTakeover: BrowserTakeover;
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -128,7 +130,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     daemon, env, runId, conversationId, environmentId: start.envId,
     config: () => options.settings.reader.getSnapshot().browserPermissionConfigV2,
     mode: start.permissionMode, ceiling: start.runPermissionCeiling as RunPermissionCeiling ?? null,
-    signal, notifyFailure: error => options.log(error.message) });
+    signal, takeover: options.browserTakeover, notifyFailure: error => options.log(error.message) });
   let delegate: ToolDefinition['execute'];
   const tools = createWorkerToolInvoker({
     ceiling: start.runPermissionCeiling, browserTools: browser?.tools,

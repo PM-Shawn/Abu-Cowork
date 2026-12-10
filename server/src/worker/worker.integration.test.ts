@@ -3,12 +3,16 @@ import * as fs from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { duplexPair, PassThrough } from 'node:stream';
+import { duplexPair, PassThrough, type Readable, type Writable } from 'node:stream';
 import { EnvBackgroundJobs } from '../env/backgroundJobs';
 import path from 'node:path';
+import { chromium } from 'playwright-core';
 import { useSettingsStore } from '@/stores/settingsStore';
-import type { WorkerStartParams } from '@abu/protocol/worker';
+import { createBrowserPermissionConfig } from '@/core/permissions/browserPermissionConfig';
+import { WORKER_ERROR_CODES, type WorkerStartParams } from '@abu/protocol/worker';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
+import { BrowserPipe } from '../daemon/browserPipe';
+import type { DaemonResult } from './daemonChannel';
 import { createNodeContinuation } from './hosts/nodeContinuation';
 import { createDaemonStore, requestsOf, startAttempt, type AttemptOptions, type DaemonStore, type WorkerAttempt } from './testing/testDaemon';
 import { startFakeModel, type ModelAnswer, type ModelCall } from './testing/fakeModelServer';
@@ -164,6 +168,154 @@ describe('worker', () => {
     expect(JSON.stringify(lines)).toContain('All done.');
     expect(JSON.stringify(attempt.received) + attempt.stderr()).not.toContain('worker-secret-marker');
   }, 20_000);
+
+  it('keeps the Chromium tab through sign-in and restores its saved state in a new worker', async () => {
+    const signedIn = Promise.withResolvers<void>();
+    // Sessions the site accepts; a page visit with one of them renews it.
+    const sessions = new Set<string>();
+    const origin = createServer((request, response) => {
+      response.setHeader('content-type', 'text/html;charset=utf-8');
+      const session = [...sessions].find(value => request.headers.cookie?.includes('session=' + value));
+      if (request.url === '/identity') {
+        response.setHeader('set-cookie', 'provider=connected; HttpOnly; Path=/');
+        response.end(`<script>localStorage.setItem('provider', 'connected'); location.href = ${JSON.stringify(app + '/complete')};</script>`);
+      } else if (request.url === '/complete') {
+        sessions.add('started');
+        response.setHeader('set-cookie', 'session=started; HttpOnly; Path=/');
+        response.end('<title>Signed in</title><img src="/signed-in">');
+      } else if (request.url === '/signed-in') {
+        // The browser sends this request only after it has stored the session cookie.
+        if (session === 'started') signedIn.resolve();
+        response.writeHead(204).end();
+      } else if (request.url === '/favicon.ico') {
+        response.writeHead(404).end();
+      } else if (session) {
+        sessions.add('renewed');
+        response.setHeader('set-cookie', 'session=renewed; HttpOnly; Path=/');
+        response.end('<title>Signed in again</title>');
+      } else {
+        response.end(`<title>Sign in</title><input type="password" autofocus oninput="if (this.value === '登录成功') location.href = '${identity}/identity'">`);
+      }
+    });
+    origin.listen(0, '127.0.0.1');
+    await once(origin, 'listening');
+    cleanups.push(() => new Promise<void>((resolve, reject) => origin.close(error => error ? reject(error) : resolve())));
+    const address = origin.address();
+    if (!address || typeof address === 'string') throw new Error('The login fixture needs an IP listener');
+    const app = `http://127.0.0.1:${address.port}`;
+    const identity = `http://localhost:${address.port}`;
+    const config = createBrowserPermissionConfig();
+    type SavedBrowserState = NonNullable<DaemonResult<'browser.login.load'>['state']>;
+    let savedLogin: SavedBrowserState | undefined;
+
+    async function openWorker(intercept?: AttemptOptions['intercept']) {
+      const run = await fixture((_call, index) => index ? 'Finished.' : { calls: [{ id: 'visit', name: 'abu-browser__create_tab', input: { url: app } }] });
+      const executable = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ?? chromium.executablePath();
+      await fs.access(executable);
+      const processArgs = ['--headless', '--remote-debugging-pipe', '--no-first-run', '--disable-background-networking',
+        '--user-data-dir=' + path.join(run.root, 'chromium')];
+      const child = spawn(executable, processArgs, { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
+      const chromiumExit = once(child, 'close');
+      let browserDiagnostics = '';
+      child.stderr!.setEncoding('utf8').on('data', (chunk: string) => { browserDiagnostics += chunk; });
+      const pipe = new BrowserPipe({ sink: child.stdio[3] as Writable, source: child.stdio[4] as Readable });
+      cleanups.push(async () => { pipe.close(); child.kill(); await chromiumExit; });
+      const options = run.options({ start: { permissionMode: 'autonomous' }, intercept: async (request, attempt) => {
+        if (request.method === 'env.cdp') {
+          const response = request.params.op === 'read' ? pipe.read() : pipe.write(String(request.params.data));
+          return response.then(result => ({ result }), (error: Error) => ({ error: { code: WORKER_ERROR_CODES.requestDenied, message: error.message } }));
+        }
+        if (request.method === 'browser.login.load') return { result: { site: '127.0.0.1', ...(savedLogin ? { state: savedLogin } : {}) } };
+        if (request.method === 'browser.login.refresh') {
+          savedLogin = request.params.state as SavedBrowserState;
+          return { result: { ok: true } };
+        }
+        if (request.method === 'browser.login.invalidate') {
+          // As in the daemon, a rejected saved login is no longer offered to later tasks.
+          savedLogin = undefined;
+          return { result: { ok: true } };
+        }
+        if (request.method === 'run.settled') pipe.close();
+        return intercept?.(request, attempt);
+      } });
+      options.settings.browserPermissionConfigV2 = config;
+      return { run, attempt: await launch(options), chromiumExit, browserDiagnostics: () => browserDiagnostics };
+    }
+
+    const waiting = Promise.withResolvers<string>();
+    const done = Promise.withResolvers<void>();
+    const firstFrame = Promise.withResolvers<Buffer>();
+    const first = await openWorker(async request => {
+      if (request.method === 'wait.enter') {
+        expect(request.params).toMatchObject({ kind: 'login', detail: { site: '127.0.0.1', origin: app } });
+        waiting.resolve(String(request.params.toolUseId));
+        await done.promise;
+        return { result: { ok: true } };
+      }
+      if (request.method === 'browser.frame') {
+        firstFrame.resolve(Buffer.from(String(request.params.data), 'base64'));
+        return { result: { ok: true } };
+      }
+    });
+    const stoppedEarly = first.attempt.exited.then(() => { throw new Error(`Worker ended before sign-in: ${first.attempt.stderr()}`); });
+    const chromiumStopped = first.chromiumExit.then(([code, signal]) => {
+      throw new Error(`Chromium exited before sign-in (${code ?? signal}): ${first.browserDiagnostics()}`);
+    });
+    const toolUseId = await Promise.race([waiting.promise, stoppedEarly, chromiumStopped]);
+    const lease = { toolUseId, transferId: 'display-1' };
+    expect(first.run.model.calls).toHaveLength(1);
+    expect(await first.attempt.request('worker.browser.open', lease)).toMatchObject({ result: { state: { cookies: [] } } });
+    const serving = first.attempt.request('worker.browser.serve', lease);
+    const frame = await Promise.race([firstFrame.promise, serving.then(reply => { throw new Error(JSON.stringify(reply)); })]);
+    const newline = frame.indexOf(10);
+    expect(JSON.parse(frame.subarray(0, newline).toString())).toMatchObject({ frameId: 1, size: frame.length - newline - 1 });
+    expect(await first.attempt.request('worker.browser.input', { ...lease, input: { kind: 'frameAck', frameId: 1 } })).toMatchObject({ result: { ok: true } });
+    expect(await first.attempt.request('worker.browser.input', { ...lease, input: { kind: 'text', text: '登录成功' } })).toMatchObject({ result: { ok: true } });
+    await Promise.race([signedIn.promise, stoppedEarly, chromiumStopped]);
+    const snapshot = await first.attempt.request('worker.browser.snapshot', lease);
+    expect(snapshot.result).toMatchObject({ visitedOrigins: [app, identity], state: {
+      cookies: expect.arrayContaining([expect.objectContaining({ domain: 'localhost', name: 'provider', value: 'connected' }),
+        expect.objectContaining({ domain: '127.0.0.1', name: 'session', value: 'started' })]),
+      origins: expect.arrayContaining([expect.objectContaining({ origin: identity, localStorage: [{ name: 'provider', value: 'connected' }] })]),
+    } });
+    expect(await first.attempt.request('worker.browser.close', lease)).toMatchObject({ result: { ok: true } });
+    expect(await serving).toMatchObject({ result: { ok: true } });
+    first.run.store.approvals.set(toolUseId, { decision: 'allow' });
+    savedLogin = (snapshot.result as { state: SavedBrowserState }).state;
+    done.resolve();
+    expect(await settle(first.attempt), first.attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(Object.values(toolResults(first.run.model.calls[1]))).toContainEqual(expect.stringContaining('The person completed the browser step.'));
+    expect(requestsOf(first.attempt, 'browser.login.invalidate')).toEqual([]);
+    expect(requestsOf(first.attempt, 'browser.login.refresh')).toEqual([{ sites: ['127.0.0.1'], state: expect.anything() }]);
+    expect(savedLogin?.cookies).toContainEqual(expect.objectContaining({ domain: '127.0.0.1', name: 'session', value: 'started' }));
+
+    const second = await openWorker();
+    expect(await settle(second.attempt), second.attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(requestsOf(second.attempt, 'wait.enter')).toEqual([]);
+    expect(requestsOf(second.attempt, 'browser.login.invalidate')).toEqual([]);
+    expect(savedLogin?.cookies).toContainEqual(expect.objectContaining({ domain: '127.0.0.1', name: 'session', value: 'renewed' }));
+
+    // The site ends every session: the restored login is rejected, invalidated before the person is asked, and not refreshed.
+    sessions.clear();
+    let asked = false;
+    type Answer = Awaited<ReturnType<NonNullable<AttemptOptions['intercept']>>>;
+    const third = await openWorker(async (request): Promise<Answer> => {
+      if (request.method === 'wait.enter') {
+        expect(request.params).toMatchObject({ kind: 'login', detail: { site: '127.0.0.1', origin: app } });
+        asked = true;
+        return { result: { ok: true } };
+      }
+      if (request.method === 'approvals.lookup' && asked) return { result: { decision: 'deny' } };
+      return undefined;
+    });
+    expect(await settle(third.attempt), third.attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(requestsOf(third.attempt, 'browser.login.invalidate')).toEqual([{ site: '127.0.0.1' }]);
+    const order = methods(third.attempt);
+    expect(order.indexOf('browser.login.invalidate')).toBeLessThan(order.indexOf('wait.enter'));
+    expect(requestsOf(third.attempt, 'browser.login.refresh')).toEqual([]);
+    expect(savedLogin).toBeUndefined();
+    expect(Object.values(toolResults(third.run.model.calls[1]))).toContainEqual(expect.stringContaining('The person declined the browser step.'));
+  }, 30_000);
 
   it.each(['alreadyCompleted', 'retry'] as const)('resumes an undecided device operation only after %s', async decision => {
     const run = await fixture((_call, index) => index ? 'Finished.' : { calls: [{ id: 'use-1', name: 'record_marker', input: {} }] });

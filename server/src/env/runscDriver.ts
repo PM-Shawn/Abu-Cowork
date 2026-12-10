@@ -87,7 +87,7 @@ export class RunscDriver implements EnvDriver {
     signal?.throwIfAborted();
     const wire = createConnection(envctlSocket);
     if (signal) addAbortSignal(signal, wire);
-    await envctlRequest(wire, { op: 'exec', envId });
+    await envctlRequest(wire, { op: 'exec', envId, isolatedAccounts: true });
     const perform = async (op: string) => { await action({ op, envId }); };
     const handle = attachEnvironment(wire, {
       pause: () => perform('pause'), resume: () => perform('resume'),

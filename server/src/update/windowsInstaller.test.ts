@@ -5,7 +5,8 @@ import { describe, expect, it } from 'vitest';
 
 const installer = readFileSync('server/install/install.ps1', 'utf8').replace(/\nmain\s*$/, '');
 
-describe('Windows 安装命令', () => {
+// Each case starts a PowerShell process: about one second alone, past five under a full test run.
+describe('Windows 安装命令', { timeout: 30_000 }, () => {
   it('limits service writes to designated directories and rejects other principals', () => {
     const script = `${installer}
 Test-AbuServiceAccess 'service' 'service' 'ReadAndExecute,Synchronize' $false

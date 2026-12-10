@@ -40,7 +40,9 @@ describe('worker protocol fixtures', () => {
     const expected = [
       ...['worker.start', 'worker.stopAtStepBoundary', 'worker.abort', 'worker.settings', 'state.load', 'state.save',
         'approvals.lookup', 'questions.lookup', 'env.exec', 'env.file', 'env.cdp', 'env.fetch', 'env.job.start',
-        'env.job.read', 'env.job.stop', 'ops.begin', 'ops.complete', 'wait.enter', 'localStep.invoke', 'run.settled']
+        'env.job.read', 'env.job.stop', 'ops.begin', 'ops.complete', 'wait.enter', 'localStep.invoke', 'run.settled',
+        'worker.browser.open', 'worker.browser.serve', 'worker.browser.input', 'worker.browser.snapshot', 'worker.browser.close',
+        'browser.login.load', 'browser.login.refresh', 'browser.login.invalidate', 'browser.frame']
         .flatMap(name => [`${name}.request`, `${name}.response`]),
       'run.lines.notification',
     ];

@@ -1,0 +1,156 @@
+import { randomUUID } from 'node:crypto';
+import {
+  closeSync, copyFileSync, existsSync, fsyncSync, linkSync, mkdirSync, mkdtempSync, openSync,
+  readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import gt from 'semver/functions/gt.js';
+import type { Store } from '../store/store';
+import { mergeSnapshotDevices } from '../backup/devices';
+
+function versionId(id: string): string {
+  if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:[.-][a-zA-Z0-9.-]+)?$/u.test(id)) throw new Error('Invalid update version');
+  return id;
+}
+
+export function syncFile(path: string): void {
+  const fd = openSync(path, 'r');
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+export function waitingForTasks(store: Store): boolean {
+  return Boolean(store.db.prepare("SELECT 1 FROM runs WHERE state='running' LIMIT 1").get());
+}
+
+export function pruneOldVersions(install: string, healthyAt: number, now: number): void {
+  if (now - healthyAt < 7 * 86_400_000) return;
+  const versions = realpathSync(join(install, 'versions'));
+  const current = realpathSync(join(install, 'current'));
+  const previous = realpathSync(join(install, 'previous'));
+  if (dirname(current) !== versions || dirname(previous) !== versions) throw new Error('Unexpected version directory');
+  for (const entry of readdirSync(versions, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+    if (gt(basename(current), entry.name) && gt(basename(previous), entry.name)) {
+      rmSync(join(versions, entry.name), { recursive: true });
+    }
+  }
+}
+
+/** The daemon has stopped dispatching runs before taking this snapshot. */
+export function updateSnapshot(store: Store, from: string, to: string): string {
+  versionId(from);
+  versionId(to);
+  if (from === to || waitingForTasks(store)) throw new Error('Cannot snapshot this update while tasks are running or versions match');
+  const update = join(store.dataDir, 'update');
+  mkdirSync(update, { recursive: true, mode: 0o700 });
+  if (existsSync(join(update, 'pending'))) throw new Error('An update is already pending');
+  const stage = mkdtempSync(join(update, '.snapshot-'));
+  const snapshot = join(update, 'snapshot-' + from);
+  try {
+    store.db.prepare('VACUUM INTO ?').run(join(stage, 'abu.db'));
+    syncFile(join(stage, 'abu.db'));
+    const key = join(store.dataDir, 'secrets/master.key');
+    if (existsSync(key)) {
+      copyFileSync(key, join(stage, 'master.key'));
+      syncFile(join(stage, 'master.key'));
+    }
+    writeFileSync(join(stage, 'release.json'), JSON.stringify({ from, to }), { mode: 0o600, flush: true });
+    syncFile(stage);
+    rmSync(snapshot, { recursive: true, force: true });
+    renameSync(stage, snapshot);
+    syncFile(update);
+    return snapshot;
+  } finally { rmSync(stage, { recursive: true, force: true }); }
+}
+
+function replaceLink(root: string, stage: string, name: string, version: string): void {
+  const path = join(stage, name);
+  symlinkSync(join('versions', version), path);
+  renameSync(path, join(root, name));
+  syncFile(root);
+}
+
+/** The daemon owns this marker and its snapshot across systemd restarts. */
+export function markPendingUpdate(data: string, from: string, to: string): void {
+  versionId(from);
+  versionId(to);
+  const update = join(data, 'update');
+  const release = JSON.parse(readFileSync(join(update, 'snapshot-' + from, 'release.json'), 'utf8'));
+  if (release.from !== from || release.to !== to) throw new Error('Snapshot belongs to a different update');
+  const stage = mkdtempSync(join(update, '.pending-'));
+  try {
+    writeFileSync(join(stage, 'marker'), JSON.stringify({ from, to }), { mode: 0o600, flush: true });
+    linkSync(join(stage, 'marker'), join(update, 'pending'));
+    syncFile(update);
+  } finally { rmSync(stage, { recursive: true, force: true }); }
+}
+
+/** The privileged helper only changes names inside the root-owned installation directory. */
+export function activateUpdate(install: string, from: string, to: string): void {
+  versionId(from);
+  versionId(to);
+  if (!gt(to, from)) throw new Error('Update must install a newer version');
+  const versions = realpathSync(join(install, 'versions'));
+  const current = realpathSync(join(install, 'current'));
+  if (current !== join(versions, from) || realpathSync(join(versions, to)) !== join(versions, to)) throw new Error('Unexpected installed version');
+  const stage = mkdtempSync(join(install, '.activate-'));
+  try {
+    replaceLink(install, stage, 'previous', from);
+    replaceLink(install, stage, 'current', to);
+  } finally { rmSync(stage, { recursive: true, force: true }); }
+}
+
+/** Runs as the service user after all processes using the trial database have stopped. */
+export function restoreUpdateSnapshot(install: string, data: string): void {
+  const marker = readFileSync(join(data, 'update/pending'), 'utf8');
+  // The root installation command uses an empty marker for its own trial.
+  if (marker.length === 0) return;
+  const { from, to } = JSON.parse(marker);
+  versionId(from);
+  versionId(to);
+  const current = realpathSync(join(install, 'current'));
+  if (basename(current) !== from || dirname(current) !== realpathSync(join(install, 'versions'))) throw new Error('Update snapshot version mismatch');
+  const snapshot = join(data, 'update', 'snapshot-' + from);
+  const stage = mkdtempSync(join(data, '.restore-update-'));
+  try {
+    const restored = join(stage, 'abu.db');
+    copyFileSync(join(snapshot, 'abu.db'), restored);
+    const db = new DatabaseSync(restored);
+    try {
+      db.exec('PRAGMA journal_mode=DELETE');
+      db.exec('PRAGMA synchronous=FULL');
+      const now = Date.now();
+      const error = '新版本启动失败，已恢复上一个版本';
+      const status = { state: 'rolledBack', fromVersion: from, toVersion: to, error };
+      db.exec('BEGIN IMMEDIATE');
+      const live = new DatabaseSync(join(data, 'abu.db'));
+      try {
+        // A retry after a power loss must still see revocations from the trial's WAL.
+        if (live.prepare('PRAGMA journal_mode=DELETE').get()?.journal_mode !== 'delete') throw new Error('Could not checkpoint the trial database');
+        mergeSnapshotDevices(live, db);
+      } finally { live.close(); }
+      db.prepare("INSERT INTO settings(key,value,updated_at) VALUES('dataEpoch',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at")
+        .run(randomUUID(), now);
+      db.prepare('INSERT INTO updates(id,from_version,to_version,state,started_at,finished_at,error) VALUES(?,?,?,?,?,?,?)')
+        .run(randomUUID(), from, to, status.state, now, now, error);
+      db.prepare("INSERT INTO events(type,payload,created_at) VALUES('update.status',?,?)").run(JSON.stringify(status), now);
+      db.exec('COMMIT');
+    } finally { db.close(); }
+    const key = join(snapshot, 'master.key');
+    const secrets = join(data, 'secrets');
+    if (existsSync(key)) {
+      mkdirSync(secrets, { recursive: true, mode: 0o700 });
+      copyFileSync(key, join(stage, 'master.key'));
+      syncFile(join(stage, 'master.key'));
+      renameSync(join(stage, 'master.key'), join(secrets, 'master.key'));
+      syncFile(secrets);
+    } else if (existsSync(secrets)) {
+      rmSync(join(secrets, 'master.key'), { force: true });
+      syncFile(secrets);
+    }
+    for (const suffix of ['-wal','-shm','-journal']) rmSync(join(data, 'abu.db' + suffix), { force: true });
+    renameSync(restored, join(data, 'abu.db'));
+    syncFile(data);
+  } finally { rmSync(stage, { recursive: true, force: true }); }
+}

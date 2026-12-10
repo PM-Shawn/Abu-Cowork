@@ -1,0 +1,218 @@
+import { randomUUID } from 'node:crypto';
+import {
+  closeSync, createReadStream, createWriteStream, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync,
+  openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { createGzip } from 'node:zlib';
+import { z } from 'zod';
+import { packKey } from '../link/keys';
+import { createServerIdentity } from '../store/identity';
+import { getSetting, setSetting } from '../store/settings';
+import { openStore, type Store } from '../store/store';
+import { createPayload } from './create';
+import { mergeSnapshotDevices } from './devices';
+import { dataSize, diskAvailable, measureBackupUsage, payloadRoots, requireSpace, stagingMarker, withBackupOperation } from './format';
+import { unpackPayload, verifyBackup } from './verify';
+import { version } from '../../../package.json';
+
+export interface RestoreLifecycle { stopRuns(): Promise<void>; restart(): void | Promise<void> }
+
+export function checkRestoreSpace(store: Store, size: number, originalSize: number, availableBytes = diskAvailable): void {
+  if (!Number.isSafeInteger(size) || !Number.isSafeInteger(originalSize) || size <= 0 || originalSize < 0) throw new Error('Invalid restore size');
+  requireSpace(availableBytes(store.dataDir), size + Math.max(3 * size, originalSize) + dataSize(store));
+}
+
+const switchRoots = [...payloadRoots, 'abu.db-wal', 'abu.db-shm'] as const;
+const pendingName = 'restore-pending.json';
+const previousName = 'restore-previous';
+
+function syncDir(dir: string): void {
+  const fd = openSync(dir, 'r');
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+function move(from: string, to: string): void {
+  mkdirSync(dirname(to), { recursive: true, mode: 0o700 });
+  renameSync(from, to);
+  syncDir(dirname(to));
+  syncDir(dirname(from));
+}
+
+// Each old member can be returned independently after a power loss.
+function recoverPendingRestore(dataDir: string): void {
+  const pending = join(dataDir, pendingName);
+  const previous = join(dataDir, previousName);
+  if (existsSync(pending)) {
+    const old = z.array(z.enum(switchRoots)).parse(JSON.parse(readFileSync(pending, 'utf8')));
+    for (const root of switchRoots) {
+      const live = join(dataDir, root), saved = join(previous, root);
+      if (existsSync(saved)) {
+        rmSync(live, { recursive: true, force: true });
+        move(saved, live);
+      } else if (!old.includes(root)) rmSync(live, { recursive: true, force: true });
+    }
+    rmSync(pending);
+    syncDir(dataDir);
+  }
+  rmSync(previous, { recursive: true, force: true });
+}
+
+/** Called at startup before opening abu.db or serving requests. */
+export function recoverRestore(dataDir: string): void {
+  recoverPendingRestore(dataDir);
+  const dir = join(dataDir, 'restore-staging');
+  if (existsSync(dir)) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory() && /^(?:restore-|\.creating-)/.test(entry.name) && lstatSync(join(path, stagingMarker), { throwIfNoEntry: false })?.isFile()) {
+        rmSync(path, { recursive: true });
+      }
+    }
+  }
+}
+
+function switchData(dataDir: string, staged: string): () => void {
+  const previous = join(dataDir, previousName);
+  const pending = join(dataDir, pendingName);
+  if (existsSync(pending)) throw new Error('A previous restore requires recovery');
+  rmSync(previous, { recursive: true, force: true });
+  mkdirSync(previous, { mode: 0o700 });
+  const old = switchRoots.filter(root => existsSync(join(dataDir, root)));
+  const marker = join(previous, 'pending');
+  writeFileSync(marker, JSON.stringify(old), { mode: 0o600, flush: true });
+  move(marker, pending);
+  let complete = false;
+  try {
+    for (const root of switchRoots) {
+      const live = join(dataDir, root), next = join(staged, root);
+      if (old.includes(root)) move(live, join(previous, root));
+      if (existsSync(next)) move(next, live);
+    }
+    rmSync(pending);
+    syncDir(dataDir);
+    complete = true;
+  } finally {
+    if (!complete) recoverPendingRestore(dataDir);
+  }
+  return () => {
+    writeFileSync(marker, JSON.stringify(old), { mode: 0o600, flush: true });
+    move(marker, pending);
+    recoverPendingRestore(dataDir);
+  };
+}
+
+function preserveServer(store: Store, staged: Store): void {
+  const current = createServerIdentity(store);
+  const endpoint = staged.secrets.put('endpointKey', packKey(current.endpointKey));
+  staged.db.prepare(`INSERT INTO server_identity (id,endpoint_secret_ref,endpoint_id,address_key_ref,address_label,name,primary_relay,created_at)
+    SELECT id,?,?,address_key_ref,address_label,name,?,created_at FROM backup_server_address WHERE id=1`)
+    .run(endpoint, current.endpointId, current.primaryRelay ?? null);
+  staged.db.exec('DROP TABLE backup_server_address');
+  staged.db.prepare('UPDATE devices SET removed_at=COALESCE(removed_at,?)').run(store.now());
+  const serverSettings = "key IN ('gateEndpointId','relayUrl','autoBackup','backupAutoAttemptDay','storageLowNotifiedAt')";
+  staged.db.exec('DELETE FROM settings WHERE ' + serverSettings);
+  for (const [table, condition] of [
+    ['devices', 'removed_at IS NULL'], ['gate_operations', '1'], ['backups', '1'],
+    ['settings', serverSettings], ['push_registrations', '1'],
+  ]) {
+    const rows = store.db.prepare(`SELECT * FROM ${table} WHERE ${condition}`).all();
+    if (!rows.length) continue;
+    const columns = Object.keys(rows[0]);
+    const update = table === 'devices' ? ` ON CONFLICT(id) DO UPDATE SET ${columns.filter(c => c !== 'id').map(c => c + '=excluded.' + c).join(',')}` : '';
+    const insert = staged.db.prepare(`INSERT INTO ${table} (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})${update}`);
+    for (const row of rows) {
+      if (table === 'devices') {
+        // One public key can have been paired under a different ID on the source server.
+        // Keep that historical device's name available to conversations referencing it.
+        staged.db.prepare("UPDATE devices SET public_key='removed/' || id WHERE public_key=? AND id<>? AND removed_at IS NOT NULL").run(row.public_key, row.id);
+        staged.db.prepare('DELETE FROM device_connectors WHERE owner_device_id=? AND EXISTS (SELECT 1 FROM devices WHERE id=? AND public_key<>?)').run(row.id, row.id, row.public_key);
+      } else if (table === 'push_registrations') {
+        const oldRef = String(row.notify_key_ref);
+        const kind = store.db.prepare('SELECT kind FROM secrets WHERE id=?').get(oldRef)?.kind;
+        if (typeof kind !== 'string') throw new Error('Missing registration secret');
+        row.notify_key_ref = staged.secrets.put(kind, store.secrets.get(oldRef));
+      }
+      insert.run(...columns.map(column => row[column]));
+    }
+  }
+}
+
+export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: boolean): string {
+  const staged = openStore(join(stagedDir, 'abu.db'), store.now);
+  try {
+    staged.db.exec('PRAGMA trusted_schema=OFF');
+    const epoch = randomUUID();
+    staged.transaction(() => {
+      if (undo) mergeSnapshotDevices(store.db, staged.db);
+      else preserveServer(store, staged);
+      const generation = Math.max(Number(getSetting(store, 'addressGeneration')), Number(getSetting(staged, 'addressGeneration'))) + 1;
+      if (!Number.isSafeInteger(generation)) throw new Error('Invalid server address generation');
+      setSetting(staged, 'addressGeneration', String(generation));
+      setSetting(staged, 'dataEpoch', epoch);
+      staged.db.prepare("DELETE FROM storage_usage WHERE scope='backup'").run();
+      for (const bucket of ['auto', 'undo', 'staging'] as const) measureBackupUsage(staged, bucket, store.dataDir);
+      if (staged.db.prepare('PRAGMA main.foreign_key_check').get()) throw new Error('Broken database reference in backup');
+      createServerIdentity(staged);
+    });
+    return epoch;
+  } finally { staged.close(); }
+}
+
+function undoFile(store: Store): string { return join(store.dataDir, 'backups/undo/current.tar.gz'); }
+
+async function saveUndo(store: Store, work: string): Promise<void> {
+  const path = undoFile(store);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const pending = join(work, 'undo.tar.gz');
+  const info = { originalSize: 0, manifestSha256: '' };
+  await pipeline(createPayload(store, work, false, version, info), createGzip(), createWriteStream(pending, { flags: 'wx', mode: 0o600, flush: true }));
+  move(pending, path);
+  measureBackupUsage(store, 'undo');
+}
+
+async function restore(store: Store, lifecycle: RestoreLifecycle, archive?: { file: string; identity: string }): Promise<string> {
+  const dir = store.dataDir;
+  const base = join(dir, 'restore-staging');
+  return withBackupOperation(store, async () => {
+    mkdirSync(base, { recursive: true, mode: 0o700 });
+    const work = mkdtempSync(join(base, 'restore-'));
+    try {
+      writeFileSync(join(work, stagingMarker), '', { mode: 0o600 });
+      const staged = join(work, 'data');
+      if (archive) {
+        const verified = await verifyBackup(archive.file, archive.identity, staged, format => {
+          requireSpace(diskAvailable(dir), Math.max(statSync(archive.file).size * 3, format.originalSize) + dataSize(store));
+        });
+        const records = store.db.prepare('SELECT file_sha256 FROM backups WHERE id=? OR path=?').all(verified.format.backupId, archive.file);
+        if (records.some(record => record.file_sha256 !== verified.sha256)) throw new Error('Backup archive SHA-256 mismatch');
+      } else {
+        mkdirSync(staged, { mode: 0o700 });
+        await unpackPayload(createReadStream(undoFile(store)), staged, diskAvailable(dir), false);
+      }
+      await lifecycle.stopRuns();
+      let epoch: string;
+      let recover: (() => void) | undefined;
+      try {
+        if (archive) await saveUndo(store, work);
+        epoch = prepareRestoreDatabase(store, staged, !archive);
+        store.close();
+        recover = switchData(dir, staged);
+      } finally {
+        let restarted = false;
+        try { await lifecycle.restart(); restarted = true; }
+        finally {
+          if (!restarted) recover?.();
+          else if (recover) rmSync(join(dir, previousName), { recursive: true, force: true });
+        }
+      }
+      return epoch;
+    } finally { rmSync(work, { recursive: true, force: true }); }
+  });
+}
+
+export function restoreBackup(store: Store, file: string, identity: string, lifecycle: RestoreLifecycle): Promise<string> {
+  return restore(store, lifecycle, { file, identity });
+}
+export function undoRestore(store: Store, lifecycle: RestoreLifecycle): Promise<string> { return restore(store, lifecycle); }

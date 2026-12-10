@@ -11,6 +11,7 @@ const backupItem = z.strictObject({ id, createdAt: timestamp, size: uint, sha256
 const backupDownload = transfer.extend({ kind: z.literal('backup'), ...backupItem.shape, fileName: name });
 const restored = z.strictObject({ restored: z.literal(true), dataEpoch: id });
 const takeover = { conversationId: id, transferId: id };
+const backupKey = { recipient: z.string().startsWith('age1').min(5), identityFile: base64.max(21848) };
 
 const browserInput = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('frameAck'), frameId: uint }),
@@ -53,8 +54,11 @@ export const adminMethods = {
   'update.start': { params: mutation({ mode: z.enum(['whenIdle', 'now']) }), result: updateStatus },
   'update.cancel': { params: mutation({}), result: updateStatus },
   'backup.setKey': {
-    params: mutation({ recipient: z.string().startsWith('age1').min(5), identityFile: base64 }),
-    result: ack,
+    params: z.union([
+      mutation({ ...backupKey, stage: z.literal('challenge') }),
+      mutation({ ...backupKey, proof: base64.length(44).optional() }),
+    ]),
+    result: z.union([ack, z.strictObject({ challenge: base64, identityFile: base64 })]),
   },
   'backup.create': { params: mutation({}), result: backupDownload },
   'backup.autoSet': {

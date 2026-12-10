@@ -5,7 +5,10 @@
   "version": "0.62.0",
   "description": "Abu - AI Desktop Office Assistant",
   "type": "module",
-  "workspaces": ["protocol", "server"],
+  "workspaces": [
+    "protocol",
+    "server"
+  ],
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
@@ -159,6 +162,7 @@
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
     "aes-js": "^3.1.2",
+    "age-encryption": "0.3.1",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",

@@ -8,6 +8,7 @@ import { RpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
 import { environmentId, type Workspace } from '../env/driver';
 import { queuePositions } from './queue';
+import { pendingItems } from './waits';
 import type { RunService } from './runs';
 
 type WorkspaceKind = Workspace['kind'];
@@ -97,6 +98,8 @@ export function createTasks(store: Store, runs: () => RunService) {
         id: string; title: string; location: 'cloud' | 'device'; device_id: string | null; status: string; updated_at: number;
         workspace_kind: WorkspaceKind | null; origin_device_id: string | null; origin_path: string | null; write_back_pending: number;
       }>;
+      const positions = new Map(queuePositions(store).map((entry) => [entry.conversationId, entry.position]));
+      const waitingRun = store.db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND state = 'waiting'");
       return rows.map((row) => ({
         id: row.id,
         title: row.title,
@@ -104,6 +107,10 @@ export function createTasks(store: Store, runs: () => RunService) {
         ...(row.device_id ? { deviceId: row.device_id } : {}),
         status: (row.status === 'stoppedForHandoff' ? 'stopped' : row.status) as ConversationItem['status'],
         updatedAt: row.updated_at,
+        // The same values as the `run.state` event of the run.
+        ...(row.location === 'cloud' && row.status === 'queued' ? { queuePosition: positions.get(row.id) } : {}),
+        ...(row.location === 'cloud' && row.status === 'waiting'
+          ? { waitingFor: pendingItems(store, (waitingRun.get(row.id) as { id: string }).id)[0].kind } : {}),
         ...(row.workspace_kind ? { workspaceKind: row.workspace_kind } : {}),
         ...(row.origin_device_id
           ? { origin: { deviceId: row.origin_device_id, ...(row.origin_path ? { path: row.origin_path } : {}) } } : {}),

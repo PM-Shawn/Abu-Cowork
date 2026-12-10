@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, mkdirSync, rmSync, statfsSync } from 'node:fs';
 import { open, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { bulkHeaderSchema, MAX_LIBRARY_FILE_BYTES, type BulkHeader } from '@abu/protocol';
+import { bulkHeaderSchema, MAX_LIBRARY_FILE_BYTES, MAX_SPEED_TEST_BYTES, type BulkHeader } from '@abu/protocol';
 import type { LinkConnection, LinkStream } from '@abu/link-native';
 import type { Clock } from '../store/store';
 import { LineReader } from './lines';
@@ -45,6 +45,8 @@ interface Upload {
 export class TransferRegistry {
   private readonly downloads = new Map<string, Download>();
   private readonly uploads = new Map<string, Upload>();
+  /** Speed tests offered and not yet used: their bytes are read and thrown away. */
+  private readonly speedTests = new Map<string, { deviceId: string; expiresAt: number }>();
   private readonly now: Clock;
 
   private readonly available: (directory: string) => number;
@@ -77,6 +79,15 @@ export class TransferRegistry {
       this.downloads.delete(id);
     }
     for (const [id, upload] of this.uploads) if (upload.deviceId === deviceId) this.cancelUpload(deviceId, id);
+    for (const [id, test] of this.speedTests) if (test.deviceId === deviceId) this.speedTests.delete(id);
+  }
+
+  /** An upload of test data for one speed test (tech plan §11.1); nothing of it is kept. */
+  offerSpeedTest(deviceId: string): string {
+    this.sweep();
+    const transferId = randomUUID();
+    this.speedTests.set(transferId, { deviceId, expiresAt: this.now() + TRANSFER_TTL_MS });
+    return transferId;
   }
 
   offerFileDownload(deviceId: string, stagedPath: string): string {
@@ -211,6 +222,11 @@ export class TransferRegistry {
   }
 
   private async receiveUpload(stream: LinkStream, rest: Uint8Array, deviceId: string, header: BulkHeader): Promise<void> {
+    const test = this.speedTests.get(header.transferId);
+    if (test?.deviceId === deviceId) {
+      await this.receiveSpeedTest(stream, rest, header);
+      return;
+    }
     const upload = this.uploads.get(header.transferId);
     let reason: string | undefined;
     if (!upload || upload.deviceId !== deviceId) reason = 'unknownTransfer';
@@ -235,6 +251,16 @@ export class TransferRegistry {
         upload.active = false;
       }
     }
+    await stream.write(Buffer.from(JSON.stringify(reason ? { ok: false, reason } : { ok: true }) + '\n'));
+    await stream.finish();
+  }
+
+  /** Reads the test data to its end and answers; the computer times the whole exchange. */
+  private async receiveSpeedTest(stream: LinkStream, rest: Uint8Array, header: BulkHeader): Promise<void> {
+    this.speedTests.delete(header.transferId);
+    let received = rest.length;
+    for (let chunk = await stream.read(CHUNK); chunk !== null; chunk = await stream.read(CHUNK)) received += chunk.length;
+    const reason = header.offset !== 0 ? 'offsetMismatch' : received > MAX_SPEED_TEST_BYTES ? 'sizeMismatch' : undefined;
     await stream.write(Buffer.from(JSON.stringify(reason ? { ok: false, reason } : { ok: true }) + '\n'));
     await stream.finish();
   }
@@ -292,5 +318,6 @@ export class TransferRegistry {
     for (const [id, upload] of this.uploads) {
       if (upload.expiresAt <= now) this.cancelUpload(upload.deviceId, id);
     }
+    for (const [id, test] of this.speedTests) if (test.expiresAt <= now) this.speedTests.delete(id);
   }
 }

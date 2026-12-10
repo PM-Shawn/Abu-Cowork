@@ -13,11 +13,19 @@ const conversationItem = z.strictObject({
   deviceId: id.optional(),
   status: runState,
   updatedAt: timestamp,
+  // A queued or waiting cloud task: its place in the queue, or what it waits for, as `run.state`
+  // tells them; a computer that missed those events still shows them.
+  queuePosition: uint.optional(),
+  waitingFor: waitingFor.optional(),
   // A cloud task: the folder it works in, the computer and folder it came from, and whether
   // that computer still has results to write back (tech plan §11.2).
   workspaceKind: z.enum(['upload', 'cloudFolder', 'empty']).optional(),
   origin: taskOrigin.optional(),
   writeBackPending: z.boolean().optional(),
+}).refine(({ location, status, queuePosition, waitingFor }) => location === 'cloud'
+  ? (status === 'queued') === (queuePosition !== undefined) && (status === 'waiting') === (waitingFor !== undefined)
+  : queuePosition === undefined && waitingFor === undefined, {
+  message: 'A queued cloud task carries its queue position and a waiting one what it waits for',
 });
 
 const toolCall = z.object({

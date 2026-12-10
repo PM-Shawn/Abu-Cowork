@@ -15,6 +15,10 @@ const { CHUNK_BYTES, linkStaysInFolder, scanFolder, uploadEntry } = require('./s
 
 const READ_CHUNK = 256 * 1024;
 const MAX_ACK_BYTES = 4096;
+/** How long a speed test sends test data (tech plan §11.1). */
+const SPEED_TEST_MS = 2000;
+/** An upload's speed is kept once it has sent this much; a few small files say little. */
+const MIN_MEASURED_BYTES = 1024 * 1024;
 const MAX_ASIDE_NAMES = 1000;
 const SHA256 = /^[0-9a-f]{64}$/u;
 
@@ -68,6 +72,8 @@ async function digestFile(file) {
 }
 
 const linkDigest = (target) => createHash('sha256').update(target).digest('hex');
+
+const bytesPerSecond = (bytes, milliseconds) => Math.max(1, Math.round((bytes * 1000) / Math.max(1, milliseconds)));
 
 async function lstatOrNull(file) {
   try {
@@ -186,10 +192,14 @@ function createNativePublisher(createNativeFileSession) {
  *   platform?: string,
  *   scan?: typeof scanFolder,
  *   onScanProgress?: (progress: { root: string, files: number, bytes: number }) => void,
+ *   clock?: () => number,
  * }} options
  */
 function createTransferHost(options) {
-  const { dataDir, records, publisher, openBulk, platform = process.platform, scan = scanFolder, onScanProgress = () => {} } = options;
+  const {
+    dataDir, records, publisher, openBulk, platform = process.platform, scan = scanFolder, onScanProgress = () => {},
+    clock = () => performance.now(),
+  } = options;
   const stagingRoot = path.join(dataDir, 'writeback');
   let bulk = null;
 
@@ -258,13 +268,55 @@ function createTransferHost(options) {
     if (header.kind !== 'upload') throw hostError('invalid', 'Invalid upload header');
     const bytes = await readChunk(record, digest);
     if (header.offset > bytes.length) throw hostError('invalid', 'Invalid upload offset');
+    const started = clock();
     const channel = await stream(server);
     await channel.write(Buffer.from(JSON.stringify({ transferId: header.transferId, kind: 'upload', offset: header.offset }) + '\n'));
     for (let offset = header.offset; offset < bytes.length; offset += READ_CHUNK) {
       await channel.write(bytes.subarray(offset, Math.min(offset + READ_CHUNK, bytes.length)));
     }
     await channel.finish();
-    return readAck(channel);
+    const ack = await readAck(channel);
+    if (ack.ok) measureUpload(server, record.clientRequestId, bytes.length - header.offset, clock() - started);
+    return ack;
+  }
+
+  /** Bytes sent and time taken by each upload while the app runs. */
+  const meters = new Map();
+
+  /**
+   * Keeps the speed of the upload so far as the server's last measured speed, once it has sent
+   * enough to tell (tech plan §11.1: the next estimate divides by it).
+   */
+  function measureUpload(server, clientRequestId, bytes, milliseconds) {
+    const meter = meters.get(clientRequestId) ?? { bytes: 0, milliseconds: 0 };
+    meter.bytes += bytes;
+    meter.milliseconds += milliseconds;
+    meters.set(clientRequestId, meter);
+    if (meter.bytes >= MIN_MEASURED_BYTES) records.saveSpeed(server.serverId, bytesPerSecond(meter.bytes, meter.milliseconds));
+  }
+
+  /**
+   * Sends test data to the server's speed test offer for 2 seconds and keeps the speed: the
+   * bytes sent over the time until the server answered that it read them all.
+   */
+  async function speedTest(server, request) {
+    const header = protocol().bulkHeaderSchema.parse(request.header);
+    if (header.kind !== 'upload' || header.offset !== 0) throw hostError('invalid', 'Invalid speed test header');
+    const data = randomBytes(READ_CHUNK);
+    const started = clock();
+    const channel = await stream(server);
+    await channel.write(Buffer.from(JSON.stringify({ transferId: header.transferId, kind: 'upload', offset: 0 }) + '\n'));
+    let sent = 0;
+    do {
+      await channel.write(data);
+      sent += data.length;
+    } while (clock() - started < SPEED_TEST_MS && sent + data.length <= protocol().MAX_SPEED_TEST_BYTES);
+    await channel.finish();
+    const ack = await readAck(channel);
+    if (!ack.ok) throw hostError('invalid', `The server did not take the speed test: ${ack.reason}`);
+    const speed = bytesPerSecond(sent, clock() - started);
+    records.saveSpeed(server.serverId, speed);
+    return { bytesPerSecond: speed };
   }
 
   function stagedPath(group, digest) {
@@ -456,13 +508,22 @@ function createTransferHost(options) {
     return { removed: true };
   }
 
+  /** Scans a folder in the worker thread, telling the window its progress (`cloud-scan-progress`). */
+  function scanRoot(root) {
+    return scan(root, { platform, onProgress: (progress) => onScanProgress({ root, ...progress }) });
+  }
+
   async function dispatch(action, request, server) {
     switch (action) {
+      // The preview before sending: what would be sent, with nothing kept to resume.
+      case 'upload.scan': return schemas().folderScanSchema.parse(await scanRoot(absoluteFolder(request.root)));
+      case 'upload.speed': return records.speed(server.serverId);
+      case 'upload.speedTest': return overBulk(() => speedTest(server, request));
       case 'upload.prepare': {
         const { cloudTaskRequestSchema, uploadRecordSchema } = schemas();
         const root = absoluteFolder(request.root);
         const task = cloudTaskRequestSchema.parse(request.task);
-        const scanned = await scan(root, { platform, onProgress: (progress) => onScanProgress({ root, ...progress }) });
+        const scanned = await scanRoot(root);
         return records.put(uploadRecordSchema.parse({
           kind: 'upload', clientRequestId: randomUUID(), serverId: server.serverId, scan: scanned, task,
           commitRequestId: randomUUID(), createRequestId: randomUUID(), putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
@@ -477,6 +538,7 @@ function createTransferHost(options) {
       case 'upload.forget':
         uploadRecord(server, request.clientRequestId);
         records.remove('upload', request.clientRequestId);
+        meters.delete(request.clientRequestId);
         return null;
       case 'writeBack.list': return records.list('writeBack', server.serverId);
       case 'writeBack.save': {

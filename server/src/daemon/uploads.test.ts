@@ -178,6 +178,25 @@ describe('uploads', () => {
     await expect(put(started.uploadId, started.missing[0])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
   });
 
+  it('tells the free space before sending without keeping an upload, and takes the test data of one speed test', async () => {
+    available = RESERVED_BYTES + 3 * GIB;
+    expect(await session.client.call('uploads.estimate', { speedTest: false })).toEqual({ freeBytes: 3 * GIB, capacityKind: 'disk' });
+    const estimate = await session.client.call('uploads.estimate', { speedTest: true });
+    expect(estimate).toMatchObject({ freeBytes: 3 * GIB, capacityKind: 'disk', speedTest: { kind: 'upload', offset: 0 } });
+    expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM uploads').get()).toEqual({ count: 0 });
+
+    // The test data is thrown away: nothing is staged, and the offer is used once.
+    expect(await send(bulk, estimate.speedTest!, content(6 * 1024 * 1024, 3))).toEqual({ ok: true });
+    expect(readdirSync(join(fixture.store.dataDir, 'uploads'))).toEqual([]);
+    expect(await send(bulk, estimate.speedTest!, Buffer.from('again'))).toEqual({ ok: false, reason: 'unknownTransfer' });
+
+    const other = await openFileSession(fixture.store, { router: session.router, name: 'other' });
+    try {
+      const offer = (await other.client.call('uploads.estimate', { speedTest: true })).speedTest!;
+      expect(await send(bulk, offer, Buffer.from('not mine'))).toEqual({ ok: false, reason: 'unknownTransfer' });
+    } finally { await other.close(); }
+  });
+
   it('keeps an upload to the computer that began it', async () => {
     const bytes = Buffer.from('mine');
     const started = await begin([fileEntry('a.txt', bytes)]);

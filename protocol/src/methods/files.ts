@@ -53,7 +53,16 @@ const folderFile = z.strictObject({ path: filePath, size: uint, sha256, mtime: t
 const uploadTransfer = transfer.extend({ kind: z.literal('upload') });
 const downloadTransfer = transfer.extend({ kind: z.literal('download') });
 
+/** The most test data one speed test sends; the server refuses more (tech plan §11.1). */
+export const MAX_SPEED_TEST_BYTES = 1024 ** 3;
+
 export const fileMethods = {
+  // Before sending (tech plan §11.1): the server's free space, and with `speedTest` an upload
+  // the computer fills with test data for 2 seconds and the server throws away.
+  'uploads.estimate': {
+    params: z.strictObject({ speedTest: z.boolean() }),
+    result: z.strictObject({ freeBytes: uint, capacityKind: z.enum(['disk', 'plan']), speedTest: uploadTransfer.optional() }),
+  },
   'uploads.begin': {
     params: mutation({ files: z.array(uploadFile) }),
     result: z.strictObject({ uploadId: id, missing: z.array(sha256), freeBytes: uint, capacityKind: z.enum(['disk', 'plan']) }),

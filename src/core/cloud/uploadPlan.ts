@@ -62,6 +62,32 @@ export function describeScan(scan: FolderScan) {
   };
 }
 
+/** Scans the folder for the preview before sending; nothing is kept and nothing is sent. */
+export function scanFolder(deps: CloudTaskDeps, root: string): Promise<FolderScan> {
+  return deps.host<FolderScan>('upload.scan', { serverId: deps.serverId, root });
+}
+
+/** What the person sees before sending: the server's free space and the upload speed to it. */
+export interface UploadEstimate {
+  freeBytes: number;
+  capacityKind: 'disk' | 'plan';
+  /** The last speed measured to this server; the first time, the speed of a 2 second test. */
+  bytesPerSecond: number;
+}
+
+/**
+ * The free space and speed for `checkSpace` and `estimateUploadSeconds` (tech plan §11.1).
+ * Nothing is recorded on the server; the test data of a speed test is thrown away there.
+ */
+export async function estimateUpload(deps: CloudTaskDeps): Promise<UploadEstimate> {
+  const known = await deps.host<number | null>('upload.speed', { serverId: deps.serverId });
+  const answer = await deps.call('uploads.estimate', { speedTest: known === null });
+  if (known !== null) return { freeBytes: answer.freeBytes, capacityKind: answer.capacityKind, bytesPerSecond: known };
+  if (!answer.speedTest) throw new Error('The server offered no speed test');
+  const measured = await deps.host<{ bytesPerSecond: number }>('upload.speedTest', { serverId: deps.serverId, header: answer.speedTest });
+  return { freeBytes: answer.freeBytes, capacityKind: answer.capacityKind, bytesPerSecond: measured.bytesPerSecond };
+}
+
 /** Scans the folder and keeps the task to send with it; nothing goes to the server yet. */
 export function prepareCloudTask(deps: CloudTaskDeps, input: { root: string; task: CloudTaskRequest }): Promise<UploadRecord> {
   return deps.host<UploadRecord>('upload.prepare', { serverId: deps.serverId, root: input.root, task: input.task });

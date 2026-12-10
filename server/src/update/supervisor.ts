@@ -80,7 +80,7 @@ export async function supervise(install: string, data: string, systemd: boolean)
     const child = fork(join(version, 'bin', 'abu-server.mjs'), ['daemon'], {
       cwd: version,
       execPath: join(version, 'node', 'bin', 'node'),
-      env: { ...process.env, ABU_DATA_DIR: data },
+      env: { ...process.env, ABU_DATA_DIR: data, ABU_RESOURCE_DIR: process.env.ABU_RESOURCE_DIR ?? join(version, 'resources') },
     });
     const finished = new Promise<number>((done) => {
       child.once('exit', (code) => done(code ?? 1));

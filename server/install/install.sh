@@ -227,7 +227,7 @@ install_linux() {
     chmod 0755 "$staged_images"
     mv -T "$staged_images" "$image_dir"
   fi
-  printf 'ABU_IMAGE_VERSION=%s\n' "$image_version" > "$work/program/image.env"
+  printf 'ABU_ENV_IMAGE_VERSION=%s\n' "$image_version" > "$work/program/image.env"
   if [ ! -d "$version_dir" ]; then
     staged_version=$(mktemp -d /opt/abu/versions/.install.XXXXXXXX)
     cp -a "$work/program/." "$staged_version/"
@@ -244,8 +244,8 @@ install_linux() {
     old_dir=$(readlink -e /opt/abu/current)
     [ "$(dirname "$old_dir")" = /opt/abu/versions ] || fail '现有版本目录无效'
     if [ ! -f "$old_dir/image.env" ]; then
-      old_image=$(systemctl show abu.service -p Environment --value | tr ' ' '\n' | grep '^ABU_IMAGE_VERSION=')
-      printf '%s\n' "$old_image" | LC_ALL=C grep -Eq '^ABU_IMAGE_VERSION=[A-Za-z0-9][A-Za-z0-9-]{0,127}$' || fail '无法核对现有环境镜像的版本'
+      old_image=$(systemctl show abu.service -p Environment --value | tr ' ' '\n' | grep '^ABU_ENV_IMAGE_VERSION=')
+      printf '%s\n' "$old_image" | LC_ALL=C grep -Eq '^ABU_ENV_IMAGE_VERSION=[A-Za-z0-9][A-Za-z0-9-]{0,127}$' || fail '无法核对现有环境镜像的版本'
       printf '%s\n' "$old_image" > "$old_dir/image.env"
     fi
     if [ ! -L /opt/abu/installed-tools ]; then
@@ -316,7 +316,7 @@ write_service() {
     'Wants=network-online.target' 'Requires=abu-envctl.service' 'OnFailure=abu-install-recovery.service' \
     '[Service]' 'User=abu' 'Group=abu' 'Type=exec' 'Restart=on-failure' 'OOMScoreAdjust=-900' 'KillMode=mixed' \
     'RuntimeDirectory=abu-admin' 'RuntimeDirectoryMode=0750' \
-    "Environment=ABU_ADMIN_SOCKET=/run/abu-admin/admin.sock ABU_SUPERVISOR_SYSTEMD=1 HOME=/var/lib/abu/home ABU_IMAGE_VERSION=$image_version" \
+    "Environment=ABU_ADMIN_SOCKET=/run/abu-admin/admin.sock ABU_SUPERVISOR_SYSTEMD=1 HOME=/var/lib/abu/home ABU_ENV_IMAGE_VERSION=$image_version" \
     'EnvironmentFile=-/opt/abu/current/image.env' \
     'ExecStartPre=/usr/bin/timeout 30 /bin/sh -c "until /opt/abu/bin/node /opt/abu/bin/abu-supervisor.mjs --probe-envctl; do sleep 1; done"' \
     'ExecStart=/opt/abu/bin/node /opt/abu/bin/abu-supervisor.mjs' \

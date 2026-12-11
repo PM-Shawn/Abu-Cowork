@@ -102,6 +102,12 @@ fn restore_mount_point(root: &Path, relative: &str, file: bool, uid: u32, gid: u
     Ok(())
 }
 
+// With redirect_dir off on every kernel, renaming a directory of the image answers EXDEV, so a task
+// cannot move aside a directory of the image that holds a mount point.
+fn overlay_options(lower: &Path, bundle: &Path) -> String {
+    format!("lowerdir={},upperdir={}/upper,workdir={}/work,redirect_dir=off", lower.display(), bundle.display(), bundle.display())
+}
+
 fn is_task_root(root: &fs::Metadata, uid: u32, gid: u32) -> bool {
     root.is_dir() && root.uid() == uid && root.gid() == gid && root.mode() & 0o7777 == 0o755
 }
@@ -262,7 +268,7 @@ impl Runtime {
         let skills_mount = bundle.join("skills-mount");
         let config = oci_config(id, workspace_mount.to_str().unwrap(), skills_mount.to_str().unwrap(), envd.to_str().unwrap(), total)?;
         persist(&bundle.join("config.json"), &serde_json::to_vec(&config)?)?;
-        let options = format!("lowerdir={},upperdir={}/upper,workdir={}/work", lower.display(), bundle.display(), bundle.display());
+        let options = overlay_options(&lower, bundle);
         let (host, guest) = UnixStream::pair()?;
         let relay = Arc::new(Relay::new(host)?);
         let mut cmd = runsc();
@@ -392,6 +398,15 @@ mod tests {
         let empty = fixture.path().join("empty");
         fs::create_dir(&empty).unwrap();
         restore(&empty);
+    }
+
+    #[test]
+    fn the_overlay_root_turns_directory_renames_off() {
+        let options = overlay_options(Path::new("/var/lib/abu/images/v1/task-rootfs"), Path::new("/var/lib/abu/envs/e1"));
+        assert_eq!(options.split(',').collect::<Vec<_>>(), [
+            "lowerdir=/var/lib/abu/images/v1/task-rootfs", "upperdir=/var/lib/abu/envs/e1/upper",
+            "workdir=/var/lib/abu/envs/e1/work", "redirect_dir=off",
+        ]);
     }
 
     // A recreated environment finds the upper directory owned by the task user from its first run.

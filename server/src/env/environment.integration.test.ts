@@ -307,7 +307,7 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
       import {environmentLimits} from './server/src/env/driver';
       import {totalmem} from 'node:os';
       const [id,imageVersion]=process.argv.slice(2);
-      const env=await new RunscDriver().create(id,{workspace:{kind:'empty',id},imageVersion,limits:environmentLimits(totalmem())});
+      const env=await new RunscDriver().create(id,{workspace:{kind:'empty',id},imageVersion,imageKind:'task',limits:environmentLimits(totalmem())});
       await env.file.write({root:'home',path:'before-pause'},Buffer.from('retained'));
       await env.pause();
       process.exit(0);
@@ -336,18 +336,37 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     expect(await checked(restored, ['cat', '/etc/w6-probe', '/usr/share/w6-probe'])).toBe('config\ninstalled');
   });
 
-  it('recreates an environment inside its own root after the task replaced its mount points and its agent', { timeout: 600_000 }, async () => {
+  it('keeps its mount points and its agent whatever the task tries, and is recreated inside its own root', { timeout: 600_000 }, async () => {
     const f = await fixture();
     const other = await fixture();
     const hostEntries = async () => ({ root: (await readdir('/')).sort(), etc: (await readdir('/etc')).sort() });
     const before = await hostEntries();
-    // Each command runs alone: a mounted directory refuses its own removal, and the commands after it still run.
-    for (const command of [
-      'rm -rf /workspace', 'ln -s /etc /workspace', 'ln -sfn / /opt/abu-skills',
-      'mv /opt /opt-moved', 'ln -s /etc /opt',
-      'rm -f /usr/local/bin/envd', 'mv /usr/local/bin /usr/local/bin-moved', 'mkdir -p /usr/local/bin',
-      'printf "#!/bin/sh\\nexit 7\\n" > /usr/local/bin/envd', 'chmod 755 /usr/local/bin/envd',
-    ]) await run(f.env, ['/bin/sh', '-c', command]);
+    // The overlay root refuses to rename a directory of the image (redirect_dir=off), and a mount point cannot be
+    // removed or moved, so no step can take a mount point or the agent out of its place.
+    const attempts = [
+      'import errno, json, os',
+      'def attempt(action, *paths):',
+      '    try: getattr(os, action)(*paths)',
+      '    except OSError as error: return errno.errorcode[error.errno]',
+      '    return "done"',
+      'print(json.dumps({',
+      '    "rename /usr/local/bin": attempt("rename", "/usr/local/bin", "/usr/local/bin-moved"),',
+      '    "rename /opt": attempt("rename", "/opt", "/opt-moved"),',
+      '    "remove /usr/local/bin/envd": attempt("remove", "/usr/local/bin/envd"),',
+      '    "rename /usr/local/bin/envd": attempt("rename", "/usr/local/bin/envd", "/usr/local/bin/envd-moved"),',
+      '    "rmdir /workspace": attempt("rmdir", "/workspace"),',
+      '    "rename /workspace": attempt("rename", "/workspace", "/workspace-moved"),',
+      '    "rename /opt/abu-skills": attempt("rename", "/opt/abu-skills", "/opt/abu-skills-moved"),',
+      '}))',
+    ].join('\n');
+    expect(JSON.parse(await checked(f.env, ['python', '-c', attempts]))).toEqual({
+      'rename /usr/local/bin': 'EXDEV', 'rename /opt': 'EXDEV',
+      'remove /usr/local/bin/envd': 'EBUSY', 'rename /usr/local/bin/envd': 'EBUSY',
+      'rmdir /workspace': 'EBUSY', 'rename /workspace': 'EBUSY', 'rename /opt/abu-skills': 'EBUSY',
+    });
+    expect(await checked(f.env, ['/usr/bin/stat', '-c', '%F', '/workspace', '/opt/abu-skills', '/usr/local/bin/envd']))
+      .toBe('directory\ndirectory\nregular file');
+    expect(await checked(f.env, ['/bin/sh', '-c', 'echo running'])).toBe('running');
     await f.env.reclaim();
     const restored = await f.recreate();
     expect(await checked(restored, ['/usr/bin/id', '-u'])).toBe('1000');
@@ -367,13 +386,12 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     expect(await checked(other.env, ['/bin/sh', '-c', 'echo ok && ls /workspace'])).toBe('ok');
   });
 
-  it('recreates and deletes an environment at the same cost whatever tree the task left on a mount point', { timeout: 900_000 }, async () => {
+  it('recreates and deletes an environment at the same cost whatever tree the task left in its root', { timeout: 900_000 }, async () => {
     const f = await fixture();
     const other = await fixture();
-    // The task moves the directory that holds the agent's read-only mount aside and leaves, where the agent is
-    // mounted, a tree deeper than a process may hold directories open, beside many files.
+    // In its home the task leaves a tree deeper than a process may hold directories open, beside many files.
     const prepare = [
-      'import os', 'os.rename("/usr/local/bin", "/usr/local/bin-moved")', 'os.makedirs("/usr/local/bin/envd")', 'os.chdir("/usr/local/bin/envd")',
+      'import os', 'os.makedirs("/home/abu/deep")', 'os.chdir("/home/abu/deep")',
       'for i in range(200000): open("f%d" % i, "w").close()',
       'for i in range(70000): os.mkdir("d"); os.chdir("d")',
     ].join('\n');
@@ -396,14 +414,16 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     expect(recreated).toBeLessThan(15_000);
     expect(Math.max(...requests)).toBeLessThan(5_000);
     expect(await checked(restored, ['/bin/sh', '-c', 'head -c 4 /usr/local/bin/envd | od -An -tx1'])).toBe('7f 45 4c 46');
-    expect(await checked(restored, ['/bin/sh', '-c', 'ls -a /usr/local/bin | grep -c "^\\.abu-replaced-"'])).toBe('1');
+    // The home keeps the tree across recreation, and no mount point needed restoring.
+    expect(await checked(restored, ['/bin/sh', '-c', 'ls -f /home/abu/deep | wc -l'])).toBe('200003');
+    expect(await checked(restored, ['/bin/sh', '-c', 'ls -a /usr/local/bin | grep -c "^\\.abu-replaced-" || true'])).toBe('0');
     const removing = performance.now();
     await restored.destroy();
     expect(performance.now() - removing).toBeLessThan(15_000);
     expect(existsSync(join('/var/lib/abu/envs', f.id))).toBe(false);
     expect(await checked(other.env, ['/bin/sh', '-c', 'echo ok'])).toBe('ok');
     // The identifier is free at once, while the old bundle is still being deleted.
-    expect(await checked(await f.recreate(), ['/bin/sh', '-c', 'ls -a /usr/local/bin | grep -c "^\\.abu-replaced-" || true'])).toBe('0');
+    expect(await checked(await f.recreate(), ['/bin/sh', '-c', 'test ! -e /home/abu/deep && echo empty'])).toBe('empty');
   });
 
   it('enforces the 64 MiB upper directory project quota', async context => {

@@ -7,6 +7,8 @@ RUN cargo build --locked --release --bin envd
 FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
 COPY server/image/debian.sources /etc/apt/sources.list.d/debian.sources
 COPY server/image/connector-requirements.txt /opt/connector-requirements.txt
+# The index pip downloads from during the build; every file is still checked against its hash in connector-requirements.txt.
+ARG PIP_INDEX_URL=https://pypi.org/simple
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git python3 python3-venv pipx && \
     python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir --only-binary=:all: --require-hashes -r /opt/connector-requirements.txt && \
     npm install --global bun@1.4.5 && rm -rf /var/lib/apt/lists/*

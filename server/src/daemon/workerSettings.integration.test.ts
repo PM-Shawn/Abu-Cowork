@@ -209,8 +209,9 @@ describe('worker settings from the desktops', () => {
     });
 
     expect(unhandled).toEqual([]);
-    expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: 'settingsNotSynced' });
-    expect(runStates(fixture.published, 'a').at(-1)).toEqual({ conversationId: 'a', state: 'failed', reason: 'settingsNotSynced' });
+    const run = runOf(fixture, 'a');
+    expect(run).toMatchObject({ state: 'failed', error: 'settingsNotSynced' });
+    expect(runStates(fixture.published, 'a').at(-1)).toEqual({ conversationId: 'a', runId: run.id, state: 'failed', reason: 'settingsNotSynced' });
     expect(fixture.store.db.prepare('SELECT count(*) AS count FROM notifications').get()).toEqual({ count: 0 });
     expect(fixture.model.calls).toEqual([]);
 
@@ -360,9 +361,9 @@ describe('notices and goal retries while no desktop has synced its settings', ()
     expect(fixture.published.filter((event) => event.type === 'notification').at(-1)?.payload).toMatchObject({ kind: 'done', runId: runOf(fixture, 'a').id });
   }, 60_000);
 
-  it('keeps a task running across a restart with no desktop left, and ends it as failed with the reason the storage check gives', async () => {
+  it('keeps a task queued across a restart with no desktop left, out of the storage check, and resumes it once a desktop syncs', async () => {
     const cut = heldAnswer();
-    const fixture = await open({ TASK_A: [() => cut.promise] });
+    const fixture = await open({ TASK_A: [() => cut.promise, 'Finished after the restart.'] });
     try {
       const laptop = desktop(fixture, 'laptop');
       await laptop.provider('synced-key-1');
@@ -374,12 +375,17 @@ describe('notices and goal retries while no desktop has synced its settings', ()
       removeDevices(fixture.store, [laptop.deviceId]);
       await fixture.restart();
       await vi.advanceTimersByTimeAsync(0);
-      expect(runOf(fixture, 'a')).toMatchObject({ state: 'running', error: null });
-
+      // The recovered run waits in the queue for synced settings, with no environment running for it.
+      expect(runOf(fixture, 'a')).toMatchObject({ state: 'queued', error: null });
       await fixture.service.failForDisk(id, 'workspaceUnreadable');
-      expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: 'workspaceUnreadable' });
-      expect(runStates(fixture.published, 'a').at(-1)).toMatchObject({ state: 'failed', reason: 'workspaceUnreadable' });
-      expect(fixture.model.calls).toHaveLength(1);
+      expect(runOf(fixture, 'a')).toMatchObject({ state: 'queued', error: null });
+
+      const office = desktop(fixture, 'office');
+      await office.provider('synced-key-2');
+      await office.preferences(preferences());
+      fixture.service.settingsSynced();
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      expect(fixture.model.calls).toHaveLength(2);
     } finally {
       cut.release('Cut off.');
     }

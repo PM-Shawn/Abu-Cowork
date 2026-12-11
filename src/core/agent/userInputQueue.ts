@@ -26,6 +26,17 @@ export interface QueuedInput {
 // useSyncExternalStore.
 const inputQueues = new Map<string, QueuedInput[]>();
 const pausedUserQueues = new Set<string>();
+const readOnlyQueues = new Map<string, string>();
+
+export function setQueueReadOnly(conversationId: string, reason?: string): void {
+  if (reason) readOnlyQueues.set(conversationId, reason);
+  else readOnlyQueues.delete(conversationId);
+}
+
+function assertQueueWritable(conversationId: string): void {
+  const reason = readOnlyQueues.get(conversationId);
+  if (reason) throw new Error(reason);
+}
 
 const EMPTY_QUEUE: readonly QueuedInput[] = [];
 
@@ -55,6 +66,7 @@ export function enqueueUserInput(
   imageEditRequest?: ImageEditRequest,
 ): void {
   if (!text.trim() && !imageEditRequest) return;
+  if (!isSystem) assertQueueWritable(conversationId);
 
   const queue = inputQueues.get(conversationId) ?? [];
   inputQueues.set(conversationId, [
@@ -83,6 +95,7 @@ export function enqueueUserInput(
  */
 export function enqueueUserInputWithId(conversationId: string, id: string, text: string, isSystem?: boolean): void {
   if (!text.trim()) return;
+  if (!isSystem) assertQueueWritable(conversationId);
 
   const queue = inputQueues.get(conversationId) ?? [];
   inputQueues.set(conversationId, [
@@ -109,6 +122,7 @@ export function getQueuedInputs(conversationId: string): readonly QueuedInput[] 
  * Cancel one staged input before the loop consumes it (the × on a queued pill).
  */
 export function removeQueuedInput(conversationId: string, id: string): void {
+  assertQueueWritable(conversationId);
   const queue = inputQueues.get(conversationId);
   if (!queue) return;
   const next = queue.filter((qi) => qi.id !== id);
@@ -159,7 +173,7 @@ export function drainSystemQueuedInputs(conversationId: string): QueuedInput[] {
  * run has reached a terminal state, then starts the returned item as a new run.
  */
 export function dequeueNextUserInput(conversationId: string): QueuedInput | undefined {
-  if (pausedUserQueues.has(conversationId)) return undefined;
+  if (pausedUserQueues.has(conversationId) || readOnlyQueues.has(conversationId)) return undefined;
   const queue = inputQueues.get(conversationId);
   if (!queue || queue.length === 0) return undefined;
 

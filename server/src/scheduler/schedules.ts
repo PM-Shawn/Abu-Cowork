@@ -30,9 +30,6 @@ function requireTimezone(timezone: string) {
 
 export function registerAutomationMethods(router: MethodRouter, services: AutomationMethods) {
   const { schedules, triggers } = services;
-  router.register('cloudFolders.list', () => methods['cloudFolders.list'].result.parse({
-    items: schedules.store.db.prepare('SELECT id,name,created_at AS createdAt FROM cloud_folders WHERE deleted_at IS NULL ORDER BY name,id').all(),
-  }));
   function requireFolder(id?: string) {
     if (id && !schedules.store.db.prepare('SELECT id FROM cloud_folders WHERE id=? AND deleted_at IS NULL').get(id)) {
       throw new RpcFailure(RpcErrorCode.notFound, 'Cloud folder not found');

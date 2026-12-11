@@ -11,7 +11,10 @@ import { attachEnvironment } from './frames';
 
 export const envctlSocket = '/run/abu/envctl.sock';
 type Request = { op: string; [key: string]: unknown };
-type Reply = { bytes?: number; includesWorkspace?: boolean; initialWorkspaceBytes?: number; projectQuota?: boolean };
+type Reply = Record<string, unknown>;
+/** Usage and limits that envctl reads from the environment's cgroup. */
+export interface CgroupState { bytes: number; memoryMax: string; cpuMax: string; pidsMax: string; oomKills: number }
+const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 
 /** An error envctl replied with. `retryable`: a task changed the tree while envctl read it. */
 export class EnvctlFailure extends Error {
@@ -65,7 +68,7 @@ async function action(request: Request, signal?: AbortSignal) {
   return reply;
 }
 
-type Tree = { envId: string } | { workspace: { kind: 'upload' | 'cloudFolder'; id: string } };
+type Tree ={ envId: string } | { workspace: { kind: 'upload' | 'cloudFolder'; id: string } };
 
 function checkedTree(request: Tree): Tree {
   environmentId('envId' in request ? request.envId : request.workspace.id);
@@ -80,9 +83,9 @@ function checkedTree(request: Tree): Tree {
  */
 export async function envctlUsage(request: Tree): Promise<{ bytes: number; includesWorkspace: boolean; initialWorkspaceBytes: number; projectQuota: boolean }> {
   const { bytes, includesWorkspace, initialWorkspaceBytes, projectQuota } = await action({ op: 'usage', ...checkedTree(request) });
-  if (!Number.isSafeInteger(bytes) || bytes! < 0 || typeof includesWorkspace !== 'boolean' || typeof projectQuota !== 'boolean'
-    || !Number.isSafeInteger(initialWorkspaceBytes) || initialWorkspaceBytes! < 0) throw new Error('Invalid envctl usage reply');
-  return { bytes: bytes!, includesWorkspace, initialWorkspaceBytes: initialWorkspaceBytes!, projectQuota };
+  if (!count(bytes) || typeof includesWorkspace !== 'boolean' || typeof projectQuota !== 'boolean'
+    || !count(initialWorkspaceBytes)) throw new Error('Invalid envctl usage reply');
+  return { bytes, includesWorkspace, initialWorkspaceBytes, projectQuota };
 }
 
 /**
@@ -114,6 +117,14 @@ export async function envctlGrantAccess(request: Tree): Promise<void> {
   await action({ op: 'grantAccess', ...checkedTree(request) });
 }
 
+export async function cgroupState(envId: string): Promise<CgroupState> {
+  const { bytes, memoryMax, cpuMax, pidsMax, oomKills } = await action({ op: 'memoryCurrent', envId: environmentId(envId) });
+  if (!count(bytes) || !count(oomKills) || typeof memoryMax !== 'string' || typeof cpuMax !== 'string' || typeof pidsMax !== 'string') {
+    throw new Error('Invalid cgroup state');
+  }
+  return { bytes, memoryMax, cpuMax, pidsMax, oomKills };
+}
+
 export class RunscDriver implements EnvDriver {
   private readonly proxy: (id: string) => EgressProxy;
   constructor(proxy = (id: string) => new EgressProxy(id)) { this.proxy = proxy; }
@@ -132,10 +143,10 @@ export class RunscDriver implements EnvDriver {
   private async createEnvironment(envId: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal) {
     environmentId(envId);
     validateLimits(opts.limits, totalmem());
-    const { workspace, imageVersion, limits: { upperBytes, memoryBytes } } = opts;
+    const { workspace, imageVersion, imageKind, limits: { upperBytes, memoryBytes } } = opts;
     signal?.throwIfAborted();
     // Wait for ownership of an in-flight allocation so the probe can always delete it.
-    await action({ op: 'create', envId, workspace, imageVersion, upperBytes, memoryBytes });
+    await action({ op: 'create', envId, workspace, imageVersion, imageKind, upperBytes, memoryBytes });
     let ready = false;
     try {
       await action({ op: 'start', envId }, signal);
@@ -173,11 +184,7 @@ export class RunscDriver implements EnvDriver {
       pause: () => perform('pause'), resume: () => perform('resume'),
       reclaim: async () => { await perform('stop'); wire.destroy(); },
       destroy: async () => { await perform('delete'); wire.destroy(); },
-      memoryCurrent: async () => {
-        const { bytes } = await action({ op: 'memoryCurrent', envId });
-        if (bytes === undefined || !Number.isSafeInteger(bytes) || bytes < 0) throw new Error('Invalid memory.current');
-        return bytes;
-      },
+      memoryCurrent: async () => (await cgroupState(envId)).bytes,
     }, this.proxy(envId));
     const ready = handle.ready();
     void ready.then(undefined, error => wire.destroy(error));

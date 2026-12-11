@@ -3,6 +3,8 @@ import { chmod, mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export interface Workspace { kind: 'upload' | 'cloudFolder' | 'empty'; id: string }
+/** Tasks run in the task image, connector probes in the connector image of the same version. */
+export type ImageKind = 'task' | 'connector';
 export interface Limits { cpus: 2; memoryBytes: number; pids: 1024; upperBytes: number }
 export interface ExecSession {
   stdin?: Writable;
@@ -33,7 +35,7 @@ export interface EnvHandle {
   destroy(): Promise<void>;
 }
 export interface EnvDriver {
-  create(envId: string, opts: { workspace: Workspace; imageVersion: string; limits: Limits }): Promise<EnvHandle>;
+  create(envId: string, opts: { workspace: Workspace; imageVersion: string; imageKind: ImageKind; limits: Limits }): Promise<EnvHandle>;
   open(envId: string): Promise<EnvHandle>;
   /** Removes a running or reclaimed environment. A repeated deletion succeeds. */
   destroy(envId: string): Promise<void>;

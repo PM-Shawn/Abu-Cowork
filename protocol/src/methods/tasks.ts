@@ -1,8 +1,16 @@
 import { z } from 'zod';
-import { ack, empty, id, jsonObject, jsonValue, mutation, timestamp, transfer, uint } from './common.ts';
+import { ack, base64, empty, id, jsonObject, jsonValue, mutation, timestamp, transfer, uint } from './common.ts';
 
 export const permissionMode = z.enum(['standard', 'smart', 'autonomous']);
 export const taskOrigin = z.strictObject({ deviceId: id, path: z.string().min(1).optional() });
+export const handoffQueuedInput = z.strictObject({ id, text: z.string().min(1), timestamp: uint });
+
+export const MIRROR_REQUEST_BYTES = 8 * 1024 ** 2;
+const uuidLength = 36;
+const mirrorEnvelopeBytes = JSON.stringify({ jsonrpc: '2.0', id: Number.MAX_SAFE_INTEGER, method: 'conversations.mirror.chunk',
+  params: { conversationId: 'c'.repeat(128), transferId: '0'.repeat(uuidLength), offset: Number.MAX_SAFE_INTEGER,
+    data: '', last: false, clientRequestId: '0'.repeat(uuidLength) } }).length + 1;
+export const MIRROR_CHUNK_BASE64_LENGTH = 4 * Math.floor((MIRROR_REQUEST_BYTES - mirrorEnvelopeBytes) / 4);
 
 const runState = z.enum(['queued', 'uploading', 'running', 'waiting', 'retrying', 'finished', 'failed', 'stopped']);
 const waitingFor = z.enum(['approval', 'question', 'localStep', 'login', 'verification', 'payment', 'outcome']);
@@ -11,8 +19,25 @@ const conversationItem = z.strictObject({
   title: z.string(),
   location: z.enum(['cloud', 'device']),
   deviceId: id.optional(),
+  deviceName: id.optional(),
+  remoteControl: z.enum(['allowed', 'disabled', 'offline']).optional(),
+  receivedLines: uint.optional(),
+  locationRevision: uint.optional(),
   status: runState,
   updatedAt: timestamp,
+  // A queued or waiting cloud task: its place in the queue, or what it waits for, as `run.state`
+  // tells them; a computer that missed those events still shows them.
+  queuePosition: uint.optional(),
+  waitingFor: waitingFor.optional(),
+  // A cloud task: the folder it works in, the computer and folder it came from, and whether
+  // that computer still has results to write back (tech plan §11.2).
+  workspaceKind: z.enum(['upload', 'cloudFolder', 'empty']).optional(),
+  origin: taskOrigin.optional(),
+  writeBackPending: z.boolean().optional(),
+}).refine(({ location, status, queuePosition, waitingFor }) => location === 'cloud'
+  ? (status === 'queued') === (queuePosition !== undefined) && (status === 'waiting') === (waitingFor !== undefined)
+  : queuePosition === undefined && waitingFor === undefined, {
+  message: 'A queued cloud task carries its queue position and a waiting one what it waits for',
 });
 
 const toolCall = z.object({
@@ -58,6 +83,11 @@ export const taskMethods = {
     params: mutation({ id, index: jsonObject, ledgerFromLine: uint, lines, checkpoint: jsonObject.nullable() }),
     result: ack,
   },
+  'conversations.mirror.chunk': {
+    params: mutation({ conversationId: id.max(128).regex(/^[A-Za-z0-9._-]+$/), transferId: z.uuidv4(), offset: uint,
+      data: base64.max(MIRROR_CHUNK_BASE64_LENGTH), last: z.boolean() }),
+    result: ack,
+  },
   'tasks.create': {
     params: mutation({
       message: z.string().min(1),
@@ -72,7 +102,7 @@ export const taskMethods = {
     params: mutation({ conversationId: id, message: z.string().min(1) }),
     result: ack,
   },
-  'tasks.stop': { params: conversationMutation, result: ack },
+  'tasks.stop': { params: conversationMutation, result: ack.extend({ queuedInputs: z.array(handoffQueuedInput).optional() }) },
   'goals.continue': { params: conversationMutation, result: ack },
   'approvals.decide': {
     params: mutation({ approvalId: id, revision: uint, allow: z.boolean() }),
@@ -94,18 +124,21 @@ const pendingItem = z.strictObject({ id, revision: uint, detail: jsonObject });
 export const notifyKind = z.enum(['done', 'action', 'failed', 'scheduleDone', 'retrying', 'goalStopped']);
 /**
  * Why a run failed or an automation occurrence did not start: the reason of a failed `run.state`
- * and the error of a refused schedule or trigger run. The desktop words each reason in its
- * interface language (`runFailureText`).
+ * and the error of a refused schedule or trigger run. `restoredElsewhere` is the error a run that
+ * `handoff.reclaim` stopped records in its automation history. The desktop words each reason in
+ * its interface language (`runFailureText`).
  */
 export const runFailureReason = z.enum([
   'settingsNotSynced', 'noModelConfigured',
   'writableLimit', 'lowSpace', 'workspaceUnreadable',
   'eventTooLarge', 'eventQueueFull', 'watchPermissionDenied', 'watchLimitReached', 'watchTooLarge',
+  'restoredElsewhere',
 ]);
 
 export const taskEvents = {
   'run.state': z.strictObject({
     conversationId: id,
+    runId: id.optional(),
     state: runState,
     queuePosition: uint.optional(),
     waitingFor: waitingFor.optional(),
@@ -119,6 +152,7 @@ export const taskEvents = {
     message: 'Queued runs carry a queue position, waiting runs carry a reason and the item they wait on, and only failed runs carry a failure reason',
   }),
   'conversation.lines': z.strictObject({ conversationId: id, fromLine: uint, lines }),
+  'conversation.mirrorChanged': z.strictObject({ conversationId: id, receivedLines: uint }),
   notification: z.strictObject({
     notificationId: id,
     conversationId: id,

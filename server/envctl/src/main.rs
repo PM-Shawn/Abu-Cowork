@@ -64,7 +64,11 @@ fn serve(mut peer: UnixStream, group: u32, runtime: Arc<runtime::Runtime>, locks
     match outcome {
         Ok(runtime::Reply::Attach(relay)) => { peer.set_read_timeout(None)?; relay.attach(peer) }
         Ok(runtime::Reply::Done) => reply(&mut peer, json!({"ok":true})),
-        Ok(runtime::Reply::Bytes(bytes)) => reply(&mut peer, json!({"ok":true,"bytes":bytes})),
+        Ok(runtime::Reply::Memory(state)) => {
+            let mut value = serde_json::to_value(state)?;
+            value["ok"] = true.into();
+            reply(&mut peer, value)
+        }
         Ok(runtime::Reply::Usage { bytes, includes_workspace, initial_workspace_bytes, project_quota }) => reply(&mut peer,
             json!({"ok":true,"bytes":bytes,"includesWorkspace":includes_workspace,"initialWorkspaceBytes":initial_workspace_bytes,"projectQuota":project_quota})),
         // Only a tree a task changed while it was read is worth another attempt.
@@ -132,7 +136,12 @@ mod lock_tests {
             let (runtime, locks, request) = (runtime.clone(), locks.clone(), start("hang"));
             thread::spawn(move || sent.send(respond(request, &runtime, &locks, 1000, 1000).map(|_| ())).unwrap())
         };
-        while !dir.path().join("hang.pid").exists() { thread::sleep(Duration::from_millis(10)); }
+        while !dir.path().join("hang.pid").exists() {
+            // A call that ended before runsc wrote its process ID is the failure itself.
+            if let Ok(outcome) = hung.try_recv() { panic!("runsc for the first environment returned at once: {outcome:?}"); }
+            assert!(began.elapsed() < Duration::from_secs(30), "runsc for the first environment never started");
+            thread::sleep(Duration::from_millis(10));
+        }
         // Another environment starts while runsc for the first one has not returned.
         respond(start("other"), &runtime, &locks, 1000, 1000).unwrap();
         assert!(hung.try_recv().is_err());

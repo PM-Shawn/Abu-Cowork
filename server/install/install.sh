@@ -117,6 +117,22 @@ check_disk() {
   available=${disk#* }
 }
 
+# runsc starts its sentry and helper programs from gvisor-bin/ beside its own file.
+check_gvisor() {
+  [ -e "$1/runsc" ] || fail '安装包缺少 runsc，安装已停止'
+  if [ ! -d "$1/gvisor-bin" ] || [ -L "$1/gvisor-bin" ]; then fail '安装包缺少 runsc 的 gvisor-bin 目录，安装已停止'; fi
+  [ -e "$1/gvisor-bin/gvisor_sentry" ] || fail '安装包缺少 gvisor-bin/gvisor_sentry，安装已停止'
+  invalid=$(find "$1/runsc" "$1/gvisor-bin" ! -path "$1/gvisor-bin" \( ! -type f -o ! -perm -0111 -o -perm -0020 -o -perm -0002 \) -print)
+  [ -z "$invalid" ] || fail "runsc 的程序文件无效，安装已停止：$invalid"
+}
+
+# The agent of the task image. Every environment starts it from a root-owned copy beside the
+# image, mounted read-only over the file in the task's own root file system.
+check_envd() {
+  if [ ! -f "$1" ] || [ -L "$1" ]; then fail '任务镜像缺少 envd 程序，安装已停止'; fi
+  [ "$(head -c 4 "$1" | od -An -tx1 | tr -d ' \n')" = 7f454c46 ] || fail '任务镜像里的 envd 不是 Linux 程序，安装已停止'
+}
+
 secure_directory() {
   python3 - "$@" <<'PYTHON'
 import os
@@ -223,13 +239,21 @@ install_linux() {
   tar --zstd -xf "$work/$pkg" --no-same-owner -C "$work/program"
   tar --zstd -xf "$work/$task" --numeric-owner -C "$work/task-rootfs"
   tar --zstd -xf "$work/$connector" --numeric-owner -C "$work/connector-rootfs"
+  # Entries of the task image belong to its task user. The host directories that hold the images belong to root.
+  chown root:root "$work/task-rootfs" "$work/connector-rootfs"
+  chmod 0755 "$work/task-rootfs" "$work/connector-rootfs"
+  check_envd "$work/task-rootfs/usr/local/bin/envd"
+  install -o root -g root -m 0755 "$work/task-rootfs/usr/local/bin/envd" "$work/envd"
   image_dir="/var/lib/abu/images/$image_version"
   version_dir="/opt/abu/versions/$release_version"
   if [ ! -d "$image_dir" ]; then
     staged_images=$(mktemp -d /var/lib/abu/images/.install.XXXXXXXX)
-    mv "$work/task-rootfs" "$work/connector-rootfs" "$staged_images/"
+    mv "$work/task-rootfs" "$work/connector-rootfs" "$work/envd" "$staged_images/"
     chmod 0755 "$staged_images"
     mv -T "$staged_images" "$image_dir"
+  elif [ ! -e "$image_dir/envd" ]; then
+    install -o root -g root -m 0755 "$work/envd" "$image_dir/.envd.install"
+    mv -Tf "$image_dir/.envd.install" "$image_dir/envd"
   fi
   printf 'ABU_ENV_IMAGE_VERSION=%s\n' "$image_version" > "$work/program/image.env"
   if [ ! -d "$version_dir" ]; then
@@ -243,6 +267,7 @@ install_linux() {
   staged_tools=$(mktemp -d /opt/abu/host-tools/.install.XXXXXXXX)
   cp -a "$work/program/supervisor/." "$staged_tools/"
   chmod 0755 "$staged_tools"
+  check_gvisor "$staged_tools"
   old_dir=
   if [ -L /opt/abu/current ]; then
     old_dir=$(readlink -e /opt/abu/current)

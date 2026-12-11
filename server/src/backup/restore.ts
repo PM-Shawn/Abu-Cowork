@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { z } from 'zod';
+import { revokeAllHandoffs } from '../daemon/handoff';
 import { packKey } from '../link/keys';
 import { createServerIdentity } from '../store/identity';
 import { deleteSetting, getSetting, setSetting } from '../store/settings';
@@ -168,6 +169,7 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
       if (getSetting(staged, 'relayUrl')) setSetting(staged, 'addressRegistrationPending', 'true');
       else deleteSetting(staged, 'addressRegistrationPending');
       setSetting(staged, 'dataEpoch', epoch);
+      revokeAllHandoffs(staged);
       staged.db.prepare("DELETE FROM storage_usage WHERE scope='backup'").run();
       for (const bucket of ['auto', 'undo', 'staging'] as const) measureBackupUsage(staged, bucket, store.dataDir);
       staged.db.exec('DELETE FROM request_results');

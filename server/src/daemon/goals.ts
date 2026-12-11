@@ -214,6 +214,16 @@ export class ServerGoals {
     },
   };
 
+  /**
+   * The goal of a conversation that moves to the cloud. Its file is installed after the
+   * transfer commits, so its counters come from `goal`.
+   */
+  receive(conversationId: string, goal: GoalState, armed: boolean): void {
+    this.activations.set(conversationId, { goalId: goal.id, armed });
+    this.store.db.prepare('UPDATE goal_state SET rounds_used = ?, elapsed_ms = ? WHERE conversation_id = ?')
+      .run(goal.roundsStarted, goal.elapsedMs, conversationId);
+  }
+
   /** Puts the server's implementations behind the goal driver's ports. */
   install(): void {
     setConversationReader(this.reader);

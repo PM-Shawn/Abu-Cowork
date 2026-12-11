@@ -33,6 +33,8 @@ import { getPlatformShortLabel } from '@/core/im/platformLabels';
 import { compareByRecentActivity } from '@/core/session/conversationActivity';
 import type { ConversationStatus } from '@/types';
 import ProjectsSection from '@/components/sidebar/ProjectsSection';
+import CloudNeedsActionSection, { CloudRunStatusText } from '@/components/cloud/CloudNeedsActionSection';
+import { useCloudWaitingConversations } from '@/stores/cloudTaskStore';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { readTextFile } from '@tauri-apps/plugin-fs';
 import ShareExportDialog from '@/components/share/ShareExportDialog';
@@ -95,6 +97,8 @@ interface SidebarProps {
 export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps) {
   const conversationIndex = useChatStore((s) => s.conversationIndex);
   const conversations = useChatStore((s) => s.conversations);
+  const cloudWaitingIds = useCloudWaitingConversations();
+  const cloudWaiting = new Set(cloudWaitingIds);
   const activeConversationId = useChatStore((s) => s.activeConversationId);
   const startNewConversation = useChatStore((s) => s.startNewConversation);
   const switchConversation = useChatStore((s) => s.switchConversation);
@@ -175,6 +179,8 @@ export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps
   // Use conversationIndex (lightweight metadata) instead of full conversations for listing
   const sortedConvs = Object.values(conversationIndex)
     .filter((c) => !c.scheduledTaskId && !c.triggerId && !c.projectId)
+    // A cloud task waiting for the user is listed in 「等你处理」 above, until it is handled.
+    .filter((c) => !cloudWaiting.has(c.id))
     // Hide empty (0-message) conversations from 最近. A first send eagerly
     // persists the index entry (createConversation) BEFORE its message lands,
     // so an interrupted/abandoned send leaves a blank "新任务" row littering the
@@ -445,6 +451,15 @@ export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps
 
       {/* Scrollable middle section: projects + scheduled + triggers + recents */}
       <ScrollArea className="flex-1 min-h-0">
+        <CloudNeedsActionSection
+          activeConversationId={viewMode === 'chat' ? activeConversationId : null}
+          onSelect={(convId) => {
+            void switchConversation(convId);
+            setViewMode('chat');
+            clearBadge(convId);
+          }}
+        />
+
         {/* Projects Section */}
         <ProjectsSection onCreateProject={() => setCreateProjectOpen(true)} />
 
@@ -545,6 +560,7 @@ export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps
                 ) : (
                   <span className="min-w-0 flex-1 truncate">{conv.title.replace(/\[Attachment:\s*`[^`]*`\]\s*/g, '').trim() || conv.title}</span>
                 )}
+                <CloudRunStatusText conversationId={conv.id} />
                 <StatusIndicator
                   status={convStatus}
                   onComplete={() => handleClearCompletedStatus(conv.id)}

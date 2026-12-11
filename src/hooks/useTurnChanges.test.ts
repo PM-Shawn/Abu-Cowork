@@ -295,6 +295,7 @@ describe('useTurnChanges', () => {
       expect(mocks.planTurnUndo).toHaveBeenCalledExactlyOnceWith('conv-1', 'loop-1', 'reapply', {
         authorize: expect.any(Function),
         isConversationPresent: expect.any(Function),
+        chooseMovedFolder: true,
       });
     });
 
@@ -381,6 +382,20 @@ describe('useTurnChanges', () => {
       await expect(authorize('/blocked/a.md')).resolves.toBe(false);
       expect(mocks.checkWritePath.mock.calls).toEqual([['/ws/a.md'], ['/elsewhere/a.md'], ['/blocked/a.md']]);
       expect(mocks.canonicalize).not.toHaveBeenCalled();
+    });
+
+    it('honors the explicit folder selection for a relocated file while keeping protected paths blocked', async () => {
+      const { result } = renderHook(() => useTurnUndo('conv-1', 'loop-1'));
+      await result.current.plan('undo');
+      const { authorize } = mocks.planTurnUndo.mock.calls[0][3] as { authorize: (path: string, relocated: boolean) => Promise<boolean> };
+
+      mocks.checkWritePath.mockResolvedValueOnce({ allowed: false, needsPermission: true, permissionPath: '/new' });
+      await expect(authorize('/new/a.md', true)).resolves.toBe(true);
+      mocks.checkWritePath.mockResolvedValueOnce({ allowed: false, denialKind: 'blocked' });
+      await expect(authorize('/blocked/a.md', true)).resolves.toBe(false);
+      expect(mocks.checkWritePath.mock.calls).toEqual([
+        ['/new/a.md', undefined, { followFinalSymlink: false }], ['/blocked/a.md', undefined, { followFinalSymlink: false }],
+      ]);
     });
 
     it('checks a file under the resolved workspace folder in the spelling of the workspace', async () => {

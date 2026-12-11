@@ -1,0 +1,603 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { methods, RpcErrorCode } from '@abu/protocol';
+import { TransferRegistry } from '../link/transfers';
+import { testStore } from '../testing/fixtures';
+import { bulkUpload as send, memoryBulk, openFileSession, type FileSession, type MemoryBulk } from './testing/fileServer';
+import { MethodRouter } from '../link/session';
+import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
+import { CHUNK_BYTES, createUploads, IDLE_SWEEP_MS, registerUploadMethods, RESERVED_BYTES, UPLOAD_IDLE_MS } from './uploads';
+
+const GIB = 1024 ** 3;
+const sha = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
+const MTIME = 1_796_860_800_000;
+
+/** Bytes that differ in every chunk, so each 4 MiB chunk has its own digest. */
+function content(size: number, seed: number): Buffer {
+  const bytes = Buffer.alloc(size);
+  for (let index = 0; index < size; index += 4096) bytes.writeUInt32LE((index / 4096 + seed * 7919) >>> 0, index);
+  return bytes;
+}
+
+function chunksOf(bytes: Buffer): Buffer[] {
+  const chunks: Buffer[] = [];
+  for (let offset = 0; offset < bytes.length; offset += CHUNK_BYTES) chunks.push(bytes.subarray(offset, offset + CHUNK_BYTES));
+  return chunks;
+}
+
+function fileEntry(path: string, bytes: Buffer, executable = false) {
+  return { kind: 'file' as const, path, size: bytes.length, sha256: sha(bytes), mtime: MTIME, executable, chunks: chunksOf(bytes).map((chunk) => sha(chunk)) };
+}
+
+function linkEntry(path: string, linkTarget: string) {
+  return { kind: 'symlink' as const, path, size: Buffer.byteLength(linkTarget), sha256: sha(linkTarget), mtime: MTIME, executable: false, chunks: [], linkTarget };
+}
+
+describe('uploads', () => {
+  let fixture: ReturnType<typeof testStore>;
+  let session: FileSession;
+  let bulk: MemoryBulk;
+  let available: number;
+  let uploads: ReturnType<typeof createUploads>;
+
+  beforeEach(async () => {
+    fixture = testStore();
+    available = 64 * GIB;
+    const transfers = new TransferRegistry(fixture.clock, () => available);
+    const router = new MethodRouter();
+    uploads = createUploads(fixture.store, transfers, () => available);
+    registerUploadMethods(router, uploads);
+    session = await openFileSession(fixture.store, { router });
+    bulk = memoryBulk(transfers, session.device.deviceId);
+  });
+
+  afterEach(async () => {
+    await bulk.close();
+    await session.close();
+    uploads.stop();
+    fixture.dispose();
+  });
+
+  const beginAnswer = (files: unknown[], clientRequestId = randomUUID()) =>
+    session.client.call('uploads.begin', { files, clientRequestId } as never);
+  /** An upload that fits. */
+  async function begin(files: unknown[], clientRequestId = randomUUID()) {
+    const answer = await beginAnswer(files, clientRequestId);
+    if ('noSpace' in answer) throw new Error('The folder does not fit');
+    return answer;
+  }
+  const put = (uploadId: string, chunkSha256: string, clientRequestId = randomUUID()) =>
+    session.client.call('uploads.put', { uploadId, chunkSha256, clientRequestId });
+  const commit = (uploadId: string, clientRequestId = randomUUID()) => session.client.call('uploads.commit', { uploadId, clientRequestId });
+  const workspace = (id: string) => join(fixture.store.dataDir, 'workspaces', id);
+  const cached = (requestId: string) => fixture.store.db.prepare('SELECT result FROM request_results WHERE device_id = ? AND request_id = ?')
+    .get(session.device.deviceId, requestId);
+
+  async function uploadAll(uploadId: string, files: Array<{ bytes: Buffer }>, missing: string[]) {
+    const byDigest = new Map<string, Buffer>();
+    for (const { bytes } of files) for (const chunk of chunksOf(bytes)) byDigest.set(sha(chunk), chunk);
+    for (const digest of missing) expect(await send(bulk, await put(uploadId, digest), byDigest.get(digest)!)).toEqual({ ok: true });
+  }
+
+  it.each([
+    ['a parent directory', '../a'],
+    ['an absolute path', '/etc/passwd'],
+    ['a Windows drive', 'C:/Windows/win.ini'],
+  ])('refuses a manifest entry with %s at the request check', (_name, path) => {
+    const request = { files: [fileEntry(path, Buffer.from('x'))], clientRequestId: randomUUID() };
+    expect(methods['uploads.begin'].params.safeParse(request).success).toBe(false);
+  });
+
+  it('refuses a link that points out of the folder at the request check', () => {
+    const request = { files: [linkEntry('docs/current', '../../outside')], clientRequestId: randomUUID() };
+    expect(methods['uploads.begin'].params.safeParse(request).success).toBe(false);
+    expect(methods['uploads.begin'].params.safeParse({ ...request, files: [linkEntry('docs/current', '../notes.txt')] }).success).toBe(true);
+  });
+
+  it('treats the NFD and NFC spellings of a name as one file and stores the NFC name', async () => {
+    const nfc = 'caf\u00e9.txt';
+    const nfd = 'cafe\u0301.txt';
+    const bytes = Buffer.from('menu');
+    await expect(begin([fileEntry(nfc, bytes), fileEntry(nfd, bytes)])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    const started = await begin([fileEntry(nfd, bytes)]);
+    await uploadAll(started.uploadId, [{ bytes }], started.missing);
+    const { workspaceId } = await commit(started.uploadId);
+    expect(readdirSync(workspace(workspaceId))).toEqual([nfc]);
+    expect(fixture.store.db.prepare('SELECT path FROM file_manifests WHERE workspace_id = ?').all(workspaceId)).toEqual([{ path: nfc }]);
+  });
+
+  it('refuses a manifest with two names a computer holds as one file, as the results compare them', async () => {
+    const bytes = Buffer.from('x');
+    for (const [left, right] of [['Straße.txt', 'Strasse.txt'], ['ı.txt', 'i.txt'], ['Docs/a.txt', 'docs/b.txt'], ['Notes', 'notes/a.txt']]) {
+      await expect(begin([fileEntry(left, bytes), fileEntry(right, bytes)])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    }
+  });
+
+  it('refuses a file inside a link or a file of the same manifest', async () => {
+    const bytes = Buffer.from('x');
+    await expect(begin([linkEntry('docs', 'other'), fileEntry('docs/a.txt', bytes)])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    await expect(begin([fileEntry('notes', bytes), fileEntry('notes/a.txt', bytes)])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+  });
+
+  it('asks only for missing chunks, saves a chunk once its digest matches and resumes an interrupted one', async () => {
+    const large = content(9 * 1024 * 1024, 1);
+    const zeros = Buffer.alloc(8 * 1024 * 1024);
+    const chunks = chunksOf(large);
+    const requestId = randomUUID();
+    const started = await begin([fileEntry('video.bin', large), fileEntry('zeros.bin', zeros)], requestId);
+    // The two zero chunks are one chunk.
+    expect(started.missing).toEqual([...chunks.map((chunk) => sha(chunk)), sha(zeros.subarray(0, CHUNK_BYTES))]);
+
+    const first = await put(started.uploadId, sha(chunks[0]));
+    expect(first).toMatchObject({ kind: 'upload', offset: 0 });
+    expect(await send(bulk, first, Buffer.alloc(CHUNK_BYTES))).toEqual({ ok: false, reason: 'digestMismatch' });
+    expect((await begin([fileEntry('video.bin', large), fileEntry('zeros.bin', zeros)], requestId)).missing).toContain(sha(chunks[0]));
+    expect(await send(bulk, await put(started.uploadId, sha(chunks[0])), chunks[0])).toEqual({ ok: true });
+
+    // The connection breaks after half of the second chunk; the same request resumes it.
+    const secondRequest = randomUUID();
+    const second = await put(started.uploadId, sha(chunks[1]), secondRequest);
+    expect(await send(bulk, second, chunks[1].subarray(0, CHUNK_BYTES / 2))).toEqual({ ok: false, reason: 'sizeMismatch' });
+    const resumed = await put(started.uploadId, sha(chunks[1]), secondRequest);
+    expect(resumed).toEqual({ ...second, offset: CHUNK_BYTES / 2 });
+    expect(await send(bulk, resumed, chunks[1].subarray(CHUNK_BYTES / 2))).toEqual({ ok: true });
+
+    const again = await begin([fileEntry('video.bin', large), fileEntry('zeros.bin', zeros)], requestId);
+    expect(again).toEqual({ ...started, missing: [sha(chunks[2]), sha(zeros.subarray(0, CHUNK_BYTES))] });
+    await expect(put(started.uploadId, sha(chunks[0]))).rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
+    await expect(put(started.uploadId, sha('not in the manifest'))).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    await expect(commit(started.uploadId)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+
+    await uploadAll(started.uploadId, [{ bytes: large }, { bytes: zeros }], again.missing);
+    const { workspaceId } = await commit(started.uploadId);
+    expect(readFileSync(join(workspace(workspaceId), 'video.bin')).equals(large)).toBe(true);
+    expect(readFileSync(join(workspace(workspaceId), 'zeros.bin')).equals(zeros)).toBe(true);
+    expect(existsSync(join(fixture.store.dataDir, 'uploads', started.uploadId))).toBe(false);
+    expect((await begin([fileEntry('video.bin', large), fileEntry('zeros.bin', zeros)], requestId)).missing).toEqual([]);
+  });
+
+  it('takes a lost chunk again under the request that sent it first, from its start', async () => {
+    const bytes = Buffer.from('notes');
+    const requestId = randomUUID();
+    const started = await begin([fileEntry('notes.txt', bytes)], requestId);
+    const putRequest = randomUUID();
+    expect(await send(bulk, await put(started.uploadId, sha(bytes), putRequest), bytes)).toEqual({ ok: true });
+    rmSync(join(fixture.store.dataDir, 'uploads', started.uploadId, 'chunks', sha(bytes)));
+    await expect(commit(started.uploadId)).rejects.toThrow();
+    expect((await begin([fileEntry('notes.txt', bytes)], requestId)).missing).toEqual([sha(bytes)]);
+
+    const again = await put(started.uploadId, sha(bytes), putRequest);
+    expect(again.offset).toBe(0);
+    expect(await send(bulk, again, bytes)).toEqual({ ok: true });
+    const { workspaceId } = await commit(started.uploadId);
+    expect(readFileSync(join(workspace(workspaceId), 'notes.txt'), 'utf8')).toBe('notes');
+  });
+
+  it('checks the content of a one-chunk file at commit, and publishes nothing when its chunk changed on disk', async () => {
+    const bytes = Buffer.from('notes');
+    const started = await begin([fileEntry('notes.txt', bytes)]);
+    await uploadAll(started.uploadId, [{ bytes }], started.missing);
+    writeFileSync(join(fixture.store.dataDir, 'uploads', started.uploadId, 'chunks', sha(bytes)), 'votes');
+    await expect(commit(started.uploadId)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams, message: expect.stringContaining('notes.txt') });
+    expect(existsSync(workspace(started.uploadId))).toBe(false);
+  });
+
+  it('requests and replaces a saved chunk that changed on disk once a commit found it', async () => {
+    const bytes = Buffer.from('notes');
+    const files = [fileEntry('notes.txt', bytes)];
+    const beginId = randomUUID();
+    const putId = randomUUID();
+    const commitId = randomUUID();
+    const { uploadId } = await begin(files, beginId);
+    expect(await send(bulk, await put(uploadId, sha(bytes), putId), bytes)).toEqual({ ok: true });
+    const chunk = join(fixture.store.dataDir, 'uploads', uploadId, 'chunks', sha(bytes));
+    writeFileSync(chunk, 'votes');
+    // The chunk was checked as it arrived: a begin of the same run reads it no more.
+    expect((await begin(files, beginId)).missing).toEqual([]);
+    await expect(commit(uploadId, commitId)).rejects.toThrow('does not match its digest');
+
+    available = RESERVED_BYTES + bytes.length + 2 * 4096;
+    expect((await begin(files, beginId)).missing).toEqual([sha(bytes)]);
+    expect(existsSync(chunk)).toBe(false);
+    const again = await put(uploadId, sha(bytes), putId);
+    expect(again.offset).toBe(0);
+    expect(await send(bulk, again, bytes)).toEqual({ ok: true });
+    await expect(commit(uploadId, commitId)).resolves.toEqual({ workspaceId: uploadId });
+    expect(readFileSync(join(workspace(uploadId), 'notes.txt'), 'utf8')).toBe('notes');
+  });
+
+  it('keeps a concurrent duplicate commit from caching a temporary refusal', async () => {
+    const { uploadId } = await begin([]);
+    const requestId = randomUUID();
+    const replies = await Promise.allSettled([commit(uploadId, requestId), commit(uploadId, requestId)]);
+
+    expect(replies).toEqual(expect.arrayContaining([{ status: 'fulfilled', value: { workspaceId: uploadId } }]));
+    await expect(commit(uploadId, requestId)).resolves.toEqual({ workspaceId: uploadId });
+    expect(cached(requestId)).toEqual({ result: JSON.stringify({ result: { workspaceId: uploadId } }) });
+    const other = await begin([]);
+    await expect(commit(other.uploadId, requestId)).rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
+  });
+
+  it('reserves space for concurrent commits and retries the refused request after space is available', async () => {
+    const first = await begin([]);
+    const second = await begin([]);
+    const requestId = randomUUID();
+    available = RESERVED_BYTES + 4096;
+
+    const replies = await Promise.allSettled([commit(first.uploadId), commit(second.uploadId, requestId)]);
+    expect(replies).toEqual([
+      { status: 'fulfilled', value: { workspaceId: first.uploadId } },
+      { status: 'rejected', reason: expect.objectContaining({ message: 'Not enough space on the server' }) },
+    ]);
+
+    available = RESERVED_BYTES;
+    await expect(commit(second.uploadId, requestId)).rejects.toThrow('Not enough space on the server');
+    expect(cached(requestId)).toBeUndefined();
+    available += 4096;
+    await expect(commit(second.uploadId, requestId)).resolves.toEqual({ workspaceId: second.uploadId });
+  });
+
+  it('checks the digest of each whole file at commit', async () => {
+    const bytes = Buffer.from('report');
+    const wrong = { ...fileEntry('report.md', bytes), sha256: sha('other') };
+    const started = await begin([wrong]);
+    await uploadAll(started.uploadId, [{ bytes }], started.missing);
+    await expect(commit(started.uploadId)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams, message: expect.stringContaining('report.md') });
+    expect(existsSync(workspace(started.uploadId))).toBe(false);
+  });
+
+  it('creates executable files, links inside the folder and the base manifest', async () => {
+    const script = Buffer.from('#!/bin/sh\necho ran\n');
+    const notes = Buffer.from('notes');
+    const files = [fileEntry('bin/run.sh', script, true), fileEntry('notes.txt', notes), linkEntry('docs/current.txt', '../notes.txt')];
+    const started = await begin(files);
+    await uploadAll(started.uploadId, [{ bytes: script }, { bytes: notes }], started.missing);
+    const { workspaceId } = await commit(started.uploadId);
+    const root = workspace(workspaceId);
+    expect(lstatSync(join(root, 'bin/run.sh')).mode & 0o777).toBe(0o770);
+    expect(lstatSync(join(root, 'notes.txt')).mode & 0o777).toBe(0o660);
+    expect(lstatSync(join(root, 'notes.txt')).mtimeMs).toBe(MTIME);
+    expect(readlinkSync(join(root, 'docs/current.txt'))).toBe('../notes.txt');
+    expect(fixture.store.db.prepare('SELECT path, kind, size, sha256, mtime, executable, link_target FROM file_manifests WHERE workspace_id = ? ORDER BY path').all(workspaceId)).toEqual([
+      { path: 'bin/run.sh', kind: 'file', size: script.length, sha256: sha(script), mtime: MTIME, executable: 1, link_target: null },
+      { path: 'docs/current.txt', kind: 'symlink', size: 12, sha256: sha('../notes.txt'), mtime: MTIME, executable: 0, link_target: '../notes.txt' },
+      { path: 'notes.txt', kind: 'file', size: notes.length, sha256: sha(notes), mtime: MTIME, executable: 0, link_target: null },
+    ]);
+    // A repeated commit answers with the same folder.
+    expect(await commit(started.uploadId)).toEqual({ workspaceId });
+  });
+
+  it('reports the free space as the available space less 5 GiB', async () => {
+    available = RESERVED_BYTES + GIB;
+    const started = await begin([fileEntry('a.txt', Buffer.from('a'))]);
+    expect(started).toMatchObject({ freeBytes: GIB, capacityKind: 'disk' });
+    available = 4 * GIB;
+    await expect(put(started.uploadId, started.missing[0])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+  });
+
+  it('answers that a folder does not fit and keeps nothing of it, counting an entry for each file and folder', async () => {
+    available = RESERVED_BYTES;
+    const files = [fileEntry('a.txt', Buffer.from('a')), fileEntry('empty/b.txt', Buffer.alloc(0))];
+    const requestId = randomUUID();
+    // Two files, the folder `empty` and the folder itself.
+    expect(await beginAnswer(files, requestId)).toEqual({ noSpace: true, neededBytes: 1 + 4 * 4096, freeBytes: 0, capacityKind: 'disk' });
+    expect(cached(requestId)).toBeUndefined();
+    expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM uploads').get()).toEqual({ count: 0 });
+    expect(readdirSync(join(fixture.store.dataDir, 'uploads'))).toEqual([]);
+    available += 1 + 4 * 4096;
+    expect(await begin(files, requestId)).toMatchObject({ missing: [sha('a')] });
+  });
+
+  it('keeps at most 10 unfinished uploads for each computer', async () => {
+    const bytes = Buffer.from('x');
+    const requestId = randomUUID();
+    const extraId = randomUUID();
+    const extra = [fileEntry('one-more.txt', bytes)];
+    const started = [await begin([fileEntry('0.txt', bytes)], requestId)];
+    for (let index = 1; index < 10; index++) started.push(await begin([fileEntry(`${index}.txt`, bytes)]));
+    await expect(begin(extra, extraId)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    expect(cached(extraId)).toBeUndefined();
+    // An upload asked for again is no new one, and another computer has its own count.
+    expect(await begin([fileEntry('0.txt', bytes)], requestId)).toEqual(started[0]);
+    const other = await openFileSession(fixture.store, { router: session.router, name: 'other' });
+    try {
+      expect(await other.client.call('uploads.begin', { files: [fileEntry('a.txt', bytes)], clientRequestId: randomUUID() } as never))
+        .toMatchObject({ missing: [sha(bytes)] });
+    } finally { await other.close(); }
+    // A folder that became a task's leaves room for another.
+    await uploadAll(started[0].uploadId, [{ bytes }], started[0].missing);
+    await commit(started[0].uploadId);
+    await expect(begin(extra, extraId)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    fixture.store.db.prepare("UPDATE uploads SET target_id = 'task' WHERE id = ?").run(started[0].uploadId);
+    expect(await begin(extra, extraId)).toMatchObject({ missing: [sha(bytes)] });
+  });
+
+  it('removes an upload no one has touched for 7 days, with its folder, its record and what it kept in memory', async () => {
+    const notes = Buffer.from('notes');
+    const idle = await begin([fileEntry('notes.txt', notes), fileEntry('more.txt', Buffer.from('more'))]);
+    expect(await send(bulk, await put(idle.uploadId, sha(notes)), notes)).toEqual({ ok: true });
+    const unused = await begin([fileEntry('notes.txt', notes)]);
+    await uploadAll(unused.uploadId, [{ bytes: notes }], unused.missing);
+    await commit(unused.uploadId);
+    fixture.clock.advance(6 * 24 * 60 * 60 * 1000);
+    const active = await begin([fileEntry('active.txt', notes)]);
+    fixture.clock.advance(24 * 60 * 60 * 1000 + 1);
+
+    await begin([fileEntry('later.txt', notes)]);
+    const ids = (fixture.store.db.prepare('SELECT id FROM uploads').all() as Array<{ id: string }>).map((row) => row.id);
+    expect(ids).toContain(active.uploadId);
+    expect(ids).not.toContain(idle.uploadId);
+    expect(ids).not.toContain(unused.uploadId);
+    expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM upload_chunks WHERE upload_id = ?').get(idle.uploadId)).toEqual({ count: 0 });
+    expect(existsSync(join(fixture.store.dataDir, 'uploads', idle.uploadId))).toBe(false);
+    // The folder no task took is removed with its manifest.
+    expect(existsSync(workspace(unused.uploadId))).toBe(false);
+    expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM file_manifests WHERE workspace_id = ?').get(unused.uploadId)).toEqual({ count: 0 });
+    await expect(put(idle.uploadId, sha(Buffer.from('more')))).rejects.toMatchObject({ code: RpcErrorCode.notFound });
+  });
+
+  it('removes an idle upload within the hour while no computer asks anything, until it is stopped', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const uploads = createUploads(fixture.store, new TransferRegistry(fixture.clock, () => available), () => available);
+      const notes = Buffer.from('notes');
+      const begin = (name: string) => {
+        const answer = uploads.begin('desktop-a', { files: [fileEntry(name, notes)], clientRequestId: randomUUID() } as never);
+        if (!('uploadId' in answer)) throw new Error('The upload did not start');
+        return answer;
+      };
+      const idle = begin('notes.txt');
+      const kept = begin('kept.txt');
+      fixture.store.db.prepare('UPDATE uploads SET last_active_at = ? WHERE id = ?').run(fixture.clock() - UPLOAD_IDLE_MS, idle.uploadId);
+      const ids = () => (fixture.store.db.prepare('SELECT id FROM uploads').all() as Array<{ id: string }>).map((row) => row.id);
+
+      vi.advanceTimersByTime(IDLE_SWEEP_MS - 1);
+      expect(ids()).toContain(idle.uploadId);
+      vi.advanceTimersByTime(1);
+      expect(ids()).toEqual([kept.uploadId]);
+
+      uploads.stop();
+      fixture.store.db.prepare('UPDATE uploads SET last_active_at = ? WHERE id = ?').run(fixture.clock() - UPLOAD_IDLE_MS, kept.uploadId);
+      vi.advanceTimersByTime(IDLE_SWEEP_MS);
+      expect(ids()).toEqual([kept.uploadId]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('commits a folder whose chunks filled the space it was sent into, moving each chunk into its file', async () => {
+    const parts = [content(3 * 1024 * 1024, 5), content(3 * 1024 * 1024, 6), content(3 * 1024 * 1024, 7)];
+    const files = parts.map((bytes, index) => fileEntry(`part-${index}.bin`, bytes));
+    // Room for the folder and its entries, and one more MiB.
+    available = RESERVED_BYTES + 9 * 1024 * 1024 + 4 * 4096 + 1024 * 1024;
+    const started = await begin(files);
+    for (const bytes of parts) {
+      expect(await send(bulk, await put(started.uploadId, sha(bytes)), bytes)).toEqual({ ok: true });
+      // The disk the test stands for holds the chunk now.
+      available -= bytes.length;
+    }
+    const chunk = join(fixture.store.dataDir, 'uploads', started.uploadId, 'chunks', sha(parts[0]));
+    const inode = lstatSync(chunk).ino;
+
+    const { workspaceId } = await commit(started.uploadId);
+    parts.forEach((bytes, index) => expect(readFileSync(join(workspace(workspaceId), `part-${index}.bin`)).equals(bytes)).toBe(true));
+    expect(lstatSync(join(workspace(workspaceId), 'part-0.bin')).ino).toBe(inode);
+  });
+
+  it('takes a chunk only at the size its file declares, and refuses a chunk named with two sizes', async () => {
+    const bytes = Buffer.from('short');
+    const declared = { ...fileEntry('short.txt', bytes), size: 6 };
+    const started = await begin([declared]);
+    expect(await send(bulk, await put(started.uploadId, sha(bytes)), bytes)).toEqual({ ok: false, reason: 'sizeMismatch' });
+    // A chunk named with two sizes is refused when the upload begins.
+    await expect(begin([fileEntry('a.txt', bytes), { ...fileEntry('b.txt', bytes), size: 6 }]))
+      .rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+  });
+
+  it('tells the free space before sending without keeping an upload, and takes the test data of one speed test', async () => {
+    available = RESERVED_BYTES + 3 * GIB;
+    expect(await session.client.call('uploads.estimate', { speedTest: false })).toEqual({ freeBytes: 3 * GIB, capacityKind: 'disk' });
+    const estimate = await session.client.call('uploads.estimate', { speedTest: true });
+    expect(estimate).toMatchObject({ freeBytes: 3 * GIB, capacityKind: 'disk', speedTest: { kind: 'upload', offset: 0 } });
+    expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM uploads').get()).toEqual({ count: 0 });
+
+    // The test data is thrown away: nothing is staged, and the offer is used once.
+    expect(await send(bulk, estimate.speedTest!, content(6 * 1024 * 1024, 3))).toEqual({ ok: true });
+    expect(readdirSync(join(fixture.store.dataDir, 'uploads'))).toEqual([]);
+    expect(await send(bulk, estimate.speedTest!, Buffer.from('again'))).toEqual({ ok: false, reason: 'unknownTransfer' });
+
+    const other = await openFileSession(fixture.store, { router: session.router, name: 'other' });
+    try {
+      const offer = (await other.client.call('uploads.estimate', { speedTest: true })).speedTest!;
+      expect(await send(bulk, offer, Buffer.from('not mine'))).toEqual({ ok: false, reason: 'unknownTransfer' });
+    } finally { await other.close(); }
+  });
+
+  describe('a commit the daemon stopped in', () => {
+    /** The daemon starts again on the same data, with nothing in memory. */
+    async function restart() {
+      await bulk.close();
+      await session.close();
+      const transfers = new TransferRegistry(fixture.clock, () => available);
+      const router = new MethodRouter();
+      registerUploadMethods(router, createUploads(fixture.store, transfers, () => available));
+      session = await openFileSession(fixture.store, { router });
+      bulk = memoryBulk(transfers, session.device.deviceId);
+    }
+
+    const notes = Buffer.from('notes');
+    const large = content(5 * 1024 * 1024, 4);
+    const files = [fileEntry('notes.txt', notes), fileEntry('data/large.bin', large)];
+
+    /** A folder whose chunks have all arrived. */
+    async function sentFolder() {
+      const requestId = randomUUID();
+      const started = await begin(files, requestId);
+      await uploadAll(started.uploadId, [{ bytes: notes }, { bytes: large }], started.missing);
+      return { requestId, uploadId: started.uploadId };
+    }
+
+    const uploadDirectory = (uploadId: string) => join(fixture.store.dataDir, 'uploads', uploadId);
+    const stateOf = (uploadId: string) => (fixture.store.db.prepare('SELECT state FROM uploads WHERE id = ?').get(uploadId) as { state: string }).state;
+    const setState = (uploadId: string, state: string) => fixture.store.db.prepare('UPDATE uploads SET state = ? WHERE id = ?').run(state, uploadId);
+
+    function expectFolder(root: string) {
+      expect(readFileSync(join(root, 'notes.txt')).equals(notes)).toBe(true);
+      expect(readFileSync(join(root, 'data/large.bin')).equals(large)).toBe(true);
+    }
+
+    it('opens the upload again when it stopped before the folder moved, and the commit runs again', async () => {
+      const { requestId, uploadId } = await sentFolder();
+      // Stopped while assembling: the record says committing, half a folder is assembled.
+      setState(uploadId, 'committing');
+      mkdirSync(join(uploadDirectory(uploadId), 'assembled'), { recursive: true });
+      writeFileSync(join(uploadDirectory(uploadId), 'assembled', 'notes.txt'), 'no');
+
+      await restart();
+
+      expect(stateOf(uploadId)).toBe('open');
+      expect(existsSync(join(uploadDirectory(uploadId), 'assembled'))).toBe(false);
+      expect(existsSync(workspace(uploadId))).toBe(false);
+      expect((await begin(files, requestId)).missing).toEqual([]);
+      expect(await commit(uploadId)).toEqual({ workspaceId: uploadId });
+      expectFolder(workspace(uploadId));
+      expect(existsSync(uploadDirectory(uploadId))).toBe(false);
+    });
+
+    it('finishes the commit at the start when it stopped after the folder moved, and answers the commit from it', async () => {
+      const { uploadId } = await sentFolder();
+      // Stopped between the move and the record: the folder is in place, the record says committing.
+      setState(uploadId, 'committing');
+      mkdirSync(join(workspace(uploadId), 'data'), { recursive: true });
+      writeFileSync(join(workspace(uploadId), 'notes.txt'), notes);
+      writeFileSync(join(workspace(uploadId), 'data/large.bin'), large);
+
+      await restart();
+
+      expect(stateOf(uploadId)).toBe('committed');
+      expect(fixture.store.db.prepare('SELECT path FROM file_manifests WHERE workspace_id = ? ORDER BY path').all(uploadId))
+        .toEqual([{ path: 'data/large.bin' }, { path: 'notes.txt' }]);
+      expect(existsSync(uploadDirectory(uploadId))).toBe(false);
+      expect(await commit(uploadId)).toEqual({ workspaceId: uploadId });
+      expectFolder(workspace(uploadId));
+    });
+
+    it('removes the upload folder at the start when it stopped after the record', async () => {
+      const { uploadId } = await sentFolder();
+      expect(await commit(uploadId)).toEqual({ workspaceId: uploadId });
+      // Stopped before the folder was removed after the reply.
+      mkdirSync(join(uploadDirectory(uploadId), 'chunks'), { recursive: true });
+      writeFileSync(join(uploadDirectory(uploadId), 'chunks', sha(notes)), notes);
+
+      await restart();
+
+      expect(existsSync(uploadDirectory(uploadId))).toBe(false);
+      expect(stateOf(uploadId)).toBe('committed');
+      expectFolder(workspace(uploadId));
+    });
+
+    it('keeps the chunks of a commit that failed, so the computer can commit again', async () => {
+      const { requestId, uploadId } = await sentFolder();
+      // The folder cannot be assembled: a chunk file went missing on the server's disk.
+      const chunk = join(uploadDirectory(uploadId), 'chunks', sha(notes));
+      const kept = readFileSync(chunk);
+      rmSync(chunk);
+      await expect(commit(uploadId)).rejects.toThrow();
+      expect(existsSync(workspace(uploadId))).toBe(false);
+
+      // The computer asks again: only the lost chunk is missing, and the commit goes through.
+      expect((await begin(files, requestId)).missing).toEqual([sha(notes)]);
+      expect(stateOf(uploadId)).toBe('open');
+      expect(await send(bulk, await put(uploadId, sha(notes)), kept)).toEqual({ ok: true });
+      expect(await commit(uploadId)).toEqual({ workspaceId: uploadId });
+      expectFolder(workspace(uploadId));
+    });
+  });
+
+  describe('the chunks an upload saved before the daemon started again', () => {
+    /** The daemon starts again on the same data, with nothing in memory; cloud folders answer beside uploads. */
+    async function restart() {
+      await bulk.close();
+      await session.close();
+      uploads.stop();
+      const transfers = new TransferRegistry(fixture.clock, () => available);
+      const router = new MethodRouter();
+      uploads = createUploads(fixture.store, transfers, () => available);
+      registerUploadMethods(router, uploads);
+      registerCloudFolderMethods(router, createCloudFolders(fixture.store, transfers));
+      session = await openFileSession(fixture.store, { router });
+      bulk = memoryBulk(transfers, session.device.deviceId);
+    }
+
+    const chunkPath = (uploadId: string, digest: string) => join(fixture.store.dataDir, 'uploads', uploadId, 'chunks', digest);
+    /** Changes a saved chunk on disk and keeps its size. */
+    const damage = (uploadId: string, digest: string) => {
+      const bytes = readFileSync(chunkPath(uploadId, digest));
+      bytes[0] ^= 0xff;
+      writeFileSync(chunkPath(uploadId, digest), bytes);
+    };
+
+    async function sentChunks(bytes: Buffer) {
+      const requestId = randomUUID();
+      const files = [fileEntry('data.bin', bytes)];
+      const started = await begin(files, requestId);
+      await uploadAll(started.uploadId, [{ bytes }], started.missing);
+      return { requestId, files, uploadId: started.uploadId, digests: chunksOf(bytes).map((chunk) => sha(chunk)) };
+    }
+
+    it('reads each saved chunk once in a run, and a repeated begin checks only its size', async () => {
+      const { requestId, files, uploadId, digests } = await sentChunks(content(3 * CHUNK_BYTES, 5));
+      await restart();
+      expect((await begin(files, requestId)).missing).toEqual([]);
+
+      // Read once already: a change that keeps the size is not read again, a change of size is seen.
+      damage(uploadId, digests[0]);
+      writeFileSync(chunkPath(uploadId, digests[1]), 'short');
+      expect((await begin(files, requestId)).missing).toEqual([digests[1]]);
+    });
+
+    it('takes a damaged chunk again after the daemon started again', async () => {
+      const { requestId, files, uploadId, digests } = await sentChunks(content(2 * CHUNK_BYTES, 6));
+      damage(uploadId, digests[1]);
+      await restart();
+      expect((await begin(files, requestId)).missing).toEqual([digests[1]]);
+      expect(existsSync(chunkPath(uploadId, digests[1]))).toBe(false);
+    });
+
+    it('lets a put of the same upload wait for the reading a begin started', async () => {
+      const { requestId, files, uploadId, digests } = await sentChunks(content(2 * CHUNK_BYTES, 7));
+      damage(uploadId, digests[1]);
+      await restart();
+      const [again, offer] = await Promise.all([begin(files, requestId), put(uploadId, digests[1])]);
+      expect(again.missing).toEqual([digests[1]]);
+      expect(offer).toMatchObject({ kind: 'upload', offset: 0 });
+    });
+
+    it('answers other requests while it reads the saved chunks', async () => {
+      const { requestId, files } = await sentChunks(content(32 * CHUNK_BYTES, 8));
+      await restart();
+      const answered: string[] = [];
+      // The begin goes first on the connection: the daemon takes the list request only once the begin lets it.
+      const again = begin(files, requestId).then((answer) => {
+        answered.push('uploads.begin');
+        return answer;
+      });
+      const folders = session.client.call('cloudFolders.list', {}).then(() => answered.push('cloudFolders.list'));
+      await Promise.all([again, folders]);
+      expect(answered).toEqual(['cloudFolders.list', 'uploads.begin']);
+      expect((await again).missing).toEqual([]);
+    });
+  });
+
+  it('keeps an upload to the computer that began it', async () => {
+    const bytes = Buffer.from('mine');
+    const started = await begin([fileEntry('a.txt', bytes)]);
+    const other = await openFileSession(fixture.store, { router: session.router, name: 'other' });
+    try {
+      await expect(other.client.call('uploads.put', { uploadId: started.uploadId, chunkSha256: started.missing[0], clientRequestId: randomUUID() }))
+        .rejects.toMatchObject({ code: RpcErrorCode.notFound });
+    } finally { await other.close(); }
+  });
+});

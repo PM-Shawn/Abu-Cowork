@@ -716,7 +716,7 @@ it('verifies a backup made while a second process appends messages and rewrites 
   }
 });
 
-it.each(['hash', 'schema version', 'integrity_check', 'link resolution'])('refuses an authenticated archive with a failed %s check before changing current data', async fault => {
+it.each(['hash', 'schema version', 'schema object', 'integrity_check', 'link resolution'])('refuses an authenticated archive with a failed %s check before changing current data', async fault => {
   const s = server(), identity = await key(s.store);
   if (fault === 'link resolution') {
     const conversation = join(s.dir, 'conversations/c');
@@ -746,6 +746,17 @@ it.each(['hash', 'schema version', 'integrity_check', 'link resolution'])('refus
   if (fault === 'schema version') manifest.schemaVersion++;
   const dbEntry = manifest.members.find(m => m.path === 'abu.db')!;
   if (fault === 'hash') dbEntry.sha256 = 'f'.repeat(64);
+  if (fault === 'schema object') {
+    const databasePath = join(inner.path, 'abu.db');
+    const db = new DatabaseSync(databasePath);
+    try {
+      // The migrations' trigger name with another body.
+      db.exec(`DROP TRIGGER remove_device_mirror_chunks;
+        CREATE TRIGGER remove_device_mirror_chunks AFTER UPDATE OF name ON devices BEGIN DELETE FROM conversations; END`);
+    } finally { db.close(); }
+    dbEntry.sha256 = createHash('sha256').update(readFileSync(databasePath)).digest('hex');
+    dbEntry.size = statSync(databasePath).size;
+  }
   if (fault === 'integrity_check') {
     const databasePath = join(inner.path, 'abu.db');
     const db = new DatabaseSync(databasePath, { defensive: false });

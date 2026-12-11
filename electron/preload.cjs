@@ -594,10 +594,17 @@ function invokeSpeech(action, request = {}) {
 
 const CLOUD_CHANNEL = 'abu:cloud';
 const CLOUD_ACTIONS = new Set([
+  'mirror.watch', 'interruptions.list', 'interruptions.dismiss',
+  'localStep.lookup', 'localStep.begin', 'localStep.complete',
   'device.describe', 'server.get', 'server.forget', 'pair.register',
   'link.open', 'link.send', 'link.read', 'link.close', 'bulk.download', 'bulk.upload',
   'backup.choose', 'backup.receive', 'backup.remove', 'backup.open', 'backup.upload', 'backup.close',
   'library.snapshot', 'library.apply', 'migration.read', 'migration.save',
+  'upload.scan', 'upload.speed', 'upload.speedTest', 'upload.prepare', 'upload.list', 'upload.update', 'upload.chunk', 'upload.forget',
+  'upload.created', 'writeBack.folder', 'writeBack.list', 'writeBack.save', 'writeBack.forget', 'writeBack.chooseFolder', 'writeBack.inspect', 'writeBack.download',
+  'writeBack.cached', 'writeBack.releaseDownload',
+  'writeBack.place', 'writeBack.link', 'writeBack.remove', 'file.describe', 'file.send', 'file.chooseFolder', 'file.save',
+  'turnCopies.chooseFolder', 'turnCopies.assess', 'turnCopies.restore',
 ]);
 
 // Cloud server connection (electron/cloud/linkHost.cjs); the host validates every request.

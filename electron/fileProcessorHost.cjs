@@ -13,7 +13,7 @@ async function runFileProcessor(app, original, reference, request, root) {
     || request.args.some(value => value !== null && (typeof value !== 'string' || value.length > 32_768))) {
     throw new Error('Invalid file processor request');
   }
-  const bytes = await original.request('read', { reference });
+  const bytes = await original.request('read', { reference, ...(request.remoteDeviceRead && { remoteDeviceRead: true }) });
   original.assertCurrent();
   if (!bytes || !Array.isArray(bytes.bytes) || bytes.bytes.length > 64 * 1024 * 1024) throw new Error('Invalid processor input');
   if (!path.isAbsolute(root)) throw new Error('Invalid processor directory');

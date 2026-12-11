@@ -5,6 +5,7 @@ import type { FileSearchResult } from '@/core/tools/fileOperationHost';
 export type FileAccessPurpose = 'read' | 'write' | 'list' | 'traverse' | 'delete';
 
 export interface FileOperationTarget {
+  readonly remoteDeviceRead?: true;
   readonly inputPath: string;
   readonly path: string;
   readonly purpose: FileAccessPurpose;

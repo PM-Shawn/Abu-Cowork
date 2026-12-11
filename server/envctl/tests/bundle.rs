@@ -3,7 +3,12 @@ use abu_envctl::{Id, memory_limit, oci_config};
 #[test]
 fn bundle_limits_mounts_and_service_cgroup_are_independent_of_the_daemon() {
     let id: Id = serde_json::from_str("\"task-7\"").unwrap();
-    let config = oci_config(&id, "/held/workspace", "/held/skills", 3 << 30).unwrap();
+    let config = oci_config(&id, "/held/workspace", "/held/skills", "/images/v1/envd", 3 << 30).unwrap();
+    // The agent every start runs is the installed file, whatever the task left at that path.
+    assert_eq!(config["process"]["args"], serde_json::json!(["/usr/local/bin/envd"]));
+    let agent = config["mounts"].as_array().unwrap().iter().find(|m| m["destination"] == "/usr/local/bin/envd").unwrap();
+    assert_eq!(agent["source"], "/images/v1/envd");
+    assert_eq!(agent["options"], serde_json::json!(["bind", "ro", "nosuid", "nodev"]));
     assert_eq!(config["linux"]["resources"]["memory"]["limit"], 2_u64 << 30);
     assert_eq!(memory_limit(9 << 30).unwrap(), 4_u64 << 30);
     assert!(memory_limit(1 << 30).is_err());

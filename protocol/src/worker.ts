@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { ack, base64, empty, id, jsonObject, jsonValue, sha256, uint } from './methods/common.ts';
 import { permissionMode, taskEvents } from './methods/tasks.ts';
 import { ProtocolError } from './errors.ts';
+import { localStepFields, localStepResult } from './methods/handoff.ts';
 
 // The daemon and one worker talk over the worker's stdio with NDJSON JSON-RPC 2.0.
 // Requests flow both ways; `run.lines` is the only notification.
@@ -87,6 +88,7 @@ const questionAnswer = z.strictObject({ header: z.string(), question: z.string()
 export const workerMethods = {
   'worker.start': { params: startParams, result: ack },
   'worker.stopAtStepBoundary': { params: z.strictObject({ runId: id }), result: ack },
+  'worker.cancelStopAtStepBoundary': { params: z.strictObject({ runId: id }), result: ack },
   'worker.abort': { params: z.strictObject({ runId: id }), result: ack },
   // A partial settings object merged over the worker's current settings. The first one
   // arrives before `worker.start` and carries the whole set the run needs.
@@ -101,7 +103,7 @@ export const daemonMethods = {
     result: z.strictObject({ revision: uint, stopRequested: z.boolean() }),
   },
   'approvals.lookup': {
-    params: z.strictObject({ toolUseId: id }),
+    params: z.strictObject({ toolUseId: id, device: z.strictObject({ deviceId: id, tool: id, argsSha256: sha256 }).optional() }),
     result: z.strictObject({ decision: z.enum(['allow', 'deny']), reason: z.string().optional() }).nullable(),
   },
   'questions.lookup': {
@@ -144,8 +146,8 @@ export const daemonMethods = {
   // together, before acknowledging. Nothing reached the device; ops.begin can execute on resume.
   'wait.enter': { params: z.strictObject({ kind: waitKind, toolUseId: id, detail: jsonObject }), result: ack },
   'localStep.invoke': {
-    params: z.strictObject({ deviceId: id, tool: id, input: jsonObject, reason: z.string() }),
-    result: z.union([z.strictObject({ result: jsonValue }), z.strictObject({ deferred: z.literal(true) })]),
+    params: z.strictObject(localStepFields),
+    result: localStepResult,
   },
   'run.settled': {
     params: z.strictObject({ stopReason, roundsUsed: uint, error: z.string().optional() }),

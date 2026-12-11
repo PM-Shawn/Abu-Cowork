@@ -1,5 +1,5 @@
-import { acquireEnvironment, destroyEnvironment, environmentId, environmentLimits, proxyEnvironment, validateLimits, withProbeDirectory, type EnvDriver, type EnvHandle, type Workspace } from './driver';
-import { mkdir } from 'node:fs/promises';
+import { acquireEnvironment, destroyEnvironment, environmentId, environmentLimits, proxyEnvironment, validateLimits, withProbeDirectory, type EnvDriver, type EnvHandle, type ImageKind, type Workspace } from './driver';
+import { chmod, lstat, mkdir, readdir, rename, rm } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { parseArgs, promisify } from 'node:util';
@@ -32,11 +32,12 @@ function mountSource(data: DataMount, subpath: string): string {
 }
 
 export function dockerCreateArgs(
-  id: string, runtime: 'runsc' | 'runc', version: string, workspace: Workspace,
+  id: string, runtime: 'runsc' | 'runc', version: string, imageKind: ImageKind, workspace: Workspace,
   totalBytes: number, supportsQuota: boolean, data: DataMount = { hostDirectory: '/var/lib/abu' }, upperBytes = 20 * 2 ** 30,
 ): string[] {
   const { memoryBytes, cpus, pids } = environmentLimits(totalBytes);
   if (runtime !== 'runsc' && runtime !== 'runc') throw new Error('Invalid task runtime');
+  if (imageKind !== 'task' && imageKind !== 'connector') throw new Error('Invalid image kind');
   if (!['upload', 'empty', 'cloudFolder'].includes(workspace.kind)) throw new Error('Invalid workspace kind');
   const folder = workspace.kind === 'cloudFolder' ? 'cloud-folders' : 'workspaces';
   return [
@@ -45,8 +46,10 @@ export function dockerCreateArgs(
     '--cap-drop=ALL', '--security-opt=no-new-privileges', ...(supportsQuota ? ['--storage-opt=size=' + (upperBytes === 20 * 2 ** 30 ? '20g' : upperBytes)] : []),
     '--mount', `${mountSource(data, `${folder}/${environmentId(workspace.id)}`)},dst=/workspace`,
     '--mount', `${mountSource(data, `envs/${id}/skills`)},dst=/opt/abu-skills,readonly`,
+    // The agent is the copy the driver keeps beside the image, over whatever the task left at that path.
+    '--mount', `${mountSource(data, `images/${environmentId(version)}/envd`)},dst=/usr/local/bin/envd,readonly`,
     ...Object.entries(proxyEnvironment).flatMap(([key, value]) => ['--env', `${key}=${value}`]),
-    `abu-task:${environmentId(version)}`,
+    `abu-${imageKind}:${environmentId(version)}`,
   ];
 }
 
@@ -147,7 +150,7 @@ function verifyConfig(container: Container, runtime: string) {
   check('StorageOpt', values['storage-opt'] === undefined ? !storage.length :
     storage.length === 1 && storage[0].join('=') === values['storage-opt']);
   const expected = new Set(values.mount);
-  check('Mounts', expected.size === 2 && container.Mounts?.length === 2 && host.Mounts?.length === 2);
+  check('Mounts', expected.size === 3 && container.Mounts?.length === 3 && host.Mounts?.length === 3);
   for (const spec of host.Mounts) {
     const effective = container.Mounts.find(m => m.Destination === spec.Target);
     const source = spec.Type === 'volume' ? effective?.Name : effective?.Source;
@@ -163,8 +166,12 @@ export class DockerDriver implements EnvDriver {
   private readonly quota: boolean;
   private readonly mount: DataMount;
   private readonly socket: string;
+  private readonly dataDir: string;
+  private readonly agents = new Map<string, Promise<void>>();
 
-  constructor(runtime: 'runsc' | 'runc', total: number, quota: boolean, mount: DataMount, socket: string) {
+  /** `dataDir` is the server's own path of the data directory that `mount` names for Docker. */
+  constructor(runtime: 'runsc' | 'runc', total: number, quota: boolean, mount: DataMount, socket: string, dataDir = '/var/lib/abu') {
+    this.dataDir = dataDir;
     this.runtime = runtime;
     this.total = total;
     this.quota = quota;
@@ -219,6 +226,42 @@ export class DockerDriver implements EnvDriver {
       }));
   }
 
+  // Every container starts the agent from a copy in the data directory, where no task mount
+  // reaches it. The copy comes out of the task image the first time a version is used.
+  private agent(version: string) {
+    let placed = this.agents.get(version);
+    if (!placed) {
+      placed = this.placeAgent(version);
+      this.agents.set(version, placed);
+      void placed.then(undefined, () => { if (this.agents.get(version) === placed) this.agents.delete(version); });
+    }
+    return placed;
+  }
+
+  private async placeAgent(version: string) {
+    const image = `abu-task:${environmentId(version)}`;
+    const directory = posix.join(this.dataDir, 'images', version);
+    const target = posix.join(directory, 'envd');
+    const check = async (path: string) => {
+      const info = await lstat(path);
+      if (!info.isFile() || info.nlink !== 1 || (info.mode & 0o022) !== 0) throw new Error('Invalid envd in ' + image);
+    };
+    await mkdir(directory, { recursive: true, mode: 0o755 });
+    if ((await readdir(directory)).includes('envd')) { await check(target); return; }
+    const source = await this.docker('create', '--network=none', image);
+    if (!/^[0-9a-f]{64}$/u.test(source)) throw new Error('Unexpected Docker container identifier');
+    const staged = posix.join(directory, '.envd-' + source.slice(0, 12));
+    try {
+      await this.docker('cp', source + ':/usr/local/bin/envd', staged);
+      await check(staged);
+      await chmod(staged, 0o555);
+      await rename(staged, target);
+    } finally {
+      await rm(staged, { recursive: true, force: true });
+      await this.docker('rm', '--force', source);
+    }
+  }
+
   private remember(id: string, acquire: () => Promise<EnvHandle>) {
     const key = this.socket + '/' + id;
     const promise = acquireEnvironment(key, acquire);
@@ -229,7 +272,7 @@ export class DockerDriver implements EnvDriver {
 
   private async createContainer(id: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal) {
     validateLimits(opts.limits, this.total);
-    const args = dockerCreateArgs(id, this.runtime, opts.imageVersion, opts.workspace, this.total, this.quota, this.mount, opts.limits.upperBytes);
+    const args = dockerCreateArgs(id, this.runtime, opts.imageVersion, opts.imageKind, opts.workspace, this.total, this.quota, this.mount, opts.limits.upperBytes);
     const binding = JSON.stringify(args);
     args.splice(-1, 0, '--label', taskLabel + '=' + id, '--label', bindingLabel + '=' + binding);
     const existing = await this.command(['container', 'ls', '--all', '--quiet', '--filter', 'name=^/' + id + '$'], signal);
@@ -239,25 +282,38 @@ export class DockerDriver implements EnvDriver {
       if (!['created', 'exited'].includes(container.State.Status)) {
         throw new Error('Environment already exists or binding changed');
       }
+      await this.agent(opts.imageVersion);
       containerId = container.Id;
     } else {
+      await this.agent(opts.imageVersion);
       signal?.throwIfAborted();
       // Keep the create receipt even after cancellation so cleanup addresses the allocated container.
       containerId = await this.docker(...args);
     }
-    let ready = false;
+    let ready = false, rootUnowned = false;
     try {
       if (!existing) await this.inspect(id, containerId, binding, signal);
       await this.command(['start', containerId], signal);
+      rootUnowned = true;
+      await this.ownRoot(containerId, signal);
+      rootUnowned = false;
       const handle = await this.attach(id, containerId, signal);
       ready = true;
       return handle;
     } finally {
       if (!ready) {
-        if (existing) await this.docker('stop', '-t', '0', containerId);
+        if (existing && !rootUnowned) await this.docker('stop', '-t', '0', containerId);
         else await this.docker('rm', '--force', containerId);
       }
     }
+  }
+
+  // Docker gives each container a root directory of its own, owned by root. After every start and
+  // before the first attach, while envd is the only process, a privileged exec gives `/` to the task
+  // user. It runs only the static envd that the data directory mounts read-only, so nothing the task
+  // left in its root runs with privileges. A container whose root it cannot give is removed.
+  private async ownRoot(containerId: string, signal?: AbortSignal) {
+    await this.command(['exec', '--privileged', '--user', '0:0', containerId, '/usr/local/bin/envd', 'own-root'], signal);
   }
 
   private async memory(containerId: string): Promise<number> {

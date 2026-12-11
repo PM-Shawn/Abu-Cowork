@@ -61,7 +61,7 @@ describe('environment limits and launch arguments', () => {
     for (const total of [0, gib, -1, NaN, Infinity, 1.5]) expect(() => environmentLimits(total)).toThrow();
   });
   it('uses persistent overlay writes and disables external networking', () => {
-    const args = dockerCreateArgs('task-1', 'runsc', 'v1', { kind: 'upload', id: 'files' }, 3 * gib, true);
+    const args = dockerCreateArgs('task-1', 'runsc', 'v1', 'task', { kind: 'upload', id: 'files' }, 3 * gib, true);
     for (const option of ['--pids-limit=1024', '--network=none', '--cpus=2', '--memory=2147483648', '--memory-swap=2147483648', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--storage-opt=size=20g']) expect(args).toContain(option);
     expect(args.join(' ')).toContain('/var/lib/abu/workspaces/files');
     expect(args.join(' ')).toContain('/opt/abu-skills,readonly');
@@ -70,7 +70,7 @@ describe('environment limits and launch arguments', () => {
     expect(taskRuntime('runsc', ['runc', 'runsc'])).toBe('runsc');
     expect(() => taskRuntime('runsc', ['runc'])).toThrow();
     expect(() => taskRuntime('other', ['other'])).toThrow();
-    const args = dockerCreateArgs('task-1', 'runc', 'v1', { kind: 'cloudFolder', id: 'shared' }, 8 * gib, false, { volume: 'abu-data' });
+    const args = dockerCreateArgs('task-1', 'runc', 'v1', 'task', { kind: 'cloudFolder', id: 'shared' }, 8 * gib, false, { volume: 'abu-data' });
     expect(args).toContain('type=volume,src=abu-data,volume-subpath=cloud-folders/shared,dst=/workspace');
     expect(args).not.toContain('--storage-opt=size=20g');
   });
@@ -82,10 +82,24 @@ describe('environment limits and launch arguments', () => {
     expect(proxyEnvironment.NODE_USE_ENV_PROXY).toBe('1');
   });
   it('keeps the server volume subpath for both task mounts', () => {
-    const args = dockerCreateArgs('task', 'runsc', 'v1', { kind: 'upload', id: 'files' }, 3 * gib, false,
+    const args = dockerCreateArgs('task', 'runsc', 'v1', 'task', { kind: 'upload', id: 'files' }, 3 * gib, false,
       { volume: 'abu-data', subpath: 'servers/one' });
     expect(args).toContain('type=volume,src=abu-data,volume-subpath=servers/one/workspaces/files,dst=/workspace');
     expect(args).toContain('type=volume,src=abu-data,volume-subpath=servers/one/envs/task/skills,dst=/opt/abu-skills,readonly');
+    expect(args).toContain('type=volume,src=abu-data,volume-subpath=servers/one/images/v1/envd,dst=/usr/local/bin/envd,readonly');
+  });
+  it('starts every container with the agent kept beside the image, mounted read-only', () => {
+    const args = dockerCreateArgs('task', 'runc', 'v1', 'task', { kind: 'upload', id: 'files' }, 3 * gib, false, { hostDirectory: '/srv/abu' });
+    expect(args).toContain('type=bind,src=/srv/abu/images/v1/envd,dst=/usr/local/bin/envd,readonly');
+    expect(args.filter(arg => arg === '--mount')).toHaveLength(3);
+  });
+  it('starts a task in the task image and a connector in the connector image of the same version', () => {
+    const workspace = { kind: 'empty' as const, id: 'probe' };
+    expect(dockerCreateArgs('probe', 'runc', 'v1', 'task', workspace, 8 * gib, false).at(-1)).toBe('abu-task:v1');
+    const connector = dockerCreateArgs('probe', 'runc', 'v1', 'connector', workspace, 8 * gib, false);
+    expect(connector.at(-1)).toBe('abu-connector:v1');
+    expect(connector).toContain('type=bind,src=/var/lib/abu/images/v1/envd,dst=/usr/local/bin/envd,readonly');
+    expect(() => dockerCreateArgs('probe', 'runc', 'v1', 'other' as 'task', workspace, 8 * gib, false)).toThrow('Invalid image kind');
   });
   it('refuses changed CPU, PID, memory and upper directory limits', () => {
     const limits = environmentLimits(3 * gib);
@@ -103,9 +117,9 @@ describe('environment limits and launch arguments', () => {
     for (const mount of [{ volume: '-outside' }, { volume: 'x,dst=/etc' }, { volume: 'data', subpath: '../outside' },
       { volume: 'data', subpath: 'a,dst=/etc' }, { hostDirectory: '/' },
       { hostDirectory: 'relative' }, { hostDirectory: '/base/../etc' }, { hostDirectory: '/base,other' }]) {
-      expect(() => dockerCreateArgs('task', 'runc', 'v1', workspace, 8 * gib, false, mount)).toThrow();
+      expect(() => dockerCreateArgs('task', 'runc', 'v1', 'task', workspace, 8 * gib, false, mount)).toThrow();
     }
-    expect(() => dockerCreateArgs('task', 'runc', '../bad', workspace, 8 * gib, false)).toThrow();
+    expect(() => dockerCreateArgs('task', 'runc', '../bad', 'task', workspace, 8 * gib, false)).toThrow();
   });
 });
 

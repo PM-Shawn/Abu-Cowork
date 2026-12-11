@@ -314,10 +314,12 @@ function requestAppExit(app) {
 }
 
 let exitPreparation = null;
+let interruptedExit = null;
 let externalExitPending = false;
 async function prepareAppExit(external = false) {
   if (external) externalExitPending = true;
   try {
+    interruptedExit?.prepare();
     await exitPreparation?.prepare();
   } catch (error) {
     cancelAppExitPreparation();
@@ -327,6 +329,7 @@ async function prepareAppExit(external = false) {
 function cancelAppExitPreparation() {
   quitting = false;
   externalExitPending = false;
+  interruptedExit?.cancel();
   exitPreparation?.cancel();
   ownedChildProcesses.resume();
   quitGate?.reset();
@@ -1964,14 +1967,37 @@ function registerTauriHost(app, options = {}) {
   });
 
   // Cloud server: pairing, the device key and the iroh connection (electron/cloud/).
+  const interruptions = require('./cloud/interruptions.cjs').createInterruptions(path.join(abuAppDataDir(app), 'cloud'));
+  const currentRuns = () => sidecarRunRegistry.snapshot().runs;
+  interruptedExit = interruptions.trackExit(app, currentRuns);
+  powerMonitor.on('suspend', () => interruptions.mark(currentRuns()));
   const cloudHost = createCloudHost({
+    interruptions,
+    onConversationChanged: () => emitEvent('cloud-conversation-changed', null),
     get native() { return require('../link-native/index.cjs'); },
     appVersion: app.getVersion(),
     dataDir: path.join(abuAppDataDir(app), 'cloud'),
+    appDataDir: abuAppDataDir(app),
+    trash: (absolute) => require('electron').shell.trashItem(absolute),
     libraryRoot: path.join(app.getPath('home'), '.abu'),
     secrets: deviceSecrets,
+    // 「选择存放位置」: the main process keeps the folder the person picks as one results may go into.
+    // macOS shows `message` in the panel; the other systems show `title`.
+    chooseFolder: async (title) => {
+      const win = getMainWindow();
+      const options = { properties: ['openDirectory', 'createDirectory'], ...(title ? { title, message: title } : {}) };
+      const result = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
+      return result.canceled || result.filePaths.length === 0 ? null : result.filePaths[0];
+    },
+    onScanProgress: (progress) => emitEvent('cloud-scan-progress', progress),
   });
   app.on('will-quit', () => { void cloudHost.dispose(); });
+  // A computer that slept lost its cloud connection: the renderer connects again and resumes
+  // the uploads and write-backs its records keep (tech plan §11.1).
+  powerMonitor.on('resume', () => {
+    emitEvent('cloud-power-resume', null);
+    emitEvent('cloud-interruptions', interruptions.list());
+  });
   ipcMain.handle(CLOUD_CHANNEL, (e, payload) => {
     assertTrustedMainIpcSender(e);
     return cloudReply(cloudHost, payload);

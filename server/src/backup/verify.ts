@@ -12,7 +12,7 @@ import { createGunzip } from 'node:zlib';
 import { Header, Parser, type ReadEntry } from 'tar';
 import { addressLabelOf, unpackKey } from '../link/keys';
 import { createSecretBox } from '../store/secrets';
-import { SCHEMA_VERSION } from '../store/store';
+import { migratedSchemaObjects, SCHEMA_VERSION, schemaObjects } from '../store/store';
 import {
   allowedMember, backupFormat, backupManifest, checkLink, entryOverhead, entryType, inTaskFolder, outerMembers, payloadRoots, sha256,
   taskFolderMode, verifyResolvedLink,
@@ -65,7 +65,8 @@ function checkDatabase(staging: string, schemaVersion: number, portable: boolean
     if (db.prepare('PRAGMA user_version').get()?.user_version !== schemaVersion) throw new Error('Database schema version mismatch');
     const rows = db.prepare('PRAGMA integrity_check').all();
     if (rows.length !== 1 || rows[0].integrity_check !== 'ok') throw new Error('Database integrity_check failed');
-    if (db.prepare("SELECT name FROM sqlite_schema WHERE type IN ('trigger','view') LIMIT 1").get()) throw new Error('Unexpected database schema object');
+    // Only the triggers and views the migrations of this schema version create.
+    if (JSON.stringify(schemaObjects(db)) !== JSON.stringify(migratedSchemaObjects(schemaVersion))) throw new Error('Unexpected database schema object');
     if (db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Broken database reference in backup');
     if (portable) {
       for (const name of ['server_identity', 'pairing_codes', 'push_registrations', 'events', 'gate_operations', 'request_results', 'backups']) {

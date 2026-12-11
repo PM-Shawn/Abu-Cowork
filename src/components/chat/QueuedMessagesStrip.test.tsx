@@ -85,6 +85,15 @@ describe('QueuedMessagesStrip', () => {
     expect(screen.getByText('再说声晚安')).toBeInTheDocument();
   });
 
+  it('keeps sent messages visible and disables withdrawal while awaiting the cloud receipt', () => {
+    enqueueUserInput(CONV, 'Check the report');
+    pauseUserInputQueue(CONV);
+    render(<QueuedMessagesStrip conversationId={CONV} locked />);
+    expect(screen.getByText('Check the report')).toBeVisible();
+    expect(screen.getByLabelText('取消排队')).toBeDisabled();
+    expect(screen.queryByText('继续队列')).toBeNull();
+  });
+
   it('hides system-injected queue items', () => {
     enqueueUserInput(CONV, '后台结果', true);
     const { container } = render(<QueuedMessagesStrip conversationId={CONV} />);

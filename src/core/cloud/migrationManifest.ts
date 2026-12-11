@@ -162,6 +162,21 @@ function savedState(server: PairedServer): MigrationState | null {
   return value ? JSON.parse(value) as MigrationState : null;
 }
 
+/** Connectors the person left unchecked in the list of what moves to the cloud. */
+export function localOnlyConnectorIds(server: PairedServer): string[] {
+  return savedState(server)?.cloudExclusions.connectors ?? [];
+}
+
+/**
+ * Connectors that run on this computer only (「只能在这台电脑上用」): the server could not start
+ * them, or they were left out of the move. A cloud task that uses one waits for this computer.
+ */
+export function deviceOnlyConnectors(server: PairedServer): { id: string; name: string }[] {
+  const ids = savedState(server)?.ledger.localOnly ?? [];
+  const { servers } = useMCPStore.getState();
+  return ids.filter(id => Object.hasOwn(servers, id)).map(id => ({ id, name: servers[id].config.name }));
+}
+
 export function migrationRequired(connection: CloudConnection): boolean {
   const { server } = connection.getSnapshot();
   return !!server && !savedState(server);

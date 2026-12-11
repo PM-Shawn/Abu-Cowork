@@ -75,6 +75,37 @@ fn workspace_operations_use_checked_handles() {
 }
 
 #[test]
+fn new_names_appear_complete_and_moves_keep_existing_entries() {
+    use std::os::unix::fs::MetadataExt;
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent");
+    fs::create_dir_all(&scratch).unwrap();
+    let fixture = tempfile::tempdir_in(scratch).unwrap();
+    let root = FileRoot::open(fixture.path()).unwrap();
+    let names = || root.list(".").unwrap().into_iter().map(|entry| entry.name).collect::<Vec<_>>();
+
+    root.write("created", b"first").unwrap();
+    assert_eq!(names(), ["created"]);
+    assert_eq!(fs::metadata(fixture.path().join("created")).unwrap().nlink(), 1);
+    root.rename("created", "moved").unwrap();
+    assert_eq!(names(), ["moved"]);
+    assert_eq!(root.read("moved").unwrap(), b"first");
+
+    root.mkdir("folder/child").unwrap();
+    root.write("folder/child/note", b"nested").unwrap();
+    root.rename("folder", "renamed").unwrap();
+    assert_eq!(root.read("renamed/child/note").unwrap(), b"nested");
+    root.rename("moved", "renamed/child/moved").unwrap();
+    assert_eq!(root.read("renamed/child/moved").unwrap(), b"first");
+    assert_eq!(names(), ["renamed"]);
+
+    // A directory keeps its content when another directory is moved to its name.
+    root.mkdir("other").unwrap();
+    assert!(root.rename("other", "renamed").is_err());
+    assert_eq!(root.read("renamed/child/note").unwrap(), b"nested");
+    assert_eq!(names(), ["other", "renamed"]);
+}
+
+#[test]
 fn replacing_root_path_cannot_redirect_an_open_root() {
     let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent");
     fs::create_dir_all(&scratch).unwrap();

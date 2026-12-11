@@ -1,44 +1,4 @@
-use std::{io::{self, Read, Write}, os::fd::{AsFd, AsRawFd}};
-
-/// A descriptor that may be non-blocking, read and written as a blocking one: an operation that
-/// would block waits in `poll` until the descriptor is ready, then runs again. gVisor hands envd
-/// its stdout non-blocking (see `main`), so a frame larger than the socket holds is written in
-/// parts as the host takes them.
-pub struct Waiting<T>(pub T);
-
-impl<T: AsFd> Waiting<T> {
-    fn wait(&self, events: libc::c_short) -> io::Result<()> {
-        let mut fds = [libc::pollfd { fd: self.0.as_fd().as_raw_fd(), events, revents: 0 }];
-        if unsafe { libc::poll(fds.as_mut_ptr(), 1, -1) } < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
-        }
-        Ok(())
-    }
-}
-
-impl<T: Read + AsFd> Read for Waiting<T> {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        loop {
-            match self.0.read(bytes) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.wait(libc::POLLIN)?,
-                result => return result,
-            }
-        }
-    }
-}
-
-impl<T: Write + AsFd> Write for Waiting<T> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        loop {
-            match self.0.write(bytes) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.wait(libc::POLLOUT)?,
-                result => return result,
-            }
-        }
-    }
-    fn flush(&mut self) -> io::Result<()> { self.0.flush() }
-}
+use std::io::{self, Read, Write};
 
 pub struct Frame { pub channel: u8, pub id: u32, pub bytes: Vec<u8> }
 pub const MAX_PAYLOAD: usize = 64 << 20;
@@ -70,6 +30,7 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream::Stream;
     #[test]
     fn wire_format_and_invalid_headers() {
         let mut bytes = vec![];
@@ -106,7 +67,7 @@ mod tests {
             }
         });
         let payload = payload();
-        let mut out = Waiting(writer);
+        let mut out = Stream::new(writer);
         Frame::send(&mut out, 1, 7, &payload).unwrap();
         drop(out);
         let frame = Frame::read(&mut &received.join().unwrap()[..]).unwrap().unwrap();
@@ -126,7 +87,7 @@ mod tests {
                 writer.write_all(chunk).unwrap();
             }
         });
-        let frame = Frame::read(&mut Waiting(reader)).unwrap().unwrap();
+        let frame = Frame::read(&mut Stream::new(reader)).unwrap().unwrap();
         sender.join().unwrap();
         assert_eq!((frame.channel, frame.id, frame.bytes == payload), (2, 9, true));
     }

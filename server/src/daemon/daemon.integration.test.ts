@@ -2,8 +2,8 @@ import { mkdirSync, readFileSync, statSync } from 'node:fs';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { connect, createServer, type Server, type Socket } from 'node:net';
-import { join } from 'node:path';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { join, resolve } from 'node:path';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CloudClient, type CloudEvent } from '@/core/cloud/client';
 import { readTaskPreferences } from '@/core/cloud/migrationManifest';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -15,12 +15,33 @@ import { testDir, type TestDir } from '../testing/fixtures';
 import { memoryCursor, pairTestDevice } from '../testing/linkFixture';
 import { startFakeModel } from '../worker/testing/fakeModelServer';
 import { mayAdminister, prepareAdminDirectory, startAdminSocket } from './adminSocket';
-import { startDaemon, type Daemon } from './main';
+import { daemonOptionsFrom, startDaemon, type Daemon } from './main';
 import { LocalEnvDriver } from './testing/localEnvDriver';
 import { heldAnswer, script } from './testing/runFixture';
+import { RunscDriver } from '../env/runscDriver';
+import { openStore, SCHEMA_VERSION } from '../store/store';
 
 describe('admin socket', () => {
   const servers: Server[] = [];
+
+  it('resolves daemon paths relative to the launch directory before changing it', () => {
+    const env = { ABU_ENV_IMAGE_VERSION: 'test-image', ABU_RESOURCE_DIR: 'resources' };
+    const options = daemonOptionsFrom(env, { dataDir: 'data', adminSocket: 'run/admin.sock' }, '0.63.0', 'bin/worker.mjs');
+
+    expect(options).toMatchObject({
+      dataDir: resolve('data'),
+      adminSocket: resolve('run/admin.sock'),
+      runs: { workerPath: resolve('bin/worker.mjs'), resourceDir: resolve('resources') },
+    });
+  });
+
+  it('reports health only for the release the supervisor is trying after an update', () => {
+    const env = { ABU_ENV_IMAGE_VERSION: 'test-image', ABU_RESOURCE_DIR: 'resources' };
+    const args = { dataDir: 'data', adminSocket: 'run/admin.sock' };
+    expect(daemonOptionsFrom({ ...env, ABU_UPDATE_TRIAL: '1' }, args, '0.63.0', 'bin/worker.mjs').updateTrial).toEqual({});
+    expect(daemonOptionsFrom({ ...env, ABU_UPDATE_TRIAL: '0' }, args, '0.63.0', 'bin/worker.mjs').updateTrial).toBeUndefined();
+    expect(daemonOptionsFrom(env, args, '0.63.0', 'bin/worker.mjs').updateTrial).toBeUndefined();
+  });
 
   describe('npm abu command', () => {
     beforeAll(async () => {
@@ -154,13 +175,13 @@ describe('daemon runs', () => {
         store.db.prepare(`INSERT INTO conversations (id, title, location, workspace_kind, permission_mode, model, status, created_at, updated_at)
           VALUES (?, 'Report', 'cloud', 'empty', 'standard', ?, 'idle', ?, ?)`)
           .run(conversationId, JSON.stringify({ providerId: 'test-provider', modelId: 'test-model' }), store.now(), store.now());
-        daemon.services().runs!.enqueue({ conversationId, source: 'user', message, hidden: false, createdByDeviceId: deviceId });
-        return { conversationId };
+        const runId = daemon.services().runs!.enqueue({ conversationId, source: 'user', message, hidden: false, createdByDeviceId: deviceId });
+        return { conversationId, runId };
       };
       const lastState = (conversationId: string) => events.filter((event) => event.type === 'run.state' && event.conversationId === conversationId).at(-1)?.payload;
 
       const early = task('early', 'TASK_A');
-      await vi.waitFor(() => expect(lastState(early.conversationId)).toEqual({ conversationId: early.conversationId, state: 'failed', reason: 'settingsNotSynced' }), { timeout: 30_000 });
+      await vi.waitFor(() => expect(lastState(early.conversationId)).toEqual({ conversationId: early.conversationId, runId: early.runId, state: 'failed', reason: 'settingsNotSynced' }), { timeout: 30_000 });
       expect(await adminCall(socket, 'status')).toMatchObject({ serverId: identity.serverId });
 
       await session.call('migration.apply', {
@@ -179,7 +200,7 @@ describe('daemon runs', () => {
       const next = task('next', 'TASK_B');
       // The finished run's notice is its last event; the desktop disconnects only after it arrived.
       await vi.waitFor(() => expect(events.some((event) => event.type === 'notification' && event.conversationId === next.conversationId)).toBe(true), { timeout: 60_000 });
-      expect(lastState(next.conversationId)).toEqual({ conversationId: next.conversationId, state: 'finished' });
+      expect(lastState(next.conversationId)).toEqual({ conversationId: next.conversationId, runId: next.runId, state: 'finished' });
       expect(model.authorizations).toEqual(['Bearer daemon-synced-key']);
       expect((model.calls[0] as { max_tokens?: number }).max_tokens).toBe(1024);
       expect(store.db.prepare('SELECT kind FROM notifications ORDER BY rowid').all()).toEqual([{ kind: 'done' }]);
@@ -268,7 +289,8 @@ describe('daemon runs', () => {
       const restarted = daemon.services();
       expect(await adminCall(socket, 'status')).toMatchObject({ serverId: restarted.identity.serverId });
       const runRow = () => restarted.store.db.prepare("SELECT state FROM runs WHERE conversation_id = 'a'").get() as { state: string };
-      expect(runRow().state).toBe('running');
+      // The restart decision is made without synced settings; the run waits in the queue for them.
+      await vi.waitFor(() => expect(runRow().state).toBe('queued'), { timeout: 30_000 });
       expect(restarted.store.db.prepare('SELECT count(*) AS count FROM notifications').get()).toEqual({ count: 0 });
 
       office = await connectDesktop(daemon, 'office', 1_796_803_260_000);
@@ -286,4 +308,126 @@ describe('daemon runs', () => {
       dir.remove();
     }
   }, 180_000);
+});
+
+describe('update trial health', () => {
+  const startedIn = process.cwd();
+  let bundle: TestDir;
+  let workerPath: string;
+  let resourceDir: string;
+  beforeAll(async () => {
+    bundle = testDir();
+    workerPath = join(bundle.path, 'worker.mjs');
+    resourceDir = join(bundle.path, 'resources');
+    mkdirSync(join(resourceDir, 'builtin-skills'), { recursive: true });
+    await buildWorker({ outfile: workerPath });
+  }, 30_000);
+  afterAll(() => bundle?.remove());
+  afterEach(() => process.chdir(startedIn));
+
+  /** The release's task environment check in local folders: this machine has no envctl. */
+  function probe(dir: string) {
+    const local = new LocalEnvDriver(join(dir, 'probe-env'));
+    const driver = new RunscDriver();
+    vi.spyOn(driver, 'create').mockImplementation(id => local.create(id));
+    return { driver, select: vi.fn(async () => driver) };
+  }
+
+  function trialOptions(dir: string, port: number, updateTrial: NonNullable<Parameters<typeof startDaemon>[0]['updateTrial']>) {
+    return {
+      dataDir: join(dir, 'data'), adminSocket: join(dir, 'admin.sock'), adminGroup: execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim(),
+      port, versions: defaultVersions('0.63.0'),
+      runs: { envDriver: () => new LocalEnvDriver(join(dir, 'env')), imageVersion: 'test-image', workerPath, resourceDir },
+      updateTrial,
+    };
+  }
+
+  it('reports once the database, the link, the pairing entry, the admin socket and the run queue serve', async () => {
+    const dir = testDir();
+    const port = 27952;
+    // A run the previous release left running, stopped by the person before the update.
+    mkdirSync(join(dir.path, 'data', 'conversations', 'a'), { recursive: true });
+    const seed = openStore(join(dir.path, 'data', 'abu.db'));
+    seed.db.prepare(`INSERT INTO conversations (id, title, location, workspace_kind, permission_mode, model, status, created_at, updated_at)
+      VALUES ('a', 'Report', 'cloud', 'empty', 'standard', ?, 'running', ?, ?)`)
+      .run(JSON.stringify({ providerId: 'test-provider', modelId: 'test-model' }), seed.now(), seed.now());
+    seed.db.prepare("INSERT INTO runs (id, conversation_id, source, state, stop_at_step_boundary, started_at) VALUES ('left', 'a', 'user', 'running', 1, ?)")
+      .run(seed.now());
+    seed.close();
+    const socket = join(dir.path, 'admin.sock');
+    const { select } = probe(dir.path);
+    let services: ReturnType<Daemon['services']> | undefined;
+    const send = vi.fn(async (message: { type: 'abu:healthy' }) => {
+      // The supervisor keeps the release from this message on, so everything listens already. Until
+      // it commits the trial, the admin socket answers with a refusal and sessions wait.
+      expect(message).toEqual({ type: 'abu:healthy' });
+      await expect(adminCall(socket, 'status')).rejects.toThrow('服务器正在处理其他管理操作');
+      await new Promise<void>((done, fail) => {
+        const probeSocket = connect(port, '127.0.0.1');
+        probeSocket.once('connect', () => { probeSocket.destroy(); done(); }).once('error', fail);
+      });
+      const { store } = services!;
+      expect(store.db.prepare("SELECT state FROM runs WHERE id = 'left'").get()).toEqual({ state: 'stopped' });
+    });
+    let daemon: Daemon | undefined;
+    try {
+      daemon = await startDaemon({ ...trialOptions(dir.path, port, { select, send }), extend: (started) => { services = started; } });
+      expect(send).toHaveBeenCalledOnce();
+      expect(select).toHaveBeenCalledOnce();
+      // No update marker is left, so the trial is committed and everything serves.
+      expect(await adminCall(socket, 'status')).toMatchObject({ port, devices: 0 });
+      const { store, identity } = services!;
+      const desktop = pairTestDevice(store, identity, port);
+      const session = new CloudClient({
+        transport: desktop.transport, server: desktop.server, appVersion: '0.63.0', platform: 'darwin', cursor: memoryCursor(), onReset: () => {},
+      });
+      try {
+        expect(await session.connect()).toBe('connected');
+      } finally {
+        session.close();
+        await desktop.host.closeAll();
+      }
+    } finally {
+      await daemon?.stop();
+      dir.remove();
+    }
+  }, 60_000);
+
+  it('withholds the report when the database of the release cannot be opened', async () => {
+    const dir = testDir();
+    mkdirSync(join(dir.path, 'data'));
+    const seed = openStore(join(dir.path, 'data', 'abu.db'));
+    seed.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION + 1}`);
+    seed.close();
+    const { select } = probe(dir.path);
+    const send = vi.fn(async () => {});
+    try {
+      await expect(startDaemon(trialOptions(dir.path, 27953, { select, send }))).rejects.toThrow(/schema version/);
+      expect(select).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      dir.remove();
+    }
+  });
+
+  it('withholds the report and stops serving when the release cannot create a task environment', async () => {
+    const dir = testDir();
+    const port = 27953;
+    const socket = join(dir.path, 'admin.sock');
+    const { driver, select } = probe(dir.path);
+    vi.mocked(driver.create).mockRejectedValue(new Error('task image unavailable'));
+    const send = vi.fn(async () => {});
+    try {
+      await expect(startDaemon(trialOptions(dir.path, port, { select, send }))).rejects.toThrow('task image unavailable');
+      expect(send).not.toHaveBeenCalled();
+      // Stopped: the supervisor sees the process end and restores the previous release.
+      await expect(adminCall(socket, 'status')).rejects.toThrow(/not answering/);
+      expect(process.cwd()).toBe(startedIn);
+      const entry = createServer();
+      await new Promise<void>((done, fail) => entry.once('error', fail).listen(port, () => done()));
+      await new Promise<void>((done) => entry.close(() => done()));
+    } finally {
+      dir.remove();
+    }
+  }, 60_000);
 });

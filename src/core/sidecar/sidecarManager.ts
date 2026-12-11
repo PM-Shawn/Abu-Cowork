@@ -488,7 +488,7 @@ function stringParam(params: unknown, key: string): string | undefined {
   return typeof value === 'string' && value.length <= 256 ? value : undefined;
 }
 
-const ROUTING_META_KEYS = ['runId', 'clientMessageId', 'payloadDigest'] as const;
+const ROUTING_META_KEYS = ['runId', 'conversationId', 'clientMessageId', 'payloadDigest'] as const;
 
 /**
  * #549: diagnostic `mcp_write` headers for the raw-body form. They come from

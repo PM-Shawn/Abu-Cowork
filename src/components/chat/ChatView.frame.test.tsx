@@ -6,7 +6,9 @@ import type { ComponentProps, ReactElement } from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import ChatView from './ChatView';
+import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { useChatStore } from '@/stores/chatStore';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useEnterpriseStore } from '@/stores/enterpriseStore';
 import { getI18n } from '@/i18n';
@@ -62,7 +64,7 @@ vi.mock('./ChatMessageList', async () => {
 
 // The frame is under test; the message rows, the composer and the strips above it are not.
 vi.mock('./MessageGroup', () => ({ default: () => null }));
-vi.mock('./ChatInput', () => ({ default: () => null }));
+vi.mock('./ChatInput', () => ({ default: () => <div data-testid="chat-composer" /> }));
 vi.mock('./AgentStatusStrip', () => ({ default: () => null }));
 vi.mock('./QueuedMessagesStrip', () => ({ default: () => null }));
 
@@ -178,7 +180,43 @@ describe('ChatView frame', () => {
 
   afterEach(() => {
     cleanup();
+    useHandoffStore.setState({ outgoing: {} });
+    useCloudTaskStore.setState({ links: {}, needsFolder: {} });
     vi.useRealTimers();
+  });
+
+  it('replaces the composer with the read-only notice while awaiting the cloud receipt', async () => {
+    const id = setupConversation();
+    render(<ChatView />);
+    expect(await screen.findByTestId('chat-composer')).toBeInTheDocument();
+    act(() => useHandoffStore.setState({ outgoing: { [id]: { serverId: 'server', deviceId: 'office', requestId: 'move', queuedInputs: [], locationRevision: 0 } } }));
+    expect(screen.queryByTestId('chat-composer')).toBeNull();
+    expect(screen.getByText(getI18n().cloudRun.localDispatchUnavailable)).toBeInTheDocument();
+  });
+
+  it('keeps the composer in the read-only copy of a cloud task, whose follow-ups go to the server', async () => {
+    const id = setupConversation();
+    useChatStore.setState((state) => {
+      state.conversations[id].readOnly = true;
+      state.conversationIndex[id].readOnly = true;
+    });
+    useCloudTaskStore.getState().link(id, 'cloud-9');
+    render(<ChatView />);
+    expect(await screen.findByTestId('chat-composer')).toBeInTheDocument();
+    expect(screen.getByTestId('cloud-task-status')).toBeInTheDocument();
+    expect(screen.queryByText(getI18n().cloudRun.localDispatchUnavailable)).toBeNull();
+  });
+
+  it('asks where to put the files of a conversation moving back whose folder is gone', async () => {
+    const id = setupConversation();
+    useChatStore.setState((state) => {
+      state.conversations[id].readOnly = true;
+      state.conversationIndex[id].readOnly = true;
+    });
+    useCloudTaskStore.getState().setNeedsFolder(id, true);
+    render(<ChatView />);
+    expect(await screen.findByRole('button', { name: getI18n().cloud.chooseSaveLocation })).toBeInTheDocument();
+    expect(screen.getByText(getI18n().cloudRun.localDispatchUnavailable)).toBeInTheDocument();
   });
 
   it('shows one loading line while a task is read from disk', () => {

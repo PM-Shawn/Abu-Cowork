@@ -1,14 +1,19 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, mkdirSync, rmSync, statfsSync } from 'node:fs';
-import { open, stat } from 'node:fs/promises';
+import { open, stat, type FileHandle } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { bulkHeaderSchema, MAX_LIBRARY_FILE_BYTES, type BulkHeader } from '@abu/protocol';
+import {
+  BULK_CLOSE_CHANGED, bulkHeaderSchema, MAX_LIBRARY_FILE_BYTES, MAX_SPEED_TEST_BYTES, RpcErrorCode, type BulkHeader, type BulkUploadAck,
+} from '@abu/protocol';
 import type { LinkConnection, LinkStream } from '@abu/link-native';
 import type { Clock } from '../store/store';
 import { LineReader } from './lines';
+import { RpcFailure } from './rpcFailure';
 
 /** A transfer can be started, and resumed from an offset, for 10 minutes after it was offered. */
 export const TRANSFER_TTL_MS = 10 * 60 * 1000;
+/** A speed test sends for 2 seconds; one still sending after this long is cut off. */
+export const SPEED_TEST_DEADLINE_MS = 60 * 1000;
 const HEADER_LIMIT = 4 * 1024;
 const CHUNK = 256 * 1024;
 
@@ -17,7 +22,14 @@ interface DownloadOffer {
   kind: BulkHeader['kind'];
   expiresAt: number;
 }
-type Download = DownloadOffer & ({ read: () => Promise<Uint8Array> } | { stagedPath: string; readers: number });
+/**
+ * What a download serves: bytes it reads when asked, a staged copy it removes when it ends, or
+ * a file opened read-only when it was offered (`handle`), whose `size` bytes are served from
+ * that handle as long as they still hold `sha256`, and which is closed when the offer ends.
+ */
+type Download = DownloadOffer & ({ read: () => Promise<Uint8Array> } | { stagedPath: string; readers: number }
+  | { preparing: true }
+  | { handle: FileHandle; size: number; sha256: string; readers: number });
 
 interface UploadFile {
   path: string;
@@ -34,6 +46,33 @@ interface Upload {
   confirmed: boolean;
   active: boolean;
   expiresAt: number;
+  /** Takes the staged file once its digest matched, before the sender is told; what it throws is the sender's answer (`handOver`). */
+  onConfirmed?: (stagedPath: string) => void;
+}
+
+/** Why an upload stream was not taken: a reason of the stream itself, or the owner's refusal as a JSON-RPC error. */
+type Refusal = Exclude<Extract<BulkUploadAck, { ok: false }>['reason'], 'refused'> | { code: number; message: string };
+
+function ackFor(refusal: Refusal | undefined): BulkUploadAck {
+  if (refusal === undefined) return { ok: true };
+  if (typeof refusal === 'string') return { ok: false, reason: refusal };
+  return { ok: false, reason: 'refused', error: refusal };
+}
+
+/**
+ * Gives a staged upload to its owner (`onConfirmed`). What the owner refuses becomes the
+ * sender's answer: an `RpcFailure` with its own code, anything else as an internal error whose
+ * cause goes to the server's log only.
+ */
+function handOver(upload: Upload): { code: number; message: string } | undefined {
+  try {
+    upload.onConfirmed?.(upload.stagedPath);
+    return undefined;
+  } catch (error) {
+    if (error instanceof RpcFailure) return { code: error.code, message: error.message };
+    console.error(`[transfers] the owner of upload ${upload.file.path} failed to take it:`, error);
+    return { code: RpcErrorCode.internalError, message: 'The server could not keep the uploaded file' };
+  }
 }
 
 /**
@@ -43,6 +82,8 @@ interface Upload {
 export class TransferRegistry {
   private readonly downloads = new Map<string, Download>();
   private readonly uploads = new Map<string, Upload>();
+  /** Speed tests offered and not yet used: their bytes are read and thrown away. */
+  private readonly speedTests = new Map<string, { deviceId: string; expiresAt: number }>();
   private readonly now: Clock;
 
   private readonly available: (directory: string) => number;
@@ -67,14 +108,23 @@ export class TransferRegistry {
     return this.downloads.has(transferId);
   }
 
-  /** Withdraws every transfer of a removed device, its staged files included. */
+  /** Withdraws every transfer of a removed device, its staged files and open files included. */
   revoke(deviceId: string): void {
-    for (const [id, download] of this.downloads) {
-      if (download.deviceId !== deviceId) continue;
-      if ('stagedPath' in download) rmSync(download.stagedPath, { force: true });
-      this.downloads.delete(id);
-    }
+    for (const [id, download] of this.downloads) if (download.deviceId === deviceId) this.endDownload(id, download);
     for (const [id, upload] of this.uploads) if (upload.deviceId === deviceId) this.cancelUpload(deviceId, id);
+    for (const [id, test] of this.speedTests) if (test.deviceId === deviceId) this.speedTests.delete(id);
+  }
+
+  /**
+   * An upload of test data for one speed test (tech plan §11.1); nothing of it is kept. A
+   * computer has one unused offer: a new one replaces it.
+   */
+  offerSpeedTest(deviceId: string): string {
+    this.sweep();
+    for (const [id, test] of this.speedTests) if (test.deviceId === deviceId) this.speedTests.delete(id);
+    const transferId = randomUUID();
+    this.speedTests.set(transferId, { deviceId, expiresAt: this.now() + TRANSFER_TTL_MS });
+    return transferId;
   }
 
   offerFileDownload(deviceId: string, stagedPath: string): string {
@@ -82,6 +132,36 @@ export class TransferRegistry {
     const transferId = randomUUID();
     this.downloads.set(transferId, { deviceId, kind: 'download', stagedPath, readers: 0, expiresAt: this.now() + TRANSFER_TTL_MS });
     return transferId;
+  }
+
+  /**
+   * Offers the first `size` bytes of a file opened read-only, which held `sha256` when it was
+   * offered; the registry closes the handle when the offer ends.
+   */
+  async offerHandleDownload(deviceId: string, limit: number, prepare: () => Promise<{ handle: FileHandle; size: number; sha256: string }>) {
+    if (this.pendingFileDownloads(deviceId) >= limit) throw new RpcFailure(RpcErrorCode.invalidParams, 'Too many downloads are waiting');
+    const transferId = randomUUID();
+    const reservation = { deviceId, kind: 'download' as const, preparing: true as const, expiresAt: this.now() + TRANSFER_TTL_MS };
+    this.downloads.set(transferId, reservation);
+    try {
+      const file = await prepare();
+      if (!this.downloads.has(transferId)) {
+        await file.handle.close();
+        throw new RpcFailure(RpcErrorCode.notFound, 'The download is no longer available');
+      }
+      this.downloads.set(transferId, { deviceId, kind: 'download', ...file, readers: 0, expiresAt: this.now() + TRANSFER_TTL_MS });
+      return { header: { transferId, kind: 'download' as const, offset: 0 }, size: file.size, sha256: file.sha256 };
+    } finally {
+      if (this.downloads.get(transferId) === reservation) this.downloads.delete(transferId);
+    }
+  }
+
+  /** The file downloads a device has been offered and not yet seen end. */
+  pendingFileDownloads(deviceId: string): number {
+    this.sweep();
+    let count = 0;
+    for (const download of this.downloads.values()) if (download.deviceId === deviceId && ('readers' in download || 'preparing' in download)) count++;
+    return count;
   }
 
   cancelFileDownload(deviceId: string, transferId: string): void {
@@ -93,7 +173,8 @@ export class TransferRegistry {
     this.downloads.delete(transferId);
   }
 
-  offerUpload(deviceId: string, directory: string, file: UploadFile, requestId?: string): string {
+  offerUpload(deviceId: string, directory: string, file: UploadFile, requestId?: string,
+    onConfirmed?: (stagedPath: string) => void): string {
     this.sweep();
     if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > MAX_LIBRARY_FILE_BYTES) {
       throw new Error('Library file exceeds the size limit');
@@ -111,6 +192,12 @@ export class TransferRegistry {
         if (upload.file.path !== file.path || upload.file.sha256 !== file.sha256.toLowerCase() || upload.file.size !== file.size) {
           throw new Error('Upload request content changed');
         }
+        // Its bytes went to the owner (`onConfirmed`), which offers it again only when it no
+        // longer holds them: the file is sent again from its start.
+        if (upload.confirmed && upload.onConfirmed) {
+          this.uploads.delete(id);
+          continue;
+        }
         return id;
       }
     }
@@ -120,9 +207,22 @@ export class TransferRegistry {
     this.uploads.set(transferId, {
       deviceId, requestId, file: { ...file, sha256: file.sha256.toLowerCase() },
       stagedPath: join(directory, transferId), received: 0, confirmed: false, active: false,
-      expiresAt: this.now() + TRANSFER_TTL_MS,
+      expiresAt: this.now() + TRANSFER_TTL_MS, onConfirmed,
     });
     return transferId;
+  }
+
+  /**
+   * Offers again an upload that finished before, under its first `transferId`: the sender is
+   * told it is complete, and bytes sent to it are refused (`sizeMismatch`). Nothing is staged.
+   */
+  offerFinishedUpload(deviceId: string, transferId: string, directory: string, file: UploadFile): void {
+    this.sweep();
+    if (this.uploads.has(transferId)) return;
+    this.uploads.set(transferId, {
+      deviceId, file: { ...file, sha256: file.sha256.toLowerCase() }, stagedPath: join(directory, transferId),
+      received: file.size, confirmed: true, active: false, expiresAt: this.now() + TRANSFER_TTL_MS,
+    });
   }
 
   requireSpace(directory: string, bytes: number) {
@@ -165,13 +265,37 @@ export class TransferRegistry {
       onRequest();
       this.sweep();
       if (header.kind === 'upload') {
-        await this.receiveUpload(stream, reader.takeRest(), deviceId, header);
+        if (!await this.receiveUpload(stream, reader.takeRest(), deviceId, header, connection)) return;
         continue;
       }
       const download = this.downloads.get(header.transferId);
-      if (!download || download.deviceId !== deviceId || download.kind !== header.kind) {
+      if (!download || download.deviceId !== deviceId || download.kind !== header.kind || 'preparing' in download
+        || ('handle' in download && download.readers > 0)) {
         connection.close(1, 'unknown transfer');
         return;
+      }
+      if ('handle' in download) {
+        download.readers++;
+        try {
+          if (header.offset > download.size) throw new Error('Bulk offset is past the end of the transfer');
+          const sent = await this.sendChecked(download, header.offset, stream, () => this.downloads.get(header.transferId) === download);
+          if (sent === 'ended') return;
+          if (sent === 'changed') {
+            // The file was written over after it was offered: what was sent is not the file
+            // listed, and the stream is never finished, so the computer keeps none of it.
+            connection.close(BULK_CLOSE_CHANGED.code, BULK_CLOSE_CHANGED.reason);
+            return;
+          }
+          await stream.finish();
+        } finally {
+          download.readers--;
+          // An open file is read once: read to its end or not, its offer ends here and frees its
+          // place among the computer's downloads (`pendingFileDownloads`); a computer that
+          // resumes asks for the file again.
+          if (this.downloads.get(header.transferId) === download) this.endDownload(header.transferId, download);
+          else if (download.readers === 0) void download.handle.close();
+        }
+        continue;
       }
       if ('stagedPath' in download) {
         download.readers++;
@@ -179,15 +303,7 @@ export class TransferRegistry {
           const file = await open(download.stagedPath, 'r');
           try {
             if (header.offset > (await file.stat()).size) throw new Error('Bulk offset is past the end of the transfer');
-            const bytes = Buffer.alloc(CHUNK);
-            let offset = header.offset;
-            for (;;) {
-              if (this.downloads.get(header.transferId) !== download) return;
-              const { bytesRead } = await file.read(bytes, 0, bytes.length, offset);
-              if (bytesRead === 0) break;
-              await stream.write(bytes.subarray(0, bytesRead));
-              offset += bytesRead;
-            }
+            if (!await this.sendFrom(file, header.offset, stream, () => this.downloads.get(header.transferId) === download)) return;
           } finally {
             await file.close();
           }
@@ -207,9 +323,13 @@ export class TransferRegistry {
     }
   }
 
-  private async receiveUpload(stream: LinkStream, rest: Uint8Array, deviceId: string, header: BulkHeader): Promise<void> {
+  /** False when the connection was closed. */
+  private async receiveUpload(stream: LinkStream, rest: Uint8Array, deviceId: string, header: BulkHeader,
+    connection: Pick<LinkConnection, 'close'>): Promise<boolean> {
+    const test = this.speedTests.get(header.transferId);
+    if (test?.deviceId === deviceId) return this.receiveSpeedTest(stream, rest, header, connection);
     const upload = this.uploads.get(header.transferId);
-    let reason: string | undefined;
+    let reason: Refusal | undefined;
     if (!upload || upload.deviceId !== deviceId) reason = 'unknownTransfer';
     else if (upload.active) reason = 'transferInProgress';
     else if (header.offset !== upload.received) reason = 'offsetMismatch';
@@ -232,11 +352,89 @@ export class TransferRegistry {
         upload.active = false;
       }
     }
-    await stream.write(Buffer.from(JSON.stringify(reason ? { ok: false, reason } : { ok: true }) + '\n'));
+    await stream.write(Buffer.from(JSON.stringify(ackFor(reason)) + '\n'));
     await stream.finish();
+    return true;
   }
 
-  private async stageUpload(stream: LinkStream, rest: Uint8Array, upload: Upload, id: string): Promise<string | undefined> {
+  /** Writes a file from `offset` to its end; false when the offer ended on the way. */
+  private async sendFrom(file: FileHandle, offset: number, stream: LinkStream, offered: () => boolean): Promise<boolean> {
+    const bytes = Buffer.alloc(CHUNK);
+    for (let position = offset; ;) {
+      if (!offered()) return false;
+      const { bytesRead } = await file.read(bytes, 0, bytes.length, position);
+      if (bytesRead === 0) return true;
+      await stream.write(bytes.subarray(0, bytesRead));
+      position += bytesRead;
+    }
+  }
+
+  /**
+   * Writes an offered file from `offset` up to the size it had when it was offered, hashing it
+   * from its start as it goes: the bytes before `offset` are read for the hash only. 'changed'
+   * when the file holds fewer bytes or another digest than it was offered with, 'ended' when the
+   * offer ended on the way.
+   */
+  private async sendChecked(download: { handle: FileHandle; size: number; sha256: string }, offset: number, stream: LinkStream,
+    offered: () => boolean): Promise<'sent' | 'changed' | 'ended'> {
+    const hash = createHash('sha256');
+    const bytes = Buffer.alloc(CHUNK);
+    for (let position = 0; position < download.size;) {
+      if (!offered()) return 'ended';
+      const { bytesRead } = await download.handle.read(bytes, 0, Math.min(CHUNK, download.size - position), position);
+      if (bytesRead === 0) return 'changed';
+      const read = bytes.subarray(0, bytesRead);
+      hash.update(read);
+      if (position + bytesRead > offset) await stream.write(read.subarray(Math.max(0, offset - position)));
+      position += bytesRead;
+    }
+    return hash.digest('hex') === download.sha256 ? 'sent' : 'changed';
+  }
+
+  /** Ends a download offer: a staged copy is removed, an open file closed. */
+  private endDownload(transferId: string, download: Download): void {
+    this.downloads.delete(transferId);
+    if ('stagedPath' in download) rmSync(download.stagedPath, { force: true });
+    // A handle being read is closed by its last reader (`serve`).
+    if ('handle' in download && download.readers === 0) void download.handle.close();
+  }
+
+  /**
+   * Reads the test data to its end and answers; the computer times the whole exchange. Data past
+   * `MAX_SPEED_TEST_BYTES` or a test still sending after `SPEED_TEST_DEADLINE_MS` is not read
+   * on: the answer is a refusal and the connection is closed, which ends a read still waiting.
+   * The time is checked after every read, the end of the data included. False when it was closed.
+   */
+  private async receiveSpeedTest(stream: LinkStream, rest: Uint8Array, header: BulkHeader,
+    connection: Pick<LinkConnection, 'close'>): Promise<boolean> {
+    this.speedTests.delete(header.transferId);
+    const started = this.now();
+    let received = rest.length;
+    let reason: string | undefined = header.offset !== 0 ? 'offsetMismatch' : received > MAX_SPEED_TEST_BYTES ? 'sizeMismatch' : undefined;
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<'expired'>((resolve) => { timer = setTimeout(() => resolve('expired'), SPEED_TEST_DEADLINE_MS); });
+    try {
+      while (!reason) {
+        const chunk = await Promise.race([stream.read(CHUNK), deadline]);
+        if (chunk === 'expired' || this.now() - started > SPEED_TEST_DEADLINE_MS) {
+          reason = 'expired';
+          break;
+        }
+        if (chunk === null) break;
+        received += chunk.length;
+        if (received > MAX_SPEED_TEST_BYTES) reason = 'sizeMismatch';
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    await stream.write(Buffer.from(JSON.stringify(reason ? { ok: false, reason } : { ok: true }) + '\n'));
+    await stream.finish();
+    if (!reason) return true;
+    connection.close(1, 'speed test refused');
+    return false;
+  }
+
+  private async stageUpload(stream: LinkStream, rest: Uint8Array, upload: Upload, id: string): Promise<Refusal | undefined> {
     let retain = false;
     try {
       const handle = await open(upload.stagedPath, upload.received === 0 ? 'w' : 'a', 0o600);
@@ -268,6 +466,9 @@ export class TransferRegistry {
       const hash = createHash('sha256');
       for await (const chunk of createReadStream(upload.stagedPath)) hash.update(chunk);
       if (hash.digest('hex') !== upload.file.sha256) return 'digestMismatch';
+      // Refused, the upload ends here: the staged bytes and their space go in `finally`.
+      const refused = handOver(upload);
+      if (refused) return refused;
       upload.confirmed = true;
       retain = true;
     } finally {
@@ -282,11 +483,11 @@ export class TransferRegistry {
     const now = this.now();
     for (const [id, download] of this.downloads) {
       if (download.expiresAt > now || ('readers' in download && download.readers > 0)) continue;
-      if ('stagedPath' in download) rmSync(download.stagedPath, { force: true });
-      this.downloads.delete(id);
+      this.endDownload(id, download);
     }
     for (const [id, upload] of this.uploads) {
       if (upload.expiresAt <= now) this.cancelUpload(upload.deviceId, id);
     }
+    for (const [id, test] of this.speedTests) if (test.expiresAt <= now) this.speedTests.delete(id);
   }
 }

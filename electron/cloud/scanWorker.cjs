@@ -1,0 +1,197 @@
+'use strict';
+
+/**
+ * Reads a folder before it goes to the cloud, in a worker thread so the main process stays
+ * responsive: the manifest of `uploads.begin` (each file's sha256 and the sha256 of each 4 MiB
+ * chunk, executable bits, links that stay inside) and the files left out (tech plan §11.1).
+ * Names go out in NFC; each file keeps the name the disk spells (`localPath`).
+ */
+
+const { createHash } = require('node:crypto');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { isMainThread, parentPort, Worker, workerData } = require('node:worker_threads');
+const { folderIdentity, sameFolderIdentity } = require('./folderIdentity.cjs');
+const { isTemporaryName } = require('./temporaryNames.cjs');
+
+const CHUNK_BYTES = 4 * 1024 * 1024;
+const PROGRESS_EVERY_MS = 200;
+
+/** Following the link from `linkPath` never climbs above the folder. */
+function linkStaysInFolder(linkPath, target) {
+  if (target.startsWith('/') || /^[a-z]:/iu.test(target) || target.includes('\u0000')) return false;
+  let depth = linkPath.split('/').length - 1;
+  for (const part of target.split('/')) {
+    if (part === '..') depth -= 1;
+    else if (part !== '' && part !== '.') depth += 1;
+    if (depth < 0) return false;
+  }
+  return true;
+}
+
+async function hashFile(absolute, size) {
+  const whole = createHash('sha256');
+  const chunks = [];
+  const handle = await fs.open(absolute, 'r');
+  try {
+    const buffer = Buffer.alloc(Math.min(CHUNK_BYTES, Math.max(size, 1)));
+    let offset = 0;
+    while (offset < size) {
+      const length = Math.min(CHUNK_BYTES, size - offset);
+      let filled = 0;
+      while (filled < length) {
+        const { bytesRead } = await handle.read(buffer, filled, length - filled, offset + filled);
+        if (bytesRead === 0) throw new Error('The file changed while it was read');
+        filled += bytesRead;
+      }
+      const chunk = buffer.subarray(0, length);
+      whole.update(chunk);
+      chunks.push(createHash('sha256').update(chunk).digest('hex'));
+      offset += length;
+    }
+    if ((await handle.stat()).size !== size) throw new Error('The file changed while it was read');
+  } finally {
+    await handle.close();
+  }
+  return { sha256: whole.digest('hex'), chunks };
+}
+
+/**
+ * What `isExcludedFromUpload` needs to know of the entry at `absolute`: its kind and, for a
+ * `.key` file, its first bytes (a Keynote deck is a zip file).
+ */
+async function uploadEntry(absolute, stat, relative) {
+  const { KEY_HEAD_BYTES, needsKeyHead } = require('../../src/core/cloud/uploadExclusions.ts');
+  if (stat.isDirectory()) return { kind: 'directory' };
+  if (!stat.isFile()) return { kind: 'other' };
+  if (!needsKeyHead(relative)) return { kind: 'file' };
+  const handle = await fs.open(absolute, 'r');
+  try {
+    const head = Buffer.alloc(KEY_HEAD_BYTES);
+    const { bytesRead } = await handle.read(head, 0, KEY_HEAD_BYTES, 0);
+    return { kind: 'file', head: head.subarray(0, bytesRead) };
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Why the entry at `absolute` is never sent (§11.1), for a folder scan and a single picked file
+ * alike: `sensitive` (its name or content), `hardLink` (another name of the same file may sit
+ * anywhere); null when nothing keeps it back.
+ */
+async function uploadExclusion(absolute, stat, relative) {
+  const { isExcludedFromUpload } = require('../../src/core/cloud/uploadExclusions.ts');
+  if (isExcludedFromUpload(relative, await uploadEntry(absolute, stat, relative))) return 'sensitive';
+  if (stat.isFile() && stat.nlink > 1) return 'hardLink';
+  return null;
+}
+
+async function scan(root, platform, onProgress) {
+  const { isExcludedFromUpload } = require('../../src/core/cloud/uploadExclusions.ts');
+  if (!path.isAbsolute(root)) throw new Error('The folder path must be absolute');
+  const realRoot = await fs.realpath(root);
+  const identity = folderIdentity(realRoot);
+  if (identity === null) throw new Error('The selected path is not a folder');
+  // A selected folder that is itself sensitive (`~/.ssh`), or sits inside one, is left out whole.
+  const rootParts = realRoot.split(path.sep).filter((part) => part !== '');
+  if (isExcludedFromUpload(rootParts.join('/'), { kind: 'directory' })) {
+    return { root, identity, files: [], excluded: [{ path: path.basename(realRoot).normalize('NFC'), reason: 'sensitive' }], totalBytes: 0 };
+  }
+  const { portablePathKey } = require('../../protocol/src/libraryFiles.mjs');
+  const files = [];
+  const excluded = [];
+  let totalBytes = 0;
+  let lastProgress = 0;
+
+  async function walk(directory, localPrefix) {
+    // The names the app writes for a moment are its own, never the person's: neither sent nor listed.
+    const entries = (await fs.readdir(directory)).filter((name) => !isTemporaryName(name)).sort();
+    // Names some computer holds as one file (`portablePathKey`, as the results compare them) are
+    // all left out, with what is inside them: the task could change them and none would come back.
+    const spellings = new Map();
+    for (const name of entries) {
+      const key = portablePathKey(name.normalize('NFC'));
+      spellings.set(key, (spellings.get(key) ?? 0) + 1);
+    }
+    for (const name of entries) {
+      const localPath = localPrefix ? `${localPrefix}/${name}` : name;
+      const relative = localPath.normalize('NFC');
+      if (spellings.get(portablePathKey(name.normalize('NFC'))) > 1) {
+        if (!excluded.some((entry) => entry.path === relative)) excluded.push({ path: relative, reason: 'nameConflict' });
+        continue;
+      }
+      const absolute = path.join(directory, name);
+      const stat = await fs.lstat(absolute);
+      const exclusion = await uploadExclusion(absolute, stat, relative);
+      if (exclusion !== null) {
+        excluded.push({ path: relative, reason: exclusion });
+        continue;
+      }
+      if (stat.isDirectory()) {
+        await walk(absolute, localPath);
+      } else if (stat.isSymbolicLink()) {
+        const target = (await fs.readlink(absolute)).split(path.sep).join('/').normalize('NFC');
+        const real = await fs.realpath(absolute).catch((error) => {
+          if (error.code === 'ENOENT') return null;
+          throw error;
+        });
+        const inside = linkStaysInFolder(relative, target)
+          && (real === null || real === realRoot || real.startsWith(realRoot + path.sep));
+        if (!inside) {
+          excluded.push({ path: relative, reason: 'linkOutside' });
+          continue;
+        }
+        files.push({ path: relative, localPath, kind: 'symlink', size: Buffer.byteLength(target),
+          sha256: createHash('sha256').update(target).digest('hex'), mtime: Math.floor(stat.mtimeMs),
+          executable: false, chunks: [], linkTarget: target });
+      } else if (stat.isFile()) {
+        const digest = await hashFile(absolute, stat.size);
+        files.push({ path: relative, localPath, kind: 'file', size: stat.size, sha256: digest.sha256,
+          mtime: Math.floor(stat.mtimeMs), executable: platform !== 'win32' && (stat.mode & 0o111) !== 0, chunks: digest.chunks });
+        totalBytes += stat.size;
+      } else {
+        excluded.push({ path: relative, reason: 'special' });
+      }
+      const now = performance.now();
+      if (now - lastProgress >= PROGRESS_EVERY_MS) {
+        lastProgress = now;
+        onProgress({ files: files.length, bytes: totalBytes });
+      }
+    }
+  }
+
+  await walk(realRoot, '');
+  if (!sameFolderIdentity(folderIdentity(realRoot), identity)) throw new Error('The selected folder changed during the scan');
+  return { root, identity, files, excluded, totalBytes };
+}
+
+/** Scans `root` in a worker thread; `onProgress` hears the files and bytes read so far. */
+function scanFolder(root, { platform = process.platform, onProgress = () => {} } = {}) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(__filename, { workerData: { root, platform } });
+    let settled = false;
+    worker.on('message', (message) => {
+      if (message.type === 'progress') onProgress(message.progress);
+      else if (message.type === 'done') {
+        settled = true;
+        resolve(message.scan);
+      }
+    });
+    worker.on('error', (error) => {
+      settled = true;
+      reject(error);
+    });
+    worker.on('exit', (code) => {
+      if (!settled) reject(new Error(`The folder scan stopped with code ${code}`));
+    });
+  });
+}
+
+if (!isMainThread && workerData?.root) {
+  // A failure ends the worker with the error, which `scanFolder` rejects with.
+  void scan(workerData.root, workerData.platform, (progress) => parentPort.postMessage({ type: 'progress', progress }))
+    .then((result) => parentPort.postMessage({ type: 'done', scan: result }));
+}
+
+module.exports = { scanFolder, linkStaysInFolder, uploadExclusion, CHUNK_BYTES };

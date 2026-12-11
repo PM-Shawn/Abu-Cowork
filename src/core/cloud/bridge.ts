@@ -10,10 +10,24 @@ import { getI18n } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
 
 export type CloudAction =
+  | 'localStep.lookup' | 'localStep.begin' | 'localStep.complete'
+  | 'interruptions.list' | 'interruptions.dismiss' | 'mirror.watch'
   | 'device.describe' | 'server.get' | 'server.forget' | 'pair.register'
   | 'link.open' | 'link.send' | 'link.read' | 'link.close' | 'bulk.download' | 'bulk.upload'
   | 'backup.choose' | 'backup.receive' | 'backup.remove' | 'backup.open' | 'backup.upload' | 'backup.close'
-  | 'library.snapshot' | 'library.apply' | 'migration.read' | 'migration.save';
+  | 'library.snapshot' | 'library.apply' | 'migration.read' | 'migration.save'
+  | 'upload.scan' | 'upload.speed' | 'upload.speedTest'
+  | 'upload.prepare' | 'upload.list' | 'upload.update' | 'upload.chunk' | 'upload.forget' | 'upload.created'
+  | 'writeBack.folder' | 'writeBack.list' | 'writeBack.save' | 'writeBack.forget' | 'writeBack.chooseFolder' | 'writeBack.inspect' | 'writeBack.download'
+  | 'writeBack.cached' | 'writeBack.releaseDownload'
+  | 'writeBack.place' | 'writeBack.link' | 'writeBack.remove' | 'file.describe' | 'file.send' | 'file.chooseFolder' | 'file.save'
+  | 'turnCopies.chooseFolder' | 'turnCopies.assess' | 'turnCopies.restore';
+
+export function showCloudDiskFull(): string {
+  const title = getI18n().diagnostic.errMap.permDiskFull;
+  useToastStore.getState().addToast({ type: 'error', title });
+  return title;
+}
 
 type CloudReply = { ok: true; value: unknown } | { ok: false; error: { code: string; message: string } };
 
@@ -46,12 +60,14 @@ export async function invokeCloud<T>(action: CloudAction, request: Record<string
   if (!cloud) throw new CloudHostError('unavailable', 'The cloud requires the Abu desktop app');
   const reply = await cloud(action, request);
   if (!reply.ok) {
+    if (reply.error.code === 'ENOSPC') throw new CloudHostError(reply.error.code, getI18n().diagnostic.errMap.permDiskFull);
     if (reply.error.code === 'libraryFileError') {
       const title = getI18n().cloud.libraryFileError;
       useToastStore.getState().addToast({ type: 'error', title });
       throw new CloudHostError(reply.error.code, title);
     }
-    throw new CloudHostError(reply.error.code, reply.error.message);
+    const message = reply.error.code === 'hardLink' ? getI18n().cloud.uploadHardLink : reply.error.message;
+    throw new CloudHostError(reply.error.code, message);
   }
   return reply.value as T;
 }

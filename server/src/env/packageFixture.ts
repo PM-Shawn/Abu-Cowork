@@ -3,13 +3,16 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer, type RequestListener } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { duplexPair } from 'node:stream';
 import { promisify } from 'node:util';
 import { EgressProxy } from './egressProxy';
 
 const exec = promisify(execFile);
 export const wheelName = 'w6probe-1.0-py3-none-any.whl';
+// The test package installs into directories of several Debian packages and through the /lib link of merged /usr.
+export const debPaths = ['usr/share/w6probe/payload', 'usr/games/w6probe', 'usr/local/share/w6probe/payload',
+  'lib/w6probe/payload', 'opt/w6probe/payload', 'var/lib/w6probe/payload', 'etc/w6probe/payload'];
 
 // These package origins run on in-memory streams. All client traffic still
 // crosses envd, the daemon's HTTP parser and its DNS/address policy.
@@ -35,8 +38,10 @@ export async function packageFixture(dir: string) {
   await mkdir(join(dir, 'deb/DEBIAN'), { recursive: true });
   const fields = 'Package: w6probe\nVersion: 1.0\nArchitecture: all\nMaintainer: W6 <test@example.invalid>\nDescription: W6 test package\n';
   await writeFile(join(dir, 'deb/DEBIAN/control'), fields);
-  await mkdir(join(dir, 'deb/usr/share/w6probe'), { recursive: true });
-  await writeFile(join(dir, 'deb/usr/share/w6probe/payload'), 'w6-debian\n');
+  for (const path of debPaths) {
+    await mkdir(dirname(join(dir, 'deb', path)), { recursive: true });
+    await writeFile(join(dir, 'deb', path), 'w6-debian\n');
+  }
   await run('dpkg-deb', ['--root-owner-group', '--build', 'deb', 'w6probe.deb']);
   const deb = await readFile(join(dir, 'w6probe.deb'));
   content.set('/apt/w6probe.deb', deb);

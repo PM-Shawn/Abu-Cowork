@@ -66,6 +66,11 @@ export async function flushWrites(): Promise<void> {
   await writer.flushWrites();
 }
 
+/** Releases the old file state before a handoff installs the ledger from another computer. */
+export function releaseConversationWriter(conversationId: string): Promise<void> {
+  return writer.forgetConversation(conversationId);
+}
+
 export async function checkpointMessages(convId: string, messages: Message[], signal?: AbortSignal): Promise<void> {
   await writer.checkpointMessages(convId, messages, signal);
 }

@@ -2,7 +2,8 @@ use rustix::fs::{FileType, Mode, OFlags, RawMode, Stat, fstat, openat};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use std::{
     collections::HashSet, ffi::{CStr, CString}, fmt, fs::{self, File, OpenOptions}, io,
-    os::{fd::{AsFd, BorrowedFd, OwnedFd}, unix::fs::{MetadataExt, OpenOptionsExt}}, path::Path, sync::{Condvar, Mutex},
+    os::{fd::{AsFd, BorrowedFd, OwnedFd}, unix::fs::{MetadataExt, OpenOptionsExt}}, path::{Path, PathBuf}, sync::{Condvar, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
 };
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
@@ -35,10 +36,21 @@ impl Kind {
 #[serde(deny_unknown_fields)]
 pub struct Workspace { pub kind: Kind, pub id: Id }
 
+/// The root file system an environment starts from: `images/<version>/<kind>-rootfs`.
+/// Tasks run in the task image, connector probes in the connector image of the same version.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ImageKind { Task, Connector }
+impl ImageKind {
+    pub fn rootfs(self) -> &'static str {
+        match self { Self::Task => "task-rootfs", Self::Connector => "connector-rootfs" }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum Request {
-    Create { env_id: Id, workspace: Workspace, image_version: Id, upper_bytes: u64, memory_bytes: u64 },
+    Create { env_id: Id, workspace: Workspace, image_version: Id, image_kind: ImageKind, upper_bytes: u64, memory_bytes: u64 },
     Start { env_id: Id }, Exec { env_id: Id }, Pause { env_id: Id }, Resume { env_id: Id },
     Stop { env_id: Id }, Delete { env_id: Id }, MemoryCurrent { env_id: Id },
     /// Disk use of an environment's writable layer (`envId`) or of a task folder (`workspace`).
@@ -64,9 +76,6 @@ impl Request {
         }
     }
 }
-
-/// The account tasks run as inside an environment.
-pub const TASK_UID: u32 = 1000;
 
 /// One lock per environment: a long request for one environment holds up no other.
 #[derive(Default)]
@@ -533,6 +542,13 @@ pub fn allocated_bytes(root: File) -> io::Result<u64> {
     Ok(total)
 }
 
+/// The `abu` account of the task image. It runs every process of an environment.
+pub const TASK_UID: u32 = 1000;
+pub const TASK_GID: u32 = 1000;
+/// The agent of an environment. Every start mounts the installed, root-owned program here read-only,
+/// over whatever the task left at this path in its own root file system.
+pub const ENVD_PATH: &str = "/usr/local/bin/envd";
+
 pub fn group_allowed(abu_gid: u32, primary: u32, supplementary: &[u32]) -> bool {
     primary == abu_gid || supplementary.contains(&abu_gid)
 }
@@ -565,6 +581,49 @@ pub fn checked_directory(base: &Path, name: &str) -> io::Result<File> {
     Ok(opened)
 }
 
+/// Moves `entry` into `dir` under a name no entry there has and returns that name. The caller
+/// holds both directories still, and the move costs the same whatever lies below `entry`.
+pub fn set_aside(entry: &Path, dir: &Path, prefix: &str) -> io::Result<PathBuf> {
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
+    for attempt in 0..16 {
+        let spare = dir.join(format!("{prefix}{stamp}-{attempt}"));
+        match fs::symlink_metadata(&spare) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        fs::rename(entry, &spare)?;
+        return Ok(spare);
+    }
+    Err(io::Error::other(format!("No spare name in {}", dir.display())))
+}
+
+
+/// Usage and limits of one environment, read from its cgroup directory.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CgroupState {
+    pub bytes: u64,
+    pub memory_max: String,
+    pub cpu_max: String,
+    pub pids_max: String,
+    pub oom_kills: u64,
+}
+
+pub fn cgroup_state(cgroup: &Path) -> io::Result<CgroupState> {
+    let read = |name: &str| Ok::<_, io::Error>(fs::read_to_string(cgroup.join(name))?.trim().to_owned());
+    let events = read("memory.events")?;
+    let oom_kills = events.lines().find_map(|line| line.strip_prefix("oom_kill "))
+        .ok_or_else(|| io::Error::other("Missing oom_kill counter"))?;
+    Ok(CgroupState {
+        bytes: read("memory.current")?.parse().map_err(io::Error::other)?,
+        memory_max: read("memory.max")?,
+        cpu_max: read("cpu.max")?,
+        pids_max: read("pids.max")?,
+        oom_kills: oom_kills.parse().map_err(io::Error::other)?,
+    })
+}
+
 pub fn memory_limit(total: u64) -> io::Result<u64> {
     if total <= 1 << 30 { return Err(io::Error::other("Insufficient host memory")); }
     Ok((total - (1 << 30)).min(4 << 30))
@@ -579,7 +638,7 @@ pub fn memory_limit(total: u64) -> io::Result<u64> {
 /// `cgroup.kill` end them all. Ordinary development work holds far fewer files open than this.
 pub const TASK_OPEN_FILES: u64 = 8192;
 
-pub fn oci_config(env_id: &Id, workspace: &str, skills: &str, total: u64) -> io::Result<serde_json::Value> {
+pub fn oci_config(env_id: &Id, workspace: &str, skills: &str, envd: &str, total: u64) -> io::Result<serde_json::Value> {
     let mut env = vec!["HOME=/home/abu".to_string(), "USER=abu".into(), "LANG=C.UTF-8".into(),
         "PATH=/home/abu/.local/bin:/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
         "NPM_CONFIG_GLOBALCONFIG=/etc/npmrc".into(), "NODE_USE_ENV_PROXY=1".into(), "PLAYWRIGHT_BROWSERS_PATH=/opt/playwright".into()];
@@ -590,7 +649,7 @@ pub fn oci_config(env_id: &Id, workspace: &str, skills: &str, total: u64) -> io:
     }
     Ok(serde_json::json!({
         "ociVersion":"1.0.2", "root":{"path":"merged","readonly":false},
-        "process":{"terminal":false,"user":{"uid":TASK_UID,"gid":1000,"additionalGids":[unsafe { libc::getegid() }]},"args":["/usr/local/bin/envd"],
+        "process":{"terminal":false,"user":{"uid":TASK_UID,"gid":TASK_GID,"additionalGids":[unsafe { libc::getegid() }]},"args":[ENVD_PATH],
             "cwd":"/workspace","env":env,"noNewPrivileges":true,
             "rlimits":[{"type":"RLIMIT_NOFILE","hard":TASK_OPEN_FILES,"soft":TASK_OPEN_FILES}],
             "capabilities":{"bounding":[],"effective":[],"permitted":[],"inheritable":[],"ambient":[]}},
@@ -601,7 +660,8 @@ pub fn oci_config(env_id: &Id, workspace: &str, skills: &str, total: u64) -> io:
             {"destination":"/dev/pts","type":"devpts","source":"devpts","options":["nosuid","noexec","newinstance","ptmxmode=0666","mode=0620"]},
             {"destination":"/sys","type":"sysfs","source":"sysfs","options":["ro","nosuid","noexec","nodev"]},
             {"destination":"/workspace","type":"bind","source":workspace,"options":["bind","rw","nosuid","nodev"]},
-            {"destination":"/opt/abu-skills","type":"bind","source":skills,"options":["bind","ro","nosuid","nodev"]}
+            {"destination":"/opt/abu-skills","type":"bind","source":skills,"options":["bind","ro","nosuid","nodev"]},
+            {"destination":ENVD_PATH,"type":"bind","source":envd,"options":["bind","ro","nosuid","nodev"]}
         ],
         "linux":{"namespaces":[{"type":"pid"},{"type":"mount"},{"type":"ipc"},{"type":"uts"},{"type":"network"}],
             "cgroupsPath":format!("/system.slice/abu-envctl.service/{}",env_id.get()),

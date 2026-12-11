@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { once } from 'node:events';
 import { availableParallelism, totalmem } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { PAIR_TCP_PORT } from '@abu/protocol';
 import { listDevices } from '../store/devices';
 import { createServerIdentity, setPrimaryRelay, type ServerIdentity } from '../store/identity';
@@ -23,6 +23,15 @@ import { listDeviceTools } from './connectors';
 import { registerRunMethods, RunService } from './runs';
 import { registerMigrationMethods } from './migration';
 import { libraryStagingDirectory } from './library';
+import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
+import { holdWorkingFolder } from './heldFolder';
+import { createResults, registerResultMethods } from './results';
+import { registerMirrorMethods } from './mirrors';
+import { registerHandoffMethods } from './handoff';
+import { applyFileOps } from './fileOps';
+import { registerRemoteMethods } from './remote';
+import { createUploads, registerUploadMethods, type Uploads } from './uploads';
+import { createTasks, markWriteBackPending, registerTaskMethods } from './workspaces';
 import { readWorkerSettings } from './workerSettings';
 import { AutomationService } from '../scheduler/timer';
 import { registerAutomationMethods } from '../scheduler/schedules';
@@ -68,13 +77,18 @@ export interface DaemonOptions {
   /** Task runs: the queue, worker processes and their environments. */
   runs?: RunsConfig;
   webhookOrigin?: string;
-  updateTrial?: boolean;
   restart?: () => void;
   acmeDirectoryUrl?: string;
+  /**
+   * Set while the supervisor tries this release after an update (`ABU_UPDATE_TRIAL=1`): once
+   * everything serves, the daemon checks a worker and a task environment and reports health,
+   * or stops. `{}` checks with the real environment driver and reports to the supervisor.
+   */
+  updateTrial?: Parameters<typeof reportUpdateHealth>[1];
 }
 
 export interface RunsConfig {
-  envDriver: () => EnvDriver;
+  envDriver: (dataDir: string) => EnvDriver;
   imageVersion: string;
   workerPath: string;
   resourceDir: string;
@@ -98,15 +112,33 @@ function gateFor(store: Store, identity: ServerIdentity): GateClient | undefined
   return relay === undefined ? undefined : new GateClient(selfDeployedGate(relay), identity.endpointKey, store.now);
 }
 
-export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
-  let trialPending = options.updateTrial === true;
+function absoluteDaemonPaths(options: DaemonOptions): DaemonOptions {
+  return {
+    ...options,
+    dataDir: resolve(options.dataDir),
+    adminSocket: resolve(options.adminSocket),
+    runs: options.runs && { ...options.runs, workerPath: resolve(options.runs.workerPath), resourceDir: resolve(options.runs.resourceDir) },
+  };
+}
+
+export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
+  const options = absoluteDaemonPaths(input);
+  let trialPending = options.updateTrial !== undefined;
   const trialReady = trialPending ? Promise.withResolvers<void>() : undefined;
-  if (trialPending && !options.runs) throw new Error('An update trial requires the task runtime');
+  if (trialPending && !options.runs) throw new Error('An update trial checks the task runtime, which this daemon does not run');
   const adminGid = prepareAdminDirectory(options.adminSocket, options.adminGroup);
   mkdirSync(options.dataDir, { recursive: true, mode: 0o750 });
   recoverRestore(options.dataDir);
+  // Work in a task's folder returns here, a folder no task can move (`inFolder`).
+  const startedIn = process.cwd();
+  holdWorkingFolder(options.dataDir);
   const store = openStore(join(options.dataDir, 'abu.db'));
+  // File changes of handoff steps that committed before the previous daemon stopped.
+  applyFileOps(store);
   rmSync(libraryStagingDirectory(store), { recursive: true, force: true });
+  // Offers live in memory: staged downloads and unfinished folder files of a previous run are
+  // no longer anyone's. Upload chunks stay; their uploads resume.
+  rmSync(join(options.dataDir, 'staging'), { recursive: true, force: true });
   const identity = createServerIdentity(store);
   let gate = gateFor(store, identity);
   async function registerRestoredAddress() {
@@ -132,7 +164,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   let restoring = false;
   let freezingUpdate = false;
   let changingRelay = false;
-  const driver = options.runs?.envDriver();
+  const driver = options.runs?.envDriver(options.dataDir);
   let stopStorage: (() => Promise<void>) | undefined;
   let automation: AutomationService | undefined;
   const address = () => gate && ({
@@ -162,10 +194,24 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       ensureCertificate: async () => { if (!options.webhookOrigin) await tls.ensureCertificate(); },
     });
   }
+  /** The uploads of the running link services; each start of them replaces it. */
+  let uploads: Uploads | null = null;
   const startLink = async () => {
     const started = await startLinkServices({ store, identity, versions: options.versions, bindPort: options.port,
       gate: () => gate, browser: () => browser, trialPending: () => trialPending });
-    if (options.runs) registerRunMethods(started.router, () => runs!);
+    uploads?.stop();
+    uploads = createUploads(store, started.transfers);
+    registerUploadMethods(started.router, uploads);
+    registerMirrorMethods(started.router, store, started.events);
+    registerRemoteMethods(started.router, store, started.registry);
+    const results = createResults(store, started.transfers);
+    registerResultMethods(started.router, results);
+    registerCloudFolderMethods(started.router, createCloudFolders(store, started.transfers));
+    if (options.runs) {
+      registerHandoffMethods(started.router, store, () => runs!, started.events, async (id) => (await results.changes(id)).changes);
+      registerRunMethods(started.router, () => runs!);
+      registerTaskMethods(started.router, createTasks(store, () => runs!, started.registry));
+    }
     if (automation) registerAutomations(started, automation);
     registerManagementSettings(started.router, store, availableParallelism(), totalmem());
     registerBackupSettings(started.router, store);
@@ -193,9 +239,10 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir,
       // What the paired desktops synced, read again for each run.
       settings: () => readWorkerSettings(store), deviceTools: () => listDeviceTools(store),
-      egress: (envId) => new EgressProxy(envId),
-    }, pauseDispatch || !!options.updateTrial);
-    runs.setUpdatePause(pauseDispatch || !!options.updateTrial, pauseAtBoundary);
+      deviceSessions: () => link.registry, egress: (envId) => new EgressProxy(envId),
+      onRunEnded: (conversationId) => markWriteBackPending(store, conversationId),
+    }, pauseDispatch || trialPending);
+    runs.setUpdatePause(pauseDispatch || trialPending, pauseAtBoundary);
     automation = new AutomationService(store, runs, () => link.events);
     registerAutomations(link, automation);
     if (!trialPending) automation.start();
@@ -233,7 +280,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   };
   registerStorage();
   const settingsSynced = () => runs?.settingsSynced();
-  let scanLibrary = registerMigrationMethods(store, link, settingsSynced);
+  let scanLibrary = registerMigrationMethods(store, link, settingsSynced, options.runs?.imageVersion);
   const librarySweep = setInterval(() => scanLibrary(), 1_000);
   librarySweep.unref();
   const entry: PairEntry = await pairing.startEntry(options.port, undefined, store.now);
@@ -390,7 +437,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
         updates.register(link.router);
         registerBackups();
         registerStorage();
-        scanLibrary = registerMigrationMethods(store, link, settingsSynced);
+        scanLibrary = registerMigrationMethods(store, link, settingsSynced, options.runs?.imageVersion);
         await options.extend?.(services());
         return { relay: config.relayUrl };
       }
@@ -411,19 +458,8 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     }
   };
   const admin: AdminSocket = await startAdminSocket(options.adminSocket, handler, adminGid);
-  if (options.updateTrial && options.runs) {
-    await reportUpdateHealth({ store, link, ...options.runs });
-    // Both supervisors remove this marker only after committing a successful trial.
-    const pending = join(options.dataDir, 'update', 'pending');
-    const signal = AbortSignal.timeout(120_000);
-    while (existsSync(pending)) await delay(100, undefined, { signal });
-    trialPending = false;
-    automation?.start();
-    runs?.setUpdatePause(pauseDispatch, pauseAtBoundary);
-    trialReady?.resolve();
-  }
 
-  return {
+  const daemon: Daemon = {
     services,
     async stop() {
       clearInterval(librarySweep);
@@ -440,9 +476,35 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       await entry.close();
       await pairing.close();
       await link.stop();
+      uploads?.stop();
       store.close();
+      holdWorkingFolder(startedIn);
     },
   };
+  if (options.updateTrial && options.runs) {
+    // The database is migrated, the link and the pairing entry listen, the admin socket answers
+    // and the run queue has recovered. The supervisor keeps this release once the report
+    // arrives; a release that cannot report stops serving, and the supervisor restores the
+    // previous one when the process ends.
+    let reported = false;
+    try {
+      await reportUpdateHealth({ store, link, ...options.runs }, options.updateTrial);
+      reported = true;
+    } finally {
+      if (!reported) await daemon.stop();
+    }
+    // Until the supervisor commits the trial, a rollback restores the data snapshot taken before
+    // the update, so sessions, pairing, automations and runs wait. Both supervisors remove this
+    // marker only after committing a successful trial.
+    const pending = join(options.dataDir, 'update', 'pending');
+    const signal = AbortSignal.timeout(120_000);
+    while (existsSync(pending)) await delay(100, undefined, { signal });
+    trialPending = false;
+    automation?.start();
+    runs?.setUpdatePause(pauseDispatch, pauseAtBoundary);
+    trialReady?.resolve();
+  }
+  return daemon;
 }
 
 export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: string; adminSocket?: string; adminGroup?: string; port?: string }, serverVersion: string, workerPath: string): DaemonOptions {
@@ -457,9 +519,9 @@ export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: stri
     if (!value) throw new Error(`${name} is not set`);
     return value;
   };
-  return {
+  return absoluteDaemonPaths({
     dataDir: args.dataDir ?? env.ABU_DATA_DIR ?? DEFAULT_DATA_DIR,
-    updateTrial: env.ABU_UPDATE_TRIAL === '1',
+    updateTrial: env.ABU_UPDATE_TRIAL === '1' ? {} : undefined,
     restart: () => process.exit(1),
     webhookOrigin: env.ABU_WEBHOOK_ORIGIN,
     acmeDirectoryUrl: env.ABU_ACME_DIRECTORY_URL,
@@ -473,5 +535,5 @@ export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: stri
       workerPath,
       resourceDir: required(DAEMON_REQUIRED_ENV.resourceDir),
     },
-  };
+  });
 }

@@ -74,6 +74,42 @@ describe('desktop and daemon', () => {
   };
   const code = () => daemon!.services().pairing.currentCode()!.code;
 
+  it('resumes a computer ledger by line and makes it readable on a second computer', async () => {
+    const running = await start();
+    await connection.start();
+    await connection.pair(code(), `127.0.0.1:${PORT}`);
+    const { store, identity } = running.services();
+    const firstId = connection.getSnapshot().server!.deviceId;
+    const createdAt = listDevices(store).find(device => device.deviceId === firstId)!.pairedAt + 1;
+    const id = 'office-notes';
+    const index = { version: 1, entries: { [id]: { id, title: 'Office notes', createdAt, updatedAt: createdAt, messageCount: 2 } } };
+    const line = (number: number) => ({ id: `note-${number}`, role: 'user' as const, content: String(number), timestamp: createdAt });
+    const send = (ledgerFromLine: number, number: number) => connection.call('conversations.mirror', {
+      id, index, ledgerFromLine, lines: [line(number)], checkpoint: null, clientRequestId: newRequestId(),
+    });
+    await expect(send(1, 2)).rejects.toMatchObject({ code: -32602 });
+    await send(0, 1);
+    await send(0, 1);
+    await send(1, 2);
+    const other = pairTestDevice(store, identity, PORT, 'Laptop');
+    const laptop = new CloudClient({ transport: other.transport, server: other.server, appVersion: '1', platform: 'darwin', cursor: memoryCursor(), onReset: () => {} });
+    try {
+      await laptop.connect();
+      expect((await laptop.call('conversations.read', { id })).lines).toEqual([line(1), line(2)]);
+      await expect(laptop.call('conversations.mirror', {
+        id, index, ledgerFromLine: 2, lines: [line(3)], checkpoint: null, clientRequestId: newRequestId(),
+      })).rejects.toMatchObject({ code: -32602 });
+      const old = { ...index.entries[id], createdAt: createdAt - 2 };
+      await expect(connection.call('conversations.mirror', {
+        id: 'old', index: { version: 1, entries: { old: { ...old, id: 'old' } } }, ledgerFromLine: 0,
+        lines: [line(1)], checkpoint: null, clientRequestId: newRequestId(),
+      })).rejects.toMatchObject({ code: -32602 });
+    } finally {
+      laptop.close();
+      await other.host.closeAll();
+    }
+  });
+
   beforeEach(() => {
     dir = testDir();
     secrets = new Map();

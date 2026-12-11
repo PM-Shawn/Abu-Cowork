@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"event","params":{"seq":13,"type":"localStep.denied","conversationId":"conversation-1","payload":{"conversationId":"conversation-1","runId":"run-1","deviceId":"device-1","toolName":"read_device_file","toolUseId":"read-1","argsSha256":"936a11c2ffafbb010f2573036bb036cb05cacbaf3c683f63968786d35fb85c33"}}}

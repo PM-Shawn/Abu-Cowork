@@ -12,9 +12,13 @@
  *       ├── before/manifest.json   while the turn runs: captured paths and what each held
  *       ├── before/{pathHash}      the bytes one captured file held before the turn
  *       ├── undo.json              once settled: the files that can be restored
- *       └── after/{pathHash}       the bytes a file held when the turn was undone
+ *       ├── after/{pathHash}       the bytes a file held when the turn was undone
+ *       └── write-back/            a cloud task's write-back: what the main process kept of
+ *                                  every file it changed, at any size (`writeBackCopies.cjs`)
  *
- * A settled turn keeps its directory only when it has a file to restore.
+ * A settled turn keeps its directory only when it has a file to restore. A
+ * write-back's turn takes its undo record from `write-back/entries.json`, and
+ * its copies stay for as long as the turn's record: the copy limit leaves them.
  *
  * Runs in the renderer. The user's files are read through the fs bridge, the
  * conversation directory through plugin-fs, as the rest of the conversation
@@ -44,10 +48,12 @@ import {
   isAbsoluteFilePath,
   jsonValueOf,
   parseTurnUndoRecord,
+  parseWriteBackCopies,
   pathHashOf,
   sha256Hex,
   type TurnUndoEntry,
   type TurnUndoRecord,
+  type WriteBackCopies,
 } from './turnUndoRecord';
 
 /** Files kept in one saved turn; the rest are counted in `moreFiles`. */
@@ -65,6 +71,8 @@ const BEFORE_DIRNAME = 'before';
 const AFTER_DIRNAME = 'after';
 const MANIFEST_FILENAME = 'manifest.json';
 const UNDO_FILENAME = 'undo.json';
+const WRITE_BACK_DIRNAME = 'write-back';
+const WRITE_BACK_ENTRIES_FILENAME = 'entries.json';
 
 /** Bytes of before and after copies one conversation keeps; beyond it the oldest turns lose theirs. */
 export const MAX_CONVERSATION_COPY_BYTES = 200 * 1024 * 1024;
@@ -127,6 +135,8 @@ export interface TurnIndexEntry {
   settledAt?: number;
   /** Bytes of the copies the turn keeps on disk. */
   copyBytes?: number;
+  /** A write-back's turn: its copies are kept with its record and outside the copy limit. */
+  writeBack?: true;
 }
 
 /** loopId → totals of a turn that changed at least one file. */
@@ -353,6 +363,7 @@ function parseTurnIndex(text: string): ParsedTurnIndex | null {
       || !(entry.copyBytes === undefined || isCount(entry.copyBytes))
       || !(entry.undoneCount === undefined || isCount(entry.undoneCount))
       || !(entry.undoneName === undefined || typeof entry.undoneName === 'string')
+      || !(entry.writeBack === undefined || entry.writeBack === true)
     ) {
       return null;
     }
@@ -369,6 +380,7 @@ function parseTurnIndex(text: string): ParsedTurnIndex | null {
         ...(entry.undone ? { undone: true } : {}),
         settledAt: entry.settledAt ?? 0,
         copyBytes: entry.copyBytes ?? 0,
+        ...(entry.writeBack ? { writeBack: true as const } : {}),
       };
     } else if (entry.undone && entry.undoneCount) {
       index[loopId] = {
@@ -503,10 +515,11 @@ interface TurnUndoMarks {
   restorable: number;
   undone: boolean;
   copyBytes: number;
+  writeBack: boolean;
 }
 
 function undoMarksOf(record: TurnUndoRecord, copyBytes: number): TurnUndoMarks {
-  return { restorable: record.entries.length, undone: record.state === 'undone', copyBytes };
+  return { restorable: record.entries.length, undone: record.state === 'undone', copyBytes, writeBack: record.copies === 'writeBack' };
 }
 
 /**
@@ -527,6 +540,7 @@ function putIndexEntry(index: TurnIndex, loopId: string, entry: TurnIndexEntry, 
     ...(marks.undone ? { undone: true } : {}),
     settledAt: index[loopId]?.settledAt ?? latest + 1,
     copyBytes: marks.copyBytes,
+    ...(marks.writeBack ? { writeBack: true as const } : {}),
   };
 }
 
@@ -845,7 +859,7 @@ async function measureCopies(dir: string, loopId: string): Promise<number> {
 async function trimCopies(conversationId: string, dir: string, settling: string, turn?: TurnScope): Promise<string[]> {
   const index = await loadIndex(dir);
   const kept = Object.entries(index)
-    .filter(([, entry]) => entry.restorable)
+    .filter(([, entry]) => entry.restorable && !entry.writeBack)
     .sort(([, a], [, b]) => (a.settledAt ?? 0) - (b.settledAt ?? 0));
   let bytes = kept.reduce((sum, [, entry]) => sum + (entry.copyBytes ?? 0), 0);
   const dropped: string[] = [];
@@ -880,12 +894,14 @@ async function trimCopies(conversationId: string, dir: string, settling: string,
 /**
  * Leaves in a turn's before directory only the copies its record names: the
  * manifest and the copies of the other captured files are removed, and the
- * directory itself when no copy is left.
+ * directory itself when no copy is left. A write-back's record names the
+ * copies of `write-back/`, so its before directory goes whole.
  */
 async function pruneBeforeCopies(dir: string, loopId: string, record: TurnUndoRecord): Promise<void> {
   const beforeDir = beforeDirPath(dir, loopId);
   if (!(await exists(beforeDir))) return;
-  const kept = new Set(record.entries.filter((entry) => entry.before === 'file').map((entry) => entry.hash));
+  const named = record.copies === 'writeBack' ? [] : record.entries.filter((entry) => entry.before === 'file');
+  const kept = new Set(named.map((entry) => entry.hash));
   for (const item of await readDir(beforeDir)) {
     if (!kept.has(item.name)) await remove(joinConversationPath(beforeDir, item.name), { recursive: true });
   }
@@ -916,15 +932,41 @@ async function releaseTurnFiles(turn: TurnScope): Promise<void> {
   if (failures.length) throw new AggregateError(failures.map(result => result.reason), 'Turn file release failed');
 }
 
+/** What a write-back kept in the turn (`write-back/entries.json`), or null for a turn of the file tools. */
+async function readWriteBackCopies(dir: string, loopId: string): Promise<WriteBackCopies | null> {
+  const path = joinConversationPath(turnDirPath(dir, loopId), WRITE_BACK_DIRNAME, WRITE_BACK_ENTRIES_FILENAME);
+  if (!(await exists(path))) return null;
+  return parseWriteBackCopies(await readTextFile(path));
+}
+
+/**
+ * The files a write-back changed that no capture compared, such as a cloud copy
+ * saved beside a file: listed without line counts.
+ */
+async function uncapturedWriteBackFiles(turn: TurnScope, copies: WriteBackCopies, captured: TurnChangedFile[]): Promise<TurnChangedFile[]> {
+  const home = await homeDirectory();
+  const compared = new Set(captured.map((file) => file.path));
+  return copies.entries.filter((entry) => !compared.has(entry.path)).map((entry) => ({
+    path: entry.path,
+    display: displayPathOf(entry.path, turn.workspaceRoots, home),
+    status: entry.before === 'absent' ? 'created' : entry.after === 'absent' ? 'deleted' : 'modified',
+  }));
+}
+
 async function settleTurnContent(turn: TurnScope, entries: ManifestEntry[]): Promise<string[]> {
   if (!turn.isConversationPresent()) return [];
   const dir = await changesDir(turn.conversationId);
   try {
     await assertTurnFiles(turn);
-    const { files: captured, restorable, tooLarge, copyBytes } = await compareCapturedFiles(dir, turn, entries);
+    const compared = await compareCapturedFiles(dir, turn, entries);
+    const { restorable, tooLarge, copyBytes } = compared;
+    const writeBack = await readWriteBackCopies(dir, turn.loopId);
+    const captured = writeBack ? [...compared.files, ...(await uncapturedWriteBackFiles(turn, writeBack, compared.files))] : compared.files;
     if (!turn.isConversationPresent()) return [];
-    const record = restorable.length > 0 ? createTurnUndoRecord(turn.loopId, restorable, tooLarge) : null;
-    let marks = record ? undoMarksOf(record, copyBytes) : null;
+    const record = writeBack
+      ? (writeBack.entries.length > 0 ? { ...createTurnUndoRecord(turn.loopId, writeBack.entries, []), copies: 'writeBack' as const } : null)
+      : restorable.length > 0 ? createTurnUndoRecord(turn.loopId, restorable, tooLarge) : null;
+    let marks = record ? undoMarksOf(record, writeBack ? 0 : copyBytes) : null;
     let dropped: string[] = [];
     if (captured.length > 0) await saveTurn(dir, turn.loopId, captured, marks, turn);
     if (record) {
@@ -942,7 +984,8 @@ async function settleTurnContent(turn: TurnScope, entries: ManifestEntry[]): Pro
     assertTurnActive(turn);
     if (captured.length > 0) emitSaved(turn.conversationId, turn.loopId);
 
-    const listed = await compareWorkspaceWithBaseline(turn, entries);
+    const listedPaths = new Set(captured.map((file) => file.path));
+    const listed = (await compareWorkspaceWithBaseline(turn, entries)).filter((file) => !listedPaths.has(file.path));
     if (!turn.isConversationPresent()) return dropped;
     if (listed.length > 0) await saveTurn(dir, turn.loopId, [...captured, ...listed], marks, turn);
     await assertTurnFiles(turn);
@@ -1174,22 +1217,24 @@ async function recoverInterruptedTurns(conversationId: string): Promise<void> {
       continue;
     }
     const manifestPath = joinConversationPath(beforeDirPath(dir, loopId), MANIFEST_FILENAME);
-    if (!(await exists(manifestPath))) {
+    const manifest = (await exists(manifestPath)) ? parseManifest(await readTextFile(manifestPath)) : null;
+    // A write-back that stopped before any capture still kept what it changed.
+    const writeBack = manifest ? null : await readWriteBackCopies(dir, loopId);
+    if (!manifest && !writeBack) {
       await removeTurnDir(dir, loopId);
       continue;
     }
-    const manifest = parseManifest(await readTextFile(manifestPath));
     const dropped = await settleTurn(
       {
         conversationId,
         loopId,
         workspacePath: null,
-        workspaceRoots: manifest.workspaceRoots,
+        workspaceRoots: manifest ? manifest.workspaceRoots : [writeBack!.root],
         scopeId: undefined,
         baseline: null,
         isConversationPresent: () => true,
       },
-      manifest.entries,
+      manifest ? manifest.entries : [],
     );
     for (const droppedLoopId of dropped) records.delete(droppedLoopId);
     const record = await loadUndoRecord(dir, loopId);

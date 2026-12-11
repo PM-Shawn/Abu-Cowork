@@ -16,6 +16,7 @@ const texts: Record<RunFailureReason, (t: TranslationDict['cloud']) => string> =
   watchPermissionDenied: t => t.runFailedWatchPermissionDenied,
   watchLimitReached: t => t.runFailedWatchLimitReached,
   watchTooLarge: t => t.runFailedWatchTooLarge,
+  restoredElsewhere: t => t.runStoppedRestoredElsewhere,
 };
 
 /** What the desktop shows for a cloud run that failed with `reason`, in its interface language. */

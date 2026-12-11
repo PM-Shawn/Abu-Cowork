@@ -6,8 +6,12 @@
  */
 import { channelGroup, type CompatibilityResult, type methods } from '@abu/protocol';
 import type { z } from 'zod';
+import { watchRemoteControl } from './remoteControl';
+import { watchConversationMirrors } from './conversationMirror';
+import { localConversationId } from './handoffStore';
 import type { AutomationSession } from './scheduleLocation';
 import { APP_VERSION } from '@/utils/version';
+import { restoreDequeuedUserInput } from '@/core/agent/userInputQueue';
 import { getPlatform } from '@/utils/platform';
 import {
   CloudHostError,
@@ -16,6 +20,7 @@ import {
   loadPairedServer,
   localCursorStorage,
   registerServer,
+  showCloudDiskFull,
 } from './bridge';
 import {
   CLOSE_NOT_PAIRED,
@@ -75,6 +80,7 @@ export { OFFICIAL_ZONES };
 export const RECONNECT_DELAYS_MS = [1_000, 2_000, 5_000, 10_000, 30_000] as const;
 
 export interface CloudConnectionDeps {
+  onConnected?(client: CloudClient, server: PairedServer): () => void;
   register: typeof registerServer;
   loadServer(): Promise<PairedServer | null>;
   forgetServer(): Promise<null>;
@@ -146,7 +152,8 @@ export class CloudConnection {
       return;
     }
     this.update({ server });
-    await this.connect();
+    const completed = this.deps.onConnected && import('./handoff').then(module => module.resumeCompletedHandoffs());
+    await Promise.all([completed, this.connect()]);
   }
 
   /** Connects now; while offline this also cuts the wait before the next attempt. */
@@ -162,6 +169,7 @@ export class CloudConnection {
       platform: this.deps.platform(),
       cursor: this.deps.cursor(server.serverId),
       onReset: () => this.bumpRevision(),
+      onDiskFull: showCloudDiskFull,
     });
     this.client = client;
     this.update({ status: 'connecting', reason: undefined });
@@ -183,7 +191,9 @@ export class CloudConnection {
       return;
     }
     this.attempts = 0;
+    const stopDevice = this.deps.onConnected?.(client, server);
     client.onStateChange((next) => {
+      if (next === 'disconnected') stopDevice?.();
       if (next === 'disconnected' && this.client === client) this.ended(client);
     });
     if (client.hello) {
@@ -192,8 +202,20 @@ export class CloudConnection {
     this.update({ status: 'connected', revision: this.snapshot.revision + 1 });
     try {
       await client.subscribe(null, (event) => {
+        if (event.type === 'handoff.ready' && this.deps.onConnected) {
+          void import('./handoff').then(({ receiveHandoffReady }) => receiveHandoffReady(event.payload));
+        }
+        if (event.type === 'handoff.pendingChanged' && this.deps.onConnected &&
+            (event.payload as { deviceId: string }).deviceId === server.deviceId) {
+          void import('./handoff').then(({ resumePendingHandoffs }) => resumePendingHandoffs());
+        }
+        if ((event.type === 'conversation.lines' || event.type === 'conversation.mirrorChanged') && event.conversationId && this.deps.onConnected) {
+          const id = localConversationId(event.conversationId, server.serverId);
+          void import('./handoff').then(({ refreshCloudCopy }) => refreshCloudCopy(id));
+        }
         for (const listener of this.eventListeners) listener(event);
       });
+      if (this.deps.onConnected) await (await import('./handoff')).resumePendingHandoffs();
     } catch (error) {
       // The state listener above already handles a connection that ended meanwhile.
       if (!isConnectionLoss(error)) throw error;
@@ -265,7 +287,14 @@ export class CloudConnection {
     return client;
   }
 
-  call: CloudClient['call'] = (method, params) => this.connected().call(method, params);
+  call: CloudClient['call'] = async (method, params) => {
+    const result = await this.connected().call(method, params);
+    if (method === 'tasks.stop' && 'queuedInputs' in result && Array.isArray(result.queuedInputs) && params && 'conversationId' in params) {
+      for (const input of [...result.queuedInputs].reverse()) restoreDequeuedUserInput(params.conversationId, input);
+    }
+    return result;
+  };
+  prepareCall: CloudClient['prepareCall'] = (method, params) => this.connected().prepareCall(method, params);
 
   connectionClock() {
     const client = this.client;
@@ -326,6 +355,12 @@ function hostPlatform(): Platform {
 }
 
 export const cloudConnection = new CloudConnection({
+  onConnected: (client, server) => {
+    const stopRemote = watchRemoteControl(client, server.deviceId, server.serverId);
+    const controller = new AbortController();
+    void watchConversationMirrors(client, server, controller.signal);
+    return () => { controller.abort(); stopRemote(); };
+  },
   register: registerServer,
   loadServer: loadPairedServer,
   forgetServer: forgetPairedServer,

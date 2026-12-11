@@ -24,6 +24,7 @@ import cloudPackage from '../../../protocol/fixtures/v1/handoff.toCloud.request.
 import { RECOVERED_OUTPUT_BYTES } from './commandLog';
 import { REMINDER_DELAY_MS } from './reminders';
 import { registerRunMethods } from './runs';
+import { createTasks, registerTaskMethods } from './workspaces';
 import { AutomationService } from '../scheduler/timer';
 import { createPayload } from '../backup/create';
 import { undoRestore } from '../backup/restore';
@@ -943,6 +944,26 @@ describe('RunService', () => {
         pageBody.release('PAGE_BODY_MARKER');
         await desk.close();
       }
+    }, 60_000);
+
+    it('runs a conversation a computer gave back to the cloud after a restore with the synced permission mode and model', async () => {
+      const fixture = await open({ answer: script({ TASK_A: ['Done.'] }) });
+      const router = new MethodRouter();
+      registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+      registerTaskMethods(router, createTasks(fixture.store, () => fixture.service));
+      const desk = await openFileSession(fixture.store, { router });
+      try {
+        // The restored backup shows the conversation on the computer, where its mirror made it: it has no run settings.
+        fixture.store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at)
+          VALUES('a','Notes','device','epoch-of-the-backup',?,'finished',1,2)`).run(desk.device.deviceId);
+        expect(await desk.client.call('handoff.release', { conversationId: 'a', clientRequestId: newRequestId() })).toEqual({ ok: true });
+        await desk.client.call('tasks.send', { conversationId: 'a', message: 'TASK_A', clientRequestId: newRequestId() });
+        await until(fixture, stateIs(fixture, 'a', 'finished', 'failed', 'stopped'));
+        expect(runOf(fixture, 'a')).toMatchObject({ state: 'finished', error: null });
+        expect(fixture.model.calls).toHaveLength(1);
+        expect(fixture.store.db.prepare("SELECT permission_mode,model FROM conversations WHERE id='a'").get())
+          .toEqual({ permission_mode: 'standard', model: JSON.stringify({ providerId: 'test-provider', modelId: 'test-model' }) });
+      } finally { await desk.close(); }
     }, 60_000);
 
     it('notifies on entering the wait and again after two hours, never refuses by time, and keeps the reminder time across a restart at one hour', async () => {

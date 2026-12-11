@@ -10,6 +10,8 @@ import { createSecretBox, type SecretBox } from './secrets';
 
 export const SCHEMA_VERSION = 5;
 const MIGRATIONS: readonly string[] = [initSql, automationsSql, externalOpsRemindedAtSql, handoffStorageSql, locationEpochSql];
+/** The version whose migration adds `conversations.location_epoch`. */
+const LOCATION_EPOCH_VERSION = MIGRATIONS.indexOf(locationEpochSql) + 1;
 
 export type Clock = () => number;
 
@@ -57,7 +59,11 @@ function migrate(db: DatabaseSync): void {
   for (let version = current + 1; version <= SCHEMA_VERSION; version++) {
     db.exec('BEGIN IMMEDIATE');
     try {
-      db.exec(MIGRATIONS[version - 1]);
+      // A database a test build migrated to version 4 holds `location_epoch` already, with the
+      // places it recorded under each number: migration 5 leaves it as it is.
+      const migrated = version === LOCATION_EPOCH_VERSION &&
+        db.prepare("SELECT 1 FROM pragma_table_info('conversations') WHERE name='location_epoch'").get();
+      if (!migrated) db.exec(MIGRATIONS[version - 1]);
       db.exec(`PRAGMA user_version = ${version}`);
       db.exec('COMMIT');
     } catch (error) {

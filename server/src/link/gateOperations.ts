@@ -1,5 +1,5 @@
 import type { Store } from '../store/store';
-import type { Device } from '../store/devices';
+import { getDevice, removeDevices, type Device } from '../store/devices';
 import { createServerIdentity } from '../store/identity';
 import { GateClient, selfDeployedGate } from './gate';
 
@@ -46,7 +46,7 @@ export function flushGateKey(store: Store, key: string, current: GateClient | un
       if (row.action === 'remove') throw result.reason;
       if (row.attempts < 2) continue;
       store.transaction(() => {
-        store.db.prepare('UPDATE devices SET removed_at=? WHERE id=? AND removed_at IS NULL').run(store.now(), row.device_id);
+        if (getDevice(store, row.device_id)) removeDevices(store, [row.device_id]);
         store.db.prepare("UPDATE gate_operations SET action='remove', attempts=0 WHERE seq=?").run(row.seq);
       });
       throw result.reason;

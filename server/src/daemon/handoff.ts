@@ -11,6 +11,7 @@ import type { RuntimeLoopState } from '@/core/agent/runtimeContinuation';
 import type { EventLog } from '../link/events';
 import { RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter, Session } from '../link/session';
+import { releaseToCloud } from '../store/devices';
 import { DATA_EPOCH_SQL, locationRevisionKey } from '../store/settings';
 import type { Store } from '../store/store';
 import type { RunService } from './runs';
@@ -462,10 +463,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     if (device.type !== 'desktop') invalidSender();
     // Only the computer the restored backup shows gives a conversation back; a place set since the restore stays.
     if (row.current || row.location !== 'device' || row.device_id !== device.deviceId) return { state: 'elsewhere' };
-    store.db.prepare(`UPDATE conversations SET location='cloud',location_epoch=${DATA_EPOCH_SQL},device_id=NULL WHERE id=?`).run(id);
-    // The mirror cursor came with the backup; a computer that moves the conversation back starts a new one.
-    store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
-    increaseRevision(store, id, device.deviceId);
+    releaseToCloud(store, id, device.deviceId);
     return { ok: true };
   });
   router.onFailure('handoff.toDevice.complete', ({ conversationId: id, requestId }, device, error) => {

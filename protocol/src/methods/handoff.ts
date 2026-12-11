@@ -65,7 +65,9 @@ export const handoffMethods = {
   'handoff.reclaim': { params: conversationMutation, result: z.union([ack, z.strictObject({ state: z.literal('elsewhere') })]) },
   /**
    * The computer holds no copy it can write of a conversation the restored backup shows on it: the
-   * conversation goes to the cloud, where any computer can move it back. `elsewhere` when its place
+   * conversation goes to the cloud, where any computer can move it back. The place keeps the
+   * backup's number (`locationCurrent` false), so a computer that holds a copy to write takes it
+   * back with `handoff.reclaim` until a message is sent to it in the cloud. `elsewhere` when its place
    * is not the calling computer or was set since the restore.
    */
   'handoff.release': { params: conversationMutation, result: z.union([ack, z.strictObject({ state: z.literal('elsewhere') })]) },

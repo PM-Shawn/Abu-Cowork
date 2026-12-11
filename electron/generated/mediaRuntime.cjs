@@ -52713,6 +52713,7 @@ var zhCN = {
     runFailedWatchPermissionDenied: "服务器没有读取这个文件夹的权限，已停止监听。请在服务器上检查文件夹权限，再暂停并重新开启这个触发器。",
     runFailedWatchLimitReached: "服务器能同时监听的文件夹已经用完，已停止监听。请减少监听的文件夹，再暂停并重新开启这个触发器。",
     runFailedWatchTooLarge: "监听的文件夹里文件和子文件夹太多，已停止监听。请改为监听其中更小的文件夹。",
+    runStoppedRestoredElsewhere: "服务器恢复了较早的备份，这个对话已经在电脑上继续，云端的这次运行已停止。",
     management: {
       storage: "占用空间",
       folders: "云端文件夹",
@@ -57415,6 +57416,7 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     runFailedWatchPermissionDenied: "The server may not read this folder, so watching stopped. Check the folder's permissions on the server, then pause and resume the trigger.",
     runFailedWatchLimitReached: "The server can watch no more folders, so watching stopped. Watch fewer folders, then pause and resume the trigger.",
     runFailedWatchTooLarge: "The watched folder holds too many files and folders, so watching stopped. Watch a smaller folder inside it.",
+    runStoppedRestoredElsewhere: "The server restored an earlier backup. This conversation continued on your computer, so the cloud run stopped.",
     management: {
       storage: "Storage usage",
       folders: "Cloud folders",

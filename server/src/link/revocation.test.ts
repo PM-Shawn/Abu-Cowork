@@ -97,11 +97,17 @@ it('revokes registration and records compensation after repeated gate failures',
   const { store, dispose } = testStore();
   try {
     const device = registerDevice(store, { publicKey: 'key', type: 'desktop', name: 'Office', appVersion: '1', protocolVersion: 1 });
+    // A conversation a restored backup shows on the computer.
+    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at)
+      VALUES('notes','Notes','device','epoch-of-the-backup',?,'running',1,2)`).run(device.deviceId);
     const gate = { config: { relayUrl: 'https://relay.link.test/' }, addDevice: vi.fn().mockRejectedValue(new Error('offline')) };
     enqueueGateOperation(store, device, 'add', gate as never);
     await expect(flushGateOperations(store, gate as never)).rejects.toThrow('offline');
     expect(gate.addDevice).toHaveBeenCalledTimes(3);
     expect(store.db.prepare('SELECT removed_at FROM devices').get()?.removed_at).toBe(store.now());
     expect(store.db.prepare('SELECT action FROM gate_operations').get()?.action).toBe('remove');
+    // The conversation goes to the cloud, as unpairing the computer does.
+    expect(store.db.prepare("SELECT location,device_id,location_epoch,status FROM conversations WHERE id='notes'").get())
+      .toEqual({ location: 'cloud', device_id: null, location_epoch: 'epoch-of-the-backup', status: 'finished' });
   } finally { dispose(); }
 });

@@ -93,9 +93,22 @@ export function renameDevice(store: Store, deviceId: string, name: string): void
 }
 
 /**
+ * Gives a conversation that a restored backup shows on a computer back to the cloud, where it
+ * waits with no run. Its place keeps the backup's `location_epoch`: a computer that holds a copy
+ * to write takes it back with `handoff.reclaim`, until a message sent to it in the cloud sets the
+ * place under the current number. The mirror cursor came with the backup and goes.
+ */
+export function releaseToCloud(store: Store, conversationId: string, deviceId: string): void {
+  store.db.prepare("UPDATE conversations SET location='cloud',device_id=NULL,status='finished' WHERE id=?").run(conversationId);
+  store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(conversationId);
+  store.db.prepare(`INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,'1',?,?)
+    ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT),updated_at=excluded.updated_at,updated_by_device_id=excluded.updated_by_device_id`)
+    .run(locationRevisionKey(conversationId), store.now(), deviceId);
+}
+
+/**
  * Marks devices removed and returns their public keys. The conversations a restored backup shows
- * on a removed computer go to the cloud, where another computer can move them back, as
- * `handoff.release` does; a place set since the restore stays.
+ * on a removed computer go back to the cloud (`releaseToCloud`); a place set since the restore stays.
  */
 export function removeDevices(store: Store, deviceIds: string[]): Device[] {
   return store.transaction(() => {
@@ -106,13 +119,7 @@ export function removeDevices(store: Store, deviceIds: string[]): Device[] {
       store.db.prepare('UPDATE devices SET removed_at = ? WHERE id = ?').run(store.now(), id);
       const restored = store.db.prepare(`SELECT id FROM conversations WHERE location='device' AND device_id=? AND deleted_at IS NULL
         AND location_epoch IS NOT ${DATA_EPOCH_SQL}`).all(id) as Array<{ id: string }>;
-      for (const { id: conversationId } of restored) {
-        store.db.prepare(`UPDATE conversations SET location='cloud',location_epoch=${DATA_EPOCH_SQL},device_id=NULL WHERE id=?`).run(conversationId);
-        store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(conversationId);
-        store.db.prepare(`INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,'1',?,?)
-          ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT),updated_at=excluded.updated_at,updated_by_device_id=excluded.updated_by_device_id`)
-          .run(locationRevisionKey(conversationId), store.now(), id);
-      }
+      for (const { id: conversationId } of restored) releaseToCloud(store, conversationId, id);
       removed.push(device);
     }
     return removed;

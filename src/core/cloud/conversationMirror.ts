@@ -9,7 +9,7 @@ import type { ConversationMeta } from '@/core/session/conversationWriter';
 import { CloudRpcError, type CloudClient, type PairedServer } from './client';
 import { uint8ArrayToBase64 } from '@/utils/base64';
 import { invokeCloud } from './bridge';
-import { listParams } from './handoffStore';
+import { holdsWritableCopy, listParams } from './handoffStore';
 
 type Mirror = z.output<typeof methods['conversations.mirror']['params']>;
 interface MirrorData {
@@ -76,26 +76,32 @@ export async function readConversationFiles(meta: ConversationMeta) {
   };
 }
 
-/** Sends the conversation's complete lines from `received` on; a full server keeps its earlier copy. */
-async function mirrorLocalConversation(call: CloudClient['call'], meta: ConversationMeta, cursor: { connectedAt: number; received?: number }): Promise<void> {
+/** Sends the conversation's complete lines from `received` on. */
+async function sendLocalConversation(call: CloudClient['call'], meta: ConversationMeta, cursor: { connectedAt: number; received?: number }): Promise<void> {
   const files = await readConversationFiles(meta);
   const lines = files['messages.jsonl'].split('\n');
   // A writer can still be appending the last line.
   lines.pop();
   await mirrorConversation(call, { id: meta.id, index: files['index.json'],
     lines: lines.filter(Boolean).map(line => JSON.parse(line)), checkpoint: files['checkpoint.json'] },
-  { ...cursor, locallyApproved: true }).then(undefined, (error: unknown) => {
+  { ...cursor, locallyApproved: true });
+}
+
+/** Sends the conversation's complete lines from `received` on; a full server keeps its earlier copy. */
+async function mirrorLocalConversation(call: CloudClient['call'], meta: ConversationMeta, cursor: { connectedAt: number; received?: number }): Promise<void> {
+  await sendLocalConversation(call, meta, cursor).then(undefined, (error: unknown) => {
     if (!(error instanceof CloudRpcError && error.code === RpcErrorCode.diskFull)) throw error;
   });
 }
 
 /**
  * Mirrors a conversation the computer took back from a server restored from a backup: the
- * server holds no cursor for it, so the copy starts from the first line.
+ * server holds no cursor for it, so the copy starts from the first line. A full server answers
+ * `diskFull`, which the caller gets: the server did not take the copy.
  */
 export async function mirrorReclaimedConversation(call: CloudClient['call'], server: Pick<PairedServer, 'serverId' | 'deviceId'>, meta: ConversationMeta): Promise<void> {
   allowConversationMirror(server.serverId, server.deviceId, meta.id);
-  await mirrorLocalConversation(call, meta, { connectedAt: 0, received: 0 });
+  await sendLocalConversation(call, meta, { connectedAt: 0, received: 0 });
 }
 
 export function recordFirstConnection(server: PairedServer): number {
@@ -120,7 +126,7 @@ export async function watchConversationMirrors(client: CloudClient, server: Pair
       while (requested && !signal.aborted) {
         requested = false;
         const { entries } = await loadIndex();
-        const candidates = Object.values(entries).filter(meta => !meta.readOnly);
+        const candidates = Object.values(entries).filter(holdsWritableCopy);
         if (!candidates.length) continue;
         const known = new Map((await client.call('conversations.list', listParams(server.serverId, client.hello?.dataEpoch))).items.map(item => [item.id, item]));
         for (const meta of candidates) {

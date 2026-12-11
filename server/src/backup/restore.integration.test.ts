@@ -153,6 +153,11 @@ it('preserves the shared device connector while binding the verified database to
     source.store.db.prepare("INSERT INTO device_connectors VALUES(?,'printer','Printer','localOnly','[]')").run(shared.deviceId);
     const old = registerDevice(source.store, { ...device, name: 'Old name', publicKey: 'repaired' });
     const paired = registerDevice(target.store, { ...device, name: 'New name', publicKey: 'repaired' });
+    // The backup shows a conversation on each computer: one paired with the destination, one it no longer has.
+    const place = source.store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at)
+      VALUES(?,'Notes','device','source-epoch',?,'running',1,2)`);
+    place.run('on-shared', shared.deviceId);
+    place.run('on-old', old.deviceId);
     const scratch = mkdtempSync(join(source.dir.path, 'undo-'));
     const info = { originalSize: 0, manifestSha256: '' };
     const file = join(scratch, 'payload.gz');
@@ -167,6 +172,10 @@ it('preserves the shared device connector while binding the verified database to
       expect(copy.db.prepare('SELECT connector_id FROM device_connectors WHERE owner_device_id=?').get(shared.deviceId)?.connector_id).toBe('printer');
       expect(deviceByPublicKey(copy, 'repaired')?.deviceId).toBe(paired.deviceId);
       expect(copy.db.prepare('SELECT name FROM devices WHERE id=? AND removed_at IS NOT NULL').get(old.deviceId)?.name).toBe('Old name');
+      // The conversation on the computer the destination does not have goes to the cloud, as unpairing it does.
+      const placeOf = (id: string) => copy.db.prepare('SELECT location,device_id,location_epoch,status FROM conversations WHERE id=?').get(id);
+      expect(placeOf('on-old')).toEqual({ location: 'cloud', device_id: null, location_epoch: 'source-epoch', status: 'finished' });
+      expect(placeOf('on-shared')).toEqual({ location: 'device', device_id: shared.deviceId, location_epoch: 'source-epoch', status: 'running' });
       expect(createServerIdentity(copy).endpointId).toBe(identity.endpointId);
       expect(copy.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
     } finally { copy.close(); }

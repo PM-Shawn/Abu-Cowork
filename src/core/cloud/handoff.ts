@@ -22,11 +22,12 @@ import { getI18n } from '@/i18n';
 import { cloudConnection } from './connection';
 import { CloudRpcError } from './client';
 import { base64ToUint8Array } from '@/utils/base64';
-import { invokeCloud, showCloudDiskFull } from './bridge';
+import { invokeCloud, isConnectionLoss, showCloudDiskFull } from './bridge';
+import { redactFailureText } from '@/core/diagnostic/scrub';
 import { allowConversationMirror, mirrorAllowed, mirrorReclaimedConversation, readConversationFiles } from './conversationMirror';
 import { unfinishedUploads, uploadPreparedFolder, type CloudTaskDeps } from './uploadPlan';
 import type { UploadRecord } from './uploadRecords';
-import { listParams, stopHandoffContinuation, useHandoffStore, type IncomingMove, type HandoffState, type InstalledMove, type OutgoingMove, type SentMove } from './handoffStore';
+import { holdsWritableCopy, listParams, stopHandoffContinuation, useHandoffStore, type IncomingMove, type HandoffState, type InstalledMove, type OutgoingMove, type SentMove } from './handoffStore';
 import { turnRecorder, writeBack } from './writeBack';
 
 export { useHandoffStore, type HandoffState };
@@ -130,11 +131,24 @@ function deps(): CloudTaskDeps {
   return { serverId, deviceId, call, host: invokeCloud, newRequestId: () => crypto.randomUUID() };
 }
 
+/** The computer's connection or pairing changed while a step for the earlier one was under way. */
+class PairChangedError extends Error {
+  constructor() {
+    super('The paired server changed during the handoff');
+    this.name = 'PairChangedError';
+  }
+}
+
 function requirePair(serverId: string, deviceId: string): void {
   const current = cloudConnection.getSnapshot();
   if (current.status !== 'connected' || current.server?.serverId !== serverId || current.server.deviceId !== deviceId) {
-    throw new Error('The paired server changed during the handoff');
+    throw new PairChangedError();
   }
+}
+
+/** The text of a failure, fit for the log. */
+function failureText(error: unknown): string {
+  return redactFailureText(error instanceof Error ? error.message : String(error));
 }
 
 function claim(id: string): string {
@@ -650,7 +664,9 @@ const listConversations = (host: CloudTaskDeps) =>
  * or the computer took it back with `handoff.reclaim`, or the computer's mirror made it there again;
  * the mirror goes first. A conversation that fails waits for the next connection and the others go
  * on; one the server asks to send again later is taken back again in this connection, after
- * `TAKE_BACK_RETRY_MS`. Then the conversations the restored backup shows here that this computer
+ * `TAKE_BACK_RETRY_MS`, and a connection that ends or a pairing that changes during that pass
+ * leaves it to the next connection. A diskFull answer to the mirror leaves the copy as it is,
+ * for a later connection. Then the conversations the restored backup shows here that this computer
  * holds no copy to write of go back to the cloud. The epoch and the deletion cursor are recorded
  * once every conversation is handled. `only` limits a pass that sends take-backs again to those
  * conversations.
@@ -670,16 +686,14 @@ async function takeBackHeld(host: CloudTaskDeps, unreceived: Map<string, Outgoin
   const deleted = new Set(deletedIds);
   const sentHere = Object.entries(useHandoffStore.getState().sent)
     .filter(([, move]) => move.serverId === host.serverId && move.deviceId === host.deviceId).map(([id]) => id);
-  const held = new Set([
-    ...Object.values(entries).filter(meta => !meta.readOnly && !meta.importedFrom).map(meta => meta.id), ...sentHere, ...unreceived.keys(),
-  ]);
+  const held = new Set([...Object.values(entries).filter(holdsWritableCopy).map(meta => meta.id), ...sentHere, ...unreceived.keys()]);
   const again = new Set<string>();
   for (const id of held) {
     const { outgoing, incoming, installed } = useHandoffStore.getState();
     if ((only && !only.has(id)) || requests.has(id) || (outgoing[id] && !unreceived.has(id)) || incoming[id] || installed[id]) continue;
     await takeBack(host, id, listed.get(id), deleted.has(id), unreceived.get(id), params.deletedSince === undefined).then(undefined, (error: unknown) => {
       if (busy(error)) again.add(id);
-      else logger.warn('A held conversation waits for the next connection', { conversationId: id, error: error instanceof Error ? error.message : String(error) });
+      else logger.warn('A held conversation waits for the next connection', { conversationId: id, error: failureText(error) });
     });
     requirePair(host.serverId, host.deviceId);
   }
@@ -692,7 +706,11 @@ async function takeBackHeld(host: CloudTaskDeps, unreceived: Map<string, Outgoin
     const snapshot = cloudConnection.getSnapshot();
     // A new connection takes back everything it holds by itself.
     if (snapshot.status !== 'connected' || snapshot.revision !== revision) return;
-    void takeBackHeld(host, unreceived, again, Math.min(delay * 2, TAKE_BACK_RETRY_LIMIT_MS));
+    void takeBackHeld(host, unreceived, again, Math.min(delay * 2, TAKE_BACK_RETRY_LIMIT_MS)).then(undefined, (error: unknown) => {
+      // The connection ended or the computer was unpaired during the pass: the next connection takes these conversations back.
+      if (!isConnectionLoss(error) && !(error instanceof PairChangedError)) throw error;
+      logger.warn('Held conversations wait for the next connection', { conversationIds: [...again], error: failureText(error) });
+    });
   }, delay);
 }
 
@@ -706,7 +724,7 @@ async function releaseUnheld(host: CloudTaskDeps, items: ListedConversation[], h
     if (item.location !== 'device' || item.deviceId !== host.deviceId || item.locationCurrent || held.has(item.id) ||
         requests.has(item.id) || outgoing[item.id] || incoming[item.id] || installed[item.id]) continue;
     await host.call('handoff.release', { conversationId: item.id, clientRequestId: host.newRequestId() }).then(undefined, (error: unknown) => {
-      logger.warn('A conversation waits for the next connection to go back to the cloud', { conversationId: item.id, error: error instanceof Error ? error.message : String(error) });
+      logger.warn('A conversation waits for the next connection to go back to the cloud', { conversationId: item.id, error: failureText(error) });
     });
     requirePair(host.serverId, host.deviceId);
   }

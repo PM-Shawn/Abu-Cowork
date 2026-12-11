@@ -4,7 +4,7 @@
  * live in the main process; this module adapts them to the interfaces of `client.ts` and
  * `pairing.ts`.
  */
-import type { CloudLink, CloudTransport, CursorStorage, PairedServer } from './client';
+import { CloudDisconnectedError, type CloudLink, type CloudTransport, type CursorStorage, type PairedServer } from './client';
 import type { CompatibilityResult } from '@abu/protocol';
 import { getI18n } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
@@ -41,6 +41,12 @@ export class CloudHostError extends Error {
     this.name = 'CloudHostError';
     this.code = code;
   }
+}
+
+/** The connection could not be made or ended (`electron/cloud/linkHost.cjs` codes). */
+export function isConnectionLoss(error: unknown): boolean {
+  if (error instanceof CloudDisconnectedError) return true;
+  return error instanceof CloudHostError && (error.code === 'unreachable' || error.code === 'closed');
 }
 
 function shell(): CloudShell | undefined {

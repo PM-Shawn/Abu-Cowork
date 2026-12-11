@@ -71,6 +71,14 @@ export function listParams(serverId: string, dataEpoch: string | undefined): { d
   return checked && dataEpoch !== undefined && checked.dataEpoch === dataEpoch ? { deletedSince: checked.deletedCursor } : {};
 }
 
+/**
+ * This computer holds a copy of the conversation it can write, imported conversations included:
+ * the mirror sends it to the paired server, and the computer keeps it when that server is restored.
+ */
+export function holdsWritableCopy(meta: { readOnly?: boolean }): boolean {
+  return !meta.readOnly;
+}
+
 /** Forgets the accepted transfer of a conversation deleted on this computer. */
 export function forgetSent(id: string): void {
   if (!useHandoffStore.getState().sent[id]) return;

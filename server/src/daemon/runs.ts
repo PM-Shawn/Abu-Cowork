@@ -350,6 +350,17 @@ export class RunService {
     return methods['tasks.create'].params.shape.model.parse(model ?? this.options.settings()!.settings.activeModel);
   }
 
+  /**
+   * The permission mode and model a new task gets from the synced settings, for a conversation
+   * that has none of its own; none while no desktop has synced its settings.
+   */
+  defaultRunSettings(): { permissionMode: string; model: string } | undefined {
+    const settings = this.options.settings()?.settings;
+    if (!settings) return undefined;
+    const create = methods['tasks.create'].params.shape;
+    return { permissionMode: create.permissionMode.parse(settings.permissionMode), model: JSON.stringify(create.model.parse(settings.activeModel)) };
+  }
+
   transferableInputs(id: string) {
     const remaining = this.pendingHandoffInputs(id);
     const run = this.activeRun(id);

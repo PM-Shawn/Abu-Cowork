@@ -139,6 +139,26 @@ describe('store', () => {
       unnumbered.close();
     });
 
+    it('upgrades a schema version 4 database that already has the numbers of the places, keeping each one', () => {
+      const dir = testDir();
+      dirs.push(dir);
+      const path = join(dir.path, 'abu.db');
+      const old = new DatabaseSync(path);
+      for (const sql of [initSql, automationsSql, remindedAtSql, handoffStorageSql]) old.exec(sql);
+      // A test build's migration 4 added the column.
+      old.exec('ALTER TABLE conversations ADD COLUMN location_epoch TEXT');
+      old.exec('PRAGMA user_version = 4');
+      old.prepare("INSERT INTO settings(key,value,updated_at) VALUES('dataEpoch','epoch-2',1)").run();
+      old.prepare("INSERT INTO conversations(id,title,location,location_epoch,status,created_at,updated_at) VALUES('cloud','Cloud','cloud','epoch-2','finished',1,2)").run();
+      old.prepare("INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at) VALUES('desk','Desk','device','epoch-1','d','finished',1,2)").run();
+      old.close();
+      const store = openStore(path, manualClock());
+      expect(store.db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 5 });
+      expect(store.db.prepare('SELECT id,location_epoch FROM conversations ORDER BY id').all())
+        .toEqual([{ id: 'cloud', location_epoch: 'epoch-2' }, { id: 'desk', location_epoch: 'epoch-1' }]);
+      store.close();
+    });
+
     it('uses WAL with full synchronous writes and reopens without migrating again', () => {
       const dir = testDir();
       dirs.push(dir);

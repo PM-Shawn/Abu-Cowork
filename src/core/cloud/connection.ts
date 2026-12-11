@@ -17,6 +17,7 @@ import {
   CloudHostError,
   forgetPairedServer,
   ipcTransport,
+  isConnectionLoss,
   loadPairedServer,
   localCursorStorage,
   registerServer,
@@ -93,12 +94,6 @@ export interface CloudConnectionDeps {
 }
 
 type Platform = ReturnType<CloudConnectionDeps['platform']>;
-
-/** The connection could not be made or ended (`electron/cloud/linkHost.cjs` codes). */
-function isConnectionLoss(error: unknown): boolean {
-  if (error instanceof CloudDisconnectedError) return true;
-  return error instanceof CloudHostError && (error.code === 'unreachable' || error.code === 'closed');
-}
 
 const compatibilityStatus: Record<Exclude<CompatibilityResult, 'ok'>, CloudStatus> = {
   serverTooOld: 'serverTooOld',

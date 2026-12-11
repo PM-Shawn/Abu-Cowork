@@ -9,6 +9,7 @@ import { createGzip } from 'node:zlib';
 import { z } from 'zod';
 import { revokeAllHandoffs } from '../daemon/handoff';
 import { packKey } from '../link/keys';
+import { listDevices, removeDevices } from '../store/devices';
 import { createServerIdentity } from '../store/identity';
 import { getSetting, setSetting } from '../store/settings';
 import { openStore, type Store } from '../store/store';
@@ -111,7 +112,9 @@ function preserveServer(store: Store, staged: Store): void {
     SELECT id,?,?,address_key_ref,address_label,name,?,created_at FROM backup_server_address WHERE id=1`)
     .run(endpoint, current.endpointId, current.primaryRelay ?? null);
   staged.db.exec('DROP TABLE backup_server_address');
-  staged.db.prepare('UPDATE devices SET removed_at=COALESCE(removed_at,?)').run(store.now());
+  // A computer the backup shows that this server no longer pairs is removed, as unpairing it does.
+  const paired = new Set(listDevices(store).map(device => device.deviceId));
+  removeDevices(staged, listDevices(staged).map(device => device.deviceId).filter(id => !paired.has(id)));
   const serverSettings = "key IN ('gateEndpointId','relayUrl','autoBackup','backupAutoAttemptDay','storageLowNotifiedAt')";
   staged.db.exec('DELETE FROM settings WHERE ' + serverSettings);
   for (const [table, condition] of [
@@ -146,12 +149,13 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
     staged.db.exec('PRAGMA trusted_schema=OFF');
     const epoch = randomUUID();
     staged.transaction(() => {
+      // The new number comes first, so `removeDevices` finds the places on a removed computer to be the backup's.
+      setSetting(staged, 'dataEpoch', epoch);
       if (undo) mergeSnapshotDevices(store.db, staged.db);
       else preserveServer(store, staged);
       const generation = Math.max(Number(getSetting(store, 'addressGeneration')), Number(getSetting(staged, 'addressGeneration'))) + 1;
       if (!Number.isSafeInteger(generation)) throw new Error('Invalid server address generation');
       setSetting(staged, 'addressGeneration', String(generation));
-      setSetting(staged, 'dataEpoch', epoch);
       revokeAllHandoffs(staged);
       staged.db.prepare("DELETE FROM storage_usage WHERE scope='backup'").run();
       for (const bucket of ['auto', 'undo', 'staging'] as const) measureBackupUsage(staged, bucket, store.dataDir);

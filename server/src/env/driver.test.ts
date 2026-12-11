@@ -66,6 +66,11 @@ describe('environment limits and launch arguments', () => {
     expect(args.join(' ')).toContain('/var/lib/abu/workspaces/files');
     expect(args.join(' ')).toContain('/opt/abu-skills,readonly');
   });
+  it('creates environments from the images installed with the server and never pulls one', () => {
+    const args = dockerCreateArgs('task-1', 'runc', 'v1', 'task', { kind: 'empty', id: 'files' }, 3 * gib, false);
+    expect(args).toContain('--pull=never');
+    expect(args.indexOf('--pull=never')).toBeLessThan(args.indexOf('abu-task:v1'));
+  });
   it('requires the selected runtime and mounts only the workspace subdirectory of a named volume', () => {
     expect(taskRuntime('runsc', ['runc', 'runsc'])).toBe('runsc');
     expect(() => taskRuntime('runsc', ['runc'])).toThrow();

@@ -65,7 +65,7 @@ function fixture(rejectAttach = false, agentPlaced = true) {
       Config: { Labels: labels }, HostConfig: host, Mounts: mounts, NetworkSettings: { Networks: networks } }]) };
     // The container the driver copies the agent from carries no name and never starts.
     if (args[0] === 'create' && !args.includes('--name')) {
-      expect(args).toEqual(['create', '--network=none', 'abu-task:v1']);
+      expect(args).toEqual(['create', '--pull=never', '--network=none', 'abu-task:v1']);
       return { stdout: agentSource };
     }
     if (args[0] === 'cp') {

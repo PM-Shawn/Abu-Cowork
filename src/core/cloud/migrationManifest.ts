@@ -1,5 +1,6 @@
 import type { methods } from '@abu/protocol';
 import type { z } from 'zod';
+import { isFirstPartyMCPServer } from '@/core/agent/mcpDiscovery';
 import { mcpManager } from '@/core/mcp/client';
 import { useMCPStore } from '@/stores/mcpStore';
 import { useSettingsStore, type SettingsState } from '@/stores/settingsStore';
@@ -108,7 +109,7 @@ async function readMigrationSettings(settings: SettingsState, editedCredentials?
     const key = SECRET_KEYS.imageGenBackend(backend.id);
     providerPromises.push(providerSource(key, backend.name, key, backend));
   }
-  const connectorPromises = Object.entries(useMCPStore.getState().servers).map(async ([id, { config }]) => {
+  const connectorPromises = Object.entries(useMCPStore.getState().servers).filter(([id]) => !isFirstPartyMCPServer(id)).map(async ([id, { config }]) => {
     const expanded = await expandConfigEnvVars((await resolvePluginConfiguration(config)).config);
     const { name, enabled, timeout } = expanded;
     const definition: Connector = expanded.transport === 'http' || (expanded.url && !expanded.command)

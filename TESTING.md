@@ -52,13 +52,13 @@ The default Vitest gate continues to check the shared history and file selection
 | Layer | Files |
 |---|---|
 | Unit (`*.test.ts(x)`, Vitest) | 1190 |
-| Integration (`*.integration.test.ts`) | 60 |
+| Integration (`*.integration.test.ts`) | 61 |
 | Contract (`*.contract.test.ts`) | 48 |
 | Enterprise (`enterprise-tests/**`, `npm run test:enterprise`, private build only — not in the default gate) | 60 |
 | Quarantined (`src/__tests__/quarantine/`) | 0 |
 | Quarantined specs (`e2e/**/*.spec.ts`, `tests/e2e/**/*.spec.ts`) | 0 |
 | Web E2E (`e2e/*.spec.ts`, Playwright) | 8 |
-| Real-Electron E2E (`tests/e2e/*.spec.ts`) | 116 |
+| Real-Electron E2E (`tests/e2e/*.spec.ts`) | 124 |
 | Node `node:test` scripts (`*.test.mjs` / `*.test.cjs`) | 126 |
 <!-- test-inventory:end -->
 
@@ -455,6 +455,18 @@ hashes are retained as `windows-installed-media-package`; this establishes byte 
 with the tested package. Sharp execution is performed in the pre-fuse copy.
 
 Run the full suite locally only for shell-wide changes (`electron/main.cjs`, `preload.cjs`, `tests/e2e/electronHelpers.ts`, global components, **zh-CN copy changes** — specs locate elements by Chinese text). Playwright's `--only-changed` does not help here: it diffs test files and their imports, and these specs do not import app source.
+
+### Cloud suite (`tests/e2e/cloud/`, project `cloud`)
+
+The specs under `tests/e2e/cloud/` drive the real Electron shell against a real server: `tests/e2e/cloud/cloudHelpers.ts` builds the `abu` daemon and runs it on loopback with task environments on the local Docker, which needs cgroup v2 and the `runc` runtime. They are the `cloud` project of `playwright.electron.config.ts`; `npm run test:e2e:electron` (project `electron`, the `e2e-electron` CI job) leaves them out, because the macOS CI runners have no Docker. Run them with:
+
+```
+npm run test:e2e:cloud
+```
+
+The server's integration tests that need the local Docker run with `ABU_TEST_LOCAL_DOCKER=1` (`server/src/env/dockerDriver.integration.test.ts`).
+
+A PR that changes cloud code — `server/`, `protocol/`, `src/core/cloud/`, `electron/cloud/` or the cloud interface (`src/components/cloud/`) — runs this suite and those tests on a computer with Docker before it is merged, through the shared harness (`tools/dev-harness/harness.py run … --resource heavy-validation … -- npm run test:e2e:cloud`), and its description states the harness log location and the exit code.
 
 Electron has no headless mode, so every launch shows a real window. The launcher sets `ABU_E2E_QUIET_WINDOW=1`, which makes every window reveal — the main/transition windows in `main.cjs` and the pet / overlay / stop-button windows in `guiHost.cjs` — go through `revealWindow()` with `showInactive()` instead of `show()`, and hides the macOS Dock icon (`electron/windowShowPolicy.cjs`), so a run no longer steals keyboard focus from the developer. A new window family must reveal through `revealWindow(win)` too; a bare `win.show()` re-activates the app for the whole run (`electron/guiHost.reveal.test.cjs` pins the pet / overlay / stop-button paths). Windows stay real and rendered — drag-region and browser-view specs depend on that.
 

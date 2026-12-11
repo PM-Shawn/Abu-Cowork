@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
-import { libraryCategory } from '../../server/src/daemon/library';
+import { libraryCategory } from '../../protocol/src/libraryFiles.mjs';
 import { testDir } from '../../server/src/testing/fixtures';
 import { createLibraryWatcher } from './libraryWatcher.cjs';
 
@@ -54,12 +54,24 @@ describe('desktop library files', () => {
       dir.remove();
     }
   });
-  it('lists only the global and project library paths and skips the generated memory index', () => {
+  it.each(['memory/.secret-sweep-v1', 'projects/project-a/memory/.secret-sweep-v1', 'skills/example/.DS_Store'])(
+    'leaves the marker file %s out on desktop and server', path => {
+      const dir = testDir();
+      try {
+        expect(() => createLibraryWatcher(dir.path).apply(path, null, null, null)).toThrow('Path is outside');
+        expect(libraryCategory(path)).toBeUndefined();
+      } finally {
+        dir.remove();
+      }
+    },
+  );
+
+  it('lists only the global and project library paths and skips the generated memory index and marker files', () => {
     const dir = testDir();
     try {
       for (const relative of [
-        'memory/prefs.md', 'memory/MEMORY.md', 'skills/example/SKILL.md', 'agents/expert.md',
-        'projects/project-a/memory/local.md', 'projects/project-a/skills/local/SKILL.md',
+        'memory/prefs.md', 'memory/MEMORY.md', 'memory/.secret-sweep-v1', 'skills/example/SKILL.md', 'agents/expert.md',
+        'projects/project-a/memory/local.md', 'projects/project-a/memory/.secret-sweep-v1', 'projects/project-a/skills/local/SKILL.md',
         'projects/project-a/agents/no.md', 'channels/chat.json',
       ]) {
         const target = join(dir.path, relative);

@@ -242,11 +242,11 @@ describe('server release and installer contract', () => {
     expect(installSh).toContain('groupadd --system abu');
     expect(dockerfile).toContain('groupadd --system abu');
 
-    // Local Electron E2E test passes every required daemon variable and the current user group.
-    const e2eSpec = readFileSync(resolve('tests/e2e/cloud-connect.spec.ts'), 'utf8');
+    // The server the cloud Electron E2E specs start passes every required daemon variable and the current user group.
+    const e2eServer = readFileSync(resolve('tests/e2e/cloud/cloudHelpers.ts'), 'utf8');
     for (const requiredVar of REQUIRED_DAEMON_ENV_VARS) {
-      expect(e2eSpec, `cloud-connect.spec.ts missing ${requiredVar}`).toContain(requiredVar);
+      expect(e2eServer, `cloudHelpers.ts missing ${requiredVar}`).toContain(requiredVar);
     }
-    expect(e2eSpec).toContain("'--admin-group'");
+    expect(e2eServer).toContain("'--admin-group'");
   });
 });

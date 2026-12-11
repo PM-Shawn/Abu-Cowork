@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
-import { totalmem } from 'node:os';
 import { Client } from '@modelcontextprotocol/sdk/client';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { methods } from '@abu/protocol';
@@ -91,6 +90,11 @@ export function createConnectorProbe(deps: {
     };
     try {
       return connector.transport === 'stdio' ? await classify() : await Promise.race([classify(), deadline.promise]);
+    } catch (failure) {
+      // A connector the server cannot start stays on the desktop that has it; the rest of the
+      // migration goes on (S2 「只能在这台电脑上用」).
+      console.error(`[connectors] probe of ${connector.name} failed:`, failure);
+      return local('probeFailed');
     } finally {
       clearTimeout(timer);
     }
@@ -131,7 +135,7 @@ export function serverConnectorProbe(store: Pick<Store, 'dataDir'>, imageVersion
         if (signal.aborted || remaining() === 0) return false;
         const env = await driver.create(id, {
           workspace: { kind: 'empty', id }, imageVersion, imageKind: 'connector',
-          limits: environmentLimits(totalmem()),
+          limits: environmentLimits(driver.totalMemoryBytes),
         }, signal).then(handle => handle, (failure: unknown) => {
           if (signal.aborted && (failure === signal.reason || (failure instanceof Error && failure.cause === signal.reason))) {
             return null;

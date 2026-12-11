@@ -13,6 +13,22 @@ export function isPlainPathSegment(segment) {
   return true;
 }
 
+/**
+ * The synced library a desktop and its server keep the same: `memory`, `skills` and `agents`,
+ * and a project's `memory` and `skills`. The generated memory index and files whose name starts
+ * with a dot (markers such as `memory/.secret-sweep-v1`) are left out. Undefined for any other path.
+ */
+export function libraryCategory(path) {
+  const parts = path.split('/');
+  if (!parts.every(isPlainPathSegment) || parts.at(-1).startsWith('.')) return undefined;
+  const project = parts[0] === 'projects';
+  if (parts.length < (project ? 4 : 2)) return undefined;
+  const scope = parts[project ? 2 : 0];
+  if (scope === 'memory' && parts.at(-1).toUpperCase() !== 'MEMORY.MD') return scope;
+  if (scope === 'skills' || (!project && scope === 'agents')) return scope;
+  return undefined;
+}
+
 /** The longest name macOS, Windows and Linux all hold, in UTF-8 bytes. */
 const MAX_NAME_BYTES = 255;
 const utf8 = new TextEncoder();

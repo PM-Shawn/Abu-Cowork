@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { useMCPStore } from '@/stores/mcpStore';
 import { useSettingsStore } from '@/stores/settingsStore';
-import { buildMigrationManifest, readTaskPreferences, syncMigrationSettings } from './migrationManifest';
+import { buildMigrationManifest, readMigrationSources, readTaskPreferences, syncMigrationSettings } from './migrationManifest';
 import { createHlc } from './hlc';
 
 const scope = {
@@ -30,6 +31,21 @@ describe('migration manifest and settings', () => {
     expect(manifest.counts).toEqual({ memory: 2, skillsAndAgents: 3, providers: 2, connectors: 1, sitePermissions: 1 });
     expect(manifest.files.map(file => file.path)).toEqual(scope.files.map(file => file.path));
     expect(Object.keys(manifest.counts)).not.toContain('channels');
+  });
+
+  it('leaves the connectors Abu sets up itself out of the list and the upload', async () => {
+    (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: async () => ({ ok: true, value: [] }) };
+    const servers = useMCPStore.getState().servers;
+    try {
+      useMCPStore.getState().addServer({ name: 'abu-browser-bridge', transport: 'stdio', command: 'abu-chrome-bridge-runtime', args: [], env: {}, enabled: true });
+      useMCPStore.getState().addServer({ name: 'Weather', transport: 'http', url: 'https://example.com/mcp', enabled: false });
+      const sources = await readMigrationSources(useSettingsStore.getState());
+      expect(sources.connectors.map(connector => connector.id)).toEqual(['Weather']);
+      expect(buildMigrationManifest(sources).counts.connectors).toBe(1);
+    } finally {
+      useMCPStore.setState({ servers });
+      delete (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__;
+    }
   });
 
   it('sends only tool definitions for excluded connectors and skips excluded models in later increments', async () => {

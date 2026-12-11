@@ -66,11 +66,6 @@ vi.mock('@/utils/atomicFs', () => ({
   atomicWrite: writeAtomically,
   writeFileAtomic: writeAtomically,
 }));
-// The workspace list is over its limit: the turn compares what was captured and what the write-back kept.
-vi.mock('@/core/files/workspaceFiles', () => ({
-  listConversationWorkspaceFiles: async (_conversationId: string, root: string) => ({ root, files: [], exceeded: true }),
-}));
-
 /** Over 5 MiB, past every copy size of the file tools. */
 const SIZE = 5 * 1024 * 1024 + 4096;
 const ORIGINAL = 'o'.repeat(SIZE);
@@ -135,6 +130,18 @@ describe('undoing a write-back', () => {
   }
 
   const read = (name: string) => nodeFs.readFile(path.join(local, name), 'utf8');
+
+  // After the app starts again the conversation is not loaded, and a folder picked in place of a
+  // moved one is not its workspace: the write-back is still recorded as a turn of that conversation.
+  it('records the write-back of a conversation that is not open, into a folder that is not its workspace', async () => {
+    const { useChatStore } = await import('@/stores/chatStore');
+    await nodeFs.writeFile(path.join(local, 'notes.txt'), 'notes');
+    const { conversationId, loopId } = await writeBackTask({ 'notes.txt': 'notes' }, { 'notes.txt': 'cloud', 'new.txt': 'new' });
+    expect(useChatStore.getState().conversations[conversationId]).toBeUndefined();
+    expect(await read('notes.txt')).toBe('cloud');
+    expect(await read('new.txt')).toBe('new');
+    expect((await modules.changes.readTurnIndex(conversationId))[loopId]).toMatchObject({ writeBack: true, restorable: 2 });
+  });
 
   it('restores a file over 5 MiB the write-back replaced, and puts the cloud version back', async () => {
     await nodeFs.writeFile(path.join(local, 'big.bin'), ORIGINAL);
@@ -323,10 +330,11 @@ describe('undoing a write-back', () => {
     const { conversationId, loopId } = await writeBackTask({ 'big.bin': ORIGINAL }, { 'big.bin': CLOUD });
     // A later turn of the file tools keeps a copy over the limit: the oldest turns lose theirs.
     await nodeFs.writeFile(path.join(local, 'note.md'), 'one\n');
-    await modules.changes.beginTurn(conversationId, 'loop-tools', local);
+    // The conversation is not loaded here, so the turn takes the folder when it ends, as a write-back's does.
+    await modules.changes.beginTurn(conversationId, 'loop-tools', null);
     await modules.changes.captureBefore('loop-tools', path.join(local, 'note.md'));
     await nodeFs.writeFile(path.join(local, 'note.md'), 'two\n');
-    await modules.changes.endTurn('loop-tools');
+    await modules.changes.endTurn('loop-tools', { workspacePath: local });
 
     const copies = path.join(disk.appData, 'conversations', conversationId, 'changes', loopId, 'write-back');
     const index = await modules.changes.readTurnIndex(conversationId);

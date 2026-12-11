@@ -1,4 +1,7 @@
-import { acquireEnvironment, destroyEnvironment, environmentId, environmentLimits, proxyEnvironment, validateLimits, withProbeDirectory, type EnvDriver, type EnvHandle, type ImageKind, type Workspace } from './driver';
+import {
+  acquireEnvironment, destroyEnvironment, environmentId, environmentLimits, proxyEnvironment, validateLimits, withProbeDirectory,
+  type EnvDriver, type EnvHandle, type ImageKind, type RuntimeEnvDriver, type Workspace,
+} from './driver';
 import { chmod, lstat, mkdir, readdir, rename, rm } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
@@ -41,7 +44,8 @@ export function dockerCreateArgs(
   if (!['upload', 'empty', 'cloudFolder'].includes(workspace.kind)) throw new Error('Invalid workspace kind');
   const folder = workspace.kind === 'cloudFolder' ? 'cloud-folders' : 'workspaces';
   return [
-    'create', '--interactive', '--name', environmentId(id), `--runtime=${runtime}`, '--network=none',
+    // The images come with the server; a missing one fails at once instead of reaching a registry.
+    'create', '--interactive', '--pull=never', '--name', environmentId(id), `--runtime=${runtime}`, '--network=none',
     `--cpus=${cpus}`, `--pids-limit=${pids}`, `--memory=${memoryBytes}`, `--memory-swap=${memoryBytes}`,
     '--cap-drop=ALL', '--security-opt=no-new-privileges', ...(supportsQuota ? ['--storage-opt=size=' + (upperBytes === 20 * 2 ** 30 ? '20g' : upperBytes)] : []),
     '--mount', `${mountSource(data, `${folder}/${environmentId(workspace.id)}`)},dst=/workspace`,
@@ -160,9 +164,9 @@ function verifyConfig(container: Container, runtime: string) {
   }
 }
 
-export class DockerDriver implements EnvDriver {
+export class DockerDriver implements RuntimeEnvDriver {
+  readonly totalMemoryBytes: number;
   private readonly runtime: 'runsc' | 'runc';
-  private readonly total: number;
   private readonly quota: boolean;
   private readonly mount: DataMount;
   private readonly socket: string;
@@ -173,7 +177,7 @@ export class DockerDriver implements EnvDriver {
   constructor(runtime: 'runsc' | 'runc', total: number, quota: boolean, mount: DataMount, socket: string, dataDir = '/var/lib/abu') {
     this.dataDir = dataDir;
     this.runtime = runtime;
-    this.total = total;
+    this.totalMemoryBytes = total;
     this.quota = quota;
     this.mount = mount;
     this.socket = socket;
@@ -248,7 +252,7 @@ export class DockerDriver implements EnvDriver {
     };
     await mkdir(directory, { recursive: true, mode: 0o755 });
     if ((await readdir(directory)).includes('envd')) { await check(target); return; }
-    const source = await this.docker('create', '--network=none', image);
+    const source = await this.docker('create', '--pull=never', '--network=none', image);
     if (!/^[0-9a-f]{64}$/u.test(source)) throw new Error('Unexpected Docker container identifier');
     const staged = posix.join(directory, '.envd-' + source.slice(0, 12));
     try {
@@ -271,11 +275,14 @@ export class DockerDriver implements EnvDriver {
   }
 
   private async createContainer(id: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal) {
-    validateLimits(opts.limits, this.total);
-    const args = dockerCreateArgs(id, this.runtime, opts.imageVersion, opts.imageKind, opts.workspace, this.total, this.quota, this.mount, opts.limits.upperBytes);
+    validateLimits(opts.limits, this.totalMemoryBytes);
+    const args = dockerCreateArgs(id, this.runtime, opts.imageVersion, opts.imageKind, opts.workspace, this.totalMemoryBytes, this.quota, this.mount, opts.limits.upperBytes);
     const binding = JSON.stringify(args);
     args.splice(-1, 0, '--label', taskLabel + '=' + id, '--label', bindingLabel + '=' + binding);
     const existing = await this.command(['container', 'ls', '--all', '--quiet', '--filter', 'name=^/' + id + '$'], signal);
+    // Docker refuses a bind source that does not exist; the skills folder of a new environment
+    // exists from here on, as envctl makes it for runsc. The task folder comes from the server.
+    await mkdir(posix.join(this.dataDir, 'envs', environmentId(id), 'skills'), { recursive: true, mode: 0o755 });
     let containerId: string;
     if (existing) {
       const container = await this.inspect(id, undefined, binding, signal);

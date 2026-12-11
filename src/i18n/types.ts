@@ -4643,6 +4643,8 @@ export interface TranslationDict {
     migrationLocalOnly: string;
     migrationConfirm: string;
     migrationRetry: string;
+    /** The list of 「要带到云端的东西」 could not be read; 「重试」 reads it again. */
+    migrationReadFailed: string;
     libraryFileError: string;
     uploadHardLink: string;
     thisComputer: string;

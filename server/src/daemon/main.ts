@@ -15,7 +15,7 @@ import { pruneRequestResults } from '../link/idempotency';
 import { PairingService, type PairEntry } from '../link/pairing';
 import { defaultVersions, startLinkServices, type LinkServices } from '../link/services';
 import type { ServerVersions } from '../link/session';
-import type { EnvDriver } from '../env/driver';
+import type { RuntimeEnvDriver } from '../env/driver';
 import { EgressProxy } from '../env/egressProxy';
 import { selectEnvDriver } from '../env/select';
 import { AdminError, prepareAdminDirectory, startAdminSocket, type AdminHandler, type AdminSocket } from './adminSocket';
@@ -88,7 +88,7 @@ export interface DaemonOptions {
 }
 
 export interface RunsConfig {
-  envDriver: (dataDir: string) => EnvDriver;
+  envDriver: (dataDir: string) => RuntimeEnvDriver;
   imageVersion: string;
   workerPath: string;
   resourceDir: string;
@@ -214,7 +214,8 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       registerTaskMethods(started.router, createTasks(store, service, started.registry));
     }
     if (automation) registerAutomations(started, automation);
-    registerManagementSettings(started.router, store, availableParallelism(), totalmem());
+    // The parallel runs shown are the ones the run service allows: a server without tasks sizes them against the host.
+    registerManagementSettings(started.router, store, availableParallelism(), driver ? driver.totalMemoryBytes : totalmem());
     registerBackupSettings(started.router, store);
     return started;
   };
@@ -236,7 +237,8 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   if (options.runs && driver) {
     runs = await RunService.start({
       store, events: () => link.events, envDriver: driver, imageVersion: options.runs.imageVersion,
-      cpus: availableParallelism(), totalMemoryBytes: totalmem(),
+      // Environments, the parallel runs and reclaiming fit the memory the runtime has.
+      cpus: availableParallelism(), totalMemoryBytes: driver.totalMemoryBytes,
       workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir,
       // What the paired desktops synced, read again for each run.
       settings: () => readWorkerSettings(store), deviceTools: () => listDeviceTools(store),

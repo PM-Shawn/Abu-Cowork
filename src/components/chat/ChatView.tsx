@@ -38,7 +38,8 @@ import { isCompactBoundary } from '@/core/context/compactBoundary';
 import { isBrowserRunReportMessage } from '@/core/observability/browserRunReport';
 import { isMaxTurnsNoticeMessage } from '@/core/agent/maxTurnsNotice';
 import { compactConversationManually } from '@/core/context/compactionService';
-import { applyGoalCommand, checkGoalCreatable, clearGoalForReplacement, createGoalFromCommand, parseGoalCommand } from '@/core/goal/goalCommand';
+import { applyGoalCommand, checkGoalCreatable, clearGoalForReplacement, createGoalFromCommand, parseGoalCommand, type GoalCommand } from '@/core/goal/goalCommand';
+import { applyCloudGoalCommand, useCloudGoalConversation } from '@/core/cloud/cloudGoals';
 import { useConfirm } from '@/components/ds/confirm-context';
 import { useToastStore } from '@/stores/toastStore';
 import { useBackgroundCommandStore } from '@/stores/backgroundCommandStore';
@@ -247,6 +248,8 @@ export default function ChatView({
   const activeConv = useActiveConversation();
   const cloudSnapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
   const activeConvIsCloud = useIsCloudConversation(activeConvId);
+  const activeCloudGoalConversation = useCloudGoalConversation(activeConvId);
+  const activeCloudGoal = useCloudTaskStore((s) => (activeCloudGoalConversation ? s.goals[activeCloudGoalConversation] : undefined));
   const sendingToCloud = useHandoffStore(s => Boolean(activeConvId && s.outgoing[activeConvId]));
   const imageRequestIds = activeConv?.messages.flatMap(message => message.imageEditRequest ? [message.imageEditRequest.id] : []).join(',') ?? '';
   useEffect(() => {
@@ -940,6 +943,32 @@ export default function ChatView({
     });
   };
 
+  const sendGoalCommandToCloud = async (localId: string, command: GoalCommand): Promise<boolean | void> => {
+    // The task is still being sent: the command stays in the composer until the task exists.
+    if (!activeCloudGoalConversation) return false;
+    const cloudId = activeCloudGoalConversation;
+    let replacesGoalId: string | undefined;
+    const current = useCloudTaskStore.getState().goals[cloudId]?.state;
+    if (command.kind === 'create' && command.objective.trim() && current && current.phase !== 'complete') {
+      // An unfinished goal is in the way: the user decides whether the new one takes its place.
+      const replace = await confirm({
+        title: t.chat.goal.replaceConfirmTitle,
+        message: format(t.chat.goal.replaceConfirmBody, { objective: current.objective }),
+        confirmLabel: t.chat.goal.actionReplace,
+      });
+      if (!replace) return false;
+      replacesGoalId = current.id;
+    }
+    const outcome = await applyCloudGoalCommand(cloudId, command, replacesGoalId);
+    useToastStore.getState().addToast({
+      type: outcome.ok ? 'success' : 'error', title: outcome.message, ...(outcome.detail ? { message: outcome.detail } : {}),
+    });
+    if (!outcome.ok) return false;
+    if (outcome.sentObjective) {
+      useChatStore.getState().addMessage(localId, { id: crypto.randomUUID(), role: 'user', content: outcome.sentObjective, timestamp: Date.now() });
+    }
+  };
+
   const handleSend = async (
     text: string,
     images?: ImageAttachment[],
@@ -953,6 +982,8 @@ export default function ChatView({
     // that one creates the goal below and sends the objective as the first
     // message.
     const goalCommand = imageEditDraft ? null : parseGoalCommand(text);
+    // In a cloud conversation the server keeps and drives the goal: every form goes there.
+    if (goalCommand && activeConv && (activeConvIsCloud || activeCloudGoalConversation)) return sendGoalCommandToCloud(activeConv.id, goalCommand);
     if (goalCommand && goalCommand.kind !== 'create') {
       const outcome = applyGoalCommand(activeConv?.id, goalCommand);
       useToastStore.getState().addToast({ type: outcome.ok ? 'success' : 'error', title: outcome.message });
@@ -1980,7 +2011,7 @@ export default function ChatView({
           <AgentStatusStrip conversationId={activeConv.id} />
           {/* Goal mode: objective, round usage and controls. Keyed by conversation: an inline
               edit or a clearing question opened in one conversation belongs to that one only. */}
-          {activeConv.goal && <GoalBar key={activeConv.id} conversationId={activeConv.id} />}
+          {(activeCloudGoalConversation ? activeCloudGoal : activeConv.goal) && <GoalBar key={`goal-${activeConv.id}`} conversationId={activeConv.id} />}
           {/* Staged mid-task messages — cancellable pills at the composer's
               top-right edge; they enter the transcript when the loop drains them */}
           <QueuedMessagesStrip conversationId={activeConv.id} locked={sendingToCloud} localReadOnly={activeConv.readOnly} />

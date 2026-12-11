@@ -14,6 +14,46 @@ export const MIRROR_CHUNK_BASE64_LENGTH = 4 * Math.floor((MIRROR_REQUEST_BYTES -
 
 const runState = z.enum(['queued', 'uploading', 'running', 'waiting', 'retrying', 'finished', 'failed', 'stopped']);
 const waitingFor = z.enum(['approval', 'question', 'localStep', 'login', 'verification', 'payment', 'outcome']);
+
+// A conversation's goal as the desktop keeps it: the durable `GoalState` and the driver's
+// `GoalActivation` (src/core/goal/goalTypes.ts, goalActivation.ts).
+const goalPhase = z.enum(['active', 'paused', 'blocked', 'complete']);
+export const goalState = z.strictObject({
+  id,
+  revision: z.int().positive(),
+  objective: z.string().min(1).max(2000),
+  phase: goalPhase,
+  blockedReason: z.strictObject({
+    code: z.enum(['model-reported', 'no-progress', 'round-limit', 'dispatch-failed', 'team-dispatch-limit']),
+    message: z.string(),
+  }).optional(),
+  maxRounds: z.int().min(1).max(1000),
+  roundsStarted: uint,
+  consecutiveIdleRounds: uint,
+  teamDispatches: uint.optional(),
+  completion: z.strictObject({ summary: z.string(), evidence: z.array(z.string()) }).optional(),
+  elapsedMs: uint,
+  settledLoopId: id.optional(),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+});
+export const goalActivation = z.strictObject({
+  goalId: id,
+  armed: z.boolean(),
+  disarmReason: z.enum(['restart', 'run-error', 'user-stop', 'inactive']).optional(),
+  armedAt: timestamp.optional(),
+  retry: z.strictObject({ attempt: uint, at: timestamp }).optional(),
+  retriesUsed: uint.optional(),
+  retryNotifiedAt: timestamp.optional(),
+});
+export const conversationGoal = z.strictObject({ state: goalState, activation: goalActivation.nullable() });
+/** A goal change the goal's own state refused: the `GoalTransitionResult` failure of the desktop. */
+const goalRefusal = z.strictObject({
+  ok: z.literal(false),
+  error: z.enum(['no-goal', 'stale-revision', 'invalid-transition', 'empty-objective', 'rounds-exhausted', 'missing-evidence']),
+  phase: goalPhase.optional(),
+});
+const goalChange = z.discriminatedUnion('ok', [z.strictObject({ ok: z.literal(true), goal: conversationGoal.nullable() }), goalRefusal]);
 const conversationItem = z.strictObject({
   id,
   title: z.string(),
@@ -34,6 +74,8 @@ const conversationItem = z.strictObject({
   workspaceKind: z.enum(['upload', 'cloudFolder', 'empty']).optional(),
   origin: taskOrigin.optional(),
   writeBackPending: z.boolean().optional(),
+  // A cloud conversation's goal, as `goal.changed` tells it.
+  goal: conversationGoal.optional(),
 }).refine(({ location, status, queuePosition, waitingFor }) => location === 'cloud'
   ? (status === 'queued') === (queuePosition !== undefined) && (status === 'waiting') === (waitingFor !== undefined)
   : queuePosition === undefined && waitingFor === undefined, {
@@ -104,6 +146,25 @@ export const taskMethods = {
   },
   'tasks.stop': { params: conversationMutation, result: ack.extend({ queuedInputs: z.array(handoffQueuedInput).optional() }) },
   'goals.continue': { params: conversationMutation, result: ack },
+  // `/goal` in a cloud conversation. `replacesGoalId` names the unfinished goal the person
+  // agreed to replace; `objectiveSent` says whether the objective went to the conversation as
+  // the person's message (it does not while a run is in progress: the goal goes on after it).
+  'goals.set': {
+    params: mutation({
+      conversationId: id,
+      objective: z.string().min(1).max(2000),
+      maxRounds: z.int().min(1).max(1000).optional(),
+      replacesGoalId: id.optional(),
+    }),
+    result: z.discriminatedUnion('ok', [
+      z.strictObject({ ok: z.literal(true), goal: conversationGoal, objectiveSent: z.boolean() }),
+      goalRefusal,
+    ]),
+  },
+  // `goalId` is the goal the person acted on; another goal in its place refuses with `stale-revision`.
+  'goals.pause': { params: mutation({ conversationId: id, goalId: id }), result: goalChange },
+  'goals.resume': { params: mutation({ conversationId: id, goalId: id, extraRounds: z.int().positive().optional() }), result: goalChange },
+  'goals.clear': { params: mutation({ conversationId: id, goalId: id }), result: goalChange },
   'approvals.decide': {
     params: mutation({ approvalId: id, revision: uint, allow: z.boolean() }),
     result: ack,
@@ -152,6 +213,8 @@ export const taskEvents = {
   }),
   'conversation.lines': z.strictObject({ conversationId: id, fromLine: uint, lines }),
   'conversation.mirrorChanged': z.strictObject({ conversationId: id, receivedLines: uint }),
+  // A cloud conversation's goal changed; null once it has none.
+  'goal.changed': z.strictObject({ conversationId: id, goal: conversationGoal.nullable() }),
   notification: z.strictObject({
     notificationId: id,
     conversationId: id,

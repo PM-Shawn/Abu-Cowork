@@ -19,7 +19,7 @@ const TASK = { message: '整理周报', permissionMode: 'smart' as const, model:
 
 function emptyStore() {
   useCloudTaskStore.setState({
-    links: {}, writeBackTurns: {}, uploadRequests: {}, conversations: {}, sends: {}, needsFolder: {}, resultFiles: {}, cloudFolders: [],
+    links: {}, writeBackTurns: {}, uploadRequests: {}, conversations: {}, goals: {}, sends: {}, needsFolder: {}, resultFiles: {}, cloudFolders: [],
   });
 }
 
@@ -397,6 +397,36 @@ describe('cloud task runtime', () => {
       const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
       await vi.waitFor(() => expect(useCloudTaskStore.getState().conversations['cloud-2']).toMatchObject({ status: 'waiting', waitingFor: 'login' }));
       expect(useCloudTaskStore.getState().conversations['cloud-1']).toMatchObject({ status: 'queued', queuePosition: 2 });
+      stop();
+    });
+
+    it('takes a cloud conversation\'s goal from the list and follows goal.changed, through the run states', async () => {
+      installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
+      const goal = {
+        state: {
+          id: 'goal-1', revision: 2, objective: '整理合同', phase: 'active' as const, maxRounds: 256, roundsStarted: 1,
+          consecutiveIdleRounds: 0, elapsedMs: 0, createdAt: 1, updatedAt: 2,
+        },
+        activation: { goalId: 'goal-1', armed: true, armedAt: 2 },
+      };
+      const { connection, emit } = fakeConnection(async (method) => {
+        if (method === 'conversations.list') {
+          return { items: [{ id: 'cloud-1', title: '合同', location: 'cloud', status: 'running', updatedAt: 1, workspaceKind: 'empty', origin: { deviceId: 'd1' }, goal }] };
+        }
+        if (method === 'cloudFolders.list') return { items: [] };
+        throw new Error(`unexpected ${method}`);
+      });
+
+      const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
+      await vi.waitFor(() => expect(useCloudTaskStore.getState().goals['cloud-1']).toEqual(goal));
+      emit({ seq: 1, type: 'run.state', conversationId: 'cloud-1', payload: { conversationId: 'cloud-1', state: 'queued', queuePosition: 0 } });
+      expect(useCloudTaskStore.getState().conversations['cloud-1']).toMatchObject({ status: 'queued' });
+      expect(useCloudTaskStore.getState().goals['cloud-1']).toEqual(goal);
+      const paused = { state: { ...goal.state, revision: 3, phase: 'paused' as const }, activation: { goalId: 'goal-1', armed: false, disarmReason: 'inactive' as const } };
+      emit({ seq: 2, type: 'goal.changed', conversationId: 'cloud-1', payload: { conversationId: 'cloud-1', goal: paused } });
+      expect(useCloudTaskStore.getState().goals['cloud-1']).toEqual(paused);
+      emit({ seq: 3, type: 'goal.changed', conversationId: 'cloud-1', payload: { conversationId: 'cloud-1', goal: null } });
+      expect(useCloudTaskStore.getState().goals['cloud-1']).toBeUndefined();
       stop();
     });
 

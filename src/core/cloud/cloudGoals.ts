@@ -1,0 +1,74 @@
+import { getI18n, format } from '@/i18n';
+import { useChatStore } from '@/stores/chatStore';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { describeTransitionFailure, goalStatusMessage, type GoalCommand, type GoalCommandOutcome } from '@/core/goal/goalCommand';
+import { CloudDisconnectedError } from './client';
+import { cloudConnection } from './connection';
+
+/**
+ * `/goal` in a conversation that is in the cloud: its cloud task, or a conversation handed to
+ * the cloud. The server keeps and drives the goal (`goals.set`, `goals.pause`, `goals.resume`,
+ * `goals.clear`); this computer shows the goal the server last told it.
+ */
+
+export interface CloudGoalOutcome extends GoalCommandOutcome {
+  /** The second line of the notice. */
+  detail?: string;
+  /** The objective the server sent to the conversation as the person's message. */
+  sentObjective?: string;
+}
+
+/** The server's id of a conversation of this computer while it is in the cloud. */
+export function useCloudGoalConversation(localId: string | null | undefined): string | undefined {
+  const linked = useCloudTaskStore((state) => (localId ? state.links[localId] : undefined));
+  // A conversation handed to the cloud is read-only here and has the same id on the server.
+  const handedOff = useChatStore((state) => {
+    const conversation = localId ? state.conversations[localId] : undefined;
+    return Boolean(conversation?.readOnly && !conversation.importedFrom);
+  });
+  return linked ?? (handedOff && localId ? localId : undefined);
+}
+
+function offline(): CloudGoalOutcome {
+  const t = getI18n().cloud;
+  return { ok: false, message: t.serverOffline, detail: t.serverOfflineHint };
+}
+
+/**
+ * Runs a `/goal` command of the cloud conversation `cloudId` on the server. `replacesGoalId`
+ * names the unfinished goal the person agreed to replace with a new one.
+ */
+export async function applyCloudGoalCommand(cloudId: string, command: GoalCommand, replacesGoalId?: string): Promise<CloudGoalOutcome> {
+  const t = getI18n().chat.goal;
+  const goal = useCloudTaskStore.getState().goals[cloudId];
+  try {
+    switch (command.kind) {
+      case 'status':
+        return { ok: true, message: goal ? goalStatusMessage(goal.state) : t.noGoal };
+      case 'edit':
+        return { ok: false, message: t.notAvailable };
+      case 'create': {
+        if (!command.objective.trim()) return { ok: false, message: t.emptyObjective };
+        const answer = await cloudConnection.call('goals.set', {
+          conversationId: cloudId, objective: command.objective.trim(), ...(replacesGoalId ? { replacesGoalId } : {}), clientRequestId: crypto.randomUUID(),
+        });
+        if (!answer.ok) return { ok: false, message: describeTransitionFailure(answer) };
+        useCloudTaskStore.getState().applyGoal(cloudId, answer.goal);
+        const objective = answer.goal.state.objective;
+        return { ok: true, message: format(t.created, { objective }), ...(answer.objectiveSent ? { sentObjective: objective } : {}) };
+      }
+    }
+    if (!goal) return { ok: false, message: t.noGoal };
+    const target = { conversationId: cloudId, goalId: goal.state.id, clientRequestId: crypto.randomUUID() };
+    const answer = command.kind === 'pause' ? await cloudConnection.call('goals.pause', target)
+      : command.kind === 'resume' ? await cloudConnection.call('goals.resume', { ...target, ...(command.extraRounds ? { extraRounds: command.extraRounds } : {}) })
+        : await cloudConnection.call('goals.clear', target);
+    if (!answer.ok) return { ok: false, message: describeTransitionFailure(answer) };
+    useCloudTaskStore.getState().applyGoal(cloudId, answer.goal);
+    return { ok: true, message: command.kind === 'pause' ? t.paused : command.kind === 'resume' ? t.resumed : t.cleared };
+  } catch (error) {
+    // As a message to the cloud task: without the connection the command stays in the composer.
+    if (error instanceof CloudDisconnectedError) return offline();
+    throw error;
+  }
+}

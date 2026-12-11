@@ -1,19 +1,20 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render as renderBare, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render as renderBare, screen, waitFor, within } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import ChatView from './ChatView';
+import { CloudDisconnectedError } from '@/core/cloud/client';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { useChatStore } from '@/stores/chatStore';
-import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { useCloudTaskStore, type CloudGoal } from '@/stores/cloudTaskStore';
 import { useEnterpriseStore } from '@/stores/enterpriseStore';
 import { DEFAULT_RUN_LOCATION, useRunLocationStore } from '@/stores/runLocationStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useToastStore } from '@/stores/toastStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
 import { installDesktopGoalPorts } from '@/core/goal/desktopPorts';
-import { getI18n, getLanguageSetting, setLanguage } from '@/i18n';
+import { format, getI18n, getLanguageSetting, setLanguage } from '@/i18n';
 import {
   clearAllComposerDrafts,
   getComposerDraftKey,
@@ -156,5 +157,118 @@ describe('ChatView cloud sends', () => {
     expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
     expect(useChatStore.getState().conversations[convId]!.messages).toEqual([first]);
     expect(screen.getByRole('textbox')).toHaveProperty('value', '再看这个');
+  });
+
+  describe('/goal in a cloud conversation', () => {
+    const ACTIVE = {
+      state: {
+        id: 'goal-1', revision: 2, objective: '把合同整理成汇总表', phase: 'active' as const, maxRounds: 256, roundsStarted: 1,
+        consecutiveIdleRounds: 0, elapsedMs: 0, createdAt: 1_796_860_800_000, updatedAt: 1_796_860_800_000,
+      },
+      activation: { goalId: 'goal-1', armed: true, armedAt: 1_796_860_800_000 },
+    };
+    const PAUSED = {
+      state: { ...ACTIVE.state, revision: 3, phase: 'paused' as const },
+      activation: { goalId: 'goal-1', armed: false, disarmReason: 'inactive' as const },
+    };
+
+    /** A conversation of this computer joined to the server's `cloud-1`, with the cloud's goal. */
+    function cloudConversation(goal?: CloudGoal, draft?: string) {
+      const convId = useChatStore.getState().createConversation();
+      useChatStore.getState().addMessage(convId, { id: 'm1', role: 'user', content: '整理合同', timestamp: 1_796_860_800_000 });
+      useCloudTaskStore.getState().link(convId, 'cloud-1');
+      useCloudTaskStore.getState().setConversations([{
+        id: 'cloud-1', title: '合同', location: 'cloud', status: 'running', updatedAt: 1_796_860_800_000, ...(goal ? { goal } : {}),
+      }]);
+      if (draft) writeComposerDraft(getComposerDraftKey(convId), { text: draft, images: [], files: [], references: [], selectedSkill: null, selectedAgent: null });
+      return convId;
+    }
+
+    afterEach(() => {
+      useCloudTaskStore.setState({ conversations: {}, goals: {} });
+    });
+
+    it('sends /goal pause to the server, and the goal bar shows the cloud goal it answers', async () => {
+      const convId = cloudConversation(ACTIVE, '/goal pause');
+      call.mockImplementation(async (method: string) => {
+        if (method === 'goals.pause') return { ok: true, goal: PAUSED };
+        throw new Error(`unexpected ${method}`);
+      });
+      render(<ChatView />);
+      const g = getI18n().chat.goal;
+      expect(screen.getByTestId('goal-bar-status').textContent).toContain(g.barActive);
+      expect(screen.getByTestId('goal-bar').textContent).toContain(ACTIVE.state.objective);
+
+      fireEvent.click(screen.getByRole('button', { name: /发送/ }));
+
+      await waitFor(() => expect(call).toHaveBeenCalledWith('goals.pause', { conversationId: 'cloud-1', goalId: 'goal-1', clientRequestId: expect.any(String) }));
+      await waitFor(() => expect(screen.getByTestId('goal-bar-status').textContent).toContain(g.barPaused));
+      expect(useToastStore.getState().toasts).toEqual([expect.objectContaining({ type: 'success', title: g.paused })]);
+      // The goal is the cloud's: this computer keeps none and drives none.
+      expect(useChatStore.getState().conversations[convId]!.goal).toBeUndefined();
+      expect(useChatStore.getState().conversations[convId]!.messages).toHaveLength(1);
+      expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
+    });
+
+    it('sends /goal <objective> to the server, asks before replacing the unfinished goal, and shows the objective as sent', async () => {
+      const convId = cloudConversation(ACTIVE, '/goal 每份合同都标出到期日');
+      const replaced = { state: { ...ACTIVE.state, id: 'goal-2', revision: 1, objective: '每份合同都标出到期日', roundsStarted: 0 }, activation: { goalId: 'goal-2', armed: true } };
+      call.mockImplementation(async (method: string) => {
+        if (method === 'goals.set') return { ok: true, goal: replaced, objectiveSent: true };
+        throw new Error(`unexpected ${method}`);
+      });
+      render(<ChatView />);
+      const g = getI18n().chat.goal;
+
+      fireEvent.click(screen.getByRole('button', { name: /发送/ }));
+      fireEvent.click(await screen.findByRole('button', { name: g.actionReplace }));
+
+      await waitFor(() => expect(call).toHaveBeenCalledWith('goals.set', {
+        conversationId: 'cloud-1', objective: '每份合同都标出到期日', replacesGoalId: 'goal-1', clientRequestId: expect.any(String),
+      }));
+      await waitFor(() => expect(useChatStore.getState().conversations[convId]!.messages.map((message) => message.content))
+        .toEqual(['整理合同', '每份合同都标出到期日']));
+      expect(useToastStore.getState().toasts).toEqual([expect.objectContaining({ type: 'success', title: format(g.created, { objective: '每份合同都标出到期日' }) })]);
+      expect(screen.getByTestId('goal-bar').textContent).toContain('每份合同都标出到期日');
+      expect(useChatStore.getState().conversations[convId]!.goal).toBeUndefined();
+    });
+
+    it('clears the cloud goal from the goal bar through the server', async () => {
+      cloudConversation(PAUSED);
+      call.mockImplementation(async (method: string) => {
+        if (method === 'goals.clear') return { ok: true, goal: null };
+        throw new Error(`unexpected ${method}`);
+      });
+      render(<ChatView />);
+      const g = getI18n().chat.goal;
+      // Editing has no server method: the cloud goal bar offers resume and clear.
+      expect(screen.queryByRole('button', { name: g.actionEdit })).toBeNull();
+
+      fireEvent.click(screen.getByRole('button', { name: g.actionClear }));
+      const dialog = await screen.findByRole('alertdialog');
+      fireEvent.click(within(dialog).getByRole('button', { name: g.actionClear }));
+
+      await waitFor(() => expect(call).toHaveBeenCalledWith('goals.clear', { conversationId: 'cloud-1', goalId: 'goal-1', clientRequestId: expect.any(String) }));
+      await waitFor(() => expect(screen.queryByTestId('goal-bar')).toBeNull());
+      // As on the computer, the bar's buttons say nothing when they work.
+      expect(useToastStore.getState().toasts).toEqual([]);
+    });
+
+    it('keeps /goal resume in the composer and says the server is offline when the connection is gone', async () => {
+      cloudConversation(PAUSED, '/goal resume');
+      call.mockImplementation(async (method: string) => {
+        if (method === 'goals.resume') throw new CloudDisconnectedError();
+        throw new Error(`unexpected ${method}`);
+      });
+      render(<ChatView />);
+
+      fireEvent.click(screen.getByRole('button', { name: /发送/ }));
+
+      await waitFor(() => expect(useToastStore.getState().toasts).toEqual([
+        expect.objectContaining({ type: 'error', title: getI18n().cloud.serverOffline, message: getI18n().cloud.serverOfflineHint }),
+      ]));
+      expect(call).toHaveBeenCalledWith('goals.resume', { conversationId: 'cloud-1', goalId: 'goal-1', clientRequestId: expect.any(String) });
+      expect(screen.getByRole('textbox')).toHaveProperty('value', '/goal resume');
+    });
   });
 });

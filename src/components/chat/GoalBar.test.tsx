@@ -25,6 +25,8 @@ vi.mock('@/components/ds/button', async (importOriginal) => {
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { getLanguageSetting, initLanguage } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { cloudConnection } from '@/core/cloud/connection';
 import type { Conversation, Message } from '@/types';
 import { disarmGoal, isGoalArmed, resetGoalActivationsForTest, setGoalRetry } from '@/core/goal/goalActivation';
 import { createConversationGoal, getGoal } from '@/core/goal/goalService';
@@ -290,6 +292,37 @@ describe('GoalBar', () => {
       rerender(<Host tick={1}><GoalBar conversationId="c1" /></Host>);
       rerender(<Host tick={2}><GoalBar conversationId="c1" /></Host>);
       expect(iconButtonRenders).toHaveBeenCalledTimes(initial);
+    });
+  });
+
+  describe('a conversation handed to the cloud', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+      useCloudTaskStore.setState({ goals: {} });
+    });
+
+    it('shows the cloud goal in place of the one the conversation had here, and pauses it on the server', async () => {
+      // The goal as it was when the conversation left this computer.
+      const left = createGoal('Goal as it left');
+      seed({ readOnly: true, goal: left });
+      const cloud = {
+        state: { ...left, revision: left.revision + 3, objective: 'Goal the cloud works on', roundsStarted: 4 },
+        activation: { goalId: left.id, armed: true, armedAt: 1 },
+      };
+      useCloudTaskStore.setState({ goals: { c1: cloud } });
+      const paused = { state: { ...cloud.state, revision: cloud.state.revision + 1, phase: 'paused' as const }, activation: { goalId: left.id, armed: false } };
+      const call = vi.spyOn(cloudConnection, 'call').mockImplementation((async (method: string) => {
+        if (method === 'goals.pause') return { ok: true, goal: paused };
+        throw new Error(`unexpected ${method}`);
+      }) as never);
+      render(<GoalBar conversationId="c1" />);
+      expect(screen.getByTestId('goal-bar')).toHaveTextContent('Goal the cloud works on');
+
+      await userEvent.click(screen.getByRole('button', { name: 'Pause goal' }));
+
+      expect(call).toHaveBeenCalledWith('goals.pause', { conversationId: 'c1', goalId: left.id, clientRequestId: expect.any(String) });
+      await waitFor(() => expect(screen.getByTestId('goal-bar-status')).toHaveTextContent('Paused goal'));
+      expect(getGoal('c1')).toEqual(left);
     });
   });
 });

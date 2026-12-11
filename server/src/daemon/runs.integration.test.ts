@@ -1,5 +1,5 @@
 import * as fs from 'node:fs/promises';
-import { createWriteStream, existsSync, statSync, writeFileSync } from 'node:fs';
+import { createWriteStream, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
@@ -1118,6 +1118,115 @@ describe('RunService', () => {
       }
       expect(notifications(fixture, 'g').map((row) => row.kind)).toEqual(['retrying']);
       expect(fixture.published.filter((event) => event.type === 'notification').map((event) => (event.payload as { kind: string }).kind)).toEqual(['retrying']);
+    }, 90_000);
+
+    /** A session of a computer that calls the run methods, `/goal` among them. */
+    async function goalSession(fixture: RunFixture) {
+      const router = new MethodRouter();
+      registerRunMethods(router, () => fixture.service);
+      registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+      const desk = await openFileSession(fixture.store, { router, events: fixture.events });
+      return desk;
+    }
+
+    const goalOf = (fixture: RunFixture, conversationId: string) => {
+      const file = path.join(fixture.root, 'data', 'conversations', conversationId, 'goal.json');
+      return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown> : undefined;
+    };
+    const goalChanges = (fixture: RunFixture, conversationId: string) => fixture.published
+      .filter((event) => event.type === 'goal.changed' && event.conversationId === conversationId)
+      .map((event) => (event.payload as { goal: { state: { phase: string }; activation: { armed: boolean } | null } | null }).goal);
+
+    it('goals.set sends the objective as the person\'s message, then the cloud works on the goal round after round', async () => {
+      const fixture = await open({ answer: script({
+        '<goal_round': [{ calls: [WRITE('ROUND_ONE', 'round-one.txt')] }, 'Round one done.', 'Idle.'],
+        SET_OBJECTIVE: [{ calls: [WRITE('ROUND_ZERO')] }, 'Started.'],
+      }) });
+      const desk = await goalSession(fixture);
+      try {
+        fixture.createConversation('g', 'Goal');
+        const set = await desk.client.call('goals.set', { conversationId: 'g', objective: 'SET_OBJECTIVE', maxRounds: 2, clientRequestId: newRequestId() });
+        expect(set).toMatchObject({ ok: true, objectiveSent: true, goal: { state: { objective: 'SET_OBJECTIVE', phase: 'active' }, activation: { armed: true } } });
+        await until(fixture, () => goalOf(fixture, 'g')?.phase === 'blocked' && !fixture.service.activeRun('g'));
+        expect(runsOf(fixture.store, 'g').map((run) => [run.source, run.state])).toEqual([['user', 'finished'], ['goal', 'finished'], ['goal', 'finished']]);
+        expect(fixture.model.calls[0].messages.filter((message) => message.role === 'user').map((message) => message.content))
+          .toContainEqual('SET_OBJECTIVE');
+        expect(goalOf(fixture, 'g')).toMatchObject({ roundsStarted: 2, blockedReason: { code: 'round-limit' } });
+        expect(await fs.readFile(path.join(workspaceOf(fixture, 'g'), 'note.txt'), 'utf8')).toBe('ROUND_ZERO');
+        expect(await fs.readFile(path.join(workspaceOf(fixture, 'g'), 'round-one.txt'), 'utf8')).toBe('ROUND_ONE');
+        // The computers hear every change of the goal; the last one is the goal that stopped.
+        expect(goalChanges(fixture, 'g').at(-1)).toMatchObject({ state: { phase: 'blocked' }, activation: { armed: false } });
+      } finally { await desk.close(); }
+    }, 90_000);
+
+    it('goals.pause stops the round in flight and starts no other; goals.resume goes on; goals.clear ends the goal', async () => {
+      const first = heldAnswer();
+      const second = heldAnswer();
+      const fixture = await open({ answer: script({
+        '<goal_round': [() => first.promise, () => second.promise],
+        PAUSE_OBJECTIVE: ['Started.'],
+      }) });
+      const desk = await goalSession(fixture);
+      const call = <M extends 'goals.set' | 'goals.pause' | 'goals.resume' | 'goals.clear'>(method: M, params: Record<string, unknown>) =>
+        desk.client.call(method, { conversationId: 'g', ...params, clientRequestId: newRequestId() } as never);
+      try {
+        fixture.createConversation('g', 'Goal');
+        const set = await call('goals.set', { objective: 'PAUSE_OBJECTIVE' }) as { goal: { state: { id: string } } };
+        const goalId = set.goal.state.id;
+        await until(fixture, () => fixture.model.calls.length === 2);
+        expect(runOf(fixture, 'g').source).toBe('goal');
+
+        expect(await call('goals.pause', { goalId })).toMatchObject({ ok: true, goal: { state: { phase: 'paused' }, activation: { armed: false } } });
+        first.release('Not used.');
+        await until(fixture, stateIs(fixture, 'g', 'stopped'));
+        await vi.advanceTimersByTimeAsync(60 * MINUTE);
+        expect(runsOf(fixture.store, 'g').map((run) => [run.source, run.state])).toEqual([['user', 'finished'], ['goal', 'stopped']]);
+        expect(fixture.model.calls).toHaveLength(2);
+
+        expect(await call('goals.resume', { goalId })).toMatchObject({ ok: true, goal: { state: { phase: 'active' }, activation: { armed: true } } });
+        await until(fixture, () => fixture.model.calls.length === 3);
+        expect(runOf(fixture, 'g')).toMatchObject({ source: 'goal', state: 'running' });
+
+        expect(await call('goals.clear', { goalId })).toEqual({ ok: true, goal: null });
+        second.release('Round done.');
+        await until(fixture, stateIs(fixture, 'g', 'finished'));
+        await vi.advanceTimersByTimeAsync(60 * MINUTE);
+        expect(runsOf(fixture.store, 'g').map((run) => [run.source, run.state])).toEqual([['user', 'finished'], ['goal', 'stopped'], ['goal', 'finished']]);
+        expect(goalOf(fixture, 'g')).toBeUndefined();
+        expect(goalChanges(fixture, 'g').at(-1)).toBeNull();
+      } finally { first.release('Not used.'); second.release('Not used.'); await desk.close(); }
+    }, 90_000);
+
+    it('goes on with the goal of a conversation handed to the cloud, and hands it back with its rounds when it moves back', async () => {
+      const round = heldAnswer();
+      const fixture = await open({ answer: script({
+        '<goal_round': [{ calls: [WRITE('CLOUD_ROUND')] }, () => round.promise],
+        'has moved': ['Continued.'],
+      }) });
+      const desk = await goalSession(fixture);
+      const { conversationId, package: packet } = cloudPackage.params;
+      const ready = Promise.withResolvers<void>();
+      const off = fixture.events.listen((event) => { if (event.type === 'handoff.pendingChanged') ready.resolve(); });
+      try {
+        // The computer set the goal and worked one round on it before handing the conversation over.
+        expect(packet.goal).toMatchObject({ state: { id: 'goal-1', roundsStarted: 1, phase: 'active' }, armed: true });
+        await desk.client.call('handoff.toCloud', { conversationId, locationRevision: 0, clientRequestId: newRequestId(),
+          origin: { deviceId: desk.device.deviceId }, package: { ...packet, queuedInputs: [] } } as never);
+        await until(fixture, () => fixture.model.calls.length === 3);
+        expect(runsOf(fixture.store, conversationId).map((run) => run.source)).toEqual(['handoff', 'goal']);
+        expect(goalOf(fixture, conversationId)).toMatchObject({ id: 'goal-1', roundsStarted: 2, phase: 'active' });
+
+        const requestId = newRequestId();
+        await desk.client.call('handoff.toDevice.request', { conversationId, deviceId: desk.device.deviceId, locationRevision: 1, clientRequestId: requestId });
+        round.release('Round two done.');
+        await ready.promise;
+        const chunk = await desk.client.call('handoff.pending.read', { conversationId, requestId, offset: 0 });
+        const payload = handoffPayload.parse(JSON.parse(Buffer.from(chunk.data, 'base64').toString('utf8')));
+        expect(payload.package.goal).toMatchObject({ state: { id: 'goal-1', roundsStarted: 2, phase: 'active' }, armed: true });
+        expect(await desk.client.call('handoff.toDevice.complete', { conversationId, requestId, clientRequestId: newRequestId() })).toEqual({ ok: true });
+        expect(fixture.store.db.prepare('SELECT count(*) AS n FROM goal_state').get()).toEqual({ n: 0 });
+        expect(await fs.readFile(path.join(workspaceOf(fixture, conversationId), 'note.txt'), 'utf8')).toBe('CLOUD_ROUND');
+      } finally { off(); round.release('Not used.'); await desk.close(); }
     }, 90_000);
   });
 

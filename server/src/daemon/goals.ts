@@ -6,7 +6,13 @@ import type { GoalActivation } from '@/core/goal/goalActivation';
 import { installGoalActivationStore, type GoalActivationStore } from '@/core/goal/goalActivationStore';
 import { installGoalConversationPort } from '@/core/goal/goalConversationPort';
 import { handleDispatchSettled, kickGoalDriver, startPendingGoalRetry } from '@/core/goal/goalDriver';
-import { resumeConversationGoal } from '@/core/goal/goalService';
+import {
+  clearConversationGoal,
+  createConversationGoal,
+  pauseConversationGoal,
+  resumeConversationGoal,
+} from '@/core/goal/goalService';
+import { normalizeObjective, type GoalTransitionResult } from '@/core/goal/goalTransitions';
 import { GOAL_RESUME_EXTRA_ROUNDS, goalRef, type GoalState } from '@/core/goal/goalTypes';
 import { installNotifier, type Notifier } from '@/core/ports/notifier';
 import { installRunLauncher, type RunLauncher } from '@/core/ports/runLauncher';
@@ -32,6 +38,32 @@ interface GoalStateRow {
   retries_used: number; next_retry_at: number | null; retry_notified_at: number | null;
 }
 
+/** A conversation's goal as the computers and phones show it: the goal and its driver's activation. */
+export interface ConversationGoal {
+  state: GoalState;
+  activation: GoalActivation | null;
+}
+
+function readActivation(store: Store, conversationId: string): GoalActivation | undefined {
+  const row = store.db.prepare('SELECT * FROM goal_state WHERE conversation_id = ?').get(conversationId) as unknown as GoalStateRow | undefined;
+  if (!row) return undefined;
+  const activation: GoalActivation = { goalId: row.goal_id, armed: row.armed === 1 };
+  if (row.disarm_reason !== null) activation.disarmReason = row.disarm_reason as GoalActivation['disarmReason'];
+  if (row.armed_at !== null) activation.armedAt = row.armed_at;
+  if (row.retries_used > 0) activation.retriesUsed = row.retries_used;
+  if (row.next_retry_at !== null) activation.retry = { attempt: row.retries_used, at: row.next_retry_at };
+  if (row.retry_notified_at !== null) activation.retryNotifiedAt = row.retry_notified_at;
+  return activation;
+}
+
+/** The conversation's goal with its activation; an activation of another goal is none. */
+export function readConversationGoal(store: Store, conversationId: string): ConversationGoal | null {
+  const state = readGoal(store.dataDir, conversationId);
+  if (!state) return null;
+  const activation = readActivation(store, conversationId);
+  return { state, activation: activation?.goalId === state.id ? activation : null };
+}
+
 export interface GoalHost {
   store: Store;
   /** Queues one goal round; the goal reference comes from the conversation's goal. */
@@ -42,6 +74,8 @@ export interface GoalHost {
   notifier: Notifier;
   /** Sets the language of the synced settings, in which the goal driver words its notices; false when no desktop has synced them. */
   useSyncedLanguage(): boolean;
+  /** Tells the computers and phones the conversation's goal as it is now (`goal.changed`). */
+  goalChanged(conversationId: string, goal: ConversationGoal | null): void;
 }
 
 function goalPath(dataDir: string, conversationId: string): string {
@@ -156,17 +190,7 @@ export class ServerGoals {
   }
 
   readonly activations: GoalActivationStore = {
-    get: (conversationId) => {
-      const row = this.store.db.prepare('SELECT * FROM goal_state WHERE conversation_id = ?').get(conversationId) as unknown as GoalStateRow | undefined;
-      if (!row) return undefined;
-      const activation: GoalActivation = { goalId: row.goal_id, armed: row.armed === 1 };
-      if (row.disarm_reason !== null) activation.disarmReason = row.disarm_reason as GoalActivation['disarmReason'];
-      if (row.armed_at !== null) activation.armedAt = row.armed_at;
-      if (row.retries_used > 0) activation.retriesUsed = row.retries_used;
-      if (row.next_retry_at !== null) activation.retry = { attempt: row.retries_used, at: row.next_retry_at };
-      if (row.retry_notified_at !== null) activation.retryNotifiedAt = row.retry_notified_at;
-      return activation;
-    },
+    get: (conversationId) => readActivation(this.store, conversationId),
     set: (conversationId, activation) => {
       const goal = readGoal(this.store.dataDir, conversationId);
       this.store.db.prepare(`
@@ -180,12 +204,18 @@ export class ServerGoals {
         goal?.elapsedMs ?? 0, goal?.roundsStarted ?? 0, activation.retriesUsed ?? 0, activation.retry?.at ?? null,
         activation.retryNotifiedAt ?? null);
       this.scheduleRetry(conversationId, activation);
+      this.changed(conversationId);
     },
     delete: (conversationId) => {
       this.store.db.prepare('DELETE FROM goal_state WHERE conversation_id = ?').run(conversationId);
       this.scheduleRetry(conversationId, undefined);
+      this.changed(conversationId);
     },
   };
+
+  private changed(conversationId: string): void {
+    this.host.goalChanged(conversationId, readConversationGoal(this.store, conversationId));
+  }
 
   private scheduleRetry(conversationId: string, activation: GoalActivation | undefined): void {
     const current = this.retryTimers.get(conversationId);
@@ -222,6 +252,7 @@ export class ServerGoals {
     this.activations.set(conversationId, { goalId: goal.id, armed });
     this.store.db.prepare('UPDATE goal_state SET rounds_used = ?, elapsed_ms = ? WHERE conversation_id = ?')
       .run(goal.roundsStarted, goal.elapsedMs, conversationId);
+    this.host.goalChanged(conversationId, { state: goal, activation: this.activations.get(conversationId) ?? null });
   }
 
   /** Puts the server's implementations behind the goal driver's ports. */
@@ -237,6 +268,7 @@ export class ServerGoals {
           this.store.db.prepare('UPDATE goal_state SET rounds_used = ?, elapsed_ms = ? WHERE conversation_id = ?')
             .run(goal.roundsStarted, goal.elapsedMs, conversationId);
         }
+        this.changed(conversationId);
       },
       cancelRun: (conversationId) => this.host.stopRun(conversationId),
     });
@@ -276,6 +308,56 @@ export class ServerGoals {
     const result = resumeConversationGoal(conversationId, goalRef(goal), GOAL_RESUME_EXTRA_ROUNDS);
     if (!result.ok) throw new RpcFailure(RpcErrorCode.invalidParams, `The goal cannot continue: ${result.error}`);
     if (!this.host.hasActiveRun(conversationId)) kickGoalDriver(conversationId);
+  }
+
+  /** The goal the person acted on, when it is still the conversation's goal. */
+  private named(conversationId: string, goalId: string): GoalState | Extract<GoalTransitionResult, { ok: false }> {
+    const goal = readGoal(this.store.dataDir, conversationId);
+    if (!goal) return { ok: false, error: 'no-goal' };
+    if (goal.id !== goalId) return { ok: false, error: 'stale-revision' };
+    return goal;
+  }
+
+  /**
+   * `goals.set`, as `/goal <objective>` on the computer: a finished goal is replaced, an
+   * unfinished one only when it is the one the person agreed to replace. The new goal is armed;
+   * the caller sends the objective as the first message.
+   */
+  setGoal(conversationId: string, input: { objective: string; maxRounds?: number; replacesGoalId?: string }): GoalTransitionResult {
+    if (!normalizeObjective(input.objective)) return { ok: false, error: 'empty-objective' };
+    const current = readGoal(this.store.dataDir, conversationId);
+    if (current && current.phase !== 'complete') {
+      if (input.replacesGoalId === undefined) return { ok: false, error: 'invalid-transition', phase: current.phase };
+      if (current.id !== input.replacesGoalId) return { ok: false, error: 'stale-revision' };
+      const cleared = clearConversationGoal(conversationId, goalRef(current));
+      if (!cleared.ok) return cleared;
+    }
+    return createConversationGoal(conversationId, { objective: input.objective, maxRounds: input.maxRounds });
+  }
+
+  /** `goals.pause`, as `/goal pause`: the round in progress stops and no other starts. */
+  pauseGoal(conversationId: string, goalId: string): GoalTransitionResult {
+    const goal = this.named(conversationId, goalId);
+    if ('ok' in goal) return goal;
+    const result = pauseConversationGoal(conversationId, goalRef(goal));
+    if (result.ok && this.host.hasActiveRun(conversationId)) this.host.stopRun(conversationId);
+    return result;
+  }
+
+  /** `goals.resume`, as `/goal resume [extra rounds]`: the goal starts its next round. */
+  resumeGoal(conversationId: string, goalId: string, extraRounds?: number): GoalTransitionResult {
+    const goal = this.named(conversationId, goalId);
+    if ('ok' in goal) return goal;
+    const result = resumeConversationGoal(conversationId, goalRef(goal), extraRounds);
+    if (result.ok && !this.host.hasActiveRun(conversationId)) kickGoalDriver(conversationId);
+    return result;
+  }
+
+  /** `goals.clear`, as `/goal clear`: the goal ends; the round in progress finishes. */
+  clearGoal(conversationId: string, goalId: string): GoalTransitionResult {
+    const goal = this.named(conversationId, goalId);
+    if ('ok' in goal) return goal;
+    return clearConversationGoal(conversationId, goalRef(goal));
   }
 
   stop(): void {

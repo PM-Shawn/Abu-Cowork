@@ -84,6 +84,16 @@ export function describeTransitionFailure(result: Extract<GoalTransitionResult, 
   }
 }
 
+/** What bare `/goal` says about the goal. */
+export function goalStatusMessage(goal: GoalState): string {
+  return format(getI18n().chat.goal.status, {
+    objective: goal.objective,
+    phase: phaseLabel(goal.phase),
+    rounds: goal.roundsStarted,
+    maxRounds: goal.maxRounds,
+  });
+}
+
 /** Whether `/goal <objective>` may create a goal here (checked before the conversation even exists). */
 export function checkGoalCreatable(conversationId: string | undefined, objective: string): GoalCommandOutcome {
   const t = getI18n().chat.goal;
@@ -131,15 +141,7 @@ export function applyGoalCommand(conversationId: string | undefined, command: Ex
   let result: GoalTransitionResult;
   switch (command.kind) {
     case 'status':
-      return {
-        ok: true,
-        message: format(t.status, {
-          objective: goal.objective,
-          phase: phaseLabel(goal.phase),
-          rounds: goal.roundsStarted,
-          maxRounds: goal.maxRounds,
-        }),
-      };
+      return { ok: true, message: goalStatusMessage(goal) };
     case 'edit':
       if (!command.objective.trim()) return { ok: false, message: t.emptyObjective };
       result = editConversationGoal(conversationId, goalRef(goal), command.objective);

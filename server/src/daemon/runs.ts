@@ -5,6 +5,7 @@ import { finished } from 'node:stream/promises';
 import { methods, RpcErrorCode, type runFailureReason } from '@abu/protocol';
 import type { DaemonMethod, DeviceToolDefinition } from '@abu/protocol/worker';
 import type { z } from 'zod';
+import type { GoalTransitionResult } from '@/core/goal/goalTransitions';
 import { buildScheduledRunPermissionCeiling, isRunPermissionCeiling, type RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
 import { TOOL_NAMES as tools } from '@/core/tools/toolNames';
 import { format, getI18n, setLanguage } from '@/i18n';
@@ -20,7 +21,7 @@ import { NotifyRouter, type NotifyKind } from '../notify/router';
 import type { Store } from '../store/store';
 import { CommandLog, readCommandLog } from './commandLog';
 import { answerFileRequest } from './envFiles';
-import { ServerGoals, LEDGER_FILENAME } from './goals';
+import { readConversationGoal, ServerGoals, LEDGER_FILENAME } from './goals';
 import { JobRecords } from './jobRecords';
 import { builtinDeviceTools, invokeLocalStep, lookupDeviceApproval, publishDeviceStepDenied } from './localStep';
 import { activeHandoff as pendingHandoff, cancelStoppedHandoff, revokeHandoff } from './handoff';
@@ -45,6 +46,8 @@ import { spawnWorker, WorkerRequestFailure, type WorkerProcess } from './workerP
 
 export type RunSource = 'user' | 'goal' | 'schedule' | 'trigger' | 'handoff' | 'resume';
 export type RunState = 'queued' | 'running' | 'waiting' | 'finished' | 'failed' | 'stopped' | 'stoppedForHandoff';
+type GoalSet = z.output<(typeof methods)['goals.set']['result']>;
+type GoalChange = z.output<(typeof methods)['goals.pause']['result']>;
 
 /** The settings a worker runs with: the full set the desktop synced, with its revision. */
 export interface WorkerSettings {
@@ -205,6 +208,9 @@ export class RunService {
       hasActiveRun: (conversationId) => this.activeRun(conversationId) !== undefined,
       stopRun: (conversationId) => this.stopConversation(conversationId),
       notifier: this.notifications.notifier((conversationId) => this.activeRun(conversationId)?.id),
+      goalChanged: (conversationId, goal) => {
+        this.options.events().publishEvent('goal.changed', conversationId, { conversationId, goal });
+      },
     });
     // A conversation's queued run waits until its handoff file changes are made.
     this.stopWatchingFileOps = onFileOpsFinished(options.store, () => this.pump());
@@ -1129,6 +1135,48 @@ export class RunService {
     });
   }
 
+  /** The `/goal` requests take a conversation in the cloud that is not moving, as a run request does. */
+  private requireCloudConversation(conversationId: string): void {
+    const conversation = this.store.db.prepare("SELECT id FROM conversations WHERE id = ? AND location = 'cloud' AND deleted_at IS NULL").get(conversationId);
+    if (!conversation) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
+    if (pendingHandoff(this.store, conversationId)) throw new RpcFailure(RpcErrorCode.alreadyHandled, 'This conversation is moving');
+  }
+
+  /** A goal change as the computers and phones receive it: the goal after it, or why it was refused. */
+  private goalAnswer(conversationId: string, result: GoalTransitionResult): GoalChange {
+    if (!result.ok) return { ok: false, error: result.error, ...(result.phase ? { phase: result.phase } : {}) };
+    return { ok: true, goal: readConversationGoal(this.store, conversationId) };
+  }
+
+  /**
+   * `goals.set`: the goal is set and armed. The objective goes to the conversation as the
+   * person's message when nothing runs; while a run is in progress the goal goes on after it.
+   */
+  setGoal(params: { conversationId: string; objective: string; maxRounds?: number; replacesGoalId?: string }, deviceId: string): GoalSet {
+    const { conversationId } = params;
+    this.requireCloudConversation(conversationId);
+    const result = this.goals.setGoal(conversationId, params);
+    if (!result.ok) return { ok: false, error: result.error, ...(result.phase ? { phase: result.phase } : {}) };
+    const objectiveSent = !this.activeRun(conversationId) && this.handoffQueue(conversationId).length === 0;
+    if (objectiveSent) this.enqueue({ conversationId, source: 'user', message: result.goal.objective, hidden: false, createdByDeviceId: deviceId });
+    return { ok: true, goal: readConversationGoal(this.store, conversationId)!, objectiveSent };
+  }
+
+  pauseGoal(conversationId: string, goalId: string): GoalChange {
+    this.requireCloudConversation(conversationId);
+    return this.goalAnswer(conversationId, this.goals.pauseGoal(conversationId, goalId));
+  }
+
+  resumeGoal(conversationId: string, goalId: string, extraRounds?: number): GoalChange {
+    this.requireCloudConversation(conversationId);
+    return this.goalAnswer(conversationId, this.goals.resumeGoal(conversationId, goalId, extraRounds));
+  }
+
+  clearGoal(conversationId: string, goalId: string): GoalChange {
+    this.requireCloudConversation(conversationId);
+    return this.goalAnswer(conversationId, this.goals.clearGoal(conversationId, goalId));
+  }
+
   /**
    * `conversations.delete`: the conversation's move back ends as cancelled in whatever state
    * it was, its package and mirror reservation go, and its run stops.
@@ -1298,6 +1346,10 @@ export function registerRunMethods(router: MethodRouter, runs: () => RunService)
   router.guard('tasks.send', ({ conversationId }) => finished(conversationId));
   router.guard('tasks.stop', ({ conversationId }) => finished(conversationId));
   router.guard('goals.continue', ({ conversationId }) => finished(conversationId));
+  router.guard('goals.set', ({ conversationId }) => finished(conversationId));
+  router.guard('goals.pause', ({ conversationId }) => finished(conversationId));
+  router.guard('goals.resume', ({ conversationId }) => finished(conversationId));
+  router.guard('goals.clear', ({ conversationId }) => finished(conversationId));
   router.guard('approvals.decide', ({ approvalId }) => finishedItem('approvals', approvalId));
   router.guard('questions.answer', ({ questionId }) => finishedItem('questions', questionId));
   router.guard('outcomes.resolve', ({ opId }) => finishedItem('external_ops', opId));
@@ -1312,6 +1364,10 @@ export function registerRunMethods(router: MethodRouter, runs: () => RunService)
     runs().goals.continueGoal(conversationId);
     return { ok: true };
   });
+  router.register('goals.set', (params, context) => runs().setGoal(params, context.device.deviceId));
+  router.register('goals.pause', ({ conversationId, goalId }) => runs().pauseGoal(conversationId, goalId));
+  router.register('goals.resume', ({ conversationId, goalId, extraRounds }) => runs().resumeGoal(conversationId, goalId, extraRounds));
+  router.register('goals.clear', ({ conversationId, goalId }) => runs().clearGoal(conversationId, goalId));
   router.register('approvals.decide', ({ approvalId, revision, allow }, context) => {
     runs().decideApproval({ approvalId, revision, allow, deviceId: context.device.deviceId });
     return { ok: true };

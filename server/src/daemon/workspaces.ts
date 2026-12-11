@@ -7,6 +7,7 @@ import type { MethodRouter, SessionRegistry } from '../link/session';
 import { RpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
 import { environmentId, type Workspace } from '../env/driver';
+import { readConversationGoal } from './goals';
 import { queuePositions } from './queue';
 import { pendingItems } from './waits';
 import type { RunService } from './runs';
@@ -120,25 +121,30 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       }>;
       const positions = new Map(queuePositions(store).map((entry) => [entry.conversationId, entry.position]));
       const waitingRun = store.db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND state = 'waiting'");
-      return rows.map((row) => ({
-        id: row.id,
-        title: row.title,
-        ...(row.location_revision !== null && { locationRevision: Number(row.location_revision) }),
-        location: row.location,
-        ...(row.device_id && { deviceId: row.device_id, remoteControl: sessions?.controlState(row.device_id) ?? 'offline' }),
-        ...(row.device_name && { deviceName: row.device_name }),
-        ...(row.received_lines !== null && { receivedLines: row.received_lines }),
-        status: (row.status === 'stoppedForHandoff' ? 'stopped' : row.status) as ConversationItem['status'],
-        updatedAt: row.updated_at,
-        // The same values as the `run.state` event of the run.
-        ...(row.location === 'cloud' && row.status === 'queued' ? { queuePosition: positions.get(row.id) } : {}),
-        ...(row.location === 'cloud' && row.status === 'waiting'
-          ? { waitingFor: pendingItems(store, (waitingRun.get(row.id) as { id: string }).id)[0].kind } : {}),
-        ...(row.workspace_kind ? { workspaceKind: row.workspace_kind } : {}),
-        ...(row.origin_device_id
-          ? { origin: { deviceId: row.origin_device_id, ...(row.origin_path ? { path: row.origin_path } : {}) } } : {}),
-        ...(row.location === 'cloud' ? { writeBackPending: row.write_back_pending === 1 } : {}),
-      }));
+      return rows.map((row) => {
+        const goal = row.location === 'cloud' ? readConversationGoal(store, row.id) : null;
+        return {
+          id: row.id,
+          title: row.title,
+          ...(row.location_revision !== null && { locationRevision: Number(row.location_revision) }),
+          location: row.location,
+          ...(row.device_id && { deviceId: row.device_id, remoteControl: sessions?.controlState(row.device_id) ?? 'offline' }),
+          ...(row.device_name && { deviceName: row.device_name }),
+          ...(row.received_lines !== null && { receivedLines: row.received_lines }),
+          status: (row.status === 'stoppedForHandoff' ? 'stopped' : row.status) as ConversationItem['status'],
+          updatedAt: row.updated_at,
+          // The same values as the `run.state` event of the run.
+          ...(row.location === 'cloud' && row.status === 'queued' ? { queuePosition: positions.get(row.id) } : {}),
+          ...(row.location === 'cloud' && row.status === 'waiting'
+            ? { waitingFor: pendingItems(store, (waitingRun.get(row.id) as { id: string }).id)[0].kind } : {}),
+          ...(row.workspace_kind ? { workspaceKind: row.workspace_kind } : {}),
+          ...(row.origin_device_id
+            ? { origin: { deviceId: row.origin_device_id, ...(row.origin_path ? { path: row.origin_path } : {}) } } : {}),
+          ...(row.location === 'cloud' ? { writeBackPending: row.write_back_pending === 1 } : {}),
+          // The same goal as the last `goal.changed` of the conversation.
+          ...(goal ? { goal } : {}),
+        };
+      });
     },
   };
 }

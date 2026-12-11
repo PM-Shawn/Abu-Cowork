@@ -9,6 +9,8 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { useShallow } from 'zustand/react/shallow';
 import type { FileChange, UploadRecord, CloudTaskRequest } from '@/core/cloud/uploadRecords';
+import type { GoalActivation } from '@/core/goal/goalActivation';
+import type { GoalState } from '@/core/goal/goalTypes';
 
 export type CloudRunState =
   | 'queued'
@@ -43,6 +45,12 @@ export interface CloudConversationState {
   queuePosition?: number;
   waitingFor?: CloudWaitingFor;
   pendingDetail?: Record<string, unknown>;
+}
+
+/** A cloud conversation's goal, kept and driven by the server: the goal and its activation. */
+export interface CloudGoal {
+  state: GoalState;
+  activation: GoalActivation | null;
 }
 
 /** What a cloud task needs to be sent again after a failed attempt. */
@@ -115,6 +123,8 @@ interface CloudTaskState {
   uploadRequests: Record<string, CloudUploadRequest>;
   /** Server conversation id → its state. */
   conversations: Record<string, CloudConversationState>;
+  /** Server conversation id → its goal (`conversations.list`, `goal.changed`). */
+  goals: Record<string, CloudGoal>;
   /** Local conversation id → its send in progress. */
   sends: Record<string, CloudSendState>;
   /** Local conversation ids whose original folder is gone. */
@@ -127,7 +137,8 @@ interface CloudTaskState {
 interface CloudTaskActions {
   link: (localId: string, cloudId: string) => void;
   setUploadRequest: (localId: string, request: CloudUploadRequest | null) => void;
-  setConversations: (items: CloudConversationState[]) => void;
+  setConversations: (items: Array<CloudConversationState & { goal?: CloudGoal }>) => void;
+  applyGoal: (conversationId: string, goal: CloudGoal | null) => void;
   applyRunState: (event: {
     conversationId: string;
     state: CloudRunState;
@@ -151,6 +162,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       writeBackTurns: {},
       uploadRequests: {},
       conversations: {},
+      goals: {},
       sends: {},
       needsFolder: {},
       resultFiles: {},
@@ -167,7 +179,8 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
 
       setConversations: (items) => set((state) => {
         const next: Record<string, CloudConversationState> = {};
-        for (const item of items) {
+        const goals: Record<string, CloudGoal> = {};
+        for (const { goal, ...item } of items) {
           // The list carries the queue place and the waiting reason; what a wait is about
           // (the site to sign in to) comes with `run.state` only, and stays while the wait lasts.
           const existing = state.conversations[item.id];
@@ -175,8 +188,16 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
             ...item,
             pendingDetail: item.status === 'waiting' && existing?.waitingFor === item.waitingFor ? existing?.pendingDetail : undefined,
           };
+          if (goal) goals[item.id] = goal;
         }
-        return { conversations: next };
+        return { conversations: next, goals };
+      }),
+
+      applyGoal: (conversationId, goal) => set((state) => {
+        const goals = { ...state.goals };
+        if (goal) goals[conversationId] = goal;
+        else delete goals[conversationId];
+        return { goals };
       }),
 
       applyRunState: ({ conversationId, state: runState, queuePosition, waitingFor, pendingDetail }) => set((state) => {

@@ -11,6 +11,7 @@ import { useMCPStore } from '@/stores/mcpStore';
 import {
   localIdForCloud,
   useCloudTaskStore,
+  type CloudGoal,
   type CloudRunState,
   type CloudSendFailure,
   type CloudSendRequest,
@@ -358,6 +359,11 @@ export function startCloudTaskWatch(
   };
 
   const handleEvent = (event: CloudEvent) => {
+    if (event.type === 'goal.changed') {
+      const { conversationId, goal } = event.payload as { conversationId: string; goal: CloudGoal | null };
+      useCloudTaskStore.getState().applyGoal(conversationId, goal);
+      return;
+    }
     if (event.type !== 'run.state') return;
     const payload = event.payload as {
       conversationId: string;

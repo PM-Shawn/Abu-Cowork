@@ -27,6 +27,7 @@ describe('ServerGoals while no desktop has synced its settings', () => {
         if (synced) setLanguage('en-US');
         return synced;
       },
+      goalChanged: () => {},
     });
     goals.install();
     for (const id of ['g', 'plain']) {

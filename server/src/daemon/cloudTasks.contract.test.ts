@@ -42,10 +42,16 @@ it('lists cloud conversations with what a queued or waiting one waits for, as th
   const items = listed.result.items as Array<{
     id: string; title: string; location: string; deviceId?: string; status: string; updatedAt: number;
     workspaceKind?: string; origin?: { deviceId: string; path?: string }; writeBackPending?: boolean;
+    goal?: { state: { id: string }; activation: { armed: boolean; disarmReason?: string } | null };
   }>;
   for (const item of items) {
     insert.run(item.id, item.title, item.location, item.deviceId ?? null, item.origin?.deviceId ?? null, item.origin?.path ?? null,
       item.workspaceKind ?? null, item.workspaceKind ? item.id : null, item.status, item.writeBackPending ? 1 : 0, item.updatedAt);
+    if (!item.goal) continue;
+    mkdirSync(join(fixture.store.dataDir, 'conversations', item.id), { recursive: true });
+    writeFileSync(join(fixture.store.dataDir, 'conversations', item.id, 'goal.json'), JSON.stringify(item.goal.state));
+    fixture.store.db.prepare("INSERT INTO goal_state (conversation_id, goal_id, armed, disarm_reason, retry_policy) VALUES (?, ?, ?, ?, 'every15Min')")
+      .run(item.id, item.goal.state.id, item.goal.activation?.armed ? 1 : 0, item.goal.activation?.disarmReason ?? null);
   }
   const run = fixture.store.db.prepare("INSERT INTO runs (id, conversation_id, source, state) VALUES (?, ?, 'user', ?)");
   run.run('run-3', 'conversation-3', 'queued');

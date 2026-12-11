@@ -11,6 +11,8 @@ import { Spinner } from '@/components/ds/spinner';
 import { TextField } from '@/components/ds/text-field';
 import { getGoalActivation, subscribeGoalActivation, type GoalDisarmReason } from '@/core/goal/goalActivation';
 import { applyGoalCommand, type GoalCommand } from '@/core/goal/goalCommand';
+import { applyCloudGoalCommand, useCloudGoalConversation } from '@/core/cloud/cloudGoals';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import type { GoalBlockedReason, GoalPhase, GoalState } from '@/core/goal/goalTypes';
 import type { TranslationDict } from '@/i18n/types';
 
@@ -97,13 +99,19 @@ function goalStatus(
 function GoalBar({ conversationId }: { conversationId: string }) {
   const { t } = useI18n();
   const confirm = useConfirm();
-  const goal = useChatStore((s) => s.conversations[conversationId]?.goal);
-  const running = useChatStore((s) => s.conversations[conversationId]?.status === 'running');
+  // In the cloud the server keeps and drives the goal; the bar shows the goal it last told.
+  const cloudId = useCloudGoalConversation(conversationId);
+  const cloudGoal = useCloudTaskStore((s) => (cloudId ? s.goals[cloudId] : undefined));
+  const cloudRunning = useCloudTaskStore((s) => (cloudId ? s.conversations[cloudId]?.status === 'running' : false));
+  const localGoal = useChatStore((s) => s.conversations[conversationId]?.goal);
+  const localRunning = useChatStore((s) => s.conversations[conversationId]?.status === 'running');
+  const goal = cloudId ? cloudGoal?.state : localGoal;
+  const running = cloudId ? cloudRunning : localRunning;
   const snapshot = useSyncExternalStore(
     subscribeGoalActivation,
     () => activationSnapshot(conversationId, goal?.id),
   );
-  const activation = readActivation(snapshot);
+  const activation: ActivationView = cloudId ? cloudGoal?.activation ?? { armed: false } : readActivation(snapshot);
   const ticking = goal?.phase === 'active' && activation.armed;
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -131,10 +139,16 @@ function GoalBar({ conversationId }: { conversationId: string }) {
   }, [editing]);
 
   const run = useCallback((command: Exclude<GoalCommand, { kind: 'create' }>) => {
+    if (cloudId) {
+      void applyCloudGoalCommand(cloudId, command).then((outcome) => {
+        if (!outcome.ok) useToastStore.getState().addToast({ type: 'error', title: outcome.message, ...(outcome.detail ? { message: outcome.detail } : {}) });
+      });
+      return true;
+    }
     const outcome = applyGoalCommand(conversationId, command);
     if (!outcome.ok) useToastStore.getState().addToast({ type: 'error', title: outcome.message });
     return outcome.ok;
-  }, [conversationId]);
+  }, [cloudId, conversationId]);
 
   const phase = goal?.phase;
   if (!goal || !phase || phase === 'complete') return null;
@@ -165,7 +179,7 @@ function GoalBar({ conversationId }: { conversationId: string }) {
     });
     if (!confirmed || !mountedRef.current) return;
     // The question named one goal. One that was set, or finished, while it was open stays.
-    const current = useChatStore.getState().conversations[conversationId]?.goal;
+    const current = cloudId ? useCloudTaskStore.getState().goals[cloudId]?.state : useChatStore.getState().conversations[conversationId]?.goal;
     if (!current || current.id !== askedGoalId || current.phase === 'complete') return;
     run({ kind: 'clear' });
   };
@@ -231,7 +245,8 @@ function GoalBar({ conversationId }: { conversationId: string }) {
                 onClick={() => run({ kind: canPause ? 'pause' : 'resume' })}
               />
             )}
-            <IconButton ref={editButtonRef} size="sm" icon={AppIcons.rename} label={g.actionEdit} onClick={startEdit} />
+            {/* The server has no way to edit a goal: a cloud goal is paused, resumed or cleared. */}
+            {!cloudId && <IconButton ref={editButtonRef} size="sm" icon={AppIcons.rename} label={g.actionEdit} onClick={startEdit} />}
             <IconButton size="sm" icon={AppIcons.close} label={g.actionClear} onClick={() => void askClear()} />
           </>
         )}

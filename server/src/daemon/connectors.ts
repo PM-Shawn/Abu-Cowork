@@ -119,18 +119,22 @@ export async function probeStdioSession(process: ExecSession, signal: AbortSigna
   }
 }
 
-export function serverConnectorProbe(store: Pick<Store, 'dataDir'>, select = selectProbeDriver): ConnectorProbe {
+/**
+ * Stdio connectors start in the connector image of `imageVersion`, the version of the task image.
+ * A daemon started without task environments (`imageVersion` undefined) runs no connector, as a host with no driver.
+ */
+export function serverConnectorProbe(store: Pick<Store, 'dataDir'>, imageVersion: string | undefined, select = selectProbeDriver): ConnectorProbe {
   return createConnectorProbe({
     resolve: host => lookup(host, { all: true }).then(records => records.map(record => record.address), () => []),
     async stdio(connector, signal, remaining) {
+      if (imageVersion === undefined) return false;
       const id = `connector-${randomUUID()}`;
-      const driver = await select(signal, remaining);
+      const driver = await select(signal, remaining, store.dataDir);
       if (!driver || signal.aborted || remaining() === 0) return false;
       return driver.withProbeDirectories(store.dataDir, id, async () => {
         if (signal.aborted || remaining() === 0) return false;
         const env = await driver.create(id, {
-          workspace: { kind: 'empty', id },
-          imageVersion: process.env.ABU_CONNECTOR_IMAGE_VERSION ?? 'connector',
+          workspace: { kind: 'empty', id }, imageVersion, imageKind: 'connector',
           limits: environmentLimits(driver.totalMemoryBytes),
         }, signal).then(handle => handle, (failure: unknown) => {
           if (signal.aborted && (failure === signal.reason || (failure instanceof Error && failure.cause === signal.reason))) {

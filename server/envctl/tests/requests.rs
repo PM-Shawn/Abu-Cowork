@@ -10,9 +10,11 @@ fn validates_all_identifiers_and_refuses_extra_arguments() {
     for json in [
         r#"{"op":"pause","envId":"safe","path":"/etc"}"#,
         r#"{"op":"exec","envId":"safe","cmd":"sh"}"#,
-        r#"{"op":"create","envId":"ok","imageVersion":"../v","workspace":{"kind":"empty","id":"ok"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
-        r#"{"op":"create","envId":"ok","imageVersion":"v1","workspace":{"kind":"upload","id":"../w"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
-        r#"{"op":"create","envId":"ok","imageVersion":"v1","workspace":{"kind":"other","id":"ok"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
+        r#"{"op":"create","envId":"ok","imageVersion":"../v","imageKind":"task","workspace":{"kind":"empty","id":"ok"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
+        r#"{"op":"create","envId":"ok","imageVersion":"v1","imageKind":"task","workspace":{"kind":"upload","id":"../w"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
+        r#"{"op":"create","envId":"ok","imageVersion":"v1","imageKind":"task","workspace":{"kind":"other","id":"ok"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
+        r#"{"op":"create","envId":"ok","imageVersion":"v1","workspace":{"kind":"empty","id":"ok"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
+        r#"{"op":"create","envId":"ok","imageVersion":"v1","imageKind":"../task","workspace":{"kind":"empty","id":"ok"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
     ] {
         assert!(serde_json::from_str::<Request>(json).is_err(), "{json}");
     }
@@ -20,7 +22,16 @@ fn validates_all_identifiers_and_refuses_extra_arguments() {
     for op in ["start", "exec", "resume", "stop", "delete"] {
         assert!(serde_json::from_value::<Request>(serde_json::json!({"op":op,"envId":"task-1"})).is_ok());
     }
-    assert!(serde_json::from_str::<Request>(r#"{"op":"create","envId":"task-1","imageVersion":"v1","workspace":{"kind":"upload","id":"files"},"memoryBytes":4294967296,"upperBytes":67108864}"#).is_ok());
+    assert!(serde_json::from_str::<Request>(r#"{"op":"create","envId":"task-1","imageVersion":"v1","imageKind":"task","workspace":{"kind":"upload","id":"files"},"memoryBytes":4294967296,"upperBytes":67108864}"#).is_ok());
+}
+
+#[test]
+fn starts_each_kind_of_environment_from_the_root_file_system_of_its_image() {
+    for (kind, rootfs) in [("task", "task-rootfs"), ("connector", "connector-rootfs")] {
+        let json = format!(r#"{{"op":"create","envId":"probe-1","imageVersion":"v1","imageKind":"{kind}","workspace":{{"kind":"empty","id":"probe-1"}},"memoryBytes":4294967296,"upperBytes":67108864}}"#);
+        let Request::Create { image_kind, .. } = serde_json::from_str::<Request>(&json).unwrap() else { panic!("{json}") };
+        assert_eq!(image_kind.rootfs(), rootfs);
+    }
 }
 
 #[test]
@@ -44,6 +55,27 @@ fn memory_requests_accept_only_an_environment_identifier() {
         assert!(serde_json::from_str::<Request>(request).is_err());
     }
     assert!(serde_json::from_str::<Request>(r#"{"op":"memoryCurrent","envId":"task-1"}"#).is_ok());
+}
+
+#[test]
+fn reports_cgroup_usage_and_limits_from_the_environment_directory() {
+    use abu_envctl::cgroup_state;
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent");
+    fs::create_dir_all(&scratch).unwrap();
+    let fixture = tempfile::tempdir_in(scratch).unwrap();
+    let cgroup = fixture.path();
+    for (name, content) in [("memory.current", "16220160\n"), ("memory.max", "4294967296\n"), ("cpu.max", "200000 100000\n"),
+        ("pids.max", "1024\n"), ("memory.events", "low 0\nhigh 0\nmax 3\noom 2\noom_kill 1\noom_group_kill 0\n")] {
+        fs::write(cgroup.join(name), content).unwrap();
+    }
+    let state = cgroup_state(cgroup).unwrap();
+    assert_eq!(serde_json::to_value(&state).unwrap(), serde_json::json!({
+        "bytes": 16220160_u64, "memoryMax": "4294967296", "cpuMax": "200000 100000", "pidsMax": "1024", "oomKills": 1,
+    }));
+    fs::write(cgroup.join("memory.events"), "low 0\noom 2\n").unwrap();
+    assert!(cgroup_state(cgroup).is_err());
+    fs::remove_file(cgroup.join("pids.max")).unwrap();
+    assert!(cgroup_state(cgroup).is_err());
 }
 
 #[test]

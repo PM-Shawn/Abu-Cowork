@@ -2,7 +2,7 @@ import { duplexPair } from 'node:stream';
 import { createConnection, type Socket } from 'node:net';
 import { totalmem } from 'node:os';
 import { expect, it, vi } from 'vitest';
-import { envctlRequest, envctlSocket, RunscDriver } from './runscDriver';
+import { cgroupState, envctlRequest, envctlSocket, RunscDriver } from './runscDriver';
 import { environmentLimits } from './driver';
 import { decodeFrames, encodeFrame } from './frames';
 
@@ -39,6 +39,7 @@ it('rejects oversized requests before sending any bytes', async () => {
 
 it('creates through envctl with the requested quota and uses a separate connection for each lifecycle request', async () => {
   const operations: Record<string, unknown>[] = [];
+  let state: Record<string, unknown> = { bytes: 9876, memoryMax: '4294967296', cpuMax: '200000 100000', pidsMax: '1024', oomKills: 2 };
   vi.mocked(createConnection).mockImplementation((path: unknown) => {
     expect(path).toBe(envctlSocket);
     const [client, peer] = duplexPair();
@@ -46,7 +47,7 @@ it('creates through envctl with the requested quota and uses a separate connecti
       expect(bytes.at(-1)).toBe(10);
       const req = JSON.parse(bytes.toString());
       operations.push(req);
-      const response = Buffer.from(JSON.stringify(req.op === 'memoryCurrent' ? { ok: true, bytes: 9876 } : { ok: true }));
+      const response = Buffer.from(JSON.stringify(req.op === 'memoryCurrent' ? { ok: true, ...state } : { ok: true }));
       const size = Buffer.alloc(4);
       size.writeUInt32BE(response.length);
       peer.write(Buffer.concat([size, response]));
@@ -62,13 +63,19 @@ it('creates through envctl with the requested quota and uses a separate connecti
   });
   const limits = { ...environmentLimits(totalmem()), upperBytes: 64 * 2 ** 20 };
   const workspace = { kind: 'empty' as const, id: 'files' };
-  const env = await new RunscDriver().create('task', { workspace, limits, imageVersion: 'v2' });
-  expect(operations[0]).toEqual({ op: 'create', envId: 'task', workspace, imageVersion: 'v2',
+  const env = await new RunscDriver().create('task', { workspace, limits, imageVersion: 'v2', imageKind: 'connector' });
+  expect(operations[0]).toEqual({ op: 'create', envId: 'task', workspace, imageVersion: 'v2', imageKind: 'connector',
     memoryBytes: limits.memoryBytes, upperBytes: limits.upperBytes });
   await env.pause();
   expect(await env.memoryCurrent()).toBe(9876);
+  expect(await cgroupState('task')).toEqual(state);
+  const complete = state;
+  for (const invalid of [{ bytes: 9876 }, { ...complete, bytes: -1 }, { ...complete, oomKills: '2' }, { ...complete, pidsMax: 1024 }]) {
+    state = invalid;
+    await expect(env.memoryCurrent()).rejects.toThrow('Invalid cgroup state');
+  }
   await env.resume();
   await env.reclaim();
   await env.destroy();
-  expect(operations.map(request => request.op)).toEqual(['create', 'start', 'exec', 'pause', 'memoryCurrent', 'resume', 'stop', 'delete']);
+  expect(operations.map(request => request.op)).toEqual(['create', 'start', 'exec', 'pause', ...Array<string>(6).fill('memoryCurrent'), 'resume', 'stop', 'delete']);
 });

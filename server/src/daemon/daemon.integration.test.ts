@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, statSync } from 'node:fs';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { connect, createServer, type Server, type Socket } from 'node:net';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CloudClient, type CloudEvent } from '@/core/cloud/client';
 import { readTaskPreferences } from '@/core/cloud/migrationManifest';
@@ -16,12 +16,23 @@ import { testDir, type TestDir } from '../testing/fixtures';
 import { memoryCursor, pairTestDevice } from '../testing/linkFixture';
 import { startFakeModel } from '../worker/testing/fakeModelServer';
 import { mayAdminister, prepareAdminDirectory, startAdminSocket } from './adminSocket';
-import { startDaemon, type Daemon } from './main';
+import { daemonOptionsFrom, startDaemon, type Daemon } from './main';
 import { LocalEnvDriver } from './testing/localEnvDriver';
 import { heldAnswer, script } from './testing/runFixture';
 
 describe('admin socket', () => {
   const servers: Server[] = [];
+
+  it('resolves daemon paths relative to the launch directory before changing it', () => {
+    const env = { ABU_ENV_IMAGE_VERSION: 'test-image', ABU_RESOURCE_DIR: 'resources' };
+    const options = daemonOptionsFrom(env, { dataDir: 'data', adminSocket: 'run/admin.sock' }, '0.63.0', 'bin/worker.mjs');
+
+    expect(options).toMatchObject({
+      dataDir: resolve('data'),
+      adminSocket: resolve('run/admin.sock'),
+      runs: { workerPath: resolve('bin/worker.mjs'), resourceDir: resolve('resources') },
+    });
+  });
 
   describe('npm abu command', () => {
     beforeAll(async () => {
@@ -157,13 +168,13 @@ describe('daemon runs', () => {
         store.db.prepare(`INSERT INTO conversations (id, title, location, workspace_kind, permission_mode, model, status, created_at, updated_at)
           VALUES (?, 'Report', 'cloud', 'empty', 'standard', ?, 'idle', ?, ?)`)
           .run(conversationId, JSON.stringify({ providerId: 'test-provider', modelId: 'test-model' }), store.now(), store.now());
-        daemon.services().runs!.enqueue({ conversationId, source: 'user', message, hidden: false, createdByDeviceId: deviceId });
-        return { conversationId };
+        const runId = daemon.services().runs!.enqueue({ conversationId, source: 'user', message, hidden: false, createdByDeviceId: deviceId });
+        return { conversationId, runId };
       };
       const lastState = (conversationId: string) => events.filter((event) => event.type === 'run.state' && event.conversationId === conversationId).at(-1)?.payload;
 
       const early = task('early', 'TASK_A');
-      await vi.waitFor(() => expect(lastState(early.conversationId)).toEqual({ conversationId: early.conversationId, state: 'failed', reason: 'settingsNotSynced' }), { timeout: 30_000 });
+      await vi.waitFor(() => expect(lastState(early.conversationId)).toEqual({ conversationId: early.conversationId, runId: early.runId, state: 'failed', reason: 'settingsNotSynced' }), { timeout: 30_000 });
       expect(await adminCall(socket, 'status')).toMatchObject({ serverId: identity.serverId });
 
       await session.call('migration.apply', {
@@ -182,7 +193,7 @@ describe('daemon runs', () => {
       const next = task('next', 'TASK_B');
       // The finished run's notice is its last event; the desktop disconnects only after it arrived.
       await vi.waitFor(() => expect(events.some((event) => event.type === 'notification' && event.conversationId === next.conversationId)).toBe(true), { timeout: 60_000 });
-      expect(lastState(next.conversationId)).toEqual({ conversationId: next.conversationId, state: 'finished' });
+      expect(lastState(next.conversationId)).toEqual({ conversationId: next.conversationId, runId: next.runId, state: 'finished' });
       expect(model.authorizations).toEqual(['Bearer daemon-synced-key']);
       expect((model.calls[0] as { max_tokens?: number }).max_tokens).toBe(1024);
       expect(store.db.prepare('SELECT kind FROM notifications ORDER BY rowid').all()).toEqual([{ kind: 'done' }]);
@@ -272,7 +283,8 @@ describe('daemon runs', () => {
       const restarted = daemon.services();
       expect(await adminCall(socket, 'status')).toMatchObject({ serverId: restarted.identity.serverId });
       const runRow = () => restarted.store.db.prepare("SELECT state FROM runs WHERE conversation_id = 'a'").get() as { state: string };
-      expect(runRow().state).toBe('running');
+      // The restart decision is made without synced settings; the run waits in the queue for them.
+      await vi.waitFor(() => expect(runRow().state).toBe('queued'), { timeout: 30_000 });
       expect(restarted.store.db.prepare('SELECT count(*) AS count FROM notifications').get()).toEqual({ count: 0 });
 
       office = await connectDesktop(daemon, 'office', 1_796_803_260_000);

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
 import { z } from 'zod';
 import { computeTaskNextRunAt, applyCatchup } from '@/core/scheduler/nextRun';
 import { installScheduleStore } from '@/core/scheduler/scheduleStorePort';
@@ -10,6 +11,7 @@ import { buildTriggerRunPermissionCeiling, type RunPermissionCeiling } from '@/c
 import type { ScheduledTask } from '@/types/schedule';
 import type { Trigger, TriggerRun } from '@/types/trigger';
 import { SETTINGS_NOT_SYNCED, type RunFailureReason, type RunService } from '../daemon/runs';
+import { workspaceDirectory } from '../daemon/workspaces';
 import type { EventLog } from '../link/events';
 import type { Store } from '../store/store';
 import { SqliteSchedules, SqliteTriggers } from './stores';
@@ -223,6 +225,8 @@ export class AutomationService {
       conversationId: input.conversationId, source: input.source, message: input.prompt, hidden: input.source === 'trigger',
       runPermissionCeiling: input.ceiling, catchup: input.catchup,
     }, runId => {
+      // Every driver mounts the task folder and none creates it: a cloud folder exists already, an empty one is made here.
+      if (!input.cloudFolderId) mkdirSync(workspaceDirectory(this.store.dataDir, 'empty', input.conversationId), { recursive: true, mode: 0o770 });
       this.store.db.prepare(`INSERT INTO conversations (id,title,location,workspace_kind,workspace_id,permission_mode,model,status,created_at,updated_at)
         VALUES (?,?,'cloud',?,?,?,?,'queued',?,?)`).run(input.conversationId, input.name, input.cloudFolderId ? 'cloudFolder' : 'empty',
           input.cloudFolderId ?? null, mode, JSON.stringify(model), now, now);

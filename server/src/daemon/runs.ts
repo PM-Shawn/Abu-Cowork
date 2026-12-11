@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { finished } from 'node:stream/promises';
-import { RpcErrorCode, type runFailureReason } from '@abu/protocol';
+import { methods, RpcErrorCode, type runFailureReason } from '@abu/protocol';
 import type { DaemonMethod, DeviceToolDefinition } from '@abu/protocol/worker';
 import type { z } from 'zod';
 import { buildScheduledRunPermissionCeiling, isRunPermissionCeiling, type RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
@@ -22,11 +22,16 @@ import { CommandLog, readCommandLog } from './commandLog';
 import { answerFileRequest } from './envFiles';
 import { ServerGoals, LEDGER_FILENAME } from './goals';
 import { JobRecords } from './jobRecords';
+import { builtinDeviceTools, invokeLocalStep, lookupDeviceApproval, publishDeviceStepDenied } from './localStep';
+import { activeHandoff as pendingHandoff, cancelStoppedHandoff, revokeHandoff } from './handoff';
+import { applyFileOps, onFileOpsFinished, requireFinishedFileOps } from './fileOps';
+import { heldRunKey, holdRun, restoreHeldRun, type HeldRun } from './heldRuns';
+import type { SessionRegistry } from '../link/session';
 import { dequeue, enqueue, firstFreshInQueue, queueHead, queuePositions, slotCount } from './queue';
 import { reclaimForStart, type PausedEnvironment } from './reclaim';
 import { commandOutputDirectory, commandOutputPath, decideInterruptedTurn, type RecoveryTexts } from './recovery';
 import { Reminders } from './reminders';
-import { conversationDirectory, RunStateStore } from './runState';
+import { conversationDirectory, RUN_STATE_FILENAME, RunStateStore, syncDirectory } from './runState';
 import {
   answerQuestion, beginOperation, cancelPending, completeOperation, decideApproval, enterWait, lookupAnswers, lookupApproval,
   markReminded, markUncertain, operationState, pendingItems, resolveOutcome, startedOperations, waitsForPerson, type PendingItem,
@@ -39,7 +44,7 @@ import { spawnWorker, WorkerRequestFailure, type WorkerProcess } from './workerP
 // `run.state`.
 
 export type RunSource = 'user' | 'goal' | 'schedule' | 'trigger' | 'handoff' | 'resume';
-type RunState = 'queued' | 'running' | 'waiting' | 'finished' | 'failed' | 'stopped' | 'stoppedForHandoff';
+export type RunState = 'queued' | 'running' | 'waiting' | 'finished' | 'failed' | 'stopped' | 'stoppedForHandoff';
 
 /** The settings a worker runs with: the full set the desktop synced, with its revision. */
 export interface WorkerSettings {
@@ -63,8 +68,11 @@ export interface RunServiceOptions {
    * itself, brought to the server as definitions by `migration.apply` (W9 `listDeviceTools`).
    */
   deviceTools: () => DeviceToolDefinition[];
+  deviceSessions?: () => SessionRegistry;
   /** The egress of an environment, for the worker's `env.fetch`. */
   egress: (envId: string) => EgressProxy;
+  /** Runs inside the transaction that records a run's end (results to write back, §11.2). */
+  onRunEnded?: (conversationId: string, state: RunState) => void;
 }
 
 export interface EnqueueRequest {
@@ -73,16 +81,26 @@ export interface EnqueueRequest {
   message: string;
   hidden: boolean;
   goal?: { goalId: string; revision: number; round: number };
+  queuedInput?: Pick<HandoffInput, 'id' | 'timestamp'>;
   createdByDeviceId?: string | null;
   runPermissionCeiling?: RunPermissionCeiling;
   catchup?: boolean;
 }
 
+/** The texts of a schedule or trigger run's end notice, in the language of the settings its attempt started with. */
+interface EndTexts { notifyDone: string; notifyFailed: string; catchupTaskName: string }
+
 interface StartFile {
+  deviceTools?: DeviceToolDefinition[];
   message: string;
   hidden: boolean;
+  queuedInput?: Pick<HandoffInput, 'id' | 'timestamp'>;
   goal?: { goalId: string; revision: number; round: number };
 }
+
+type HandoffInput = NonNullable<z.output<typeof methods['handoff.toCloud']['params']>['package']['queuedInputs']>[number];
+interface HandoffTurn extends HandoffInput { hidden?: boolean }
+const handoffQueuePrefix = 'handoff:queue:';
 
 interface RunRow {
   run_permission_ceiling: string | null;
@@ -90,6 +108,8 @@ interface RunRow {
   id: string; conversation_id: string; source: RunSource; state: RunState; waiting_for: string | null;
   state_revision: number | null; env_state: 'none' | 'running' | 'paused' | 'reclaimed'; stop_at_step_boundary: number;
   started_at: number | null; ended_at: number | null; error: string | null;
+  /** JSON `EndTexts` and `RecoveryTexts` of the run's last attempt. */
+  end_texts: string | null; recovery_texts: string | null;
 }
 
 interface Settled {
@@ -99,6 +119,7 @@ interface Settled {
 }
 
 interface Attempt {
+  deviceTools?: DeviceToolDefinition[];
   runId: string;
   conversationId: string;
   source: RunSource;
@@ -107,9 +128,12 @@ interface Attempt {
   /** The worker answered `worker.start`; before that a stop waits for it. */
   started: boolean;
   stopRequested: boolean;
+  lateDeviceOutcome?: boolean;
   settled?: Settled;
   /** The tool result of an operation the person confirmed, in the language the attempt started with. */
   outcomeConfirmed?: string;
+  /** The end notice texts, in the language the attempt started with. */
+  endTexts?: EndTexts;
 }
 
 export type RunFailureReason = z.output<typeof runFailureReason>;
@@ -139,6 +163,14 @@ function startFilePath(dataDir: string, conversationId: string, runId: string): 
   return join(conversationDirectory(dataDir, conversationId), 'runs', `${runId}.json`);
 }
 
+/**
+ * The run's state file at the step boundary where a move back asked its worker to stop: a move
+ * cancelled after the worker took the stop continues the run from it, after a restart as well.
+ */
+function boundaryFilePath(dataDir: string, conversationId: string, runId: string): string {
+  return join(conversationDirectory(dataDir, conversationId), 'runs', `${runId}.boundary`);
+}
+
 export class RunService {
   readonly store: Store;
   readonly notifications: NotifyRouter;
@@ -150,15 +182,13 @@ export class RunService {
   /** Background commands per environment, for the environment instance this daemon runs. */
   private readonly envJobs = new Map<string, EnvBackgroundJobs>();
   private readonly attempts = new Map<string, Attempt>();
+  private readonly handoffBoundaries = new Map<string, () => Promise<boolean>>();
   private readonly handles = new Map<string, EnvHandle>();
   private readonly queuedPositions = new Map<string, number>();
   private readonly listeners = new Set<() => void>();
   /** Work that goes on after the call that began it: starting, finishing and stopping runs. */
   private readonly work = new Set<Promise<void>>();
-  /** Interrupted runs whose restart decision waits for synced settings; they stay `running` meanwhile. */
-  private readonly heldRecoveries = new Set<string>();
-  /** The recovery of those runs once a desktop synced its settings. */
-  private recovery: Promise<void> = Promise.resolve();
+  private readonly stopWatchingFileOps: () => void;
   private halted = false;
 
   private constructor(options: RunServiceOptions) {
@@ -176,13 +206,20 @@ export class RunService {
       stopRun: (conversationId) => this.stopConversation(conversationId),
       notifier: this.notifications.notifier((conversationId) => this.activeRun(conversationId)?.id),
     });
+    // A conversation's queued run waits until its handoff file changes are made.
+    this.stopWatchingFileOps = onFileOpsFinished(options.store, () => this.pump());
   }
 
   /** Recovers what the previous daemon left, then starts queued runs. */
   static async start(options: RunServiceOptions): Promise<RunService> {
+    // File changes of handoff steps that committed before the previous daemon stopped.
+    applyFileOps(options.store);
     const service = new RunService(options);
     service.goals.install();
     await service.recover();
+    const pendingTransfers = service.store.db.prepare('SELECT key FROM settings WHERE substr(key,1,?)=?')
+      .all(handoffQueuePrefix.length, handoffQueuePrefix);
+    for (const row of pendingTransfers) service.startNextHandoffInput(String(row.key).slice(handoffQueuePrefix.length));
     service.goals.restore();
     service.reminders.scheduleAll();
     service.pump();
@@ -203,11 +240,6 @@ export class RunService {
   private texts() {
     if (!this.useSyncedLanguage()) throw new Error('No desktop has synced its settings to this server');
     return getI18n().cloudRun;
-  }
-
-  private recoveryTexts(): RecoveryTexts {
-    const t = this.texts();
-    return { commandInterrupted: t.commandInterrupted, commandOutputBefore: t.commandOutputBefore, commandNoOutput: t.commandNoOutput, toolInterrupted: t.toolInterrupted };
   }
 
   private waitText(item: PendingItem): string {
@@ -242,8 +274,8 @@ export class RunService {
   }
 
   /**
-   * A desktop synced its settings: the notices, the runs, the restart decisions and the
-   * goal work held while none were synced go on now.
+   * A desktop synced its settings: the notices, the runs and the goal work held while none
+   * were synced go on now.
    */
   settingsSynced(): void {
     if (this.halted || !this.options.settings()) return;
@@ -255,19 +287,6 @@ export class RunService {
     this.reminders.scheduleAll();
     this.goals.resumeHeld();
     this.pump();
-    const held = new Set(this.heldRecoveries);
-    this.heldRecoveries.clear();
-    if (held.size) this.recoverHeld(held);
-  }
-
-  /** Recovers held runs one recovery after another, so a run is never recovered twice. */
-  private recoverHeld(runIds: ReadonlySet<string>): void {
-    this.recovery = this.recovery.then(async () => {
-      if (this.halted) return;
-      await this.recover(runIds);
-      this.pump();
-    });
-    this.track(this.recovery);
   }
 
   /** Runs `listener` after every change of a run's state; returns the unsubscribe. */
@@ -294,8 +313,147 @@ export class RunService {
       .get(conversationId) as unknown as RunRow | undefined;
   }
 
+  handoffModel(model: unknown) {
+    this.texts();
+    return methods['tasks.create'].params.shape.model.parse(model ?? this.options.settings()!.settings.activeModel);
+  }
+
+  transferableInputs(id: string) {
+    const remaining = this.pendingHandoffInputs(id);
+    const run = this.activeRun(id);
+    if (run?.state === 'queued' && run.started_at === null && (run.source === 'user' || run.source === 'handoff')) {
+      const start = JSON.parse(readFileSync(startFilePath(this.store.dataDir, id, run.id), 'utf8')) as StartFile;
+      if (start.queuedInput) return [{ ...start.queuedInput, text: start.message }, ...remaining];
+      const timestamp = Number(this.store.db.prepare('SELECT enqueued_at FROM run_queue WHERE run_id=?').get(run.id)!.enqueued_at);
+      if (!start.hidden) return [{ id: run.id, text: start.message, timestamp }, ...remaining];
+    }
+    return remaining;
+  }
+
+  async stopForHandoff(id: string, reserve: () => Promise<boolean>): Promise<boolean> {
+    const requestId = pendingHandoff(this.store, id)?.id;
+    const current = () => requestId && pendingHandoff(this.store, id)?.id === requestId;
+    if (!current()) return false;
+    // A schedule or trigger run that has not started has only its message: it starts in its
+    // turn and stops at its first step boundary, so the package carries what it set out to do.
+    const working = () => {
+      const run = this.activeRun(id);
+      return run?.state === 'running'
+        || (run?.state === 'queued' && run.started_at === null && (run.source === 'schedule' || run.source === 'trigger'));
+    };
+    if (working()) {
+      this.handoffBoundaries.set(id, reserve);
+      try {
+        await new Promise<void>(resolve => {
+          const off = this.onChange(() => {
+            if (working() && current()) return;
+            off();
+            resolve();
+          });
+        });
+      } finally {
+        if (this.handoffBoundaries.get(id) === reserve) this.handoffBoundaries.delete(id);
+      }
+    }
+    if (!current() || !await reserve() || !current()) {
+      this.pump();
+      return false;
+    }
+    const run = this.activeRun(id);
+    if (run) {
+      if (run.state === 'running') throw new Error('The worker passed its handoff boundary');
+      this.holdHandoffRun(run);
+    }
+    return true;
+  }
+
+  private holdHandoffRun(run: RunRow): void {
+    const { db } = this.store;
+    this.store.transaction(() => {
+      const pending = (table: 'approvals' | 'questions') => db.prepare(`SELECT id FROM ${table} WHERE run_id=? AND state='pending'`)
+        .all(run.id).map(row => String(row.id));
+      if (run.state !== 'queued' && run.state !== 'running' && run.state !== 'waiting') throw new Error(`Run ${run.id} cannot be held in state ${run.state}`);
+      holdRun(this.store, { runId: run.id, requestId: pendingHandoff(this.store, run.conversation_id)!.id,
+        state: run.state, approvals: pending('approvals'), questions: pending('questions') }, run.conversation_id);
+      cancelPending(this.store, run.id);
+      db.prepare("UPDATE runs SET state='stoppedForHandoff' WHERE id=?").run(run.id);
+      this.setConversationStatus(run.conversation_id, 'stoppedForHandoff');
+    });
+    this.publishRunState(run.id);
+  }
+
+  private takeHeldRun(id: string): HeldRun | undefined {
+    const row = this.store.db.prepare('DELETE FROM settings WHERE key=? RETURNING value').get(heldRunKey(id));
+    return row && JSON.parse(String(row.value)) as HeldRun;
+  }
+
+  restoreHandoffRun(id: string): void {
+    const held = restoreHeldRun(this.store, id);
+    if (!held) return;
+    this.publishRunState(held.runId);
+    for (const item of pendingItems(this.store, held.runId)) this.reminders.schedule(item);
+  }
+
+  completeHandoffRun(id: string, afterReply: (work: () => void) => void): void {
+    const held = this.takeHeldRun(id);
+    if (!held) return;
+    const run = this.recordEnd(held.runId, 'stoppedForHandoff');
+    afterReply(() => this.track(this.afterEnd(run, 'stoppedForHandoff')));
+  }
+
+  cancelHandoff(id: string): void {
+    const run = this.activeRun(id);
+    const attempt = run && this.attempts.get(run.id);
+    if (attempt?.started && attempt.worker?.running()) {
+      this.track(attempt.worker.request('worker.cancelStopAtStepBoundary', { runId: attempt.runId }).then(() => {}));
+    }
+    this.startNextHandoffInput(id);
+    this.pump();
+    this.changed();
+  }
+
+  private handoffQueue(id: string): HandoffTurn[] {
+    const row = this.store.db.prepare('SELECT value FROM settings WHERE key=?').get(handoffQueuePrefix + id);
+    return row ? JSON.parse(String(row.value)) as HandoffTurn[] : [];
+  }
+
+  private setHandoffQueue(id: string, turns: HandoffTurn[]): void {
+    if (turns.length) this.store.db.prepare(`INSERT INTO settings(key,value,updated_at) VALUES(?,?,?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`)
+      .run(handoffQueuePrefix + id, JSON.stringify(turns), this.store.now());
+    else this.store.db.prepare('DELETE FROM settings WHERE key=?').run(handoffQueuePrefix + id);
+  }
+
+  pendingHandoffInputs(id: string): HandoffInput[] {
+    return this.handoffQueue(id).filter(turn => !turn.hidden).map(({ id, text, timestamp }) => ({ id, text, timestamp }));
+  }
+
+  clearHandoffInputs(id: string): void {
+    this.setHandoffQueue(id, []);
+  }
+
+  queueHandoffInputs(id: string, inputs: HandoffInput[], continuation: string): void {
+    this.setHandoffQueue(id, [...inputs, { id: randomUUID(), text: continuation, timestamp: this.store.now(), hidden: true }]);
+    this.startNextHandoffInput(id);
+  }
+
+  private startNextHandoffInput(id: string): boolean {
+    if (this.halted || pendingHandoff(this.store, id) || this.activeRun(id)) return false;
+    const [turn, ...remaining] = this.handoffQueue(id);
+    if (!turn) return false;
+    this.store.transaction(() => {
+      const row = this.store.db.prepare('SELECT origin_device_id FROM conversations WHERE id=?').get(id);
+      this.setHandoffQueue(id, remaining);
+      this.enqueue({ conversationId: id, source: 'handoff', message: turn.text, hidden: Boolean(turn.hidden),
+        queuedInput: turn.hidden ? undefined : { id: turn.id, timestamp: turn.timestamp },
+        createdByDeviceId: typeof row?.origin_device_id === 'string' ? row.origin_device_id : null });
+    });
+    return true;
+  }
+
+  /** A conversation on a computer keeps the status and time its mirror gives it, after a run that stops late as well. */
   private setConversationStatus(conversationId: string, status: RunState): void {
-    this.store.db.prepare('UPDATE conversations SET status = ?, updated_at = ? WHERE id = ?').run(status, this.store.now(), conversationId);
+    this.store.db.prepare("UPDATE conversations SET status = ?, updated_at = ? WHERE id = ? AND location = 'cloud'").run(status, this.store.now(), conversationId);
   }
 
   private publishRunState(runId: string): void {
@@ -312,8 +470,10 @@ export class RunService {
       this.queuedPositions.set(runId, position);
       this.options.events().publishEvent('run.state', run.conversation_id, { conversationId: run.conversation_id, state, queuePosition: position });
     } else {
+      const terminal = state === 'finished' || state === 'failed' || state === 'stopped';
       this.options.events().publishEvent('run.state', run.conversation_id, {
-        conversationId: run.conversation_id, state, ...(run.error === SETTINGS_NOT_SYNCED ? { reason: SETTINGS_NOT_SYNCED } : {}),
+        conversationId: run.conversation_id, state, ...(terminal && { runId }),
+        ...(run.error === SETTINGS_NOT_SYNCED ? { reason: SETTINGS_NOT_SYNCED } : {}),
       });
     }
     this.changed();
@@ -344,14 +504,21 @@ export class RunService {
     }
     const runId = randomUUID();
     const path = startFilePath(this.store.dataDir, request.conversationId, runId);
-    const start: StartFile = { message: request.message, hidden: request.hidden, ...(request.goal ? { goal: request.goal } : {}) };
     this.store.transaction(() => {
       prepare?.(runId);
-      const conversation = this.store.db.prepare('SELECT id FROM conversations WHERE id = ? AND deleted_at IS NULL').get(request.conversationId);
+      const conversation = this.store.db.prepare("SELECT id FROM conversations WHERE id = ? AND location = 'cloud' AND deleted_at IS NULL").get(request.conversationId);
       if (!conversation) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
-      if (this.activeRun(request.conversationId)) throw new RpcFailure(RpcErrorCode.invalidParams, 'The conversation already has a run');
+      if (pendingHandoff(this.store, request.conversationId)) throw new RpcFailure(RpcErrorCode.alreadyHandled, 'This conversation is moving');
+      if (this.activeRun(request.conversationId) || (request.source !== 'handoff' && this.handoffQueue(request.conversationId).length)) {
+        throw new RpcFailure(RpcErrorCode.invalidParams, 'The conversation already has a run');
+      }
+      const start: StartFile = { message: request.message, hidden: request.hidden, queuedInput: request.queuedInput, ...(request.goal ? { goal: request.goal } : {}),
+        deviceTools: this.toolsForConversation(request.conversationId) };
+      // The run's record names this file once the transaction commits: it is on disk before that.
       mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, JSON.stringify(start), { mode: 0o600 });
+      writeFileSync(`${path}.tmp`, JSON.stringify(start), { mode: 0o600, flush: true });
+      renameSync(`${path}.tmp`, path);
+      syncDirectory(dirname(path));
       this.store.db.prepare(`INSERT INTO runs (id, conversation_id, source, state, env_state, created_by_device_id, run_permission_ceiling, catchup)
         VALUES (?, ?, ?, 'queued', 'none', ?, ?, ?)`).run(runId, request.conversationId, request.source, request.createdByDeviceId ?? null,
           request.runPermissionCeiling ? JSON.stringify(request.runPermissionCeiling) : null, Number(request.catchup === true));
@@ -459,7 +626,7 @@ export class RunService {
       case 'reclaimed':
         // A reclaimed environment is created again over the writable layer it kept.
         handle = await this.options.envDriver.create(conversationId, {
-          workspace: this.workspace(conversationId), imageVersion: this.options.imageVersion,
+          workspace: this.workspace(conversationId), imageVersion: this.options.imageVersion, imageKind: 'task',
           limits: environmentLimits(this.options.totalMemoryBytes),
         });
         this.handles.set(conversationId, handle);
@@ -492,15 +659,30 @@ export class RunService {
     return existsSync(path) ? statSync(path).size : 0;
   }
 
-  /** The run leaves the queue and holds a slot as `running`. */
+  /**
+   * The run leaves the queue and holds a slot as `running`. With synced settings the attempt
+   * records the texts of its end notice and restart decision in their language.
+   */
   private takeSlot(runId: string): Attempt {
     const run = this.run(runId);
     const conversationId = run.conversation_id;
     const attempt: Attempt = { runId, conversationId, source: run.source, started: false, stopRequested: false };
+    let recoveryTexts: RecoveryTexts | undefined;
+    if (this.options.settings()) {
+      const texts = this.texts();
+      attempt.outcomeConfirmed = texts.outcomeConfirmed;
+      attempt.endTexts = { notifyDone: texts.notifyDone, notifyFailed: texts.notifyFailed, catchupTaskName: getI18n().schedule.catchupTaskName };
+      recoveryTexts = { commandInterrupted: texts.commandInterrupted, commandOutputBefore: texts.commandOutputBefore,
+        commandNoOutput: texts.commandNoOutput, toolInterrupted: texts.toolInterrupted };
+    }
     this.attempts.set(runId, attempt);
     this.store.transaction(() => {
       dequeue(this.store, runId);
       this.store.db.prepare("UPDATE runs SET state = 'running', waiting_for = NULL, started_at = ?, ended_at = NULL WHERE id = ?").run(this.store.now(), runId);
+      if (recoveryTexts) {
+        this.store.db.prepare('UPDATE runs SET end_texts = ?, recovery_texts = ? WHERE id = ?')
+          .run(JSON.stringify(attempt.endTexts), JSON.stringify(recoveryTexts), runId);
+      }
       this.setConversationStatus(conversationId, 'running');
     });
     this.publishRunState(runId);
@@ -508,12 +690,16 @@ export class RunService {
     return attempt;
   }
 
+  private toolsForConversation(id: string): DeviceToolDefinition[] {
+    return [...this.options.deviceTools(), ...builtinDeviceTools(this.store, id, this.options.deviceSessions?.())];
+  }
+
   private async startAttempt(attempt: Attempt): Promise<void> {
     const { runId, conversationId } = attempt;
     // Each run starts with the settings synced at this moment.
     const settings = this.options.settings();
     if (!settings) throw new RunRefusal(SETTINGS_NOT_SYNCED);
-    attempt.outcomeConfirmed = this.texts().outcomeConfirmed;
+    const start = JSON.parse(readFileSync(startFilePath(this.store.dataDir, conversationId, runId), 'utf8')) as StartFile;
     // The run's own paused environment resumes for it: it is counted as running, and its
     // processes (a background command among them) stay.
     const reclaimed = await reclaimForStart({
@@ -528,7 +714,7 @@ export class RunService {
     const conversation = this.store.db.prepare('SELECT permission_mode, model FROM conversations WHERE id = ?').get(conversationId) as { permission_mode: string | null; model: string | null };
     if (!conversation.permission_mode || !conversation.model) throw new Error(`Conversation ${conversationId} has no permission mode or model`);
     const resume = this.runStates.revision(runId) > 0;
-    const start = JSON.parse(readFileSync(startFilePath(this.store.dataDir, conversationId, runId), 'utf8')) as StartFile;
+    attempt.deviceTools = start.deviceTools ?? this.toolsForConversation(conversationId);
     const persisted = this.run(runId).run_permission_ceiling;
     const ceiling: unknown = persisted === null ? undefined : JSON.parse(persisted);
     if (attempt.source === 'schedule' || attempt.source === 'trigger') {
@@ -559,7 +745,7 @@ export class RunService {
       model: JSON.parse(conversation.model) as { providerId: string; modelId: string },
       ...(start.goal ? { goal: start.goal } : {}),
       envId: conversationId,
-      deviceTools: this.options.deviceTools(),
+      deviceTools: attempt.deviceTools,
     });
     attempt.started = true;
     // A stop that came while the worker was starting.
@@ -595,9 +781,9 @@ export class RunService {
     if (this.halted) return;
     await this.pauseEnvironment(runId, conversationId);
     if (this.halted) return;
-    await this.end(runId, 'failed', error instanceof RunRefusal ? error.reason : `The run could not start: ${reason}${this.stderrTail(attempt)}`);
+    await this.end(runId, 'failed', error instanceof RunRefusal ? error.reason : `The run could not start: ${reason}${this.stderrTail(attempt)}`, attempt.endTexts);
     if (this.halted) return;
-    this.goals.onRunSettled(conversationId, 'error');
+    if (!this.startNextHandoffInput(conversationId)) this.goals.onRunSettled(conversationId, 'error');
     this.changed();
     this.pump();
   }
@@ -617,7 +803,11 @@ export class RunService {
     } else if (settled?.stopReason === 'suspended') {
       await this.pauseEnvironment(runId, conversationId);
       if (this.halted) return;
-      this.suspend(runId);
+      if (attempt.stopRequested) await this.end(runId, 'stopped');
+      else if (attempt.lateDeviceOutcome && !pendingItems(this.store, runId).length) {
+        this.store.db.prepare("UPDATE runs SET state='waiting' WHERE id=?").run(runId);
+        this.requeue(runId);
+      } else this.suspend(runId);
     } else if (!settled && startedOperations(this.store, runId).length > 0) {
       // The worker ended with an external operation in flight: as after a restart, the
       // person says whether it happened, and the run keeps its continuation state.
@@ -626,17 +816,44 @@ export class RunService {
       await this.pauseEnvironment(runId, conversationId);
       if (this.halted) return;
       this.suspend(runId);
+    } else if (settled?.stopReason === 'stoppedForHandoff' && this.cancelledAtBoundary(run)) {
+      await this.pauseEnvironment(runId, conversationId);
+      if (this.halted) return;
+      await this.continueFromBoundary(run);
     } else {
       await this.pauseEnvironment(runId, conversationId);
       if (this.halted) return;
-      if (settled) await this.end(runId, TERMINAL_BY_REASON[settled.stopReason] ?? 'finished', settled.error);
-      else await this.end(runId, 'failed', `The worker exited with code ${code}${this.stderrTail(attempt)}`);
+      if (settled) await this.end(runId, TERMINAL_BY_REASON[settled.stopReason] ?? 'finished', settled.error, attempt.endTexts);
+      else await this.end(runId, 'failed', `The worker exited with code ${code}${this.stderrTail(attempt)}`, attempt.endTexts);
       if (this.halted) return;
-      this.goals.onRunSettled(conversationId, settled ? settled.stopReason : 'error');
+      if (!pendingHandoff(this.store, conversationId) && !this.startNextHandoffInput(conversationId)) {
+        this.goals.onRunSettled(conversationId, settled ? settled.stopReason : 'error');
+      }
     }
     if (this.halted) return;
     this.changed();
     this.pump();
+  }
+
+  /** The move back that stopped the run's worker at a step boundary was cancelled after the worker took the stop. */
+  private cancelledAtBoundary(run: RunRow): boolean {
+    return !pendingHandoff(this.store, run.conversation_id) && existsSync(boundaryFilePath(this.store.dataDir, run.conversation_id, run.id));
+  }
+
+  /** The run goes back to the queue and continues from the state its worker saved at the step boundary. */
+  private async continueFromBoundary(run: RunRow): Promise<void> {
+    const { id: runId, conversation_id: conversationId } = run;
+    const copy = boundaryFilePath(this.store.dataDir, conversationId, runId);
+    const { state } = JSON.parse(readFileSync(copy, 'utf8')) as { state: Record<string, unknown> };
+    await this.runStates.replace(conversationId, runId, this.runStates.revision(runId), state);
+    if (this.halted) return;
+    rmSync(copy);
+    this.store.transaction(() => {
+      this.store.db.prepare("UPDATE runs SET state = 'queued', waiting_for = NULL WHERE id = ?").run(runId);
+      enqueue(this.store, runId);
+      this.setConversationStatus(conversationId, 'queued');
+    });
+    this.publishRunState(runId);
   }
 
   /** The run waits for the person; each new wait is announced once and reminded later. */
@@ -654,20 +871,42 @@ export class RunService {
   }
 
   /** Ends the run: its continuation state goes, the files it made stay in the environment. */
-  private async end(runId: string, state: RunState, error?: string): Promise<void> {
-    const run = this.recordEnd(runId, state, error);
+  private async end(runId: string, state: RunState, error?: string, endTexts?: EndTexts): Promise<void> {
+    if (state === 'stoppedForHandoff') {
+      const run = this.run(runId);
+      if (pendingHandoff(this.store, run.conversation_id)) {
+        this.holdHandoffRun(run);
+        return;
+      }
+    }
+    const run = this.recordEnd(runId, state, error, endTexts);
     await this.afterEnd(run, state, error);
   }
 
-  /** The SQLite part of `end`. */
-  private recordEnd(runId: string, state: RunState, error?: string): RunRow {
+  /** The end notice texts the run's last attempt recorded when it started. */
+  private startedEndTexts(run: RunRow): EndTexts {
+    if (run.end_texts === null) throw new Error(`Run ${run.id} ended with a notice before any attempt started`);
+    return JSON.parse(run.end_texts) as EndTexts;
+  }
+
+  /** The restart decision's texts the run's last attempt recorded when it started. */
+  private startedRecoveryTexts(run: RunRow): RecoveryTexts {
+    if (run.recovery_texts === null) throw new Error(`Run ${run.id} has a restart decision before any attempt started`);
+    return JSON.parse(run.recovery_texts) as RecoveryTexts;
+  }
+
+  /** The SQLite part of `end`; an ending attempt passes its own notice texts. */
+  private recordEnd(runId: string, state: RunState, reported?: string, endTexts?: EndTexts): RunRow {
     const run = this.run(runId);
+    // A stop with a reason (`handoff.reclaim`) wrote it before the run ended.
+    const error = reported ?? (state === 'stopped' ? run.error ?? undefined : undefined);
     this.store.transaction(() => {
       this.store.db.prepare('UPDATE runs SET state = ?, waiting_for = NULL, ended_at = ?, error = ? WHERE id = ?').run(state, this.store.now(), error ?? null, runId);
       dequeue(this.store, runId);
       this.runStates.clearRevision(runId);
       cancelPending(this.store, runId);
       this.setConversationStatus(run.conversation_id, state);
+      this.options.onRunEnded?.(run.conversation_id, state);
       const history = run.source === 'schedule' ? 'schedule_runs' : run.source === 'trigger' ? 'trigger_runs' : undefined;
       if (history) {
         const status = state === 'finished' ? 'completed' : 'error';
@@ -678,8 +917,8 @@ export class RunService {
         // A run refused for lack of synced settings has no notice: the desktop words its history error.
         if ((state === 'finished' || state === 'failed') && error !== SETTINGS_NOT_SYNCED) {
           const row = this.store.db.prepare('SELECT title FROM conversations WHERE id=?').get(run.conversation_id)!;
-          const texts = this.texts();
-          const title = run.catchup ? format(getI18n().schedule.catchupTaskName, { name: String(row.title) }) : String(row.title);
+          const texts = endTexts ?? this.startedEndTexts(run);
+          const title = run.catchup ? format(texts.catchupTaskName, { name: String(row.title) }) : String(row.title);
           this.notifications.notify({ kind: state === 'finished' ? 'scheduleDone' : 'failed', conversationId: run.conversation_id,
             runId, text: format(state === 'finished' ? texts.notifyDone : texts.notifyFailed, { title }) });
         }
@@ -694,6 +933,7 @@ export class RunService {
     await this.runStates.discardFile(conversationId, runId);
     if (this.halted) return;
     rmSync(startFilePath(this.store.dataDir, conversationId, runId), { force: true });
+    rmSync(boundaryFilePath(this.store.dataDir, conversationId, runId), { force: true });
     rmSync(commandOutputDirectory(this.store.dataDir, conversationId), { recursive: true, force: true });
     this.publishRunState(runId);
     this.publishQueue();
@@ -729,9 +969,22 @@ export class RunService {
         return this.runStates.load(conversationId, runId);
       case 'state.save': {
         const revision = await this.runStates.save(conversationId, runId, params.expectedRevision as number, params.state as Record<string, unknown>);
+        const snapshot = params.state as { status: string; loop?: { turn?: unknown; result?: unknown; delegate?: unknown } };
+        const boundary = this.handoffBoundaries.get(conversationId);
+        if (boundary && snapshot.status === 'running' && snapshot.loop && !snapshot.loop.turn && !snapshot.loop.result && !snapshot.loop.delegate) {
+          if (await boundary() && this.handoffBoundaries.get(conversationId) === boundary && pendingHandoff(this.store, conversationId)) {
+            const copy = boundaryFilePath(this.store.dataDir, conversationId, runId);
+            rmSync(copy, { force: true });
+            linkSync(join(conversationDirectory(this.store.dataDir, conversationId), RUN_STATE_FILENAME), copy);
+            syncDirectory(dirname(copy));
+            await attempt.worker!.request('worker.stopAtStepBoundary', { runId });
+          }
+          this.changed();
+        }
         return { revision, stopRequested: attempt.stopRequested };
       }
       case 'approvals.lookup':
+        if (params.device) return lookupDeviceApproval(this.store, runId, params.toolUseId as string, params.device as Parameters<typeof lookupDeviceApproval>[3]);
         return lookupApproval(this.store, conversationId, params.toolUseId as string);
       case 'questions.lookup':
         return lookupAnswers(this.store, conversationId, params.toolUseId as string);
@@ -756,13 +1009,27 @@ export class RunService {
         completeOperation(this.store, { runId, opId: params.opId as string, result: params.result });
         return { ok: true };
       case 'wait.enter':
+        if (params.kind === 'outcome' && attempt.lateDeviceOutcome
+          && ['completed', 'resolved'].includes(operationState(this.store, String(params.toolUseId)) ?? '')) return { ok: true };
+        if (params.kind === 'localStep') {
+          const detail = params.detail as Record<string, unknown>;
+          const device = this.store.db.prepare('SELECT name FROM devices WHERE id=?').get(String(detail.deviceId));
+          if (device) detail.deviceName = device.name;
+        }
         enterWait(this.store, {
           runId, conversationId, kind: params.kind as never, toolUseId: params.toolUseId as string, detail: params.detail as Record<string, unknown>,
         });
         return { ok: true };
       case 'localStep.invoke':
-        // Running a step on a computer belongs to the device link (W14); until then the step waits.
-        return { deferred: true };
+        if (!attempt.deviceTools?.some(tool => tool.name === params.tool && tool.deviceId === params.deviceId)) {
+          throw new WorkerRequestFailure(-32602, 'This device tool was not offered to the run');
+        }
+        return this.options.deviceSessions
+          ? invokeLocalStep(this.store, this.options.deviceSessions(), conversationId, params, runId, () => {
+            attempt.lateDeviceOutcome = true;
+            this.afterAnswer(runId);
+          })
+          : { deferred: true };
       case 'run.settled':
         attempt.settled = params as unknown as Settled;
         return { ok: true };
@@ -823,6 +1090,7 @@ export class RunService {
 
   decideApproval(input: { approvalId: string; revision: number; allow: boolean; deviceId: string | null }): void {
     const { runId } = decideApproval(this.store, input);
+    if (!input.allow) publishDeviceStepDenied(this.store, this.options.events(), input.approvalId);
     this.afterAnswer(runId);
   }
 
@@ -846,9 +1114,50 @@ export class RunService {
   }
 
   /** `tasks.stop`: a running run is aborted by its worker, a queued or waiting one ends now. */
-  stopConversation(conversationId: string): void {
-    const run = this.activeRun(conversationId);
-    if (run) this.stopRun(run.id);
+  stopConversation(conversationId: string): HandoffInput[] {
+    return this.store.transaction(() => {
+      const cancelled = cancelStoppedHandoff(this.store, conversationId, () => this.restoreHandoffRun(conversationId));
+      const inputs = this.transferableInputs(conversationId);
+      this.clearHandoffInputs(conversationId);
+      const run = this.activeRun(conversationId);
+      if (run) this.stopRun(run.id);
+      if (cancelled) {
+        this.options.events().publishEvent('handoff.pendingChanged', conversationId, cancelled);
+        this.changed();
+      }
+      return inputs;
+    });
+  }
+
+  /**
+   * `conversations.delete`: the conversation's move back ends as cancelled in whatever state
+   * it was, its package and mirror reservation go, and its run stops.
+   */
+  deleteConversation(conversationId: string): void {
+    this.endConversationWork(conversationId);
+  }
+
+  /**
+   * `handoff.reclaim`: a computer continued the conversation after the backup the server was
+   * restored from. Its move back ends as cancelled and its run stops with `restoredElsewhere`.
+   */
+  reclaimConversation(conversationId: string): void {
+    this.endConversationWork(conversationId, 'restoredElsewhere');
+  }
+
+  private endConversationWork(conversationId: string, reason?: RunFailureReason): void {
+    this.store.transaction(() => {
+      const revoked = revokeHandoff(this.store, conversationId, () => this.restoreHandoffRun(conversationId));
+      this.clearHandoffInputs(conversationId);
+      const run = this.activeRun(conversationId);
+      // `recordEnd` keeps this reason for a run that ends as stopped.
+      if (run && reason) this.store.db.prepare('UPDATE runs SET error = ? WHERE id = ?').run(reason, run.id);
+      if (run) this.stopRun(run.id);
+      if (revoked) {
+        this.options.events().publishEvent('handoff.pendingChanged', conversationId, revoked);
+        this.changed();
+      }
+    });
   }
 
   /**
@@ -861,11 +1170,8 @@ export class RunService {
     if (run.state === 'running') {
       this.store.db.prepare('UPDATE runs SET stop_at_step_boundary = 1 WHERE id = ?').run(runId);
       const attempt = this.attempts.get(runId);
-      if (!attempt) {
-        // A run whose restart decision waits for synced settings ends as stopped now.
-        if (this.heldRecoveries.delete(runId)) this.recoverHeld(new Set([runId]));
-        return;
-      }
+      // A run the restart has not recovered yet ends as stopped when it does.
+      if (!attempt) return;
       attempt.stopRequested = true;
       // Before `worker.start` is answered, `startAttempt` sends the abort once it is.
       if (attempt.started) this.track(this.abort(attempt));
@@ -886,52 +1192,58 @@ export class RunService {
    * Runs the previous daemon left running resume from their saved state after the restart
    * decision; one that never saved its state starts over from its message.
    */
-  private async recover(only?: ReadonlySet<string>): Promise<void> {
-    // At start every running run; later the ones whose restart decision waited for synced settings.
-    const interrupted = (this.store.db.prepare("SELECT * FROM runs WHERE state = 'running' ORDER BY started_at").all() as unknown as RunRow[])
-      .filter((run) => !only || only.has(run.id));
+  private async recover(): Promise<void> {
+    const interrupted = this.store.db.prepare("SELECT * FROM runs WHERE state = 'running' ORDER BY started_at").all() as unknown as RunRow[];
     for (const run of interrupted) {
-      if (run.stop_at_step_boundary) {
-        // The person stopped the run before the restart.
-        await this.pauseEnvironment(run.id, run.conversation_id);
-        await this.end(run.id, 'stopped');
-        this.goals.onRunSettled(run.conversation_id, 'aborted');
-        continue;
-      }
-      const saved = await this.runStates.load(run.conversation_id, run.id);
-      const status = saved?.state.status;
-      if (status === 'terminal') {
-        // The worker saved its outcome and the daemon stopped before it read `run.settled`.
-        const reason = (saved!.state.result as { reason: string }).reason;
-        await this.pauseEnvironment(run.id, run.conversation_id);
-        await this.end(run.id, TERMINAL_BY_REASON[reason] ?? 'finished');
-        this.goals.onRunSettled(run.conversation_id, reason);
-        continue;
-      }
-      if (status === 'suspended' && pendingItems(this.store, run.id).length > 0) {
-        await this.pauseEnvironment(run.id, run.conversation_id);
-        this.suspend(run.id);
-        continue;
-      }
-      // The restart decision writes its results into the conversation in the synced
-      // language; without synced settings the run stays as it is until `settingsSynced`.
-      if (!this.options.settings()) {
-        this.heldRecoveries.add(run.id);
-        continue;
-      }
-      await this.applyRestartDecision(run);
-      if (pendingItems(this.store, run.id).length > 0) {
-        await this.pauseEnvironment(run.id, run.conversation_id);
-        this.suspend(run.id);
-        continue;
-      }
-      this.store.transaction(() => {
-        this.store.db.prepare("UPDATE runs SET state = 'queued' WHERE id = ?").run(run.id);
-        enqueue(this.store, run.id);
-        this.setConversationStatus(run.conversation_id, 'queued');
+      // A run whose own records cannot be recovered ends as failed with the reason; the
+      // other runs and the daemon go on.
+      await this.recoverRun(run).catch(async (error: unknown) => {
+        console.error(`[runs] run ${run.id} could not recover:`, error);
+        await this.end(run.id, 'failed', `The run could not recover after the restart: ${error instanceof Error ? error.message : String(error)}`);
+        this.goals.onRunSettled(run.conversation_id, 'error');
       });
-      this.publishRunState(run.id);
     }
+  }
+
+  private async recoverRun(run: RunRow): Promise<void> {
+    if (run.stop_at_step_boundary) {
+      // The person stopped the run before the restart.
+      await this.pauseEnvironment(run.id, run.conversation_id);
+      await this.end(run.id, 'stopped');
+      this.goals.onRunSettled(run.conversation_id, 'aborted');
+      return;
+    }
+    const saved = await this.runStates.load(run.conversation_id, run.id);
+    const status = saved?.state.status;
+    if (status === 'terminal') {
+      // The worker saved its outcome and the daemon stopped before it read `run.settled`.
+      const reason = (saved!.state.result as { reason: string }).reason;
+      if (reason === 'stoppedForHandoff' && this.cancelledAtBoundary(run)) {
+        await this.continueFromBoundary(run);
+        return;
+      }
+      await this.pauseEnvironment(run.id, run.conversation_id);
+      await this.end(run.id, TERMINAL_BY_REASON[reason] ?? 'finished');
+      this.goals.onRunSettled(run.conversation_id, reason);
+      return;
+    }
+    if (status === 'suspended' && pendingItems(this.store, run.id).length > 0) {
+      await this.pauseEnvironment(run.id, run.conversation_id);
+      this.suspend(run.id);
+      return;
+    }
+    await this.applyRestartDecision(run);
+    if (pendingItems(this.store, run.id).length > 0) {
+      await this.pauseEnvironment(run.id, run.conversation_id);
+      this.suspend(run.id);
+      return;
+    }
+    this.store.transaction(() => {
+      this.store.db.prepare("UPDATE runs SET state = 'queued' WHERE id = ?").run(run.id);
+      enqueue(this.store, run.id);
+      this.setConversationStatus(run.conversation_id, 'queued');
+    });
+    this.publishRunState(run.id);
   }
 
   /**
@@ -948,7 +1260,7 @@ export class RunService {
         operation: (toolUseId) => operationState(this.store, toolUseId),
         waiting: (toolUseId) => waitsForPerson(this.store, run.id, toolUseId),
         commandOutput: (toolUseId) => readCommandLog(commandOutputPath(this.store.dataDir, run.conversation_id, toolUseId)),
-        texts: this.recoveryTexts(),
+        texts: this.startedRecoveryTexts(run),
       });
       if (decision.changed) await this.runStates.replace(run.conversation_id, run.id, saved.revision, decision.state);
     }
@@ -966,6 +1278,7 @@ export class RunService {
    */
   async halt(): Promise<void> {
     this.halted = true;
+    this.stopWatchingFileOps();
     this.reminders.stop();
     this.goals.stop();
     await Promise.all([...this.attempts.values()].map((attempt) => attempt.worker?.kill()));
@@ -976,12 +1289,24 @@ export class RunService {
 
 /** The session methods that act on runs (tech plan §8.3). */
 export function registerRunMethods(router: MethodRouter, runs: () => RunService): void {
+  // A conversation whose handoff file changes wait for the next start takes no run request.
+  const finished = (conversationId: string) => requireFinishedFileOps(runs().store, conversationId);
+  const finishedItem = (table: 'approvals' | 'questions' | 'external_ops', itemId: string) => {
+    const row = runs().store.db.prepare(`SELECT conversation_id FROM ${table} WHERE id = ?`).get(itemId);
+    if (row) finished(String(row.conversation_id));
+  };
+  router.guard('tasks.send', ({ conversationId }) => finished(conversationId));
+  router.guard('tasks.stop', ({ conversationId }) => finished(conversationId));
+  router.guard('goals.continue', ({ conversationId }) => finished(conversationId));
+  router.guard('approvals.decide', ({ approvalId }) => finishedItem('approvals', approvalId));
+  router.guard('questions.answer', ({ questionId }) => finishedItem('questions', questionId));
+  router.guard('outcomes.resolve', ({ opId }) => finishedItem('external_ops', opId));
   // A request with a `clientRequestId` records its answer in the same SQLite transaction
   // as its change, so these handlers return once the change is written; the work that
   // follows a stop goes on after the answer.
   router.register('tasks.stop', ({ conversationId }) => {
-    runs().stopConversation(conversationId);
-    return { ok: true };
+    const queuedInputs = runs().stopConversation(conversationId);
+    return { ok: true, ...(queuedInputs.length && { queuedInputs }) };
   });
   router.register('goals.continue', ({ conversationId }) => {
     runs().goals.continueGoal(conversationId);

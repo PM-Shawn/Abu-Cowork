@@ -1,0 +1,131 @@
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { openLocalStepRecords } from '../../../electron/cloud/localStepRecords.cjs';
+import { createLocalStepExecutor, digestLocalStepInput } from './localStepExecutor';
+import request from '../../../protocol/fixtures/v1/localStep.run.request.json';
+import { readFileTool } from '@/core/tools/definitions/fileTools';
+import type { ToolFileAccess } from '@/core/tools/fileOperation';
+
+let db: ReturnType<typeof openLocalStepRecords>;
+beforeEach(() => { db = openLocalStepRecords(':memory:'); });
+afterEach(() => db.close());
+const journal = { serverId: 'server', records: async (action: string, params: Record<string, unknown>) => db.dispatch(action, params) };
+
+it('rejects a device file over 50 MiB before reading any content', async () => {
+  const files = { exists: async () => true, stat: async () => ({ size: 50 * 1024 ** 2 + 1 }) };
+  const result = await readFileTool.execute({ path: '/Documents/large.pdf' }, { files: files as ToolFileAccess, remoteDeviceRead: true });
+  expect(result).toMatch(/50 MB/);
+});
+
+it('binds the answer to the exact request and shares the result between concurrent retries', async () => {
+  let allowed = false;
+  const writes: string[] = [];
+  const run = createLocalStepExecutor({
+    ...journal,
+    deviceId: 'device-1', allowed: () => allowed,
+    execute: async (params, confirm) => {
+      const path = String(params.input.path);
+      if (!await confirm(path)) return 'Declined';
+      writes.push(path);
+      return 'Contents';
+    },
+  });
+  const params = request.params;
+  expect(await run.invoke(params)).toEqual({ deferred: true });
+  allowed = true;
+  expect(await run.invoke(params)).toEqual({ approvalRequired: { toolName: 'read_device_file', summary: '/Users/me/notes.txt' } });
+  const input = { path: '/Documents/second' };
+  const changed = { ...params, input, argsSha256: await digestLocalStepInput(input) };
+  const previous = { toolUseId: params.toolUseId, argsSha256: params.argsSha256 };
+  expect(await run.invoke({ ...changed, approved: previous })).toEqual({ approvalRequired: { toolName: 'read_device_file', summary: input.path } });
+  expect(writes).toEqual([]);
+  const approved = { ...changed, approved: { ...previous, argsSha256: changed.argsSha256 } };
+  expect(await Promise.all([run.invoke(approved), run.invoke(approved)])).toEqual([{ result: 'Contents' }, { result: 'Contents' }]);
+  expect(writes).toEqual([input.path]);
+});
+
+it('releases only the denied confirmation on its original computer', async () => {
+  const released: string[] = [];
+  const firstClosed = Promise.withResolvers<void>();
+  const run = createLocalStepExecutor({ ...journal, deviceId: 'device-1', allowed: () => true, execute: async (params, confirm) => {
+    try {
+      return await confirm('Read?') ? 'read' : 'declined';
+    } finally { released.push(params.toolUseId); firstClosed.resolve(); }
+  } });
+  const params = { ...request.params, runId: 'run-a', stepId: JSON.stringify(['run-a', 'read-1']) };
+  const other = { ...params, stepId: JSON.stringify(['run-a', 'read-2']), toolUseId: 'read-2' };
+  await run.invoke(params);
+  await run.invoke(other);
+  const identity = { ...params, toolName: params.tool };
+  await run.deny({ ...identity, deviceId: 'elsewhere' });
+  await run.deny({ ...identity, argsSha256: '0'.repeat(64) });
+  expect(released).toEqual([]);
+  run.deny(identity);
+  await firstClosed.promise;
+  expect(released).toEqual(['read-1']);
+  await run.deny(identity);
+  expect(released).toEqual(['read-1']);
+  run.dispose();
+});
+
+it('releases completed results and open confirmations at the end of their own run', async () => {
+  const closed: string[] = [];
+  const run = createLocalStepExecutor({ ...journal, deviceId: 'device-1', allowed: () => true, execute: async (params, confirm, signal) => {
+    signal.addEventListener('abort', () => closed.push(params.toolUseId));
+    if (params.toolUseId !== 'completed') await confirm('Read?');
+    return 'contents';
+  } });
+  const params = { ...request.params, runId: 'run-a' };
+  await run.invoke({ ...params, toolUseId: 'completed' });
+  await run.invoke({ ...params, toolUseId: 'waiting' });
+  await run.invoke({ ...params, runId: 'run-b', toolUseId: 'other' });
+  run.releaseRun('run-a');
+  expect(closed).toEqual(['completed', 'waiting']);
+  expect(await run.invoke({ ...params, toolUseId: 'completed' })).toEqual({ result: 'contents' });
+  await expect(run.invoke({ ...params, toolUseId: 'new' })).rejects.toThrow(/ended/);
+  run.releaseRun('run-a');
+  expect(closed).toEqual(['completed', 'waiting']);
+  run.dispose();
+  expect(closed).toEqual(['completed', 'waiting', 'other']);
+});
+
+it('replays a saved result after remote control is disabled without executing again', async () => {
+  let allowed = true;
+  let executions = 0;
+  const connect = () => createLocalStepExecutor({ ...journal, deviceId: 'device-1', allowed: () => allowed,
+    execute: async (_params, _confirm, _signal, begin) => { await begin(); executions++; return 'saved'; } });
+  const first = connect();
+  expect(await first.invoke(request.params)).toEqual({ result: 'saved' });
+  first.dispose();
+  allowed = false;
+  const next = connect();
+  expect(await next.invoke(request.params)).toEqual({ result: 'saved' });
+  expect(await next.invoke({ ...request.params, toolUseId: 'new' })).toEqual({ deferred: true });
+  expect(executions).toBe(1);
+  next.dispose();
+});
+
+it('reopens an unfinished confirmation and replays a completed result across connections', async () => {
+  let executed = 0;
+  const connect = () => createLocalStepExecutor({ ...journal, deviceId: 'device-1', allowed: () => true, execute: async (_params, confirm, _signal, beforeExecution) => {
+    if (!await confirm('Read this file?')) return 'declined';
+    await beforeExecution();
+    executed++;
+    return 'contents';
+  } });
+  const first = connect();
+  const params = request.params;
+  const question = await first.invoke(params);
+  expect(question).toHaveProperty('approvalRequired');
+  first.dispose();
+  const next = connect();
+  const approved = { ...params, approved: { toolUseId: params.toolUseId, argsSha256: params.argsSha256 } };
+  expect(await next.invoke(approved)).toEqual(question);
+  expect(executed).toBe(0);
+  expect(await next.invoke(approved)).toEqual({ result: 'contents' });
+  expect(executed).toBe(1);
+  next.dispose();
+  const reconnected = connect();
+  expect(await reconnected.invoke(approved)).toEqual({ result: 'contents' });
+  expect(executed).toBe(1);
+  reconnected.dispose();
+});

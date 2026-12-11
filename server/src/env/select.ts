@@ -8,7 +8,10 @@ import { permittedAddresses } from './egressProxy';
 /**
  * envctl and Docker with runsc isolate task system calls behind gVisor's user-space kernel.
  * Docker with runc uses the host Linux kernel with namespaces, dropped capabilities and cgroups.
- * The task user can install software under /etc and /usr. Reclaim and recreation retain that
+ * The task user owns the environment's root file system, `/` included, and installs software
+ * with apt, pip and npm without privileges. Every start mounts the agent read-only at
+ * /usr/local/bin/envd from a copy outside that file system: the installer places it for envctl,
+ * the Docker driver copies it out of the task image. Reclaim and recreation retain that
  * environment's writable layer. Register Docker's runsc runtime with --overlay2=none to keep
  * those writes in the container layer. Set ABU_DOCKER_STORAGE_QUOTA=1 on a quota-capable storage
  * driver to enforce the writable-layer limit. envctl applies project quotas where supported.
@@ -32,22 +35,23 @@ function configuredMount() {
   if (process.env.ABU_HOST_DATA_DIR) return { hostDirectory: process.env.ABU_HOST_DATA_DIR };
 }
 
-function dockerDriver(raw: string, mount: () => DataMount) {
+function dockerDriver(raw: string, mount: () => DataMount, dataDir?: string) {
   const info = JSON.parse(raw);
   const runtime = taskRuntime(process.env.ABU_TASK_RUNTIME, Object.keys(info.Runtimes));
   if (info.CgroupVersion !== '2') throw new Error('Docker requires cgroup v2');
   if (process.env.ABU_HOST_SUBNETS !== undefined) permittedAddresses([], process.env.ABU_HOST_SUBNETS.split(','));
-  return new DockerDriver(runtime, info.MemTotal, process.env.ABU_DOCKER_STORAGE_QUOTA === '1', mount(), socket);
+  return new DockerDriver(runtime, info.MemTotal, process.env.ABU_DOCKER_STORAGE_QUOTA === '1', mount(), socket, dataDir);
 }
 
-export function selectEnvDriver() {
+/** `dataDir` is the server's data directory, where the Docker driver keeps the agent of each task image. */
+export function selectEnvDriver(dataDir?: string) {
   const local = localDriver();
   if (local) return local;
   const info = execFileSync('docker', infoArgs, { encoding: 'utf8' });
-  return dockerDriver(info, () => configuredMount() ?? discoverDataMount(execFileSync('docker', inspectArgs(), { encoding: 'utf8' })));
+  return dockerDriver(info, () => configuredMount() ?? discoverDataMount(execFileSync('docker', inspectArgs(), { encoding: 'utf8' })), dataDir);
 }
 
-export async function selectProbeDriver(signal: AbortSignal, remaining: () => number) {
+export async function selectProbeDriver(signal: AbortSignal, remaining: () => number, dataDir?: string) {
   const local = localDriver();
   if (local) return local;
   const query = (args: string[]) => new Promise<string | null>((resolve, reject) => {
@@ -62,9 +66,9 @@ export async function selectProbeDriver(signal: AbortSignal, remaining: () => nu
   const info = await query(infoArgs);
   if (info === null) return null;
   const mount = configuredMount();
-  if (mount) return dockerDriver(info, () => mount);
+  if (mount) return dockerDriver(info, () => mount, dataDir);
   const inspection = await query(inspectArgs());
-  return inspection === null ? null : dockerDriver(info, () => discoverDataMount(inspection));
+  return inspection === null ? null : dockerDriver(info, () => discoverDataMount(inspection), dataDir);
 }
 
 function discoverDataMount(raw: string) {

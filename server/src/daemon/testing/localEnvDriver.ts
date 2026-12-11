@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { PassThrough, type Duplex } from 'node:stream';
-import type { DirEntry, EnvDriver, EnvHandle, EnvPath, ExecSession, Limits, RuntimeEnvDriver } from '../../env/driver';
+import type { DirEntry, EnvHandle, EnvPath, ExecSession, Limits, RuntimeEnvDriver, Workspace } from '../../env/driver';
 
 // A task environment for daemon tests on a machine without envctl or Docker: three
 // directories stand in for `/workspace`, `/home/abu` and the read-only
@@ -40,20 +40,29 @@ export class LocalEnvDriver implements RuntimeEnvDriver {
   totalMemoryBytes = 8 * 2 ** 30;
   memoryBytes: number;
   private readonly onExec: () => void;
+  private readonly dataDir: string | undefined;
 
-  /** `onExec` runs after each command starts. */
-  constructor(root: string, memoryBytes = 0, onExec: () => void = () => {}) {
+  /**
+   * `onExec` runs after each command starts. With `dataDir`, `/workspace` is the task's folder
+   * in the daemon's data directory, the one the real drivers mount.
+   */
+  constructor(root: string, memoryBytes = 0, onExec: () => void = () => {}, dataDir?: string) {
     this.root = root;
     this.memoryBytes = memoryBytes;
     this.onExec = onExec;
+    this.dataDir = dataDir;
   }
 
-  /** Tests that drive environments directly create them without options. */
-  async create(envId: string, opts?: Parameters<EnvDriver['create']>[1]): Promise<EnvHandle> {
-    if (opts) this.limits.set(envId, opts.limits);
+  /** Tests that drive environments directly create them without options or limits. */
+  async create(envId: string, opts?: { workspace: Workspace; limits?: Limits }): Promise<EnvHandle> {
+    if (opts?.limits) this.limits.set(envId, opts.limits);
     const existing = this.environments.get(envId);
     if (existing && existing.state !== 'reclaimed') throw new Error('Environment already exists');
-    const workspace = path.join(this.root, envId, 'workspace');
+    const workspace = this.dataDir && opts
+      ? path.join(this.dataDir, opts.workspace.kind === 'cloudFolder' ? 'cloud-folders' : 'workspaces', opts.workspace.id)
+      : path.join(this.root, envId, 'workspace');
+    // The real drivers mount a folder that already exists.
+    if (this.dataDir && !(await fs.stat(workspace)).isDirectory()) throw new Error('The task folder is missing');
     const home = path.join(this.root, envId, 'home');
     const skills = path.join(this.root, envId, 'skills');
     await fs.mkdir(workspace, { recursive: true });

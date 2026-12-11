@@ -1,0 +1,251 @@
+import { randomUUID } from 'node:crypto';
+import { closeSync, constants, copyFileSync, fchmodSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, unlinkSync, type Stats } from 'node:fs';
+import { join } from 'node:path';
+import { methods, portablePathKey, RpcErrorCode } from '@abu/protocol';
+import type { z } from 'zod';
+import { environmentId } from '../env/driver';
+import type { MethodRouter } from '../link/session';
+import { RpcFailure } from '../link/rpcFailure';
+import type { TransferRegistry } from '../link/transfers';
+import type { Store } from '../store/store';
+import { inFolder } from './heldFolder';
+import { heldEntries, offerFolderFile, readInFolder } from './results';
+import { nameKey, namesInside, workspaceDirectory } from './workspaces';
+
+type PutParams = z.output<(typeof methods)['cloudFolders.files.put']['params']>;
+type FolderFile = z.input<(typeof methods)['cloudFolders.files.list']['result']>['items'][number];
+
+type PublishingPut = {
+  device_id: string;
+  request_id: string;
+  folder_id: string;
+  path: string;
+  temp_name: string;
+};
+
+/** Folders kept on the server for tasks to use again and again (S11). */
+export function createCloudFolders(store: Store, transfers: TransferRegistry) {
+  function folderRoot(folderId: string): string {
+    const row = store.db.prepare('SELECT id FROM cloud_folders WHERE id = ? AND deleted_at IS NULL').get(folderId);
+    if (!row) throw new RpcFailure(RpcErrorCode.notFound, 'Cloud folder not found');
+    return workspaceDirectory(store.dataDir, 'cloudFolder', folderId);
+  }
+
+  /** Refuses `name` when `names` hold another spelling of it that some computer takes for the same file. */
+  function spelledAsIs(names: string[], name: string, path: string): void {
+    const key = portablePathKey(name);
+    const other = names.find((entry) => entry !== name && portablePathKey(entry) === key);
+    if (other !== undefined) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} and ${other} are one name on some computers`);
+  }
+
+  /** Refuses a put onto `existing` unless it is a file; a folder there has an answer of its own. */
+  function replaceableFile(existing: Stats | undefined, path: string): void {
+    if (existing?.isDirectory()) throw new RpcFailure(RpcErrorCode.nameTakenByFolder, `${path} is a folder`);
+    if (existing && !existing.isFile()) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a file`);
+  }
+
+  /** A path whose folders on the way are real folders or not there yet, each name spelled as the folder holds it. */
+  function writablePath(root: string, path: string): string {
+    const parts = path.split('/');
+    let current = root;
+    for (const part of parts.slice(0, -1)) {
+      spelledAsIs(readdirSync(current), part, path);
+      current = join(current, part);
+      const stat = lstatSync(current, { throwIfNoEntry: false });
+      if (!stat) return join(root, path);
+      if (!stat.isDirectory()) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not inside a folder`);
+    }
+    spelledAsIs(readdirSync(current), parts.at(-1)!, path);
+    const target = join(root, path);
+    replaceableFile(lstatSync(target, { throwIfNoEntry: false }), path);
+    return target;
+  }
+
+  /**
+   * Where a put keeps its file until it is published: beside the cloud folders, on the same file
+   * system, so publishing is one rename and the person's folder never holds a half-written file.
+   */
+  const stagingRoot = join(store.dataDir, 'cloud-folder-staging');
+  const stagingFolder = (folderId: string) => join(stagingRoot, environmentId(folderId));
+
+  function markPublished(deviceId: string, requestId: string): void {
+    store.db.prepare("UPDATE cloud_folder_puts SET state = 'published', temp_name = NULL WHERE device_id = ? AND request_id = ?")
+      .run(deviceId, requestId);
+  }
+
+  /** Settle a publication by its staged file alone: still there means the rename never happened. */
+  function recoverPut(put: PublishingPut): void {
+    const temp = join(stagingFolder(put.folder_id), put.temp_name);
+    if (lstatSync(temp, { throwIfNoEntry: false })) {
+      // Forget the unfinished request first so another interruption still leaves it eligible for upload.
+      store.db.prepare('DELETE FROM cloud_folder_puts WHERE device_id = ? AND request_id = ?').run(put.device_id, put.request_id);
+      unlinkSync(temp);
+    } else {
+      markPublished(put.device_id, put.request_id);
+    }
+  }
+
+  const pendingPuts = `SELECT device_id, request_id, folder_id, path, temp_name FROM cloud_folder_puts WHERE state = 'publishing'`;
+  for (const put of store.db.prepare(pendingPuts).all() as PublishingPut[]) recoverPut(put);
+  // What a put left in staging without a record (the daemon stopped between the copy and the
+  // record), and the staging folder of a folder that no longer exists.
+  mkdirSync(stagingRoot, { recursive: true, mode: 0o700 });
+  const recorded = new Set((store.db.prepare(pendingPuts).all() as PublishingPut[]).map((put) => join(stagingFolder(put.folder_id), put.temp_name)));
+  const existing = new Set((store.db.prepare('SELECT id FROM cloud_folders WHERE deleted_at IS NULL').all() as Array<{ id: string }>)
+    .map((row) => environmentId(row.id)));
+  for (const folder of readdirSync(stagingRoot)) {
+    if (!existing.has(folder)) {
+      rmSync(join(stagingRoot, folder), { recursive: true, force: true });
+      continue;
+    }
+    for (const name of readdirSync(join(stagingRoot, folder))) {
+      if (!recorded.has(join(stagingRoot, folder, name))) rmSync(join(stagingRoot, folder, name), { recursive: true, force: true });
+    }
+  }
+
+  return {
+    list() {
+      const rows = store.db.prepare('SELECT id, name, created_at FROM cloud_folders WHERE deleted_at IS NULL ORDER BY created_at, id').all() as
+        Array<{ id: string; name: string; created_at: number }>;
+      return rows.map((row) => ({ id: row.id, name: row.name, createdAt: row.created_at }));
+    },
+
+    create(name: string) {
+      const folderId = randomUUID();
+      mkdirSync(workspaceDirectory(store.dataDir, 'cloudFolder', folderId), { recursive: true, mode: 0o770 });
+      store.db.prepare('INSERT INTO cloud_folders (id, name, created_at) VALUES (?, ?, ?)').run(folderId, name.trim(), store.now());
+      return { folderId };
+    },
+
+    remove(folderId: string) {
+      const root = folderRoot(folderId);
+      const busy = store.db.prepare(`SELECT 1 FROM conversations WHERE workspace_kind = 'cloudFolder' AND workspace_id = ?
+        AND deleted_at IS NULL AND status IN ('queued', 'running', 'waiting', 'retrying')`).get(folderId);
+      if (busy) throw new RpcFailure(RpcErrorCode.invalidParams, 'A task is still using the folder');
+      store.db.prepare('UPDATE cloud_folders SET deleted_at = ? WHERE id = ?').run(store.now(), folderId);
+      store.db.prepare('DELETE FROM cloud_folder_puts WHERE folder_id = ?').run(folderId);
+      rmSync(root, { recursive: true, force: true });
+      rmSync(stagingFolder(folderId), { recursive: true, force: true });
+      return { ok: true as const };
+    },
+
+    async files(folderId: string, path?: string): Promise<FolderFile[]> {
+      const root = folderRoot(folderId);
+      if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) throw new RpcFailure(RpcErrorCode.notFound, 'Folder not found');
+      const start = path ? namesInside(root, path) : [];
+      if (path && !inFolder(root, start.slice(0, -1), () => lstatSync(start.at(-1)!)).isDirectory()) {
+        throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a folder`);
+      }
+      const items: FolderFile[] = [];
+      // Each folder is read held and each file opened where it was listed (`heldEntries`,
+      // `readInFolder`): a folder a task turned into a link meanwhile is never followed.
+      async function walk(folders: string[], prefix: string): Promise<void> {
+        for (const { name, stat } of heldEntries(root, folders).sort((left, right) => (left.name < right.name ? -1 : 1))) {
+          const relative = prefix ? `${prefix}/${nameKey(name)}` : nameKey(name);
+          if (stat.isDirectory()) await walk([...folders, name], relative);
+          else if (stat.isFile() && stat.nlink === 1) {
+            const file = await readInFolder(root, folders, name, relative);
+            items.push({ path: relative, size: file.size, sha256: file.sha256, mtime: Math.floor(stat.mtimeMs),
+              executable: (file.mode & 0o100) !== 0 });
+          }
+        }
+      }
+      await walk(start, path ?? '');
+      return items;
+    },
+
+    put(deviceId: string, params: PutParams) {
+      const root = folderRoot(params.folderId);
+      const staging = join(store.dataDir, 'staging', 'cloud-folders');
+      const file = { path: `${params.folderId}/${params.path}`, sha256: params.sha256.toLowerCase(), size: params.size };
+      const finished = store.db.prepare(`SELECT folder_id, path, sha256, size, transfer_id FROM cloud_folder_puts
+        WHERE device_id = ? AND request_id = ? AND state = 'published'`).get(deviceId, params.clientRequestId) as
+        { folder_id: string; path: string; sha256: string; size: number; transfer_id: string } | undefined;
+      if (finished) {
+        // A repeat of a put that finished: answered as it was, and the folder is left as it is now.
+        if (finished.folder_id !== params.folderId || finished.path !== params.path || finished.sha256 !== file.sha256
+          || finished.size !== file.size) {
+          throw new RpcFailure(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request');
+        }
+        transfers.offerFinishedUpload(deviceId, finished.transfer_id, staging, file);
+        return { transferId: finished.transfer_id, kind: 'upload' as const, offset: finished.size };
+      }
+      writablePath(root, params.path);
+      const transferId: string = transfers.offerUpload(deviceId, staging, file, params.clientRequestId, (stagedPath) => {
+        const folders = params.path.split('/');
+        const name = folders.pop()!;
+        const tempName = `upload-${randomUUID()}`;
+        const temp = join(stagingFolder(params.folderId), tempName);
+        // A folder deleted while the bytes arrived gets no staging folder.
+        const folder = folderRoot(params.folderId);
+        mkdirSync(stagingFolder(params.folderId), { recursive: true, mode: 0o700 });
+        copyFileSync(stagedPath, temp, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+        let recorded = false;
+        try {
+          const fd = openSync(temp, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+          try {
+            const stat = fstatSync(fd);
+            if (!stat.isFile() || stat.nlink !== 1) throw new RpcFailure(RpcErrorCode.invalidParams, `${params.path} is not a file`);
+            fchmodSync(fd, params.executable ? 0o770 : 0o660);
+            futimesSync(fd, params.mtime / 1000, params.mtime / 1000);
+          } finally {
+            closeSync(fd);
+          }
+          // Checked again in the folder held, each name on the way as well: a task or another put
+          // may have changed it while the bytes arrived.
+          inFolder(folder, folders, () => {
+            spelledAsIs(readdirSync('.'), name, params.path);
+            replaceableFile(lstatSync(name, { throwIfNoEntry: false }), params.path);
+            store.db.prepare(`INSERT INTO cloud_folder_puts (device_id, request_id, folder_id, path, sha256, size, transfer_id, state, temp_name)
+              VALUES (?, ?, ?, ?, ?, ?, ?, 'publishing', ?)`)
+              .run(deviceId, params.clientRequestId, params.folderId, params.path, file.sha256, file.size, transferId, tempName);
+            recorded = true;
+            renameSync(temp, name);
+          }, { create: true, entering: (part) => spelledAsIs(readdirSync('.'), part, params.path) });
+        } finally {
+          if (!recorded) rmSync(temp, { force: true });
+        }
+        markPublished(deviceId, params.clientRequestId);
+        unlinkSync(stagedPath);
+      });
+      return { transferId, kind: 'upload' as const, offset: transfers.uploadOffset(transferId) };
+    },
+
+    /** Settle the previous attempt before the transaction that offers a transfer again. */
+    recoverPendingPut(deviceId: string, params: PutParams): void {
+      const pending = store.db.prepare(`${pendingPuts} AND device_id = ? AND request_id = ?`)
+        .get(deviceId, params.clientRequestId) as PublishingPut | undefined;
+      if (pending) recoverPut(pending);
+    },
+
+    async get(deviceId: string, folderId: string, path: string) {
+      return (await offerFolderFile(transfers, deviceId, folderRoot(folderId), path)).header;
+    },
+
+    removeFile(folderId: string, path: string) {
+      const root = folderRoot(folderId);
+      const folders = namesInside(root, path);
+      const name = folders.pop()!;
+      inFolder(root, folders, () => {
+        const stat = lstatSync(name, { throwIfNoEntry: false });
+        if (!stat) throw new RpcFailure(RpcErrorCode.notFound, 'File not found');
+        if (!stat.isFile()) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a file`);
+        unlinkSync(name);
+      });
+      return { ok: true as const };
+    },
+  };
+}
+
+export type CloudFolders = ReturnType<typeof createCloudFolders>;
+
+export function registerCloudFolderMethods(router: MethodRouter, folders: CloudFolders): void {
+  router.register('cloudFolders.list', () => ({ items: folders.list() }));
+  router.register('cloudFolders.create', (params) => folders.create(params.name));
+  router.register('cloudFolders.delete', (params) => folders.remove(params.folderId));
+  router.register('cloudFolders.files.list', async (params) => ({ items: await folders.files(params.folderId, params.path) }));
+  router.registerPrepared('cloudFolders.files.put', async (params, context) => folders.recoverPendingPut(context.device.deviceId, params),
+    (params, context) => folders.put(context.device.deviceId, params));
+  router.register('cloudFolders.files.get', (params, context) => folders.get(context.device.deviceId, params.folderId, params.path));
+  router.register('cloudFolders.files.delete', (params) => folders.removeFile(params.folderId, params.path));
+}

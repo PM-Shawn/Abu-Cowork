@@ -134,6 +134,7 @@ import {
   handleAgentStart,
   handleAgentGetState,
   handleAgentAbort,
+  handleAgentStepBoundary,
   handleAgentEnqueueInput,
   handleStateConvPatch,
   handleStateExecPatch,
@@ -339,6 +340,10 @@ function handleMessage(raw: string): void {
     return;
   }
 
+  if (method === 'agent.stopAtStepBoundary' || method === 'agent.cancelStopAtStepBoundary') {
+    if (!isNotification) runAsyncRequest(id, () => handleAgentStepBoundary(params, method === 'agent.stopAtStepBoundary'));
+    return;
+  }
   if (method === 'agent.abort') {
     // Requests receive an ordering ACK so the shell can deterministically
     // finalize and fence late frames. Keep accepting the old notification

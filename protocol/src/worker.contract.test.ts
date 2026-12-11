@@ -38,7 +38,7 @@ describe('worker protocol fixtures', () => {
       return `${name}.${direction}`;
     }));
     const expected = [
-      ...['worker.start', 'worker.stopAtStepBoundary', 'worker.abort', 'worker.settings', 'state.load', 'state.save',
+      ...['worker.start', 'worker.stopAtStepBoundary', 'worker.cancelStopAtStepBoundary', 'worker.abort', 'worker.settings', 'state.load', 'state.save',
         'approvals.lookup', 'questions.lookup', 'env.exec', 'env.file', 'env.cdp', 'env.fetch', 'env.job.start',
         'env.job.read', 'env.job.stop', 'ops.begin', 'ops.complete', 'wait.enter', 'localStep.invoke', 'run.settled']
         .flatMap(name => [`${name}.request`, `${name}.response`]),
@@ -68,6 +68,9 @@ describe('worker protocol rules', () => {
   it('accepts a local step result or a deferral and nothing else', () => {
     expect(parseWorkerResult('localStep.invoke', { result: 'text' })).toEqual({ result: 'text' });
     expect(parseWorkerResult('localStep.invoke', { deferred: true })).toEqual({ deferred: true });
+    const approval = { approvalRequired: { toolName: 'read_device_file', summary: 'Read the report?' } };
+    expect(parseWorkerResult('localStep.invoke', approval)).toEqual(approval);
+    expect(() => parseWorkerResult('localStep.invoke', { approvalRequired: { toolName: 'read_device_file' } })).toThrow(ProtocolError);
     expect(() => parseWorkerResult('localStep.invoke', { deferred: false })).toThrow(ProtocolError);
   });
 

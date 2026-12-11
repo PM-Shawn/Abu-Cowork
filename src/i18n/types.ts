@@ -4646,6 +4646,7 @@ export interface TranslationDict {
     /** The list of 「要带到云端的东西」 could not be read; 「重试」 reads it again. */
     migrationReadFailed: string;
     libraryFileError: string;
+    uploadHardLink: string;
     thisComputer: string;
     runLocation: string;
     computerMustBeOn: string;
@@ -4714,6 +4715,7 @@ export interface TranslationDict {
     runFailedWatchPermissionDenied: string;
     runFailedWatchLimitReached: string;
     runFailedWatchTooLarge: string;
+    runStoppedRestoredElsewhere: string;
     management: {
       storage: string;
       folders: string;
@@ -4733,6 +4735,61 @@ export interface TranslationDict {
       restore: string;
       undoRestore: string;
     };
+    cloudFolders: string;
+    newCloudFolder: string;
+    createFolderAction: string;
+    cloudFolderName: string;
+    cloudFolderNamePlaceholder: string;
+    noCloudFolders: string;
+    cloudFolderEmpty: string;
+    uploadFiles: string;
+    downloadToComputer: string;
+    deleteCloudFolderTitle: string;
+    deleteCloudFolderMessage: string;
+    deleteCloudFileTitle: string;
+    deleteCloudFileMessage: string;
+    cloudFolderInUse: string;
+    cloudFileExcluded: string;
+    attachmentsWithNewTaskOnly: string;
+    savedFileNotice: string;
+    scanningFolder: string;
+    uploadSize: string;
+    estimatedTime: string;
+    estimatedSeconds: string;
+    estimatedMinutes: string;
+    excludedFilesCount: string;
+    /** Why a file of 「不上传的文件」 is left out when another file differs from it only in letter case or spelling. */
+    excludedNameConflict: string;
+    nameTakenByFolder: string;
+    notEnoughSpace: string;
+    standardModeWaitHint: string;
+    localOnlyConnectorsNotice: string;
+    continueSend: string;
+    useThisComputer: string;
+    uploading: string;
+    uploadingProgress: string;
+    handedOff: string;
+    queuedAhead: string;
+    queuedShort: string;
+    uploadFailed: string;
+    retryUpload: string;
+    waitingApproval: string;
+    waitingLocalStep: string;
+    waitingLogin: string;
+    waitingLoginSite: string;
+    waitingVerification: string;
+    waitingVerificationSite: string;
+    waitingPayment: string;
+    waitingOutcome: string;
+    needsActionSection: string;
+    changeModified: string;
+    changeCreated: string;
+    changeDeleted: string;
+    savedAsideNotice: string;
+    keptFileNotice: string;
+    missingFolderPrompt: string;
+    chooseSaveLocation: string;
+    saveToComputer: string;
   };
 
   // Written by the server: tool results it records for a run and the texts
@@ -4748,6 +4805,14 @@ export interface TranslationDict {
     notifyApproval: string;
     notifyQuestion: string;
     notifyLocalStep: string;
+    movedToCloud: string;
+    handoffConversationTooLarge: string;
+    handoffQueuedDeviceInput: string;
+    deviceOutcomeUnknown: string;
+    movedToDevice: string;
+    stepNotExecuted: string;
+    localDispatchUnavailable: string;
+    deviceFileTooLarge: string;
     notifyLogin: string;
     notifyVerification: string;
     notifyPayment: string;

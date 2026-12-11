@@ -28,7 +28,7 @@ const TEXT_ARG_KEY: Record<TextRawBodyCommand, 'message' | 'data' | 'content'> =
  * Optional `mcp_write` diagnostic headers accepted by the main process. `id`
  * is deliberately absent: it always comes from `target`, never from meta.
  */
-const MCP_WRITE_META_KEYS = ['method', 'rpcId', 'runId', 'clientMessageId', 'payloadDigest'] as const;
+const MCP_WRITE_META_KEYS = ['method', 'rpcId', 'runId', 'conversationId', 'clientMessageId', 'payloadDigest'] as const;
 /** Main-process per-header byte cap (non-path headers). */
 const MAX_META_VALUE_BYTES = 256;
 

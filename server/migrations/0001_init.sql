@@ -95,6 +95,7 @@ CREATE TABLE conversation_mirrors (
   conversation_id TEXT NOT NULL,
   device_id TEXT NOT NULL,
   received_lines INTEGER NOT NULL,
+  ledger_bytes INTEGER NOT NULL CHECK (ledger_bytes>=0),
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (conversation_id, device_id)
 );

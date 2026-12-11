@@ -1,0 +1,201 @@
+import { useState } from 'react';
+import { format, useI18n } from '@/i18n';
+import type { TranslationDict } from '@/i18n/types';
+import { Button } from '@/components/ds/button';
+import { InlineMessage } from '@/components/ds/inline-message';
+import { Spinner } from '@/components/ds/spinner';
+import ChangedFilesCard from '@/components/chat/ChangedFilesCard';
+import { cloudConnection } from '@/core/cloud/connection';
+import {
+  abandonCloudSend,
+  cloudRunStatusLabel,
+  formatCloudBytes,
+  pickAndSaveResultFile,
+  pickAndWriteBackMissingFolder,
+  sendCloudTaskFromConversation,
+} from '@/core/cloud/cloudTaskRuntime';
+import type { FileChange } from '@/core/cloud/uploadRecords';
+import { useChatStore } from '@/stores/chatStore';
+import {
+  useCloudTaskStore,
+  useLinkedCloudConversation,
+  type CloudConversationState,
+  type CloudSendState,
+} from '@/stores/cloudTaskStore';
+import { useRunLocationStore } from '@/stores/runLocationStore';
+import { useToastStore } from '@/stores/toastStore';
+
+const EMPTY_FILES: FileChange[] = [];
+
+function sendFailureReason(t: TranslationDict, send: CloudSendState): string {
+  switch (send.failure?.kind) {
+    case 'offline': return t.cloud.serverOffline;
+    case 'excluded': return t.cloud.cloudFileExcluded;
+    case 'nameConflict': return t.cloud.excludedNameConflict;
+    case 'nameTakenByFolder': return t.cloud.nameTakenByFolder;
+    case 'other': return send.failure.message;
+    case undefined: return '';
+  }
+}
+
+/** The state of a sent cloud task in the words of the sidebar, or the hand-off line once it runs. */
+function RunState({ conversation }: { conversation: CloudConversationState }) {
+  const { t } = useI18n();
+  if (conversation.status === 'queued') {
+    return (
+      <InlineMessage tone="info">
+        {/* `queuePosition` counts the tasks ahead; with none ahead the task starts next. */}
+        {conversation.queuePosition
+
+          ? format(t.cloud.queuedAhead, { count: conversation.queuePosition })
+          : t.cloud.queuedShort}
+      </InlineMessage>
+    );
+  }
+  if (conversation.status === 'waiting') {
+    const label = cloudRunStatusLabel(t.cloud, conversation.status, conversation.waitingFor, conversation.pendingDetail);
+    return label ? <InlineMessage tone="warning">{label}</InlineMessage> : null;
+  }
+  if (conversation.status === 'running' || conversation.status === 'retrying') {
+    return <InlineMessage tone="success">{t.cloud.handedOff}</InlineMessage>;
+  }
+  return null;
+}
+
+/**
+ * What a cloud task's conversation shows above the composer (S3, S4, S6; flows 2.2, 2.4): the
+ * upload and its failures, the queue, a wait for the person, the hand-off, and the results that
+ * came back — the write-back's changed files, the files kept or saved aside, the choice of a
+ * folder when the original one is gone, and 「保存到电脑」 for a task without a folder.
+ */
+export default function CloudTaskStatus({ conversationId, onRunHere }: {
+  conversationId: string;
+  /** Runs the message on this computer instead (「改用这台电脑」). */
+  onRunHere: (text: string) => void;
+}) {
+  const { t } = useI18n();
+  const send = useCloudTaskStore((state) => state.sends[conversationId]);
+  const conversation = useLinkedCloudConversation(conversationId);
+  const needsFolder = useCloudTaskStore((state) => state.needsFolder[conversationId] === true);
+  const turns = useCloudTaskStore((state) => state.writeBackTurns[conversationId]);
+  const resultFiles = useCloudTaskStore((state) => state.resultFiles[conversationId] ?? EMPTY_FILES);
+  const [savingPath, setSavingPath] = useState<string | null>(null);
+  const [choosing, setChoosing] = useState(false);
+  const latestTurn = turns?.at(-1);
+
+  const runHere = async () => {
+    if (!send) return;
+    const { messageId, task } = send.request;
+    await abandonCloudSend(cloudConnection, conversationId);
+    useChatStore.getState().deleteMessagesFrom(conversationId, messageId);
+    useRunLocationStore.getState().setLastRunLocation('local');
+    onRunHere(task.message);
+  };
+
+  const chooseFolder = async () => {
+    if (choosing) return;
+    setChoosing(true);
+    try {
+      await pickAndWriteBackMissingFolder(cloudConnection, conversationId, t.cloud.chooseSaveLocation);
+    } finally {
+      setChoosing(false);
+    }
+  };
+
+  const saveFile = async (file: FileChange) => {
+    if (savingPath) return;
+    setSavingPath(file.path);
+    try {
+      const saved = await pickAndSaveResultFile(cloudConnection, conversationId, file, t.cloud.saveToComputer);
+      if (saved) useToastStore.getState().addToast({ type: 'success', title: format(t.cloud.savedFileNotice, { name: saved }) });
+    } finally {
+      setSavingPath(null);
+    }
+  };
+
+  return (
+    <div className="mb-2 space-y-2" data-testid="cloud-task-status">
+      {send && (send.phase === 'preparing' || send.phase === 'uploading') && (
+        <div className="flex items-center gap-2 rounded-panel border border-separator bg-surface px-3 py-2">
+          <Spinner
+            size="sm"
+            label={send.phase === 'uploading'
+              ? format(t.cloud.uploadingProgress, { sent: formatCloudBytes(send.sentBytes), total: formatCloudBytes(send.totalBytes) })
+              : t.cloud.uploading}
+          />
+        </div>
+      )}
+
+      {send && (send.phase === 'failed' || send.phase === 'noSpace') && (
+        <InlineMessage
+          tone="danger"
+          action={(
+            <div className="flex items-center gap-2">
+              {send.phase === 'failed' && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => { void sendCloudTaskFromConversation(cloudConnection, conversationId, send.request); }}
+                >
+                  {t.cloud.retryUpload}
+                </Button>
+              )}
+              <Button size="sm" variant="secondary" onClick={() => { void runHere(); }}>
+                {t.cloud.useThisComputer}
+              </Button>
+            </div>
+          )}
+        >
+          {send.phase === 'noSpace' && send.neededBytes !== undefined && send.freeBytes !== undefined
+            ? format(t.cloud.notEnoughSpace, { needed: formatCloudBytes(send.neededBytes), free: formatCloudBytes(send.freeBytes) })
+            : format(t.cloud.uploadFailed, { reason: sendFailureReason(t, send) })}
+        </InlineMessage>
+      )}
+
+      {conversation && <RunState conversation={conversation} />}
+
+      {needsFolder && (
+        <InlineMessage
+          tone="warning"
+          action={(
+            <Button size="sm" variant="secondary" busy={choosing} onClick={() => { void chooseFolder(); }}>
+              {t.cloud.chooseSaveLocation}
+            </Button>
+          )}
+        >
+          {t.cloud.missingFolderPrompt}
+        </InlineMessage>
+      )}
+
+      {latestTurn && (
+        <div className="space-y-2" data-testid="cloud-write-back">
+          {latestTurn.loopId && <ChangedFilesCard conversationId={conversationId} loopId={latestTurn.loopId} />}
+          {Object.entries(latestTurn.asideNames).map(([path, asideName]) => (
+            <InlineMessage key={`aside:${path}`} tone="info">
+              {format(t.cloud.savedAsideNotice, { name: path, aside: asideName })}
+            </InlineMessage>
+          ))}
+          {latestTurn.keptFiles.map((path) => (
+            <InlineMessage key={`kept:${path}`} tone="info">
+              {format(t.cloud.keptFileNotice, { name: path })}
+            </InlineMessage>
+          ))}
+        </div>
+      )}
+
+      {resultFiles.length > 0 && (
+        <ul className="divide-y divide-separator overflow-hidden rounded-panel border border-separator bg-surface" aria-label={t.cloud.saveToComputer}>
+          {resultFiles.map((file) => (
+            <li key={file.path} className="flex items-center gap-3 px-3 py-2 text-ui-sm text-label">
+              <span className="min-w-0 flex-1 truncate">{file.path}</span>
+              <span className="shrink-0 text-label-tertiary">{formatCloudBytes(file.size)}</span>
+              <Button size="sm" variant="secondary" busy={savingPath === file.path} onClick={() => { void saveFile(file); }}>
+                {t.cloud.saveToComputer}
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}

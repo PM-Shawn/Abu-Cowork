@@ -405,11 +405,12 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
 
 /**
  * `preferencesApplied` runs after the reply to a `migration.apply` that stored a desktop's
- * preferences, so work held until a desktop synced its settings goes on.
+ * preferences, so work held until a desktop synced its settings goes on. `imageVersion` is the
+ * version of the daemon's environment images, undefined for a daemon started without task environments.
  */
-export function registerMigrationMethods(store: Store, link: LinkServices, preferencesApplied: () => void): () => void {
+export function registerMigrationMethods(store: Store, link: LinkServices, preferencesApplied: () => void, imageVersion: string | undefined): () => void {
   const library = createLibrary(store, link.transfers, link.events.publishEvent);
-  const probe = serverConnectorProbe(store);
+  const probe = serverConnectorProbe(store, imageVersion);
   const migrate = createMigration(store, probe, library, cursor => link.events.publishEvent('settings.changed', null, { cursor }));
   const desktop = ({ device }: MethodContext) => {
     if (device.type !== 'desktop') throw new RpcFailure(RpcErrorCode.invalidRequest, 'Library access requires a paired desktop');

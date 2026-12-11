@@ -23,7 +23,7 @@ it.runIf(process.env.ABU_TEST_LOCAL_DOCKER === '1')(
 
     const started = performance.now();
     await expect(driver.withProbeDirectories(data, id, () => driver.create(id, {
-      workspace: { kind: 'empty', id }, imageVersion: `missing-${randomUUID()}`, limits: environmentLimits(total),
+      workspace: { kind: 'empty', id }, imageVersion: `missing-${randomUUID()}`, imageKind: 'task', limits: environmentLimits(total),
     }))).rejects.toThrow(/No such image/u);
     expect(performance.now() - started).toBeLessThan(10_000);
 

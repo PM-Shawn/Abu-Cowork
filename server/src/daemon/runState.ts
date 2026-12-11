@@ -27,7 +27,7 @@ export function conversationDirectory(dataDir: string, conversationId: string): 
   return join(dataDir, 'conversations', conversationId);
 }
 
-function syncDirectory(directory: string): void {
+export function syncDirectory(directory: string): void {
   const fd = openSync(directory, 'r');
   try {
     fsyncSync(fd);

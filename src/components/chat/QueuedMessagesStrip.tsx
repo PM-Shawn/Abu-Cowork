@@ -26,7 +26,7 @@ import { useToastStore } from '@/stores/toastStore';
  * finishes, each becomes an independent transcript turn; until then the ×
  * removes it without a trace.
  */
-function QueuedMessagesStrip({ conversationId }: { conversationId: string }) {
+function QueuedMessagesStrip({ conversationId, locked, localReadOnly }: { conversationId: string; locked?: boolean; localReadOnly?: boolean }) {
   const { t } = useI18n();
   const [isResuming, setIsResuming] = useState(false);
   const items = useSyncExternalStore(
@@ -83,6 +83,7 @@ function QueuedMessagesStrip({ conversationId }: { conversationId: string }) {
             size="sm"
             icon={AppIcons.close}
             label={t.queueStrip.cancel}
+            disabled={locked}
             onClick={() => {
               if (qi.teamConfirmationRetryId) useTeamConfirmationStore.getState().revoke(qi.teamConfirmationRetryId);
               removeQueuedInput(conversationId, qi.id);
@@ -93,7 +94,7 @@ function QueuedMessagesStrip({ conversationId }: { conversationId: string }) {
           />
         </div>
       ))}
-      {isPaused && (
+      {isPaused && !localReadOnly && !locked && (
         <div className="flex items-center gap-2 text-ui-sm text-label-tertiary">
           <span>{t.queueStrip.paused}</span>
           <Button variant="plain" size="sm" disabled={isResuming} onClick={handleResume}>

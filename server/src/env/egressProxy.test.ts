@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { duplexPair } from 'node:stream';
+import { Duplex, duplexPair } from 'node:stream';
 import { text } from 'node:stream/consumers';
 import { networkInterfaces } from 'node:os';
 import { expect, it, vi } from 'vitest';
@@ -31,6 +31,23 @@ it.each(['CONNECT example.org:443', 'GET http://example.org/private'])('returns 
   input.write(line + ' HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n');
   expect(await response).toMatch(/^HTTP\/1\.1 403 /);
   expect(proxy.domains()).toEqual({});
+});
+
+it.each([
+  'CONNECT 10.0.0.1:80 HTTP/1.1\r\nHost: 10.0.0.1:80',
+  'GET / HTTP/1.1\r\nHost: example.org\r\nConnection: Upgrade\r\nUpgrade: websocket',
+])('closes only the connection whose client was reset before the refusal of %s', async head => {
+  const proxy = new EgressProxy('reset', { subnets: [], resolve: async () => [], connect: vi.fn() });
+  const reset = new Duplex({ read() {}, write(_chunk, _encoding, done) { done(new Error('read ECONNRESET')); } });
+  const closed = new Promise(resolve => reset.once('close', resolve));
+  proxy.accept(reset);
+  reset.push(head + '\r\n\r\n');
+  await closed;
+  expect(reset.destroyed).toBe(true);
+  const [input, socket] = duplexPair();
+  proxy.accept(socket);
+  input.write('CONNECT 10.0.0.1:80 HTTP/1.1\r\nHost: 10.0.0.1:80\r\n\r\n');
+  expect(await text(input)).toMatch(/^HTTP\/1\.1 403 /u);
 });
 
 it('connects to the filtered numeric address and counts successful requests by domain', async () => {

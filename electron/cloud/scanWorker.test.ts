@@ -1,0 +1,158 @@
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { CHUNK_BYTES, linkStaysInFolder, scanFolder } from './scanWorker.cjs';
+
+const sha = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
+const scratch = path.join(process.cwd(), '.agent', 'cloud-scan-tests');
+
+describe('folder scan before a cloud task', () => {
+  let root: string;
+
+  beforeEach(async () => {
+    await fs.mkdir(scratch, { recursive: true });
+    root = await fs.realpath(await fs.mkdtemp(path.join(scratch, 'folder-')));
+  });
+
+  afterEach(async () => {
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('lists each file with the sha256 of the whole file and of each 4 MiB chunk', async () => {
+    const big = Buffer.alloc(CHUNK_BYTES * 2 + 3, 7);
+    await fs.writeFile(path.join(root, 'big.bin'), big);
+    await fs.writeFile(path.join(root, 'empty.txt'), '');
+    const progress: unknown[] = [];
+    const scan = await scanFolder(root, { onProgress: (value: unknown) => progress.push(value) });
+    expect(scan.totalBytes).toBe(big.length);
+    expect(scan.files).toEqual([
+      expect.objectContaining({ path: 'big.bin', kind: 'file', size: big.length, sha256: sha(big), chunks: [
+        sha(big.subarray(0, CHUNK_BYTES)), sha(big.subarray(CHUNK_BYTES, 2 * CHUNK_BYTES)), sha(big.subarray(2 * CHUNK_BYTES)),
+      ] }),
+      expect.objectContaining({ path: 'empty.txt', size: 0, sha256: sha(''), chunks: [] }),
+    ]);
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the executable bit, and leaves it out for a Windows computer', async () => {
+    await fs.writeFile(path.join(root, 'run.sh'), 'echo ran');
+    await fs.chmod(path.join(root, 'run.sh'), 0o755);
+    await fs.writeFile(path.join(root, 'notes.txt'), 'notes');
+    expect((await scanFolder(root)).files.map((file: { path: string; executable: boolean }) => [file.path, file.executable]))
+      .toEqual([['notes.txt', false], ['run.sh', true]]);
+    expect((await scanFolder(root, { platform: 'win32' })).files.map((file: { executable: boolean }) => file.executable))
+      .toEqual([false, false]);
+  });
+
+  it.skipIf(process.platform === 'win32')('sends links that stay in the folder as links and leaves out those that point outside', async () => {
+    await fs.mkdir(path.join(root, 'docs'));
+    await fs.writeFile(path.join(root, 'docs/a.md'), 'a');
+    await fs.symlink('a.md', path.join(root, 'docs/latest.md'));
+    await fs.symlink('../docs', path.join(root, 'docs/self'));
+    await fs.symlink('../../outside.md', path.join(root, 'docs/up.md'));
+    await fs.symlink('/etc/passwd', path.join(root, 'passwd'));
+    const scan = await scanFolder(root);
+    expect(scan.files.filter((file: { kind: string }) => file.kind === 'symlink')).toEqual([
+      expect.objectContaining({ path: 'docs/latest.md', linkTarget: 'a.md', sha256: sha('a.md'), chunks: [] }),
+      expect.objectContaining({ path: 'docs/self', linkTarget: '../docs' }),
+    ]);
+    expect(scan.excluded).toEqual([{ path: 'docs/up.md', reason: 'linkOutside' }, { path: 'passwd', reason: 'linkOutside' }]);
+  });
+
+  it('leaves out the sensitive files and everything inside sensitive folders', async () => {
+    await fs.mkdir(path.join(root, '.ssh'));
+    await fs.writeFile(path.join(root, '.ssh/id_ed25519'), 'key');
+    await fs.writeFile(path.join(root, '.env.production'), 'TOKEN=1');
+    await fs.writeFile(path.join(root, 'report.md'), 'report');
+    const scan = await scanFolder(root);
+    expect(scan.files.map((file: { path: string }) => file.path)).toEqual(['report.md']);
+    expect(scan.excluded).toEqual([{ path: '.env.production', reason: 'sensitive' }, { path: '.ssh', reason: 'sensitive' }]);
+  });
+
+  it.each(['.aws', '.ssh', '.gnupg'])('leaves out the whole folder when the person selects %s itself', async (name) => {
+    const selected = path.join(root, name);
+    await fs.mkdir(path.join(selected, 'nested'), { recursive: true });
+    await fs.writeFile(path.join(selected, 'credentials'), 'sample text only');
+    await fs.writeFile(path.join(selected, 'nested', 'notes.md'), 'notes');
+    const scan = await scanFolder(selected);
+    expect(scan).toMatchObject({ root: selected, files: [], excluded: [{ path: name, reason: 'sensitive' }], totalBytes: 0 });
+  });
+
+  it('leaves out every file inside a sensitive folder the selected folder sits in', async () => {
+    const selected = path.join(root, '.config', 'gcloud', 'configurations');
+    await fs.mkdir(selected, { recursive: true });
+    await fs.writeFile(path.join(selected, 'config_default'), 'account = me');
+    expect((await scanFolder(selected)).excluded).toEqual([{ path: 'configurations', reason: 'sensitive' }]);
+  });
+
+  it('leaves out a file that has another hard link, whose content may come from outside the folder', async () => {
+    const outside = path.join(root, 'outside.txt');
+    const selected = path.join(root, 'selected');
+    await fs.mkdir(selected);
+    await fs.writeFile(outside, 'secret from elsewhere');
+    await fs.link(outside, path.join(selected, 'innocent.txt'));
+    await fs.writeFile(path.join(selected, 'report.md'), 'report');
+    const scan = await scanFolder(selected);
+    expect(scan.files.map((file: { path: string }) => file.path)).toEqual(['report.md']);
+    expect(scan.excluded).toEqual([{ path: 'innocent.txt', reason: 'hardLink' }]);
+    expect(scan.totalBytes).toBe(6);
+  });
+
+  it('sends Keynote decks named .key and leaves out every other .key file', async () => {
+    await fs.writeFile(path.join(root, 'deck.key'), Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]));
+    await fs.mkdir(path.join(root, 'old deck.key'));
+    await fs.writeFile(path.join(root, 'old deck.key', 'index.apxl'), '<xml/>');
+    await fs.writeFile(path.join(root, 'server.key'), '-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n');
+    await fs.writeFile(path.join(root, 'empty.key'), '');
+    const scan = await scanFolder(root);
+    expect(scan.files.map((file: { path: string }) => file.path)).toEqual(['deck.key', 'old deck.key/index.apxl']);
+    expect(scan.excluded).toEqual([{ path: 'empty.key', reason: 'sensitive' }, { path: 'server.key', reason: 'sensitive' }]);
+  });
+
+  it('names a file written in NFD by its NFC form and keeps the name the disk spells', async () => {
+    const nfd = 'Cafe\u0301.txt';
+    await fs.writeFile(path.join(root, nfd), 'menu');
+    const [file] = (await scanFolder(root)).files;
+    expect(file.path).toBe('Café.txt'.normalize('NFC'));
+    expect((await fs.readFile(path.join(root, file.localPath), 'utf8'))).toBe('menu');
+  });
+
+  it.skipIf(process.platform !== 'linux')('leaves out both spellings of a name held in NFD and NFC', async () => {
+    await fs.writeFile(path.join(root, 'Cafe\u0301.txt'), 'a');
+    await fs.writeFile(path.join(root, 'Caf\u00e9.txt'), 'b');
+    await fs.writeFile(path.join(root, 'menu.txt'), 'c');
+    const scan = await scanFolder(root);
+    expect(scan.files.map((file: { path: string }) => file.path)).toEqual(['menu.txt']);
+    expect(scan.excluded).toEqual([{ path: 'Caf\u00e9.txt', reason: 'nameConflict' }]);
+  });
+
+  it('leaves out every name another computer holds as the same file, with what is inside them', async () => {
+    // This volume keeps dotless \u0131 and i apart; Windows holds them as one name (both are I in its uppercase table).
+    await fs.writeFile(path.join(root, '\u0131.txt'), 'dotless');
+    await fs.writeFile(path.join(root, 'i.txt'), 'dotted');
+    await fs.mkdir(path.join(root, 'd\u0131r'));
+    await fs.writeFile(path.join(root, 'd\u0131r', 'a.txt'), 'a');
+    await fs.mkdir(path.join(root, 'dir'));
+    await fs.writeFile(path.join(root, 'dir', 'b.txt'), 'b');
+    await fs.writeFile(path.join(root, 'notes.txt'), 'notes');
+    const scan = await scanFolder(root);
+    expect(scan.files.map((file: { path: string }) => file.path)).toEqual(['notes.txt']);
+    expect(scan.excluded).toEqual([
+      { path: 'dir', reason: 'nameConflict' }, { path: 'd\u0131r', reason: 'nameConflict' },
+      { path: 'i.txt', reason: 'nameConflict' }, { path: '\u0131.txt', reason: 'nameConflict' },
+    ]);
+    expect(scan.totalBytes).toBe(5);
+  });
+
+  it('refuses a path that is not an absolute folder', async () => {
+    await expect(scanFolder('relative/folder')).rejects.toThrow('absolute');
+    await fs.writeFile(path.join(root, 'file.txt'), 'x');
+    await expect(scanFolder(path.join(root, 'file.txt'))).rejects.toThrow('not a folder');
+  });
+
+  it.each([
+    ['a/b', '../c', true], ['a/b', '../../c', false], ['b', '/etc/passwd', false], ['b', 'C:/x', false], ['a/b', './c/../../d', true], ['a/b', './c/../../../d', false],
+  ])('a link at %s to %s stays in the folder: %s', (at, target, inside) => {
+    expect(linkStaysInFolder(at, target)).toBe(inside);
+  });
+});

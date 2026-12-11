@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { chmod, copyFile, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -118,10 +118,34 @@ export function supportsMacOS135(loads) {
   return Number(major) < 13 || (Number(major) === 13 && (Number(minor) < 5 || (Number(minor) === 5 && Number(patch) === 0)));
 }
 
-export function validateEnvctl(path, cpu) {
+function validateProgram(path, cpu, name) {
   const info = execFileSync('file', ['-b', path], { encoding: 'utf8' });
   if (!info.startsWith('ELF 64-bit') || !info.includes('executable') || !info.includes(cpu === 'x64' ? 'x86-64' : 'ARM aarch64')) {
-    throw new Error(`Expected a Linux ${cpu} ELF executable for abu-envctl`);
+    throw new Error(`Expected a Linux ${cpu} ELF executable for ${name}`);
+  }
+}
+
+export function validateEnvctl(path, cpu) {
+  validateProgram(path, cpu, 'abu-envctl');
+}
+
+// The installer copies the agent of the task image to a root-owned file that every environment starts.
+export async function validateTaskAgent(archive, cpu, stage) {
+  const listing = execFileSync('tar', ['-tf', archive], { encoding: 'utf8', maxBuffer: 64 * 1024 ** 2 });
+  const entry = listing.split('\n').find(name => name.replace(/^\.\//, '') === 'usr/local/bin/envd');
+  if (!entry) throw new Error(`Missing usr/local/bin/envd in ${basename(archive)}`);
+  const path = join(stage, `envd-${cpu}`);
+  await writeFile(path, execFileSync('tar', ['-xOf', archive, entry], { maxBuffer: 128 * 1024 ** 2 }));
+  validateProgram(path, cpu, `envd of ${basename(archive)}`);
+}
+
+// runsc starts its sentry and helper programs from gvisor-bin/ beside its own file.
+export async function checkGvisor(directory) {
+  const entries = await readdir(join(directory, 'gvisor-bin'), { withFileTypes: true });
+  if (!entries.some(entry => entry.name === 'gvisor_sentry')) throw new Error('Missing gvisor-bin/gvisor_sentry');
+  for (const name of ['runsc', ...entries.map(entry => `gvisor-bin/${entry.name}`)]) {
+    const info = await lstat(join(directory, name));
+    if (!info.isFile() || (info.mode & 0o133) !== 0o111) throw new Error(`Expected an executable file for ${name}`);
   }
 }
 
@@ -163,6 +187,8 @@ export async function bundlePrograms(program) {
     platform: 'node',
     target: 'node24',
     external: ['@abu/link-native'],
+    // The package's `main` is a UMD build whose `require` calls the bundler cannot follow.
+    alias: { 'jsonc-parser': 'jsonc-parser/lib/esm/main.js' },
     banner: { js: "import { createRequire as __releaseRequire } from 'node:module';\nconst require = __releaseRequire(import.meta.url);" },
   });
   await buildWorker({ outfile: join(program, 'bin/abu-worker.mjs') });
@@ -249,6 +275,9 @@ async function buildRelease(stage, cn, global, key) {
     await copyFile(source, join(output, name));
     const requiredEntry = name.startsWith('abu-wsl') ? 'etc/debian_version' : 'usr/local/bin/envd';
     checkArchive(join(output, name), [requiredEntry]);
+    if (name.startsWith('abu-task-')) {
+      await validateTaskAgent(join(output, name), architectures.find(cpu => name.includes(`-linux-${cpu}-rootfs`)), stage);
+    }
   }
   if (both) {
     const archive = join(output, companion);
@@ -282,6 +311,7 @@ async function buildRelease(stage, cn, global, key) {
   const runscTar = join(stage, 'gvisor.tar');
   run('zstd', ['-dq', gvisor, '-o', runscTar]);
   run('tar', ['-xf', runscTar, '-C', join(program, 'supervisor')]);
+  await checkGvisor(join(program, 'supervisor'));
   for (const name of ['bin/abu', 'node/bin/node', 'supervisor/runsc', 'supervisor/abu-envctl']) {
     await chmod(join(program, name), 0o755);
   }
@@ -327,8 +357,10 @@ async function buildRelease(stage, cn, global, key) {
 export function programEntries(cpu) {
   return [
     'bin/abu', 'bin/abu-server.mjs', 'bin/abu-worker.mjs', 'node/bin/node', 'migrations/0001_init.sql', 'migrations/0002_automations.sql',
-    'migrations/0003_external_ops_reminded_at.sql', 'resources/builtin-skills/init/SKILL.md',
+    'migrations/0003_external_ops_reminded_at.sql', 'migrations/0004_cloud_transfers.sql', 'migrations/0005_handoff_storage.sql',
+    'resources/builtin-skills/init/SKILL.md',
     'supervisor/abu-envctl', 'supervisor/abu-envctl.service', 'supervisor/runsc', 'supervisor/abu-supervisor.mjs',
+    'supervisor/gvisor-bin/gvisor_sentry',
     'node_modules/@abu/link-native/index.cjs', 'node_modules/@abu/link-native/package.json',
     `node_modules/@abu/link-native/abu-link-native.linux-${cpu}-gnu.node`,
   ];

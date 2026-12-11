@@ -2605,6 +2605,7 @@ export async function executeAnyTool(
   onRequireConfirmation?: CommandConfirmCallback,
   onRequireFilePermission?: FilePermissionCallback,
   toolContext?: ToolExecutionContext,
+  beforeExecution?: () => Promise<void>,
 ): Promise<ToolResult> {
   // `apply_patch <<'EOF' … EOF` typed as a shell command becomes an
   // apply_patch call while the patch tool is offered (see applyPatchCommand.ts).
@@ -2658,6 +2659,10 @@ export async function executeAnyTool(
   if (files) {
     await files.assertCurrent();
     toolContext = { ...toolContext, files };
+  }
+  if (beforeExecution) {
+    await beforeExecution();
+    throwIfAborted();
   }
 
   const executionInput = approval.executionInput ?? (approval.executionPath && FILE_TOOL_PATH_MAP[name]

@@ -222,6 +222,19 @@ describe('worker', () => {
     expect(run.store.saved).toBeNull();
   }, 20_000);
 
+  it('continues the same run when a handoff is cancelled before the step ends', async () => {
+    const run = await fixture((_call, index) => index ? 'Finished.' : { calls: [{ id: 'list', name: 'list_directory', input: { path: '/workspace' } }] });
+    const worker = await launch(run.options({ intercept: async (request, attempt) => {
+      if (request.method === 'state.load') {
+        await attempt.request('worker.stopAtStepBoundary', { runId: 'run-1' });
+        await attempt.request('worker.cancelStopAtStepBoundary', { runId: 'run-1' });
+      }
+      return undefined;
+    } }));
+    expect((await settle(worker)).settled, worker.stderr()).toMatchObject({ stopReason: 'completed' });
+    expect(run.model.calls).toHaveLength(2);
+  }, 20_000);
+
   it('finishes the in-flight execution after the daemon closes stdin', async () => {
     const run = await fixture(() => 'Unused.');
     const worker = await launch(run.options({ intercept: async (request, attempt) => {
@@ -605,6 +618,7 @@ describe('worker', () => {
     expect(settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
     expect(code).toBe(0);
     expect(requestsOf(attempt, 'localStep.invoke')).toEqual([{
+      toolUseId: 'call-local', argsSha256: '032e060f87ceeb134d10c997ea05f9a911ea76645d96c955fb6f0924561c3b69',
       deviceId: 'device-1', tool: 'open_local_file', input: { path: '/Users/me/report.xlsx', reason: 'Open the report' }, reason: 'Open the report',
     }]);
     expect(toolResults(run.model.calls[1]).open_local_file).toBe('LOCAL_RESULT_MARKER');
@@ -624,7 +638,8 @@ describe('worker', () => {
     expect(code).toBe(0);
     expect(requestsOf(attempt, 'wait.enter')).toEqual([{
       kind: 'localStep', toolUseId: 'call-local',
-      detail: { deviceId: 'device-1', tool: 'open_local_file', input: { path: '/Users/me/report.xlsx' }, reason: 'Run open_local_file on the computer' },
+      detail: { deviceId: 'device-1', tool: 'open_local_file', input: { path: '/Users/me/report.xlsx' }, reason: 'Run open_local_file on the computer',
+        toolUseId: 'call-local', argsSha256: 'b7e8c42ebb5c0e4f4fb59a6344d9ab04de13169122de186bf60117986832589e' },
     }]);
     expect(requestsOf(attempt, 'ops.begin')).toMatchObject([{ toolUseId: 'call-local' }]);
     expect(requestsOf(attempt, 'ops.complete')).toEqual([]);

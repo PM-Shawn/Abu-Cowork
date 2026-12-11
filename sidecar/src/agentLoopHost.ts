@@ -57,7 +57,7 @@ import type { WorkspaceReader } from '@/core/agent/ports/workspaceReader';
 import type { ToolInvoker } from '@/core/agent/ports/toolInvoker';
 import type { CapsPort } from '@/core/agent/ports/capsPort';
 import type { PlanModeState } from '@/core/agent/planMode';
-import { runAgentLoop, type AgentLoopOptions, type AgentLoopResult } from '@/core/agent/agentLoop';
+import { requestStopAtStepBoundary, cancelStopAtStepBoundary, runAgentLoop, type AgentLoopOptions, type AgentLoopResult } from '@/core/agent/agentLoop';
 import { isRunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
 import {
   createAgentRunTerminal,
@@ -674,6 +674,7 @@ export interface AgentRunStateResult {
 }
 
 interface RunRegistryEntry {
+  handoffRequested?: boolean;
   params: AgentRunParams;
   payloadDigest: string;
   clientMessageId: string;
@@ -1266,6 +1267,7 @@ export async function handleAgentRun(rawParams: unknown): Promise<unknown> {
         traceSidecarRuntimeEvent(`sidecar.${event}`, { conversationId, ...attributes });
       },
     };
+    options.handoffRequested = () => registryEntry.handoffRequested === true;
     if (host?.continuation?.restored?.result) await options.continuation!.save(host.continuation.restored);
     const result: AgentLoopResult = host?.continuation?.restored?.result ?? await agentRunContext.run(runCtx, () =>
       runAgentLoop(conversationId, params.userMessage, options),
@@ -1430,6 +1432,19 @@ export interface AgentAbortAck {
  * shell receives this response and performs its own idempotent finalization.
  * Unknown/already-finished runIds are still safe and idempotent.
  */
+export async function handleAgentStepBoundary(rawParams: unknown, requested: boolean) {
+  const { runId } = parseAbortParams(rawParams);
+  const pending = pendingLedgerStarts.get(runId);
+  if (pending) await pending.settled;
+  const run = runRegistry.get(runId);
+  if (run && run.state !== 'terminal') {
+    run.handoffRequested = requested;
+    if (requested) requestStopAtStepBoundary(run.params.conversationId);
+    else cancelStopAtStepBoundary(run.params.conversationId);
+  }
+  return { accepted: Boolean(run && run.state !== 'terminal') };
+}
+
 export async function handleAgentAbort(rawParams: unknown): Promise<AgentAbortAck> {
   const { runId } = parseAbortParams(rawParams);
   const run = activeRuns.get(runId);

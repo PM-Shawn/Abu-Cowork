@@ -1,0 +1,6 @@
+# The images built with the repository root as context (server/image/*.Dockerfile,
+# server/install/wsl/rootfs.Dockerfile) copy from these two directories only.
+*
+!server/envd
+!server/image
+server/envd/target

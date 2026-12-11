@@ -1,5 +1,5 @@
-use envd::{agent::Agent, frames::Frame};
-use std::{io, net::TcpListener, path::Path, sync::{Arc, Mutex}};
+use envd::{agent::Agent, frames::Frame, stream::Stream};
+use std::{io::{self, BufReader, BufWriter}, net::TcpListener, os::fd::AsFd, path::Path, sync::{Arc, Mutex}};
 
 #[cfg(target_os = "linux")]
 fn supervise() -> io::Result<()> {
@@ -25,12 +25,20 @@ fn main() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } < 0 { return Err(io::Error::last_os_error()); }
-        if std::process::id() == 1 { return supervise(); }
     }
-    let out = Arc::new(Mutex::new(io::stdout()));
+    let mut args = std::env::args_os().skip(1);
+    match (args.next(), args.next()) {
+        (None, _) => {}
+        (Some(arg), None) if arg == "own-root" => return envd::root::own_root(),
+        _ => return Err(io::Error::other("Unexpected arguments")),
+    }
+    #[cfg(target_os = "linux")]
+    if std::process::id() == 1 { return supervise(); }
+    // Frames go through Stream, which waits out EAGAIN, so no frame is cut short or interleaved.
+    let out = Arc::new(Mutex::new(BufWriter::new(Stream::new(io::stdout().as_fd().try_clone_to_owned()?))));
     let mut agent = Agent::with_skills(Path::new("/workspace"), Path::new("/home/abu"), Path::new("/opt/abu-skills"), out.clone())?;
     agent.listen_egress(TcpListener::bind(("127.0.0.1", 3128))?);
-    let mut input = io::stdin().lock();
+    let mut input = BufReader::new(Stream::new(io::stdin().as_fd().try_clone_to_owned()?));
     while let Some(frame) = Frame::read(&mut input)? {
         let id = frame.id;
         if let Err(error) = agent.receive(frame) {

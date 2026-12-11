@@ -42,6 +42,26 @@ export interface BulkHeader {
   offset: number;
 }
 export const bulkHeaderSchema: z.ZodType<BulkHeader> = transfer;
+/**
+ * Why the server closed an `abu-bulk/1` connection in the middle of a download: the file no
+ * longer holds the content it had when it was offered. The computer asks for the list of
+ * results again.
+ */
+export const BULK_CLOSE_CHANGED = { code: 1, reason: 'changed' } as const;
+/**
+ * The server's one-line answer to an `abu-bulk/1` upload stream or speed test. `refused`: the
+ * bytes arrived whole and the server would not keep them; `error` is that refusal as the
+ * JSON-RPC error it is, and the computer handles it as it handles that error answering a request.
+ */
+export const bulkUploadAckSchema = z.union([
+  z.strictObject({ ok: z.literal(true) }),
+  z.strictObject({
+    ok: z.literal(false),
+    reason: z.enum(['unknownTransfer', 'transferInProgress', 'offsetMismatch', 'sizeMismatch', 'digestMismatch', 'cancelled', 'expired']),
+  }),
+  z.strictObject({ ok: z.literal(false), reason: z.literal('refused'), error: z.strictObject({ code: z.int(), message: z.string() }) }),
+]);
+export type BulkUploadAck = z.infer<typeof bulkUploadAckSchema>;
 
 const rpcMethods = new Map<string, MethodSchemas>(Object.entries({ ...methods, ...futureMethods }));
 const eventSchemas = new Map<string, z.ZodType>(Object.entries(events));

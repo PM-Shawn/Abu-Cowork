@@ -9,10 +9,12 @@ import { EgressProxy } from '../../env/egressProxy';
 import { createEventLog, type EventLog, type EventRecord } from '../../link/events';
 import { openStore, type Store } from '../../store/store';
 import { startFakeModel, type FakeModel, type ModelAnswer, type ModelCall } from '../../worker/testing/fakeModelServer';
-import { listDeviceTools } from '../connectors';
 import { RunService, type WorkerSettings } from '../runs';
+import { markWriteBackPending } from '../workspaces';
 import { readWorkerSettings } from '../workerSettings';
 import { LocalEnvDriver } from './localEnvDriver';
+import { listDeviceTools } from '../connectors';
+import type { SessionRegistry } from '../../link/session';
 
 // One server for daemon tests: a SQLite store and data directory, the real RunService
 // with real worker processes, a local task environment and a loopback model. A
@@ -25,6 +27,7 @@ export const PAGE_URL = 'http://pages.example/page';
 const PAGE_HOST_ADDRESS = '93.184.215.14';
 
 export interface RunFixtureOptions {
+  sessions?: SessionRegistry;
   workerPath: string;
   scratch: string;
   answer(call: ModelCall, index: number): ModelAnswer | Promise<ModelAnswer>;
@@ -36,9 +39,11 @@ export interface RunFixtureOptions {
   environmentMemory?: number;
   /** A real task environment driver in place of the local one (the Linux acceptance). */
   driver?: { envDriver: EnvDriver; imageVersion: string };
+  /** The local environment's `/workspace` is the task's folder in the data directory. */
+  mountWorkspaces?: boolean;
   /**
-   * Runs read their settings and computer-only tools from what desktops synced into the
-   * store, as the daemon does, in place of the fixed test settings.
+   * Runs read their settings from what desktops synced into the store, as the daemon does,
+   * in place of the fixed test settings.
    */
   synced?: true;
   /** What the desktops synced, from the fixed test settings; `undefined` when no desktop synced yet. */
@@ -80,6 +85,8 @@ export interface RunFixture {
   createConversation(id: string, title?: string): void;
   /** Stops the current service as a killed daemon would and starts a new one. */
   restart(): Promise<RunService>;
+  /** Opens the store again and starts a service over it, after a restore closed and replaced the data. */
+  reopen(): Promise<RunService>;
   close(): Promise<void>;
   /** Path of the conversation's `run-state.json`. */
   runState(conversationId: string): string;
@@ -100,11 +107,14 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
   const resourceDir = path.join(root, 'resources');
   await fs.mkdir(path.join(resourceDir, 'builtin-skills'), { recursive: true });
   await fs.mkdir(dataDir, { recursive: true });
-  const store = openStore(path.join(dataDir, 'abu.db'), () => Date.now());
-  const events = createEventLog(store);
+  let store = openStore(path.join(dataDir, 'abu.db'), () => Date.now());
+  let events = createEventLog(store);
   const published: EventRecord[] = [];
-  events.listen((event) => published.push(event));
-  const env = new LocalEnvDriver(path.join(root, 'env'), options.environmentMemory ?? 0, poke);
+  // A published event is activity too: `until` checks again after it.
+  const record = (event: EventRecord) => { published.push(event); poke(); };
+  events.listen(record);
+  const env = new LocalEnvDriver(path.join(root, 'env'), options.environmentMemory ?? 0, poke,
+    options.mountWorkspaces ? dataDir : undefined);
 
   const settings = JSON.parse(JSON.stringify(useSettingsStore.getState())) as Record<string, unknown>;
   settings.language = 'en-US';
@@ -125,7 +135,9 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
     cpus: options.cpus ?? 2, totalMemoryBytes: options.totalMemoryBytes ?? 4 * GIB,
     workerPath: options.workerPath, resourceDir,
     settings: options.synced ? () => readWorkerSettings(store) : () => (options.settings ?? (synced => synced))({ revision: 1, settings }),
-    deviceTools: options.synced ? () => listDeviceTools(store) : () => [],
+    deviceTools: () => listDeviceTools(store),
+    deviceSessions: options.sessions && (() => options.sessions!),
+    onRunEnded: (conversationId) => markWriteBackPending(store, conversationId),
     egress: (envId) => new EgressProxy(envId, {
       subnets: [],
       resolve: async () => [PAGE_HOST_ADDRESS],
@@ -160,10 +172,18 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
       fixture.service = watch(await start());
       return fixture.service;
     },
+    async reopen() {
+      fixture.store = store = openStore(path.join(dataDir, 'abu.db'), () => Date.now());
+      fixture.events = events = createEventLog(store);
+      events.listen(record);
+      fixture.service = watch(await start());
+      return fixture.service;
+    },
     async close() {
       await fixture.service.halt();
       await model.close();
-      store.close();
+      // A restore that stopped before `reopen` has closed the store already.
+      if (store.db.isOpen) store.close();
       await fs.rm(root, { recursive: true, force: true });
     },
     runState(conversationId) {

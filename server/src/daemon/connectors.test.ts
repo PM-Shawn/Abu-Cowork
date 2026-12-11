@@ -78,7 +78,7 @@ describe('connector placement', () => {
     });
     vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
-      const probe = serverConnectorProbe({ dataDir: dir.path }, async () => driver);
+      const probe = serverConnectorProbe({ dataDir: dir.path }, 'test-image', async () => driver);
       await probe({ transport: 'stdio', name: 'Bridge', command: 'npx' });
       const limits = await sized.promise;
       expect(limits).toEqual(environmentLimits(runtimeMemory));
@@ -100,11 +100,13 @@ describe('connector placement', () => {
     const destroy = vi.fn(() => destroyed.promise);
     vi.spyOn(driver, 'create').mockImplementation(() => { started.resolve(); return created.promise; });
     try {
-      const probe = serverConnectorProbe({ dataDir: dir.path }, async () => driver);
+      const probe = serverConnectorProbe({ dataDir: dir.path }, 'v1-d0', async () => driver);
       let settled = false;
       const pending = probe({ transport: 'stdio', name: 'Pending environment', command: 'npx' });
       void pending.then(() => { settled = true; });
       await started.promise;
+      // The connector starts in the connector image of the daemon's environment image version.
+      expect(vi.mocked(driver.create).mock.calls[0][1]).toMatchObject({ imageVersion: 'v1-d0', imageKind: 'connector' });
       await vi.advanceTimersByTimeAsync(60_000);
       expect(settled).toBe(false);
       created.resolve({ destroy } as unknown as EnvHandle);
@@ -118,6 +120,15 @@ describe('connector placement', () => {
     } finally {
       dir.remove();
     }
+  });
+
+  it('runs no stdio connector on a daemon started without task environments', async () => {
+    const select = vi.fn();
+    const probe = serverConnectorProbe({ dataDir: '/var/lib/abu' }, undefined, select);
+    await expect(probe({ transport: 'stdio', name: 'Local tool', command: 'npx' })).resolves.toEqual({
+      status: 'localOnly', reason: 'startupFailed',
+    });
+    expect(select).not.toHaveBeenCalled();
   });
 
   it('initializes the MCP session and performs tools/list over the environment streams', async () => {

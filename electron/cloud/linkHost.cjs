@@ -209,6 +209,18 @@ function createLinkHost(native, options) {
       }
     },
 
+    /** An `abu-bulk/1` connection whose streams carry one transfer each. */
+    async bulk(server) {
+      const { endpoint, connection } = await dial(server, BULK_ALPN);
+      const entry = { endpoint, connection, closed: false };
+      return {
+        openStream: () => connection.openBi(),
+        /** The server's code and reason once it closed the connection; null when this side closed it. */
+        closed: () => connection.closed(),
+        close: () => finish(entry),
+      };
+    },
+
     async upload(server, header, openFile) {
       if (!header || typeof header.transferId !== 'string' || header.kind !== 'upload'
         || !Number.isSafeInteger(header.offset) || header.offset < 0) {
@@ -266,13 +278,64 @@ function createLinkHost(native, options) {
 
 /**
  * The `abu:cloud` IPC actions.
- * @param {{ native: typeof import('@abu/link-native'), appVersion: string, dataDir: string, libraryRoot?: string, secrets: { get(key: string): string | null, set(key: string, value: string): void } }} options
+ * `publisher` writes results and undone files into the computer's folders (default: the native
+ * helper's no-overwrite publication), each staging name it writes there recorded until it is
+ * gone; `chooseFolder` shows the system folder dialog of 「选择存放位置」 under the title it is given;
+ * `onScanProgress` hears how far a folder scan got; `appDataDir` holds the conversations, whose
+ * turns keep what a write-back changed; `trash` moves a file to the system trash when such a
+ * turn is undone.
+ * @param {{ native: typeof import('@abu/link-native'), appVersion: string, dataDir: string, appDataDir: string, trash: (absolute: string) => Promise<void>, libraryRoot?: string, secrets: { get(key: string): string | null, set(key: string, value: string): void }, publisher?: ReturnType<typeof import('./transfer.cjs').createNativePublisher>, chooseFolder: (title?: string) => Promise<string | null>, platform?: string, onScanProgress?: (progress: { root: string, files: number, bytes: number }) => void }} options
  */
 function createCloudHost(options) {
   const { dataDir, secrets, libraryRoot = path.join(os.homedir(), '.abu') } = options;
   let linkHost;
   let pairing;
   let registering = false;
+  let transfers;
+  let transferRecords;
+  let copies;
+  let names;
+  let publisher;
+  let recovered = false;
+  let mirrorWatcher;
+  let stepRecords;
+  function uploadRecords() {
+    return transferRecords ??= require('./uploadRecords.cjs').createUploadRecords(dataDir);
+  }
+  function temporaryNames() {
+    return names ??= require('./temporaryNames.cjs').createTemporaryNames(uploadRecords());
+  }
+  function publication() {
+    if (!publisher) {
+      const { createNativePublisher } = require('./transfer.cjs');
+      const inner = options.publisher ?? createNativePublisher(require('../nativeHelperManager.cjs').createNativeFileSession);
+      publisher = require('./temporaryNames.cjs').recordStaging(inner, temporaryNames());
+    }
+    return publisher;
+  }
+  function writeBackCopies() {
+    return copies ??= require('./writeBackCopies.cjs').createWriteBackCopies({
+      appDataDir: options.appDataDir, publisher: publication(), temporaryNames: temporaryNames(), trash: options.trash,
+      chooseFolder: options.chooseFolder,
+    });
+  }
+  function transferHost() {
+    if (!transfers) {
+      const { createTransferHost } = require('./transfer.cjs');
+      transfers = createTransferHost({
+        dataDir,
+        records: uploadRecords(),
+        publisher: publication(),
+        openBulk: (server) => links().bulk(server),
+        pairedServerId: () => readServer()?.serverId ?? null,
+        chooseFolder: options.chooseFolder,
+        copies: writeBackCopies(),
+        platform: options.platform,
+        onScanProgress: options.onScanProgress,
+      });
+    }
+    return transfers;
+  }
   function deviceSeed() {
     return createDeviceKeyStore(secrets, options.native).load();
   }
@@ -286,6 +349,18 @@ function createCloudHost(options) {
   function readServer() {
     if (!fs.existsSync(serverFile)) return null;
     return validateServer(JSON.parse(fs.readFileSync(serverFile, 'utf8')));
+  }
+
+  /**
+   * Once a run, after the first connection: what the app left in the person's folders when it
+   * stopped is put back (an interrupted delete) or deleted (a temporary name), before a scan
+   * could send it. A failure leaves it for the next connection.
+   */
+  async function recoverOnce() {
+    if (recovered) return;
+    const records = uploadRecords();
+    if (records.removals().length > 0 || records.temporaryNames().length > 0) await transferHost().recoverLeftovers();
+    recovered = true;
   }
 
   /** This computer as the server lists it: its device key and the name the system gives it. */
@@ -328,6 +403,8 @@ function createCloudHost(options) {
       fs.mkdirSync(dataDir, { recursive: true });
       fs.writeFileSync(serverFile + '.tmp', JSON.stringify(server), { mode: 0o600, flush: true });
       fs.renameSync(serverFile + '.tmp', serverFile);
+      // Transfers go to the server just paired from now on.
+      await transfers?.closeBulk();
       return { kind: 'paired', server, compatibility: result.compatibility };
     } finally {
       registering = false;
@@ -336,10 +413,19 @@ function createCloudHost(options) {
 
   async function dispatch(action, request = {}) {
     switch (action) {
+      case 'localStep.lookup':
+      case 'localStep.begin':
+      case 'localStep.complete': {
+        const server = readServer();
+        if (!server || server.serverId !== request.serverId || server.deviceId !== request.deviceId) throw hostError('invalid', 'Unknown paired computer');
+        stepRecords ??= require('./localStepRecords.cjs').openLocalStepRecords(path.join(dataDir, 'local-steps.sqlite'));
+        return stepRecords.dispatch(action, request);
+      }
       case 'device.describe': return describeDevice();
       case 'server.get': return readServer();
       case 'server.forget':
         if (registering) throw hostError('invalid', 'Pairing in progress');
+        await transfers?.closeBulk();
         await linkHost?.closeAll();
         fs.rmSync(serverFile, { force: true });
         fs.rmSync(migrationFile, { force: true });
@@ -347,12 +433,20 @@ function createCloudHost(options) {
       case 'pair.register': return register(request);
       case 'link.open': {
         const server = pairedTarget(request);
-        return links().open(server);
+        const linkId = await links().open(server);
+        await recoverOnce().catch(async (error) => {
+          await links().close(linkId);
+          throw error;
+        });
+        return linkId;
       }
       case 'link.send': {
         if (typeof request.line !== 'string' || Buffer.byteLength(request.line) > MAX_LINE_BYTES) throw hostError('invalid', 'Invalid control line');
         const message = require('../../protocol/src/index.ts').decodeLine(request.line);
-        if (!('method' in message) || message.method === 'event' || message.method.startsWith('pair.')) {
+        const allowed = 'method' in message
+          ? message.method !== 'event' && !message.method.startsWith('pair.')
+          : typeof message.id === 'string' && /^device-[1-9][0-9]*$/.test(message.id);
+        if (!allowed) {
           throw hostError('invalid', 'Expected a desktop control request');
         }
         return links().send(request.linkId, request.line);
@@ -371,8 +465,24 @@ function createCloudHost(options) {
         if (Buffer.byteLength(header.transferId) > 1024) throw hostError('invalid', 'Invalid transfer id');
         return links().upload(server, header, () => library.openForUpload(request.path));
       }
+      case 'turnCopies.chooseFolder':
+      case 'turnCopies.assess':
+      case 'turnCopies.restore': return require('./writeBackCopies.cjs').dispatchTurnCopies(writeBackCopies(), action, request);
       case 'library.snapshot': return library.snapshot();
+      case 'mirror.watch': {
+        if (readServer()?.serverId !== request.serverId) throw hostError('invalid', 'Unknown paired server');
+        if (!mirrorWatcher) {
+          const root = path.join(path.dirname(dataDir), 'conversations');
+          fs.mkdirSync(root, { recursive: true });
+          mirrorWatcher = fs.watch(root, { recursive: true }, (_event, file) => {
+            if (!file || ['index.json', 'checkpoint.json', 'messages.jsonl'].includes(path.basename(file))) options.onConversationChanged();
+          });
+        }
+        return null;
+      }
       case 'library.apply': return library.apply(request.path, request.bytes, request.sha256, request.expectedSha256);
+      case 'interruptions.list': return options.interruptions.list();
+      case 'interruptions.dismiss': options.interruptions.dismiss(request.conversationId); return null;
       case 'migration.read':
       case 'migration.save': {
         const server = readServer();
@@ -390,12 +500,21 @@ function createCloudHost(options) {
         fs.renameSync(migrationFile + '.tmp', migrationFile);
         return null;
       }
-      default: throw hostError('invalid', 'Cloud: unsupported action');
+      default: {
+        if (!['upload.', 'writeBack.', 'file.'].some((prefix) => action.startsWith(prefix))) throw hostError('invalid', 'Cloud: unsupported action');
+        const server = readServer();
+        if (!server || server.serverId !== request.serverId) throw hostError('invalid', 'Unknown paired server');
+        return transferHost().dispatch(action, request, server);
+      }
     }
   }
 
   async function dispose() {
+    stepRecords?.close();
+    mirrorWatcher?.close();
     pairing?.disposeAll();
+    await transfers?.dispose();
+    transferRecords?.close();
     await linkHost?.closeAll();
   }
 

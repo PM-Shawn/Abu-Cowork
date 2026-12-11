@@ -1,0 +1,175 @@
+// @vitest-environment happy-dom
+/// <reference types="@testing-library/jest-dom" />
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { DesignSystemProvider } from '@/components/ds/provider';
+import { setLanguage } from '@/i18n';
+import { useChatStore } from '@/stores/chatStore';
+import { useCloudTaskStore, type CloudSendState } from '@/stores/cloudTaskStore';
+import { useRunLocationStore } from '@/stores/runLocationStore';
+import CloudTaskStatus from './CloudTaskStatusCard';
+import ConversationLocationBadge from './ConversationLocationBadge';
+
+const LOCAL_ID = 'local-1';
+const TASK = { message: '整理这个文件夹', permissionMode: 'smart' as const, model: { providerId: 'p', modelId: 'm' } };
+
+function emptyStore() {
+  useCloudTaskStore.setState({
+    links: {}, writeBackTurns: {}, uploadRequests: {}, conversations: {}, sends: {}, needsFolder: {}, resultFiles: {}, cloudFolders: [],
+  });
+}
+
+function send(patch: Partial<CloudSendState>): CloudSendState {
+  return {
+    phase: 'uploading',
+    sentBytes: 0,
+    totalBytes: 0,
+    request: { task: TASK, localFolderPath: '/Users/demo/reports', attachments: [], messageId: 'm1' },
+    ...patch,
+  };
+}
+
+function renderStatus(onRunHere = vi.fn()) {
+  render(
+    <DesignSystemProvider>
+      <CloudTaskStatus conversationId={LOCAL_ID} onRunHere={onRunHere} />
+    </DesignSystemProvider>,
+  );
+  return onRunHere;
+}
+
+describe('ConversationLocationBadge', () => {
+  beforeEach(() => setLanguage('zh-CN'));
+  afterEach(() => {
+    cleanup();
+    setLanguage('system');
+  });
+
+  it('shows 云端 for cloud conversations and 这台电脑 for local conversations', () => {
+    const { rerender } = render(
+      <DesignSystemProvider>
+        <ConversationLocationBadge location="cloud" />
+      </DesignSystemProvider>,
+    );
+    expect(screen.getByTestId('conversation-location-badge')).toHaveTextContent('云端');
+
+    rerender(
+      <DesignSystemProvider>
+        <ConversationLocationBadge location="local" />
+      </DesignSystemProvider>,
+    );
+    expect(screen.getByTestId('conversation-location-badge')).toHaveTextContent('这台电脑');
+  });
+});
+
+describe('CloudTaskStatus', () => {
+  beforeEach(() => {
+    setLanguage('zh-CN');
+    emptyStore();
+  });
+  afterEach(() => {
+    cleanup();
+    emptyStore();
+    setLanguage('system');
+  });
+
+  it('shows 正在上传 with sent and total sizes while the folder uploads', () => {
+    useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'preparing' }));
+    renderStatus();
+    expect(screen.getByTestId('cloud-task-status')).toHaveTextContent('正在上传');
+
+    act(() => {
+      useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'uploading', sentBytes: 4 * 1024 * 1024, totalBytes: 8 * 1024 * 1024 }));
+    });
+    expect(screen.getByText('正在上传（4.0 MB / 8.0 MB）')).toBeInTheDocument();
+  });
+
+  it('follows the linked cloud task: queue place, hand-off, and a wait for the person', () => {
+    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1');
+    useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'queued', queuePosition: 3 });
+    renderStatus();
+    expect(screen.getByText('排队中，前面还有 3 个任务')).toBeInTheDocument();
+
+    act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'running' }));
+    expect(screen.getByText('已交给云端，可以合上电脑了')).toBeInTheDocument();
+
+    act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'waiting', waitingFor: 'approval' }));
+    expect(screen.getByText('等你确认')).toBeInTheDocument();
+
+    act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'finished' }));
+    expect(screen.getByTestId('cloud-task-status')).toBeEmptyDOMElement();
+  });
+
+  it('shows why the upload stopped, offers 重新上传, and 改用这台电脑 runs the message on this computer instead', async () => {
+    useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null });
+    const deleteMessagesFrom = vi.spyOn(useChatStore.getState(), 'deleteMessagesFrom').mockImplementation(() => {});
+    useRunLocationStore.setState({ lastRunLocation: 'cloud' });
+    useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'offline' } }));
+    const onRunHere = renderStatus();
+
+    expect(screen.getByText('上传失败：服务器没有在线')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '重新上传' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '改用这台电脑' }));
+    await waitFor(() => expect(onRunHere).toHaveBeenCalledWith('整理这个文件夹'));
+    expect(deleteMessagesFrom).toHaveBeenCalledWith(LOCAL_ID, 'm1');
+    expect(useRunLocationStore.getState().lastRunLocation).toBe('local');
+    expect(useCloudTaskStore.getState().sends[LOCAL_ID]).toBeUndefined();
+    deleteMessagesFrom.mockRestore();
+  });
+
+  it('says why a cloud folder refused an attachment held there in another spelling', () => {
+    useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'nameConflict' } }));
+    renderStatus();
+    expect(screen.getByText('上传失败：和另一个文件只差大小写或写法，在有些电脑上会被当成同一个文件')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '重新上传' })).toBeInTheDocument();
+  });
+
+  it('says a folder of the same name is in the cloud folder when it refused an attachment for that', () => {
+    useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'nameTakenByFolder' } }));
+    renderStatus();
+    expect(screen.getByText('上传失败：已经有同名的文件夹')).toBeInTheDocument();
+  });
+
+  it('shows both sizes when the folder does not fit, with 改用这台电脑 and no 重新上传', () => {
+    useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'noSpace', neededBytes: 20 * 1024 * 1024, freeBytes: 5 * 1024 * 1024 }));
+    renderStatus();
+    const status = screen.getByTestId('cloud-task-status');
+    expect(status).toHaveTextContent('20.0 MB');
+    expect(status).toHaveTextContent('5.0 MB');
+    expect(screen.queryByRole('button', { name: '重新上传' })).toBeNull();
+    expect(screen.getByRole('button', { name: '改用这台电脑' })).toBeInTheDocument();
+  });
+
+  it('asks where to put the results when the original folder is gone', () => {
+    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1');
+    useCloudTaskStore.getState().setNeedsFolder(LOCAL_ID, true);
+    renderStatus();
+    expect(screen.getByText('原文件夹已移走或改名，请选择存放位置。')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '选择存放位置' })).toBeInTheDocument();
+  });
+
+  it('tells which files were saved beside a changed file and which were kept', () => {
+    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1');
+    useCloudTaskStore.getState().addWriteBackTurn(LOCAL_ID, {
+      loopId: null,
+      asideNames: { 'report.md': 'report（云端）.md' },
+      keptFiles: ['notes.txt'],
+    });
+    renderStatus();
+    expect(screen.getByText('report.md 在电脑上也改过，云端版本另存为 report（云端）.md')).toBeInTheDocument();
+    expect(screen.getByText('云端删除了 notes.txt，它在电脑上改过，已保留')).toBeInTheDocument();
+  });
+
+  it('lists the result files of a task without a folder with 保存到电脑', () => {
+    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1');
+    useCloudTaskStore.getState().setResultFiles(LOCAL_ID, [
+      { kind: 'created', path: 'summary.md', size: 2048, executable: false, newSha256: 'a'.repeat(64) },
+    ]);
+    renderStatus();
+    const list = screen.getByRole('list', { name: '保存到电脑' });
+    expect(list).toHaveTextContent('summary.md');
+    expect(list).toHaveTextContent('2.0 KB');
+    expect(screen.getByRole('button', { name: '保存到电脑' })).toBeInTheDocument();
+  });
+});

@@ -20,6 +20,8 @@ export const RpcErrorCode = {
   diskFull: -32006,
   /** A file was sent to a name a folder holds in the cloud folder. */
   nameTakenByFolder: -32007,
+  /** A file was sent into a folder whose name a file holds in the cloud folder (`a.txt/b.txt`). */
+  nameTakenByFile: -32008,
 } as const;
 export type RpcErrorCode = typeof RpcErrorCode[keyof typeof RpcErrorCode];
 

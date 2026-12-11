@@ -162,13 +162,15 @@ function savedState(server: PairedServer): MigrationState | null {
   return value ? JSON.parse(value) as MigrationState : null;
 }
 
-/** Connectors that stay on this computer (「只能在这台电脑上用」): left out of the move, or unable to start on the server. */
+/** Connectors the person left unchecked in the list of what moves to the cloud. */
 export function localOnlyConnectorIds(server: PairedServer): string[] {
-  const state = savedState(server);
-  if (!state) return [];
-  return [...new Set([...state.cloudExclusions.connectors, ...(state.ledger.localOnly ?? [])])];
+  return savedState(server)?.cloudExclusions.connectors ?? [];
 }
 
+/**
+ * Connectors that run on this computer only (「只能在这台电脑上用」): the server could not start
+ * them, or they were left out of the move. A cloud task that uses one waits for this computer.
+ */
 export function deviceOnlyConnectors(server: PairedServer): { id: string; name: string }[] {
   const ids = savedState(server)?.ledger.localOnly ?? [];
   const { servers } = useMCPStore.getState();

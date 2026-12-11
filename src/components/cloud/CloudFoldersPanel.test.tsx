@@ -176,4 +176,21 @@ describe('CloudFoldersPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: '上传文件' }));
     expect(await screen.findByText('上传失败：已经有同名的文件夹')).toBeInTheDocument();
   });
+
+  it('says a file of the same name is there when the cloud folder refused a file for a folder on its way', async () => {
+    const { deps } = fakeCloudFolderDeps({
+      ok: false, reason: 'refused', error: { code: RpcErrorCode.nameTakenByFile, message: 'a.txt/b.txt is not inside a folder' },
+    });
+    render(
+      <DesignSystemProvider>
+        <CloudFoldersPanel deps={deps} revision={1} />
+      </DesignSystemProvider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: '每周资料' }));
+    expect(await screen.findByText('data.xlsx')).toBeInTheDocument();
+
+    vi.mocked(openDialog).mockResolvedValueOnce(['/Users/demo/b.txt']);
+    fireEvent.click(screen.getByRole('button', { name: '上传文件' }));
+    expect(await screen.findByText('上传失败：已经有同名的文件')).toBeInTheDocument();
+  });
 });

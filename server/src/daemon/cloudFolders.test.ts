@@ -277,7 +277,8 @@ describe('cloud folders', () => {
     const request = { folderId, path: '../x', size: 1, sha256: sha(bytes), mtime: MTIME, executable: false, clientRequestId: randomUUID() };
     expect(methods['cloudFolders.files.put'].params.safeParse(request).success).toBe(false);
     await expect(put(folderId, 'escape/x.txt', bytes)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
-    await expect(put(folderId, 'plain.txt/x.txt', bytes)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    // A file on the way has an answer of its own, as a folder in the place of the file has.
+    await expect(put(folderId, 'plain.txt/x.txt', bytes)).rejects.toMatchObject({ code: RpcErrorCode.nameTakenByFile });
     // A link in the place of the file is no file; a folder there has an answer of its own.
     await expect(put(folderId, 'escape', bytes)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
     mkdirSync(join(root, 'drafts'));
@@ -354,6 +355,13 @@ describe('cloud folders', () => {
       mkdirSync(join(root, 'notes.txt'));
       await refusedThenServed(await bulkUpload(bulk, put, bytes), RpcErrorCode.nameTakenByFolder);
       expect(lstatSync(join(root, 'notes.txt')).isDirectory()).toBe(true);
+    });
+
+    it('answers with the refusal when a file took the place of a folder on the way meanwhile', async () => {
+      const put = await offer('drafts/notes.txt');
+      writeFileSync(join(root, 'drafts'), 'task');
+      await refusedThenServed(await bulkUpload(bulk, put, bytes), RpcErrorCode.nameTakenByFile);
+      expect(readFileSync(join(root, 'drafts'), 'utf8')).toBe('task');
     });
   });
 

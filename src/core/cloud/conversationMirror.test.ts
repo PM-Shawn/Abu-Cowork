@@ -3,6 +3,8 @@ import { allowConversationMirror, mirrorConversation, recordFirstConnection, wat
 import * as storage from '@/core/session/conversationStorage';
 import { CloudRpcError, type CloudClient } from './client';
 import { RpcErrorCode } from '@abu/protocol';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { useHandoffStore } from './handoffStore';
 
 it('keeps the first connection time separate for distinct server and device identities', () => {
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -41,6 +43,41 @@ it('checks local grants and continues with the next mirror after diskFull', asyn
       .toEqual([expect.objectContaining({ id: 'moved' }), expect.objectContaining({ id: 'fresh' })]);
   } finally {
     controller.abort();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});
+
+it('leaves cloud tasks out and syncs a task moved back under the id the server gave it', async () => {
+  const server = { serverId: 'server', deviceId: 'office', serverEndpointId: 'paired', serverName: 'Office' };
+  const meta = (id: string) => ({ id, title: id, createdAt: 101, updatedAt: 101, messageCount: 0 });
+  using index = vi.spyOn(storage, 'loadIndex').mockResolvedValue({ version: 1, entries: {
+    task: meta('task'), sending: meta('sending'), resuming: meta('resuming'), back: meta('back'), fresh: meta('fresh'),
+  } });
+  useCloudTaskStore.setState({
+    links: { task: 'cloud-task' },
+    sends: { sending: { phase: 'preparing', sentBytes: 0, totalBytes: 0,
+      request: { task: { message: 'm', permissionMode: 'smart', model: { providerId: 'p', modelId: 'm' } }, localFolderPath: null, attachments: [], messageId: 'm' } } },
+    uploadRequests: { resuming: { clientRequestId: 'upload', messageId: 'm' } },
+  });
+  useHandoffStore.setState({ serverConversations: { back: { serverId: 'server', conversationId: 'cloud-back' } } });
+  const controller = new AbortController();
+  const call = vi.fn(async (method: string) => method === 'conversations.list'
+    ? { items: [{ id: 'cloud-back', location: 'device', deviceId: 'office', receivedLines: 0 }] } : { ok: true });
+  vi.stubGlobal('__ABU_SHELL__', { cloud: async () => ({ ok: true, value: null }) });
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(100);
+    recordFirstConnection(server);
+    await watchConversationMirrors({ call } as unknown as CloudClient, server, controller.signal);
+    expect(index).toHaveBeenCalledOnce();
+    const mirrored = call.mock.calls.filter(([method]) => method === 'conversations.mirror').map(([, params]) => params as unknown as { id: string; index: unknown });
+    expect(mirrored.map(params => params.id)).toEqual(['cloud-back', 'fresh']);
+    expect(mirrored[0].index).toEqual({ version: 1, entries: { 'cloud-back': { ...meta('back'), id: 'cloud-back' } } });
+  } finally {
+    controller.abort();
+    useCloudTaskStore.setState({ links: {}, sends: {}, uploadRequests: {} });
+    useHandoffStore.setState({ serverConversations: {} });
     vi.unstubAllGlobals();
     vi.useRealTimers();
   }

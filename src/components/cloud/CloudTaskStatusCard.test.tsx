@@ -131,6 +131,12 @@ describe('CloudTaskStatus', () => {
     expect(screen.getByText('上传失败：已经有同名的文件夹')).toBeInTheDocument();
   });
 
+  it('says a file of the same name is in the cloud folder when it holds the name of a folder on the way', () => {
+    useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'nameTakenByFile' } }));
+    renderStatus();
+    expect(screen.getByText('上传失败：已经有同名的文件')).toBeInTheDocument();
+  });
+
   it('shows both sizes when the folder does not fit, with 改用这台电脑 and no 重新上传', () => {
     useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'noSpace', neededBytes: 20 * 1024 * 1024, freeBytes: 5 * 1024 * 1024 }));
     renderStatus();
@@ -159,6 +165,20 @@ describe('CloudTaskStatus', () => {
     renderStatus();
     expect(screen.getByText('report.md 在电脑上也改过，云端版本另存为 report（云端）.md')).toBeInTheDocument();
     expect(screen.getByText('云端删除了 notes.txt，它在电脑上改过，已保留')).toBeInTheDocument();
+  });
+
+  it('lists the files a write-back left in the cloud, as the files not uploaded are listed', () => {
+    useCloudTaskStore.getState().addWriteBackTurn(LOCAL_ID, {
+      loopId: null,
+      asideNames: {},
+      keptFiles: [],
+      excluded: [{ name: 'Report.md', reason: 'nameConflict' }, { name: 'pipe', reason: 'special' }],
+    });
+    renderStatus();
+    fireEvent.click(screen.getByRole('button', { name: '不上传的文件（2）' }));
+    expect(screen.getByText('Report.md')).toBeInTheDocument();
+    expect(screen.getByText('pipe')).toBeInTheDocument();
+    expect(screen.getAllByText('和另一个文件只差大小写或写法，在有些电脑上会被当成同一个文件')).toHaveLength(1);
   });
 
   it('lists the result files of a task without a folder with 保存到电脑', () => {

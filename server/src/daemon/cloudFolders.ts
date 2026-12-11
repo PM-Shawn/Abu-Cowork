@@ -44,6 +44,12 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
     if (existing && !existing.isFile()) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a file`);
   }
 
+  /** Refuses a folder on the way of a put that is not a folder; a file there has an answer of its own. */
+  function enterableFolder(existing: Stats | undefined, path: string): void {
+    if (existing?.isFile()) throw new RpcFailure(RpcErrorCode.nameTakenByFile, `${path} is not inside a folder`);
+    if (existing && !existing.isDirectory()) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not inside a folder`);
+  }
+
   /** A path whose folders on the way are real folders or not there yet, each name spelled as the folder holds it. */
   function writablePath(root: string, path: string): string {
     const parts = path.split('/');
@@ -52,8 +58,8 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
       spelledAsIs(readdirSync(current), part, path);
       current = join(current, part);
       const stat = lstatSync(current, { throwIfNoEntry: false });
+      enterableFolder(stat, path);
       if (!stat) return join(root, path);
-      if (!stat.isDirectory()) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not inside a folder`);
     }
     spelledAsIs(readdirSync(current), parts.at(-1)!, path);
     const target = join(root, path);
@@ -201,7 +207,10 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
               .run(deviceId, params.clientRequestId, params.folderId, params.path, file.sha256, file.size, transferId, tempName);
             recorded = true;
             renameSync(temp, name);
-          }, { create: true, entering: (part) => spelledAsIs(readdirSync('.'), part, params.path) });
+          }, { create: true, entering: (part) => {
+            spelledAsIs(readdirSync('.'), part, params.path);
+            enterableFolder(lstatSync(part, { throwIfNoEntry: false }), params.path);
+          } });
         } finally {
           if (!recorded) rmSync(temp, { force: true });
         }

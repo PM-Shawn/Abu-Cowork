@@ -10,6 +10,7 @@ import { joinPath } from '@/utils/pathUtils';
 import { useMCPStore } from '@/stores/mcpStore';
 import {
   localIdForCloud,
+  showWriteBackInConversation,
   useCloudTaskStore,
   type CloudRunState,
   type CloudSendFailure,
@@ -22,7 +23,9 @@ import { RpcErrorCode } from '@abu/protocol';
 import { CloudDisconnectedError, CloudRpcError, type CloudEvent, type PairedServer } from './client';
 import { isCloudAttachmentPath, messageWithAttachments, planCloudAttachments } from './attachments';
 import { addAttachmentsToCloudFolder, listCloudFolders } from './cloudFolders';
-import { localOnlyConnectorIds } from './migrationManifest';
+import { deviceOnlyConnectors } from './migrationManifest';
+import { finishMoveBack, keepCloudTaskConversation } from './handoff';
+import { serverConversationId, useHandoffStore } from './handoffStore';
 import {
   forgetUpload,
   prepareCloudTask,
@@ -96,13 +99,10 @@ export function cloudRunStatusLabel(
   }
 }
 
-/** Enabled connectors that stay on this computer: left out when moving to the cloud, or unable to start there. */
+/** Enabled connectors that run on this computer only (「只能在这台电脑上用」, `deviceOnlyConnectors`). */
 export function readLocalOnlyConnectors(server: PairedServer): LocalOnlyConnector[] {
   const servers = useMCPStore.getState().servers;
-  return localOnlyConnectorIds(server).flatMap((id) => {
-    const entry = servers[id];
-    return entry && entry.config.enabled !== false ? [{ id, name: entry.config.name }] : [];
-  });
+  return deviceOnlyConnectors(server).filter(({ id }) => servers[id].config.enabled !== false);
 }
 
 export function createCloudTaskDeps(connection: CloudConnection): CloudTaskDeps | null {
@@ -150,18 +150,8 @@ export async function writeBackToConversation(
 }
 
 function showWriteBackResult(result: WriteBackResult): void {
-  const store = useCloudTaskStore.getState();
-  const localId = localIdForCloud(store.links, result.conversationId);
-  if (!localId) return;
-  if (result.status === 'needsFolder') {
-    store.setNeedsFolder(localId, true);
-    return;
-  }
-  store.setNeedsFolder(localId, false);
-  const keptFiles = result.applied.filter((entry) => entry.outcome === 'skipped').map((entry) => entry.path);
-  if (result.loopId !== null || keptFiles.length > 0 || Object.keys(result.asideNames).length > 0) {
-    store.addWriteBackTurn(localId, { loopId: result.loopId, asideNames: result.asideNames, keptFiles });
-  }
+  const localId = localIdForCloud(useCloudTaskStore.getState().links, result.conversationId);
+  if (localId) showWriteBackInConversation(localId, result);
 }
 
 function sendFailure(error: unknown): CloudSendFailure {
@@ -171,6 +161,8 @@ function sendFailure(error: unknown): CloudSendFailure {
   if (error instanceof CloudRpcError && error.code === RpcErrorCode.invalidParams) return { kind: 'nameConflict' };
   // A folder in the cloud folder holds the attachment's name.
   if (error instanceof CloudRpcError && error.code === RpcErrorCode.nameTakenByFolder) return { kind: 'nameTakenByFolder' };
+  // A file in the cloud folder holds the name of a folder on the attachment's way.
+  if (error instanceof CloudRpcError && error.code === RpcErrorCode.nameTakenByFile) return { kind: 'nameTakenByFile' };
   return { kind: 'other', message: error instanceof Error ? error.message : String(error) };
 }
 
@@ -186,6 +178,15 @@ export async function sendCloudTaskFromConversation(connection: CloudConnection,
 }
 
 async function runSend(deps: CloudTaskDeps, localId: string, request: CloudSendRequest, prepared: UploadRecord | undefined): Promise<void> {
+  const created = await createTask(deps, localId, request, prepared);
+  if (!created) return;
+  joinConversation(localId, created.conversationId, created.queuePosition);
+  // The task exists whatever happens next: the conversation is in the cloud from here on.
+  await keepCloudTaskConversation(localId, created.conversationId, deps);
+}
+
+/** Uploads what the task needs and creates it; a send that stops says why in its conversation. */
+async function createTask(deps: CloudTaskDeps, localId: string, request: CloudSendRequest, prepared: UploadRecord | undefined) {
   const store = useCloudTaskStore.getState();
   let record = prepared;
   store.setSend(localId, { phase: 'preparing', sentBytes: 0, totalBytes: record ? uploadBytes(record) : 0, request, record });
@@ -196,9 +197,7 @@ async function runSend(deps: CloudTaskDeps, localId: string, request: CloudSendR
     // Without an upload: a cloud folder (the attachments go into it), or a new empty folder.
     if (!record && !request.localFolderPath && (request.cloudFolderId || plan.staged.length === 0)) {
       if (request.cloudFolderId) await addAttachmentsToCloudFolder(deps, request.cloudFolderId, plan.staged, request.messageId);
-      const created = await startCloudTask(deps, { task, cloudFolderId: request.cloudFolderId });
-      joinConversation(localId, created.conversationId, created.queuePosition);
-      return;
+      return await startCloudTask(deps, { task, cloudFolderId: request.cloudFolderId });
     }
     const sending = record ?? await prepareCloudTask(deps, { root: request.localFolderPath, task, attachments: plan.staged });
     record = sending;
@@ -213,9 +212,9 @@ async function runSend(deps: CloudTaskDeps, localId: string, request: CloudSendR
         phase: 'noSpace', sentBytes: 0, totalBytes: uploadBytes(sending), request, record: sending,
         neededBytes: result.neededBytes, freeBytes: result.freeBytes,
       });
-      return;
+      return null;
     }
-    joinConversation(localId, result.conversationId, result.queuePosition);
+    return result;
   } catch (error) {
     // The send stops here and its conversation says why, with 「重新上传」 and 「改用这台电脑」 (S3).
     const current = useCloudTaskStore.getState().sends[localId];
@@ -224,6 +223,7 @@ async function runSend(deps: CloudTaskDeps, localId: string, request: CloudSendR
       phase: 'failed', sentBytes: current?.sentBytes ?? 0, totalBytes: current?.totalBytes ?? 0, request, record, failure,
     });
     if (failure.kind === 'other') console.error('[cloud] sending the task failed', error);
+    return null;
   }
 }
 
@@ -250,12 +250,19 @@ export async function abandonCloudSend(connection: CloudConnection, localId: str
 /**
  * 「选择存放位置」: writes back a conversation whose original folder is gone into a folder the
  * person picks in the main process's dialog titled `title`, which keeps it as the task's folder.
+ * A conversation moving back to this computer goes on moving back with that folder; a cancelled
+ * choice leaves it waiting for one.
  */
 export async function pickAndWriteBackMissingFolder(connection: CloudConnection, localId: string, title: string): Promise<void> {
-  const cloudId = useCloudTaskStore.getState().links[localId];
-  if (!cloudId) throw new Error('This conversation has no cloud task');
   const deps = createCloudTaskDeps(connection);
   if (!deps) throw new Error('No cloud server is paired');
+  if (useHandoffStore.getState().conversations[localId] === 'needsFolder') {
+    const chosen = await chooseWriteBackFolder(deps, serverConversationId(localId, deps.serverId), title);
+    if (chosen !== null) await finishMoveBack(localId, chosen);
+    return;
+  }
+  const cloudId = useCloudTaskStore.getState().links[localId];
+  if (!cloudId) throw new Error('This conversation has no cloud task');
   const picked = await chooseWriteBackFolder(deps, cloudId, title);
   if (picked === null) return;
   await writeBackToConversation(connection, cloudId, picked);

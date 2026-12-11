@@ -247,6 +247,8 @@ export default function ChatView({
   const activeConv = useActiveConversation();
   const cloudSnapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
   const activeConvIsCloud = useIsCloudConversation(activeConvId);
+  // Results written back on moving to this computer, or the choice of a folder for them.
+  const activeConvHasCloudResults = useCloudTaskStore((s) => Boolean(activeConvId && (s.needsFolder[activeConvId] || s.writeBackTurns[activeConvId])));
   const sendingToCloud = useHandoffStore(s => Boolean(activeConvId && s.outgoing[activeConvId]));
   const imageRequestIds = activeConv?.messages.flatMap(message => message.imageEditRequest ? [message.imageEditRequest.id] : []).join(',') ?? '';
   useEffect(() => {
@@ -915,6 +917,20 @@ export default function ChatView({
     const settings = useSettingsStore.getState();
     const model = conversation?.model ?? settings.activeModel;
     const messageId = crypto.randomUUID();
+    const request = {
+      task: {
+        message: cloudOptions.taskMessage,
+        permissionMode: conversation?.permissionMode ?? settings.permissionMode,
+        model: { providerId: model.providerId, modelId: model.modelId },
+      },
+      localFolderPath,
+      ...(cloudOptions.cloudFolderId ? { cloudFolderId: cloudOptions.cloudFolderId } : {}),
+      attachments: cloudOptions.files,
+      messageId,
+    };
+    // The conversation is a cloud task from its first moment: the server's conversation is the
+    // task, so this computer never syncs it as a conversation of its own.
+    useCloudTaskStore.getState().setSend(convId, { phase: 'preparing', sentBytes: 0, totalBytes: 0, request });
     // The images show in the message as in any conversation, from the files they are saved to;
     // those files go to the server with the attached ones.
     const content = await buildUserMessageContent(convId, text, images);
@@ -927,17 +943,7 @@ export default function ChatView({
     onAccepted?.();
     if (!settings.sidebarCollapsed) settings.toggleSidebar();
     scrollToLatest('auto');
-    void sendCloudTaskFromConversation(cloudConnection, convId, {
-      task: {
-        message: cloudOptions.taskMessage,
-        permissionMode: conversation?.permissionMode ?? settings.permissionMode,
-        model: { providerId: model.providerId, modelId: model.modelId },
-      },
-      localFolderPath,
-      ...(cloudOptions.cloudFolderId ? { cloudFolderId: cloudOptions.cloudFolderId } : {}),
-      attachments: [...cloudOptions.files, ...imagePaths],
-      messageId,
-    });
+    void sendCloudTaskFromConversation(cloudConnection, convId, { ...request, attachments: [...cloudOptions.files, ...imagePaths] });
   };
 
   const handleSend = async (
@@ -1985,14 +1991,15 @@ export default function ChatView({
               top-right edge; they enter the transcript when the loop drains them */}
           <QueuedMessagesStrip conversationId={activeConv.id} locked={sendingToCloud} localReadOnly={activeConv.readOnly} />
           {activeConv.appBinding && appBindingShown(activeConv.appBinding, appsLabOn) && <ConversationAppNotice binding={activeConv.appBinding} />}
-          {activeConvIsCloud && (
+          {(activeConvIsCloud || activeConvHasCloudResults) && (
             <CloudTaskStatus
               key={activeConv.id}
               conversationId={activeConv.id}
               onRunHere={(text) => { void runAgentLoopDispatched(activeConv.id, text, { initiatedBy: 'user' }); }}
             />
           )}
-          {(sendingToCloud || (activeConv.readOnly && !activeConv.importedFrom))
+          {/* A cloud task takes follow-ups in its read-only copy: they go to the server (`tasks.send`). */}
+          {(sendingToCloud || (activeConv.readOnly && !activeConv.importedFrom && !activeConvIsCloud))
             ? <p role="status" className="text-ui text-label-secondary">{t.cloudRun.localDispatchUnavailable}</p>
             : <ChatInput variant="chat" onSend={handleSend} />}
           <div className="mt-2 flex items-center justify-center gap-3 overflow-hidden whitespace-nowrap">

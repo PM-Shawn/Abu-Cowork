@@ -9,8 +9,11 @@ import { deriveRunInteractionMode } from '@/core/agent/runInteractionMode';
 import { clearGoalActivation, isGoalArmed } from '@/core/goal/goalActivation';
 import * as goals from '@/core/goal/goalDriver';
 import { clearInputQueue, drainQueuedInputs, enqueueUserInput, getQueuedInputs, removeQueuedInput } from '@/core/agent/userInputQueue';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { CloudRpcError } from './client';
+import { cloudConnection } from './connection';
 import { trackLocalDispatch } from './localDispatchHandoff';
+import { pickAndWriteBackMissingFolder, sendCloudTaskFromConversation } from './cloudTaskRuntime';
 import { cancelHandoff, getHandoffDeviceConnectors, handoffToCloud, moveBackToThisComputer, receiveHandoffReady, refreshCloudCopy, resumePendingHandoffs, useHandoffStore } from './handoff';
 import readyFixture from '../../../protocol/fixtures/v1/handoff.ready.event.json';
 import toCloudFixture from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
@@ -54,6 +57,13 @@ vi.mock('./conversationMirror', () => ({
 vi.mock('./migrationManifest', () => ({
   deviceOnlyConnectors: () => [{ id: 'local', name: 'office' }, { id: 'other', name: 'unused' }],
 }));
+// The write-back's undo copies are files of the main process.
+vi.mock('@/core/session/turnChanges', async importOriginal => ({
+  ...await importOriginal<typeof import('@/core/session/turnChanges')>(), beginTurn: async () => {}, endTurn: async () => {},
+}));
+vi.mock('@/utils/aiEditSnapshots', async importOriginal => ({
+  ...await importOriginal<typeof import('@/utils/aiEditSnapshots')>(), snapshotBeforeAiEdit: async () => {},
+}));
 vi.mock('@/core/session/conversationFsRenderer', () => ({ rendererConversationFs: {
   mkdir: async () => {}, atomicWriteText: env.atomicWriteText, exists: async () => false,
   readTextFile: async (path: string) => env.installedFiles.get(path),
@@ -68,7 +78,8 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(readyFixture.params.payload.package.files['index.json'].entries['conversation-1'].updatedAt);
   drainQueuedInputs('notes');
-  useHandoffStore.setState({ conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {} });
+  useHandoffStore.setState({ conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, serverConversations: {} });
+  useCloudTaskStore.setState({ links: {}, writeBackTurns: {}, uploadRequests: {}, conversations: {}, sends: {}, needsFolder: {}, resultFiles: {} });
   env.readConversationFiles.mockResolvedValue(packetFiles());
   env.loadIndex.mockResolvedValue({ version: 1, entries: { notes: env.meta } });
   env.installedFiles.clear();
@@ -84,7 +95,178 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+/** The main process's side of `abu:cloud`, answering each action from `answers`. */
+function installHost(answers: Record<string, (request: Record<string, unknown>) => unknown>) {
+  const host = vi.fn(async (action: string, request: Record<string, unknown> = {}) => {
+    const answer = answers[action];
+    if (!answer) throw new Error(`unexpected host action ${action}`);
+    return { ok: true, value: answer(request) };
+  });
+  vi.stubGlobal('__ABU_SHELL__', { cloud: host });
+  return host;
+}
+
+const NOTES_FOLDER = '/Users/demo/notes';
+const REPORT = { path: 'report.md', kind: 'created' as const, newSha256: 'a'.repeat(64), size: 5, executable: false };
+const NOT_BROUGHT_BACK = [{ name: 'a:b.txt', reason: 'nameConflict' as const }];
+
+/**
+ * The main process holding `folders` as the folders on disk: a write-back writes into the folder
+ * it holds for the conversation (`registered`), and 「选择存放位置」 hands out `picks` in turn.
+ */
+function installWriteBackHost(folders: Set<string>, registered: { root: string | null }, picks: (string | null)[] = []) {
+  return installHost({
+    'writeBack.folder': () => registered.root,
+    'writeBack.chooseFolder': () => {
+      const picked = picks.shift() ?? null;
+      if (picked !== null) registered.root = picked;
+      return picked;
+    },
+    'writeBack.list': () => [],
+    'writeBack.save': () => null,
+    'writeBack.forget': () => null,
+    'writeBack.inspect': (request) => request.root === registered.root && folders.has(String(request.root))
+      ? { rootExists: true, rootIdentity: { device: 1, inode: 2 }, files: { 'report.md': { kind: 'absent' } } }
+      : { rootExists: false, files: {} },
+    'writeBack.cached': () => true,
+    'writeBack.place': (request) => ({ placed: true, path: request.path }),
+  });
+}
+
+/** The server: a conversation in the cloud with `REPORT` changed, ready to move back. */
+function answerMoveBack(conversationId: string) {
+  env.call.mockImplementation(async (method: string) => {
+    if (method === 'conversations.list') return { items: [{ id: conversationId, location: 'cloud' }] };
+    if (method === 'handoff.pending') return { items: [], nextAfter: null };
+    if (method === 'results.changes') return { revision: 1, changes: [REPORT], excluded: NOT_BROUGHT_BACK };
+    return { ok: true };
+  });
+}
+
+function readyToMoveBack(conversationId: string, requestId: string, files = packetFiles()) {
+  return { ...readyFixture.params.payload, conversationId, deviceId: 'office', requestId, changes: [REPORT],
+    package: { ...readyFixture.params.payload.package, files } };
+}
+
+it('keeps the folder it sent as the one the results come back to', async () => {
+  const meta = { ...env.meta, workspacePath: NOTES_FOLDER };
+  env.loadIndex.mockResolvedValue({ version: 1, entries: { notes: meta } });
+  useChatStore.setState({ conversationIndex: { notes: meta } });
+  const record = {
+    kind: 'upload', clientRequestId: 'upload-1', serverId: 'server', handoffConversationId: 'notes',
+    scan: { root: NOTES_FOLDER, totalBytes: 0, files: [], excluded: [] },
+    task: { message: 'Continue the conversation.', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } },
+    commitRequestId: 'commit-1', createRequestId: 'create-1', putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
+  };
+  const host = installHost({
+    'upload.list': () => [record],
+    'upload.update': (request) => ({ ...record, ...(request.patch as object) }),
+    'upload.created': () => null,
+  });
+  env.call.mockImplementation(async (method: string) => {
+    if (method === 'conversations.list') return { items: [] };
+    if (method === 'uploads.begin') return { uploadId: 'upload-on-server', missing: [] };
+    if (method === 'handoff.readCopy') return { data: Buffer.from(JSON.stringify(packetFiles())).toString('base64'), nextOffset: null };
+    return { ok: true };
+  });
+  await handoffToCloud('notes');
+  expect(env.call).toHaveBeenCalledWith('handoff.toCloud', expect.objectContaining({ uploadId: 'upload-on-server' }));
+  expect(host).toHaveBeenCalledWith('upload.created', { serverId: 'server', clientRequestId: 'upload-1', conversationId: 'notes' });
+  expect(host.mock.calls.map(([action]) => action)).not.toContain('upload.forget');
+});
+
+it('writes the changed files back into the folder the conversation came from when it moves back', async () => {
+  const requestId = readyFixture.params.payload.requestId;
+  useChatStore.setState({ conversationIndex: { notes: { ...env.meta, readOnly: true, workspacePath: NOTES_FOLDER } } });
+  useHandoffStore.setState({ incoming: { notes: { serverId: 'server', deviceId: 'office', requestId } } });
+  const host = installWriteBackHost(new Set([NOTES_FOLDER]), { root: NOTES_FOLDER });
+  answerMoveBack('notes');
+  await receiveHandoffReady(readyToMoveBack('notes', requestId));
+  expect(host).toHaveBeenCalledWith('writeBack.place', expect.objectContaining({
+    root: NOTES_FOLDER, path: 'report.md', conversationId: 'notes', turnConversationId: 'notes',
+  }));
+  expect(env.call).toHaveBeenCalledWith('results.applied', expect.objectContaining({ conversationId: 'notes', revision: 1 }));
+  expect(env.call).toHaveBeenCalledWith('handoff.toDevice.complete', expect.objectContaining({ conversationId: 'notes' }));
+  expect(useHandoffStore.getState().conversations.notes).toBe('device');
+  expect(useCloudTaskStore.getState().writeBackTurns.notes.at(-1)).toMatchObject({ loopId: expect.any(String), excluded: NOT_BROUGHT_BACK });
+});
+
+it('asks where to put the files when the original folder is gone, waits through a cancelled choice and writes into the folder picked', async () => {
+  const requestId = readyFixture.params.payload.requestId;
+  useChatStore.setState({ conversationIndex: { notes: { ...env.meta, readOnly: true, workspacePath: NOTES_FOLDER } } });
+  useHandoffStore.setState({ incoming: { notes: { serverId: 'server', deviceId: 'office', requestId } } });
+  const picked = '/Users/demo/new place';
+  const host = installWriteBackHost(new Set([picked]), { root: NOTES_FOLDER }, [null, picked]);
+  answerMoveBack('notes');
+  await receiveHandoffReady(readyToMoveBack('notes', requestId));
+  expect(useHandoffStore.getState().conversations.notes).toBe('needsFolder');
+  expect(useCloudTaskStore.getState().needsFolder.notes).toBe(true);
+  expect(env.call).not.toHaveBeenCalledWith('handoff.toDevice.complete', expect.anything());
+
+  await pickAndWriteBackMissingFolder(cloudConnection, 'notes', '选择存放位置');
+  expect(host).toHaveBeenCalledWith('writeBack.chooseFolder', { serverId: 'server', conversationId: 'notes', title: '选择存放位置' });
+  expect(useHandoffStore.getState().conversations.notes).toBe('needsFolder');
+  expect(useCloudTaskStore.getState().needsFolder.notes).toBe(true);
+  expect(host.mock.calls.map(([action]) => action)).not.toContain('writeBack.place');
+
+  await pickAndWriteBackMissingFolder(cloudConnection, 'notes', '选择存放位置');
+  expect(host).toHaveBeenCalledWith('writeBack.place', expect.objectContaining({ root: picked, path: 'report.md', turnConversationId: 'notes' }));
+  expect(env.call).toHaveBeenCalledWith('handoff.toDevice.complete', expect.objectContaining({ conversationId: 'notes' }));
+  expect(useHandoffStore.getState().conversations.notes).toBe('device');
+  expect(useCloudTaskStore.getState().needsFolder.notes).toBeUndefined();
+  expect(useChatStore.getState().conversationIndex.notes.workspacePath).toBe(picked);
+});
+
+it('keeps a new cloud task as a conversation in the cloud and moves it back to this computer', async () => {
+  const cloudId = 'cloud-9';
+  const cloudFiles = () => ({ ...packetFiles(), 'index.json': { version: 1, entries: { [cloudId]: { ...env.meta, id: cloudId, title: 'Weekly report' } } } });
+  useChatStore.setState({ conversationIndex: { notes: { ...env.meta, workspacePath: NOTES_FOLDER } } });
+  const host = installWriteBackHost(new Set([NOTES_FOLDER]), { root: NOTES_FOLDER });
+  env.call.mockImplementation(async (method: string, params: { conversationId?: string }) => {
+    if (method === 'tasks.create') return { conversationId: cloudId, queuePosition: 0 };
+    if (method === 'conversations.list') return { items: [{ id: cloudId, location: 'cloud', locationRevision: 1 }] };
+    if (method === 'handoff.readCopy' && params.conversationId === cloudId) {
+      return { data: Buffer.from(JSON.stringify(cloudFiles())).toString('base64'), nextOffset: null };
+    }
+    if (method === 'results.changes') return { revision: 1, changes: [REPORT], excluded: [] };
+    return { ok: true };
+  });
+  await sendCloudTaskFromConversation(cloudConnection, 'notes', {
+    task: { message: 'Prepare the weekly report.', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } },
+    localFolderPath: null, attachments: [], messageId: 'message',
+  });
+
+  // The same record as a conversation this computer moved to the cloud.
+  expect(useCloudTaskStore.getState().links.notes).toBe(cloudId);
+  expect(env.updateIndexEntry).toHaveBeenCalledWith(expect.objectContaining({ id: 'notes', readOnly: true }));
+  expect(useHandoffStore.getState()).toMatchObject({
+    conversations: { notes: 'cloud' },
+    sent: { notes: { serverId: 'server', deviceId: 'office', requestId: expect.any(String), queuedInputs: [], messageCount: 1 } },
+    serverConversations: { notes: { serverId: 'server', conversationId: cloudId } },
+  });
+  expect(env.call).toHaveBeenCalledWith('handoff.readCopy', { conversationId: cloudId, offset: 0 });
+  expect(useChatStore.getState().conversationIndex.notes).toMatchObject({ id: 'notes', title: 'Weekly report', readOnly: true });
+  expect(useChatStore.getState().conversationIndex[cloudId]).toBeUndefined();
+
+  await moveBackToThisComputer('notes');
+  const [, request] = env.call.mock.calls.find(([method]) => method === 'handoff.toDevice.request')!;
+  expect(request).toMatchObject({ conversationId: cloudId, deviceId: 'office', locationRevision: 1 });
+  await receiveHandoffReady(readyToMoveBack(cloudId, request.clientRequestId, cloudFiles()));
+  expect(host).toHaveBeenCalledWith('writeBack.place', expect.objectContaining({ root: NOTES_FOLDER, conversationId: cloudId, turnConversationId: 'notes' }));
+  expect(env.call).toHaveBeenCalledWith('handoff.toDevice.complete', expect.objectContaining({ conversationId: cloudId }));
+  expect(useChatStore.getState().conversations.notes).toMatchObject({ id: 'notes', readOnly: false });
+  expect(useChatStore.getState().conversations[cloudId]).toBeUndefined();
+  expect(useHandoffStore.getState().conversations.notes).toBe('device');
+  expect(useHandoffStore.getState().sent.notes).toBeUndefined();
+  // Back on this computer: no longer a cloud task, and still the same conversation on the server.
+  expect(useCloudTaskStore.getState().links.notes).toBeUndefined();
+  expect(useHandoffStore.getState().serverConversations.notes).toEqual({ serverId: 'server', conversationId: cloudId });
+});
 
 it('rejects a recovered move that this computer never requested', async () => {
   const ready = { ...readyFixture.params.payload, conversationId: 'notes', deviceId: 'office', changes: [],
@@ -405,7 +587,7 @@ it('continues the restored queue after exiting between two desktop dispatches', 
     ] } };
   await expect(receiveHandoffReady(ready)).rejects.toThrow('Renderer exited');
   const storage = localStorage.getItem('abu-cloud-handoff')!;
-  expect(JSON.parse(storage)).toMatchObject({ version: 5, state: { installed: { [id]: { completed: true } } } });
+  expect(JSON.parse(storage)).toMatchObject({ version: 6, state: { installed: { [id]: { completed: true } } } });
   useHandoffStore.setState({ installed: {}, incoming: {} });
   localStorage.setItem('abu-cloud-handoff', storage);
   await useHandoffStore.persist.rehydrate();

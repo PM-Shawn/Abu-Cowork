@@ -3,6 +3,8 @@ import { persist } from 'zustand/middleware';
 import { methods } from '@abu/protocol';
 import type { CloudClient } from './client';
 import { createLocalStepExecutor, executeDeviceTool } from './localStepExecutor';
+// The server names a conversation moved back from a cloud task by the task's id.
+import { localConversationId } from './handoffStore';
 
 export interface RemoteControlState { allowRemoteControl: boolean }
 interface RemoteControlActions { setAllowRemoteControl(allowed: boolean): void }
@@ -86,25 +88,27 @@ export function watchRemoteControl(client: CloudClient, deviceId: string, server
       return { conversationId: id, queuePosition: 0 };
     }),
     client.onDeviceRequest('remote.task.send', async params => {
-      await send(params.conversationId, params.message, currentConsent());
+      await send(localConversationId(params.conversationId, serverId), params.message, currentConsent());
       return { ok: true };
     }),
     client.onDeviceRequest('remote.task.stop', async params => {
       const signal = currentConsent();
+      const id = localConversationId(params.conversationId, serverId);
       const { findRunSessionForConversation } = await import('@/core/agent/agentLoopRunner');
-      await local(params.conversationId, signal);
+      await local(id, signal);
       check(signal);
-      findRunSessionForConversation(params.conversationId)?.shellAbortController.abort();
+      findRunSessionForConversation(id)?.shellAbortController.abort();
       return { ok: true };
     }),
     client.onDeviceRequest('remote.approval.decide', async params => {
       const signal = currentConsent();
+      const id = localConversationId(params.conversationId, serverId);
       const bridge = await import('@/core/agent/ports/approvalBridge');
-      await local(params.conversationId, signal);
+      await local(id, signal);
       check(signal);
       for (const kind of ['command', 'file-permission'] as const) {
         const item = kind === 'command' ? bridge.getSnapshot('command') : bridge.getSnapshot('file-permission');
-        if (item?.conversationId === params.conversationId && item.id === params.approvalId && params.revision === 0) {
+        if (item?.conversationId === id && item.id === params.approvalId && params.revision === 0) {
           bridge.resolve(kind, item.id, params.allow);
           return { ok: true };
         }
@@ -113,10 +117,11 @@ export function watchRemoteControl(client: CloudClient, deviceId: string, server
     }),
     client.onDeviceRequest('remote.handoff', async ({ conversationId }) => {
       const signal = currentConsent();
+      const id = localConversationId(conversationId, serverId);
       const { handoffToCloud } = await import('./handoff');
-      await local(conversationId, signal);
+      await local(id, signal);
       check(signal);
-      await handoffToCloud(conversationId, signal);
+      await handoffToCloud(id, signal);
       return { ok: true };
     }),
   ];

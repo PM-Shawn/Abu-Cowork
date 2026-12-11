@@ -297,6 +297,7 @@ describe('cloud tasks from this computer', () => {
       ],
       asideNames: { 'a.txt': 'a（云端）.txt', 'b.txt': 'b（云端 3）.txt' },
       loopId: undo.loops[0],
+      excluded: [],
     });
     // Unchanged here: written in place, permissions as they were.
     expect(await read(path.join(root, 'notes.txt'))).toBe('cloud notes');
@@ -483,7 +484,7 @@ describe('cloud tasks from this computer', () => {
     const last = startApp({ writes });
     const result = await writeBack(writeBackDeps(last.deps, undoRecorder().recorder), sent.conversationId, root);
     // Every file was already written: this pass changes nothing and records no turn.
-    expect(result).toEqual({ status: 'done', conversationId: sent.conversationId, root, asideNames: {}, loopId: null, applied: [
+    expect(result).toEqual({ status: 'done', conversationId: sent.conversationId, root, asideNames: {}, loopId: null, excluded: [], applied: [
       { path: 'x.txt', outcome: 'written', newSha256: sha('X') }, { path: 'y.txt', outcome: 'written', newSha256: sha('Y') },
       { path: 'z.txt', outcome: 'written', newSha256: sha('Z') },
     ] });

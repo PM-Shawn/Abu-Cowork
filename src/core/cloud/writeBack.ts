@@ -7,7 +7,8 @@
  * kept as it happens, so a write-back the app quit in the middle of goes on without writing a
  * file twice; `results.applied` then makes this folder the server's new base.
  */
-import { portablePathKey } from '@abu/protocol';
+import { portablePathKey, type methods } from '@abu/protocol';
+import type { z } from 'zod';
 import { beginTurn, endTurn } from '@/core/session/turnChanges';
 import { snapshotBeforeAiEdit } from '@/utils/aiEditSnapshots';
 import { isCloudAttachmentPath } from './attachments';
@@ -57,7 +58,11 @@ export type WriteBackResult =
     status: 'done'; conversationId: string; root: string; applied: AppliedFile[]; asideNames: Record<string, string>;
     /** The turn of changes this pass recorded for undo; null when every file was written before. */
     loopId: string | null;
+    /** Paths the task's folder holds that the results leave out (`results.changes`), with why. */
+    excluded: ChangesResult['excluded'];
   };
+
+type ChangesResult = z.output<(typeof methods)['results.changes']['result']>;
 
 type Placed = { placed: true; path: string } | { placed: false };
 
@@ -172,7 +177,10 @@ async function writeBackPass(deps: WriteBackDeps, conversationId: string, root: 
   const applied = record.changes.map((change) => record!.outcomes[change.path]);
   if (!receiptAccepted) await deps.call('results.applied', { conversationId, revision: record.revision, applied, clientRequestId: record.clientRequestId });
   await deps.host('writeBack.forget', { serverId: deps.serverId, clientRequestId: record.clientRequestId });
-  return { status: 'done', conversationId, root, applied, asideNames: record.asideNames, loopId: pending.length > 0 ? loopId : null };
+  return {
+    status: 'done', conversationId, root, applied, asideNames: record.asideNames, loopId: pending.length > 0 ? loopId : null,
+    excluded: received.excluded,
+  };
 }
 
 /**

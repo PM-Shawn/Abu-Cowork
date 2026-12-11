@@ -2,6 +2,7 @@ import { appDataDir, join } from '@tauri-apps/api/path';
 import { events, methods, RpcErrorCode } from '@abu/protocol';
 import { z } from 'zod';
 import { useChatStore } from '@/stores/chatStore';
+import { showWriteBackInConversation, useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
@@ -26,7 +27,10 @@ import { invokeCloud, showCloudDiskFull } from './bridge';
 import { allowConversationMirror, mirrorReclaimedConversation, readConversationFiles } from './conversationMirror';
 import { unfinishedUploads, uploadPreparedFolder, type CloudTaskDeps } from './uploadPlan';
 import type { UploadRecord } from './uploadRecords';
-import { stopHandoffContinuation, useHandoffStore, type IncomingMove, type HandoffState, type InstalledMove, type OutgoingMove, type SentMove } from './handoffStore';
+import {
+  localConversationId, serverConversationId, stopHandoffContinuation, useHandoffStore,
+  type IncomingMove, type HandoffState, type InstalledMove, type OutgoingMove, type SentMove,
+} from './handoffStore';
 import { turnRecorder, writeBack } from './writeBack';
 
 export { useHandoffStore, type HandoffState };
@@ -153,9 +157,10 @@ export function refreshCloudCopy(id: string): Promise<void> {
   const work = (async () => {
     while (dirtyCopies.delete(id) && !requests.has(id)) {
       const host = deps();
+      const cloudId = serverConversationId(id, host.serverId);
       let snapshotId: string | undefined;
       const json = await readChunks(async offset => {
-        const part = await host.call('handoff.readCopy', snapshotId ? { conversationId: id, offset, snapshotId } : { conversationId: id, offset: 0 })
+        const part = await host.call('handoff.readCopy', snapshotId ? { conversationId: cloudId, offset, snapshotId } : { conversationId: cloudId, offset: 0 })
           .then(undefined, (error: unknown) => {
             if (offset && error instanceof CloudRpcError && error.code === RpcErrorCode.notFound) return null;
             throw error;
@@ -175,8 +180,8 @@ export function refreshCloudCopy(id: string): Promise<void> {
       const messages = projectLedger({ ledgerText: files['messages.jsonl'], snapshotText: files['stream-snapshot.json'] && JSON.stringify(files['stream-snapshot.json']) }).messages;
       const old = useChatStore.getState().conversationIndex[id];
       if (!old?.readOnly) return;
-      const meta = zEntry(files['index.json'], id);
-      const entry = { ...old, ...meta, messageCount: messages.length };
+      const meta = zEntry(files['index.json'], cloudId);
+      const entry = { ...old, ...meta, id, messageCount: messages.length };
       await updateIndexEntry(entry);
       useChatStore.setState(s => {
         s.conversationIndex[id] = entry;
@@ -205,6 +210,24 @@ async function readChunks(read: (offset: number) => Promise<{ data: string; next
   }
 }
 
+/**
+ * A cloud task sent from the conversation `localId` (S3) is a conversation in the cloud, kept as
+ * one this computer moved there: the server's id of it, a read-only copy of the server's, and a
+ * transfer the server accepted. 「移回这台电脑」 brings it back as any such conversation.
+ */
+export async function keepCloudTaskConversation(localId: string, cloudId: string, server: { serverId: string; deviceId: string }): Promise<void> {
+  useHandoffStore.setState(({ serverConversations }) => ({
+    serverConversations: { ...serverConversations, [localId]: { serverId: server.serverId, conversationId: cloudId } },
+  }));
+  const entry = useChatStore.getState().conversationIndex[localId];
+  // The conversation was deleted on this computer while its task was being sent.
+  if (!entry) return;
+  await setReadOnly(localId, true);
+  setSent(localId, { serverId: server.serverId, deviceId: server.deviceId, requestId: crypto.randomUUID(), queuedInputs: [], messageCount: entry.messageCount });
+  state(localId, 'cloud');
+  await refreshCloudCopy(localId);
+}
+
 export async function handoffToCloud(conversationId: string, signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted();
   const connection = deps();
@@ -220,6 +243,7 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
     },
   };
   const token = claim(conversationId);
+  const cloudId = serverConversationId(conversationId, host.serverId);
   const dispatch = beginConversationHandoff(conversationId);
   let moved = false;
   let armed: string | undefined;
@@ -239,7 +263,7 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
     }
     const { request } = await import('@/core/sidecar/sidecarManager');
     const permissions = await import('@/core/agent/permissionBridge');
-    const item = (await host.call('conversations.list', {})).items.find(item => item.id === conversationId);
+    const item = (await host.call('conversations.list', {})).items.find(item => item.id === cloudId);
     if (requests.get(conversationId) !== token) return;
     if (item && (item.location !== 'device' || item.deviceId !== host.deviceId)) throw new Error('The conversation location has changed');
     await Promise.race([dispatch.prepared, cancelled]);
@@ -271,13 +295,13 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
     await flushWrites();
     await flushIndex();
     const meta = (await loadIndex()).entries[conversationId];
-    const files = await readConversationFiles(meta);
+    const files = await readConversationFiles(meta, cloudId);
     const settings = useSettingsStore.getState();
     const permissionMode = meta.permissionMode ?? settings.permissionMode;
     const livePlan = useTaskExecutionStore.getState().getExecutionByConversationId(conversationId)?.plannedSteps;
     const history = projectLedger({ ledgerText: files['messages.jsonl'], snapshotText: files['stream-snapshot.json'] && JSON.stringify(files['stream-snapshot.json']) });
     const plan = livePlan?.length ? livePlan : history.messages.slice().reverse().find(message => message.plannedSteps?.length)?.plannedSteps ?? [];
-    const base = { conversationId, clientRequestId: token, locationRevision: item?.locationRevision ?? 0,
+    const base = { conversationId: cloudId, clientRequestId: token, locationRevision: item?.locationRevision ?? 0,
       origin: { deviceId: host.deviceId, ...(meta.workspacePath && { path: meta.workspacePath }) },
       package: packConversation({ formatVersion: 1, files, goal: meta.goal ? { state: meta.goal, armed: Boolean(armed) } : null,
         todos: plan, plannedSteps: plan, permissionMode }) };
@@ -321,8 +345,9 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
     state(conversationId, 'cloud');
     setOutgoing(conversationId);
     requests.delete(conversationId);
+    // The folder this computer sent is the one the conversation's results come back to.
+    if (upload) await connection.host('upload.created', { serverId: host.serverId, clientRequestId: upload.clientRequestId, conversationId: cloudId });
     await refreshCloudCopy(conversationId);
-    if (upload) await connection.host('upload.forget', { serverId: host.serverId, clientRequestId: upload.clientRequestId });
   } finally {
     signal?.removeEventListener('abort', abortBoundary);
     try {
@@ -343,18 +368,21 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
 export async function moveBackToThisComputer(conversationId: string): Promise<void> {
   const host = deps();
   const requestId = claim(conversationId);
+  const cloudId = serverConversationId(conversationId, host.serverId);
   readingLocation.add(requestId);
   localMoveBackRequests.add(requestId);
   state(conversationId, 'waitingForDeviceBoundary');
   let sent = false;
   try {
-    const item = (await host.call('conversations.list', {})).items.find(item => item.id === conversationId);
+    const item = (await host.call('conversations.list', {})).items.find(item => item.id === cloudId);
     readingLocation.delete(requestId);
     if (requests.get(conversationId) !== requestId) return;
     if (item?.location !== 'cloud') throw new Error('The conversation is no longer on the server');
     setIncoming(conversationId, { serverId: host.serverId, deviceId: host.deviceId, requestId });
     sent = true;
-    await host.call('handoff.toDevice.request', { conversationId, deviceId: host.deviceId, clientRequestId: requestId, locationRevision: item.locationRevision ?? 0 })
+    await host.call('handoff.toDevice.request', {
+      conversationId: cloudId, deviceId: host.deviceId, clientRequestId: requestId, locationRevision: item.locationRevision ?? 0,
+    })
       .then(undefined, (error: unknown) => {
         if (error instanceof CloudRpcError) {
           setIncoming(conversationId);
@@ -387,11 +415,16 @@ export async function cancelHandoff(conversationId: string): Promise<void> {
   } else if (phase === 'waitingForDeviceBoundary') {
     const token = requests.get(conversationId);
     if (!token) return;
+    const move = useHandoffStore.getState().incoming[conversationId];
     requests.delete(conversationId);
     setIncoming(conversationId);
     localMoveBackRequests.delete(token);
     state(conversationId, 'cloud');
-    if (!readingLocation.has(token)) await cloudConnection.call('handoff.cancel', { conversationId, requestId: token, clientRequestId: crypto.randomUUID() });
+    if (!readingLocation.has(token)) {
+      await cloudConnection.call('handoff.cancel', {
+        conversationId: serverConversationId(conversationId, move.serverId), requestId: token, clientRequestId: crypto.randomUUID(),
+      });
+    }
   }
 }
 
@@ -409,23 +442,33 @@ async function installMoveBack(id: string, chosenFolder?: string): Promise<void>
   if (!ready || !matchesIncomingHandoff(ready, host)) throw new Error('This move is no longer pending');
   const installed = useHandoffStore.getState().installed[id];
   if (installed?.requestId === ready.requestId) return completeInstalled(id, installed);
+  const cloudId = serverConversationId(id, host.serverId);
   const packet = packConversation(ready.package);
   const files = packet.files;
-  const meta = zEntry(files['index.json'], id);
+  const meta = zEntry(files['index.json'], cloudId);
   if (!meta) throw new Error('The conversation package has no matching index entry');
   const history = projectLedger({ ledgerText: files['messages.jsonl'], snapshotText: files['stream-snapshot.json'] && JSON.stringify(files['stream-snapshot.json']) });
   if (history.corruptCount) throw new Error('Invalid conversation ledger');
   const goal = packet.goal ? sanitizeGoalState(packet.goal.state) : undefined;
   if (packet.goal && !goal) throw new Error('Invalid conversation goal');
   const old = useChatStore.getState().conversationIndex[id];
-  const root = chosenFolder ?? old?.workspacePath;
+  // The changed files go to the folder picked in 「选择存放位置」, else the one the main process
+  // keeps for the conversation (the folder it was sent from), else the conversation's folder.
+  const kept = ready.changes.length && !chosenFolder
+    ? await host.host<string | null>('writeBack.folder', { serverId: host.serverId, conversationId: cloudId })
+    : null;
+  const root = chosenFolder ?? kept ?? old?.workspacePath;
   const details = installedDetails.parse({ files, workspacePath: root, permissionMode: packet.permissionMode, goal: packet.goal,
     plannedSteps: packet.plannedSteps, queuedInputs: packet.queuedInputs ?? [],
     armed: packet.goal?.armed && goal ? { goalId: goal.id, roundsStarted: goal.roundsStarted } : undefined });
   state(id, 'writingBack');
   if (ready.changes.length) {
-    if (!root) { state(id, 'needsFolder'); return; }
-    const result = await writeBack({ ...host, recorder: turnRecorder, join: (folder, relative) => folder.replace(/[/\\]$/, '') + '/' + relative }, id, root);
+    // The write-back is a turn of this conversation, which the server names `cloudId`.
+    const recorder = { ...turnRecorder, conversationOf: () => id };
+    const result = root
+      ? await writeBack({ ...host, recorder, join: (folder, relative) => folder.replace(/[/\\]$/, '') + '/' + relative }, cloudId, root)
+      : { status: 'needsFolder' as const, conversationId: cloudId };
+    showWriteBackInConversation(id, result);
     if (result.status === 'needsFolder') { state(id, 'needsFolder'); return; }
   }
   await refreshing.get(id);
@@ -438,10 +481,11 @@ async function installMoveBack(id: string, chosenFolder?: string): Promise<void>
 async function completeInstalled(id: string, move: InstalledMove) {
   const paired = cloudConnection.getSnapshot().server;
   if (move.serverId !== paired?.serverId || move.deviceId !== paired.deviceId) throw new Error('The installed package belongs to another server or computer');
+  const cloudId = serverConversationId(id, move.serverId);
   const detailsPath = await installedDetailsPath(id);
   const details = installedDetails.parse(JSON.parse(await fs.readTextFile(detailsPath)));
   if (!move.completed) {
-    const result = await deps().call('handoff.toDevice.complete', { conversationId: id, requestId: move.requestId, clientRequestId: move.completeId })
+    const result = await deps().call('handoff.toDevice.complete', { conversationId: cloudId, requestId: move.requestId, clientRequestId: move.completeId })
       .then(undefined, (error: unknown) => {
         if (error instanceof CloudRpcError && error.code === RpcErrorCode.diskFull) { showCloudDiskFull(); return { state: 'diskFull' }; }
         throw error;
@@ -460,13 +504,15 @@ async function completeInstalled(id: string, move: InstalledMove) {
     }
     useHandoffStore.setState(s => ({ installed: { ...s.installed, [id]: { ...move, completed: true } } }));
     setSent(id);
+    // Back on this computer: a cloud task sent from it is a conversation of this computer again.
+    useCloudTaskStore.getState().unlink(id);
   }
   const old = (await loadIndex()).entries[id];
   let entry = { ...old, readOnly: false };
   if (!move.filesInstalled) {
-    const meta = zEntry(details.files['index.json'], id);
+    const meta = zEntry(details.files['index.json'], cloudId);
     await installFiles(id, details.files);
-    entry = { ...old, ...meta, readOnly: false, permissionMode: details.permissionMode, workspacePath: details.workspacePath,
+    entry = { ...old, ...meta, id, readOnly: false, permissionMode: details.permissionMode, workspacePath: details.workspacePath,
       goal: details.goal ? sanitizeGoalState(details.goal.state) : undefined, model: meta.model ?? old?.model };
   }
   const messages = await loadMessages(id, { strictRead: true });
@@ -474,7 +520,7 @@ async function completeInstalled(id: string, move: InstalledMove) {
   await updateIndexEntry(entry);
   await flushIndex();
   if (!move.filesInstalled) useHandoffStore.setState(s => ({ installed: { ...s.installed, [id]: { ...s.installed[id], filesInstalled: true } } }));
-  allowConversationMirror(move.serverId, move.deviceId, id);
+  allowConversationMirror(move.serverId, move.deviceId, cloudId);
   useChatStore.setState(s => {
     s.conversationIndex[id] = entry;
     s.conversations[id] = { ...entry, messages, status: 'idle' };
@@ -578,8 +624,9 @@ interface HandoffIdentity {
   conversationId: string; requestId: string; deviceId: string;
 }
 
+/** Whether the move of the server's conversation `conversationId` is one this computer asked for. */
 function matchesIncomingHandoff({ conversationId, requestId, deviceId }: HandoffIdentity, host: CloudTaskDeps): boolean {
-  const move = useHandoffStore.getState().incoming[conversationId];
+  const move = useHandoffStore.getState().incoming[localConversationId(conversationId, host.serverId)];
   return move?.requestId === requestId && move.serverId === host.serverId && move.deviceId === host.deviceId && deviceId === host.deviceId;
 }
 
@@ -597,9 +644,10 @@ export async function authorizeIncomingHandoff(identity: HandoffIdentity): Promi
 export async function receiveHandoffReady(value: unknown) {
   const ready = events['handoff.ready'].parse(value);
   if (!await authorizeIncomingHandoff(ready)) return;
-  requests.set(ready.conversationId, ready.requestId);
-  readyPackages.set(ready.conversationId, ready);
-  return finishMoveBack(ready.conversationId);
+  const id = localConversationId(ready.conversationId, deps().serverId);
+  requests.set(id, ready.requestId);
+  readyPackages.set(id, ready);
+  return finishMoveBack(id);
 }
 
 function resumeInstallation(id: string, move: InstalledMove): Promise<void> {
@@ -637,20 +685,22 @@ async function takeBackShownHere(host: CloudTaskDeps): Promise<void> {
   const { items } = await host.call('conversations.list', {});
   for (const item of items) {
     const { outgoing, incoming, installed, sent } = useHandoffStore.getState();
-    const meta = entries[item.id];
+    const id = localConversationId(item.id, host.serverId);
+    const meta = entries[id];
     if (item.location !== 'device' || item.deviceId !== host.deviceId || !meta?.readOnly || meta.importedFrom ||
-        requests.has(item.id) || outgoing[item.id] || incoming[item.id] || installed[item.id]) continue;
-    const move = sent[item.id]?.serverId === host.serverId && sent[item.id].deviceId === host.deviceId ? sent[item.id] : undefined;
+        requests.has(id) || outgoing[id] || incoming[id] || installed[id]) continue;
+    const move = sent[id]?.serverId === host.serverId && sent[id].deviceId === host.deviceId ? sent[id] : undefined;
     if (move) {
       // An input the cloud received is a user message of the copy after the transfer.
-      const messages = (await loadMessages(item.id, { strictRead: true })).slice(move.messageCount);
+      const messages = (await loadMessages(id, { strictRead: true })).slice(move.messageCount);
       requirePair(host.serverId, host.deviceId);
       const received = new Set(messages.filter(message => message.role === 'user').map(message => message.content));
-      for (const input of move.queuedInputs.filter(input => !received.has(input.text)).reverse()) restoreDequeuedUserInput(item.id, input);
+      for (const input of move.queuedInputs.filter(input => !received.has(input.text)).reverse()) restoreDequeuedUserInput(id, input);
     }
-    await setReadOnly(item.id, false);
-    setSent(item.id);
-    state(item.id, 'device');
+    await setReadOnly(id, false);
+    setSent(id);
+    useCloudTaskStore.getState().unlink(id);
+    state(id, 'device');
     await mirrorReclaimedConversation(host.call, host, { ...meta, readOnly: false });
   }
 }
@@ -671,11 +721,12 @@ async function reclaimAfterRestore(host: CloudTaskDeps): Promise<void> {
     const { items } = await host.call('conversations.list', {});
     for (const item of items) {
       const { outgoing, incoming, installed } = useHandoffStore.getState();
-      const meta = entries[item.id];
-      if (item.location !== 'cloud' || !meta || meta.readOnly || requests.has(item.id) || outgoing[item.id] || incoming[item.id] || installed[item.id]) continue;
+      const id = localConversationId(item.id, host.serverId);
+      const meta = entries[id];
+      if (item.location !== 'cloud' || !meta || meta.readOnly || requests.has(id) || outgoing[id] || incoming[id] || installed[id]) continue;
       await host.call('handoff.reclaim', { conversationId: item.id, clientRequestId: host.newRequestId() });
       requirePair(host.serverId, host.deviceId);
-      state(item.id, 'device');
+      state(id, 'device');
       await mirrorReclaimedConversation(host.call, host, meta);
     }
   }
@@ -693,18 +744,19 @@ async function recoverPending(host: CloudTaskDeps, checkingOutgoing: boolean): P
       throw new Error('Invalid pending handoff cursor');
     }
     for (const item of page.items) {
-      if (missing.get(item.conversationId)?.requestId === item.requestId) missing.delete(item.conversationId);
+      const id = localConversationId(item.conversationId, host.serverId);
+      if (missing.get(id)?.requestId === item.requestId) missing.delete(id);
       if (!await authorizeIncomingHandoff({ ...item, deviceId: host.deviceId })) continue;
-      requests.set(item.conversationId, item.requestId);
+      requests.set(id, item.requestId);
       if (item.state === 'ready') readyItems.push(item);
       else {
-        state(item.conversationId, 'waitingForDeviceBoundary');
+        state(id, 'waitingForDeviceBoundary');
         if (item.state === 'diskFull') {
           showCloudDiskFull();
-          await cancelHandoff(item.conversationId);
+          await cancelHandoff(id);
         } else if (item.state === 'failed') {
           useToastStore.getState().addToast({ type: 'error', title: item.message });
-          await cancelHandoff(item.conversationId);
+          await cancelHandoff(id);
         }
       }
     }
@@ -712,7 +764,7 @@ async function recoverPending(host: CloudTaskDeps, checkingOutgoing: boolean): P
   } while (after !== null);
   function recoverItem({ conversationId, requestId }: typeof readyItems[number]) {
     const key = JSON.stringify([host.serverId, host.deviceId, conversationId, requestId]);
-    const active = writing.get(conversationId) ?? downloads.get(key);
+    const active = writing.get(localConversationId(conversationId, host.serverId)) ?? downloads.get(key);
     if (active) return active;
     const work = (async () => {
       const identity = { conversationId, requestId, deviceId: host.deviceId };
@@ -758,7 +810,9 @@ async function recoverPending(host: CloudTaskDeps, checkingOutgoing: boolean): P
 async function reconcileOutgoing(host: CloudTaskDeps) {
   for (const [id, move] of Object.entries(useHandoffStore.getState().outgoing)) {
     if (move.serverId !== host.serverId || move.deviceId !== host.deviceId || requests.has(id)) continue;
-    const result = await host.call('handoff.settle', { conversationId: id, locationRevision: move.locationRevision, requestId: move.requestId });
+    const result = await host.call('handoff.settle', {
+      conversationId: serverConversationId(id, host.serverId), locationRevision: move.locationRevision, requestId: move.requestId,
+    });
     requirePair(host.serverId, host.deviceId);
     if (useHandoffStore.getState().outgoing[id]?.requestId !== move.requestId) continue;
     const onDevice = result.state !== 'accepted';
@@ -776,7 +830,7 @@ async function reconcileOutgoing(host: CloudTaskDeps) {
   }
   const { items: conversations } = await host.call('conversations.list', {});
   for (const item of conversations) {
-    if (item.location === 'cloud' && item.origin?.deviceId === host.deviceId) await refreshCloudCopy(item.id);
+    if (item.location === 'cloud' && item.origin?.deviceId === host.deviceId) await refreshCloudCopy(localConversationId(item.id, host.serverId));
   }
 }
 

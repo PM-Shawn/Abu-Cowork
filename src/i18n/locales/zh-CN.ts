@@ -3924,6 +3924,7 @@ const zhCN: TranslationDict = {
     excludedFilesCount: '不上传的文件（{count}）',
     excludedNameConflict: '和另一个文件只差大小写或写法，在有些电脑上会被当成同一个文件',
     nameTakenByFolder: '已经有同名的文件夹',
+    nameTakenByFile: '已经有同名的文件',
     notEnoughSpace: '文件夹大小 {needed}，超过服务器剩余空间 {free}，无法发送。',
     standardModeWaitHint: '需要你确认时，任务会停下等你回来',
     localOnlyConnectorsNotice: '以下连接器只能在这台电脑上用，用到时任务会暂停等这台电脑：{names}',

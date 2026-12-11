@@ -162,6 +162,8 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
         setErrorText(format(t.cloud.uploadFailed, { reason: t.cloud.excludedNameConflict }));
       } else if (error instanceof CloudRpcError && error.code === RpcErrorCode.nameTakenByFolder) {
         setErrorText(format(t.cloud.uploadFailed, { reason: t.cloud.nameTakenByFolder }));
+      } else if (error instanceof CloudRpcError && error.code === RpcErrorCode.nameTakenByFile) {
+        setErrorText(format(t.cloud.uploadFailed, { reason: t.cloud.nameTakenByFile }));
       } else {
         setErrorText(failureText(error));
       }

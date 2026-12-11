@@ -9,6 +9,9 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { useShallow } from 'zustand/react/shallow';
 import type { FileChange, UploadRecord, CloudTaskRequest } from '@/core/cloud/uploadRecords';
+import type { WriteBackResult } from '@/core/cloud/writeBack';
+
+type WriteBackDone = Extract<WriteBackResult, { status: 'done' }>;
 
 export type CloudRunState =
   | 'queued'
@@ -71,13 +74,14 @@ export interface CloudSendState {
 /**
  * Why a send stopped: the connection to the server dropped, an attachment is a sensitive file,
  * the cloud folder already holds another spelling of an attachment's name, a folder there holds
- * an attachment's name, or what else went wrong.
+ * an attachment's name, a file there holds the name of a folder on its way, or what else went wrong.
  */
 export type CloudSendFailure =
   | { kind: 'offline' }
   | { kind: 'excluded' }
   | { kind: 'nameConflict' }
   | { kind: 'nameTakenByFolder' }
+  | { kind: 'nameTakenByFile' }
   | { kind: 'other'; message: string };
 
 export interface CloudUploadRequest {
@@ -94,6 +98,8 @@ export interface CloudWriteBackTurn {
   asideNames: Record<string, string>;
   /** Files the cloud task deleted that were kept because they changed here. */
   keptFiles: string[];
+  /** Files the write-back left in the cloud (no computer can write them as they are), with why. */
+  excluded?: WriteBackDone['excluded'];
 }
 
 export interface CloudFolderSummary {
@@ -126,6 +132,8 @@ interface CloudTaskState {
 
 interface CloudTaskActions {
   link: (localId: string, cloudId: string) => void;
+  /** The conversation no longer shows a cloud task: it moved back to this computer. */
+  unlink: (localId: string) => void;
   setUploadRequest: (localId: string, request: CloudUploadRequest | null) => void;
   setConversations: (items: CloudConversationState[]) => void;
   applyRunState: (event: {
@@ -157,6 +165,12 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       cloudFolders: [],
 
       link: (localId, cloudId) => set((state) => ({ links: { ...state.links, [localId]: cloudId } })),
+
+      unlink: (localId) => set((state) => {
+        const links = { ...state.links };
+        delete links[localId];
+        return { links };
+      }),
 
       setUploadRequest: (localId, request) => set((state) => {
         const next = { ...state.uploadRequests };
@@ -238,6 +252,23 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
 export function localIdForCloud(links: Record<string, string>, cloudId: string): string | undefined {
   for (const [localId, linked] of Object.entries(links)) if (linked === cloudId) return localId;
   return undefined;
+}
+
+/**
+ * Shows a write-back in the conversation `localId`: the choice of a folder when the original one
+ * is gone, else its turn of changes, the files kept or saved aside and the files left in the cloud.
+ */
+export function showWriteBackInConversation(localId: string, result: WriteBackResult): void {
+  const store = useCloudTaskStore.getState();
+  if (result.status === 'needsFolder') {
+    store.setNeedsFolder(localId, true);
+    return;
+  }
+  store.setNeedsFolder(localId, false);
+  const keptFiles = result.applied.filter((entry) => entry.outcome === 'skipped').map((entry) => entry.path);
+  if (result.loopId !== null || keptFiles.length > 0 || Object.keys(result.asideNames).length > 0 || result.excluded.length > 0) {
+    store.addWriteBackTurn(localId, { loopId: result.loopId, asideNames: result.asideNames, keptFiles, excluded: result.excluded });
+  }
 }
 
 /** The server's state of the cloud task a local conversation shows. */

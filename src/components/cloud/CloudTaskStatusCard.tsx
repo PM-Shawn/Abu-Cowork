@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { format, useI18n } from '@/i18n';
 import type { TranslationDict } from '@/i18n/types';
 import { Button } from '@/components/ds/button';
+import { Disclosure } from '@/components/ds/disclosure';
 import { InlineMessage } from '@/components/ds/inline-message';
 import { Spinner } from '@/components/ds/spinner';
 import ChangedFilesCard from '@/components/chat/ChangedFilesCard';
@@ -33,6 +34,7 @@ function sendFailureReason(t: TranslationDict, send: CloudSendState): string {
     case 'excluded': return t.cloud.cloudFileExcluded;
     case 'nameConflict': return t.cloud.excludedNameConflict;
     case 'nameTakenByFolder': return t.cloud.nameTakenByFolder;
+    case 'nameTakenByFile': return t.cloud.nameTakenByFile;
     case 'other': return send.failure.message;
     case undefined: return '';
   }
@@ -180,6 +182,20 @@ export default function CloudTaskStatus({ conversationId, onRunHere }: {
               {format(t.cloud.keptFileNotice, { name: path })}
             </InlineMessage>
           ))}
+          {latestTurn.excluded && latestTurn.excluded.length > 0 && (
+            <div className="rounded-panel border border-separator bg-surface px-3 py-2">
+              <Disclosure title={format(t.cloud.excludedFilesCount, { count: latestTurn.excluded.length })}>
+                <ul className="space-y-1 text-ui-sm text-label-secondary">
+                  {latestTurn.excluded.map((item) => (
+                    <li key={item.name}>
+                      <div className="truncate font-code text-mono">{item.name}</div>
+                      {item.reason === 'nameConflict' && <div>{t.cloud.excludedNameConflict}</div>}
+                    </li>
+                  ))}
+                </ul>
+              </Disclosure>
+            </div>
+          )}
         </div>
       )}
 

@@ -7,8 +7,11 @@ import { CloudDisconnectedError, type CloudEvent } from './client';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import type { UploadRecord } from './uploadRecords';
 import type { WriteBackRecorder } from './writeBack';
+import { useMCPStore, type MCPServerEntry } from '@/stores/mcpStore';
+import { localOnlyConnectorIds } from './migrationManifest';
 import {
   abandonCloudSend,
+  readLocalOnlyConnectors,
   sendCloudTaskFromConversation,
   startCloudTaskWatch,
 } from './cloudTaskRuntime';
@@ -338,6 +341,43 @@ describe('cloud task runtime', () => {
       });
 
       expect(useCloudTaskStore.getState().sends['local-2']).toMatchObject({ phase: 'failed', failure: { kind: 'nameTakenByFolder' } });
+    });
+
+    it('stops with its own reason when a file in the cloud folder holds the name of a folder on the way', async () => {
+      installHost({
+        'file.describe': () => ({ token: 't-1', name: 'photo.png', size: 3, sha256: SHA('e'), mtime: 1, executable: false }),
+        'file.send': () => ({ ok: false, reason: 'refused', error: { code: RpcErrorCode.nameTakenByFile, message: '.abu-attachments/m2/photo.png is not inside a folder' } }),
+      });
+      const { connection } = fakeConnection(async (method) => {
+        if (method === 'cloudFolders.files.put') return { transferId: 't1', kind: 'upload', offset: 0 };
+        throw new Error(`unexpected ${method}`);
+      });
+
+      await sendCloudTaskFromConversation(connection, 'local-2', {
+        task: TASK, localFolderPath: null, cloudFolderId: 'cf-1', attachments: ['/Users/demo/Desktop/photo.png'], messageId: 'm2',
+      });
+
+      expect(useCloudTaskStore.getState().sends['local-2']).toMatchObject({ phase: 'failed', failure: { kind: 'nameTakenByFile' } });
+    });
+  });
+
+  describe('readLocalOnlyConnectors', () => {
+    afterEach(() => {
+      localStorage.removeItem('abu-cloud-library:s1:d1');
+      useMCPStore.setState({ servers: {} });
+    });
+
+    it('lists the connectors that run on this computer only, apart from those left out of the move', () => {
+      const entry = (name: string, enabled = true) => ({ config: { name, enabled } as MCPServerEntry['config'], status: 'disconnected' as const, tools: [] });
+      useMCPStore.setState({ servers: { 'on-device': entry('本地数据库'), 'left-out': entry('财务插件'), disabled: entry('旧插件', false) } });
+      localStorage.setItem('abu-cloud-library:s1:d1', JSON.stringify({
+        cloudExclusions: { providers: [], connectors: ['left-out'] },
+        ledger: { localOnly: ['on-device', 'disabled'] },
+        library: {}, epoch: 'e1',
+      }));
+
+      expect(readLocalOnlyConnectors(SERVER)).toEqual([{ id: 'on-device', name: '本地数据库' }]);
+      expect(localOnlyConnectorIds(SERVER)).toEqual(['left-out']);
     });
   });
 

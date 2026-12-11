@@ -49686,11 +49686,16 @@ var zhCN = {
     done: "完成",
     running: "执行中...",
     cancelled: "[已取消]",
-    runInBackground: "在后台执行 {command}",
+    runInBackground: "{command}（在后台）",
     readBackgroundCommandOutput: "查看后台命令的输出 {command}",
     stopBackgroundCommand: "停止后台命令 {command}",
+    commandFallback: "处理文件",
+    commandFallbackBackground: "在后台处理文件",
+    connectorStep: "使用 {server}",
+    connectorBrowser: "使用浏览器",
+    toolFallback: "使用工具",
     exitCode: "退出码 {code}",
-    commandEnded: "命令已结束：{command}",
+    commandEnded: "这一步已结束，结果请看详情",
     errorOutput: "错误输出",
     noOutput: "没有输出",
     outputPending: "运行中…",
@@ -52206,6 +52211,7 @@ var zhCN = {
     dismiss: "我知道了"
   },
   commandConfirm: {
+    purposeLine: "这一步要做的事（AI 自述）：{purpose}",
     title: "操作确认",
     titleDanger: "危险操作确认",
     titleBlock: "操作已阻止",
@@ -53131,6 +53137,17 @@ var zhCN = {
       errContentEmpty: "错误：性格设定内容不能为空。",
       updated: "性格设定已更新，下次新对话生效。",
       updateFailed: "更新失败: {error}"
+    },
+    fileRead: {
+      pdfPasswordProtected: "Error: 这份 PDF 设有打开密码，读不到它的页面。要读它，需要一份没有密码的版本。",
+      pdfDamaged: "Error: 这份 PDF 打不开（{detail}），可能已损坏，或者并不是 PDF。",
+      pdfReaderFailed: "Error: PDF 读取器在读这份文件时出错了（{detail}）。这是读取器自身的故障，不代表文件已损坏。",
+      tooLarge: "Error: {name} 太大了（{size}，文档读取器最多处理 {limit}），读不了。小一些的版本可以读，比如少几页，或者扫描分辨率低一些。",
+      pictureUnopenable: "Error: 这张图片打不开（{detail}）。",
+      officeDamaged: "Error: 这份文件无法作为 Office 文档打开（{detail}），可能已损坏、设有密码，或者是改了扩展名的旧版 .doc/.xls/.ppt 文件。",
+      officePasswordProtected: "Error: 这份文件设有密码，读不了。要读它，需要一份没有密码的版本。",
+      officeTooLarge: "Error: 这份文件太大，无法在这里读取：{detail}。可以用脚本读取其中一部分（Python：openpyxl 只读模式、python-docx、python-pptx）。",
+      officeOldFormat: "Error: 这份文件的扩展名是 {ext}，里面却是旧版的 {format} 文件，read_file 读不了。在 Office 或 WPS 里另存为 {ext} 后就能读。"
     },
     file: {
       imageSkipNoVision: "[图片文件 {path}（{mediaType}）：当前模型无视觉能力，未读取图像内容。如需分析图片，请切换到支持视觉的模型（如 Claude / GPT-4o）。]",
@@ -54264,11 +54281,16 @@ var enUS = {
     done: "Done",
     running: "Running...",
     cancelled: "[Cancelled]",
-    runInBackground: "Run {command} in background",
+    runInBackground: "{command} (in the background)",
     readBackgroundCommandOutput: "Read background command output {command}",
     stopBackgroundCommand: "Stop background command {command}",
+    commandFallback: "Work on files",
+    commandFallbackBackground: "Work on files in the background",
+    connectorStep: "Use {server}",
+    connectorBrowser: "Use the browser",
+    toolFallback: "Use a tool",
     exitCode: "Exit code {code}",
-    commandEnded: "Command ended: {command}",
+    commandEnded: "Finished; see the details for the result",
     errorOutput: "Error output",
     noOutput: "No output",
     outputPending: "Running…",
@@ -56785,6 +56807,7 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     dismiss: "Got it"
   },
   commandConfirm: {
+    purposeLine: "What this step is for (as described by the AI): {purpose}",
     title: "Confirm Action",
     titleDanger: "Dangerous Action",
     titleBlock: "Action Blocked",
@@ -57710,6 +57733,17 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
       errContentEmpty: "Error: personality configuration content cannot be empty.",
       updated: "Personality configuration updated; takes effect in the next new conversation.",
       updateFailed: "Update failed: {error}"
+    },
+    fileRead: {
+      pdfPasswordProtected: "Error: This PDF is password-protected, so its pages cannot be read. Reading it needs a copy without the password.",
+      pdfDamaged: "Error: The PDF could not be opened ({detail}). It may be damaged or not a PDF.",
+      pdfReaderFailed: "Error: The PDF reader failed while reading this file ({detail}). This is a fault in the reader, not a sign that the file is damaged.",
+      tooLarge: "Error: {name} is too large for the document reader ({size}; the limit is {limit}). A smaller copy can be read: fewer pages, or scanned at a lower resolution.",
+      pictureUnopenable: "Error: The picture could not be opened ({detail}).",
+      officeDamaged: "Error: The file could not be opened as an Office document ({detail}). It may be damaged, password-protected, or an older .doc/.xls/.ppt file renamed.",
+      officePasswordProtected: "Error: This file is password-protected, so it cannot be read. Reading it needs a copy without the password.",
+      officeTooLarge: "Error: This file is too large to read here: {detail}. Part of it can be read with a script (Python: openpyxl in read-only mode, python-docx, python-pptx).",
+      officeOldFormat: "Error: This file is named {ext} but holds an older {format} file, which read_file cannot read. Saved again as {ext} (Save As in Office or WPS), it can be read."
     },
     file: {
       imageSkipNoVision: "[Image file {path} ({mediaType}): the current model has no vision capability; image content was not read. To analyse images, switch to a vision-capable model (e.g. Claude / GPT-4o).]",

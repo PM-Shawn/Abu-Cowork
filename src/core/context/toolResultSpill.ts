@@ -10,15 +10,18 @@
 import { estimateTokens } from './tokenEstimator';
 import { charsOmittedMarker } from './truncation';
 import { TOOL_NAMES } from '../tools/toolNames';
-import { SPILL_NOTE_ENDING } from '../session/toolResultFileReference';
+import { MISSING_NOTE, SPILL_NOTE_ENDING } from '../session/toolResultFileReference';
 
 export const SPILL_THRESHOLD_TOKENS = 12_500;
 const PREVIEW_HEAD_TOKENS = 2_500;
 const PREVIEW_TAIL_TOKENS = 1_000;
 
-/** The last line `boundToolResult` writes: where the rest is, for the model. */
+/**
+ * The last line `boundToolResult` writes: where the rest is, for the model. In a
+ * branch that could not copy that file, `MISSING_NOTE` stands in its place.
+ */
 export function isSpillNoteLine(line: string): boolean {
-  return line.startsWith('[') && line.endsWith(SPILL_NOTE_ENDING);
+  return (line.startsWith('[') && line.endsWith(SPILL_NOTE_ENDING)) || line === MISSING_NOTE;
 }
 
 /** Writes the full text of one tool result and returns the file's path. */

@@ -81,7 +81,17 @@ function gateFor(store: Store, identity: ServerIdentity): GateClient | undefined
   return relay === undefined ? undefined : new GateClient(selfDeployedGate(relay), identity.endpointKey, store.now);
 }
 
-export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
+function absoluteDaemonPaths(options: DaemonOptions): DaemonOptions {
+  return {
+    ...options,
+    dataDir: resolve(options.dataDir),
+    adminSocket: resolve(options.adminSocket),
+    runs: options.runs && { ...options.runs, workerPath: resolve(options.runs.workerPath), resourceDir: resolve(options.runs.resourceDir) },
+  };
+}
+
+export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
+  const options = absoluteDaemonPaths(input);
   const adminGid = prepareAdminDirectory(options.adminSocket, options.adminGroup);
   mkdirSync(options.dataDir, { recursive: true, mode: 0o750 });
   // Work in a task's folder returns here, a folder no task can move (`inFolder`).
@@ -297,9 +307,8 @@ export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: stri
     if (!value) throw new Error(`${name} is not set`);
     return value;
   };
-  return {
-    // Absolute: work in a task folder moves the working folder for a moment (`inFolder`).
-    dataDir: resolve(args.dataDir ?? env.ABU_DATA_DIR ?? DEFAULT_DATA_DIR),
+  return absoluteDaemonPaths({
+    dataDir: args.dataDir ?? env.ABU_DATA_DIR ?? DEFAULT_DATA_DIR,
     webhookOrigin: env.ABU_WEBHOOK_ORIGIN,
     acmeDirectoryUrl: env.ABU_ACME_DIRECTORY_URL,
     adminSocket: args.adminSocket ?? env.ABU_ADMIN_SOCKET ?? DEFAULT_ADMIN_SOCKET,
@@ -312,5 +321,5 @@ export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: stri
       workerPath,
       resourceDir: required('ABU_RESOURCE_DIR'),
     },
-  };
+  });
 }

@@ -36,6 +36,12 @@ describe('folders a write-back may change', () => {
     serverId: server.session.identity.serverId, conversationId, loopId: 'loop-1', root, path: 'notes.txt', expectedSha256: sha('notes'),
   });
 
+  async function recordRemoval(conversationId: string, hidden: string, original: string) {
+    const parent = await fs.lstat(local, { bigint: true });
+    const identity = { device: String(parent.dev), inode: String(parent.ino) };
+    app.records.addRemoval({ hidden, original, root: local, rootIdentity: identity, parentIdentity: identity, conversationId, loopId: LOOP });
+  }
+
   it('asks for a folder when this computer never chose the one named, and changes nothing there', async () => {
     const task = await server.task({ base: { 'notes.txt': 'notes' }, files: { 'notes.txt': 'cloud' } });
     app = startDeskApp(server, { appData: path.join(server.dir, 'app') });
@@ -96,6 +102,74 @@ describe('folders a write-back may change', () => {
 
     expect(await writeBackPending(app.writeBackDeps())).toEqual([expect.objectContaining({ status: 'done', root: elsewhere })]);
     expect(await fs.readFile(path.join(elsewhere, 'report.txt'), 'utf8')).toBe('cloud');
+  });
+
+  it('writes every result into a newly selected directory at the same path before sending a receipt', async () => {
+    const task = await server.task({ base: {}, files: { 'a.txt': 'first', 'b.txt': 'second' } });
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app'), chooseFolder: async () => local });
+    await chooseWriteBackFolder(app.deps, task.conversationId);
+    const deps = app.writeBackDeps();
+    const interrupted: typeof deps.call = async (method, params) => {
+      if (method === 'results.get' && 'path' in params && params.path === 'b.txt') throw new Error('Interrupted');
+      return deps.call(method, params);
+    };
+    await expect(writeBack({ ...deps, call: interrupted }, task.conversationId, local)).rejects.toThrow('Interrupted');
+    expect((await fs.readdir(local)).sort()).toEqual(['a.txt', 'notes.txt']);
+    await fs.rename(local, path.join(server.dir, 'moved'));
+    await fs.mkdir(local);
+    await expect(writeBack(deps, task.conversationId, local)).resolves.toMatchObject({ status: 'needsFolder' });
+
+    await chooseWriteBackFolder(app.deps, task.conversationId);
+    const call: typeof deps.call = async (method, params) => {
+      if (method === 'results.applied') {
+        expect((await fs.readdir(local)).sort()).toEqual(['a.txt', 'b.txt']);
+        expect(await fs.readFile(path.join(local, 'a.txt'), 'utf8')).toBe('first');
+        expect(await fs.readFile(path.join(local, 'b.txt'), 'utf8')).toBe('second');
+      }
+      return deps.call(method, params);
+    };
+    await expect(writeBack({ ...deps, call }, task.conversationId, local)).resolves.toMatchObject({ status: 'done' });
+  });
+
+  it('withholds the receipt if the directory is replaced as the turn finishes', async () => {
+    const task = await server.task({ base: {}, files: { 'report.txt': 'cloud' } });
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app') });
+    app.chooseFor(task.conversationId, local);
+    const deps = app.writeBackDeps();
+    const recorder = { ...deps.recorder, end: async () => {
+      await fs.rename(local, path.join(server.dir, 'moved'));
+      await fs.mkdir(local);
+    } };
+    const call: typeof deps.call = async (method, params) => {
+      if (method === 'results.applied') throw new Error('Unexpected receipt');
+      return deps.call(method, params);
+    };
+
+    await expect(writeBack({ ...deps, call, recorder }, task.conversationId, local))
+      .resolves.toEqual({ status: 'needsFolder', conversationId: task.conversationId });
+  });
+
+  it('resumes only unfinished results when the same directory is selected under its new name', async () => {
+    const task = await server.task({ base: {}, files: { 'a.txt': 'first', 'b.txt': 'second' } });
+    let selected = local;
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app'), chooseFolder: async () => selected });
+    await chooseWriteBackFolder(app.deps, task.conversationId);
+    const deps = app.writeBackDeps();
+    const interrupted: typeof deps.call = async (method, params) => {
+      if (method === 'results.get' && 'path' in params && params.path === 'b.txt') throw new Error('Interrupted');
+      return deps.call(method, params);
+    };
+    await expect(writeBack({ ...deps, call: interrupted }, task.conversationId, local)).rejects.toThrow('Interrupted');
+    selected = path.join(server.dir, 'moved');
+    await fs.rename(local, selected);
+    await chooseWriteBackFolder(app.deps, task.conversationId);
+
+    const host: typeof deps.host = async (action, params) => {
+      if (action === 'writeBack.inspect') expect(params.paths).not.toContain('a.txt');
+      return deps.host(action, params);
+    };
+    await expect(writeBack({ ...deps, host }, task.conversationId, selected)).resolves.toMatchObject({ status: 'done', root: selected });
+    expect((await fs.readdir(selected)).sort()).toEqual(['a.txt', 'b.txt', 'notes.txt']);
   });
 
   it('asks for the list again and writes the newer version when a result is written over on the server during its download', async () => {
@@ -162,7 +236,7 @@ describe('folders a write-back may change', () => {
     const original = path.join(local, 'notes.txt');
     const hidden = path.join(local, '.abu-cloud-remove.10000000-0000-4000-8000-000000000003');
     // What a delete leaves when the app stops after moving the file aside and before deleting it.
-    app.records.addRemoval({ hidden, original, conversationId: task.conversationId, loopId: LOOP });
+    await recordRemoval(task.conversationId, hidden, original);
     await fs.rename(original, hidden);
     await app.close();
 
@@ -170,6 +244,87 @@ describe('folders a write-back may change', () => {
     expect(await app.host.dispatch('writeBack.inspect', { ...request(task.conversationId, local), paths: ['notes.txt'] },
       { serverId: server.session.identity.serverId })).toMatchObject({ rootExists: true, files: { 'notes.txt': { kind: 'file', sha256: sha('notes') } } });
     expect(await fs.readdir(local)).toEqual(['notes.txt']);
+    expect(app.records.removals()).toEqual([]);
+  });
+
+  it('keeps the new file and the turn backup when the original name was taken during deletion', async () => {
+    const task = await server.task({ base: { 'notes.txt': 'notes' }, files: {} });
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app') });
+    app.chooseFor(task.conversationId, local);
+    const original = path.join(local, 'notes.txt');
+    const hidden = path.join(local, '.abu-cloud-remove.10000000-0000-4000-8000-000000000003');
+    const kept = { conversationId: task.conversationId, loopId: LOOP, root: local, absolute: original, after: { kind: 'absent' } };
+    await recordRemoval(task.conversationId, hidden, original);
+    await fs.rename(original, hidden);
+    await fs.writeFile(original, 'saved by the person');
+
+    const inspect = () => app.host.dispatch('writeBack.inspect', { ...request(task.conversationId, local), paths: ['notes.txt'] },
+      { serverId: server.session.identity.serverId });
+    await expect(inspect()).resolves.toMatchObject({ rootExists: true });
+    expect(await fs.readFile(original, 'utf8')).toBe('saved by the person');
+    expect(await fs.readdir(local)).toEqual(['notes.txt']);
+    expect(app.records.removals()).toEqual([]);
+    await fs.rename(original, path.join(local, 'saved.txt'));
+    await expect(app.copies.restore({ ...kept, direction: 'undo', path: original })).resolves.toBe('done');
+    expect(await fs.readFile(original, 'utf8')).toBe('notes');
+    expect(await fs.readFile(path.join(local, 'saved.txt'), 'utf8')).toBe('saved by the person');
+  });
+
+  it.runIf(process.platform !== 'win32' && process.getuid?.() !== 0)('retries an interrupted removal after directory permissions are restored', async () => {
+    const task = await server.task({ base: { 'notes.txt': 'notes' }, files: {} });
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app') });
+    app.chooseFor(task.conversationId, local);
+    const original = path.join(local, 'notes.txt');
+    const hidden = path.join(local, '.abu-cloud-remove.interrupted');
+    await recordRemoval(task.conversationId, hidden, original);
+    await fs.rename(original, hidden);
+    const list = () => app.deps.host('writeBack.list', { serverId: app.deps.serverId });
+    await fs.chmod(local, 0o500);
+    try {
+      await expect(list()).rejects.toMatchObject({ code: 'EACCES' });
+      expect(app.records.removals()).toHaveLength(1);
+    } finally {
+      await fs.chmod(local, 0o700);
+    }
+    await list();
+    expect(await fs.readFile(original, 'utf8')).toBe('notes');
+    expect(app.records.removals()).toEqual([]);
+  });
+
+  it('leaves the original in place and does not register a deletion interrupted before the rename', async () => {
+    const task = await server.task({ base: { 'notes.txt': 'notes' }, files: {} });
+    const appData = path.join(server.dir, 'app');
+    app = startDeskApp(server, { appData });
+    app.chooseFor(task.conversationId, local);
+    app.records.addRemoval = () => { throw new Error('Interrupted before rename'); };
+    const turn = path.join(createConversationPaths(appData).changesDir(task.conversationId), LOOP, 'write-back');
+
+    await expect(app.host.dispatch('writeBack.remove', { ...request(task.conversationId, local), loopId: LOOP },
+      { serverId: server.session.identity.serverId })).rejects.toThrow('Interrupted before rename');
+    expect(await fs.readFile(path.join(local, 'notes.txt'), 'utf8')).toBe('notes');
+    expect(await fs.readdir(turn)).toEqual(['before']);
+  });
+
+  it('keeps the recovery record while the directory is unavailable and restores the original when it returns', async () => {
+    const task = await server.task({ base: { 'notes.txt': 'notes' }, files: {} });
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app') });
+    app.chooseFor(task.conversationId, local);
+    const original = path.join(local, 'notes.txt');
+    const hidden = path.join(local, '.abu-cloud-remove.10000000-0000-4000-8000-000000000003');
+    await recordRemoval(task.conversationId, hidden, original);
+    await fs.rename(original, hidden);
+    const moved = path.join(server.dir, 'moved');
+    await fs.rename(local, moved);
+    await fs.mkdir(local);
+
+    const inspect = () => app.host.dispatch('writeBack.inspect', { ...request(task.conversationId, local), paths: ['notes.txt'] },
+      { serverId: server.session.identity.serverId });
+    await expect(inspect()).resolves.toMatchObject({ rootExists: false });
+    expect(app.records.removals()).toHaveLength(1);
+    await fs.rmdir(local);
+    await fs.rename(moved, local);
+
+    await expect(inspect()).resolves.toMatchObject({ files: { 'notes.txt': { sha256: sha('notes') } } });
     expect(app.records.removals()).toEqual([]);
   });
 });

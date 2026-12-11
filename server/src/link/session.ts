@@ -58,10 +58,8 @@ export class MethodRouter {
 
   /**
    * A mutation whose change depends on asynchronous work (a connector probe, a certificate
-   * order): `prepare` runs before the request's database transaction and changes no request
-   * state; `commit` makes the change inside that transaction from what `prepare` found. A
-   * repeated request that already has a recorded answer gets that answer without preparing
-   * again, and a refusal from `prepare` is recorded as the request's answer.
+   * order): `prepare` runs before the request's database transaction; `commit` records the
+   * result inside that transaction. Requests that replay a stored answer skip preparation.
    */
   registerPrepared<M extends RpcMethod, P>(
     method: M,

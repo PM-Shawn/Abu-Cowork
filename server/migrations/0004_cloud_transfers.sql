@@ -22,8 +22,8 @@ DROP TABLE uploads;
 ALTER TABLE uploads_next RENAME TO uploads;
 
 -- Kept for the life of its folder: a repeated request is answered from here and changes nothing.
--- `publishing` is written before the file is moved into place and becomes `published` after; a
--- put the daemon stopped in is settled at start from what the folder holds.
+-- `publishing` records the file's temporary name before the same-directory rename. The
+-- temporary name is cleared once the file is `published`.
 CREATE TABLE cloud_folder_puts (
   device_id TEXT NOT NULL,
   request_id TEXT NOT NULL,
@@ -33,5 +33,6 @@ CREATE TABLE cloud_folder_puts (
   size INTEGER NOT NULL,
   transfer_id TEXT NOT NULL,
   state TEXT NOT NULL CHECK (state IN ('publishing', 'published')),
+  temp_name TEXT CHECK ((state = 'publishing') = (temp_name IS NOT NULL)),
   PRIMARY KEY (device_id, request_id)
 );

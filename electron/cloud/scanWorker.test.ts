@@ -75,7 +75,7 @@ describe('folder scan before a cloud task', () => {
     await fs.writeFile(path.join(selected, 'credentials'), 'sample text only');
     await fs.writeFile(path.join(selected, 'nested', 'notes.md'), 'notes');
     const scan = await scanFolder(selected);
-    expect(scan).toEqual({ root: selected, files: [], excluded: [{ path: name, reason: 'sensitive' }], totalBytes: 0 });
+    expect(scan).toMatchObject({ root: selected, files: [], excluded: [{ path: name, reason: 'sensitive' }], totalBytes: 0 });
   });
 
   it('leaves out every file inside a sensitive folder the selected folder sits in', async () => {

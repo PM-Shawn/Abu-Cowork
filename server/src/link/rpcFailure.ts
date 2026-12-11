@@ -10,3 +10,6 @@ export class RpcFailure extends Error {
     this.code = code;
   }
 }
+
+/** A refusal whose result may change when the same request is tried again. */
+export class RetryableRpcFailure extends RpcFailure {}

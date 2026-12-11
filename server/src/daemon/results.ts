@@ -27,17 +27,7 @@ export interface FolderEntry {
   linkTarget?: string;
 }
 
-/** A link target stays in the folder when following it from `path` never climbs above the root. */
-export function linkStaysInFolder(path: string, target: string): boolean {
-  if (target.startsWith('/') || target.includes('\\') || target.includes('\u0000')) return false;
-  let depth = path.split('/').length - 1;
-  for (const part of target.split('/')) {
-    if (part === '..') depth -= 1;
-    else if (part !== '' && part !== '.') depth += 1;
-    if (depth < 0) return false;
-  }
-  return true;
-}
+const changeSchema = methods['results.changes'].result.shape.changes.element;
 
 export async function digestFile(path: string): Promise<string> {
   const hash = createHash('sha256');
@@ -95,11 +85,11 @@ export async function listFolder(root: string): Promise<FolderListing> {
       const { name, stat, target } = listed.get(names[0])!;
       if (stat.isDirectory()) await walk([...folders, name], path);
       else if (stat.isSymbolicLink() && target !== undefined) {
-        if (!linkStaysInFolder(path, target)) excluded.push({ path, reason: 'linkOutside' });
-        else {
-          entries.set(path, { kind: 'symlink', size: Buffer.byteLength(target), sha256: createHash('sha256').update(target).digest('hex'),
-            executable: false, linkTarget: target });
-        }
+        const size = Buffer.byteLength(target);
+        const sha256 = createHash('sha256').update(target).digest('hex');
+        const link = { path, kind: 'created', size, newSha256: sha256, executable: false, linkTarget: target };
+        if (!changeSchema.safeParse(link).success) excluded.push({ path, reason: 'linkOutside' });
+        else entries.set(path, { kind: 'symlink', size, sha256, executable: false, linkTarget: target });
       } else if (stat.isFile() && stat.nlink > 1) {
         excluded.push({ path, reason: 'hardLink' });
       } else if (stat.isFile()) {
@@ -192,19 +182,17 @@ export async function offerFolderFile(transfers: TransferRegistry, deviceId: str
   const stat = inFolder(root, folders, () => lstatSync(name, { throwIfNoEntry: false }));
   if (!stat) throw new RpcFailure(RpcErrorCode.notFound, 'File not found');
   if (!stat.isFile() || stat.nlink > 1) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a file`);
-  if (transfers.pendingFileDownloads(deviceId) >= MAX_PENDING_DOWNLOADS) {
-    throw new RpcFailure(RpcErrorCode.invalidParams, 'Too many downloads are waiting');
-  }
-  const { handle, size } = await openInFolder(root, folders, name, path);
-  // The digest the file has now: a download that finds other bytes stops (`BULK_CLOSE_CHANGED`).
-  let sha256: string | null = null;
-  try {
-    sha256 = await digestHandle(handle, size);
-  } finally {
-    if (sha256 === null) await handle.close();
-  }
-  if (sha256 === null) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} changed while it was read`);
-  return { transferId: transfers.offerHandleDownload(deviceId, handle, size, sha256), kind: 'download' as const, offset: 0 };
+  return transfers.offerHandleDownload(deviceId, MAX_PENDING_DOWNLOADS, async () => {
+    const { handle, size } = await openInFolder(root, folders, name, path);
+    let sha256: string | null = null;
+    try {
+      sha256 = await digestHandle(handle, size);
+      if (sha256 === null) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} changed while it was read`);
+      return { handle, size, sha256 };
+    } finally {
+      if (sha256 === null) await handle.close();
+    }
+  });
 }
 
 interface ManifestRow { path: string; kind: 'file' | 'symlink'; size: number; sha256: string; executable: number; link_target: string | null }
@@ -253,8 +241,13 @@ export function createResults(store: Store, transfers: TransferRegistry) {
           changes.push({ path, kind: 'deleted', baseSha256: previous.sha256, size: previous.size, executable: previous.executable === 1 });
         }
       }
-      return { revision: workspace.revision, changes: changes.sort(byPath),
-        excluded: excluded.map((entry) => ({ name: shownName(entry.path), reason: entry.reason })) };
+      const valid = changes.filter((change) => {
+        if (changeSchema.safeParse(change).success) return true;
+        excluded.push({ path: change.path, reason: 'linkTarget' in change ? 'linkOutside' : 'unportableName' });
+        return false;
+      });
+      return { revision: workspace.revision, changes: valid.sort(byPath),
+        excluded: excluded.sort(byPath).map((entry) => ({ name: shownName(entry.path), reason: entry.reason })) };
     },
 
     async get(deviceId: string, conversationId: string, path: string) {
@@ -263,7 +256,8 @@ export function createResults(store: Store, transfers: TransferRegistry) {
       if (!path.split('/').every(isPortableName)) {
         throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a name every computer can hold`);
       }
-      return { ...(await offerFolderFile(transfers, deviceId, workspace.root, path)), revision: workspace.revision };
+      const { header, sha256, size } = await offerFolderFile(transfers, deviceId, workspace.root, path);
+      return { ...header, sha256, size, revision: workspace.revision };
     },
 
     /**

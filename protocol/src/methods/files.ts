@@ -99,7 +99,7 @@ export const fileMethods = {
   },
   'results.get': {
     params: z.strictObject({ conversationId: id, path: filePath }),
-    result: transfer.extend({ kind: z.enum(['download', 'writeBack']), revision: resultRevision }),
+    result: transfer.extend({ kind: z.enum(['download', 'writeBack']), revision: resultRevision, sha256, size: uint }),
   },
   /**
    * Taken only from the computer the task came from. A receipt for an earlier `revision` than

@@ -3806,6 +3806,7 @@ const enUS: TranslationDict = {
     migrationConfirm: 'Bring to the cloud',
     migrationRetry: 'Upload again',
     libraryFileError: 'Could not read or update the local library file.',
+    uploadHardLink: 'This file has another hard link and cannot be sent to the cloud.',
     thisComputer: 'This computer',
     runLocation: 'Where to run',
     computerMustBeOn: 'The computer must be on',

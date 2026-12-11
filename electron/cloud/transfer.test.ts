@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { asideName, createTransferHost } from './transfer.cjs';
 import { createUploadRecords } from './uploadRecords.cjs';
 import { createWriteBackCopies } from './writeBackCopies.cjs';
@@ -119,6 +119,30 @@ describe('cloud transfer host checks', () => {
     }
   });
 
+  it('closes the transfer and reports ENOSPC without waiting for the peer', async () => {
+    const probe = await fs.open(path.join(dataDir, 'probe'), 'w');
+    const handleMethods = Object.getPrototypeOf(probe);
+    await probe.close();
+    const write = vi.spyOn(handleMethods, 'writeFile').mockRejectedValue(Object.assign(new Error('Disk is full'), { code: 'ENOSPC' }));
+    const close = vi.fn(async () => {});
+    const closed = vi.fn(() => { throw new Error('Waited for the peer'); });
+    const bulkHost = createTransferHost({
+      dataDir, records, pairedServerId: () => server.serverId,
+      openBulk: async () => ({ close, closed, openStream: async () => ({
+        write: async () => {}, read: async () => Buffer.from('report'),
+      }) }),
+    });
+    try {
+      await expect(bulkHost.dispatch('writeBack.download', { conversationId: 'c', sha256: SHA,
+        header: { transferId: 'report', kind: 'download', offset: 0 } }, server)).rejects.toMatchObject({ code: 'ENOSPC' });
+      expect(close).toHaveBeenCalledOnce();
+      expect(closed).not.toHaveBeenCalled();
+    } finally {
+      write.mockRestore();
+      await bulkHost.dispose();
+    }
+  });
+
   it('sends only chunks of an upload this computer prepared for the same server', async () => {
     await expect(host.dispatch('upload.chunk', { clientRequestId: randomUUID(), chunkSha256: SHA, header: { transferId: 't', kind: 'upload', offset: 0 } }, server))
       .rejects.toMatchObject({ code: 'invalid' });
@@ -147,6 +171,20 @@ describe('cloud transfer host checks', () => {
       .rejects.toMatchObject({ code: 'invalid' });
   });
 
+  it('registers the scanned directory even when its path was replaced before the task was created', async () => {
+    const root = path.join(dataDir, 'folder');
+    await fs.mkdir(root);
+    const prepared = await host.dispatch('upload.prepare', { root, task: { message: 'm', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } } }, server);
+    const info = await fs.lstat(root, { bigint: true });
+    await fs.rename(root, path.join(dataDir, 'original'));
+    await fs.mkdir(root);
+
+    await host.dispatch('upload.created', { clientRequestId: prepared.clientRequestId, conversationId: 'c-1' }, server);
+    expect(records.folder(server.serverId, 'c-1')).toEqual({ root, device: String(info.dev), inode: String(info.ino) });
+    await expect(host.dispatch('writeBack.inspect', { root, conversationId: 'c-1', paths: [] }, server))
+      .resolves.toMatchObject({ rootExists: false });
+  });
+
   it('adds a Keynote deck named .key to a cloud folder and refuses a key file of that name', async () => {
     const deck = path.join(dataDir, 'deck.key');
     const key = path.join(dataDir, 'server.key');
@@ -161,6 +199,29 @@ describe('cloud transfer host checks', () => {
     await fs.writeFile(notes, 'notes');
     await fs.link(notes, path.join(dataDir, 'elsewhere.txt'));
     await expect(host.dispatch('file.describe', { path: notes }, server)).rejects.toMatchObject({ code: 'excluded' });
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses to send a picked file when a hard link was added after it was picked', async () => {
+    const notes = path.join(dataDir, 'notes.txt');
+    await fs.writeFile(notes, 'notes');
+    const picked = await host.dispatch('file.describe', { path: notes }, server);
+    await fs.link(notes, path.join(dataDir, 'other.txt'));
+
+    await expect(host.dispatch('file.send', { token: picked.token, header: { transferId: 't', kind: 'upload', offset: 0 } }, server))
+      .rejects.toMatchObject({ code: 'hardLink', message: expect.stringContaining('hard link') });
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses to send a chunk when a hard link was added after the directory was scanned', async () => {
+    const root = path.join(dataDir, 'folder');
+    await fs.mkdir(root);
+    const notes = path.join(root, 'notes.txt');
+    await fs.writeFile(notes, 'notes');
+    const prepared = await host.dispatch('upload.prepare', { root, task: { message: 'm', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } } }, server);
+    await fs.link(notes, path.join(dataDir, 'other.txt'));
+
+    await expect(host.dispatch('upload.chunk', { clientRequestId: prepared.clientRequestId, chunkSha256: prepared.scan.files[0].chunks[0],
+      header: { transferId: 't', kind: 'upload', offset: 0 } }, server))
+      .rejects.toMatchObject({ code: 'hardLink', message: expect.stringContaining('hard link') });
   });
 
   it('names the cloud copies 「（云端）」, then 「（云端 2）」, 「（云端 3）」', () => {

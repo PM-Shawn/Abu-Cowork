@@ -31,8 +31,12 @@ export const excludedFileSchema = z.strictObject({
 });
 export type ExcludedFile = z.infer<typeof excludedFileSchema>;
 
+const folderIdentitySchema = z.strictObject({ device: z.string().regex(/^\d+$/u), inode: z.string().regex(/^\d+$/u) });
+export type FolderIdentity = z.infer<typeof folderIdentitySchema>;
+
 export const folderScanSchema = z.strictObject({
   root: z.string().min(1),
+  identity: folderIdentitySchema,
   files: z.array(scannedFileSchema),
   excluded: z.array(excludedFileSchema),
   totalBytes: uint,
@@ -89,6 +93,7 @@ export const writeBackRecordSchema = z.strictObject({
   serverId: z.string().min(1),
   conversationId: z.string().min(1),
   root: z.string().min(1),
+  rootIdentity: folderIdentitySchema.optional(),
   /** The revision of the results `changes` lists; the receipt names it. */
   revision: z.number().int().nonnegative(),
   changes: z.array(fileChangeSchema),

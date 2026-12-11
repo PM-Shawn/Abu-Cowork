@@ -1,3 +1,5 @@
+import { caseFold } from 'unicode-case-folding';
+
 export const MAX_LIBRARY_FILE_BYTES = 512 * 1024 ** 2;
 
 const windowsDeviceName = /^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³]) *(\..*)?$/i;
@@ -21,9 +23,8 @@ export function isPortableName(name) {
 }
 
 /**
- * The key paths share when a computer may hold them as one file: macOS and Windows compare
- * names without case, and macOS in any Unicode spelling.
+ * The shared manifest key treats canonical spellings and Unicode case variants as one name.
  */
 export function portablePathKey(path) {
-  return path.normalize('NFC').toLowerCase();
+  return caseFold(path.normalize('NFD')).normalize('NFC');
 }

@@ -2,10 +2,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, mkdirSync, rmSync, statfsSync } from 'node:fs';
 import { open, stat, type FileHandle } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { BULK_CLOSE_CHANGED, bulkHeaderSchema, MAX_LIBRARY_FILE_BYTES, MAX_SPEED_TEST_BYTES, type BulkHeader } from '@abu/protocol';
+import { BULK_CLOSE_CHANGED, bulkHeaderSchema, MAX_LIBRARY_FILE_BYTES, MAX_SPEED_TEST_BYTES, RpcErrorCode, type BulkHeader } from '@abu/protocol';
 import type { LinkConnection, LinkStream } from '@abu/link-native';
 import type { Clock } from '../store/store';
 import { LineReader } from './lines';
+import { RpcFailure } from './rpcFailure';
 
 /** A transfer can be started, and resumed from an offset, for 10 minutes after it was offered. */
 export const TRANSFER_TTL_MS = 10 * 60 * 1000;
@@ -25,6 +26,7 @@ interface DownloadOffer {
  * that handle as long as they still hold `sha256`, and which is closed when the offer ends.
  */
 type Download = DownloadOffer & ({ read: () => Promise<Uint8Array> } | { stagedPath: string; readers: number }
+  | { preparing: true }
   | { handle: FileHandle; size: number; sha256: string; readers: number });
 
 interface UploadFile {
@@ -109,18 +111,29 @@ export class TransferRegistry {
    * Offers the first `size` bytes of a file opened read-only, which held `sha256` when it was
    * offered; the registry closes the handle when the offer ends.
    */
-  offerHandleDownload(deviceId: string, handle: FileHandle, size: number, sha256: string): string {
-    this.sweep();
+  async offerHandleDownload(deviceId: string, limit: number, prepare: () => Promise<{ handle: FileHandle; size: number; sha256: string }>) {
+    if (this.pendingFileDownloads(deviceId) >= limit) throw new RpcFailure(RpcErrorCode.invalidParams, 'Too many downloads are waiting');
     const transferId = randomUUID();
-    this.downloads.set(transferId, { deviceId, kind: 'download', handle, size, sha256, readers: 0, expiresAt: this.now() + TRANSFER_TTL_MS });
-    return transferId;
+    const reservation = { deviceId, kind: 'download' as const, preparing: true as const, expiresAt: this.now() + TRANSFER_TTL_MS };
+    this.downloads.set(transferId, reservation);
+    try {
+      const file = await prepare();
+      if (!this.downloads.has(transferId)) {
+        await file.handle.close();
+        throw new RpcFailure(RpcErrorCode.notFound, 'The download is no longer available');
+      }
+      this.downloads.set(transferId, { deviceId, kind: 'download', ...file, readers: 0, expiresAt: this.now() + TRANSFER_TTL_MS });
+      return { header: { transferId, kind: 'download' as const, offset: 0 }, size: file.size, sha256: file.sha256 };
+    } finally {
+      if (this.downloads.get(transferId) === reservation) this.downloads.delete(transferId);
+    }
   }
 
   /** The file downloads a device has been offered and not yet seen end. */
   pendingFileDownloads(deviceId: string): number {
     this.sweep();
     let count = 0;
-    for (const download of this.downloads.values()) if (download.deviceId === deviceId && 'readers' in download) count++;
+    for (const download of this.downloads.values()) if (download.deviceId === deviceId && ('readers' in download || 'preparing' in download)) count++;
     return count;
   }
 
@@ -229,7 +242,8 @@ export class TransferRegistry {
         continue;
       }
       const download = this.downloads.get(header.transferId);
-      if (!download || download.deviceId !== deviceId || download.kind !== header.kind) {
+      if (!download || download.deviceId !== deviceId || download.kind !== header.kind || 'preparing' in download
+        || ('handle' in download && download.readers > 0)) {
         connection.close(1, 'unknown transfer');
         return;
       }

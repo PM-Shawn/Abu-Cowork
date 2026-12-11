@@ -294,7 +294,9 @@ function createCloudHost(options) {
   let transferRecords;
   let copies;
   function writeBackCopies() {
-    return copies ??= require('./writeBackCopies.cjs').createWriteBackCopies({ appDataDir: options.appDataDir, trash: options.trash });
+    return copies ??= require('./writeBackCopies.cjs').createWriteBackCopies({
+      appDataDir: options.appDataDir, trash: options.trash, chooseFolder: options.chooseFolder,
+    });
   }
   function transferHost() {
     if (!transfers) {
@@ -416,6 +418,7 @@ function createCloudHost(options) {
         if (Buffer.byteLength(header.transferId) > 1024) throw hostError('invalid', 'Invalid transfer id');
         return links().upload(server, header, () => library.openForUpload(request.path));
       }
+      case 'turnCopies.chooseFolder':
       case 'turnCopies.assess':
       case 'turnCopies.restore': return require('./writeBackCopies.cjs').dispatchTurnCopies(writeBackCopies(), action, request);
       case 'library.snapshot': return library.snapshot();

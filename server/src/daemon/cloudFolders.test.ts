@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { methods, RpcErrorCode } from '@abu/protocol';
@@ -16,10 +16,12 @@ describe('cloud folders', () => {
   let fixture: ReturnType<typeof testStore>;
   let session: FileSession;
   let bulk: MemoryBulk;
+  let available: number;
 
   beforeEach(async () => {
     fixture = testStore();
-    const transfers = new TransferRegistry(fixture.clock, () => 64 * 1024 ** 3);
+    available = 64 * 1024 ** 3;
+    const transfers = new TransferRegistry(fixture.clock, () => available);
     const router = new MethodRouter();
     registerCloudFolderMethods(router, createCloudFolders(fixture.store, transfers));
     session = await openFileSession(fixture.store, { router });
@@ -105,12 +107,26 @@ describe('cloud folders', () => {
     expect(readFileSync(join(root, 'weekly.md'), 'utf8')).toBe('weekly report, second');
   });
 
+  it('preserves an existing file whose name includes the public transfer ID', async () => {
+    const folderId = await create('Reports');
+    const root = join(fixture.store.dataDir, 'cloud-folders', folderId);
+    const bytes = Buffer.from('weekly report');
+    const request = { folderId, path: 'weekly.md', size: bytes.length, sha256: sha(bytes), mtime: MTIME, executable: false, clientRequestId: randomUUID() };
+    const offer = await call('cloudFolders.files.put', request);
+    const existing = join(root, `.abu-upload-${offer.transferId}`);
+    writeFileSync(existing, 'existing file');
+
+    expect(await bulkUpload(bulk, offer, bytes)).toEqual({ ok: true });
+    expect(readFileSync(existing, 'utf8')).toBe('existing file');
+    expect(readFileSync(join(root, 'weekly.md'), 'utf8')).toBe('weekly report');
+  });
+
   describe('a put the daemon stopped in while it published the file', () => {
     /** The daemon starts again on the same data, with nothing in memory. */
     async function restart() {
       await bulk.close();
       await session.close();
-      const transfers = new TransferRegistry(fixture.clock, () => 64 * 1024 ** 3);
+      const transfers = new TransferRegistry(fixture.clock, () => available);
       const router = new MethodRouter();
       registerCloudFolderMethods(router, createCloudFolders(fixture.store, transfers));
       session = await openFileSession(fixture.store, { router });
@@ -118,32 +134,68 @@ describe('cloud folders', () => {
     }
 
     const bytes = Buffer.from('weekly report');
-    async function stoppedPut(published: boolean) {
+    async function stoppedPut(renamed: boolean) {
       const folderId = await create('Reports');
       const root = join(fixture.store.dataDir, 'cloud-folders', folderId);
-      const request = { folderId, path: 'weekly.md', size: bytes.length, sha256: sha(bytes), mtime: MTIME, executable: false, clientRequestId: randomUUID() };
+      const request = { folderId, path: 'reports/weekly.md', size: bytes.length, sha256: sha(bytes), mtime: MTIME, executable: true, clientRequestId: randomUUID() };
       const offer = await call('cloudFolders.files.put', request);
       expect(await bulkUpload(bulk, offer, bytes)).toEqual({ ok: true });
-      // As the daemon left it: the record says publishing, and the file was moved in or was not.
-      fixture.store.db.prepare("UPDATE cloud_folder_puts SET state = 'publishing' WHERE request_id = ?").run(request.clientRequestId);
-      if (!published) rmSync(join(root, 'weekly.md'));
-      await restart();
-      return { root, request, offer };
+      const parent = join(root, 'reports');
+      const target = join(parent, 'weekly.md');
+      const tempName = `.abu-upload-${offer.transferId}`;
+      const temp = join(parent, tempName);
+      fixture.store.db.prepare("UPDATE cloud_folder_puts SET state = 'publishing', temp_name = ? WHERE request_id = ?")
+        .run(tempName, request.clientRequestId);
+      if (!renamed) {
+        renameSync(target, temp);
+        writeFileSync(target, bytes);
+        chmodSync(target, 0o660);
+      }
+      return { root, parent, target, temp, tempName, request, offer };
     }
 
-    it('answers the repeated put as finished when the file is in place', async () => {
-      const { root, request, offer } = await stoppedPut(true);
-      writeFileSync(join(root, 'weekly.md'), 'a newer version');
+    it('answers a repeated put as finished when the target changed before recovery', async () => {
+      const { target, request, offer } = await stoppedPut(true);
+      writeFileSync(target, 'a newer version');
+      await restart();
       expect(await call('cloudFolders.files.put', request)).toEqual({ ...offer, offset: bytes.length });
-      expect(readFileSync(join(root, 'weekly.md'), 'utf8')).toBe('a newer version');
+      expect(await bulkUpload(bulk, { ...offer, offset: bytes.length }, Buffer.alloc(0))).toEqual({ ok: true });
+      expect(readFileSync(target, 'utf8')).toBe('a newer version');
     });
 
-    it('takes the repeated put again from its start when the file never arrived', async () => {
-      const { root, request } = await stoppedPut(false);
+    it('discards the temporary file and restarts an unrenamed put when the target has the same bytes', async () => {
+      const { target, temp, request } = await stoppedPut(false);
+      await restart();
+      expect(existsSync(temp)).toBe(false);
+      expect(lstatSync(target).mode & 0o777).toBe(0o660);
       const again = await call('cloudFolders.files.put', request);
       expect(again.offset).toBe(0);
       expect(await bulkUpload(bulk, again, bytes)).toEqual({ ok: true });
-      expect(readFileSync(join(root, 'weekly.md'), 'utf8')).toBe('weekly report');
+      expect(lstatSync(target).mode & 0o777).toBe(0o770);
+    });
+
+    it.skipIf(process.platform === 'win32')('leaves a pending put alone while its parent is replaced by a link', async () => {
+      const { root, parent, tempName, request } = await stoppedPut(false);
+      const original = join(root, 'original');
+      const outside = join(fixture.store.dataDir, 'outside');
+      renameSync(parent, original);
+      mkdirSync(outside);
+      writeFileSync(join(outside, tempName), 'outside content');
+      symlinkSync(outside, parent);
+
+      await restart();
+      await expect(call('cloudFolders.files.put', request)).rejects.toThrow('The file folder is unavailable');
+      expect(readFileSync(join(outside, tempName), 'utf8')).toBe('outside content');
+      expect(existsSync(join(original, tempName))).toBe(true);
+
+      rmSync(parent);
+      renameSync(original, parent);
+      available = 0;
+      await expect(call('cloudFolders.files.put', request)).rejects.toThrow('failed on the server');
+      available = 64 * 1024 ** 3;
+      const again = await call('cloudFolders.files.put', request);
+      expect(again.offset).toBe(0);
+      expect(existsSync(join(parent, tempName))).toBe(false);
     });
   });
 

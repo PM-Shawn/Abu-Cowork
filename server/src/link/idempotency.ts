@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { RpcErrorCode } from '@abu/protocol';
 import type { Store } from '../store/store';
-import { RpcFailure } from './rpcFailure';
+import { RetryableRpcFailure, RpcFailure } from './rpcFailure';
 
 /** How long a `clientRequestId` keeps its answer (tech plan §8.1, "幂等"). */
 export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
@@ -34,7 +34,7 @@ const ASKED_AGAIN = new Set(['library.files.put', 'uploads.begin', 'uploads.put'
 
 /**
  * Answers a repeated mutating request with the first answer: the same `clientRequestId` with the
- * same content gets the original result (or the original refusal), with other content a
+ * same content gets the original final result or refusal, with other content a
  * `requestConflict` error.
  */
 export class IdempotencyCache {
@@ -45,9 +45,9 @@ export class IdempotencyCache {
   }
 
   async runPrepared(deviceId: string, method: string, params: Record<string, unknown>, prepare: () => Promise<void>, work: () => unknown) {
-    const cached = this.store.db.prepare('SELECT 1 FROM request_results WHERE device_id=? AND request_id=? AND created_at>?')
+    const cached = this.store.db.prepare('SELECT digest FROM request_results WHERE device_id=? AND request_id=? AND created_at>?')
       .get(deviceId, String(params.clientRequestId), this.store.now() - IDEMPOTENCY_TTL_MS);
-    if (!cached) {
+    if (!cached || (ASKED_AGAIN.has(method) && cached.digest === digestOf(method, params))) {
       await prepare().then(undefined, error => {
         this.run(deviceId, method, params, () => { throw error; });
       });
@@ -72,10 +72,14 @@ export class IdempotencyCache {
         if (result instanceof Promise) throw new Error('A request mutation must finish inside its database transaction');
         return { result };
       }, error => {
-        if (!(error instanceof RpcFailure)) throw error;
+        if (!(error instanceof RpcFailure) || error instanceof RetryableRpcFailure) throw error;
         return { error: { code: error.code, message: error.message } };
       });
-      if (!existing) db.prepare('INSERT INTO request_results VALUES (?,?,?,?,?)').run(deviceId, clientRequestId, digest, JSON.stringify(reply), now());
+      const uploadNeedsSpace = method === 'uploads.begin' && 'result' in reply && typeof reply.result === 'object'
+        && reply.result !== null && 'noSpace' in reply.result;
+      if (!existing && !uploadNeedsSpace) {
+        db.prepare('INSERT INTO request_results VALUES (?,?,?,?,?)').run(deviceId, clientRequestId, digest, JSON.stringify(reply), now());
+      }
       return reply;
     });
     if ('error' in outcome) throw new RpcFailure(outcome.error.code, outcome.error.message);

@@ -45,7 +45,7 @@ it('writes the v1 results back and sends the v1 receipt naming their revision', 
   const base = (path: string) => listedResults.changes.find((change) => change.path === path && change.kind !== 'created') as { baseSha256: string };
   const { value, hostCalls, rpcCalls } = deps({ 'results.changes': listedResults, 'results.get': offer, 'results.applied': { ok: true } }, {
     'writeBack.list': [],
-    'writeBack.inspect': { rootExists: true, files: {
+    'writeBack.inspect': { rootExists: true, rootIdentity: { device: '1', inode: '2' }, files: {
       'report.md': { kind: 'absent' }, 'links/current.txt': { kind: 'absent' },
       'notes.txt': { kind: 'file', sha256: 'f'.repeat(64), size: 3, mode: 0o644 },
       'old.txt': { kind: 'file', sha256: base('old.txt').baseSha256, size: 0, mode: 0o644 },
@@ -70,7 +70,7 @@ it('keeps the v1 upload as having no space and sends nothing when the server ans
   const files = methods['uploads.begin'].params.parse(beginRequest.params).files;
   const prepared = uploadRecordSchema.parse({
     kind: 'upload', clientRequestId: beginRequest.params.clientRequestId, serverId: 'server-1',
-    scan: { root: '/Users/me/Reports', files: files.map((file) => ({ ...file, localPath: `/Users/me/Reports/${file.path}` })), totalBytes: 3, excluded: [] },
+    scan: { root: '/Users/me/Reports', identity: { device: '1', inode: '2' }, files: files.map((file) => ({ ...file, localPath: `/Users/me/Reports/${file.path}` })), totalBytes: 3, excluded: [] },
     task: { message: 'Summarise the notes', permissionMode: 'standard', model: { providerId: 'provider-1', modelId: 'model-1' } },
     commitRequestId: '00000000-0000-4000-8000-000000000202', createRequestId: '00000000-0000-4000-8000-000000000203',
     putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',

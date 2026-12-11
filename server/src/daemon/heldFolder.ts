@@ -25,8 +25,10 @@ export function holdWorkingFolder(folder: string): void {
  * is absolute. A task's folder is mounted into its environment, so the folder can be moved
  * inside it and never out of it.
  */
-export function inFolder<T>(root: string, folders: readonly string[], work: () => T, options: { create?: boolean } = {}): T {
+export function inFolder<T>(root: string, folders: readonly string[], work: () => T,
+  options: { create?: boolean; unavailable?: () => T } = {}): T {
   if (!isAbsolute(root)) throw new Error('A held folder is named from an absolute root');
+  if (options.unavailable && !lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return options.unavailable();
   try {
     process.chdir(root);
     let expected = realpathSync(root);
@@ -40,12 +42,14 @@ export function inFolder<T>(root: string, folders: readonly string[], work: () =
         mkdirSync(name, { mode: 0o770 });
         stat = lstatSync(name);
       }
+      if (options.unavailable && !stat?.isDirectory()) return options.unavailable();
       if (!stat) throw new RpcFailure(RpcErrorCode.notFound, 'File not found');
       if (!stat.isDirectory()) throw new RpcFailure(RpcErrorCode.invalidParams, `${name} is not inside a folder`);
       process.chdir(name);
       expected = join(expected, name);
       // A link put in place between the check and the step leads elsewhere.
       if (nameKey(process.cwd()) !== nameKey(expected)) {
+        if (options.unavailable) return options.unavailable();
         throw new RpcFailure(RpcErrorCode.invalidParams, `${name} changed while it was used`);
       }
     }

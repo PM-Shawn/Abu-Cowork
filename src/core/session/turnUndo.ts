@@ -16,7 +16,7 @@
  */
 import { exists, mkdir, readFile, writeFile } from '@tauri-apps/plugin-fs';
 import { invoke } from '@tauri-apps/api/core';
-import { assessTurnCopies, restoreTurnCopy } from '@/core/cloud/turnCopies';
+import { assessTurnCopies, chooseTurnCopyFolder, restoreTurnCopy } from '@/core/cloud/turnCopies';
 import { exists as fileExists } from '@/core/tools/fsBridge';
 import { writeFileAtomic } from '@/utils/atomicFs';
 import { getParentDir } from '@/utils/pathUtils';
@@ -81,7 +81,9 @@ export interface TurnUndoResult {
 
 export interface TurnUndoOptions {
   /** Whether `path` may be written now. It only checks. A file it refuses is left as it is. */
-  authorize: (path: string) => Promise<boolean>;
+  authorize: (path: string, relocated?: boolean) => Promise<boolean>;
+  /** Whether this explicit request may open the system picker for a moved write-back directory. */
+  chooseMovedFolder?: boolean;
   /** Whether the conversation is still there. Nothing is read or written for one that is gone. */
   isConversationPresent?: () => boolean;
 }
@@ -108,10 +110,12 @@ interface Step {
   fromHash: string | undefined;
   /** The path already holds the content this direction gives it. */
   inPlace: boolean;
+  /** Physical destination for a write-back copy; the entry keeps its original backup key. */
+  destination?: { path: string; relocated: boolean };
 }
 
 /** 'changed': the file no longer holds what this direction starts from, so it is left as it is. */
-type FileOutcome = 'done' | 'changed' | 'not-authorized';
+type FileOutcome = 'done' | 'changed' | 'folderGone' | 'not-authorized';
 
 interface Assessment {
   steps: Step[];
@@ -169,11 +173,12 @@ async function assess(
       const [from, fromHash, to] = direction === 'undo'
         ? [entry.after, entry.afterSha256, entry.before] as const
         : [entry.before, entry.beforeSha256, entry.after] as const;
-      const status = copies[entry.path];
-      if (status === 'folderGone') skipped.push({ path: entry.path, display, reason: 'folder-gone' });
-      else if (status === 'changed') skipped.push({ path: entry.path, display, reason: 'changed-since' });
-      else if (status === 'inPlace' || status === 'ready') {
-        steps.push({ entry, display, action: actionOf(direction, from, to), from, fromHash, inPlace: status === 'inPlace' });
+      const assessment = copies[entry.path];
+      if (assessment?.status === 'folderGone') skipped.push({ path: entry.path, display, reason: 'folder-gone' });
+      else if (assessment?.status === 'changed') skipped.push({ path: entry.path, display, reason: 'changed-since' });
+      else if (assessment?.status === 'inPlace' || assessment?.status === 'ready') {
+        const destination = { path: assessment.path, relocated: assessment.relocated };
+        steps.push({ entry, display, action: actionOf(direction, from, to), from, fromHash, destination, inPlace: assessment.status === 'inPlace' });
       } else throw new Error('The write-back copies did not assess a file of the turn');
       continue;
     }
@@ -233,13 +238,20 @@ export async function planTurnUndo(
     if (!record) return EMPTY_PLAN;
     assertState(record, direction);
     const files = (await readTurnChanges(conversationId, loopId))?.files ?? [];
-    const { steps, skipped } = await assess(conversationId, dir, record, new Map(files.map((file) => [file.path, file.display])), direction);
+    const displays = new Map(files.map((file) => [file.path, file.display]));
+    let assessment = await assess(conversationId, dir, record, displays, direction);
+    if (options.chooseMovedFolder && record.copies === 'writeBack' && assessment.skipped.some((file) => file.reason === 'folder-gone')
+      && await chooseTurnCopyFolder(conversationId, loopId)) {
+      if (!isPresent()) return EMPTY_PLAN;
+      assessment = await assess(conversationId, dir, record, displays, direction);
+    }
+    const { steps, skipped } = assessment;
     const willRestore: PlannedFile[] = [];
     const wontRestore = [...skipped];
     for (const step of steps) {
-      const file = { path: step.entry.path, display: step.display };
+      const file = { path: step.destination?.path ?? step.entry.path, display: step.display };
       // A file that already holds its content is not written, so its write needs no authorization.
-      if (step.inPlace || (await options.authorize(step.entry.path))) willRestore.push({ ...file, action: step.action });
+      if (step.inPlace || (await authorizeStep(step, options.authorize))) willRestore.push({ ...file, action: step.action });
       else wontRestore.push({ ...file, reason: 'not-authorized' });
     }
     if (direction === 'undo') {
@@ -264,6 +276,10 @@ export async function planTurnUndo(
  * that was absent is written only as a new file, a file that was there only
  * while it still exists.
  */
+function authorizeStep(step: Step, authorize: TurnUndoOptions['authorize']): Promise<boolean> {
+  return step.destination?.relocated ? authorize(step.destination.path, true) : authorize(step.entry.path);
+}
+
 async function restoreFile(
   conversationId: string,
   dir: string,
@@ -275,8 +291,8 @@ async function restoreFile(
   if (step.inPlace) return 'done';
   const { entry } = step;
   const { loopId } = record;
-  if (!(await authorize(entry.path))) return 'not-authorized';
-  if (record.copies === 'writeBack') return restoreTurnCopy(conversationId, loopId, direction, entry.path);
+  if (!(await authorizeStep(step, authorize))) return 'not-authorized';
+  if (step.destination) return restoreTurnCopy(conversationId, loopId, direction, entry.path, step.destination.path);
   const current = await readCurrentSide(entry.path);
   if (!(await holds(current, step.from, step.fromHash))) return 'changed';
   if (direction === 'undo' && current.state === 'file') {
@@ -342,7 +358,7 @@ async function runTurnUndo(
         last.set(step.entry.path, 'done');
         continue;
       }
-      if (outcome.status === 'fulfilled' && outcome.value === 'changed') {
+      if (outcome.status === 'fulfilled' && (outcome.value === 'changed' || outcome.value === 'folderGone')) {
         last.set(step.entry.path, 'skipped');
         continue;
       }

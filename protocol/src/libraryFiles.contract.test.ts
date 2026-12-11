@@ -1,7 +1,23 @@
 import { describe, expect, it } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { isPortableName, portablePathKey } from './libraryFiles.mjs';
 
 describe('names every computer can hold', () => {
+  // The default macOS volume resolves all four spellings through the same directory entry.
+  it.runIf(process.platform === 'darwin').each([
+    ['σ.txt', 'ς.txt'], ['ß', 'ss'], ['İ', 'i\u0307'], ['Café', 'Cafe\u0301'],
+  ])('matches the macOS volume for %s and %s', (left, right) => {
+    mkdirSync('.agent', { recursive: true });
+    const root = mkdtempSync('.agent/volume-names-');
+    try {
+      writeFileSync(join(root, left), 'report', { flag: 'wx' });
+      expect(existsSync(join(root, right))).toBe(true);
+      expect(portablePathKey(left)).toBe(portablePathKey(right));
+    } finally {
+      rmSync(root, { recursive: true });
+    }
+  });
   it('refuses Windows device names, names Windows trims and names over 255 bytes in UTF-8', () => {
     expect(isPortableName('Report.txt')).toBe(true);
     expect(isPortableName('CON.txt')).toBe(false);

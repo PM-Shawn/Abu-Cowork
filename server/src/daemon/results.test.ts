@@ -34,11 +34,40 @@ function taskFolder(base: Record<string, string>) {
   const transfers = new TransferRegistry(db.clock);
   const pending = () => (db.store.db.prepare('SELECT write_back_pending FROM conversations WHERE id = ?').get(id) as { write_back_pending: number })
     .write_back_pending === 1;
-  return { ...db, id, root, transfers, pending, results: createResults(db.store, transfers) };
+  return { ...db, id, root, transfers, pending, results: createResults(db.store, transfers), dispose() {
+    transfers.revoke('desktop-a');
+    transfers.revoke('desktop-b');
+    db.dispose();
+  } };
 }
 
 describe('task results', () => {
   describe('names in another Unicode spelling', () => {
+    it('keeps a base file when the excluded spelling uses final sigma', async () => {
+      const task = taskFolder({ 'σ.txt': 'notes' });
+      try {
+        const original = join(task.dir.path, 'original');
+        writeFileSync(original, 'notes');
+        linkSync(original, join(task.root, 'ς.txt'));
+        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [{ name: 'ς.txt', reason: 'hardLink' }] });
+      } finally {
+        task.dispose();
+      }
+    });
+
+    it.skipIf(process.platform === 'win32')('excludes a link with an invalid protocol target and keeps the other changes', async () => {
+      const task = taskFolder({ 'notes-link': 'old' });
+      try {
+        symlinkSync('C:notes', join(task.root, 'notes-link'));
+        writeFileSync(join(task.root, 'report.txt'), 'report');
+        const listing = methods['results.changes'].result.parse(await task.results.changes(task.id));
+        expect(listing.changes.map((change) => change.path)).toEqual(['report.txt']);
+        expect(listing.excluded).toEqual([{ name: 'notes-link', reason: 'linkOutside' }]);
+      } finally {
+        task.dispose();
+      }
+    });
+
     it('lists nothing for a file the task spells in NFD with the content the computer sent in NFC', async () => {
       const task = taskFolder({ [NFC]: 'sample' });
       try {
@@ -236,6 +265,46 @@ describe('task results', () => {
   });
 
   describe('downloads', () => {
+    it('reserves the last download before opening the file', async () => {
+      const task = taskFolder({});
+      try {
+        writeFileSync(join(task.root, 'report.txt'), 'report');
+        for (let index = 1; index < MAX_PENDING_DOWNLOADS; index++) await task.results.get('desktop-a', task.id, 'report.txt');
+        const get = () => task.results.get('desktop-a', task.id, 'report.txt');
+        const results = await Promise.allSettled([get(), get()]);
+        expect(results.map((result) => result.status).sort()).toEqual(['fulfilled', 'rejected']);
+        expect(task.transfers.pendingFileDownloads('desktop-a')).toBe(MAX_PENDING_DOWNLOADS);
+      } finally {
+        task.dispose();
+      }
+    });
+
+    it('lets only one connection read a registered result', async () => {
+      const task = taskFolder({});
+      const first = memoryBulk(task.transfers, 'desktop-a');
+      const second = memoryBulk(task.transfers, 'desktop-a');
+      try {
+        writeFileSync(join(task.root, 'report.txt'), 'report');
+        const offer = await task.results.get('desktop-a', task.id, 'report.txt');
+        const reads = await Promise.allSettled([bulkDownload(first, offer), bulkDownload(second, offer)]);
+        expect(reads.map((read) => read.status).sort()).toEqual(['fulfilled', 'rejected']);
+      } finally {
+        await first.close();
+        await second.close();
+        task.dispose();
+      }
+    });
+
+    it('returns the digest and size of the registered file', async () => {
+      const task = taskFolder({});
+      try {
+        writeFileSync(join(task.root, 'report.txt'), 'report');
+        expect(await task.results.get('desktop-a', task.id, 'report.txt')).toMatchObject({ sha256: sha('report'), size: 6 });
+      } finally {
+        task.dispose();
+      }
+    });
+
     it('serves a result as it was when the computer asked, without copying it on the server', async () => {
       const task = taskFolder({});
       const bulk = memoryBulk(task.transfers, 'desktop-a');

@@ -12,8 +12,10 @@ const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { CHUNK_BYTES, linkStaysInFolder, scanFolder, uploadExclusion } = require('./scanWorker.cjs');
+const { folderIdentity, sameFolderIdentity } = require('./folderIdentity.cjs');
 
 const READ_CHUNK = 256 * 1024;
+const CHANGED = Symbol('changed');
 const MAX_ACK_BYTES = 4096;
 /** How long a speed test sends test data (tech plan §11.1). */
 const SPEED_TEST_MS = 2000;
@@ -26,6 +28,10 @@ function hostError(code, message) {
   const error = new Error(message);
   error.code = code;
   return error;
+}
+
+function assertUploadLinkCount(stat) {
+  if (stat.nlink > 1) throw hostError('hardLink', 'A file with another hard link cannot be sent to the cloud');
 }
 
 function schemas() {
@@ -300,6 +306,7 @@ function createTransferHost(options) {
       const bytes = Buffer.alloc(length);
       const handle = await fs.open(path.join(record.scan.root, file.localPath), 'r');
       try {
+        assertUploadLinkCount(await handle.stat());
         let filled = 0;
         while (filled < length) {
           const { bytesRead } = await handle.read(bytes, filled, length - filled, offset + filled);
@@ -378,12 +385,28 @@ function createTransferHost(options) {
     return path.join(stagingRoot, conversationFolder(group), sha256Of(digest));
   }
 
+  async function checkedCopy(file, sha256) {
+    if (!(await lstatOrNull(file))?.isFile()) return false;
+    if (await digestFile(file) === sha256) return true;
+    await fs.unlink(file);
+    return false;
+  }
+
+  async function readDownloadChunk(channel, connection) {
+    try {
+      return await channel.read(READ_CHUNK);
+    } catch (error) {
+      if ((await connection.closed())?.reason !== protocol().BULK_CLOSE_CHANGED.reason) throw error;
+      return CHANGED;
+    }
+  }
+
   /**
    * Downloads a file into `final`, resuming a partial download, and checks its digest. A file
    * already there was checked when it arrived.
    */
   async function download(server, headerValue, final, sha256) {
-    if ((await lstatOrNull(final))?.isFile()) return null;
+    if (await checkedCopy(final, sha256)) return null;
     const header = protocol().bulkHeaderSchema.parse(headerValue);
     if (header.kind !== 'download') throw hostError('invalid', 'Invalid download header');
     await fs.mkdir(path.dirname(final), { recursive: true, mode: 0o700 });
@@ -394,16 +417,16 @@ function createTransferHost(options) {
     const handle = await fs.open(partial, offset === 0 ? 'w' : 'a', 0o600);
     let changed = false;
     try {
-      try {
-        for (let chunk = await channel.read(READ_CHUNK); chunk !== null; chunk = await channel.read(READ_CHUNK)) {
-          await handle.write(chunk);
+      for (;;) {
+        const chunk = await readDownloadChunk(channel, connection);
+        if (chunk === CHANGED) {
+          changed = true;
+          break;
         }
-      } catch (error) {
-        // The server stops a download whose file was written over after it was offered.
-        if ((await connection.closed())?.reason !== protocol().BULK_CLOSE_CHANGED.reason) throw error;
-        changed = true;
+        if (chunk === null) break;
+        await handle.writeFile(chunk);
       }
-      await handle.sync();
+      if (!changed) await handle.sync();
     } finally {
       await handle.close();
     }
@@ -450,6 +473,7 @@ function createTransferHost(options) {
     const handle = await fs.open(picked.absolute, 'r');
     try {
       const stat = await handle.stat();
+      assertUploadLinkCount(stat);
       if (stat.size !== picked.size || header.offset > stat.size) throw hostError('sourceChanged', `${picked.name} changed after it was read`);
       const channel = await stream(server);
       await channel.write(Buffer.from(JSON.stringify({ transferId: header.transferId, kind: 'upload', offset: header.offset }) + '\n'));
@@ -484,21 +508,18 @@ function createTransferHost(options) {
    * The renderer's `root` only has to name it. Null when it is not that folder, or when the
    * folder is gone, has become a link or is another folder under the same name.
    */
-  async function chosenRoot(server, request) {
+  function chosenRoot(server, request) {
     const root = absoluteFolder(request.root);
     const chosen = records.folder(server.serverId, conversationFolder(request.conversationId));
     if (chosen?.root !== root) return null;
-    const stat = await fs.lstat(root, { bigint: true }).catch((error) => {
-      if (error.code === 'ENOENT') return null;
-      throw error;
-    });
-    return stat?.isDirectory() && String(stat.dev) === chosen.device && String(stat.ino) === chosen.inode ? root : null;
+    if (request.rootIdentity !== undefined && !sameFolderIdentity(chosen, request.rootIdentity)) return null;
+    return sameFolderIdentity(folderIdentity(root), chosen) ? chosen : null;
   }
 
-  async function writeBackRoot(server, request) {
-    const root = await chosenRoot(server, request);
-    if (root === null) throw hostError('invalid', 'The folder was not chosen on this computer for this task');
-    return root;
+  function writeBackRoot(server, request) {
+    const chosen = chosenRoot(server, request);
+    if (chosen === null) throw hostError(request.rootIdentity === undefined ? 'invalid' : 'folderChanged', 'The folder was not chosen on this computer for this task');
+    return chosen.root;
   }
 
   /** A folder the person picked in 「选择存放位置」 for saving single files. */
@@ -638,64 +659,84 @@ function createTransferHost(options) {
    */
   async function remove(root, request, turn) {
     const expected = sha256Of(request.expectedSha256);
+    const rootIdentity = request.rootIdentity ?? folderIdentity(root);
+    if (rootIdentity === null) throw hostError('folderChanged', 'The write-back folder changed');
     const absolute = await existingPath(root, relativePath(request.path));
     if (absolute === null) return { removed: true };
     const current = await inspectEntry(absolute);
     if (current.kind !== 'file' && current.kind !== 'symlink') return { removed: current.kind === 'absent' };
-    if (current.sha256 !== expected || !(await keepBefore(turn, root, absolute, ABSENT, { kind: current.kind, sha256: expected }))) {
-      return { removed: false };
+    if (current.sha256 !== expected) return { removed: false };
+    const parent = path.dirname(absolute);
+    const parentIdentity = folderIdentity(parent);
+    if (parentIdentity === null) throw hostError('folderChanged', 'The write-back folder changed');
+    const register = await copies.prepareRemoval({ ...turn, root, absolute, expected: { kind: current.kind, sha256: expected } });
+    if (register === null) return { removed: false };
+    if (!sameFolderIdentity(folderIdentity(root), rootIdentity) || !sameFolderIdentity(folderIdentity(parent), parentIdentity)) {
+      throw hostError('folderChanged', 'The write-back folder changed');
     }
-    const hidden = path.join(path.dirname(absolute), `.abu-cloud-remove.${randomUUID()}`);
-    records.addRemoval({ hidden, original: absolute, conversationId: turn.conversationId, loopId: turn.loopId });
+    const hidden = path.join(parent, `.abu-cloud-remove.${randomUUID()}`);
+    const removal = { ...turn, hidden, original: absolute, root, rootIdentity, parentIdentity };
+    records.addRemoval(removal);
     const moved = await fs.rename(absolute, hidden).then(() => true, (error) => {
       if (error.code === 'ENOENT') return false;
       throw error;
     });
     if (!moved) {
+      await dropKept(turn, absolute);
       records.forgetRemoval(hidden);
       return { removed: true };
     }
     const entry = await inspectEntry(hidden);
-    if ((entry.kind === 'file' || entry.kind === 'symlink') && entry.sha256 === expected) {
+    if (entry.kind === current.kind && entry.sha256 === expected) {
+      await register();
       await fs.unlink(hidden);
       records.forgetRemoval(hidden);
       return { removed: true };
     }
-    await putBack(hidden, absolute, entry);
-    await dropKept(turn, absolute);
-    records.forgetRemoval(hidden);
+    await recoverRemoval(removal);
     return { removed: false };
   }
 
   /**
-   * Deletes the app stopped in the middle of (`addRemoval`): an entry still under its hidden
-   * name goes back under its own name, and the copy its turn kept for the delete is dropped,
-   * so the write-back takes the file up again. Runs once, before the first write-back action.
+   * Restores interrupted deletes when the parent is available. If the original name has been
+   * taken, the hidden entry stays in the turn backup and the new entry keeps its name.
    */
-  async function recoverRemovals() {
-    for (const removal of records.removals()) {
-      const entry = await inspectEntry(removal.hidden);
-      if (entry.kind !== 'absent') {
-        await putBack(removal.hidden, removal.original, entry);
-        await dropKept({ conversationId: removal.conversationId, loopId: removal.loopId }, removal.original);
-      }
-      records.forgetRemoval(removal.hidden);
+  async function recoverRemoval({ hidden, original, root, rootIdentity, parentIdentity, conversationId, loopId }) {
+    if (!sameFolderIdentity(folderIdentity(root), rootIdentity) || !sameFolderIdentity(folderIdentity(path.dirname(original)), parentIdentity)) return;
+    const entry = await inspectEntry(hidden);
+    if (entry.kind === 'absent') {
+      records.forgetRemoval(hidden);
+      return;
     }
+    const turn = { conversationId, loopId };
+    const previous = await lstatOrNull(hidden);
+    const current = await lstatOrNull(original);
+    if (previous === null) return;
+    const restored = current === null
+      ? await putBack(hidden, original, entry)
+      : current.dev === previous.dev && current.ino === previous.ino;
+    if (restored) await dropKept(turn, original);
+    else if (!(await keepBefore(turn, root, original, ABSENT, entry, hidden))) return;
+    await fs.unlink(hidden);
+    records.forgetRemoval(hidden);
   }
-  let recovered = null;
 
-  /** Moves an entry back from its hidden name; a name taken meanwhile is never replaced. */
+  // Recovery and deletion share a queue so recovery only sees interrupted moves.
+  let removalTail = Promise.resolve();
+  function withRemovals(work) {
+    const run = removalTail.then(work);
+    removalTail = run.then(() => {}, () => {});
+    return run;
+  }
+
+  /** Recreates the original name without replacing a file saved there in the meantime. */
   async function putBack(hidden, absolute, entry) {
-    if (entry.kind === 'file') {
-      await fs.link(hidden, absolute);
-      await fs.unlink(hidden);
-    } else if (entry.kind === 'symlink') {
-      await fs.symlink(entry.linkTarget, absolute);
-      await fs.unlink(hidden);
-    } else {
-      if ((await lstatOrNull(absolute)) !== null) throw hostError('blocked', `A new entry took the name; the old one is at ${hidden}`);
-      await fs.rename(hidden, absolute);
-    }
+    if (entry.kind !== 'file' && entry.kind !== 'symlink') return false;
+    const operation = entry.kind === 'symlink' && platform === 'win32' ? fs.symlink(entry.linkTarget, absolute) : fs.link(hidden, absolute);
+    return operation.then(() => true, (error) => {
+      if (error.code === 'EEXIST') return false;
+      throw error;
+    });
   }
 
   /** Scans a folder in the worker thread, telling the window its progress (`cloud-scan-progress`). */
@@ -704,7 +745,9 @@ function createTransferHost(options) {
   }
 
   async function dispatch(action, request, server) {
-    if (action.startsWith('writeBack.')) await (recovered ??= recoverRemovals());
+    if (action.startsWith('writeBack.')) await withRemovals(async () => {
+      for (const removal of records.removals()) await recoverRemoval(removal);
+    });
     switch (action) {
       // The preview before sending: what would be sent, with nothing kept to resume.
       case 'upload.scan': return schemas().folderScanSchema.parse(await scanRoot(absoluteFolder(request.root)));
@@ -734,7 +777,7 @@ function createTransferHost(options) {
       case 'upload.created': {
         // The task exists: its results may come back into the folder this computer sent.
         const record = uploadRecord(server, request.clientRequestId);
-        records.setFolder(server.serverId, conversationFolder(request.conversationId), absoluteFolder(record.scan.root));
+        records.setFolder(server.serverId, conversationFolder(request.conversationId), absoluteFolder(record.scan.root), record.scan.identity);
         records.remove('upload', record.clientRequestId);
         meters.delete(record.clientRequestId);
         return null;
@@ -762,17 +805,34 @@ function createTransferHost(options) {
       }
       case 'writeBack.inspect': {
         if (!Array.isArray(request.paths)) throw hostError('invalid', 'Invalid paths');
-        const root = await chosenRoot(server, request);
+        const chosen = chosenRoot(server, request);
         const files = {};
-        if (root !== null) for (const relative of request.paths) files[relativePath(relative)] = await inspectFile(root, relative);
-        return { rootExists: root !== null, files };
+        if (chosen === null) return { rootExists: false, files };
+        const { root, device, inode } = chosen;
+        for (const relative of request.paths) files[relativePath(relative)] = await inspectFile(root, relative);
+        if (!sameFolderIdentity(folderIdentity(root), chosen)) return { rootExists: false, files: {} };
+        return { rootExists: true, rootIdentity: { device, inode }, files };
       }
       case 'writeBack.download':
         return overBulk(() => download(server, request.header, stagedPath(request.conversationId, request.sha256), request.sha256));
+      case 'writeBack.cached':
+        return checkedCopy(stagedPath(request.conversationId, request.sha256), request.sha256);
+      case 'writeBack.releaseDownload':
+        // Finish an unused registration at its advertised EOF without transferring its contents.
+        return overBulk(async () => {
+          const header = protocol().bulkHeaderSchema.parse(request.header);
+          if (header.kind !== 'download') throw hostError('invalid', 'Invalid download header');
+          const { channel, connection } = await streamOn(server);
+          await channel.write(Buffer.from(JSON.stringify(header) + '\n'));
+          const end = await readDownloadChunk(channel, connection);
+          if (end === CHANGED) await closeBulk();
+          else if (end !== null) throw hostError('invalid', 'Expected the end of the registered file');
+          return null;
+        });
       case 'writeBack.place':
-        return place(await writeBackRoot(server, request), request, stagedPath(request.conversationId, request.sha256), turnOf(request));
-      case 'writeBack.link': return placeLink(await writeBackRoot(server, request), request, turnOf(request));
-      case 'writeBack.remove': return remove(await writeBackRoot(server, request), request, turnOf(request));
+        return place(writeBackRoot(server, request), request, stagedPath(request.conversationId, request.sha256), turnOf(request));
+      case 'writeBack.link': return placeLink(writeBackRoot(server, request), request, turnOf(request));
+      case 'writeBack.remove': return withRemovals(() => remove(writeBackRoot(server, request), request, turnOf(request)));
       case 'file.describe': return describeFile(request);
       case 'file.send': return overBulk(() => sendFile(server, request));
       case 'file.chooseFolder': {

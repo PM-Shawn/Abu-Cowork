@@ -13,6 +13,7 @@
 const { createHash, randomUUID } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { folderIdentity, sameFolderIdentity } = require('./folderIdentity.cjs');
 
 const FORMAT_VERSION = 1;
 const ENTRIES_FILENAME = 'entries.json';
@@ -97,12 +98,13 @@ async function copyChecked(source, target, sha256) {
 
 /**
  * `trash` moves a file to the system trash, as undoing the file tools does.
- * @param {{ appDataDir: string, trash: (absolute: string) => Promise<void> }} options
+ * @param {{ appDataDir: string, trash: (absolute: string) => Promise<void>, chooseFolder?: () => Promise<string | null> }} options
  */
 function createWriteBackCopies(options) {
   const conversationPaths = paths().createConversationPaths(options.appDataDir);
   /** Per turn, the tail of its entry writes: one write-back writes one file at a time. */
   const tails = new Map();
+  const selectedFolders = new Map();
 
   function turnDir(conversationId, loopId) {
     return path.join(conversationPaths.changesDir(conversationOf(conversationId)), loopOf(loopId), 'write-back');
@@ -136,6 +138,45 @@ function createWriteBackCopies(options) {
     return run;
   }
 
+  async function prepareEntry(dir, { root, absolute, after, source = absolute, expected }) {
+    const recorded = recordedPath(absolute);
+    const identity = folderIdentity(root);
+    if (identity === null) return null;
+    const value = (await readEntries(dir)) ?? { version: FORMAT_VERSION, root: recordedPath(root), identity, entries: [] };
+    if (!sameFolderIdentity(value.identity, identity)) return null;
+    if (value.entries.some((entry) => entry.path === recorded)) return { value, entry: null };
+    const before = await sideAt(source);
+    if (before.kind === 'other' || (expected !== undefined && !holds(before, expected))) return null;
+    const hash = pathHash(recorded);
+    if (before.kind === 'file' && !(await copyChecked(source, path.join(dir, 'before', hash), before.sha256))) return null;
+    return { value, entry: { path: recorded, hash, before, after } };
+  }
+
+  function registerEntry(dir, value, entry) {
+    if (entry === null) return Promise.resolve();
+    return writeEntries(dir, { ...value, entries: [...value.entries, entry] });
+  }
+
+  function rootOf(dir, value) {
+    const original = path.resolve(value.root);
+    const picked = selectedFolders.get(dir);
+    if (picked !== undefined && sameFolderIdentity(folderIdentity(picked), value.identity)) return picked;
+    return sameFolderIdentity(folderIdentity(original), value.identity) ? original : null;
+  }
+
+  async function targetOf(value, root, recorded) {
+    if (root === null) return null;
+    const relative = path.relative(path.resolve(value.root), path.resolve(recorded));
+    const parts = relative.split(path.sep);
+    if (relative === '' || path.isAbsolute(relative) || parts[0] === '..') throw copiesError('invalid', 'The file is outside the write-back folder');
+    let parent = root;
+    for (const part of parts.slice(0, -1)) {
+      parent = path.join(parent, part);
+      if (!(await lstatOrNull(parent))?.isDirectory()) return null;
+    }
+    return path.join(root, relative);
+  }
+
   return {
     /**
      * Keeps what `absolute` holds before a write-back changes it, and registers what the change
@@ -146,17 +187,24 @@ function createWriteBackCopies(options) {
     keep({ conversationId, loopId, root, absolute, after, source = absolute, expected }) {
       const dir = turnDir(conversationId, loopId);
       return serialized(dir, async () => {
-        const recorded = recordedPath(absolute);
-        const value = (await readEntries(dir)) ?? { version: FORMAT_VERSION, root: recordedPath(root), entries: [] };
-        if (value.entries.some((entry) => entry.path === recorded)) return true;
-        const before = await sideAt(source);
-        if (before.kind === 'other') return false;
-        if (expected !== undefined && !holds(before, expected)) return false;
-        const hash = pathHash(recorded);
-        if (before.kind === 'file' && !(await copyChecked(source, path.join(dir, 'before', hash), before.sha256))) return false;
-        value.entries.push({ path: recorded, hash, before, after });
-        await writeEntries(dir, value);
+        const prepared = await prepareEntry(dir, { root, absolute, after, source, expected });
+        if (prepared === null) return false;
+        await registerEntry(dir, prepared.value, prepared.entry);
         return true;
+      });
+    },
+
+    /** Keeps the deletion backup before the move and returns the operation that registers the deletion. */
+    prepareRemoval({ conversationId, loopId, root, absolute, expected }) {
+      const dir = turnDir(conversationId, loopId);
+      return serialized(dir, async () => {
+        const prepared = await prepareEntry(dir, { root, absolute, expected, after: { kind: 'absent' } });
+        if (prepared === null) return null;
+        return () => serialized(dir, async () => {
+          const value = (await readEntries(dir)) ?? prepared.value;
+          if (value.entries.some((entry) => entry.path === recordedPath(absolute))) return;
+          await registerEntry(dir, value, prepared.entry);
+        });
       });
     },
 
@@ -166,12 +214,22 @@ function createWriteBackCopies(options) {
       return serialized(dir, async () => {
         const recorded = recordedPath(absolute);
         const value = await readEntries(dir);
-        if (!value) return;
-        const entry = value.entries.find((item) => item.path === recorded);
-        if (!entry) return;
-        await fs.rm(path.join(dir, 'before', entry.hash), { force: true });
-        await writeEntries(dir, { ...value, entries: value.entries.filter((item) => item !== entry) });
+        const entry = value?.entries.find((item) => item.path === recorded);
+        if (entry) await writeEntries(dir, { ...value, entries: value.entries.filter((item) => item !== entry) });
+        await fs.rm(path.join(dir, 'before', pathHash(recorded)), { force: true });
       });
+    },
+
+    async chooseFolder({ conversationId, loopId }) {
+      const dir = turnDir(conversationId, loopId);
+      const value = await readEntries(dir);
+      if (value === null) throw copiesError('invalid', 'No write-back copies for this turn');
+      if (rootOf(dir, value) !== null) return true;
+      if (!options.chooseFolder) throw copiesError('invalid', 'The folder picker is unavailable');
+      const picked = await options.chooseFolder();
+      if (picked === null || !sameFolderIdentity(folderIdentity(picked), value.identity)) return false;
+      selectedFolders.set(dir, path.resolve(picked));
+      return true;
     },
 
     /**
@@ -184,21 +242,23 @@ function createWriteBackCopies(options) {
       const dir = turnDir(conversationId, loopId);
       const value = await readEntries(dir);
       if (!value) throw copiesError('invalid', 'No write-back copies for this turn');
+      const root = rootOf(dir, value);
       const statuses = {};
       for (const recorded of wanted) {
         const entry = value.entries.find((item) => item.path === recorded);
         if (!entry) throw copiesError('invalid', 'The turn did not write this file');
         const [from, to] = direction === 'undo' ? [entry.after, entry.before] : [entry.before, entry.after];
-        const absolute = path.resolve(entry.path);
-        if (!(await lstatOrNull(path.dirname(absolute)))?.isDirectory()) {
-          statuses[recorded] = 'folderGone';
+        const absolute = await targetOf(value, root, entry.path);
+        if (absolute === null) {
+          statuses[recorded] = { status: 'folderGone' };
           continue;
         }
         const current = await sideAt(absolute);
         const copy = path.join(dir, direction === 'undo' ? 'before' : 'after', entry.hash);
-        if (holds(current, to)) statuses[recorded] = 'inPlace';
-        else if (holds(current, from) && (to.kind !== 'file' || (await lstatOrNull(copy)) !== null)) statuses[recorded] = 'ready';
-        else statuses[recorded] = 'changed';
+        const target = { path: recordedPath(absolute), relocated: root !== path.resolve(value.root) };
+        if (holds(current, to)) statuses[recorded] = { ...target, status: 'inPlace' };
+        else if (holds(current, from) && (to.kind !== 'file' || (await lstatOrNull(copy)) !== null)) statuses[recorded] = { ...target, status: 'ready' };
+        else statuses[recorded] = { status: 'changed' };
       }
       return statuses;
     },
@@ -209,13 +269,15 @@ function createWriteBackCopies(options) {
      * writes. A file is published whole in one step; a name that appeared meanwhile is never
      * replaced.
      */
-    async restore({ conversationId, loopId, direction, path: recorded }) {
+    async restore({ conversationId, loopId, direction, path: recorded, targetPath = recorded }) {
       const dir = turnDir(conversationId, loopId);
       const value = await readEntries(dir);
       const entry = value?.entries.find((item) => item.path === recorded);
       if (!entry) throw copiesError('invalid', 'The turn did not write this file');
       const [from, to] = direction === 'undo' ? [entry.after, entry.before] : [entry.before, entry.after];
-      const absolute = path.resolve(entry.path);
+      const root = rootOf(dir, value);
+      const absolute = await targetOf(value, root, entry.path);
+      if (absolute === null || recordedPath(absolute) !== targetPath) return 'folderGone';
       const current = await sideAt(absolute);
       if (holds(current, to)) return 'done';
       if (!holds(current, from)) return 'changed';
@@ -257,10 +319,11 @@ function createWriteBackCopies(options) {
  */
 function dispatchTurnCopies(copies, action, request) {
   const { conversationId, loopId, direction } = request;
+  if (action === 'turnCopies.chooseFolder') return copies.chooseFolder({ conversationId, loopId });
   if (direction !== 'undo' && direction !== 'reapply') throw copiesError('invalid', 'Invalid direction');
   if (action === 'turnCopies.restore') {
-    if (typeof request.path !== 'string') throw copiesError('invalid', 'Invalid path');
-    return copies.restore({ conversationId, loopId, direction, path: request.path });
+    if (typeof request.path !== 'string' || typeof request.targetPath !== 'string') throw copiesError('invalid', 'Invalid path');
+    return copies.restore({ conversationId, loopId, direction, path: request.path, targetPath: request.targetPath });
   }
   if (action !== 'turnCopies.assess') throw copiesError('invalid', 'Cloud: unsupported action');
   if (!Array.isArray(request.paths) || !request.paths.every((item) => typeof item === 'string')) throw copiesError('invalid', 'Invalid paths');

@@ -11,6 +11,7 @@ const { createHash } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { isMainThread, parentPort, Worker, workerData } = require('node:worker_threads');
+const { folderIdentity, sameFolderIdentity } = require('./folderIdentity.cjs');
 
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const PROGRESS_EVERY_MS = 200;
@@ -89,11 +90,12 @@ async function scan(root, platform, onProgress) {
   const { isExcludedFromUpload } = require('../../src/core/cloud/uploadExclusions.ts');
   if (!path.isAbsolute(root)) throw new Error('The folder path must be absolute');
   const realRoot = await fs.realpath(root);
-  if (!(await fs.stat(realRoot)).isDirectory()) throw new Error('The selected path is not a folder');
+  const identity = folderIdentity(realRoot);
+  if (identity === null) throw new Error('The selected path is not a folder');
   // A selected folder that is itself sensitive (`~/.ssh`), or sits inside one, is left out whole.
   const rootParts = realRoot.split(path.sep).filter((part) => part !== '');
   if (isExcludedFromUpload(rootParts.join('/'), { kind: 'directory' })) {
-    return { root, files: [], excluded: [{ path: path.basename(realRoot).normalize('NFC'), reason: 'sensitive' }], totalBytes: 0 };
+    return { root, identity, files: [], excluded: [{ path: path.basename(realRoot).normalize('NFC'), reason: 'sensitive' }], totalBytes: 0 };
   }
   const files = [];
   const excluded = [];
@@ -149,7 +151,8 @@ async function scan(root, platform, onProgress) {
   }
 
   await walk(realRoot, '');
-  return { root, files, excluded, totalBytes };
+  if (!sameFolderIdentity(folderIdentity(realRoot), identity)) throw new Error('The selected folder changed during the scan');
+  return { root, identity, files, excluded, totalBytes };
 }
 
 /** Scans `root` in a worker thread; `onProgress` hears the files and bytes read so far. */

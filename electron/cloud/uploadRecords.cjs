@@ -12,6 +12,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
+const { folderIdentity } = require('./folderIdentity.cjs');
 
 const VERSION = 1;
 
@@ -52,6 +53,11 @@ function createUploadRecords(dataDir) {
       CREATE TABLE IF NOT EXISTS removals (
         hidden TEXT PRIMARY KEY,
         original TEXT NOT NULL,
+        root TEXT NOT NULL,
+        root_device TEXT NOT NULL,
+        root_inode TEXT NOT NULL,
+        parent_device TEXT NOT NULL,
+        parent_inode TEXT NOT NULL,
         conversation_id TEXT NOT NULL,
         loop_id TEXT NOT NULL
       ) STRICT;
@@ -102,26 +108,28 @@ function createUploadRecords(dataDir) {
         .get(serverId, conversationId);
       return row ? { root: row.root, device: row.device, inode: row.inode } : null;
     },
-    /** Registers `root` as it is now: a folder, never a link. */
-    setFolder(serverId, conversationId, root) {
-      const stat = fs.lstatSync(root, { bigint: true });
-      if (!stat.isDirectory()) throw new Error('A write-back folder is a folder');
+    /** Registers the scanned folder or captures the identity of a newly selected folder. */
+    setFolder(serverId, conversationId, root, identity = folderIdentity(root)) {
+      if (identity === null) throw new Error('A write-back folder is a folder');
       db.prepare(`INSERT INTO write_back_folders (server_id, conversation_id, root, device, inode) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT (server_id, conversation_id) DO UPDATE SET root = excluded.root, device = excluded.device, inode = excluded.inode`)
-        .run(serverId, conversationId, root, String(stat.dev), String(stat.ino));
+        .run(serverId, conversationId, root, identity.device, identity.inode);
     },
     /**
      * A delete in progress: the entry at `original` is moved to `hidden` and deleted there, for
      * the write-back turn `loopId` of `conversationId`. Written before the move and forgotten
      * after the delete, so a row left at start names an entry to move back.
      */
-    addRemoval({ hidden, original, conversationId, loopId }) {
-      db.prepare('INSERT INTO removals (hidden, original, conversation_id, loop_id) VALUES (?, ?, ?, ?)')
-        .run(hidden, original, conversationId, loopId);
+    addRemoval({ hidden, original, root, rootIdentity, parentIdentity, conversationId, loopId }) {
+      db.prepare(`INSERT INTO removals (hidden, original, root, root_device, root_inode, parent_device, parent_inode, conversation_id, loop_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(hidden, original, root, rootIdentity.device, rootIdentity.inode, parentIdentity.device, parentIdentity.inode, conversationId, loopId);
     },
     removals() {
-      return db.prepare('SELECT hidden, original, conversation_id, loop_id FROM removals ORDER BY rowid').all()
-        .map((row) => ({ hidden: row.hidden, original: row.original, conversationId: row.conversation_id, loopId: row.loop_id }));
+      return db.prepare('SELECT * FROM removals ORDER BY rowid').all()
+        .map((row) => ({ hidden: row.hidden, original: row.original, root: row.root,
+          rootIdentity: { device: row.root_device, inode: row.root_inode },
+          parentIdentity: { device: row.parent_device, inode: row.parent_inode }, conversationId: row.conversation_id, loopId: row.loop_id }));
     },
     forgetRemoval(hidden) {
       db.prepare('DELETE FROM removals WHERE hidden = ?').run(hidden);

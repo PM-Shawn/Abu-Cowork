@@ -319,9 +319,14 @@ export function useTurnUndo(conversationId: string, loopId: string): TurnUndoCon
     [conversationId],
   );
   // The plan and the run judge a write by the same check, so the question lists what the run will do.
-  const authorize = useCallback((path: string) => mayWrite(conversationId, path), [conversationId]);
+  const authorize = useCallback(async (path: string, relocated?: boolean) => {
+    if (!relocated) return mayWrite(conversationId, path);
+    // The person selected this directory in the system picker. Path safety still applies.
+    const checked = await checkWritePath(path, undefined, { followFinalSymlink: false });
+    return checked.allowed || checked.needsPermission === true;
+  }, [conversationId]);
   const plan = useCallback(
-    (direction: TurnUndoDirection) => planTurnUndo(conversationId, loopId, direction, { authorize, isConversationPresent }),
+    (direction: TurnUndoDirection) => planTurnUndo(conversationId, loopId, direction, { authorize, isConversationPresent, chooseMovedFolder: true }),
     [conversationId, loopId, authorize, isConversationPresent],
   );
   const run = useCallback(async (direction: TurnUndoDirection) => {

@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, open, readFile, rename, rm, stat, symlink, unlink, utimes } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { methods, RpcErrorCode, UPLOAD_CHUNK_BYTES, uploadChunkSizes, uploadSpaceNeeded } from '@abu/protocol';
 import type { z } from 'zod';
 import type { MethodRouter } from '../link/session';
-import { RpcFailure } from '../link/rpcFailure';
+import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
 import { digestFile } from './results';
@@ -58,6 +58,10 @@ export function invalid(message: string): never {
   throw new RpcFailure(RpcErrorCode.invalidParams, message);
 }
 
+function retryable(message: string): never {
+  throw new RetryableRpcFailure(RpcErrorCode.invalidParams, message);
+}
+
 /** NFC names, no two entries with one name, nothing below a file or a link, and one size per chunk. */
 function normalizeManifest(files: ManifestFile[]): ManifestFile[] {
   const normalized = files.map((file) => ({
@@ -98,10 +102,11 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
   const manifests = new Map<string, ManifestFile[]>();
   /** Uploads a commit request of this process is assembling and moving into place. */
   const committing = new Set<string>();
+  let reservedBytes = 0;
 
   function freeBytes(): number {
     mkdirSync(root, { recursive: true, mode: 0o700 });
-    return Math.max(0, available(root) - RESERVED_BYTES);
+    return Math.max(0, available(root) - RESERVED_BYTES - reservedBytes);
   }
 
   function manifest(uploadId: string): ManifestFile[] {
@@ -121,6 +126,19 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
   function missing(uploadId: string): string[] {
     const saved = received(uploadId);
     return [...uploadChunkSizes(manifest(uploadId)).keys()].filter((digest) => !saved.has(digest));
+  }
+
+  function checkSavedChunks(uploadId: string): void {
+    const rows = store.db.prepare('SELECT sha256, size FROM upload_chunks WHERE upload_id = ?').all(uploadId) as
+      Array<{ sha256: string; size: number }>;
+    const forget = store.db.prepare('DELETE FROM upload_chunks WHERE upload_id = ? AND sha256 = ?');
+    for (const { sha256, size } of rows) {
+      const path = join(directory(uploadId), 'chunks', sha256);
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      if (stat?.isFile() && stat.size === size && createHash('sha256').update(readFileSync(path)).digest('hex') === sha256) continue;
+      rmSync(path, { recursive: true, force: true });
+      forget.run(uploadId, sha256);
+    }
   }
 
   function upload(deviceId: string, uploadId: string): UploadRow {
@@ -199,8 +217,8 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       if (file.chunks.length === 1 && uses.get(only) === 1) {
         // The chunk file is read again: it may have changed on disk since its digest was checked.
         if (only !== file.sha256) invalid(`The content of ${file.path} does not match its digest`);
-        if ((await stat(join(chunks, only))).size !== file.size) invalid(`The content of ${file.path} does not have its length`);
-        if ((await digestFile(join(chunks, only))) !== file.sha256) invalid(`The content of ${file.path} does not match its digest`);
+        if ((await stat(join(chunks, only))).size !== file.size) retryable(`The content of ${file.path} does not have its length`);
+        if ((await digestFile(join(chunks, only))) !== file.sha256) retryable(`The content of ${file.path} does not match its digest`);
         await rename(join(chunks, only), target);
       } else {
         const hash = createHash('sha256');
@@ -220,8 +238,8 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
         } finally {
           await handle.close();
         }
-        if (written !== file.size) invalid(`The content of ${file.path} does not have its length`);
-        if (hash.digest('hex') !== file.sha256) invalid(`The content of ${file.path} does not match its digest`);
+        if (written !== file.size) retryable(`The content of ${file.path} does not have its length`);
+        if (hash.digest('hex') !== file.sha256) retryable(`The content of ${file.path} does not match its digest`);
       }
       await chmod(target, file.executable ? 0o770 : 0o660);
       await utimes(target, file.mtime / 1000, file.mtime / 1000);
@@ -296,7 +314,6 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
      */
     begin(deviceId: string, params: BeginParams): BeginResult {
       removeIdleUploads();
-      const free = freeBytes();
       const existing = store.db.prepare('SELECT id, device_id, state, total_bytes FROM uploads WHERE client_request_id = ?')
         .get(params.clientRequestId) as UploadRow | undefined;
       if (existing) {
@@ -305,16 +322,19 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
         if (existing.state === 'committing' && !committing.has(existing.id)) settleCommit(existing.id);
         const { state } = upload(deviceId, existing.id);
         touch(existing.id);
+        if (state === 'open') checkSavedChunks(existing.id);
+        const free = freeBytes();
         if (state !== 'open') return { uploadId: existing.id, missing: [], freeBytes: free, capacityKind: 'disk' };
         const neededBytes = uploadSpaceNeeded(manifest(existing.id), received(existing.id));
         if (neededBytes > free) return { noSpace: true, neededBytes, freeBytes: free, capacityKind: 'disk' };
         return { uploadId: existing.id, missing: missing(existing.id), freeBytes: free, capacityKind: 'disk' };
       }
       const files = normalizeManifest(params.files);
+      const free = freeBytes();
       const neededBytes = uploadSpaceNeeded(files, new Set());
       if (neededBytes > free) return { noSpace: true, neededBytes, freeBytes: free, capacityKind: 'disk' };
       const { count } = store.db.prepare(`SELECT COUNT(*) AS count FROM uploads WHERE device_id = ? AND ${UNFINISHED}`).get(deviceId) as { count: number };
-      if (count >= MAX_UNFINISHED_UPLOADS) invalid(`A computer keeps at most ${MAX_UNFINISHED_UPLOADS} unfinished uploads`);
+      if (count >= MAX_UNFINISHED_UPLOADS) retryable(`A computer keeps at most ${MAX_UNFINISHED_UPLOADS} unfinished uploads`);
       const uploadId = randomUUID();
       mkdirSync(directory(uploadId), { recursive: true, mode: 0o700 });
       writeFileSync(join(directory(uploadId), 'manifest.json'), JSON.stringify(files), { mode: 0o600 });
@@ -327,12 +347,13 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
 
     put(deviceId: string, params: PutParams): Transfer {
       const row = upload(deviceId, params.uploadId);
+      if (row.state === 'committing') retryable('The upload is no longer open');
       if (row.state !== 'open') invalid('The upload is no longer open');
       const digest = params.chunkSha256.toLowerCase();
       const size = uploadChunkSizes(manifest(row.id)).get(digest);
       if (size === undefined) invalid('The chunk is not part of the upload');
-      if (received(row.id).has(digest)) throw new RpcFailure(RpcErrorCode.alreadyHandled, 'The chunk is already saved');
-      if (size > freeBytes()) invalid('Not enough space on the server');
+      if (received(row.id).has(digest)) throw new RetryableRpcFailure(RpcErrorCode.alreadyHandled, 'The chunk is already saved');
+      if (size > freeBytes()) retryable('Not enough space on the server');
       touch(row.id);
       const transferId = transfers.offerUpload(deviceId, join(directory(row.id), 'staging'), { path: digest, sha256: digest, size },
         params.clientRequestId, (stagedPath) => keepChunk(row.id, digest, size, stagedPath));
@@ -348,18 +369,20 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
     async assemble(deviceId: string, uploadId: string): Promise<{ moved: boolean }> {
       let row = upload(deviceId, uploadId);
       if (row.state === 'committing') {
-        if (committing.has(uploadId)) invalid('The upload is being committed');
+        if (committing.has(uploadId)) retryable('The upload is being committed');
         settleCommit(uploadId);
         row = upload(deviceId, uploadId);
       }
       if (row.state === 'committed') return { moved: false };
       if (row.state !== 'open') invalid('The upload is no longer open');
       const absent = missing(uploadId);
-      if (absent.length > 0) invalid(`${absent.length} chunks have not arrived`);
-      if (uploadSpaceNeeded(manifest(uploadId), received(uploadId)) > freeBytes()) invalid('Not enough space on the server');
+      if (absent.length > 0) retryable(`${absent.length} chunks have not arrived`);
+      const neededBytes = uploadSpaceNeeded(manifest(uploadId), received(uploadId));
+      if (neededBytes > freeBytes()) retryable('Not enough space on the server');
       committing.add(uploadId);
-      touch(uploadId);
+      reservedBytes += neededBytes;
       try {
+        touch(uploadId);
         store.db.prepare("UPDATE uploads SET state = 'committing' WHERE id = ? AND state = 'open'").run(uploadId);
         await assembleFolder(uploadId);
         const target = workspaceDirectory(store.dataDir, 'upload', uploadId);
@@ -367,6 +390,7 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
         mkdirSync(dirname(target), { recursive: true, mode: 0o750 });
         renameSync(join(directory(uploadId), 'assembled'), target);
       } finally {
+        reservedBytes -= neededBytes;
         committing.delete(uploadId);
       }
       return { moved: true };

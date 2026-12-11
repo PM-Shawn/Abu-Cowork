@@ -39,13 +39,15 @@ describe('uploads', () => {
   let session: FileSession;
   let bulk: MemoryBulk;
   let available: number;
+  let uploads: ReturnType<typeof createUploads>;
 
   beforeEach(async () => {
     fixture = testStore();
     available = 64 * GIB;
     const transfers = new TransferRegistry(fixture.clock, () => available);
     const router = new MethodRouter();
-    registerUploadMethods(router, createUploads(fixture.store, transfers, () => available));
+    uploads = createUploads(fixture.store, transfers, () => available);
+    registerUploadMethods(router, uploads);
     session = await openFileSession(fixture.store, { router });
     bulk = memoryBulk(transfers, session.device.deviceId);
   });
@@ -53,6 +55,7 @@ describe('uploads', () => {
   afterEach(async () => {
     await bulk.close();
     await session.close();
+    uploads.stop();
     fixture.dispose();
   });
 
@@ -68,6 +71,8 @@ describe('uploads', () => {
     session.client.call('uploads.put', { uploadId, chunkSha256, clientRequestId });
   const commit = (uploadId: string, clientRequestId = randomUUID()) => session.client.call('uploads.commit', { uploadId, clientRequestId });
   const workspace = (id: string) => join(fixture.store.dataDir, 'workspaces', id);
+  const cached = (requestId: string) => fixture.store.db.prepare('SELECT result FROM request_results WHERE device_id = ? AND request_id = ?')
+    .get(session.device.deviceId, requestId);
 
   async function uploadAll(uploadId: string, files: Array<{ bytes: Buffer }>, missing: string[]) {
     const byDigest = new Map<string, Buffer>();
@@ -171,6 +176,59 @@ describe('uploads', () => {
     expect(existsSync(workspace(started.uploadId))).toBe(false);
   });
 
+  it.each([false, true])('requests and replaces a corrupt saved chunk when a commit was attempted: %s', async (attempted) => {
+    const bytes = Buffer.from('notes');
+    const files = [fileEntry('notes.txt', bytes)];
+    const beginId = randomUUID();
+    const putId = randomUUID();
+    const commitId = randomUUID();
+    const { uploadId } = await begin(files, beginId);
+    expect(await send(bulk, await put(uploadId, sha(bytes), putId), bytes)).toEqual({ ok: true });
+    const chunk = join(fixture.store.dataDir, 'uploads', uploadId, 'chunks', sha(bytes));
+    writeFileSync(chunk, 'votes');
+    if (attempted) await expect(commit(uploadId, commitId)).rejects.toThrow('does not match its digest');
+
+    available = RESERVED_BYTES + bytes.length + 2 * 4096;
+    expect((await begin(files, beginId)).missing).toEqual([sha(bytes)]);
+    expect(existsSync(chunk)).toBe(false);
+    const again = await put(uploadId, sha(bytes), putId);
+    expect(again.offset).toBe(0);
+    expect(await send(bulk, again, bytes)).toEqual({ ok: true });
+    await expect(commit(uploadId, commitId)).resolves.toEqual({ workspaceId: uploadId });
+    expect(readFileSync(join(workspace(uploadId), 'notes.txt'), 'utf8')).toBe('notes');
+  });
+
+  it('keeps a concurrent duplicate commit from caching a temporary refusal', async () => {
+    const { uploadId } = await begin([]);
+    const requestId = randomUUID();
+    const replies = await Promise.allSettled([commit(uploadId, requestId), commit(uploadId, requestId)]);
+
+    expect(replies).toEqual(expect.arrayContaining([{ status: 'fulfilled', value: { workspaceId: uploadId } }]));
+    await expect(commit(uploadId, requestId)).resolves.toEqual({ workspaceId: uploadId });
+    expect(cached(requestId)).toEqual({ result: JSON.stringify({ result: { workspaceId: uploadId } }) });
+    const other = await begin([]);
+    await expect(commit(other.uploadId, requestId)).rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
+  });
+
+  it('reserves space for concurrent commits and retries the refused request after space is available', async () => {
+    const first = await begin([]);
+    const second = await begin([]);
+    const requestId = randomUUID();
+    available = RESERVED_BYTES + 4096;
+
+    const replies = await Promise.allSettled([commit(first.uploadId), commit(second.uploadId, requestId)]);
+    expect(replies).toEqual([
+      { status: 'fulfilled', value: { workspaceId: first.uploadId } },
+      { status: 'rejected', reason: expect.objectContaining({ message: 'Not enough space on the server' }) },
+    ]);
+
+    available = RESERVED_BYTES;
+    await expect(commit(second.uploadId, requestId)).rejects.toThrow('Not enough space on the server');
+    expect(cached(requestId)).toBeUndefined();
+    available += 4096;
+    await expect(commit(second.uploadId, requestId)).resolves.toEqual({ workspaceId: second.uploadId });
+  });
+
   it('checks the digest of each whole file at commit', async () => {
     const bytes = Buffer.from('report');
     const wrong = { ...fileEntry('report.md', bytes), sha256: sha('other') };
@@ -212,18 +270,25 @@ describe('uploads', () => {
   it('answers that a folder does not fit and keeps nothing of it, counting an entry for each file and folder', async () => {
     available = RESERVED_BYTES;
     const files = [fileEntry('a.txt', Buffer.from('a')), fileEntry('empty/b.txt', Buffer.alloc(0))];
+    const requestId = randomUUID();
     // Two files, the folder `empty` and the folder itself.
-    expect(await beginAnswer(files)).toEqual({ noSpace: true, neededBytes: 1 + 4 * 4096, freeBytes: 0, capacityKind: 'disk' });
+    expect(await beginAnswer(files, requestId)).toEqual({ noSpace: true, neededBytes: 1 + 4 * 4096, freeBytes: 0, capacityKind: 'disk' });
+    expect(cached(requestId)).toBeUndefined();
     expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM uploads').get()).toEqual({ count: 0 });
     expect(readdirSync(join(fixture.store.dataDir, 'uploads'))).toEqual([]);
+    available += 1 + 4 * 4096;
+    expect(await begin(files, requestId)).toMatchObject({ missing: [sha('a')] });
   });
 
   it('keeps at most 10 unfinished uploads for each computer', async () => {
     const bytes = Buffer.from('x');
     const requestId = randomUUID();
+    const extraId = randomUUID();
+    const extra = [fileEntry('one-more.txt', bytes)];
     const started = [await begin([fileEntry('0.txt', bytes)], requestId)];
     for (let index = 1; index < 10; index++) started.push(await begin([fileEntry(`${index}.txt`, bytes)]));
-    await expect(begin([fileEntry('one-more.txt', bytes)])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    await expect(begin(extra, extraId)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    expect(cached(extraId)).toBeUndefined();
     // An upload asked for again is no new one, and another computer has its own count.
     expect(await begin([fileEntry('0.txt', bytes)], requestId)).toEqual(started[0]);
     const other = await openFileSession(fixture.store, { router: session.router, name: 'other' });
@@ -234,9 +299,9 @@ describe('uploads', () => {
     // A folder that became a task's leaves room for another.
     await uploadAll(started[0].uploadId, [{ bytes }], started[0].missing);
     await commit(started[0].uploadId);
-    await expect(begin([fileEntry('one-more.txt', bytes)])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    await expect(begin(extra, extraId)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
     fixture.store.db.prepare("UPDATE uploads SET target_id = 'task' WHERE id = ?").run(started[0].uploadId);
-    expect(await begin([fileEntry('one-more.txt', bytes)])).toMatchObject({ missing: [sha(bytes)] });
+    expect(await begin(extra, extraId)).toMatchObject({ missing: [sha(bytes)] });
   });
 
   it('removes an upload no one has touched for 7 days, with its folder, its record and what it kept in memory', async () => {

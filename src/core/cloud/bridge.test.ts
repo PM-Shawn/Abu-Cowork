@@ -13,6 +13,20 @@ afterEach(() => {
 });
 
 describe('invokeCloud', () => {
+  it.each(['file.send', 'upload.chunk'] as const)('explains a hard link in the interface language for %s', async (action) => {
+    const dispatch = async () => { throw Object.assign(new Error('A file with another hard link cannot be sent to the cloud'), { code: 'hardLink' }); };
+    const reply = await cloudReply({ dispatch }, { action });
+    (globalThis as Shell).__ABU_SHELL__ = { cloud: async () => reply };
+    await expect(invokeCloud(action)).rejects.toMatchObject({ code: 'hardLink', message: getI18n().cloud.uploadHardLink });
+  });
+
+  it('reports a full local disk in the interface language when a download cannot be written', async () => {
+    const dispatch = async () => { throw Object.assign(new Error('ENOSPC: write'), { code: 'ENOSPC' }); };
+    const reply = await cloudReply({ dispatch }, { action: 'writeBack.download' });
+    (globalThis as Shell).__ABU_SHELL__ = { cloud: async () => reply };
+    await expect(invokeCloud('writeBack.download')).rejects.toMatchObject({ code: 'ENOSPC', message: getI18n().diagnostic.errMap.permDiskFull });
+  });
+
   it.each(['library.snapshot', 'library.apply', 'bulk.upload'] as const)('returns a fixed error for %s', async action => {
     const path = '/example/library/private.md';
     vi.useFakeTimers();

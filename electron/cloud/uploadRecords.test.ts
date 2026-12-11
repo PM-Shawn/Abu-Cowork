@@ -11,7 +11,7 @@ const SHA = 'a'.repeat(64);
 function upload(serverId = 'server-1') {
   return {
     kind: 'upload', clientRequestId: randomUUID(), serverId,
-    scan: { root: '/Users/me/Reports', totalBytes: 5, excluded: [], files: [
+    scan: { root: '/Users/me/Reports', identity: { device: '1', inode: '2' }, totalBytes: 5, excluded: [], files: [
       { path: 'notes.txt', localPath: 'notes.txt', kind: 'file', size: 5, sha256: SHA, mtime: 1, executable: false, chunks: [SHA] },
     ] },
     task: { message: 'Write the report', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } },

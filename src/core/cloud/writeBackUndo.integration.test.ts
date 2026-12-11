@@ -83,6 +83,7 @@ describe('undoing a write-back', () => {
   let app: DeskApp;
   let local: string;
   let modules: Modules;
+  let pick: string | null;
   const authorize = async () => true;
 
   beforeEach(async () => {
@@ -91,7 +92,8 @@ describe('undoing a write-back', () => {
     await nodeFs.mkdir(local);
     disk.appData = path.join(server.dir, 'app');
     disk.home = path.join(server.dir, 'home');
-    app = startDeskApp(server, { appData: disk.appData });
+    pick = null;
+    app = startDeskApp(server, { appData: disk.appData, chooseFolder: async () => pick });
     // The window reaches the main process over `abu:cloud`: requests and answers are copies.
     (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = {
       cloud: async (action: CloudAction, request: Record<string, unknown>) => ({
@@ -147,6 +149,56 @@ describe('undoing a write-back', () => {
 
     await expect(modules.undo.undoTurn(conversationId, loopId, { authorize })).resolves.toEqual({ done: 1, notDone: [] });
     expect(await read('old.bin')).toBe(ORIGINAL);
+  });
+
+  it('treats a replacement directory as missing when undoing a cloud deletion', async () => {
+    await nodeFs.writeFile(path.join(local, 'old.bin'), ORIGINAL);
+    const { conversationId, loopId } = await writeBackTask({ 'old.bin': ORIGINAL }, {});
+    const original = path.join(server.dir, 'original');
+    await nodeFs.rename(local, original);
+    await nodeFs.mkdir(local);
+
+    await expect(modules.undo.planTurnUndo(conversationId, loopId, 'undo', { authorize })).resolves.toEqual({
+      willRestore: [],
+      wontRestore: [{ path: `${local}/old.bin`, display: 'old.bin', reason: 'folder-gone' }],
+    });
+    expect(await nodeFs.readdir(local)).toEqual([]);
+
+    await nodeFs.rmdir(local);
+    await nodeFs.rename(original, local);
+    await expect(modules.undo.undoTurn(conversationId, loopId, { authorize })).resolves.toEqual({ done: 1, notDone: [] });
+    expect(await read('old.bin')).toBe(ORIGINAL);
+  });
+
+  it('restores at the same directory after it is moved and selected, using the original backup', async () => {
+    await nodeFs.mkdir(path.join(local, 'sub'));
+    await nodeFs.writeFile(path.join(local, 'sub', 'old.bin'), ORIGINAL);
+    const { conversationId, loopId } = await writeBackTask({ 'sub/old.bin': ORIGINAL }, {});
+    const moved = path.join(server.dir, 'moved');
+    await nodeFs.rename(local, moved);
+    await nodeFs.mkdir(local);
+    const destination = path.join(moved, 'sub', 'old.bin');
+    const authorizeSelected = vi.fn(async (target: string) => target === destination);
+    const options = { authorize: authorizeSelected, chooseMovedFolder: true };
+
+    await expect(modules.undo.planTurnUndo(conversationId, loopId, 'undo', options)).resolves.toMatchObject({
+      willRestore: [], wontRestore: [expect.objectContaining({ reason: 'folder-gone' })],
+    });
+    pick = local;
+    await expect(modules.undo.planTurnUndo(conversationId, loopId, 'undo', options)).resolves.toMatchObject({
+      willRestore: [], wontRestore: [expect.objectContaining({ reason: 'folder-gone' })],
+    });
+    expect(await nodeFs.readdir(local)).toEqual([]);
+
+    pick = moved;
+    await expect(modules.undo.planTurnUndo(conversationId, loopId, 'undo', options)).resolves.toMatchObject({
+      willRestore: [expect.objectContaining({ path: destination, action: 'put-back' })], wontRestore: [],
+    });
+    expect(await present(destination)).toBe(false);
+    await expect(modules.undo.undoTurn(conversationId, loopId, options)).resolves.toEqual({ done: 1, notDone: [] });
+    expect(authorizeSelected).toHaveBeenLastCalledWith(destination, true);
+    expect(await nodeFs.readFile(destination, 'utf8')).toBe(ORIGINAL);
+    expect(await nodeFs.readdir(local)).toEqual([]);
   });
 
   it('moves a file over 5 MiB the write-back created to the trash', async () => {

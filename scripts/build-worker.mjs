@@ -40,7 +40,7 @@ const packages = new Set([
   // Model and HTTP clients, including their authentication and transport dependencies.
   '@anthropic-ai/sdk', 'undici', 'standardwebhooks', '@stablelib/base64', 'fast-sha256',
   // Validate device tool inputs and protocol messages, and hash canonical operation arguments.
-  '@cfworker/json-schema', 'zod', 'json-canonicalize',
+  '@cfworker/json-schema', 'zod', 'json-canonicalize', 'unicode-case-folding',
   // Extract article text from HTML, including DOM, selector and CSS dependencies.
   '@mozilla/readability', 'linkedom', 'htmlparser2', 'dom-serializer', 'domelementtype', 'domhandler', 'domutils',
   'entities', 'css-select', 'css-what', 'cssom', 'boolbase', 'nth-check', 'uhyphen',

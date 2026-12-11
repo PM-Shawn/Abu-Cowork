@@ -1,7 +1,7 @@
 import { mkdirSync, rmSync } from 'node:fs';
 import { once } from 'node:events';
 import { availableParallelism, totalmem } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { PAIR_TCP_PORT } from '@abu/protocol';
 import { listDevices } from '../store/devices';
 import { createServerIdentity, setPrimaryRelay, type ServerIdentity } from '../store/identity';
@@ -22,6 +22,11 @@ import { listDeviceTools } from './connectors';
 import { registerRunMethods, RunService } from './runs';
 import { registerMigrationMethods } from './migration';
 import { libraryStagingDirectory } from './library';
+import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
+import { holdWorkingFolder } from './heldFolder';
+import { createResults, registerResultMethods } from './results';
+import { createUploads, registerUploadMethods, type Uploads } from './uploads';
+import { createTasks, markWriteBackPending, registerTaskMethods } from './workspaces';
 import { readWorkerSettings } from './workerSettings';
 import { AutomationService } from '../scheduler/timer';
 import { registerAutomationMethods } from '../scheduler/schedules';
@@ -82,11 +87,27 @@ function gateFor(store: Store, identity: ServerIdentity): GateClient | undefined
   return relay === undefined ? undefined : new GateClient(selfDeployedGate(relay), identity.endpointKey, store.now);
 }
 
-export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
+function absoluteDaemonPaths(options: DaemonOptions): DaemonOptions {
+  return {
+    ...options,
+    dataDir: resolve(options.dataDir),
+    adminSocket: resolve(options.adminSocket),
+    runs: options.runs && { ...options.runs, workerPath: resolve(options.runs.workerPath), resourceDir: resolve(options.runs.resourceDir) },
+  };
+}
+
+export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
+  const options = absoluteDaemonPaths(input);
   const adminGid = prepareAdminDirectory(options.adminSocket, options.adminGroup);
   mkdirSync(options.dataDir, { recursive: true, mode: 0o750 });
+  // Work in a task's folder returns here, a folder no task can move (`inFolder`).
+  const startedIn = process.cwd();
+  holdWorkingFolder(options.dataDir);
   const store = openStore(join(options.dataDir, 'abu.db'));
   rmSync(libraryStagingDirectory(store), { recursive: true, force: true });
+  // Offers live in memory: staged downloads and unfinished folder files of a previous run are
+  // no longer anyone's. Upload chunks stay; their uploads resume.
+  rmSync(join(options.dataDir, 'staging'), { recursive: true, force: true });
   const identity = createServerIdentity(store);
   let gate = gateFor(store, identity);
   const pairing = new PairingService({
@@ -122,9 +143,19 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       ensureCertificate: async () => { if (!options.webhookOrigin) await tls.ensureCertificate(); },
     });
   }
+  /** The uploads of the running link services; each start of them replaces it. */
+  let uploads: Uploads | null = null;
   const startLink = async () => {
     const started = await startLinkServices({ store, identity, versions: options.versions, bindPort: options.port, gate: () => gate, browser: () => browser });
-    if (options.runs) registerRunMethods(started.router, () => runs!);
+    uploads?.stop();
+    uploads = createUploads(store, started.transfers);
+    registerUploadMethods(started.router, uploads);
+    registerResultMethods(started.router, createResults(store, started.transfers));
+    registerCloudFolderMethods(started.router, createCloudFolders(store, started.transfers));
+    if (options.runs) {
+      registerRunMethods(started.router, () => runs!);
+      registerTaskMethods(started.router, createTasks(store, () => runs!));
+    }
     if (automation) registerAutomations(started, automation);
     return started;
   };
@@ -138,6 +169,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       // What the paired desktops synced, read again for each run.
       settings: () => readWorkerSettings(store), deviceTools: () => listDeviceTools(store),
       egress: (envId) => new EgressProxy(envId),
+      onRunEnded: (conversationId) => markWriteBackPending(store, conversationId),
     });
     automation = new AutomationService(store, runs, () => link.events);
     registerAutomations(link, automation);
@@ -262,7 +294,9 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       await entry.close();
       await pairing.close();
       await link.stop();
+      uploads?.stop();
       store.close();
+      holdWorkingFolder(startedIn);
     },
   };
 }
@@ -279,7 +313,7 @@ export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: stri
     if (!value) throw new Error(`${name} is not set`);
     return value;
   };
-  return {
+  return absoluteDaemonPaths({
     dataDir: args.dataDir ?? env.ABU_DATA_DIR ?? DEFAULT_DATA_DIR,
     webhookOrigin: env.ABU_WEBHOOK_ORIGIN,
     acmeDirectoryUrl: env.ABU_ACME_DIRECTORY_URL,
@@ -293,5 +327,5 @@ export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: stri
       workerPath,
       resourceDir: required(DAEMON_REQUIRED_ENV.resourceDir),
     },
-  };
+  });
 }

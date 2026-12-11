@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, statSync } from 'node:fs';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { connect, createServer, type Server, type Socket } from 'node:net';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CloudClient, type CloudEvent } from '@/core/cloud/client';
 import { readTaskPreferences } from '@/core/cloud/migrationManifest';
@@ -15,12 +15,23 @@ import { testDir, type TestDir } from '../testing/fixtures';
 import { memoryCursor, pairTestDevice } from '../testing/linkFixture';
 import { startFakeModel } from '../worker/testing/fakeModelServer';
 import { mayAdminister, prepareAdminDirectory, startAdminSocket } from './adminSocket';
-import { startDaemon, type Daemon } from './main';
+import { daemonOptionsFrom, startDaemon, type Daemon } from './main';
 import { LocalEnvDriver } from './testing/localEnvDriver';
 import { heldAnswer, script } from './testing/runFixture';
 
 describe('admin socket', () => {
   const servers: Server[] = [];
+
+  it('resolves daemon paths relative to the launch directory before changing it', () => {
+    const env = { ABU_ENV_IMAGE_VERSION: 'test-image', ABU_RESOURCE_DIR: 'resources' };
+    const options = daemonOptionsFrom(env, { dataDir: 'data', adminSocket: 'run/admin.sock' }, '0.63.0', 'bin/worker.mjs');
+
+    expect(options).toMatchObject({
+      dataDir: resolve('data'),
+      adminSocket: resolve('run/admin.sock'),
+      runs: { workerPath: resolve('bin/worker.mjs'), resourceDir: resolve('resources') },
+    });
+  });
 
   describe('npm abu command', () => {
     beforeAll(async () => {

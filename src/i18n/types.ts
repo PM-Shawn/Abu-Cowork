@@ -4644,6 +4644,7 @@ export interface TranslationDict {
     migrationConfirm: string;
     migrationRetry: string;
     libraryFileError: string;
+    uploadHardLink: string;
     thisComputer: string;
     runLocation: string;
     computerMustBeOn: string;

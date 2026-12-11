@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { RpcErrorCode } from '@abu/protocol';
 import { createLibrary } from '../daemon/library';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { manualClock, testDir, testStore, type TestDir } from '../testing/fixtures';
-import { TransferRegistry, TRANSFER_TTL_MS } from './transfers';
+import { SPEED_TEST_DEADLINE_MS, TransferRegistry, TRANSFER_TTL_MS } from './transfers';
 
 const content = Buffer.from('library content');
 const sha256 = createHash('sha256').update(content).digest('hex');
@@ -58,6 +59,23 @@ describe('bulk library uploads', () => {
     expect(await upload(first, 0, Buffer.alloc(file.size))).toEqual({ ok: false, reason: 'digestMismatch' });
     expect(transfers.offerUpload(deviceId, dir.path, file)).toBeTypeOf('string');
     expect(() => transfers.offerUpload(deviceId, dir.path, { ...file, size: file.size + 1 })).toThrow();
+  });
+
+  it('answers an owner that fails to take the upload with an internal error, keeps its cause in the log and releases the reservation', async () => {
+    transfers = new TransferRegistry(manualClock(), () => file.size);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const first = transfers.offerUpload(deviceId, dir.path, file, 'request', () => { throw new Error('disk detached at /srv/private'); });
+    try {
+      expect(await upload(first, 0, content)).toEqual({
+        ok: false, reason: 'refused', error: { code: RpcErrorCode.internalError, message: 'The server could not keep the uploaded file' },
+      });
+      expect(log).toHaveBeenCalledOnce();
+      expect(String(log.mock.calls[0][1])).toContain('disk detached');
+    } finally {
+      log.mockRestore();
+    }
+    expect(existsSync(join(dir.path, first))).toBe(false);
+    expect(transfers.offerUpload(deviceId, dir.path, file)).toBeTypeOf('string');
   });
 
   it('releases reservations when a device replaces, cancels or lets an offer expire', () => {
@@ -124,5 +142,121 @@ describe('bulk library uploads', () => {
     } finally {
       fixture.dispose();
     }
+  });
+});
+
+describe('speed tests', () => {
+  const BLOCK = Buffer.alloc(64 * 1024 * 1024);
+
+  /**
+   * Sends the test data of a speed test, `blocks` blocks of 64 MiB, each read moving the clock
+   * on by `step` ms, and the read of its end by `endStep` ms. Tells how many blocks the server
+   * read, its reply and whether it closed the connection.
+   */
+  async function speedTest(transfers: TransferRegistry, clock: ReturnType<typeof manualClock>, transferId: string, blocks: number, step = 0,
+    endStep = 0) {
+    const header = Buffer.from(JSON.stringify({ kind: 'upload', transferId, offset: 0 }) + '\n');
+    let read = 0;
+    let headerSent = false;
+    const replies: Uint8Array[] = [];
+    let closed = false;
+    const stream = {
+      read: async () => {
+        if (!headerSent) {
+          headerSent = true;
+          return header;
+        }
+        if (read === blocks) {
+          clock.advance(endStep);
+          return null;
+        }
+        read++;
+        clock.advance(step);
+        return BLOCK;
+      },
+      write: async (chunk: Uint8Array) => { replies.push(chunk); },
+      finish: async () => {},
+    };
+    let accepted = false;
+    const connection = {
+      acceptBi: async () => {
+        if (accepted || closed) throw end;
+        accepted = true;
+        return stream;
+      },
+      close: () => { closed = true; },
+    };
+    await transfers.serve(connection, deviceId, () => {}).catch((error: unknown) => { if (error !== end) throw error; });
+    return { read, reply: JSON.parse(Buffer.concat(replies).toString('utf8')) as unknown, closed };
+  }
+
+  it('stops reading test data once it passes 1 GiB, answers sizeMismatch and closes the connection', async () => {
+    const clock = manualClock();
+    const transfers = new TransferRegistry(clock);
+    const result = await speedTest(transfers, clock, transfers.offerSpeedTest(deviceId), 40);
+    expect(result).toEqual({ read: 17, reply: { ok: false, reason: 'sizeMismatch' }, closed: true });
+  });
+
+  it('ends a speed test that runs past its deadline', async () => {
+    const clock = manualClock();
+    const transfers = new TransferRegistry(clock);
+    const result = await speedTest(transfers, clock, transfers.offerSpeedTest(deviceId), 10, SPEED_TEST_DEADLINE_MS / 4);
+    expect(result).toEqual({ read: 5, reply: { ok: false, reason: 'expired' }, closed: true });
+  });
+
+  it('answers expired when the end of the test data arrives after the deadline', async () => {
+    const clock = manualClock();
+    const transfers = new TransferRegistry(clock);
+    // The one block is read in time; the end of the stream arrives past the deadline.
+    const result = await speedTest(transfers, clock, transfers.offerSpeedTest(deviceId), 1, 0, SPEED_TEST_DEADLINE_MS + 1);
+    expect(result).toEqual({ read: 1, reply: { ok: false, reason: 'expired' }, closed: true });
+  });
+
+  it('answers expired and closes the connection at the deadline while a read is still waiting', async () => {
+    vi.useFakeTimers();
+    try {
+      const transfers = new TransferRegistry(manualClock());
+      const header = Buffer.from(JSON.stringify({ kind: 'upload', transferId: transfers.offerSpeedTest(deviceId), offset: 0 }) + '\n');
+      let headerSent = false;
+      const replies: Uint8Array[] = [];
+      let closed = false;
+      const stream = {
+        read: async () => {
+          if (headerSent) return new Promise<Uint8Array | null>(() => {});
+          headerSent = true;
+          return header;
+        },
+        write: async (chunk: Uint8Array) => { replies.push(chunk); },
+        finish: async () => {},
+      };
+      let accepted = false;
+      const connection = {
+        acceptBi: async () => {
+          if (accepted || closed) throw end;
+          accepted = true;
+          return stream;
+        },
+        close: () => { closed = true; },
+      };
+      const serving = transfers.serve(connection, deviceId, () => {});
+      await vi.advanceTimersByTimeAsync(SPEED_TEST_DEADLINE_MS);
+      await serving;
+      expect({ reply: JSON.parse(Buffer.concat(replies).toString('utf8')) as unknown, closed }).toEqual({
+        reply: { ok: false, reason: 'expired' }, closed: true,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps one unused speed test offer for each computer', async () => {
+    const clock = manualClock();
+    const transfers = new TransferRegistry(clock);
+    const first = transfers.offerSpeedTest(deviceId);
+    const other = transfers.offerSpeedTest('desktop-b');
+    const second = transfers.offerSpeedTest(deviceId);
+    expect((await speedTest(transfers, clock, first, 1)).reply).toEqual({ ok: false, reason: 'unknownTransfer' });
+    expect((await speedTest(transfers, clock, second, 1)).reply).toEqual({ ok: true });
+    expect(other).not.toBe(second);
   });
 });

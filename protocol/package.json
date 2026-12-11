@@ -13,6 +13,7 @@
     "./worker": "./src/worker.ts"
   },
   "dependencies": {
+    "unicode-case-folding": "2.1.0",
     "zod": "4.6.7"
   }
 }

@@ -461,6 +461,7 @@ struct Session {
     entries: HashMap<String, Entry>, created: HashMap<PathBuf, String>, serial: u64,
     searches: HashMap<String, regex::Regex>, search_bytes: usize,
     stream_writes: HashMap<String, u64>,
+    publication: Option<crate::file_publication::Publication>, publication_selected: bool,
 }
 
 impl Session {
@@ -839,6 +840,42 @@ impl Session {
             return Ok(result);
         }
         let reference = text(params, "reference")?;
+        if action == "publication-target" {
+            if self.publication_selected { return Err(refused()); }
+            let parent = self.observation(reference)?;
+            if parent.target.purpose != "traverse" || !parent.resolved.is_dir || parent.resolved.is_symlink {
+                return Err(refused());
+            }
+            let publication = crate::file_publication::Publication::new(reference.to_owned(),
+                Arc::clone(parent.resolved.file.as_ref().ok_or_else(refused)?), text(params, "name")?)?;
+            let description = publication.describe();
+            self.publication = Some(publication);
+            self.publication_selected = true;
+            return Ok(description);
+        }
+        if action == "publication-write" {
+            let publication = self.publication.take().ok_or_else(refused)?;
+            if publication.reference != reference { return Err(refused()); }
+            let replace = params.get("replace").and_then(Value::as_bool).ok_or_else(refused)?;
+            let mode = params.get("mode").map(|mode| mode.as_u64().filter(|mode| *mode <= 0o777)
+                .map(|mode| mode as u32).ok_or_else(refused)).transpose()?;
+            let staging_name = text(params, "stagingName")?;
+            let validate = || self.observation(reference).map(|_| ());
+            if let Some(source) = params.get("sourceReference") {
+                let source = self.observation(source.as_str().ok_or_else(refused)?)?;
+                if source.target.purpose != "read" || source.target.follow || !source.resolved.is_file
+                    || source.resolved.is_symlink { return Err(refused()); }
+                let size = params.get("size").and_then(Value::as_u64).ok_or_else(refused)?;
+                let reader = source.resolved.file.as_ref().ok_or_else(refused)?;
+                if reader.metadata().map_err(io_error)?.len() != size { return Err(refused()); }
+                return publication.write(staging_name, crate::file_publication::Content::File { reader, size },
+                    replace, mode, validate);
+            }
+            let bytes = params.get("bytes").and_then(Value::as_array).filter(|bytes| bytes.len() <= 1024 * 1024)
+                .ok_or_else(refused)?.iter().map(|byte| byte.as_u64().filter(|byte| *byte <= 255)
+                    .map(|byte| byte as u8).ok_or_else(refused)).collect::<Result<Vec<_>, _>>()?;
+            return publication.write(staging_name, crate::file_publication::Content::Bytes(bytes), replace, mode, validate);
+        }
         if action == "ensure-parent" { self.create_missing(reference, false)?; return Ok(Value::Null); }
         if action == "trash" { return self.prepare_trash(reference, params); }
         if action == "search-lines" {
@@ -965,7 +1002,8 @@ pub(crate) fn handle(params: &Value) -> Result<Value, HelperError> {
         let targets = params.get("targets").and_then(Value::as_array).ok_or_else(refused)?
             .iter().map(Target::parse).collect::<Result<Vec<_>, _>>()?;
         sessions.insert(id, Session { id, cancelled, targets, observations: HashMap::new(), entries: HashMap::new(),
-            created: HashMap::new(), serial: 0, searches: HashMap::new(), search_bytes: 0, stream_writes: HashMap::new() });
+            created: HashMap::new(), serial: 0, searches: HashMap::new(), search_bytes: 0, stream_writes: HashMap::new(),
+            publication: None, publication_selected: false });
         return Ok(json!({ "session": id.to_string() }));
     }
     sessions.get_mut(&id).ok_or_else(refused)?.run(params)

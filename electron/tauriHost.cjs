@@ -1968,10 +1968,23 @@ function registerTauriHost(app, options = {}) {
     get native() { return require('../link-native/index.cjs'); },
     appVersion: app.getVersion(),
     dataDir: path.join(abuAppDataDir(app), 'cloud'),
+    appDataDir: abuAppDataDir(app),
+    trash: (absolute) => require('electron').shell.trashItem(absolute),
     libraryRoot: path.join(app.getPath('home'), '.abu'),
     secrets: deviceSecrets,
+    // 「选择存放位置」: the main process keeps the folder the person picks as one results may go into.
+    chooseFolder: async () => {
+      const win = getMainWindow();
+      const options = { properties: ['openDirectory', 'createDirectory'] };
+      const result = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
+      return result.canceled || result.filePaths.length === 0 ? null : result.filePaths[0];
+    },
+    onScanProgress: (progress) => emitEvent('cloud-scan-progress', progress),
   });
   app.on('will-quit', () => { void cloudHost.dispose(); });
+  // A computer that slept lost its cloud connection: the renderer connects again and resumes
+  // the uploads and write-backs its records keep (tech plan §11.1).
+  powerMonitor.on('resume', () => emitEvent('cloud-power-resume', null));
   ipcMain.handle(CLOUD_CHANNEL, (e, payload) => {
     assertTrustedMainIpcSender(e);
     return cloudReply(cloudHost, payload);

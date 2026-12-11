@@ -209,8 +209,6 @@ it('returns the ACME refusal to the paired desktop without saving the trigger, t
     await client.call('triggers.adopt', { ...save, clientRequestId: newRequestId() });
     await expect(client.call('triggers.delete', { triggerId: trigger.id, releasedOnly: true, clientRequestId: newRequestId() })).rejects.toThrow('runs in the cloud');
     expect((await client.call('triggers.list', {})).items[0]?.location).toBe('cloud');
-    store.db.prepare('INSERT INTO cloud_folders (id,name,created_at) VALUES (?,?,?)').run('reports', 'Reports', 1);
-    expect(await client.call('cloudFolders.list', {})).toEqual({ items: [{ id: 'reports', name: 'Reports', createdAt: 1 }] });
   } finally {
     client.close();
     await serving;

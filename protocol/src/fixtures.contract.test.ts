@@ -182,6 +182,8 @@ describe('RPC validation', () => {
 
   it('rejects a write-back link that leaves its folder', () => {
     const result = methods['results.changes'].result.safeParse({
+      revision: 1,
+      excluded: [],
       changes: [{
         kind: 'created', path: 'links/current.txt', size: 20, executable: false,
         newSha256: 'a'.repeat(64), linkTarget: '../../outside.txt',

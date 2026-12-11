@@ -44,6 +44,22 @@ export const fileChanges = z.array(z.discriminatedUnion('kind', [
   z.strictObject({ ...changeFields, kind: z.literal('deleted'), baseSha256: sha256, newSha256: z.null().optional() }),
 ]).refine((change) => !('linkTarget' in change) || change.linkTarget === undefined ||
   linkStaysInFolder(change.path, change.linkTarget), { message: 'Expected a link target inside the folder' }));
+/** The longest name of an excluded result, in UTF-8 bytes. */
+export const MAX_EXCLUDED_NAME_BYTES = 1024;
+const utf8 = new TextEncoder();
+/**
+ * An entry of the task folder that stays on the server, with why: names a computer may hold as
+ * one file (`portablePathKey`), a file with another hard link, a link out of the folder, neither
+ * file, folder nor link, or a name not every computer can hold (`isPortableName`). `name` is its
+ * path in the folder, cut to `MAX_EXCLUDED_NAME_BYTES`, for showing only: it may be a name no
+ * computer can write, so it is never checked as a path and never used for a file operation.
+ */
+export const excludedResult = z.strictObject({
+  name: z.string().min(1).refine((name) => utf8.encode(name).length <= MAX_EXCLUDED_NAME_BYTES,
+    { message: `Expected at most ${MAX_EXCLUDED_NAME_BYTES} bytes` }),
+  reason: z.enum(['nameConflict', 'hardLink', 'linkOutside', 'special', 'unportableName']),
+});
+const resultRevision = uint;
 const appliedFile = z.discriminatedUnion('outcome', [
   z.strictObject({ path: filePath, outcome: z.literal('written'), newSha256: sha256 }),
   z.strictObject({ path: filePath, outcome: z.enum(['deleted', 'savedAside', 'skipped']), newSha256: sha256.optional() }),
@@ -53,23 +69,44 @@ const folderFile = z.strictObject({ path: filePath, size: uint, sha256, mtime: t
 const uploadTransfer = transfer.extend({ kind: z.literal('upload') });
 const downloadTransfer = transfer.extend({ kind: z.literal('download') });
 
+/** The most test data one speed test sends; the server refuses more (tech plan §11.1). */
+export const MAX_SPEED_TEST_BYTES = 1024 ** 3;
+
 export const fileMethods = {
+  // Before sending (tech plan §11.1): the server's free space, and with `speedTest` an upload
+  // the computer fills with test data for 2 seconds and the server throws away.
+  'uploads.estimate': {
+    params: z.strictObject({ speedTest: z.boolean() }),
+    result: z.strictObject({ freeBytes: uint, capacityKind: z.enum(['disk', 'plan']), speedTest: uploadTransfer.optional() }),
+  },
+  /**
+   * A folder that does not fit in the free space (`uploadSpaceNeeded`) is answered with
+   * `noSpace` and the space it needs; nothing of a new upload is kept then.
+   */
   'uploads.begin': {
     params: mutation({ files: z.array(uploadFile) }),
-    result: z.strictObject({ uploadId: id, missing: z.array(sha256), freeBytes: uint, capacityKind: z.enum(['disk', 'plan']) }),
+    result: z.union([
+      z.strictObject({ uploadId: id, missing: z.array(sha256), freeBytes: uint, capacityKind: z.enum(['disk', 'plan']) }),
+      z.strictObject({ noSpace: z.literal(true), neededBytes: uint, freeBytes: uint, capacityKind: z.enum(['disk', 'plan']) }),
+    ]),
   },
   'uploads.put': { params: mutation({ uploadId: id, chunkSha256: sha256 }), result: uploadTransfer },
   'uploads.commit': { params: mutation({ uploadId: id }), result: z.strictObject({ workspaceId: id }) },
+  /** `revision` counts the runs whose results the folder holds; each run that ends adds one. */
   'results.changes': {
     params: z.strictObject({ conversationId: id }),
-    result: z.strictObject({ changes: fileChanges }),
+    result: z.strictObject({ revision: resultRevision, changes: fileChanges, excluded: z.array(excludedResult) }),
   },
   'results.get': {
     params: z.strictObject({ conversationId: id, path: filePath }),
-    result: transfer.extend({ kind: z.enum(['download', 'writeBack']) }),
+    result: transfer.extend({ kind: z.enum(['download', 'writeBack']), revision: resultRevision, sha256, size: uint }),
   },
+  /**
+   * Taken only from the computer the task came from. A receipt for an earlier `revision` than
+   * the current one is answered as handled and changes nothing.
+   */
   'results.applied': {
-    params: mutation({ conversationId: id, applied: z.array(appliedFile) }),
+    params: mutation({ conversationId: id, revision: resultRevision, applied: z.array(appliedFile) }),
     result: ack,
   },
   'cloudFolders.list': { params: empty, result: z.strictObject({ items: z.array(cloudFolder) }) },

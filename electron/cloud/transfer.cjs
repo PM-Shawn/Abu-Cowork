@@ -1,0 +1,884 @@
+'use strict';
+
+/**
+ * The bytes and files of cloud tasks, in the main process (tech plan §11): a folder's chunks go
+ * up over `abu-bulk/1`, results come down into staging and are put in place in the computer's
+ * folder without overwriting a file the person changed. The renderer drives the steps over
+ * `abu:cloud`; each request is checked here against the records this process keeps, so a page
+ * can only send the files of a folder it scanned and only write inside the task's folder.
+ */
+
+const { createHash, randomBytes, randomUUID } = require('node:crypto');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { CHUNK_BYTES, linkStaysInFolder, scanFolder, uploadExclusion } = require('./scanWorker.cjs');
+const { folderIdentity, sameFolderIdentity } = require('./folderIdentity.cjs');
+const { placeCopy } = require('./writeBackCopies.cjs');
+
+const READ_CHUNK = 256 * 1024;
+const CHANGED = Symbol('changed');
+const MAX_ACK_BYTES = 4096;
+/** How long a speed test sends test data (tech plan §11.1). */
+const SPEED_TEST_MS = 2000;
+/** An upload's speed is kept once it has sent this much; a few small files say little. */
+const MIN_MEASURED_BYTES = 1024 * 1024;
+const MAX_ASIDE_NAMES = 1000;
+const SHA256 = /^[0-9a-f]{64}$/u;
+
+function hostError(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+function assertUploadLinkCount(stat) {
+  if (stat.nlink > 1) throw hostError('hardLink', 'A file with another hard link cannot be sent to the cloud');
+}
+
+function schemas() {
+  return require('../../src/core/cloud/uploadRecords.ts');
+}
+
+function protocol() {
+  return require('../../protocol/src/index.ts');
+}
+
+/** A canonical relative path: slash separated, no empty, `.` or `..` parts. */
+function relativePath(value) {
+  if (typeof value !== 'string' || value === '' || value.startsWith('/') || value.includes('\\') || value.includes('\u0000')
+    || /^[a-z]:/iu.test(value) || value.split('/').some((part) => part === '' || part === '.' || part === '..')) {
+    throw hostError('invalid', 'Invalid relative path');
+  }
+  return value;
+}
+
+function absoluteFolder(value) {
+  if (typeof value !== 'string' || !path.isAbsolute(value) || value.includes('\u0000')) throw hostError('invalid', 'Invalid folder');
+  return path.resolve(value);
+}
+
+function sha256Of(value) {
+  if (typeof value !== 'string' || !SHA256.test(value)) throw hostError('invalid', 'Invalid sha256');
+  return value;
+}
+
+function conversationFolder(value) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9-]{1,128}$/u.test(value)) throw hostError('invalid', 'Invalid conversation');
+  return value;
+}
+
+/** The turn of changes a write-back request belongs to: its conversation and loop. */
+function turnOf(request) {
+  return { conversationId: conversationFolder(request.conversationId), loopId: conversationFolder(request.loopId) };
+}
+
+async function digestFile(file) {
+  const hash = createHash('sha256');
+  const handle = await fs.open(file, 'r');
+  try {
+    for await (const chunk of handle.createReadStream()) hash.update(chunk);
+  } finally {
+    await handle.close();
+  }
+  return hash.digest('hex');
+}
+
+const linkDigest = (target) => createHash('sha256').update(target).digest('hex');
+
+const bytesPerSecond = (bytes, milliseconds) => Math.max(1, Math.round((bytes * 1000) / Math.max(1, milliseconds)));
+
+async function lstatOrNull(file) {
+  try {
+    return await fs.lstat(file);
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+/** The server's one-line answer to an upload stream (`bulkUploadAckSchema`). */
+async function readAck(channel) {
+  let reply = Buffer.alloc(0);
+  for (let chunk = await channel.read(MAX_ACK_BYTES); chunk !== null; chunk = await channel.read(MAX_ACK_BYTES)) {
+    reply = Buffer.concat([reply, chunk]);
+    if (reply.length > MAX_ACK_BYTES) throw hostError('invalid', 'Invalid upload acknowledgement');
+  }
+  const line = reply.toString('utf8');
+  if (!line.endsWith('\n') || line.indexOf('\n') !== line.length - 1) throw hostError('invalid', 'Invalid upload acknowledgement');
+  const result = protocol().bulkUploadAckSchema.safeParse(JSON.parse(line));
+  if (!result.success) throw hostError('invalid', 'Invalid upload acknowledgement');
+  return result.data;
+}
+
+/** 「名（云端）.ext」, then 「名（云端 2）.ext」, 「名（云端 3）.ext」... (tech plan §11.2 step 3). */
+function asideName(name, attempt) {
+  const extension = path.extname(name);
+  const stem = extension ? name.slice(0, -extension.length) : name;
+  return `${stem}（云端${attempt === 1 ? '' : ` ${attempt}`}）${extension}`;
+}
+
+/** The aside name of `relative`, in the same folder. */
+function asideRelative(relative, attempt) {
+  const parent = path.posix.dirname(relative);
+  const name = asideName(path.posix.basename(relative), attempt);
+  return parent === '.' ? name : `${parent}/${name}`;
+}
+
+/**
+ * The entry of `directory` that is `name`, as the disk spells it: names compare in NFC, the way
+ * the server lists them (macOS may keep a name in NFD; Windows and Linux compare byte for
+ * byte). Null when there is none; two entries that are one name in NFC are refused.
+ */
+async function diskName(directory, name) {
+  const wanted = name.normalize('NFC');
+  const names = (await fs.readdir(directory)).filter((entry) => entry.normalize('NFC') === wanted);
+  if (names.length > 1) throw hostError('blocked', 'Two files of the folder have this name');
+  return names[0] ?? null;
+}
+
+/**
+ * The folder that holds `relative` below `root`, where each folder on the way is a real
+ * folder; missing ones are made when `create` is set. Null when one is missing otherwise.
+ */
+async function parentInside(root, relative, create) {
+  let current = root;
+  for (const part of relative.split('/').slice(0, -1)) {
+    const spelled = await diskName(current, part);
+    current = path.join(current, spelled ?? part);
+    if (spelled === null) {
+      if (!create) return null;
+      await fs.mkdir(current);
+    } else if (!(await fs.lstat(current)).isDirectory()) {
+      throw hostError('blocked', 'A file or link stands where a folder is expected');
+    }
+  }
+  return current;
+}
+
+/** The absolute path of `relative` as the disk spells it, or null when nothing is there. */
+async function existingPath(root, relative) {
+  const parent = await parentInside(root, relative, false);
+  if (parent === null) return null;
+  const name = await diskName(parent, path.basename(relative));
+  return name === null ? null : path.join(parent, name);
+}
+
+/** What the computer's folder holds at a path. */
+async function inspectFile(root, relative) {
+  const absolute = await existingPath(root, relative);
+  return absolute === null ? { kind: 'absent' } : inspectEntry(absolute);
+}
+
+/** What is at an absolute path, the final link not followed. */
+async function inspectEntry(absolute) {
+  const stat = await lstatOrNull(absolute);
+  if (stat === null) return { kind: 'absent' };
+  if (stat.isSymbolicLink()) {
+    const linkTarget = (await fs.readlink(absolute)).split(path.sep).join('/');
+    return { kind: 'symlink', linkTarget, sha256: linkDigest(linkTarget) };
+  }
+  if (stat.isFile()) return { kind: 'file', sha256: await digestFile(absolute), size: stat.size, mode: stat.mode & 0o777 };
+  return { kind: 'other' };
+}
+
+/**
+ * No-overwrite publication through the native helper (`file_publication.rs`): `write` copies
+ * every byte of the source under `stagingName` beside the name and renames it there. The app
+ * uses it through `recordStaging` (`temporaryNames.cjs`), which names and records the staging file.
+ */
+function createNativePublisher(createNativeFileSession) {
+  return {
+    async select(directory, name, sourcePath) {
+      const folder = { path: directory, purpose: 'traverse', followFinalSymlink: false };
+      const source = { path: sourcePath, purpose: 'read', followFinalSymlink: false };
+      const session = createNativeFileSession([folder, source]);
+      try {
+        const parent = await session.request('observe', folder);
+        const input = await session.request('observe', source);
+        const target = await session.request('publication-target', { reference: parent.reference, name });
+        if (typeof target?.exists !== 'boolean') throw new Error('Invalid native publication target');
+        return {
+          exists: target.exists,
+          async write({ size, replace, mode, stagingName }) {
+            const result = await session.request('publication-write', {
+              reference: parent.reference, sourceReference: input.reference, size, replace, stagingName,
+              ...(mode === undefined ? {} : { mode }),
+            });
+            if (result?.published !== true) throw new Error('Invalid native publication result');
+          },
+          release: () => session.release(),
+        };
+      } catch (error) {
+        await session.release();
+        throw error;
+      }
+    },
+  };
+}
+
+/**
+ * @param {{
+ *   dataDir: string,
+ *   records: ReturnType<typeof import('./uploadRecords.cjs').createUploadRecords>,
+ *   publisher: ReturnType<typeof import('./temporaryNames.cjs').recordStaging>,
+ *   openBulk: (server: object) => Promise<{ openStream(): Promise<{ write(b: Uint8Array): Promise<void>, finish(): Promise<void>, read(n: number): Promise<Uint8Array | null> }>, closed(): Promise<{ code: number, reason: string } | null>, close(): Promise<void> }>,
+ *   pairedServerId: () => string | null,
+ *   chooseFolder: () => Promise<string | null>,
+ *   copies: ReturnType<typeof import('./writeBackCopies.cjs').createWriteBackCopies>,
+ *   platform?: string,
+ *   scan?: typeof scanFolder,
+ *   onScanProgress?: (progress: { root: string, files: number, bytes: number }) => void,
+ *   clock?: () => number,
+ * }} options
+ */
+function createTransferHost(options) {
+  const {
+    dataDir, records, publisher, openBulk, pairedServerId, chooseFolder, copies, platform = process.platform, scan = scanFolder,
+    onScanProgress = () => {}, clock = () => performance.now(),
+  } = options;
+  const ABSENT = { kind: 'absent' };
+  const stagingRoot = path.join(dataDir, 'writeback');
+  /** Folders picked for saving single files while the app runs. */
+  const saveFolders = new Set();
+  /** The `abu-bulk/1` connection, with the server it goes to: `{ serverId, connection }`. */
+  let bulk = null;
+
+  function requirePaired(server) {
+    if (pairedServerId() !== server.serverId) throw hostError('invalid', 'This computer is no longer paired with the server of the transfer');
+  }
+
+  /**
+   * A stream for one transfer to `server`. A connection to another server is closed first, and
+   * the stream is given out only while `server` is still the paired one and its connection
+   * still the current one, so a transfer header never goes to another server.
+   */
+  async function stream(server) {
+    return (await streamOn(server)).channel;
+  }
+
+  /** `stream`, with the connection it is on. */
+  async function streamOn(server) {
+    requirePaired(server);
+    if (bulk && bulk.serverId !== server.serverId) await closeBulk();
+    bulk ??= { serverId: server.serverId, connection: openBulk(server) };
+    const entry = bulk;
+    const connection = await entry.connection;
+    const channel = await connection.openStream();
+    if (bulk !== entry) throw hostError('invalid', 'The connection to the server was closed');
+    requirePaired(server);
+    return { channel, connection };
+  }
+
+  /** Closes the connection; the next transfer dials again. */
+  async function closeBulk() {
+    const ended = bulk;
+    bulk = null;
+    if (ended) await (await ended.connection).close();
+  }
+
+  /**
+   * A transfer that failed may have lost its connection (the computer slept): the next one
+   * dials again. The failure itself reaches the renderer, which resumes from its records.
+   */
+  async function overBulk(work) {
+    try {
+      return await work();
+    } catch (error) {
+      await closeBulk();
+      throw error;
+    }
+  }
+
+  function uploadRecord(server, clientRequestId) {
+    const record = records.get('upload', clientRequestId);
+    if (!record || record.serverId !== server.serverId) throw hostError('invalid', 'Unknown cloud upload');
+    return record;
+  }
+
+  function writeBackRecord(server, clientRequestId) {
+    const record = records.get('writeBack', clientRequestId);
+    if (!record || record.serverId !== server.serverId) throw hostError('invalid', 'Unknown cloud write-back');
+    return record;
+  }
+
+  /** The bytes of one chunk of the scanned folder, checked against the digest it had. */
+  async function readChunk(record, digest) {
+    for (const file of record.scan.files) {
+      const index = file.chunks.indexOf(digest);
+      if (index < 0) continue;
+      const offset = index * CHUNK_BYTES;
+      const length = Math.min(CHUNK_BYTES, file.size - offset);
+      const bytes = Buffer.alloc(length);
+      const handle = await fs.open(path.join(record.scan.root, file.localPath), 'r');
+      try {
+        assertUploadLinkCount(await handle.stat());
+        let filled = 0;
+        while (filled < length) {
+          const { bytesRead } = await handle.read(bytes, filled, length - filled, offset + filled);
+          if (bytesRead === 0) break;
+          filled += bytesRead;
+        }
+        if (filled !== length) throw hostError('sourceChanged', `${file.path} changed after it was read`);
+      } finally {
+        await handle.close();
+      }
+      if (createHash('sha256').update(bytes).digest('hex') !== digest) throw hostError('sourceChanged', `${file.path} changed after it was read`);
+      return bytes;
+    }
+    throw hostError('invalid', 'The chunk is not part of the upload');
+  }
+
+  async function sendChunk(server, request) {
+    const record = uploadRecord(server, request.clientRequestId);
+    const digest = sha256Of(request.chunkSha256);
+    const header = protocol().bulkHeaderSchema.parse(request.header);
+    if (header.kind !== 'upload') throw hostError('invalid', 'Invalid upload header');
+    const bytes = await readChunk(record, digest);
+    if (header.offset > bytes.length) throw hostError('invalid', 'Invalid upload offset');
+    const started = clock();
+    const channel = await stream(server);
+    await channel.write(Buffer.from(JSON.stringify({ transferId: header.transferId, kind: 'upload', offset: header.offset }) + '\n'));
+    for (let offset = header.offset; offset < bytes.length; offset += READ_CHUNK) {
+      await channel.write(bytes.subarray(offset, Math.min(offset + READ_CHUNK, bytes.length)));
+    }
+    await channel.finish();
+    const ack = await readAck(channel);
+    if (ack.ok) measureUpload(server, record.clientRequestId, bytes.length - header.offset, clock() - started);
+    return ack;
+  }
+
+  /** Bytes sent and time taken by each upload while the app runs. */
+  const meters = new Map();
+
+  /**
+   * Keeps the speed of the upload so far as the server's last measured speed, once it has sent
+   * enough to tell (tech plan §11.1: the next estimate divides by it).
+   */
+  function measureUpload(server, clientRequestId, bytes, milliseconds) {
+    const meter = meters.get(clientRequestId) ?? { bytes: 0, milliseconds: 0 };
+    meter.bytes += bytes;
+    meter.milliseconds += milliseconds;
+    meters.set(clientRequestId, meter);
+    if (meter.bytes >= MIN_MEASURED_BYTES) records.saveSpeed(server.serverId, bytesPerSecond(meter.bytes, meter.milliseconds));
+  }
+
+  /**
+   * Sends test data to the server's speed test offer for 2 seconds and keeps the speed: the
+   * bytes sent over the time until the server answered that it read them all.
+   */
+  async function speedTest(server, request) {
+    const header = protocol().bulkHeaderSchema.parse(request.header);
+    if (header.kind !== 'upload' || header.offset !== 0) throw hostError('invalid', 'Invalid speed test header');
+    const data = randomBytes(READ_CHUNK);
+    const started = clock();
+    const channel = await stream(server);
+    await channel.write(Buffer.from(JSON.stringify({ transferId: header.transferId, kind: 'upload', offset: 0 }) + '\n'));
+    let sent = 0;
+    do {
+      await channel.write(data);
+      sent += data.length;
+    } while (clock() - started < SPEED_TEST_MS && sent + data.length <= protocol().MAX_SPEED_TEST_BYTES);
+    await channel.finish();
+    const ack = await readAck(channel);
+    if (!ack.ok) throw hostError('invalid', `The server did not take the speed test: ${ack.reason}`);
+    const speed = bytesPerSecond(sent, clock() - started);
+    records.saveSpeed(server.serverId, speed);
+    return { bytesPerSecond: speed };
+  }
+
+  function stagedPath(group, digest) {
+    return path.join(stagingRoot, conversationFolder(group), sha256Of(digest));
+  }
+
+  async function checkedCopy(file, sha256) {
+    if (!(await lstatOrNull(file))?.isFile()) return false;
+    if (await digestFile(file) === sha256) return true;
+    await fs.unlink(file);
+    return false;
+  }
+
+  async function readDownloadChunk(channel, connection) {
+    try {
+      return await channel.read(READ_CHUNK);
+    } catch (error) {
+      if ((await connection.closed())?.reason !== protocol().BULK_CLOSE_CHANGED.reason) throw error;
+      return CHANGED;
+    }
+  }
+
+  /**
+   * Downloads a file into `final`, resuming a partial download, and checks its digest. A file
+   * already there was checked when it arrived.
+   */
+  async function download(server, headerValue, final, sha256) {
+    if (await checkedCopy(final, sha256)) return null;
+    const header = protocol().bulkHeaderSchema.parse(headerValue);
+    if (header.kind !== 'download') throw hostError('invalid', 'Invalid download header');
+    await fs.mkdir(path.dirname(final), { recursive: true, mode: 0o700 });
+    const partial = `${final}.part`;
+    const offset = (await lstatOrNull(partial))?.size ?? 0;
+    const { channel, connection } = await streamOn(server);
+    await channel.write(Buffer.from(JSON.stringify({ transferId: header.transferId, kind: 'download', offset }) + '\n'));
+    const handle = await fs.open(partial, offset === 0 ? 'w' : 'a', 0o600);
+    let changed = false;
+    try {
+      for (;;) {
+        const chunk = await readDownloadChunk(channel, connection);
+        if (chunk === CHANGED) {
+          changed = true;
+          break;
+        }
+        if (chunk === null) break;
+        await handle.writeFile(chunk);
+      }
+      if (!changed) await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    if (changed) {
+      // What arrived belongs to no version of the file: none of it is resumed from.
+      await fs.rm(partial);
+      throw hostError('changed', 'The file changed on the server after it was offered');
+    }
+    if (await digestFile(partial) !== sha256) {
+      await fs.rm(partial);
+      throw hostError('digestMismatch', 'The downloaded file does not match its digest');
+    }
+    await fs.rename(partial, final);
+    return null;
+  }
+
+  /** Files the person picked to add to a cloud folder, by the token `cloudFolder.describe` gave. */
+  const pickedFiles = new Map();
+
+  /** Reads one file the person picked; what a folder scan leaves out (§11.1) is refused. */
+  async function describeFile(request) {
+    const absolute = absoluteFolder(request.path);
+    const stat = await fs.lstat(absolute);
+    const relative = absolute.split(path.sep).filter(Boolean).join('/');
+    if ((await uploadExclusion(absolute, stat, relative)) !== null) {
+      throw hostError('excluded', 'This file is never sent to the cloud');
+    }
+    if (!stat.isFile()) throw hostError('invalid', 'Only a file can be added to a cloud folder');
+    const file = {
+      name: path.basename(absolute).normalize('NFC'), size: stat.size, sha256: await digestFile(absolute),
+      mtime: Math.floor(stat.mtimeMs), executable: platform !== 'win32' && (stat.mode & 0o111) !== 0,
+    };
+    const token = randomUUID();
+    pickedFiles.set(token, { ...file, absolute });
+    return { token, ...file };
+  }
+
+  /** Sends a picked file whole to the offer `cloudFolders.files.put` made. */
+  async function sendFile(server, request) {
+    const picked = pickedFiles.get(request.token);
+    if (!picked) throw hostError('invalid', 'Unknown picked file');
+    const header = protocol().bulkHeaderSchema.parse(request.header);
+    if (header.kind !== 'upload') throw hostError('invalid', 'Invalid upload header');
+    const handle = await fs.open(picked.absolute, 'r');
+    try {
+      const stat = await handle.stat();
+      assertUploadLinkCount(stat);
+      if (stat.size !== picked.size || header.offset > stat.size) throw hostError('sourceChanged', `${picked.name} changed after it was read`);
+      const channel = await stream(server);
+      await channel.write(Buffer.from(JSON.stringify({ transferId: header.transferId, kind: 'upload', offset: header.offset }) + '\n'));
+      const buffer = Buffer.alloc(READ_CHUNK);
+      for (let position = header.offset; position < picked.size;) {
+        const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, picked.size - position), position);
+        if (bytesRead === 0) throw hostError('sourceChanged', `${picked.name} changed after it was read`);
+        await channel.write(buffer.subarray(0, bytesRead));
+        position += bytesRead;
+      }
+      await channel.finish();
+      return readAck(channel);
+    } finally {
+      await handle.close();
+    }
+  }
+
+  /** The permissions a new file gets; Windows keeps the folder's own rules. */
+  function newFileMode(executable) {
+    if (platform === 'win32') return undefined;
+    return executable ? 0o755 : 0o644;
+  }
+
+  async function asideNameFree(directory, name) {
+    const wanted = name.normalize('NFC');
+    return !(await fs.readdir(directory)).some((entry) => entry.normalize('NFC') === wanted);
+  }
+
+  /**
+   * The folder a write-back of `request.conversationId` may change: the one this computer sent
+   * the task from (`upload.created`) or the one the person picked (`writeBack.chooseFolder`).
+   * The renderer's `root` only has to name it. Null when it is not that folder, or when the
+   * folder is gone, has become a link or is another folder under the same name.
+   */
+  function chosenRoot(server, request) {
+    const root = absoluteFolder(request.root);
+    const chosen = records.folder(server.serverId, conversationFolder(request.conversationId));
+    if (chosen?.root !== root) return null;
+    if (request.rootIdentity !== undefined && !sameFolderIdentity(chosen, request.rootIdentity)) return null;
+    return sameFolderIdentity(folderIdentity(root), chosen) ? chosen : null;
+  }
+
+  function writeBackRoot(server, request) {
+    const chosen = chosenRoot(server, request);
+    if (chosen === null) throw hostError(request.rootIdentity === undefined ? 'invalid' : 'folderChanged', 'The folder was not chosen on this computer for this task');
+    return chosen.root;
+  }
+
+  /** A folder the person picked in 「选择存放位置」 for saving single files. */
+  async function saveFolder(folder) {
+    const root = absoluteFolder(folder);
+    if (!saveFolders.has(root) || !(await lstatOrNull(root))?.isDirectory()) throw hostError('invalid', 'The folder was not chosen on this computer');
+    return root;
+  }
+
+  /**
+   * Keeps what `absolute` holds in the write-back's turn before the change that gives it `after`,
+   * so the change can be undone at any size (`writeBackCopies.cjs`). False when it no longer
+   * holds `expected`. A single file saved outside a task (`turn` null) is no change to undo.
+   */
+  function keepBefore(turn, root, absolute, after, expected, source) {
+    if (turn === null) return Promise.resolve(true);
+    return copies.keep({ ...turn, root, absolute, after, expected, ...(source === undefined ? {} : { source }) });
+  }
+
+  /** The change registered for `absolute` did not happen. */
+  async function dropKept(turn, absolute) {
+    if (turn !== null) await copies.drop({ ...turn, absolute });
+  }
+
+  /** The folder the person picks in the system dialog, or null when they cancel. */
+  async function pickFolder() {
+    const picked = await chooseFolder();
+    return picked === null ? null : absoluteFolder(picked);
+  }
+
+  /**
+   * Puts a downloaded file in the computer's folder. `create` writes a name that is free,
+   * `replace` a file still holding `expectedSha256`, `aside` the first free 「（云端）」 name.
+   * `placed: false` tells that the folder changed meanwhile; nothing was written. Within a
+   * write-back's `turn`, what the name holds is kept first, so the change can be undone.
+   */
+  async function place(root, request, staged, turn) {
+    const relative = relativePath(request.path);
+    const digest = sha256Of(request.sha256);
+    const size = (await fs.lstat(staged)).size;
+    const directory = await parentInside(root, relative, true);
+    const name = (await diskName(directory, path.basename(relative))) ?? path.basename(relative);
+    const created = { kind: 'file', sha256: digest, mode: newFileMode(request.executable === true) ?? 0o644 };
+    if (request.how === 'create' || request.how === 'replace') {
+      const absolute = path.join(directory, name);
+      const selection = await publisher.select(directory, name, staged);
+      try {
+        if (request.how === 'create') {
+          if (selection.exists || !(await keepBefore(turn, root, absolute, created, ABSENT))) return { placed: false };
+          await selection.write({ size, replace: false, mode: newFileMode(request.executable === true) });
+          return { placed: true, path: relative };
+        }
+        if (!selection.exists) return { placed: false };
+        // Read after the selection: the helper refuses the rename if the file changes from here on.
+        const current = await inspectFile(root, relative);
+        const expected = sha256Of(request.expectedSha256);
+        if (current.kind !== 'file' || current.sha256 !== expected) return { placed: false };
+        const replaced = { kind: 'file', sha256: digest, mode: current.mode };
+        if (!(await keepBefore(turn, root, absolute, replaced, { kind: 'file', sha256: expected }))) return { placed: false };
+        await selection.write({ size, replace: true, mode: platform === 'win32' ? undefined : current.mode });
+        return { placed: true, path: relative };
+      } finally {
+        await selection.release();
+      }
+    }
+    if (request.how !== 'aside') throw hostError('invalid', 'Invalid placement');
+    for (let attempt = 1; attempt <= MAX_ASIDE_NAMES; attempt++) {
+      const candidate = asideRelative(relative, attempt);
+      if (!(await asideNameFree(directory, path.basename(candidate)))) {
+        // A copy of this very version is already beside it (an earlier write-back).
+        const existing = await inspectFile(root, candidate);
+        if (existing.kind === 'file' && existing.sha256 === digest) return { placed: true, path: candidate };
+        continue;
+      }
+      const selection = await publisher.select(directory, path.basename(candidate), staged);
+      try {
+        // A copy beside the file is registered before it is written, so undoing deletes it.
+        if (selection.exists || !(await keepBefore(turn, root, path.join(directory, path.basename(candidate)), created, ABSENT))) continue;
+        await selection.write({ size, replace: false, mode: newFileMode(request.executable === true) });
+        return { placed: true, path: candidate };
+      } finally {
+        await selection.release();
+      }
+    }
+    throw hostError('blocked', 'No free name for the cloud copy');
+  }
+
+  /** The link counterpart of `place`; a link never overwrites a name either. */
+  async function placeLink(root, request, turn) {
+    const relative = relativePath(request.path);
+    const target = request.linkTarget;
+    if (typeof target !== 'string' || !linkStaysInFolder(relative, target)) throw hostError('invalid', 'The link leaves the folder');
+    const directory = await parentInside(root, relative, true);
+    const name = (await diskName(directory, path.basename(relative))) ?? path.basename(relative);
+    const link = { kind: 'symlink', linkTarget: target, sha256: linkDigest(target) };
+    const create = async (candidate) => {
+      const absolute = path.join(directory, candidate);
+      if (!(await keepBefore(turn, root, absolute, link, ABSENT))) return false;
+      const made = await fs.symlink(target, absolute).then(() => true, (error) => {
+        if (error.code === 'EEXIST') return false;
+        throw error;
+      });
+      if (!made) await dropKept(turn, absolute);
+      return made;
+    };
+    if (request.how === 'create') return (await create(name)) ? { placed: true, path: relative } : { placed: false };
+    if (request.how === 'replace') {
+      const current = await inspectFile(root, relative);
+      const expected = sha256Of(request.expectedSha256);
+      if (current.kind !== 'symlink' || current.sha256 !== expected) return { placed: false };
+      if (!(await keepBefore(turn, root, path.join(directory, name), link, { kind: 'symlink', sha256: expected }))) return { placed: false };
+      const temporary = `.abu-cloud-link.${randomUUID()}`;
+      await fs.symlink(target, path.join(directory, temporary));
+      await fs.rename(path.join(directory, temporary), path.join(directory, name));
+      return { placed: true, path: relative };
+    }
+    if (request.how !== 'aside') throw hostError('invalid', 'Invalid placement');
+    for (let attempt = 1; attempt <= MAX_ASIDE_NAMES; attempt++) {
+      const candidate = asideRelative(relative, attempt);
+      if (!(await asideNameFree(directory, path.basename(candidate)))) {
+        const existing = await inspectFile(root, candidate);
+        if (existing.kind === 'symlink' && existing.linkTarget === target) return { placed: true, path: candidate };
+        continue;
+      }
+      if (await create(path.basename(candidate))) return { placed: true, path: candidate };
+    }
+    throw hostError('blocked', 'No free name for the cloud copy');
+  }
+
+  /**
+   * Deletes a file or link the cloud task deleted, while it still holds `expectedSha256`. What
+   * it holds is first kept in the write-back's turn, so the delete can be undone; when that
+   * fails the failure is the answer and the entry stays where it is. The entry is then moved to
+   * a hidden name beside it, recorded before the move (`addRemoval`), and checked there, so a
+   * version the person saves meanwhile lands under the free name and is never the one deleted;
+   * an entry that differs goes back where it was and its kept copy is dropped.
+   */
+  async function remove(root, request, turn) {
+    const expected = sha256Of(request.expectedSha256);
+    const rootIdentity = request.rootIdentity ?? folderIdentity(root);
+    if (rootIdentity === null) throw hostError('folderChanged', 'The write-back folder changed');
+    const absolute = await existingPath(root, relativePath(request.path));
+    if (absolute === null) return { removed: true };
+    const current = await inspectEntry(absolute);
+    if (current.kind !== 'file' && current.kind !== 'symlink') return { removed: current.kind === 'absent' };
+    if (current.sha256 !== expected) return { removed: false };
+    const parent = path.dirname(absolute);
+    const parentIdentity = folderIdentity(parent);
+    if (parentIdentity === null) throw hostError('folderChanged', 'The write-back folder changed');
+    const register = await copies.prepareRemoval({ ...turn, root, absolute, expected: { kind: current.kind, sha256: expected } });
+    if (register === null) return { removed: false };
+    if (!sameFolderIdentity(folderIdentity(root), rootIdentity) || !sameFolderIdentity(folderIdentity(parent), parentIdentity)) {
+      throw hostError('folderChanged', 'The write-back folder changed');
+    }
+    const hidden = path.join(parent, `.abu-cloud-remove.${randomUUID()}`);
+    const removal = { ...turn, hidden, original: absolute, root, rootIdentity, parentIdentity };
+    records.addRemoval(removal);
+    const moved = await fs.rename(absolute, hidden).then(() => true, (error) => {
+      if (error.code === 'ENOENT') return false;
+      throw error;
+    });
+    if (!moved) {
+      await dropKept(turn, absolute);
+      records.forgetRemoval(hidden);
+      return { removed: true };
+    }
+    const entry = await inspectEntry(hidden);
+    if (entry.kind === current.kind && entry.sha256 === expected) {
+      await register();
+      await fs.unlink(hidden);
+      records.forgetRemoval(hidden);
+      return { removed: true };
+    }
+    await recoverRemoval(removal);
+    return { removed: false };
+  }
+
+  /**
+   * Restores interrupted deletes when the parent is available: the hidden entry is put back under
+   * its name, and the hidden name is deleted once the name holds the same content. If the name
+   * holds something else, the new entry keeps its name and the hidden entry goes into the turn backup.
+   */
+  async function recoverRemoval({ hidden, original, root, rootIdentity, parentIdentity, conversationId, loopId }) {
+    if (!sameFolderIdentity(folderIdentity(root), rootIdentity) || !sameFolderIdentity(folderIdentity(path.dirname(original)), parentIdentity)) return;
+    const entry = await inspectEntry(hidden);
+    if (entry.kind === 'absent') {
+      records.forgetRemoval(hidden);
+      return;
+    }
+    const turn = { conversationId, loopId };
+    let current = await inspectEntry(original);
+    if (current.kind === 'absent' && (await putBack(hidden, original, entry)) === 'placed') current = await inspectEntry(original);
+    // Restored when the original name holds what the hidden one does, whichever step put it there.
+    if (sameContent(current, entry)) await dropKept(turn, original);
+    else if (!(await keepBefore(turn, root, original, ABSENT, entry, hidden))) return;
+    await fs.unlink(hidden);
+    records.forgetRemoval(hidden);
+  }
+
+  /** Whether two inspected entries hold the same: a file's digest, a link's target. */
+  function sameContent(current, entry) {
+    if (current.kind !== entry.kind) return false;
+    if (entry.kind === 'symlink') return current.linkTarget === entry.linkTarget;
+    return entry.kind === 'file' && current.sha256 === entry.sha256;
+  }
+
+  // Recovery and deletion share a queue so recovery only sees interrupted moves.
+  let removalTail = Promise.resolve();
+  function withRemovals(work) {
+    const run = removalTail.then(work);
+    removalTail = run.then(() => {}, () => {});
+    return run;
+  }
+
+  /**
+   * Recreates the original name without replacing an entry saved there in the meantime
+   * (`placeCopy`): a file is published by the native helper, which copies every byte of the
+   * hidden file under a staging name and renames it to a free name only; a link is made again
+   * with its target. No hard link is made, which would follow a link on macOS and which some
+   * volumes (exFAT) do not have.
+   */
+  async function putBack(hidden, absolute, entry) {
+    if (entry.kind !== 'file' && entry.kind !== 'symlink') return 'differs';
+    const content = entry.kind === 'symlink' ? { ...entry, linkTarget: await fs.readlink(hidden) } : { ...entry, source: hidden };
+    return placeCopy(absolute, content, { publisher });
+  }
+
+  /**
+   * Puts back what interrupted deletes left under hidden names and deletes the temporary names
+   * the app left in the person's folders when it stopped.
+   */
+  function recoverLeftovers() {
+    return withRemovals(async () => {
+      for (const removal of records.removals()) await recoverRemoval(removal);
+      await copies.recover();
+    });
+  }
+
+  /** Scans a folder in the worker thread, telling the window its progress (`cloud-scan-progress`). */
+  function scanRoot(root) {
+    return scan(root, { platform, onProgress: (progress) => onScanProgress({ root, ...progress }) });
+  }
+
+  async function dispatch(action, request, server) {
+    if (action.startsWith('writeBack.')) await recoverLeftovers();
+    switch (action) {
+      // The preview before sending: what would be sent, with nothing kept to resume.
+      case 'upload.scan': return schemas().folderScanSchema.parse(await scanRoot(absoluteFolder(request.root)));
+      case 'upload.speed': return records.speed(server.serverId);
+      case 'upload.speedTest': return overBulk(() => speedTest(server, request));
+      case 'upload.prepare': {
+        const { cloudTaskRequestSchema, uploadRecordSchema } = schemas();
+        const root = absoluteFolder(request.root);
+        const task = cloudTaskRequestSchema.parse(request.task);
+        const scanned = await scanRoot(root);
+        return records.put(uploadRecordSchema.parse({
+          kind: 'upload', clientRequestId: randomUUID(), serverId: server.serverId, scan: scanned, task,
+          commitRequestId: randomUUID(), createRequestId: randomUUID(), putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
+        }));
+      }
+      case 'upload.list': return records.list('upload', server.serverId);
+      case 'upload.update': {
+        const record = uploadRecord(server, request.clientRequestId);
+        return records.put({ ...record, ...schemas().uploadPatchSchema.parse(request.patch) });
+      }
+      case 'upload.chunk': return overBulk(() => sendChunk(server, request));
+      case 'upload.forget':
+        uploadRecord(server, request.clientRequestId);
+        records.remove('upload', request.clientRequestId);
+        meters.delete(request.clientRequestId);
+        return null;
+      case 'upload.created': {
+        // The task exists: its results may come back into the folder this computer sent.
+        const record = uploadRecord(server, request.clientRequestId);
+        records.setFolder(server.serverId, conversationFolder(request.conversationId), absoluteFolder(record.scan.root), record.scan.identity);
+        records.remove('upload', record.clientRequestId);
+        meters.delete(record.clientRequestId);
+        return null;
+      }
+      case 'writeBack.chooseFolder': {
+        const conversationId = conversationFolder(request.conversationId);
+        const picked = await pickFolder();
+        if (picked !== null) records.setFolder(server.serverId, conversationId, picked);
+        return picked;
+      }
+      case 'writeBack.folder': return records.folder(server.serverId, conversationFolder(request.conversationId))?.root ?? null;
+      case 'writeBack.list': return records.list('writeBack', server.serverId);
+      case 'writeBack.save': {
+        const record = schemas().writeBackRecordSchema.parse(request.record);
+        if (record.serverId !== server.serverId) throw hostError('invalid', 'The write-back belongs to another server');
+        absoluteFolder(record.root);
+        conversationFolder(record.conversationId);
+        return records.put(record);
+      }
+      case 'writeBack.forget': {
+        const record = writeBackRecord(server, request.clientRequestId);
+        records.remove('writeBack', record.clientRequestId);
+        await fs.rm(path.join(stagingRoot, record.conversationId), { recursive: true, force: true });
+        return null;
+      }
+      case 'writeBack.inspect': {
+        if (!Array.isArray(request.paths)) throw hostError('invalid', 'Invalid paths');
+        const chosen = chosenRoot(server, request);
+        const files = {};
+        if (chosen === null) return { rootExists: false, files };
+        const { root, device, inode } = chosen;
+        for (const relative of request.paths) files[relativePath(relative)] = await inspectFile(root, relative);
+        if (!sameFolderIdentity(folderIdentity(root), chosen)) return { rootExists: false, files: {} };
+        return { rootExists: true, rootIdentity: { device, inode }, files };
+      }
+      case 'writeBack.download':
+        return overBulk(() => download(server, request.header, stagedPath(request.conversationId, request.sha256), request.sha256));
+      case 'writeBack.cached':
+        return checkedCopy(stagedPath(request.conversationId, request.sha256), request.sha256);
+      case 'writeBack.releaseDownload':
+        // Finish an unused registration at its advertised EOF without transferring its contents.
+        return overBulk(async () => {
+          const header = protocol().bulkHeaderSchema.parse(request.header);
+          if (header.kind !== 'download') throw hostError('invalid', 'Invalid download header');
+          const { channel, connection } = await streamOn(server);
+          await channel.write(Buffer.from(JSON.stringify(header) + '\n'));
+          const end = await readDownloadChunk(channel, connection);
+          if (end === CHANGED) await closeBulk();
+          else if (end !== null) throw hostError('invalid', 'Expected the end of the registered file');
+          return null;
+        });
+      case 'writeBack.place':
+        return place(writeBackRoot(server, request), request, stagedPath(request.conversationId, request.sha256), turnOf(request));
+      case 'writeBack.link': return placeLink(writeBackRoot(server, request), request, turnOf(request));
+      case 'writeBack.remove': return withRemovals(() => remove(writeBackRoot(server, request), request, turnOf(request)));
+      case 'file.describe': return describeFile(request);
+      case 'file.send': return overBulk(() => sendFile(server, request));
+      case 'file.chooseFolder': {
+        const picked = await pickFolder();
+        if (picked !== null) saveFolders.add(picked);
+        return picked;
+      }
+      case 'file.save': {
+        // One file into a folder the person picked, beside any file of the same name.
+        if (typeof request.name !== 'string' || request.name.includes('/')) throw hostError('invalid', 'Invalid file name');
+        const root = await saveFolder(request.folder);
+        const staged = stagedPath(request.group, request.sha256);
+        await overBulk(() => download(server, request.header, staged, request.sha256));
+        const placement = { path: relativePath(request.name), sha256: request.sha256, executable: request.executable };
+        const created = await place(root, { ...placement, how: 'create' }, staged, null);
+        const placed = created.placed ? created : await place(root, { ...placement, how: 'aside' }, staged, null);
+        await fs.rm(staged);
+        return placed;
+      }
+      default: throw hostError('invalid', 'Cloud: unsupported action');
+    }
+  }
+
+  return { dispatch, closeBulk, recoverLeftovers, dispose: closeBulk };
+}
+
+module.exports = { asideName, createNativePublisher, createTransferHost, hostError };

@@ -882,7 +882,9 @@ function createNativeFileSession(targets) {
       return requestScheduler.run(async () => {
         current();
         const result = await callHelper('file_operation', { ...request, action, session }, null, ownerChild);
-        current();
+        // Publication has a final native cancellation check and an irreversible
+        // rename. Preserve its actual result while release waits for cleanup.
+        if (action !== 'publication-write') current();
         return result;
       });
     },

@@ -6,6 +6,7 @@ import { RpcErrorCode } from '@abu/protocol';
 import { z } from 'zod';
 import { RpcFailure } from '../link/rpcFailure';
 import { fileBytes, isUnreadableEntry } from '../daemon/storage';
+import { taskFolderConflict } from '../env/taskFolders';
 import type { Store } from '../store/store';
 
 export const payloadRoots = ['abu.db', 'secrets/master.key', 'home/.abu', 'conversations', 'workspaces', 'cloud-folders', 'shares'] as const;
@@ -70,6 +71,11 @@ export function dataSize(store: Store): number {
 }
 
 export function backupReadFailure(store: Store, path: string, error: unknown): never {
+  // envctl opened every task folder to the server account before the backup; a task that closes
+  // one again meanwhile refuses this backup alone, like a task changing a folder while it is opened.
+  if (inTaskFolder(path, true) && error instanceof Error && 'code' in error && error.code === 'EACCES') {
+    throw new RpcFailure(RpcErrorCode.requestConflict, taskFolderConflict);
+  }
   const [root, id] = path.split('/');
   if (id && ['workspaces', 'cloud-folders', 'conversations'].includes(root) && isUnreadableEntry(error)) {
     const owners = root === 'conversations' ? [id] : store.db.prepare(

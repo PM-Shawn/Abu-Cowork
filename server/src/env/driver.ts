@@ -39,14 +39,20 @@ export interface EnvDriver {
   destroy(envId: string): Promise<void>;
 }
 
-export async function withProbeDirectory<T>(base: string, id: string, run: (path: string) => Promise<T>) {
+/**
+ * A folder that lives as long as `run`. Like every task folder the daemon makes, it is setgid, so
+ * what a task creates in it keeps the daemon's group. `beforeRemove` runs before it is removed,
+ * whether `run` succeeded or not.
+ */
+export async function withProbeDirectory<T>(base: string, id: string, run: (path: string) => Promise<T>, beforeRemove?: () => Promise<void>) {
   const path = join(base, environmentId(id));
   await mkdir(base, { recursive: true, mode: 0o770 });
   await mkdir(path, { mode: 0o770 });
   try {
-    await chmod(path, 0o770);
+    await chmod(path, 0o2770);
     return await run(path);
   } finally {
+    await beforeRemove?.();
     await rm(path, { recursive: true });
   }
 }

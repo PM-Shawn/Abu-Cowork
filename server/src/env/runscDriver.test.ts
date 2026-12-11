@@ -3,7 +3,7 @@ import { createConnection, type Socket } from 'node:net';
 import { totalmem } from 'node:os';
 import { lstatSync } from 'node:fs';
 import { expect, it, vi } from 'vitest';
-import { EnvctlFailure, envctlGrantAccess, envctlRequest, envctlSocket, envctlUsage, RunscDriver } from './runscDriver';
+import { EnvctlFailure, envctlAdoptRestored, envctlGrantAccess, envctlRequest, envctlSocket, envctlUsage, RunscDriver } from './runscDriver';
 import { environmentLimits } from './driver';
 import { decodeFrames, encodeFrame } from './frames';
 
@@ -102,19 +102,22 @@ function replyWith(requests: Record<string, unknown>[], replies: Record<string, 
 it('measures writable layers and task folders through envctl and rejects a failed or malformed measurement', async () => {
   const requests: Record<string, unknown>[] = [];
   const replies = [
-    { ok: true, bytes: 8192, includesWorkspace: true }, { ok: true, bytes: 4096, includesWorkspace: false },
-    { ok: true, bytes: 12288, includesWorkspace: false }, { ok: true, bytes: 2048, includesWorkspace: false },
-    { error: 'Permission denied', retryable: false }, { ok: true, bytes: -1, includesWorkspace: false }, { ok: true, bytes: 1 },
+    { ok: true, bytes: 8192, includesWorkspace: true, initialWorkspaceBytes: 4096 },
+    { ok: true, bytes: 4096, includesWorkspace: false, initialWorkspaceBytes: 0 },
+    { ok: true, bytes: 12288, includesWorkspace: false, initialWorkspaceBytes: 0 },
+    { ok: true, bytes: 2048, includesWorkspace: false, initialWorkspaceBytes: 0 },
+    { error: 'Permission denied', retryable: false }, { ok: true, bytes: -1, includesWorkspace: false, initialWorkspaceBytes: 0 },
+    { ok: true, bytes: 1 }, { ok: true, bytes: 1, includesWorkspace: false },
+    { ok: true, bytes: 1, includesWorkspace: true, initialWorkspaceBytes: -1 },
   ];
   replyWith(requests, replies);
   const { meter } = new RunscDriver();
-  expect(await meter.environmentBytes('task')).toEqual({ bytes: 8192, includesWorkspace: true });
+  expect(await meter.environmentBytes('task')).toEqual({ bytes: 8192, includesWorkspace: true, initialWorkspaceBytes: 4096 });
   expect(await meter.workspaceBytes('workspaces', 'files')).toBe(4096);
   expect(await meter.workspaceBytes('cloud-folders', 'shared')).toBe(12288);
-  expect(await meter.environmentBytes('plain')).toEqual({ bytes: 2048, includesWorkspace: false });
+  expect(await meter.environmentBytes('plain')).toEqual({ bytes: 2048, includesWorkspace: false, initialWorkspaceBytes: 0 });
   await expect(meter.environmentBytes('task')).rejects.toThrow('Permission denied');
-  await expect(meter.environmentBytes('task')).rejects.toThrow('Invalid envctl usage reply');
-  await expect(meter.environmentBytes('task')).rejects.toThrow('Invalid envctl usage reply');
+  for (let malformed = 0; malformed < 4; malformed++) await expect(meter.environmentBytes('task')).rejects.toThrow('Invalid envctl usage reply');
   await expect(meter.environmentBytes('../task')).rejects.toThrow();
   expect(requests.slice(0, 4)).toEqual([
     { op: 'usage', envId: 'task' },
@@ -122,7 +125,21 @@ it('measures writable layers and task folders through envctl and rejects a faile
     { op: 'usage', workspace: { kind: 'cloudFolder', id: 'shared' } },
     { op: 'usage', envId: 'plain' },
   ]);
-  expect(requests).toHaveLength(7);
+  expect(requests).toHaveLength(9);
+});
+
+it('hands restored task and cloud folders from the server account to the task account through envctl', async () => {
+  const requests: Record<string, unknown>[] = [];
+  replyWith(requests, [{ ok: true }, { ok: true }, { error: 'Permission denied (os error 13)', retryable: false }]);
+  await envctlAdoptRestored({ kind: 'upload', id: 'files' });
+  await envctlAdoptRestored({ kind: 'cloudFolder', id: 'shared' });
+  await expect(envctlAdoptRestored({ kind: 'upload', id: 'files' })).rejects.toThrow('Permission denied');
+  await expect(envctlAdoptRestored({ kind: 'upload', id: '../files' })).rejects.toThrow();
+  expect(requests).toEqual([
+    { op: 'adoptRestored', workspace: { kind: 'upload', id: 'files' } },
+    { op: 'adoptRestored', workspace: { kind: 'cloudFolder', id: 'shared' } },
+    { op: 'adoptRestored', workspace: { kind: 'upload', id: 'files' } },
+  ]);
 });
 
 it('reports whether envctl found the tree changed by a task while it read it', async () => {

@@ -156,6 +156,23 @@ fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
 }
 
+fn group(path: &Path) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path).unwrap().gid()
+}
+
+/// A group this account belongs to other than the one `path` has; an owner may give its entries any such group.
+fn other_group(path: &Path) -> u32 {
+    let current = group(path);
+    // Root may give an entry any group.
+    if unsafe { libc::geteuid() } == 0 { return current.wrapping_add(4242); }
+    let mut groups = vec![0 as libc::gid_t; 64];
+    let count = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+    assert!(count > 0);
+    groups.truncate(count as usize);
+    groups.into_iter().find(|gid| *gid != current).expect("a second group of this account")
+}
+
 #[test]
 fn grants_the_group_access_to_entries_of_the_task_account_only() {
     use abu_envctl::grant_access;
@@ -172,16 +189,143 @@ fn grants_the_group_access_to_entries_of_the_task_account_only() {
     fs::write(outside.path().join("target"), "outside").unwrap();
     fs::set_permissions(outside.path().join("target"), fs::Permissions::from_mode(0o600)).unwrap();
     symlink(outside.path().join("target"), root.join("private/link")).unwrap();
-    let before: Vec<u32> = ["", "private", "private/deeper", "private/data", "private/run.sh"].iter().map(|path| mode(&root.join(path))).collect();
+    let paths = ["", "private", "private/deeper", "private/data", "private/run.sh"];
+    let before: Vec<(u32, u32)> = paths.iter().map(|path| (mode(&root.join(path)), group(&root.join(path)))).collect();
+    let abu = other_group(root);
+    let outside_group = group(&outside.path().join("target"));
     // Entries of another account stay as they are.
     let me = fs::metadata(root).unwrap().uid();
-    grant_access(open(root), me.wrapping_add(1)).unwrap();
-    assert_eq!(["", "private", "private/deeper", "private/data", "private/run.sh"].map(|path| mode(&root.join(path))).to_vec(), before);
-    grant_access(open(root), me).unwrap();
-    assert_eq!(["", "private", "private/deeper", "private/data", "private/run.sh"].map(|path| mode(&root.join(path))),
-        [0o2770, 0o2770, 0o2570, 0o660, 0o760]);
+    grant_access(open(root), me.wrapping_add(1), abu).unwrap();
+    assert_eq!(paths.map(|path| (mode(&root.join(path)), group(&root.join(path)))).to_vec(), before);
+    grant_access(open(root), me, abu).unwrap();
+    assert_eq!(paths.map(|path| mode(&root.join(path))), [0o2770, 0o2770, 0o2570, 0o660, 0o760]);
+    // A task that gave its entries its own group, or moved them in from elsewhere, gets them back in the abu group.
+    assert_eq!(paths.map(|path| group(&root.join(path))), [abu; 5]);
     // The link is neither followed nor changed.
-    assert_eq!(mode(&outside.path().join("target")), 0o600);
+    assert_eq!((mode(&outside.path().join("target")), group(&outside.path().join("target"))), (0o600, outside_group));
+}
+
+#[test]
+fn adopts_restored_entries_of_the_server_account_for_the_task_account() {
+    use abu_envctl::adopt_restored;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = fixture();
+    let root = dir.path();
+    fs::create_dir(root.join("folder")).unwrap();
+    fs::write(root.join("folder/notes"), "notes").unwrap();
+    fs::write(root.join("folder/run.sh"), "#!/bin/sh\n").unwrap();
+    for (path, bits) in [("", 0o2770), ("folder", 0o2770), ("folder/notes", 0o660), ("folder/run.sh", 0o770)] {
+        fs::set_permissions(root.join(path), fs::Permissions::from_mode(bits)).unwrap();
+    }
+    let outside = fixture();
+    fs::write(outside.path().join("target"), "outside").unwrap();
+    symlink(outside.path().join("target"), root.join("folder/link")).unwrap();
+    let paths = ["", "folder", "folder/notes", "folder/run.sh"];
+    let before: Vec<(u32, u32)> = paths.iter().map(|path| (mode(&root.join(path)), group(&root.join(path)))).collect();
+    let abu = other_group(root);
+    let outside_group = group(&outside.path().join("target"));
+    let me = fs::metadata(root).unwrap().uid();
+    // Entries the server account does not own stay as they are.
+    adopt_restored(open(root), me.wrapping_add(1), me, abu).unwrap();
+    assert_eq!(paths.map(|path| (mode(&root.join(path)), group(&root.join(path)))).to_vec(), before);
+    adopt_restored(open(root), me, me, abu).unwrap();
+    assert_eq!(paths.map(|path| (mode(&root.join(path)), group(&root.join(path)))),
+        [(0o2770, abu), (0o2770, abu), (0o660, abu), (0o770, abu)]);
+    assert_eq!(paths.map(|path| fs::symlink_metadata(root.join(path)).unwrap().uid()), [me; 4]);
+    assert_eq!(group(&outside.path().join("target")), outside_group);
+}
+
+#[test]
+fn only_a_tree_changed_while_it_is_walked_is_worth_another_attempt() {
+    use abu_envctl::{retryable, walk_tree};
+    use std::io;
+    let dir = fixture();
+    fs::create_dir(dir.path().join("folder")).unwrap();
+    fs::write(dir.path().join("folder/file"), "x").unwrap();
+    // A task folder that is gone, a broken binding.json or a failed quotactl: no retry finds it again.
+    let missing = checked_directory(dir.path(), "gone").unwrap_err();
+    assert!(!retryable(&missing));
+    assert!(!retryable(&io::Error::from_raw_os_error(libc::ENOENT)));
+    assert!(!retryable(&io::Error::from_raw_os_error(libc::ENOTDIR)));
+    let changed = walk_tree(open(dir.path()), |_, _| Err(io::Error::from_raw_os_error(libc::ENOENT))).unwrap_err();
+    assert!(retryable(&changed), "{changed}");
+    let failed = walk_tree(open(dir.path()), |_, _| Err(io::Error::from_raw_os_error(libc::EIO))).unwrap_err();
+    assert!(!retryable(&failed), "{failed}");
+}
+
+#[test]
+fn a_walk_never_leaves_the_tree_when_a_task_replaces_a_directory_above_it() {
+    use abu_envctl::{Entry, walk_tree};
+    use std::{collections::HashSet, os::unix::fs::MetadataExt};
+    let dir = fixture();
+    let root = dir.path();
+    fs::create_dir_all(root.join("a/b/c")).unwrap();
+    for name in ["0-first", "1-trigger", "2-after"] { fs::write(root.join("a/b/c").join(name), name).unwrap(); }
+    fs::create_dir(root.join("a/b/z-later")).unwrap();
+    fs::write(root.join("a/b/z-later/file"), "later").unwrap();
+    fs::create_dir(root.join("a/z-later")).unwrap();
+    fs::write(root.join("z-last"), "last").unwrap();
+    let outside = fixture();
+    fs::create_dir(outside.path().join("b")).unwrap();
+    fs::create_dir(outside.path().join("z-later")).unwrap();
+    for name in ["c", "z-later", "b/c", "b/z-later", "z-later/file", "secret"] {
+        let path = outside.path().join(name);
+        if !path.exists() { fs::write(path, "outside").unwrap(); }
+    }
+    let mut outside_inodes = HashSet::new();
+    for name in ["", "b", "z-later", "c", "b/c", "b/z-later", "z-later/file", "secret"] {
+        outside_inodes.insert(fs::symlink_metadata(outside.path().join(name)).unwrap().ino());
+    }
+    let mut visited = HashSet::new();
+    let mut swapped = false;
+    walk_tree(open(root), |entry, stat| {
+        visited.insert(stat.st_ino);
+        let trigger = fs::symlink_metadata(root.join("a/b/c/1-trigger")).ok().map(|meta| meta.ino());
+        if !swapped && matches!(entry, Entry::File(_)) && Some(stat.st_ino) == trigger {
+            swapped = true;
+            // The task moves the directory above the walk out of its parent and puts links to an
+            // outside folder where both directories were.
+            fs::rename(root.join("a/b"), root.join("b-moved")).unwrap();
+            fs::rename(root.join("a"), root.join("a-moved")).unwrap();
+            symlink(outside.path(), root.join("a")).unwrap();
+            symlink(outside.path().join("b"), root.join("a-moved/b")).unwrap();
+        }
+        Ok(())
+    }).unwrap();
+    assert!(swapped);
+    let stray: Vec<_> = visited.intersection(&outside_inodes).collect();
+    assert!(stray.is_empty(), "visited outside entries: {stray:?}");
+    // What stays inside the tree is still visited after the move.
+    for name in ["b-moved/c/2-after", "b-moved/z-later/file", "z-last"] {
+        assert!(visited.contains(&fs::symlink_metadata(root.join(name)).unwrap().ino()), "{name}");
+    }
+}
+
+#[test]
+fn a_project_quota_leaves_room_for_the_task_folder_contents_present_when_the_environment_was_created() {
+    use abu_envctl::project_limit_kib;
+    assert_eq!(project_limit_kib(20 << 30, 0), 20 << 20);
+    assert_eq!(project_limit_kib(64 << 20, 3 << 30), (64 << 10) + (3 << 20));
+    assert_eq!(project_limit_kib(64 << 20, 1), (64 << 10) + 1);
+}
+
+#[test]
+fn an_environment_lock_holds_requests_for_that_environment_and_leaves_the_others_free() {
+    use abu_envctl::{EnvLocks, Id};
+    use std::{sync::{Arc, mpsc}, time::Duration};
+    let locks = Arc::new(EnvLocks::default());
+    let one: Id = serde_json::from_str("\"task-1\"").unwrap();
+    let two: Id = serde_json::from_str("\"task-2\"").unwrap();
+    let held = locks.lock(&one);
+    let (sender, received) = mpsc::channel();
+    for id in [one.clone(), two.clone()] {
+        let (locks, sender) = (locks.clone(), sender.clone());
+        std::thread::spawn(move || { let _guard = locks.lock(&id); sender.send(id).unwrap(); });
+    }
+    assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), two);
+    assert!(received.recv_timeout(Duration::from_millis(200)).is_err());
+    drop(held);
+    assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), one);
 }
 
 #[test]
@@ -214,12 +358,15 @@ fn grant_access_skips_entries_a_task_swaps_for_links_meanwhile() {
         })
     };
     let me = fs::metadata(&root).unwrap().uid();
-    for _ in 0..2000 { grant_access(open(&root), me).unwrap(); }
+    let abu = other_group(&root);
+    let outside_group = group(&outside.path().join("closed/file"));
+    for _ in 0..2000 { grant_access(open(&root), me, abu).unwrap(); }
     done.store(true, Ordering::Relaxed);
     churn.join().unwrap();
     assert_eq!(mode(&outside.path().join("closed")), 0o700);
     assert_eq!(mode(&outside.path().join("closed/file")), 0o600);
-    grant_access(open(&root), me).unwrap();
+    assert_eq!(group(&outside.path().join("closed/file")), outside_group);
+    grant_access(open(&root), me, abu).unwrap();
     assert_eq!((mode(&root.join("d")) & 0o2070, mode(&root.join("d/file")) & 0o060), (0o2070, 0o060));
 }
 
@@ -237,6 +384,20 @@ fn grant_requests_name_one_environment_or_one_task_folder() {
         Request::GrantAccess { env_id: Some(_), workspace: None }));
     assert!(matches!(serde_json::from_str(r#"{"op":"grantAccess","workspace":{"kind":"cloudFolder","id":"shared"}}"#).unwrap(),
         Request::GrantAccess { env_id: None, workspace: Some(_) }));
+}
+
+#[test]
+fn adopt_requests_name_one_restored_task_folder() {
+    for request in [
+        r#"{"op":"adoptRestored"}"#,
+        r#"{"op":"adoptRestored","envId":"task-1"}"#,
+        r#"{"op":"adoptRestored","workspace":{"kind":"upload","id":"../w"}}"#,
+        r#"{"op":"adoptRestored","workspace":{"kind":"upload","id":"files"},"uid":0}"#,
+    ] {
+        assert!(serde_json::from_str::<Request>(request).is_err(), "{request}");
+    }
+    assert!(matches!(serde_json::from_str(r#"{"op":"adoptRestored","workspace":{"kind":"cloudFolder","id":"shared"}}"#).unwrap(),
+        Request::AdoptRestored { .. }));
 }
 
 #[test]

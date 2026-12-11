@@ -16,7 +16,7 @@ import { create as createTar, Pack } from 'tar';
 import { RpcFailure } from '../link/rpcFailure';
 import { environmentId } from '../env/driver';
 import { grantTaskFolders } from '../env/taskFolders';
-import { isChangedEntry } from '../daemon/storage';
+import { isChangedEntry, isMissing } from '../daemon/storage';
 import { getSetting, setSetting } from '../store/settings';
 import { SCHEMA_VERSION, type Store } from '../store/store';
 import {
@@ -195,8 +195,10 @@ export function createPayload(store: Store, scratch: string, portable: boolean, 
           const childPath = path + '/' + child;
           try { yield* member(childPath, join(parent, child)); }
           catch (error) {
-            // A task removed the entry, or replaced it with another type, after the directory was listed.
-            if (isChangedEntry(error)) continue;
+            // Inside a task folder, a task removed the entry or replaced it with another type after
+            // the directory was listed. Elsewhere only an entry that is gone is skipped, so a link
+            // that points nowhere fails the backup.
+            if (inTaskFolder(childPath) ? isChangedEntry(error) : isMissing(error) && !lstatSync(join(parent, child), { throwIfNoEntry: false })) continue;
             backupReadFailure(store, childPath, error);
           }
         }

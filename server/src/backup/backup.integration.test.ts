@@ -24,10 +24,10 @@ import { undoPoint } from './undo';
 import { verifyBackup } from './verify';
 import type { Manifest } from './format';
 import { EnvctlFailure } from '../env/runscDriver';
-import { setTaskFolderGrant } from '../env/taskFolders';
+import { handRestoredFolder, setRestoredFolderOwner, setTaskFolderGrant } from '../env/taskFolders';
 import { RpcErrorCode } from '@abu/protocol';
 
-const fault = vi.hoisted(() => ({ directory: '', readsUntilFailure: 0, vanishing: '', readsUntilVanish: 0, relinked: '' }));
+const fault = vi.hoisted(() => ({ directory: '', code: 'EACCES', readsUntilFailure: 0, vanishing: '', readsUntilVanish: 0, relinked: '' }));
 vi.mock('node:fs', async original => {
   const fs = await original<typeof import('node:fs')>();
   return { ...fs, readlinkSync(...args: Parameters<typeof fs.readlinkSync>) {
@@ -39,7 +39,7 @@ vi.mock('node:fs', async original => {
     return fs.readlinkSync(...args);
   }, readdirSync(...args: Parameters<typeof fs.readdirSync>) {
     if (fault.directory && fs.realpathSync.native(args[0]) === fault.directory && --fault.readsUntilFailure === 0) {
-      throw Object.assign(new Error('Directory unavailable'), { code: 'EACCES', path: args[0] });
+      throw Object.assign(new Error('Directory unavailable'), { code: fault.code, path: args[0] });
     }
     const entries = fs.readdirSync(...args);
     // A task removes entries right after the backup listed the folder.
@@ -269,9 +269,38 @@ it.each([1, 2])('identifies the conversation when workspace read %i fails during
   const path = join(s.dir, 'workspaces/folder/private');
   mkdirSync(path, { recursive: true });
   fault.directory = path;
+  fault.code = 'EPERM';
   fault.readsUntilFailure = read;
   try { await expect(createBackup(s.store, 'manual')).rejects.toThrow(/chat/); }
-  finally { fault.directory = ''; }
+  finally {
+    fault.directory = '';
+    fault.code = 'EACCES';
+  }
+});
+
+// Review F5: a task closes a folder again after envctl opened it to the server account.
+it.each([1, 2])('refuses with a retryable conflict when a task folder is closed to the server account on read %i', async read => {
+  const s = server();
+  await key(s.store);
+  s.store.db.exec("INSERT INTO conversations(id,title,location,status,workspace_id,created_at,updated_at) VALUES('chat','','cloud','finished','folder',0,0)");
+  const path = join(s.dir, 'workspaces/folder/private');
+  mkdirSync(path, { recursive: true });
+  fault.directory = path;
+  fault.readsUntilFailure = read;
+  try {
+    await expect(createBackup(s.store, 'manual')).rejects.toMatchObject({ code: RpcErrorCode.requestConflict, message: '任务正在修改文件夹，请稍后重试' });
+  } finally { fault.directory = ''; }
+});
+
+// Review F4: outside task folders only an entry that is really gone is skipped.
+it.each([
+  ['conversations/c/dangling', 'missing'], ['conversations/c/loop', 'loop'], ['home/.abu/dangling', 'missing'],
+])('fails a backup over the link %s that points nowhere and names it', async (path, target) => {
+  const s = server();
+  await key(s.store);
+  mkdirSync(join(s.dir, path, '..'), { recursive: true });
+  symlinkSync(target, join(s.dir, path));
+  await expect(createBackup(s.store, 'manual')).rejects.toThrow(path);
 });
 
 it.each([1, 2])('skips files a task removes after listing %i and restores the rest', async read => {
@@ -420,6 +449,66 @@ it('gives restored task and cloud folders the abu group with read and write for 
   expect(modes()).toEqual(expected);
 });
 
+it('hands every restored task and cloud folder to the task account once the data is in place, before the server starts again', async () => {
+  const source = server();
+  const identity = await key(source.store);
+  for (const root of ['workspaces/folder', 'cloud-folders/shared']) {
+    mkdirSync(join(source.dir, root), { recursive: true });
+    writeFileSync(join(source.dir, root, 'result'), 'restored ' + root);
+  }
+  const archive = await createBackup(source.store, 'manual');
+  const target = server();
+  mkdirSync(join(target.dir, 'workspaces/current'), { recursive: true });
+  writeFileSync(join(target.dir, 'workspaces/current/result'), 'current');
+  let store = target.store;
+  const events: string[] = [];
+  const lifecycle = { stopRuns: async () => {}, restart: () => {
+    events.push('restart');
+    store = openStore(join(target.dir, 'abu.db'), target.clock);
+    const opened = store;
+    cleanup.push(() => { if (opened.db.isOpen) opened.close(); });
+  } };
+  setRestoredFolderOwner(async (dataDir, root, id) => {
+    events.push(root + '/' + id + ': ' + readFileSync(join(dataDir, root, id, 'result'), 'utf8'));
+  });
+  cleanup.push(() => setRestoredFolderOwner(undefined));
+  await restoreBackup(store, archive.path, identity, lifecycle);
+  expect(events).toEqual(['workspaces/folder: restored workspaces/folder', 'cloud-folders/shared: restored cloud-folders/shared', 'restart']);
+  events.length = 0;
+  await undoRestore(store, lifecycle);
+  expect(events).toEqual(['workspaces/current: current', 'restart']);
+  // A folder envctl cannot hand over fails the restore, and the data from before stays.
+  setRestoredFolderOwner(async () => { throw new EnvctlFailure('Operation not permitted (os error 1)', false); });
+  events.length = 0;
+  await expect(restoreBackup(store, archive.path, identity, lifecycle)).rejects.toThrow('Operation not permitted');
+  expect(events).toEqual(['restart']);
+  expect(readFileSync(join(target.dir, 'workspaces/current/result'), 'utf8')).toBe('current');
+  expect(existsSync(join(target.dir, 'workspaces/folder'))).toBe(false);
+});
+
+it.runIf(process.platform !== 'win32')('hands restored entries of the server account to the task account itself where it runs as root', async () => {
+  const dir = testDir();
+  cleanup.push(dir.remove);
+  const folder = join(dir.path, 'workspaces/folder');
+  mkdirSync(join(folder, 'nested'), { recursive: true });
+  chmodSync(folder, 0o2770);
+  chmodSync(join(folder, 'nested'), 0o2770);
+  writeFileSync(join(folder, 'nested/run.sh'), '#!/bin/sh\n');
+  chmodSync(join(folder, 'nested/run.sh'), 0o770);
+  symlinkSync('nested/run.sh', join(folder, 'link'));
+  const groups = spawnSync('id', ['-G'], { encoding: 'utf8' }).stdout.trim().split(' ').map(Number);
+  const group = process.getuid!() === 0 ? 4242 : groups.find(gid => gid !== statSync(folder).gid)!;
+  const linkGroup = lstatSync(join(folder, 'link')).gid;
+  handRestoredFolder(folder, process.getuid!() + 1, process.getuid!(), group);
+  expect(statSync(folder).gid).not.toBe(group);
+  handRestoredFolder(folder, process.getuid!(), process.getuid!(), group);
+  for (const [path, mode] of [['', 0o2770], ['nested', 0o2770], ['nested/run.sh', 0o770]] as const) {
+    const stat = lstatSync(join(folder, path));
+    expect([stat.mode & 0o7777, stat.uid, stat.gid], path).toEqual([mode, process.getuid!(), group]);
+  }
+  expect(lstatSync(join(folder, 'link')).gid).toBe(linkGroup);
+});
+
 it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
   'gets access to every task and cloud folder from envctl before it measures, packs or replaces them, and refuses with a retryable error while a task changes one',
   async () => {
@@ -507,7 +596,8 @@ it('keeps seven automatic archives, retries space once and leaves unrelated file
   expect(existsSync(manual.path)).toBe(true);
 });
 
-it('retries a failed automatic backup an hour later and records the day only once a backup is written', async () => {
+// Root reads a file of mode 0o000, so these failures need another account.
+it.runIf(process.getuid?.() !== 0)('retries a failed automatic backup an hour later and records the day only once a backup is written', async () => {
   const s = server();
   await key(s.store);
   setAutoBackup(s.store, 'pc');
@@ -517,7 +607,7 @@ it('retries a failed automatic backup an hour later and records the day only onc
   cleanup.push(() => chmodSync(locked, 0o600));
   const failed = vi.fn();
   const options = { timeZone: 'UTC', onLowSpace: () => {}, onFailed: failed };
-  await expect(runAutoBackup(s.store, options)).rejects.toThrow(/无法读取/);
+  await expect(runAutoBackup(s.store, options)).rejects.toThrow('任务正在修改文件夹，请稍后重试');
   s.clock.advance(1_800_000);
   await runAutoBackup(s.store, options);
   chmodSync(locked, 0o600);
@@ -535,7 +625,7 @@ it('retries a failed automatic backup an hour later and records the day only onc
   expect(failed).not.toHaveBeenCalled();
 });
 
-it('stops after the third failed automatic backup of a day and tells the computer once', async () => {
+it.runIf(process.getuid?.() !== 0)('stops after the third failed automatic backup of a day and tells the computer once', async () => {
   const s = server();
   await key(s.store);
   setAutoBackup(s.store, 'pc');
@@ -546,7 +636,7 @@ it('stops after the third failed automatic backup of a day and tells the compute
   const failed = vi.fn();
   const options = { timeZone: 'UTC', onLowSpace: () => {}, onFailed: failed };
   for (let attempt = 1; attempt <= 3; attempt++) {
-    await expect(runAutoBackup(s.store, options)).rejects.toThrow(/无法读取/);
+    await expect(runAutoBackup(s.store, options)).rejects.toThrow('任务正在修改文件夹，请稍后重试');
     expect(failed).toHaveBeenCalledTimes(attempt === 3 ? 1 : 0);
     s.clock.advance(3_600_000);
   }

@@ -6,11 +6,12 @@ import { addAbortSignal } from 'node:stream';
 import { acquireEnvironment, destroyEnvironment, environmentId, validateLimits, withProbeDirectory, type EnvDriver } from './driver';
 import { join } from 'node:path';
 import { EgressProxy } from './egressProxy';
+import { grantTaskFolder } from './taskFolders';
 import { attachEnvironment } from './frames';
 
 export const envctlSocket = '/run/abu/envctl.sock';
 type Request = { op: string; [key: string]: unknown };
-type Reply = { bytes?: number; includesWorkspace?: boolean };
+type Reply = { bytes?: number; includesWorkspace?: boolean; initialWorkspaceBytes?: number };
 
 /** An error envctl replied with. `retryable`: a task changed the tree while envctl read it. */
 export class EnvctlFailure extends Error {
@@ -74,12 +75,23 @@ function checkedTree(request: Tree): Tree {
 /**
  * Tasks write as uid 1000 and may make their folders private; envctl measures them as root. It
  * uses the environment's project quota where the filesystem keeps one; that quota also covers the
- * environment's task folder (`includesWorkspace`).
+ * environment's task folder (`includesWorkspace`), with what the folder held when the environment
+ * was created (`initialWorkspaceBytes`).
  */
-export async function envctlUsage(request: Tree): Promise<{ bytes: number; includesWorkspace: boolean }> {
-  const { bytes, includesWorkspace } = await action({ op: 'usage', ...checkedTree(request) });
-  if (!Number.isSafeInteger(bytes) || bytes! < 0 || typeof includesWorkspace !== 'boolean') throw new Error('Invalid envctl usage reply');
-  return { bytes: bytes!, includesWorkspace };
+export async function envctlUsage(request: Tree): Promise<{ bytes: number; includesWorkspace: boolean; initialWorkspaceBytes: number }> {
+  const { bytes, includesWorkspace, initialWorkspaceBytes } = await action({ op: 'usage', ...checkedTree(request) });
+  if (!Number.isSafeInteger(bytes) || bytes! < 0 || typeof includesWorkspace !== 'boolean'
+    || !Number.isSafeInteger(initialWorkspaceBytes) || initialWorkspaceBytes! < 0) throw new Error('Invalid envctl usage reply');
+  return { bytes: bytes!, includesWorkspace, initialWorkspaceBytes: initialWorkspaceBytes! };
+}
+
+/**
+ * A restore writes task and cloud folders as the daemon's account; envctl hands what that account
+ * owns there to the task account, so tasks may change modes and times of what they get back.
+ */
+export async function envctlAdoptRestored(workspace: { kind: 'upload' | 'cloudFolder'; id: string }): Promise<void> {
+  environmentId(workspace.id);
+  await action({ op: 'adoptRestored', workspace });
 }
 
 /**
@@ -99,8 +111,9 @@ export class RunscDriver implements EnvDriver {
     workspaceBytes: async (root: 'workspaces' | 'cloud-folders', id: string) =>
       (await envctlUsage({ workspace: { kind: root === 'cloud-folders' ? 'cloudFolder' : 'upload', id } })).bytes,
   };
+  /** A task in the probe environment may close what it wrote; envctl opens it before removal. */
   withProbeDirectories<T>(dataDir: string, envId: string, run: () => Promise<T>) {
-    return withProbeDirectory(join(dataDir, 'workspaces'), envId, run);
+    return withProbeDirectory(join(dataDir, 'workspaces'), envId, run, () => grantTaskFolder(dataDir, 'workspaces', envId));
   }
   create(envId: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal) {
     return acquireEnvironment(envctlSocket + '/' + envId, () => this.createEnvironment(envId, opts, signal));

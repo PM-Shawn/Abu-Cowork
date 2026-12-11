@@ -1,7 +1,7 @@
 use abu_envctl::{Id, Kind, Request, TASK_UID, Workspace, checked_directory, oci_config};
 use crate::relay::Relay;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs::{self, File, Permissions}, io, os::{fd::{AsRawFd, OwnedFd}, unix::{fs::{MetadataExt, PermissionsExt}, net::UnixStream}}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::Arc};
+use std::{collections::HashMap, fs::{self, File, Permissions}, io, os::{fd::{AsRawFd, OwnedFd}, unix::{fs::{MetadataExt, PermissionsExt}, net::UnixStream}}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Arc, Mutex}};
 
 const DATA: &str = "/var/lib/abu";
 // Only the root installer can replace the executable used by this service.
@@ -61,11 +61,13 @@ struct Filesystem { target: PathBuf, options: String, fstype: String }
 
 /// With project quotas, the writable layer and the task folder (`workspace`; a shared cloud folder
 /// is counted on its own) share one project, so the quota limits and measures both together.
-fn configure_quota(bundle: &Path, upper_bytes: u64, workspace: Option<&File>) -> io::Result<()> {
+/// This part allocates the project under the lifecycle mutex; `Quota::apply` walks the task folder
+/// under the environment's own lock.
+fn prepare_quota(bundle: &Path, upper_bytes: u64, workspace: Option<&File>, fresh: bool) -> io::Result<Option<Quota>> {
     let bytes = run(command("/usr/bin/findmnt").args(["--json", "--output", "TARGET,OPTIONS,FSTYPE", "--target"]).arg(bundle))?;
     let info: FindMount = serde_json::from_slice(&bytes)?;
     let [fs] = info.filesystems.as_slice() else { return Err(io::Error::other("Ambiguous filesystem")); };
-    if !fs.options.split(',').any(|option| matches!(option, "prjquota" | "pquota")) { return Ok(()); }
+    if !fs.options.split(',').any(|option| matches!(option, "prjquota" | "pquota")) { return Ok(None); }
     if !matches!(fs.fstype.as_str(), "ext4" | "xfs") { return Err(io::Error::other("Unsupported project quota filesystem")); }
     let marker = bundle.join("project-id");
     let project: u32 = if marker.try_exists()? {
@@ -79,13 +81,61 @@ fn configure_quota(bundle: &Path, upper_bytes: u64, workspace: Option<&File>) ->
         persist(&marker, &serde_json::to_vec(&id)?)?;
         id
     };
-    let id = project.to_string();
-    run(command("/usr/sbin/setquota").args(["-P", &id, "0", &upper_bytes.div_ceil(1024).to_string(), "0", "0"]).arg(&fs.target))?;
     for subdir in ["upper", "work"] {
-        run(command("/usr/bin/chattr").args(["-p", &id, "+P"]).arg(bundle.join(subdir)))?;
+        run(command("/usr/bin/chattr").args(["-p", &project.to_string(), "+P"]).arg(bundle.join(subdir)))?;
     }
-    if let Some(workspace) = workspace { assign_project(workspace.try_clone()?, project)?; }
-    Ok(())
+    Ok(Some(Quota {
+        bundle: bundle.to_path_buf(), target: fs.target.clone(), project, upper_bytes, fresh,
+        workspace: workspace.map(File::try_clone).transpose()?,
+    }))
+}
+
+/// The project quota of an environment that `Runtime::create` set up and that still waits for its
+/// limit and its task folder.
+pub struct Quota { bundle: PathBuf, target: PathBuf, project: u32, upper_bytes: u64, workspace: Option<File>, fresh: bool }
+
+impl Quota {
+    /// The task folder's contents when the environment was created are charged to the project as
+    /// well, so the limit adds them to the writable layer's room. They are measured once and kept
+    /// in the bundle, so an environment created again after a restart keeps its limit.
+    fn apply(self) -> io::Result<()> {
+        let initial = match &self.workspace {
+            None => 0,
+            Some(workspace) => {
+                let marker = self.bundle.join("workspace-bytes");
+                if marker.try_exists()? {
+                    serde_json::from_slice(&fs::read(&marker)?)?
+                } else {
+                    let bytes = abu_envctl::allocated_bytes(workspace.try_clone()?)?;
+                    persist(&marker, &serde_json::to_vec(&bytes)?)?;
+                    bytes
+                }
+            }
+        };
+        let limit = abu_envctl::project_limit_kib(self.upper_bytes, initial).to_string();
+        run(command("/usr/sbin/setquota").args(["-P", &self.project.to_string(), "0", &limit, "0", "0"]).arg(&self.target))?;
+        if let Some(workspace) = self.workspace { assign_project(workspace, self.project)?; }
+        Ok(())
+    }
+}
+
+/// Creates an environment. Its directories, mounts and sandbox are made under the lifecycle mutex;
+/// its task folder, which can be large, is walked under the environment's own lock only, which the
+/// caller holds, so other environments go on meanwhile.
+pub fn create(runtime: &Mutex<Runtime>, env_id: Id, workspace: Workspace, image_version: Id, upper_bytes: u64, memory_bytes: u64) -> io::Result<Reply> {
+    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if pages <= 0 || page_size <= 0 { return Err(io::Error::other("Cannot determine host memory")); }
+    let total = pages as u64 * page_size as u64;
+    abu_envctl::validate_limits(total, memory_bytes, upper_bytes)?;
+    let quota = runtime.lock().unwrap().create(env_id.clone(), Binding { workspace, image: image_version }, total, upper_bytes)?;
+    let Some(quota) = quota else { return Ok(Reply::Done) };
+    let fresh = quota.fresh;
+    if let Err(error) = quota.apply() {
+        runtime.lock().unwrap().remove(&env_id, fresh).map_err(|cleanup| io::Error::other(format!("{error}; environment cleanup: {cleanup}")))?;
+        return Err(error);
+    }
+    Ok(Reply::Done)
 }
 
 #[cfg(target_os = "linux")]
@@ -110,7 +160,7 @@ struct Binding { workspace: Workspace, image: Id }
 struct Live { relay: Arc<Relay> }
 #[derive(Default)]
 pub struct Runtime { live: HashMap<Id, Live> }
-pub enum Reply { Done, Attach(Arc<Relay>), Bytes(u64), Usage { bytes: u64, includes_workspace: bool } }
+pub enum Reply { Done, Attach(Arc<Relay>), Bytes(u64), Usage { bytes: u64, includes_workspace: bool, initial_workspace_bytes: u64 } }
 
 /// The tree a usage or grant request names: an environment's writable layer or a task folder.
 enum Target { Environment(Id), Workspace(Workspace) }
@@ -150,19 +200,29 @@ pub fn usage(env_id: Option<Id>, workspace: Option<Workspace>) -> io::Result<Rep
             // The project quota also charges files that were deleted while a task keeps them open,
             // and covers the environment's task folder, which got the project when it was created.
             let binding: Binding = serde_json::from_slice(&fs::read(bundle.join("binding.json"))?)?;
+            let includes_workspace = binding.workspace.kind != Kind::CloudFolder;
             return Ok(Reply::Usage {
                 bytes: project_usage(&bundle, serde_json::from_slice(&fs::read(bundle.join("project-id"))?)?)?,
-                includes_workspace: binding.workspace.kind != Kind::CloudFolder,
+                includes_workspace,
+                initial_workspace_bytes: if includes_workspace { serde_json::from_slice(&fs::read(bundle.join("workspace-bytes"))?)? } else { 0 },
             });
         }
     }
-    Ok(Reply::Usage { bytes: abu_envctl::allocated_bytes(open_target(&target)?)?, includes_workspace: false })
+    Ok(Reply::Usage { bytes: abu_envctl::allocated_bytes(open_target(&target)?)?, includes_workspace: false, initial_workspace_bytes: 0 })
 }
 
 /// Lets the daemon, which runs as abu without capabilities, read and write what the task account
 /// made private: see `grant_access`. Like `usage`, it runs outside the lifecycle mutex.
-pub fn grant(env_id: Option<Id>, workspace: Option<Workspace>) -> io::Result<Reply> {
-    abu_envctl::grant_access(open_target(&target(env_id, workspace)?)?, TASK_UID)?;
+pub fn grant(env_id: Option<Id>, workspace: Option<Workspace>, abu_gid: u32) -> io::Result<Reply> {
+    abu_envctl::grant_access(open_target(&target(env_id, workspace)?)?, TASK_UID, abu_gid)?;
+    Ok(Reply::Done)
+}
+
+/// Hands what a restore wrote in a task or cloud folder from the daemon's account, the peer that
+/// asks, to the task account: see `adopt_restored`.
+pub fn adopt(workspace: Workspace, peer_uid: u32, abu_gid: u32) -> io::Result<Reply> {
+    if peer_uid == 0 || peer_uid == TASK_UID { return Err(io::Error::other("Only the server account hands restored files over")); }
+    abu_envctl::adopt_restored(task_folder(&workspace)?, peer_uid, TASK_UID, abu_gid)?;
     Ok(Reply::Done)
 }
 
@@ -202,15 +262,12 @@ pub fn prepare_service() -> io::Result<()> {
 }
 
 impl Runtime {
+    /// Lifecycle requests that run under the lifecycle mutex; `create`, `usage`, `grant` and
+    /// `adopt` take it themselves where they need it.
     pub fn dispatch(&mut self, request: Request) -> io::Result<Reply> {
         match request {
-            Request::Create { env_id, workspace, image_version, memory_bytes, upper_bytes } => {
-                let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
-                let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-                if pages <= 0 || page_size <= 0 { return Err(io::Error::other("Cannot determine host memory")); }
-                let total = pages as u64 * page_size as u64;
-                abu_envctl::validate_limits(total, memory_bytes, upper_bytes)?;
-                self.create(env_id, Binding { workspace, image: image_version }, total, upper_bytes)?;
+            Request::Create { .. } | Request::Usage { .. } | Request::GrantAccess { .. } | Request::AdoptRestored { .. } => {
+                return Err(io::Error::other("Request is served outside the lifecycle mutex"));
             }
             Request::Exec { env_id } => return Ok(Reply::Attach(self.live.get(&env_id).ok_or_else(|| io::Error::other("Environment has no live streams"))?.relay.clone())),
             Request::MemoryCurrent { env_id } => {
@@ -218,8 +275,6 @@ impl Runtime {
                 let value = fs::read_to_string(Path::new(CGROUP).join(env_id.get()).join("memory.current"))?;
                 return Ok(Reply::Bytes(value.trim().parse().map_err(io::Error::other)?));
             }
-            Request::Usage { env_id, workspace } => return usage(env_id, workspace),
-            Request::GrantAccess { env_id, workspace } => return grant(env_id, workspace),
             Request::Start { env_id } => { run(runsc().args(["start", env_id.get()]))?; }
             Request::Pause { env_id } => { run(runsc().args(["pause", env_id.get()]))?; }
             Request::Resume { env_id } => { run(runsc().args(["resume", env_id.get()]))?; }
@@ -237,7 +292,7 @@ impl Runtime {
         Ok(containers.into_iter().flatten().any(|entry| entry.id == id.get()))
     }
 
-    fn create(&mut self, id: Id, binding: Binding, total: u64, upper_bytes: u64) -> io::Result<()> {
+    fn create(&mut self, id: Id, binding: Binding, total: u64, upper_bytes: u64) -> io::Result<Option<Quota>> {
         let data = Path::new(DATA);
         let bundle = data.join("envs").join(id.get());
         if self.live.contains_key(&id) || Self::exists(&id)? { return Err(io::Error::other("Environment already exists")); }
@@ -248,7 +303,7 @@ impl Runtime {
         result
     }
 
-    fn create_in_bundle(&mut self, id: &Id, binding: Binding, total: u64, upper_bytes: u64, bundle: &Path, fresh: bool) -> io::Result<()> {
+    fn create_in_bundle(&mut self, id: &Id, binding: Binding, total: u64, upper_bytes: u64, bundle: &Path, fresh: bool) -> io::Result<Option<Quota>> {
         let data = Path::new(DATA);
         let saved = bundle.join("binding.json");
         let restoring = saved.try_exists()?;
@@ -277,7 +332,7 @@ impl Runtime {
         protected(&image)?;
         let lower = image.join("task-rootfs");
         protected(&lower)?;
-        configure_quota(bundle, upper_bytes, (binding.workspace.kind != Kind::CloudFolder).then_some(&workspace))?;
+        let quota = prepare_quota(bundle, upper_bytes, (binding.workspace.kind != Kind::CloudFolder).then_some(&workspace), fresh)?;
         let fd_path = |file: &File| format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
         let workspace_mount = bundle.join("workspace-mount");
         let skills_mount = bundle.join("skills-mount");
@@ -307,7 +362,7 @@ impl Runtime {
             return Err(error);
         }
         self.live.insert(id.clone(), Live { relay });
-        Ok(())
+        Ok(quota)
     }
 
     fn remove(&mut self, id: &Id, destroy: bool) -> io::Result<()> {

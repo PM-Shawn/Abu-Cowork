@@ -1,10 +1,11 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { RpcErrorCode } from '@abu/protocol';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { FileSource, Trigger } from '@/types/trigger';
 import { openStore, type Store } from '../store/store';
+import { setTaskFolderGrant } from '../env/taskFolders';
 import { SqliteTriggers } from './stores';
 import { MAX_WATCHED_DIRECTORIES, MAX_WATCHED_ENTRIES, TriggerSources } from './triggers';
 
@@ -184,6 +185,52 @@ it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
     sources.refresh();
     expect(failed).toHaveLength(1);
     expect(published.at(-1)).toEqual({ id: 'private', payload: { event: 'create', paths: ['later.txt'], watchPath: '.' } });
+  },
+);
+
+it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+  'gets access to a cloud folder from envctl before watching it, and once more when a task closes a folder in it meanwhile',
+  async () => {
+    const folder = addCloudFolder('shared');
+    const inner = join(folder, 'inner');
+    mkdirSync(inner);
+    const granted: string[] = [];
+    let opens = true;
+    // envctl gives the abu group what the task account has; the stand-in opens the folder a task closed.
+    setTaskFolderGrant(async (dir, root, id) => {
+      granted.push(root + '/' + id);
+      expect(dir).toBe(dataDir);
+      if (opens) chmodSync(inner, 0o755);
+    });
+    try {
+      chmodSync(inner, 0o000);
+      triggers.upsert(file);
+      sources.refresh();
+      await vi.waitFor(() => expect(granted).toEqual(['cloud-folders/shared']));
+      // The first scan runs once the grant has resolved.
+      await new Promise(resolve => setImmediate(resolve));
+      writeFileSync(join(folder, 'new.txt'), 'created');
+      sources.refresh();
+      await vi.waitFor(() => expect(published).toEqual([{ id: 'file', payload: { event: 'create', paths: ['new.txt'], watchPath: '.' } }]));
+      chmodSync(inner, 0o000);
+      sources.refresh();
+      await vi.waitFor(() => expect(granted).toHaveLength(2));
+      await vi.waitFor(() => expect(lstatSync(inner).mode & 0o777).toBe(0o755));
+      await new Promise(resolve => setImmediate(resolve));
+      writeFileSync(join(folder, 'later.txt'), 'created');
+      sources.refresh();
+      await vi.waitFor(() => expect(published.at(-1)).toEqual({ id: 'file', payload: { event: 'create', paths: ['later.txt'], watchPath: '.' } }));
+      expect(failed).toEqual([]);
+      // envctl cannot open it: one more attempt, then the trigger stops as before.
+      opens = false;
+      chmodSync(inner, 0o000);
+      sources.refresh();
+      await vi.waitFor(() => expect(failed).toEqual([{ id: 'file', reason: 'watchPermissionDenied' }]));
+      expect(granted).toHaveLength(3);
+    } finally {
+      setTaskFolderGrant(undefined);
+      chmodSync(inner, 0o755);
+    }
   },
 );
 

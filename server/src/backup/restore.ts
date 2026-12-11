@@ -15,7 +15,7 @@ import { createPayload } from './create';
 import { mergeSnapshotDevices } from './devices';
 import { RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
-import { grantTaskFolders } from '../env/taskFolders';
+import { adoptRestoredFolders, grantTaskFolders } from '../env/taskFolders';
 import {
   backupBusy, dataSize, diskAvailable, measureBackupUsage, payloadRoots, requireSpace, stagingMarker, withBackupOperation,
 } from './format';
@@ -239,6 +239,13 @@ async function restore(store: Store, lifecycle: RestoreLifecycle, archive?: { fi
         epoch = prepareRestoreDatabase(store, staged, !archive, lifecycle.onPrepared);
         store.close();
         recover = switchData(dir, staged);
+        // The restored task and cloud folders were written as the server account; tasks get them
+        // back as their own. If that fails, the data from before the restore returns.
+        try { await adoptRestoredFolders(dir); } catch (error) {
+          recover();
+          recover = undefined;
+          throw error;
+        }
       } finally {
         let restarted = false;
         try { await lifecycle.restart(); restarted = true; }

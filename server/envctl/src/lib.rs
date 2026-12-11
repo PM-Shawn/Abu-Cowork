@@ -1,5 +1,9 @@
+use rustix::fs::{FileType, Mode, OFlags, RawMode, Stat, fstat, openat};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
-use std::{ffi::CStr, fs::{self, File, OpenOptions}, io, os::{fd::OwnedFd, unix::fs::{MetadataExt, OpenOptionsExt}}, path::Path};
+use std::{
+    collections::HashSet, ffi::{CStr, CString}, fmt, fs::{self, File, OpenOptions}, io,
+    os::{fd::{AsFd, BorrowedFd, OwnedFd}, unix::fs::{MetadataExt, OpenOptionsExt}}, path::Path, sync::{Condvar, Mutex},
+};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 
@@ -41,15 +45,68 @@ pub enum Request {
     Usage { env_id: Option<Id>, workspace: Option<Workspace> },
     /// Gives the abu group what the task account has in an environment's writable layer or a task folder.
     GrantAccess { env_id: Option<Id>, workspace: Option<Workspace> },
+    /// Hands what a restore wrote in a task or cloud folder from the daemon's account to the task account.
+    AdoptRestored { workspace: Workspace },
+}
+
+impl Request {
+    /// The environment whose lifecycle the request changes or reads.
+    pub fn env_id(&self) -> Option<&Id> {
+        match self {
+            Self::Create { env_id, .. } | Self::Start { env_id } | Self::Exec { env_id } | Self::Pause { env_id }
+            | Self::Resume { env_id } | Self::Stop { env_id } | Self::Delete { env_id } | Self::MemoryCurrent { env_id } => Some(env_id),
+            Self::Usage { .. } | Self::GrantAccess { .. } | Self::AdoptRestored { .. } => None,
+        }
+    }
 }
 
 /// The account tasks run as inside an environment.
 pub const TASK_UID: u32 = 1000;
 
+/// One lock per environment: a long request for one environment holds up no other.
+#[derive(Default)]
+pub struct EnvLocks { held: Mutex<HashSet<Id>>, released: Condvar }
+
+pub struct EnvGuard<'a> { locks: &'a EnvLocks, id: Id }
+
+impl EnvLocks {
+    pub fn lock(&self, id: &Id) -> EnvGuard<'_> {
+        let mut held = self.held.lock().unwrap();
+        while held.contains(id) { held = self.released.wait(held).unwrap(); }
+        held.insert(id.clone());
+        EnvGuard { locks: self, id: id.clone() }
+    }
+}
+
+impl Drop for EnvGuard<'_> {
+    fn drop(&mut self) {
+        self.locks.held.lock().unwrap().remove(&self.id);
+        self.locks.released.notify_all();
+    }
+}
+
 /// A task removed the entry, or replaced it with another type, while a walk read the tree.
 /// Opening a link with O_NOFOLLOW fails with ELOOP, and with O_DIRECTORY also with ENOTDIR.
 pub fn changed_entry(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP))
+}
+
+/// An error a walk met inside the tree because a task changed it while it was read.
+#[derive(Debug)]
+struct TreeChanged(io::Error);
+
+impl fmt::Display for TreeChanged {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.fmt(formatter) }
+}
+
+impl std::error::Error for TreeChanged {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.0) }
+}
+
+/// Another attempt can succeed: a task changed the tree while a walk read it. A task folder that
+/// is gone, a broken `binding.json` or a failed quotactl stay as they are.
+pub fn retryable(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<TreeChanged>())
 }
 
 fn skip_changed<T>(result: rustix::io::Result<T>) -> io::Result<Option<T>> {
@@ -60,88 +117,174 @@ fn skip_changed<T>(result: rustix::io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-/// An entry of a tree walk, opened without any effect on it.
-pub enum Entry { Directory(OwnedFd), File(OwnedFd) }
+fn same_entry(a: &Stat, b: &Stat) -> bool { a.st_dev == b.st_dev && a.st_ino == b.st_ino }
 
-/// Opens the directory or regular file `name` in `directory`. On Linux the file is opened with
-/// O_PATH, which reads nothing and opens no FIFO or device; the descriptor is then checked with
-/// fstat. Links, FIFOs, sockets and devices give `None`, as does an entry that vanished.
-fn open_entry(directory: &OwnedFd, name: &CStr) -> io::Result<Option<(Entry, rustix::fs::Stat)>> {
-    let Some(fd) = open_without_effect(directory, name)? else { return Ok(None) };
-    let stat = rustix::fs::fstat(&fd)?;
-    Ok(match stat.st_mode & libc::S_IFMT as rustix::fs::RawMode {
-        mode if mode == libc::S_IFDIR as rustix::fs::RawMode => Some((Entry::Directory(readable_directory(fd)?), stat)),
-        mode if mode == libc::S_IFREG as rustix::fs::RawMode => Some((Entry::File(fd), stat)),
-        _ => None,
-    })
-}
+fn is_directory(stat: &Stat) -> bool { matches!(FileType::from_raw_mode(stat.st_mode), FileType::Directory) }
 
+/// An entry of a tree walk. Directories and regular files come with a descriptor opened without
+/// any effect on them; links, FIFOs, sockets and devices come with none.
+pub enum Entry<'a> { Directory(BorrowedFd<'a>), File(BorrowedFd<'a>), Other }
+
+enum Opened { Directory(OwnedFd), File(OwnedFd), Other }
+
+/// Opens the entry `name` of `directory`. On Linux it is opened with O_PATH, which reads nothing
+/// and opens no FIFO or device, and checked with fstat; a directory is then opened for reading.
+/// An entry that vanished gives `None`.
 #[cfg(target_os = "linux")]
-fn open_without_effect(directory: &OwnedFd, name: &CStr) -> io::Result<Option<OwnedFd>> {
-    use rustix::fs::{Mode, OFlags, openat};
-    skip_changed(openat(directory, name, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()))
+fn open_entry(directory: BorrowedFd<'_>, name: &CStr) -> io::Result<Option<(Opened, Stat)>> {
+    let Some(fd) = skip_changed(openat(directory, name, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()))? else { return Ok(None) };
+    let stat = fstat(&fd)?;
+    Ok(Some((match FileType::from_raw_mode(stat.st_mode) {
+        FileType::Directory => Opened::Directory(readable_directory(&fd)?),
+        FileType::RegularFile => Opened::File(fd),
+        _ => Opened::Other,
+    }, stat)))
 }
 
 /// The O_PATH descriptor is opened again for reading through its /proc entry, a link the kernel
 /// resolves to exactly the directory the descriptor holds.
 #[cfg(target_os = "linux")]
-fn readable_directory(fd: OwnedFd) -> io::Result<OwnedFd> {
-    use rustix::fs::{CWD, Mode, OFlags, openat};
+fn readable_directory(fd: &OwnedFd) -> io::Result<OwnedFd> {
+    use rustix::fs::CWD;
     Ok(openat(CWD, format!("/proc/self/fd/{}", fd.as_raw_fd()), OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?)
 }
 
 // macOS has no O_PATH. Development machines only: the type is checked before the entry is opened,
 // and a FIFO swapped in meanwhile is opened without blocking and then skipped.
 #[cfg(not(target_os = "linux"))]
-fn open_without_effect(directory: &OwnedFd, name: &CStr) -> io::Result<Option<OwnedFd>> {
-    use rustix::fs::{AtFlags, Mode, OFlags, openat, statat};
-    let Some(stat) = skip_changed(statat(directory, name, AtFlags::SYMLINK_NOFOLLOW))? else { return Ok(None) };
-    let kind = stat.st_mode & libc::S_IFMT as rustix::fs::RawMode;
-    let flags = if kind == libc::S_IFDIR as rustix::fs::RawMode { OFlags::DIRECTORY }
-        else if kind == libc::S_IFREG as rustix::fs::RawMode { OFlags::NONBLOCK }
-        else { return Ok(None) };
-    skip_changed(openat(directory, name, flags | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()))
+fn open_entry(directory: BorrowedFd<'_>, name: &CStr) -> io::Result<Option<(Opened, Stat)>> {
+    use rustix::fs::{AtFlags, statat};
+    let Some(seen) = skip_changed(statat(directory, name, AtFlags::SYMLINK_NOFOLLOW))? else { return Ok(None) };
+    let flags = match FileType::from_raw_mode(seen.st_mode) {
+        FileType::Directory => OFlags::DIRECTORY,
+        FileType::RegularFile => OFlags::NONBLOCK,
+        _ => return Ok(Some((Opened::Other, seen))),
+    };
+    let Some(fd) = skip_changed(openat(directory, name, flags | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()))? else { return Ok(None) };
+    // APFS fails fstat with ENOENT once the directory is removed.
+    let Some(stat) = skip_changed(fstat(&fd))? else { return Ok(None) };
+    Ok(match FileType::from_raw_mode(stat.st_mode) {
+        FileType::Directory => Some((Opened::Directory(fd), stat)),
+        FileType::RegularFile => Some((Opened::File(fd), stat)),
+        _ => None,
+    })
 }
 
-#[cfg(not(target_os = "linux"))]
-fn readable_directory(fd: OwnedFd) -> io::Result<OwnedFd> { Ok(fd) }
-
-/// Visits every directory and regular file under `root` through descriptors. Directories are read
-/// through the descriptor they were opened with, so a task that swaps one of them for a link never
-/// moves the walk outside the tree. Entries that vanish or change type are skipped.
-pub fn walk_tree(root: File, mut visit: impl FnMut(&Entry, &rustix::fs::Stat) -> io::Result<()>) -> io::Result<()> {
-    use rustix::fs::{Dir, fstat};
-    let root = OwnedFd::from(root);
-    let stat = fstat(&root)?;
-    if stat.st_mode & libc::S_IFMT as rustix::fs::RawMode != libc::S_IFDIR as rustix::fs::RawMode {
-        return Err(io::Error::other("Expected a directory"));
+/// The names in a directory; `None` for a directory a task removed after it was opened.
+fn read_names(directory: BorrowedFd<'_>) -> io::Result<Option<Vec<CString>>> {
+    let Some(entries) = skip_changed(rustix::fs::Dir::read_from(directory))? else { return Ok(None) };
+    let mut names = Vec::new();
+    for entry in entries {
+        let Some(entry) = skip_changed(entry)? else { break };
+        let name = entry.file_name();
+        if name != c"." && name != c".." { names.push(name.to_owned()); }
     }
-    let mut pending = vec![(Entry::Directory(root), stat)];
-    while let Some((entry, stat)) = pending.pop() {
-        visit(&entry, &stat)?;
-        let Entry::Directory(directory) = entry else { continue };
-        // A directory a task removed after it was opened holds nothing more.
-        let Some(entries) = skip_changed(Dir::read_from(&directory))? else { continue };
-        for name in entries {
-            let Some(name) = skip_changed(name)? else { break };
-            let name = name.file_name();
-            if name == c"." || name == c".." { continue; }
-            if let Some(child) = open_entry(&directory, name)? { pending.push(child); }
+    Ok(Some(names))
+}
+
+/// A directory the walk is in: its name in the directory above, what fstat showed when it was
+/// opened, and the names it held then that are still to be visited.
+struct Level { name: CString, stat: Stat, names: Vec<CString>, next: usize }
+
+const DIRECTORY_ONLY: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+
+/// Opens the directory of the deepest level again after the walk finished the level below it
+/// (`child`): through "..", or, when a task moved a directory meanwhile, down from the root along
+/// the names of the levels, each checked against what fstat showed before. The levels that cannot
+/// be reached again that way are dropped with the names they still held.
+fn reopen(root: &OwnedFd, child: OwnedFd, levels: &mut Vec<Level>) -> io::Result<Option<OwnedFd>> {
+    // A directory that was removed meanwhile matches nothing: APFS fails fstat with ENOENT then.
+    let matches = |fd: &OwnedFd, expected: &Stat| -> io::Result<bool> {
+        Ok(skip_changed(fstat(fd))?.is_some_and(|stat| same_entry(&stat, expected)))
+    };
+    if let Some(parent) = skip_changed(openat(&child, c"..", DIRECTORY_ONLY, Mode::empty()))?
+        && matches(&parent, &levels.last().unwrap().stat)? { return Ok(Some(parent)); }
+    drop(child);
+    let mut current: Option<OwnedFd> = None;
+    for depth in 1..levels.len() {
+        let above = current.as_ref().unwrap_or(root);
+        match skip_changed(openat(above, levels[depth].name.as_c_str(), DIRECTORY_ONLY, Mode::empty()))? {
+            Some(fd) if matches(&fd, &levels[depth].stat)? => current = Some(fd),
+            _ => {
+                levels.truncate(depth);
+                return Ok(current);
+            }
+        }
+    }
+    Ok(current)
+}
+
+/// Visits every entry under `root` on the root's filesystem through descriptors, depth first, with
+/// a fixed number of descriptors open whatever the width and depth of the tree. Each directory's
+/// names are read when it is entered; a directory is entered through the descriptor of the one
+/// above it and left through "..", so a task that swaps a directory for a link never moves the walk
+/// outside the tree. Entries that vanish or change type are skipped. An error met inside the tree
+/// because a task changed it is `retryable`.
+pub fn walk_tree(root: File, mut visit: impl FnMut(&Entry, &Stat) -> io::Result<()>) -> io::Result<()> {
+    let root = OwnedFd::from(root);
+    let top = fstat(&root)?;
+    if !is_directory(&top) { return Err(io::Error::other("Expected a directory")); }
+    walk(&root, top, &mut visit).map_err(|error| if changed_entry(&error) { io::Error::new(error.kind(), TreeChanged(error)) } else { error })
+}
+
+fn walk(root: &OwnedFd, top: Stat, visit: &mut impl FnMut(&Entry, &Stat) -> io::Result<()>) -> io::Result<()> {
+    visit(&Entry::Directory(root.as_fd()), &top)?;
+    let Some(names) = read_names(root.as_fd())? else { return Ok(()) };
+    let mut levels = vec![Level { name: CString::default(), stat: top, names, next: 0 }];
+    // The directory of the deepest level; `None` while that is the root.
+    let mut current: Option<OwnedFd> = None;
+    while let Some(level) = levels.last_mut() {
+        if level.next == level.names.len() {
+            levels.pop();
+            current = match (levels.len(), current.take()) {
+                (0 | 1, _) | (_, None) => None,
+                (_, Some(child)) => reopen(root, child, &mut levels)?,
+            };
+            continue;
+        }
+        let name = std::mem::take(&mut level.names[level.next]);
+        level.next += 1;
+        let directory = current.as_ref().unwrap_or(root).as_fd();
+        let Some((opened, stat)) = open_entry(directory, &name)? else { continue };
+        if stat.st_dev != top.st_dev { continue; }
+        match opened {
+            Opened::Other => visit(&Entry::Other, &stat)?,
+            Opened::File(fd) => visit(&Entry::File(fd.as_fd()), &stat)?,
+            Opened::Directory(fd) => {
+                visit(&Entry::Directory(fd.as_fd()), &stat)?;
+                let Some(names) = read_names(fd.as_fd())? else { continue };
+                levels.push(Level { name, stat, names, next: 0 });
+                current = Some(fd);
+            }
         }
     }
     Ok(())
 }
 
-/// Changes a mode through the descriptor of an entry from `walk_tree`.
-fn set_mode(entry: &Entry, mode: u32) -> io::Result<()> {
-    let mode = rustix::fs::Mode::from_raw_mode(mode as rustix::fs::RawMode);
+/// Changes the owner (when given), the group and then the mode of an entry from `walk_tree`
+/// through its descriptor; a change of owner or group can clear setuid and setgid bits, which the
+/// mode puts back as given.
+fn change(entry: &Entry, owner: Option<u32>, group: u32, mode: RawMode) -> io::Result<()> {
+    use rustix::fs::{Gid, Uid, fchmod, fchown};
+    let (owner, group, mode) = (owner.map(Uid::from_raw), Some(Gid::from_raw(group)), Mode::from_raw_mode(mode));
     match entry {
-        Entry::Directory(fd) => rustix::fs::fchmod(fd, mode)?,
-        // An O_PATH descriptor takes no fchmod; its /proc entry names exactly the opened file.
+        Entry::Directory(fd) => {
+            fchown(fd, owner, group)?;
+            fchmod(fd, mode)?;
+        }
+        // An O_PATH descriptor takes neither fchown nor fchmod. AT_EMPTY_PATH and its /proc entry
+        // name exactly the opened file.
         #[cfg(target_os = "linux")]
-        Entry::File(fd) => rustix::fs::chmod(format!("/proc/self/fd/{}", fd.as_raw_fd()), mode)?,
+        Entry::File(fd) => {
+            rustix::fs::chownat(fd, c"", owner, group, rustix::fs::AtFlags::EMPTY_PATH)?;
+            rustix::fs::chmod(format!("/proc/self/fd/{}", fd.as_raw_fd()), mode)?;
+        }
         #[cfg(not(target_os = "linux"))]
-        Entry::File(fd) => rustix::fs::fchmod(fd, mode)?,
+        Entry::File(fd) => {
+            fchown(fd, owner, group)?;
+            fchmod(fd, mode)?;
+        }
+        Entry::Other => return Err(io::Error::other("Expected a directory or a regular file")),
     }
     Ok(())
 }
@@ -157,17 +300,18 @@ struct FsXattr { xflags: u32, extsize: u32, nextents: u32, projid: u32, cowextsi
 /// to pass the project on to what is created in them later.
 #[cfg(target_os = "linux")]
 pub fn assign_project(root: File, project: u32) -> io::Result<()> {
-    use rustix::{fs::{Mode, OFlags, open}, ioctl::{Getter, Setter, ioctl, opcode}};
+    use rustix::{fs::open, ioctl::{Getter, Setter, ioctl, opcode}};
     const FS_XFLAG_PROJINHERIT: u32 = 0x200;
     walk_tree(root, |entry, _| {
         let reopened;
         let fd = match entry {
-            Entry::Directory(fd) => fd,
+            Entry::Directory(fd) => *fd,
             // The ioctl takes no O_PATH descriptor; fstat showed a regular file, so this opens that file.
             Entry::File(fd) => {
                 reopened = open(format!("/proc/self/fd/{}", fd.as_raw_fd()), OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
-                &reopened
+                reopened.as_fd()
             }
+            Entry::Other => return Ok(()),
         };
         let mut attributes = unsafe { ioctl(fd, Getter::<{ opcode::read::<FsXattr>(b'X', 31) }, FsXattr>::new())? };
         attributes.projid = project;
@@ -193,49 +337,47 @@ pub fn project_space(device: &Path, project: u32) -> io::Result<u64> {
     Ok(quota.dqb_curspace)
 }
 
-/// Gives the abu group what the task account has: every directory the task account owns gets
-/// g+rwx and setgid, every regular file it owns g+rw. Owners stay; links, FIFOs, sockets and
-/// devices are neither opened nor changed.
-pub fn grant_access(root: File, task_uid: u32) -> io::Result<()> {
+/// Gives the abu group what the task account has: every directory the task account owns gets the
+/// abu group, g+rwx and setgid, every regular file it owns the abu group and g+rw. A task may have
+/// given its entries its own group, or moved them in from a folder with another group. Owners
+/// stay; setuid and setgid bits of files are dropped; links, FIFOs, sockets and devices are
+/// neither opened nor changed.
+pub fn grant_access(root: File, task_uid: u32, abu_gid: u32) -> io::Result<()> {
     walk_tree(root, |entry, stat| {
         if stat.st_uid != task_uid { return Ok(()); }
-        let mode = stat.st_mode as u32 & 0o7777;
-        set_mode(entry, mode | match entry { Entry::Directory(_) => 0o2070, Entry::File(_) => 0o060 })
+        match entry {
+            Entry::Directory(_) => change(entry, None, abu_gid, (stat.st_mode & 0o1777) | 0o2070),
+            Entry::File(_) => change(entry, None, abu_gid, (stat.st_mode & 0o777) | 0o060),
+            Entry::Other => Ok(()),
+        }
     })
+}
+
+/// A restore writes task and cloud folders as the daemon's account; this hands every directory and
+/// regular file that account owns to the task account and the abu group, modes as they are, so
+/// tasks may change modes and times of what they get back.
+pub fn adopt_restored(root: File, server_uid: u32, task_uid: u32, abu_gid: u32) -> io::Result<()> {
+    walk_tree(root, |entry, stat| {
+        if stat.st_uid != server_uid || matches!(entry, Entry::Other) { return Ok(()); }
+        change(entry, Some(task_uid), abu_gid, stat.st_mode & 0o7777)
+    })
+}
+
+/// The hard limit of an environment's project quota in KiB: its writable layer, plus what its task
+/// folder held when the environment was created, which the project also charges.
+pub fn project_limit_kib(upper_bytes: u64, initial_workspace_bytes: u64) -> u64 {
+    upper_bytes.saturating_add(initial_workspace_bytes).div_ceil(1024)
 }
 
 /// Allocated bytes (`st_blocks * 512`) of the tree under `root` on its filesystem, counting each
 /// inode once. Entries a task removes while the tree is read are skipped; links are not followed.
 pub fn allocated_bytes(root: File) -> io::Result<u64> {
-    use rustix::fs::{AtFlags, Dir, Mode, OFlags, fstat, openat, statat};
-    use std::{collections::HashSet, ffi::CString, os::fd::OwnedFd, rc::Rc};
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let root = OwnedFd::from(root);
-    let top = fstat(&root)?;
-    if top.st_mode & libc::S_IFMT != libc::S_IFDIR { return Err(io::Error::other("Expected a directory")); }
-    let mut seen = HashSet::from([top.st_ino]);
-    let mut total = top.st_blocks as u64 * 512;
-    // A directory stays open only while names below it wait, so open descriptors follow the depth.
-    let mut pending: Vec<(Rc<OwnedFd>, CString)> = Vec::new();
-    let mut visit = |directory: Rc<OwnedFd>, pending: &mut Vec<(Rc<OwnedFd>, CString)>| -> io::Result<()> {
-        // A directory a task removed after it was opened holds nothing more.
-        let Some(entries) = skip_changed(Dir::read_from(&*directory))? else { return Ok(()) };
-        for entry in entries {
-            let Some(entry) = skip_changed(entry)? else { return Ok(()) };
-            let name = entry.file_name();
-            if name == c"." || name == c".." { continue; }
-            let Some(stat) = skip_changed(statat(&*directory, name, AtFlags::SYMLINK_NOFOLLOW))? else { continue };
-            if stat.st_dev != top.st_dev || !seen.insert(stat.st_ino) { continue; }
-            total += stat.st_blocks as u64 * 512;
-            if stat.st_mode & libc::S_IFMT == libc::S_IFDIR { pending.push((directory.clone(), name.to_owned())); }
-        }
+    let mut seen = HashSet::new();
+    let mut total = 0;
+    walk_tree(root, |_, stat| {
+        if seen.insert(stat.st_ino) { total += stat.st_blocks as u64 * 512; }
         Ok(())
-    };
-    visit(Rc::new(root), &mut pending)?;
-    while let Some((parent, name)) = pending.pop() {
-        // The directory may have become a link or another type of entry since it was listed.
-        if let Some(child) = skip_changed(openat(&*parent, name.as_c_str(), flags, Mode::empty()))? { visit(Rc::new(child), &mut pending)?; }
-    }
+    })?;
     Ok(total)
 }
 
@@ -262,7 +404,6 @@ pub fn checked_directory(base: &Path, name: &str) -> io::Result<File> {
     let parent = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(base)?;
     let expected = base.canonicalize()?.join(name);
     if expected.canonicalize()? != expected { return Err(io::Error::other("Directory path changed")); }
-    use rustix::fs::{openat, Mode, OFlags};
     let opened = File::from(openat(&parent, name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
     let pinned = opened.metadata()?;
     let current = fs::symlink_metadata(expected)?;

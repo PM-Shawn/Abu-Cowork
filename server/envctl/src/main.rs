@@ -1,7 +1,7 @@
 mod relay;
 mod runtime;
 
-use abu_envctl::Request;
+use abu_envctl::{EnvLocks, Request};
 #[cfg(target_os = "linux")]
 use abu_envctl::group_allowed;
 use serde_json::{Value, json};
@@ -15,8 +15,9 @@ fn reply(peer: &mut UnixStream, value: Value) -> io::Result<()> {
     peer.write_all(&bytes)
 }
 
+/// Checks that the peer is in the abu group and returns its user ID.
 #[cfg(target_os = "linux")]
-fn authorize(peer: &UnixStream, group: u32) -> io::Result<()> {
+fn authorize(peer: &UnixStream, group: u32) -> io::Result<u32> {
     use std::{mem, os::fd::AsRawFd};
     let mut cred = mem::MaybeUninit::<libc::ucred>::uninit();
     let mut size = mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -24,8 +25,9 @@ fn authorize(peer: &UnixStream, group: u32) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     if size as usize != mem::size_of::<libc::ucred>() { return Err(io::Error::other("Invalid peer credentials")); }
-    let primary = unsafe { cred.assume_init() }.gid;
-    if group_allowed(group, primary, &[]) { return Ok(()); }
+    let cred = unsafe { cred.assume_init() };
+    let primary = cred.gid;
+    if group_allowed(group, primary, &[]) { return Ok(cred.uid); }
     let mut groups = vec![0u32; 65536];
     let mut size = (groups.len() * size_of::<u32>()) as libc::socklen_t;
     if unsafe { libc::getsockopt(peer.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERGROUPS, groups.as_mut_ptr().cast(), &mut size) } < 0 {
@@ -33,21 +35,28 @@ fn authorize(peer: &UnixStream, group: u32) -> io::Result<()> {
     }
     groups.truncate(size as usize / size_of::<u32>());
     if !group_allowed(group, primary, &groups) { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Peer is outside the abu group")); }
-    Ok(())
+    Ok(cred.uid)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn authorize(_: &UnixStream, _: u32) -> io::Result<()> {
+fn authorize(_: &UnixStream, _: u32) -> io::Result<u32> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "envctl requires Linux peer credentials"))
 }
 
-fn serve(mut peer: UnixStream, group: u32, runtime: Arc<Mutex<runtime::Runtime>>) -> io::Result<()> {
-    authorize(&peer, group)?;
+fn serve(mut peer: UnixStream, group: u32, runtime: Arc<Mutex<runtime::Runtime>>, locks: Arc<EnvLocks>) -> io::Result<()> {
+    let peer_uid = authorize(&peer, group)?;
     peer.set_read_timeout(Some(Duration::from_secs(5)))?;
     let outcome = (|| -> io::Result<_> {
-        match abu_envctl::read_request(BufReader::with_capacity(1, &mut peer))? {
+        let request = abu_envctl::read_request(BufReader::with_capacity(1, &mut peer))?;
+        // Requests for one environment wait for each other; the lifecycle mutex is taken only for
+        // the steps that change state shared by all environments.
+        let _environment = request.env_id().map(|id| locks.lock(id));
+        match request {
             Request::Usage { env_id, workspace } => runtime::usage(env_id, workspace),
-            Request::GrantAccess { env_id, workspace } => runtime::grant(env_id, workspace),
+            Request::GrantAccess { env_id, workspace } => runtime::grant(env_id, workspace, group),
+            Request::AdoptRestored { workspace } => runtime::adopt(workspace, peer_uid, group),
+            Request::Create { env_id, workspace, image_version, upper_bytes, memory_bytes } =>
+                runtime::create(&runtime, env_id, workspace, image_version, upper_bytes, memory_bytes),
             request => runtime.lock().unwrap().dispatch(request),
         }
     })();
@@ -55,9 +64,10 @@ fn serve(mut peer: UnixStream, group: u32, runtime: Arc<Mutex<runtime::Runtime>>
         Ok(runtime::Reply::Attach(relay)) => { peer.set_read_timeout(None)?; relay.attach(peer) }
         Ok(runtime::Reply::Done) => reply(&mut peer, json!({"ok":true})),
         Ok(runtime::Reply::Bytes(bytes)) => reply(&mut peer, json!({"ok":true,"bytes":bytes})),
-        Ok(runtime::Reply::Usage { bytes, includes_workspace }) => reply(&mut peer, json!({"ok":true,"bytes":bytes,"includesWorkspace":includes_workspace})),
-        // A tree a task changed while it was read is worth another attempt.
-        Err(error) => reply(&mut peer, json!({"error":error.to_string(),"retryable":abu_envctl::changed_entry(&error)})),
+        Ok(runtime::Reply::Usage { bytes, includes_workspace, initial_workspace_bytes }) => reply(&mut peer,
+            json!({"ok":true,"bytes":bytes,"includesWorkspace":includes_workspace,"initialWorkspaceBytes":initial_workspace_bytes})),
+        // Only a tree a task changed while it was read is worth another attempt.
+        Err(error) => reply(&mut peer, json!({"error":error.to_string(),"retryable":abu_envctl::retryable(&error)})),
     }
 }
 
@@ -81,11 +91,12 @@ fn main() -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
     fs::set_permissions(parent, fs::Permissions::from_mode(0o1770))?;
     let runtime = Arc::new(Mutex::new(runtime::Runtime::default()));
+    let locks = Arc::new(EnvLocks::default());
     for peer in listener.incoming() {
         let peer = peer?;
-        let runtime = runtime.clone();
+        let (runtime, locks) = (runtime.clone(), locks.clone());
         thread::spawn(move || {
-            if let Err(error) = serve(peer, group, runtime) { eprintln!("Environment request: {error}"); }
+            if let Err(error) = serve(peer, group, runtime, locks) { eprintln!("Environment request: {error}"); }
         });
     }
     Ok(())

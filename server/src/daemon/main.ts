@@ -31,8 +31,8 @@ import { createWebhookHandler, createWebhookServer } from '../scheduler/webhooks
 import { RpcFailure } from '../link/rpcFailure';
 import { RpcErrorCode } from '@abu/protocol';
 import { DockerDriver } from '../env/dockerDriver';
-import { envctlGrantAccess, RunscDriver } from '../env/runscDriver';
-import { setTaskFolderGrant } from '../env/taskFolders';
+import { envctlAdoptRestored, envctlGrantAccess, RunscDriver } from '../env/runscDriver';
+import { handRestoredFolder, setRestoredFolderOwner, setTaskFolderGrant } from '../env/taskFolders';
 import {
   localSpaceMeter, notifyLowSpace, registerManagementSettings, registerStorageMethods, startStorageMonitor, storageUsage, type SpaceMeter,
 } from './storage';
@@ -208,8 +208,14 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   // measures them and opens them to the daemon before it reads, packs or deletes them itself.
   setTaskFolderGrant(driver instanceof RunscDriver ? (_dataDir, root, id) =>
     envctlGrantAccess({ workspace: { kind: root === 'cloud-folders' ? 'cloudFolder' : 'upload', id } }) : undefined);
+  // A restore writes task folders as the daemon's account; tasks of both drivers run as 1000:1000.
+  setRestoredFolderOwner(driver instanceof RunscDriver
+    ? (_dataDir, root, id) => envctlAdoptRestored({ kind: root === 'cloud-folders' ? 'cloudFolder' : 'upload', id })
+    : driver instanceof DockerDriver
+      ? async (dataDir, root, id) => handRestoredFolder(join(dataDir, root, id), process.getuid!(), 1000, 1000)
+      : undefined);
   const meter: SpaceMeter = driver instanceof DockerDriver
-    ? { environmentBytes: async id => ({ bytes: await driver.writableBytes(id), includesWorkspace: false }), workspaceBytes: localSpaceMeter(store.dataDir).workspaceBytes }
+    ? { environmentBytes: async id => ({ bytes: await driver.writableBytes(id), includesWorkspace: false, initialWorkspaceBytes: 0 }), workspaceBytes: localSpaceMeter(store.dataDir).workspaceBytes }
     : driver instanceof RunscDriver ? driver.meter : localSpaceMeter(store.dataDir);
   const registerStorage = () => {
     if (!runs || !driver) {

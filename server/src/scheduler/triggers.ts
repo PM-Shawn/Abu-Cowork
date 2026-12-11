@@ -4,6 +4,7 @@ import { RpcErrorCode } from '@abu/protocol';
 import { matchGlob } from '@/core/trigger/eventFilter';
 import type { FileSource, Trigger } from '@/types/trigger';
 import { RpcFailure } from '../link/rpcFailure';
+import { grantTaskFolder, hasTaskFolderGrant } from '../env/taskFolders';
 import type { Store } from '../store/store';
 import type { SqliteTriggers } from './stores';
 
@@ -33,14 +34,19 @@ interface Reader {
 /** A watched path that holds more than a trigger may watch. */
 class SourceTooLarge extends Error {}
 
+/** envctl could not give the server access to the cloud folder. */
+class AccessNotGranted extends Error {}
+
+const permissionDenied = (error: unknown) => error instanceof Error && 'code' in error && (error.code === 'EACCES' || error.code === 'EPERM');
+
 /**
  * The failures that stop one trigger's watching and leave the rest of the server running: the
  * server may not read the folder, or the system has no watch or descriptor left for it.
  */
 function sourceFailure(error: unknown): SourceFailure | undefined {
   if (error instanceof SourceTooLarge) return 'watchTooLarge';
+  if (error instanceof AccessNotGranted || permissionDenied(error)) return 'watchPermissionDenied';
   const code = error instanceof Error && 'code' in error ? error.code : undefined;
-  if (code === 'EACCES' || code === 'EPERM') return 'watchPermissionDenied';
   if (code === 'ENOSPC' || code === 'EMFILE') return 'watchLimitReached';
   return undefined;
 }
@@ -151,26 +157,54 @@ class FileWatcher implements SourceWatcher {
   private readonly source: FileSource;
   private readonly dispatch: (data: unknown) => void;
   private readonly fail: (error: unknown) => void;
+  /** With runsc, envctl gives the server what tasks have in the folder before it is read. */
+  private readonly grant?: () => Promise<void>;
+  private granted: boolean;
+  private granting = false;
+  /** The last access envctl gave has not been followed by a read that succeeded yet. */
+  private regranted = false;
+  private ended = false;
 
   constructor(base: string, components: readonly string[], available: () => boolean, source: FileSource,
-    dispatch: (data: unknown) => void, fail: (error: unknown) => void) {
+    dispatch: (data: unknown) => void, fail: (error: unknown) => void, grant?: () => Promise<void>) {
     this.base = base;
     this.components = components;
     this.available = available;
     this.source = source;
     this.dispatch = dispatch;
     this.fail = fail;
+    this.grant = grant;
+    this.granted = !grant;
   }
 
   scan(): void {
     clearImmediate(this.queued);
     this.queued = undefined;
-    if (!this.available()) return this.stop();
+    if (this.ended || this.granting) return;
+    if (!this.available()) return this.release();
+    // Watching starts once envctl opened the folder; a task may close a folder in it later, and
+    // gets it opened once more before the trigger stops.
+    if (!this.granted) return this.requestAccess();
     try {
       this.read();
+      this.regranted = false;
     } catch (error) {
+      if (this.grant && !this.regranted && permissionDenied(error)) return this.requestAccess();
       this.fail(error);
     }
+  }
+
+  private requestAccess(): void {
+    this.granting = true;
+    this.grant!().then(() => {
+      this.granting = false;
+      this.granted = true;
+      this.regranted = true;
+      this.scan();
+    }, (error: unknown) => {
+      this.granting = false;
+      if (!this.ended) this.fail(new AccessNotGranted('Access to the watched folder was not granted', { cause: error }));
+    });
   }
 
   private read(): void {
@@ -201,12 +235,20 @@ class FileWatcher implements SourceWatcher {
     }
   }
 
+  /** The trigger no longer watches; an access request still under way ends with nothing. */
   stop(): void {
+    this.ended = true;
+    this.release();
+  }
+
+  /** Lets go of the folder while it is not registered; a later scan watches it again. */
+  private release(): void {
     clearImmediate(this.queued);
     this.queued = undefined;
     for (const { handle } of this.watchers.values()) handle.close();
     this.watchers.clear();
     this.inventory = undefined;
+    this.granted = !this.grant;
   }
 
   private watch(path: string, relative: string, stat: BigIntStats): void {
@@ -326,8 +368,9 @@ export class TriggerSources {
     const components = pathComponents(source.path);
     if (!folderId || !folderIdPattern.test(folderId) || !components) return undefined;
     const registered = this.store.db.prepare('SELECT 1 FROM cloud_folders WHERE id=? AND deleted_at IS NULL');
+    const grant = hasTaskFolderGrant() ? () => grantTaskFolder(this.store.dataDir, 'cloud-folders', folderId) : undefined;
     const watcher: FileWatcher = new FileWatcher(this.folderRoot, [folderId, ...components], () => registered.get(folderId) !== undefined,
-      source, data => this.dispatch(id, data), error => this.failed(id, key, watcher, error));
+      source, data => this.dispatch(id, data), error => this.failed(id, key, watcher, error), grant);
     return watcher;
   }
 }

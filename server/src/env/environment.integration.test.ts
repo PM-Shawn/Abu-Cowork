@@ -216,7 +216,8 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
       await rm(dir, { recursive: true });
       takeEgressDomains(id);
     });
-    await chmod(dir, 0o770);
+    // As the daemon makes every task folder: setgid, so what a task creates keeps the abu group.
+    await chmod(dir, 0o2770);
     env = await driver.create(id, opts);
     return { dir, id, env, opts, recreate: async () => env = await driver.create(id, opts) };
   }
@@ -332,7 +333,7 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
   it('opens a paused environment after the controlling process exits', async () => {
     const dir = await mkdtemp(join(workspaceBase, 'w6-restart-'));
     const id = basename(dir);
-    await chmod(dir, 0o770);
+    await chmod(dir, 0o2770);
     onTestFinished(async () => { await rm(dir, { recursive: true }); });
     const module = join(scratch, 'pause.mjs');
     await build({ stdin: { contents: `

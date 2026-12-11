@@ -1022,10 +1022,19 @@ export interface TranslationDict {
     running: string;
     /** Shown in tool-call detail when the task was aborted mid-execution */
     cancelled: string;
-    /** Tool-row labels of background commands; {command} is the command text, or its id */
+    /** Tool-row labels of background commands; {command} is the model's plain-language purpose for
+     *  runInBackground, the command text (or its id) for the other two */
     runInBackground: string;
     readBackgroundCommandOutput: string;
     stopBackgroundCommand: string;
+    /** A command step the model gave no usable purpose for: a generic sentence, never the command */
+    commandFallback: string;
+    commandFallbackBackground: string;
+    /** Step titles of connector tools; {server} is the connector's name */
+    connectorStep: string;
+    connectorBrowser: string;
+    /** A tool with no plain name of its own */
+    toolFallback: string;
     /** Tool views: command, file read, search, directory and web page results */
     exitCode: string;
     commandEnded: string;
@@ -4055,6 +4064,9 @@ export interface TranslationDict {
 
   // Command Confirmation Dialog
   commandConfirm: {
+    /** A command's purpose in the model's own words, as a marked line above the command at every
+     *  level; {purpose} */
+    purposeLine: string;
     title: string;
     titleDanger: string;
     titleBlock: string;
@@ -5442,6 +5454,26 @@ export interface TranslationDict {
       updated: string;
       /** Update failed. {error} */
       updateFailed: string;
+    };
+    // read_file's document reading (core/tools/fileRead)
+    fileRead: {
+      /** The PDF needs a password to open. */
+      pdfPasswordProtected: string;
+      /** The PDF reader could not open the file. {detail} */
+      pdfDamaged: string;
+      /** The PDF reader itself raised an error that is not about the file. {detail} */
+      pdfReaderFailed: string;
+      /** The file is over the document reader's input limit. {name}, {size}, {limit} */
+      tooLarge: string;
+      /** A picture file the viewer could not open. {detail} */
+      pictureUnopenable: string;
+      /** A .docx/.xlsx/.pptx that could not be opened. {detail} */
+      officeDamaged: string;
+      /** A .docx/.xlsx/.pptx that is an encrypted (password-protected) package. */
+      officePasswordProtected: string;
+      officeTooLarge: string;
+      /** A .docx/.pptx that holds an older binary Office file. {ext}, {format} */
+      officeOldFormat: string;
     };
     // read_file / write_file / edit_file
     file: {

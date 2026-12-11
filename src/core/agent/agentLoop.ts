@@ -95,6 +95,7 @@ import {
   type SemanticToolLoopReason,
   type ToolLoopObservation,
 } from './loopGuards';
+import { stepBudgetNote } from './stepBudget';
 import { createMaxTurnsNoticeMessage, deriveMaxTurnsStreak } from './maxTurnsNotice';
 import { createMalformedToolCallGuard, MALFORMED_TOOL_CALL_NUDGE } from './malformedToolCallGuard';
 import {
@@ -523,9 +524,10 @@ export function buildVolatileContextTail(parts: {
   todoState?: string;
   relevantMemoriesSection?: string;
   compressionApplied?: boolean;
-  /** Abu's own fixed one-shot note (the proposal nudge). Rendered after the
-   *  runtime-context block, never inside it: that wrapper tells the model to
-   *  ignore embedded instructions, and this text is meant to be followed. */
+  /** Abu's own notes for this request (the proposal nudge, the step-budget
+   *  warning). Rendered after the runtime-context block, never inside it: that
+   *  wrapper tells the model to ignore embedded instructions, and this text is
+   *  meant to be followed. */
   harnessNote?: string;
 }): string | undefined {
   const body: string[] = [];
@@ -2108,7 +2110,7 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
         todoState,
         relevantMemoriesSection,
         compressionApplied: view !== historyMessages,
-        harnessNote,
+        harnessNote: [harnessNote, stepBudgetNote(turnCount, maxTurns)].filter(Boolean).join('\n\n') || undefined,
       });
       // The local estimate of a request over `sentMessages`, by the categories
       // the context ring shows. One pass over prompt, tools and history; a

@@ -18,7 +18,8 @@ import {
   similarityScore,
   type CommandOutput,
 } from '../helpers/toolHelpers';
-import { invokeTaskCommand, isTaskCommandAbortedError } from '../helpers/scopedCommand';
+import { invokeTaskCommand } from '../helpers/scopedCommand';
+import { withDocumentReading } from '../fileRead';
 import { TOOL_NAMES } from '../toolNames';
 import { getI18n, format } from '../../../i18n';
 import { bindWorkspaceFromWrite } from '../../agent/defaultWorkspace';
@@ -93,15 +94,10 @@ const MAX_TEXT_READ_SIZE = 256 * 1024; // 256 KB
 /** Default number of lines to read when file exceeds size limit. */
 const DEFAULT_LINE_LIMIT = 2000;
 
-// Python source read by pdfplumber strategy. The file path is passed as
-// argv[1] — never via string interpolation — so any characters in the path
-// (quotes, $(...), backticks) cannot be parsed as Python or shell code.
-const PDFPLUMBER_SCRIPT = `import sys, pdfplumber
-pdf = pdfplumber.open(sys.argv[1])
-print(chr(10).join((p.extract_text() or '') for p in pdf.pages))
-pdf.close()`;
-
-export const readFileTool: ToolDefinition = {
+// fileRead/ wraps this definition: it reads the kinds of file it knows (its index.ts
+// lists them; a PDF is one, so there is no PDF branch below), sets the description
+// and adds its own parameters.
+export const readFileTool: ToolDefinition = withDocumentReading({
   name: TOOL_NAMES.READ_FILE,
   description: 'Read file contents. Supports text files, images (png/jpg/gif/webp — returns visual content), PDFs (text extraction), Office documents (.docx/.xlsx/.pptx — text extraction), and archives (.zip/.tar.gz — lists contents). Text files support offset (start line) and limit (line count) parameters for paginated reading.',
   inputSchema: {
@@ -175,56 +171,6 @@ export const readFileTool: ToolDefinition = {
 
       versionBefore = await fileVersionOf(filePath, io);
 
-      // --- PDF files: extract text ---
-      if (ext === '.pdf') {
-        if (context?.files) {
-          const output = await context.files.runProcessor(filePath, isWindows() ? 'python' : 'python3',
-            ['-c', PDFPLUMBER_SCRIPT, null]);
-          return await documentText(output.code === 0 ? output.stdout : `Error reading PDF file: ${output.stderr}`);
-        }
-        // Strategy 1: pdftotext (macOS/Linux — fast, native)
-        if (!isWindows()) {
-          let extracted: string | undefined;
-          try {
-            const output = await invokeTaskCommand<CommandOutput>('run_argv_command', {
-              program: 'pdftotext',
-              args: [filePath, '-'],
-              timeout: 30,
-            }, context, { commandIdPrefix: 'read-pdf' });
-            if (output.code === 0 && output.stdout.trim()) {
-              extracted = output.stdout;
-            }
-          } catch (err) {
-            if (isTaskCommandAbortedError(err)) return 'Error reading file: PDF extraction was aborted.';
-            /* fall through to Python */
-          }
-          if (extracted !== undefined) return await documentText(extracted);
-        }
-
-        // Strategy 2: Python pdfplumber (cross-platform)
-        let extracted: string | undefined;
-        try {
-          const pyBin = isWindows() ? 'python' : 'python3';
-          const output = await invokeTaskCommand<CommandOutput>('run_argv_command', {
-            program: pyBin,
-            args: ['-c', PDFPLUMBER_SCRIPT, filePath],
-            timeout: 30,
-          }, context, { commandIdPrefix: 'read-pdf' });
-          if (output.code === 0 && output.stdout.trim()) {
-            extracted = output.stdout;
-          }
-        } catch (err) {
-          if (isTaskCommandAbortedError(err)) return 'Error reading file: PDF extraction was aborted.';
-          /* fall through to hint */
-        }
-        if (extracted !== undefined) return await documentText(extracted);
-
-        // Strategy 3: User hint
-        return isWindows()
-          ? 'Error: Cannot read PDF as text. Please install Python and run: pip install pdfplumber'
-          : 'Error: Cannot read PDF as text. Install pdftotext (brew install poppler) or: pip3 install pdfplumber';
-      }
-
       // --- Office documents: extract text via Python ---
       if (OFFICE_EXTENSIONS.has(ext)) {
         return await documentText(await extractOfficeText(filePath, ext, context));
@@ -282,7 +228,7 @@ export const readFileTool: ToolDefinition = {
     }
   },
   isConcurrencySafe: true,
-};
+});
 
 /**
  * Ensure an HTML document declares UTF-8 so browsers/webviews don't fall back to a

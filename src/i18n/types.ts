@@ -5430,6 +5430,26 @@ export interface TranslationDict {
        * reports as `Error reading file: …`. {detail}
        */
       readerFailed: string;
+      /*
+       * Fixed notes in the {detail} of the reader and encoder faults, for what happened to a bundled
+       * program. What the program printed itself stays as it printed it.
+       */
+      /** A Python library the bundled program imports is missing. {library} */
+      pythonLibraryMissing: string;
+      /** The bundled Python was not found. */
+      pythonMissing: string;
+      /** The run of the bundled program returned nothing. */
+      programGaveNoAnswer: string;
+      /** The bundled program was stopped at its time limit. {seconds} */
+      programRanTooLong: string;
+      /** The bundled program printed more than a command may print. */
+      programAnswerTooLarge: string;
+      /** The bundled program printed something that is not JSON. */
+      programAnswerNotJson: string;
+      /** The bundled program printed JSON of a form it never answers with. */
+      programAnswerUnknown: string;
+      /** The bundled program ended with this exit code and printed no error. {code} */
+      programExitCode: string;
       /** The file is over the document reader's input limit. {name}, {size}, {limit} */
       tooLarge: string;
     };

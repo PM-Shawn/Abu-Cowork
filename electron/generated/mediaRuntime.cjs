@@ -53138,6 +53138,14 @@ var zhCN = {
       pdfReaderFailed: "Error: PDF 读取器在读这份文件时出错了（{detail}）。这是读取器自身的故障，不代表文件已损坏。",
       pdfReaderStopped: 'Error: PDF 读取器没读完就被停止了（{detail}）。一次少读几页可以读完，例如 pages="1-10"。',
       readerFailed: "文档读取器（内置 Python）出错了（{detail}）。这是读取器自身的故障，不代表文件已损坏。",
+      pythonLibraryMissing: "缺少 Python 库“{library}”",
+      pythonMissing: "找不到 Python",
+      programGaveNoAnswer: "没有返回结果",
+      programRanTooLong: "运行超过了 {seconds} 秒",
+      programAnswerTooLarge: "返回的内容超过了一条命令能输出的上限",
+      programAnswerNotJson: "返回的内容不是 JSON",
+      programAnswerUnknown: "返回的内容格式无法识别",
+      programExitCode: "退出码 {code}",
       tooLarge: "Error: {name} 太大了（{size}，文档读取器最多处理 {limit}），读不了。小一些的版本可以读，比如少几页，或者扫描分辨率低一些。"
     },
     file: {
@@ -57725,6 +57733,14 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
       pdfReaderFailed: "Error: The PDF reader failed while reading this file ({detail}). This is a fault in the reader, not a sign that the file is damaged.",
       pdfReaderStopped: 'Error: The PDF reader was stopped before it finished ({detail}). Read fewer pages at a time, e.g. pages="1-10".',
       readerFailed: "The document reader (the bundled Python) failed ({detail}). This is a fault in the reader, not a sign that the file is damaged.",
+      pythonLibraryMissing: 'the Python library "{library}" is missing',
+      pythonMissing: "Python was not found",
+      programGaveNoAnswer: "it gave no answer",
+      programRanTooLong: "it ran for more than {seconds} seconds",
+      programAnswerTooLarge: "its answer was larger than a command may print",
+      programAnswerNotJson: "it printed an answer that is not JSON",
+      programAnswerUnknown: "it printed an answer of an unknown form",
+      programExitCode: "exit code {code}",
       tooLarge: "Error: {name} is too large for the document reader ({size}; the limit is {limit}). A smaller copy can be read: fewer pages, or scanned at a lower resolution."
     },
     file: {

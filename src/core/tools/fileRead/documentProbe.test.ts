@@ -1,8 +1,9 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import type { ToolExecutionContext } from '@/types';
 import type { ToolFileAccess } from '@/core/tools/fileOperation';
 import { TaskCommandAbortedError } from '../helpers/scopedCommand';
+import { getLanguageSetting, setLanguage } from '@/i18n';
 import { cleanProbeDetail, DOCUMENT_PROBE_SCRIPT, PROCESSOR_MAX_INPUT_BYTES, runDocumentProbe, tooLargeError } from './documentProbe';
 
 /** Electron's file processor validates every argument at this many characters. */
@@ -160,6 +161,39 @@ describe('runDocumentProbe', () => {
     });
     expect(await runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, { abortSignal: controller.signal }))
       .toEqual({ status: 'aborted' });
+  });
+});
+
+describe('runDocumentProbe in the user\'s language', () => {
+  const answer = (stdout: string, code = 0, stderr = '') => ({ code, stdout, stderr });
+  let previous: ReturnType<typeof getLanguageSetting>;
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset();
+    previous = getLanguageSetting();
+    setLanguage('zh-CN');
+  });
+  afterEach(() => setLanguage(previous));
+
+  it.each([
+    ['Python is not there', answer('', 127, 'python3: command not found'), '找不到 Python'],
+    ['a library is not there', answer('', 1, "ModuleNotFoundError: No module named 'pypdfium2'"), '缺少 Python 库“pypdfium2”'],
+    ['the program was killed, with nothing on stderr', answer('', -1, ''), '退出码 -1'],
+    ['text that is not JSON', answer('Read 3 pages'), '返回的内容不是 JSON'],
+    ['JSON that is no object', answer('7'), '返回的内容格式无法识别'],
+    ['no output record', null, '没有返回结果'],
+    // What the program printed itself stays as it printed it.
+    ['the program crashed', answer('', -11, 'Segmentation fault'), 'Segmentation fault'],
+  ])('says the fixed note of a fault in Chinese: %s', async (_label, output, detail) => {
+    vi.mocked(invoke).mockResolvedValueOnce(output);
+    await expect(runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, undefined))
+      .rejects.toThrow(`文档读取器（内置 Python）出错了（${detail}）。这是读取器自身的故障，不代表文件已损坏。`);
+  });
+
+  it('says the two limits in Chinese', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(answer('', -1, 'partial\n[Command timed out after 30s and was killed]'));
+    expect(await runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, undefined)).toEqual({ status: 'limit', detail: '运行超过了 30 秒' });
+    vi.mocked(invoke).mockResolvedValueOnce(answer('{"ok":true,"list":[\n[truncated: output too large]'));
+    expect(await runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, undefined)).toEqual({ status: 'limit', detail: '返回的内容超过了一条命令能输出的上限' });
   });
 });
 

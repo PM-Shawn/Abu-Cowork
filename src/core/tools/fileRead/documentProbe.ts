@@ -1,6 +1,7 @@
 import type { ToolExecutionContext } from '@/types';
 import { isWindows } from '@/utils/platform';
 import { format, getI18n } from '@/i18n';
+import type { TranslationDict } from '@/i18n/types';
 import { redactSensitiveMediaText } from '@/core/security/redaction';
 import { invokeTaskCommand, isTaskCommandAbortedError } from '../helpers/scopedCommand';
 import type { CommandOutput } from '../helpers/toolHelpers';
@@ -428,17 +429,22 @@ function readerError(detail: string, cause?: unknown): Error {
   return new Error(format(getI18n().toolResult.fileRead.readerFailed, { detail }), cause === undefined ? undefined : { cause });
 }
 
+/** The fixed notes of a reader fault, in the language of the text they go into. */
+type ReaderNotes = TranslationDict['toolResult']['fileRead'];
+
 /**
  * What went wrong, in words that hold no local path: an interpreter's or a
  * library's error names the folders it looked in, which hold the user's name.
+ * A missing library or interpreter is said in `notes`: the user's language for
+ * a result the user sees, English for a line of the English manifest.
  */
-export function cleanProbeDetail(detail: string): string {
+export function cleanProbeDetail(detail: string, notes: ReaderNotes = getI18n().toolResult.fileRead): string {
   const library = /No module named '?([\w.]+)'?/.exec(detail)?.[1];
-  if (library) return `the Python library "${library.split('.')[0]}" is missing`;
+  if (library) return format(notes.pythonLibraryMissing, { library: library.split('.')[0] });
   // The host's message ends with the install path, which holds the user's name on Windows.
-  if (HOST_PYTHON_MISSING.test(detail)) return 'Python was not found';
+  if (HOST_PYTHON_MISSING.test(detail)) return notes.pythonMissing;
   if (/python[\w.]*(?:\.exe)?['"]?:?\s*(?:command not found|No such file or directory)|is not recognized as an internal or external command|spawn\s+.*python[^\s/\\]*\s+ENOENT/i.test(detail)) {
-    return 'Python was not found';
+    return notes.pythonMissing;
   }
   return redactSensitiveMediaText(detail);
 }
@@ -488,12 +494,13 @@ export async function runDocumentProbe<T>(
     throw err;
   }
   if (context?.abortSignal?.aborted) return { status: 'aborted' };
-  if (typeof output !== 'object' || output === null) throw readerError('it gave no answer');
+  const notes = getI18n().toolResult.fileRead;
+  if (typeof output !== 'object' || output === null) throw readerError(notes.programGaveNoAnswer);
   const stderr = String(output.stderr ?? '');
   if (output.code !== 0) {
-    if (HOST_TIMEOUT_MARK.test(stderr)) return { status: 'limit', detail: `it ran for more than ${PROBE_TIMEOUT_SECONDS} seconds` };
-    const detail = cleanProbeDetail(stderr.trim().split('\n').slice(-3).join('\n').slice(0, 500) || `exit code ${output.code}`);
-    throw readerError(detail);
+    if (HOST_TIMEOUT_MARK.test(stderr)) return { status: 'limit', detail: format(notes.programRanTooLong, { seconds: PROBE_TIMEOUT_SECONDS }) };
+    const printed = stderr.trim().split('\n').slice(-3).join('\n').slice(0, 500);
+    throw readerError(printed ? cleanProbeDetail(printed) : format(notes.programExitCode, { code: output.code }));
   }
   const stdout = String(output.stdout);
   let parsed: unknown;
@@ -501,10 +508,10 @@ export async function runDocumentProbe<T>(
     parsed = JSON.parse(stdout);
   } catch (err) {
     if (!(err instanceof SyntaxError)) throw err;
-    if (stdout.endsWith(HOST_TRUNCATED_MARK)) return { status: 'limit', detail: 'its answer was larger than a command may print' };
-    throw readerError('it printed an answer that is not JSON', err);
+    if (stdout.endsWith(HOST_TRUNCATED_MARK)) return { status: 'limit', detail: notes.programAnswerTooLarge };
+    throw readerError(notes.programAnswerNotJson, err);
   }
-  if (typeof parsed !== 'object' || parsed === null) throw readerError('it printed an answer of an unknown form');
+  if (typeof parsed !== 'object' || parsed === null) throw readerError(notes.programAnswerUnknown);
   const record = parsed as Record<string, unknown>;
   if (record.ok === true) return { status: 'ok', value: parsed as T };
   const error = typeof record.error === 'string' ? record.error : 'Error';

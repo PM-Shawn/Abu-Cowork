@@ -206,7 +206,7 @@ describe('readFileTool — PDF shell injection regression', () => {
       try {
         vi.mocked(invoke).mockRejectedValue(hostRefusal());
         const result = String(await readFileTool.execute({ path: EVIL_PDF_DOLLAR }));
-        expect(result).toBe('Error reading file: 文档读取器（内置 Python）出错了（Python was not found）。这是读取器自身的故障，不代表文件已损坏。');
+        expect(result).toBe('Error reading file: 文档读取器（内置 Python）出错了（找不到 Python）。这是读取器自身的故障，不代表文件已损坏。');
         expect(result).not.toContain('zhangsan');
       } finally {
         setLanguage(previous);

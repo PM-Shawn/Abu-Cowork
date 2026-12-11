@@ -1,6 +1,7 @@
 import type { ToolExecutionContext, ToolResultContent } from '@/types';
 import { getBaseName } from '@/utils/pathUtils';
 import { format, getI18n } from '@/i18n';
+import enUS from '@/i18n/locales/en-US';
 import {
   cleanProbeDetail,
   runDocumentProbe,
@@ -161,7 +162,8 @@ export function buildPdfReadResult(
     const overLimit = skipped.filter((p) => !p.skip!.startsWith(RENDER_ERROR)).map((p) => p.n);
     const renderErrors = new Map<string, number[]>();
     for (const p of skipped.filter((s) => s.skip!.startsWith(RENDER_ERROR))) {
-      const detail = cleanProbeDetail(p.skip!.slice(RENDER_ERROR.length).trim()) || 'no detail';
+      // The manifest is English, whatever the user's language.
+      const detail = cleanProbeDetail(p.skip!.slice(RENDER_ERROR.length).trim(), enUS.toolResult.fileRead) || 'no detail';
       renderErrors.set(detail, [...(renderErrors.get(detail) ?? []), p.n]);
     }
     const wanted = (options.explicitPages ? pages.map((p) => p.n) : look).filter((n) => !shown.has(n) && !failed.includes(n));

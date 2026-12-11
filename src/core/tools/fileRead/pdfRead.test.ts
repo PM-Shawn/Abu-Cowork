@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
+import { getLanguageSetting, setLanguage } from '@/i18n';
 import type { ToolResultContent } from '@/types';
 import type { PdfPageProbe, PdfReadProbe } from './documentProbe';
 import { buildPdfReadResult, lookReasons, readPdf } from './pdfRead';
@@ -135,6 +136,19 @@ describe('buildPdfReadResult', () => {
     expect(text).toContain('Pages from 4 on were not examined in the time available. To read them, call read_file with pages="4-".');
     expect(text).toContain('--- Page 2 ---\ncut\n[... the text of this page is cut here');
     expect(text).not.toContain('--- Page 3 ---');
+  });
+
+  it('keeps the English manifest English when the user reads in Chinese: a missing library is said in English', () => {
+    const previous = getLanguageSetting();
+    setLanguage('zh-CN');
+    try {
+      const text = textOf(buildPdfReadResult(pdf([
+        page(1, { chars: 0, image_share: 1, images: 1, skip: "error: No module named 'PIL'" }),
+      ], { pages: 1 }), { fileName, vision: true, explicitPages: false }));
+      expect(text).toContain('The renderer failed on page 1 (the Python library "PIL" is missing), so its image is not available; only the text below was read from it.');
+    } finally {
+      setLanguage(previous);
+    }
   });
 
   it('reports a page whose render raised an error as that error, not as a time or size limit', () => {

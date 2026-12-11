@@ -1,4 +1,4 @@
-import { createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pipeline } from 'node:stream/promises';
@@ -71,7 +71,7 @@ it('installs a verified undo payload, removes newer workspace files, and retains
     const undo = join(dir.path, 'backups/undo');
     mkdirSync(undo, { recursive: true });
     await pipeline(createPayload(store, scratch, false, '1', { originalSize: 0, manifestSha256: '' }),
-      createGzip(), createWriteStream(join(undo, 'current.tar.gz')));
+      createGzip(), createWriteStream(join(undo, clock() + '.tar.gz')));
     writeFileSync(join(workspaces, 'after'), 'newer');
     const next = await undoRestore(store, { stopRuns: async () => {}, restart: () => {} });
     expect(next).not.toBe(epoch);
@@ -203,6 +203,7 @@ it('measures retained files when deleting an old archive that has no storage_usa
     store.db.prepare("INSERT INTO backups VALUES('old-backup','manual',?,7,?,?,0)").run(file, 'a'.repeat(64), 'b'.repeat(64));
     removeManualBackup(store, 'old-backup');
     expect(existsSync(file)).toBe(false);
-    expect(store.db.prepare("SELECT bytes FROM storage_usage WHERE scope='backup' AND scope_id='staging'").get()?.bytes).toBe(4);
+    const allocated = lstatSync(dir).blocks * 512 + lstatSync(join(dir, 'unrelated')).blocks * 512;
+    expect(store.db.prepare("SELECT bytes FROM storage_usage WHERE scope='backup' AND scope_id='staging'").get()?.bytes).toBe(allocated);
   } finally { dispose(); }
 });

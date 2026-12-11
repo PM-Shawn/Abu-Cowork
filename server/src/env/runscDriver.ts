@@ -9,7 +9,7 @@ import { EgressProxy } from './egressProxy';
 import { attachEnvironment } from './frames';
 
 export const envctlSocket = '/run/abu/envctl.sock';
-type Request = { op: string; envId: string; [key: string]: unknown };
+type Request = { op: string; [key: string]: unknown };
 
 export async function envctlRequest(wire: Duplex, request: Request): Promise<{ bytes?: number }> {
   let acknowledged = false;
@@ -50,9 +50,26 @@ async function action(request: Request, signal?: AbortSignal) {
   return reply;
 }
 
+/**
+ * Tasks write as uid 1000 and may make their folders private; envctl measures them as root. It
+ * uses the environment's project quota where the filesystem keeps one.
+ */
+export async function envctlUsage(request: { envId: string } | { workspace: { kind: 'upload' | 'cloudFolder'; id: string } }): Promise<number> {
+  if ('envId' in request) environmentId(request.envId);
+  else environmentId(request.workspace.id);
+  const { bytes } = await action({ op: 'usage', ...request });
+  if (!Number.isSafeInteger(bytes) || bytes! < 0) throw new Error('Invalid envctl usage reply');
+  return bytes!;
+}
+
 export class RunscDriver implements EnvDriver {
   private readonly proxy: (id: string) => EgressProxy;
   constructor(proxy = (id: string) => new EgressProxy(id)) { this.proxy = proxy; }
+  readonly meter = {
+    environmentBytes: (id: string) => envctlUsage({ envId: id }),
+    workspaceBytes: (root: 'workspaces' | 'cloud-folders', id: string) =>
+      envctlUsage({ workspace: { kind: root === 'cloud-folders' ? 'cloudFolder' : 'upload', id } }),
+  };
   withProbeDirectories<T>(dataDir: string, envId: string, run: () => Promise<T>) {
     return withProbeDirectory(join(dataDir, 'workspaces'), envId, run);
   }

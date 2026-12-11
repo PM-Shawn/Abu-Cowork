@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
-import { backupCopyDate, copyLatestBackup, latestBackup, restoreBackupFromComputer, uploadUnlockedBackup } from './backupCopy';
+import { setLanguage } from '@/i18n';
+import { useToastStore } from '@/stores/toastStore';
+import {
+  backupCopyDate, copyLatestBackup, latestBackup, observeBackupConnection, restoreBackupFromComputer, uploadUnlockedBackup,
+} from './backupCopy';
 import type { CloudClient } from './client';
+import type { CloudConnection } from './connection';
 
 const bytes = new TextEncoder().encode('abc');
 const sha256 = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
@@ -117,5 +122,23 @@ describe('restoring a selected backup', () => {
     await expect(uploadUnlockedBackup({ call }, { size: 512, originalSize: 250, upload }, 'identity')).rejects.toThrow('transfer interrupted');
     expect(call).toHaveBeenCalledTimes(2);
     expect(call.mock.calls.map(([, params]) => params.stage)).toEqual(['prepare', 'prepare']);
+  });
+});
+
+describe('server backup notices', () => {
+  it('tells the computer when the day\'s automatic backups failed', () => {
+    setLanguage('zh-CN');
+    useToastStore.setState({ toasts: [] });
+    const listeners: ((event: { type: string; payload: unknown }) => void)[] = [];
+    const connection = {
+      subscribe: () => () => {}, getSnapshot: () => ({ status: 'connecting' }),
+      onEvent: (listener: (event: { type: string; payload: unknown }) => void) => { listeners.push(listener); return () => {}; },
+    } as unknown as CloudConnection;
+    try {
+      observeBackupConnection(connection);
+      for (const listener of listeners) listener({ type: 'backup.autoFailed', payload: { failedAt: 1 } });
+      expect(useToastStore.getState().toasts.map(({ type, title }) => ({ type, title })))
+        .toEqual([{ type: 'error', title: '今天的自动备份试了 3 次都没有完成，明天会再试。' }]);
+    } finally { setLanguage('system'); }
   });
 });

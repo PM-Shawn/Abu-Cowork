@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useSyncExternalStore, useTransition } from
 import { events, methods } from '@abu/protocol';
 import type { z } from 'zod';
 import { Button } from '@/components/ds/button';
+import { useConfirm } from '@/components/ds/confirm-context';
 import { Dialog } from '@/components/ds/dialog';
 import { InlineMessage } from '@/components/ds/inline-message';
 import { SettingGroup, SettingRow } from '@/components/ds/setting-row';
@@ -16,6 +17,10 @@ type Settings = z.output<typeof methods['settings.get']['result']>;
 type Usage = z.output<typeof methods['storage.usage']['result']>;
 type Update = z.output<typeof methods['update.status']['result']>;
 
+function shownUpdate(update: Update): update is Update & { state: 'available' | 'waitingForTasks' | 'rolledBack' } {
+  return update.state === 'available' || update.state === 'waitingForTasks' || update.state === 'rolledBack';
+}
+
 function displayBytes(bytes: number, locale: string) {
   const units = ['byte', 'kilobyte', 'megabyte', 'gigabyte', 'terabyte'];
   let amount = bytes;
@@ -29,6 +34,7 @@ export default function CloudManagement({ connection, server, revision }: {
 }) {
   const { t, locale } = useI18n();
   const m = t.cloud.management;
+  const confirm = useConfirm();
   const [settings, setSettings] = useState<Settings>();
   const [usage, setUsage] = useState<Usage>();
   const [update, setUpdate] = useState<Update>();
@@ -137,7 +143,10 @@ export default function CloudManagement({ connection, server, revision }: {
         </SettingRow>
       </SettingGroup>}
       <SettingGroup>
-        {update && (update.state === 'available' || update.state === 'waitingForTasks' || update.state === 'rolledBack') && <SettingRow title={m.status[update.state]} description={update.state === 'rolledBack' ? update.toVersion : update.error || update.toVersion}>
+        {update && (shownUpdate(update) || update.stale) && <SettingRow title={shownUpdate(update) ? m.status[update.state] : m.stale} description={[
+          update.state === 'rolledBack' ? update.toVersion : update.error ? m.updateErrors[update.error] : update.toVersion,
+          shownUpdate(update) && update.stale ? m.stale : undefined,
+        ].filter(Boolean).join(' ')}>
           {update.state === 'available' && <Button disabled={busy} onClick={() => void request(() => startUpdate('whenIdle'))}>{m.startUpdate}</Button>}
           {update.state === 'waitingForTasks' && <Button disabled={busy} onClick={() => void request(() => startUpdate('now'))}>{m.now}</Button>}
         </SettingRow>}
@@ -169,9 +178,11 @@ export default function CloudManagement({ connection, server, revision }: {
         })}</p>}
         <div className="flex gap-2 py-3"><Button size="sm" disabled={busy} onClick={() => request(async () => {
           await restoreSelectedBackup(connection, server.serverId, () => askPassword('restore'));
-        })}>{m.restore}</Button><Button size="sm" disabled={busy} onClick={() => request(async () => {
+        })}>{m.restore}</Button>{settings?.undoRestoreAt !== undefined && <Button size="sm" disabled={busy} onClick={() => request(async () => {
+          const date = new Intl.DateTimeFormat(locale, { dateStyle: 'long', timeStyle: 'short' }).format(settings.undoRestoreAt);
+          if (!await confirm({ title: m.undoRestoreTitle, message: format(m.undoRestoreMessage, { date }), confirmLabel: m.undoRestore })) return;
           await connection.call('backup.undoRestore', { clientRequestId: crypto.randomUUID() });
-        })}>{m.undoRestore}</Button></div>
+        })}>{m.undoRestore}</Button>}</div>
       </SettingGroup>
       <Dialog title={prompt === 'current' ? m.currentPassword : m.password} open={prompt !== undefined}
         description={prompt === 'create' ? m.passwordHelp : undefined} onOpenChange={value => { if (!value) finishPrompt(null); }}>

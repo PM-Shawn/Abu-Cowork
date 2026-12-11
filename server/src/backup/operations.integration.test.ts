@@ -17,7 +17,7 @@ import { openStore, type Store } from '../store/store';
 import { testStore } from '../testing/fixtures';
 import { registerBackupOperations } from './operations';
 import { createBackup, createPayload, setBackupKey } from './create';
-import { registerBackupSettings, setAutoBackup } from './auto';
+import { autoCopyDevice, registerBackupSettings, setAutoBackup } from './auto';
 import request from '../../../protocol/fixtures/v1/backup.setKey.request.json';
 
 const requestId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -58,6 +58,34 @@ async function connected(store: Store, device: Device, trialPending?: () => bool
 function pair(store: Store) {
   return registerDevice(store, { publicKey: 'paired', name: 'Computer', type: 'desktop', protocolVersion: 1, appVersion: '1' });
 }
+
+it.each(['mobile', 'web'] as const)('refuses every backup method from a paired %s device', async type => {
+  const { store, dispose } = testStore();
+  createServerIdentity(store);
+  setBackupKey(store, request.params.recipient, request.params.identityFile);
+  const device = registerDevice(store, { publicKey: type, name: 'Phone', type, protocolVersion: 1, appVersion: '1' });
+  setAutoBackup(store, device.deviceId);
+  const backup = await createBackup(store, 'auto');
+  const session = await connected(store, device);
+  try {
+    const calls: [RpcMethod, object][] = [
+      ['backup.setKey', { ...request.params, clientRequestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaab1' }],
+      ['backup.setKey', { ...request.params, stage: 'challenge', clientRequestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaab2' }],
+      ['backup.autoSet', { enabled: false, clientRequestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaab3' }],
+      ['backup.list', {}],
+      ['backup.create', { clientRequestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaab4' }],
+      ['backup.download', { id: backup.id }],
+      ['backup.restore', { stage: 'prepare', size: 1, originalSize: 1, clientRequestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaab5' }],
+      ['backup.undoRestore', { clientRequestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaab6' }],
+    ];
+    for (const [method, params] of calls) {
+      session.send(method, params);
+      expect(await session.read(), method).toMatchObject({ error: { code: -32600, message: 'Server management requires a paired desktop' } });
+    }
+    expect(store.db.prepare('SELECT count(*) AS n FROM backups').get()?.n).toBe(1);
+    expect(autoCopyDevice(store)).toBe(device.deviceId);
+  } finally { await session.close(); dispose(); }
+});
 
 it('accepts a mutation only after the update trial is committed', async () => {
   const { store, dispose } = testStore();
@@ -143,7 +171,7 @@ it('returns the original undo receipt after switching databases and reconnecting
     const work = mkdtempSync(join(dir.path, 'snapshot-'));
     const undo = join(dir.path, 'backups/undo');
     mkdirSync(undo, { recursive: true });
-    await pipeline(createPayload(store, work, false, '1', { originalSize: 0, manifestSha256: '' }), createGzip(), createWriteStream(join(undo, 'current.tar.gz')));
+    await pipeline(createPayload(store, work, false, '1', { originalSize: 0, manifestSha256: '' }), createGzip(), createWriteStream(join(undo, clock() + '.tar.gz')));
     link.send('backup.undoRestore', { clientRequestId: requestId });
     const receipt = methods['backup.undoRestore'].result.parse((await link.read()).result);
     expect(store.db.isOpen).toBe(false);

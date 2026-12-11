@@ -105,7 +105,8 @@ it.each(['early exit', '120 seconds without a health report', 'power loss before
       expect(db.prepare('SELECT 1 FROM secrets WHERE id=?').get(secret)).toBeDefined();
       expect(db.prepare('SELECT removed_at FROM devices WHERE id=?').get(old.deviceId)?.removed_at).toBe(store.now());
       expect(db.prepare('SELECT removed_at FROM devices WHERE id=?').get(added.deviceId)?.removed_at).toBeNull();
-      expect(db.prepare("SELECT payload FROM events WHERE type='update.status'").get()?.payload).toContain('rolledBack');
+      expect(JSON.parse(String(db.prepare("SELECT payload FROM events WHERE type='update.status'").get()?.payload)))
+        .toMatchObject({ state: 'rolledBack', error: 'healthCheckFailed' });
     } finally { db.close(); }
     for (const name of ['abu-envctl','runsc']) expect(readFileSync(join(install, 'bin', name), 'utf8')).toBe(name);
   } finally {

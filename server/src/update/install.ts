@@ -135,7 +135,7 @@ export function restoreSnapshotData(data: string, from: string, to: string) {
       db.exec('PRAGMA journal_mode=DELETE');
       db.exec('PRAGMA synchronous=FULL');
       const now = Date.now();
-      const error = '新版本启动失败，已恢复上一个版本';
+      const error = 'healthCheckFailed';
       const status = { state: 'rolledBack', fromVersion: from, toVersion: to, error };
       db.exec('BEGIN IMMEDIATE');
       const live = new DatabaseSync(join(data, 'abu.db'));

@@ -3891,6 +3891,17 @@ const zhCN: TranslationDict = {
       status: {
         available: '云端有新版本', waitingForTasks: '等任务做完后更新', rolledBack: '新版本启动失败，已恢复上一个版本',
       },
+      stale: '无法确认是否有新版本',
+      updateErrors: {
+        signatureInvalid: '新版本的签名检查没有通过，没有安装。',
+        manifestOutdated: '收到的版本信息比服务器已经确认过的旧，没有安装。',
+        downloadFailed: '新版本没有下载完成，请稍后再试。',
+        artifactMismatch: '下载的文件和发布的新版本不一致，没有安装。',
+        notEnoughSpace: '服务器剩余空间不足，没有安装新版本。',
+        installFailed: '新版本没有安装成功，服务器仍在使用当前版本。',
+        healthCheckFailed: '新版本启动失败，已恢复上一个版本。',
+      },
+      autoBackupFailed: '今天的自动备份试了 3 次都没有完成，明天会再试。',
       password: '备份密码',
       passwordHelp: '恢复时需要这个密码，阿布无法帮你找回。修改以前的备份仍然使用原来的密码。',
       wrongPassword: '备份密码不对。',
@@ -3900,6 +3911,8 @@ const zhCN: TranslationDict = {
       localBackup: '这台电脑上的备份：{date}',
       restore: '从备份恢复',
       undoRestore: '撤销恢复',
+      undoRestoreTitle: '撤销恢复？',
+      undoRestoreMessage: '服务器上的数据会回到 {date} 恢复之前的样子。\n现在的数据不会另外保存，撤销后无法再回到现在的样子。',
     },
   },
 

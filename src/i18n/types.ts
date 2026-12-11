@@ -4725,6 +4725,13 @@ export interface TranslationDict {
       startUpdate: string;
       now: string;
       status: Record<'available' | 'waitingForTasks' | 'rolledBack', string>;
+      // Shown when the newest release information the server confirmed is more than 30 days old.
+      stale: string;
+      updateErrors: Record<
+        'signatureInvalid' | 'manifestOutdated' | 'downloadFailed' | 'artifactMismatch' | 'notEnoughSpace' | 'installFailed' | 'healthCheckFailed',
+        string
+      >;
+      autoBackupFailed: string;
       password: string;
       passwordHelp: string;
       wrongPassword: string;
@@ -4734,6 +4741,9 @@ export interface TranslationDict {
       localBackup: string;
       restore: string;
       undoRestore: string;
+      undoRestoreTitle: string;
+      // {date}: when the data the undo returns to was taken.
+      undoRestoreMessage: string;
     };
   };
 

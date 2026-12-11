@@ -84,3 +84,32 @@ it('creates through envctl with the requested quota and uses a separate connecti
     expect(operations.slice(8)).toEqual([{ op: 'delete', envId: 'kept' }]);
   } finally { vi.mocked(lstatSync).mockRestore(); }
 });
+
+it('measures writable layers and task folders through envctl and rejects a failed or malformed measurement', async () => {
+  const requests: Record<string, unknown>[] = [];
+  const replies = [{ ok: true, bytes: 8192 }, { ok: true, bytes: 4096 }, { ok: true, bytes: 12288 }, { error: 'Permission denied' }, { ok: true, bytes: -1 }];
+  vi.mocked(createConnection).mockImplementation(() => {
+    const [client, peer] = duplexPair();
+    peer.once('data', bytes => {
+      requests.push(JSON.parse(bytes.toString()));
+      const response = Buffer.from(JSON.stringify(replies.shift()));
+      const size = Buffer.alloc(4);
+      size.writeUInt32BE(response.length);
+      peer.end(Buffer.concat([size, response]));
+    });
+    return client as Socket;
+  });
+  const { meter } = new RunscDriver();
+  expect(await meter.environmentBytes('task')).toBe(8192);
+  expect(await meter.workspaceBytes('workspaces', 'files')).toBe(4096);
+  expect(await meter.workspaceBytes('cloud-folders', 'shared')).toBe(12288);
+  await expect(meter.environmentBytes('task')).rejects.toThrow('Permission denied');
+  await expect(meter.environmentBytes('task')).rejects.toThrow('Invalid envctl usage reply');
+  await expect(meter.environmentBytes('../task')).rejects.toThrow();
+  expect(requests.slice(0, 3)).toEqual([
+    { op: 'usage', envId: 'task' },
+    { op: 'usage', workspace: { kind: 'upload', id: 'files' } },
+    { op: 'usage', workspace: { kind: 'cloudFolder', id: 'shared' } },
+  ]);
+  expect(requests).toHaveLength(5);
+});

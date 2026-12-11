@@ -3,7 +3,7 @@ import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
-import type { MethodContext, MethodRouter } from '../link/session';
+import { requireDesktop, type MethodContext, type MethodRouter } from '../link/session';
 import type { TransferRegistry } from '../link/transfers';
 import { getDevice } from '../store/devices';
 import type { Store } from '../store/store';
@@ -52,19 +52,21 @@ function offerDownload(store: Store, transfers: TransferRegistry, deviceId: stri
 
 export function registerBackupOperations(router: MethodRouter, store: Store, transfers: BackupTransfers,
   lifecycle: (context: MethodContext) => RestoreLifecycle): void {
-  router.registerDurable('backup.create', async (_params, { device }, record) => {
+  router.registerDurable('backup.create', async (_params, context, record) => {
+    const device = requireDesktop(context);
     await createBackup(store, 'manual', {
-      onRecorded: backup => record(store, offerDownload(store, transfers, device.deviceId, backup)),
+      onRecorded: backup => record(store, offerDownload(store, transfers, device, backup)),
     });
   });
 
-  router.register('backup.download', ({ id }, { device }) => {
+  router.register('backup.download', ({ id }, context) => {
+    const device = requireDesktop(context);
     const backup = getBackup(store, id);
-    const allowed = backup.kind === 'auto' ? autoCopyDevice(store) === device.deviceId :
+    const allowed = backup.kind === 'auto' ? autoCopyDevice(store) === device :
       store.db.prepare(`SELECT 1 FROM request_results WHERE device_id=?
-        AND json_extract(result,'$.result.kind')='backup' AND json_extract(result,'$.result.id')=?`).get(device.deviceId, id);
+        AND json_extract(result,'$.result.kind')='backup' AND json_extract(result,'$.result.id')=?`).get(device, id);
     if (!allowed) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown backup');
-    return offerDownload(store, transfers, device.deviceId, backup);
+    return offerDownload(store, transfers, device, backup);
   });
 
   const stopping = (context: MethodContext): RestoreLifecycle => {
@@ -79,7 +81,7 @@ export function registerBackupOperations(router: MethodRouter, store: Store, tra
   };
 
   router.registerDurable('backup.restore', async (params, context, record) => {
-    const device = context.device.deviceId;
+    const device = requireDesktop(context);
     if (params.stage === 'prepare') {
       checkRestoreSpace(store, params.size, params.originalSize);
       const uploads = requireRestoreUploads(transfers);
@@ -96,6 +98,7 @@ export function registerBackupOperations(router: MethodRouter, store: Store, tra
   });
 
   router.registerDurable('backup.undoRestore', async (_params, context, record) => {
+    requireDesktop(context);
     await undoRestore(store, {
       ...stopping(context),
       onPrepared: (target, dataEpoch) => record(target, { restored: true, dataEpoch }),

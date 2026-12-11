@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { hostname, totalmem } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { text } from 'node:stream/consumers';
@@ -9,9 +9,10 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { environmentLimits, type EnvHandle } from './driver';
+import { layerBytes, layerUsageScript } from './dockerDriver';
 import { takeEgressDomains } from './egressProxy';
 import { packageFixture, wheelName } from './packageFixture';
-import { envctlSocket, RunscDriver } from './runscDriver';
+import { envctlSocket, envctlUsage, RunscDriver } from './runscDriver';
 import { selectEnvDriver, selectProbeDriver } from './select';
 import { serverConnectorProbe } from '../daemon/connectors';
 
@@ -69,6 +70,38 @@ it.skipIf(process.platform === 'win32')('detects the test marker in readable fil
   await writeFile(file, 'public');
   await writeFile(environ, 'CONTROL=public\0');
   expect(JSON.parse((await scan()).stdout)).toMatchObject({ files: [], environments: [], filesRead: 1, environmentsRead: 1 });
+});
+
+it.skipIf(process.platform === 'win32')('measures a writable layer by allocated blocks once per inode with the throwaway container script', async () => {
+  await mkdir('.agent', { recursive: true });
+  const root = await mkdtemp(resolve('.agent/w15-layer-'));
+  onTestFinished(async () => { await rm(root, { recursive: true }); });
+  const sparse = join(root, 'sparse');
+  await writeFile(sparse, '');
+  await truncate(sparse, 7 * 2 ** 30);
+  await link(sparse, join(root, 'link'));
+  await writeFile(join(root, 'data'), Buffer.alloc(2 ** 20, 1));
+  const expected = (await Promise.all([root, sparse, join(root, 'data')].map(path => lstat(path)))).reduce((sum, stat) => sum + stat.blocks * 512, 0);
+  const { stdout } = await execFileAsync(process.execPath, ['-e', layerUsageScript, root]);
+  expect(Number(stdout)).toBe(expected);
+  expect(Number(stdout)).toBeLessThan(2 * 2 ** 20 + 64 * 1024);
+});
+
+// ABU_DOCKER_TEST_IMAGE names a local image that contains node, for example node:22.18.0-bookworm.
+it.runIf(Boolean(process.env.ABU_DOCKER_TEST_IMAGE))('reads an overlay2 writable layer from a throwaway container, private folders included', { timeout: 120_000 }, async () => {
+  const image = process.env.ABU_DOCKER_TEST_IMAGE!;
+  const name = 'abu-w15-layer-' + process.pid;
+  const docker = async (args: string[]) => (await execFileAsync('docker', args)).stdout.trim();
+  await docker(['run', '-d', '--name', name, '--user', '1000:1000', image, 'sleep', '600']);
+  onTestFinished(async () => { await docker(['rm', '-f', name]); });
+  await docker(['exec', name, 'sh', '-c', 'mkdir -m 700 /tmp/private && truncate -s 1G /tmp/private/sparse && ln /tmp/private/sparse /tmp/private/link && head -c 8388608 /dev/zero > /tmp/private/data && sync']);
+  const [container] = JSON.parse(await docker(['container', 'inspect', name]));
+  expect(container.GraphDriver.Name).toBe('overlay2');
+  const apparent = Number(await docker(['container', 'inspect', '--size', '--format', '{{.SizeRw}}', name]));
+  expect(apparent).toBeGreaterThan(2 ** 30);
+  const measured = await layerBytes(docker, image, container.GraphDriver.Data.UpperDir);
+  expect(measured).toBeGreaterThanOrEqual(8 * 2 ** 20);
+  expect(measured).toBeLessThan(9 * 2 ** 20);
 });
 
 async function run(env: EnvHandle, cmd: string[], vars: Record<string, string> = {}) {
@@ -302,6 +335,18 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     const result = await run(env, ['dd', 'if=/dev/zero', 'of=/home/abu/quota', 'bs=1M', 'count=65', 'conv=fsync']);
     expect(result.code).toBeGreaterThan(0);
     expect(result.stderr).toMatch(/quota exceeded|No space left/iu);
+  });
+
+  it('measures the writable layer by its project quota usage, a removed file a task still holds open included', async context => {
+    const mount = await execFileAsync('findmnt', ['-no', 'OPTIONS', '-T', '/var/lib/abu/envs']);
+    context.skip(!/(?:^|,)(?:pquota|prjquota)(?:,|$)/u.test(mount.stdout.trim()), 'Filesystem has no project quotas');
+    const { env, id } = await fixture();
+    const before = await envctlUsage({ envId: id });
+    const holder = env.exec(['sh', '-c', 'exec 3>/home/abu/held; dd if=/dev/zero bs=1M count=8 conv=fsync >&3 2>/dev/null; rm /home/abu/held; echo ready; exec sleep 600'],
+      { cwd: '/workspace', env: {} });
+    onTestFinished(() => holder.terminate());
+    await new Promise<void>(resolve => holder.stdout.on('data', (chunk: Buffer) => { if (chunk.toString().includes('ready')) resolve(); }));
+    expect(await envctlUsage({ envId: id }) - before).toBeGreaterThanOrEqual(8 * 2 ** 20);
   });
 
   it('installs apt, pip and npm packages and runs HTTPS Git, curl and Node fetch through the proxy', async () => {

@@ -11,7 +11,7 @@ import { TOOL_NAMES as tools } from '@/core/tools/toolNames';
 import { format, getI18n, setLanguage } from '@/i18n';
 import type { LanguageSetting } from '@/i18n/types';
 import { EnvBackgroundJobs } from '../env/backgroundJobs';
-import { environmentId, environmentLimits, type EnvDriver, type EnvHandle, type Workspace } from '../env/driver';
+import { environmentId, environmentLimits, type EnvDriver, type EnvHandle, type ExecSession, type Workspace } from '../env/driver';
 import type { EnvFetchRequest } from '../env/egressFetch';
 import type { EgressProxy } from '../env/egressProxy';
 import type { EventLog } from '../link/events';
@@ -109,6 +109,8 @@ interface Attempt {
   /** The worker answered `worker.start`; before that a stop waits for it. */
   started: boolean;
   stopRequested: boolean;
+  /** The commands the worker is waiting on (`env.exec`). */
+  commands: Set<ExecSession>;
   diskFailure?: DiskFailureReason;
   pausedForUpdate?: boolean;
   settled?: Settled;
@@ -173,12 +175,21 @@ export class RunService {
     if (!paused) this.pump();
   }
 
+  /**
+   * Ends a running run for a disk reason. Lack of space and a task over its writable limit stop
+   * the worker and the command it runs at once; unreadable task files wait for the step boundary.
+   * Files already written stay in the environment either way.
+   */
   async failForDisk(runId: string, reason: DiskFailureReason): Promise<void> {
     const attempt = this.attempts.get(runId);
     if ((!attempt && !this.heldRecoveries.has(runId)) || this.run(runId).state !== 'running') return;
     this.store.db.prepare("UPDATE runs SET error=?, stop_at_step_boundary=1 WHERE id=?").run(reason, runId);
-    if (attempt) attempt.diskFailure = reason;
-    else if (this.heldRecoveries.delete(runId)) await this.recover(new Set([runId]));
+    if (attempt) {
+      attempt.diskFailure = reason;
+      if (reason === 'workspaceUnreadable') return;
+      // The worker goes first, so it takes no further step with the stopped command's result.
+      await Promise.all([attempt.worker?.kill(), ...[...attempt.commands].map(command => command.terminate())]);
+    } else if (this.heldRecoveries.delete(runId)) await this.recover(new Set([runId]));
   }
 
   private constructor(options: RunServiceOptions) {
@@ -540,7 +551,7 @@ export class RunService {
   private takeSlot(runId: string): Attempt {
     const run = this.run(runId);
     const conversationId = run.conversation_id;
-    const attempt: Attempt = { runId, conversationId, source: run.source, started: false, stopRequested: false };
+    const attempt: Attempt = { runId, conversationId, source: run.source, started: false, stopRequested: false, commands: new Set() };
     this.attempts.set(runId, attempt);
     this.store.transaction(() => {
       dequeue(this.store, runId);
@@ -854,6 +865,7 @@ export class RunService {
     const session = attempt.handle!.exec(params.cmd as string[], {
       cwd: params.cwd as string, env: params.env as Record<string, string>, stdin: params.stdin !== undefined,
     });
+    attempt.commands.add(session);
     if (session.stdin) session.stdin.end(Buffer.from(params.stdin as string, 'base64'));
     // What the command printed is kept per tool use, so a restart can show it.
     const limit = params.maxOutputBytes as number;
@@ -877,7 +889,10 @@ export class RunService {
       timedOut = true;
       void session.terminate();
     }, params.timeoutMs as number);
-    const exitCode = await session.exit.finally(() => clearTimeout(timer));
+    const exitCode = await session.exit.finally(() => {
+      clearTimeout(timer);
+      attempt.commands.delete(session);
+    });
     await Promise.all([finished(session.stdout), finished(session.stderr)]);
     log.flush();
     return {

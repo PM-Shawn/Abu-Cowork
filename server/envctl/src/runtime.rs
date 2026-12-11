@@ -100,7 +100,62 @@ struct Binding { workspace: Workspace, image: Id }
 struct Live { relay: Arc<Relay> }
 #[derive(Default)]
 pub struct Runtime { live: HashMap<Id, Live> }
-pub enum Reply { Done, Attach(Arc<Relay>), Memory(u64) }
+pub enum Reply { Done, Attach(Arc<Relay>), Bytes(u64) }
+
+/// Measures disk use as root, so folders a task made private to its own account are included.
+/// It runs outside the lifecycle mutex: reading a large tree must not hold up other environments.
+pub fn usage(env_id: Option<Id>, workspace: Option<Workspace>) -> io::Result<Reply> {
+    let data = Path::new(DATA);
+    let bytes = match (env_id, workspace) {
+        (Some(id), None) => {
+            let bundle = checked_directory(&data.join("envs"), id.get())?;
+            let project = bundle_path(&id).join("project-id");
+            if project.try_exists()? {
+                // The project quota also charges files that were deleted while a task keeps them open.
+                project_usage(&bundle_path(&id), serde_json::from_slice(&fs::read(project)?)?)?
+            } else {
+                abu_envctl::allocated_bytes(File::from(rustix::fs::openat(&bundle, "upper",
+                    rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty())?))?
+            }
+        }
+        (None, Some(workspace)) => {
+            let base = data.join(workspace.kind.directory());
+            if base.canonicalize()? != base { return Err(io::Error::other("Invalid workspace base")); }
+            abu_envctl::allocated_bytes(checked_directory(&base, workspace.id.get())?)?
+        }
+        _ => return Err(io::Error::other("Usage needs either an environment or a workspace")),
+    };
+    Ok(Reply::Bytes(bytes))
+}
+
+fn bundle_path(id: &Id) -> PathBuf { Path::new(DATA).join("envs").join(id.get()) }
+
+#[cfg(target_os = "linux")]
+fn project_usage(bundle: &Path, project: u32) -> io::Result<u64> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    const PRJQUOTA: libc::c_int = 2;
+    #[derive(Deserialize)]
+    struct Sources { filesystems: Vec<Source> }
+    #[derive(Deserialize)]
+    struct Source { source: PathBuf }
+    let bytes = run(command("/usr/bin/findmnt").args(["--json", "--output", "SOURCE", "--target"]).arg(bundle))?;
+    let info: Sources = serde_json::from_slice(&bytes)?;
+    let [fs] = info.filesystems.as_slice() else { return Err(io::Error::other("Ambiguous filesystem")); };
+    let device = CString::new(fs.source.as_os_str().as_bytes())?;
+    let mut quota: libc::dqblk = unsafe { std::mem::zeroed() };
+    let id = libc::c_int::try_from(project).map_err(io::Error::other)?;
+    if unsafe { libc::quotactl(libc::QCMD(libc::Q_GETQUOTA, PRJQUOTA), device.as_ptr(), id, (&raw mut quota).cast()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if quota.dqb_valid & libc::QIF_SPACE == 0 { return Err(io::Error::other("Project quota reported no space usage")); }
+    Ok(quota.dqb_curspace)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn project_usage(_: &Path, _: u32) -> io::Result<u64> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "Project quotas require Linux"))
+}
 
 pub fn prepare_service() -> io::Result<()> {
     for dir in ["/opt", "/opt/abu", DATA] { protected_entries(Path::new(dir))?; }
@@ -133,8 +188,9 @@ impl Runtime {
             Request::MemoryCurrent { env_id } => {
                 if !self.live.contains_key(&env_id) { return Err(io::Error::other("Unknown live environment")); }
                 let value = fs::read_to_string(Path::new(CGROUP).join(env_id.get()).join("memory.current"))?;
-                return Ok(Reply::Memory(value.trim().parse().map_err(io::Error::other)?));
+                return Ok(Reply::Bytes(value.trim().parse().map_err(io::Error::other)?));
             }
+            Request::Usage { env_id, workspace } => return usage(env_id, workspace),
             Request::Start { env_id } => { run(runsc().args(["start", env_id.get()]))?; }
             Request::Pause { env_id } => { run(runsc().args(["pause", env_id.get()]))?; }
             Request::Resume { env_id } => { run(runsc().args(["resume", env_id.get()]))?; }

@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { basename, join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { bundlePrograms, programEntries } from '../../../scripts/release-server.mjs';
+import { bundlePrograms, programEntries, releaseManifest } from '../../../scripts/release-server.mjs';
+import { release } from './check';
 import { resolveWorkerPath } from '../cli/main';
 import { DAEMON_REQUIRED_ENV, REQUIRED_DAEMON_ENV_VARS, WORKER_FILENAME, daemonOptionsFrom } from '../daemon/main';
 
@@ -24,6 +25,16 @@ function createScratchDir(prefix: string): string {
 
 // Synchronous child-process spawns of the bundled server measured 5205 ms under concurrent Vitest runs.
 const SPAWN_TIMEOUT_MS = 15_000;
+
+it('writes a release manifest the server accepts, carrying the time it was issued', () => {
+  const sha256 = 'a'.repeat(64);
+  const written = releaseManifest({
+    version: '1.2.3', imageVersion: 'v1-d1-d0', files: { 'install.sh': { sha256, size: 1, version: '1.2.3' } }, containers: undefined,
+  }, new Date(Date.UTC(2026, 11, 10, 3)));
+  expect(release.parse(JSON.parse(written.toString('utf8')))).toEqual({
+    version: '1.2.3', imageVersion: 'v1-d1-d0', issuedAt: '2026-12-10T03:00:00.000Z', files: { 'install.sh': { sha256, size: 1, version: '1.2.3' } },
+  });
+});
 
 describe('server release and installer contract', () => {
   let stage: string;

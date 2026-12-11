@@ -6,9 +6,11 @@ import { join } from 'node:path';
 import { RpcErrorCode } from '@abu/protocol';
 import type { EventLog } from '../link/events';
 import { RpcFailure } from '../link/rpcFailure';
-import type { MethodRouter } from '../link/session';
+import { requireDesktop, type MethodRouter } from '../link/session';
 import type { Store } from '../store/store';
-import { UpdateService, releaseArtifacts, signedUpdate, stageArtifact, type Download } from './check';
+import {
+  UpdateFailure, UpdateService, acceptManifest, releaseArtifacts, signedUpdate, stageArtifact, updateFailureCode, type Download,
+} from './check';
 import { markActivated, markPendingUpdate, updateSnapshot, waitingForTasks } from './install';
 import { releaseConfiguration } from './releaseConfig';
 import { launchDockerUpdate, prepareDockerUpdate, restartDocker } from './docker';
@@ -94,13 +96,20 @@ export class UpdateManager {
   }
 
   register(router: MethodRouter) {
-    router.register('update.status', () => this.status());
+    router.register('update.status', (_params, context) => {
+      requireDesktop(context);
+      return this.status();
+    });
     router.register('update.start', ({ mode }, context) => {
+      requireDesktop(context);
       const status = this.start(mode);
       context.afterReply(() => { void this.poll().then(undefined, error => console.error('Update check failed', error)); });
       return status;
     });
-    router.register('update.cancel', () => this.cancel());
+    router.register('update.cancel', (_params, context) => {
+      requireDesktop(context);
+      return this.cancel();
+    });
   }
 
   poll(): Promise<void> {
@@ -134,7 +143,8 @@ export class UpdateManager {
       if (waitingForTasks(store)) return;
       await mkdir(update, { recursive: true, mode: 0o700 });
       const { manifest, bytes, signature } = await signedUpdate(source.base, source.publicKey, this.get);
-      if (manifest.version !== to) throw new Error('The signed release has changed');
+      acceptManifest(store, manifest);
+      if (manifest.version !== to) throw new UpdateFailure('artifactMismatch', 'The signed release has changed');
       const arch = this.options.architecture ?? process.arch;
       if (this.docker) {
         const images = (arch === 'x64' || arch === 'arm64') && manifest.containers?.[arch];
@@ -169,7 +179,8 @@ export class UpdateManager {
     } catch (error) {
       if (!existsSync(intent) && !existsSync(join(update, 'pending'))) {
         if (this.controller.signal.aborted) return;
-        this.service.record('available', to, error instanceof Error ? error.message : 'Update failed');
+        console.error('Update failed', error);
+        this.service.record('available', to, updateFailureCode(error));
         if (freezing) {
           this.handedOff = true;
           await relaunch();

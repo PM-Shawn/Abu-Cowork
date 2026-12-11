@@ -3889,6 +3889,17 @@ const enUS: TranslationDict = {
       status: {
         available: 'A cloud update is available', waitingForTasks: 'Update when tasks finish', rolledBack: 'The new version could not start. The previous version has been restored.',
       },
+      stale: 'Unable to confirm whether a new version is available',
+      updateErrors: {
+        signatureInvalid: 'The new version failed its signature check and was not installed.',
+        manifestOutdated: 'The version information received is older than what the server already confirmed, so nothing was installed.',
+        downloadFailed: 'The new version did not finish downloading. Try again later.',
+        artifactMismatch: 'The downloaded files do not match the published version, so nothing was installed.',
+        notEnoughSpace: 'The server is low on space, so the new version was not installed.',
+        installFailed: 'The new version was not installed. The server is still running the current version.',
+        healthCheckFailed: 'The new version could not start. The previous version has been restored.',
+      },
+      autoBackupFailed: 'Today\'s automatic backup failed 3 times. It will try again tomorrow.',
       password: 'Backup password',
       passwordHelp: 'You need this password to restore a backup. Abu cannot recover it. Existing backups still use their original password.',
       wrongPassword: 'The backup password is incorrect.',
@@ -3898,6 +3909,8 @@ const enUS: TranslationDict = {
       localBackup: 'Backup on this computer: {date}',
       restore: 'Restore from backup',
       undoRestore: 'Undo restore',
+      undoRestoreTitle: 'Undo the restore?',
+      undoRestoreMessage: 'The data on the server will return to how it was on {date}, before the restore.\nThe current data is not saved separately, so you cannot return to it after the undo.',
     },
   },
 

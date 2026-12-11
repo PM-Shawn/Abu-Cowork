@@ -15,6 +15,7 @@ import { RpcErrorCode } from '@abu/protocol';
 import { create as createTar, Pack } from 'tar';
 import { RpcFailure } from '../link/rpcFailure';
 import { environmentId } from '../env/driver';
+import { isMissing } from '../daemon/storage';
 import { getSetting, setSetting } from '../store/settings';
 import { SCHEMA_VERSION, type Store } from '../store/store';
 import {
@@ -181,7 +182,11 @@ export function createPayload(store: Store, scratch: string, portable: boolean, 
         for (const child of Array.from(names).sort()) {
           const childPath = path + '/' + child;
           try { yield* member(childPath, join(parent, child)); }
-          catch (error) { backupReadFailure(store, childPath, error); }
+          catch (error) {
+            // A task removed the entry after the directory was listed.
+            if (isMissing(error) && !lstatSync(join(parent, child), { throwIfNoEntry: false })) continue;
+            backupReadFailure(store, childPath, error);
+          }
         }
       } finally { await dir.close(); }
     } else if (stat.isFile()) {

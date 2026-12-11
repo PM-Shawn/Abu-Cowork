@@ -345,12 +345,17 @@ async function buildRelease(stage, cn, global, key) {
     }
     if (Object.keys(containers).some(cpu => !architectures.includes(cpu))) throw new Error('Unexpected OCI architecture');
   }
-  const manifest = Buffer.from(`${JSON.stringify({ version, imageVersion, files, containers }, null, 2)}\n`);
+  const manifest = releaseManifest({ version, imageVersion, files, containers }, new Date());
   await writeFile(join(output, 'latest.json'), manifest);
   await writeFile(join(output, 'latest.json.sig'), sign(null, manifest, key));
   await writeFile(join(output, 'latest.json.sshsig'), sshManifest(manifest, key, publicKey));
   publishDirectory(output, target);
   console.log(`Release: ${relative(root, target)}/${artifact}`);
+}
+
+/** The signed manifest; `issuedAt` lets a server refuse a manifest older than one it accepted. */
+export function releaseManifest({ version, imageVersion, files, containers }, issuedAt) {
+  return Buffer.from(`${JSON.stringify({ version, imageVersion, issuedAt: issuedAt.toISOString(), files, containers }, null, 2)}\n`);
 }
 
 export function programEntries(cpu) {

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"event","params":{"seq":43,"type":"backup.autoFailed","payload":{"failedAt":1796875200000}}}

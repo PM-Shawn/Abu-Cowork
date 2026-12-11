@@ -217,6 +217,7 @@ export function observeBackupConnection(connection: CloudConnection) {
   connection.subscribe(connected);
   connection.onEvent(event => {
     if (event.type === 'storage.low') useToastStore.getState().addToast({ type: 'warning', title: getI18n().cloud.management.low });
+    if (event.type === 'backup.autoFailed') useToastStore.getState().addToast({ type: 'error', title: getI18n().cloud.management.autoBackupFailed });
   });
   connected();
 }

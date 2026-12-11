@@ -45,13 +45,15 @@ fn serve(mut peer: UnixStream, group: u32, runtime: Arc<Mutex<runtime::Runtime>>
     authorize(&peer, group)?;
     peer.set_read_timeout(Some(Duration::from_secs(5)))?;
     let outcome = (|| -> io::Result<_> {
-        let request: Request = abu_envctl::read_request(BufReader::with_capacity(1, &mut peer))?;
-        runtime.lock().unwrap().dispatch(request)
+        match abu_envctl::read_request(BufReader::with_capacity(1, &mut peer))? {
+            Request::Usage { env_id, workspace } => runtime::usage(env_id, workspace),
+            request => runtime.lock().unwrap().dispatch(request),
+        }
     })();
     match outcome {
         Ok(runtime::Reply::Attach(relay)) => { peer.set_read_timeout(None)?; relay.attach(peer) }
         Ok(runtime::Reply::Done) => reply(&mut peer, json!({"ok":true})),
-        Ok(runtime::Reply::Memory(bytes)) => reply(&mut peer, json!({"ok":true,"bytes":bytes})),
+        Ok(runtime::Reply::Bytes(bytes)) => reply(&mut peer, json!({"ok":true,"bytes":bytes})),
         Err(error) => reply(&mut peer, json!({"error":error.to_string()})),
     }
 }

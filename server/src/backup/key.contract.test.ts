@@ -13,7 +13,7 @@ it('installs the v1 proposed recipient on first setup and issues an encrypted ch
     registerBackupSettings(router, store);
     const schema = methods['backup.setKey'];
     const params = schema.params.parse(request.params);
-    const context = { device: { deviceId: 'desktop' } } as MethodContext;
+    const context = { device: { deviceId: 'desktop', type: 'desktop' } } as MethodContext;
     const submit = async (clientRequestId: string) => {
       const input = { ...params, clientRequestId };
       const prepared = await router.preparation('backup.setKey')!(input as never, context);

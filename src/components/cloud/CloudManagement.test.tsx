@@ -70,6 +70,63 @@ describe('cloud management settings', () => {
     await waitFor(() => expect(call).toHaveBeenCalledWith('update.start', expect.objectContaining({ mode: 'now' })));
   });
 
+  it('asks before undoing a restore, naming when the data it returns to was taken, and offers no undo without one', async () => {
+    setLanguage('zh-CN');
+    const undoRestoreAt = Date.UTC(2026, 11, 10, 3);
+    let undoable = true;
+    const call = vi.fn(async (method: string) => {
+      switch (method) {
+        case 'settings.get': return { concurrency: 2, autoUpdate: false, autoBackup: false, backupKeySet: true, allowRemoteControl: false, ...(undoable ? { undoRestoreAt } : {}) };
+        case 'storage.usage': return { conversations: [], cloudFolders: 0, backups: 0, freeBytes: 1000, totalBytes: 2000, capacityKind: 'disk' };
+        case 'update.status': return { state: 'idle' };
+        case 'backup.undoRestore': return { restored: true, dataEpoch: 'epoch' };
+        default: throw new Error(method);
+      }
+    });
+    const connection = { call, onEvent: () => () => {} } as unknown as CloudConnection;
+    const view = render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 'server', deviceId: 'device' }} revision={1} /></DesignSystemProvider>);
+    const undo = await screen.findByRole('button', { name: '撤销恢复' });
+    await waitFor(() => expect(undo).toBeEnabled());
+    fireEvent.click(undo);
+    const question = await screen.findByRole('alertdialog', { name: '撤销恢复？' });
+    const date = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'long', timeStyle: 'short' }).format(undoRestoreAt);
+    expect(question).toHaveTextContent(`服务器上的数据会回到 ${date} 恢复之前的样子。`);
+    expect(question).toHaveTextContent('现在的数据不会另外保存，撤销后无法再回到现在的样子。');
+    fireEvent.click(within(question).getByRole('button', { name: '取消' }));
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+    expect(call).not.toHaveBeenCalledWith('backup.undoRestore', expect.anything());
+    await waitFor(() => expect(undo).toBeEnabled());
+    fireEvent.click(undo);
+    fireEvent.click(within(await screen.findByRole('alertdialog', { name: '撤销恢复？' })).getByRole('button', { name: '撤销恢复' }));
+    await waitFor(() => expect(call).toHaveBeenCalledWith('backup.undoRestore', { clientRequestId: expect.any(String) }));
+    undoable = false;
+    view.rerender(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 'server', deviceId: 'device' }} revision={2} /></DesignSystemProvider>);
+    await waitFor(() => expect(screen.queryByRole('button', { name: '撤销恢复' })).not.toBeInTheDocument());
+    expect(screen.getByRole('button', { name: '从备份恢复' })).toBeInTheDocument();
+  });
+
+  it('words an update failure and an unconfirmed release check in the update row', async () => {
+    setLanguage('zh-CN');
+    let update: object = { state: 'available', fromVersion: '1.0', toVersion: '1.1', error: 'downloadFailed', stale: true };
+    const call = vi.fn(async (method: string) => {
+      switch (method) {
+        case 'settings.get': return { concurrency: 2, autoUpdate: false, autoBackup: false, backupKeySet: true, allowRemoteControl: false };
+        case 'storage.usage': return { conversations: [], cloudFolders: 0, backups: 0, freeBytes: 1000, totalBytes: 2000, capacityKind: 'disk' };
+        case 'update.status': return update;
+        default: throw new Error(method);
+      }
+    });
+    const connection = { call, onEvent: () => () => {} } as unknown as CloudConnection;
+    const view = render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 'server', deviceId: 'device' }} revision={1} /></DesignSystemProvider>);
+    expect(await screen.findByText('云端有新版本')).toBeInTheDocument();
+    expect(screen.getByText('新版本没有下载完成，请稍后再试。 无法确认是否有新版本')).toBeInTheDocument();
+    update = { state: 'idle', stale: true };
+    view.rerender(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 'server', deviceId: 'device' }} revision={2} /></DesignSystemProvider>);
+    expect(await screen.findByText('无法确认是否有新版本')).toBeInTheDocument();
+    expect(screen.queryByText('云端有新版本')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '更新云端' })).not.toBeInTheDocument();
+  });
+
   it('records the chosen backup directory on this device and enables automatic backups on the server', async () => {
     setLanguage('en-US');
     vi.stubGlobal('navigator', Object.create(navigator, {

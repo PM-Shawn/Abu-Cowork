@@ -1,4 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync, closeSync, existsSync, ftruncateSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, statSync, symlinkSync, writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { environmentLimits } from '../env/driver';
@@ -7,7 +9,10 @@ import { MethodRouter } from '../link/session';
 import { LocalEnvDriver } from './testing/localEnvDriver';
 import { RunService } from './runs';
 import { testStore } from '../testing/fixtures';
-import { checkDiskSpace, deleteConversationFiles, diskPressureFailures, notifyLowSpace, recordStorageChange, registerManagementSettings, registerStorageMethods, reserveSpace, startStorageMonitor, storageUsage } from './storage';
+import {
+  checkDiskSpace, deleteConversationFiles, diskPressureFailures, fileBytes, localSpaceMeter, notifyLowSpace, recordStorageChange,
+  registerManagementSettings, registerStorageMethods, reserveSpace, startStorageMonitor, storageUsage,
+} from './storage';
 
 const gib = 2 ** 30;
 const fixtures: ReturnType<typeof testStore>[] = [];
@@ -31,26 +36,78 @@ vi.mock('node:fs', async original => {
   } };
 });
 
-it('continues measuring other runs when a listed workspace entry disappears', async () => {
+const allocated = (...paths: string[]) => paths.reduce((sum, path) => sum + lstatSync(path).blocks * 512, 0);
+
+function runningConversation(store: ReturnType<typeof testStore>['store'], id: string) {
+  store.db.prepare("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES(?,'','cloud','running',0,0)").run(id);
+  store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,env_state) VALUES(?,?,'user','running','running')").run(id, id);
+  mkdirSync(join(store.dataDir, 'workspaces', id), { recursive: true });
+}
+
+it('skips a workspace entry that a task removes after it was listed and fails no run', async () => {
   const { store } = setup();
-  for (const id of ['one', 'two']) {
-    store.db.prepare("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES(?,'','cloud','running',0,0)").run(id);
-    store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,env_state) VALUES(?,?,'user','running','running')").run(id, id);
-    mkdirSync(join(store.dataDir, 'workspaces', id), { recursive: true });
-  }
+  for (const id of ['one', 'two']) runningConversation(store, id);
   const workspace = join(store.dataDir, 'workspaces/one');
   writeFileSync(join(workspace, 'removed'), 'content');
+  writeFileSync(join(workspace, 'kept'), 'content');
   scanFault.directory = workspace;
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   try {
     const failRun = vi.fn(async () => {});
-    const upperBytes = vi.fn(async () => 0);
-    const stop = startStorageMonitor(store, createEventLog(store), { failRun, upperBytes, cleanDeleted: async () => {} });
+    const local = localSpaceMeter(store.dataDir);
+    const workspaceBytes = vi.fn(local.workspaceBytes);
+    const environmentBytes = vi.fn(async () => 0);
+    const stop = startStorageMonitor(store, createEventLog(store), {
+      failRun, meter: { workspaceBytes, environmentBytes }, cleanDeleted: async () => {},
+    });
     await stop();
-    expect(failRun.mock.calls).toEqual([['one', 'workspaceUnreadable']]);
-    expect(upperBytes).toHaveBeenCalledWith('two');
+    expect(failRun).not.toHaveBeenCalled();
+    expect(await workspaceBytes.mock.results[0].value).toBe(allocated(workspace, join(workspace, 'kept')));
+    expect(environmentBytes.mock.calls).toEqual([['one'], ['two']]);
   } finally {
     scanFault.directory = '';
+    vi.useRealTimers();
+  }
+}, 30_000);
+
+it('measures allocated blocks and counts a hard-linked file once', () => {
+  const { store } = setup();
+  const upper = join(store.dataDir, 'envs/one/upper');
+  mkdirSync(upper, { recursive: true });
+  const sparse = join(upper, 'sparse');
+  const fd = openSync(sparse, 'w');
+  ftruncateSync(fd, 7 * gib);
+  closeSync(fd);
+  linkSync(sparse, join(upper, 'link-1'));
+  linkSync(sparse, join(upper, 'link-2'));
+  writeFileSync(join(upper, 'data'), Buffer.alloc(2 ** 20, 1));
+  linkSync(join(upper, 'data'), join(upper, 'data-link'));
+  const measured = fileBytes(upper);
+  expect(measured).toBe(allocated(upper, sparse, join(upper, 'data')));
+  expect(measured).toBeLessThan(2 * 2 ** 20 + 64 * 1024);
+  expect(diskPressureFailures([{ runId: 'one', upperBytes: measured, workspaceBytes: 0 }], new Map(), 100 * gib)).toEqual([]);
+});
+
+it('fails a run whose measurement fails and keeps measuring the others', async () => {
+  const { store } = setup();
+  for (const id of ['one', 'two']) runningConversation(store, id);
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const failRun = vi.fn(async () => {});
+    const environmentBytes = vi.fn(async (id: string) => {
+      if (id === 'one') throw new Error('Cannot measure the environment');
+      return 0;
+    });
+    const stop = startStorageMonitor(store, createEventLog(store), {
+      failRun, meter: { workspaceBytes: async () => 0, environmentBytes }, cleanDeleted: async () => {},
+    });
+    await stop();
+    expect(failRun.mock.calls).toEqual([['one', 'workspaceUnreadable']]);
+    expect(environmentBytes.mock.calls).toEqual([['one'], ['two']]);
+    expect(String(logged.mock.calls[0])).toContain('Cannot measure the environment');
+  } finally {
+    logged.mockRestore();
     vi.useRealTimers();
   }
 }, 30_000);
@@ -76,29 +133,53 @@ it('measures the workspace a local test environment writes in, where the real dr
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   try {
     const failRun = vi.fn(async () => {});
-    const upperBytes = vi.fn(async () => 0);
-    const stop = startStorageMonitor(store, createEventLog(store), { failRun, upperBytes, cleanDeleted: async () => {} });
+    const local = localSpaceMeter(store.dataDir);
+    const workspaceBytes = vi.fn(local.workspaceBytes);
+    const environmentBytes = vi.fn(async () => 0);
+    const stop = startStorageMonitor(store, createEventLog(store), {
+      failRun, meter: { workspaceBytes, environmentBytes }, cleanDeleted: async () => {},
+    });
     await stop();
     expect(failRun).not.toHaveBeenCalled();
-    expect(upperBytes.mock.calls).toEqual([['one'], ['two']]);
+    expect(environmentBytes.mock.calls).toEqual([['one'], ['two']]);
+    // The running runs first, then the first daily usage scan.
+    expect(workspaceBytes.mock.calls).toEqual([['workspaces', 'one'], ['cloud-folders', 'shared'], ['workspaces', 'one'], ['cloud-folders', 'shared']]);
   } finally {
     vi.useRealTimers();
     for (const id of ['one', 'two']) await driver.destroy(id);
   }
 }, 30_000);
 
-it('counts conversations, shared cloud folders and backups separately and keeps symlinks inside the accounting boundary', () => {
+it('counts conversations, shared cloud folders and backups separately and keeps symlinks inside the accounting boundary', async () => {
   const { store } = setup();
   store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('one','','cloud','finished',0,0)");
+  const tree = (dir: string) => [join(store.dataDir, dir), join(store.dataDir, dir, 'file')];
   for (const dir of ['workspaces/one', 'conversations/one', 'cloud-folders/shared', 'backups/auto', 'envs/one/upper']) {
     mkdirSync(join(store.dataDir, dir), { recursive: true });
     writeFileSync(join(store.dataDir, dir, 'file'), 'abc');
   }
   symlinkSync(join(store.dataDir, 'backups'), join(store.dataDir, 'workspaces/one/ref'));
-  const usage = storageUsage(store);
-  expect(usage).toMatchObject({ conversations: [{ conversationId: 'one', bytes: 9 }], cloudFolders: 3, backups: 3, capacityKind: 'disk' });
+  const conversation = allocated(...tree('workspaces/one'), join(store.dataDir, 'workspaces/one/ref'), ...tree('conversations/one'), ...tree('envs/one/upper'));
+  const folders = allocated(...tree('cloud-folders/shared')), backups = allocated(...tree('backups/auto'));
+  const usage = await storageUsage(store, localSpaceMeter(store.dataDir));
+  expect(usage).toMatchObject({ conversations: [{ conversationId: 'one', bytes: conversation }], cloudFolders: folders, backups, capacityKind: 'disk' });
   expect(usage.totalBytes).toBeGreaterThan(0);
-  expect(store.db.prepare('SELECT sum(bytes) AS n FROM storage_usage').get()).toEqual({ n: 15 });
+  expect(store.db.prepare('SELECT sum(bytes) AS n FROM storage_usage').get()).toEqual({ n: conversation + folders + backups });
+});
+
+it('measures task folders through the environment meter, which reads folders the server account cannot', async () => {
+  const { store } = setup();
+  store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('one','','cloud','finished',0,0)");
+  for (const dir of ['workspaces/one', 'conversations/one', 'cloud-folders/shared', 'envs/one/upper']) mkdirSync(join(store.dataDir, dir), { recursive: true });
+  const locked = join(store.dataDir, 'workspaces/one/tmp.private');
+  mkdirSync(locked, { mode: 0o000 });
+  try {
+    const meter = { workspaceBytes: vi.fn(async () => 7 * 4096), environmentBytes: vi.fn(async () => 5 * 4096) };
+    const usage = await storageUsage(store, meter);
+    expect(meter.workspaceBytes.mock.calls).toEqual([['workspaces', 'one'], ['cloud-folders', 'shared']]);
+    expect(meter.environmentBytes.mock.calls).toEqual([['one']]);
+    expect(usage).toMatchObject({ conversations: [{ conversationId: 'one', bytes: 12 * 4096 + allocated(join(store.dataDir, 'conversations/one')) }], cloudFolders: 7 * 4096 });
+  } finally { chmodSync(locked, 0o700); }
 });
 
 it('accounts for file growth and replacement in the same SQLite transaction as the writer', () => {
@@ -187,7 +268,7 @@ it.each(['paused', 'reclaimed'] as const)('releases a %s environment before remo
     await handle.pause();
     if (state === 'reclaimed') await handle.reclaim();
     const router = new MethodRouter();
-    const cleanDeleted = registerStorageMethods(router, store, runs, driver);
+    const cleanDeleted = registerStorageMethods(router, store, runs, driver, localSpaceMeter(store.dataDir));
     const params = { id: 'one', clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' };
     const context = { prepared: undefined } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
     await router.get('conversations.delete')!(params, context);
@@ -236,12 +317,39 @@ it('reports the hardware concurrency default and persists changes to concurrency
   const { store } = setup();
   const router = new MethodRouter();
   registerManagementSettings(router, store, 6, 12 * gib);
-  const context = { device: { deviceId: 'desktop' }, session: { presence: { allowRemoteControl: false } } } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
+  const context = { device: { deviceId: 'desktop', type: 'desktop' }, session: { presence: { allowRemoteControl: false } } } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
   expect(await router.get('settings.get')!({}, context)).toEqual({ concurrency: 3, autoUpdate: false, autoBackup: false, backupKeySet: false, allowRemoteControl: false });
   await router.get('settings.patch')!({ concurrency: 2, autoUpdate: true, clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' }, context);
   const again = new MethodRouter();
   registerManagementSettings(again, store, 6, 12 * gib);
   expect(await again.get('settings.get')!({}, context)).toMatchObject({ concurrency: 2, autoUpdate: true });
+  mkdirSync(join(store.dataDir, 'backups/undo'), { recursive: true });
+  writeFileSync(join(store.dataDir, 'backups/undo', store.now() + '.tar.gz'), '');
+  expect(await again.get('settings.get')!({}, context)).toMatchObject({ undoRestoreAt: store.now() });
+});
+
+it.each(['mobile', 'web'] as const)('refuses server storage and settings methods from a paired %s device', async type => {
+  const { store } = setup();
+  const router = new MethodRouter();
+  registerManagementSettings(router, store, 6, 12 * gib);
+  const driver = new LocalEnvDriver(join(store.dataDir, 'testing-environments'));
+  const runs = await RunService.start({
+    store, events: () => createEventLog(store), envDriver: driver, imageVersion: 'test', workerPath: '', resourceDir: store.dataDir,
+    settings: () => ({ revision: 1, settings: {} }), cpus: 2, totalMemoryBytes: 4 * gib, deviceTools: () => [],
+    egress: () => { throw new Error('Unexpected task execution'); },
+  });
+  try {
+    registerStorageMethods(router, store, runs, driver, localSpaceMeter(store.dataDir));
+    const context = { device: { deviceId: 'phone', type }, session: { presence: { allowRemoteControl: true } } } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
+    const calls = [
+      ['storage.usage', {}], ['settings.get', {}],
+      ['settings.patch', { concurrency: 1, clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' }],
+    ] as const;
+    for (const [method, params] of calls) {
+      await expect(async () => router.get(method)!(params as never, context)).rejects.toMatchObject({ code: -32600, message: 'Server management requires a paired desktop' });
+    }
+    expect(store.db.prepare("SELECT value FROM settings WHERE key='concurrency'").get()).toBeUndefined();
+  } finally { await runs.halt(); }
 });
 
 it('allocates a 256 MiB reserve and releases it before writing the low-space event', () => {

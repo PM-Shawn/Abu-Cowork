@@ -31,15 +31,17 @@ import { createWebhookHandler, createWebhookServer } from '../scheduler/webhooks
 import { RpcFailure } from '../link/rpcFailure';
 import { RpcErrorCode } from '@abu/protocol';
 import { DockerDriver } from '../env/dockerDriver';
-import { environmentId } from '../env/driver';
-import { fileBytes, notifyLowSpace, registerManagementSettings, registerStorageMethods, startStorageMonitor, storageUsage } from './storage';
+import { RunscDriver } from '../env/runscDriver';
+import {
+  localSpaceMeter, notifyLowSpace, registerManagementSettings, registerStorageMethods, startStorageMonitor, storageUsage, type SpaceMeter,
+} from './storage';
 import { registerBackupSettings, runAutoBackup } from '../backup/auto';
-import { recoverRestore, restoreBackup, undoRestore } from '../backup/restore';
+import { expireUndoPoint, recoverRestore, restoreBackup, undoRestore } from '../backup/restore';
 import { createBackup, listBackups } from '../backup/create';
 import { reportUpdateHealth } from '../update/check';
 import { UpdateManager } from '../update/manager';
 import { registerBackupOperations } from '../backup/operations';
-import type { MethodContext } from '../link/session';
+import { requireDesktop, type MethodContext } from '../link/session';
 
 export const DEFAULT_DATA_DIR = '/var/lib/abu';
 // `/run/abu` belongs to abu-envctl (root, mode 1770), so the daemon keeps its own directory.
@@ -201,17 +203,22 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       await once(localWebhook, 'listening');
     }
   }
+  // The server container runs Docker tasks' folders as root; runsc tasks write as uid 1000, so envctl measures them.
+  const meter: SpaceMeter = driver instanceof DockerDriver
+    ? { environmentBytes: id => driver.writableBytes(id), workspaceBytes: localSpaceMeter(store.dataDir).workspaceBytes }
+    : driver instanceof RunscDriver ? driver.meter : localSpaceMeter(store.dataDir);
   const registerStorage = () => {
     if (!runs || !driver) {
-      link.router.register('storage.usage', () => storageUsage(store));
+      link.router.register('storage.usage', (_params, context) => {
+        requireDesktop(context);
+        return storageUsage(store, meter);
+      });
       return;
     }
     const service = runs;
-    const cleanDeleted = registerStorageMethods(link.router, store, service, driver);
+    const cleanDeleted = registerStorageMethods(link.router, store, service, driver, meter);
     stopStorage = startStorageMonitor(store, link.events, {
-      cleanDeleted, failRun: (id, reason) => service.failForDisk(id, reason),
-      upperBytes: id => driver instanceof DockerDriver ? driver.writableBytes(id) :
-        Promise.resolve(fileBytes(join(store.dataDir, 'envs', environmentId(id), 'upper'))),
+      cleanDeleted, failRun: (id, reason) => service.failForDisk(id, reason), meter,
     });
   };
   registerStorage();
@@ -245,7 +252,8 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     cleaning = Promise.allSettled([pairing.sweep(), flushGateOperations(store, gate), registerRestoredAddress(), runAutoBackup(store, {
       productVersion: options.versions.serverVersion, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       onLowSpace: bytes => notifyLowSpace(store, link.events, bytes),
-    })]).then(results => {
+      onFailed: () => link.events.publishEvent('backup.autoFailed', null, { failedAt: store.now() }),
+    }), Promise.resolve().then(() => expireUndoPoint(store))]).then(results => {
       const failure = results.find(result => result.status === 'rejected');
       cleanupFailures = failure ? cleanupFailures + 1 : 0;
       cleanupError = failure ? String(failure.reason) : null;
@@ -311,7 +319,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
         if (typeof params.file !== 'string' || typeof params.identity !== 'string' || !params.identity.startsWith('AGE-SECRET-KEY-1')) throw new AdminError('备份文件或 age 身份格式错误');
         return { dataEpoch: await restoreBackup(store, params.file, params.identity, lifecycle(afterReply)) };
       }
-      case 'storage.usage': return storageUsage(store);
+      case 'storage.usage': return storageUsage(store, meter);
       case 'backup.list': return listBackups(store);
       case 'backup.create': return createBackup(store, 'manual', { productVersion: options.versions.serverVersion });
       case 'status':

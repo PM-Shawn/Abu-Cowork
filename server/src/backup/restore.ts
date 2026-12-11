@@ -13,7 +13,12 @@ import { deleteSetting, getSetting, setSetting } from '../store/settings';
 import { openStore, type Store } from '../store/store';
 import { createPayload } from './create';
 import { mergeSnapshotDevices } from './devices';
-import { dataSize, diskAvailable, measureBackupUsage, payloadRoots, requireSpace, stagingMarker, withBackupOperation } from './format';
+import { RpcErrorCode } from '@abu/protocol';
+import { RpcFailure } from '../link/rpcFailure';
+import {
+  backupBusy, dataSize, diskAvailable, measureBackupUsage, payloadRoots, requireSpace, stagingMarker, withBackupOperation,
+} from './format';
+import { latestUndo, undoDirectory, undoPoint } from './undo';
 import { unpackPayload, verifyBackup } from './verify';
 import { version } from '../../../package.json';
 
@@ -156,6 +161,9 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
       const generation = Math.max(Number(getSetting(store, 'addressGeneration')), Number(getSetting(staged, 'addressGeneration'))) + 1;
       if (!Number.isSafeInteger(generation)) throw new Error('Invalid server address generation');
       setSetting(staged, 'addressGeneration', String(generation));
+      // The live value only grows, so older release manifests stay refused after the data changes.
+      const issuedAt = getSetting(store, 'updateIssuedAt');
+      if (issuedAt !== undefined) setSetting(staged, 'updateIssuedAt', issuedAt);
       if (getSetting(staged, 'relayUrl')) setSetting(staged, 'addressRegistrationPending', 'true');
       else deleteSetting(staged, 'addressRegistrationPending');
       setSetting(staged, 'dataEpoch', epoch);
@@ -174,16 +182,28 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
   } finally { staged.close(); }
 }
 
-function undoFile(store: Store): string { return join(store.dataDir, 'backups/undo/current.tar.gz'); }
+function removeUndo(store: Store, keep?: string): void {
+  const dir = undoDirectory(store);
+  for (const name of readdirSync(dir)) {
+    if (name !== keep) rmSync(join(dir, name), { recursive: true, force: true });
+  }
+  measureBackupUsage(store, 'undo');
+}
+
+/** Deletes an undo point 30 days after it was taken. */
+export function expireUndoPoint(store: Store): void {
+  if (backupBusy(store) || latestUndo(store) === undefined || undoPoint(store) !== undefined) return;
+  removeUndo(store);
+}
 
 async function saveUndo(store: Store, work: string): Promise<void> {
-  const path = undoFile(store);
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const createdAt = store.now();
+  mkdirSync(undoDirectory(store), { recursive: true, mode: 0o700 });
   const pending = join(work, 'undo.tar.gz');
   const info = { originalSize: 0, manifestSha256: '' };
   await pipeline(createPayload(store, work, false, version, info), createGzip(), createWriteStream(pending, { flags: 'wx', mode: 0o600, flush: true }));
-  move(pending, path);
-  measureBackupUsage(store, 'undo');
+  move(pending, join(undoDirectory(store), createdAt + '.tar.gz'));
+  removeUndo(store, createdAt + '.tar.gz');
 }
 
 async function restore(store: Store, lifecycle: RestoreLifecycle, archive?: { file: string; identity: string }): Promise<string> {
@@ -202,8 +222,10 @@ async function restore(store: Store, lifecycle: RestoreLifecycle, archive?: { fi
         const records = store.db.prepare('SELECT file_sha256 FROM backups WHERE id=? OR path=?').all(verified.format.backupId, archive.file);
         if (records.some(record => record.file_sha256 !== verified.sha256)) throw new Error('Backup archive SHA-256 mismatch');
       } else {
+        const createdAt = undoPoint(store);
+        if (createdAt === undefined) throw new RpcFailure(RpcErrorCode.notFound, 'No restore to undo');
         mkdirSync(staged, { mode: 0o700 });
-        await unpackPayload(createReadStream(undoFile(store)), staged, diskAvailable(dir), false);
+        await unpackPayload(createReadStream(join(undoDirectory(store), createdAt + '.tar.gz')), staged, diskAvailable(dir), false);
       }
       await lifecycle.stopRuns();
       let epoch: string;

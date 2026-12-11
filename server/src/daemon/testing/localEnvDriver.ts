@@ -124,6 +124,8 @@ export class LocalEnvDriver implements EnvDriver {
           cwd: this.hostPath(environment, opts.cwd),
           env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: environment.home, ...opts.env },
           stdio: [opts.stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+          // A process group of its own, as envd gives each command, so a stop reaches what it started.
+          detached: true,
         });
         environment.processes.add(child);
         queueMicrotask(this.onExec);
@@ -137,7 +139,10 @@ export class LocalEnvDriver implements EnvDriver {
           stdout: child.stdout!.pipe(new PassThrough()),
           stderr: child.stderr!.pipe(new PassThrough()),
           exit,
-          terminate: async () => { child.kill('SIGTERM'); },
+          terminate: async () => {
+            // ESRCH: every process of the group has already exited.
+            try { process.kill(-child.pid!, 'SIGTERM'); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+          },
         };
       },
       file: {

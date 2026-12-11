@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Decrypter, Encrypter, generateX25519Identity, identityToRecipient } from 'age-encryption';
@@ -16,19 +18,25 @@ import { openStore } from '../store/store';
 import { manualClock, testDir } from '../testing/fixtures';
 import { createBackup, listBackups, removeManualBackup, setBackupKey } from './create';
 import { registerBackupSettings, runAutoBackup, setAutoBackup } from './auto';
-import { storageUsage } from '../daemon/storage';
-import { checkRestoreSpace, restoreBackup, undoRestore } from './restore';
+import { localSpaceMeter, storageUsage } from '../daemon/storage';
+import { checkRestoreSpace, expireUndoPoint, restoreBackup, undoRestore } from './restore';
+import { undoPoint } from './undo';
 import { verifyBackup } from './verify';
 import type { Manifest } from './format';
 
-const fault = vi.hoisted(() => ({ directory: '', readsUntilFailure: 0 }));
+const fault = vi.hoisted(() => ({ directory: '', readsUntilFailure: 0, vanishing: '', readsUntilVanish: 0 }));
 vi.mock('node:fs', async original => {
   const fs = await original<typeof import('node:fs')>();
   return { ...fs, readdirSync(...args: Parameters<typeof fs.readdirSync>) {
     if (fault.directory && fs.realpathSync.native(args[0]) === fault.directory && --fault.readsUntilFailure === 0) {
       throw Object.assign(new Error('Directory unavailable'), { code: 'EACCES', path: args[0] });
     }
-    return fs.readdirSync(...args);
+    const entries = fs.readdirSync(...args);
+    // A task removes entries right after the backup listed the folder.
+    if (fault.vanishing && fs.realpathSync.native(args[0]) === fault.vanishing && --fault.readsUntilVanish === 0) {
+      for (const name of ['removed-file', 'removed-folder']) fs.rmSync(join(String(args[0]), name), { recursive: true });
+    }
+    return entries;
   } };
 });
 
@@ -162,6 +170,49 @@ it('restores the address identity and files, preserves destination pairing, then
   } finally { undone.close(); }
 });
 
+it('keeps the undo point until the next restore or for 30 days, and an undo makes no new undo point', async () => {
+  const source = server();
+  const identity = await key(source.store);
+  mkdirSync(join(source.dir, 'workspaces/a'), { recursive: true });
+  writeFileSync(join(source.dir, 'workspaces/a/result'), 'backup');
+  const archive = await createBackup(source.store, 'manual');
+  const target = server();
+  let store = target.store;
+  const lifecycle = { stopRuns: async () => {}, restart: () => {
+    store = openStore(join(target.dir, 'abu.db'), target.clock);
+    const opened = store;
+    cleanup.push(() => { if (opened.db.isOpen) opened.close(); });
+  } };
+  const undoDir = join(target.dir, 'backups/undo');
+  expect(undoPoint(store)).toBeUndefined();
+  await expect(undoRestore(store, lifecycle)).rejects.toThrow(/no restore to undo/i);
+  mkdirSync(join(target.dir, 'workspaces/a'), { recursive: true });
+  writeFileSync(join(target.dir, 'workspaces/a/result'), 'first');
+  const firstAt = target.clock();
+  await restoreBackup(store, archive.path, identity, lifecycle);
+  expect(undoPoint(store)).toBe(firstAt);
+  target.clock.advance(3_600_000);
+  writeFileSync(join(target.dir, 'workspaces/a/result'), 'second');
+  const secondAt = target.clock();
+  await restoreBackup(store, archive.path, identity, lifecycle);
+  expect(undoPoint(store)).toBe(secondAt);
+  expect(readdirSync(undoDir)).toEqual([secondAt + '.tar.gz']);
+  target.clock.advance(3_600_000);
+  await undoRestore(store, lifecycle);
+  expect(readFileSync(join(target.dir, 'workspaces/a/result'), 'utf8')).toBe('second');
+  expect(readdirSync(undoDir)).toEqual([secondAt + '.tar.gz']);
+  expect(undoPoint(store)).toBe(secondAt);
+  target.clock.advance(secondAt + 30 * 86_400_000 - 1 - target.clock());
+  expireUndoPoint(store);
+  expect(undoPoint(store)).toBe(secondAt);
+  target.clock.advance(1);
+  expect(undoPoint(store)).toBeUndefined();
+  await expect(undoRestore(store, lifecycle)).rejects.toThrow(/no restore to undo/i);
+  expireUndoPoint(store);
+  expect(readdirSync(undoDir)).toEqual([]);
+  expect(store.db.prepare("SELECT bytes FROM storage_usage WHERE scope='backup' AND scope_id='undo'").get()?.bytes).toBe(lstatSync(undoDir).blocks * 512);
+});
+
 it('exposes the automatic list through the session router only to the desktop selected for copies', async () => {
   const s = server(), router = new MethodRouter();
   registerBackupSettings(router, s.store);
@@ -213,6 +264,25 @@ it.each([1, 2])('identifies the conversation when workspace read %i fails during
   finally { fault.directory = ''; }
 });
 
+it.each([1, 2])('skips files a task removes after listing %i and restores the rest', async read => {
+  const s = server();
+  const identity = await key(s.store);
+  const path = join(s.dir, 'workspaces/folder');
+  mkdirSync(join(path, 'removed-folder'), { recursive: true });
+  writeFileSync(join(path, 'removed-folder/temporary'), 'gone');
+  writeFileSync(join(path, 'removed-file'), 'gone');
+  writeFileSync(join(path, 'kept'), 'result');
+  fault.vanishing = realpathSync.native(path);
+  fault.readsUntilVanish = read;
+  let archive;
+  try { archive = await createBackup(s.store, 'manual'); }
+  finally { fault.vanishing = ''; }
+  const target = server();
+  await restoreBackup(target.store, archive.path, identity, { stopRuns: async () => {}, restart: () => {} });
+  expect(readdirSync(join(target.dir, 'workspaces/folder'))).toEqual(['kept']);
+  expect(readFileSync(join(target.dir, 'workspaces/folder/kept'), 'utf8')).toBe('result');
+});
+
 it('requires a complete resolution of linked workspace files', async () => {
   const s = server();
   await key(s.store);
@@ -238,7 +308,7 @@ it('keeps seven automatic archives, retries space once and leaves unrelated file
   const manual = await createBackup(s.store, 'manual');
   setAutoBackup(s.store, 'pc');
   const lows: number[] = [];
-  const options = { timeZone: 'UTC', onLowSpace: (bytes: number) => lows.push(bytes) };
+  const options = { timeZone: 'UTC', onLowSpace: (bytes: number) => lows.push(bytes), onFailed: () => {} };
   for (let i = 0; i < 8; i++) {
     await runAutoBackup(s.store, options);
     await runAutoBackup(s.store, options);
@@ -255,6 +325,58 @@ it('keeps seven automatic archives, retries space once and leaves unrelated file
   expect(listBackups(s.store)[0]).toEqual(last);
   expect(readFileSync(other, 'utf8')).toBe('user');
   expect(existsSync(manual.path)).toBe(true);
+});
+
+it('retries a failed automatic backup an hour later and records the day only once a backup is written', async () => {
+  const s = server();
+  await key(s.store);
+  setAutoBackup(s.store, 'pc');
+  const locked = join(s.dir, 'workspaces/one/locked');
+  mkdirSync(join(s.dir, 'workspaces/one'), { recursive: true });
+  writeFileSync(locked, 'x', { mode: 0o000 });
+  cleanup.push(() => chmodSync(locked, 0o600));
+  const failed = vi.fn();
+  const options = { timeZone: 'UTC', onLowSpace: () => {}, onFailed: failed };
+  await expect(runAutoBackup(s.store, options)).rejects.toThrow(/无法读取/);
+  s.clock.advance(1_800_000);
+  await runAutoBackup(s.store, options);
+  chmodSync(locked, 0o600);
+  await runAutoBackup(s.store, options);
+  expect(listBackups(s.store)).toHaveLength(0);
+  s.clock.advance(1_800_000);
+  await runAutoBackup(s.store, options);
+  expect(listBackups(s.store)).toHaveLength(1);
+  s.clock.advance(3_600_000);
+  await runAutoBackup(s.store, options);
+  expect(listBackups(s.store)).toHaveLength(1);
+  s.clock.advance(86_400_000);
+  await runAutoBackup(s.store, options);
+  expect(listBackups(s.store)).toHaveLength(2);
+  expect(failed).not.toHaveBeenCalled();
+});
+
+it('stops after the third failed automatic backup of a day and tells the computer once', async () => {
+  const s = server();
+  await key(s.store);
+  setAutoBackup(s.store, 'pc');
+  const locked = join(s.dir, 'workspaces/one/locked');
+  mkdirSync(join(s.dir, 'workspaces/one'), { recursive: true });
+  writeFileSync(locked, 'x', { mode: 0o000 });
+  cleanup.push(() => chmodSync(locked, 0o600));
+  const failed = vi.fn();
+  const options = { timeZone: 'UTC', onLowSpace: () => {}, onFailed: failed };
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    await expect(runAutoBackup(s.store, options)).rejects.toThrow(/无法读取/);
+    expect(failed).toHaveBeenCalledTimes(attempt === 3 ? 1 : 0);
+    s.clock.advance(3_600_000);
+  }
+  chmodSync(locked, 0o600);
+  await runAutoBackup(s.store, options);
+  expect(listBackups(s.store)).toHaveLength(0);
+  s.clock.advance(86_400_000 - 3 * 3_600_000);
+  await runAutoBackup(s.store, options);
+  expect(listBackups(s.store)).toHaveLength(1);
+  expect(failed).toHaveBeenCalledTimes(1);
 });
 
 it('keeps old and new password envelopes independent after a password change', async () => {
@@ -281,13 +403,15 @@ it('records final archive bytes after a concurrent disk scan and removes a backu
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'another-file'), 'hello');
   const creating = createBackup(s.store, 'manual');
-  storageUsage(s.store);
+  const scanning = storageUsage(s.store, localSpaceMeter(s.dir));
   const file = await creating;
+  await scanning;
   const usage = () => s.store.db.prepare("SELECT bytes FROM storage_usage WHERE scope='backup' AND scope_id='staging'").get()?.bytes;
-  expect(usage()).toBe(file.size + 5);
+  const allocated = (...paths: string[]) => paths.reduce((sum, path) => sum + lstatSync(path).blocks * 512, 0);
+  expect(usage()).toBe(allocated(dir, file.path, join(dir, 'another-file')));
   s.store.db.exec("DELETE FROM storage_usage WHERE scope='backup'");
   removeManualBackup(s.store, file.id);
-  expect(usage()).toBe(5);
+  expect(usage()).toBe(allocated(dir, join(dir, 'another-file')));
   expect(readFileSync(join(dir, 'another-file'), 'utf8')).toBe('hello');
 });
 

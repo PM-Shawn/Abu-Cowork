@@ -52,6 +52,11 @@ const settings = z.strictObject({
   concurrency: z.int().positive(), autoUpdate: z.boolean(), autoBackup: z.boolean(),
   allowRemoteControl: z.boolean(),
 });
+const serverSettings = settings.extend({
+  backupKeySet: z.boolean(),
+  // When the data an undo returns to was taken; absent when no restore can be undone.
+  undoRestoreAt: timestamp.optional(),
+});
 
 /**
  * The settings that shape how a task runs, as `readTaskPreferences` reads them on the
@@ -104,14 +109,14 @@ export const libraryMethods = {
       failed: z.array(z.strictObject({ path: filePath, status: z.literal('failed'), reason: id })).optional(),
     }),
   },
-  'settings.get': { params: empty, result: settings.extend({ backupKeySet: z.boolean() }) },
+  'settings.get': { params: empty, result: serverSettings },
   'settings.pull': {
     params: z.strictObject({ since: uint.nullable() }),
     result: z.strictObject({ cursor: uint, changes: z.array(z.strictObject({
       ...syncEntry, category: z.enum(['providers', 'connectors', 'sitePermissions']), ownerDeviceId: id, deleted: z.boolean(),
     })) }),
   },
-  'settings.patch': { params: mutation(settings.partial().shape), result: settings.extend({ backupKeySet: z.boolean() }) },
+  'settings.patch': { params: mutation(settings.partial().shape), result: serverSettings },
 };
 
 export const libraryEvents = {

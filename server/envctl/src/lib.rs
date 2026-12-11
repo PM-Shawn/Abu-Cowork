@@ -35,6 +35,48 @@ pub enum Request {
     Create { env_id: Id, workspace: Workspace, image_version: Id, upper_bytes: u64, memory_bytes: u64 },
     Start { env_id: Id }, Exec { env_id: Id }, Pause { env_id: Id }, Resume { env_id: Id },
     Stop { env_id: Id }, Delete { env_id: Id }, MemoryCurrent { env_id: Id },
+    /// Disk use of an environment's writable layer (`envId`) or of a task folder (`workspace`).
+    Usage { env_id: Option<Id>, workspace: Option<Workspace> },
+}
+
+/// Allocated bytes (`st_blocks * 512`) of the tree under `root` on its filesystem, counting each
+/// inode once. Entries a task removes while the tree is read are skipped; links are not followed.
+pub fn allocated_bytes(root: File) -> io::Result<u64> {
+    use rustix::{fs::{AtFlags, Dir, Mode, OFlags, fstat, openat, statat}, io::Errno};
+    use std::{collections::HashSet, ffi::CString, os::fd::OwnedFd, rc::Rc};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let root = OwnedFd::from(root);
+    let top = fstat(&root)?;
+    if top.st_mode & libc::S_IFMT != libc::S_IFDIR { return Err(io::Error::other("Expected a directory")); }
+    let mut seen = HashSet::from([top.st_ino]);
+    let mut total = top.st_blocks as u64 * 512;
+    // A directory stays open only while names below it wait, so open descriptors follow the depth.
+    let mut pending: Vec<(Rc<OwnedFd>, CString)> = Vec::new();
+    let mut visit = |directory: Rc<OwnedFd>, pending: &mut Vec<(Rc<OwnedFd>, CString)>| -> io::Result<()> {
+        for entry in Dir::read_from(&*directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == c"." || name == c".." { continue; }
+            let stat = match statat(&*directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(Errno::NOENT) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if stat.st_dev != top.st_dev || !seen.insert(stat.st_ino) { continue; }
+            total += stat.st_blocks as u64 * 512;
+            if stat.st_mode & libc::S_IFMT == libc::S_IFDIR { pending.push((directory.clone(), name.to_owned())); }
+        }
+        Ok(())
+    };
+    visit(Rc::new(root), &mut pending)?;
+    while let Some((parent, name)) = pending.pop() {
+        match openat(&*parent, name.as_c_str(), flags, Mode::empty()) {
+            Ok(child) => visit(Rc::new(child), &mut pending)?,
+            Err(Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(total)
 }
 
 pub fn group_allowed(abu_gid: u32, primary: u32, supplementary: &[u32]) -> bool {

@@ -50,6 +50,42 @@ export function dockerCreateArgs(
   ];
 }
 
+// Same rule as `fileBytes`: allocated blocks, each inode once, entries removed meanwhile skipped.
+export const layerUsageScript = `
+const { lstatSync, readdirSync } = require('node:fs');
+const seen = new Set();
+function walk(path, root) {
+  let stat;
+  try { stat = lstatSync(path); } catch (error) { if (!root && error.code === 'ENOENT') return 0; throw error; }
+  if (stat.dev !== top.dev) return 0;
+  const inode = stat.ino;
+  let bytes = seen.has(inode) ? 0 : stat.blocks * 512;
+  seen.add(inode);
+  if (!stat.isDirectory()) return bytes;
+  let names;
+  try { names = readdirSync(path); } catch (error) { if (!root && error.code === 'ENOENT') return bytes; throw error; }
+  for (const name of names) bytes += walk(path + '/' + name, false);
+  return bytes;
+}
+const top = lstatSync(process.argv[1]);
+process.stdout.write(String(walk(process.argv[1], true)));
+`;
+
+/**
+ * Measures an overlay2 writable layer from a throwaway container that sees it read-only. The
+ * container runs as root with only the capability to read every directory, and no network.
+ */
+export async function layerBytes(docker: (args: string[]) => Promise<string>, image: string, upper: string | undefined): Promise<number> {
+  if (!upper || !posix.isAbsolute(upper) || posix.normalize(upper) !== upper || /[,"\r\n\0]/u.test(upper)) {
+    throw new Error('Docker did not report a valid writable layer directory');
+  }
+  const output = await docker(['run', '--rm', '--network=none', '--runtime=runc', '--cap-drop=ALL', '--cap-add=DAC_READ_SEARCH',
+    '--security-opt=no-new-privileges', '--read-only', '--user=0:0', '--memory=512m', '--pids-limit=16',
+    '--mount', `type=bind,src=${upper},dst=/layer,readonly`, '--entrypoint', 'node', image, '-e', layerUsageScript, '/layer']);
+  if (!/^\d+$/u.test(output)) throw new Error('Invalid writable layer measurement');
+  return Number(output);
+}
+
 const dockerExec = promisify(execFile);
 const taskLabel = 'org.abu.environment';
 const bindingLabel = 'org.abu.binding';
@@ -61,7 +97,8 @@ interface ConfiguredMount {
 interface Container {
   Id: string;
   State: { Status: string };
-  Config: { Labels: Record<string, string> };
+  Config: { Labels: Record<string, string>; Image: string };
+  GraphDriver?: { Name: string; Data: Record<string, string> | null } | null;
   HostConfig: {
     Runtime: string; Privileged: boolean; CapDrop: string[] | null; CapAdd: string[] | null; SecurityOpt: string[] | null;
     NetworkMode: string; Memory: number; MemorySwap: number; NanoCpus: number; PidsLimit: number;
@@ -128,9 +165,16 @@ export class DockerDriver implements EnvDriver {
     return this.command(args);
   }
 
+  /**
+   * Allocated bytes of a task container's writable layer. Docker's overlay2 driver reports the
+   * layer at file length, so a sparse file counts at its full size; a throwaway container reads
+   * the layer instead. Snapshotter-backed storage reports allocated blocks per inode itself.
+   */
   async writableBytes(id: string): Promise<number> {
     const container = await this.inspect(id);
-    const value = Number(await this.command(['container', 'inspect', '--size', '--format', '{{.SizeRw}}', container.Id]));
+    const value = container.GraphDriver?.Name === 'overlay2'
+      ? await layerBytes(args => this.command(args), container.Config.Image, container.GraphDriver.Data?.UpperDir)
+      : Number(await this.command(['container', 'inspect', '--size', '--format', '{{.SizeRw}}', container.Id]));
     if (!Number.isSafeInteger(value) || value < 0) throw new Error('Invalid Docker writable layer size');
     return value;
   }

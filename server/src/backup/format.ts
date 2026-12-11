@@ -49,12 +49,13 @@ export function diskAvailable(dir: string): number {
   return bavail * bsize;
 }
 
+/** Bytes a backup copies: each path at its full length, since the archive stores sparse files whole. */
 export function dataSize(store: Store): number {
   try {
     return payloadRoots.reduce((sum, root) => sum + fileBytes(join(store.dataDir, root), {
-      entryOverhead, checkReadableFiles: root === 'workspaces' || root === 'cloud-folders',
+      entryOverhead, content: true, checkReadableFiles: root === 'workspaces' || root === 'cloud-folders',
     }), entryOverhead)
-      + fileBytes(join(store.dataDir, 'abu.db-wal'));
+      + fileBytes(join(store.dataDir, 'abu.db-wal'), { content: true });
   } catch (error) {
     if (isUnreadableEntry(error) && error.path) backupReadFailure(store, relative(store.dataDir, error.path), error);
     throw error;

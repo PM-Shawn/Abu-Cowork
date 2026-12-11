@@ -42,6 +42,12 @@ export interface MethodContext {
   finishActivity?: () => void;
 }
 
+/** Server management (space, backups, updates, settings) answers paired desktops only. */
+export function requireDesktop({ device }: MethodContext): string {
+  if (device.type !== 'desktop') throw new RpcFailure(RpcErrorCode.invalidRequest, 'Server management requires a paired desktop');
+  return device.deviceId;
+}
+
 type Params<M extends RpcMethod> = z.output<(typeof methods)[M]['params']>;
 type Result<M extends RpcMethod> = z.input<(typeof methods)[M]['result']>;
 export type MethodHandler<M extends RpcMethod> = (params: Params<M>, context: MethodContext) =>

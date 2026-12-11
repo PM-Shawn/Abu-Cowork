@@ -63,7 +63,7 @@ const RM = { id: 'call-rm', name: 'run_command', input: { command: 'rm -f note.t
 const WRITE = (content: string, file = 'note.txt') => ({ id: `call-write-${content}`, name: 'write_file', input: { path: file, content } });
 
 describe('RunService', () => {
-  it('ends the selected run with the disk reason and allows queued work to proceed', async () => {
+  it('ends a run with unreadable task files at its step boundary and allows queued work to proceed', async () => {
     const held = heldAnswer();
     const fixture = await open({ answer: script({ TASK_A: [() => held.promise], TASK_B: ['Finished.'] }) });
     fixture.createConversation('a');
@@ -71,12 +71,32 @@ describe('RunService', () => {
     const id = fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
     await until(fixture, () => fixture.model.calls.length === 1);
     fixture.service.enqueue({ conversationId: 'b', source: 'user', message: 'TASK_B', hidden: false });
-    await fixture.service.failForDisk(id, 'lowSpace');
+    await fixture.service.failForDisk(id, 'workspaceUnreadable');
     held.release({ calls: [WRITE('CURRENT_STEP')] });
     await until(fixture, stateIs(fixture, 'b', 'finished'));
     expect(await fs.readFile(path.join(workspaceOf(fixture, 'a'), 'note.txt'), 'utf8')).toBe('CURRENT_STEP');
-    expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: 'lowSpace' });
-    expect(runStates(fixture.published, 'a').at(-1)).toMatchObject({ state: 'failed', reason: 'lowSpace' });
+    expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: 'workspaceUnreadable' });
+    expect(runStates(fixture.published, 'a').at(-1)).toMatchObject({ state: 'failed', reason: 'workspaceUnreadable' });
+  }, 60_000);
+
+  it.each(['lowSpace', 'writableLimit'] as const)('ends a run for %s at once, stopping its command and keeping the files it wrote', async reason => {
+    const fixture = await open({ answer: script({
+      TASK_A: [{ calls: [{ id: 'call-long', name: 'run_command', input: { command: 'echo partial > partial.txt; sleep 6013' } }] }, 'Not reached.'],
+      TASK_B: ['Finished.'],
+    }) });
+    fixture.createConversation('a');
+    fixture.createConversation('b');
+    const id = fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+    const partial = path.join(workspaceOf(fixture, 'a'), 'partial.txt');
+    while (!existsSync(partial)) await new Promise(resolve => setImmediate(resolve));
+    fixture.service.enqueue({ conversationId: 'b', source: 'user', message: 'TASK_B', hidden: false });
+    await fixture.service.failForDisk(id, reason);
+    await until(fixture, stateIs(fixture, 'b', 'finished'));
+    expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: reason });
+    expect(runStates(fixture.published, 'a').at(-1)).toMatchObject({ state: 'failed', reason });
+    expect(await fs.readFile(partial, 'utf8')).toBe('partial\n');
+    expect(fixture.model.calls.filter(call => JSON.stringify(call).includes('TASK_A'))).toHaveLength(1);
+    expect(execFileSync('ps', ['-axo', 'command'], { encoding: 'utf8' }).split('\n').map(line => line.trim())).not.toContain('sleep 6013');
   }, 60_000);
 
   describe('queue', () => {

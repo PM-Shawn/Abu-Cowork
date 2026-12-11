@@ -157,6 +157,10 @@ check_account() {
     fail 'abu 的 UID 需要由该账户单独使用'
 }
 
+project_quota_unavailable() {
+  printf '%s\n' '数据目录所在的文件系统没有启用项目配额（prjquota），无法给每个任务单独限制磁盘用量。安装照常继续。'
+}
+
 enable_project_quota() {
   filesystem=$(findmnt -n -o FSTYPE -T /var/lib/abu)
   options=$(findmnt -n -o OPTIONS -T /var/lib/abu)
@@ -166,12 +170,12 @@ enable_project_quota() {
     ext4)
       device=$(findmnt -n -o SOURCE -T /var/lib/abu)
       features=$(tune2fs -l "$device" | awk '/^Filesystem features:/ {print $0}')
-      case " $features " in *' project '*) ;; *) return ;; esac
-      case " $features " in *' quota '*) ;; *) return ;; esac
+      case " $features " in *' project '*) ;; *) project_quota_unavailable; return ;; esac
+      case " $features " in *' quota '*) ;; *) project_quota_unavailable; return ;; esac
       mount -o remount,prjquota "$target"
       ;;
     xfs) printf '%s\n' 'XFS 项目配额将在服务器重启后启用。' ;;
-    *) return ;;
+    *) project_quota_unavailable; return ;;
   esac
   mount_unit=$(systemd-escape --path --suffix=mount "$target")
   dropin="/etc/systemd/system/$mount_unit.d"

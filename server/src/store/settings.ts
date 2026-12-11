@@ -4,7 +4,7 @@ import type { Store } from './store';
 export type ServerSettingKey =
   | 'dataEpoch' | 'addressGeneration' | 'gateEndpointId' | 'relayUrl' | 'concurrency'
   | 'autoUpdate' | 'autoBackup' | 'backupRecipient' | 'backupIdentityFile' | 'eventsPrunedThrough' | 'addressRegistrationPending'
-  | 'restoreEnvironmentCleanup';
+  | 'restoreEnvironmentCleanup' | 'updateIssuedAt';
 
 export function getSetting(store: Store, key: ServerSettingKey): string | undefined {
   const row = store.db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined;

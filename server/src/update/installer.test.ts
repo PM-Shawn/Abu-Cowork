@@ -175,6 +175,24 @@ describe('安装命令', () => {
     expect(result.stderr).toContain(message);
   });
 
+  it.each([
+    ['ext4', 'rw,relatime', 'has_journal extent', true],
+    ['btrfs', 'rw,relatime', '', true],
+    ['ext4', 'rw,relatime,prjquota', '', false],
+    ['xfs', 'rw,pquota', '', false],
+  ])('说明 %s（%s）的数据目录能否给每个任务单独限制磁盘用量', (filesystem, options, features, unavailable) => {
+    const result = shell(`fs_type=$1 mount_options=$2 fs_features=$3
+    findmnt() {
+      case "$*" in *FSTYPE*) echo "$fs_type" ;; *OPTIONS*) echo "$mount_options" ;; *TARGET*) echo /var/lib/abu ;; *SOURCE*) echo /dev/vda1 ;; esac
+    }
+    tune2fs() { printf 'Filesystem features:      %s\\n' "$fs_features"; }
+    mount() { echo unexpected mount; }
+    enable_project_quota`, filesystem, options, features);
+    expect(result.status).toBe(0);
+    expect(result.stdout.includes('无法给每个任务单独限制磁盘用量')).toBe(unavailable);
+    expect(result.stdout).not.toContain('unexpected mount');
+  });
+
   it('接受最低配置及已经过宿主内存检查的 Linux', () => {
     expect(shell('check_hardware Linux 2 3584 37 15 5.6 yes no').status).toBe(0);
     expect(shell('check_hardware Linux 2 3000 37 15 6.1 yes yes').status).toBe(0);

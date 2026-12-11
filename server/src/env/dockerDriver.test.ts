@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { PassThrough, Readable } from 'node:stream';
 import { expect, it, vi } from 'vitest';
-import { DockerDriver } from './dockerDriver';
+import { DockerDriver, layerBytes } from './dockerDriver';
 import { environmentLimits } from './driver';
 import { decodeFrames, encodeFrame } from './frames';
 
@@ -180,4 +180,18 @@ it('removes a probe container when its attach handshake outlives the deadline', 
   const acquiring = f.driver.create('slow-probe', f.opts, abort.signal);
   await expect(acquiring).rejects.toMatchObject({ name: 'AbortError' });
   expect(f.commands.at(-1)).toBe('rm');
+});
+
+it('reads an overlay2 writable layer read-only from a container without network or other privileges', async () => {
+  const calls: string[][] = [];
+  const docker = async (args: string[]) => { calls.push(args); return '8192'; };
+  expect(await layerBytes(docker, 'abu-task:v1', '/var/lib/docker/overlay2/abc/diff')).toBe(8192);
+  expect(calls[0].slice(0, 11)).toEqual(['run', '--rm', '--network=none', '--runtime=runc', '--cap-drop=ALL', '--cap-add=DAC_READ_SEARCH',
+    '--security-opt=no-new-privileges', '--read-only', '--user=0:0', '--memory=512m', '--pids-limit=16']);
+  expect(calls[0]).toContain('type=bind,src=/var/lib/docker/overlay2/abc/diff,dst=/layer,readonly');
+  for (const upper of [undefined, 'relative/diff', '/a/../b', '/a,dst=/etc']) {
+    await expect(layerBytes(docker, 'abu-task:v1', upper)).rejects.toThrow('valid writable layer');
+  }
+  await expect(layerBytes(async () => 'NaN', 'abu-task:v1', '/a/diff')).rejects.toThrow('Invalid writable layer measurement');
+  expect(calls).toHaveLength(1);
 });

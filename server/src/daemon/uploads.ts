@@ -260,6 +260,11 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
     const insert = store.db.prepare(`INSERT OR REPLACE INTO file_manifests (workspace_id, path, kind, size, sha256, mtime, executable, link_target)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
     if (conversationId === null) store.db.prepare('DELETE FROM file_manifests WHERE workspace_id = ?').run(uploadId);
+    // The message folder waits for the `tasks.send` that names it (`removeUnsentMessages`).
+    else {
+      store.db.prepare('INSERT OR IGNORE INTO attachment_messages (conversation_id, message_id, committed_at) VALUES (?, ?, ?)')
+        .run(conversationId, attachmentGroupOf(manifest(uploadId)), store.now());
+    }
     for (const file of manifest(uploadId)) {
       insert.run(workspaceId, file.path, file.kind, file.size, file.sha256, file.mtime, file.executable ? 1 : 0,
         file.kind === 'symlink' ? file.linkTarget : null);
@@ -273,7 +278,8 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
    * workspace, held against links (`inFolder`). The conversation is read again after the folder
    * was assembled, in the same synchronous step as the move, so a conversation deleted meanwhile
    * is answered `notFound` and gets no file. A message folder that is already there, in any
-   * spelling, is kept.
+   * spelling, is kept. The files count in the conversation's storage from here on: `storageUsage`
+   * measures its whole workspace.
    */
   function moveAttachments(uploadId: string, conversationId: string): void {
     const group = attachmentGroupOf(manifest(uploadId));
@@ -411,29 +417,71 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
   }
 
   /**
-   * Removes the unfinished uploads no one has touched for `UPLOAD_IDLE_MS`: the upload folder,
-   * a folder committed for no task and its manifest, the records and what is kept in memory.
+   * Removes an unfinished upload: the upload folder, a folder committed for no task and its
+   * manifest, the records and what is kept in memory. Its place among the computer's unfinished
+   * uploads is free again.
+   */
+  function discardUpload(uploadId: string, targetId: string | null): void {
+    transfers.cancelUploadsIn(join(directory(uploadId), 'staging'));
+    removeUploadDirectory(uploadId);
+    if (targetId === null) rmSync(workspaceDirectory(store.dataDir, 'upload', uploadId), { recursive: true, force: true });
+    store.transaction(() => {
+      store.db.prepare('DELETE FROM upload_chunks WHERE upload_id = ?').run(uploadId);
+      if (targetId === null) store.db.prepare('DELETE FROM file_manifests WHERE workspace_id = ?').run(uploadId);
+      store.db.prepare('DELETE FROM uploads WHERE id = ?').run(uploadId);
+    });
+  }
+
+  /**
+   * Removes the unfinished uploads no one has touched for `UPLOAD_IDLE_MS`, and the unfinished
+   * uploads into a conversation that is deleted or no longer in the cloud: their files have
+   * nowhere to go.
    */
   function removeIdleUploads(): void {
-    const idle = store.db.prepare(`SELECT id, target_id FROM uploads WHERE ${UNFINISHED} AND last_active_at <= ?`)
+    const idle = store.db.prepare(`SELECT id, target_id FROM uploads WHERE ${UNFINISHED} AND (last_active_at <= ? OR (target_id IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id = target_id AND c.location = 'cloud' AND c.deleted_at IS NULL)))`)
       .all(store.now() - UPLOAD_IDLE_MS) as Array<{ id: string; target_id: string | null }>;
     for (const { id, target_id } of idle) {
-      if (committing.has(id)) continue;
-      removeUploadDirectory(id);
-      if (target_id === null) rmSync(workspaceDirectory(store.dataDir, 'upload', id), { recursive: true, force: true });
+      if (!committing.has(id)) discardUpload(id, target_id);
+    }
+  }
+
+  /**
+   * Removes the message folders of attachments committed into a conversation that no
+   * `tasks.send` named for `UPLOAD_IDLE_MS` (a message the person never sent), with their
+   * manifest rows. A conversation deleted or no longer in the cloud takes its folder with it, so
+   * only its record goes.
+   */
+  function removeUnsentMessages(): void {
+    const unsent = store.db.prepare('SELECT conversation_id, message_id FROM attachment_messages WHERE sent_at IS NULL AND committed_at <= ?')
+      .all(store.now() - UPLOAD_IDLE_MS) as Array<{ conversation_id: string; message_id: string }>;
+    for (const { conversation_id: conversationId, message_id: messageId } of unsent) {
+      const workspace = cloudConversationWorkspace(store, conversationId);
+      if (workspace) {
+        inFolder(workspace.root, [CLOUD_ATTACHMENT_DIR], () => rmSync(messageId, { recursive: true, force: true }), { unavailable: () => undefined });
+      }
+      const prefix = `${CLOUD_ATTACHMENT_DIR}/${messageId}/`;
       store.transaction(() => {
-        store.db.prepare('DELETE FROM upload_chunks WHERE upload_id = ?').run(id);
-        if (target_id === null) store.db.prepare('DELETE FROM file_manifests WHERE workspace_id = ?').run(id);
-        store.db.prepare('DELETE FROM uploads WHERE id = ?').run(id);
+        if (workspace) {
+          store.db.prepare('DELETE FROM file_manifests WHERE workspace_id = ? AND substr(path, 1, ?) = ?').run(workspace.id, prefix.length, prefix);
+        }
+        store.db.prepare('DELETE FROM attachment_messages WHERE conversation_id = ? AND message_id = ?').run(conversationId, messageId);
       });
     }
   }
-  removeIdleUploads();
-  const idleSweep = setInterval(removeIdleUploads, IDLE_SWEEP_MS);
+
+  function sweep(): void {
+    removeIdleUploads();
+    removeUnsentMessages();
+  }
+  sweep();
+  const idleSweep = setInterval(sweep, IDLE_SWEEP_MS);
   idleSweep.unref();
 
-  /** Moves a confirmed chunk out of staging and records it. */
+  /** Moves a confirmed chunk out of staging and records it; refused once its upload is no longer open. */
   function keepChunk(uploadId: string, digest: string, size: number, stagedPath: string): void {
+    const row = store.db.prepare('SELECT state FROM uploads WHERE id = ?').get(uploadId) as Pick<UploadRow, 'state'> | undefined;
+    if (row?.state !== 'open') throw new RpcFailure(RpcErrorCode.notFound, 'Upload not found');
     const chunks = join(directory(uploadId), 'chunks');
     mkdirSync(chunks, { recursive: true, mode: 0o700 });
     renameSync(stagedPath, join(chunks, digest));
@@ -481,7 +529,7 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
      * new one is kept (`uploadSpaceNeeded`).
      */
     begin(deviceId: string, params: BeginParams): BeginResult {
-      removeIdleUploads();
+      sweep();
       const existing = store.db.prepare('SELECT id, device_id, target_id, state, total_bytes FROM uploads WHERE client_request_id = ?')
         .get(params.clientRequestId) as UploadRow | undefined;
       if (existing) {
@@ -518,6 +566,25 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       store.db.prepare(`INSERT INTO uploads (id, client_request_id, device_id, purpose, target_id, state, total_bytes, created_at, last_active_at)
         VALUES (?, ?, ?, 'task', ?, 'open', ?, ?, ?)`).run(uploadId, params.clientRequestId, deviceId, params.conversationId ?? null, total, store.now(), store.now());
       return { uploadId, missing: missing(uploadId), freeBytes: free, capacityKind: 'disk' };
+    },
+
+    /**
+     * The computer gives up an upload it began (`uploads.abort`): an upload not committed yet, or
+     * a folder committed for no task, is removed (`discardUpload`). Attachments committed into a
+     * conversation and a folder a task took stay. An upload that is already gone is answered the
+     * same; one a commit of this process is assembling is answered after it.
+     */
+    abort(deviceId: string, uploadId: string): { ok: true } {
+      const exists = store.db.prepare('SELECT 1 FROM uploads WHERE id = ?').get(uploadId);
+      if (!exists) return { ok: true };
+      let row = upload(deviceId, uploadId);
+      if (row.state === 'committing') {
+        if (committing.has(uploadId)) retryable('The upload is being committed');
+        settleCommit(uploadId);
+        row = upload(deviceId, uploadId);
+      }
+      if (row.state === 'open' || (row.state === 'committed' && row.target_id === null)) discardUpload(uploadId, row.target_id);
+      return { ok: true };
     },
 
     put(deviceId: string, params: PutParams): Transfer {
@@ -599,6 +666,7 @@ export function registerUploadMethods(router: MethodRouter, uploads: Uploads): v
     (params, context) => uploads.begin(context.device.deviceId, params));
   router.registerPrepared('uploads.put', (params, context) => uploads.preparePut(context.device.deviceId, params),
     (params, context) => uploads.put(context.device.deviceId, params));
+  router.register('uploads.abort', (params, context) => uploads.abort(context.device.deviceId, params.uploadId));
   router.registerPrepared('uploads.commit',
     (params, context) => uploads.assemble(context.device.deviceId, params.uploadId),
     (params, context, assembled) => uploads.commit(params.uploadId, assembled, context.afterReply));

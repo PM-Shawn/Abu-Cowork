@@ -305,6 +305,33 @@ describe('worker', () => {
     expect(requestsOf(attempt, 'env.exec')).toEqual([]);
   }, 20_000);
 
+  it('gives the model an image attached to a message as image content when it reads the file', async () => {
+    const attachment = '/workspace/.abu-attachments/00000000-0000-4000-8000-000000000601/photo.png';
+    const run = await fixture((_call, index) => index ? 'Seen.' : {
+      calls: [{ id: 'read-image', name: 'read_file', input: { path: attachment } }],
+    });
+    // A 1×1 PNG.
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+    const target = path.join(run.root, 'env', attachment.slice(1));
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, png);
+    const options = run.options({ start: { message: `Look at this.\n\n[Attachment: \`${attachment}\`]` } });
+    const settings = options.settings as { providers: Array<Record<string, unknown>> };
+    settings.providers = settings.providers.map((provider) => ({
+      ...provider,
+      models: [{ id: 'test-model', name: 'Test model', capabilities: ['tool_use', 'vision'], contextWindow: 64000 }],
+      declaredCapabilities: { supportsTools: true, supportsImages: true },
+    }));
+    const attempt = await launch(options);
+    expect((await settle(attempt)).settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
+    // An OpenAI-compatible model takes images in a user message only: the adapter puts the image the tool read there.
+    const images = run.model.calls[1].messages
+      .flatMap((message) => (message.role === 'user' && Array.isArray(message.content) ? message.content as Array<Record<string, unknown>> : []))
+      .filter((part) => part.type === 'image_url');
+    expect(images).toEqual([{ type: 'image_url', image_url: { url: `data:image/png;base64,${png.toString('base64')}` } }]);
+    expect(toolResults(run.model.calls[1]).read_file).toContain(`Image: ${attachment}`);
+  }, 20_000);
+
   it('builds routing and the system prompt in the worker from the server skills and experts', async () => {
     const run = await fixture(() => 'Routed.');
     const abu = path.join(run.root, 'data', 'home', '.abu');

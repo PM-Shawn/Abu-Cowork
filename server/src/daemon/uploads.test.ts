@@ -9,6 +9,7 @@ import { bulkUpload as send, memoryBulk, openFileSession, type FileSession, type
 import { MethodRouter } from '../link/session';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
 import { CHUNK_BYTES, createUploads, IDLE_SWEEP_MS, registerUploadMethods, RESERVED_BYTES, UPLOAD_IDLE_MS } from './uploads';
+import { createTasks, registerTaskMethods } from './workspaces';
 
 const GIB = 1024 ** 3;
 const sha = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
@@ -49,6 +50,7 @@ describe('uploads', () => {
     const router = new MethodRouter();
     uploads = createUploads(fixture.store, transfers, () => available);
     registerUploadMethods(router, uploads);
+    registerTaskMethods(router, createTasks(fixture.store, () => ({ enqueue: () => 'run-1' }) as never));
     session = await openFileSession(fixture.store, { router });
     bulk = memoryBulk(transfers, session.device.deviceId);
   });
@@ -71,6 +73,9 @@ describe('uploads', () => {
   const put = (uploadId: string, chunkSha256: string, clientRequestId = randomUUID()) =>
     session.client.call('uploads.put', { uploadId, chunkSha256, clientRequestId });
   const commit = (uploadId: string, clientRequestId = randomUUID()) => session.client.call('uploads.commit', { uploadId, clientRequestId });
+  const abort = (uploadId: string, client: FileSession['client'] = session.client) =>
+    client.call('uploads.abort', { uploadId, clientRequestId: randomUUID() });
+  const uploadIds = () => (fixture.store.db.prepare('SELECT id FROM uploads').all() as Array<{ id: string }>).map((row) => row.id);
   const workspace = (id: string) => join(fixture.store.dataDir, 'workspaces', id);
   const cached = (requestId: string) => fixture.store.db.prepare('SELECT result FROM request_results WHERE device_id = ? AND request_id = ?')
     .get(session.device.deviceId, requestId);
@@ -336,6 +341,36 @@ describe('uploads', () => {
     expect(existsSync(workspace(unused.uploadId))).toBe(false);
     expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM file_manifests WHERE workspace_id = ?').get(unused.uploadId)).toEqual({ count: 0 });
     await expect(put(idle.uploadId, sha(Buffer.from('more')))).rejects.toMatchObject({ code: RpcErrorCode.notFound });
+  });
+
+  it('gives up a folder committed for no task with its manifest, and refuses to give up an upload of another computer', async () => {
+    const notes = Buffer.from('notes');
+    const unused = await begin([fileEntry('notes.txt', notes)]);
+    await uploadAll(unused.uploadId, [{ bytes: notes }], unused.missing);
+    await commit(unused.uploadId);
+    expect(await abort(unused.uploadId)).toEqual({ ok: true });
+    expect(uploadIds()).toEqual([]);
+    expect(existsSync(workspace(unused.uploadId))).toBe(false);
+    expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM file_manifests WHERE workspace_id = ?').get(unused.uploadId)).toEqual({ count: 0 });
+    // An upload already gone is given up again with the same answer.
+    expect(await abort(unused.uploadId)).toEqual({ ok: true });
+
+    const open = await begin([fileEntry('a.txt', notes)]);
+    const other = await openFileSession(fixture.store, { router: session.router, name: 'other' });
+    try {
+      await expect(abort(open.uploadId, other.client)).rejects.toMatchObject({ code: RpcErrorCode.notFound });
+    } finally { await other.close(); }
+    expect(uploadIds()).toEqual([open.uploadId]);
+  });
+
+  it('refuses a chunk that arrives after its upload was given up, and keeps nothing of it', async () => {
+    const bytes = Buffer.from('late');
+    const started = await begin([fileEntry('late.txt', bytes)]);
+    const offer = await put(started.uploadId, sha(bytes));
+    expect(await abort(started.uploadId)).toEqual({ ok: true });
+    expect(await send(bulk, offer, bytes)).toEqual({ ok: false, reason: 'unknownTransfer' });
+    expect(existsSync(join(fixture.store.dataDir, 'uploads', started.uploadId))).toBe(false);
+    expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM upload_chunks').get()).toEqual({ count: 0 });
   });
 
   it('removes an idle upload within the hour while no computer asks anything, until it is stopped', async () => {
@@ -607,6 +642,94 @@ describe('uploads', () => {
         status, write_back_pending, created_at, updated_at) VALUES (?, 'Task', 'cloud', ?, ?, ?, 'finished', 0, 1, 1)`)
         .run(id, session.device.deviceId, workspaceKind, workspaceId);
     }
+
+    async function beginInto(conversationId: string, group: string, bytes: Buffer, name = 'photo.png') {
+      const answer = await session.client.call('uploads.begin', {
+        conversationId, files: [fileEntry(`.abu-attachments/${group}/${name}`, bytes)], clientRequestId: randomUUID(),
+      });
+      if ('noSpace' in answer) throw new Error('Expected space');
+      return answer;
+    }
+    const manifestPaths = (workspaceId: string) => (fixture.store.db.prepare('SELECT path FROM file_manifests WHERE workspace_id = ? ORDER BY path')
+      .all(workspaceId) as Array<{ path: string }>).map((row) => row.path);
+
+    it('frees the place of each upload into a conversation the computer gives up, so the eleventh can begin', async () => {
+      insertConversation('conv-abort', 'empty', 'conv-abort');
+      mkdirSync(workspace('conv-abort'), { recursive: true });
+      const bytes = Buffer.from('x');
+      const started = [];
+      for (let index = 0; index < 10; index++) started.push(await beginInto('conv-abort', randomUUID(), bytes));
+      await expect(beginInto('conv-abort', randomUUID(), bytes)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+      expect(await send(bulk, await put(started[0].uploadId, sha(bytes)), bytes)).toEqual({ ok: true });
+
+      for (const { uploadId } of started) expect(await abort(uploadId)).toEqual({ ok: true });
+      expect(uploadIds()).toEqual([]);
+      expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM upload_chunks').get()).toEqual({ count: 0 });
+      expect(existsSync(join(fixture.store.dataDir, 'uploads', started[0].uploadId))).toBe(false);
+      expect(await beginInto('conv-abort', randomUUID(), bytes)).toHaveProperty('uploadId');
+    });
+
+    it('keeps attachments already committed into a conversation when the computer gives up their upload', async () => {
+      insertConversation('conv-kept', 'upload', 'ws-kept');
+      mkdirSync(workspace('ws-kept'), { recursive: true });
+      const group = randomUUID();
+      const bytes = Buffer.from('kept');
+      const started = await beginInto('conv-kept', group, bytes);
+      await uploadAll(started.uploadId, [{ bytes }], started.missing);
+      await commit(started.uploadId);
+      expect(await abort(started.uploadId)).toEqual({ ok: true });
+      expect(readFileSync(join(workspace('ws-kept'), '.abu-attachments', group, 'photo.png'), 'utf8')).toBe('kept');
+      expect(manifestPaths('ws-kept')).toEqual([`.abu-attachments/${group}/photo.png`]);
+    });
+
+    it('frees the places of uploads into a conversation that was deleted or went back to a computer', async () => {
+      insertConversation('conv-deleted', 'empty', 'conv-deleted');
+      insertConversation('conv-moved', 'empty', 'conv-moved');
+      mkdirSync(workspace('conv-deleted'), { recursive: true });
+      mkdirSync(workspace('conv-moved'), { recursive: true });
+      const bytes = Buffer.from('x');
+      const deleted = [];
+      for (let index = 0; index < 5; index++) deleted.push(await beginInto('conv-deleted', randomUUID(), bytes));
+      for (let index = 0; index < 5; index++) await beginInto('conv-moved', randomUUID(), bytes);
+      await expect(begin([fileEntry('new.txt', bytes)])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+
+      fixture.store.db.prepare('UPDATE conversations SET deleted_at = 1 WHERE id = ?').run('conv-deleted');
+      fixture.store.db.prepare("UPDATE conversations SET location = 'device' WHERE id = ?").run('conv-moved');
+      const fresh = await begin([fileEntry('new.txt', bytes)]);
+      expect(uploadIds()).toEqual([fresh.uploadId]);
+      expect(existsSync(join(fixture.store.dataDir, 'uploads', deleted[0].uploadId))).toBe(false);
+    });
+
+    it('removes a message folder no message named once it waited 7 days, with its manifest rows, and keeps one a message named', async () => {
+      insertConversation('conv-msg', 'upload', 'ws-msg');
+      mkdirSync(workspace('ws-msg'), { recursive: true });
+      writeFileSync(join(workspace('ws-msg'), 'keep.txt'), 'keep');
+      fixture.store.db.prepare(`INSERT INTO file_manifests (workspace_id, path, kind, size, sha256, mtime, executable)
+        VALUES ('ws-msg', 'keep.txt', 'file', 4, ?, 1, 0)`).run(sha('keep'));
+      const unsent = randomUUID();
+      const sent = randomUUID();
+      for (const group of [unsent, sent]) {
+        const bytes = Buffer.from(group);
+        const started = await beginInto('conv-msg', group, bytes, 'draft.txt');
+        await uploadAll(started.uploadId, [{ bytes }], started.missing);
+        await commit(started.uploadId);
+      }
+      expect(await session.client.call('tasks.send', {
+        conversationId: 'conv-msg', message: 'Look', attachments: [`.abu-attachments/${sent}/draft.txt`], clientRequestId: sent,
+      })).toEqual({ ok: true });
+
+      fixture.clock.advance(UPLOAD_IDLE_MS - 1);
+      await begin([fileEntry('first.txt', Buffer.from('1'))]);
+      expect(readdirSync(join(workspace('ws-msg'), '.abu-attachments')).sort()).toEqual([unsent, sent].sort());
+      fixture.clock.advance(1);
+      await begin([fileEntry('second.txt', Buffer.from('2'))]);
+      expect(readdirSync(join(workspace('ws-msg'), '.abu-attachments'))).toEqual([sent]);
+      expect(manifestPaths('ws-msg')).toEqual([`.abu-attachments/${sent}/draft.txt`, 'keep.txt']);
+      // A message sent later with the removed folder is refused, and the record of the folder is gone.
+      await expect(session.client.call('tasks.send', {
+        conversationId: 'conv-msg', message: 'Late', attachments: [`.abu-attachments/${unsent}/draft.txt`], clientRequestId: unsent,
+      })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    });
 
     it('answers a repeated begin and commit of an upload a task already works in', async () => {
       const bytes = Buffer.from('notes');

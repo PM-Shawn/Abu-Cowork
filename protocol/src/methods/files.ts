@@ -94,6 +94,13 @@ export const fileMethods = {
   },
   'uploads.put': { params: mutation({ uploadId: id, chunkSha256: sha256 }), result: uploadTransfer },
   'uploads.commit': { params: mutation({ uploadId: id }), result: z.strictObject({ workspaceId: id }) },
+  /**
+   * The computer gives up an upload it began: an upload not yet committed, or a folder committed
+   * for no task yet, is removed with what it kept, and leaves room for another. Attachments
+   * already committed into a conversation and a folder a task works in stay. An upload that is
+   * already gone is answered the same.
+   */
+  'uploads.abort': { params: mutation({ uploadId: id }), result: ack },
   /** `revision` counts the runs whose results the folder holds; each run that ends adds one. */
   'results.changes': {
     params: z.strictObject({ conversationId: id }),

@@ -24,6 +24,7 @@ import { isCloudAttachmentPath, messageWithAttachments, planCloudAttachments } f
 import { addAttachmentsToCloudFolder, listCloudFolders } from './cloudFolders';
 import { localOnlyConnectorIds } from './migrationManifest';
 import {
+  abortUpload,
   forgetUpload,
   prepareCloudTask,
   sendCloudFollowUpMessage,
@@ -307,12 +308,20 @@ function joinConversation(localId: string, cloudId: string, queuePosition: numbe
   store.setUploadRequest(localId, null);
 }
 
-/** Gives up a cloud send that did not go through, so the task can run on this computer (「改用这台电脑」). */
+/**
+ * Gives up a cloud send that did not go through, so the task can run on this computer
+ * (「改用这台电脑」). While connected the server gives up what it kept of the upload
+ * (`abortUpload`); without a connection the record here is forgotten, and the server removes the
+ * upload once no one has touched it for `UPLOAD_IDLE_MS`.
+ */
 export async function abandonCloudSend(connection: CloudConnection, localId: string): Promise<void> {
   const store = useCloudTaskStore.getState();
   const record = store.sends[localId]?.record;
   const deps = createCloudTaskDeps(connection);
-  if (record && deps) await forgetUpload(deps, record);
+  if (record && deps) {
+    if (connection.getSnapshot().status === 'connected') await abortUpload(deps, record);
+    else await forgetUpload(deps, record);
+  }
   store.setSend(localId, null);
   store.setUploadRequest(localId, null);
 }
@@ -403,8 +412,9 @@ export function startCloudTaskWatch(
     const uploadRequests = Object.entries(useCloudTaskStore.getState().uploadRequests);
     for (const record of await unfinishedUploads(deps)) {
       if (record.attachmentConversationId !== undefined) {
-        // The attachments of a message are sent with it; a window that stopped sending them left this record.
-        if (!sendingFollowUp(record.attachmentConversationId)) await forgetUpload(deps, record);
+        // The attachments of a message are sent with it; a window that stopped sending them left
+        // this record, and the server gives up what it kept of them.
+        if (!sendingFollowUp(record.attachmentConversationId)) await abortUpload(deps, record);
         continue;
       }
       const [localId, upload] = uploadRequests.find(([, entry]) => entry.clientRequestId === record.clientRequestId) ?? [];

@@ -26,6 +26,13 @@ const MAX_ASIDE_NAMES = 1000;
 /** The longest title the window may give a folder dialog. */
 const MAX_DIALOG_TITLE = 200;
 const SHA256 = /^[0-9a-f]{64}$/u;
+/**
+ * How a file sent to the cloud by itself is opened (`openSource`): never through a link as its
+ * last name, and without waiting on a FIFO put in its place. Windows has neither flag.
+ */
+const OPEN_SOURCE = process.platform === 'win32'
+  ? fs.constants.O_RDONLY
+  : fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
 
 function hostError(code, message) {
   const error = new Error(message);
@@ -76,6 +83,18 @@ function conversationFolder(value) {
  */
 function turnOf(request) {
   return { conversationId: conversationFolder(request.turnConversationId), loopId: conversationFolder(request.loopId) };
+}
+
+/** The sha256 of an open file, read by position so the handle stays open. */
+async function digestHandle(handle) {
+  const hash = createHash('sha256');
+  const buffer = Buffer.alloc(READ_CHUNK);
+  for (let position = 0; ;) {
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
+    if (bytesRead === 0) return hash.digest('hex');
+    hash.update(buffer.subarray(0, bytesRead));
+    position += bytesRead;
+  }
 }
 
 async function digestFile(file) {
@@ -460,31 +479,33 @@ function createTransferHost(options) {
 
   /** Reads one file the person picked; what a folder scan leaves out (§11.1) is refused. */
   async function describeFile(request) {
-    const absolute = absoluteFolder(request.path);
-    const stat = await fs.lstat(absolute);
-    const relative = absolute.split(path.sep).filter(Boolean).join('/');
-    if ((await uploadExclusion(absolute, stat, relative)) !== null) {
-      throw hostError('excluded', 'This file is never sent to the cloud');
+    const name = path.basename(absoluteFolder(request.path)).normalize('NFC');
+    const { handle, stat, real } = await openSource(request.path, name);
+    try {
+      const file = {
+        name, size: stat.size, sha256: await digestHandle(handle),
+        mtime: Math.floor(stat.mtimeMs), executable: platform !== 'win32' && (stat.mode & 0o111) !== 0,
+      };
+      const token = randomUUID();
+      pickedFiles.set(token, { ...file, real, dev: stat.dev, ino: stat.ino });
+      return { token, ...file };
+    } finally {
+      await handle.close();
     }
-    if (!stat.isFile()) throw hostError('invalid', 'Only a file can be added to a cloud folder');
-    const file = {
-      name: path.basename(absolute).normalize('NFC'), size: stat.size, sha256: await digestFile(absolute),
-      mtime: Math.floor(stat.mtimeMs), executable: platform !== 'win32' && (stat.mode & 0o111) !== 0,
-    };
-    const token = randomUUID();
-    pickedFiles.set(token, { ...file, absolute });
-    return { token, ...file };
   }
 
-  /** Sends a picked file whole to the offer `cloudFolders.files.put` made. */
+  /** Sends a picked file whole to the offer `cloudFolders.files.put` made; the file is the one it was when picked. */
   async function sendFile(server, request) {
     const picked = pickedFiles.get(request.token);
     if (!picked) throw hostError('invalid', 'Unknown picked file');
     const header = protocol().bulkHeaderSchema.parse(request.header);
     if (header.kind !== 'upload') throw hostError('invalid', 'Invalid upload header');
-    const handle = await fs.open(picked.absolute, 'r');
+    const checked = await fs.lstat(picked.real);
+    if (!checked.isFile() || checked.dev !== picked.dev || checked.ino !== picked.ino) throw hostError('sourceChanged', `${picked.name} changed after it was read`);
+    const handle = await fs.open(picked.real, OPEN_SOURCE);
     try {
       const stat = await handle.stat();
+      if (!stat.isFile() || stat.dev !== picked.dev || stat.ino !== picked.ino) throw hostError('sourceChanged', `${picked.name} changed after it was read`);
       assertUploadLinkCount(stat);
       if (stat.size !== picked.size || header.offset > stat.size) throw hostError('sourceChanged', `${picked.name} changed after it was read`);
       const channel = await stream(server);
@@ -777,11 +798,58 @@ function createTransferHost(options) {
   const attachmentRoot = (clientRequestId) => path.join(dataDir, 'cloud-attachments', clientRequestId);
 
   /**
+   * Opens a file of this computer that is sent to the cloud by itself (an attachment, a file added
+   * to a cloud folder) and holds it. A link among the folders of the path is followed, and the
+   * rules of §11.1 judge the place it leads to (`realpath`) with every folder name on the way, and
+   * judge `sentAs`, the name it is sent under, as well: a sensitive file is refused (`excluded`)
+   * whatever the window calls it. The file itself may not be a link; it is opened without
+   * following one (`O_NOFOLLOW`, which Windows lacks: there the check before opening refuses a
+   * link) and must still be the regular file that was checked.
+   */
+  async function openSource(source, sentAs) {
+    const absolute = absoluteFolder(source);
+    const real = path.join(await fs.realpath(path.dirname(absolute)), path.basename(absolute));
+    const checked = await fs.lstat(real);
+    if (!checked.isFile()) throw hostError('invalid', 'Only a file can be sent to the cloud');
+    const handle = await fs.open(real, OPEN_SOURCE);
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.dev !== checked.dev || stat.ino !== checked.ino) throw hostError('sourceChanged', `${sentAs} changed while it was read`);
+      const relative = real.split(path.sep).filter(Boolean).join('/');
+      if ((await uploadExclusion(real, stat, relative)) !== null || (await uploadExclusion(real, stat, sentAs)) !== null) {
+        throw hostError('excluded', 'This file is never sent to the cloud');
+      }
+      return { handle, stat, real };
+    } catch (error) {
+      await handle.close();
+      throw error;
+    }
+  }
+
+  /** Copies an opened attachment into `target`, a new file, with its mode and modification time. */
+  async function copyAttachment({ handle, stat }, target) {
+    const copy = await fs.open(target, 'wx', 0o600);
+    try {
+      const buffer = Buffer.alloc(READ_CHUNK);
+      for (let position = 0; ;) {
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
+        if (bytesRead === 0) break;
+        await copy.write(buffer, 0, bytesRead);
+        position += bytesRead;
+      }
+      await copy.chmod(stat.mode & 0o777);
+      await copy.utimes(stat.atime, stat.mtime);
+    } finally {
+      await copy.close();
+    }
+  }
+
+  /**
    * Copies the attachments of an upload under `.abu-attachments/` of a folder of its own and
    * scans that folder, so a file changed after sending does not stop the upload from resuming.
-   * The sensitive files of §11.1 are refused (`excluded`). Two names some computer holds as one
-   * file (`portablePathKey`) are refused, and so is a name the scan leaves out without listing it
-   * (the app's temporary names).
+   * Every attachment is opened and checked (`openSource`) before anything is copied. Two
+   * names some computer holds as one file (`portablePathKey`) are refused, and so is a name the
+   * scan leaves out without listing it (the app's temporary names).
    */
   async function stageAttachments(clientRequestId, attachments, group) {
     const { attachmentFolder, isAttachmentName } = require('../../src/core/cloud/attachments.ts');
@@ -790,16 +858,16 @@ function createTransferHost(options) {
     const root = attachmentRoot(clientRequestId);
     const folder = path.join(root, attachmentFolder(group));
     await fs.mkdir(folder, { recursive: true });
+    const opened = [];
     try {
       const names = new Set();
       for (const attachment of attachments) {
         const name = attachment?.name;
         if (typeof name !== 'string' || !isAttachmentName(name) || names.has(portablePathKey(name))) throw hostError('invalid', 'Invalid attachment name');
         names.add(portablePathKey(name));
-        const source = absoluteFolder(attachment.source);
-        if (!(await fs.lstat(source)).isFile()) throw hostError('invalid', 'Only a file can be attached');
-        await fs.copyFile(source, path.join(folder, name), fs.constants.COPYFILE_EXCL);
+        opened.push({ name, file: await openSource(attachment.source, name) });
       }
+      for (const { name, file } of opened) await copyAttachment(file, path.join(folder, name));
       const scanned = await scanRoot(root);
       if (scanned.excluded.length > 0) throw hostError('excluded', 'This file is never sent to the cloud');
       if (scanned.files.length !== attachments.length) throw hostError('invalid', 'Invalid attachment name');
@@ -807,6 +875,8 @@ function createTransferHost(options) {
     } catch (error) {
       await fs.rm(root, { recursive: true, force: true });
       throw error;
+    } finally {
+      for (const { file } of opened) await file.handle.close();
     }
   }
 

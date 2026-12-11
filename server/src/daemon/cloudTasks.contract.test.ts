@@ -10,6 +10,8 @@ import gotten from '../../../protocol/fixtures/v1/results.get.response.json';
 import sendAttachmentsRequest from '../../../protocol/fixtures/v1/attachments/tasks.send.request.json';
 import sendResponse from '../../../protocol/fixtures/v1/tasks.send.response.json';
 import estimated from '../../../protocol/fixtures/v1/uploads.estimate.response.json';
+import abortRequest from '../../../protocol/fixtures/v1/uploads.abort.request.json';
+import abortResponse from '../../../protocol/fixtures/v1/uploads.abort.response.json';
 import beginRequest from '../../../protocol/fixtures/v1/uploads.begin.request.json';
 import beginAttachmentsRequest from '../../../protocol/fixtures/v1/attachments/uploads.begin.request.json';
 import noSpace from '../../../protocol/fixtures/v1/noSpace/uploads.begin.response.json';
@@ -102,6 +104,14 @@ it('answers a folder that does not fit with the shared noSpace response and keep
   }
 });
 
+it('gives up an upload named by the shared request and answers the shared response', async () => {
+  const begun = await session.client.call('uploads.begin', methods['uploads.begin'].params.parse(beginRequest.params));
+  if ('noSpace' in begun) throw new Error('Expected space for the folder');
+  const request = methods['uploads.abort'].params.parse(abortRequest.params);
+  expect(await session.client.call('uploads.abort', { ...request, uploadId: begun.uploadId })).toEqual(abortResponse.result);
+  expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM uploads').get()).toEqual({ count: 0 });
+});
+
 it('answers the space before sending and offers the speed test as the shared response', async () => {
   const result = await session.client.call('uploads.estimate', { speedTest: true });
   expect(result).toEqual({ ...estimated.result, speedTest: { ...estimated.result.speedTest, transferId: expect.any(String) } });
@@ -141,12 +151,11 @@ it('accepts tasks.send with uploaded attachments and rejects invalid attachment 
     });
     expect(await bulkUpload(bulk, offer, Buffer.from('abc'))).toEqual({ ok: true });
 
-    // Before commit, tasks.send rejects because the attachment is not committed yet.
-    await expect(computer.client.call('tasks.send', {
-      ...sendAttachmentsRequest.params,
-      clientRequestId: '00000000-0000-4000-8000-000000000199',
-      attachments: [`.abu-attachments/00000000-0000-4000-8000-000000000199/photo.png`],
-    })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    // Before commit, tasks.send rejects because the attachment is not committed yet. The refusal
+    // is not kept for the message id: the same request is answered anew once the upload is committed.
+    await expect(computer.client.call('tasks.send', methods['tasks.send'].params.parse(sendAttachmentsRequest.params)))
+      .rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    expect(enqueued).toEqual([]);
 
     await computer.client.call('uploads.commit', {
       uploadId: begun.uploadId,
@@ -269,12 +278,12 @@ it('accepts tasks.send with published cloud folder attachments and rejects unpub
     });
     const offer = await put(relPath, '00000000-0000-4000-8000-000000000303');
 
-    // Offered and not sent: the file is not in the folder yet, and no run starts.
-    const earlyReqId = '00000000-0000-4000-8000-000000000304';
-    await put(`.abu-attachments/${earlyReqId}/photo.png`, '00000000-0000-4000-8000-000000000305');
+    // Offered and not sent: the file is not in the folder yet, and no run starts. The refusal is
+    // not kept for the message id, so the same request succeeds once the file is published.
     await expect(computer.client.call('tasks.send', {
-      conversationId, message: 'Early', attachments: [`.abu-attachments/${earlyReqId}/photo.png`], clientRequestId: earlyReqId,
+      conversationId, message: 'Look', attachments: [relPath], clientRequestId: msgId,
     })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    expect(enqueued).toEqual([]);
 
     expect(await bulkUpload(bulk, offer, bytes)).toEqual({ ok: true });
     expect(await computer.client.call('tasks.send', {

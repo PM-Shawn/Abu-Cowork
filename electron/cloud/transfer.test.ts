@@ -203,6 +203,32 @@ describe('cloud transfer host checks', () => {
     await expect(host.dispatch('file.describe', { path: key }, server)).rejects.toMatchObject({ code: 'excluded' });
   });
 
+  it.skipIf(process.platform === 'win32')('judges a file added to a cloud folder by where a link among its folders leads, and refuses a link as the file', async () => {
+    const ssh = path.join(dataDir, 'home', '.ssh');
+    await fs.mkdir(ssh, { recursive: true });
+    await fs.writeFile(path.join(ssh, 'config'), 'secret');
+    await fs.symlink(ssh, path.join(dataDir, 'shortcut'));
+    await expect(host.dispatch('file.describe', { path: path.join(dataDir, 'shortcut', 'config') }, server)).rejects.toMatchObject({ code: 'excluded' });
+    await fs.writeFile(path.join(dataDir, 'notes.txt'), 'notes');
+    await fs.symlink(path.join(dataDir, 'notes.txt'), path.join(dataDir, 'link.txt'));
+    await expect(host.dispatch('file.describe', { path: path.join(dataDir, 'link.txt') }, server)).rejects.toMatchObject({ code: 'invalid' });
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses to send a picked file put in place of another after it was picked', async () => {
+    const notes = path.join(dataDir, 'notes.txt');
+    await fs.writeFile(notes, 'notes');
+    const picked = await host.dispatch('file.describe', { path: notes }, server);
+    await fs.rm(notes);
+    await fs.writeFile(path.join(dataDir, 'secret.txt'), 'other');
+    await fs.symlink(path.join(dataDir, 'secret.txt'), notes);
+    await expect(host.dispatch('file.send', { token: picked.token, header: { transferId: 't', kind: 'upload', offset: 0 } }, server))
+      .rejects.toMatchObject({ code: 'sourceChanged' });
+    await fs.rm(notes);
+    await fs.writeFile(notes, 'fresh');
+    await expect(host.dispatch('file.send', { token: picked.token, header: { transferId: 't', kind: 'upload', offset: 0 } }, server))
+      .rejects.toMatchObject({ code: 'sourceChanged' });
+  });
+
   it.skipIf(process.platform === 'win32')('refuses to add a file that has another hard link, as a folder scan leaves it out', async () => {
     const notes = path.join(dataDir, 'notes.txt');
     await fs.writeFile(notes, 'notes');
@@ -272,6 +298,80 @@ describe('cloud transfer host checks', () => {
         .rejects.toMatchObject({ code: 'excluded' });
       expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
       expect(records.list('upload', server.serverId)).toEqual([]);
+    });
+
+    it.each([
+      ['.ssh/config', 'config'],
+      ['.aws/credentials', 'credentials'],
+      ['.kube/config', 'config'],
+      ['.docker/config.json', 'config.json'],
+      ['.config/gcloud/application_default_credentials.json', 'application_default_credentials.json'],
+    ])('refuses %s as an attachment by where it is on this computer, and keeps nothing of the upload', async (relative, name) => {
+      const source = path.join(dataDir, 'home', relative);
+      await fs.mkdir(path.dirname(source), { recursive: true });
+      await fs.writeFile(source, 'secret');
+      await expect(host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source, name }] }, server))
+        .rejects.toMatchObject({ code: 'excluded' });
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+      expect(records.list('upload', server.serverId)).toEqual([]);
+    });
+
+    it('refuses a private key sent under another name, and a file sent under the name of a key', async () => {
+      const key = path.join(dataDir, 'downloads', 'id_ed25519');
+      await fs.mkdir(path.dirname(key), { recursive: true });
+      await fs.writeFile(key, 'secret');
+      const notes = path.join(dataDir, 'notes.txt');
+      await fs.writeFile(notes, 'notes');
+      for (const attachment of [{ source: key, name: 'notes.txt' }, { source: notes, name: 'id_rsa' }]) {
+        await expect(host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source: notes, name: 'first.txt' }, attachment] }, server))
+          .rejects.toMatchObject({ code: 'excluded' });
+      }
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+      expect(records.list('upload', server.serverId)).toEqual([]);
+    });
+
+    it.skipIf(process.platform === 'win32')('follows a link among the folders of the path and judges where it leads, and refuses a link as the file itself', async () => {
+      const real = path.join(dataDir, 'real');
+      await fs.mkdir(real);
+      await fs.writeFile(path.join(real, 'data.txt'), 'data');
+      await fs.symlink(real, path.join(dataDir, 'alias'));
+      const prepared = await host.dispatch('upload.prepare', { root: null, task: TASK,
+        attachments: [{ source: path.join(dataDir, 'alias', 'data.txt'), name: 'data.txt' }] }, server);
+      expect(prepared.attachments.files.map((file: { path: string }) => file.path)).toEqual(['.abu-attachments/data.txt']);
+      await host.dispatch('upload.forget', { clientRequestId: prepared.clientRequestId }, server);
+
+      const ssh = path.join(dataDir, 'home', '.ssh');
+      await fs.mkdir(ssh, { recursive: true });
+      await fs.writeFile(path.join(ssh, 'config'), 'secret');
+      await fs.symlink(ssh, path.join(dataDir, 'shortcut'));
+      await expect(host.dispatch('upload.prepare', { root: null, task: TASK,
+        attachments: [{ source: path.join(dataDir, 'shortcut', 'config'), name: 'config' }] }, server))
+        .rejects.toMatchObject({ code: 'excluded' });
+
+      await fs.symlink(path.join(real, 'data.txt'), path.join(dataDir, 'direct-link.txt'));
+      await expect(host.dispatch('upload.prepare', { root: null, task: TASK,
+        attachments: [{ source: path.join(dataDir, 'direct-link.txt'), name: 'x.txt' }] }, server))
+        .rejects.toMatchObject({ code: 'invalid' });
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+      expect(records.list('upload', server.serverId)).toEqual([]);
+    });
+
+    it('copies the attachment from the file it checked, with its executable bit', async () => {
+      const tool = path.join(dataDir, 'tool.sh');
+      await fs.writeFile(tool, '#!/bin/sh\n');
+      await fs.chmod(tool, 0o755);
+      const prepared = await host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source: tool, name: 'tool.sh' }] }, server);
+      expect(prepared.attachments.files).toMatchObject([{ path: '.abu-attachments/tool.sh', size: 10, executable: process.platform !== 'win32' }]);
+      expect(await fs.readFile(path.join(stage(prepared.clientRequestId), '.abu-attachments', 'tool.sh'), 'utf8')).toBe('#!/bin/sh\n');
+    });
+
+    it.skipIf(process.platform === 'win32')('refuses a source file with another hard link: the other name may be anywhere', async () => {
+      const photo = path.join(dataDir, 'photo.png');
+      await fs.writeFile(photo, 'png');
+      await fs.link(photo, path.join(dataDir, 'other.png'));
+      await expect(host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source: photo, name: 'photo.png' }] }, server))
+        .rejects.toMatchObject({ code: 'excluded' });
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
     });
 
     it.each(['../x.png', 'a/b.png', '', '..', 'x`.png'])('refuses the attachment name %j', async (name) => {

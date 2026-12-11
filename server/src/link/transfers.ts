@@ -237,6 +237,11 @@ export class TransferRegistry {
     return upload.received;
   }
 
+  /** Withdraws the uploads staged in `directory`, whose owner gives them up, with their staged bytes. */
+  cancelUploadsIn(directory: string): void {
+    for (const [id, upload] of this.uploads) if (dirname(upload.stagedPath) === directory) this.cancelUpload(upload.deviceId, id);
+  }
+
   cancelUpload(deviceId: string, transferId: string): void {
     const upload = this.uploads.get(transferId);
     if (!upload || upload.deviceId !== deviceId) throw new Error('Upload cannot be cancelled');
@@ -458,6 +463,8 @@ export class TransferRegistry {
       } finally {
         await handle.close();
       }
+      // Withdrawn while the last read waited (`cancelUploadsIn`): its staged file is gone.
+      if (!this.uploads.has(id)) return 'cancelled';
       if ((await stat(upload.stagedPath)).size !== upload.received) throw new Error('Upload staging length changed');
       if (upload.received < upload.file.size) {
         retain = true;

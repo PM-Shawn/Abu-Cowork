@@ -5,7 +5,7 @@ import { methods, portablePathKey, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
 import { CLOUD_ATTACHMENT_DIR, CLOUD_WORKSPACE, isAttachmentName, messageWithAttachments } from '@/core/cloud/attachments';
 import type { MethodRouter, SessionRegistry } from '../link/session';
-import { RpcFailure } from '../link/rpcFailure';
+import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
 import { environmentId, type Workspace } from '../env/driver';
 import { inFolder } from './heldFolder';
@@ -140,6 +140,11 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       const attachments = sendAttachments(store, workspace, params.clientRequestId, params.attachments ?? []);
       const message = messageWithAttachments(params.message, attachments.map((path) => `${CLOUD_WORKSPACE}/${path}`));
       runs().enqueue({ conversationId: params.conversationId, source: 'user', message, hidden: false, createdByDeviceId: deviceId });
+      // The message folder is named by a message now, and stays with the conversation.
+      if (attachments.length > 0) {
+        store.db.prepare('UPDATE attachment_messages SET sent_at = ? WHERE conversation_id = ? AND message_id = ?')
+          .run(store.now(), params.conversationId, params.clientRequestId);
+      }
       return { ok: true as const };
     },
 
@@ -189,7 +194,9 @@ export function registerTaskMethods(router: MethodRouter, tasks: Tasks): void {
 /**
  * The attachments of a follow-up message: each one a file of the conversation's
  * `.abu-attachments/<messageId>/`, uploaded to the end (a committed upload or a published cloud
- * folder file), and on disk a file with no other link. Refused with -32602 otherwise.
+ * folder file), and on disk a file with no other link. Refused with -32602 otherwise; an
+ * attachment that has not finished uploading is refused without keeping the answer for the
+ * message id, so the same request succeeds once the upload is done.
  */
 function sendAttachments(store: Store, workspace: ConversationWorkspace, messageId: string, paths: readonly string[]): string[] {
   if (paths.length === 0) return [];
@@ -214,14 +221,14 @@ function sendAttachments(store: Store, workspace: ConversationWorkspace, message
     const published = store.db.prepare("SELECT 1 FROM cloud_folder_puts WHERE folder_id = ? AND path = ? AND state = 'published'");
     for (const path of normalized) {
       if (publishing.get(workspace.id, path) || !published.get(workspace.id, path)) {
-        throw new RpcFailure(RpcErrorCode.invalidParams, `Attachment has not finished uploading: ${path}`);
+        throw new RetryableRpcFailure(RpcErrorCode.invalidParams, `Attachment has not finished uploading: ${path}`);
       }
     }
   } else {
     const committed = store.db.prepare("SELECT 1 FROM file_manifests WHERE workspace_id = ? AND path = ? AND kind = 'file'");
     for (const path of normalized) {
       if (!committed.get(workspace.id, path)) {
-        throw new RpcFailure(RpcErrorCode.invalidParams, `Attachment has not finished uploading: ${path}`);
+        throw new RetryableRpcFailure(RpcErrorCode.invalidParams, `Attachment has not finished uploading: ${path}`);
       }
     }
   }

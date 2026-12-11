@@ -794,7 +794,7 @@ describe('worker', () => {
       if (url === '/shop') response.end(`<title>Shop</title><h1>Mug</h1><iframe src="http://www.paypal.com:${port}/smart/buttons" width="200" height="45"></iframe>`);
       else if (url.startsWith('/smart/buttons')) {
         response.end('<button>Pay now</button><script>new Image().src = "/frame-ready";'
-          + 'setTimeout(() => { alert("Session about to expire"); }, 2500)</script>');
+          + 'setTimeout(() => { alert("Session about to expire"); }, 300)</script>');
       } else {
         if (url === '/frame-ready') frameReady.resolve();
         response.writeHead(204).end();
@@ -804,23 +804,119 @@ describe('worker', () => {
       if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/shop' } }] };
       const tabId = openedTab(call);
       if (index === 1) {
-        // The model reads the page once the payment frame shows its own document, before the frame asks anything.
         await frameReady.promise;
-        return { calls: [{ id: 'read-page', name: 'abu-browser__snapshot', input: { tabId } }] };
-      }
-      if (index === 2) {
-        await delay(3_000);
+        await delay(1_500);
         return { calls: [{ id: 'read', name: 'abu-browser__get_dialog', input: { tabId } }] };
       }
-      if (index === 3) return { calls: [{ id: 'answer', name: 'abu-browser__handle_dialog', input: { tabId, action: 'dismiss' } }] };
-      if (index === 4) return { calls: [{ id: 'look', name: 'abu-browser__snapshot', input: { tabId } }] };
+      if (index === 2) return { calls: [{ id: 'answer', name: 'abu-browser__handle_dialog', input: { tabId, action: 'dismiss' } }] };
+      if (index === 3) return { calls: [{ id: 'look', name: 'abu-browser__snapshot', input: { tabId } }] };
       return 'Finished.';
     }, () => {}, allowActions, ['--host-resolver-rules=MAP www.paypal.com 127.0.0.1']);
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
-    expect(JSON.parse(toolResults(run.model.calls[3])['abu-browser__get_dialog'])).toMatchObject({ pending: true, dialog: { message: 'Session about to expire' } });
-    expect(toolResults(run.model.calls[4])['abu-browser__handle_dialog'])
+    expect(JSON.parse(toolResults(run.model.calls[2])['abu-browser__get_dialog'])).toMatchObject({ pending: true, dialog: { message: 'Session about to expire' } });
+    expect(toolResults(run.model.calls[3])['abu-browser__handle_dialog'])
       .toBe('Error: The payment page opened a dialog, which was closed. The person handles the payment themselves.');
-    expect(JSON.parse(toolResults(run.model.calls[5])['abu-browser__snapshot'])).toMatchObject({ title: 'Shop' });
+    expect(JSON.parse(toolResults(run.model.calls[4])['abu-browser__snapshot'])).toMatchObject({ title: 'Shop' });
+  }, 60_000);
+
+  it('dismisses a dialog from a sandboxed frame whose source cannot be confirmed, tells the model, and continues the task', async () => {
+    const requested: string[] = [];
+    const frameReady = Promise.withResolvers<void>();
+    const answered = Promise.withResolvers<void>();
+    const site = await twoSiteServer((url, response) => {
+      requested.push(url);
+      const port = Number(new URL(site.page).port);
+      if (url === '/page') {
+        const script = `new Image().src = "http://127.0.0.1:${port}/frame-ready";`
+          + `setTimeout(() => { const ok = confirm("Proceed?"); new Image().src = "http://127.0.0.1:${port}/answer?" + ok; }, 300);`;
+        response.end(`<title>Main</title><p>Content</p><iframe sandbox="allow-scripts allow-modals" srcdoc='<script>${script}</script>'></iframe>`);
+      } else {
+        if (url === '/frame-ready') frameReady.resolve();
+        if (url.startsWith('/answer?')) answered.resolve();
+        response.writeHead(204).end();
+      }
+    });
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/page' } }] };
+      const tabId = openedTab(call);
+      if (index === 1) {
+        await frameReady.promise;
+        await Promise.race([answered.promise, delay(2_000)]);
+        return { calls: [{ id: 'read', name: 'abu-browser__get_dialog', input: { tabId } }] };
+      }
+      if (index === 2) return { calls: [{ id: 'look', name: 'abu-browser__snapshot', input: { tabId, frameId: 'f0' } }] };
+      return 'Finished.';
+    }, () => {}, allowActions);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(requested).toContain('/answer?false');
+    expect(requested).not.toContain('/answer?true');
+    expect(JSON.parse(toolResults(run.model.calls[2])['abu-browser__get_dialog'])).toMatchObject({
+      pending: false,
+      last: { disposition: 'unconfirmed-dismissed' },
+      message: 'The page opened a dialog whose source could not be confirmed, so it was closed. '
+        + 'If this step needs that dialog, ask the person to handle it on their computer.',
+    });
+    expect(JSON.parse(toolResults(run.model.calls[3])['abu-browser__snapshot'])).toMatchObject({ title: 'Main' });
+    expect(attempt.stderr()).toContain(site.page);
+    expect(attempt.stderr()).not.toContain('Proceed?');
+  }, 60_000);
+
+  it('completes a task when a cross-site iframe still has an open dialog at the end of the run', async () => {
+    const frameReady = Promise.withResolvers<void>();
+    const site = await twoSiteServer((url, response) => {
+      if (url === '/page') response.end(`<title>Shop</title><iframe src="${site.embedded}/child" width="200" height="45"></iframe>`);
+      else if (url === '/child') {
+        response.end('<p>Child</p><script>new Image().src = "/frame-ready"; setTimeout(() => { alert("Still open"); }, 300);</script>');
+      } else {
+        if (url === '/frame-ready') frameReady.resolve();
+        response.writeHead(204).end();
+      }
+    });
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/page' } }] };
+      if (index === 1) {
+        await frameReady.promise;
+        await delay(1_500);
+        return { calls: [{ id: 'read', name: 'abu-browser__get_dialog', input: { tabId: openedTab(call) } }] };
+      }
+      return 'Finished.';
+    }, () => {}, allowActions);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(JSON.parse(toolResults(run.model.calls[2])['abu-browser__get_dialog'])).toMatchObject({ pending: true, dialog: { message: 'Still open' } });
+  }, 60_000);
+
+  it('runs execute_js in a named normal frame on a page that also embeds a sandboxed frame', async () => {
+    const frameReady = Promise.withResolvers<void>();
+    const site = await twoSiteServer((url, response) => {
+      if (url === '/page') {
+        response.end('<title>Main</title><p id="msg">top text</p>'
+          + '<iframe sandbox="allow-scripts" srcdoc="<p>sandbox</p>"></iframe>'
+          + '<iframe id="normal" src="/widget"></iframe>');
+      } else if (url === '/widget') {
+        response.end('<title>Widget</title><p id="msg">hello from frame</p><script>new Image().src = "/frame-ready";</script>');
+      } else {
+        if (url === '/frame-ready') frameReady.resolve();
+        response.writeHead(204).end();
+      }
+    });
+    let normalFrameId: string | undefined;
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/page' } }] };
+      const tabId = openedTab(call);
+      if (index === 1) {
+        await frameReady.promise;
+        return { calls: [{ id: 'look', name: 'abu-browser__snapshot', input: { tabId, frameId: 'f0' } }] };
+      }
+      if (index === 2) {
+        const snapshot = JSON.parse(toolResults(call)['abu-browser__snapshot']) as { frames: { frameId: string; url: string }[] };
+        normalFrameId = snapshot.frames.find(frame => frame.url.endsWith('/widget'))?.frameId;
+        return { calls: [{ id: 'run', name: 'abu-browser__execute_js', input: { tabId, frameId: normalFrameId, code: 'document.getElementById("msg").textContent' } }] };
+      }
+      return 'Finished.';
+    }, () => {}, allowActions);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(normalFrameId).toMatch(/^f\d+$/);
+    expect(toolResults(run.model.calls[3])['abu-browser__execute_js']).toBe('hello from frame');
   }, 60_000);
 
   it.each([

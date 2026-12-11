@@ -18,7 +18,7 @@ import { inspectBrowserWait, screenContext } from './browserWait';
 import { createBrowserLoginHistory, createBrowserLoginState } from './browserLoginState';
 import { BrowserHandoffRequired, closingTakeoverWindows, type BrowserTakeover } from './browserTakeover';
 import { actsOnPage, evaluateCloudBrowserAction } from './browserPolicy';
-import { createNodeBrowserPage, type FrameRow, type NodeBrowserPage, type NodeBrowserDialogOpening } from './nodeBrowserPage';
+import { confirmDialogSource, createNodeBrowserPage, type ConfirmedDialogSource, type FrameRow, type NodeBrowserPage, type NodeBrowserDialogOpening } from './nodeBrowserPage';
 import { isHighRiskUrl } from '../../../../abu-browser-shared/highRiskSites.mjs';
 import { BrowserCommandTimeout } from './cdpLimit';
 import type { RuntimeBrowserDialogReceipt } from '@/core/browser/runtimeBrowserOperation';
@@ -69,6 +69,8 @@ const LEAVING_TOOLS = ['abu-browser__navigate', 'abu-browser__close_tab'];
 const KEY_FOCUS_MOVED = 'The keyboard focus is in another frame than the one the key was checked for; the key was not pressed. '
   + 'Take a fresh snapshot before acting.';
 const PAYMENT_DIALOG_CLOSED = 'Error: The payment page opened a dialog, which was closed. The person handles the payment themselves.';
+const UNCONFIRMED_DIALOG_CLOSED = 'The page opened a dialog whose source could not be confirmed, so it was closed. '
+  + 'If this step needs that dialog, ask the person to handle it on their computer.';
 
 /** An action's data for the model; after a navigation it carries where the document went. */
 function actionData(outcome: NodeBrowserActionOutcome): unknown {
@@ -86,11 +88,11 @@ interface Tab {
   busy: boolean;
   loginHistory: ReturnType<typeof createBrowserLoginHistory>;
   readers?: { invocation: NodeBrowserInvocation; count: number };
-  activeOperation?: { action: string; invocation: NodeBrowserInvocation; endActivation(): void; closePrevented?(): void };
+  activeOperation?: { action: string; invocation: NodeBrowserInvocation; endActivation(): void; closePrevented?(): void; noteUnconfirmedDialog?(): void };
   nativeOpening?: NodeBrowserDialogOpening;
   dialogHandle?: Dialog;
   pairing?: Promise<void>;
-  dialog?: { native: Dialog; opening: NodeBrowserDialogOpening; info: { type: string; message: string; defaultPrompt: string; url: string; openedAt: number };
+  dialog?: { native: Dialog; opening: NodeBrowserDialogOpening; confirmed: ConfirmedDialogSource; info: { type: string; message: string; defaultPrompt: string; url: string; openedAt: number };
     timer: ReturnType<typeof setTimeout>; receipt?: RuntimeBrowserDialogReceipt; responding: boolean;
     disposition?: string; operation?: NodeBrowserInvocation['operation']; ownerSignal?: AbortSignal };
   dialogWaiters: Set<() => void>;
@@ -192,7 +194,7 @@ export async function createNodeBrowserHost(options: {
     clearTimeout(entry.timer);
     entry.disposition = automatic ? 'auto-dismissed' : accept ? 'accepted' : 'dismissed';
     if (automatic && entry.operation && !entry.operation.terminal) entry.operation.markUnknown('dialog_expired');
-    const source = tab.resource.dialogSource(entry.opening);
+    const source = tab.resource.dialogSource(entry.confirmed);
     entry.ownerSignal?.throwIfAborted();
     if (tab.nativeOpening !== entry.opening || tab.dialogHandle !== entry.native || entry.native.page() !== tab.resource.page
       || (entry.operation && entry.operation.terminal)) {
@@ -227,15 +229,29 @@ export async function createNodeBrowserHost(options: {
     const original = (async () => {
       const opening = tab.nativeOpening;
       const native = tab.dialogHandle;
-      if (!opening || !native || typeof opening.frameId !== 'string' || !opening.loaderId || native.page() !== tab.resource.page
+      if (!opening || !native || typeof opening.frameId !== 'string' || native.page() !== tab.resource.page
         || native.type() !== opening.type || native.message() !== opening.message
         || native.defaultValue() !== (opening.defaultPrompt ?? '')) {
         throw new RuntimeCapabilityFailure('The native dialog source could not be paired with its original handle');
       }
-      const source = tab.resource.dialogSource(opening);
+      const found = await confirmDialogSource(() => tab.resource.lookupDialogSource(opening), () => refreshFrames(tab));
+      if (!tab.nativeOpening && !tab.dialogHandle && !tab.dialog) {
+        return;
+      }
       if (tab.nativeOpening !== opening || tab.dialogHandle !== native || tab.dialog) {
         throw new RuntimeCapabilityFailure('The native dialog changed while its source was being verified');
       }
+      if (!found) {
+        console.info('[browser] Dismissed a dialog whose source frame could not be confirmed',
+          normalizeBrowserOrigin(tab.resource.page.url()) ?? 'without a website');
+        tab.lastDialog = { type: opening.type, openedAt: Date.now(), disposition: 'unconfirmed-dismissed' };
+        tab.activeOperation?.noteUnconfirmedDialog?.();
+        await native.dismiss();
+        for (const wake of tab.dialogWaiters) wake();
+        tab.dialogWaiters.clear();
+        return;
+      }
+      const { record: source, confirmed } = found;
       const active = tab.activeOperation;
       const target = Object.freeze({ tabId: tab.id, frameId: source.frameId, nativeFrameId: source.nativeId, loaderId: source.loaderId });
       const receipt: RuntimeBrowserDialogReceipt | undefined = active ? Object.freeze({ actionId: active.invocation.operation.identity.actionId,
@@ -243,7 +259,7 @@ export async function createNodeBrowserHost(options: {
       const info = { type: opening.type, message: opening.message.slice(0, 8000), defaultPrompt: (opening.defaultPrompt ?? '').slice(0, 8000),
         url: source.url, openedAt: Date.now() };
       const timer = setTimeout(() => { own(answerDialog(tab, false, undefined, true)); }, JS_DIALOG_AUTO_DISMISS_MS);
-      tab.dialog = { native, opening, info, timer, receipt, responding: false, operation: active?.invocation.operation, ownerSignal: active?.invocation.signal };
+      tab.dialog = { native, opening, confirmed, info, timer, receipt, responding: false, operation: active?.invocation.operation, ownerSignal: active?.invocation.signal };
       if (active && receipt) {
         active.endActivation();
         active.invocation.signal.throwIfAborted();
@@ -291,7 +307,7 @@ export async function createNodeBrowserHost(options: {
     }, closed => {
       const opening = tab.nativeOpening;
       if (!opening || opening.frameId !== closed.frameId || opening.session !== closed.session
-        || opening.generation !== closed.generation || opening.dialogSequence !== closed.dialogSequence) {
+        || opening.dialogSequence !== closed.dialogSequence) {
         failed(new RuntimeCapabilityFailure('Native dialog close has another source')); return;
       }
       const entry = tab.dialog;
@@ -474,6 +490,7 @@ export async function createNodeBrowserHost(options: {
     const navigation = (name === 'abu-browser__create_tab' || name === 'abu-browser__navigate') && typeof input.url === 'string';
     const listing = ['abu-browser__get_tabs', 'abu-browser__list_tabs', 'abu-browser__get_downloads', 'abu-browser__connection_status'].includes(name);
     const tab = listing || name === 'abu-browser__create_tab' ? undefined : tabFor(input);
+    if (tab?.pairing) await tab.pairing;
     // While a dialog is open only the dialog tools run, and while the top document is still opening only the tools that
     // replace or close the page; they judge the frames the last scan observed.
     if (tab && dialogOpen(tab) && !DIALOG_TOOLS.includes(name)) return DIALOG_OPEN;
@@ -484,14 +501,16 @@ export async function createNodeBrowserHost(options: {
     const frames = navigation || !tab ? [] : readPage ? await tab.resource.frames() : tab.resource.observed();
     const explicit = typeof input.frameId === 'string' ? input.frameId : undefined;
     if (explicit && !frames.some(frame => frame.frameId === explicit)) return 'Error: Unknown browser frame';
-    // A dialog answer acts on the document that opened the dialog, and a key sent to no frame on the focused document,
-    // which is the only document the key reaches.
-    if (name === 'abu-browser__handle_dialog' && tab?.pairing) await tab.pairing;
-    const source = name === 'abu-browser__handle_dialog' && tab?.dialog ? tab.resource.dialogSource(tab.dialog.opening) : undefined;
+    if (name === 'abu-browser__handle_dialog' && tab && !tab.dialog && tab.lastDialog?.disposition === 'unconfirmed-dismissed') {
+      return 'Error: ' + UNCONFIRMED_DIALOG_CLOSED;
+    }
+    // A dialog tool acts on the document that opened the dialog (or the top document when none is open),
+    // and a key sent to no frame on the focused document, which is the only document the key reaches.
+    const source = DIALOG_TOOLS.includes(name) && tab?.dialog ? tab.resource.dialogSource(tab.dialog.confirmed) : undefined;
     const focused = !explicit && name === 'abu-browser__keyboard' && tab && readPage ? await focusedRecord(tab) : undefined;
     if (focused && 'refused' in focused) return 'Error: ' + focused.refused;
     if (focused && !frames.some(frame => frame.frameId === focused.frameId)) return 'Error: ' + KEY_FOCUS_UNKNOWN;
-    const reached = explicit ?? focused?.frameId;
+    const reached = explicit ?? source?.frameId ?? (name === 'abu-browser__get_dialog' && frames.length ? 'f0' : undefined) ?? focused?.frameId;
     const relevant = reached ? frameAncestry(frames, reached) : frames;
     const origins = Object.fromEntries(relevant.flatMap(frame => frame.origin ? [[frame.frameId, frame.origin]] : []));
     const acted = explicit ?? source?.frameId ?? focused?.frameId ?? 'f0';
@@ -598,11 +617,15 @@ export async function createNodeBrowserHost(options: {
     if (invocation.signal.aborted) stop();
     try { return await operation.result; } finally { invocation.signal.removeEventListener('abort', stop); }
   }
+  /** Refreshes the observed frame list of `tab`; shared by keyboard focus and dialog source checks. */
+  async function refreshFrames(tab: Tab): Promise<void> {
+    await tab.resource.frames();
+  }
   /** The document that receives a key pressed on the page (`keyTarget`), or why no key may be pressed. */
   async function focusedRecord(tab: Tab) {
     await tab.resource.page.bringToFront();
     return keyTarget(() => tab.resource.resolve(), record => record.world.focusTarget(), nativeId => tab.resource.findNative(nativeId),
-      async () => { await tab.resource.frames(); });
+      () => refreshFrames(tab));
   }
   /**
    * Whether the document of `record` still receives the keys of the page: it has the focus, on an element. The check
@@ -668,13 +691,23 @@ export async function createNodeBrowserHost(options: {
         // A `blob:` address names the site that made the file as its origin.
         if (action === 'get_downloads') return { success: true, data: downloads.list().filter(file => visible(file.url.startsWith('blob:') ? new URL(file.url).origin : file.url)) };
         const tab = tabFor(payload);
-        if (action === 'get_dialog') return { success: true, ...(tab.dialog?.receipt && tab.dialog.operation && !tab.dialog.operation.terminal
-          && tab.dialog.ownerSignal && !tab.dialog.ownerSignal.aborted ? { dialogReceipt: tab.dialog.receipt } : {}), data: { tabId: tab.id, pending: !!tab.dialog,
-          ...(tab.dialog ? { dialog: tab.dialog.info, waitingMs: Date.now() - tab.dialog.info.openedAt,
-            autoDismissAfterMs: JS_DIALOG_AUTO_DISMISS_MS, untrustedContentNotice: JS_DIALOG_UNTRUSTED_NOTICE } : {}),
-          ...(tab.lastDialog ? { last: tab.lastDialog } : {}), message: tab.dialog ? 'A page-authored dialog is pending.' : 'No dialog is open.' } };
+        if (action === 'get_dialog') {
+          if (tab.pairing) await tab.pairing;
+          const unconfirmedClosed = !tab.dialog && tab.lastDialog?.disposition === 'unconfirmed-dismissed';
+          return { success: true, ...(tab.dialog?.receipt && tab.dialog.operation && !tab.dialog.operation.terminal
+            && tab.dialog.ownerSignal && !tab.dialog.ownerSignal.aborted ? { dialogReceipt: tab.dialog.receipt } : {}), data: { tabId: tab.id, pending: !!tab.dialog,
+            ...(tab.dialog ? { dialog: tab.dialog.info, waitingMs: Date.now() - tab.dialog.info.openedAt,
+              autoDismissAfterMs: JS_DIALOG_AUTO_DISMISS_MS, untrustedContentNotice: JS_DIALOG_UNTRUSTED_NOTICE } : {}),
+            ...(tab.lastDialog ? { last: tab.lastDialog } : {}),
+            message: tab.dialog ? 'A page-authored dialog is pending.'
+              : unconfirmedClosed ? UNCONFIRMED_DIALOG_CLOSED : 'No dialog is open.' } };
+        }
         if (action === 'handle_dialog') {
-          const source = tab.dialog && tab.resource.dialogSource(tab.dialog.opening);
+          if (tab.pairing) await tab.pairing;
+          if (!tab.dialog && tab.lastDialog?.disposition === 'unconfirmed-dismissed') {
+            return { success: false, error: UNCONFIRMED_DIALOG_CLOSED };
+          }
+          const source = tab.dialog && tab.resource.dialogSource(tab.dialog.confirmed);
           if (!source) return { success: false, error: 'The browser dialog is unavailable.' };
           const facts = { mode: options.mode, ceiling: options.ceiling, name: invocation.toolName, input: invocation.input,
             topUrl: tab.resource.page.url(), frames: [source], paymentFrames: [source] };
@@ -710,8 +743,10 @@ export async function createNodeBrowserHost(options: {
         invocation.signal.addEventListener('abort', abortPending, { once: true });
         // Set once the action is under way: a command the browser leaves unanswered after it has an unknown result.
         let acted = false;
+        let unconfirmedDialogClosed = false;
         try {
-          if (!readOnly) tab.activeOperation = { action, invocation, endActivation: () => { lease?.end(); } };
+          if (!readOnly) tab.activeOperation = { action, invocation, endActivation: () => { lease?.end(); },
+            noteUnconfirmedDialog: () => { unconfirmedDialogClosed = true; } };
           const readPage = !unanswering(tab);
           const frames = readPage ? await tab.resource.frames() : tab.resource.observed();
           const main = tab.resource.resolve('f0', action !== 'navigate');
@@ -808,9 +843,13 @@ export async function createNodeBrowserHost(options: {
             data = (await tab.resource.page.screenshot({ type: 'png', fullPage: action === 'screenshot_full_page', timeout: 30_000 })).toString('base64');
             await main.world.currentFrame();
           } else if (action === 'execute_js') {
-            if (invocation.authorization.expectedOrigin !== main.origin) throw new RuntimeCapabilityFailure('Script origin changed after approval');
+            const expected = target.frameId === 'f0' ? invocation.authorization.expectedOrigin
+              : invocation.authorization.expectedFrameOrigins?.[target.frameId];
+            if (invocation.authorization.expectedOrigin !== main.origin || !expected || target.origin !== expected) {
+              throw new RuntimeCapabilityFailure('Script origin changed after approval');
+            }
             invocation.signal.throwIfAborted();
-            data = outcomeData(await untilStopped(main.world.evaluateMain(String(payload.code)), invocation));
+            data = outcomeData(await untilStopped(target.world.evaluateMain(String(payload.code)), invocation));
           } else if (action === 'keyboard') data = outcomeData(await keyboard(tab, payload, invocation, actedFrame));
           else if (action === 'download') {
             const frame = tab.resource.resolve(typeof payload.frameId === 'string' ? payload.frameId : 'f0');
@@ -884,6 +923,11 @@ export async function createNodeBrowserHost(options: {
               });
             }
           }
+          if (unconfirmedDialogClosed) {
+            data = data !== null && typeof data === 'object' && !Array.isArray(data)
+              ? { ...data, dialogNotice: UNCONFIRMED_DIALOG_CLOSED }
+              : { value: data, dialogNotice: UNCONFIRMED_DIALOG_CLOSED };
+          }
           return { success: true, data };
         } catch (cause) {
           if (cause instanceof BrowserHandoffRequired) throw cause;
@@ -903,10 +947,44 @@ export async function createNodeBrowserHost(options: {
       });
     },
   };
+  async function dismissOpenDialogs(): Promise<void> {
+    if (options.signal.aborted || !lifecycle.browser.isConnected()) return;
+    const pairings = [...tabs.values()].flatMap(tab => tab.pairing ? [tab.pairing] : []);
+    if (pairings.length) await Promise.allSettled(pairings);
+    const pending: Promise<unknown>[] = [];
+    for (const tab of tabs.values()) {
+      if (tab.resource.page.isClosed()) continue;
+      if (tab.dialog) {
+        clearTimeout(tab.dialog.timer);
+        if (!tab.dialog.responding) {
+          tab.dialog.responding = true;
+          tab.dialog.disposition = 'auto-dismissed';
+          if (tab.dialog.operation && !tab.dialog.operation.terminal) tab.dialog.operation.markUnknown('dialog_expired');
+          pending.push(tab.dialog.native.dismiss());
+        }
+      } else if (tab.dialogHandle) {
+        const handle = tab.dialogHandle;
+        pending.push(handle.dismiss());
+      }
+    }
+    for (const [page, handle] of earlyDialogHandles) {
+      earlyDialogHandles.delete(page);
+      if (!page.isClosed()) pending.push(handle.dismiss());
+    }
+    if (!pending.length) return;
+    const settled = await Promise.allSettled(pending);
+    const errors = settled.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, 'Open browser dialogs could not be dismissed');
+  }
   const host = Object.freeze({ backend, authorize, requestVerification, close(): Promise<void> {
     closing ??= (async () => {
       const results: PromiseSettledResult<unknown>[] = [];
-      if (!options.signal.aborted && lifecycle.browser.isConnected()) results.push(...await Promise.allSettled([logins.refresh()]));
+      if (!options.signal.aborted && lifecycle.browser.isConnected()) {
+        results.push(...await Promise.allSettled([dismissOpenDialogs()]));
+        results.push(...await Promise.allSettled([logins.refresh()]));
+        results.push(...await Promise.allSettled([dismissOpenDialogs()]));
+      }
       network.beginClosing();
       results.push(...await Promise.allSettled([lifecycle.close()]));
       downloads.browserClosed();

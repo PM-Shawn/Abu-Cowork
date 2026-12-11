@@ -53137,7 +53137,8 @@ var zhCN = {
       pdfDamaged: "Error: 这份 PDF 打不开（{detail}），可能已损坏，或者并不是 PDF。",
       pdfReaderFailed: "Error: PDF 读取器在读这份文件时出错了（{detail}）。这是读取器自身的故障，不代表文件已损坏。",
       tooLarge: "Error: {name} 太大了（{size}，文档读取器最多处理 {limit}），读不了。小一些的版本可以读，比如少几页，或者扫描分辨率低一些。",
-      pictureUnopenable: "Error: 这张图片打不开（{detail}）。"
+      pictureUnopenable: "Error: 这张图片打不开（{detail}）。",
+      pictureViewerStopped: "Error: 图片查看器没看完就被停止了（{detail}）。换一块小一些的区域可以看完。"
     },
     file: {
       imageSkipNoVision: "[图片文件 {path}（{mediaType}）：当前模型无视觉能力，未读取图像内容。如需分析图片，请切换到支持视觉的模型（如 Claude / GPT-4o）。]",
@@ -57723,7 +57724,8 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
       pdfDamaged: "Error: The PDF could not be opened ({detail}). It may be damaged or not a PDF.",
       pdfReaderFailed: "Error: The PDF reader failed while reading this file ({detail}). This is a fault in the reader, not a sign that the file is damaged.",
       tooLarge: "Error: {name} is too large for the document reader ({size}; the limit is {limit}). A smaller copy can be read: fewer pages, or scanned at a lower resolution.",
-      pictureUnopenable: "Error: The picture could not be opened ({detail})."
+      pictureUnopenable: "Error: The picture could not be opened ({detail}).",
+      pictureViewerStopped: "Error: The picture viewer was stopped before it finished ({detail}). Try a smaller region."
     },
     file: {
       imageSkipNoVision: "[Image file {path} ({mediaType}): the current model has no vision capability; image content was not read. To analyse images, switch to a vision-capable model (e.g. Claude / GPT-4o).]",

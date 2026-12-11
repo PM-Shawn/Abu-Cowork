@@ -68,7 +68,7 @@ export async function createNodeBrowserDownloads(options: {
   const began = (event: { guid: string; frameId: string; url: string; suggestedFilename: string }) => {
     const lease = leases.get(event.frameId);
     if (closing || !lease || lease.claimed || lease.invocation.signal.aborted) {
-      observe(options.session.send('Browser.cancelDownload', { guid: event.guid }));
+      observe(options.session.send('Browser.cancelDownload', { guid: event.guid, browserContextId: options.browserContextId }));
       return;
     }
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(event.guid) || records.has(event.guid)) {
@@ -86,7 +86,8 @@ export async function createNodeBrowserDownloads(options: {
       nativeCompleted: false, nativeFinished: false, finish,
       cancel() {
         if (record.nativeFinished) return Promise.resolve();
-        cancelOriginal ??= options.session.send('Browser.cancelDownload', { guid: record.id });
+        // Chromium finds a download only in the browser context that holds it.
+        cancelOriginal ??= options.session.send('Browser.cancelDownload', { guid: record.id, browserContextId: options.browserContextId });
         return cancelOriginal;
       },
     };
@@ -169,7 +170,8 @@ export async function createNodeBrowserDownloads(options: {
       const arrived = new Promise<DownloadRecord>(resolve => { arrive = resolve; });
       const lease: Lease = { invocation, loaderId, arrive };
       leases.set(frameId, lease);
-      return Object.freeze({ arrived, dispose(): void { if (leases.get(frameId) === lease) leases.delete(frameId); } });
+      return Object.freeze({ arrived, get claimed() { return lease.claimed; },
+        dispose(): void { if (leases.get(frameId) === lease) leases.delete(frameId); } });
     },
     wait(id: string, timeoutMs: number, signal: AbortSignal) {
       const record = records.get(id);

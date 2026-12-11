@@ -2,10 +2,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, mkdirSync, rmSync, statfsSync } from 'node:fs';
 import { open, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { bulkHeaderSchema, MAX_LIBRARY_FILE_BYTES, type BulkHeader } from '@abu/protocol';
+import { bulkHeaderSchema, MAX_LIBRARY_FILE_BYTES, RpcErrorCode, type BulkHeader } from '@abu/protocol';
 import type { LinkConnection, LinkStream } from '@abu/link-native';
 import type { Clock } from '../store/store';
 import { LineReader } from './lines';
+import { RpcFailure } from './rpcFailure';
 
 /** A transfer can be started, and resumed from an offset, for 10 minutes after it was offered. */
 export const TRANSFER_TTL_MS = 10 * 60 * 1000;
@@ -76,6 +77,14 @@ export class TransferRegistry {
     this.screencasts.set(id, { deviceId, serve, kind: 'screencast', active: false,
       expiresAt: this.now() + TRANSFER_TTL_MS, controller: new AbortController() });
     return id;
+  }
+
+  /** Withdraws a screencast offered to `deviceId`. An offer that already ended needs nothing. */
+  cancelScreencast(deviceId: string, id: string) {
+    const cast = this.screencasts.get(id);
+    if (!cast) return;
+    if (cast.deviceId !== deviceId) throw new RpcFailure(RpcErrorCode.invalidRequest, 'The screencast was offered to another device');
+    this.closeScreencast(id);
   }
 
   closeScreencast(id: string) {

@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import * as fs from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createServer, type ServerResponse } from 'node:http';
 import { duplexPair, PassThrough, type Readable, type Writable } from 'node:stream';
 import { EnvBackgroundJobs } from '../env/backgroundJobs';
@@ -177,13 +178,17 @@ async function ownedChromium(root: string) {
   };
 }
 
-async function chromiumWorker(answer: Parameters<typeof fixture>[0], onWait: (params: Record<string, unknown>) => void) {
+async function chromiumWorker(answer: Parameters<typeof fixture>[0], onWait: (params: Record<string, unknown>) => void,
+  /** Answers a request before the defaults; undefined leaves it to them. */
+  decide?: (request: WorkerRequest) => InterceptAnswer | undefined) {
   const run = await fixture(answer);
   const { pipe, relay } = await ownedChromium(run.root);
   let asked = false;
   const options = run.options({ start: { permissionMode: 'autonomous' }, intercept: async (request): Promise<InterceptAnswer> => {
     const relayed = relay(request);
     if (relayed) return relayed;
+    const decided = decide?.(request);
+    if (decided) return decided;
     if (request.method === 'browser.login.load') return { result: { site: new URL(String(request.params.url)).hostname } };
     if (request.method === 'browser.login.invalidate' || request.method === 'browser.login.refresh') return { result: { ok: true } };
     if (request.method === 'wait.enter') {
@@ -459,7 +464,7 @@ describe('worker', () => {
     expect(Object.values(toolResults(third.run.model.calls[1]))).toContainEqual(expect.stringContaining('The person declined the browser step.'));
   }, 30_000);
 
-  it('hands a click inside an embedded checkout document to the person as a payment on an allowed website', async () => {
+  it('hands an action naming the top document of a page that shows an embedded checkout to the person as a payment there', async () => {
     const release = Promise.withResolvers<void>();
     const loaded = Promise.withResolvers<void>();
     const requested: string[] = [];
@@ -476,35 +481,24 @@ describe('worker', () => {
       } else response.writeHead(404).end();
     });
     const waits: Record<string, unknown>[] = [];
-    let snapshot = '';
-    let tabId = 0;
     const { run, attempt } = await chromiumWorker(async (call, index) => {
       if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/order' } }] };
       if (index === 1) {
-        ({ tabId } = JSON.parse(toolResults(call)['abu-browser__create_tab']) as { tabId: number });
+        const { tabId } = JSON.parse(toolResults(call)['abu-browser__create_tab']) as { tabId: number };
         release.resolve();
         await loaded.promise;
-        // Reading the order page alone leaves the embedded checkout document out of the action.
         return { calls: [{ id: 'look', name: 'abu-browser__snapshot', input: { tabId, frameId: 'f0' } }] };
-      }
-      if (index === 2) {
-        snapshot = toolResults(call)['abu-browser__snapshot'];
-        if (!snapshot.startsWith('{')) return 'Finished.';
-        const { frames } = JSON.parse(snapshot) as { frames: { frameId: string; url: string }[] };
-        const checkout = frames.find(frame => frame.url === site.embedded + '/checkout')!;
-        return { calls: [{ id: 'pay', name: 'abu-browser__click', input: { tabId, locator: '{"css":"#pay"}', frameId: checkout.frameId } }] };
       }
       return 'Finished.';
     }, params => waits.push(params));
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
-    expect(snapshot, attempt.stderr()).toMatch(/^\{/);
     expect(waits).toEqual([expect.objectContaining({ kind: 'payment', toolUseId: expect.any(String),
       detail: expect.objectContaining({ site: 'localhost', origin: site.embedded }) })]);
-    expect(toolResults(run.model.calls[3])['abu-browser__click']).toBe('The person declined the browser step.');
+    expect(toolResults(run.model.calls[2])['abu-browser__snapshot']).toBe('The person declined the browser step.');
     expect(requested).not.toContain('/paid');
   }, 30_000);
 
-  it('hands a click in a document nested under an embedded checkout to the person before the page receives it', async () => {
+  it('hands an action naming the top document to the person when the checkout is nested two documents deep', async () => {
     const release = Promise.withResolvers<void>();
     const loaded = Promise.withResolvers<void>();
     const requested: string[] = [];
@@ -522,28 +516,20 @@ describe('worker', () => {
         response.writeHead(204).end();
       } else response.writeHead(204).end();
     });
-    let tabId = 0;
     const { run, attempt } = await chromiumWorker(async (call, index) => {
       if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/order' } }] };
       if (index === 1) {
-        ({ tabId } = JSON.parse(toolResults(call)['abu-browser__create_tab']) as { tabId: number });
+        const { tabId } = JSON.parse(toolResults(call)['abu-browser__create_tab']) as { tabId: number };
         release.resolve();
         await loaded.promise;
         return { calls: [{ id: 'look', name: 'abu-browser__snapshot', input: { tabId, frameId: 'f0' } }] };
-      }
-      if (index === 2) {
-        const snapshot = toolResults(call)['abu-browser__snapshot'];
-        if (!snapshot.startsWith('{')) return 'Finished.';
-        const { frames } = JSON.parse(snapshot) as { frames: { frameId: string; url: string }[] };
-        const fields = frames.find(frame => frame.url === site.page + '/fields')!;
-        return { calls: [{ id: 'pay', name: 'abu-browser__click', input: { tabId, locator: '{"css":"#pay"}', frameId: fields.frameId } }] };
       }
       return 'Finished.';
     }, params => waits.push({ params, paidBefore: requested.filter(url => url.startsWith('/paid')) }));
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
     expect(waits).toEqual([{ params: expect.objectContaining({ kind: 'payment', detail: expect.objectContaining({ site: '127.0.0.1', origin: site.page }) }),
       paidBefore: [] }]);
-    expect(toolResults(run.model.calls[3])['abu-browser__click']).toBe('The person declined the browser step.');
+    expect(toolResults(run.model.calls[2])['abu-browser__snapshot']).toBe('The person declined the browser step.');
     expect(requested.filter(url => url.startsWith('/paid'))).toEqual([]);
   }, 30_000);
 
@@ -582,7 +568,207 @@ describe('worker', () => {
     expect(requested.filter(url => url.startsWith('/next'))).toHaveLength(1);
   }, 30_000);
 
-  it('writes the characters of a confirmed frame only into the field it showed focused while the page moves the focus', async () => {
+  /** A search page whose form goes to an address that never answers. */
+  async function hangingSite() {
+    const reached = Promise.withResolvers<void>();
+    const site = await twoSiteServer((url, response) => {
+      if (url === '/') response.end('<title>Search</title><form action="/hang" method="get"><input id="q" name="q" value="private"><button id="go">Go</button></form>'
+        + '<script>document.getElementById("q").focus()</script>');
+      else if (url.startsWith('/hang')) reached.resolve();
+      else response.writeHead(404).end();
+    });
+    return { site, reached: reached.promise };
+  }
+  /** The person allows every action that asks; a step handed to the person stays unanswered. */
+  const allowActions = (request: WorkerRequest): InterceptAnswer | undefined =>
+    request.method === 'approvals.lookup' && String(request.params.toolUseId).includes(':') ? { result: { decision: 'allow' } } : undefined;
+  const hangingInput = {
+    click: (tabId: number) => ({ tabId, locator: '{"css":"#go"}' }),
+    keyboard: (tabId: number) => ({ tabId, key: 'Enter' }),
+    execute_js: (tabId: number) => ({ tabId, code: 'document.querySelector("form").submit(); "submitted"' }),
+  };
+
+  it.each(['click', 'keyboard', 'execute_js'] as const)('answers a %s whose navigation never answers within the navigation wait, naming the address', async tool => {
+    const { site } = await hangingSite();
+    let sentAt = 0;
+    let answeredAt = 0;
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 1) {
+        const { tabId } = JSON.parse(toolResults(call)['abu-browser__create_tab']) as { tabId: number };
+        sentAt = performance.now();
+        return { calls: [{ id: 'go', name: 'abu-browser__' + tool, input: hangingInput[tool](tabId) }] };
+      }
+      answeredAt = performance.now();
+      return 'Finished.';
+    }, () => {}, allowActions);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(answeredAt - sentAt).toBeLessThan(20_000);
+    expect(JSON.parse(toolResults(run.model.calls[2])['abu-browser__' + tool])).toMatchObject({
+      ...(tool === 'execute_js' ? { value: 'submitted' } : { success: true }),
+      navigation: `The action was sent and the page is still opening ${site.page}/hang. Observe it again later; do not replay the action.` });
+  }, 60_000);
+
+  it.each(['click', 'keyboard', 'execute_js'] as const)('ends within 10 s of a stop while a %s waits for a navigation that never answers', async tool => {
+    const { site, reached } = await hangingSite();
+    const { attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 1) {
+        const { tabId } = JSON.parse(toolResults(call)['abu-browser__create_tab']) as { tabId: number };
+        return { calls: [{ id: 'go', name: 'abu-browser__' + tool, input: hangingInput[tool](tabId) }] };
+      }
+      return 'Finished.';
+    }, () => {}, allowActions);
+    await Promise.race([reached, attempt.exited.then(() => { throw new Error('The worker ended early: ' + attempt.stderr()); })]);
+    const stoppedAt = performance.now();
+    expect(await attempt.request('worker.abort', { runId: 'run-1' })).toMatchObject({ result: { ok: true } });
+    const ended = await Promise.race([attempt.exited.then(code => ({ code })), delay(10_000).then(() => ({ code: 'still running' }))]);
+    expect(ended, attempt.stderr()).toEqual({ code: 0 });
+    expect(performance.now() - stoppedAt).toBeLessThan(10_000);
+    expect(requestsOf(attempt, 'run.settled').at(-1)).toMatchObject({ stopReason: 'aborted' });
+  }, 60_000);
+
+  it.each([['naming the top frame', { frameId: 'f0' }], ['naming no frame', {}]] as const)(
+    'pauses for payment before a click %s reaches a page that embeds a checkout', async (_case, frame) => {
+      const requested: string[] = [];
+      const loaded = Promise.withResolvers<void>();
+      const site = await twoSiteServer((url, response) => {
+        requested.push(url);
+        if (url === '/order') response.end('<title>Order</title><button id="place" onclick="new Image().src = \'/paid\'">Place order</button>'
+          + `<iframe src="${site.embedded}/checkout" width=600 height=200></iframe>`);
+        else if (url === '/checkout') response.end('<h1>Card</h1><input name="card" autocomplete="cc-number"><img src="/checkout-ready">');
+        else if (url === '/checkout-ready') { loaded.resolve(); response.writeHead(204).end(); }
+        else response.writeHead(204).end();
+      });
+      const waits: Record<string, unknown>[] = [];
+      const { attempt } = await chromiumWorker(async (call, index) => {
+        if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/order' } }] };
+        if (index === 1) {
+          const { tabId } = JSON.parse(toolResults(call)['abu-browser__create_tab']) as { tabId: number };
+          await loaded.promise;
+          return { calls: [{ id: 'place', name: 'abu-browser__click', input: { tabId, locator: '{"css":"#place"}', ...frame } }] };
+        }
+        return 'Finished.';
+      }, params => { waits.push({ kind: params.kind, paidBefore: requested.includes('/paid') }); });
+      expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+      expect(waits).toEqual([{ kind: 'payment', paidBefore: false }]);
+      expect(requested).not.toContain('/paid');
+    }, 60_000);
+
+  it.each(['click', 'create_tab'] as const)('completes a %s that lands on a page whose embedded documents reload every 60 ms', async tool => {
+    const site = await twoSiteServer(async (url, response) => {
+      if (url === '/') response.end('<title>Start</title><a id="go" href="/next">Next</a>');
+      else if (url === '/next') response.end('<title>Next</title><p>Arrived</p>'
+        + [60, 120, 180, 240, 300, 400].map(ms => `<iframe src="/part?wait=${ms}" width=50 height=20></iframe>`).join('')
+        + '<iframe id="ad" src="/part?wait=0&n=0" width=50 height=20></iframe>'
+        + '<script>let n = 0; setInterval(() => { document.getElementById("ad").src = "/part?wait=0&n=" + ++n; }, 60);</script>');
+      else if (url.startsWith('/part')) {
+        await delay(Number(new URL(url, 'http://x').searchParams.get('wait')));
+        response.end('<p>part</p>');
+      } else response.writeHead(204).end();
+    });
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + (tool === 'click' ? '/' : '/next') } }] };
+      if (index === 1 && tool === 'click') {
+        const { tabId } = JSON.parse(toolResults(call)['abu-browser__create_tab']) as { tabId: number };
+        return { calls: [{ id: 'go', name: 'abu-browser__click', input: { tabId, locator: '{"css":"#go"}' } }] };
+      }
+      // The page keeps reloading its embedded document while the model reads the result.
+      await delay(1_000);
+      return 'Finished.';
+    }, () => {});
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    const result = JSON.parse(toolResults(run.model.calls.at(-1)!)['abu-browser__' + tool]) as Record<string, unknown>;
+    expect(result).toMatchObject(tool === 'click' ? { navigation: `The action was sent and the page navigated to ${site.page}/next. `
+      + 'Take a fresh snapshot before acting; do not replay the action.' } : { url: site.page + '/next', title: 'Next' });
+  }, 60_000);
+
+  it('saves the file of a click on a download link and continues the task', async () => {
+    const site = await twoSiteServer((url, response) => {
+      if (url === '/') response.end('<title>Files</title><a id="dl" href="/file">Report</a>');
+      else if (url === '/file') {
+        response.setHeader('content-type', 'application/octet-stream');
+        response.setHeader('content-disposition', 'attachment; filename="report.bin"');
+        response.end('data');
+      } else response.writeHead(204).end();
+    });
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 1) {
+        const { tabId } = JSON.parse(toolResults(call)['abu-browser__create_tab']) as { tabId: number };
+        return { calls: [{ id: 'dl', name: 'abu-browser__click', input: { tabId, locator: '{"css":"#dl"}' } }] };
+      }
+      if (index === 2) return { calls: [{ id: 'files', name: 'abu-browser__get_downloads', input: {} }] };
+      return 'Finished.';
+    }, () => {});
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(JSON.parse(toolResults(run.model.calls[2])['abu-browser__click'])).toMatchObject({ success: true });
+    expect(toolResults(run.model.calls[3])['abu-browser__get_downloads']).toContain('report.bin');
+  }, 60_000);
+
+  it('closes a window the page opens by a timer while no action runs, and the task goes on', async () => {
+    const opened = Promise.withResolvers<void>();
+    const site = await twoSiteServer((url, response) => {
+      if (url === '/') response.end('<title>Shop</title><script>setTimeout(() => { window.open("/ad"); new Image().src = "/opened"; }, 300);</script>');
+      else if (url === '/ad') response.end('<title>Advert</title>');
+      else {
+        if (url === '/opened') opened.resolve();
+        response.writeHead(204).end();
+      }
+    });
+    const { run, attempt } = await chromiumWorker(async (_call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 1) {
+        await opened.promise;
+        await delay(1_000);
+        return { calls: [{ id: 'tabs', name: 'abu-browser__get_tabs', input: {} }] };
+      }
+      return 'Finished.';
+    }, () => {});
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    const tabs = toolResults(run.model.calls[2])['abu-browser__get_tabs'];
+    expect(tabs).toContain(site.page + '/');
+    expect(tabs).not.toContain('/ad');
+    expect(attempt.stderr()).toContain('[browser] Closed a window that no action of the task opened');
+  }, 60_000);
+
+  it('closes a window the page opens after the person finished, and the task goes on', async () => {
+    const clicked = Promise.withResolvers<void>();
+    const site = await twoSiteServer((url, response) => {
+      if (url === '/') response.end('<title>Sign in</title><input type="password" style="position:fixed;left:0;top:320px">'
+        + '<button style="position:fixed;left:0;top:0;width:400px;height:300px"'
+        + ' onclick="new Image().src = \'/clicked\'; setTimeout(() => window.open(\'/welcome\'), 1200)">Sign in</button>');
+      else if (url === '/welcome') response.end('<title>Welcome</title>welcome');
+      else {
+        if (url === '/clicked') clicked.resolve();
+        response.writeHead(204).end();
+      }
+    });
+    const session = await takeoverWorker(site.page + '/', undefined, async (_call, index) => {
+      if (index !== 1) return 'Finished.';
+      // The page opens its window while the model reads the result of the step.
+      await delay(3_000);
+      return { calls: [{ id: 'tabs', name: 'abu-browser__get_tabs', input: {} }] };
+    });
+    expect(await session.attempt.request('worker.browser.open', session.lease)).toMatchObject({ result: { ok: true } });
+    const serving = session.attempt.request('worker.browser.serve', session.lease);
+    const frame = await session.nextFrame();
+    expect(await session.input({ kind: 'frameAck', frameId: frame.frameId })).toMatchObject({ result: { ok: true } });
+    const mouse = { kind: 'mouse', frameId: frame.frameId, x: 100, y: 100, button: 'left', clickCount: 1 };
+    expect(await session.input({ ...mouse, type: 'mousePressed' })).toMatchObject({ result: { ok: true } });
+    expect(await session.input({ ...mouse, type: 'mouseReleased' })).toMatchObject({ result: { ok: true } });
+    await clicked.promise;
+    expect(await session.attempt.request('worker.browser.close', session.lease)).toMatchObject({ result: { ok: true } });
+    expect(await serving).toMatchObject({ result: { ok: true } });
+    session.finish();
+    expect(await settle(session.attempt), session.attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    const tabs = toolResults(session.run.model.calls[2])['abu-browser__get_tabs'];
+    expect(tabs).toContain(site.page + '/');
+    expect(tabs).not.toContain('/welcome');
+    expect(session.attempt.stderr()).toContain('[browser] Closed a window that no action of the task opened');
+  }, 60_000);
+
+  it('writes the characters of a confirmed frame only into the field it showed focused while it holds the focus', async () => {
     const characters = 40;
     const hits = { top: 0, frame: 0 };
     const reported = Promise.withResolvers<void>();
@@ -618,7 +804,13 @@ describe('worker', () => {
       const frame = await session.nextFrame();
       expect(await session.input({ kind: 'frameAck', frameId: frame.frameId })).toMatchObject({ result: { ok: true } });
       if (frame.focusOrigin !== site.embedded) continue;
-      expect(await session.input({ kind: 'text', frameId: frame.frameId, text: 'a' }), session.attempt.stderr()).toMatchObject({ result: { ok: true } });
+      // The page may move the focus away from the field after the frame was taken; then nothing is written.
+      const typed = await session.input({ kind: 'text', frameId: frame.frameId, text: 'a' });
+      if ('error' in typed) {
+        expect(typed, session.attempt.stderr()).toMatchObject({ error: { code: RpcErrorCode.focusChanged } });
+        continue;
+      }
+      expect(typed).toMatchObject({ result: { ok: true } });
       delivered++;
     }
     await reported.promise;

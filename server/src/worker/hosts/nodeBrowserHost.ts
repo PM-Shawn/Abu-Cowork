@@ -48,7 +48,7 @@ function actionData(outcome: NodeBrowserActionOutcome): unknown {
     ? { ...outcome.value, navigation: outcome.navigated } : { value: outcome.value, navigation: outcome.navigated };
 }
 
-type NetworkBinding = Awaited<ReturnType<Awaited<ReturnType<typeof createNodeBrowserNetwork>>['bind']>>;
+type NetworkBinding = NonNullable<Awaited<ReturnType<Awaited<ReturnType<typeof createNodeBrowserNetwork>>['bind']>>>;
 interface Tab {
   id: number;
   resource: NodeBrowserPage;
@@ -97,7 +97,7 @@ export async function createNodeBrowserHost(options: {
     if (errors.length > 1) throw new AggregateError(errors, 'Browser page resources could not be released');
   }
   try {
-  const network = await createNodeBrowserNetwork({ browser: lifecycle.browser, runId: options.runId,
+  const network = await createNodeBrowserNetwork({ browser: lifecycle.browser, browserContextId: lifecycle.browserContextId, runId: options.runId,
     conversationId: options.conversationId, notifyFailure: failed,
     permitsDocument(url, parent, invocation) {
       const origin = normalizeBrowserOrigin(url);
@@ -234,10 +234,17 @@ export async function createNodeBrowserHost(options: {
     tab.dialogHandle = native;
     own(pairDialog(tab));
   });
-  async function register(resource: NodeBrowserPage, created: boolean): Promise<Tab> {
+  /** The tab of a page; undefined when the page was a window the task keeps none for, which is closed. */
+  async function register(resource: NodeBrowserPage, created: boolean): Promise<Tab | undefined> {
     lifecycle.assertActive();
     if (tabs.size >= 16) throw new RuntimeCapabilityFailure('This browser has reached its tab limit');
-    const tab: Tab = { id: ++tabSequence, resource, network: await network.bind(resource, created), busy: false, dialogWaiters: new Set(),
+    const bound = await network.bind(resource, created);
+    if (!bound) {
+      resource.dispose();
+      resources.delete(resource);
+      return undefined;
+    }
+    const tab: Tab = { id: ++tabSequence, resource, network: bound, busy: false, dialogWaiters: new Set(),
       loginHistory: createBrowserLoginHistory(() => resource.session.send('Page.getNavigationHistory')) };
     tabs.set(tab.id, tab);
     currentTab ??= tab.id;
@@ -284,17 +291,36 @@ export async function createNodeBrowserHost(options: {
   };
   const explicitPages = new WeakSet<Parameters<typeof makeResource>[0]>();
   const creating = new Set<Promise<Parameters<typeof makeResource>[0]>>();
-  for (const page of lifecycle.context.pages()) { explicitPages.add(page); await register(await makeResource(page), true); }
+  /** The tab of a page the task created; such a page is never closed by its binding. */
+  async function registerCreated(page: Parameters<typeof makeResource>[0]): Promise<Tab> {
+    const tab = await register(await makeResource(page), true);
+    if (!tab) throw new RuntimeCapabilityFailure('The network closed a page the task created');
+    return tab;
+  }
+  for (const page of lifecycle.context.pages()) { explicitPages.add(page); await registerCreated(page); }
   lifecycle.context.on('page', page => {
     const original = (async () => {
       await Promise.allSettled([...creating]);
       if (explicitPages.has(page)) return;
-      const resource = await makeResource(page);
-      const tab = await register(resource, false);
+      const [made] = await Promise.allSettled([(async () => {
+        const resource = await makeResource(page);
+        return { resource, tab: await register(resource, false) };
+      })()]);
+      // A window that closed before it was followed, as one closed at the end of a takeover, leaves nothing to follow.
+      if (made.status === 'rejected') {
+        if (page.isClosed()) return;
+        throw made.reason;
+      }
+      const { resource, tab } = made.value;
+      if (!tab) return;
       // A window the person opened during a takeover becomes what the screen shows.
       const opener = [...tabs.values()].find(candidate => candidate.network.nativeId === tab.network.openerId);
       if (opener && options.takeover.holds(opener.resource.page)) {
         await options.takeover.opened(page, opener.resource.page, () => screenContext(resource));
+      } else if (tab.network.takeover) {
+        // The takeover that opened the window ended while the window was followed.
+        await page.close();
+        console.info('[browser] Closed a window that no action of the task opened', normalizeBrowserOrigin(page.url()) ?? 'without a website');
       }
     })();
     own(original);
@@ -306,7 +332,7 @@ export async function createNodeBrowserHost(options: {
       const page = await original;
       explicitPages.add(page);
       const existing = [...tabs.values()].find(tab => tab.resource.page === page);
-      return existing ?? await register(await makeResource(page), true);
+      return existing ?? await registerCreated(page);
     } finally { creating.delete(original); }
   }
   function tabFor(payload: Record<string, unknown>): Tab {
@@ -328,7 +354,7 @@ export async function createNodeBrowserHost(options: {
     const site = (target.frameId === 'f0' ? await tab.loginHistory.site(topUrl) : undefined)
       ?? (await options.daemon.request('browser.login.load', { url: origin })).site;
     const gate = (top: string, frames: { url: string; origin?: string | null }[]) => evaluateCloudBrowserAction({ config: options.config(),
-      mode: options.mode, ceiling: options.ceiling, name, input, topUrl: top, frames });
+      mode: options.mode, ceiling: options.ceiling, name, input, topUrl: top, frames, pageFrames: frames });
     const original = [{ url, origin }];
     const initial = gate(topUrl, original);
     if (initial.outcome === 'deny') return { success: false, message: 'Error: ' + initial.denialReason };
@@ -336,8 +362,14 @@ export async function createNodeBrowserHost(options: {
     if ((await target.world.currentFrame()).url !== url || tab.resource.page.url() !== topUrl) {
       throw new RuntimeCapabilityFailure('The browser navigation changed');
     }
-    const allowed = await options.takeover.wait(tab.resource.page, kind, toolUseId, { site, origin, targetId: target.nativeId },
-      () => screenContext(tab.resource));
+    let allowed: boolean;
+    try {
+      allowed = await options.takeover.wait(tab.resource.page, kind, toolUseId, { site, origin, targetId: target.nativeId },
+        () => screenContext(tab.resource));
+    } finally {
+      // Windows the takeover opened that have no tab yet close with it, as the ones it shows do.
+      if (!options.signal.aborted && !tab.resource.page.isClosed()) await network.closeTakeoverWindows(tab.network.nativeId);
+    }
     if (!allowed) return { success: false, message: 'The person declined the browser step.' };
     logins.completed(site);
     const frames = await tab.resource.frames();
@@ -361,12 +393,13 @@ export async function createNodeBrowserHost(options: {
     const origins = Object.fromEntries(relevant.flatMap(frame => frame.origin ? [[frame.frameId, frame.origin]] : []));
     const approvedConfig = options.config();
     const gate = listing ? undefined : evaluateCloudBrowserAction({ config: approvedConfig, mode: options.mode,
-      ceiling: options.ceiling, name, input, topUrl, frames: relevant });
+      ceiling: options.ceiling, name, input, topUrl, frames: relevant, pageFrames: frames });
     if (gate?.outcome === 'deny') return 'Error: ' + gate.denialReason;
     const handled = await options.daemon.request('approvals.lookup', { toolUseId });
     if (handled) return handled.decision === 'allow' ? 'The person completed the browser step.' : 'The person declined the browser step.';
     if (tab && !navigation) {
-      const wait = await inspectBrowserWait(tab.resource, relevant);
+      // A sign-in or a payment anywhere on the page is the person's, whichever frame the action names.
+      const wait = await inspectBrowserWait(tab.resource, frames);
       if (gate?.outcome === 'pauseForPayment') {
         return (await handoff(tab, 'payment', toolUseId, wait?.kind === 'payment' ? wait.target : tab.resource.resolve(), name, input)).message;
       }
@@ -399,7 +432,7 @@ export async function createNodeBrowserHost(options: {
     if (input.site !== url.hostname && input.site !== url.origin) return 'Error: The requested site differs from the current page';
     const name = 'abu-browser__request_user_verification';
     const gate = evaluateCloudBrowserAction({ config: options.config(), mode: options.mode, ceiling: options.ceiling,
-      name, input, topUrl: url.href, frames: [] });
+      name, input, topUrl: url.href, frames: [], pageFrames: [] });
     if (gate.outcome === 'deny') return 'Error: ' + gate.denialReason;
     if (gate.ask) {
       const digest = externalInputDigest({ name, input, origin: url.origin });
@@ -410,13 +443,14 @@ export async function createNodeBrowserHost(options: {
     await tab.resource.frames();
     return (await handoff(tab, gate.outcome === 'pauseForPayment' ? 'payment' : input.reason, context.toolCallId, tab.resource.resolve(), name, input)).message;
   }
-  async function dom(tab: Tab, action: string, payload: Record<string, unknown>, invocation: NodeBrowserInvocation) {
+  async function dom(tab: Tab, action: string, payload: Record<string, unknown>, invocation: NodeBrowserInvocation,
+    limitMs: number): Promise<NodeBrowserActionOutcome> {
     const record = tab.resource.resolve(typeof payload.frameId === 'string' ? payload.frameId : 'f0');
     if (typeof payload.expectedOrigin !== 'string' || payload.expectedOrigin !== record.origin) {
       throw new RuntimeCapabilityFailure('The document differs from this invocation\'s approved origin');
     }
     invocation.signal.throwIfAborted();
-    const operation = record.world.start(action, payload);
+    const operation = record.world.start(action, payload, limitMs);
     const acknowledgements: Promise<PromiseSettledResult<void>>[] = [];
     const abort = () => {
       const original = operation.cancel(invocation.signal.reason);
@@ -435,9 +469,19 @@ export async function createNodeBrowserHost(options: {
     }
     if (errors.length === 1) throw errors[0];
     if (errors.length > 1) throw new AggregateError(errors, 'Browser cancellation acknowledgements failed');
-    return actionData(outcome.value);
+    return outcome.value;
   }
-  async function keyboard(tab: Tab, payload: Record<string, unknown>, invocation: NodeBrowserInvocation) {
+  /** The outcome of `operation`; a stop ends its wait for the navigation it started. */
+  async function untilStopped(operation: { result: Promise<NodeBrowserActionOutcome>; cancel(): void | Promise<void> }, invocation: NodeBrowserInvocation) {
+    const stop = () => {
+      const cancelled = operation.cancel();
+      if (cancelled) own(cancelled);
+    };
+    invocation.signal.addEventListener('abort', stop, { once: true });
+    if (invocation.signal.aborted) stop();
+    try { return await operation.result; } finally { invocation.signal.removeEventListener('abort', stop); }
+  }
+  async function keyboard(tab: Tab, payload: Record<string, unknown>, invocation: NodeBrowserInvocation): Promise<NodeBrowserActionOutcome> {
     await tab.resource.page.bringToFront();
     let record = tab.resource.resolve();
     let session = record.session;
@@ -464,18 +508,17 @@ export async function createNodeBrowserHost(options: {
     const expected = record.frameId === 'f0' ? invocation.authorization.expectedOrigin
       : invocation.authorization.expectedFrameOrigins?.[record.frameId];
     if (!expected || record.origin !== expected) throw new RuntimeCapabilityFailure('The focused document has no matching origin approval');
-    await record.world.unsent();
     invocation.signal.throwIfAborted();
     const event = keyEventFor({ key: String(payload.key), modifiers: payload.modifiers as string[] | undefined });
     const message = `Key press: ${String(payload.key)}`;
-    const pressed = await record.world.issue(() => tab.resource.session.send('Input.dispatchKeyEvent',
-      { ...event, type: event.text ? 'keyDown' : 'rawKeyDown', unmodifiedText: event.text }));
+    const pressed = await untilStopped(record.world.input(() => tab.resource.session.send('Input.dispatchKeyEvent',
+      { ...event, type: event.text ? 'keyDown' : 'rawKeyDown', unmodifiedText: event.text })), invocation);
     // The key's release belongs to the document that received the press.
-    if (pressed.navigated !== undefined) return { success: true, message, navigation: pressed.navigated };
+    if (pressed.navigated !== undefined) return { ...pressed, value: { success: true, message } };
     invocation.signal.throwIfAborted();
     await tab.resource.session.send('Input.dispatchKeyEvent', { key: event.key, code: event.code, windowsVirtualKeyCode: event.windowsVirtualKeyCode,
       modifiers: event.modifiers, type: 'keyUp' });
-    return { success: true, message };
+    return { value: { success: true, message } };
   }
   const backend = {
     isConnected: () => lifecycle.browser.isConnected() && !closing,
@@ -511,7 +554,7 @@ export async function createNodeBrowserHost(options: {
           const source = tab.dialog && tab.resource.dialogSource(tab.dialog.opening);
           if (!source) return { success: false, error: 'The browser dialog is unavailable.' };
           const facts = { mode: options.mode, ceiling: options.ceiling, name: invocation.toolName, input: invocation.input,
-            topUrl: tab.resource.page.url(), frames: [source] };
+            topUrl: tab.resource.page.url(), frames: [source], pageFrames: [] };
           const gate = evaluateCloudBrowserAction({ ...facts, config: options.config() });
           if (gate.outcome !== 'allow' || (gate.ask && !evaluateCloudBrowserAction({ ...facts, config: invocation.approvedConfig }).ask)) {
             return { success: false, error: 'The website permissions do not allow this dialog response.' };
@@ -548,7 +591,7 @@ export async function createNodeBrowserHost(options: {
           const topUrl = navigating ? String(payload.url) : tab.resource.page.url();
           const relevant = navigating ? [] : typeof payload.frameId === 'string' ? frameAncestry(frames, payload.frameId) : frames;
           const facts = { mode: options.mode, ceiling: options.ceiling, name: invocation.toolName, input: invocation.input,
-            topUrl, frames: relevant };
+            topUrl, frames: relevant, pageFrames: navigating ? [] : frames };
           const latestConfig = options.config();
           const decision = evaluateCloudBrowserAction({ ...facts, config: latestConfig });
           if (decision.outcome === 'deny') return { success: false, error: 'Error: ' + decision.denialReason };
@@ -557,7 +600,7 @@ export async function createNodeBrowserHost(options: {
             return { success: false, error: 'The website now requires approval for this action.' };
           }
           if (decision.outcome === 'pauseForPayment' && action !== 'navigate') {
-            const wait = await inspectBrowserWait(tab.resource, relevant);
+            const wait = await inspectBrowserWait(tab.resource, frames);
             throw new BrowserHandoffRequired(() => handoff(tab, 'payment', invocation.toolUseId,
               wait?.kind === 'payment' ? wait.target : main, invocation.toolName, invocation.input));
           }
@@ -566,6 +609,10 @@ export async function createNodeBrowserHost(options: {
           if (!readOnly) lease = tab.network.begin(main.loaderId, invocation, ['click', 'keyboard'].includes(action) && !payload.frameId);
           currentTab = tab.id;
           let data: unknown;
+          // Set while a navigation the action started is still opening; the browser answers no page command until it ends.
+          let opening = false;
+          const outcomeData = (outcome: NodeBrowserActionOutcome) => { opening = outcome.opening === true; return actionData(outcome); };
+          const limitMs = Math.min(timeoutMs ?? 30_000, 120_000);
           if (action === 'navigate') {
             const mode = payload.action ?? 'goto';
             const page = tab.resource.page;
@@ -625,13 +672,9 @@ export async function createNodeBrowserHost(options: {
             await main.world.currentFrame();
           } else if (action === 'execute_js') {
             if (invocation.authorization.expectedOrigin !== main.origin) throw new RuntimeCapabilityFailure('Script origin changed after approval');
-            const cancel = () => { own(tab.resource.session.send('Runtime.terminateExecution')); };
-            invocation.signal.addEventListener('abort', cancel, { once: true });
-            try {
-              invocation.signal.throwIfAborted();
-              data = actionData(await main.world.evaluateMain(String(payload.code)));
-            } finally { invocation.signal.removeEventListener('abort', cancel); }
-          } else if (action === 'keyboard') data = await keyboard(tab, payload, invocation);
+            invocation.signal.throwIfAborted();
+            data = outcomeData(await untilStopped(main.world.evaluateMain(String(payload.code)), invocation));
+          } else if (action === 'keyboard') data = outcomeData(await keyboard(tab, payload, invocation));
           else if (action === 'download') {
             const frame = tab.resource.resolve(typeof payload.frameId === 'string' ? payload.frameId : 'f0');
             if (payload.expectedOrigin !== frame.origin) throw new RuntimeCapabilityFailure('Download origin changed after approval');
@@ -647,7 +690,7 @@ export async function createNodeBrowserHost(options: {
                 if (invocation.signal.aborted) abortWait();
               });
               try {
-                await dom(tab, 'click', payload, invocation);
+                await dom(tab, 'click', payload, invocation, limitMs);
                 const claimed = await Promise.race([armed.arrived, stopped, new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), waitMs); })]);
                 invocation.signal.throwIfAborted();
                 data = claimed ? await downloads.wait(claimed.id, waitMs, invocation.signal)
@@ -671,14 +714,23 @@ export async function createNodeBrowserHost(options: {
               }
               forwarded = { ...payload, files };
             }
-            data = await dom(tab, action, forwarded, invocation);
+            // A click on a download link saves the file as the download tool does.
+            const armed = action === 'click' ? downloads.arm(target.nativeId, target.loaderId, invocation) : undefined;
+            try {
+              data = outcomeData(await dom(tab, action, forwarded, invocation, limitMs));
+              const claimed = armed?.claimed;
+              if (claimed) {
+                const download = await downloads.wait(claimed.id, limitMs, invocation.signal);
+                data = data !== null && typeof data === 'object' && !Array.isArray(data) ? { ...data, download } : { value: data, download };
+              }
+            } finally { armed?.dispose(); }
             if (action === 'snapshot' && (!payload.frameId || payload.frameId === 'f0') && data && typeof data === 'object') data = { ...data, frames };
           }
           if (lease?.blocked) return { success: false, error: lease.message };
           if (action !== 'execute_js' && data && typeof data === 'object' && 'success' in data && data.success === false) {
             return { success: false, data, error: 'message' in data ? String(data.message) : 'The browser action did not complete' };
           }
-          if (['navigate', 'click', 'keyboard'].includes(action) && !tab.resource.page.isClosed()) {
+          if (['navigate', 'click', 'keyboard'].includes(action) && !opening && !tab.resource.page.isClosed()) {
             const wait = await inspectBrowserWait(tab.resource);
             if (wait) {
               invocation.operation.recordAction(action, true);

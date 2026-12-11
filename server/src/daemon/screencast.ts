@@ -13,8 +13,15 @@ export interface FieldInput {
   autoRepeat?: boolean;
 }
 
-/** The element that had the focus in a shown frame. `write` is false once it is gone or takes no input. */
-export interface FocusedField { write(input: FieldInput): Promise<boolean> }
+/** The element that had the focus in a shown frame; the body when the document focused no element. */
+export interface FocusedField {
+  /** The element takes typed text: characters reach it through `write`. */
+  readonly text: boolean;
+  /** Writes into the element while it holds the focus; false once it is gone, takes no text or lost the focus. */
+  write(input: FieldInput): Promise<boolean>;
+  /** The element still holds the focus and still takes no typed text. */
+  holdsFocus(): Promise<boolean>;
+}
 
 export type ScreenContext = { url: string; focusOrigin: string | null; field: FocusedField | null };
 
@@ -56,6 +63,11 @@ interface CastSession {
 
 /** Consecutive frames whose page changed while it was read, after which the screen ends with that error. */
 const MAX_CHANGED_READS = 50;
+/**
+ * How long Chromium may hold a picture newer than the one shown before the screen ends. A page that does not change
+ * gets no new picture from Chromium and keeps its screen.
+ */
+export const SCREEN_STALL_MS = 10_000;
 
 /** A page the screen shows: its CDP session, what the screen reads from it and its document version. */
 export interface ScreenSource {
@@ -124,11 +136,17 @@ export class Screencast {
     const displayed = this.displayed;
     if (!displayed) throw this.moved && this.serving ? new FocusChanged() : new Error('The browser is not being displayed');
     if (input.frameId !== displayed.id) throw new FocusChanged();
-    // Characters are written into the element the confirmed frame showed focused, whatever has the focus now.
+    // Characters go to the element the confirmed frame showed focused, and only while it holds the focus.
     const typed = input.kind === 'mouse' ? undefined : fieldInput(input);
     if (typed) {
-      if (!displayed.field || !await displayed.field.write(typed)) throw new FocusChanged();
-      return;
+      const field = displayed.field;
+      if (!field) throw new FocusChanged();
+      if (field.text) {
+        if (!await field.write(typed)) throw new FocusChanged();
+        return;
+      }
+      // A control, or the page with no element focused, takes the key itself.
+      if (input.kind === 'text' || !await field.holdsFocus()) throw new FocusChanged();
     }
     if (input.kind === 'text') throw new Error('Text input reaches the page only through its field');
     const { kind, frameId: _frameId, ...params } = input;
@@ -153,6 +171,8 @@ export class Screencast {
     let wake = Promise.withResolvers<void>();
     let closed = false;
     let overflow = false;
+    let stalled = false;
+    let stall: ReturnType<typeof setTimeout> | undefined;
     let changedReads = 0;
     // Sources whose session closed; nothing more is sent to them.
     const gone = new Set<ScreenSource>();
@@ -173,6 +193,11 @@ export class Screencast {
           return;
         }
         if (closed) return;
+        // The screen falls behind from the first picture it has not shown.
+        stall ??= setTimeout(() => {
+          stalled = true;
+          stop();
+        }, SCREEN_STALL_MS);
         frames.push({ frame, source, context: Promise.allSettled([this.observe(source)]) });
         wake.resolve();
       };
@@ -223,6 +248,8 @@ export class Screencast {
           continue;
         }
         changedReads = 0;
+        clearTimeout(stall);
+        stall = undefined;
         const bytes = Buffer.from(frame.data, 'base64');
         const { url, focusOrigin, field } = observed.value.value;
         const header = ScreencastFrameHeaderSchema.parse({ frameId: ++this.frameId, size: bytes.length,
@@ -236,7 +263,9 @@ export class Screencast {
         }
       }
       if (overflow) throw new Error('Chromium exceeded the screencast frame limit');
+      if (stalled) throw new Error(`The browser screen showed no new frame for ${SCREEN_STALL_MS} ms`);
     } finally {
+      clearTimeout(stall);
       stop();
       this.wake = undefined;
       unlisten();

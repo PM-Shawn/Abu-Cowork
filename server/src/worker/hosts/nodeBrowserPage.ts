@@ -2,6 +2,7 @@ import type { BrowserContext, CDPSession, Frame, Page } from 'playwright-core';
 import { RuntimeCapabilityFailure } from '@/core/tools/runtimeCapabilityFailure';
 import { normalizeBrowserOrigin } from '@/core/permissions/browserToolPolicy';
 import { createNodeBrowserWorld, PageChangedDuringObservation } from './nodeBrowserWorld';
+import { limitCommands } from './cdpLimit';
 
 interface FrameTree {
   frame: { id: string; loaderId: string; securityOrigin: string; url: string };
@@ -132,7 +133,9 @@ export function createNodeBrowserFrameObservations() {
     },
   });
 }
-const SHARED_SESSION = 'This frame does not have a separate CDP session, it is a part of the parent frame\'s session';
+/** How many times a frame scan is taken before a page that never holds still fails it. */
+const SCAN_ATTEMPTS = 20;
+const SHARED_SESSION ='This frame does not have a separate CDP session, it is a part of the parent frame\'s session';
 export interface NodeBrowserDialogOpening {
   frameId: string;
   type: string;
@@ -221,7 +224,7 @@ export async function createNodeBrowserPage(options: {
     });
     owned.once('close', () => { unobserve.get(owned)?.(); unobserve.delete(owned); });
   }
-  const session = await context.newCDPSession(page);
+  const session = limitCommands(await context.newCDPSession(page));
   observeSession(session);
   await session.send('Page.enable');
   let released = false;
@@ -231,9 +234,17 @@ export async function createNodeBrowserPage(options: {
     if (released || page.isClosed()) throw new RuntimeCapabilityFailure('Browser page is closed');
   }
   let scanning: ReturnType<typeof scanFrames> | undefined;
+  /** A scan that a frame event interrupted is taken again; a page whose embedded documents keep reloading still settles. */
+  async function stableScan() {
+    for (let attempt = 1; ; attempt++) {
+      const [scanned] = await Promise.allSettled([scanFrames()]);
+      if (scanned.status === 'fulfilled') return scanned.value;
+      if (!(scanned.reason instanceof PageChangedDuringObservation) || attempt >= SCAN_ATTEMPTS) throw scanned.reason;
+    }
+  }
   function frames() {
     if (scanning) return scanning;
-    const original = scanFrames();
+    const original = stableScan();
     scanning = original;
     void original.then(() => { if (scanning === original) scanning = undefined; },
       () => { if (scanning === original) scanning = undefined; });
@@ -250,7 +261,7 @@ export async function createNodeBrowserPage(options: {
       if (frame === page.mainFrame()) continue;
       let targetSession = sessions.get(frame);
       if (!targetSession) {
-        try { targetSession = await context.newCDPSession(frame); }
+        try { targetSession = limitCommands(await context.newCDPSession(frame)); }
         catch (error) {
           check();
           if (!(error instanceof Error) || ![SHARED_SESSION, `browserContext.newCDPSession: ${SHARED_SESSION}`].includes(error.message)) throw error;

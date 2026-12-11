@@ -91,6 +91,8 @@ export const adminMethods = {
   },
   'browser.takeover.input': { params: mutation({ ...takeover, input: browserInput }), result: ack },
   'browser.takeover.done': { params: mutation(takeover), result: ack },
+  // Withdraws an offer whose screen the desktop closed before it started; the page can be opened again at once.
+  'browser.takeover.cancel': { params: mutation({ transferId: id }), result: ack },
 };
 
 export const adminEvents = {

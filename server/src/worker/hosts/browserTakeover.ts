@@ -86,7 +86,10 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
     if (active && !active.closing && active.sessions.has(window)) active.cast.show(source(handoff, active, window));
   }
 
-  /** Follows the documents of a window; a new top document the person reached counts among the sites of the login. */
+  /**
+   * Follows the documents of a window. A new top document counts among the sites of the login when the screen shows
+   * the window as it arrives, whether the person or the page's script moved it there.
+   */
   function watch(handoff: Handoff, window: Window): void {
     const { page, opener } = window;
     const changed = () => { window.documentVersion++; };
@@ -96,9 +99,9 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
     };
     const navigated = (frame: Frame) => {
       changed();
-      if (handoff.transfer && frame === page.mainFrame()) visited();
+      if (handoff.transfer && frame === page.mainFrame() && handoff.shown === window) visited();
     };
-    // A window opened from the screen may have reached its first document before it is followed.
+    // A window opened from the screen is shown next; it may have reached its first document before it is followed.
     if (opener && handoff.transfer) visited();
     const closed = () => {
       window.unwatch();

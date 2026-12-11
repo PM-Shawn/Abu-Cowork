@@ -32,6 +32,8 @@ interface NativeLease {
 /** Root Fetch observes every redirect before dispatch; original popup policy owns permission. */
 export async function createNodeBrowserNetwork(options: {
   browser: Browser;
+  /** The browser context that holds the run's pages; requests of other contexts are refused. */
+  browserContextId: string;
   conversationId: string;
   runId: string;
   permitsDocument(url: string, parent: string | null, invocation?: NodeBrowserInvocation): boolean;
@@ -47,8 +49,12 @@ export async function createNodeBrowserNetwork(options: {
   const frameOwners = new Map<string, TargetRecord>();
   const preparing = new Map<string, Promise<TargetRecord | undefined>>();
   const leases = new Map<string, NativeLease>();
+  /** Windows the person's takeover opened, by the page that opened them. */
+  const takeoverTargets = new Map<string, string>();
   const pending = new Set<Promise<unknown>>();
   const shutdownErrors: unknown[] = [];
+  /** Answers that failed while the network closed. */
+  const closingErrors: unknown[] = [];
   let closed = false;
   let closing = false;
   let failure: RuntimeCapabilityFailure | undefined;
@@ -61,7 +67,8 @@ export async function createNodeBrowserNetwork(options: {
     pending.add(original);
     void original.then(() => { pending.delete(original); }, (cause: unknown) => {
       pending.delete(original);
-      if (closing && closed) { shutdownErrors.push(cause); return; }
+      // Chromium may report the end of the session after an answer has failed; close() decides once it knows.
+      if (closing) { closingErrors.push(cause); return; }
       failure ??= new RuntimeCapabilityFailure('Browser request control failed', { cause });
       options.notifyFailure(failure);
     });
@@ -86,6 +93,8 @@ export async function createNodeBrowserNetwork(options: {
     const existing = frameOwners.get(frameId);
     if (existing && !existing.destroyed) return existing;
     const target = infos.find(info => info.targetId === frameId);
+    // A document of another browser context (the browser's own pages) belongs to no page of the run.
+    if (target && target.browserContextId !== options.browserContextId) return undefined;
     if (target?.type === 'iframe' && target.parentFrameId) {
       const parent = await resolveFrame(target.parentFrameId, infos, request);
       if (parent && parent.contextId === target.browserContextId) { frameOwners.set(frameId, parent); return parent; }
@@ -103,7 +112,10 @@ export async function createNodeBrowserNetwork(options: {
       if (frameOwners.get(frameId) === record) return record;
     }
     if (!target || target.type !== 'page' || !target.openerId || !request?.document || request.frameId !== frameId) return undefined;
-    if (takeoverWindow(target)) return register(target);
+    if (takeoverWindow(target)) {
+      takeoverTargets.set(target.targetId, target.openerId);
+      return register(target);
+    }
     const source = targets.get(target.openerId);
     const lease = source && leases.get(source.nativeId);
     if (!source?.page || !lease || source.destroyed || source.contextId !== target.browserContextId
@@ -116,9 +128,15 @@ export async function createNodeBrowserNetwork(options: {
     policy.attach(child.contents, ticket);
     return child;
   }
+  /** Answers a paused request. A request the page dropped meanwhile, as a frame that loads another document does, needs none. */
+  async function answer(method: 'Fetch.continueRequest' | 'Fetch.failRequest', requestId: string): Promise<void> {
+    const [sent] = await Promise.allSettled([method === 'Fetch.continueRequest' ? session.send(method, { requestId })
+      : session.send(method, { requestId, errorReason: 'BlockedByClient' })]);
+    if (sent.status === 'rejected' && !(sent.reason instanceof Error && sent.reason.message.includes('Invalid InterceptionId'))) throw sent.reason;
+  }
   const paused = (event: { requestId: string; frameId: string; resourceType: string; request: { url: string } }) => {
     const original = (async () => {
-      if (closing) { await session.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' }); return; }
+      if (closing) { await answer('Fetch.failRequest', event.requestId); return; }
       let record = frameOwners.get(event.frameId);
       if (!record) {
         let ready = preparing.get(event.frameId);
@@ -135,13 +153,18 @@ export async function createNodeBrowserNetwork(options: {
         && (event.resourceType !== 'Document' || options.permitsDocument(event.request.url,
           resourceType === 'mainFrame' ? null : record.contents.getURL(), leases.get(record.nativeId)?.invocation))
         && policy.permitsRequest(record.contents.id, event.request.url, resourceType);
-      if (allowed) await session.send('Fetch.continueRequest', { requestId: event.requestId });
-      else await session.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' });
+      await answer(allowed ? 'Fetch.continueRequest' : 'Fetch.failRequest', event.requestId);
     })();
     observe(original);
   };
   session.on('Fetch.requestPaused', paused);
+  /** Closes a window the task keeps no tab for, and goes on with the task. */
+  async function closeWindow(targetId: string, url: string): Promise<void> {
+    await session.send('Target.closeTarget', { targetId });
+    console.info('[browser] Closed a window that no action of the task opened', originOf(url) ?? 'without a website');
+  }
   session.on('Target.targetDestroyed', event => {
+    takeoverTargets.delete(event.targetId);
     const record = targets.get(event.targetId);
     if (record) { record.destroyed = true; record.contents.emit('destroyed'); }
     for (const [id, value] of frameOwners) if (value === record || id === event.targetId) frameOwners.delete(id);
@@ -151,23 +174,35 @@ export async function createNodeBrowserNetwork(options: {
   await session.send('Target.setDiscoverTargets', { discover: true });
   await session.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
   return Object.freeze({ session,
+    /**
+     * Binds a page to its target. A window that neither the task created, an action of the task opened nor a takeover
+     * still running opened is closed, and the result is null.
+     */
     async bind(page: NodeBrowserPage, created = false) {
       const info = (await page.session.send('Target.getTargetInfo')).targetInfo;
       const tree = await page.nativeTree();
       if (info.type !== 'page' || info.targetId !== tree.frame.id) throw new RuntimeCapabilityFailure('Browser page target identity differs');
-      if (!created && !targets.has(info.targetId) && !takeoverWindow(info)) {
-        throw new RuntimeCapabilityFailure('This popup has no admitted original operation');
+      const takeoverOpener = takeoverTargets.get(info.targetId) ?? (takeoverWindow(info) ? info.openerId : undefined);
+      const operation = created || (targets.has(info.targetId) && !takeoverTargets.has(info.targetId));
+      if (!operation && (takeoverOpener === undefined || !options.takeoverOpens(takeoverOpener))) {
+        await closeWindow(info.targetId, info.url);
+        return null;
       }
+      if (!operation) takeoverTargets.set(info.targetId, takeoverOpener!);
       const record = register(info);
       if (record.page && record.page !== page) throw new RuntimeCapabilityFailure('Browser target already belongs to another Page');
       record.page = page;
       page.session.on('Page.frameNavigated', event => {
         if (event.frame.id === record.nativeId) { record.url = event.frame.url; policy.documentChanged(record.contents); }
       });
+      // A frame belongs to its page from the moment it attaches, before its first request.
+      page.session.on('Page.frameAttached', event => { if (!record.destroyed) frameOwners.set(event.frameId, record); });
       page.session.on('Page.frameDetached', event => { frameOwners.delete(event.frameId); });
       return Object.freeze({
         nativeId: record.nativeId,
         openerId: info.openerId,
+        /** The window belongs to the person's takeover of its opener. */
+        takeover: !operation,
         approvedNavigation(url: string): void { policy.approvedNavigation(record.contents, url); },
         begin(loaderId: string, invocation: NodeBrowserInvocation, popupEligible: boolean) {
           if (closing || leases.has(record.nativeId)) throw new RuntimeCapabilityFailure('This page already has an active browser operation');
@@ -182,11 +217,32 @@ export async function createNodeBrowserNetwork(options: {
         },
       });
     },
+    /** Closes the windows the takeover of `openerId` opened that have no page yet; the takeover has ended. */
+    async closeTakeoverWindows(openerId: string): Promise<void> {
+      for (const [targetId, opener] of [...takeoverTargets]) {
+        const record = targets.get(targetId);
+        if (opener !== openerId || record?.page) continue;
+        takeoverTargets.delete(targetId);
+        await closeWindow(targetId, record?.url ?? '');
+      }
+    },
     beginClosing(): void { closing = true; },
     async close(): Promise<void> {
       closing = true;
-      await Promise.allSettled([...pending]);
+      // A closed browser answers no command still in flight, so its requests need no answer.
+      const gone = Promise.withResolvers<void>();
+      const disconnected = () => gone.resolve();
+      options.browser.once('disconnected', disconnected);
+      session.once('close', disconnected);
+      if (closed || !options.browser.isConnected()) disconnected();
+      try { await Promise.race([Promise.allSettled([...pending]), gone.promise]); }
+      finally { options.browser.off('disconnected', disconnected); session.off('close', disconnected); }
       session.off('Fetch.requestPaused', paused);
+      // An answer the browser could not take because it closed needs none; any other failure stands.
+      for (const cause of closingErrors.splice(0)) {
+        if (closed || !options.browser.isConnected()) shutdownErrors.push(cause);
+        else failure ??= new RuntimeCapabilityFailure('Browser request control failed', { cause });
+      }
       if (failure) throw failure;
       return;
     },

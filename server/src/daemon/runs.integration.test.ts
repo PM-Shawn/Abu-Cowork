@@ -26,6 +26,8 @@ const scratch = path.join(process.cwd(), '.agent', 'daemon-run-tests');
 const workerPath = path.join(scratch, 'worker.mjs');
 const START = new Date('2026-12-10T08:00:00Z');
 const MINUTE = 60_000;
+/** How long a stopped worker has to exit before the daemon ends its process. */
+const STOP_EXIT_MS = 10_000;
 const fixtures: RunFixture[] = [];
 
 beforeAll(async () => {
@@ -189,6 +191,25 @@ describe('RunService', () => {
       await until(fixture, stateIs(fixture, 'a', 'stopped'));
       expect(existsSync(fixture.runState('a'))).toBe(false);
       expect(await fs.readFile(path.join(workspaceOf(fixture, 'a'), 'note.txt'), 'utf8')).toBe('STEP_ONE');
+    }, 60_000);
+
+    it('ends the worker of a stopped run that has not exited 10 s after the stop, and the run ends as stopped', async () => {
+      const held = heldAnswer();
+      const fixture = await open({ answer: script({ TASK_A: [{ calls: [WRITE('STEP_ONE')] }, () => held.promise] }) });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 2);
+      // The worker hangs: it neither answers the stop nor exits.
+      const [worker] = execFileSync('pgrep', ['-P', String(process.pid), '-f', workerPath], { encoding: 'utf8' }).trim().split('\n').map(Number);
+      process.kill(worker, 'SIGSTOP');
+      fixture.service.stopConversation('a');
+      await vi.advanceTimersByTimeAsync(STOP_EXIT_MS - 1);
+      expect(runOf(fixture, 'a').state).toBe('running');
+      await vi.advanceTimersByTimeAsync(1);
+      await until(fixture, stateIs(fixture, 'a', 'stopped'));
+      expect(fixture.store.db.prepare('SELECT ended_at FROM runs WHERE id = ?').get(runOf(fixture, 'a').id))
+        .toEqual({ ended_at: START.getTime() + STOP_EXIT_MS });
+      held.release('Too late.');
     }, 60_000);
 
     it('notifies on entering the wait and again after two hours, never refuses by time, and keeps the reminder time across a restart at one hour', async () => {

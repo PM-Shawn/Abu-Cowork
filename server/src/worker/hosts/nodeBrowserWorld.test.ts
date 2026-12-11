@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import type { CDPSession } from 'playwright-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createNodeBrowserWorld, NodeBrowserActionError } from './nodeBrowserWorld';
+import { BrowserCommandTimeout, CDP_COMMAND_TIMEOUT_MS } from './cdpLimit';
 
 const NAVIGATED = 'The action was sent and the page navigated to https://approved.test/next. '
   + 'Take a fresh snapshot before acting; do not replay the action.';
@@ -15,17 +16,35 @@ function boundary(options: {
   destroyed?: boolean;
   /** The action requests a navigation that replaces the document this long after the action answered; never when null. */
   requestNavigation?: number | null;
+  /** The browser refuses the action's evaluation because its context is gone. */
+  contextMissing?: boolean;
 } = {}) {
   const events = new EventEmitter();
   let loaderId = 'original-loader';
   let url = 'https://approved.test/report';
+  // Like Chromium, page commands sent while a requested navigation is pending are answered once it commits.
+  let deferred: (() => void)[] | undefined;
   const navigate = () => {
     loaderId = 'another-loader';
     url = 'https://approved.test/next?token=secret#part';
     events.emit('Runtime.executionContextsCleared', {});
     events.emit('Page.frameNavigated', { frame: { id: 'native-frame', loaderId, url } });
+    const waiting = deferred ?? [];
+    deferred = undefined;
+    for (const resume of waiting) resume();
+  };
+  /** The page requests a navigation that commits `delay` ms later, or never when null. */
+  const request = (delay: number | null) => {
+    events.emit('Page.frameRequestedNavigation', { frameId: 'native-frame', reason: 'scriptInitiated',
+      url: 'https://approved.test/next?token=secret', disposition: 'currentTab' });
+    deferred = [];
+    if (delay !== null) setTimeout(navigate, delay);
   };
   const send = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+    if (deferred && method !== 'Target.getTargetInfo') {
+      const queue = deferred;
+      await new Promise<void>(resolve => { queue.push(resolve); });
+    }
     if (method === 'Page.getFrameTree') return { frameTree: {
       frame: { id: 'native-frame', loaderId, securityOrigin: 'https://approved.test', url },
     } };
@@ -45,12 +64,8 @@ function boundary(options: {
     }
     if (method === 'Runtime.evaluate') {
       const action = String(params?.expression).includes('.handleAction(') || params?.uniqueContextId === 'original-main-context';
-      if (action && options.requestNavigation !== undefined) {
-        events.emit('Page.frameRequestedNavigation', { frameId: 'native-frame', reason: 'scriptInitiated',
-          url: 'https://approved.test/next?token=secret', disposition: 'currentTab' });
-        const delay = options.requestNavigation;
-        if (delay !== null) setTimeout(navigate, delay);
-      }
+      if (action && options.contextMissing) throw new Error('Protocol error (Runtime.evaluate): Cannot find context with specified id');
+      if (action && options.requestNavigation !== undefined) request(options.requestNavigation);
       if (action && options.destroyed) {
         navigate();
         throw new Error('Protocol error (Runtime.evaluate): Execution context was destroyed.');
@@ -68,8 +83,11 @@ function boundary(options: {
   const session = Object.assign(events, { send }) as unknown as CDPSession;
   const world = createNodeBrowserWorld({ session, frameId: 'native-frame', loaderId,
     frameHandle: 'f0', referenceBase: 0, source: '', assertActive() {} });
-  return { world, send, navigate };
+  return { world, send, navigate, request };
 }
+
+const OPENING = 'The action was sent and the page is still opening https://approved.test/next. '
+  + 'Observe it again later; do not replay the action.';
 
 afterEach(() => { vi.useRealTimers(); });
 
@@ -77,7 +95,7 @@ describe('native browser main world identity', () => {
   it('dispatches page code into the exact original default context', async () => {
     const { world, send } = boundary();
     try {
-      await expect(world.evaluateMain('document.title')).resolves.toEqual({ value: 'original page value' });
+      await expect(world.evaluateMain('document.title').result).resolves.toEqual({ value: 'original page value' });
       expect(send).toHaveBeenLastCalledWith('Page.getFrameTree');
       expect(send).toHaveBeenCalledWith('Runtime.evaluate', expect.objectContaining({
         expression: 'document.title', uniqueContextId: 'original-main-context', awaitPromise: true,
@@ -89,40 +107,40 @@ describe('native browser main world identity', () => {
   it('refuses a missing default context before dispatching page code', async () => {
     const { world, send } = boundary({ main: false });
     try {
-      await expect(world.evaluateMain('document.title')).rejects.toThrow('main world identity');
+      await expect(world.evaluateMain('document.title').result).rejects.toThrow('main world identity');
       expect(send.mock.calls.some(([, params]) => params?.expression === 'document.title')).toBe(false);
     } finally { world.dispose(); }
   });
   it('keeps the native page exception as an action failure', async () => {
     const { world } = boundary({ exception: true });
-    try { await expect(world.evaluateMain('document.title')).rejects.toBeInstanceOf(NodeBrowserActionError); }
+    try { await expect(world.evaluateMain('document.title').result).rejects.toBeInstanceOf(NodeBrowserActionError); }
     finally { world.dispose(); }
   });
   it('keeps the page exception as the failure when the document changed meanwhile', async () => {
     const { world } = boundary({ exception: true, navigate: true });
-    try { await expect(world.evaluateMain('document.title')).rejects.toThrow('Original page exception'); }
+    try { await expect(world.evaluateMain('document.title').result).rejects.toThrow('Original page exception'); }
     finally { world.dispose(); }
   });
   it('returns the result with the new address when the original loader changes', async () => {
     const { world } = boundary({ navigate: true });
-    try { await expect(world.evaluateMain('document.title')).resolves.toEqual({ value: 'original page value', navigated: NAVIGATED }); }
+    try { await expect(world.evaluateMain('document.title').result).resolves.toEqual({ value: 'original page value', navigated: NAVIGATED }); }
     finally { world.dispose(); }
   });
   it('checks the original document again after a DOM action completes', async () => {
     const { world, send } = boundary();
     try {
-      await expect(world.start('click', {}).result).resolves.toEqual({ value: true });
+      await expect(world.start('click', {}, 1_000).result).resolves.toEqual({ value: true });
       expect(send).toHaveBeenLastCalledWith('Page.getFrameTree');
     } finally { world.dispose(); }
   });
   it('returns the DOM result with the new address after navigation during the original action', async () => {
     const { world } = boundary({ domNavigate: true });
-    try { await expect(world.start('click', {}).result).resolves.toEqual({ value: true, navigated: NAVIGATED }); }
+    try { await expect(world.start('click', {}, 1_000).result).resolves.toEqual({ value: true, navigated: NAVIGATED }); }
     finally { world.dispose(); }
   });
   it('reports a sent action whose document left before it answered as a navigation', async () => {
     const { world } = boundary({ destroyed: true });
-    try { await expect(world.start('click', {}).result).resolves.toEqual({ navigated: NAVIGATED }); }
+    try { await expect(world.start('click', {}, 1_000).result).resolves.toEqual({ navigated: NAVIGATED }); }
     finally { world.dispose(); }
   });
   it('refuses an action whose document changed before it was sent, and sends nothing', async () => {
@@ -130,7 +148,7 @@ describe('native browser main world identity', () => {
     try {
       await world.initialize();
       navigate();
-      const refusal = world.start('click', {}).result;
+      const refusal = world.start('click', {}, 1_000).result;
       await expect(refusal).rejects.toBeInstanceOf(NodeBrowserActionError);
       await expect(refusal).rejects.toThrow('the action did not run');
       expect(send.mock.calls.some(([, params]) => String(params?.expression).includes('.handleAction('))).toBe(false);
@@ -140,26 +158,62 @@ describe('native browser main world identity', () => {
     vi.useFakeTimers();
     const { world } = boundary({ requestNavigation: 1_000 });
     try {
-      const result = world.start('click', {}).result;
+      const result = world.start('click', {}, 1_000).result;
       await vi.advanceTimersByTimeAsync(1_000);
       await expect(result).resolves.toEqual({ value: true, navigated: NAVIGATED });
     } finally { world.dispose(); }
   });
-  it('reports a requested navigation that has not replaced the document after the wait', async () => {
+  it('reports the address a requested navigation is still opening after the wait, asking the frame nothing more', async () => {
     vi.useFakeTimers();
-    const { world } = boundary({ requestNavigation: null });
+    const { world, send } = boundary({ requestNavigation: null });
     try {
-      const result = world.start('click', {}).result;
-      await vi.advanceTimersByTimeAsync(30_000);
-      await expect(result).resolves.toEqual({ value: true, navigated: 'The action was sent and the page started navigating to '
-        + 'https://approved.test/next. Take a fresh snapshot before acting; do not replay the action.' });
+      const result = world.start('click', {}, 1_000).result;
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(result).resolves.toEqual({ value: true, navigated: OPENING, opening: true });
+      expect(send.mock.calls.at(-1)?.[0]).toBe('Page.enable');
+    } finally { world.dispose(); }
+  });
+  it('ends the navigation wait of a DOM action, page code and input at once when stopped', async () => {
+    vi.useFakeTimers();
+    const dom = boundary({ requestNavigation: null });
+    const main = boundary({ requestNavigation: null });
+    const input = boundary();
+    try {
+      const clicked = dom.world.start('click', {}, 1_000);
+      const evaluated = main.world.evaluateMain('document.title');
+      const pressed = input.world.input(async () => { input.request(null); });
+      await vi.advanceTimersByTimeAsync(0);
+      await clicked.cancel(new Error('stopped'));
+      evaluated.cancel();
+      pressed.cancel();
+      await expect(clicked.result).resolves.toEqual({ value: true, navigated: OPENING, opening: true });
+      await expect(evaluated.result).resolves.toEqual({ value: 'original page value', navigated: OPENING, opening: true });
+      await expect(pressed.result).resolves.toEqual({ navigated: OPENING, opening: true });
+    } finally { dom.world.dispose(); main.world.dispose(); input.world.dispose(); }
+  });
+  it('refuses an action the browser found no context for as one that did not run', async () => {
+    const { world } = boundary({ contextMissing: true });
+    try {
+      const refusal = world.start('click', {}, 1_000).result;
+      await expect(refusal).rejects.toBeInstanceOf(NodeBrowserActionError);
+      await expect(refusal).rejects.toThrow('the action did not run');
+    } finally { world.dispose(); }
+  });
+  it('fails an action the page does not answer within its time limit', async () => {
+    vi.useFakeTimers();
+    const { world } = boundary();
+    try {
+      const pressed = world.input(() => new Promise(() => {}));
+      const failure = expect(pressed.result).rejects.toBeInstanceOf(BrowserCommandTimeout);
+      await vi.advanceTimersByTimeAsync(CDP_COMMAND_TIMEOUT_MS);
+      await failure;
     } finally { world.dispose(); }
   });
   it('acknowledges a cancellation once the document the action went to left the page', async () => {
     vi.useFakeTimers();
     const { world, navigate } = boundary({ requestNavigation: null });
     try {
-      const operation = world.start('click', {});
+      const operation = world.start('click', {}, 1_000);
       await vi.advanceTimersByTimeAsync(0);
       navigate();
       await expect(operation.cancel(new Error('stopped'))).resolves.toBeUndefined();

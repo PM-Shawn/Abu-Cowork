@@ -120,8 +120,15 @@ interface Attempt {
   /** The worker answered `worker.start`; before that a stop waits for it. */
   started: boolean;
   stopRequested: boolean;
+  /** Ends the worker that has not exited `STOP_EXIT_MS` after the stop. */
+  stopTimer?: ReturnType<typeof setTimeout>;
+  /** The worker was ended after a stop it did not finish in time. */
+  killedAfterStop?: boolean;
   settled?: Settled;
 }
+
+/** How long a stopped worker has to exit before its process is ended. */
+const STOP_EXIT_MS = 10_000;
 
 const ACTIVE_STATES = "('queued', 'running', 'waiting')";
 const TERMINAL_BY_REASON: Record<string, RunState> = {
@@ -568,9 +575,20 @@ export class RunService {
     if (attempt.stopRequested) await this.abort(attempt);
   }
 
-  /** Asks the worker to stop at its next step boundary; a worker that exits meanwhile has stopped. */
+  /**
+   * Asks the worker to stop at its next step boundary; a worker that exits meanwhile has stopped. One still
+   * running `STOP_EXIT_MS` later is ended, and its run ends as stopped.
+   */
   private async abort(attempt: Attempt): Promise<void> {
     const worker = attempt.worker!;
+    if (!attempt.stopTimer) {
+      attempt.stopTimer = setTimeout(() => {
+        if (!worker.running()) return;
+        attempt.killedAfterStop = true;
+        this.track(worker.kill().then(() => {}));
+      }, STOP_EXIT_MS);
+      void worker.exited.then(() => { clearTimeout(attempt.stopTimer); });
+    }
     await worker.request('worker.abort', { runId: attempt.runId }).then(undefined, (error: unknown) => {
       if (worker.running()) throw error;
     });
@@ -626,6 +644,12 @@ export class RunService {
       await this.pauseEnvironment(runId, conversationId);
       if (this.halted) return;
       this.suspend(runId);
+    } else if (!settled && attempt.killedAfterStop) {
+      await this.pauseEnvironment(runId, conversationId);
+      if (this.halted) return;
+      await this.end(runId, 'stopped');
+      if (this.halted) return;
+      this.goals.onRunSettled(conversationId, 'aborted');
     } else if (!settled && startedOperations(this.store, runId).length > 0) {
       // The worker ended with an external operation in flight: as after a restart, the
       // person says whether it happened, and the run keeps its continuation state.

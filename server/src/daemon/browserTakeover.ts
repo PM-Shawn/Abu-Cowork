@@ -198,6 +198,10 @@ export function registerBrowserTakeoverMethods(router: MethodRouter, runs: () =>
     runs().displayedBrowser(conversationId).open(device.deviceId, transfers));
   router.registerPrepared('browser.takeover.input', async ({ conversationId, transferId, input }, { device }) =>
     runs().displayedBrowser(conversationId).input(device.deviceId, transferId, input), () => ({ ok: true }));
+  router.register('browser.takeover.cancel', ({ transferId }, { device }) => {
+    transfers.cancelScreencast(device.deviceId, transferId);
+    return { ok: true };
+  });
   router.registerPrepared('browser.takeover.done', async ({ conversationId, transferId }, { device }) =>
     runs().displayedBrowser(conversationId).snapshot(device.deviceId, transferId),
   ({ conversationId, transferId }, { device }, snapshot) => {

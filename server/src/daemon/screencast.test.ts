@@ -13,7 +13,8 @@ it('limits a JPEG to 12 MiB before reading its body', () => {
 function field() {
   const written: FieldInput[] = [];
   const state = { takes: true };
-  return { written, state, field: { write: async (input: FieldInput) => { if (state.takes) written.push(input); return state.takes; } } };
+  return { written, state, field: { text: true, write: async (input: FieldInput) => { if (state.takes) written.push(input); return state.takes; },
+    holdsFocus: async () => false } };
 }
 
 it('waits for the desktop acknowledgement before delivering the next JPEG and types only into the confirmed field', async () => {
@@ -119,6 +120,65 @@ it.each([[49, 'shows the next frame'], [50, 'ends']] as const)('after %i frames 
   await Promise.allSettled([serving]);
 });
 
+/** Chromium paints a new picture every `every` ms and sends it once the one before is acknowledged. */
+function paintingSession(every: number) {
+  const packet = { sessionId: 7, data: 'AQI=', metadata: { deviceWidth: 1, deviceHeight: 1 } };
+  const emitter = new EventEmitter();
+  const send = vi.fn(async (method: string) => {
+    if (method === 'Page.startScreencast' || method === 'Page.screencastFrameAck') setTimeout(() => emitter.emit('Page.screencastFrame', packet), every);
+  });
+  return Object.assign(emitter, { send });
+}
+
+/** Serves `cast`, the desktop confirming every frame it is shown; `shown` counts them. */
+function display(cast: Screencast) {
+  const state = { shown: 0, outcome: 'serving' };
+  const abort = new AbortController();
+  const serving = cast.serve(async bytes => {
+    state.shown++;
+    const frameId = (JSON.parse(Buffer.from(bytes).subarray(0, Buffer.from(bytes).indexOf(10)).toString()) as { frameId: number }).frameId;
+    queueMicrotask(() => { void cast.input({ kind: 'frameAck', frameId }); });
+  }, abort.signal).then(() => { state.outcome = 'ended'; }, (error: Error) => { state.outcome = 'ended: ' + error.message; });
+  return { state, async close() { abort.abort(); await serving; } };
+}
+
+it('ends the screen when Chromium has held a newer picture than the one shown for 10 s', async () => {
+  vi.useFakeTimers();
+  try {
+    // Every picture is read while the page's documents change, so none can be shown after the first.
+    let version = 0;
+    let looks = 0;
+    // The screen looks at the version three times for the first picture and sees one; every later look sees a new one.
+    const cast = new Screencast(paintingSession(16), async () => ({ url: 'https://shop.example/', focusOrigin: null, field: null }),
+      () => ++looks <= 3 ? version : ++version, () => false);
+    const screen = display(cast);
+    await vi.advanceTimersByTimeAsync(16);
+    expect(screen.state.shown).toBe(1);
+    await vi.advanceTimersByTimeAsync(16 + 9_999);
+    expect(screen.state).toEqual({ shown: 1, outcome: 'serving' });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(screen.state).toEqual({ shown: 1, outcome: 'ended: The browser screen showed no new frame for 10000 ms' });
+  } finally { vi.useRealTimers(); }
+});
+
+it('keeps the screen of a page that changes, and of one Chromium sends no new picture for', async () => {
+  vi.useFakeTimers();
+  try {
+    const read = async () => ({ url: 'https://shop.example/', focusOrigin: null, field: null });
+    const changing = display(new Screencast(paintingSession(500), read, () => 0, () => false));
+    const still = castingSession();
+    still.send.mockImplementation(async (method: string) => {
+      if (method === 'Page.startScreencast') queueMicrotask(() => still.emit('Page.screencastFrame', { sessionId: 7, data: 'AQI=', metadata: { deviceWidth: 1, deviceHeight: 1 } }));
+    });
+    const quiet = display(new Screencast(still, read, () => 0, () => false));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(changing.state).toEqual({ shown: 120, outcome: 'serving' });
+    expect(quiet.state).toEqual({ shown: 1, outcome: 'serving' });
+    await changing.close();
+    await quiet.close();
+  } finally { vi.useRealTimers(); }
+});
+
 it('ends the screen at once when reading the page fails for another reason', async () => {
   const session = castingSession();
   const cast = new Screencast(session, async () => { throw new Error('Browser page is closed'); }, () => 1, error => error instanceof PageChanged);
@@ -180,6 +240,31 @@ it('refuses text when the confirmed frame showed no focused field', async () => 
   await expect(cast.input({ kind: 'text', frameId: 1, text: 'a' })).rejects.toThrow('focusChanged');
   await cast.input({ kind: 'key', frameId: 1, type: 'keyDown', key: 'Backspace' });
   expect(session.send).toHaveBeenCalledWith('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace' });
+  abort.abort();
+  await transfer;
+});
+
+it('presses a character key on a control the confirmed frame showed focused while it keeps the focus', async () => {
+  const session = Object.assign(new EventEmitter(), { send: vi.fn(async () => {}) });
+  const state = { holds: true };
+  const control = { text: false, write: vi.fn(async () => true), holdsFocus: async () => state.holds };
+  const cast = new Screencast(session, async () => ({ url: 'https://shop.example/', focusOrigin: 'https://shop.example', field: control }),
+    () => 1, () => false);
+  const delivered = Promise.withResolvers<void>();
+  const abort = new AbortController();
+  const transfer = cast.serve(async () => delivered.resolve(), abort.signal);
+  session.emit('Page.screencastFrame', { sessionId: 1, data: 'AQI=', metadata: { deviceWidth: 1, deviceHeight: 1 } });
+  await delivered.promise;
+  await cast.input({ kind: 'frameAck', frameId: 1 });
+  await cast.input({ kind: 'key', frameId: 1, type: 'keyDown', key: ' ', code: 'Space', text: ' ' });
+  expect(session.send).toHaveBeenCalledWith('Input.dispatchKeyEvent', { type: 'keyDown', key: ' ', code: 'Space', text: ' ' });
+  await expect(cast.input({ kind: 'text', frameId: 1, text: 'abc' })).rejects.toThrow('focusChanged');
+  // The page moved the focus after the frame was confirmed: the key reaches nothing.
+  state.holds = false;
+  session.send.mockClear();
+  await expect(cast.input({ kind: 'key', frameId: 1, type: 'keyUp', key: ' ', code: 'Space' })).rejects.toThrow('focusChanged');
+  expect(session.send).not.toHaveBeenCalledWith('Input.dispatchKeyEvent', expect.anything());
+  expect(control.write).not.toHaveBeenCalled();
   abort.abort();
   await transfer;
 });

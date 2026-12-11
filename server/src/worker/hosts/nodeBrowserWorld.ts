@@ -1,6 +1,7 @@
 import type { CDPSession } from 'playwright-core';
 import { RuntimeCapabilityFailure } from '@/core/tools/runtimeCapabilityFailure';
 import { normalizeBrowserOrigin } from '@/core/permissions/browserToolPolicy';
+import { BrowserCommandTimeout, CDP_COMMAND_TIMEOUT_MS, within } from './cdpLimit';
 
 interface NativeFrameTree {
   frame: { id: string; loaderId: string; securityOrigin: string; url: string };
@@ -12,12 +13,23 @@ export class NodeBrowserActionError extends Error {}
 /**
  * What an action sent to the page came to. `navigated` tells the model that the document it acted on is gone or
  * going, and where its frame went; `value` is absent when the document left before the action could answer.
+ * `opening` is set while the navigation the action started has not replaced the document yet; the browser defers
+ * page commands until it does.
  */
-export interface NodeBrowserActionOutcome { value?: unknown; navigated?: string }
+export interface NodeBrowserActionOutcome { value?: unknown; navigated?: string; opening?: boolean }
 
 const NOT_SENT = 'The page changed before the action was sent; the action did not run. Take a fresh snapshot before acting.';
 /** How long a navigation the action requested may take to replace the document before the action returns. */
-const NAVIGATION_SETTLE_MS = 30_000;
+export const NAVIGATION_SETTLE_MS = 10_000;
+/** How long page code an action runs may take, beyond the action's own time limit. */
+const ACTION_MARGIN_MS = 5_000;
+/** The page code of `execute_js` runs at most this long; the browser ends it then. */
+const PAGE_CODE_TIMEOUT_MS = 60_000;
+
+/** True when the browser refused an evaluation because its context was gone before it ran. */
+function contextMissing(error: unknown): boolean {
+  return error instanceof Error && error.message.includes('Cannot find context with specified id');
+}
 
 /** Origin and path of an address; query and fragment can carry the page's secrets. */
 function addressOf(url: string): string {
@@ -103,9 +115,10 @@ export function createNodeBrowserWorld(options: {
     if (!uniqueContextId || ![...contexts.values()].some(value => value.uniqueId === uniqueContextId)) throw changed;
     return uniqueContextId;
   }
-  async function evaluate(expression: string, context = worldContext()): Promise<unknown> {
+  /** Runs `expression` in this world; `awaitPromise` marks an action, whose caller bounds how long it runs. */
+  async function evaluate(expression: string, context = worldContext(), awaitPromise = false): Promise<unknown> {
     const response = await options.session.send('Runtime.evaluate', {
-      expression, uniqueContextId: context, returnByValue: true, awaitPromise: true,
+      expression, uniqueContextId: context, returnByValue: true, awaitPromise,
     });
     if (response.exceptionDetails) {
       throw new NodeBrowserActionError(response.exceptionDetails.exception?.description ?? response.exceptionDetails.text);
@@ -148,91 +161,129 @@ export function createNodeBrowserWorld(options: {
    * the action's own failure is that document leaving, and the outcome names where the frame went; an exception the
    * page raised is still the action's failure.
    */
-  async function issue(send: () => Promise<unknown>, abandoned?: Promise<void>): Promise<NodeBrowserActionOutcome> {
+  async function issue(send: () => Promise<unknown>, limitMs: number, abandoned: Promise<void>): Promise<NodeBrowserActionOutcome> {
     let requested: string | undefined;
-    const settled = Promise.withResolvers<void>();
+    let committed: string | undefined;
+    let left = false;
+    const seen = Promise.withResolvers<void>();
+    const settled = Promise.withResolvers<'settled'>();
+    const mine = (frameId: string | undefined) => frameId === options.frameId;
     const onRequested = (event: { frameId: string; url: string; disposition: string }) => {
-      if (event.frameId === options.frameId && event.disposition === 'currentTab') requested = event.url;
+      if (mine(event.frameId) && event.disposition === 'currentTab') { requested = event.url; seen.resolve(); }
     };
-    const onEnded = (event: { frameId?: string; frame?: { id: string } }) => {
-      if (requested !== undefined && (event.frameId ?? event.frame?.id) === options.frameId) settled.resolve();
+    const onNavigated = (event: { frame: { id: string; loaderId: string; url: string } }) => {
+      if (!mine(event.frame.id)) return;
+      if (event.frame.loaderId !== options.loaderId) committed = event.frame.url;
+      settled.resolve('settled');
     };
-    const ending = ['Page.frameNavigated', 'Page.navigatedWithinDocument', 'Page.frameStoppedLoading', 'Page.frameDetached'] as const;
+    const onDetached = (event: { frameId: string }) => { if (mine(event.frameId)) { left = true; settled.resolve('settled'); } };
+    const onEnded = (event: { frameId: string }) => { if (requested !== undefined && mine(event.frameId)) settled.resolve('settled'); };
     options.session.on('Page.frameRequestedNavigation', onRequested);
-    for (const event of ending) options.session.on(event, onEnded);
+    options.session.on('Page.frameNavigated', onNavigated);
+    options.session.on('Page.frameDetached', onDetached);
+    options.session.on('Page.navigatedWithinDocument', onEnded);
+    options.session.on('Page.frameStoppedLoading', onEnded);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const [sent] = await Promise.allSettled([send()]);
-      // A command answered after the action carries the navigation requests the action made before its answer.
-      await options.session.send('Page.enable');
-      let pendingNavigation = false;
-      if (requested !== undefined) {
+      const [sent] = await Promise.allSettled([within(send(), limitMs, 'Browser action')]);
+      if (sent.status === 'rejected' && sent.reason instanceof BrowserCommandTimeout) throw sent.reason;
+      // The browser refused to run the action: its document had already left.
+      if (sent.status === 'rejected' && contextMissing(sent.reason)) throw new NodeBrowserActionError(NOT_SENT);
+      // A command the page answers after the action carries the navigation requests the action made before its
+      // answer. Once one is seen the browser defers that command until the navigation ends, so it is not awaited.
+      const [roundtrip] = await Promise.race([Promise.allSettled([options.session.send('Page.enable')]), seen.promise.then(() => [undefined])]);
+      if (roundtrip?.status === 'rejected') throw roundtrip.reason;
+      let opening = false;
+      if (requested !== undefined && committed === undefined && !left) {
         const expired = new Promise<'expired'>(resolve => { timer = setTimeout(() => resolve('expired'), NAVIGATION_SETTLE_MS); });
-        pendingNavigation = await Promise.race([settled.promise, expired, ...(abandoned ? [abandoned] : [])]) === 'expired';
+        opening = await Promise.race([settled.promise, expired, abandoned.then(() => 'abandoned' as const)]) !== 'settled';
       }
       options.assertActive();
       if (disposed) throw new RuntimeCapabilityFailure('Browser world is disposed');
-      const frame = await nativeFrame();
-      options.assertActive();
       const target = options.frameHandle === 'f0' ? 'the page' : 'the embedded region';
       const notice = (change: string) => `The action was sent and ${target} ${change}. Take a fresh snapshot before acting; do not replay the action.`;
+      const outcome = (navigated: string, more: Partial<NodeBrowserActionOutcome> = {}): NodeBrowserActionOutcome => {
+        if (sent.status === 'rejected' && sent.reason instanceof NodeBrowserActionError) throw sent.reason;
+        return { ...(sent.status === 'fulfilled' ? { value: sent.value } : {}), navigated, ...more };
+      };
+      if (left) return outcome(notice('left the page'));
+      if (committed !== undefined) return outcome(notice(`navigated to ${addressOf(committed)}`));
+      if (opening) {
+        return outcome(`The action was sent and ${target} is still opening ${addressOf(requested!)}. Observe it again later; do not replay the action.`,
+          { opening: true });
+      }
+      const frame = await nativeFrame();
+      options.assertActive();
       if (frame?.loaderId === options.loaderId) {
         if (sent.status === 'rejected') throw sent.reason;
         if (!normalizeBrowserOrigin(frame.securityOrigin)) throw new RuntimeCapabilityFailure('Browser frame has no authorized web origin');
-        return pendingNavigation ? { value: sent.value, navigated: notice(`started navigating to ${addressOf(requested!)}`) } : { value: sent.value };
+        return { value: sent.value };
       }
-      if (sent.status === 'rejected' && sent.reason instanceof NodeBrowserActionError) throw sent.reason;
-      return { ...(sent.status === 'fulfilled' ? { value: sent.value } : {}),
-        navigated: notice(frame ? `navigated to ${addressOf(frame.url)}` : 'left the page') };
+      return outcome(notice(frame ? `navigated to ${addressOf(frame.url)}` : 'left the page'));
     } finally {
       clearTimeout(timer);
       options.session.off('Page.frameRequestedNavigation', onRequested);
-      for (const event of ending) options.session.off(event, onEnded);
+      options.session.off('Page.frameNavigated', onNavigated);
+      options.session.off('Page.frameDetached', onDetached);
+      options.session.off('Page.navigatedWithinDocument', onEnded);
+      options.session.off('Page.frameStoppedLoading', onEnded);
     }
   }
-  function start(action: string, payload: Record<string, unknown>) {
+  /** An action sent with `send`; `cancel` stops waiting for the navigation it started. */
+  function dispatch(send: (sent: () => void) => Promise<unknown>, limitMs: number) {
+    const abandoned = Promise.withResolvers<void>();
+    let answered = false;
+    const result = (async () => {
+      await prepare();
+      return issue(() => send(() => { answered = true; }), limitMs, abandoned.promise);
+    })();
+    pending.add(result);
+    void result.then(() => { pending.delete(result); }, () => { pending.delete(result); });
+    return { result, abandon(): boolean { abandoned.resolve(); return answered; } };
+  }
+  /** `limitMs`: how long the action itself may run in the page. */
+  function start(action: string, payload: Record<string, unknown>, limitMs: number) {
     if (!Number.isSafeInteger(++operationSequence)) throw new RuntimeCapabilityFailure('Browser operation identities exhausted');
     const id = String(operationSequence);
     let cancelled = false;
     let cancellationReason: unknown;
     let issued = false;
-    const abandoned = Promise.withResolvers<void>();
-    const result = (async () => {
-      await prepare();
+    const operation = dispatch(async answered => {
       if (cancelled) throw cancellationReason;
       const context = worldContext(new NodeBrowserActionError(NOT_SENT));
       issued = true;
-      return issue(() => evaluate(`if (globalThis.__ABU_ELECTRON_BROWSER_RUNTIME__?.referenceBase !== ${options.referenceBase}) throw new Error(${JSON.stringify(NOT_SENT)});\n`
-        + `globalThis.__ABU_ELECTRON_BROWSER_RUNTIME__.handleAction(${JSON.stringify(action)}, ${JSON.stringify({ ...payload, __abuOperationId: id, __abuFrameId: options.frameHandle })})`, context),
-      abandoned.promise);
-    })();
-    pending.add(result);
-    void result.then(() => { pending.delete(result); }, () => { pending.delete(result); });
-    return Object.freeze({ id, result, async cancel(reason: unknown = new Error('Browser action cancelled before dispatch')): Promise<void> {
+      return evaluate(`if (globalThis.__ABU_ELECTRON_BROWSER_RUNTIME__?.referenceBase !== ${options.referenceBase}) throw new Error(${JSON.stringify(NOT_SENT)});\n`
+        + `globalThis.__ABU_ELECTRON_BROWSER_RUNTIME__.handleAction(${JSON.stringify(action)}, ${JSON.stringify({ ...payload, __abuOperationId: id, __abuFrameId: options.frameHandle })})`,
+      context, true).finally(answered);
+    }, limitMs + ACTION_MARGIN_MS);
+    return Object.freeze({ id, result: operation.result, async cancel(reason: unknown = new Error('Browser action cancelled before dispatch')): Promise<void> {
       cancelled = true;
       cancellationReason = reason;
-      abandoned.resolve();
-      if (!issued) return;
+      // An action the page already answered has nothing left to cancel; only its navigation wait ends.
+      if (operation.abandon() || !issued) return;
       const [sent] = await Promise.allSettled([evaluate(`if (globalThis.__ABU_ELECTRON_BROWSER_RUNTIME__?.referenceBase === ${options.referenceBase}) globalThis.__ABU_ELECTRON_BROWSER_RUNTIME__.cancelAction(${JSON.stringify(id)})`)]);
       // A document that left the page took the action with it; there is nothing left to cancel.
       if (sent.status === 'rejected' && await liveFrame()) throw sent.reason;
     } });
   }
-  function evaluateMain(expression: string): Promise<NodeBrowserActionOutcome> {
-    const original = (async () => {
-      await prepare();
+  /** Sends input with `send`; `cancel` stops waiting for the navigation it started. */
+  function input(send: () => Promise<unknown>) {
+    const operation = dispatch(answered => send().finally(answered), CDP_COMMAND_TIMEOUT_MS);
+    return Object.freeze({ result: operation.result, cancel(): void { operation.abandon(); } });
+  }
+  function evaluateMain(expression: string) {
+    const operation = dispatch(async answered => {
       const main = [...contexts.values()].filter(context => context.frameId === options.frameId && context.isDefault);
       if (main.length !== 1 || !main[0].uniqueId) throw new RuntimeCapabilityFailure('Browser main world identity is unavailable');
-      return issue(async () => {
-        const response = await options.session.send('Runtime.evaluate', { expression, uniqueContextId: main[0].uniqueId,
-          returnByValue: true, awaitPromise: true, userGesture: true, timeout: 60_000 });
-        if (response.exceptionDetails) throw new NodeBrowserActionError(response.exceptionDetails.exception?.description ?? response.exceptionDetails.text);
-        return response.result.value;
-      });
-    })();
-    pending.add(original);
-    void original.then(() => { pending.delete(original); }, () => { pending.delete(original); });
-    return original;
+      const response = await options.session.send('Runtime.evaluate', { expression, uniqueContextId: main[0].uniqueId,
+        returnByValue: true, awaitPromise: true, userGesture: true, timeout: PAGE_CODE_TIMEOUT_MS }).finally(answered);
+      if (response.exceptionDetails) throw new NodeBrowserActionError(response.exceptionDetails.exception?.description ?? response.exceptionDetails.text);
+      return response.result.value;
+    }, PAGE_CODE_TIMEOUT_MS + ACTION_MARGIN_MS);
+    return Object.freeze({ result: operation.result, async cancel(): Promise<void> {
+      // Page code that already answered has nothing left to end; only its navigation wait ends.
+      if (!operation.abandon()) await options.session.send('Runtime.terminateExecution');
+    } });
   }
   async function inspectionWorld(): Promise<number> {
     return (await options.session.send('Page.createIsolatedWorld', { frameId: options.frameId, worldName: 'abu-browser-inspection' }))
@@ -248,18 +299,52 @@ export function createNodeBrowserWorld(options: {
     }
     return result.result.value as T;
   }
-  /** The backend identity of the node `find` returns in this document, or null when it returns null. */
-  async function inspectNode(find: () => Node | null): Promise<number | null> {
+  /**
+   * The backend identity of the element focused in this document, through open and closed shadow roots alike; null
+   * when the document has no focus or a frame inside it holds the focus. The body stands for a document whose
+   * focus is on no element.
+   */
+  async function focusedNode(): Promise<number | null> {
     const before = await currentFrame();
-    const result = await options.session.send('Runtime.callFunctionOn', {
-      executionContextId: await inspectionWorld(), functionDeclaration: find.toString(), returnByValue: false,
-    });
-    if (result.exceptionDetails) throw new PageChangedDuringObservation('Browser document changed during inspection');
-    const objectId = result.result.objectId;
-    const backendNodeId = objectId ? (await options.session.send('DOM.describeNode', { objectId })).node.backendNodeId : null;
-    if (objectId) await options.session.send('Runtime.releaseObject', { objectId });
-    if ((await currentFrame()).url !== before.url) throw new PageChangedDuringObservation('Browser document changed during inspection');
-    return backendNodeId;
+    const context = await inspectionWorld();
+    const held: string[] = [];
+    const call = async (target: { executionContextId: number } | { objectId: string }, functionDeclaration: string) => {
+      const result = await options.session.send('Runtime.callFunctionOn', { ...target, functionDeclaration, returnByValue: false });
+      if (result.exceptionDetails) throw new PageChangedDuringObservation('Browser document changed during inspection');
+      if (result.result.objectId) held.push(result.result.objectId);
+      return result.result.objectId;
+    };
+    const find = async () => {
+      let objectId = await call({ executionContextId: context }, '() => document.hasFocus() ? document.activeElement : null');
+      for (let depth = 0; objectId; depth++) {
+        if (depth > 32) throw new RuntimeCapabilityFailure('Focused element exceeds the shadow root limit');
+        const { node } = await options.session.send('DOM.describeNode', { objectId, depth: 1, pierce: true });
+        if (node.nodeName === 'IFRAME' || node.nodeName === 'FRAME') return null;
+        // The browser's own shadow root of a control (the parts of a date field) belongs to that control.
+        const shadow = node.shadowRoots?.find(root => root.shadowRootType !== 'user-agent');
+        // A shadow host whose own tree holds the focus passes it on to the element focused there.
+        const inner = shadow && await (async () => {
+          const { object } = await options.session.send('DOM.resolveNode', { backendNodeId: shadow.backendNodeId, executionContextId: context });
+          if (!object.objectId) throw new RuntimeCapabilityFailure('Browser shadow root has no object in its document');
+          held.push(object.objectId);
+          return call({ objectId: object.objectId }, 'function () { return this.activeElement; }');
+        })();
+        if (!inner) {
+          if ((await currentFrame()).url !== before.url) throw new PageChangedDuringObservation('Browser document changed during inspection');
+          return node.backendNodeId;
+        }
+        objectId = inner;
+      }
+      if ((await currentFrame()).url !== before.url) throw new PageChangedDuringObservation('Browser document changed during inspection');
+      return null;
+    };
+    const [found] = await Promise.allSettled([find()]);
+    const released = await Promise.allSettled(held.map(objectId => options.session.send('Runtime.releaseObject', { objectId })));
+    if (found.status === 'rejected') throw found.reason;
+    const refused = released.find(result => result.status === 'rejected');
+    // Objects of a document that left the page left with it.
+    if (refused && await liveFrame()) throw refused.reason;
+    return found.value;
   }
   /**
    * Calls `call` with the node itself in this document's inspection world. Null when the document or the node is no
@@ -297,7 +382,7 @@ export function createNodeBrowserWorld(options: {
     }
     return { value: result.result.value as R };
   }
-  return Object.freeze({ initialize, currentFrame, unsent, issue, start, evaluateMain, inspect, inspectNode, callOnNode, dispose(): void {
+  return Object.freeze({ initialize, currentFrame, unsent, input, start, evaluateMain, inspect, focusedNode, callOnNode, dispose(): void {
     if (pending.size) throw new RuntimeCapabilityFailure('Browser operations must finish before releasing their world');
     disposed = true;
     options.session.off('Runtime.executionContextCreated', created);

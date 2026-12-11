@@ -39,10 +39,27 @@ export const handoffMethods = {
     result: ack,
   },
   'handoff.toDevice.request': { params: mutation({ conversationId: id, deviceId: id, locationRevision: uint.default(0) }), result: ack },
-  'handoff.settle': { params: z.strictObject({ requestId: clientRequestId }), result: z.strictObject({ state: z.enum(['accepted', 'rejected', 'abandoned']) }) },
+  /**
+   * The outcome of a transfer to the cloud; `locationRevision` is the one the transfer carried.
+   * Without its receipt (expired, or a restored server never received the request) the answer is
+   * where the conversation is now: `accepted` while it is in the cloud at a later location
+   * revision, `abandoned` otherwise.
+   */
+  'handoff.settle': {
+    params: z.strictObject({ conversationId: id, locationRevision: uint, requestId: clientRequestId }),
+    result: z.strictObject({ state: z.enum(['accepted', 'rejected', 'abandoned']) }),
+  },
+  /**
+   * `cancelled` when the move back was refused, or when no move back is pending, its records have
+   * expired and the conversation is not on the calling computer; an ack when it completed or the
+   * conversation is there.
+   */
   'handoff.toDevice.complete': { params: mutation({ conversationId: id, requestId: id }), result: z.union([ack, z.strictObject({ state: z.literal('cancelled') })]) },
   'handoff.cancel': { params: mutation({ conversationId: id, requestId: id.optional() }), result: ack },
-  /** The computer continued a conversation the restored server shows in the cloud: its location becomes this computer. */
+  /**
+   * The computer continued a conversation the restored server shows in the cloud: its location becomes this computer.
+   * Only the computer the conversation came from may ask.
+   */
   'handoff.reclaim': { params: conversationMutation, result: ack },
   'handoff.readCopy': { params: z.union([
     z.strictObject({ conversationId: id, offset: z.literal(0) }),

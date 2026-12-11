@@ -38,9 +38,12 @@ export function dequeue(store: Store, runId: string): void {
 // that never started: it runs to its first step boundary so the move carries its task.
 const MOVING_BACK = `EXISTS (SELECT 1 FROM settings s WHERE s.key = 'handoff:mirror-reservation:' || r.conversation_id)
   AND NOT (r.started_at IS NULL AND r.source IN ('schedule', 'trigger'))`;
+// Nor does a conversation whose handoff file changes wait for the next start: its files are not
+// yet the ones its records describe.
+const FILES_UNFINISHED = 'EXISTS (SELECT 1 FROM handoff_file_ops o WHERE o.conversation_id = r.conversation_id)';
 
 export function queueHead(store: Store): string | undefined {
-  const row = store.db.prepare(`SELECT q.run_id FROM run_queue q JOIN runs r ON r.id = q.run_id WHERE NOT (${MOVING_BACK})
+  const row = store.db.prepare(`SELECT q.run_id FROM run_queue q JOIN runs r ON r.id = q.run_id WHERE NOT (${MOVING_BACK}) AND NOT ${FILES_UNFINISHED}
     ORDER BY q.enqueued_seq LIMIT 1`).get() as { run_id: string } | undefined;
   return row?.run_id;
 }
@@ -48,7 +51,7 @@ export function queueHead(store: Store): string | undefined {
 /** The first queued run that has saved no continuation state, so it starts from its message. */
 export function firstFreshInQueue(store: Store): string | undefined {
   const row = store.db.prepare(`
-    SELECT q.run_id FROM run_queue q JOIN runs r ON r.id = q.run_id WHERE r.state_revision IS NULL AND NOT (${MOVING_BACK})
+    SELECT q.run_id FROM run_queue q JOIN runs r ON r.id = q.run_id WHERE r.state_revision IS NULL AND NOT (${MOVING_BACK}) AND NOT ${FILES_UNFINISHED}
     ORDER BY q.enqueued_seq LIMIT 1
   `).get() as { run_id: string } | undefined;
   return row?.run_id;

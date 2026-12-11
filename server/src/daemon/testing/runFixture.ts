@@ -110,7 +110,9 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
   let store = openStore(path.join(dataDir, 'abu.db'), () => Date.now());
   let events = createEventLog(store);
   const published: EventRecord[] = [];
-  events.listen((event) => published.push(event));
+  // A published event is activity too: `until` checks again after it.
+  const record = (event: EventRecord) => { published.push(event); poke(); };
+  events.listen(record);
   const env = new LocalEnvDriver(path.join(root, 'env'), options.environmentMemory ?? 0, poke,
     options.mountWorkspaces ? dataDir : undefined);
 
@@ -173,7 +175,7 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
     async reopen() {
       fixture.store = store = openStore(path.join(dataDir, 'abu.db'), () => Date.now());
       fixture.events = events = createEventLog(store);
-      events.listen((event) => published.push(event));
+      events.listen(record);
       fixture.service = watch(await start());
       return fixture.service;
     },

@@ -175,7 +175,7 @@ it.each(['accepted', 'rejected', 'abandoned'])('settles the original outgoing re
   expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(true);
   const requestId = env.call.mock.calls.find(([method]) => method === 'handoff.toCloud')![1].clientRequestId;
   const saved = localStorage.getItem('abu-cloud-handoff')!;
-  expect(JSON.parse(saved).state.outgoing.notes).toMatchObject({ requestId, queuedInputs: sent });
+  expect(JSON.parse(saved).state.outgoing.notes).toMatchObject({ requestId, queuedInputs: sent, locationRevision: 0 });
   clearInputQueue('notes');
   useHandoffStore.setState({ outgoing: {}, conversations: {} });
   localStorage.setItem('abu-cloud-handoff', saved);
@@ -188,7 +188,7 @@ it.each(['accepted', 'rejected', 'abandoned'])('settles the original outgoing re
   });
   await resumePendingHandoffs();
   expect(useHandoffStore.getState().outgoing.notes).toBeUndefined();
-  expect(env.call).toHaveBeenCalledWith('handoff.settle', { requestId });
+  expect(env.call).toHaveBeenCalledWith('handoff.settle', { conversationId: 'notes', locationRevision: 0, requestId });
   expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(outcome === 'accepted');
   expect(getQueuedInputs('notes')).toEqual(outcome === 'accepted' ? [] : sent);
 });
@@ -405,7 +405,7 @@ it('continues the restored queue after exiting between two desktop dispatches', 
     ] } };
   await expect(receiveHandoffReady(ready)).rejects.toThrow('Renderer exited');
   const storage = localStorage.getItem('abu-cloud-handoff')!;
-  expect(JSON.parse(storage)).toMatchObject({ version: 4, state: { installed: { [id]: { completed: true } } } });
+  expect(JSON.parse(storage)).toMatchObject({ version: 5, state: { installed: { [id]: { completed: true } } } });
   useHandoffStore.setState({ installed: {}, incoming: {} });
   localStorage.setItem('abu-cloud-handoff', storage);
   await useHandoffStore.persist.rehydrate();

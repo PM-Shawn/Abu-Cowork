@@ -19,8 +19,8 @@ CREATE TABLE handoff_receipts (
   device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
   request_id TEXT NOT NULL,
   state TEXT NOT NULL CHECK (state IN ('accepted','rejected','abandoned')),
-  -- The conversation a `handoff.toCloud` request carried; empty for a request that never arrived.
-  conversation_id TEXT,
+  -- The conversation `handoff.toCloud` carried, or the one `handoff.settle` named for a request that never arrived.
+  conversation_id TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   PRIMARY KEY(device_id,request_id)
 );
@@ -43,3 +43,9 @@ CREATE TABLE handoff_packages (
   data BLOB NOT NULL CHECK (length(data) BETWEEN 1 AND 8388608),
   PRIMARY KEY (conversation_id, offset)
 );
+
+-- The texts of a run's end notice and of its restart decision, in the language of the settings
+-- its last attempt started with: written in the transaction that starts the attempt, read when
+-- the run ends or recovers without synced settings.
+ALTER TABLE runs ADD COLUMN end_texts TEXT;
+ALTER TABLE runs ADD COLUMN recovery_texts TEXT;

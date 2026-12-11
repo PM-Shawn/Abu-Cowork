@@ -26,7 +26,7 @@ import { invokeCloud, showCloudDiskFull } from './bridge';
 import { allowConversationMirror, mirrorReclaimedConversation, readConversationFiles } from './conversationMirror';
 import { unfinishedUploads, uploadPreparedFolder, type CloudTaskDeps } from './uploadPlan';
 import type { UploadRecord } from './uploadRecords';
-import { stopHandoffContinuation, useHandoffStore, type IncomingMove, type HandoffState, type InstalledMove, type OutgoingMove } from './handoffStore';
+import { stopHandoffContinuation, useHandoffStore, type IncomingMove, type HandoffState, type InstalledMove, type OutgoingMove, type SentMove } from './handoffStore';
 import { turnRecorder, writeBack } from './writeBack';
 
 export { useHandoffStore, type HandoffState };
@@ -62,6 +62,13 @@ function setOutgoing(id: string, move?: OutgoingMove) {
   if (move) outgoing[id] = move;
   else delete outgoing[id];
   useHandoffStore.setState({ outgoing });
+}
+
+function setSent(id: string, move?: SentMove) {
+  const sent = { ...useHandoffStore.getState().sent };
+  if (move) sent[id] = move;
+  else delete sent[id];
+  useHandoffStore.setState({ sent });
 }
 
 function setIncoming(id: string, move?: IncomingMove) {
@@ -291,7 +298,8 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
     setQueueReadOnly(conversationId, getI18n().cloudRun.localDispatchUnavailable);
     let sent = false;
     try {
-      setOutgoing(conversationId, { serverId: host.serverId, deviceId: host.deviceId, requestId: token, armed, queuedInputs: queuedInputs ?? [] });
+      setOutgoing(conversationId, { serverId: host.serverId, deviceId: host.deviceId, requestId: token, armed, queuedInputs: queuedInputs ?? [],
+        locationRevision: base.locationRevision });
       await setReadOnly(conversationId, true);
       signal?.throwIfAborted();
       requirePair(host.serverId, host.deviceId);
@@ -307,6 +315,7 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
       throw error;
     }
     moved = true;
+    setSent(conversationId, { serverId: host.serverId, deviceId: host.deviceId, requestId: token, queuedInputs: queuedInputs ?? [], messageCount: history.messages.length });
     setQueueReadOnly(conversationId);
     for (const item of queuedInputs ?? []) removeQueuedInput(conversationId, item.id);
     state(conversationId, 'cloud');
@@ -450,6 +459,7 @@ async function completeInstalled(id: string, move: InstalledMove) {
       return;
     }
     useHandoffStore.setState(s => ({ installed: { ...s.installed, [id]: { ...move, completed: true } } }));
+    setSent(id);
   }
   const old = (await loadIndex()).entries[id];
   let entry = { ...old, readOnly: false };
@@ -613,7 +623,36 @@ export function resumePendingHandoffs(): Promise<void> {
   const host = deps();
   const hasOutgoing = Object.values(useHandoffStore.getState().outgoing).some(move => move.serverId === host.serverId && move.deviceId === host.deviceId);
   const outgoing = hasOutgoing ? reconcileOutgoing(host) : undefined;
-  return Promise.all([completed, outgoing, recoverPending(host, hasOutgoing)]).then(() => reclaimAfterRestore(host));
+  return Promise.all([completed, outgoing, recoverPending(host, hasOutgoing)]).then(() => takeBackShownHere(host)).then(() => reclaimAfterRestore(host));
+}
+
+/**
+ * A read-only copy of a conversation this computer sent to the cloud, which the server shows on
+ * this computer (it restored a backup taken before the transfer): the computer continues it,
+ * with the queued inputs the cloud never received, and mirrors it again from its first line.
+ * A copy the server shows on another computer stays read-only.
+ */
+async function takeBackShownHere(host: CloudTaskDeps): Promise<void> {
+  const { entries } = await loadIndex();
+  const { items } = await host.call('conversations.list', {});
+  for (const item of items) {
+    const { outgoing, incoming, installed, sent } = useHandoffStore.getState();
+    const meta = entries[item.id];
+    if (item.location !== 'device' || item.deviceId !== host.deviceId || !meta?.readOnly || meta.importedFrom ||
+        requests.has(item.id) || outgoing[item.id] || incoming[item.id] || installed[item.id]) continue;
+    const move = sent[item.id]?.serverId === host.serverId && sent[item.id].deviceId === host.deviceId ? sent[item.id] : undefined;
+    if (move) {
+      // An input the cloud received is a user message of the copy after the transfer.
+      const messages = (await loadMessages(item.id, { strictRead: true })).slice(move.messageCount);
+      requirePair(host.serverId, host.deviceId);
+      const received = new Set(messages.filter(message => message.role === 'user').map(message => message.content));
+      for (const input of move.queuedInputs.filter(input => !received.has(input.text)).reverse()) restoreDequeuedUserInput(item.id, input);
+    }
+    await setReadOnly(item.id, false);
+    setSent(item.id);
+    state(item.id, 'device');
+    await mirrorReclaimedConversation(host.call, host, { ...meta, readOnly: false });
+  }
 }
 
 /**
@@ -719,10 +758,14 @@ async function recoverPending(host: CloudTaskDeps, checkingOutgoing: boolean): P
 async function reconcileOutgoing(host: CloudTaskDeps) {
   for (const [id, move] of Object.entries(useHandoffStore.getState().outgoing)) {
     if (move.serverId !== host.serverId || move.deviceId !== host.deviceId || requests.has(id)) continue;
-    const result = await host.call('handoff.settle', { requestId: move.requestId });
+    const result = await host.call('handoff.settle', { conversationId: id, locationRevision: move.locationRevision, requestId: move.requestId });
     requirePair(host.serverId, host.deviceId);
     if (useHandoffStore.getState().outgoing[id]?.requestId !== move.requestId) continue;
     const onDevice = result.state !== 'accepted';
+    if (!onDevice) {
+      const { entries } = await loadIndex();
+      setSent(id, { serverId: move.serverId, deviceId: move.deviceId, requestId: move.requestId, queuedInputs: move.queuedInputs, messageCount: entries[id]?.messageCount ?? 0 });
+    }
     if (onDevice) for (const item of [...move.queuedInputs].reverse()) restoreDequeuedUserInput(id, item);
     await setReadOnly(id, !onDevice);
     setQueueReadOnly(id);

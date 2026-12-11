@@ -14,7 +14,7 @@ import type { MethodRouter, Session } from '../link/session';
 import type { Store } from '../store/store';
 import type { RunService } from './runs';
 import { conversationDirectory, RUN_STATE_FILENAME } from './runState';
-import { removeAfterCommit, renameAfterCommit, requireFinishedFileOps } from './fileOps';
+import { INCOMING, removeAfterCommit, renameAfterCommit, requireFinishedFileOps } from './fileOps';
 import { GOAL_FILENAME } from './goals';
 import { handoffCheckpoint, restoreHeldRun, stagedLedger } from './heldRuns';
 import { checkMirrorQuota, conversationEntry, conversationFileSize, mirrorFitsQuota, mirrorStorageSize, PENDING_MIRROR_PREFIX, recordMirrorCursor, writeConversationFile } from './mirrors';
@@ -33,8 +33,6 @@ const PENDING_PAGE_SIZE = 5;
 const HANDOFF_LIMIT_BYTES = 64 * 1024 ** 2;
 const HANDOFF_CHUNK_BYTES = 8 * 1024 ** 2;
 const refusalKey = (id: string, requestId: string) => 'handoff:refusal:' + JSON.stringify([id, requestId]);
-/** The suffix of a transferred file until its transfer commits. */
-const INCOMING = '.incoming';
 
 function storageFull(error: unknown): boolean {
   return error instanceof Error && (('code' in error && (error.code === 'ENOSPC' || error.code === 'SQLITE_FULL' || error.code === RpcErrorCode.diskFull))
@@ -118,6 +116,10 @@ function alreadyHandled(): never {
   throw new RpcFailure(RpcErrorCode.alreadyHandled, 'The conversation location has already changed');
 }
 
+function invalidSender(): never {
+  throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid sending computer');
+}
+
 function portableStep(store: Store, id: string, ledger: string) {
   const dir = conversationDirectory(store.dataDir, id);
   const saved = read(dir, RUN_STATE_FILENAME);
@@ -171,14 +173,21 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     });
   }
 
-  router.register('handoff.settle', ({ requestId }, { device }) => store.transaction(() => {
-    store.db.prepare("INSERT OR IGNORE INTO handoff_receipts(device_id,request_id,state,created_at) VALUES(?,?,'abandoned',?)")
-      .run(device.deviceId, requestId, store.now());
-    const row = store.db.prepare(`SELECT r.state, c.location FROM handoff_receipts r
-      LEFT JOIN conversations c ON c.id=r.conversation_id AND c.deleted_at IS NULL WHERE r.device_id=? AND r.request_id=?`).get(device.deviceId, requestId)!;
+  router.register('handoff.settle', ({ conversationId, locationRevision: base, requestId }, { device }) => store.transaction(() => {
+    const receipt = store.db.prepare(`SELECT r.state, c.location FROM handoff_receipts r
+      LEFT JOIN conversations c ON c.id=r.conversation_id AND c.deleted_at IS NULL WHERE r.device_id=? AND r.request_id=?`).get(device.deviceId, requestId);
     // An accepted transfer whose conversation is no longer in the cloud (a restored backup, a
     // completed move back, a deletion) leaves the conversation with the computer.
-    return methods['handoff.settle'].result.parse({ state: row.state === 'accepted' && row.location !== 'cloud' ? 'abandoned' : row.state });
+    if (receipt) return methods['handoff.settle'].result.parse({ state: receipt.state === 'accepted' && receipt.location !== 'cloud' ? 'abandoned' : receipt.state });
+    // No receipt: the request never arrived, or its receipt expired. A conversation in the cloud
+    // past the transfer's location revision stays there; one the server holds from before the
+    // transfer (a restored backup) and one elsewhere stay with the computer, and the receipt
+    // refuses a late copy of the request.
+    const current = store.db.prepare("SELECT 1 FROM conversations WHERE id=? AND location='cloud' AND deleted_at IS NULL").get(conversationId);
+    if (current && locationRevision(store, conversationId) > base) return { state: 'accepted' as const };
+    store.db.prepare("INSERT INTO handoff_receipts(device_id,request_id,state,conversation_id,created_at) VALUES(?,?,'abandoned',?,?)")
+      .run(device.deviceId, requestId, conversationId, store.now());
+    return { state: 'abandoned' as const };
   }));
 
   const idleMs = 5 * 60_000;
@@ -220,7 +229,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     if (locationRevision(store, id) !== params.locationRevision) alreadyHandled();
     const row = store.db.prepare('SELECT id, location, device_id, deleted_at FROM conversations WHERE id=? COLLATE NOCASE').get(id);
     if (row && (row.id !== id || row.location !== 'device' || row.device_id !== device.deviceId || row.deleted_at !== null)) alreadyHandled();
-    if (origin.deviceId !== device.deviceId || device.type !== 'desktop') throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid sending computer');
+    if (origin.deviceId !== device.deviceId || device.type !== 'desktop') invalidSender();
     const model = service().handoffModel(meta.model);
     const goal = packet.goal && sanitizeGoalState(packet.goal.state);
     if (packet.goal && !goal) throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid conversation goal');
@@ -416,16 +425,17 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     return { ok: true };
   });
   router.register('handoff.reclaim', ({ conversationId: id }, { device }) => {
-    const row = store.db.prepare('SELECT location,device_id FROM conversations WHERE id=? AND deleted_at IS NULL').get(id);
+    const row = store.db.prepare('SELECT location,device_id,origin_device_id,updated_at FROM conversations WHERE id=? AND deleted_at IS NULL').get(id);
     if (!row) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown conversation');
     if (row.location !== 'cloud') {
       if (row.device_id === device.deviceId) return { ok: true };
       alreadyHandled();
     }
+    if (device.type !== 'desktop' || row.origin_device_id !== device.deviceId) invalidSender();
     service().reclaimConversation(id);
-    // The conversation keeps its time: the computer's newer index replaces the restored one
-    // with its next mirror, which starts from the first line without a cursor.
-    store.db.prepare("UPDATE conversations SET location='device',device_id=? WHERE id=?").run(device.deviceId, id);
+    // The conversation keeps its time through the run's stop: the computer's index replaces the
+    // restored one with its next mirror, which starts from the first line without a cursor.
+    store.db.prepare("UPDATE conversations SET location='device',device_id=?,updated_at=? WHERE id=?").run(device.deviceId, row.updated_at, id);
     store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
     increaseRevision(store, id, device.deviceId);
     service().goals.activations.delete(id);
@@ -449,7 +459,13 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       WHERE s.key=? AND s.value=? AND c.location='device' AND c.device_id=? AND c.deleted_at IS NULL`)
       .get(id, completedKey(id), requestId, device.deviceId);
     if (completed) return { ok: true };
-    if (!pending || pending.deviceId !== device.deviceId || pending.id !== requestId || readyState(id).state !== 'ready' || service().activeRun(id)) alreadyHandled();
+    if (!pending) {
+      // Neither a pending request nor a record of its end (both records expire): the conversation's
+      // place answers. On this computer it is complete; anywhere else the computer discards its package.
+      const here = store.db.prepare("SELECT 1 FROM conversations WHERE id=? AND location='device' AND device_id=? AND deleted_at IS NULL").get(id, device.deviceId);
+      return here ? { ok: true } : { state: 'cancelled' };
+    }
+    if (pending.deviceId !== device.deviceId || pending.id !== requestId || readyState(id).state !== 'ready' || service().activeRun(id)) alreadyHandled();
     const directory = conversationDirectory(store.dataDir, id);
     const name = stagedLedger(requestId);
     checkMirrorQuota(store, device.deviceId, id, mirrorStorageSize(directory) + conversationFileSize(directory, name));

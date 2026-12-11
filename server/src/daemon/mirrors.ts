@@ -144,7 +144,9 @@ export function registerMirrorMethods(router: MethodRouter, store: Store, events
     if (fileBytes < offset) throw new Error('The mirror ledger is shorter than its recorded cursor');
     const added = lines.slice(overlap).map(line => JSON.stringify(line) + '\n').join('');
     const nextBytes = offset + Buffer.byteLength(added);
-    const updateMeta = !current || meta.updatedAt >= Number(current.updated_at);
+    // The first mirror without a cursor (a new conversation, one the computer took back) carries
+    // the computer's own title, index and checkpoint, older than the server's ones as well.
+    const updateMeta = !current || !cursor || meta.updatedAt >= Number(current.updated_at);
     const indexText = JSON.stringify(index);
     const checkpointText = checkpoint === null ? null : JSON.stringify(checkpoint);
     const bytes = updateMeta

@@ -187,7 +187,7 @@ describe('ChatView frame', () => {
     const id = setupConversation();
     render(<ChatView />);
     expect(await screen.findByTestId('chat-composer')).toBeInTheDocument();
-    act(() => useHandoffStore.setState({ outgoing: { [id]: { serverId: 'server', deviceId: 'office', requestId: 'move', queuedInputs: [] } } }));
+    act(() => useHandoffStore.setState({ outgoing: { [id]: { serverId: 'server', deviceId: 'office', requestId: 'move', queuedInputs: [], locationRevision: 0 } } }));
     expect(screen.queryByTestId('chat-composer')).toBeNull();
     expect(screen.getByText(getI18n().cloudRun.localDispatchUnavailable)).toBeInTheDocument();
   });

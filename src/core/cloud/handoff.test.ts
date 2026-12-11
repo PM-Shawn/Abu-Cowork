@@ -19,6 +19,7 @@ const env = vi.hoisted(() => ({
   call: vi.fn(), request: vi.fn(), findRunSessionForConversation: vi.fn(), updateIndexEntry: vi.fn(), atomicWriteText: vi.fn(),
   dispatch: vi.fn(), status: 'connected', serverId: 'server', dataEpoch: 'epoch-1',
   readConversationFiles: vi.fn(),
+  mirrorReclaimedConversation: vi.fn(),
   loadIndex: vi.fn(),
   loadMessages: vi.fn(),
   installedFiles: new Map<string, string>(),
@@ -47,7 +48,9 @@ vi.mock('@/core/session/conversationStorage', async importOriginal => ({
   updateIndexEntry: env.updateIndexEntry, loadIndex: env.loadIndex,
   loadMessages: env.loadMessages,
 }));
-vi.mock('./conversationMirror', () => ({ allowConversationMirror: vi.fn(), readConversationFiles: env.readConversationFiles }));
+vi.mock('./conversationMirror', () => ({
+  allowConversationMirror: vi.fn(), readConversationFiles: env.readConversationFiles, mirrorReclaimedConversation: env.mirrorReclaimedConversation,
+}));
 vi.mock('./migrationManifest', () => ({
   deviceOnlyConnectors: () => [{ id: 'local', name: 'office' }, { id: 'other', name: 'unused' }],
 }));
@@ -112,10 +115,12 @@ it('takes back the conversations it continued once the server data epoch changes
   env.dataEpoch = 'epoch-2';
   await resumePendingHandoffs();
   expect(reclaimed()).toEqual(['notes']);
+  expect(env.mirrorReclaimedConversation.mock.calls.map(([, , meta]) => meta.id)).toEqual(['notes']);
   expect(useHandoffStore.getState().epochs).toEqual({ server: 'epoch-2' });
   expect(useHandoffStore.getState().conversations.notes).toBe('device');
   await resumePendingHandoffs();
   expect(reclaimed()).toEqual(['notes']);
+  expect(env.mirrorReclaimedConversation).toHaveBeenCalledTimes(1);
 });
 
 it('leaves an oversized conversation writable without sending the request', async () => {

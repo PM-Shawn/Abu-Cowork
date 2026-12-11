@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { methods, RpcErrorCode } from '@abu/protocol';
@@ -11,7 +11,7 @@ import { registerDevice, removeDevices } from '../store/devices';
 import { testStore } from '../testing/fixtures';
 import { newRequestId } from '../testing/linkFixture';
 import { registerHandoffMethods } from './handoff';
-import { applyFileOps } from './fileOps';
+import { applyFileOps, renameAfterCommit } from './fileOps';
 import { registerMirrorMethods } from './mirrors';
 import { registerStorageMethods } from './storage';
 import { registerRunMethods, RunService } from './runs';
@@ -168,7 +168,74 @@ it('keeps the mirror files of a conversation whose transfer to the cloud rolls b
   expect(readFileSync(join(folder, 'messages.jsonl'), 'utf8')).toBe(mirror);
   expect(f.db.prepare('SELECT location FROM conversations WHERE id=?').get(id)).toEqual({ location: 'device' });
   expect(f.db.prepare('SELECT count(*) AS n FROM handoff_file_ops').get()).toEqual({ n: 0 });
+  expect(readdirSync(folder)).toEqual(['messages.jsonl']);
   expect(await f.desk.client.call('handoff.settle', { requestId })).toEqual({ state: 'rejected' });
+});
+
+it('writes no goal file for a transfer to the cloud that rolls back after its goal', async () => {
+  const params = methods['handoff.toCloud'].params.parse(toCloud.params);
+  const id = params.conversationId;
+  const folder = join(f.store.dataDir, 'conversations', id);
+  mkdirSync(folder, { recursive: true });
+  const mirror = JSON.stringify({ id: 'mirrored', role: 'user', timestamp: 1, content: 'Mirrored line' }) + '\n';
+  writeFileSync(join(folder, 'messages.jsonl'), mirror);
+  f.db.prepare("INSERT INTO conversations(id,title,location,device_id,status,created_at,updated_at) VALUES(?,'Notes','device',?,'idle',1,2)").run(id, f.deviceId);
+  f.db.exec("CREATE TEMP TRIGGER stop_transfer BEFORE INSERT ON goal_state BEGIN SELECT RAISE(ABORT,'stopped'); END");
+  await expect(f.desk.client.call('handoff.toCloud', { ...params, uploadId: undefined, clientRequestId: newRequestId(), origin: { deviceId: f.deviceId } }))
+    .rejects.toMatchObject({ code: RpcErrorCode.internalError });
+  expect(readdirSync(folder)).toEqual(['messages.jsonl']);
+  expect(readFileSync(join(folder, 'messages.jsonl'), 'utf8')).toBe(mirror);
+  expect(f.db.prepare('SELECT count(*) AS n FROM goal_state').get()).toEqual({ n: 0 });
+});
+
+it('installs the goal of a transfer to the cloud after its commit, and at the next start when that fails', async () => {
+  const params = methods['handoff.toCloud'].params.parse(toCloud.params);
+  const id = params.conversationId;
+  const goalFile = join(f.store.dataDir, 'conversations', id, 'goal.json');
+  storageFault.renameTarget = goalFile;
+  const transfer = { ...params, uploadId: undefined, clientRequestId: newRequestId(), origin: { deviceId: f.deviceId } };
+  await expect(f.desk.client.call('handoff.toCloud', transfer)).rejects.toMatchObject({ code: RpcErrorCode.internalError });
+  storageFault.renameTarget = '';
+  expect(f.db.prepare('SELECT location FROM conversations WHERE id=?').get(id)).toEqual({ location: 'cloud' });
+  expect(existsSync(goalFile)).toBe(false);
+  expect(f.db.prepare('SELECT goal_id,armed,rounds_used,elapsed_ms FROM goal_state WHERE conversation_id=?').get(id))
+    .toEqual({ goal_id: 'goal-1', armed: 1, rounds_used: 1, elapsed_ms: 5000 });
+  const unfinished = { code: RpcErrorCode.internalError, message: expect.stringContaining('did not finish') };
+  await expect(f.desk.client.call('handoff.readCopy', { conversationId: id, offset: 0 })).rejects.toMatchObject(unfinished);
+  await expect(f.desk.client.call('handoff.toCloud', transfer)).rejects.toMatchObject(unfinished);
+  applyFileOps(f.store);
+  expect(JSON.parse(readFileSync(goalFile, 'utf8'))).toEqual(params.package.goal!.state);
+  expect(f.db.prepare('SELECT count(*) AS n FROM handoff_file_ops').get()).toEqual({ n: 0 });
+  expect(await f.desk.client.call('handoff.readCopy', { conversationId: id, offset: 0 })).toMatchObject({ nextOffset: null });
+});
+
+it('returns the error of a completion whose file change fails after its commit and refuses the conversation until the next start', async () => {
+  const ledger = join(f.folder, 'messages.jsonl');
+  const original = JSON.stringify({ id: 'original', role: 'user', timestamp: 1, content: 'Prepare a report' }) + '\n';
+  writeFileSync(ledger, original);
+  const requestId = await f.prepareQuestion();
+  const moved = readFileSync(join(f.folder, `handoff-${requestId}.jsonl`), 'utf8');
+  const completion = { conversationId: 'notes', requestId, clientRequestId: newRequestId() };
+  storageFault.renameTarget = ledger;
+  await expect(f.desk.client.call('handoff.toDevice.complete', completion)).rejects.toMatchObject({ code: RpcErrorCode.internalError });
+  storageFault.renameTarget = '';
+  const unfinished = { code: RpcErrorCode.internalError, message: expect.stringContaining('did not finish') };
+  // The same request asked again, and every other handoff request of the conversation, get the error.
+  await expect(f.desk.client.call('handoff.toDevice.complete', completion)).rejects.toMatchObject(unfinished);
+  await expect(f.cancel(requestId)).rejects.toMatchObject(unfinished);
+  await expect(f.desk.client.call('handoff.reclaim', { conversationId: 'notes', clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
+  // A later commit carries out its own file changes and leaves the unfinished ones for the next start.
+  const other = join(f.store.dataDir, 'conversations', 'other');
+  mkdirSync(other, { recursive: true });
+  writeFileSync(join(other, 'draft.json'), '{}');
+  f.store.transaction(() => renameAfterCommit(f.store, 'other', 'draft.json', 'final.json'));
+  expect(readdirSync(other)).toEqual(['final.json']);
+  expect(readFileSync(ledger, 'utf8')).toBe(original);
+  expect(f.db.prepare("SELECT count(*) AS n FROM handoff_file_ops WHERE conversation_id='notes'").get()).not.toEqual({ n: 0 });
+  applyFileOps(f.store);
+  expect(readFileSync(ledger, 'utf8')).toBe(moved);
+  expect(f.db.prepare('SELECT count(*) AS n FROM handoff_file_ops').get()).toEqual({ n: 0 });
+  expect(await f.desk.client.call('handoff.toDevice.complete', completion)).toEqual({ ok: true });
 });
 
 it('cancels a ready transfer before returning its queued inputs', async () => {

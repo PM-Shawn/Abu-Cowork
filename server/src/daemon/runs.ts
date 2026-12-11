@@ -98,6 +98,8 @@ interface StartFile {
   goal?: { goalId: string; revision: number; round: number };
   /** Written when an attempt starts; the run's end reads them without synced settings. */
   endTexts?: EndTexts;
+  /** Written with `endTexts`; the restart decision reads them without synced settings. */
+  recoveryTexts?: RecoveryTexts;
 }
 
 type HandoffInput = NonNullable<z.output<typeof methods['handoff.toCloud']['params']>['package']['queuedInputs']>[number];
@@ -182,10 +184,6 @@ export class RunService {
   private readonly listeners = new Set<() => void>();
   /** Work that goes on after the call that began it: starting, finishing and stopping runs. */
   private readonly work = new Set<Promise<void>>();
-  /** Interrupted runs whose restart decision waits for synced settings; they stay `running` meanwhile. */
-  private readonly heldRecoveries = new Set<string>();
-  /** The recovery of those runs once a desktop synced its settings. */
-  private recovery: Promise<void> = Promise.resolve();
   private halted = false;
 
   private constructor(options: RunServiceOptions) {
@@ -237,11 +235,6 @@ export class RunService {
     return getI18n().cloudRun;
   }
 
-  private recoveryTexts(): RecoveryTexts {
-    const t = this.texts();
-    return { commandInterrupted: t.commandInterrupted, commandOutputBefore: t.commandOutputBefore, commandNoOutput: t.commandNoOutput, toolInterrupted: t.toolInterrupted };
-  }
-
   private waitText(item: PendingItem): string {
     const t = this.texts();
     const template = {
@@ -274,8 +267,8 @@ export class RunService {
   }
 
   /**
-   * A desktop synced its settings: the notices, the runs, the restart decisions and the
-   * goal work held while none were synced go on now.
+   * A desktop synced its settings: the notices, the runs and the goal work held while none
+   * were synced go on now.
    */
   settingsSynced(): void {
     if (this.halted || !this.options.settings()) return;
@@ -287,19 +280,6 @@ export class RunService {
     this.reminders.scheduleAll();
     this.goals.resumeHeld();
     this.pump();
-    const held = new Set(this.heldRecoveries);
-    this.heldRecoveries.clear();
-    if (held.size) this.recoverHeld(held);
-  }
-
-  /** Recovers held runs one recovery after another, so a run is never recovered twice. */
-  private recoverHeld(runIds: ReadonlySet<string>): void {
-    this.recovery = this.recovery.then(async () => {
-      if (this.halted) return;
-      await this.recover(runIds);
-      this.pump();
-    });
-    this.track(this.recovery);
   }
 
   /** Runs `listener` after every change of a run's state; returns the unsubscribe. */
@@ -698,7 +678,9 @@ export class RunService {
     attempt.endTexts = { notifyDone: texts.notifyDone, notifyFailed: texts.notifyFailed, catchupTaskName: getI18n().schedule.catchupTaskName };
     const startPath = startFilePath(this.store.dataDir, conversationId, runId);
     const start = JSON.parse(readFileSync(startPath, 'utf8')) as StartFile;
-    writeFileSync(`${startPath}.tmp`, JSON.stringify({ ...start, endTexts: attempt.endTexts }), { mode: 0o600 });
+    const recoveryTexts: RecoveryTexts = { commandInterrupted: texts.commandInterrupted, commandOutputBefore: texts.commandOutputBefore,
+      commandNoOutput: texts.commandNoOutput, toolInterrupted: texts.toolInterrupted };
+    writeFileSync(`${startPath}.tmp`, JSON.stringify({ ...start, endTexts: attempt.endTexts, recoveryTexts }), { mode: 0o600 });
     renameSync(`${startPath}.tmp`, startPath);
     // The run's own paused environment resumes for it: it is counted as running, and its
     // processes (a background command among them) stay.
@@ -871,11 +853,22 @@ export class RunService {
     await this.afterEnd(run, state, error);
   }
 
+  private startFile(run: RunRow): StartFile {
+    return JSON.parse(readFileSync(startFilePath(this.store.dataDir, run.conversation_id, run.id), 'utf8')) as StartFile;
+  }
+
   /** The end notice texts its last attempt wrote into the run's start file. */
   private startedEndTexts(run: RunRow): EndTexts {
-    const start = JSON.parse(readFileSync(startFilePath(this.store.dataDir, run.conversation_id, run.id), 'utf8')) as StartFile;
-    if (!start.endTexts) throw new Error(`Run ${run.id} ended with a notice before any attempt started`);
-    return start.endTexts;
+    const { endTexts } = this.startFile(run);
+    if (!endTexts) throw new Error(`Run ${run.id} ended with a notice before any attempt started`);
+    return endTexts;
+  }
+
+  /** The restart decision's texts its last attempt wrote into the run's start file. */
+  private startedRecoveryTexts(run: RunRow): RecoveryTexts {
+    const { recoveryTexts } = this.startFile(run);
+    if (!recoveryTexts) throw new Error(`Run ${run.id} has a restart decision before any attempt started`);
+    return recoveryTexts;
   }
 
   /** The SQLite part of `end`; an ending attempt passes its own notice texts. */
@@ -1149,11 +1142,8 @@ export class RunService {
     if (run.state === 'running') {
       this.store.db.prepare('UPDATE runs SET stop_at_step_boundary = 1 WHERE id = ?').run(runId);
       const attempt = this.attempts.get(runId);
-      if (!attempt) {
-        // A run whose restart decision waits for synced settings ends as stopped now.
-        if (this.heldRecoveries.delete(runId)) this.recoverHeld(new Set([runId]));
-        return;
-      }
+      // A run the restart has not recovered yet ends as stopped when it does.
+      if (!attempt) return;
       attempt.stopRequested = true;
       // Before `worker.start` is answered, `startAttempt` sends the abort once it is.
       if (attempt.started) this.track(this.abort(attempt));
@@ -1174,16 +1164,13 @@ export class RunService {
    * Runs the previous daemon left running resume from their saved state after the restart
    * decision; one that never saved its state starts over from its message.
    */
-  private async recover(only?: ReadonlySet<string>): Promise<void> {
-    // At start every running run; later the ones whose restart decision waited for synced settings.
-    const interrupted = (this.store.db.prepare("SELECT * FROM runs WHERE state = 'running' ORDER BY started_at").all() as unknown as RunRow[])
-      .filter((run) => !only || only.has(run.id));
+  private async recover(): Promise<void> {
+    const interrupted = this.store.db.prepare("SELECT * FROM runs WHERE state = 'running' ORDER BY started_at").all() as unknown as RunRow[];
     for (const run of interrupted) {
       // A run whose own records cannot be recovered ends as failed with the reason; the
       // other runs and the daemon go on.
       await this.recoverRun(run).catch(async (error: unknown) => {
         console.error(`[runs] run ${run.id} could not recover:`, error);
-        this.heldRecoveries.delete(run.id);
         await this.end(run.id, 'failed', `The run could not recover after the restart: ${error instanceof Error ? error.message : String(error)}`);
         this.goals.onRunSettled(run.conversation_id, 'error');
       });
@@ -1211,12 +1198,6 @@ export class RunService {
     if (status === 'suspended' && pendingItems(this.store, run.id).length > 0) {
       await this.pauseEnvironment(run.id, run.conversation_id);
       this.suspend(run.id);
-      return;
-    }
-    // The restart decision writes its results into the conversation in the synced
-    // language; without synced settings the run stays as it is until `settingsSynced`.
-    if (!this.options.settings()) {
-      this.heldRecoveries.add(run.id);
       return;
     }
     await this.applyRestartDecision(run);
@@ -1247,7 +1228,7 @@ export class RunService {
         operation: (toolUseId) => operationState(this.store, toolUseId),
         waiting: (toolUseId) => waitsForPerson(this.store, run.id, toolUseId),
         commandOutput: (toolUseId) => readCommandLog(commandOutputPath(this.store.dataDir, run.conversation_id, toolUseId)),
-        texts: this.recoveryTexts(),
+        texts: this.startedRecoveryTexts(run),
       });
       if (decision.changed) await this.runStates.replace(run.conversation_id, run.id, saved.revision, decision.state);
     }

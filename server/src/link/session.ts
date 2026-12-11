@@ -92,6 +92,20 @@ export class MethodRouter {
     this.preparations.set(method, prepare as MethodPreparation);
   }
 
+  private readonly guards = new Map<string, (params: never) => void>();
+
+  /**
+   * A check that runs before the request's recorded answer is looked up: a refusal from it
+   * also answers a repeated request.
+   */
+  guard<M extends RpcMethod>(method: M, check: (params: Params<M>) => void): void {
+    this.guards.set(method, check);
+  }
+
+  check(method: string, params: unknown): void {
+    this.guards.get(method)?.(params as never);
+  }
+
   get(method: string): MethodHandler<RpcMethod> | undefined {
     return this.handlers.get(method);
   }
@@ -396,6 +410,7 @@ export class Session {
       return device;
     };
     const context: MethodContext = { device: currentDevice(), session: this, afterReply: (work) => deferred.push(work) };
+    this.deps.router.check(method, params);
     if (forward) return this.deps.idempotency.forward(context.device.deviceId, method, params, () => forward(params as never, context));
     const invoke = () => {
       const result = handler!(params as never, context);

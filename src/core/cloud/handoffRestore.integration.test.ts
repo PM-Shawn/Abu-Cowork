@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { createReadStream, createWriteStream, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { createReadStream, createWriteStream, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
@@ -7,11 +7,13 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { methods } from '@abu/protocol';
 import { useChatStore } from '@/stores/chatStore';
 import { drainQueuedInputs, getQueuedInputs } from '@/core/agent/userInputQueue';
+import { createConversationPaths } from '@/core/session/conversationPaths';
 import { testStore } from '../../../server/src/testing/fixtures';
 import { newRequestId } from '../../../server/src/testing/linkFixture';
 import { createEventLog } from '../../../server/src/link/events';
 import { MethodRouter } from '../../../server/src/link/session';
 import { registerHandoffMethods } from '../../../server/src/daemon/handoff';
+import { registerMirrorMethods } from '../../../server/src/daemon/mirrors';
 import { createTasks, registerTaskMethods } from '../../../server/src/daemon/workspaces';
 import { RunService } from '../../../server/src/daemon/runs';
 import { LocalEnvDriver } from '../../../server/src/daemon/testing/localEnvDriver';
@@ -41,6 +43,15 @@ vi.mock('@/core/session/conversationStorage', async original => ({ ...await orig
   loadIndex: async () => ({ entries: { [host.entry.id]: host.entry } }), flushIndex: async () => {},
   updateIndexEntry: async (entry: typeof host.entry) => { host.entry = entry; },
 }));
+// The computer's conversation files.
+const files = vi.hoisted(() => new Map<string, string>());
+vi.mock('@/core/session/conversationFsRenderer', async original => {
+  const { rendererConversationFs: fs } = await original<typeof import('@/core/session/conversationFsRenderer')>();
+  return { rendererConversationFs: { ...fs,
+    exists: async (path: string) => files.has(path) || fs.exists(path),
+    readTextFile: async (path: string) => files.get(path) ?? fs.readTextFile(path),
+  } };
+});
 
 const id = 'conversation-2';
 
@@ -54,6 +65,7 @@ async function connect(store: Store) {
     egress: () => { throw new Error('Unexpected worker'); } });
   registerHandoffMethods(router, store, () => service, events, async () => []);
   registerTaskMethods(router, createTasks(store, () => service));
+  registerMirrorMethods(router, store, events);
   const desk = await openFileSession(store, { router, events });
   /** The desktop's connection now reaches this server. */
   const use = () => {
@@ -100,6 +112,7 @@ beforeEach(() => {
   useHandoffStore.setState({ conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {} });
 });
 afterEach(() => {
+  files.clear();
   drainQueuedInputs(id);
   vi.useRealTimers();
 });
@@ -124,11 +137,18 @@ it('stops the cloud run of a conversation the computer took back after the backu
     // After the backup the move back completes and the computer goes on writing.
     expect(await live.desk.client.call('handoff.toDevice.complete', { conversationId: id, requestId, clientRequestId: newRequestId() })).toEqual({ ok: true });
     await live.close();
+    const lines = [
+      { id: 'first', role: 'user', content: 'Review the notes', timestamp: 1 },
+      { id: 'newer', role: 'user', content: 'Written on the computer after the backup', timestamp: 3 },
+    ];
+    files.set(createConversationPaths('/Users/testuser/.abu').messagesPath(id), lines.map(line => JSON.stringify(line) + '\n').join(''));
     const restored = await restore(store, staged, clock);
     try {
       expect(await location(host.call)).toMatchObject({ location: 'cloud' });
       await resumePendingHandoffs();
-      expect(await location(host.call)).toMatchObject({ location: 'device', deviceId });
+      // The server's copy of the conversation is the computer's, from its first line.
+      expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, receivedLines: 2 });
+      expect(readFileSync(join(restored.store.dataDir, 'conversations', id, 'messages.jsonl'), 'utf8')).toContain('Written on the computer after the backup');
       expect(restored.store.db.prepare("SELECT state,error FROM runs WHERE id='work'").get()).toEqual({ state: 'stopped', error: 'restoredElsewhere' });
       expect(restored.store.db.prepare("SELECT state FROM questions WHERE id='q'").get()).toEqual({ state: 'cancelled' });
       expect(await host.call('handoff.pending', {})).toEqual({ items: [], nextAfter: null });

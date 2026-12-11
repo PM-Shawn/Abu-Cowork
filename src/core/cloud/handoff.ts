@@ -23,7 +23,7 @@ import { cloudConnection } from './connection';
 import { CloudRpcError } from './client';
 import { base64ToUint8Array } from '@/utils/base64';
 import { invokeCloud, showCloudDiskFull } from './bridge';
-import { allowConversationMirror, readConversationFiles } from './conversationMirror';
+import { allowConversationMirror, mirrorReclaimedConversation, readConversationFiles } from './conversationMirror';
 import { unfinishedUploads, uploadPreparedFolder, type CloudTaskDeps } from './uploadPlan';
 import type { UploadRecord } from './uploadRecords';
 import { stopHandoffContinuation, useHandoffStore, type IncomingMove, type HandoffState, type InstalledMove, type OutgoingMove } from './handoffStore';
@@ -637,6 +637,7 @@ async function reclaimAfterRestore(host: CloudTaskDeps): Promise<void> {
       await host.call('handoff.reclaim', { conversationId: item.id, clientRequestId: host.newRequestId() });
       requirePair(host.serverId, host.deviceId);
       state(item.id, 'device');
+      await mirrorReclaimedConversation(host.call, host, meta);
     }
   }
   useHandoffStore.setState(({ epochs }) => ({ epochs: { ...epochs, [host.serverId]: epoch } }));

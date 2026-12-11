@@ -70,6 +70,28 @@ export async function readConversationFiles(meta: ConversationMeta) {
   };
 }
 
+/** Sends the conversation's complete lines from `received` on; a full server keeps its earlier copy. */
+async function mirrorLocalConversation(call: CloudClient['call'], meta: ConversationMeta, cursor: { connectedAt: number; received?: number }): Promise<void> {
+  const files = await readConversationFiles(meta);
+  const lines = files['messages.jsonl'].split('\n');
+  // A writer can still be appending the last line.
+  lines.pop();
+  await mirrorConversation(call, { id: meta.id, index: files['index.json'],
+    lines: lines.filter(Boolean).map(line => JSON.parse(line)), checkpoint: files['checkpoint.json'] },
+  { ...cursor, locallyApproved: true }).then(undefined, (error: unknown) => {
+    if (!(error instanceof CloudRpcError && error.code === RpcErrorCode.diskFull)) throw error;
+  });
+}
+
+/**
+ * Mirrors a conversation the computer took back from a server restored from a backup: the
+ * server holds no cursor for it, so the copy starts from the first line.
+ */
+export async function mirrorReclaimedConversation(call: CloudClient['call'], server: Pick<PairedServer, 'serverId' | 'deviceId'>, meta: ConversationMeta): Promise<void> {
+  allowConversationMirror(server.serverId, server.deviceId, meta.id);
+  await mirrorLocalConversation(call, meta, { connectedAt: 0, received: 0 });
+}
+
 export function recordFirstConnection(server: PairedServer): number {
   const { serverId, deviceId } = server;
   const key = 'abu-cloud-mirror-pair:' + JSON.stringify([serverId, deviceId]);
@@ -102,15 +124,7 @@ export async function watchConversationMirrors(client: CloudClient, server: Pair
           const granted = localStorage.getItem(mirrorGrantKey(server.serverId, server.deviceId, meta.id)) === '1';
           if (!granted && !(meta.createdAt > connectedAt)) continue;
           if (!granted) allowConversationMirror(server.serverId, server.deviceId, meta.id);
-          const files = await readConversationFiles(meta);
-          const lines = files['messages.jsonl'].split('\n');
-          // A writer can still be appending the last line.
-          lines.pop();
-          await mirrorConversation(client.call.bind(client), { id: meta.id, index: files['index.json'],
-            lines: lines.filter(Boolean).map(line => JSON.parse(line)), checkpoint: files['checkpoint.json'] },
-          { connectedAt, received: item?.receivedLines, locallyApproved: true }).then(undefined, (error: unknown) => {
-            if (!(error instanceof CloudRpcError && error.code === RpcErrorCode.diskFull)) throw error;
-          });
+          await mirrorLocalConversation(client.call.bind(client), meta, { connectedAt, received: item?.receivedLines });
         }
       }
     } finally { syncing = false; }

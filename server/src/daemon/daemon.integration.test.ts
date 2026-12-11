@@ -266,7 +266,8 @@ describe('daemon runs', () => {
       const restarted = daemon.services();
       expect(await adminCall(socket, 'status')).toMatchObject({ serverId: restarted.identity.serverId });
       const runRow = () => restarted.store.db.prepare("SELECT state FROM runs WHERE conversation_id = 'a'").get() as { state: string };
-      expect(runRow().state).toBe('running');
+      // The restart decision is made without synced settings; the run waits in the queue for them.
+      await vi.waitFor(() => expect(runRow().state).toBe('queued'), { timeout: 30_000 });
       expect(restarted.store.db.prepare('SELECT count(*) AS count FROM notifications').get()).toEqual({ count: 0 });
 
       office = await connectDesktop(daemon, 'office', 1_796_803_260_000);

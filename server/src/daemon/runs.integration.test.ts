@@ -857,6 +857,26 @@ describe('RunService', () => {
       for (const child of fixture.env.environments.get('a')!.processes) child.kill('SIGKILL');
     }, 60_000);
 
+    it('makes the restart decision with no synced settings in the language its attempt started with', async () => {
+      let synced = true;
+      const fixture = await open({ settings: value => synced ? value : undefined,
+        answer: script({ TASK_A: [{ calls: [{ id: 'call-sleep', name: 'run_command', input: { command: 'sleep 30' } }] }, 'Noted.'] }) });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, () => fixture.env.environments.get('a')?.processes.size === 1);
+      synced = false;
+      await fixture.restart();
+      // The decision is written and the run waits in the queue for settings to continue with.
+      await until(fixture, stateIs(fixture, 'a', 'queued'));
+      expect(JSON.stringify(JSON.parse(await fs.readFile(fixture.runState('a'), 'utf8'))))
+        .toContain('The server restarted and this command was interrupted.');
+      synced = true;
+      fixture.service.settingsSynced();
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      expect(toolResults(fixture.model.calls[1]).run_command).toContain('The server restarted and this command was interrupted.');
+      for (const child of fixture.env.environments.get('a')!.processes) child.kill('SIGKILL');
+    }, 60_000);
+
     it('reads a background command that a restart cut off as interrupted', async () => {
       const held = heldAnswer();
       const opened: { fixture?: RunFixture } = {};

@@ -136,6 +136,39 @@ describe('store', () => {
     });
   });
 
+  describe('transactions', () => {
+    it('runs rollback work inside the transaction around a rolled back savepoint, and never after a commit', () => {
+      const { store, dispose } = testStore();
+      try {
+        const ran: string[] = [];
+        const write = (key: string) => store.db.prepare("INSERT INTO settings(key,value,updated_at) VALUES(?,'1',1)").run(key);
+        const keys = () => store.db.prepare('SELECT key FROM settings ORDER BY key').all().map(row => row.key);
+        const value = store.transaction(() => {
+          const refused = store.transaction(() => {
+            store.afterRollback(() => {
+              write('cleanup');
+              store.afterCommit(() => ran.push('cleanup after commit'));
+            });
+            write('change');
+            throw new Error('refused');
+          }, () => 'refused');
+          store.afterRollback(() => ran.push('outer rollback'));
+          return refused;
+        });
+        expect(value).toBe('refused');
+        expect(keys()).toEqual(['cleanup']);
+        expect(ran).toEqual(['cleanup after commit']);
+        expect(() => store.transaction(() => {
+          store.afterRollback(() => ran.push('top-level rollback'));
+          throw new Error('failed');
+        })).toThrow('failed');
+        expect(ran).toEqual(['cleanup after commit', 'top-level rollback']);
+      } finally {
+        dispose();
+      }
+    });
+  });
+
   describe('secrets', () => {
     it('encrypts with AES-256-GCM under a 0600 master key and deletes on request', () => {
       const { store, dir, dispose } = testStore();

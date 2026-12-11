@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import { handoffPayload, methods, RpcErrorCode } from '@abu/protocol';
 import { z } from 'zod';
 import { sanitizeGoalState } from '@/core/goal/goalTypes';
-import { getGoalConversationPort } from '@/core/goal/goalConversationPort';
 import { projectLedger } from '@/core/session/ledgerReader';
 import { lastUserMessageAt } from '@/core/session/conversationActivity';
 import type { RuntimeLoopState } from '@/core/agent/runtimeContinuation';
@@ -15,7 +14,8 @@ import type { MethodRouter, Session } from '../link/session';
 import type { Store } from '../store/store';
 import type { RunService } from './runs';
 import { conversationDirectory, RUN_STATE_FILENAME } from './runState';
-import { removeAfterCommit, renameAfterCommit } from './fileOps';
+import { removeAfterCommit, renameAfterCommit, requireFinishedFileOps } from './fileOps';
+import { GOAL_FILENAME } from './goals';
 import { handoffCheckpoint, restoreHeldRun, stagedLedger } from './heldRuns';
 import { checkMirrorQuota, conversationEntry, conversationFileSize, mirrorFitsQuota, mirrorStorageSize, PENDING_MIRROR_PREFIX, recordMirrorCursor, writeConversationFile } from './mirrors';
 import { workspaceDirectory } from './workspaces';
@@ -140,6 +140,9 @@ function portableStep(store: Store, id: string, ledger: string) {
 
 export function registerHandoffMethods(router: MethodRouter, store: Store, service: () => RunService, events: EventLog,
   changes: (id: string) => Promise<Changes>) {
+  const finished = ({ conversationId }: { conversationId: string }) => requireFinishedFileOps(store, conversationId);
+  for (const method of ['handoff.readCopy', 'handoff.toCloud', 'handoff.pending.read', 'handoff.toDevice.request', 'handoff.cancel',
+    'handoff.reclaim', 'handoff.toDevice.complete'] as const) router.guard(method, finished);
   function bundle(id: string, preparing = false): Bundle {
     const dir = conversationDirectory(store.dataDir, id);
     const meta = service().goals.reader.getIndexEntry(id);
@@ -237,12 +240,17 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       .map(([name, contents]) => [name, typeof contents === 'string' || contents === null ? contents : JSON.stringify(contents)]));
     files['messages.jsonl'] = transferredLedger;
     files['handoff-plan.json'] = JSON.stringify({ todos: packet.todos, plannedSteps: packet.plannedSteps, ledgerChars: transferredLedger.length });
-    // The files replace the conversation's (a mirror of a conversation that was on the computer) once the transfer commits.
+    files[GOAL_FILENAME] = goal ? JSON.stringify(goal) : null;
+    // The files replace the conversation's (a mirror of a conversation that was on the computer) once
+    // the transfer commits; a transfer that rolls back removes the ones it wrote once its refusal commits.
+    const written: string[] = [];
+    store.afterRollback(() => removeAfterCommit(store, id, written));
     for (const [name, contents] of Object.entries(files)) {
       if (contents === null) {
         removeAfterCommit(store, id, [name]);
         continue;
       }
+      written.push(name + INCOMING, name + INCOMING + '.new');
       writeConversationFile(dir, name + INCOMING, contents);
       renameAfterCommit(store, id, name + INCOMING, name);
     }
@@ -253,8 +261,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       .run(id, meta.title, device.deviceId, origin.path ?? null, uploadId ? 'upload' : 'empty', uploadId ?? id, packet.permissionMode, JSON.stringify(model), meta.createdAt, store.now());
     store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
     increaseRevision(store, id, device.deviceId);
-    getGoalConversationPort().setGoal(id, goal || undefined);
-    if (goal) service().goals.activations.set(id, { goalId: goal.id, armed: packet.goal!.armed });
+    if (goal) service().goals.receive(id, goal, packet.goal!.armed);
     service().queueHandoffInputs(id, packet.queuedInputs ?? [], continuation);
     return { ok: true };
   });

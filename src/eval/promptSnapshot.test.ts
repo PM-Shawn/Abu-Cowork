@@ -142,6 +142,24 @@ describe('System prompt sections per model family', () => {
     expect(prompt).toContain('/test/workspace');
   });
 
+  // The family notes no longer say "lead with the result" or name the reply language: the always-on sections
+  // do. This checks the other half, that those sections reach every family's prompt in every mode, once.
+  it.each(MODEL_FAMILIES)('%s: the prompt carries the shared writing rules and the reply-language section in every mode', async (family) => {
+    const profile = resolveModelProfile({ modelId: FAMILY_MODEL_IDS[family] });
+    const skill = { name: 'test-skill', description: 'test', content: 'skill content', filePath: '/test', skillDir: '/test' };
+    const routes = [
+      routeInput('你好'),
+      { type: 'skill' as const, name: 'test-skill', skill, skillContent: 'skill content', cleanInput: 'x' },
+      { type: 'skill' as const, name: 'test-skill', skill: { ...skill, context: 'fork' as const }, skillContent: 'skill content', cleanInput: 'x' },
+    ];
+    for (const route of routes) {
+      const prompt = await buildSystemPrompt(route, '你是阿布', 'eval-conv-001', undefined, 0, undefined, profile);
+      expect(prompt.match(/^- Lead with the result:/gm), `${family} ${route.type}`).toHaveLength(1);
+      expect(prompt.match(/^## Writing for the user$/gm), `${family} ${route.type}`).toHaveLength(1);
+      expect(prompt.match(/^## Response Language$/gm), `${family} ${route.type}`).toHaveLength(1);
+    }
+  });
+
   it('a family with notes keeps them in skill mode and in fork mode', async () => {
     const profile = resolveModelProfile({ modelId: FAMILY_MODEL_IDS.deepseek });
     const skill = {

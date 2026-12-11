@@ -82,10 +82,17 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
 
   const pendingPuts = `SELECT device_id, request_id, folder_id, path, temp_name FROM cloud_folder_puts WHERE state = 'publishing'`;
   for (const put of store.db.prepare(pendingPuts).all() as PublishingPut[]) recoverPut(put);
-  // What a put left in staging without a record (the daemon stopped between the copy and the record).
+  // What a put left in staging without a record (the daemon stopped between the copy and the
+  // record), and the staging folder of a folder that no longer exists.
   mkdirSync(stagingRoot, { recursive: true, mode: 0o700 });
   const recorded = new Set((store.db.prepare(pendingPuts).all() as PublishingPut[]).map((put) => join(stagingFolder(put.folder_id), put.temp_name)));
+  const existing = new Set((store.db.prepare('SELECT id FROM cloud_folders WHERE deleted_at IS NULL').all() as Array<{ id: string }>)
+    .map((row) => environmentId(row.id)));
   for (const folder of readdirSync(stagingRoot)) {
+    if (!existing.has(folder)) {
+      rmSync(join(stagingRoot, folder), { recursive: true, force: true });
+      continue;
+    }
     for (const name of readdirSync(join(stagingRoot, folder))) {
       if (!recorded.has(join(stagingRoot, folder, name))) rmSync(join(stagingRoot, folder, name), { recursive: true, force: true });
     }
@@ -164,6 +171,8 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
         const name = folders.pop()!;
         const tempName = `upload-${randomUUID()}`;
         const temp = join(stagingFolder(params.folderId), tempName);
+        // A folder deleted while the bytes arrived gets no staging folder.
+        const folder = folderRoot(params.folderId);
         mkdirSync(stagingFolder(params.folderId), { recursive: true, mode: 0o700 });
         copyFileSync(stagedPath, temp, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
         let recorded = false;
@@ -177,8 +186,9 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
           } finally {
             closeSync(fd);
           }
-          // Checked again in the folder held: a task may have changed it while the bytes arrived.
-          inFolder(folderRoot(params.folderId), folders, () => {
+          // Checked again in the folder held, each name on the way as well: a task or another put
+          // may have changed it while the bytes arrived.
+          inFolder(folder, folders, () => {
             spelledAsIs(readdirSync('.'), name, params.path);
             const existing = lstatSync(name, { throwIfNoEntry: false });
             if (existing && !existing.isFile()) throw new RpcFailure(RpcErrorCode.invalidParams, `${params.path} is not a file`);
@@ -187,7 +197,7 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
               .run(deviceId, params.clientRequestId, params.folderId, params.path, file.sha256, file.size, transferId, tempName);
             recorded = true;
             renameSync(temp, name);
-          }, { create: true });
+          }, { create: true, entering: (part) => spelledAsIs(readdirSync('.'), part, params.path) });
         } finally {
           if (!recorded) rmSync(temp, { force: true });
         }

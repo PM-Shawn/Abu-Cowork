@@ -207,6 +207,24 @@ describe('cloud folders', () => {
       expect(existsSync(staging)).toBe(false);
     });
 
+    it('leaves no staging folder for a folder deleted while the bytes of a put were on their way', async () => {
+      const folderId = await create('Shortlived');
+      const offer = await call('cloudFolders.files.put', { folderId, path: 'a.txt', size: bytes.length, sha256: sha(bytes), mtime: MTIME, executable: false, clientRequestId: randomUUID() });
+      await call('cloudFolders.delete', { folderId, clientRequestId: randomUUID() });
+      expect(await bulkUpload(bulk, offer, bytes)).toEqual({ ok: false, reason: 'refused', error: { code: RpcErrorCode.notFound, message: 'Cloud folder not found' } });
+      expect(readdirSync(join(fixture.store.dataDir, 'cloud-folder-staging'))).toEqual([]);
+    });
+
+    it('deletes at the next start the staging folders of folders that no longer exist', async () => {
+      const kept = await create('Kept');
+      const gone = await create('Gone');
+      const stagingRoot = join(fixture.store.dataDir, 'cloud-folder-staging');
+      for (const folderId of [kept, gone, randomUUID()]) mkdirSync(join(stagingRoot, folderId));
+      fixture.store.db.prepare('UPDATE cloud_folders SET deleted_at = 1 WHERE id = ?').run(gone);
+      await restart();
+      expect(readdirSync(stagingRoot)).toEqual([kept]);
+    });
+
     it('answers a repeated put as finished when the target changed before recovery', async () => {
       const { target, request, offer } = await stoppedPut(true);
       writeFileSync(target, 'a newer version');
@@ -276,6 +294,23 @@ describe('cloud folders', () => {
     expect(await put(folderId, 'docs/i.txt', Buffer.from('y'))).toEqual({ ok: true });
     expect((await call('cloudFolders.files.list', { folderId })).items.map((item: { path: string }) => item.path))
       .toEqual(['docs/Café.txt'.normalize('NFC'), 'docs/i.txt']);
+  });
+
+  it('refuses the later of two puts offered at once into folders some computer holds as one, when its bytes arrive', async () => {
+    const folderId = await create('Shared');
+    const root = join(fixture.store.dataDir, 'cloud-folders', folderId);
+    const bytes = Buffer.from('data');
+    const offer = (path: string) =>
+      call('cloudFolders.files.put', { folderId, path, size: bytes.length, sha256: sha(bytes), mtime: MTIME, executable: false, clientRequestId: randomUUID() });
+    const first = await offer('Reports/a.txt');
+    // Neither folder exists when both are offered: the check at the offer passes for each.
+    const second = await offer('reports/b.txt');
+    expect(await bulkUpload(bulk, first, bytes)).toEqual({ ok: true });
+    expect(await bulkUpload(bulk, second, bytes)).toEqual({ ok: false, reason: 'refused',
+      error: { code: RpcErrorCode.invalidParams, message: 'reports/b.txt and Reports are one name on some computers' } });
+    expect(readdirSync(root)).toEqual(['Reports']);
+    expect((await call('cloudFolders.files.list', { folderId })).items.map((item: { path: string }) => item.path)).toEqual(['Reports/a.txt']);
+    expect(readdirSync(join(fixture.store.dataDir, 'cloud-folder-staging', folderId))).toEqual([]);
   });
 
   describe('a put the folder refuses once its bytes arrived', () => {

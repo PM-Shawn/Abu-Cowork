@@ -23,10 +23,11 @@ export function holdWorkingFolder(folder: string): void {
  * link led to. `work` is synchronous and names entries by their single name only; no other
  * code of the process runs while the folder is held, and every path the daemon uses elsewhere
  * is absolute. A task's folder is mounted into its environment, so the folder can be moved
- * inside it and never out of it.
+ * inside it and never out of it. `entering` runs in each folder on the way, held, with the name
+ * of the next one, before that name is looked up or made.
  */
 export function inFolder<T>(root: string, folders: readonly string[], work: () => T,
-  options: { create?: boolean; unavailable?: () => T } = {}): T {
+  options: { create?: boolean; unavailable?: () => T; entering?: (name: string) => void } = {}): T {
   if (!isAbsolute(root)) throw new Error('A held folder is named from an absolute root');
   if (options.unavailable && !lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return options.unavailable();
   try {
@@ -37,6 +38,7 @@ export function inFolder<T>(root: string, folders: readonly string[], work: () =
       if (name === '' || name === '.' || name === '..' || name.includes('/') || name.includes('\u0000')) {
         throw new RpcFailure(RpcErrorCode.invalidParams, `${name} is not a folder name`);
       }
+      options.entering?.(name);
       let stat = lstatSync(name, { throwIfNoEntry: false });
       if (!stat && options.create) {
         mkdirSync(name, { mode: 0o770 });

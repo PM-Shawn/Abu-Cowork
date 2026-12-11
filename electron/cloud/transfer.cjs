@@ -181,7 +181,11 @@ async function inspectEntry(absolute) {
   return { kind: 'other' };
 }
 
-/** No-overwrite publication through the native helper (`file_publication.rs`). */
+/**
+ * No-overwrite publication through the native helper (`file_publication.rs`): `write` copies
+ * every byte of the source under `stagingName` beside the name and renames it there. The app
+ * uses it through `recordStaging` (`temporaryNames.cjs`), which names and records the staging file.
+ */
 function createNativePublisher(createNativeFileSession) {
   return {
     async select(directory, name, sourcePath) {
@@ -195,10 +199,10 @@ function createNativePublisher(createNativeFileSession) {
         if (typeof target?.exists !== 'boolean') throw new Error('Invalid native publication target');
         return {
           exists: target.exists,
-          async write({ size, replace, mode }) {
+          async write({ size, replace, mode, stagingName }) {
             const result = await session.request('publication-write', {
-              reference: parent.reference, sourceReference: input.reference, size, replace,
-              stagingName: `.abu-cloud-save.${randomBytes(32).toString('hex')}`, ...(mode === undefined ? {} : { mode }),
+              reference: parent.reference, sourceReference: input.reference, size, replace, stagingName,
+              ...(mode === undefined ? {} : { mode }),
             });
             if (result?.published !== true) throw new Error('Invalid native publication result');
           },
@@ -216,7 +220,7 @@ function createNativePublisher(createNativeFileSession) {
  * @param {{
  *   dataDir: string,
  *   records: ReturnType<typeof import('./uploadRecords.cjs').createUploadRecords>,
- *   publisher: ReturnType<typeof createNativePublisher>,
+ *   publisher: ReturnType<typeof import('./temporaryNames.cjs').recordStaging>,
  *   openBulk: (server: object) => Promise<{ openStream(): Promise<{ write(b: Uint8Array): Promise<void>, finish(): Promise<void>, read(n: number): Promise<Uint8Array | null> }>, closed(): Promise<{ code: number, reason: string } | null>, close(): Promise<void> }>,
  *   pairedServerId: () => string | null,
  *   chooseFolder: () => Promise<string | null>,
@@ -702,14 +706,9 @@ function createTransferHost(options) {
    * Restores interrupted deletes when the parent is available: the hidden entry is put back under
    * its name, and the hidden name is deleted once the name holds the same content. If the name
    * holds something else, the new entry keeps its name and the hidden entry goes into the turn backup.
-   * A copy an earlier put-back left under its temporary name (`restoringName`) is deleted first.
    */
-  async function recoverRemoval({ hidden, original, root, rootIdentity, parentIdentity, conversationId, loopId, restoringName = null }) {
+  async function recoverRemoval({ hidden, original, root, rootIdentity, parentIdentity, conversationId, loopId }) {
     if (!sameFolderIdentity(folderIdentity(root), rootIdentity) || !sameFolderIdentity(folderIdentity(path.dirname(original)), parentIdentity)) return;
-    if (restoringName !== null) {
-      await fs.rm(path.join(path.dirname(original), restoringName), { force: true });
-      records.setRestoring(hidden, null);
-    }
     const entry = await inspectEntry(hidden);
     if (entry.kind === 'absent') {
       records.forgetRemoval(hidden);
@@ -741,18 +740,26 @@ function createTransferHost(options) {
   }
 
   /**
-   * Recreates the original name without replacing an entry saved there in the meantime: a file
-   * is copied (a clone on APFS), a link made again with its target, under a temporary name the
-   * removal's row keeps (`restoringName`) and renamed to the original once it holds `entry`.
-   * No hard link is made, which would follow a link on macOS and which some volumes (exFAT) do
-   * not have.
+   * Recreates the original name without replacing an entry saved there in the meantime
+   * (`placeCopy`): a file is published by the native helper, which copies every byte of the
+   * hidden file under a staging name and renames it to a free name only; a link is made again
+   * with its target. No hard link is made, which would follow a link on macOS and which some
+   * volumes (exFAT) do not have.
    */
   async function putBack(hidden, absolute, entry) {
     if (entry.kind !== 'file' && entry.kind !== 'symlink') return 'differs';
     const content = entry.kind === 'symlink' ? { ...entry, linkTarget: await fs.readlink(hidden) } : { ...entry, source: hidden };
-    return placeCopy(absolute, content, {
-      remember: (temporary) => records.setRestoring(hidden, path.basename(temporary)),
-      forget: () => records.setRestoring(hidden, null),
+    return placeCopy(absolute, content, { publisher });
+  }
+
+  /**
+   * Puts back what interrupted deletes left under hidden names and deletes the temporary names
+   * the app left in the person's folders when it stopped.
+   */
+  function recoverLeftovers() {
+    return withRemovals(async () => {
+      for (const removal of records.removals()) await recoverRemoval(removal);
+      await copies.recover();
     });
   }
 
@@ -762,10 +769,7 @@ function createTransferHost(options) {
   }
 
   async function dispatch(action, request, server) {
-    if (action.startsWith('writeBack.')) await withRemovals(async () => {
-      for (const removal of records.removals()) await recoverRemoval(removal);
-      await copies.recover();
-    });
+    if (action.startsWith('writeBack.')) await recoverLeftovers();
     switch (action) {
       // The preview before sending: what would be sent, with nothing kept to resume.
       case 'upload.scan': return schemas().folderScanSchema.parse(await scanRoot(absoluteFolder(request.root)));
@@ -874,7 +878,7 @@ function createTransferHost(options) {
     }
   }
 
-  return { dispatch, closeBulk, dispose: closeBulk };
+  return { dispatch, closeBulk, recoverLeftovers, dispose: closeBulk };
 }
 
 module.exports = { asideName, createNativePublisher, createTransferHost, hostError };

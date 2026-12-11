@@ -1,9 +1,10 @@
+import * as fsSync from 'node:fs';
 import * as nodeFs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { dispatchTurnCopies } from '../../../electron/cloud/writeBackCopies.cjs';
-import { startDeskApp, startDeskServer, type DeskApp, type DeskServer } from '@/test/cloudDesktop';
+import { startDeskApp, startDeskServer, type DeskApp, type DeskServer, type Publishing } from '@/test/cloudDesktop';
 import type { CloudAction } from './bridge';
 
 // Undoing a cloud task's write-back (tech plan §11.2): every file it overwrote, deleted or
@@ -88,7 +89,12 @@ describe('undoing a write-back', () => {
   let local: string;
   let modules: Modules;
   let pick: string | null;
+  /** What happens in the folder while a file is published, between its staged copy and the rename. */
+  let publishing: Publishing | null;
   const authorize = async () => true;
+  const startApp = () => startDeskApp(server, {
+    appData: disk.appData, chooseFolder: async () => pick, publishing: (target, staging) => publishing?.(target, staging),
+  });
 
   beforeEach(async () => {
     server = await startDeskServer();
@@ -97,7 +103,8 @@ describe('undoing a write-back', () => {
     disk.appData = path.join(server.dir, 'app');
     disk.home = path.join(server.dir, 'home');
     pick = null;
-    app = startDeskApp(server, { appData: disk.appData, chooseFolder: async () => pick });
+    publishing = null;
+    app = startApp();
     // The window reaches the main process over `abu:cloud`: requests and answers are copies.
     (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = {
       cloud: async (action: CloudAction, request: Record<string, unknown>) => ({
@@ -173,27 +180,52 @@ describe('undoing a write-back', () => {
     await nodeFs.writeFile(path.join(local, 'old.bin'), ORIGINAL);
     const { conversationId, loopId } = await writeBackTask({ 'old.bin': ORIGINAL }, {});
     // The app stops halfway through copying the kept file into the folder.
-    const copyFile = vi.spyOn(mainFs, 'copyFile').mockImplementationOnce(async (_source, target) => {
-      await mainFs.writeFile(target, ORIGINAL.slice(0, SIZE / 2));
+    publishing = async (_target, staging) => {
+      await nodeFs.truncate(staging, SIZE / 2);
       throw new Error('The app stopped');
-    });
-    try {
-      await modules.undo.undoTurn(conversationId, loopId, { authorize }).catch(() => null);
-    } finally {
-      copyFile.mockRestore();
-    }
+    };
+    await modules.undo.undoTurn(conversationId, loopId, { authorize }).catch(() => null);
+    publishing = null;
     expect(await present(path.join(local, 'old.bin'))).toBe(false);
+    const [staging] = await nodeFs.readdir(local);
+    expect(staging).toMatch(/^\.abu-cloud-save\./u);
+    expect(app.records.temporaryNames().map((name) => name.temporary)).toEqual([path.join(local, staging)]);
 
     await app.close();
-    app = startDeskApp(server, { appData: disk.appData, chooseFolder: async () => pick });
+    app = startApp();
     await expect(modules.undo.planTurnUndo(conversationId, loopId, 'undo', { authorize })).resolves.toEqual({
       willRestore: [{ path: `${local}/old.bin`, display: 'old.bin', action: 'put-back' }],
       wontRestore: [],
     });
     expect(await nodeFs.readdir(local)).toEqual([]);
+    expect(app.records.temporaryNames()).toEqual([]);
     await expect(modules.undo.undoTurn(conversationId, loopId, { authorize })).resolves.toEqual({ done: 1, notDone: [] });
     expect(await read('old.bin')).toBe(ORIGINAL);
     expect(await nodeFs.readdir(local)).toEqual(['old.bin']);
+  });
+
+  it('keeps a file the person saved under the name of a deleted file just before the undo published it there', async () => {
+    await nodeFs.writeFile(path.join(local, 'old.bin'), ORIGINAL);
+    const { conversationId, loopId } = await writeBackTask({ 'old.bin': ORIGINAL }, {});
+    // The person saves a file under the free name after the undo checked it and before it is published.
+    publishing = (target) => {
+      if (target === path.join(local, 'old.bin')) fsSync.writeFileSync(target, MINE, { flag: 'wx' });
+    };
+    await expect(modules.undo.undoTurn(conversationId, loopId, { authorize })).resolves.toEqual({ done: 0, notDone: [] });
+    expect(await read('old.bin')).toBe(MINE);
+    expect(await nodeFs.readdir(local)).toEqual(['old.bin']);
+    expect(app.records.temporaryNames()).toEqual([]);
+  });
+
+  it('keeps a version the person saved over a replaced file just before the undo published the earlier one', async () => {
+    await nodeFs.writeFile(path.join(local, 'big.bin'), ORIGINAL);
+    const { conversationId, loopId } = await writeBackTask({ 'big.bin': ORIGINAL }, { 'big.bin': CLOUD });
+    publishing = (target) => {
+      if (target === path.join(local, 'big.bin')) fsSync.writeFileSync(target, MINE);
+    };
+    await expect(modules.undo.undoTurn(conversationId, loopId, { authorize })).resolves.toEqual({ done: 0, notDone: [] });
+    expect(await read('big.bin')).toBe(MINE);
+    expect(await nodeFs.readdir(local)).toEqual(['big.bin']);
   });
 
   it('treats a replacement directory as missing when undoing a cloud deletion', async () => {

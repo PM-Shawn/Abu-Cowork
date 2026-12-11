@@ -278,8 +278,9 @@ function createLinkHost(native, options) {
 
 /**
  * The `abu:cloud` IPC actions.
- * `publisher` writes results into the computer's folders (default: the native helper's
- * no-overwrite publication); `chooseFolder` shows the system folder dialog of 「选择存放位置」;
+ * `publisher` writes results and undone files into the computer's folders (default: the native
+ * helper's no-overwrite publication), each staging name it writes there recorded until it is
+ * gone; `chooseFolder` shows the system folder dialog of 「选择存放位置」;
  * `onScanProgress` hears how far a folder scan got; `appDataDir` holds the conversations, whose
  * turns keep what a write-back changed; `trash` moves a file to the system trash when such a
  * turn is undone.
@@ -293,21 +294,36 @@ function createCloudHost(options) {
   let transfers;
   let transferRecords;
   let copies;
+  let names;
+  let publisher;
+  let recovered = false;
   function uploadRecords() {
     return transferRecords ??= require('./uploadRecords.cjs').createUploadRecords(dataDir);
   }
+  function temporaryNames() {
+    return names ??= require('./temporaryNames.cjs').createTemporaryNames(uploadRecords());
+  }
+  function publication() {
+    if (!publisher) {
+      const { createNativePublisher } = require('./transfer.cjs');
+      const inner = options.publisher ?? createNativePublisher(require('../nativeHelperManager.cjs').createNativeFileSession);
+      publisher = require('./temporaryNames.cjs').recordStaging(inner, temporaryNames());
+    }
+    return publisher;
+  }
   function writeBackCopies() {
     return copies ??= require('./writeBackCopies.cjs').createWriteBackCopies({
-      appDataDir: options.appDataDir, records: uploadRecords(), trash: options.trash, chooseFolder: options.chooseFolder,
+      appDataDir: options.appDataDir, publisher: publication(), temporaryNames: temporaryNames(), trash: options.trash,
+      chooseFolder: options.chooseFolder,
     });
   }
   function transferHost() {
     if (!transfers) {
-      const { createNativePublisher, createTransferHost } = require('./transfer.cjs');
+      const { createTransferHost } = require('./transfer.cjs');
       transfers = createTransferHost({
         dataDir,
         records: uploadRecords(),
-        publisher: options.publisher ?? createNativePublisher(require('../nativeHelperManager.cjs').createNativeFileSession),
+        publisher: publication(),
         openBulk: (server) => links().bulk(server),
         pairedServerId: () => readServer()?.serverId ?? null,
         chooseFolder: options.chooseFolder,
@@ -331,6 +347,18 @@ function createCloudHost(options) {
   function readServer() {
     if (!fs.existsSync(serverFile)) return null;
     return validateServer(JSON.parse(fs.readFileSync(serverFile, 'utf8')));
+  }
+
+  /**
+   * Once a run, after the first connection: what the app left in the person's folders when it
+   * stopped is put back (an interrupted delete) or deleted (a temporary name), before a scan
+   * could send it. A failure leaves it for the next connection.
+   */
+  async function recoverOnce() {
+    if (recovered) return;
+    const records = uploadRecords();
+    if (records.removals().length > 0 || records.temporaryNames().length > 0) await transferHost().recoverLeftovers();
+    recovered = true;
   }
 
   /** This computer as the server lists it: its device key and the name the system gives it. */
@@ -395,7 +423,12 @@ function createCloudHost(options) {
       case 'pair.register': return register(request);
       case 'link.open': {
         const server = pairedTarget(request);
-        return links().open(server);
+        const linkId = await links().open(server);
+        await recoverOnce().catch(async (error) => {
+          await links().close(linkId);
+          throw error;
+        });
+        return linkId;
       }
       case 'link.send': {
         if (typeof request.line !== 'string' || Buffer.byteLength(request.line) > MAX_LINE_BYTES) throw hostError('invalid', 'Invalid control line');

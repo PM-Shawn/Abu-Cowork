@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
+import { createTemporaryNames, recordStaging } from '../../electron/cloud/temporaryNames.cjs';
 import { createTransferHost } from '../../electron/cloud/transfer.cjs';
 import { createUploadRecords } from '../../electron/cloud/uploadRecords.cjs';
 import { createWriteBackCopies } from '../../electron/cloud/writeBackCopies.cjs';
@@ -25,27 +26,51 @@ export const sha = (bytes: Uint8Array | string) => createHash('sha256').update(b
 
 export interface PublisherWrite { directory: string; name: string; replace: boolean; mode: number | undefined }
 
-/** Publishes the way the native helper does: a staging file, then a rename that never replaces unless asked. */
-export function filePublisher(writes: PublisherWrite[] = []) {
+/**
+ * What happens between the staged copy and its rename: a test saves a file under the name there,
+ * as the person may, or throws, as when the app stops with the staging file left.
+ */
+export type Publishing = (target: string, staging: string) => void | Promise<void>;
+
+/**
+ * Publishes the way the native helper does: a full copy under the staging name it is given, then
+ * a rename that never replaces unless asked and that it refuses once the name changed after the
+ * selection; a refused rename deletes the staging file.
+ */
+export function filePublisher(writes: PublisherWrite[] = [], publishing?: Publishing) {
+  const snapshot = (target: string) => fs.lstat(target).then(
+    (stat) => `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`,
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    },
+  );
   return {
     async select(directory: string, name: string, sourcePath: string) {
       const target = path.join(directory, name);
-      const exists = await fs.lstat(target).then(() => true, (error: NodeJS.ErrnoException) => {
-        if (error.code === 'ENOENT') return false;
-        throw error;
-      });
+      const selected = await snapshot(target);
       return {
-        exists,
-        async write({ size, replace, mode }: { size: number; replace: boolean; mode?: number }) {
+        exists: selected !== null,
+        async write({ size, replace, mode, stagingName }: { size: number; replace: boolean; mode?: number; stagingName: string }) {
           writes.push({ directory, name, replace, mode });
-          const staging = path.join(directory, `.abu-cloud-save.${randomUUID()}`);
-          await fs.copyFile(sourcePath, staging);
-          if ((await fs.stat(staging)).size !== size) throw new Error('Size mismatch');
+          const staging = path.join(directory, stagingName);
+          await fs.copyFile(sourcePath, staging, fs.constants.COPYFILE_EXCL);
+          if ((await fs.stat(staging)).size !== size) {
+            await fs.rm(staging);
+            throw new Error('Size mismatch');
+          }
           if (mode !== undefined) await fs.chmod(staging, mode);
-          if (replace) await fs.rename(staging, target);
-          else {
-            await fs.link(staging, target);
-            await fs.unlink(staging);
+          await publishing?.(target, staging);
+          try {
+            if (await snapshot(target) !== selected) throw new Error('The selected destination is unavailable or has changed');
+            if (replace) await fs.rename(staging, target);
+            else {
+              await fs.link(staging, target);
+              await fs.unlink(staging);
+            }
+          } catch (error) {
+            await fs.rm(staging, { force: true });
+            throw error;
           }
         },
         release: async () => {},
@@ -125,14 +150,18 @@ export function startDeskApp(server: DeskServer, options: {
   call?: CloudTaskDeps['call'];
   /** The folder the person picks in the system dialog; null cancels. */
   chooseFolder?: () => Promise<string | null>;
+  publishing?: Publishing;
 }): DeskApp {
   const records = createUploadRecords(options.appData);
   const bulks: MemoryBulk[] = [];
   // The system trash, which `shell.trashItem` is in the app: a folder the moved files go into.
   const trashDir = path.join(options.appData, 'trash');
+  const temporaryNames = createTemporaryNames(records);
+  const publisher = recordStaging(filePublisher(options.writes, options.publishing), temporaryNames);
   const copies = createWriteBackCopies({
     appDataDir: options.appData,
-    records,
+    temporaryNames,
+    publisher,
     chooseFolder: options.chooseFolder,
     trash: async (absolute) => {
       await fs.mkdir(trashDir, { recursive: true });
@@ -140,7 +169,7 @@ export function startDeskApp(server: DeskServer, options: {
     },
   });
   const host = createTransferHost({
-    dataDir: options.appData, records, copies, publisher: filePublisher(options.writes), platform: options.platform ?? process.platform,
+    dataDir: options.appData, records, copies, publisher, platform: options.platform ?? process.platform,
     clock: () => 0, chooseFolder: options.chooseFolder ?? (async () => null),
     openBulk: async () => {
       const bulk = memoryBulk(server.transfers, server.session.device.deviceId);

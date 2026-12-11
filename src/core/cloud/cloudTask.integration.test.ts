@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
+import { createTemporaryNames } from '../../../electron/cloud/temporaryNames.cjs';
 import { createTransferHost } from '../../../electron/cloud/transfer.cjs';
 import { createUploadRecords } from '../../../electron/cloud/uploadRecords.cjs';
 import { createWriteBackCopies } from '../../../electron/cloud/writeBackCopies.cjs';
@@ -157,10 +158,14 @@ describe('cloud tasks from this computer', () => {
   } = {}) {
     const records = createUploadRecords(path.join(home, 'app-data'));
     recordSets.push(records);
+    const publisher = filePublisher(options.writes ?? []);
     const host = createTransferHost({
-      dataDir: path.join(home, 'app-data'), records, publisher: filePublisher(options.writes ?? []), platform: options.platform ?? process.platform,
+      dataDir: path.join(home, 'app-data'), records, publisher, platform: options.platform ?? process.platform,
       clock: options.clock ?? stepClock(), chooseFolder: options.chooseFolder ?? (async () => null),
-      copies: createWriteBackCopies({ appDataDir: path.join(home, 'app-data'), records, trash: async () => { throw new Error('No undo expected'); } }),
+      copies: createWriteBackCopies({
+        appDataDir: path.join(home, 'app-data'), publisher, temporaryNames: createTemporaryNames(records),
+        trash: async () => { throw new Error('No undo expected'); },
+      }),
       openBulk: async () => {
         const bulk = memoryBulk(transfers, session.device.deviceId);
         bulks.push(bulk);

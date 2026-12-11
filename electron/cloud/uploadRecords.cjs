@@ -60,10 +60,9 @@ function createUploadRecords(dataDir) {
         parent_device TEXT NOT NULL,
         parent_inode TEXT NOT NULL,
         conversation_id TEXT NOT NULL,
-        loop_id TEXT NOT NULL,
-        restoring_name TEXT
+        loop_id TEXT NOT NULL
       ) STRICT;
-      CREATE TABLE IF NOT EXISTS restore_copies (
+      CREATE TABLE IF NOT EXISTS temporary_names (
         temporary TEXT PRIMARY KEY,
         parent_device TEXT NOT NULL,
         parent_inode TEXT NOT NULL
@@ -136,36 +135,26 @@ function createUploadRecords(dataDir) {
       return db.prepare('SELECT * FROM removals ORDER BY rowid').all()
         .map((row) => ({ hidden: row.hidden, original: row.original, root: row.root,
           rootIdentity: { device: row.root_device, inode: row.root_inode },
-          parentIdentity: { device: row.parent_device, inode: row.parent_inode }, conversationId: row.conversation_id, loopId: row.loop_id,
-          restoringName: row.restoring_name }));
-    },
-    /**
-     * The name, beside `original`, a put-back copies the hidden entry to before renaming it to
-     * `original`; null once that name is gone. Written before the copy exists, so a name left
-     * at start names a copy that may not be whole.
-     */
-    setRestoring(hidden, name) {
-      db.prepare('UPDATE removals SET restoring_name = ? WHERE hidden = ?').run(name, hidden);
+          parentIdentity: { device: row.parent_device, inode: row.parent_inode }, conversationId: row.conversation_id, loopId: row.loop_id }));
     },
     forgetRemoval(hidden) {
       db.prepare('DELETE FROM removals WHERE hidden = ?').run(hidden);
     },
     /**
-     * A copy an undo or put-back of a write-back's turn is writing at `temporary`, beside the
-     * file it will be renamed to, in the folder with the identity `parentIdentity`. Written
-     * before the copy exists and forgotten once the name is gone, so a row left at start names
-     * a copy to delete.
+     * A temporary name the app writes at `temporary`, beside the file it will be renamed to, in
+     * the folder with the identity `parentIdentity` (`temporaryNames.cjs`). Written before the
+     * name exists and forgotten once it is gone, so a row left at start names a file to delete.
      */
-    addRestoreCopy(temporary, parentIdentity) {
-      db.prepare('INSERT INTO restore_copies (temporary, parent_device, parent_inode) VALUES (?, ?, ?)')
+    addTemporaryName(temporary, parentIdentity) {
+      db.prepare('INSERT INTO temporary_names (temporary, parent_device, parent_inode) VALUES (?, ?, ?)')
         .run(temporary, parentIdentity.device, parentIdentity.inode);
     },
-    restoreCopies() {
-      return db.prepare('SELECT * FROM restore_copies ORDER BY rowid').all()
+    temporaryNames() {
+      return db.prepare('SELECT * FROM temporary_names ORDER BY rowid').all()
         .map((row) => ({ temporary: row.temporary, parentIdentity: { device: row.parent_device, inode: row.parent_inode } }));
     },
-    forgetRestoreCopy(temporary) {
-      db.prepare('DELETE FROM restore_copies WHERE temporary = ?').run(temporary);
+    forgetTemporaryName(temporary) {
+      db.prepare('DELETE FROM temporary_names WHERE temporary = ?').run(temporary);
     },
     close() {
       db.close();

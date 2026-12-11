@@ -12,6 +12,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { isMainThread, parentPort, Worker, workerData } = require('node:worker_threads');
 const { folderIdentity, sameFolderIdentity } = require('./folderIdentity.cjs');
+const { isTemporaryName } = require('./temporaryNames.cjs');
 
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const PROGRESS_EVERY_MS = 200;
@@ -104,7 +105,8 @@ async function scan(root, platform, onProgress) {
   let lastProgress = 0;
 
   async function walk(directory, localPrefix) {
-    const entries = (await fs.readdir(directory)).sort();
+    // The names the app writes for a moment are its own, never the person's: neither sent nor listed.
+    const entries = (await fs.readdir(directory)).filter((name) => !isTemporaryName(name)).sort();
     // Names some computer holds as one file (`portablePathKey`, as the results compare them) are
     // all left out, with what is inside them: the task could change them and none would come back.
     const spellings = new Map();

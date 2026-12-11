@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createTemporaryNames } from './temporaryNames.cjs';
 import { asideName, createTransferHost } from './transfer.cjs';
 import { createUploadRecords } from './uploadRecords.cjs';
 import { createWriteBackCopies } from './writeBackCopies.cjs';
@@ -9,6 +10,12 @@ import { createWriteBackCopies } from './writeBackCopies.cjs';
 const scratch = path.join(process.cwd(), '.agent', 'cloud-transfer-tests');
 const SHA = 'b'.repeat(64);
 const server = { serverId: 'server-1' };
+const noWrites = { select: async () => { throw new Error('No write expected'); } };
+
+/** What a write-back keeps for undo; these tests undo nothing. */
+const copiesOf = (appDataDir: string, records: ReturnType<typeof createUploadRecords>) => createWriteBackCopies({
+  appDataDir, publisher: noWrites, temporaryNames: createTemporaryNames(records), trash: async () => { throw new Error('No undo expected'); },
+});
 
 describe('cloud transfer host checks', () => {
   let dataDir: string;
@@ -21,11 +28,11 @@ describe('cloud transfer host checks', () => {
     records = createUploadRecords(path.join(dataDir, 'app'));
     host = createTransferHost({
       dataDir: path.join(dataDir, 'app'), records,
-      publisher: { select: async () => { throw new Error('No write expected'); } },
+      publisher: noWrites,
       openBulk: async () => { throw new Error('No connection expected'); },
       pairedServerId: () => server.serverId,
       chooseFolder: async () => { throw new Error('No dialog expected'); },
-      copies: createWriteBackCopies({ appDataDir: path.join(dataDir, 'app'), records, trash: async () => { throw new Error('No undo expected'); } }),
+      copies: copiesOf(path.join(dataDir, 'app'), records),
     });
   });
 
@@ -67,7 +74,7 @@ describe('cloud transfer host checks', () => {
     let tick = 0;
     const bulkHost = createTransferHost({
       dataDir: path.join(dataDir, 'bulk'), records,
-      publisher: { select: async () => { throw new Error('No write expected'); } },
+      publisher: noWrites,
       openBulk: async (target: { serverId: string }) => {
         const connection: Connection = { serverId: target.serverId, closed: false, headers: [] };
         connections.push(connection);
@@ -93,7 +100,7 @@ describe('cloud transfer host checks', () => {
       },
       pairedServerId: () => paired,
       chooseFolder: async () => { throw new Error('No dialog expected'); },
-      copies: createWriteBackCopies({ appDataDir: path.join(dataDir, 'bulk'), records, trash: async () => { throw new Error('No undo expected'); } }),
+      copies: copiesOf(path.join(dataDir, 'bulk'), records),
       // Each reading of the clock is 10 seconds later, so a speed test sends one block.
       clock: () => (tick += 10_000),
     });
@@ -128,7 +135,7 @@ describe('cloud transfer host checks', () => {
     const closed = vi.fn(() => { throw new Error('Waited for the peer'); });
     const bulkHost = createTransferHost({
       dataDir, records, pairedServerId: () => server.serverId,
-      copies: createWriteBackCopies({ appDataDir: dataDir, records, trash: async () => { throw new Error('No undo expected'); } }),
+      copies: copiesOf(dataDir, records),
       openBulk: async () => ({ close, closed, openStream: async () => ({
         write: async () => {}, read: async () => Buffer.from('report'),
       }) }),

@@ -86,31 +86,62 @@ function holds(current, side) {
 }
 
 const RESTORE_PREFIX = '.abu-cloud-restore.';
+const ABSENT = { kind: 'absent' };
 
 /**
- * Makes `content` appear at `absolute` in one step, so no half-written file is ever under that
- * name: it is written under a temporary name beside it, which `remember` records before the copy
- * exists, checked, and renamed to `absolute`; `forget` runs once the temporary name is gone.
- * Unless `replace`, `absolute` has to be free just before the rename. `content` is a file to copy
- * (`{ kind: 'file', source, sha256, mode? }`) or a link (`{ kind: 'symlink', linkTarget, sha256 }`).
- * 'placed'; 'taken' when the name was not free; 'differs' when the copy does not hold `content`.
+ * Gives `absolute` the `content` in one step while the name still holds `current` (absent: the
+ * name is free), so no half-written file is ever under that name and nothing saved there
+ * meanwhile is replaced. A file (`{ kind: 'file', source, sha256, mode? }`) is published by
+ * `publisher`: the native helper copies every byte of `source` under a staging name and renames
+ * it to the name, which it refuses once the name changed after the selection. A link
+ * (`{ kind: 'symlink', linkTarget, sha256 }`) is made at a free name; one that replaces a link
+ * is made under a temporary name `names` records, and renamed over it while it still holds
+ * `current`. 'placed'; 'taken' when the name no longer holds `current`; 'differs' when `content`
+ * is not what its source holds.
+ * @param {{ publisher: ReturnType<typeof import('./temporaryNames.cjs').recordStaging>, current?: { kind: string, sha256?: string }, names?: ReturnType<typeof import('./temporaryNames.cjs').createTemporaryNames> }} options
  */
-async function placeCopy(absolute, content, { remember, forget, replace = false }) {
-  const temporary = path.join(path.dirname(absolute), `${RESTORE_PREFIX}${randomUUID()}`);
-  remember(temporary);
-  if (content.kind === 'symlink') {
-    await fs.symlink(content.linkTarget, temporary);
-  } else {
-    await fs.copyFile(content.source, temporary, fs.constants.COPYFILE_EXCL);
-    if (content.mode !== undefined) await fs.chmod(temporary, content.mode);
+async function placeCopy(absolute, content, { publisher, current = ABSENT, names }) {
+  if (content.kind === 'symlink') return placeLink(absolute, content, current, names);
+  const replace = current.kind !== 'absent';
+  const selection = await publisher.select(path.dirname(absolute), path.basename(absolute), content.source);
+  try {
+    // Read after the selection: the helper publishes only while the name is as selected.
+    if (!holds(await sideAt(content.source), content)) return 'differs';
+    if (selection.exists !== replace || !holds(await sideAt(absolute), current)) return 'taken';
+    const { size } = await fs.lstat(content.source);
+    try {
+      await selection.write({ size, replace, mode: process.platform === 'win32' ? undefined : content.mode });
+    } catch (error) {
+      if (!holds(await sideAt(absolute), current)) return 'taken';
+      throw error;
+    }
+    return 'placed';
+  } finally {
+    await selection.release();
   }
-  let outcome = 'placed';
-  if (!holds(await sideAt(temporary), content)) outcome = 'differs';
-  else if (!replace && (await lstatOrNull(absolute)) !== null) outcome = 'taken';
-  if (outcome === 'placed') await fs.rename(temporary, absolute);
-  else await fs.unlink(temporary);
-  forget(temporary);
-  return outcome;
+}
+
+async function placeLink(absolute, content, current, names) {
+  const linkTarget = content.linkTarget.split(path.sep).join('/');
+  if (createHash('sha256').update(linkTarget).digest('hex') !== content.sha256) return 'differs';
+  if (current.kind === 'absent') {
+    return fs.symlink(content.linkTarget, absolute).then(() => 'placed', (error) => {
+      if (error.code === 'EEXIST') return 'taken';
+      throw error;
+    });
+  }
+  const temporary = path.join(path.dirname(absolute), `${RESTORE_PREFIX}${randomUUID()}`);
+  names.remember(temporary);
+  try {
+    await fs.symlink(content.linkTarget, temporary);
+    const outcome = holds(await sideAt(absolute), current) ? 'placed' : 'taken';
+    if (outcome === 'placed') await fs.rename(temporary, absolute);
+    else await fs.unlink(temporary);
+    names.forget(temporary);
+    return outcome;
+  } finally {
+    names.release(temporary);
+  }
 }
 
 /** Copies `source` to `target` and checks the copy holds `sha256`. */
@@ -125,50 +156,27 @@ async function copyChecked(source, target, sha256) {
 }
 
 /**
- * `trash` moves a file to the system trash, as undoing the file tools does; `records` keeps the
- * copies an undo is writing into the person's folder until they have their names.
- * @param {{ appDataDir: string, records: ReturnType<typeof import('./uploadRecords.cjs').createUploadRecords>, trash: (absolute: string) => Promise<void>, chooseFolder?: () => Promise<string | null> }} options
+ * `trash` moves a file to the system trash, as undoing the file tools does; `publisher` writes a
+ * kept file back into the person's folder and `temporaryNames` keeps each temporary name an undo
+ * writes there until it is gone.
+ * @param {{ appDataDir: string, publisher: ReturnType<typeof import('./temporaryNames.cjs').recordStaging>, temporaryNames: ReturnType<typeof import('./temporaryNames.cjs').createTemporaryNames>, trash: (absolute: string) => Promise<void>, chooseFolder?: () => Promise<string | null> }} options
  */
 function createWriteBackCopies(options) {
-  const { records } = options;
+  const { publisher, temporaryNames } = options;
   const conversationPaths = paths().createConversationPaths(options.appDataDir);
   /** Per turn, the tail of its entry writes: one write-back writes one file at a time. */
   const tails = new Map();
   const selectedFolders = new Map();
-  /** The copies this run is writing now, which recovery leaves alone. */
-  const placing = new Set();
 
-  /**
-   * Deletes the copies an undo left under their temporary names when the app stopped
-   * (`placeCopy`): none of them was renamed, so none is a file the person has. A copy in a
-   * folder that is not where it was stays recorded until the folder comes back.
-   */
-  async function recover() {
-    for (const { temporary, parentIdentity } of records.restoreCopies()) {
-      if (placing.has(temporary) || !sameFolderIdentity(folderIdentity(path.dirname(temporary)), parentIdentity)) continue;
-      await fs.rm(temporary, { force: true });
-      records.forgetRestoreCopy(temporary);
-    }
+  /** Deletes the temporary names a publication or an undo left in folders when the app stopped. */
+  function recover() {
+    return temporaryNames.recover();
   }
 
-  /** `placeCopy` for an undo, its temporary name recorded until it is gone. */
-  async function place(absolute, content, replace) {
-    const parentIdentity = folderIdentity(path.dirname(absolute));
-    if (parentIdentity === null) return 'folderGone';
-    let temporary = null;
-    try {
-      return await placeCopy(absolute, content, {
-        replace,
-        remember: (name) => {
-          temporary = name;
-          placing.add(name);
-          records.addRestoreCopy(name, parentIdentity);
-        },
-        forget: (name) => records.forgetRestoreCopy(name),
-      });
-    } finally {
-      if (temporary !== null) placing.delete(temporary);
-    }
+  /** `placeCopy` for an undo: 'folderGone' when the file's folder is gone. */
+  async function place(absolute, content, current) {
+    if (folderIdentity(path.dirname(absolute)) === null) return 'folderGone';
+    return placeCopy(absolute, content, { publisher, current, names: temporaryNames });
   }
 
   function turnDir(conversationId, loopId) {
@@ -334,8 +342,8 @@ function createWriteBackCopies(options) {
     /**
      * Gives one file what the direction gives it, while it still holds what the direction starts
      * from. Undoing first keeps the content it replaces under `after/`, which putting back
-     * writes. A file or link is published whole in one step (`placeCopy`); a name that appeared
-     * meanwhile is never replaced.
+     * writes. A file or link is published whole in one step (`placeCopy`), while the name still
+     * holds what the direction starts from: a file saved there meanwhile is never replaced.
      */
     async restore({ conversationId, loopId, direction, path: recorded, targetPath = recorded }) {
       const dir = turnDir(conversationId, loopId);
@@ -358,8 +366,7 @@ function createWriteBackCopies(options) {
         return 'done';
       }
       const content = to.kind === 'symlink' ? to : { ...to, source: path.join(dir, direction === 'undo' ? 'before' : 'after', entry.hash) };
-      // A name that was free is only ever created, so a file that appeared meanwhile stays.
-      const outcome = await place(absolute, content, from.kind !== 'absent');
+      const outcome = await place(absolute, content, from);
       if (outcome === 'differs') throw copiesError('invalid', 'The kept copy does not hold the recorded content');
       if (outcome === 'taken') return 'changed';
       return outcome === 'placed' ? 'done' : outcome;

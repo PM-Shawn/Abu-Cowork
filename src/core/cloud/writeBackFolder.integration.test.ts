@@ -1,16 +1,15 @@
+import { randomUUID } from 'node:crypto';
 import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { sha, startDeskApp, startDeskServer, type DeskApp, type DeskServer } from '@/test/cloudDesktop';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createCloudHost } from '../../../electron/cloud/linkHost.cjs';
+import { createUploadRecords } from '../../../electron/cloud/uploadRecords.cjs';
+import { filePublisher, sha, startDeskApp, startDeskServer, type DeskApp, type DeskServer } from '@/test/cloudDesktop';
 import { createConversationPaths } from '@/core/session/conversationPaths';
 import { chooseWriteBackFolder, writeBack, writeBackPending } from './writeBack';
 
 const LOOP = '10000000-0000-4000-8000-000000000002';
-
-/** The file system module the main process requires, so a test can stop one of its calls halfway. */
-const mainFs: typeof import('node:fs/promises') = createRequire(import.meta.url)('node:fs/promises');
 
 // Which folders a write-back may change: only the one this computer sent the task from or the
 // one the person picked in the main process's dialog. A folder the renderer names is checked
@@ -341,19 +340,16 @@ describe('folders a write-back may change', () => {
     const hidden = path.join(local, '.abu-cloud-remove.10000000-0000-4000-8000-000000000003');
     await recordRemoval(task.conversationId, hidden, original);
     await fs.rename(original, hidden);
+    await app.close();
     // The app stops halfway through copying the hidden file back.
-    const copyFile = vi.spyOn(mainFs, 'copyFile').mockImplementationOnce(async (_source, target) => {
-      await mainFs.writeFile(target, 'no');
+    app = startDeskApp(server, { appData, publishing: async (_target, staging) => {
+      await fs.writeFile(staging, 'no');
       throw new Error('The app stopped');
-    });
-    try {
-      await expect(app.deps.host('writeBack.list', { serverId: app.deps.serverId })).rejects.toThrow('The app stopped');
-    } finally {
-      copyFile.mockRestore();
-    }
+    } });
+    await expect(app.deps.host('writeBack.list', { serverId: app.deps.serverId })).rejects.toThrow('The app stopped');
     expect(await fs.access(original).then(() => true, () => false)).toBe(false);
-    const [copy] = app.records.removals().map((removal) => removal.restoringName);
-    expect(copy).toMatch(/^\.abu-cloud-restore\./u);
+    const [copy] = app.records.temporaryNames().map((name) => path.basename(name.temporary));
+    expect(copy).toMatch(/^\.abu-cloud-save\./u);
     expect((await fs.readdir(local)).sort()).toEqual([path.basename(hidden), copy].sort());
     await app.close();
 
@@ -362,27 +358,26 @@ describe('folders a write-back may change', () => {
     expect(await fs.readdir(local)).toEqual(['notes.txt']);
     expect(await fs.readFile(original, 'utf8')).toBe('notes');
     expect(app.records.removals()).toEqual([]);
+    expect(app.records.temporaryNames()).toEqual([]);
   });
 
-  it('keeps a file the person saved under the name while the put-back copied, and the deleted one in the turn backup', async () => {
+  it('keeps a file the person saved under the name just before the put-back published the deleted one, and the deleted one in the turn backup', async () => {
     const task = await server.task({ base: { 'notes.txt': 'notes' }, files: {} });
-    app = startDeskApp(server, { appData: path.join(server.dir, 'app') });
-    app.chooseFor(task.conversationId, local);
     const original = path.join(local, 'notes.txt');
+    // The person saves a file under the free name after the put-back checked it and before it is published.
+    let saved = false;
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app'), publishing: (target) => {
+      if (target !== original || saved) return;
+      saved = true;
+      fsSync.writeFileSync(target, 'saved by the person', { flag: 'wx' });
+    } });
+    app.chooseFor(task.conversationId, local);
     const hidden = path.join(local, '.abu-cloud-remove.10000000-0000-4000-8000-000000000003');
     const kept = { conversationId: task.conversationId, loopId: LOOP, root: local, absolute: original, after: { kind: 'absent' } };
     await recordRemoval(task.conversationId, hidden, original);
     await fs.rename(original, hidden);
-    const copy = mainFs.copyFile.bind(mainFs);
-    const copyFile = vi.spyOn(mainFs, 'copyFile').mockImplementationOnce(async (source, target, mode) => {
-      await copy(source, target, mode);
-      await mainFs.writeFile(original, 'saved by the person');
-    });
-    try {
-      await app.deps.host('writeBack.list', { serverId: app.deps.serverId });
-    } finally {
-      copyFile.mockRestore();
-    }
+    await app.deps.host('writeBack.list', { serverId: app.deps.serverId });
+    expect(saved).toBe(true);
     expect(await fs.readdir(local)).toEqual(['notes.txt']);
     expect(await fs.readFile(original, 'utf8')).toBe('saved by the person');
     expect(app.records.removals()).toEqual([]);
@@ -488,5 +483,81 @@ describe('folders a write-back may change', () => {
 
     await expect(inspect()).resolves.toMatchObject({ files: { 'notes.txt': { sha256: sha('notes') } } });
     expect(app.records.removals()).toEqual([]);
+  });
+});
+
+describe('what the app left in a folder when it stopped', () => {
+  let server: DeskServer;
+  let local: string;
+
+  beforeEach(async () => {
+    server = await startDeskServer();
+    local = path.join(server.dir, 'desk');
+    await fs.mkdir(local);
+    await fs.writeFile(path.join(local, 'report.txt'), 'report');
+  });
+
+  afterEach(async () => {
+    await server.close();
+  });
+
+  async function identityOf(folder: string) {
+    const stat = await fs.lstat(folder, { bigint: true });
+    return { device: String(stat.dev), inode: String(stat.ino) };
+  }
+
+  it('neither sends nor lists as left out the names the app writes in a folder for a moment', async () => {
+    const app = startDeskApp(server, { appData: path.join(server.dir, 'app') });
+    try {
+      for (const name of ['.abu-cloud-restore.1', '.abu-cloud-remove.2', '.abu-cloud-save.3', '.abu-cloud-link.4']) {
+        await fs.writeFile(path.join(local, name), 'part of a file');
+      }
+      const scan = await app.deps.host<{ files: Array<{ path: string }>; excluded: unknown[] }>('upload.scan', { serverId: app.deps.serverId, root: local });
+      expect(scan.files.map((file) => file.path)).toEqual(['report.txt']);
+      expect(scan.excluded).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('puts back an interrupted delete and deletes a half-written copy once the app connects after it starts', async () => {
+    const dataDir = path.join(server.dir, 'cloud');
+    const libraryRoot = path.join(server.dir, 'library');
+    await fs.mkdir(libraryRoot);
+    const original = path.join(local, 'notes.txt');
+    const hidden = path.join(local, '.abu-cloud-remove.10000000-0000-4000-8000-000000000003');
+    const staging = path.join(local, `.abu-cloud-save.${'0'.repeat(64)}`);
+    await fs.writeFile(original, 'notes');
+    // The app stopped in a delete, after moving the file aside, and while it published another file.
+    const identity = await identityOf(local);
+    const records = createUploadRecords(dataDir);
+    records.addRemoval({ hidden, original, root: local, rootIdentity: identity, parentIdentity: identity, conversationId: randomUUID(), loopId: LOOP });
+    await fs.rename(original, hidden);
+    records.addTemporaryName(staging, identity);
+    await fs.writeFile(staging, 'half of a fi');
+    records.close();
+    await fs.writeFile(path.join(dataDir, 'server.json'), JSON.stringify({ deviceId: 'desktop', serverId: 'office', serverName: 'Office', serverEndpointId: 'endpoint' }));
+    // The network side of the connection; the folders and records are real.
+    const native = { LinkEndpoint: { bind: async () => ({
+      connect: async () => ({ openBi: async () => ({}), close: () => {} }),
+      close: async () => {},
+    }) } };
+    const host = createCloudHost({
+      native, dataDir, libraryRoot, appDataDir: path.join(server.dir, 'app'), publisher: filePublisher(),
+      secrets: { get: () => Buffer.alloc(32, 1).toString('base64'), set: () => {} },
+      trash: async () => { throw new Error('No undo expected'); }, chooseFolder: async () => null,
+    });
+    try {
+      expect((await fs.readdir(local)).sort()).toEqual([path.basename(hidden), path.basename(staging), 'report.txt'].sort());
+      await host.dispatch('link.open', { serverId: 'office' });
+      expect((await fs.readdir(local)).sort()).toEqual(['notes.txt', 'report.txt']);
+      expect(await fs.readFile(original, 'utf8')).toBe('notes');
+    } finally {
+      await host.dispose();
+    }
+    const after = createUploadRecords(dataDir);
+    expect(after.removals()).toEqual([]);
+    expect(after.temporaryNames()).toEqual([]);
+    after.close();
   });
 });

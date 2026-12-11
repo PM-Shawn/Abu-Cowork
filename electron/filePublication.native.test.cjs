@@ -175,14 +175,28 @@ test('release cancels an uncommitted selection without changing the file', async
   assert.equal(await fs.readFile(target, 'utf8'), 'original');
 });
 
-test('the cloud write-back publisher creates, replaces with the kept permissions, and never replaces a name it found free', async t => {
+/** The cloud write-back's publisher on the real helper, with its staging names recorded as the app records them. */
+async function cloudPublisher(t) {
   const { createNativePublisher } = require('./cloud/transfer.cjs');
+  const { createTemporaryNames, recordStaging } = require('./cloud/temporaryNames.cjs');
+  const { createUploadRecords } = require('./cloud/uploadRecords.cjs');
   const base = path.resolve(__dirname, '../.agent');
+  await fs.mkdir(base, { recursive: true });
   const root = await fs.mkdtemp(path.join(base, 'cloud-publisher-native-'));
-  t.after(() => fs.rm(root, { recursive: true }));
+  const records = createUploadRecords(path.join(root, 'records'));
+  t.after(async () => {
+    records.close();
+    await fs.rm(root, { recursive: true });
+  });
+  const folder = path.join(root, 'folder');
+  await fs.mkdir(folder);
+  return { root: folder, records, publisher: recordStaging(createNativePublisher(helper.createNativeFileSession), createTemporaryNames(records)) };
+}
+
+test('the cloud write-back publisher creates, replaces with the kept permissions, and never replaces a name it found free', async t => {
+  const { root, records, publisher } = await cloudPublisher(t);
   const staged = path.join(root, 'staged');
   await fs.writeFile(staged, 'cloud version');
-  const publisher = createNativePublisher(helper.createNativeFileSession);
 
   const created = await publisher.select(root, 'new.txt', staged);
   assert.equal(created.exists, false);
@@ -204,6 +218,38 @@ test('the cloud write-back publisher creates, replaces with the kept permissions
   await assert.rejects(raced.write({ size: 13, replace: false, mode: 0o644 }));
   await raced.release();
   assert.equal(await fs.readFile(path.join(root, 'raced.txt'), 'utf8'), 'written meanwhile');
+  // The helper deleted the staging file it could not publish: no staging name is left or recorded.
+  assert.deepEqual((await fs.readdir(root)).sort(), ['new.txt', 'notes.txt', 'raced.txt', 'staged']);
+  assert.deepEqual(records.temporaryNames(), []);
+});
+
+test('putting a kept file back keeps a file the person saved under the name just before it is published', async t => {
+  const { createHash } = require('node:crypto');
+  const { placeCopy } = require('./cloud/writeBackCopies.cjs');
+  const { root, records, publisher } = await cloudPublisher(t);
+  const source = path.join(root, '.abu-cloud-remove.kept');
+  const target = path.join(root, 'notes.txt');
+  await fs.writeFile(source, 'restored');
+  // The person saves a file under the free name after the selection, the last check before publishing.
+  const saving = {
+    async select(directory, name, sourcePath) {
+      const selection = await publisher.select(directory, name, sourcePath);
+      return { ...selection, async write(request) {
+        await fs.writeFile(target, 'user saved this', { flag: 'wx' });
+        return selection.write(request);
+      } };
+    },
+  };
+  const content = { kind: 'file', source, sha256: createHash('sha256').update('restored').digest('hex'), mode: 0o644 };
+  assert.equal(await placeCopy(target, content, { publisher: saving }), 'taken');
+  assert.equal(await fs.readFile(target, 'utf8'), 'user saved this');
+  assert.deepEqual((await fs.readdir(root)).sort(), ['.abu-cloud-remove.kept', 'notes.txt']);
+
+  await fs.rm(target);
+  assert.equal(await placeCopy(target, content, { publisher }), 'placed');
+  assert.equal(await fs.readFile(target, 'utf8'), 'restored');
+  assert.equal((await fs.stat(target)).nlink, 1);
+  assert.deepEqual(records.temporaryNames(), []);
 });
 
 test('a real directory permission failure preserves the destination', { skip: process.platform !== 'darwin' }, async t => {

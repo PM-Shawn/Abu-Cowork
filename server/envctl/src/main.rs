@@ -106,7 +106,7 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod lock_tests {
     use super::*;
-    use std::{os::unix::fs::PermissionsExt, sync::mpsc, time::Instant};
+    use std::{os::unix::fs::PermissionsExt, sync::{Mutex, mpsc}, time::Instant};
 
     /// A stand-in for runsc: `start` of the environment `hang` never returns, every other call returns at once.
     fn hanging_runsc(dir: &Path) -> std::path::PathBuf {
@@ -123,7 +123,7 @@ mod lock_tests {
         let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent");
         fs::create_dir_all(&scratch).unwrap();
         let dir = tempfile::tempdir_in(scratch).unwrap();
-        let host = runtime::Host { runsc: hanging_runsc(dir.path()), cgroup: dir.path().join("cgroup"), limit: Duration::from_secs(2) };
+        let host = runtime::Host { runsc: hanging_runsc(dir.path()), cgroup: dir.path().join("cgroup"), limit: Duration::from_secs(2), log: Arc::new(Mutex::new(io::sink())) };
         let (runtime, locks) = (Arc::new(runtime::Runtime::new(host)), Arc::new(EnvLocks::default()));
         let start = |id: &str| serde_json::from_str::<Request>(&format!(r#"{{"op":"start","envId":"{id}"}}"#)).unwrap();
         let (sent, hung) = mpsc::channel();

@@ -1,7 +1,7 @@
 use abu_envctl::{Id, Kind, Request, TASK_UID, Workspace, checked_directory, oci_config, persist};
 use crate::relay::Relay;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fmt, fs::{self, File, Permissions}, io::{self, Read}, os::{fd::{AsRawFd, OwnedFd}, unix::{fs::{MetadataExt, PermissionsExt}, net::UnixStream}}, path::{Path, PathBuf}, process::{Child, Command, ExitStatus, Stdio}, sync::{Arc, Mutex}, thread, time::{Duration, Instant}};
+use std::{collections::HashMap, fmt, fs::{self, File, Permissions}, io::{self, Read, Write}, os::{fd::{AsRawFd, OwnedFd}, unix::{fs::{MetadataExt, PermissionsExt}, net::UnixStream}}, path::{Path, PathBuf}, process::{Child, Command, ExitStatus, Stdio}, sync::{Arc, Mutex}, thread, time::{Duration, Instant}};
 
 const DATA: &str = "/var/lib/abu";
 // Only the root installer can replace the executable used by this service.
@@ -25,12 +25,17 @@ const KILL_LIMIT: Duration = Duration::from_secs(10);
 const OUTPUT_LIMIT: usize = 16 << 20;
 const POLL: Duration = Duration::from_millis(10);
 
-/// The runsc executable, the cgroup that holds the environments' cgroups, and how long a runsc
-/// call may take.
-pub struct Host { pub runsc: PathBuf, pub cgroup: PathBuf, pub limit: Duration }
+/// Where envctl writes what it did and what sandboxes report: the service's journal.
+pub type Log = Arc<Mutex<dyn Write + Send>>;
+
+/// The runsc executable, the cgroup that holds the environments' cgroups, how long a runsc call
+/// may take, and the log.
+pub struct Host { pub runsc: PathBuf, pub cgroup: PathBuf, pub limit: Duration, pub log: Log }
 
 impl Host {
-    pub fn installed() -> Self { Self { runsc: RUNSC.into(), cgroup: CGROUP.into(), limit: RUNSC_LIMIT } }
+    pub fn installed() -> Self {
+        Self { runsc: RUNSC.into(), cgroup: CGROUP.into(), limit: RUNSC_LIMIT, log: Arc::new(Mutex::new(io::stderr())) }
+    }
 
     /// With directfs, the sentry holds a host descriptor for every file it has looked up and every
     /// directory above one in use, so a task that goes deep enough uses up the sandbox's descriptors
@@ -518,15 +523,51 @@ impl Runtime {
     fn create_sandbox(&self, id: &Id, bundle: &Path, guest: UnixStream) -> io::Result<()> {
         let mut cmd = self.host.runsc();
         cmd.arg("create").arg("--bundle").arg(bundle).arg(id.get())
-            .stdin(Stdio::from(OwnedFd::from(guest.try_clone()?))).stdout(Stdio::from(OwnedFd::from(guest))).stderr(Stdio::inherit());
+            .stdin(Stdio::from(OwnedFd::from(guest.try_clone()?))).stdout(Stdio::from(OwnedFd::from(guest))).stderr(self.sandbox_errors(id)?);
+        let started = Instant::now();
         let created = match finish(spawn(&mut cmd)?, self.host.limit, &cmd) {
             Ok(status) if status.success() => return Ok(()),
             Ok(status) => io::Error::other(format!("runsc create failed: {status}")),
             Err(error) => error,
         };
         drop(cmd);
+        self.note(id, format_args!("runsc create failed after {} ms: {created}", started.elapsed().as_millis()))?;
         self.end_sandbox(id).map_err(|cleanup| io::Error::other(format!("{created}; ending the environment: {cleanup}")))?;
         Err(created)
+    }
+
+    /// Writes a line about the environment to the log.
+    fn note(&self, id: &Id, line: fmt::Arguments<'_>) -> io::Result<()> {
+        let mut log = self.host.log.lock().unwrap();
+        writeln!(log, "Environment {}: {line}", id.get())?;
+        log.flush()
+    }
+
+    /// The sandbox's stderr: a pipe whose lines a thread copies into the log until the sandbox and
+    /// its gofer have closed it. gVisor makes the descriptors it takes as stdio non-blocking in the
+    /// file description it shares with every process that holds them (`pkg/sentry/fsimpl/host`
+    /// `newInode`), so the sandbox gets a description of its own and the log's stays blocking.
+    fn sandbox_errors(&self, id: &Id) -> io::Result<Stdio> {
+        use std::io::BufRead;
+        let (errors, written) = io::pipe()?;
+        let (log, prefix) = (self.host.log.clone(), format!("Environment {}: ", id.get()));
+        thread::spawn(move || {
+            let mut errors = io::BufReader::new(errors);
+            let mut line = Vec::new();
+            let copied = (|| -> io::Result<()> {
+                while errors.read_until(b'\n', &mut line)? > 0 {
+                    if !line.ends_with(b"\n") { line.push(b'\n'); }
+                    let mut log = log.lock().unwrap();
+                    log.write_all(prefix.as_bytes())?;
+                    log.write_all(&line)?;
+                    log.flush()?;
+                    line.clear();
+                }
+                Ok(())
+            })();
+            if let Err(error) = copied { panic!("Copying {prefix}sandbox errors into the log: {error}"); }
+        });
+        Ok(Stdio::from(written))
     }
 
     /// Ends the environment. Every process in its cgroup, where runsc puts the sandbox and its
@@ -534,16 +575,41 @@ impl Runtime {
     /// record of the sandbox is deleted. `runsc list` only tells whether runsc keeps such a record:
     /// when it fails or does not return, the record is deleted all the same (`delete --force`
     /// passes over an unknown sandbox).
+    /// Each step goes to the log with its time, and nothing of the task's.
     pub(crate) fn end_sandbox(&self, id: &Id) -> io::Result<()> {
         let cgroup = self.host.cgroup.join(id.get());
-        if cgroup.try_exists()? && populated(&cgroup)? { kill_processes(&cgroup)?; }
+        if cgroup.try_exists()? && populated(&cgroup)? { self.kill_processes(id, &cgroup)?; }
+        let started = Instant::now();
         let listed = self.exists(id);
+        if let Err(error) = &listed { self.note(id, format_args!("runsc list failed after {} ms: {error}", started.elapsed().as_millis()))?; }
         if matches!(listed, Ok(false)) { return Ok(()); }
-        run(self.host.runsc().args(["delete", "--force", id.get()]), self.host.limit).map_err(|error| match &listed {
+        let started = Instant::now();
+        let deleted = run(self.host.runsc().args(["delete", "--force", id.get()]), self.host.limit);
+        let took = started.elapsed().as_millis();
+        match &deleted {
+            Ok(_) => self.note(id, format_args!("runsc delete --force finished after {took} ms"))?,
+            Err(error) => self.note(id, format_args!("runsc delete --force failed after {took} ms: {error}"))?,
+        }
+        deleted.map_err(|error| match &listed {
             Err(list) => io::Error::other(format!("{error}; runsc list: {list}")),
             Ok(_) => error,
         })?;
         Ok(())
+    }
+
+    /// Ends every process in the environment's cgroup and waits until it is empty.
+    fn kill_processes(&self, id: &Id, cgroup: &Path) -> io::Result<()> {
+        fs::write(cgroup.join("cgroup.kill"), "1")?;
+        self.note(id, format_args!("cgroup.kill written"))?;
+        let started = Instant::now();
+        while populated(cgroup)? {
+            if started.elapsed() >= KILL_LIMIT {
+                self.note(id, format_args!("processes still ran {} ms after cgroup.kill", started.elapsed().as_millis()))?;
+                return Err(io::Error::other(format!("Environment processes still ran {} s after cgroup.kill", KILL_LIMIT.as_secs())));
+            }
+            thread::sleep(POLL);
+        }
+        self.note(id, format_args!("processes ended {} ms after cgroup.kill", started.elapsed().as_millis()))
     }
 
     /// Stops the environment and, with `destroy`, removes its bundle: the writable layer with
@@ -571,19 +637,6 @@ fn populated(cgroup: &Path) -> io::Result<bool> {
         Some("0") => Ok(false),
         _ => Err(io::Error::other(format!("Unexpected cgroup.events: {events}"))),
     }
-}
-
-/// Ends every process in the cgroup and waits until it is empty.
-fn kill_processes(cgroup: &Path) -> io::Result<()> {
-    fs::write(cgroup.join("cgroup.kill"), "1")?;
-    let started = Instant::now();
-    while populated(cgroup)? {
-        if started.elapsed() >= KILL_LIMIT {
-            return Err(io::Error::other(format!("Environment processes still ran {} s after cgroup.kill", KILL_LIMIT.as_secs())));
-        }
-        thread::sleep(POLL);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -615,13 +668,23 @@ mod tests {
     }
 
     /// A stand-in for runsc that records each call in `calls`, then runs `body` with the call's
-    /// arguments; `$dir` is the test's directory.
-    fn runtime(dir: &Path, body: &str, limit: Duration) -> Runtime {
+    /// arguments; `$dir` is the test's directory. The runtime's log is kept for the test to read.
+    fn logged(dir: &Path, body: &str, limit: Duration) -> (Runtime, Arc<Mutex<Vec<u8>>>) {
         use std::os::unix::fs::PermissionsExt;
         let runsc = dir.join("runsc");
         fs::write(&runsc, format!("#!/bin/sh\ndir={}\necho \"$*\" >> \"$dir/calls\"\ncase \" $* \" in\n{body}\nesac\nexit 0\n", dir.display())).unwrap();
         fs::set_permissions(&runsc, fs::Permissions::from_mode(0o755)).unwrap();
-        Runtime::new(Host { runsc, cgroup: dir.join("cgroup"), limit })
+        let log = Arc::new(Mutex::new(Vec::new()));
+        (Runtime::new(Host { runsc, cgroup: dir.join("cgroup"), limit, log: log.clone() }), log)
+    }
+
+    fn runtime(dir: &Path, body: &str, limit: Duration) -> Runtime { logged(dir, body, limit).0 }
+
+    fn lines(log: &Mutex<Vec<u8>>) -> Vec<String> { String::from_utf8(log.lock().unwrap().clone()).unwrap().lines().map(str::to_owned).collect() }
+
+    /// Whether the log holds a line that starts with `start` and holds `part`.
+    fn noted(log: &Mutex<Vec<u8>>, start: &str, part: &str) -> bool {
+        lines(log).iter().any(|line| line.starts_with(start) && line.contains(part))
     }
 
     fn calls(dir: &Path) -> Vec<String> { fs::read_to_string(dir.join("calls")).unwrap().lines().map(str::to_owned).collect() }
@@ -689,12 +752,18 @@ mod tests {
     #[test]
     fn ends_the_processes_of_an_environment_through_its_cgroup_before_deleting_it() {
         let dir = scratch();
-        let runtime = runtime(dir.path(), r#"*" list "*) echo '[{"id":"stuck"}]';;
+        let (runtime, log) = logged(dir.path(), r#"*" list "*) echo '[{"id":"stuck"}]';;
 *" delete "*) [ -e "$dir/cgroup/stuck/cgroup.kill" ] || exec sleep 600;;"#, Duration::from_secs(5));
         let mut environment = environment(dir.path(), "stuck");
         runtime.end_sandbox(&id("stuck")).unwrap();
         assert!(environment.ended());
         assert_eq!(calls(dir.path()).iter().filter(|call| call.ends_with("delete --force stuck")).count(), 1);
+        // Linux check W15 round 9 item 2: each step of ending an environment is in the service log.
+        let lines = lines(&log);
+        assert!(lines.len() == 3
+            && lines[0] == "Environment stuck: cgroup.kill written"
+            && lines[1].starts_with("Environment stuck: processes ended ") && lines[1].ends_with(" ms after cgroup.kill")
+            && lines[2].starts_with("Environment stuck: runsc delete --force finished after "), "{lines:?}");
     }
 
     // Linux check W15 round 8 item 1: runsc lists nothing for the environment while its cgroup still
@@ -714,11 +783,13 @@ mod tests {
     #[test]
     fn ends_and_deletes_an_environment_while_runsc_list_does_not_return() {
         let dir = scratch();
-        let runtime = runtime(dir.path(), r#"*" list "*) exec sleep 600;;"#, Duration::from_secs(3));
+        let (runtime, log) = logged(dir.path(), r#"*" list "*) exec sleep 600;;"#, Duration::from_secs(3));
         let mut environment = environment(dir.path(), "other");
         runtime.end_sandbox(&id("other")).unwrap();
         assert!(environment.ended());
         assert_eq!(calls(dir.path()).iter().filter(|call| call.ends_with("delete --force other")).count(), 1);
+        assert!(noted(&log, "Environment other: runsc list failed after ", "did not finish within 3 s"), "{:?}", lines(&log));
+        assert!(noted(&log, "Environment other: runsc delete --force finished after ", ""), "{:?}", lines(&log));
     }
 
     // Linux check W15 round 8 item 1: `runsc create` past its limit leaves the sandbox it started,
@@ -726,7 +797,7 @@ mod tests {
     #[test]
     fn a_creation_past_its_limit_leaves_no_process_of_the_environment() {
         let dir = scratch();
-        let runtime = runtime(dir.path(), r#"*" list "*) echo '[{"id":"late"}]';;
+        let (runtime, log) = logged(dir.path(), r#"*" list "*) echo '[{"id":"late"}]';;
 *" create "*) exec sleep 600;;"#, Duration::from_secs(3));
         let mut environment = environment(dir.path(), "late");
         let (_host, guest) = UnixStream::pair().unwrap();
@@ -734,6 +805,24 @@ mod tests {
         assert!(timed_out(&error), "{error}");
         assert!(environment.ended());
         assert!(calls(dir.path()).iter().any(|call| call.ends_with("delete --force late")));
+        assert!(noted(&log, "Environment late: runsc create failed after ", "did not finish within 3 s"), "{:?}", lines(&log));
+    }
+
+    // Linux check W15 round 9 item 1: gVisor makes the descriptors it takes as the sandbox's stdio
+    // non-blocking, in the host's file description. The sandbox's errors therefore go to a pipe of
+    // its own, which envctl copies into its log, and envctl's own stderr stays blocking.
+    #[test]
+    fn copies_what_the_sandbox_writes_to_its_errors_into_the_service_log() {
+        let dir = scratch();
+        let (runtime, log) = logged(dir.path(), r#"*" create "*) echo "sandbox says" >&2; (sleep 1; echo "and later" >&2) &;;"#, Duration::from_secs(5));
+        let (_host, guest) = UnixStream::pair().unwrap();
+        runtime.create_sandbox(&id("chatty"), dir.path(), guest).unwrap();
+        let began = Instant::now();
+        while !noted(&log, "Environment chatty: and later", "") {
+            assert!(began.elapsed() < Duration::from_secs(10), "{:?}", lines(&log));
+            thread::sleep(POLL);
+        }
+        assert_eq!(lines(&log), ["Environment chatty: sandbox says", "Environment chatty: and later"]);
     }
 
     // Linux check W15 round 8 item 4: runsc exits but a process it left holds its output pipe. The

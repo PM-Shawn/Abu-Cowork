@@ -129,6 +129,34 @@ it('measures writable layers and task folders through envctl and rejects a faile
   expect(requests).toHaveLength(10);
 });
 
+// Linux check W15 round 9 item 3: removing a tree a task made 135000 levels deep takes minutes.
+// The daemon waits for envctl's answer however long the removal takes.
+it('waits for a delete however long envctl takes to remove the environment', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout'] });
+  vi.mocked(lstatSync).mockImplementation(() => ({ isDirectory: () => true }) as ReturnType<typeof lstatSync>);
+  try {
+    const requests: Record<string, unknown>[] = [];
+    vi.mocked(createConnection).mockImplementation(() => {
+      const [client, peer] = duplexPair();
+      peer.once('data', bytes => {
+        requests.push(JSON.parse(bytes.toString()));
+        setTimeout(() => peer.end(Buffer.concat([Buffer.from([0, 0, 0, 11]), Buffer.from('{"ok":true}')])), 30 * 60_000);
+      });
+      return client as Socket;
+    });
+    let settled = false;
+    const removed = new RunscDriver().destroy('deep').finally(() => { settled = true; });
+    await vi.advanceTimersByTimeAsync(30 * 60_000 - 1);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await removed;
+    expect(requests).toEqual([{ op: 'delete', envId: 'deep' }]);
+  } finally {
+    vi.mocked(lstatSync).mockRestore();
+    vi.useRealTimers();
+  }
+});
+
 it('hands restored task and cloud folders from the server account to the task account through envctl', async () => {
   const requests: Record<string, unknown>[] = [];
   replyWith(requests, [{ ok: true }, { ok: true }, { error: 'Permission denied (os error 13)', retryable: false }]);

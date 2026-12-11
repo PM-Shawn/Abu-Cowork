@@ -1,5 +1,5 @@
-use envd::{agent::Agent, frames::Frame};
-use std::{io, net::TcpListener, path::Path, sync::{Arc, Mutex}};
+use envd::{agent::Agent, frames::{Frame, Waiting}};
+use std::{fs::File, io::{self, BufReader, BufWriter}, net::TcpListener, os::fd::{AsFd, BorrowedFd}, path::Path, sync::{Arc, Mutex}};
 
 #[cfg(target_os = "linux")]
 fn supervise() -> io::Result<()> {
@@ -27,10 +27,15 @@ fn main() -> io::Result<()> {
         if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } < 0 { return Err(io::Error::last_os_error()); }
         if std::process::id() == 1 { return supervise(); }
     }
-    let out = Arc::new(Mutex::new(io::stdout()));
+    // stdin and stdout are one socket of envctl's, which gVisor imports for stdin first and makes
+    // non-blocking on the host as it does; it then reads stdout's flags from that same file
+    // description, so envd's stdout is non-blocking (`pkg/sentry/fdimport`, `fsimpl/host` `NewFD`).
+    // Frames are read and written through `Waiting`, and never through std's stdin and stdout.
+    let descriptor = |fd: BorrowedFd<'_>| fd.try_clone_to_owned().map(File::from);
+    let out = Arc::new(Mutex::new(BufWriter::new(Waiting(descriptor(io::stdout().as_fd())?))));
     let mut agent = Agent::with_skills(Path::new("/workspace"), Path::new("/home/abu"), Path::new("/opt/abu-skills"), out.clone())?;
     agent.listen_egress(TcpListener::bind(("127.0.0.1", 3128))?);
-    let mut input = io::stdin().lock();
+    let mut input = BufReader::new(Waiting(descriptor(io::stdin().as_fd())?));
     while let Some(frame) = Frame::read(&mut input)? {
         let id = frame.id;
         if let Err(error) = agent.receive(frame) {

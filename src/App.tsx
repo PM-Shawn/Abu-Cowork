@@ -14,6 +14,7 @@ import Sidebar from '@/components/sidebar/Sidebar';
 import { SidebarColumn } from '@/components/sidebar/SidebarColumn';
 import ChatView from '@/components/chat/ChatView';
 import ImageLightbox from '@/components/chat/ImageLightbox';
+import TakeoverWindow from '@/components/cloud/TakeoverWindow';
 import AutomationView from '@/components/automation/AutomationView';
 import SystemSettingsDialog from '@/components/settings/SystemSettingsDialog';
 import AccountLoginDialog from '@/components/account/AccountLoginDialog';
@@ -1004,6 +1005,8 @@ function App() {
         <ToasterMount />
 
         <ImageLightbox />
+
+        <TakeoverWindow />
 
         <ConversationSearchModal open={searchModalOpen} onClose={() => setSearchModalOpen(false)} />
 

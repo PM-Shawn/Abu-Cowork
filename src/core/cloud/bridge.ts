@@ -5,19 +5,29 @@
  * `pairing.ts`.
  */
 import type { CloudLink, CloudTransport, CursorStorage, PairedServer } from './client';
-import type { CompatibilityResult } from '@abu/protocol';
+import type { BulkHeader, CompatibilityResult, ScreencastFrameHeaderSchema } from '@abu/protocol';
+import type { z } from 'zod';
 import { getI18n } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
+
+export type ScreencastFrameHeader = z.output<typeof ScreencastFrameHeaderSchema>;
+
+export type CloudTakeoverEvent =
+  | { type: 'frame'; transferId: string; header: ScreencastFrameHeader; jpeg: Uint8Array }
+  | { type: 'closed'; transferId: string }
+  | { type: 'error'; transferId: string; message: string };
 
 export type CloudAction =
   | 'device.describe' | 'server.get' | 'server.forget' | 'pair.register'
   | 'link.open' | 'link.send' | 'link.read' | 'link.close' | 'bulk.download' | 'bulk.upload'
+  | 'takeover.open' | 'takeover.close'
   | 'library.snapshot' | 'library.apply' | 'migration.read' | 'migration.save';
 
 type CloudReply = { ok: true; value: unknown } | { ok: false; error: { code: string; message: string } };
 
 interface CloudShell {
   cloud?: (action: CloudAction, request?: Record<string, unknown>) => Promise<CloudReply>;
+  subscribeCloudTakeoverEvents?: (callback: (event: CloudTakeoverEvent) => void) => () => void;
 }
 
 /** A failure the main process reported, with its code (`ECONNREFUSED`, `unreachable`, `invalid`...). */
@@ -67,6 +77,18 @@ export const forgetPairedServer = () => invokeCloud<null>('server.forget');
 export type Registration = { kind: 'paired'; server: PairedServer; compatibility: CompatibilityResult } | { kind: 'expired' | 'offline' };
 export const registerServer = (code: string, ownAddress: string | null) =>
   invokeCloud<Registration>('pair.register', { code, ownAddress });
+
+export const openTakeoverStream = (serverId: string, header: BulkHeader) =>
+  invokeCloud<{ transferId: string }>('takeover.open', { serverId, header });
+
+export const closeTakeoverStream = (transferId: string) =>
+  invokeCloud<null>('takeover.close', { transferId });
+
+export function subscribeTakeoverEvents(callback: (event: CloudTakeoverEvent) => void): () => void {
+  const subscribe = shell()?.subscribeCloudTakeoverEvents;
+  if (!subscribe) throw new CloudHostError('unavailable', 'The cloud requires the Abu desktop app');
+  return subscribe(callback);
+}
 
 export const ipcTransport: CloudTransport = {
   async open(server): Promise<CloudLink> {

@@ -3874,6 +3874,16 @@ const enUS: TranslationDict = {
     runFailedWatchPermissionDenied: 'The server may not read this folder, so watching stopped. Check the folder\'s permissions on the server, then pause and resume the trigger.',
     runFailedWatchLimitReached: 'The server can watch no more folders, so watching stopped. Watch fewer folders, then pause and resume the trigger.',
     runFailedWatchTooLarge: 'The watched folder holds too many files and folders, so watching stopped. Watch a smaller folder inside it.',
+    takeoverAction: 'Take over in the cloud browser',
+    takeoverDone: 'Done',
+    takeoverScreenAlt: 'Cloud browser screen',
+    takeoverInputLabel: 'Type into the cloud browser',
+    takeoverFailed: 'Unable to continue taking over in the cloud browser.',
+    browserLogins: 'Saved sign-ins in the cloud browser',
+    browserLoginSite: 'Website',
+    browserLoginSavedAt: 'Saved',
+    browserLoginClear: 'Clear',
+    browserLoginClearConfirmTitle: 'Clear the sign-in saved in the cloud browser?',
   },
 
   cloudRun: {

@@ -1,17 +1,111 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useI18n } from '@/i18n';
 import { Button } from '@/components/ds/button';
+import { useConfirm } from '@/components/ds/confirm-context';
 import { InlineMessage } from '@/components/ds/inline-message';
 import { SettingGroup, SettingRow } from '@/components/ds/setting-row';
 import { Spinner } from '@/components/ds/spinner';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ds/table';
 import { Tag } from '@/components/ds/tag';
 import SettingsSectionHeader from '@/components/settings/SettingsSectionHeader';
+import { focusIsOnWindow } from '@/components/toolbox/cardFocus';
+import type { BrowserLoginItem, CloudConnection } from '@/core/cloud/connection';
 import { useCloudConnection } from '@/hooks/useCloudConnection';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { formatRelativeTime } from '@/utils/messageTime';
 import ConnectServerPage from './ConnectServerPage';
 import DevicesPanel from './DevicesPanel';
 
-/** 「设置 → 云端」: the server this computer is connected to, and its devices. */
+/** 「设置 → 云端 → 云端浏览器保存的登录」 (PRD S19): the sites the cloud browser keeps a sign-in for, each cleared on its own. */
+function BrowserLoginsSection({ connection, revision }: { connection: CloudConnection; revision: number }) {
+  const { t } = useI18n();
+  const confirm = useConfirm();
+  const [logins, setLogins] = useState<BrowserLoginItem[] | null>(null);
+  const [clearing, setClearing] = useState<string | null>(null);
+  const tableRef = useRef<HTMLDivElement>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+
+  const reload = useCallback(async () => {
+    setLogins(await connection.listBrowserLogins());
+  }, [connection]);
+
+  useEffect(() => {
+    void reload();
+  }, [reload, revision]);
+
+  /** After a row leaves, the focus goes to the row now at its place, else the last row, else the section's heading. */
+  const focusAfterRemoval = (index: number) => {
+    requestAnimationFrame(() => {
+      if (!focusIsOnWindow()) return;
+      const buttons = tableRef.current?.querySelectorAll<HTMLButtonElement>('[data-cloud-browser-login-clear]') ?? [];
+      const target = buttons[Math.min(index, buttons.length - 1)] ?? headingRef.current;
+      target?.focus();
+    });
+  };
+
+  const clearSite = async (item: BrowserLoginItem, index: number) => {
+    if (clearing) return;
+    const yes = await confirm({
+      title: t.cloud.browserLoginClearConfirmTitle,
+      message: item.site,
+      confirmLabel: t.cloud.browserLoginClear,
+      tone: 'danger',
+    });
+    if (!yes) return;
+    setClearing(item.site);
+    try {
+      await connection.deleteBrowserLogin(item.site);
+    } finally {
+      setClearing(null);
+    }
+    await reload();
+    focusAfterRemoval(index);
+  };
+
+  const now = Date.now();
+
+  return (
+    <section aria-labelledby="cloud-browser-logins-title" className="space-y-3" data-testid="cloud-browser-logins">
+      <h4 ref={headingRef} id="cloud-browser-logins-title" tabIndex={-1} className="text-ui font-medium text-label outline-none">{t.cloud.browserLogins}</h4>
+      {logins && logins.length > 0 && (
+        <div ref={tableRef}>
+          <Table label={t.cloud.browserLogins}>
+            <TableHeader>
+              <TableRow>
+                <TableHead>{t.cloud.browserLoginSite}</TableHead>
+                <TableHead>{t.cloud.browserLoginSavedAt}</TableHead>
+                <TableHead align="right">{null}</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {logins.map((item, index) => (
+                <TableRow key={item.site}>
+                  <TableCell>
+                    <span className="min-w-0 truncate">{item.site}</span>
+                  </TableCell>
+                  <TableCell>{formatRelativeTime(item.updatedAt, now)}</TableCell>
+                  <TableCell align="right">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      data-cloud-browser-login-clear={item.site}
+                      busy={clearing === item.site}
+                      onClick={() => void clearSite(item, index)}
+                    >
+                      {t.cloud.browserLoginClear}
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+      )}
+    </section>
+  );
+}
+
+/** 「设置 → 云端」: the server this computer is connected to, its devices, and saved cloud browser logins. */
 export default function CloudSettings() {
   const { t } = useI18n();
   const { connection, snapshot } = useCloudConnection();
@@ -68,7 +162,10 @@ export default function CloudSettings() {
       )}
 
       {status === 'connected' && server && (
-        <DevicesPanel connection={connection} thisDeviceId={server.deviceId} revision={snapshot.revision} />
+        <>
+          <DevicesPanel connection={connection} thisDeviceId={server.deviceId} revision={snapshot.revision} />
+          <BrowserLoginsSection connection={connection} revision={snapshot.revision} />
+        </>
       )}
       {server && status !== 'connected' && status !== 'loading' && (
         <p className="text-ui-sm text-label-secondary">{t.cloud.devicesUnavailable}</p>

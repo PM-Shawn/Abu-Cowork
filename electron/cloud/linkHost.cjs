@@ -210,16 +210,31 @@ function createLinkHost(native, options) {
       }
     },
 
-    async *screencast(server, header) {
+    async *screencast(server, header, signal) {
       const { bulkHeaderSchema } = require('../../protocol/src/index.ts');
       const offer = bulkHeaderSchema.parse(header);
       if (offer.kind !== 'screencast' || offer.offset !== 0) throw hostError('invalid', 'Invalid screen transfer');
+      if (signal?.aborted) return;
       const entry = { ...await dial(server, BULK_ALPN), closed: false };
+      const onAbort = () => { void finish(entry); };
+      signal?.addEventListener('abort', onAbort, { once: true });
       try {
+        if (signal?.aborted) return;
         const stream = await entry.connection.openBi();
+        if (signal?.aborted) return;
         await stream.write(Buffer.from(JSON.stringify(offer) + '\n'));
-        yield* require('./takeover.cjs').readScreenFrames(stream, READ_CHUNK, MAX_LINE_BYTES);
-      } finally { await finish(entry); }
+        if (signal?.aborted) return;
+        for await (const frame of require('./takeover.cjs').readScreenFrames(stream, READ_CHUNK, MAX_LINE_BYTES)) {
+          if (signal?.aborted) return;
+          yield frame;
+        }
+      } catch (error) {
+        if (signal?.aborted) return;
+        throw error;
+      } finally {
+        signal?.removeEventListener('abort', onAbort);
+        await finish(entry);
+      }
     },
 
     async upload(server, header, openFile) {
@@ -295,6 +310,12 @@ function createCloudHost(options) {
   const serverFile = path.join(dataDir, 'server.json');
   const migrationFile = path.join(dataDir, 'migration.json');
   const library = createLibraryWatcher(libraryRoot);
+  let takeoverHost;
+  function takeovers() {
+    return takeoverHost ??= require('./takeover.cjs').createTakeoverHost({
+      screencast: (server, header, signal) => links().screencast(server, header, signal),
+    });
+  }
 
   function readServer() {
     if (!fs.existsSync(serverFile)) return null;
@@ -347,12 +368,14 @@ function createCloudHost(options) {
     }
   }
 
-  async function dispatch(action, request = {}) {
+  /** `sender` is the WebContents that asked; a takeover's screen stream belongs to it. */
+  async function dispatch(action, request = {}, sender = null) {
     switch (action) {
       case 'device.describe': return describeDevice();
       case 'server.get': return readServer();
       case 'server.forget':
         if (registering) throw hostError('invalid', 'Pairing in progress');
+        await takeoverHost?.closeAll();
         await linkHost?.closeAll();
         fs.rmSync(serverFile, { force: true });
         fs.rmSync(migrationFile, { force: true });
@@ -368,10 +391,30 @@ function createCloudHost(options) {
         if (!('method' in message) || message.method === 'event' || message.method.startsWith('pair.')) {
           throw hostError('invalid', 'Expected a desktop control request');
         }
+        if (message.method === 'browser.takeover.input') {
+          takeovers().assertInput(message.params.transferId, message.params.input);
+        }
         return links().send(request.linkId, request.line);
       }
       case 'link.read': return links().read(request.linkId);
       case 'link.close': return linkHost?.close(request.linkId);
+      case 'takeover.open': {
+        const server = pairedTarget(request, ['header']);
+        const header = require('../../protocol/src/index.ts').bulkHeaderSchema.parse(request.header);
+        if (header.kind !== 'screencast' || header.offset !== 0 || Buffer.byteLength(header.transferId) > 1024) {
+          throw hostError('invalid', 'Invalid screen transfer');
+        }
+        return takeovers().open(server, header, sender);
+      }
+      case 'takeover.close': {
+        if (Object.keys(request).some(key => key !== 'transferId')
+          || typeof request.transferId !== 'string'
+          || request.transferId.length === 0
+          || Buffer.byteLength(request.transferId) > 1024) {
+          throw hostError('invalid', 'Invalid transfer id');
+        }
+        return takeovers().close(request.transferId);
+      }
       case 'bulk.download': {
         const server = pairedTarget(request, ['header']);
         const header = require('../../protocol/src/index.ts').bulkHeaderSchema.parse(request.header);
@@ -408,6 +451,7 @@ function createCloudHost(options) {
   }
 
   async function dispose() {
+    await takeoverHost?.closeAll();
     pairing?.disposeAll();
     await linkHost?.closeAll();
   }
@@ -419,10 +463,10 @@ function createCloudHost(options) {
  * Runs one `abu:cloud` request. Failures cross IPC as data: Electron drops the custom fields
  * (the code) of a rejected invoke, and the renderer tells an offline server from a fault by it.
  */
-async function cloudReply(cloudHost, payload) {
+async function cloudReply(cloudHost, payload, sender = null) {
   if (!payload || typeof payload.action !== 'string') throw new Error('Invalid cloud request');
   try {
-    return { ok: true, value: await cloudHost.dispatch(payload.action, payload.request || {}) };
+    return { ok: true, value: await cloudHost.dispatch(payload.action, payload.request || {}, sender) };
   } catch (error) {
     if (['library.snapshot', 'library.apply', 'bulk.upload'].includes(payload.action)) {
       const { redactFailureText } = require('../generated/mediaRuntime.cjs');

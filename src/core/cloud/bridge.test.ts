@@ -1,6 +1,14 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CloudHostError, invokeCloud, isCloudAvailable, localCursorStorage } from './bridge';
+import {
+  CloudHostError,
+  closeTakeoverStream,
+  invokeCloud,
+  isCloudAvailable,
+  localCursorStorage,
+  openTakeoverStream,
+  subscribeTakeoverEvents,
+} from './bridge';
 import { cloudReply } from '../../../electron/cloud/linkHost.cjs';
 import { getI18n } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
@@ -49,6 +57,29 @@ describe('invokeCloud', () => {
     expect(failure).toBeInstanceOf(CloudHostError);
     expect(failure).toMatchObject({ code: 'ECONNREFUSED', message: 'connect ECONNREFUSED' });
     expect(cloud).toHaveBeenLastCalledWith('link.open', { serverId: 'office' });
+  });
+
+  it('forwards takeover stream open, close, and event subscription', async () => {
+    const cloud = vi.fn(async (action: string) => ({ ok: true as const, value: action === 'takeover.open' ? { transferId: 't1' } : null }));
+    const unsubscribe = vi.fn();
+    const subscribeCloudTakeoverEvents = vi.fn(() => unsubscribe);
+    (globalThis as Shell).__ABU_SHELL__ = { cloud, subscribeCloudTakeoverEvents };
+
+    const header = { transferId: 't1', kind: 'screencast' as const, offset: 0 };
+    expect(await openTakeoverStream('office', header)).toEqual({ transferId: 't1' });
+    expect(cloud).toHaveBeenCalledWith('takeover.open', { serverId: 'office', header });
+    expect(await closeTakeoverStream('t1')).toBeNull();
+    expect(cloud).toHaveBeenCalledWith('takeover.close', { transferId: 't1' });
+
+    const handler = vi.fn();
+    const stop = subscribeTakeoverEvents(handler);
+    expect(subscribeCloudTakeoverEvents).toHaveBeenCalledWith(handler);
+    stop();
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('throws unavailable when subscribeTakeoverEvents is called outside Electron', () => {
+    expect(() => subscribeTakeoverEvents(() => {})).toThrow(/desktop app/);
   });
 });
 

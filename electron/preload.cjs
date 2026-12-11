@@ -593,17 +593,32 @@ function invokeSpeech(action, request = {}) {
 }
 
 const CLOUD_CHANNEL = 'abu:cloud';
+const CLOUD_TAKEOVER_EVENT_CHANNEL = 'abu:cloud-takeover-event';
 const CLOUD_ACTIONS = new Set([
   'device.describe', 'server.get', 'server.forget', 'pair.register',
   'link.open', 'link.send', 'link.read', 'link.close', 'bulk.download', 'bulk.upload',
+  'takeover.open', 'takeover.close',
   'library.snapshot', 'library.apply', 'migration.read', 'migration.save',
 ]);
+const cloudTakeoverEventCallbacks = new Set();
 
 // Cloud server connection (electron/cloud/linkHost.cjs); the host validates every request.
 function invokeCloud(action, request = {}) {
   if (!CLOUD_ACTIONS.has(action)) return Promise.reject(new Error('Cloud: unsupported action'));
   return ipcRenderer.invoke(CLOUD_CHANNEL, { action, request });
 }
+
+function subscribeCloudTakeoverEvents(callback) {
+  if (typeof callback !== 'function') throw new TypeError('Cloud takeover event callback must be a function');
+  cloudTakeoverEventCallbacks.add(callback);
+  return () => cloudTakeoverEventCallbacks.delete(callback);
+}
+
+ipcRenderer.on(CLOUD_TAKEOVER_EVENT_CHANNEL, (_event, payload) => {
+  for (const callback of cloudTakeoverEventCallbacks) {
+    try { callback(payload); } catch { /* a renderer listener must not break the others */ }
+  }
+});
 
 function subscribeSpeechEvents(callback) {
   if (typeof callback !== 'function') throw new TypeError('Speech event callback must be a function');
@@ -738,6 +753,7 @@ contextBridge.exposeInMainWorld('__ABU_SHELL__', {
   speech: invokeSpeech,
   subscribeSpeechEvents,
   cloud: invokeCloud,
+  subscribeCloudTakeoverEvents,
   pluginOperation: (action, request) => ipcRenderer.invoke('abu:plugin-operation', { action, request }),
   fileOperation: (action, request) => ipcRenderer.invoke('abu:file-operation', { action, request }),
   mediaOperation: (action, request) => ipcRenderer.invoke('abu:media', { action, request }),

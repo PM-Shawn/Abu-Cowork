@@ -3876,6 +3876,16 @@ const zhCN: TranslationDict = {
     runFailedWatchPermissionDenied: '服务器没有读取这个文件夹的权限，已停止监听。请在服务器上检查文件夹权限，再暂停并重新开启这个触发器。',
     runFailedWatchLimitReached: '服务器能同时监听的文件夹已经用完，已停止监听。请减少监听的文件夹，再暂停并重新开启这个触发器。',
     runFailedWatchTooLarge: '监听的文件夹里文件和子文件夹太多，已停止监听。请改为监听其中更小的文件夹。',
+    takeoverAction: '在云端浏览器里接管',
+    takeoverDone: '完成了',
+    takeoverScreenAlt: '云端浏览器画面',
+    takeoverInputLabel: '向云端浏览器输入文字',
+    takeoverFailed: '无法继续在云端浏览器里接管。',
+    browserLogins: '云端浏览器保存的登录',
+    browserLoginSite: '网站',
+    browserLoginSavedAt: '保存时间',
+    browserLoginClear: '清除',
+    browserLoginClearConfirmTitle: '清除云端浏览器保存的登录？',
   },
 
   cloudRun: {

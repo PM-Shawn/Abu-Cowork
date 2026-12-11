@@ -100,4 +100,71 @@ describe('CloudConnection', () => {
       expect(await connection.pair('K7M2-9QXA-P4TB', null)).toEqual({ kind: 'routeUnavailable' });
     });
   });
+
+  describe('browser takeover and saved logins', () => {
+    it('forwards browser takeover and browserLogins RPC methods over the active session', async () => {
+      const sent: Array<{ id: number; method: string; params: Record<string, unknown> }> = [];
+      const incoming: string[] = [];
+      let wakeRead: (() => void) | null = null;
+      let closed = false;
+      const pushReply = (id: number, result: unknown) => {
+        incoming.push(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
+        wakeRead?.();
+        wakeRead = null;
+      };
+      const link: CloudLink = {
+        send: async (line) => {
+          const msg = JSON.parse(line) as { id: number; method: string; params: Record<string, unknown> };
+          sent.push(msg);
+          if (msg.method === 'session.hello') {
+            pushReply(msg.id, {
+              serverId: 's1', serverVersion: '0.63.0',
+              protocolVersion: 1, minClientProtocol: 1, dataEpoch: 'e1', serverTime: 1_796_860_800_000,
+              capabilities: ['browserTakeover'],
+            });
+          } else if (msg.method === 'events.subscribe') {
+            pushReply(msg.id, { currentSeq: 0 });
+          } else if (msg.method === 'browserLogins.list') {
+            pushReply(msg.id, { items: [{ site: 'shop.example', updatedAt: 1_796_860_000_000 }] });
+          } else if (msg.method === 'browserLogins.delete') {
+            pushReply(msg.id, { ok: true });
+          } else if (msg.method === 'browser.takeover.open') {
+            pushReply(msg.id, { transferId: 'screen-1', kind: 'screencast', offset: 0 });
+          } else if (msg.method === 'browser.takeover.input' || msg.method === 'browser.takeover.done') {
+            pushReply(msg.id, { ok: true });
+          }
+        },
+        read: async () => {
+          while (incoming.length === 0 && !closed) {
+            await new Promise<void>((resolve) => { wakeRead = resolve; });
+          }
+          if (incoming.length > 0) return incoming.splice(0);
+          return { closeCode: 0 };
+        },
+        close: () => {
+          closed = true;
+          wakeRead?.();
+        },
+      };
+
+      const connection = new CloudConnection(deps({ transport: { open: async () => link } }));
+      await connection.start();
+      try {
+        expect(await connection.listBrowserLogins()).toEqual([{ site: 'shop.example', updatedAt: 1_796_860_000_000 }]);
+        await connection.deleteBrowserLogin('shop.example');
+        expect(await connection.openBrowserTakeover('conv-1')).toEqual({ transferId: 'screen-1', kind: 'screencast', offset: 0 });
+        await connection.sendBrowserTakeoverInput('conv-1', 'screen-1', { kind: 'frameAck', frameId: 1 });
+        await connection.completeBrowserTakeover('conv-1', 'screen-1');
+
+        const methodsCalled = sent.map((m) => m.method);
+        expect(methodsCalled).toContain('browserLogins.list');
+        expect(methodsCalled).toContain('browserLogins.delete');
+        expect(methodsCalled).toContain('browser.takeover.open');
+        expect(methodsCalled).toContain('browser.takeover.input');
+        expect(methodsCalled).toContain('browser.takeover.done');
+      } finally {
+        connection.stop();
+      }
+    });
+  });
 });

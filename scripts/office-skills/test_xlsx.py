@@ -706,7 +706,7 @@ class XlsxFixRound2(Tmp):
 
 
 class FormulaSyntax(Tmp):
-    """A formula openpyxl cannot split into tokens, such as one with an unpaired bracket or quote, written with openpyxl."""
+    """A formula with an unpaired bracket or quote, written with openpyxl: one openpyxl cannot split, or one it splits with a bracket left open."""
 
     def check(self, formula):
         from openpyxl import Workbook
@@ -722,7 +722,7 @@ class FormulaSyntax(Tmp):
         return run("xlsx", "check_xlsx.py", path, "--values")
 
     def test_an_unpaired_bracket_or_quote_is_reported_at_its_cell_and_the_formula_is_left_out(self):
-        for formula in ("=SUM(A1:A3))", '=A1&"abc'):
+        for formula in ("=SUM(A1:A3))", '=A1&"abc', "=SUM(A1:A3", "=(1+2", "=SUM((A1)", "={1,2"):
             with self.subTest(formula=formula):
                 code, out = self.check(formula)
                 self.assertEqual(code, 0, out)

@@ -89,6 +89,12 @@ class Parser:
         # not closed, or another character that cannot stand there: TokenizerError.
         except (TokenizerError, IndexError) as exc:
             raise FormulaSyntaxError("formula syntax") from exc
+        # A bracket that is opened and never closed (=SUM(A1:A3, ={1,2) splits without an error: the formula
+        # then has more opening tokens than closing ones.
+        opens = sum(1 for x in tok.items if x.subtype == Token.OPEN)
+        closes = sum(1 for x in tok.items if x.subtype == Token.CLOSE)
+        if opens != closes:
+            raise FormulaSyntaxError("formula syntax")
         self.t = [x for x in tok.items if x.type != Token.WSPACE]
         self.i = 0
 

@@ -17,11 +17,25 @@ interface Transfer {
   serving?: Promise<void>;
   closing?: Promise<void>;
 }
+/**
+ * The takeover's answer, once `closeWindows` has closed the windows it leaves behind. A failure of the takeover is
+ * thrown before a failure of closing them.
+ */
+export async function closingTakeoverWindows<T>(waiting: Promise<T>, closeWindows: () => Promise<void>): Promise<T> {
+  const [waited] = await Promise.allSettled([waiting]);
+  const [closed] = await Promise.allSettled([closeWindows()]);
+  if (waited.status === 'rejected') throw waited.reason;
+  if (closed.status === 'rejected') throw closed.reason;
+  return waited.value;
+}
+
+/** What the screen reads from a window, and whether its top document is navigating or loading. */
+export interface ScreenReader { read: () => Promise<ScreenContext>; navigating: () => boolean }
 /** The page that waits for the person, or a window opened from it during the takeover. */
 interface Window {
   page: Page;
   opener?: Window;
-  context: () => Promise<ScreenContext>;
+  screen: ScreenReader;
   documentVersion: number;
   unwatch(): void;
 }
@@ -75,8 +89,8 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
   }
 
   function source(handoff: Handoff, active: Transfer, window: Window): ScreenSource {
-    return { session: active.sessions.get(window)!, context: window.context, documentVersion: () => window.documentVersion,
-      opened: window !== handoff.windows[0], closed: () => window.page.isClosed() };
+    return { session: active.sessions.get(window)!, context: window.screen.read, documentVersion: () => window.documentVersion,
+      navigating: window.screen.navigating, opened: window !== handoff.windows[0], closed: () => window.page.isClosed() };
   }
 
   /** Shows `window` on the screen of the takeover, when the screen is open. */
@@ -123,19 +137,18 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
     if (opener) page.once('close', closed);
   }
 
-  function createWindow(page: Page, opener: Window | undefined, context: () => Promise<ScreenContext>): Window {
-    return { page, opener, context, documentVersion: 0, unwatch() {} };
+  function createWindow(page: Page, opener: Window | undefined, screen: ScreenReader): Window {
+    return { page, opener, screen, documentVersion: 0, unwatch() {} };
   }
 
   return {
     get waiting() { return waiting !== undefined; },
-    async wait(page: Page, kind: BrowserHandoffKind, toolUseId: string, detail: WaitDetail,
-      context: () => Promise<ScreenContext>): Promise<boolean> {
+    async wait(page: Page, kind: BrowserHandoffKind, toolUseId: string, detail: WaitDetail, screen: ScreenReader): Promise<boolean> {
       signal.throwIfAborted();
       if (waiting) throw new Error('Another browser page already needs the person');
       const browser = page.context().browser();
       if (!browser?.isConnected() || page.isClosed()) throw new Error('The browser page is unavailable for handoff');
-      const original = createWindow(page, undefined, context);
+      const original = createWindow(page, undefined, screen);
       const handoff: Handoff = { toolUseId, page, origins: new Set([new URL(String(detail.origin)).origin]), windows: [original], shown: original };
       watch(handoff, original);
       waiting = handoff;
@@ -179,11 +192,11 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
       return waiting?.windows.some(window => window.page === page) ?? false;
     },
     /** A window `opener` opened during the takeover: the screen shows it until it closes. */
-    async opened(page: Page, opener: Page, context: () => Promise<ScreenContext>) {
+    async opened(page: Page, opener: Page, screen: ScreenReader) {
       const handoff = waiting;
       const parent = handoff?.windows.find(window => window.page === opener);
       if (!handoff || !parent) throw new Error('The window was opened outside the browser takeover');
-      const window = createWindow(page, parent, context);
+      const window = createWindow(page, parent, screen);
       watch(handoff, window);
       handoff.windows.push(window);
       const active = handoff.transfer;
@@ -203,8 +216,8 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
         for (const window of handoff.windows) sessions.set(window, await window.page.context().newCDPSession(window.page));
         const original = handoff.windows[0];
         const active: Transfer = { id: identity.transferId, sessions,
-          cast: new Screencast(sessions.get(original)!, original.context, () => original.documentVersion,
-            error => error instanceof PageChangedDuringObservation),
+          cast: new Screencast(sessions.get(original)!, original.screen.read, () => original.documentVersion,
+            error => error instanceof PageChangedDuringObservation, original.screen.navigating),
           signal: new AbortController() };
         handoff.transfer = active;
         if (handoff.shown !== original) active.cast.show(source(handoff, active, handoff.shown));

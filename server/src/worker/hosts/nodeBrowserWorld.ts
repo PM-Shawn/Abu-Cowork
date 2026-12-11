@@ -16,9 +16,23 @@ export class NodeBrowserActionError extends Error {}
  * `opening` is set while the navigation the action started has not replaced the document yet; the browser defers
  * page commands until it does.
  */
-export interface NodeBrowserActionOutcome { value?: unknown; navigated?: string; opening?: boolean }
+/**
+ * What an action did. `stopped`: a navigation it requested ended with no document committed, as a download, a 204
+ * answer or a cancelled load ends.
+ */
+export interface NodeBrowserActionOutcome { value?: unknown; navigated?: string; opening?: boolean; stopped?: boolean }
 
 const NOT_SENT = 'The page changed before the action was sent; the action did not run. Take a fresh snapshot before acting.';
+/** The browser left a command unanswered before the action reached the page. */
+export const NOT_SENT_UNANSWERED = 'The browser did not answer before the action was sent; the action did not run. Observe the page again later.';
+/** The browser left a command unanswered after the action reached the page. */
+export const SENT_UNANSWERED = 'The action was sent and the browser did not answer within the time limit; its result is unknown. '
+  + 'Observe the page again later; do not replay the action.';
+
+/** The refusal the model reads for a command the browser left unanswered; any other failure as it is. */
+function unanswered(error: unknown, text: string): unknown {
+  return error instanceof BrowserCommandTimeout ? new NodeBrowserActionError(text, { cause: error }) : error;
+}
 /** How long a navigation the action requested may take to replace the document before the action returns. */
 export const NAVIGATION_SETTLE_MS = 10_000;
 /** How long page code an action runs may take, beyond the action's own time limit. */
@@ -32,7 +46,7 @@ function contextMissing(error: unknown): boolean {
 }
 
 /** Origin and path of an address; query and fragment can carry the page's secrets. */
-function addressOf(url: string): string {
+export function addressOf(url: string): string {
   if (!URL.canParse(url)) return 'an unreadable address';
   const parsed = new URL(url);
   return ['http:', 'https:'].includes(parsed.protocol) ? parsed.origin + parsed.pathname : parsed.protocol;
@@ -50,6 +64,8 @@ export class PageChangedDuringObservation extends RuntimeCapabilityFailure {
 export function createNodeBrowserWorld(options: {
   session: CDPSession;
   frameId: string;
+  /** The top frame of `session`; while a navigation it requested is pending, the session answers no command. */
+  rootFrameId: string;
   loaderId: string;
   frameHandle: string;
   referenceBase: number;
@@ -57,7 +73,7 @@ export function createNodeBrowserWorld(options: {
   assertActive(): void;
 }) {
   options = Object.freeze({ ...options });
-  if (!Number.isSafeInteger(options.referenceBase) || options.referenceBase < 0
+  if (!Number.isSafeInteger(options.referenceBase) || options.referenceBase < 0 || !options.rootFrameId
     || !/^f\d+$/.test(options.frameHandle) || !options.frameId || !options.loaderId || typeof options.source !== 'string') {
     throw new RuntimeCapabilityFailure('Invalid native browser world identity');
   }
@@ -116,9 +132,9 @@ export function createNodeBrowserWorld(options: {
     return uniqueContextId;
   }
   /** Runs `expression` in this world; `awaitPromise` marks an action, whose caller bounds how long it runs. */
-  async function evaluate(expression: string, context = worldContext(), awaitPromise = false): Promise<unknown> {
+  async function evaluate(expression: string, context = worldContext(), awaitPromise = false, userGesture = false): Promise<unknown> {
     const response = await options.session.send('Runtime.evaluate', {
-      expression, uniqueContextId: context, returnByValue: true, awaitPromise,
+      expression, uniqueContextId: context, returnByValue: true, awaitPromise, userGesture,
     });
     if (response.exceptionDetails) {
       throw new NodeBrowserActionError(response.exceptionDetails.exception?.description ?? response.exceptionDetails.text);
@@ -156,33 +172,52 @@ export function createNodeBrowserWorld(options: {
     if (ready.status === 'rejected') throw ready.reason;
   }
   /**
-   * Sends an action and reports what it came to. A navigation of this frame that the page requests meanwhile is
-   * waited for until it replaces the document, stops or ends with `abandoned`. Once the frame holds another document
-   * the action's own failure is that document leaving, and the outcome names where the frame went; an exception the
-   * page raised is still the action's failure.
+   * Sends an action and reports what it came to. A navigation of this frame, or of the top frame of its session,
+   * that the page requests meanwhile is waited for until it replaces the document, stops or ends with `abandoned`.
+   * Once the frame holds another document the action's own failure is that document leaving, and the outcome names
+   * where the navigating frame went; an exception the page raised is still the action's failure.
    */
   async function issue(send: () => Promise<unknown>, limitMs: number, abandoned: Promise<void>): Promise<NodeBrowserActionOutcome> {
     let requested: string | undefined;
+    // The frame whose navigation was requested: this one, or the top frame of the session.
+    let navigating: string | undefined;
     let committed: string | undefined;
     let left = false;
     const seen = Promise.withResolvers<void>();
     const settled = Promise.withResolvers<'settled'>();
     const mine = (frameId: string | undefined) => frameId === options.frameId;
     const onRequested = (event: { frameId: string; url: string; disposition: string }) => {
-      if (mine(event.frameId) && event.disposition === 'currentTab') { requested = event.url; seen.resolve(); }
+      if ((mine(event.frameId) || event.frameId === options.rootFrameId) && event.disposition === 'currentTab') {
+        requested = event.url;
+        navigating = event.frameId;
+        seen.resolve();
+      }
     };
     const onNavigated = (event: { frame: { id: string; loaderId: string; url: string } }) => {
-      if (!mine(event.frame.id)) return;
-      if (event.frame.loaderId !== options.loaderId) committed = event.frame.url;
-      settled.resolve('settled');
+      if (mine(event.frame.id)) {
+        if (event.frame.loaderId !== options.loaderId) committed = event.frame.url;
+        settled.resolve('settled');
+      } else if (navigating !== undefined && event.frame.id === navigating) {
+        committed = event.frame.url;
+        settled.resolve('settled');
+      }
     };
     const onDetached = (event: { frameId: string }) => { if (mine(event.frameId)) { left = true; settled.resolve('settled'); } };
-    const onEnded = (event: { frameId: string }) => { if (requested !== undefined && mine(event.frameId)) settled.resolve('settled'); };
+    let stopped = false;
+    const onEnded = (event: { frameId: string }) => {
+      if (requested !== undefined && (mine(event.frameId) || event.frameId === navigating)) settled.resolve('settled');
+    };
+    const onStopped = (event: { frameId: string }) => {
+      if (requested !== undefined && committed === undefined && (mine(event.frameId) || event.frameId === navigating)) {
+        stopped = true;
+        settled.resolve('settled');
+      }
+    };
     options.session.on('Page.frameRequestedNavigation', onRequested);
     options.session.on('Page.frameNavigated', onNavigated);
     options.session.on('Page.frameDetached', onDetached);
     options.session.on('Page.navigatedWithinDocument', onEnded);
-    options.session.on('Page.frameStoppedLoading', onEnded);
+    options.session.on('Page.frameStoppedLoading', onStopped);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const [sent] = await Promise.allSettled([within(send(), limitMs, 'Browser action')]);
@@ -200,14 +235,15 @@ export function createNodeBrowserWorld(options: {
       }
       options.assertActive();
       if (disposed) throw new RuntimeCapabilityFailure('Browser world is disposed');
-      const target = options.frameHandle === 'f0' ? 'the page' : 'the embedded region';
+      const target = options.frameHandle === 'f0' || (navigating !== undefined && !mine(navigating)) ? 'the page' : 'the embedded region';
       const notice = (change: string) => `The action was sent and ${target} ${change}. Take a fresh snapshot before acting; do not replay the action.`;
       const outcome = (navigated: string, more: Partial<NodeBrowserActionOutcome> = {}): NodeBrowserActionOutcome => {
         if (sent.status === 'rejected' && sent.reason instanceof NodeBrowserActionError) throw sent.reason;
         return { ...(sent.status === 'fulfilled' ? { value: sent.value } : {}), navigated, ...more };
       };
-      if (left) return outcome(notice('left the page'));
+      // The top document that navigated takes this frame with it.
       if (committed !== undefined) return outcome(notice(`navigated to ${addressOf(committed)}`));
+      if (left) return outcome(notice('left the page'));
       if (opening) {
         return outcome(`The action was sent and ${target} is still opening ${addressOf(requested!)}. Observe it again later; do not replay the action.`,
           { opening: true });
@@ -217,7 +253,7 @@ export function createNodeBrowserWorld(options: {
       if (frame?.loaderId === options.loaderId) {
         if (sent.status === 'rejected') throw sent.reason;
         if (!normalizeBrowserOrigin(frame.securityOrigin)) throw new RuntimeCapabilityFailure('Browser frame has no authorized web origin');
-        return { value: sent.value };
+        return { value: sent.value, ...(stopped ? { stopped: true } : {}) };
       }
       return outcome(notice(frame ? `navigated to ${addressOf(frame.url)}` : 'left the page'));
     } finally {
@@ -226,7 +262,7 @@ export function createNodeBrowserWorld(options: {
       options.session.off('Page.frameNavigated', onNavigated);
       options.session.off('Page.frameDetached', onDetached);
       options.session.off('Page.navigatedWithinDocument', onEnded);
-      options.session.off('Page.frameStoppedLoading', onEnded);
+      options.session.off('Page.frameStoppedLoading', onStopped);
     }
   }
   /** An action sent with `send`; `cancel` stops waiting for the navigation it started. */
@@ -234,15 +270,22 @@ export function createNodeBrowserWorld(options: {
     const abandoned = Promise.withResolvers<void>();
     let answered = false;
     const result = (async () => {
-      await prepare();
-      return issue(() => send(() => { answered = true; }), limitMs, abandoned.promise);
+      const [ready] = await Promise.allSettled([prepare()]);
+      if (ready.status === 'rejected') throw unanswered(ready.reason, NOT_SENT_UNANSWERED);
+      const [issued] = await Promise.allSettled([issue(() => send(() => { answered = true; }), limitMs, abandoned.promise)]);
+      if (issued.status === 'rejected') throw unanswered(issued.reason, SENT_UNANSWERED);
+      return issued.value;
     })();
     pending.add(result);
     void result.then(() => { pending.delete(result); }, () => { pending.delete(result); });
     return { result, abandon(): boolean { abandoned.resolve(); return answered; } };
   }
   /** `limitMs`: how long the action itself may run in the page. */
-  function start(action: string, payload: Record<string, unknown>, limitMs: number) {
+  /**
+   * Starts `action` in the automation world. `activates`, asked as the action is sent, gives the action the user
+   * activation a window it opens needs: only a click whose window the popup policy would admit gets it.
+   */
+  function start(action: string, payload: Record<string, unknown>, limitMs: number, activates: () => boolean = () => false) {
     if (!Number.isSafeInteger(++operationSequence)) throw new RuntimeCapabilityFailure('Browser operation identities exhausted');
     const id = String(operationSequence);
     let cancelled = false;
@@ -254,7 +297,7 @@ export function createNodeBrowserWorld(options: {
       issued = true;
       return evaluate(`if (globalThis.__ABU_ELECTRON_BROWSER_RUNTIME__?.referenceBase !== ${options.referenceBase}) throw new Error(${JSON.stringify(NOT_SENT)});\n`
         + `globalThis.__ABU_ELECTRON_BROWSER_RUNTIME__.handleAction(${JSON.stringify(action)}, ${JSON.stringify({ ...payload, __abuOperationId: id, __abuFrameId: options.frameHandle })})`,
-      context, true).finally(answered);
+      context, true, action === 'click' && activates()).finally(answered);
     }, limitMs + ACTION_MARGIN_MS);
     return Object.freeze({ id, result: operation.result, async cancel(reason: unknown = new Error('Browser action cancelled before dispatch')): Promise<void> {
       cancelled = true;
@@ -382,7 +425,13 @@ export function createNodeBrowserWorld(options: {
     }
     return { value: result.result.value as R };
   }
-  return Object.freeze({ initialize, currentFrame, unsent, input, start, evaluateMain, inspect, focusedNode, callOnNode, dispose(): void {
+  /** Inserts `text` as typed input into the element focused in this document's widget. */
+  async function insertText(text: string): Promise<void> {
+    options.assertActive();
+    if (disposed) throw new RuntimeCapabilityFailure('Browser world is disposed');
+    await options.session.send('Input.insertText', { text });
+  }
+  return Object.freeze({ initialize, currentFrame, unsent, input, start, evaluateMain, inspect, focusedNode, callOnNode, insertText, dispose(): void {
     if (pending.size) throw new RuntimeCapabilityFailure('Browser operations must finish before releasing their world');
     disposed = true;
     options.session.off('Runtime.executionContextCreated', created);

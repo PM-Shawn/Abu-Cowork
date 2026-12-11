@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import type { CDPSession } from 'playwright-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createNodeBrowserWorld, NodeBrowserActionError } from './nodeBrowserWorld';
+import { createNodeBrowserWorld, NodeBrowserActionError, NOT_SENT_UNANSWERED, SENT_UNANSWERED } from './nodeBrowserWorld';
 import { BrowserCommandTimeout, CDP_COMMAND_TIMEOUT_MS } from './cdpLimit';
 
 const NAVIGATED = 'The action was sent and the page navigated to https://approved.test/next. '
@@ -18,6 +18,10 @@ function boundary(options: {
   requestNavigation?: number | null;
   /** The browser refuses the action's evaluation because its context is gone. */
   contextMissing?: boolean;
+  /** The world's frame is embedded in this top frame of the same session, which the navigation `request` makes. */
+  embeddedIn?: string;
+  /** The browser leaves the frame tree unanswered. */
+  treeUnanswered?: boolean;
 } = {}) {
   const events = new EventEmitter();
   let loaderId = 'original-loader';
@@ -35,7 +39,7 @@ function boundary(options: {
   };
   /** The page requests a navigation that commits `delay` ms later, or never when null. */
   const request = (delay: number | null) => {
-    events.emit('Page.frameRequestedNavigation', { frameId: 'native-frame', reason: 'scriptInitiated',
+    events.emit('Page.frameRequestedNavigation', { frameId: options.embeddedIn ?? 'native-frame', reason: 'scriptInitiated',
       url: 'https://approved.test/next?token=secret', disposition: 'currentTab' });
     deferred = [];
     if (delay !== null) setTimeout(navigate, delay);
@@ -45,6 +49,7 @@ function boundary(options: {
       const queue = deferred;
       await new Promise<void>(resolve => { queue.push(resolve); });
     }
+    if (method === 'Page.getFrameTree' && options.treeUnanswered) throw new BrowserCommandTimeout(`Browser command ${method} was not answered within 15000 ms`);
     if (method === 'Page.getFrameTree') return { frameTree: {
       frame: { id: 'native-frame', loaderId, securityOrigin: 'https://approved.test', url },
     } };
@@ -81,8 +86,8 @@ function boundary(options: {
     throw new Error(`Unexpected native boundary method: ${method}`);
   });
   const session = Object.assign(events, { send }) as unknown as CDPSession;
-  const world = createNodeBrowserWorld({ session, frameId: 'native-frame', loaderId,
-    frameHandle: 'f0', referenceBase: 0, source: '', assertActive() {} });
+  const world = createNodeBrowserWorld({ session, frameId: 'native-frame', rootFrameId: options.embeddedIn ?? 'native-frame', loaderId,
+    frameHandle: options.embeddedIn ? 'f1000001' : 'f0', referenceBase: 0, source: '', assertActive() {} });
   return { world, send, navigate, request };
 }
 
@@ -125,6 +130,20 @@ describe('native browser main world identity', () => {
     const { world } = boundary({ navigate: true });
     try { await expect(world.evaluateMain('document.title').result).resolves.toEqual({ value: 'original page value', navigated: NAVIGATED }); }
     finally { world.dispose(); }
+  });
+  it('gives the user activation a window needs only to a click the popup policy admits, asked as the click is sent', async () => {
+    const { world, send } = boundary();
+    const gestures = () => send.mock.calls.filter(([method, params]) => method === 'Runtime.evaluate'
+      && String(params?.expression).includes('.handleAction(')).map(([, params]) => params?.userGesture);
+    try {
+      const admits = vi.fn(() => true);
+      await world.start('click', {}, 1_000, admits).result;
+      await world.start('type', {}, 1_000, admits).result;
+      await world.start('click', {}, 1_000, () => false).result;
+      await world.start('click', {}, 1_000).result;
+      expect(gestures()).toEqual([true, false, false, false]);
+      expect(admits).toHaveBeenCalledTimes(1);
+    } finally { world.dispose(); }
   });
   it('checks the original document again after a DOM action completes', async () => {
     const { world, send } = boundary();
@@ -199,14 +218,33 @@ describe('native browser main world identity', () => {
       await expect(refusal).rejects.toThrow('the action did not run');
     } finally { world.dispose(); }
   });
-  it('fails an action the page does not answer within its time limit', async () => {
+  it('refuses an action the page does not answer within its time limit as sent with an unknown result', async () => {
     vi.useFakeTimers();
     const { world } = boundary();
     try {
       const pressed = world.input(() => new Promise(() => {}));
-      const failure = expect(pressed.result).rejects.toBeInstanceOf(BrowserCommandTimeout);
+      const failure = expect(pressed.result).rejects.toThrow(new NodeBrowserActionError(SENT_UNANSWERED));
       await vi.advanceTimersByTimeAsync(CDP_COMMAND_TIMEOUT_MS);
       await failure;
+    } finally { world.dispose(); }
+  });
+  it('refuses an action as one that did not run when the browser leaves a command unanswered before it is sent', async () => {
+    const { world, send } = boundary({ treeUnanswered: true });
+    try {
+      const refusal = world.start('click', {}, 1_000).result;
+      await expect(refusal).rejects.toThrow(new NodeBrowserActionError(NOT_SENT_UNANSWERED));
+      await expect(refusal).rejects.toHaveProperty('cause', expect.any(BrowserCommandTimeout));
+      expect(send.mock.calls.some(([, params]) => String(params?.expression).includes('.handleAction('))).toBe(false);
+    } finally { world.dispose(); }
+  });
+  it('reports the page still opening when an action in an embedded frame sends the top document to an address that never answers', async () => {
+    vi.useFakeTimers();
+    const { world, send } = boundary({ requestNavigation: null, embeddedIn: 'top-frame' });
+    try {
+      const result = world.start('click', {}, 1_000).result;
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(result).resolves.toEqual({ value: true, navigated: OPENING, opening: true });
+      expect(send.mock.calls.at(-1)?.[0]).toBe('Page.enable');
     } finally { world.dispose(); }
   });
   it('acknowledges a cancellation once the document the action went to left the page', async () => {

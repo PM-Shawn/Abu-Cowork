@@ -32,7 +32,7 @@ it('counts among the sites of the login only the addresses the screen showed, wh
   const takeover = createBrowserTakeover(daemon as never, new AbortController().signal);
   const ids = { toolUseId: 'tool-1', transferId: 'display-1' };
   const waiting = takeover.wait(page, 'login', 'tool-1', { site: 'shop.example', origin: 'https://shop.example', targetId: 'x' },
-    () => screenContext(resource));
+    { read: () => screenContext(resource), navigating: () => resource.navigating() });
   try {
     await takeover.open(ids);
     // The shown page signs in through another website by its own script.
@@ -40,7 +40,7 @@ it('counts among the sites of the login only the addresses the screen showed, wh
     const [popup] = await Promise.all([page.waitForEvent('popup'), page.evaluate(() => { window.open('https://help.example/'); })]);
     await popup.waitForLoadState();
     const popupResource = await resourceOf(popup);
-    await takeover.opened(popup, page, () => screenContext(popupResource));
+    await takeover.opened(popup, page, { read: () => screenContext(popupResource), navigating: () => popupResource.navigating() });
     expect(takeover.holds(popup)).toBe(true);
     // The page behind the shown window moves by itself; the shown window moves by its own script as well.
     await navigatesItself(page, 'https://bank.example/account');

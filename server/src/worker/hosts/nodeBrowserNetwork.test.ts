@@ -99,3 +99,23 @@ describe('browser request control while the browser closes', () => {
     await expect(network.close()).rejects.toThrow('Browser request control failed');
   });
 });
+
+describe('closing a window the task keeps no tab for', () => {
+  it.each([
+    ['ends with no page when the window it closes has already gone', 'Protocol error (Target.closeTarget): No target found for targetId', null],
+    ['throws when Chromium refuses to close the window for another reason', 'Protocol error (Target.closeTarget): Internal error', 'Internal error'],
+  ] as const)('%s', async (_case, refusal, thrown) => {
+    const closed: string[] = [];
+    const { network } = await closingNetwork(method => {
+      closed.push(method);
+      return Promise.reject(new Error(refusal));
+    });
+    // A window no action of the task opened, as a page script opens one by a timer.
+    const target = { targetId: 'window-1', type: 'page', url: 'https://shop.example/ad', browserContextId: 'context', openerId: 'tab-1' };
+    const page = { session: { send: async () => ({ targetInfo: target }) }, nativeTree: async () => ({ frame: { id: 'window-1' } }) };
+    const bound = network.bind(page as unknown as Parameters<typeof network.bind>[0]);
+    if (thrown === null) await expect(bound).resolves.toBeNull();
+    else await expect(bound).rejects.toThrow(thrown);
+    expect(closed).toEqual(['Target.closeTarget']);
+  });
+});

@@ -22,6 +22,8 @@ interface TargetRecord {
   page?: NodeBrowserPage;
   destroyed: boolean;
   url: string;
+  /** The page whose action opened this window before the window requested its first document. */
+  openedBy?: TargetRecord;
 }
 interface NativeLease {
   record: TargetRecord;
@@ -153,16 +155,44 @@ export async function createNodeBrowserNetwork(options: {
         && (event.resourceType !== 'Document' || options.permitsDocument(event.request.url,
           resourceType === 'mainFrame' ? null : record.contents.getURL(), leases.get(record.nativeId)?.invocation))
         && policy.permitsRequest(record.contents.id, event.request.url, resourceType);
+      const opener = resourceType === 'mainFrame' ? record?.openedBy : undefined;
+      if (record && opener) record.openedBy = undefined;
       await answer(allowed ? 'Fetch.continueRequest' : 'Fetch.failRequest', event.requestId);
+      // A window an action opened whose first document is refused is the action's blocked popup.
+      if (!allowed && record && opener && !record.destroyed && !closing) {
+        policy.deny(opener.contents);
+        await closeWindow(record.nativeId, event.request.url);
+      }
     })();
     observe(original);
   };
   session.on('Fetch.requestPaused', paused);
-  /** Closes a window the task keeps no tab for, and goes on with the task. */
+  /** Closes a window the task keeps no tab for, and goes on with the task. A window that has already gone needs nothing. */
   async function closeWindow(targetId: string, url: string): Promise<void> {
-    await session.send('Target.closeTarget', { targetId });
+    const [closed] = await Promise.allSettled([session.send('Target.closeTarget', { targetId })]);
+    if (closed.status === 'rejected') {
+      if (closed.reason instanceof Error && closed.reason.message.includes('No target found for targetId')) return;
+      throw closed.reason;
+    }
     console.info('[browser] Closed a window that no action of the task opened', originOf(url) ?? 'without a website');
   }
+  /**
+   * A window an action of the task opens is the action's from the moment Chromium creates it: one opened empty
+   * requests its first document only when the page sends it to an address, often after the action has ended. Its
+   * documents must keep the origin the action may open.
+   */
+  session.on('Target.targetCreated', ({ targetInfo: info }: { targetInfo: NativeTarget }) => {
+    if (closing || info.type !== 'page' || info.openerId === undefined || targets.has(info.targetId)
+      || info.browserContextId !== options.browserContextId || takeoverWindow(info)) return;
+    const source = targets.get(info.openerId);
+    if (!source?.page || source.destroyed || !leases.has(source.nativeId)
+      || (info.openerFrameId !== undefined && info.openerFrameId !== source.nativeId)) return;
+    const ticket = policy.request(source.contents, source.contents.getURL());
+    if (!ticket) return;
+    const child = register(info);
+    policy.attach(child.contents, ticket);
+    child.openedBy = source;
+  });
   session.on('Target.targetDestroyed', event => {
     takeoverTargets.delete(event.targetId);
     const record = targets.get(event.targetId);
@@ -204,6 +234,8 @@ export async function createNodeBrowserNetwork(options: {
         /** The window belongs to the person's takeover of its opener. */
         takeover: !operation,
         approvedNavigation(url: string): void { policy.approvedNavigation(record.contents, url); },
+        /** The running action of this page may open one window: it gets the user activation that window needs. */
+        canActivate: () => policy.canActivate(record.contents),
         begin(loaderId: string, invocation: NodeBrowserInvocation, popupEligible: boolean) {
           if (closing || leases.has(record.nativeId)) throw new RuntimeCapabilityFailure('This page already has an active browser operation');
           const lease: NativeLease = { record, loaderId, invocation };

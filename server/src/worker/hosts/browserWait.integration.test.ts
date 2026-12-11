@@ -1,4 +1,5 @@
 import { afterEach, expect, it } from 'vitest';
+import { setTimeout as delay } from 'node:timers/promises';
 import { build } from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright-core';
 import { RpcErrorCode } from '@abu/protocol';
@@ -42,7 +43,7 @@ async function typeInto(resource: NodeBrowserPage, text: string) {
  */
 async function screenOf(page: Page, resource: NodeBrowserPage) {
   const cast = new Screencast(await page.context().newCDPSession(page), () => screenContext(resource), () => 0,
-    error => error instanceof PageChangedDuringObservation);
+    error => error instanceof PageChangedDuringObservation, () => resource.navigating());
   const delivered: { frameId: number; url: string }[] = [];
   let arrived = Promise.withResolvers<void>();
   const display = new AbortController();
@@ -113,8 +114,9 @@ it('recognizes visible password fields and verification in a child document', as
     expect(await screenContext(resource)).toEqual({ url, focusOrigin: 'https://identity.example', field: expect.any(Object) });
     await field.evaluate(input => input.setAttribute('autocomplete', 'one-time-code'));
     expect(await inspectBrowserWait(resource)).toMatchObject({ kind: 'verification' });
+    // A payment page is the action's concern (browserPolicy); the page asks the person for no sign-in there.
     await page.frames().find(frame => frame.url() === idp)!.goto('https://billing.example/checkout');
-    expect(await inspectBrowserWait(resource)).toMatchObject({ kind: 'payment', target: { url: 'https://billing.example/checkout' } });
+    expect(await inspectBrowserWait(resource)).toBeNull();
   } finally { resource.dispose(); }
 });
 
@@ -210,6 +212,46 @@ it('types at the caret and over the selection in every kind of text field', asyn
     }
     expect(await page.evaluate(() => (window as unknown as { inputTypes: string[] }).inputTypes))
       .toEqual(Array(fields.length * 2).fill('insertText'));
+  } finally { resource.dispose(); }
+});
+
+it('writes text as the keyboard does where the page or the field refuses it, and at the end of an editable region with no caret', async () => {
+  const { page, resource } = await open('https://field.example/', `
+    <input id="blocked"><input id="number" type="number"><input id="full" maxlength="3" value="abc">
+    <div id="norange" contenteditable="true">text</div><input id="mover"><input id="other">
+    <script>
+      window.inputTypes = [];
+      document.addEventListener('beforeinput', event => { if (event.isTrusted) inputTypes.push(event.target.id + ' ' + event.inputType); }, true);
+      blocked.addEventListener('beforeinput', event => event.preventDefault());
+      mover.addEventListener('beforeinput', () => other.focus());
+    </script>`);
+  const write = async (id: string, text: string) => {
+    await page.locator('#' + id).focus();
+    const { field } = await screenContext(resource);
+    return field!.write({ type: 'keyDown', key: text, code: '', text });
+  };
+  const value = (id: string) => page.locator('#' + id).evaluate(element =>
+    element instanceof HTMLInputElement ? element.value : element.textContent);
+  try {
+    expect(await write('blocked', 'a')).toBe(true);
+    expect(await value('blocked')).toBe('');
+    expect(await write('number', 'a')).toBe(true);
+    expect(await value('number')).toBe('');
+    expect(await write('number', '7')).toBe(true);
+    expect(await value('number')).toBe('7');
+    expect(await write('full', 'd')).toBe(true);
+    expect(await value('full')).toBe('abc');
+    await page.locator('#norange').focus();
+    await page.evaluate(() => { getSelection()!.removeAllRanges(); });
+    const { field } = await screenContext(resource);
+    expect(await field!.write({ type: 'keyDown', key: 'a', code: 'KeyA', text: 'a' })).toBe(true);
+    expect(await value('norange')).toBe('texta');
+    // A page that moves the focus while the character goes in sends it on, as with a keyboard.
+    expect(await write('mover', 'a')).toBe(true);
+    expect([await value('mover'), await value('other')]).toEqual(['', 'a']);
+    // Every character reached the page as the browser's own trusted input.
+    expect(await page.evaluate(() => (window as unknown as { inputTypes: string[] }).inputTypes))
+      .toEqual(['blocked insertText', 'number insertText', 'number insertText', 'full insertText', 'norange insertText', 'mover insertText']);
   } finally { resource.dispose(); }
 });
 
@@ -324,7 +366,7 @@ it('keeps showing the sign-in page while its embedded advert navigates every 60 
   page.on('frameattached', changed);
   page.on('framedetached', changed);
   const cast = new Screencast(await page.context().newCDPSession(page), () => screenContext(resource), () => version,
-    error => error instanceof PageChangedDuringObservation);
+    error => error instanceof PageChangedDuringObservation, () => resource.navigating());
   const display = new AbortController();
   let typed = 0;
   const refusals: unknown[] = [];
@@ -354,4 +396,92 @@ it('keeps showing the sign-in page while its embedded advert navigates every 60 
       || error.message === 'The browser is not being displayed'), String(error)).toBe(true);
   }
   expect(await page.locator('input').inputValue()).toBe('a'.repeat(typed));
+}, 60_000);
+
+/**
+ * The screen of `page` with the takeover's wiring: every frame event of the page is a new document version, and the
+ * page reports when its top document navigates. The desktop confirms every frame it is shown.
+ */
+async function watchedScreen(page: Page, resource: NodeBrowserPage) {
+  let version = 0;
+  const changed = () => { version++; };
+  page.on('framenavigated', changed);
+  page.on('frameattached', changed);
+  page.on('framedetached', changed);
+  const cast = new Screencast(await page.context().newCDPSession(page), () => screenContext(resource), () => version,
+    error => error instanceof PageChangedDuringObservation, () => resource.navigating());
+  const shown: { at: number; url: string; version: number }[] = [];
+  const display = new AbortController();
+  const serving = cast.serve(async bytes => {
+    const header = JSON.parse(Buffer.from(bytes).subarray(0, Buffer.from(bytes).indexOf(10)).toString()) as { frameId: number; url: string };
+    shown.push({ at: performance.now(), url: header.url, version });
+    queueMicrotask(() => { void cast.input({ kind: 'frameAck', frameId: header.frameId }); });
+  }, display.signal);
+  const outcome = serving.then(() => 'ended', (error: Error) => 'ended: ' + error.message);
+  return { shown, version: () => version, outcome, async close() { display.abort(); expect(await outcome).toBe('ended'); } };
+}
+
+it.each([
+  ['a caret blinking in the focused password field', ''],
+  ['no focused field and a spinner shown on submit', 'document.activeElement.blur(); document.body.insertAdjacentHTML("beforeend", '
+    + '"<style>@keyframes s { to { transform: rotate(360deg) } }</style><p style=\\"animation: s 1s linear infinite; width: 20px\\">|</p>");'],
+])('keeps the screen of a sign-in form submitted to a server that answers after 14 s, with %s, and shows the page it opens', async (_name, onSubmit) => {
+  dir = testDir();
+  browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH, artifactsDir: dir.path });
+  const page = await browser.newPage();
+  await page.route('**/*', async route => {
+    if (route.request().url().includes('/session')) {
+      await delay(14_000);
+      await route.fulfill({ contentType: 'text/html', body: '<title>Welcome</title><p>signed in</p>' });
+    } else await route.fulfill({ contentType: 'text/html', body: '<title>Sign in</title><form action="/session"><input type="password" name="p" autofocus><button>Sign in</button></form>' });
+  });
+  await page.goto('https://slow.example/login');
+  let sequence = 0;
+  const resource = await createNodeBrowserPage({ page, context: page.context(), source: '', reserveReferences: () => ++sequence,
+    assertActive() {}, notifyFailure(error) { throw error; } });
+  const screen = await watchedScreen(page, resource);
+  try {
+    await expect.poll(() => screen.shown.length).toBeGreaterThan(0);
+    const submittedAt = performance.now();
+    await page.evaluate(script => { document.querySelector('form')!.submit(); new Function(script)(); }, onSubmit);
+    const opened = 'https://slow.example/session?p=';
+    expect(await Promise.race([screen.outcome, expect.poll(() => screen.shown.some(frame => frame.url === opened), { timeout: 25_000 }).toBe(true)
+      .then(() => 'shown')])).toBe('shown');
+    expect(screen.shown.find(frame => frame.url === opened)!.at - submittedAt).toBeGreaterThan(14_000);
+  } finally {
+    await screen.close();
+    resource.dispose();
+  }
+}, 60_000);
+
+it('shows within 20 s the picture of a page that changes once while hidden frames come and go for 400 ms, and then holds still', async () => {
+  const { page, resource } = await open('https://calm.example/', '<title>Account</title><p id="state">loading</p>');
+  const screen = await watchedScreen(page, resource);
+  try {
+    await expect.poll(() => screen.shown.length).toBeGreaterThan(0);
+    await page.evaluate(() => {
+      document.getElementById('state')!.textContent = 'ready';
+      document.body.style.background = 'yellow';
+      const end = performance.now() + 400;
+      const turn = () => {
+        const frame = document.createElement('iframe');
+        frame.hidden = true;
+        document.body.append(frame);
+        setTimeout(() => frame.remove(), 2);
+        if (performance.now() < end) setTimeout(turn, 4);
+      };
+      turn();
+    });
+    const changes = Promise.withResolvers<number>();
+    let last = -1;
+    const still = setInterval(() => { if (screen.version() === last) changes.resolve(last); last = screen.version(); }, 500);
+    const final = await changes.promise.finally(() => clearInterval(still));
+    expect(final).toBeGreaterThan(10);
+    // A frame read after the page held still, which shows it as it is now.
+    expect(await Promise.race([screen.outcome, expect.poll(() => screen.shown.some(frame => frame.version === final), { timeout: 20_000 }).toBe(true)
+      .then(() => 'shown')])).toBe('shown');
+  } finally {
+    await screen.close();
+    resource.dispose();
+  }
 }, 60_000);

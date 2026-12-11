@@ -65,15 +65,23 @@ interface CastSession {
 const MAX_CHANGED_READS = 50;
 /**
  * How long Chromium may hold a picture newer than the one shown before the screen ends. A page that does not change
- * gets no new picture from Chromium and keeps its screen.
+ * gets no new picture from Chromium and keeps its screen; a page that navigates or loads counts no time meanwhile,
+ * and a picture passed over because its documents changed while it was read starts no count.
  */
 export const SCREEN_STALL_MS = 10_000;
+/**
+ * After a picture was passed over, how long the screen waits for Chromium's next one before it asks for a new one: a
+ * page that holds still sends none by itself.
+ */
+export const SCREEN_REFRESH_MS = 200;
 
 /** A page the screen shows: its CDP session, what the screen reads from it and its document version. */
 export interface ScreenSource {
   session: CastSession;
   context: () => Promise<ScreenContext>;
   documentVersion: () => number;
+  /** The page's top document is navigating or loading. */
+  navigating: () => boolean;
   /**
    * A window opened while the screen was shown. Its session closing leaves the screen waiting for the page it
    * returns to; the session of any other page closing ends the screen.
@@ -99,12 +107,14 @@ export class Screencast {
   private left?: number;
   private wake?: () => void;
   private displayed?: Shown;
+  /** Settles when the inputs that arrived so far have been applied. */
+  private applied: Promise<unknown> = Promise.resolve();
   private readonly pageChanged: (error: unknown) => boolean;
 
   /** `pageChanged` tells a read that failed because the page changed under it; that frame is skipped. */
   constructor(session: CastSession, context: () => Promise<ScreenContext>, documentVersion: () => number,
-    pageChanged: (error: unknown) => boolean) {
-    this.source = { session, context, documentVersion, opened: false, closed: () => false };
+    pageChanged: (error: unknown) => boolean, navigating: () => boolean) {
+    this.source = { session, context, documentVersion, navigating, opened: false, closed: () => false };
     this.pageChanged = pageChanged;
   }
 
@@ -133,6 +143,14 @@ export class Screencast {
 
   async input(input: BrowserInput) {
     if (input.kind === 'frameAck') return this.acknowledge(input.frameId);
+    // Writing text into a field takes several browser commands: each input waits for the ones before it, so keys,
+    // characters and clicks reach the page in the order the person made them.
+    const turn = this.applied.then(() => this.apply(input));
+    this.applied = Promise.allSettled([turn]);
+    return turn;
+  }
+
+  private async apply(input: Exclude<BrowserInput, { kind: 'frameAck' }>) {
     const displayed = this.displayed;
     if (!displayed) throw this.moved && this.serving ? new FocusChanged() : new Error('The browser is not being displayed');
     if (input.frameId !== displayed.id) throw new FocusChanged();
@@ -145,7 +163,9 @@ export class Screencast {
         if (!await field.write(typed)) throw new FocusChanged();
         return;
       }
-      // A control, or the page with no element focused, takes the key itself.
+      // A control, or the page with no element focused, takes the key itself. Known limit: the check and the key are
+      // two browser commands, so a page that moves its focus to a text field in between receives that key there. Such
+      // a page reads every key of its own document anyway, and characters are rarely typed on a control.
       if (input.kind === 'text' || !await field.holdsFocus()) throw new FocusChanged();
     }
     if (input.kind === 'text') throw new Error('Text input reaches the page only through its field');
@@ -169,11 +189,14 @@ export class Screencast {
     const frames: { frame: Frame; source: ScreenSource;
       context: Promise<[PromiseSettledResult<Awaited<ReturnType<Screencast['observe']>>>]> }[] = [];
     let wake = Promise.withResolvers<void>();
+    const halted = Promise.withResolvers<'halted'>();
     let closed = false;
     let overflow = false;
     let stalled = false;
     let stall: ReturnType<typeof setTimeout> | undefined;
     let changedReads = 0;
+    // A picture was passed over and none shown since; a still page needs Chromium asked for a new one.
+    let refresh = false;
     // Sources whose session closed; nothing more is sent to them.
     const gone = new Set<ScreenSource>();
     const open = (source: ScreenSource) => !gone.has(source) && !source.closed();
@@ -182,8 +205,18 @@ export class Screencast {
       this.serving = false;
       this.displayed = undefined;
       wake.resolve();
+      halted.resolve('halted');
       this.pending?.acknowledged();
       this.pending = undefined;
+    };
+    // The screen falls behind from the first picture it has not shown; time the page spends navigating is not counted.
+    const expire = () => {
+      if (this.source.navigating()) {
+        stall = setTimeout(expire, SCREEN_STALL_MS);
+        return;
+      }
+      stalled = true;
+      stop();
     };
     const listen = (source: ScreenSource) => {
       const receive = (frame: Frame) => {
@@ -193,11 +226,7 @@ export class Screencast {
           return;
         }
         if (closed) return;
-        // The screen falls behind from the first picture it has not shown.
-        stall ??= setTimeout(() => {
-          stalled = true;
-          stop();
-        }, SCREEN_STALL_MS);
+        if (!source.navigating()) stall ??= setTimeout(expire, SCREEN_STALL_MS);
         frames.push({ frame, source, context: Promise.allSettled([this.observe(source)]) });
         wake.resolve();
       };
@@ -233,21 +262,38 @@ export class Screencast {
         const queued = frames.shift();
         if (!queued) {
           wake = Promise.withResolvers<void>();
+          if (!refresh) {
+            await wake.promise;
+            continue;
+          }
+          const timer = setTimeout(() => wake.resolve(), SCREEN_REFRESH_MS);
           await wake.promise;
+          clearTimeout(timer);
+          if (!closed && refresh && !frames.length && this.source === shown && open(shown)) {
+            // A new screencast starts with the picture the page shows now.
+            refresh = false;
+            await shown.session.send('Page.stopScreencast');
+            await shown.session.send('Page.startScreencast', SCREENCAST);
+          }
           continue;
         }
         const { frame, source } = queued;
-        const [observed] = await queued.context;
-        if (closed) break;
+        const [observed] = await Promise.race([queued.context, halted.promise.then(() => [undefined] as const)]);
+        if (closed || !observed) break;
         if (source !== this.source) continue;
         if (observed.status === 'rejected' && (!this.pageChanged(observed.reason) || ++changedReads >= MAX_CHANGED_READS)) {
           throw observed.reason;
         }
         if (observed.status === 'rejected' || !observed.value.value || observed.value.version !== source.documentVersion()) {
+          // The picture was taken while the page's documents changed; the screen has not fallen behind by it.
+          clearTimeout(stall);
+          stall = frames.length && !source.navigating() ? setTimeout(expire, SCREEN_STALL_MS) : undefined;
+          refresh = true;
           if (open(source)) await source.session.send('Page.screencastFrameAck', { sessionId: frame.sessionId });
           continue;
         }
         changedReads = 0;
+        refresh = false;
         clearTimeout(stall);
         stall = undefined;
         const bytes = Buffer.from(frame.data, 'base64');

@@ -140,7 +140,8 @@ function createBrowserPopupPolicy({ originOf, onBlocked = () => {} }) {
 
   function canActivate(contents) {
     const entries = [...(actions.get(contents) || [])];
-    return entries.length === 1 && !entries[0].used && valid(contents, entries[0]);
+    // A boolean: Chromium refuses a `userGesture` of any other type.
+    return entries.length === 1 && !entries[0].used && Boolean(valid(contents, entries[0]));
   }
   return { documentVersion: (contents) => epochs.get(contents) || 0, familyFor: group, deny: reject, rejectChild, canActivate, markDriven, beginAction, documentChanged, request, attach, permitsRequest, approvedNavigation, wasBlocked: (contents) => blocked.has(contents) };
 }

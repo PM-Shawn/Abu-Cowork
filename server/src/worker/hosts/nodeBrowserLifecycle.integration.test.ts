@@ -34,7 +34,8 @@ it('opens a private context over the environment pipe and inserts composed text 
       const resource = await createNodeBrowserPage({ page, context: host.context, source: '',
         reserveReferences: () => 0, assertActive() {}, notifyFailure(error) { throw error; } });
       const session = await host.context.newCDPSession(page);
-      const cast = new Screencast(session, () => screenContext(resource), () => 1, error => error instanceof PageChangedDuringObservation);
+      const cast = new Screencast(session, () => screenContext(resource), () => 1, error => error instanceof PageChangedDuringObservation,
+        () => resource.navigating());
       const frame = Promise.withResolvers<void>();
       const display = new AbortController();
       const transfer = cast.serve(async () => frame.resolve(), display.signal);

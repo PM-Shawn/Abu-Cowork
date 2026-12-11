@@ -1,6 +1,5 @@
 import type { FieldInput, ScreenContext } from '../../daemon/screencast';
 import type { NodeBrowserPage } from './nodeBrowserPage';
-import { isHighRiskUrl } from '../../../../abu-browser-shared/highRiskSites.mjs';
 import { isVerificationUrl } from '../../../../abu-browser-shared/verificationSites.mjs';
 import { PageChangedDuringObservation } from './nodeBrowserWorld';
 
@@ -9,8 +8,7 @@ const INSPECTION_ATTEMPTS = 20;
 
 interface PageSignals { password: boolean; oneTimeCode: boolean; resources: string[] }
 
-export function browserWaitReason(url: string, signals: PageSignals) {
-  if (isHighRiskUrl(url)) return 'payment';
+export function browserWaitReason(signals: PageSignals) {
   if (signals.oneTimeCode || signals.resources.some(isVerificationUrl)) return 'verification';
   return signals.password ? 'login' : null;
 }
@@ -33,8 +31,8 @@ function documentSignals(): PageSignals {
 }
 
 /**
- * The sign-in, verification or payment the page shows. An embedded document that leaves while it is read is passed
- * over: the one that replaces it has not loaded yet. A top document that leaves makes the whole page read again.
+ * The sign-in or verification the page shows. An embedded document that leaves while it is read is passed over: the
+ * one that replaces it has not loaded yet. A top document that leaves makes the whole page read again.
  */
 export async function inspectBrowserWait(page: NodeBrowserPage, observed?: readonly { url: string; frameId: string; origin: string | null }[]) {
   for (let attempt = 1; ; attempt++) {
@@ -53,8 +51,7 @@ export async function inspectBrowserWait(page: NodeBrowserPage, observed?: reado
       }
       const signals = inspected.value;
       signals.resources.push(frame.url);
-      const kind = browserWaitReason(frame.url, signals);
-      if (kind === 'payment') return { kind, target } as const;
+      const kind = browserWaitReason(signals);
       if (kind) matches.push({ kind, target } as const);
     }
     if (!topChanged) return matches.find(match => match.kind === 'verification') ?? matches[0] ?? null;
@@ -67,13 +64,17 @@ function isTextField(element: Node): boolean {
     : element instanceof HTMLTextAreaElement || (element instanceof HTMLElement && element.isContentEditable);
 }
 
+/** What `typeIntoField` leaves to the browser: text it inserts as typed input, which the guard it set admits. */
+interface PendingText { insert: string }
+
 /**
- * Runs on the confirmed field in its own document, in one script. It writes only while that field still holds the
- * focus, through every shadow root around it; the text goes in at the caret and over the selection as typing puts
- * it, with the browser's own input events. Key events are dispatched at the field. False when the field is gone,
- * takes no text or lost the focus.
+ * Runs on the confirmed field in its own document, in one script, while that field still holds the focus through
+ * every shadow root around it. Key events are dispatched at the field; a line break goes in, or submits the form, at
+ * once. Other text is returned for the browser to insert as typed input (`Input.insertText`), which puts it at the
+ * caret and over the selection and lets the page refuse it, as a keyboard does. A guard on the document admits that
+ * input only while the field still holds the focus. False when the field is gone, takes no text or lost the focus.
  */
-function typeIntoField(element: Node, input: FieldInput): boolean {
+function typeIntoField(element: Node, input: FieldInput): boolean | PendingText {
   const textTypes = ['text', 'search', 'url', 'tel', 'password', 'email', 'number'];
   const focused = () => {
     if (!(element instanceof Element)) return false;
@@ -123,9 +124,51 @@ function typeIntoField(element: Node, input: FieldInput): boolean {
   const text = element instanceof HTMLInputElement ? input.text.replace(/[\r\n]/g, '') : input.text.replace(/\r\n?/g, '\n');
   if (!text) return true;
   const document = element.ownerDocument!;
-  const written = lineBreak ? document.execCommand('insertLineBreak') : document.execCommand('insertText', false, text);
-  if (!written) throw new Error('The browser did not write the text into the focused field');
-  return true;
+  // An editable region with no caret in it gets the text at its end.
+  if (!(element instanceof HTMLInputElement) && !(element instanceof HTMLTextAreaElement)) {
+    const selection = document.getSelection()!;
+    if (!selection.rangeCount || !element.contains(selection.getRangeAt(0).commonAncestorContainer)) {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      range.collapse(false);
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+  }
+  if (lineBreak) {
+    if (!document.execCommand('insertLineBreak')) throw new Error('The browser did not write the line break into the focused field');
+    return true;
+  }
+  type Typing = { reached: boolean; refused: boolean; remove(): void };
+  const scope = globalThis as unknown as { __abuTyping?: Typing };
+  scope.__abuTyping?.remove();
+  const guard = (event: InputEvent) => {
+    if (!event.isTrusted || event.inputType !== 'insertText') return;
+    typing.remove();
+    typing.reached = true;
+    if (!editable()) {
+      typing.refused = true;
+      event.preventDefault();
+    }
+  };
+  const view = document.defaultView!;
+  const typing: Typing = { reached: false, refused: false, remove() { view.removeEventListener('beforeinput', guard, true); } };
+  view.addEventListener('beforeinput', guard, true);
+  scope.__abuTyping = typing;
+  return { insert: text };
+}
+
+/**
+ * Runs in the field's document after the browser inserted the text: false when the text never reached the document
+ * (the focus had left its widget, which then writes nothing) or the guard refused it.
+ */
+function typedIntoField(): boolean {
+  const scope = globalThis as unknown as { __abuTyping?: { reached: boolean; refused: boolean; remove(): void } };
+  const typing = scope.__abuTyping;
+  if (!typing) throw new Error('The field has no typing in progress');
+  typing.remove();
+  scope.__abuTyping = undefined;
+  return typing.reached && !typing.refused;
 }
 
 /**
@@ -134,6 +177,9 @@ function typeIntoField(element: Node, input: FieldInput): boolean {
  */
 export async function screenContext(page: NodeBrowserPage): Promise<ScreenContext> {
   const url = page.page.url();
+  // While a dialog is open or the top document is still opening another, the browser answers no command that reaches
+  // the page; the screen shows it with no field to type into.
+  if (page.dialogOpen() || page.opening() !== undefined) return { url, focusOrigin: null, field: null };
   const focused = [];
   for (const frame of await page.frames()) {
     if (!frame.origin) continue;
@@ -146,7 +192,15 @@ export async function screenContext(page: NodeBrowserPage): Promise<ScreenContex
   const textField = async () => (await only.world.callOnNode(only.node, isTextField, null))?.value === true;
   return { url, focusOrigin: only.origin, field: {
     text: await textField(),
-    async write(input) { return (await only.world.callOnNode(only.node, typeIntoField, input))?.value === true; },
+    async write(input) {
+      const typed = await only.world.callOnNode(only.node, typeIntoField, input);
+      if (!typed) return false;
+      if (typeof typed.value === 'boolean') return typed.value;
+      await only.world.insertText(typed.value.insert);
+      const admitted = await only.world.callOnNode(only.node, typedIntoField, null);
+      // The field's document can leave with the text it took, as a field whose input opens another page does.
+      return admitted === null || admitted.value;
+    },
     async holdsFocus() { return await only.world.focusedNode() === only.node && !await textField(); },
   } };
 }

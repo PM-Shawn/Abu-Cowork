@@ -25,9 +25,17 @@ interface Lease {
   loaderId: string;
   claimed?: DownloadRecord;
   arrive(record: DownloadRecord): void;
+  /** Set once the action ended: the lease still claims a download that begins before it expires. */
+  expiry?: ReturnType<typeof setTimeout>;
 }
 
-/** Chromium GUIDs and native frame leases own downloads through their original end. */
+/** How long after an action ends a download its document begins is still the action's: a script or a slow answer starts it late. */
+export const DOWNLOAD_CLAIM_MS = 3_000;
+
+/**
+ * Chromium GUIDs and native frame leases own downloads through their original end. A download that begins in a page
+ * the person holds during a takeover is the person's, and is saved for the task as well.
+ */
 export async function createNodeBrowserDownloads(options: {
   session: CDPSession;
   browserContextId: string;
@@ -36,6 +44,8 @@ export async function createNodeBrowserDownloads(options: {
   maxBytes: number;
   env: EnvFiles;
   assertDocument(frameId: string, loaderId: string): Promise<void>;
+  /** The run's signal when the frame belongs to a page the person holds in a takeover. */
+  heldByPerson(frameId: string): AbortSignal | undefined;
   notifyFailure(error: RuntimeCapabilityFailure): void;
 }) {
   const records = new Map<string, DownloadRecord>();
@@ -52,22 +62,25 @@ export async function createNodeBrowserDownloads(options: {
       options.notifyFailure(failure);
     });
   };
-  async function save(record: DownloadRecord, invocation: NodeBrowserInvocation): Promise<void> {
-    invocation.signal.throwIfAborted();
+  async function save(record: DownloadRecord, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
     const source = path.posix.join(options.directory, record.id);
     const bytes = await options.env.read(source);
     if (bytes.length !== record.size || bytes.length > options.maxBytes) throw new RuntimeCapabilityFailure('Download size changed');
     const directory = path.posix.join(options.workspace, 'downloads');
     await options.env.makeDirectories(directory);
-    invocation.signal.throwIfAborted();
+    signal.throwIfAborted();
     const target = path.posix.join(directory, `${record.id}-${record.filename}`);
     await options.env.write(target, bytes);
     await options.env.remove(source);
     record.path = target;
   }
   const began = (event: { guid: string; frameId: string; url: string; suggestedFilename: string }) => {
-    const lease = leases.get(event.frameId);
-    if (closing || !lease || lease.claimed || lease.invocation.signal.aborted) {
+    const found = leases.get(event.frameId);
+    const lease = found && !found.claimed && !found.invocation.signal.aborted ? found : undefined;
+    const person = lease ? undefined : options.heldByPerson(event.frameId);
+    const signal = lease?.invocation.signal ?? person;
+    if (closing || !signal || signal.aborted) {
       observe(options.session.send('Browser.cancelDownload', { guid: event.guid, browserContextId: options.browserContextId }));
       return;
     }
@@ -92,30 +105,30 @@ export async function createNodeBrowserDownloads(options: {
       },
     };
     records.set(record.id, record);
-    lease.claimed = record;
-    const verified = options.assertDocument(event.frameId, lease.loaderId);
+    if (lease) lease.claimed = record;
+    // The person's page is theirs to move; a model action's download belongs to the document the action reached.
+    const verified = lease ? options.assertDocument(event.frameId, lease.loaderId) : undefined;
     const abort = () => { observe(record.cancel()); };
     const completion = (async () => {
       try {
         await verified;
         await nativeEnd;
-        if (record.nativeCompleted) { await save(record, lease.invocation); record.state = 'completed'; }
+        if (record.nativeCompleted) { await save(record, signal); record.state = 'completed'; }
       } catch (cause) {
         await record.cancel();
         await nativeEnd;
-        if (lease.invocation.signal.aborted && cause === lease.invocation.signal.reason) record.state = 'cancelled';
+        if (signal.aborted && cause === signal.reason) record.state = 'cancelled';
         else {
           record.state = 'interrupted';
           record.failure = new RuntimeCapabilityFailure('Browser download could not be saved', { cause });
           throw record.failure;
         }
-      } finally { lease.invocation.signal.removeEventListener('abort', abort); }
+      } finally { signal.removeEventListener('abort', abort); }
     })();
     record.completion = completion;
-    lease.invocation.signal.addEventListener('abort', abort, { once: true });
-    if (lease.invocation.signal.aborted) abort();
+    signal.addEventListener('abort', abort, { once: true });
     observe(completion);
-    lease.arrive(record);
+    lease?.arrive(record);
   };
   const progress = (event: { guid: string; state: string; receivedBytes: number; totalBytes: number }) => {
     const record = records.get(event.guid);
@@ -164,14 +177,23 @@ export async function createNodeBrowserDownloads(options: {
   }
   return Object.freeze({
     list: () => [...records.values()].map(publicRecord),
+    /**
+     * Gives the next download `frameId` begins to `invocation`. Disposed when the action ends, the lease still claims a
+     * download that begins within `DOWNLOAD_CLAIM_MS`, unless another action of the document arms its own first.
+     */
     arm(frameId: string, loaderId: string, invocation: NodeBrowserInvocation) {
-      if (closing || leases.has(frameId)) throw new RuntimeCapabilityFailure('This document already owns a download invocation');
+      const previous = leases.get(frameId);
+      if (closing || (previous && previous.expiry === undefined)) throw new RuntimeCapabilityFailure('This document already owns a download invocation');
+      clearTimeout(previous?.expiry);
       let arrive!: (record: DownloadRecord) => void;
       const arrived = new Promise<DownloadRecord>(resolve => { arrive = resolve; });
       const lease: Lease = { invocation, loaderId, arrive };
       leases.set(frameId, lease);
       return Object.freeze({ arrived, get claimed() { return lease.claimed; },
-        dispose(): void { if (leases.get(frameId) === lease) leases.delete(frameId); } });
+        dispose(): void {
+          if (leases.get(frameId) !== lease || lease.expiry !== undefined) return;
+          lease.expiry = setTimeout(() => { if (leases.get(frameId) === lease) leases.delete(frameId); }, DOWNLOAD_CLAIM_MS);
+        } });
     },
     wait(id: string, timeoutMs: number, signal: AbortSignal) {
       const record = records.get(id);
@@ -180,10 +202,12 @@ export async function createNodeBrowserDownloads(options: {
     },
     async cancelAll(): Promise<void> {
       closing = true;
+      for (const lease of leases.values()) clearTimeout(lease.expiry);
       await Promise.all([...records.values()].filter(record => record.state === 'progressing').map(record => record.cancel()));
     },
     browserClosed(): void {
       closing = true;
+      for (const lease of leases.values()) clearTimeout(lease.expiry);
       for (const record of records.values()) {
         if (!record.nativeFinished) {
           record.nativeFinished = true;
@@ -192,6 +216,7 @@ export async function createNodeBrowserDownloads(options: {
       }
     },
     async join(): Promise<void> {
+      for (const lease of leases.values()) clearTimeout(lease.expiry);
       await Promise.allSettled([...pending]);
       options.session.off('Browser.downloadWillBegin', began);
       options.session.off('Browser.downloadProgress', progress);

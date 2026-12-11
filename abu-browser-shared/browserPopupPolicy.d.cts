@@ -19,6 +19,10 @@ export interface BrowserPopupPolicy {
   request(contents: PopupContents, url: string): PopupTicket | null;
   attach(contents: PopupContents, ticket: PopupTicket): void;
   rejectChild(contents: PopupContents): void;
+  /** The one action running on `contents` may still open its window. */
+  canActivate(contents: PopupContents): boolean;
+  /** Blocks the popup of the actions running on `contents`. */
+  deny(contents: PopupContents, message?: string): null;
   permitsRequest(contentsId: number, url: string, resourceType?: string): boolean;
   approvedNavigation(contents: PopupContents, url: string): void;
   documentChanged(contents: PopupContents): void;

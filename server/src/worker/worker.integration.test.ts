@@ -116,6 +116,11 @@ function toolResults(call: ModelCall): Record<string, string> {
     .map(message => [names.get(message.tool_call_id ?? '') ?? '', typeof message.content === 'string' ? message.content : JSON.stringify(message.content)]));
 }
 
+/** The tab the model's create_tab opened, from any later call. */
+function openedTab(call: ModelCall): number {
+  return (JSON.parse(toolResults(call)['abu-browser__create_tab']) as { tabId: number }).tabId;
+}
+
 function methods(attempt: WorkerAttempt): string[] {
   return attempt.received.map(request => request.method);
 }
@@ -159,20 +164,36 @@ async function twoSiteServer(handler: (url: string, response: ServerResponse) =>
 type InterceptAnswer = Awaited<ReturnType<NonNullable<AttemptOptions['intercept']>>>;
 
 /** A Chromium of the run's own, reached as the daemon reaches it: over the remote debugging pipe. */
-async function ownedChromium(root: string) {
+async function ownedChromium(root: string, args: string[] = []) {
   const executable = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ?? chromium.executablePath();
   await fs.access(executable);
   const child = spawn(executable, ['--headless', '--remote-debugging-pipe', '--no-first-run', '--disable-background-networking',
-    '--user-data-dir=' + path.join(root, 'chromium')], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+    '--user-data-dir=' + path.join(root, 'chromium'), ...args], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
   const chromiumExit = once(child, 'close');
   const pipe = new BrowserPipe({ sink: child.stdio[3] as Writable, source: child.stdio[4] as Readable });
   cleanups.push(async () => { pipe.close(); child.kill(); await chromiumExit; });
+  // The daemon's Chromium runs in the env and saves downloads under the env's home; this one runs on this machine, where
+  // the env's home is a test directory. Each message to the browser ends with a NUL byte.
+  let held = Buffer.alloc(0);
+  const toBrowser = (data: string) => {
+    held = Buffer.concat([held, Buffer.from(data, 'base64')]);
+    const end = held.lastIndexOf(0);
+    const complete = held.subarray(0, end + 1);
+    held = held.subarray(end + 1);
+    const messages = complete.toString('utf8').split('\0').slice(0, -1).map(text => {
+      const message = JSON.parse(text) as { method?: string; params?: { downloadPath?: string } };
+      const target = message.params?.downloadPath;
+      if (message.method !== 'Browser.setDownloadBehavior' || !target?.startsWith('/home/abu/')) return text;
+      return JSON.stringify({ ...message, params: { ...message.params, downloadPath: path.join(root, 'env', 'home', target.slice('/home/abu/'.length)) } });
+    });
+    return Buffer.from(messages.map(text => text + '\0').join(''), 'utf8').toString('base64');
+  };
   return {
     pipe,
     /** Answers `env.cdp` from the pipe; any other request is left to the caller. */
     relay(request: WorkerRequest): Promise<InterceptAnswer> | undefined {
       if (request.method !== 'env.cdp') return undefined;
-      const response = request.params.op === 'read' ? pipe.read() : pipe.write(String(request.params.data));
+      const response = request.params.op === 'read' ? pipe.read() : pipe.write(toBrowser(String(request.params.data)));
       return response.then(result => ({ result }), (error: Error) => ({ error: { code: WORKER_ERROR_CODES.requestDenied, message: error.message } }));
     },
   };
@@ -180,9 +201,9 @@ async function ownedChromium(root: string) {
 
 async function chromiumWorker(answer: Parameters<typeof fixture>[0], onWait: (params: Record<string, unknown>) => void,
   /** Answers a request before the defaults; undefined leaves it to them. */
-  decide?: (request: WorkerRequest) => InterceptAnswer | undefined) {
+  decide?: (request: WorkerRequest) => InterceptAnswer | undefined, chromiumArgs: string[] = []) {
   const run = await fixture(answer);
-  const { pipe, relay } = await ownedChromium(run.root);
+  const { pipe, relay } = await ownedChromium(run.root, chromiumArgs);
   let asked = false;
   const options = run.options({ start: { permissionMode: 'autonomous' }, intercept: async (request): Promise<InterceptAnswer> => {
     const relayed = relay(request);
@@ -464,13 +485,14 @@ describe('worker', () => {
     expect(Object.values(toolResults(third.run.model.calls[1]))).toContainEqual(expect.stringContaining('The person declined the browser step.'));
   }, 30_000);
 
-  it('hands an action naming the top document of a page that shows an embedded checkout to the person as a payment there', async () => {
+  it('reads a page that shows an embedded checkout and hands a click naming its top document to the person as a payment there', async () => {
     const release = Promise.withResolvers<void>();
     const loaded = Promise.withResolvers<void>();
     const requested: string[] = [];
     const site = await twoSiteServer(async (url, response) => {
       requested.push(url);
-      if (url === '/order') response.end(`<title>Order</title><iframe src="${site.embedded}/checkout"></iframe>`);
+      if (url === '/order') response.end('<title>Order</title><button id="place" onclick="new Image().src = \'/placed\'">Place order</button>'
+        + `<iframe src="${site.embedded}/checkout"></iframe>`);
       else if (url === '/checkout') {
         // The checkout document arrives after the order page was opened and checked.
         await release.promise;
@@ -483,29 +505,33 @@ describe('worker', () => {
     const waits: Record<string, unknown>[] = [];
     const { run, attempt } = await chromiumWorker(async (call, index) => {
       if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/order' } }] };
+      const tabId = openedTab(call);
       if (index === 1) {
-        const { tabId } = JSON.parse(toolResults(call)['abu-browser__create_tab']) as { tabId: number };
         release.resolve();
         await loaded.promise;
         return { calls: [{ id: 'look', name: 'abu-browser__snapshot', input: { tabId, frameId: 'f0' } }] };
       }
+      if (index === 2) return { calls: [{ id: 'place', name: 'abu-browser__click', input: { tabId, locator: '{"css":"#place"}', frameId: 'f0' } }] };
       return 'Finished.';
-    }, params => waits.push(params));
+    }, params => waits.push({ ...params, placedBefore: requested.includes('/placed') }));
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
-    expect(waits).toEqual([expect.objectContaining({ kind: 'payment', toolUseId: expect.any(String),
+    expect(waits).toEqual([expect.objectContaining({ kind: 'payment', toolUseId: expect.any(String), placedBefore: false,
       detail: expect.objectContaining({ site: 'localhost', origin: site.embedded }) })]);
-    expect(toolResults(run.model.calls[2])['abu-browser__snapshot']).toBe('The person declined the browser step.');
+    expect(toolResults(run.model.calls[2])['abu-browser__snapshot']).toContain('Place order');
+    expect(toolResults(run.model.calls[3])['abu-browser__click']).toBe('The person declined the browser step.');
     expect(requested).not.toContain('/paid');
+    expect(requested).not.toContain('/placed');
   }, 30_000);
 
-  it('hands an action naming the top document to the person when the checkout is nested two documents deep', async () => {
+  it('reads a page whose checkout is nested two documents deep and hands a click naming its top document to the person', async () => {
     const release = Promise.withResolvers<void>();
     const loaded = Promise.withResolvers<void>();
     const requested: string[] = [];
     const waits: { params: Record<string, unknown>; paidBefore: string[] }[] = [];
     const site = await twoSiteServer(async (url, response) => {
       requested.push(url);
-      if (url === '/order') response.end('<title>Order</title><iframe src="/checkout" width=600 height=400></iframe>');
+      if (url === '/order') response.end('<title>Order</title><button id="place" onclick="new Image().src = \'/paid-top\'">Place order</button>'
+        + '<iframe src="/checkout" width=600 height=400></iframe>');
       else if (url === '/checkout') {
         await release.promise;
         response.end('<h1>Checkout</h1><iframe src="/fields" width=300 height=150></iframe>');
@@ -518,18 +544,20 @@ describe('worker', () => {
     });
     const { run, attempt } = await chromiumWorker(async (call, index) => {
       if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/order' } }] };
+      const tabId = openedTab(call);
       if (index === 1) {
-        const { tabId } = JSON.parse(toolResults(call)['abu-browser__create_tab']) as { tabId: number };
         release.resolve();
         await loaded.promise;
         return { calls: [{ id: 'look', name: 'abu-browser__snapshot', input: { tabId, frameId: 'f0' } }] };
       }
+      if (index === 2) return { calls: [{ id: 'place', name: 'abu-browser__click', input: { tabId, locator: '{"css":"#place"}', frameId: 'f0' } }] };
       return 'Finished.';
     }, params => waits.push({ params, paidBefore: requested.filter(url => url.startsWith('/paid')) }));
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
     expect(waits).toEqual([{ params: expect.objectContaining({ kind: 'payment', detail: expect.objectContaining({ site: '127.0.0.1', origin: site.page }) }),
       paidBefore: [] }]);
-    expect(toolResults(run.model.calls[2])['abu-browser__snapshot']).toBe('The person declined the browser step.');
+    expect(toolResults(run.model.calls[2])['abu-browser__snapshot']).toContain('Place order');
+    expect(toolResults(run.model.calls[3])['abu-browser__click']).toBe('The person declined the browser step.');
     expect(requested.filter(url => url.startsWith('/paid'))).toEqual([]);
   }, 30_000);
 
@@ -628,6 +656,201 @@ describe('worker', () => {
     expect(requestsOf(attempt, 'run.settled').at(-1)).toMatchObject({ stopReason: 'aborted' });
   }, 60_000);
 
+  it('answers observations of a page that is still opening with the address it opens, and the task goes on', async () => {
+    const { site } = await hangingSite();
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      const tabId = openedTab(call);
+      if (index === 1) return { calls: [{ id: 'go', name: 'abu-browser__click', input: { tabId, locator: '{"css":"#go"}' } }] };
+      if (index === 2) return { calls: [{ id: 'look', name: 'abu-browser__snapshot', input: { tabId } }] };
+      if (index === 3) return { calls: [{ id: 'tabs', name: 'abu-browser__get_tabs', input: {} }] };
+      if (index === 4) return { calls: [{ id: 'read', name: 'abu-browser__extract_text', input: { tabId } }] };
+      return 'Finished.';
+    }, () => {}, allowActions);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    const opening = `The page is still opening ${site.page}/hang. Observe it again later; do not replay the action that opened it.`;
+    expect(toolResults(run.model.calls[3])['abu-browser__snapshot']).toBe(opening);
+    expect(toolResults(run.model.calls[4])['abu-browser__get_tabs']).toMatch(new RegExp(`"url":\\s*"${site.page}/"`));
+    expect(toolResults(run.model.calls[5])['abu-browser__extract_text']).toBe(opening);
+  }, 90_000);
+
+  it('answers a click on a link of an embedded document that sends the whole tab to a server that never answers, and the task goes on', async () => {
+    const site = await twoSiteServer((url, response) => {
+      if (url === '/') response.end('<title>Portal</title><h1>Portal</h1><iframe src="/widget" width="300" height="100"></iframe>');
+      else if (url === '/widget') response.end('<a id="go" href="/hang" target="_top">Sign in</a>');
+      else if (!url.startsWith('/hang')) response.writeHead(204).end();
+    });
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      const tabId = openedTab(call);
+      if (index === 1) return { calls: [{ id: 'look', name: 'abu-browser__snapshot', input: { tabId } }] };
+      if (index === 2) {
+        const { frames } = JSON.parse(toolResults(call)['abu-browser__snapshot']) as { frames: { frameId: string; url: string }[] };
+        const frameId = frames.find(frame => frame.url.endsWith('/widget'))!.frameId;
+        return { calls: [{ id: 'go', name: 'abu-browser__click', input: { tabId, locator: '{"css":"#go"}', frameId } }] };
+      }
+      if (index === 3) return { calls: [{ id: 'again', name: 'abu-browser__snapshot', input: { tabId } }] };
+      return 'Finished.';
+    }, () => {}, allowActions);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(JSON.parse(toolResults(run.model.calls[3])['abu-browser__click'])).toMatchObject({ success: true,
+      navigation: `The action was sent and the page is still opening ${site.page}/hang. Observe it again later; do not replay the action.` });
+    expect(toolResults(run.model.calls[4])['abu-browser__snapshot'])
+      .toBe(`The page is still opening ${site.page}/hang. Observe it again later; do not replay the action that opened it.`);
+  }, 90_000);
+
+  /** A page whose button asks to confirm a delete; the page reports the answer to the server. */
+  async function confirmSite() {
+    const requested: string[] = [];
+    const site = await twoSiteServer((url, response) => {
+      requested.push(url);
+      if (url === '/') response.end('<title>Drafts</title><button id="del" onclick="new Image().src = \'/answer?\' + confirm(\'Delete the draft?\')">Delete</button>');
+      else response.writeHead(204).end();
+    });
+    return { site, requested };
+  }
+
+  it.each([['accept', 'true'], ['dismiss', 'false']] as const)('answers a dialog a click opened with %s, and the task goes on', async (action, answer) => {
+    const { site, requested } = await confirmSite();
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      const tabId = openedTab(call);
+      if (index === 1) return { calls: [{ id: 'del', name: 'abu-browser__click', input: { tabId, locator: '{"css":"#del"}' } }] };
+      if (index === 2) return { calls: [{ id: 'answer', name: 'abu-browser__handle_dialog', input: { tabId, action } }] };
+      return 'Finished.';
+    }, () => {}, allowActions);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(JSON.parse(toolResults(run.model.calls[2])['abu-browser__click'])).toMatchObject({ pending: true, dialog: { message: 'Delete the draft?' } });
+    expect(JSON.parse(toolResults(run.model.calls[3])['abu-browser__handle_dialog'])).toMatchObject({ handled: true, action });
+    await expect.poll(() => requested).toContain('/answer?' + answer);
+  }, 60_000);
+
+  it('answers a snapshot taken while a dialog is open with the dialog tools to use first, and the task goes on', async () => {
+    const { site, requested } = await confirmSite();
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      const tabId = openedTab(call);
+      if (index === 1) return { calls: [{ id: 'del', name: 'abu-browser__click', input: { tabId, locator: '{"css":"#del"}' } }] };
+      if (index === 2) return { calls: [{ id: 'look', name: 'abu-browser__snapshot', input: { tabId } }] };
+      if (index === 3) return { calls: [{ id: 'answer', name: 'abu-browser__handle_dialog', input: { tabId, action: 'dismiss' } }] };
+      return 'Finished.';
+    }, () => {}, allowActions);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(toolResults(run.model.calls[3])['abu-browser__snapshot']).toBe('Error: A dialog of the page is open, and the page answers '
+      + 'nothing else until it is answered. Read it with get_dialog and answer it with handle_dialog first.');
+    expect(JSON.parse(toolResults(run.model.calls[4])['abu-browser__handle_dialog'])).toMatchObject({ handled: true, action: 'dismiss' });
+    await expect.poll(() => requested).toContain('/answer?false');
+  }, 60_000);
+
+  it.each([
+    ['a shop page that loads Stripe.js, which adds its hidden metrics frame', 'js.stripe.com',
+      (port: number) => `<script src="http://js.stripe.com:${port}/v3/"></script>`, []],
+    ['a product page that shows a PayPal button frame', 'www.paypal.com',
+      (port: number) => `<iframe src="http://www.paypal.com:${port}/smart/buttons?style.layout=horizontal" width="200" height="45" title="PayPal"></iframe>`,
+      ['payment']],
+    ['the same product page without a payment provider', '', () => '', []],
+  ] as const)('reads %s and pauses its add-to-cart click only for a payment the page shows', async (_name, host, embed, paused) => {
+    const requested: string[] = [];
+    const ready = Promise.withResolvers<void>();
+    const site = await twoSiteServer((url, response) => {
+      requested.push(url);
+      const port = new URL(site.page).port;
+      if (url === '/product') {
+        response.end(`<title>Mug</title><h1>Blue mug</h1><button id="add" onclick="new Image().src = '/added'">Add to cart</button>${embed(Number(port))}`
+          + (host ? '' : '<img src="/frame-ready">'));
+      } else if (url === '/v3/') {
+        response.setHeader('content-type', 'text/javascript');
+        // What Stripe.js does on every page that loads it: a hidden frame of js.stripe.com.
+        response.end(`const f = document.createElement('iframe'); f.name = '__privateStripeMetricsController0000'; f.src = 'http://js.stripe.com:${port}/v3/m-outer-3437aaddcdf6922d623e172c2d6f9278.html';`
+          + 'f.setAttribute("aria-hidden", "true"); f.tabIndex = -1; f.style.cssText = "border:none;margin:0;padding:0;width:1px;min-width:100%;overflow:hidden;display:block;visibility:hidden;position:fixed;height:1px;pointer-events:none;user-select:none";'
+          + 'f.onload = () => { new Image().src = "/frame-ready"; }; document.body.appendChild(f);');
+      } else if (url.startsWith('/v3/m-outer')) response.end('<!doctype html><title>m</title>');
+      else if (url.startsWith('/smart/buttons')) response.end(`<button>PayPal</button><img src="http://127.0.0.1:${port}/frame-ready">`);
+      else {
+        if (url === '/frame-ready') ready.resolve();
+        response.writeHead(204).end();
+      }
+    });
+    const waits: unknown[] = [];
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/product' } }] };
+      const tabId = openedTab(call);
+      if (index === 1) {
+        await ready.promise;
+        return { calls: [{ id: 'read', name: 'abu-browser__extract_text', input: { tabId } }] };
+      }
+      if (index === 2) return { calls: [{ id: 'look', name: 'abu-browser__snapshot', input: { tabId } }] };
+      if (index === 3) return { calls: [{ id: 'add', name: 'abu-browser__click', input: { tabId, locator: '{"css":"#add"}', frameId: 'f0' } }] };
+      return 'Finished.';
+    }, params => waits.push(params.kind), allowActions, host ? [`--host-resolver-rules=MAP ${host} 127.0.0.1`] : []);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(waits).toEqual(paused);
+    expect(JSON.parse(toolResults(run.model.calls[1])['abu-browser__create_tab'])).toMatchObject({ title: 'Mug' });
+    expect(toolResults(run.model.calls[2])['abu-browser__extract_text']).toContain('Blue mug');
+    expect(toolResults(run.model.calls[3])['abu-browser__snapshot']).toContain('Add to cart');
+    expect(requested.filter(url => url === '/added')).toHaveLength(paused.length ? 0 : 1);
+  }, 60_000);
+
+  it.each([
+    ['an empty window that the page then sends to its address', 'const w = window.open(\'\', \'_blank\'); setTimeout(() => { w.location = \'/next\'; }, 100);'],
+    ['a window opened at its address', 'window.open(\'/next\', \'_blank\');'],
+  ])('keeps %s that a click of the model opens, and lists it', async (_name, script) => {
+    const requested: string[] = [];
+    const site = await twoSiteServer((url, response) => {
+      requested.push(url);
+      if (url === '/') response.end(`<title>Start</title><button id="open" onclick="${script}">Continue with provider</button>`);
+      else if (url === '/next') response.end('<title>Provider</title><p>provider sign-in</p>');
+      else response.writeHead(204).end();
+    });
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 1) return { calls: [{ id: 'press', name: 'abu-browser__click', input: { tabId: openedTab(call), locator: '{"css":"#open"}' } }] };
+      if (index === 2) {
+        await expect.poll(() => requested).toContain('/next');
+        await delay(500);
+        return { calls: [{ id: 'tabs', name: 'abu-browser__get_tabs', input: {} }] };
+      }
+      return 'Finished.';
+    }, () => {}, allowActions);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(toolResults(run.model.calls[3])['abu-browser__get_tabs']).toMatch(new RegExp(`"url":\\s*"${site.page}/next"`));
+    expect(attempt.stderr()).not.toContain('Closed a window');
+  }, 60_000);
+
+  it('saves the files of clicks whose download starts after the click returned', async () => {
+    const site = await twoSiteServer(async (url, response) => {
+      if (url === '/') response.end('<title>Files</title><a id="slow" href="/file">Report</a>'
+        // An inline handler reads names on its document first, so `URL` alone would be the document's address.
+        + '<button id="made" onclick="setTimeout(() => { const a = document.createElement(\'a\'); a.href = window.URL.createObjectURL(new Blob([\'made\'])); a.download = \'made.txt\'; a.click(); }, 400)">Export</button>');
+      else if (url === '/file') {
+        await delay(2_000);
+        response.setHeader('content-type', 'application/octet-stream');
+        response.setHeader('content-disposition', 'attachment; filename="report.bin"');
+        response.end('data');
+      } else response.writeHead(204).end();
+    });
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      const tabId = openedTab(call);
+      if (index === 1) return { calls: [{ id: 'made', name: 'abu-browser__click', input: { tabId, locator: '{"css":"#made"}' } }] };
+      if (index === 2) {
+        await delay(2_000);
+        return { calls: [{ id: 'files', name: 'abu-browser__get_downloads', input: {} }] };
+      }
+      if (index === 3) return { calls: [{ id: 'slow', name: 'abu-browser__click', input: { tabId, locator: '{"css":"#slow"}' } }] };
+      if (index === 4) return { calls: [{ id: 'files2', name: 'abu-browser__get_downloads', input: {} }] };
+      return 'Finished.';
+    }, () => {}, allowActions);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    const made = JSON.parse(toolResults(run.model.calls[3])['abu-browser__get_downloads']) as { filename: string; state: string }[];
+    expect(made).toEqual([expect.objectContaining({ filename: 'made.txt', state: 'completed' })]);
+    expect(JSON.parse(toolResults(run.model.calls[4])['abu-browser__click'])).toMatchObject({ download: { complete: true } });
+    const files = JSON.parse(toolResults(run.model.calls[5])['abu-browser__get_downloads']) as { filename: string; state: string }[];
+    expect(files.map(file => [file.filename, file.state])).toEqual([['made.txt', 'completed'], ['report.bin', 'completed']]);
+    const saved = await fs.readdir(path.join(run.root, 'env', 'workspace', 'downloads'));
+    expect(saved.map(file => file.replace(/^[^-]+(-[^-]+){4}-/, '')).sort()).toEqual(['made.txt', 'report.bin']);
+  }, 60_000);
+
   it.each([['naming the top frame', { frameId: 'f0' }], ['naming no frame', {}]] as const)(
     'pauses for payment before a click %s reaches a page that embeds a checkout', async (_case, frame) => {
       const requested: string[] = [];
@@ -709,24 +932,26 @@ describe('worker', () => {
   it('closes a window the page opens by a timer while no action runs, and the task goes on', async () => {
     const opened = Promise.withResolvers<void>();
     const site = await twoSiteServer((url, response) => {
-      if (url === '/') response.end('<title>Shop</title><script>setTimeout(() => { window.open("/ad"); new Image().src = "/opened"; }, 300);</script>');
+      // The click's user activation lets the page open a window 1.5 s later, after the click has returned.
+      if (url === '/') response.end('<title>Shop</title><button id="later" onclick="setTimeout(() => { window.open(\'/ad\'); new Image().src = \'/opened\'; }, 1500)">Later</button>');
       else if (url === '/ad') response.end('<title>Advert</title>');
       else {
         if (url === '/opened') opened.resolve();
         response.writeHead(204).end();
       }
     });
-    const { run, attempt } = await chromiumWorker(async (_call, index) => {
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
       if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
-      if (index === 1) {
+      if (index === 1) return { calls: [{ id: 'later', name: 'abu-browser__click', input: { tabId: openedTab(call), locator: '{"css":"#later"}' } }] };
+      if (index === 2) {
         await opened.promise;
         await delay(1_000);
         return { calls: [{ id: 'tabs', name: 'abu-browser__get_tabs', input: {} }] };
       }
       return 'Finished.';
-    }, () => {});
+    }, () => {}, allowActions);
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
-    const tabs = toolResults(run.model.calls[2])['abu-browser__get_tabs'];
+    const tabs = toolResults(run.model.calls[3])['abu-browser__get_tabs'];
     expect(tabs).toContain(site.page + '/');
     expect(tabs).not.toContain('/ad');
     expect(attempt.stderr()).toContain('[browser] Closed a window that no action of the task opened');
@@ -766,6 +991,46 @@ describe('worker', () => {
     expect(tabs).toContain(site.page + '/');
     expect(tabs).not.toContain('/welcome');
     expect(session.attempt.stderr()).toContain('[browser] Closed a window that no action of the task opened');
+  }, 60_000);
+
+  it('saves a file the person downloads during the takeover into the task folder, where the model finds it', async () => {
+    const clicked = Promise.withResolvers<void>();
+    const fetched = Promise.withResolvers<void>();
+    const site = await twoSiteServer((url, response) => {
+      if (url === '/') response.end('<title>Sign in</title><input type="password" style="position:fixed;left:0;top:320px">'
+        + '<a href="/file" style="position:fixed;left:0;top:0;width:400px;height:300px;display:block" onclick="new Image().src = \'/clicked\'">Download the statement</a>');
+      else if (url === '/file') {
+        response.setHeader('content-type', 'application/octet-stream');
+        response.setHeader('content-disposition', 'attachment; filename="statement.bin"');
+        response.end('statement');
+        fetched.resolve();
+      } else {
+        if (url === '/clicked') clicked.resolve();
+        response.writeHead(204).end();
+      }
+    });
+    const session = await takeoverWorker(site.page + '/', undefined, (_call, index) =>
+      index === 1 ? { calls: [{ id: 'files', name: 'abu-browser__get_downloads', input: {} }] } : 'Finished.');
+    expect(await session.attempt.request('worker.browser.open', session.lease)).toMatchObject({ result: { ok: true } });
+    const serving = session.attempt.request('worker.browser.serve', session.lease);
+    const frame = await session.nextFrame();
+    expect(await session.input({ kind: 'frameAck', frameId: frame.frameId })).toMatchObject({ result: { ok: true } });
+    const mouse = { kind: 'mouse', frameId: frame.frameId, x: 100, y: 100, button: 'left', clickCount: 1 };
+    expect(await session.input({ ...mouse, type: 'mousePressed' })).toMatchObject({ result: { ok: true } });
+    expect(await session.input({ ...mouse, type: 'mouseReleased' })).toMatchObject({ result: { ok: true } });
+    await clicked.promise;
+    await fetched.promise;
+    const folder = path.join(session.run.root, 'env', 'workspace', 'downloads');
+    await expect.poll(async () => (await fs.readdir(folder).catch(() => [])).length, { timeout: 10_000 }).toBe(1);
+    expect(await session.attempt.request('worker.browser.close', session.lease)).toMatchObject({ result: { ok: true } });
+    expect(await serving).toMatchObject({ result: { ok: true } });
+    session.finish();
+    expect(await settle(session.attempt), session.attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    const [saved] = await fs.readdir(folder);
+    expect(saved).toMatch(/-statement\.bin$/);
+    expect(await fs.readFile(path.join(folder, saved), 'utf8')).toBe('statement');
+    const listed = JSON.parse(toolResults(session.run.model.calls[2])['abu-browser__get_downloads']) as { filename: string; state: string; path: string }[];
+    expect(listed).toEqual([expect.objectContaining({ filename: 'statement.bin', state: 'completed', path: expect.stringMatching(/downloads\/.*-statement\.bin$/) })]);
   }, 60_000);
 
   it('writes the characters of a confirmed frame only into the field it showed focused while it holds the focus', async () => {

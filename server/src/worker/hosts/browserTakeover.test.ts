@@ -2,10 +2,10 @@ import { EventEmitter } from 'node:events';
 import type { Page } from 'playwright-core';
 import { expect, it, vi } from 'vitest';
 import type { DaemonChannel } from '../daemonChannel';
-import { createBrowserTakeover } from './browserTakeover';
+import { closingTakeoverWindows, createBrowserTakeover } from './browserTakeover';
 
 const detail = { site: 'workspace.example', origin: 'https://workspace.example', targetId: 'target' };
-const context = async () => ({ url: detail.origin, focusOrigin: null, field: null });
+const context = { read: async () => ({ url: detail.origin, focusOrigin: null, field: null }), navigating: () => false };
 function pageFixture() {
   const browser = Object.assign(new EventEmitter(), { isConnected: () => true });
   const events = Object.assign(new EventEmitter(), { frames: () => [], isClosed: () => false,
@@ -55,4 +55,19 @@ it.each(['close', 'disconnected'] as const)('ends the handoff after the %s event
   await expect(waiting).rejects.toThrow(event === 'close' ? 'The browser page closed' : 'The browser disconnected');
   expect(browser.waiting).toBe(false);
   done.resolve({ ok: true });
+});
+
+it.each([
+  ['the takeover\'s failure when both fail', new Error('The browser disconnected'), new Error('Target.closeTarget: Internal error'), 'The browser disconnected'],
+  ['the failure of closing the windows after a takeover that ended', undefined, new Error('Target.closeTarget: Internal error'), 'Internal error'],
+] as const)('closes the takeover\'s windows after it ends and throws %s', async (_case, takeover, closing, thrown) => {
+  const closed = vi.fn(async () => { throw closing; });
+  await expect(closingTakeoverWindows(takeover ? Promise.reject(takeover) : Promise.resolve(true), closed)).rejects.toThrow(thrown);
+  expect(closed).toHaveBeenCalledOnce();
+});
+
+it('closes the takeover\'s windows after it ends and returns the person\'s answer', async () => {
+  const closed = vi.fn(async () => {});
+  await expect(closingTakeoverWindows(Promise.resolve(false), closed)).resolves.toBe(false);
+  expect(closed).toHaveBeenCalledOnce();
 });

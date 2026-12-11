@@ -16,14 +16,16 @@ import { externalInputDigest } from '../externalOps';
 import { decideApproval, type BrowserHandoffKind } from '../waits';
 import { inspectBrowserWait, screenContext } from './browserWait';
 import { createBrowserLoginHistory, createBrowserLoginState } from './browserLoginState';
-import { BrowserHandoffRequired, type BrowserTakeover } from './browserTakeover';
-import { evaluateCloudBrowserAction } from './browserPolicy';
-import { createNodeBrowserPage, type NodeBrowserPage, type NodeBrowserDialogOpening } from './nodeBrowserPage';
+import { BrowserHandoffRequired, closingTakeoverWindows, type BrowserTakeover } from './browserTakeover';
+import { actsOnPage, evaluateCloudBrowserAction } from './browserPolicy';
+import { createNodeBrowserPage, type FrameRow, type NodeBrowserPage, type NodeBrowserDialogOpening } from './nodeBrowserPage';
+import { isHighRiskUrl } from '../../../../abu-browser-shared/highRiskSites.mjs';
+import { BrowserCommandTimeout } from './cdpLimit';
 import type { RuntimeBrowserDialogReceipt } from '@/core/browser/runtimeBrowserOperation';
 import { createNodeBrowserNetwork } from './nodeBrowserNetwork';
-import { createNodeBrowserDownloads } from './nodeBrowserDownloads';
+import { createNodeBrowserDownloads, DOWNLOAD_CLAIM_MS } from './nodeBrowserDownloads';
 import type { AuthorizedBrowserCall, NodeBrowserInvocation } from './nodeBrowserCatalog';
-import { NodeBrowserActionError, type NodeBrowserActionOutcome } from './nodeBrowserWorld';
+import { addressOf, NodeBrowserActionError, NOT_SENT_UNANSWERED, SENT_UNANSWERED, type NodeBrowserActionOutcome } from './nodeBrowserWorld';
 import { prepareBrowserUpload } from './nodeBrowserFiles';
 
 declare const __NODE_BROWSER_CONTENT_SOURCE__: string;
@@ -39,6 +41,18 @@ function frameAncestry<T extends { frameId: string; parentFrameId?: string }>(fr
   }
   return chain;
 }
+
+/** The page holds a dialog; the browser answers no command that reaches it until the dialog is answered. */
+const DIALOG_OPEN = 'Error: A dialog of the page is open, and the page answers nothing else until it is answered. '
+  + 'Read it with get_dialog and answer it with handle_dialog first.';
+/** The top document is still opening `url`; the browser answers no command that reaches the page until it does. */
+function stillOpening(url: string): string {
+  return `The page is still opening ${addressOf(url)}. Observe it again later; do not replay the action that opened it.`;
+}
+/** Tools that read or answer the dialog itself. */
+const DIALOG_TOOLS = ['abu-browser__get_dialog', 'abu-browser__handle_dialog'];
+/** Tools that replace or close the page without reading it. */
+const LEAVING_TOOLS = ['abu-browser__navigate', 'abu-browser__close_tab'];
 
 /** An action's data for the model; after a navigation it carries where the document went. */
 function actionData(outcome: NodeBrowserActionOutcome): unknown {
@@ -136,6 +150,11 @@ export async function createNodeBrowserHost(options: {
         if (actual.id === frameId && actual.loaderId === loaderId) return;
       }
       throw new RuntimeCapabilityFailure('The original download document changed');
+    },
+    heldByPerson(frameId) {
+      // The top frame of a page carries the page's target id.
+      const tab = [...tabs.values()].find(candidate => candidate.network.nativeId === frameId || candidate.resource.findNative(frameId));
+      return tab && options.takeover.holds(tab.resource.page) ? options.signal : undefined;
     }, notifyFailure: failed });
   lifecycle.context.once('close', () => { network.beginClosing(); downloads.browserClosed(); });
   options.signal.addEventListener('abort', () => { network.beginClosing(); }, { once: true });
@@ -316,7 +335,7 @@ export async function createNodeBrowserHost(options: {
       // A window the person opened during a takeover becomes what the screen shows.
       const opener = [...tabs.values()].find(candidate => candidate.network.nativeId === tab.network.openerId);
       if (opener && options.takeover.holds(opener.resource.page)) {
-        await options.takeover.opened(page, opener.resource.page, () => screenContext(resource));
+        await options.takeover.opened(page, opener.resource.page, { read: () => screenContext(resource), navigating: () => resource.navigating() });
       } else if (tab.network.takeover) {
         // The takeover that opened the window ended while the window was followed.
         await page.close();
@@ -345,6 +364,53 @@ export async function createNodeBrowserHost(options: {
     return url === 'about:blank' || resolveBrowserPermissionConfig(options.config(), 'browse',
       [{ origin: normalizeBrowserOrigin(url), embeddedIn: parent ? normalizeBrowserOrigin(parent) : null }]).decision === 'allow';
   }
+  /** The download `armed` claims within `DOWNLOAD_CLAIM_MS`, or none. */
+  async function claimWithin(armed: ReturnType<typeof downloads.arm>, invocation: NodeBrowserInvocation) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stop!: () => void;
+    const ended = new Promise<undefined>(resolve => {
+      stop = () => resolve(undefined);
+      timer = setTimeout(stop, DOWNLOAD_CLAIM_MS);
+      invocation.signal.addEventListener('abort', stop, { once: true });
+      if (invocation.signal.aborted) stop();
+    });
+    try {
+      const claimed = await Promise.race([armed.arrived, ended]);
+      invocation.signal.throwIfAborted();
+      return claimed;
+    } finally {
+      clearTimeout(timer);
+      invocation.signal.removeEventListener('abort', stop);
+    }
+  }
+  /** A dialog of the tab is open, as its events reported it. */
+  function dialogOpen(tab: Tab): boolean {
+    return !!(tab.dialog || tab.nativeOpening || tab.dialogHandle) || tab.resource.dialogOpen();
+  }
+  /** The page answers no command now: a dialog is open or its top document is still opening another. */
+  function unanswering(tab: Tab): boolean {
+    return dialogOpen(tab) || tab.resource.opening() !== undefined;
+  }
+  /**
+   * The frames whose payment website pauses an action on `frameId`: that frame with each frame above it and, when the
+   * page can be read, each payment frame the page shows.
+   */
+  async function paymentFramesOf(tab: Tab, frames: readonly FrameRow[], frameId: string, readPage: boolean): Promise<FrameRow[]> {
+    const chain = frameAncestry(frames, frameId);
+    if (!readPage) return chain;
+    const shown: FrameRow[] = [];
+    for (const frame of frames) {
+      if (frame.parentFrameId !== undefined && !chain.includes(frame) && isHighRiskUrl(frame.url) && await tab.resource.shown(frame.frameId)) {
+        shown.push(frame);
+      }
+    }
+    return [...chain, ...shown];
+  }
+  /** Where the person pays: the first payment frame among `frames`, else the top document. */
+  function paymentTarget(tab: Tab, frames: readonly FrameRow[]) {
+    const payment = frames.find(frame => isHighRiskUrl(frame.url));
+    return tab.resource.resolve(payment?.frameId ?? 'f0');
+  }
   async function handoff(tab: Tab, kind: BrowserHandoffKind, toolUseId: string, target: ReturnType<NodeBrowserPage['resolve']>,
     name: string, input: Record<string, unknown>) {
     const topUrl = tab.resource.page.url();
@@ -354,7 +420,7 @@ export async function createNodeBrowserHost(options: {
     const site = (target.frameId === 'f0' ? await tab.loginHistory.site(topUrl) : undefined)
       ?? (await options.daemon.request('browser.login.load', { url: origin })).site;
     const gate = (top: string, frames: { url: string; origin?: string | null }[]) => evaluateCloudBrowserAction({ config: options.config(),
-      mode: options.mode, ceiling: options.ceiling, name, input, topUrl: top, frames, pageFrames: frames });
+      mode: options.mode, ceiling: options.ceiling, name, input, topUrl: top, frames, paymentFrames: [] });
     const original = [{ url, origin }];
     const initial = gate(topUrl, original);
     if (initial.outcome === 'deny') return { success: false, message: 'Error: ' + initial.denialReason };
@@ -362,14 +428,12 @@ export async function createNodeBrowserHost(options: {
     if ((await target.world.currentFrame()).url !== url || tab.resource.page.url() !== topUrl) {
       throw new RuntimeCapabilityFailure('The browser navigation changed');
     }
-    let allowed: boolean;
-    try {
-      allowed = await options.takeover.wait(tab.resource.page, kind, toolUseId, { site, origin, targetId: target.nativeId },
-        () => screenContext(tab.resource));
-    } finally {
-      // Windows the takeover opened that have no tab yet close with it, as the ones it shows do.
+    // Windows the takeover opened that have no tab yet close with it, as the ones it shows do.
+    const allowed = await closingTakeoverWindows(options.takeover.wait(tab.resource.page, kind, toolUseId,
+      { site, origin, targetId: target.nativeId }, { read: () => screenContext(tab.resource), navigating: () => tab.resource.navigating() }),
+    async () => {
       if (!options.signal.aborted && !tab.resource.page.isClosed()) await network.closeTakeoverWindows(tab.network.nativeId);
-    }
+    });
     if (!allowed) return { success: false, message: 'The person declined the browser step.' };
     logins.completed(site);
     const frames = await tab.resource.frames();
@@ -379,30 +443,48 @@ export async function createNodeBrowserHost(options: {
     }
     return { success: true, message: 'The person completed the browser step.' };
   }
+  /** `authorizeCall`; a command the browser leaves unanswered refuses the call, which has sent nothing to the page. */
   async function authorize(name: string, input: Record<string, unknown>, context: ToolExecutionContext): Promise<AuthorizedBrowserCall | string> {
+    try { return await authorizeCall(name, input, context); }
+    catch (error) {
+      if (error instanceof BrowserCommandTimeout) return 'Error: ' + NOT_SENT_UNANSWERED;
+      throw error;
+    }
+  }
+  async function authorizeCall(name: string, input: Record<string, unknown>, context: ToolExecutionContext): Promise<AuthorizedBrowserCall | string> {
     if (options.takeover.waiting) return 'The browser is with the person.';
     const toolUseId = context.toolCallId!;
     const navigation = (name === 'abu-browser__create_tab' || name === 'abu-browser__navigate') && typeof input.url === 'string';
     const listing = ['abu-browser__get_tabs', 'abu-browser__list_tabs', 'abu-browser__get_downloads', 'abu-browser__connection_status'].includes(name);
     const tab = listing || name === 'abu-browser__create_tab' ? undefined : tabFor(input);
+    // While the page answers no command, only the dialog tools, and the tools that replace or close the page, run; they
+    // judge the frames the last scan observed.
+    if (tab && dialogOpen(tab) && !DIALOG_TOOLS.includes(name)) return DIALOG_OPEN;
+    const opening = tab?.resource.opening();
+    if (opening !== undefined && !LEAVING_TOOLS.includes(name)) return stillOpening(opening);
+    const readPage = !!tab && !unanswering(tab);
     const topUrl = navigation ? String(input.url) : tab?.resource.page.url() ?? '';
-    const frames = !navigation && tab ? await tab.resource.frames() : [];
+    const frames = navigation || !tab ? [] : readPage ? await tab.resource.frames() : tab.resource.observed();
     const explicit = typeof input.frameId === 'string' ? input.frameId : undefined;
     if (explicit && !frames.some(frame => frame.frameId === explicit)) return 'Error: Unknown browser frame';
     const relevant = explicit ? frameAncestry(frames, explicit) : frames;
     const origins = Object.fromEntries(relevant.flatMap(frame => frame.origin ? [[frame.frameId, frame.origin]] : []));
+    // A dialog answer acts on the document that opened the dialog.
+    const acted = explicit ?? (name === 'abu-browser__handle_dialog' && tab?.dialog ? tab.resource.dialogSource(tab.dialog.opening).frameId : 'f0');
+    const paymentFrames = tab && !navigation && actsOnPage(name, input) ? await paymentFramesOf(tab, frames, acted, readPage) : [];
     const approvedConfig = options.config();
     const gate = listing ? undefined : evaluateCloudBrowserAction({ config: approvedConfig, mode: options.mode,
-      ceiling: options.ceiling, name, input, topUrl, frames: relevant, pageFrames: frames });
+      ceiling: options.ceiling, name, input, topUrl, frames: relevant, paymentFrames });
     if (gate?.outcome === 'deny') return 'Error: ' + gate.denialReason;
     const handled = await options.daemon.request('approvals.lookup', { toolUseId });
     if (handled) return handled.decision === 'allow' ? 'The person completed the browser step.' : 'The person declined the browser step.';
-    if (tab && !navigation) {
-      // A sign-in or a payment anywhere on the page is the person's, whichever frame the action names.
+    if (tab && gate?.outcome === 'pauseForPayment') {
+      if (!readPage) return 'Error: The dialog belongs to a payment page; the task does not answer it.';
+      return (await handoff(tab, 'payment', toolUseId, paymentTarget(tab, paymentFrames), name, input)).message;
+    }
+    if (tab && !navigation && readPage) {
+      // A sign-in anywhere on the page is the person's, whichever frame the action names.
       const wait = await inspectBrowserWait(tab.resource, frames);
-      if (gate?.outcome === 'pauseForPayment') {
-        return (await handoff(tab, 'payment', toolUseId, wait?.kind === 'payment' ? wait.target : tab.resource.resolve(), name, input)).message;
-      }
       if (wait) return (await handoff(tab, wait.kind, toolUseId, wait.target, name, input)).message;
     }
     const files = name === 'abu-browser__upload_file' ? await prepareBrowserUpload(options.env, input.files, toolUseId) : [];
@@ -428,11 +510,14 @@ export async function createNodeBrowserHost(options: {
     if (options.takeover.waiting) return 'The browser is with the person.';
     if (!context?.toolCallId || (input.reason !== 'login' && input.reason !== 'verification')) throw new Error('Invalid browser verification request');
     const tab = tabFor(input);
+    if (dialogOpen(tab)) return DIALOG_OPEN;
+    const opening = tab.resource.opening();
+    if (opening !== undefined) return stillOpening(opening);
     const url = new URL(tab.resource.page.url());
     if (input.site !== url.hostname && input.site !== url.origin) return 'Error: The requested site differs from the current page';
     const name = 'abu-browser__request_user_verification';
     const gate = evaluateCloudBrowserAction({ config: options.config(), mode: options.mode, ceiling: options.ceiling,
-      name, input, topUrl: url.href, frames: [], pageFrames: [] });
+      name, input, topUrl: url.href, frames: [], paymentFrames: [] });
     if (gate.outcome === 'deny') return 'Error: ' + gate.denialReason;
     if (gate.ask) {
       const digest = externalInputDigest({ name, input, origin: url.origin });
@@ -450,7 +535,7 @@ export async function createNodeBrowserHost(options: {
       throw new RuntimeCapabilityFailure('The document differs from this invocation\'s approved origin');
     }
     invocation.signal.throwIfAborted();
-    const operation = record.world.start(action, payload, limitMs);
+    const operation = record.world.start(action, payload, limitMs, () => tab.network.canActivate());
     const acknowledgements: Promise<PromiseSettledResult<void>>[] = [];
     const abort = () => {
       const original = operation.cancel(invocation.signal.reason);
@@ -530,9 +615,10 @@ export async function createNodeBrowserHost(options: {
         if (options.takeover.waiting) return { success: false, error: 'The browser is with the person.' };
         if (action === 'get_tabs') {
           if (!tabs.size && payload.createIfEmpty !== false) await createTab();
-          const rows = await Promise.all([...tabs.values()].filter(tab => visible(tab.resource.page.url())).map(async tab => ({ tabId: tab.id, title: await tab.resource.page.title(),
+          const rows = await Promise.all([...tabs.values()].filter(tab => visible(tab.resource.page.url())).map(async tab => ({ tabId: tab.id, title: await tab.resource.title(),
             url: tab.resource.page.url(), active: currentTab === tab.id, isCurrentTab: currentTab === tab.id,
-            ...(payload.framesForTabId === tab.id ? { frames: (await tab.resource.frames()).filter(frame => visible(frame.url, tab.resource.page.url())) } : {}) })));
+            ...(payload.framesForTabId === tab.id ? { frames: (unanswering(tab) ? tab.resource.observed() : await tab.resource.frames())
+              .filter(frame => visible(frame.url, tab.resource.page.url())) } : {}) })));
           return { success: true, data: { summary: { totalWindows: 1, totalTabs: rows.length, currentWindowId: 1,
             currentTabId: currentTab ?? null, currentTabUrl: rows.find(tab => tab.tabId === currentTab)?.url ?? '',
             currentTabTitle: rows.find(tab => tab.tabId === currentTab)?.title ?? '', detectionStrategy: 'node-owned-chromium' },
@@ -543,7 +629,8 @@ export async function createNodeBrowserHost(options: {
           payload = { ...payload, tabId: created.id, action: 'goto' };
           action = 'navigate';
         }
-        if (action === 'get_downloads') return { success: true, data: downloads.list().filter(file => visible(file.url)) };
+        // A `blob:` address names the site that made the file as its origin.
+        if (action === 'get_downloads') return { success: true, data: downloads.list().filter(file => visible(file.url.startsWith('blob:') ? new URL(file.url).origin : file.url)) };
         const tab = tabFor(payload);
         if (action === 'get_dialog') return { success: true, ...(tab.dialog?.receipt && tab.dialog.operation && !tab.dialog.operation.terminal
           && tab.dialog.ownerSignal && !tab.dialog.ownerSignal.aborted ? { dialogReceipt: tab.dialog.receipt } : {}), data: { tabId: tab.id, pending: !!tab.dialog,
@@ -554,18 +641,21 @@ export async function createNodeBrowserHost(options: {
           const source = tab.dialog && tab.resource.dialogSource(tab.dialog.opening);
           if (!source) return { success: false, error: 'The browser dialog is unavailable.' };
           const facts = { mode: options.mode, ceiling: options.ceiling, name: invocation.toolName, input: invocation.input,
-            topUrl: tab.resource.page.url(), frames: [source], pageFrames: [] };
+            topUrl: tab.resource.page.url(), frames: [source], paymentFrames: [source] };
           const gate = evaluateCloudBrowserAction({ ...facts, config: options.config() });
           if (gate.outcome !== 'allow' || (gate.ask && !evaluateCloudBrowserAction({ ...facts, config: invocation.approvedConfig }).ask)) {
             return { success: false, error: 'The website permissions do not allow this dialog response.' };
           }
           return { success: true, data: await answerDialog(tab, payload.action === 'accept', typeof payload.promptText === 'string' ? payload.promptText : undefined, false, invocation) };
         }
+        if (tab.dialog) return { success: false, error: `${DIALOG_OPEN}\n${JS_DIALOG_UNTRUSTED_NOTICE}\n${tab.dialog.info.message}` };
+        if (dialogOpen(tab)) return { success: false, error: DIALOG_OPEN };
+        const openingAddress = tab.resource.opening();
+        if (openingAddress !== undefined && action !== 'navigate' && action !== 'close_tab') return { success: false, error: stillOpening(openingAddress) };
         const readOnly = action === 'find' || action === 'extract_text';
         if (tab.busy || (tab.readers && (!readOnly || tab.readers.invocation !== invocation))) {
           throw new RuntimeCapabilityFailure('This tab has an unfinished browser action');
         }
-        if (tab.dialog) return { success: false, error: `${JS_DIALOG_UNTRUSTED_NOTICE}\n${tab.dialog.info.message}` };
         const readers = readOnly ? (tab.readers ??= { invocation, count: 0 }) : undefined;
         if (readers) readers.count++;
         else tab.busy = true;
@@ -582,16 +672,21 @@ export async function createNodeBrowserHost(options: {
           }
         };
         invocation.signal.addEventListener('abort', abortPending, { once: true });
+        // Set once the action is under way: a command the browser leaves unanswered after it has an unknown result.
+        let acted = false;
         try {
           if (!readOnly) tab.activeOperation = { action, invocation, endActivation: () => { lease?.end(); } };
-          const frames = await tab.resource.frames();
+          const readPage = !unanswering(tab);
+          const frames = readPage ? await tab.resource.frames() : tab.resource.observed();
           const main = tab.resource.resolve('f0', action !== 'navigate');
           const target = typeof payload.frameId === 'string' ? tab.resource.resolve(payload.frameId) : main;
           const navigating = action === 'navigate' && typeof payload.url === 'string';
           const topUrl = navigating ? String(payload.url) : tab.resource.page.url();
           const relevant = navigating ? [] : typeof payload.frameId === 'string' ? frameAncestry(frames, payload.frameId) : frames;
+          const paymentFrames = !navigating && actsOnPage(invocation.toolName, invocation.input)
+            ? await paymentFramesOf(tab, frames, typeof payload.frameId === 'string' ? payload.frameId : 'f0', readPage) : [];
           const facts = { mode: options.mode, ceiling: options.ceiling, name: invocation.toolName, input: invocation.input,
-            topUrl, frames: relevant, pageFrames: navigating ? [] : frames };
+            topUrl, frames: relevant, paymentFrames };
           const latestConfig = options.config();
           const decision = evaluateCloudBrowserAction({ ...facts, config: latestConfig });
           if (decision.outcome === 'deny') return { success: false, error: 'Error: ' + decision.denialReason };
@@ -600,14 +695,14 @@ export async function createNodeBrowserHost(options: {
             return { success: false, error: 'The website now requires approval for this action.' };
           }
           if (decision.outcome === 'pauseForPayment' && action !== 'navigate') {
-            const wait = await inspectBrowserWait(tab.resource, frames);
             throw new BrowserHandoffRequired(() => handoff(tab, 'payment', invocation.toolUseId,
-              wait?.kind === 'payment' ? wait.target : main, invocation.toolName, invocation.input));
+              paymentTarget(tab, paymentFrames), invocation.toolName, invocation.input));
           }
           invocation.operation.setTarget({ tabId: tab.id, frameId: target.frameId, nativeFrameId: target.nativeId, loaderId: target.loaderId });
           invocation.signal.throwIfAborted();
           if (!readOnly) lease = tab.network.begin(main.loaderId, invocation, ['click', 'keyboard'].includes(action) && !payload.frameId);
           currentTab = tab.id;
+          acted = true;
           let data: unknown;
           // Set while a navigation the action started is still opening; the browser answers no page command until it ends.
           let opening = false;
@@ -646,7 +741,7 @@ export async function createNodeBrowserHost(options: {
               const landed = normalizeBrowserOrigin(page.url());
               if (!visible(page.url()) && landed !== invocation.authorization.expectedOrigin) throw new RuntimeCapabilityFailure('Navigation ended on an unapproved website');
               if (loginSite) await tab.loginHistory.remember(page.url(), loginSite);
-              data = { tabId: tab.id, url: page.url(), title: await page.title() };
+              data = { tabId: tab.id, url: page.url(), title: await tab.resource.title() };
             } finally { invocation.signal.removeEventListener('abort', stop); }
           } else if (action === 'close_tab') {
             if (invocation.authorization.expectedOrigin !== main.origin) throw new RuntimeCapabilityFailure('Tab origin changed after approval');
@@ -717,8 +812,10 @@ export async function createNodeBrowserHost(options: {
             // A click on a download link saves the file as the download tool does.
             const armed = action === 'click' ? downloads.arm(target.nativeId, target.loaderId, invocation) : undefined;
             try {
-              data = outcomeData(await dom(tab, action, forwarded, invocation, limitMs));
-              const claimed = armed?.claimed;
+              const outcome = await dom(tab, action, forwarded, invocation, limitMs);
+              data = outcomeData(outcome);
+              // A navigation that ended with no document is a download Chromium reports just after it ends.
+              const claimed = armed && !armed.claimed && outcome.stopped ? await claimWithin(armed, invocation) : armed?.claimed;
               if (claimed) {
                 const download = await downloads.wait(claimed.id, limitMs, invocation.signal);
                 data = data !== null && typeof data === 'object' && !Array.isArray(data) ? { ...data, download } : { value: data, download };
@@ -730,7 +827,7 @@ export async function createNodeBrowserHost(options: {
           if (action !== 'execute_js' && data && typeof data === 'object' && 'success' in data && data.success === false) {
             return { success: false, data, error: 'message' in data ? String(data.message) : 'The browser action did not complete' };
           }
-          if (['navigate', 'click', 'keyboard'].includes(action) && !opening && !tab.resource.page.isClosed()) {
+          if (['navigate', 'click', 'keyboard'].includes(action) && !opening && !tab.resource.page.isClosed() && !unanswering(tab)) {
             const wait = await inspectBrowserWait(tab.resource);
             if (wait) {
               invocation.operation.recordAction(action, true);
@@ -745,6 +842,7 @@ export async function createNodeBrowserHost(options: {
           if (cause instanceof BrowserHandoffRequired) throw cause;
           if (invocation.signal.aborted && cause === invocation.signal.reason) return { success: false, error: 'Browser action cancelled.' };
           if (cause instanceof NodeBrowserActionError) return { success: false, error: cause.message };
+          if (cause instanceof BrowserCommandTimeout) return { success: false, error: acted ? SENT_UNANSWERED : NOT_SENT_UNANSWERED };
           throw cause instanceof RuntimeCapabilityFailure ? cause : new RuntimeCapabilityFailure('Native browser action failed', { cause });
         } finally {
           lease?.end();

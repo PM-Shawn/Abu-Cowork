@@ -52707,6 +52707,8 @@ var zhCN = {
     removeOthersConfirmMessage: "只保留这台电脑，其他设备会立刻断开，要重新配对才能连接。",
     devicesUnavailable: "连接服务器后才能查看设备。",
     runFailedSettingsNotSynced: "请先在电脑上连接这台服务器，并把设置带到云端。",
+    writableLimit: "这个任务占用的空间超过上限。",
+    workspaceUnreadable: "任务文件夹里有无法读取的内容。",
     runFailedNoModelConfigured: "云端还没有可用的模型，这次没有运行。请在电脑上选择一个模型，设置会自动带到云端。",
     runFailedEventTooLarge: "这次事件带来的数据太多，没有运行。请让发送方只发送任务需要的内容。",
     runFailedEventQueueFull: "等待上一次运行结束的事件太多，这次事件没有运行。",
@@ -52728,13 +52730,28 @@ var zhCN = {
         waitingForTasks: "等任务做完后更新",
         rolledBack: "新版本启动失败，已恢复上一个版本"
       },
+      stale: "无法确认是否有新版本",
+      updateErrors: {
+        signatureInvalid: "新版本的签名检查没有通过，没有安装。",
+        manifestOutdated: "收到的版本信息比服务器已经确认过的旧，没有安装。",
+        downloadFailed: "新版本没有下载完成，请稍后再试。",
+        artifactMismatch: "下载的文件和发布的新版本不一致，没有安装。",
+        notEnoughSpace: "服务器剩余空间不足，没有安装新版本。",
+        installFailed: "新版本没有安装成功，服务器仍在使用当前版本。",
+        healthCheckFailed: "新版本启动失败，已恢复上一个版本。"
+      },
+      autoBackupFailed: "今天的自动备份试了 3 次都没有完成，明天会再试。",
       password: "备份密码",
       passwordHelp: "恢复时需要这个密码，阿布无法帮你找回。修改以前的备份仍然使用原来的密码。",
+      wrongPassword: "备份密码不对。",
+      currentPassword: "当前备份密码",
       createBackup: "立即备份",
       autoBackup: "自动备份",
       localBackup: "这台电脑上的备份：{date}",
       restore: "从备份恢复",
-      undoRestore: "撤销恢复"
+      undoRestore: "撤销恢复",
+      undoRestoreTitle: "撤销恢复？",
+      undoRestoreMessage: "服务器上的数据会回到 {date} 恢复之前的样子。\n现在的数据不会另外保存，撤销后无法再回到现在的样子。"
     }
   },
   cloudRun: {
@@ -57401,6 +57418,8 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     removeOthersConfirmMessage: "Only this computer stays. The others are disconnected at once and have to pair again to connect.",
     devicesUnavailable: "Connect to the server to see its devices.",
     runFailedSettingsNotSynced: "Connect this server from your computer and bring your settings to the cloud first.",
+    writableLimit: "This task exceeded its storage limit.",
+    workspaceUnreadable: "Some files in the task folder could not be read.",
     runFailedNoModelConfigured: "The cloud has no model to run with, so this did not run. Choose a model on your computer; the setting goes to the cloud by itself.",
     runFailedEventTooLarge: "The event carried too much data and did not run. Have the sender send only what the task needs.",
     runFailedEventQueueFull: "Too many events were waiting for the previous run to finish, so this one did not run.",
@@ -57422,13 +57441,28 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
         waitingForTasks: "Update when tasks finish",
         rolledBack: "The new version could not start. The previous version has been restored."
       },
+      stale: "Unable to confirm whether a new version is available",
+      updateErrors: {
+        signatureInvalid: "The new version failed its signature check and was not installed.",
+        manifestOutdated: "The version information received is older than what the server already confirmed, so nothing was installed.",
+        downloadFailed: "The new version did not finish downloading. Try again later.",
+        artifactMismatch: "The downloaded files do not match the published version, so nothing was installed.",
+        notEnoughSpace: "The server is low on space, so the new version was not installed.",
+        installFailed: "The new version was not installed. The server is still running the current version.",
+        healthCheckFailed: "The new version could not start. The previous version has been restored."
+      },
+      autoBackupFailed: "Today's automatic backup failed 3 times. It will try again tomorrow.",
       password: "Backup password",
       passwordHelp: "You need this password to restore a backup. Abu cannot recover it. Existing backups still use their original password.",
+      wrongPassword: "The backup password is incorrect.",
+      currentPassword: "Current backup password",
       createBackup: "Back up now",
       autoBackup: "Automatic backups",
       localBackup: "Backup on this computer: {date}",
       restore: "Restore from backup",
-      undoRestore: "Undo restore"
+      undoRestore: "Undo restore",
+      undoRestoreTitle: "Undo the restore?",
+      undoRestoreMessage: "The data on the server will return to how it was on {date}, before the restore.\nThe current data is not saved separately, so you cannot return to it after the undo."
     }
   },
   cloudRun: {

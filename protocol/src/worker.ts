@@ -97,7 +97,7 @@ export const workerMethods = {
   'worker.start': { params: startParams, result: ack },
   'worker.stopAtStepBoundary': { params: z.strictObject({ runId: id }), result: ack },
   'worker.abort': { params: z.strictObject({ runId: id }), result: ack },
-  'worker.browser.open': { params: browserLease, result: snapshot },
+  'worker.browser.open': { params: browserLease, result: ack },
   'worker.browser.serve': { params: browserLease, result: ack },
   'worker.browser.input': { params: browserLease.extend({ input: adminMethods['browser.takeover.input'].params.shape.input }), result: ack },
   'worker.browser.snapshot': { params: browserLease, result: snapshot.extend({ visitedOrigins: z.array(id) }) },

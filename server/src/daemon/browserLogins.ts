@@ -4,12 +4,13 @@ import type { BrowserContext } from 'playwright-core';
 import { getDomain } from 'tldts';
 import type { Store } from '../store/store';
 import type { MethodContext, MethodRouter } from '../link/session';
-import { RpcErrorCode } from '@abu/protocol';
+import { BrowserLoginSiteSchema, RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
 
 type StorageState = Awaited<ReturnType<BrowserContext['storageState']>>;
 type Cookie = StorageState['cookies'][number] & { partitionKey?: string };
 interface LoginVersion {
+  origins: string[];
   family: string;
   generation: string;
   state: StorageState;
@@ -24,7 +25,7 @@ function siteOfHost(host: string): string {
 export function loginSite(url: string): string {
   const parsed = new URL(url);
   if (!['https:', 'http:'].includes(parsed.protocol)) throw new Error('Browser login requires a website');
-  return siteOfHost(parsed.hostname);
+  return BrowserLoginSiteSchema.parse(siteOfHost(parsed.hostname));
 }
 
 function cookieKey(cookie: Cookie): string {
@@ -71,40 +72,17 @@ export function registerBrowserLoginMethods(router: MethodRouter, logins: Browse
   });
 }
 
-function scopedState(site: string, state: StorageState, providerHosts: Set<string>): StorageState {
-  const cookieHosts = new Set(providerHosts);
-  for (const host of providerHosts) {
-    const labels = host.split('.');
-    const domain = siteOfHost(host);
-    while (labels.length > domain.split('.').length) {
-      labels.shift();
-      cookieHosts.add('.' + labels.join('.'));
-    }
-  }
+function scopedState(state: StorageState, origins: string[]): StorageState {
+  const hosts = origins.map(origin => new URL(origin).hostname);
   return {
-    cookies: state.cookies.filter(cookie => siteOfHost(cookie.domain) === site ||
-      providerHosts.has(cookieHost(cookie)) || cookieHosts.has(cookie.domain)),
-    origins: state.origins.filter(origin => loginSite(origin.origin) === site || providerHosts.has(new URL(origin.origin).hostname)),
+    cookies: state.cookies.filter((cookie: Cookie) =>
+      (!cookie.partitionKey || origins.some(origin => {
+        const url = new URL(origin);
+        return cookie.partitionKey === url.protocol + '//' + siteOfHost(url.hostname);
+      })) && hosts.some(host => host === cookieHost(cookie) ||
+        (cookie.domain.startsWith('.') && host.endsWith(cookie.domain) && siteOfHost(host) === siteOfHost(cookie.domain)))),
+    origins: state.origins.filter(entry => origins.includes(entry.origin)),
   };
-}
-
-/** Include the login site and the identity providers whose storage changed during takeover. */
-function selectLoginState(site: string, before: StorageState, after: StorageState, visitedOrigins: readonly string[]): StorageState {
-  const providers = new Set<string>();
-  const visited = visitedOrigins.map(origin => new URL(origin).hostname);
-  for (const { value, old } of changes(before.cookies, after.cookies, cookieKey)) {
-    const cookie = (value ?? old)!;
-    providers.add(cookieHost(cookie));
-    if (cookie.domain.startsWith('.')) {
-      for (const host of visited) {
-        if (host.endsWith(cookie.domain) && siteOfHost(host) === siteOfHost(cookie.domain)) providers.add(host);
-      }
-    }
-  }
-  for (const { id } of changes(before.origins, after.origins, originKey)) {
-    providers.add(new URL(id).hostname);
-  }
-  return scopedState(site, after, providers);
 }
 
 export class BrowserLogins {
@@ -137,7 +115,8 @@ export class BrowserLogins {
   }
 
   /** Settle once with the final snapshot, or without one when the takeover is cancelled. */
-  beginTakeover(site: string, before: StorageState | (() => StorageState)) {
+  beginTakeover(site: string) {
+    BrowserLoginSiteSchema.parse(site);
     const family = this.read(site)?.family;
     const group = this.captures.get(site) ?? new Set<symbol>();
     const token = Symbol();
@@ -147,8 +126,9 @@ export class BrowserLogins {
       const login = after && this.store.transaction(() => {
         const current = this.read(site);
         if (family !== undefined && current?.family !== family) return;
+        const origins = [...new Set(visitedOrigins)];
         const version = { family: current?.family ?? randomUUID(), generation: randomUUID(),
-          state: selectLoginState(site, typeof before === 'function' ? before() : before, after, visitedOrigins) };
+          origins, state: scopedState(after, origins) };
         const ref = this.replace(site, current?.ref, version);
         return { ...version, ref };
       });
@@ -177,15 +157,13 @@ export class BrowserLogins {
     this.store.transaction(() => {
       const saved = this.load(site);
       if (saved?.generation !== applied.generation) return;
-      const hosts = new Set([...applied.state.cookies.map(cookieHost),
-        ...applied.state.origins.map(origin => new URL(origin.origin).hostname)]);
-      const renewed = scopedState(site, state, hosts);
+      const renewed = scopedState(state, saved.origins);
       if (isDeepStrictEqual(renewed, applied.state)) return;
       const combined = {
         cookies: renewRecords(applied.state.cookies, saved.state.cookies, renewed.cookies, cookieKey),
         origins: renewRecords(applied.state.origins, saved.state.origins, renewed.origins, originKey),
       };
-      this.replace(site, saved.ref, { family: saved.family, generation: saved.generation, state: combined });
+      this.replace(site, saved.ref, { family: saved.family, generation: saved.generation, origins: saved.origins, state: combined });
     });
   }
 

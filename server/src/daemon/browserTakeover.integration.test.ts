@@ -78,7 +78,7 @@ it('keeps the page across the reminder, accepts input from its paired owner and 
       open: id => local.open(id),
       create: async id => ({ ...await local.create(id), cdp: () => hostPipe }),
     } },
-    settings: base => ({ ...base, settings: { ...base.settings, browserPermissionConfigV2: config } }),
+    settings: base => ({ ...base, settings: { ...base.settings, browserPermissionConfigV2: structuredClone(config) } }),
     answer: (_call, index) => index === 0 ? { calls: [{ id: 'open-page', name: 'abu-browser__create_tab', input: { url } }] } : 'Finished.',
   });
   try {
@@ -128,18 +128,21 @@ it('keeps the page across the reminder, accepts input from its paired owner and 
     const input = (value: unknown) => invoke('input', a, { transferId, input: value });
     await expect(invoke('input', b, { transferId, input: { kind: 'frameAck', frameId: 1 } })).rejects.toThrow();
     await input({ kind: 'frameAck', frameId: 1 });
-    await input({ kind: 'mouse', type: 'mouseMoved', x: 12, y: 12 });
-    await input({ kind: 'key', type: 'keyUp', key: 'Shift' });
-    await input({ kind: 'text', text: '项目记录' });
+    await input({ kind: 'mouse', frameId: 1, type: 'mouseMoved', x: 12, y: 12 });
+    await input({ kind: 'key', frameId: 1, type: 'keyUp', key: 'Shift' });
+    await input({ kind: 'text', frameId: 1, text: '项目记录' });
     await next.promise;
     expect(frames).toHaveLength(2);
     await input({ kind: 'frameAck', frameId: 2 });
+    config.defaults.browse = 'deny';
+    await service.syncBrowserPermissions();
     await invoke('done', a, { transferId });
     await finished.promise;
     await closed;
     await until(fixture, stateIs(fixture, conversationId, 'finished', 'failed'));
     expect(runOf(fixture, conversationId).state).toBe('finished');
     expect(fixture.model.calls).toHaveLength(2);
+    expect(JSON.stringify(fixture.model.calls[1])).toMatch(/denied|blocked/i);
     expect(new BrowserLogins(store).load('127.0.0.1')?.state.origins[0]?.localStorage)
       .toContainEqual({ name: 'entry', value: '项目记录' });
   } finally {

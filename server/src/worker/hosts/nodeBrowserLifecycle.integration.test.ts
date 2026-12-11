@@ -9,6 +9,8 @@ import { Screencast } from '../../daemon/screencast';
 import { testDir } from '../../testing/fixtures';
 import type { DaemonChannel, DaemonParams } from '../daemonChannel';
 import { createNodeBrowserLifecycle } from './nodeBrowserLifecycle';
+import { createNodeBrowserPage } from './nodeBrowserPage';
+import { screenContext } from './browserWait';
 
 it('opens a private context over the environment pipe and inserts composed text into its displayed page', async () => {
   const executable = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ?? chromium.executablePath();
@@ -26,20 +28,24 @@ it('opens a private context over the environment pipe and inserts composed text 
       signal: controller.signal, artifactsDir: dir.path });
     try {
       const page = host.context.pages()[0];
-      await page.setContent('<textarea autofocus></textarea>');
+      await page.route('https://editor.example/', route => route.fulfill({ contentType: 'text/html', body: '<textarea autofocus></textarea>' }));
+      await page.goto('https://editor.example/');
+      const resource = await createNodeBrowserPage({ page, context: host.context, source: '',
+        reserveReferences: () => 0, assertActive() {}, notifyFailure(error) { throw error; } });
       const session = await host.context.newCDPSession(page);
-      const cast = new Screencast(session);
+      const cast = new Screencast(session, () => screenContext(resource), () => 1);
       const frame = Promise.withResolvers<void>();
       const display = new AbortController();
       const transfer = cast.serve(async () => frame.resolve(), display.signal);
       try {
         await Promise.race([frame.promise, transfer]);
         await cast.input({ kind: 'frameAck', frameId: 1 });
-        await cast.input({ kind: 'text', text: '项目记录' });
+        await cast.input({ kind: 'text', frameId: 1, text: '项目记录' });
         expect(await page.locator('textarea').inputValue()).toBe('项目记录');
       } finally {
         display.abort();
         await transfer;
+        resource.dispose();
       }
     } finally {
       await host.close();

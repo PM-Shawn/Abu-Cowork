@@ -48,6 +48,7 @@ interface Lease {
   transferId: string;
   transfers: TransferRegistry;
   displayed: boolean;
+  inputFailed: boolean;
   inputTail: Promise<unknown>;
   completing: boolean;
   write?: (bytes: Uint8Array) => Promise<void>;
@@ -62,7 +63,6 @@ function unavailable(): never {
 export class BrowserTakeover {
   private lease?: Lease;
   private answered = false;
-  private baseline?: StorageState;
   private readonly capture: ReturnType<BrowserLogins['beginTakeover']>;
   private readonly resumed = Promise.withResolvers<void>();
   readonly continuation = this.resumed.promise;
@@ -76,10 +76,7 @@ export class BrowserTakeover {
     this.site = site;
     this.worker = worker;
     this.logins = logins;
-    this.capture = logins.records.beginTakeover(site, () => {
-      if (!this.baseline) throw new Error('The browser page has no initial snapshot');
-      return this.baseline;
-    });
+    this.capture = logins.records.beginTakeover(site);
   }
 
   open(deviceId: string, transfers: TransferRegistry) {
@@ -91,7 +88,7 @@ export class BrowserTakeover {
       lease.serving = this.serve(lease, write, signal);
       await lease.serving;
     });
-    const lease: Lease = { deviceId, transfers, transferId, displayed: false, inputTail: Promise.resolve(),
+    const lease: Lease = { deviceId, transfers, transferId, displayed: false, inputFailed: false, inputTail: Promise.resolve(),
       completing: false, stopped: Promise.withResolvers<void>() };
     this.lease = lease;
     return { transferId, kind: 'screencast' as const, offset: 0 };
@@ -102,11 +99,10 @@ export class BrowserTakeover {
     const stop = () => lease.stopped.resolve();
     signal.addEventListener('abort', stop, { once: true });
     try {
-      const { state } = await this.worker.request('worker.browser.open', ids) as { state: StorageState };
+      await this.worker.request('worker.browser.open', ids);
       let serving: Promise<unknown> | undefined;
       try {
         if (signal.aborted || this.lease !== lease) return;
-        this.baseline ??= state;
         lease.write = write;
         serving = this.worker.request('worker.browser.serve', ids);
         await Promise.race([serving, lease.stopped.promise]);
@@ -142,7 +138,9 @@ export class BrowserTakeover {
       await this.worker.request('worker.browser.input', { toolUseId: this.toolUseId, transferId, input });
       if (input.kind === 'frameAck') lease.displayed = true;
     });
-    lease.inputTail = Promise.allSettled([delivered]);
+    lease.inputTail = Promise.allSettled([delivered]).then(([result]) => {
+      if (lease.displayed && result.status === 'rejected') lease.inputFailed = true;
+    });
     await delivered;
   }
 
@@ -154,6 +152,10 @@ export class BrowserTakeover {
     try {
       await lease.inputTail;
       this.owner(deviceId, transferId);
+      if (lease.inputFailed) {
+        lease.inputFailed = false;
+        throw new RpcFailure(RpcErrorCode.inputFailed, 'inputFailed');
+      }
       const snapshot = await this.worker.request('worker.browser.snapshot', { toolUseId: this.toolUseId, transferId }) as Snapshot;
       ready = true;
       return snapshot;

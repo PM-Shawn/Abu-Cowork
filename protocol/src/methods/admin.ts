@@ -11,11 +11,15 @@ const backupItem = z.strictObject({ id, createdAt: timestamp, size: uint, sha256
 const backupDownload = transfer.extend({ kind: z.literal('backup'), ...backupItem.shape, fileName: name });
 const restored = z.strictObject({ restored: z.literal(true), dataEpoch: id });
 const takeover = { conversationId: id, transferId: id };
+export const BrowserLoginSiteSchema = z.string().refine(host =>
+  (z.hostname().safeParse(host).success || (host.startsWith('[') && host.endsWith(']') &&
+    z.ipv6().safeParse(host.slice(1, -1)).success)) &&
+  URL.canParse('https://' + host) && new URL('https://' + host).hostname === host);
 
 const browserInput = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('frameAck'), frameId: uint }),
   z.strictObject({
-    kind: z.literal('mouse'),
+    kind: z.literal('mouse'), frameId: uint,
     type: z.enum(['mousePressed', 'mouseReleased', 'mouseMoved', 'mouseWheel']),
     x: z.number(), y: z.number(),
     button: z.enum(['none', 'left', 'middle', 'right', 'back', 'forward']).optional(),
@@ -23,19 +27,17 @@ const browserInput = z.discriminatedUnion('kind', [
     deltaX: z.number().optional(), deltaY: z.number().optional(),
   }),
   z.strictObject({
-    kind: z.literal('key'),
+    kind: z.literal('key'), frameId: uint,
     type: z.enum(['keyDown', 'keyUp', 'rawKeyDown', 'char']),
     key: name, code: name.optional(),
     text: z.string().optional(), windowsVirtualKeyCode: uint.optional(),
     autoRepeat: z.boolean().optional(), modifiers: uint.max(15).optional(),
   }),
-  z.strictObject({ kind: z.literal('text'), text: z.string().min(1) }),
+  z.strictObject({ kind: z.literal('text'), frameId: uint, text: z.string().min(1) }),
 ]);
 
 // The screencast stream repeats one JSON header line followed by size bytes of JPEG data.
-export const ScreencastFrameHeaderSchema = z.strictObject({
-  frameId: uint, size: uint.min(1), width: uint.min(1), height: uint.min(1),
-});
+export { MAX_SCREEN_FRAME_BYTES, ScreencastFrameHeaderSchema } from '../screencast.ts';
 
 export const adminMethods = {
   'storage.usage': {
@@ -80,10 +82,10 @@ export const adminMethods = {
   'browserLogins.list': {
     params: empty,
     result: z.strictObject({
-      items: z.array(z.strictObject({ site: z.hostname(), updatedAt: timestamp, invalidAt: timestamp.optional() })),
+      items: z.array(z.strictObject({ site: BrowserLoginSiteSchema, updatedAt: timestamp, invalidAt: timestamp.optional() })),
     }),
   },
-  'browserLogins.delete': { params: mutation({ site: z.hostname() }), result: ack },
+  'browserLogins.delete': { params: mutation({ site: BrowserLoginSiteSchema }), result: ack },
   'browser.takeover.open': {
     params: mutation({ conversationId: id }),
     result: transfer.extend({ kind: z.literal('screencast') }),

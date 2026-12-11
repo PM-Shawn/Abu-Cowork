@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import * as fs from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
+import { createServer, type ServerResponse } from 'node:http';
 import { duplexPair, PassThrough, type Readable, type Writable } from 'node:stream';
 import { EnvBackgroundJobs } from '../env/backgroundJobs';
 import path from 'node:path';
@@ -10,6 +10,7 @@ import { chromium } from 'playwright-core';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { createBrowserPermissionConfig } from '@/core/permissions/browserPermissionConfig';
 import { WORKER_ERROR_CODES, type WorkerStartParams } from '@abu/protocol/worker';
+import { RpcErrorCode } from '@abu/protocol';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { BrowserPipe } from '../daemon/browserPipe';
 import type { DaemonResult } from './daemonChannel';
@@ -44,7 +45,7 @@ interface Fixture {
   store: DaemonStore;
 }
 
-async function fixture(answer: (call: ModelCall, index: number) => ModelAnswer): Promise<Fixture & { model: Awaited<ReturnType<typeof startFakeModel>> }> {
+async function fixture(answer: (call: ModelCall, index: number) => ModelAnswer | Promise<ModelAnswer>): Promise<Fixture & { model: Awaited<ReturnType<typeof startFakeModel>> }> {
   const model = await startFakeModel(answer);
   cleanups.push(model.close);
   const root = await fs.realpath(await fs.mkdtemp(path.join(scratch, 'run-')));
@@ -130,6 +131,59 @@ function fileReads(attempt: WorkerAttempt): string[] {
 const question = {
   questions: [{ header: 'Scope', question: 'Which folder?', multiSelect: false, options: [{ label: 'reports' }, { label: 'drafts' }] }],
 };
+
+/** A loopback site served under two hostnames, so an embedded document is another website. */
+async function twoSiteServer(handler: (url: string, response: ServerResponse) => void | Promise<void>) {
+  const server = createServer((request, response) => {
+    response.setHeader('content-type', 'text/html;charset=utf-8');
+    if (request.url === '/favicon.ico') response.writeHead(404).end();
+    else void handler(request.url ?? '', response);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  cleanups.push(() => new Promise<void>((resolve, reject) => {
+    server.closeAllConnections();
+    server.close(error => error ? reject(error) : resolve());
+  }));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('The site fixture needs an IP listener');
+  return { page: `http://127.0.0.1:${address.port}`, embedded: `http://localhost:${address.port}` };
+}
+
+/**
+ * A worker whose browser tools drive a real Chromium through `env.cdp`. Logins are keyed by
+ * hostname and none is saved; the person declines every browser step the worker hands over.
+ */
+async function chromiumWorker(answer: Parameters<typeof fixture>[0], onWait: (params: Record<string, unknown>) => void) {
+  const run = await fixture(answer);
+  const executable = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ?? chromium.executablePath();
+  await fs.access(executable);
+  const child = spawn(executable, ['--headless', '--remote-debugging-pipe', '--no-first-run', '--disable-background-networking',
+    '--user-data-dir=' + path.join(run.root, 'chromium')], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+  const chromiumExit = once(child, 'close');
+  const pipe = new BrowserPipe({ sink: child.stdio[3] as Writable, source: child.stdio[4] as Readable });
+  cleanups.push(async () => { pipe.close(); child.kill(); await chromiumExit; });
+  let asked = false;
+  type Answer = Awaited<ReturnType<NonNullable<AttemptOptions['intercept']>>>;
+  const options = run.options({ start: { permissionMode: 'autonomous' }, intercept: async (request): Promise<Answer> => {
+    if (request.method === 'env.cdp') {
+      const response = request.params.op === 'read' ? pipe.read() : pipe.write(String(request.params.data));
+      return response.then(result => ({ result }), (error: Error) => ({ error: { code: WORKER_ERROR_CODES.requestDenied, message: error.message } }));
+    }
+    if (request.method === 'browser.login.load') return { result: { site: new URL(String(request.params.url)).hostname } };
+    if (request.method === 'browser.login.invalidate' || request.method === 'browser.login.refresh') return { result: { ok: true } };
+    if (request.method === 'wait.enter') {
+      onWait(request.params);
+      asked = true;
+      return { result: { ok: true } };
+    }
+    if (request.method === 'approvals.lookup' && asked) return { result: { decision: 'deny' } };
+    if (request.method === 'run.settled') pipe.close();
+    return undefined;
+  } });
+  options.settings.browserPermissionConfigV2 = createBrowserPermissionConfig();
+  return { run, attempt: await launch(options) };
+}
 
 describe('worker', () => {
   it('rejects pending requests when the child exits during startup', async () => {
@@ -264,13 +318,16 @@ describe('worker', () => {
     const toolUseId = await Promise.race([waiting.promise, stoppedEarly, chromiumStopped]);
     const lease = { toolUseId, transferId: 'display-1' };
     expect(first.run.model.calls).toHaveLength(1);
-    expect(await first.attempt.request('worker.browser.open', lease)).toMatchObject({ result: { state: { cookies: [] } } });
+    expect(await first.attempt.request('worker.browser.open', lease)).toMatchObject({ result: { ok: true } });
     const serving = first.attempt.request('worker.browser.serve', lease);
     const frame = await Promise.race([firstFrame.promise, serving.then(reply => { throw new Error(JSON.stringify(reply)); })]);
     const newline = frame.indexOf(10);
     expect(JSON.parse(frame.subarray(0, newline).toString())).toMatchObject({ frameId: 1, size: frame.length - newline - 1 });
     expect(await first.attempt.request('worker.browser.input', { ...lease, input: { kind: 'frameAck', frameId: 1 } })).toMatchObject({ result: { ok: true } });
-    expect(await first.attempt.request('worker.browser.input', { ...lease, input: { kind: 'text', text: '登录成功' } })).toMatchObject({ result: { ok: true } });
+    // Text typed against a frame the desktop never confirmed reaches no page.
+    expect(await first.attempt.request('worker.browser.input', { ...lease, input: { kind: 'text', frameId: 2, text: '登录成功' } }))
+      .toMatchObject({ error: { code: RpcErrorCode.focusChanged } });
+    expect(await first.attempt.request('worker.browser.input', { ...lease, input: { kind: 'text', frameId: 1, text: '登录成功' } })).toMatchObject({ result: { ok: true } });
     await Promise.race([signedIn.promise, stoppedEarly, chromiumStopped]);
     const snapshot = await first.attempt.request('worker.browser.snapshot', lease);
     expect(snapshot.result).toMatchObject({ visitedOrigins: [app, identity], state: {
@@ -315,6 +372,76 @@ describe('worker', () => {
     expect(requestsOf(third.attempt, 'browser.login.refresh')).toEqual([]);
     expect(savedLogin).toBeUndefined();
     expect(Object.values(toolResults(third.run.model.calls[1]))).toContainEqual(expect.stringContaining('The person declined the browser step.'));
+  }, 30_000);
+
+  it('hands a click inside an embedded checkout document to the person as a payment on an allowed website', async () => {
+    const release = Promise.withResolvers<void>();
+    const loaded = Promise.withResolvers<void>();
+    const requested: string[] = [];
+    const site = await twoSiteServer(async (url, response) => {
+      requested.push(url);
+      if (url === '/order') response.end(`<title>Order</title><iframe src="${site.embedded}/checkout"></iframe>`);
+      else if (url === '/checkout') {
+        // The checkout document arrives after the order page was opened and checked.
+        await release.promise;
+        response.end('<button id="pay" onclick="new Image().src = \'/paid\'">Pay</button><img src="/checkout-ready">');
+      } else if (url === '/checkout-ready') {
+        loaded.resolve();
+        response.writeHead(204).end();
+      } else response.writeHead(404).end();
+    });
+    const waits: Record<string, unknown>[] = [];
+    let snapshot = '';
+    let tabId = 0;
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/order' } }] };
+      if (index === 1) {
+        ({ tabId } = JSON.parse(toolResults(call)['abu-browser__create_tab']) as { tabId: number });
+        release.resolve();
+        await loaded.promise;
+        // Reading the order page alone leaves the embedded checkout document out of the action.
+        return { calls: [{ id: 'look', name: 'abu-browser__snapshot', input: { tabId, frameId: 'f0' } }] };
+      }
+      if (index === 2) {
+        snapshot = toolResults(call)['abu-browser__snapshot'];
+        if (!snapshot.startsWith('{')) return 'Finished.';
+        const { frames } = JSON.parse(snapshot) as { frames: { frameId: string; url: string }[] };
+        const checkout = frames.find(frame => frame.url === site.embedded + '/checkout')!;
+        return { calls: [{ id: 'pay', name: 'abu-browser__click', input: { tabId, locator: '{"css":"#pay"}', frameId: checkout.frameId } }] };
+      }
+      return 'Finished.';
+    }, params => waits.push(params));
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(snapshot, attempt.stderr()).toMatch(/^\{/);
+    expect(waits).toEqual([expect.objectContaining({ kind: 'payment', toolUseId: expect.any(String),
+      detail: expect.objectContaining({ site: 'localhost', origin: site.embedded }) })]);
+    expect(toolResults(run.model.calls[3])['abu-browser__click']).toBe('The person declined the browser step.');
+    expect(requested).not.toContain('/paid');
+  }, 30_000);
+
+  it('asks the person to sign in to the embedded website whose password field is on the page', async () => {
+    const ready = Promise.withResolvers<void>();
+    const site = await twoSiteServer(async (url, response) => {
+      // The held script keeps the page loading until the embedded sign-in form is there.
+      if (url === '/account') response.end(`<title>Account</title><iframe src="${site.embedded}/login"></iframe><script src="/held.js"></script>`);
+      else if (url === '/login') response.end('<input type="password"><img src="/login-ready">');
+      else if (url === '/login-ready') {
+        ready.resolve();
+        response.writeHead(204).end();
+      } else if (url === '/held.js') {
+        await ready.promise;
+        response.setHeader('content-type', 'text/javascript');
+        response.end('');
+      } else response.writeHead(404).end();
+    });
+    const waits: Record<string, unknown>[] = [];
+    const { run, attempt } = await chromiumWorker((_call, index) => index
+      ? 'Finished.'
+      : { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/account' } }] }, params => waits.push(params));
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(waits).toEqual([expect.objectContaining({ kind: 'login',
+      detail: { site: 'localhost', origin: site.embedded, targetId: expect.any(String) } })]);
+    expect(toolResults(run.model.calls[1])['abu-browser__create_tab']).toContain('The person declined the browser step.');
   }, 30_000);
 
   it.each(['alreadyCompleted', 'retry'] as const)('resumes an undecided device operation only after %s', async decision => {

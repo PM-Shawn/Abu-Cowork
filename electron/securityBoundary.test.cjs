@@ -109,6 +109,26 @@ test('a failed control stream propagates its own error without waiting for the c
   await host.closeAll();
 });
 
+test('the desktop validates the screen header before reading or allocating its JPEG', async () => {
+  const { createLinkHost } = require('./cloud/linkHost.cjs');
+  const frame = { frameId: 1, size: 2, width: 10, height: 10, url: 'https://shop.example/', focusOrigin: null };
+  const chunks = [];
+  const stream = { write: async () => {}, read: async () => chunks.shift() ?? null };
+  const connection = { openBi: async () => stream, close() {} };
+  const host = createLinkHost({ LinkEndpoint: { bind: async () => ({ connect: async () => connection, close() {} }) } },
+    { deviceSeed: () => Buffer.alloc(32) });
+  const server = { deviceId: 'desktop', serverId: 'server', serverName: 'Office', serverEndpointId: 'paired' };
+  const header = { transferId: 'screen', kind: 'screencast', offset: 0 };
+  chunks.push(Buffer.from(JSON.stringify({ ...frame, size: 12 * 2 ** 20 + 1 }) + '\n'), Buffer.from([1]));
+  await assert.rejects(host.screencast(server, header).next(), /size/);
+  assert.equal(chunks.length, 1);
+  chunks.length = 0;
+  chunks.push(Buffer.from(JSON.stringify(frame)), Buffer.from([10, 1]), Buffer.from([2]));
+  const cast = host.screencast(server, header);
+  assert.deepEqual(await cast.next(), { done: false, value: { header: frame, jpeg: Buffer.from([1, 2]) } });
+  assert.equal((await cast.next()).done, true);
+});
+
 test('a connection the server closes before the control stream opens reports its close code', async () => {
   const { createLinkHost } = require('./cloud/linkHost.cjs');
   let endpointClosed = false;

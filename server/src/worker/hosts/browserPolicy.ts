@@ -7,13 +7,13 @@ import { isHighRiskUrl } from '../../../../abu-browser-shared/highRiskSites.mjs'
 
 export function evaluateCloudBrowserAction(options: {
   config: unknown; mode: PermissionMode; ceiling: RunPermissionCeiling | null;
-  name: string; input: Record<string, unknown>; topUrl: string; targetUrls: string[];
+  name: string; input: Record<string, unknown>; topUrl: string; frames: readonly { url: string; origin?: string | null }[];
 }) {
   const opClass = classifyBrowserTool(options.name, options.input);
   if (!opClass) throw new Error('Unknown browser tool');
   const top = normalizeBrowserOrigin(options.topUrl);
-  const targets = options.targetUrls.map(url => {
-    const origin = normalizeBrowserOrigin(url);
+  const targets = options.frames.map(frame => {
+    const origin = frame.origin === undefined ? normalizeBrowserOrigin(frame.url) : frame.origin;
     return { origin, embeddedIn: origin === top ? null : top };
   });
   targets.push({ origin: top, embeddedIn: null });
@@ -21,7 +21,7 @@ export function evaluateCloudBrowserAction(options: {
   return evaluateBrowserPermissionGate({
     opClass, configured, permissionMode: options.mode, runPermissionCeiling: options.ceiling,
     runMode: 'unattended', highRiskDisposition: 'pauseForPayment',
-    highRisk: [options.topUrl, ...options.targetUrls].some(isHighRiskUrl),
+    highRisk: isHighRiskUrl(options.topUrl) || options.frames.some(frame => isHighRiskUrl(frame.url)),
     originKnown: !!top, originResolved: !!top && targets.every(target => !!target.origin),
     answersPageDialog: answersPageDialog(options.name), toolTargetsPage: true, loginRequired: false,
     confirmationChannelAvailable: true, scriptInEmbeddedRegion: opClass === 'scripting' && targets.some(target => !!target.embeddedIn),

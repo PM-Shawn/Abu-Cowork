@@ -1,10 +1,19 @@
 import { EventEmitter } from 'node:events';
 import { expect, it, vi } from 'vitest';
 import { Screencast } from './screencast';
+import { ScreencastFrameHeaderSchema } from '@abu/protocol';
+
+it('limits a JPEG to 12 MiB before reading its body', () => {
+  const header = { frameId: 1, width: 1, height: 1, url: 'https://shop.example/', focusOrigin: null };
+  expect(ScreencastFrameHeaderSchema.safeParse({ ...header, size: 12 * 2 ** 20 }).success).toBe(true);
+  expect(ScreencastFrameHeaderSchema.safeParse({ ...header, size: 12 * 2 ** 20 + 1 }).success).toBe(false);
+});
 
 it('waits for the desktop acknowledgement before delivering the next JPEG', async () => {
   const session = Object.assign(new EventEmitter(), { send: vi.fn(async () => {}) });
-  const cast = new Screencast(session);
+  const url = 'https://shop.example/';
+  let focusOrigin = 'https://identity.example';
+  const cast = new Screencast(session, async () => ({ url, focusOrigin }), () => 1);
   const frames: Buffer[] = [];
   const first = Promise.withResolvers<void>();
   const second = Promise.withResolvers<void>();
@@ -18,13 +27,29 @@ it('waits for the desktop acknowledgement before delivering the next JPEG', asyn
   session.emit('Page.screencastFrame', packet);
   await first.promise;
   expect(frames).toHaveLength(1);
-  expect(frames[0]).toEqual(Buffer.concat([Buffer.from('{"frameId":1,"size":2,"width":640,"height":480}\n'), Buffer.from([1, 2])]));
-  await expect(cast.input({ kind: 'text', text: 'example' })).rejects.toThrow();
+  const newline = frames[0].indexOf(10);
+  expect(JSON.parse(frames[0].subarray(0, newline).toString())).toEqual({ frameId: 1, size: 2, width: 640, height: 480, url, focusOrigin });
+  expect(frames[0].subarray(newline + 1)).toEqual(Buffer.from([1, 2]));
+  await expect(cast.input({ kind: 'text', frameId: 1, text: 'example' })).rejects.toThrow();
   expect(() => cast.acknowledge(2)).toThrow();
+  focusOrigin = 'https://another.example';
   await cast.input({ kind: 'frameAck', frameId: 1 });
-  await cast.input({ kind: 'mouse', type: 'mousePressed', x: 120, y: 100, button: 'left' });
-  await cast.input({ kind: 'key', type: 'keyDown', key: 'Tab' });
-  await cast.input({ kind: 'text', text: '中文输入' });
+  await second.promise;
+  expect(JSON.parse(frames[1].subarray(0, frames[1].indexOf(10)).toString()).focusOrigin).toBe('https://identity.example');
+  focusOrigin = 'https://identity.example';
+  await cast.input({ kind: 'mouse', frameId: 1, type: 'mousePressed', x: 120, y: 100, button: 'left' });
+  await cast.input({ kind: 'key', frameId: 1, type: 'keyDown', key: 'Tab' });
+  focusOrigin = 'https://shop.example';
+  await expect(cast.input({ kind: 'text', frameId: 1, text: 'changed' })).rejects.toThrow('focusChanged');
+  await expect(cast.input({ kind: 'key', frameId: 1, type: 'keyDown', key: 'a', text: 'a' })).rejects.toThrow('focusChanged');
+  await expect(cast.input({ kind: 'key', frameId: 1, type: 'char', key: 'a' })).rejects.toThrow('focusChanged');
+  await expect(cast.input({ kind: 'mouse', frameId: 0, type: 'mouseMoved', x: 1, y: 1 })).rejects.toThrow('focusChanged');
+  expect(session.send).not.toHaveBeenCalledWith('Input.insertText', expect.anything());
+  expect(session.send).not.toHaveBeenCalledWith('Input.dispatchKeyEvent', expect.objectContaining({ key: 'a' }));
+  await cast.input({ kind: 'key', frameId: 1, type: 'keyUp', key: 'Shift' });
+  expect(session.send).toHaveBeenCalledWith('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Shift' });
+  focusOrigin = 'https://identity.example';
+  await cast.input({ kind: 'text', frameId: 1, text: '中文输入' });
   expect(session.send).toHaveBeenCalledWith('Input.dispatchMouseEvent', { type: 'mousePressed', x: 120, y: 100, button: 'left' });
   expect(session.send).toHaveBeenCalledWith('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab' });
   expect(session.send).toHaveBeenCalledWith('Input.insertText', { text: '中文输入' });
@@ -32,7 +57,7 @@ it('waits for the desktop acknowledgement before delivering the next JPEG', asyn
   expect(session.send).toHaveBeenCalledWith('Page.screencastFrameAck', { sessionId: 3 });
   abort.abort();
   await transfer;
-  await expect(cast.input({ kind: 'text', text: 'example' })).rejects.toThrow();
+  await expect(cast.input({ kind: 'text', frameId: 1, text: 'example' })).rejects.toThrow();
   expect(session.listenerCount('Page.screencastFrame')).toBe(0);
   expect(session.send).toHaveBeenCalledWith('Page.stopScreencast');
 });

@@ -4,8 +4,7 @@ import { environmentLimits } from '../env/driver';
 // processes in memory. When the running environments, the one about to start (each
 // counted at its memory limit) and the paused ones would not fit in the server's
 // memory less 0.5 GiB, the processes of the environment paused longest are stopped
-// first, its writable layer kept, until the total fits or nothing paused is left;
-// the run then starts either way.
+// first, its writable layer kept. A new environment must fit before it can start.
 
 const HEADROOM_BYTES = 2 ** 29;
 
@@ -17,7 +16,7 @@ export interface PausedEnvironment {
 }
 
 /** Stops paused environments as needed; returns the conversations whose environment was reclaimed. */
-export async function reclaimForStart(input: { running: number; totalMemoryBytes: number; paused: PausedEnvironment[]; residentBytes?: number }): Promise<string[]> {
+export async function reclaimForStart(input: { running: number; totalMemoryBytes: number; paused: PausedEnvironment[]; residentBytes?: number }) {
   const limit = environmentLimits(input.totalMemoryBytes).memoryBytes;
   const budget = input.totalMemoryBytes - HEADROOM_BYTES;
   const paused = [...input.paused].sort((a, b) => a.pausedAt - b.pausedAt);
@@ -30,5 +29,5 @@ export async function reclaimForStart(input: { running: number; totalMemoryBytes
     total -= usage[index];
     reclaimed.push(environment.conversationId);
   }
-  return reclaimed;
+  return { reclaimed, fits: total <= budget };
 }

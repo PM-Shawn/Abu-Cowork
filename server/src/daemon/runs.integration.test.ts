@@ -92,11 +92,11 @@ describe('RunService', () => {
       ]);
     }, 60_000);
 
-    it('gives an expert that a run delegates to no slot of its own: on 4 cores 8 GB a second run starts beside it', async () => {
+    it('gives an expert no slot of its own when two environments fit in memory', async () => {
       const expert = heldAnswer();
       const second = heldAnswer();
       const fixture = await open({
-        cpus: 4, totalMemoryBytes: 8 * GIB,
+        cpus: 4, totalMemoryBytes: 9 * GIB,
         answer: script({
           // The parent's later request carries the delegated task text as well.
           SUB_TASK: [() => expert.promise, 'A done.'],
@@ -242,7 +242,7 @@ describe('RunService', () => {
       expect(await fs.readFile(path.join(workspaceOf(fixture, 'a'), 'note.txt'), 'utf8')).toBe('LAYER_MARKER');
     }, 60_000);
 
-    it('starts the next run even when every paused environment is stopped and it still does not fit', async () => {
+    it('reclaims paused environments before admitting the next queued run', async () => {
       const fixture = await open({
         cpus: 4, totalMemoryBytes: 4 * GIB, environmentMemory: GIB,
         answer: script({ TASK_A: [{ calls: [RM] }], TASK_B: [{ calls: [RM] }], TASK_C: ['C done.'] }),

@@ -14,7 +14,7 @@ import { ENV_WORKSPACE, type EnvFiles } from './envFiles';
 import type { DaemonChannel } from '../daemonChannel';
 import { externalInputDigest } from '../externalOps';
 import { decideApproval, type BrowserHandoffKind } from '../waits';
-import { inspectBrowserWait } from './browserWait';
+import { inspectBrowserWait, screenContext } from './browserWait';
 import { createBrowserLoginHistory, createBrowserLoginState } from './browserLoginState';
 import { BrowserHandoffRequired, type BrowserTakeover } from './browserTakeover';
 import { evaluateCloudBrowserAction } from './browserPolicy';
@@ -292,17 +292,33 @@ export async function createNodeBrowserHost(options: {
     return url === 'about:blank' || resolveBrowserPermissionConfig(options.config(), 'browse',
       [{ origin: normalizeBrowserOrigin(url), embeddedIn: parent ? normalizeBrowserOrigin(parent) : null }]).decision === 'allow';
   }
-  async function handoff(tab: Tab, kind: BrowserHandoffKind, toolUseId: string) {
-    const url = new URL(tab.resource.page.url());
-    const targetId = tab.network.nativeId;
-    const site = await tab.loginHistory.site(url.href) ?? (await options.daemon.request('browser.login.load', { url: url.origin })).site;
-    if (tab.resource.page.url() !== url.href) throw new RuntimeCapabilityFailure('The browser navigation changed');
+  async function handoff(tab: Tab, kind: BrowserHandoffKind, toolUseId: string, target: ReturnType<NodeBrowserPage['resolve']>,
+    name: string, input: Record<string, unknown>) {
+    const topUrl = tab.resource.page.url();
+    const url = target.url;
+    const origin = target.origin!;
+    // A top document keeps the login it was opened with; an embedded document names its own website.
+    const site = (target.frameId === 'f0' ? await tab.loginHistory.site(topUrl) : undefined)
+      ?? (await options.daemon.request('browser.login.load', { url: origin })).site;
+    const gate = (top: string, frames: { url: string; origin?: string | null }[]) => evaluateCloudBrowserAction({ config: options.config(),
+      mode: options.mode, ceiling: options.ceiling, name, input, topUrl: top, frames });
+    const original = [{ url, origin }];
+    const initial = gate(topUrl, original);
+    if (initial.outcome === 'deny') return { success: false, message: 'Error: ' + initial.denialReason };
     if (kind === 'login') await logins.invalidate(site);
-    if (tab.resource.page.url() !== url.href) throw new RuntimeCapabilityFailure('The browser navigation changed');
-    const allowed = await options.takeover.wait(tab.resource.page, kind, toolUseId, { site, origin: url.origin, targetId });
-    if (!allowed) return 'The person declined the browser step.';
+    if ((await target.world.currentFrame()).url !== url || tab.resource.page.url() !== topUrl) {
+      throw new RuntimeCapabilityFailure('The browser navigation changed');
+    }
+    const allowed = await options.takeover.wait(tab.resource.page, kind, toolUseId, { site, origin, targetId: target.nativeId },
+      () => screenContext(tab.resource));
+    if (!allowed) return { success: false, message: 'The person declined the browser step.' };
     logins.completed(site);
-    return 'The person completed the browser step.';
+    const frames = await tab.resource.frames();
+    for (const decision of [gate(topUrl, original), gate(tab.resource.page.url(), frames)]) {
+      if (decision.outcome === 'deny') return { success: false, message: 'Error: ' + decision.denialReason };
+      if (decision.ask && !initial.ask) return { success: false, message: 'Error: The website now requires approval for this action.' };
+    }
+    return { success: true, message: 'The person completed the browser step.' };
   }
   async function authorize(name: string, input: Record<string, unknown>, context: ToolExecutionContext): Promise<AuthorizedBrowserCall | string> {
     if (options.takeover.waiting) return 'The browser is with the person.';
@@ -316,15 +332,18 @@ export async function createNodeBrowserHost(options: {
     if (explicit && !frames.some(frame => frame.frameId === explicit)) return 'Error: Unknown browser frame';
     const relevant = explicit ? frames.filter(frame => frame.frameId === explicit) : frames;
     const origins = Object.fromEntries(relevant.flatMap(frame => frame.origin ? [[frame.frameId, frame.origin]] : []));
-    const targetUrls = relevant.map(frame => frame.origin ?? '');
-    const gate = listing ? undefined : evaluateCloudBrowserAction({ config: options.config(), mode: options.mode,
-      ceiling: options.ceiling, name, input, topUrl, targetUrls });
+    const approvedConfig = options.config();
+    const gate = listing ? undefined : evaluateCloudBrowserAction({ config: approvedConfig, mode: options.mode,
+      ceiling: options.ceiling, name, input, topUrl, frames: relevant });
     if (gate?.outcome === 'deny') return 'Error: ' + gate.denialReason;
     const handled = await options.daemon.request('approvals.lookup', { toolUseId });
     if (handled) return handled.decision === 'allow' ? 'The person completed the browser step.' : 'The person declined the browser step.';
     if (tab && !navigation) {
-      const wait = gate?.outcome === 'pauseForPayment' ? 'payment' : await inspectBrowserWait(tab.resource.page);
-      if (wait) return handoff(tab, wait, toolUseId);
+      const wait = await inspectBrowserWait(tab.resource, relevant);
+      if (gate?.outcome === 'pauseForPayment') {
+        return (await handoff(tab, 'payment', toolUseId, wait?.kind === 'payment' ? wait.target : tab.resource.resolve(), name, input)).message;
+      }
+      if (wait) return (await handoff(tab, wait.kind, toolUseId, wait.target, name, input)).message;
     }
     const files = name === 'abu-browser__upload_file' ? await prepareBrowserUpload(options.env, input.files, toolUseId) : [];
     const origin = normalizeBrowserOrigin(topUrl);
@@ -336,6 +355,7 @@ export async function createNodeBrowserHost(options: {
     }
     const reply = name === 'abu-browser__handle_dialog' ? tab?.dialog?.receipt : undefined;
     return {
+      approvedConfig,
       browserAuthorization: { unattended: true, expectedOrigin: origin ?? undefined, popupOrigin: origin ?? undefined,
         expectedFrameOrigins: origins, ...(files.length ? { approvedUploadFiles: files.map(file => file.approved) } : {}) },
       browserOperation: { actionId: randomUUID(), environmentId: options.environmentId,
@@ -352,7 +372,7 @@ export async function createNodeBrowserHost(options: {
     if (input.site !== url.hostname && input.site !== url.origin) return 'Error: The requested site differs from the current page';
     const name = 'abu-browser__request_user_verification';
     const gate = evaluateCloudBrowserAction({ config: options.config(), mode: options.mode, ceiling: options.ceiling,
-      name, input, topUrl: url.href, targetUrls: [] });
+      name, input, topUrl: url.href, frames: [] });
     if (gate.outcome === 'deny') return 'Error: ' + gate.denialReason;
     if (gate.ask) {
       const digest = externalInputDigest({ name, input, origin: url.origin });
@@ -360,8 +380,8 @@ export async function createNodeBrowserHost(options: {
       if (approval.decision === 'deny') return 'The person declined the browser step.';
     }
     if (tab.resource.page.url() !== url.href) return 'Error: The displayed page changed';
-    if (gate.outcome === 'pauseForPayment') return handoff(tab, 'payment', context.toolCallId);
-    return handoff(tab, input.reason, context.toolCallId);
+    await tab.resource.frames();
+    return (await handoff(tab, gate.outcome === 'pauseForPayment' ? 'payment' : input.reason, context.toolCallId, tab.resource.resolve(), name, input)).message;
   }
   async function dom(tab: Tab, action: string, payload: Record<string, unknown>, invocation: NodeBrowserInvocation) {
     const record = tab.resource.resolve(typeof payload.frameId === 'string' ? payload.frameId : 'f0');
@@ -434,6 +454,7 @@ export async function createNodeBrowserHost(options: {
       return lifecycle.run(async () => {
         invocation.signal.throwIfAborted();
         if (payload.ownerId !== options.conversationId || payload.runId !== options.runId) throw new RuntimeCapabilityFailure('Browser action has another owner');
+        if (options.takeover.waiting) return { success: false, error: 'The browser is with the person.' };
         if (action === 'get_tabs') {
           if (!tabs.size && payload.createIfEmpty !== false) await createTab();
           const rows = await Promise.all([...tabs.values()].filter(tab => visible(tab.resource.page.url())).map(async tab => ({ tabId: tab.id, title: await tab.resource.page.title(),
@@ -457,6 +478,14 @@ export async function createNodeBrowserHost(options: {
             autoDismissAfterMs: JS_DIALOG_AUTO_DISMISS_MS, untrustedContentNotice: JS_DIALOG_UNTRUSTED_NOTICE } : {}),
           ...(tab.lastDialog ? { last: tab.lastDialog } : {}), message: tab.dialog ? 'A page-authored dialog is pending.' : 'No dialog is open.' } };
         if (action === 'handle_dialog') {
+          const source = tab.dialog && tab.resource.dialogSource(tab.dialog.opening);
+          if (!source) return { success: false, error: 'The browser dialog is unavailable.' };
+          const facts = { mode: options.mode, ceiling: options.ceiling, name: invocation.toolName, input: invocation.input,
+            topUrl: tab.resource.page.url(), frames: [source] };
+          const gate = evaluateCloudBrowserAction({ ...facts, config: options.config() });
+          if (gate.outcome !== 'allow' || (gate.ask && !evaluateCloudBrowserAction({ ...facts, config: invocation.approvedConfig }).ask)) {
+            return { success: false, error: 'The website permissions do not allow this dialog response.' };
+          }
           return { success: true, data: await answerDialog(tab, payload.action === 'accept', typeof payload.promptText === 'string' ? payload.promptText : undefined, false, invocation) };
         }
         const readOnly = action === 'find' || action === 'extract_text';
@@ -485,6 +514,23 @@ export async function createNodeBrowserHost(options: {
           const frames = await tab.resource.frames();
           const main = tab.resource.resolve('f0', action !== 'navigate');
           const target = typeof payload.frameId === 'string' ? tab.resource.resolve(payload.frameId) : main;
+          const navigating = action === 'navigate' && typeof payload.url === 'string';
+          const topUrl = navigating ? String(payload.url) : tab.resource.page.url();
+          const relevant = navigating ? [] : typeof payload.frameId === 'string' ? [target] : frames;
+          const facts = { mode: options.mode, ceiling: options.ceiling, name: invocation.toolName, input: invocation.input,
+            topUrl, frames: relevant };
+          const latestConfig = options.config();
+          const decision = evaluateCloudBrowserAction({ ...facts, config: latestConfig });
+          if (decision.outcome === 'deny') return { success: false, error: 'Error: ' + decision.denialReason };
+          if (decision.ask && latestConfig !== invocation.approvedConfig &&
+            !evaluateCloudBrowserAction({ ...facts, config: invocation.approvedConfig }).ask) {
+            return { success: false, error: 'The website now requires approval for this action.' };
+          }
+          if (decision.outcome === 'pauseForPayment' && action !== 'navigate') {
+            const wait = await inspectBrowserWait(tab.resource, relevant);
+            throw new BrowserHandoffRequired(() => handoff(tab, 'payment', invocation.toolUseId,
+              wait?.kind === 'payment' ? wait.target : main, invocation.toolName, invocation.input));
+          }
           invocation.operation.setTarget({ tabId: tab.id, frameId: target.frameId, nativeFrameId: target.nativeId, loaderId: target.loaderId });
           invocation.signal.throwIfAborted();
           if (!readOnly) lease = tab.network.begin(main.loaderId, invocation, ['click', 'keyboard'].includes(action) && !payload.frameId);
@@ -603,11 +649,13 @@ export async function createNodeBrowserHost(options: {
             return { success: false, data, error: 'message' in data ? String(data.message) : 'The browser action did not complete' };
           }
           if (['navigate', 'click', 'keyboard'].includes(action) && !tab.resource.page.isClosed()) {
-            const wait = await inspectBrowserWait(tab.resource.page);
+            const wait = await inspectBrowserWait(tab.resource);
             if (wait) {
               invocation.operation.recordAction(action, true);
-              throw new BrowserHandoffRequired(async () => JSON.stringify({ tabId: tab.id,
-                message: await handoff(tab, wait, invocation.toolUseId) }));
+              throw new BrowserHandoffRequired(async () => {
+                const result = await handoff(tab, wait.kind, invocation.toolUseId, wait.target, invocation.toolName, invocation.input);
+                return { success: result.success, message: JSON.stringify({ tabId: tab.id, message: result.message }) };
+              });
             }
           }
           return { success: true, data };

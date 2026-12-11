@@ -20,6 +20,7 @@ import { classifyBrowserTool } from '@/core/permissions/browserToolPolicy';
 import { BrowserHandoffRequired } from './browserTakeover';
 
 export interface NodeBrowserInvocation {
+  readonly approvedConfig: unknown;
   readonly authorization: RuntimeBrowserAuthorization;
   readonly input: Readonly<Record<string, unknown>>;
   readonly signal: AbortSignal;
@@ -29,6 +30,7 @@ export interface NodeBrowserInvocation {
   readonly toolName: string;
 }
 export interface AuthorizedBrowserCall {
+  approvedConfig: unknown;
   browserAuthorization: RuntimeBrowserAuthorization;
   browserOperation: RuntimeBrowserOperationContext;
   uploadBytes: ReadonlyMap<string, Uint8Array>;
@@ -130,7 +132,7 @@ export async function createNodeBrowserCatalog(options: {
     if (admitted.has(identity.actionId)) throw new RuntimeCapabilityFailure('This browser action was already admitted');
     admitted.add(identity.actionId);
     const operation = createNodeBrowserOperation({ identity, toolName: name, reportMetadata: call.report });
-    const invocation: Invocation = { authorization, input: captured, signal, operation, observations: [], failed: false,
+    const invocation: Invocation = { authorization, approvedConfig: call.approvedConfig, input: captured, signal, operation, observations: [], failed: false,
       toolName: name, toolUseId: context.toolCallId!, uploadBytes: call.uploadBytes };
     const meta: Record<string, unknown> = {
       'abu/conversationId': options.conversationId, 'abu/runKey': options.runId,
@@ -167,8 +169,8 @@ export async function createNodeBrowserCatalog(options: {
     }).then(undefined, async error => {
       if (!(error instanceof BrowserHandoffRequired)) throw error;
       const result = await error.complete();
-      await operation.finish(result, true);
-      return result;
+      await operation.finish(result.message, result.success);
+      return result.message;
     }).catch(async error => {
       if (error instanceof RuntimeSuspended) throw error;
       let failure: unknown = error;

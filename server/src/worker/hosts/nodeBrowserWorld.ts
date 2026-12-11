@@ -136,7 +136,20 @@ export function createNodeBrowserWorld(options: {
     void original.then(() => { pending.delete(original); }, () => { pending.delete(original); });
     return original;
   }
-  return Object.freeze({ initialize, currentFrame, start, evaluateMain, dispose(): void {
+  async function inspect<T>(read: () => T): Promise<T> {
+    const before = await currentFrame();
+    const { executionContextId } = await options.session.send('Page.createIsolatedWorld', {
+      frameId: options.frameId, worldName: 'abu-browser-inspection',
+    });
+    const result = await options.session.send('Runtime.callFunctionOn', {
+      executionContextId, functionDeclaration: read.toString(), returnByValue: true,
+    });
+    if (result.exceptionDetails || (await currentFrame()).url !== before.url) {
+      throw new RuntimeCapabilityFailure('Browser document changed during inspection');
+    }
+    return result.result.value as T;
+  }
+  return Object.freeze({ initialize, currentFrame, start, evaluateMain, inspect, dispose(): void {
     if (pending.size) throw new RuntimeCapabilityFailure('Browser operations must finish before releasing their world');
     disposed = true;
     options.session.off('Runtime.executionContextCreated', created);

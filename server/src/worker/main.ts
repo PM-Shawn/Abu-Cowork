@@ -14,6 +14,7 @@ import { createNodeSecretRedactor } from './hosts/nodeSecretRedactor';
 import { ENV_WORKSPACE } from './hosts/envFiles';
 import { runWorkerAttempt, type WorkerOutcome } from './hosts/workerRuntimeHost';
 import { createBrowserTakeover } from './hosts/browserTakeover';
+import { RpcErrorCode } from '@abu/protocol';
 
 // One worker process runs one attempt of one run. stdout carries protocol
 // lines only; every diagnostic goes to stderr with model credentials removed.
@@ -161,7 +162,11 @@ input.on('line', raw => {
         void dispatch(message.method, message.params).then(result => {
           const parsed = parseWorkerResult(message.method, result);
           if (!terminating) writeLine({ jsonrpc: '2.0', id: message.id, result: parsed });
-        }, () => {
+        }, (error: unknown) => {
+          if (error instanceof Error && 'code' in error && error.code === RpcErrorCode.focusChanged) {
+            write({ jsonrpc: '2.0', id: message.id, error: { code: error.code, message: 'focusChanged' } });
+            return;
+          }
           write({ jsonrpc: '2.0', id: message.id, error: { code: WORKER_ERROR_CODES.requestDenied,
             message: 'The browser handoff command could not be completed' } });
         }).then(undefined, terminateProtocol);

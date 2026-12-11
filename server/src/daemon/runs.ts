@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { finished } from 'node:stream/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { RpcErrorCode } from '@abu/protocol';
 import type { DaemonMethod, DeviceToolDefinition } from '@abu/protocol/worker';
 import { buildScheduledRunPermissionCeiling, isRunPermissionCeiling, type RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
@@ -111,6 +112,9 @@ interface Attempt {
   parked?: boolean;
   logins: TaskBrowserLogins;
   worker?: WorkerProcess;
+  settingsRevision?: number;
+  browserPermissions?: unknown;
+  settingsUpdate?: Promise<unknown>;
   /** The worker answered `worker.start`; before that a stop waits for it. */
   started: boolean;
   stopRequested: boolean;
@@ -145,6 +149,8 @@ export class RunService {
   /** Work that goes on after the call that began it: starting, finishing and stopping runs. */
   private readonly work = new Set<Promise<void>>();
   private halted = false;
+  private pumping = false;
+  private pumpRequested = false;
 
   private constructor(options: RunServiceOptions) {
     this.options = options;
@@ -298,6 +304,25 @@ export class RunService {
     return this.options.settings()?.settings;
   }
 
+  async syncBrowserPermissions(): Promise<void> {
+    const config = this.options.settings()?.settings.browserPermissionConfigV2 ?? null;
+    await Promise.all([...this.attempts.values()].map(async attempt => {
+      if (!attempt.worker?.running() || attempt.settled || attempt.settingsRevision === undefined) return;
+      if (!isDeepStrictEqual(config, attempt.browserPermissions)) {
+        attempt.browserPermissions = config;
+        attempt.settingsUpdate = attempt.worker.request('worker.settings', { revision: ++attempt.settingsRevision,
+          settings: { browserPermissionConfigV2: config } });
+      }
+      let applied = false;
+      try {
+        await attempt.settingsUpdate;
+        applied = true;
+      } finally {
+        if (!applied && attempt.worker.running()) await attempt.worker.kill();
+      }
+    }));
+  }
+
   scheduledPermissionCeiling() {
     return buildScheduledRunPermissionCeiling([
       tools.READ_FILE, tools.WRITE_FILE, tools.EDIT_FILE, tools.LIST_DIRECTORY, tools.SEARCH_FILES, tools.FIND_FILES,
@@ -338,17 +363,63 @@ export class RunService {
    * holds its slot at once, so each pass sees the next run.
    */
   private pump(): void {
+    this.pumpRequested = true;
+    if (this.pumping) return;
+    this.pumping = true;
+    this.track(this.admitQueued().finally(() => {
+      this.pumping = false;
+      if (this.pumpRequested && !this.halted) this.pump();
+    }));
+  }
+
+  private async admitQueued(): Promise<void> {
+    this.pumpRequested = false;
     while (!this.halted && this.busySlots() < this.slots()) {
       const runId = queueHead(this.store);
       if (!runId) return;
-      const attempt = this.takeSlot(runId);
-      if (attempt.parked) {
-        attempt.parked = false;
-        attempt.browserWait!.resume();
-        continue;
-      }
-      this.track(this.startAttempt(attempt).catch((error: unknown) => this.abandonAttempt(attempt, error)));
+      const started = await this.admit(runId).catch(async (error: unknown) => {
+        if (this.halted) return false;
+        const attempt = this.attempts.get(runId);
+        if (attempt) await this.abandonAttempt(attempt, error);
+        else if (this.run(runId).state === 'queued') {
+          await this.end(runId, 'failed', error instanceof Error ? error.message : String(error));
+          this.goals.onRunSettled(this.run(runId).conversation_id, 'error');
+        }
+        return true;
+      });
+      if (!started) return;
     }
+  }
+
+  private async admit(head: string): Promise<boolean> {
+    let runId: string | undefined = head;
+    if (!this.attempts.get(head)?.parked) {
+      // The run's own paused environment resumes for it: it is counted as running, and its
+      // processes (a background command among them) stay. Pages waiting for the person
+      // keep their memory, so they count against the budget as well.
+      const conversationId = this.run(runId).conversation_id;
+      const resident = await Promise.all([...this.attempts.values()].filter(active => active.parked)
+        .map(active => active.handle!.memoryCurrent()));
+      const { fits, reclaimed } = await reclaimForStart({
+        running: this.busySlots(), totalMemoryBytes: this.options.totalMemoryBytes,
+        residentBytes: resident.reduce((total, bytes) => total + bytes, 0),
+        paused: this.pausedEnvironments().filter(environment => environment.conversationId !== conversationId),
+      });
+      if (this.halted) return false;
+      if (reclaimed.length) this.changed();
+      if (this.pumpRequested || queueHead(this.store) !== head) return false;
+      if (!fits) {
+        // A resident page can finish and release the memory the queue head needs.
+        runId = queuePositions(this.store).find(entry => this.attempts.get(entry.runId)?.parked)?.runId;
+        if (!runId) return false;
+      }
+    }
+    const attempt = this.takeSlot(runId);
+    if (attempt.parked) {
+      attempt.parked = false;
+      attempt.browserWait!.resume();
+    } else await this.startAttempt(attempt);
+    return true;
   }
 
   private busySlots(): number {
@@ -447,17 +518,6 @@ export class RunService {
 
   private async startAttempt(attempt: Attempt): Promise<void> {
     const { runId, conversationId } = attempt;
-    // The run's own paused environment resumes for it: it is counted as running, and its
-    // processes (a background command among them) stay.
-    const resident = await Promise.all([...this.attempts.values()].filter(active => active.parked)
-      .map(active => active.handle!.memoryCurrent()));
-    const reclaimed = await reclaimForStart({
-      running: this.busySlots() - 1, totalMemoryBytes: this.options.totalMemoryBytes,
-      residentBytes: resident.reduce((total, bytes) => total + bytes, 0),
-      paused: this.pausedEnvironments().filter((environment) => environment.conversationId !== conversationId),
-    });
-    if (this.halted) return;
-    if (reclaimed.length) this.changed();
     attempt.handle = await this.environment(conversationId, runId);
     if (this.halted) return;
 
@@ -485,6 +545,8 @@ export class RunService {
     void worker.exited.then((code) => this.track(this.finishAttempt(attempt, code)));
     const settings = this.options.settings();
     if (!settings) throw new Error('No desktop has synced its settings to this server yet');
+    attempt.settingsRevision = settings.revision;
+    attempt.browserPermissions = settings.settings.browserPermissionConfigV2 ?? null;
     await worker.request('worker.settings', { revision: settings.revision, settings: settings.settings });
     await worker.request('worker.start', {
       runId, conversationId,
@@ -553,7 +615,7 @@ export class RunService {
       ? (attempt.stopRequested && attempt.settled.stopReason === 'error' ? { stopReason: 'aborted', roundsUsed: attempt.settled.roundsUsed } : attempt.settled)
       : undefined;
     if (attempt.parked && (run.state === 'waiting' || run.state === 'queued')) {
-      await this.interruptBrowserRun(run);
+      await this.interruptBrowserRun(run, 'pageClosed');
     } else if (run.state !== 'running') {
       await this.pauseEnvironment(runId, conversationId);
     } else if (settled?.stopReason === 'suspended') {
@@ -878,9 +940,10 @@ export class RunService {
    * decision; one that never saved its state starts over from its message.
    */
   private async recover(): Promise<void> {
-    const lostPages = this.store.db.prepare(`SELECT * FROM runs WHERE state='waiting'
-      AND waiting_for IN ('login','verification','payment')`).all() as unknown as RunRow[];
-    for (const run of lostPages) await this.interruptBrowserRun(run);
+    const lostPages = this.store.db.prepare(`SELECT r.* FROM runs r WHERE r.state IN ('running','queued','waiting')
+      AND r.stop_at_step_boundary=0 AND EXISTS (SELECT 1 FROM approvals a WHERE a.run_id=r.id
+        AND a.state='pending' AND json_extract(a.detail,'$.kind') IN ('login','verification','payment'))`).all() as unknown as RunRow[];
+    for (const run of lostPages) await this.interruptBrowserRun(run, 'serverRestarted');
     const interrupted = this.store.db.prepare("SELECT * FROM runs WHERE state = 'running' ORDER BY started_at").all() as unknown as RunRow[];
     for (const run of interrupted) {
       if (run.stop_at_step_boundary) {
@@ -920,9 +983,14 @@ export class RunService {
     }
   }
 
-  private async interruptBrowserRun(run: RunRow): Promise<void> {
-    this.store.db.prepare(`UPDATE approvals SET state='cancelled', revision=revision+1
-      WHERE run_id=? AND state='pending' AND json_extract(detail,'$.kind') IN ('login','verification','payment')`).run(run.id);
+  private async interruptBrowserRun(run: RunRow, reason: 'pageClosed' | 'serverRestarted'): Promise<void> {
+    this.store.transaction(() => {
+      // The restart decision below saves the step's results, which only a running run may do.
+      dequeue(this.store, run.id);
+      this.store.db.prepare("UPDATE runs SET state='running', waiting_for=NULL WHERE id=?").run(run.id);
+      this.store.db.prepare(`UPDATE approvals SET state='cancelled', revision=revision+1, decided_at=?, detail=json_set(detail,'$.reason',?)
+        WHERE run_id=? AND state='pending' AND json_extract(detail,'$.kind') IN ('login','verification','payment')`).run(this.store.now(), reason, run.id);
+    });
     await this.pauseEnvironment(run.id, run.conversation_id);
     await this.applyRestartDecision(run);
     if (pendingItems(this.store, run.id).length) {
@@ -948,10 +1016,14 @@ export class RunService {
     const started = startedOperations(this.store, run.id);
     const saved = await this.runStates.load(run.conversation_id, run.id);
     if (saved) {
+      const closed = this.store.db.prepare(`SELECT tool_use_id FROM approvals WHERE run_id=? AND state='cancelled'
+        AND json_extract(detail,'$.reason')='serverRestarted'`).all(run.id);
+      const closedCalls = new Set(closed.map(row => row.tool_use_id));
       const decision = decideInterruptedTurn({
         state: saved.state,
         operation: (toolUseId) => operationState(this.store, toolUseId),
         waiting: (toolUseId) => waitsForPerson(this.store, run.id, toolUseId),
+        closedBrowserPage: toolUseId => closedCalls.has(toolUseId) ? this.texts().browserPageClosed : undefined,
         commandOutput: (toolUseId) => readCommandLog(commandOutputPath(this.store.dataDir, run.conversation_id, toolUseId)),
         texts: this.recoveryTexts(),
       });

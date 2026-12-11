@@ -12,11 +12,15 @@ function paused(conversationId: string, pausedAt: number, bytes: number, reclaim
 }
 
 describe('reclaimForStart', () => {
+  it('defers a three GiB environment while a waiting browser occupies one GiB', async () => {
+    expect(await reclaimForStart({ running: 0, totalMemoryBytes: 4 * GIB, residentBytes: GIB, paused: [] }))
+      .toMatchObject({ fits: false });
+  });
   it('counts live browser pages without reclaiming their environments', async () => {
     const reclaimed: string[] = [];
     const limits = { running: 0, totalMemoryBytes: 4 * GIB, residentBytes: 0.4 * GIB,
       paused: [paused('paused', 1, 0.3 * GIB, reclaimed)] };
-    expect(await reclaimForStart(limits)).toEqual(['paused']);
+    expect(await reclaimForStart(limits)).toEqual({ reclaimed: ['paused'], fits: true });
   });
   it('on 2 cores 4 GB stops the environment paused longest before the next run starts', async () => {
     const reclaimed: string[] = [];
@@ -25,24 +29,24 @@ describe('reclaimForStart', () => {
       running: 0, totalMemoryBytes: 4 * GIB,
       paused: [paused('newer', 200, 0.3 * GIB, reclaimed), paused('older', 100, 0.4 * GIB, reclaimed)],
     });
-    expect(result).toEqual(['older']);
+    expect(result).toEqual({ reclaimed: ['older'], fits: true });
     expect(reclaimed).toEqual(['older']);
   });
 
   it('stops nothing while the total fits', async () => {
     const reclaimed: string[] = [];
     const result = await reclaimForStart({ running: 0, totalMemoryBytes: 4 * GIB, paused: [paused('a', 1, 0.2 * GIB, reclaimed)] });
-    expect(result).toEqual([]);
+    expect(result).toEqual({ reclaimed: [], fits: true });
     expect(reclaimed).toEqual([]);
   });
 
-  it('stops every paused environment and lets the run start when even that does not fit', async () => {
+  it('defers the run when reclaiming every paused environment is insufficient', async () => {
     const reclaimed: string[] = [];
     // A second running run on 4 GB: 2 × 3 GiB already exceeds 3.5 GiB.
     const result = await reclaimForStart({
       running: 1, totalMemoryBytes: 4 * GIB,
       paused: [paused('a', 1, GIB, reclaimed), paused('b', 2, GIB, reclaimed)],
     });
-    expect(result).toEqual(['a', 'b']);
+    expect(result).toEqual({ reclaimed: ['a', 'b'], fits: false });
   });
 });

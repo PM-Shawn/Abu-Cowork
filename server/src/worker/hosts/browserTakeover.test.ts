@@ -5,6 +5,7 @@ import type { DaemonChannel } from '../daemonChannel';
 import { createBrowserTakeover } from './browserTakeover';
 
 const detail = { site: 'workspace.example', origin: 'https://workspace.example', targetId: 'target' };
+const context = async () => ({ url: detail.origin, focusOrigin: null });
 function pageFixture() {
   const browser = Object.assign(new EventEmitter(), { isConnected: () => true });
   const events = Object.assign(new EventEmitter(), { frames: () => [], isClosed: () => false,
@@ -18,7 +19,7 @@ it.each([
   const done = Promise.withResolvers<{ ok: true }>();
   const request = vi.fn((method: string) => method === 'wait.enter' ? done.promise : Promise.resolve({ decision }));
   const browser = createBrowserTakeover({ request: request as DaemonChannel['request'] }, new AbortController().signal);
-  const waiting = browser.wait(pageFixture().page, kind, 'tool', detail);
+  const waiting = browser.wait(pageFixture().page, kind, 'tool', detail, context);
 
   expect(browser.waiting).toBe(true);
   expect(request).toHaveBeenCalledExactlyOnceWith('wait.enter', { kind, toolUseId: 'tool', detail });
@@ -35,7 +36,7 @@ it('releases the page wait when the worker aborts', async () => {
   const controller = new AbortController();
   const browser = createBrowserTakeover({ request: request as DaemonChannel['request'] }, controller.signal);
   const { page: originalPage, events } = pageFixture();
-  const waiting = browser.wait(originalPage, 'login', 'tool', detail);
+  const waiting = browser.wait(originalPage, 'login', 'tool', detail, context);
   controller.abort(new Error('Worker stopped'));
   await expect(waiting).rejects.toThrow('Worker stopped');
   expect(browser.waiting).toBe(false);
@@ -48,7 +49,7 @@ it.each(['close', 'disconnected'] as const)('ends the handoff after the %s event
   const request = vi.fn(() => done.promise);
   const browser = createBrowserTakeover({ request: request as DaemonChannel['request'] }, new AbortController().signal);
   const { page: originalPage, events, browser: browserEvents } = pageFixture();
-  const waiting = browser.wait(originalPage, 'login', 'tool', detail);
+  const waiting = browser.wait(originalPage, 'login', 'tool', detail, context);
   if (event === 'close') events.emit(event);
   else browserEvents.emit(event);
   await expect(waiting).rejects.toThrow(event === 'close' ? 'The browser page closed' : 'The browser disconnected');

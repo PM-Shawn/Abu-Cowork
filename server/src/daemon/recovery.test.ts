@@ -1,4 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { testStore } from '../testing/fixtures';
+import { createEventLog } from '../link/events';
+import { RunService } from './runs';
+import { conversationDirectory, RunStateStore } from './runState';
+import * as workerProcess from './workerProcess';
+import { LocalEnvDriver } from './testing/localEnvDriver';
+import { enterWait } from './waits';
 import { decideInterruptedTurn, type OperationState, type RecoveryTexts } from './recovery';
 
 const texts: RecoveryTexts = {
@@ -28,6 +37,58 @@ function decide(input: ReturnType<typeof state>, operations: Record<string, Oper
 function recordOf(result: ReturnType<typeof decide>, id: string): { result?: { result: string; error: boolean } } | undefined {
   return ((result.state.loop as { turn: { records: Record<string, never> } }).turn.records)[id];
 }
+
+describe('RunService restart', () => {
+  // `running`: the previous server committed `wait.enter` and stopped before the run became `waiting`.
+  it.each(['running', 'waiting'])('cancels a browser wait whose page the restart closed and continues the %s run', async status => {
+    vi.useFakeTimers();
+    const fixture = testStore();
+    const { store } = fixture;
+    const started = Promise.withResolvers<void>();
+    const spawn = vi.spyOn(workerProcess, 'spawnWorker').mockImplementation(() => {
+      const exited = Promise.withResolvers<number>();
+      return { exited: exited.promise, running: () => true, stderr: () => '',
+        kill: async () => { exited.resolve(-1); return -1; },
+        request: async method => {
+          if (method === 'worker.start') started.resolve();
+          return { ok: true };
+        } };
+    });
+    let service: RunService | undefined;
+    try {
+      store.db.exec(`INSERT INTO conversations (id,title,location,status,permission_mode,model,created_at,updated_at)
+        VALUES ('c','Task','cloud','running','standard','{}',0,0)`);
+      store.db.exec("INSERT INTO runs (id,conversation_id,source,state,env_state) VALUES ('r','c','user','running','none')");
+      mkdirSync(join(conversationDirectory(store.dataDir, 'c'), 'runs'), { recursive: true });
+      writeFileSync(join(conversationDirectory(store.dataDir, 'c'), 'runs', 'r.json'), JSON.stringify({ message: 'Buy it', hidden: false }));
+      const states = new RunStateStore(store);
+      await states.save('c', 'r', 0, state({ signin: { input: {} } }, [{ id: 'signin', name: 'abu-browser__click' }]));
+      enterWait(store, { runId: 'r', conversationId: 'c', kind: 'login', toolUseId: 'signin',
+        detail: { origin: 'https://shop.example', site: 'shop.example', targetId: 'page' } });
+      store.db.prepare('UPDATE runs SET state=? WHERE id=?').run(status, 'r');
+      const events = createEventLog(store);
+      service = await RunService.start({ store, events: () => events, envDriver: new LocalEnvDriver(join(fixture.dir.path, 'env')),
+        imageVersion: 'fixture', cpus: 2, totalMemoryBytes: 4 * 2 ** 30, workerPath: '', resourceDir: fixture.dir.path,
+        settings: () => ({ revision: 1, settings: { language: 'en-US' } }), deviceTools: () => [],
+        egress: () => { throw new Error('Unexpected network request'); } });
+      await started.promise;
+      expect(store.db.prepare("SELECT state,json_extract(detail,'$.reason') AS reason FROM approvals").get())
+        .toEqual({ state: 'cancelled', reason: 'serverRestarted' });
+      expect(service.run('r')).toMatchObject({ state: 'running', waiting_for: null });
+      // The desktop drops the prompt once the run is no longer waiting.
+      expect(events.since(0).filter(event => event.type === 'run.state').map(event => (event.payload as { state: string }).state))
+        .toEqual(['queued', 'running']);
+      expect((await states.load('c', 'r'))?.state.loop).toMatchObject({ turn: { records: { signin: {
+        result: { error: true, result: 'The browser page closed because the server restarted.' },
+      } } } });
+    } finally {
+      await service?.halt();
+      spawn.mockRestore();
+      fixture.dispose();
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe('decideInterruptedTurn', () => {
   it('leaves an external operation recorded as completed without a result, so ops.begin hands back the stored one', () => {

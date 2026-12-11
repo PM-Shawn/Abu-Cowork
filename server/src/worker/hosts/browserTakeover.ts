@@ -1,11 +1,10 @@
-import type { BrowserContext, CDPSession, Frame, Page, Request } from 'playwright-core';
-import { Screencast } from '../../daemon/screencast';
+import type { CDPSession, Frame, Page } from 'playwright-core';
+import { Screencast, type ScreenContext } from '../../daemon/screencast';
 import type { DaemonChannel } from '../daemonChannel';
 import type { BrowserHandoffKind, WaitDetail } from '../waits';
 import { captureBrowserStorage } from './browserLoginState';
 
 type BrowserInput = Parameters<Screencast['input']>[0];
-type StorageState = Awaited<ReturnType<BrowserContext['storageState']>>;
 
 interface TransferIdentity { toolUseId: string; transferId: string }
 interface Transfer {
@@ -20,14 +19,16 @@ interface Handoff {
   toolUseId: string;
   page: Page;
   origins: Set<string>;
+  context: () => Promise<ScreenContext>;
+  documentVersion: number;
   transfer?: Transfer;
-  opening?: Promise<StorageState>;
+  opening?: Promise<void>;
 }
 
 export class BrowserHandoffRequired extends Error {
-  readonly complete: () => Promise<string>;
+  readonly complete: () => Promise<{ message: string; success: boolean }>;
 
-  constructor(complete: () => Promise<string>) {
+  constructor(complete: BrowserHandoffRequired['complete']) {
     super('The browser action needs the person to continue');
     this.complete = complete;
   }
@@ -62,22 +63,24 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
 
   return {
     get waiting() { return waiting !== undefined; },
-    async wait(page: Page, kind: BrowserHandoffKind, toolUseId: string, detail: WaitDetail): Promise<boolean> {
+    async wait(page: Page, kind: BrowserHandoffKind, toolUseId: string, detail: WaitDetail,
+      context: () => Promise<ScreenContext>): Promise<boolean> {
       signal.throwIfAborted();
       if (waiting) throw new Error('Another browser page already needs the person');
       const browser = page.context().browser();
       if (!browser?.isConnected() || page.isClosed()) throw new Error('The browser page is unavailable for handoff');
-      const handoff: Handoff = { toolUseId, page, origins: new Set() };
-      const noteOrigin = (url: string) => {
-        const parsed = new URL(url);
+      const handoff: Handoff = { toolUseId, page, context, documentVersion: 0, origins: new Set([new URL(String(detail.origin)).origin]) };
+      const changed = () => { handoff.documentVersion++; };
+      const navigated = (frame: Frame) => {
+        changed();
+        if (!handoff.transfer || frame !== page.mainFrame()) return;
+        const parsed = new URL(frame.url());
         if (parsed.protocol === 'http:' || parsed.protocol === 'https:') handoff.origins.add(parsed.origin);
       };
-      const navigated = (frame: Frame) => noteOrigin(frame.url());
-      const requested = (request: Request) => { if (request.isNavigationRequest()) noteOrigin(request.url()); };
-      for (const frame of page.frames()) if (frame.url()) navigated(frame);
       waiting = handoff;
       page.on('framenavigated', navigated);
-      page.on('request', requested);
+      page.on('frameattached', changed);
+      page.on('framedetached', changed);
       const stopped = Promise.withResolvers<never>();
       const abort = () => stopped.reject(signal.reason);
       const pageClosed = () => stopped.reject(new Error('The browser page closed during the handoff'));
@@ -97,7 +100,8 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
       } finally {
         signal.removeEventListener('abort', abort);
         page.off('framenavigated', navigated);
-        page.off('request', requested);
+        page.off('frameattached', changed);
+        page.off('framedetached', changed);
         page.off('close', pageClosed);
         browser.off('disconnected', disconnected);
         try {
@@ -106,22 +110,20 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
         } finally { waiting = undefined; }
       }
     },
-    async open(identity: TransferIdentity): Promise<{ state: StorageState }> {
+    async open(identity: TransferIdentity) {
       const handoff = current(identity);
       if (handoff.opening || handoff.transfer) throw new Error('The browser page already has a transfer');
       const opening = (async () => {
-        const context = handoff.page.context();
-        const state = await captureBrowserStorage(context);
-        current(identity);
         await handoff.page.bringToFront();
-        const session = await context.newCDPSession(handoff.page);
-        handoff.transfer = { id: identity.transferId, session, cast: new Screencast(session), signal: new AbortController() };
+        const session = await handoff.page.context().newCDPSession(handoff.page);
+        handoff.transfer = { id: identity.transferId, session, cast: new Screencast(session, handoff.context, () => handoff.documentVersion),
+          signal: new AbortController() };
         signal.throwIfAborted();
-        return state;
       })();
       handoff.opening = opening;
-      try { return { state: await opening }; }
+      try { await opening; }
       finally { handoff.opening = undefined; }
+      return { ok: true as const };
     },
     async serve(identity: TransferIdentity) {
       const active = transfer(current(identity), identity);

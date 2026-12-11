@@ -1,1 +1,1 @@
-{"jsonrpc":"2.0","id":12,"method":"worker.browser.input","params":{"toolUseId":"use-1","transferId":"cast-1","input":{"kind":"text","text":"项目记录"}}}
+{"jsonrpc":"2.0","id":12,"method":"worker.browser.input","params":{"toolUseId":"use-1","transferId":"cast-1","input":{"kind":"text","frameId":1,"text":"项目记录"}}}

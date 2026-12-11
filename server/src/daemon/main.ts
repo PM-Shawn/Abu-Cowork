@@ -119,10 +119,14 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       ensureCertificate: async () => { if (!options.webhookOrigin) await tls.ensureCertificate(); },
     });
   }
+  const syncBrowserPermissions = async () => { await runs?.syncBrowserPermissions(); };
   const startLink = async () => {
     const started = await startLinkServices({ store, identity, versions: options.versions, bindPort: options.port, gate: () => gate, browser: () => browser });
     registerBrowserLoginMethods(started.router, browserLogins);
     if (options.runs) {
+      for (const method of ['devices.remove', 'devices.removeOthers', 'devices.signOut'] as const) {
+        started.router.onCommitted(method, syncBrowserPermissions);
+      }
       registerRunMethods(started.router, () => runs!);
       registerBrowserTakeoverMethods(started.router, () => runs!, started.transfers);
     }
@@ -146,7 +150,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       await once(localWebhook, 'listening');
     }
   }
-  let scanLibrary = registerMigrationMethods(store, link);
+  let scanLibrary = registerMigrationMethods(store, link, undefined, syncBrowserPermissions);
   const librarySweep = setInterval(() => scanLibrary(), 1_000);
   librarySweep.unref();
   const entry: PairEntry = await pairing.startEntry(options.port, undefined, store.now);
@@ -216,6 +220,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
           throw new AdminError(`没有编号为 ${String(deviceId)} 的设备`);
         }
         await removePairedDevices({ store, registry: link.registry, transfers: link.transfers, gate: () => gate }, [deviceId]);
+        await syncBrowserPermissions();
         return { ok: true };
       }
       case 'config.setRelay': {
@@ -238,7 +243,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
         // The endpoint is bound with its relay list, so it is bound again with the new one.
         await link.stop();
         link = await startLink();
-        scanLibrary = registerMigrationMethods(store, link);
+        scanLibrary = registerMigrationMethods(store, link, undefined, syncBrowserPermissions);
         await options.extend?.(services());
         return { relay: config.relayUrl };
       }

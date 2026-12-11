@@ -29,7 +29,7 @@ it('restores a login completed on two origins in a new Chromium context', async 
       const page = await first.newPage();
       await page.goto(app);
       const site = loginSite(app);
-      const complete = logins.beginTakeover(site, await first.storageState({ indexedDB: true }));
+      const complete = logins.beginTakeover(site);
       await page.goto(idp + '/signin');
       await page.goto(app + '/signin');
       await page.evaluate(async () => {
@@ -47,7 +47,7 @@ it('restores a login completed on two origins in a new Chromium context', async 
         });
         db.close();
       });
-      complete(await first.storageState({ indexedDB: true }));
+      complete(await first.storageState({ indexedDB: true }), [app, idp]);
       await first.close();
       const next = await browser.newContext({ storageState: logins.load(site)!.state });
       const restored = await next.newPage();

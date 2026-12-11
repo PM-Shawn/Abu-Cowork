@@ -50,6 +50,7 @@ type MethodPreparation = (params: never, context: MethodContext) => Promise<unkn
 export class MethodRouter {
   private readonly handlers = new Map<string, MethodHandler<RpcMethod>>();
   private readonly preparations = new Map<string, MethodPreparation>();
+  private readonly committed = new Map<string, (params: never, result: never) => Promise<void>>();
 
   register<M extends RpcMethod>(method: M, handler: MethodHandler<M>): void {
     if (this.handlers.has(method)) throw new Error(`Method ${method} is already registered`);
@@ -67,9 +68,11 @@ export class MethodRouter {
     method: M,
     prepare: (params: Params<M>, context: MethodContext) => Promise<P>,
     commit: (params: Params<M>, context: MethodContext, prepared: P) => Result<M>,
+    afterCommit?: (params: Params<M>, result: Result<M>) => Promise<void>,
   ): void {
     this.register(method, ((params: Params<M>, context: MethodContext) => commit(params, context, context.prepared as P)) as MethodHandler<M>);
     this.preparations.set(method, prepare as MethodPreparation);
+    if (afterCommit) this.onCommitted(method, afterCommit);
   }
 
   get(method: string): MethodHandler<RpcMethod> | undefined {
@@ -78,6 +81,14 @@ export class MethodRouter {
 
   preparation(method: string): MethodPreparation | undefined {
     return this.preparations.get(method);
+  }
+
+  onCommitted<M extends RpcMethod>(method: M, listener: (params: Params<M>, result: Result<M>) => Promise<void>): void {
+    this.committed.set(method, listener);
+  }
+
+  afterCommit(method: string, params: never, result: never): Promise<void> | undefined {
+    return this.committed.get(method)?.(params, result);
   }
 }
 
@@ -281,12 +292,13 @@ export class Session {
       return result instanceof Promise ? result.then(value => schemas.result.parse(value)) : schemas.result.parse(result);
     };
     const prepare = this.deps.router.preparation(method);
-    if (!prepare) return this.deps.idempotency.run(context.device.deviceId, method, params, invoke);
-    return this.deps.idempotency.runPrepared(context.device.deviceId, method, params, async () => {
+    const result = prepare ? await this.deps.idempotency.runPrepared(context.device.deviceId, method, params, async () => {
       context.prepared = await prepare(params as never, context);
       // The device can be removed while the preparation waits.
       context.device = currentDevice();
-    }, invoke);
+    }, invoke) : await this.deps.idempotency.run(context.device.deviceId, method, params, invoke);
+    await this.deps.router.afterCommit(method, params as never, result as never);
+    return result;
   }
 
   private hello(rawParams: Record<string, unknown>): unknown {

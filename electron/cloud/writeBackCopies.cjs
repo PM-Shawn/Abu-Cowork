@@ -85,6 +85,34 @@ function holds(current, side) {
   return current.kind === side.kind && current.sha256 === side.sha256;
 }
 
+const RESTORE_PREFIX = '.abu-cloud-restore.';
+
+/**
+ * Makes `content` appear at `absolute` in one step, so no half-written file is ever under that
+ * name: it is written under a temporary name beside it, which `remember` records before the copy
+ * exists, checked, and renamed to `absolute`; `forget` runs once the temporary name is gone.
+ * Unless `replace`, `absolute` has to be free just before the rename. `content` is a file to copy
+ * (`{ kind: 'file', source, sha256, mode? }`) or a link (`{ kind: 'symlink', linkTarget, sha256 }`).
+ * 'placed'; 'taken' when the name was not free; 'differs' when the copy does not hold `content`.
+ */
+async function placeCopy(absolute, content, { remember, forget, replace = false }) {
+  const temporary = path.join(path.dirname(absolute), `${RESTORE_PREFIX}${randomUUID()}`);
+  remember(temporary);
+  if (content.kind === 'symlink') {
+    await fs.symlink(content.linkTarget, temporary);
+  } else {
+    await fs.copyFile(content.source, temporary, fs.constants.COPYFILE_EXCL);
+    if (content.mode !== undefined) await fs.chmod(temporary, content.mode);
+  }
+  let outcome = 'placed';
+  if (!holds(await sideAt(temporary), content)) outcome = 'differs';
+  else if (!replace && (await lstatOrNull(absolute)) !== null) outcome = 'taken';
+  if (outcome === 'placed') await fs.rename(temporary, absolute);
+  else await fs.unlink(temporary);
+  forget(temporary);
+  return outcome;
+}
+
 /** Copies `source` to `target` and checks the copy holds `sha256`. */
 async function copyChecked(source, target, sha256) {
   await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
@@ -97,14 +125,51 @@ async function copyChecked(source, target, sha256) {
 }
 
 /**
- * `trash` moves a file to the system trash, as undoing the file tools does.
- * @param {{ appDataDir: string, trash: (absolute: string) => Promise<void>, chooseFolder?: () => Promise<string | null> }} options
+ * `trash` moves a file to the system trash, as undoing the file tools does; `records` keeps the
+ * copies an undo is writing into the person's folder until they have their names.
+ * @param {{ appDataDir: string, records: ReturnType<typeof import('./uploadRecords.cjs').createUploadRecords>, trash: (absolute: string) => Promise<void>, chooseFolder?: () => Promise<string | null> }} options
  */
 function createWriteBackCopies(options) {
+  const { records } = options;
   const conversationPaths = paths().createConversationPaths(options.appDataDir);
   /** Per turn, the tail of its entry writes: one write-back writes one file at a time. */
   const tails = new Map();
   const selectedFolders = new Map();
+  /** The copies this run is writing now, which recovery leaves alone. */
+  const placing = new Set();
+
+  /**
+   * Deletes the copies an undo left under their temporary names when the app stopped
+   * (`placeCopy`): none of them was renamed, so none is a file the person has. A copy in a
+   * folder that is not where it was stays recorded until the folder comes back.
+   */
+  async function recover() {
+    for (const { temporary, parentIdentity } of records.restoreCopies()) {
+      if (placing.has(temporary) || !sameFolderIdentity(folderIdentity(path.dirname(temporary)), parentIdentity)) continue;
+      await fs.rm(temporary, { force: true });
+      records.forgetRestoreCopy(temporary);
+    }
+  }
+
+  /** `placeCopy` for an undo, its temporary name recorded until it is gone. */
+  async function place(absolute, content, replace) {
+    const parentIdentity = folderIdentity(path.dirname(absolute));
+    if (parentIdentity === null) return 'folderGone';
+    let temporary = null;
+    try {
+      return await placeCopy(absolute, content, {
+        replace,
+        remember: (name) => {
+          temporary = name;
+          placing.add(name);
+          records.addRestoreCopy(name, parentIdentity);
+        },
+        forget: (name) => records.forgetRestoreCopy(name),
+      });
+    } finally {
+      if (temporary !== null) placing.delete(temporary);
+    }
+  }
 
   function turnDir(conversationId, loopId) {
     return path.join(conversationPaths.changesDir(conversationOf(conversationId)), loopOf(loopId), 'write-back');
@@ -240,6 +305,7 @@ function createWriteBackCopies(options) {
      */
     async assess({ conversationId, loopId, direction, paths: wanted }) {
       const dir = turnDir(conversationId, loopId);
+      await recover();
       const value = await readEntries(dir);
       if (!value) throw copiesError('invalid', 'No write-back copies for this turn');
       const root = rootOf(dir, value);
@@ -263,14 +329,17 @@ function createWriteBackCopies(options) {
       return statuses;
     },
 
+    recover,
+
     /**
      * Gives one file what the direction gives it, while it still holds what the direction starts
      * from. Undoing first keeps the content it replaces under `after/`, which putting back
-     * writes. A file is published whole in one step; a name that appeared meanwhile is never
-     * replaced.
+     * writes. A file or link is published whole in one step (`placeCopy`); a name that appeared
+     * meanwhile is never replaced.
      */
     async restore({ conversationId, loopId, direction, path: recorded, targetPath = recorded }) {
       const dir = turnDir(conversationId, loopId);
+      await recover();
       const value = await readEntries(dir);
       const entry = value?.entries.find((item) => item.path === recorded);
       if (!entry) throw copiesError('invalid', 'The turn did not write this file');
@@ -288,27 +357,12 @@ function createWriteBackCopies(options) {
         await options.trash(absolute);
         return 'done';
       }
+      const content = to.kind === 'symlink' ? to : { ...to, source: path.join(dir, direction === 'undo' ? 'before' : 'after', entry.hash) };
       // A name that was free is only ever created, so a file that appeared meanwhile stays.
-      const created = (work) => work.then(() => 'done', (error) => {
-        if (error.code === 'EEXIST') return 'changed';
-        throw error;
-      });
-      if (to.kind === 'symlink' && from.kind === 'absent') return created(fs.symlink(to.linkTarget, absolute));
-      const temporary = path.join(path.dirname(absolute), `.abu-cloud-undo.${randomUUID()}`);
-      if (to.kind === 'symlink') {
-        await fs.symlink(to.linkTarget, temporary);
-      } else {
-        const copy = path.join(dir, direction === 'undo' ? 'before' : 'after', entry.hash);
-        if (!(await copyChecked(copy, temporary, to.sha256))) throw copiesError('invalid', 'The kept copy does not hold the recorded content');
-        await fs.chmod(temporary, to.mode);
-      }
-      if (from.kind === 'absent') {
-        const outcome = await created(fs.link(temporary, absolute));
-        await fs.unlink(temporary);
-        return outcome;
-      }
-      await fs.rename(temporary, absolute);
-      return 'done';
+      const outcome = await place(absolute, content, from.kind !== 'absent');
+      if (outcome === 'differs') throw copiesError('invalid', 'The kept copy does not hold the recorded content');
+      if (outcome === 'taken') return 'changed';
+      return outcome === 'placed' ? 'done' : outcome;
     },
   };
 }
@@ -330,4 +384,4 @@ function dispatchTurnCopies(copies, action, request) {
   return copies.assess({ conversationId, loopId, direction, paths: request.paths });
 }
 
-module.exports = { createWriteBackCopies, dispatchTurnCopies, pathHash, recordedPath };
+module.exports = { createWriteBackCopies, dispatchTurnCopies, pathHash, placeCopy, recordedPath };

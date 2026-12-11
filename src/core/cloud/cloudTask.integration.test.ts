@@ -18,7 +18,7 @@ import { createUploads, registerUploadMethods } from '../../../server/src/daemon
 import { createTasks, registerTaskMethods } from '../../../server/src/daemon/workspaces';
 import type { CloudAction } from './bridge';
 import { addFilesToCloudFolder, createCloudFolder, listCloudFolderFiles, saveCloudFolderFile } from './cloudFolders';
-import { UPLOAD_ENTRY_BYTES } from '@abu/protocol';
+import { RpcErrorCode, UPLOAD_ENTRY_BYTES } from '@abu/protocol';
 import {
   checkSpace, estimateUpload, estimateUploadSeconds, prepareCloudTask, resumeCloudTasks, scanFolder, sendCloudTask, startCloudTask, type CloudTaskDeps,
 } from './uploadPlan';
@@ -160,7 +160,7 @@ describe('cloud tasks from this computer', () => {
     const host = createTransferHost({
       dataDir: path.join(home, 'app-data'), records, publisher: filePublisher(options.writes ?? []), platform: options.platform ?? process.platform,
       clock: options.clock ?? stepClock(), chooseFolder: options.chooseFolder ?? (async () => null),
-      copies: createWriteBackCopies({ appDataDir: path.join(home, 'app-data'), trash: async () => { throw new Error('No undo expected'); } }),
+      copies: createWriteBackCopies({ appDataDir: path.join(home, 'app-data'), records, trash: async () => { throw new Error('No undo expected'); } }),
       openBulk: async () => {
         const bulk = memoryBulk(transfers, session.device.deviceId);
         bulks.push(bulk);
@@ -545,4 +545,26 @@ describe('cloud tasks from this computer', () => {
     expect(await saveCloudFolderFile(app.deps, { folderId, path: 'data.csv', sha256: sha('a,b'), executable: false, folder: downloads })).toBe('data.csv');
     expect(await read(path.join(downloads, 'data.csv'))).toBe('a,b');
   }, 60_000);
+
+  it('tells the person a file was refused when the cloud folder took another spelling of its name while it was sent, and sends it once', async () => {
+    await open(script({}));
+    const material = await folder({ 'i.txt': 'mine' });
+    const app = startApp();
+    const folderId = await createCloudFolder(app.deps, 'Material');
+    const serverFolder = path.join(fixture.store.dataDir, 'cloud-folders', folderId);
+    const puts: string[] = [];
+    const call: CloudTaskDeps['call'] = async (method, params) => {
+      const answer = await app.deps.call(method, params);
+      if (method === 'cloudFolders.files.put') {
+        puts.push(method);
+        // A task in the folder writes the other spelling while the file is on its way.
+        await fs.writeFile(path.join(serverFolder, 'ı.txt'), 'task');
+      }
+      return answer;
+    };
+    await expect(addFilesToCloudFolder({ ...app.deps, call }, folderId, [path.join(material, 'i.txt')]))
+      .rejects.toMatchObject({ name: 'CloudRpcError', code: RpcErrorCode.invalidParams });
+    expect(puts).toHaveLength(1);
+    expect(await fs.readdir(serverFolder)).toEqual(['ı.txt']);
+  }, 20_000);
 });

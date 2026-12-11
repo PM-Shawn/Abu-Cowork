@@ -132,6 +132,7 @@ export function startDeskApp(server: DeskServer, options: {
   const trashDir = path.join(options.appData, 'trash');
   const copies = createWriteBackCopies({
     appDataDir: options.appData,
+    records,
     chooseFolder: options.chooseFolder,
     trash: async (absolute) => {
       await fs.mkdir(trashDir, { recursive: true });

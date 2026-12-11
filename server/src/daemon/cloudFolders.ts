@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, copyFileSync, fchmodSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { methods, RpcErrorCode } from '@abu/protocol';
+import { methods, portablePathKey, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
 import { environmentId } from '../env/driver';
 import type { MethodRouter } from '../link/session';
@@ -31,16 +31,25 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
     return workspaceDirectory(store.dataDir, 'cloudFolder', folderId);
   }
 
-  /** A path whose folders on the way are real folders or not there yet. */
+  /** Refuses `name` when `names` hold another spelling of it that some computer takes for the same file. */
+  function spelledAsIs(names: string[], name: string, path: string): void {
+    const key = portablePathKey(name);
+    const other = names.find((entry) => entry !== name && portablePathKey(entry) === key);
+    if (other !== undefined) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} and ${other} are one name on some computers`);
+  }
+
+  /** A path whose folders on the way are real folders or not there yet, each name spelled as the folder holds it. */
   function writablePath(root: string, path: string): string {
     const parts = path.split('/');
     let current = root;
     for (const part of parts.slice(0, -1)) {
+      spelledAsIs(readdirSync(current), part, path);
       current = join(current, part);
       const stat = lstatSync(current, { throwIfNoEntry: false });
       if (!stat) return join(root, path);
       if (!stat.isDirectory()) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not inside a folder`);
     }
+    spelledAsIs(readdirSync(current), parts.at(-1)!, path);
     const target = join(root, path);
     const existing = lstatSync(target, { throwIfNoEntry: false });
     if (existing && !existing.isFile()) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a file`);
@@ -170,6 +179,7 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
           }
           // Checked again in the folder held: a task may have changed it while the bytes arrived.
           inFolder(folderRoot(params.folderId), folders, () => {
+            spelledAsIs(readdirSync('.'), name, params.path);
             const existing = lstatSync(name, { throwIfNoEntry: false });
             if (existing && !existing.isFile()) throw new RpcFailure(RpcErrorCode.invalidParams, `${params.path} is not a file`);
             store.db.prepare(`INSERT INTO cloud_folder_puts (device_id, request_id, folder_id, path, sha256, size, transfer_id, state, temp_name)

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { RpcErrorCode } from '@abu/protocol';
 import { createLibrary } from '../daemon/library';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { manualClock, testDir, testStore, type TestDir } from '../testing/fixtures';
@@ -58,6 +59,23 @@ describe('bulk library uploads', () => {
     expect(await upload(first, 0, Buffer.alloc(file.size))).toEqual({ ok: false, reason: 'digestMismatch' });
     expect(transfers.offerUpload(deviceId, dir.path, file)).toBeTypeOf('string');
     expect(() => transfers.offerUpload(deviceId, dir.path, { ...file, size: file.size + 1 })).toThrow();
+  });
+
+  it('answers an owner that fails to take the upload with an internal error, keeps its cause in the log and releases the reservation', async () => {
+    transfers = new TransferRegistry(manualClock(), () => file.size);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const first = transfers.offerUpload(deviceId, dir.path, file, 'request', () => { throw new Error('disk detached at /srv/private'); });
+    try {
+      expect(await upload(first, 0, content)).toEqual({
+        ok: false, reason: 'refused', error: { code: RpcErrorCode.internalError, message: 'The server could not keep the uploaded file' },
+      });
+      expect(log).toHaveBeenCalledOnce();
+      expect(String(log.mock.calls[0][1])).toContain('disk detached');
+    } finally {
+      log.mockRestore();
+    }
+    expect(existsSync(join(dir.path, first))).toBe(false);
+    expect(transfers.offerUpload(deviceId, dir.path, file)).toBeTypeOf('string');
   });
 
   it('releases reservations when a device replaces, cancels or lets an offer expire', () => {

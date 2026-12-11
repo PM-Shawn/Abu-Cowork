@@ -293,19 +293,20 @@ function createCloudHost(options) {
   let transfers;
   let transferRecords;
   let copies;
+  function uploadRecords() {
+    return transferRecords ??= require('./uploadRecords.cjs').createUploadRecords(dataDir);
+  }
   function writeBackCopies() {
     return copies ??= require('./writeBackCopies.cjs').createWriteBackCopies({
-      appDataDir: options.appDataDir, trash: options.trash, chooseFolder: options.chooseFolder,
+      appDataDir: options.appDataDir, records: uploadRecords(), trash: options.trash, chooseFolder: options.chooseFolder,
     });
   }
   function transferHost() {
     if (!transfers) {
       const { createNativePublisher, createTransferHost } = require('./transfer.cjs');
-      const { createUploadRecords } = require('./uploadRecords.cjs');
-      transferRecords = createUploadRecords(dataDir);
       transfers = createTransferHost({
         dataDir,
-        records: transferRecords,
+        records: uploadRecords(),
         publisher: options.publisher ?? createNativePublisher(require('../nativeHelperManager.cjs').createNativeFileSession),
         openBulk: (server) => links().bulk(server),
         pairedServerId: () => readServer()?.serverId ?? null,

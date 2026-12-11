@@ -1,4 +1,5 @@
 import * as nodeFs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { dispatchTurnCopies } from '../../../electron/cloud/writeBackCopies.cjs';
@@ -11,6 +12,9 @@ import type { CloudAction } from './bridge';
 // calls into the same main-process code.
 
 const disk = vi.hoisted(() => ({ appData: '', home: '' }));
+
+/** The file system module the main process requires, so a test can make one of its calls fail as a disk or a stop would. */
+const mainFs: typeof import('node:fs/promises') = createRequire(import.meta.url)('node:fs/promises');
 
 vi.mock('@tauri-apps/api/path', () => ({
   appDataDir: async () => disk.appData,
@@ -149,6 +153,47 @@ describe('undoing a write-back', () => {
 
     await expect(modules.undo.undoTurn(conversationId, loopId, { authorize })).resolves.toEqual({ done: 1, notDone: [] });
     expect(await read('old.bin')).toBe(ORIGINAL);
+  });
+
+  it('puts back a file the write-back deleted on a disk that makes no hard links', async () => {
+    await nodeFs.writeFile(path.join(local, 'old.bin'), ORIGINAL);
+    const { conversationId, loopId } = await writeBackTask({ 'old.bin': ORIGINAL }, {});
+    const link = vi.spyOn(mainFs, 'link').mockRejectedValue(Object.assign(new Error('operation not supported'), { code: 'ENOTSUP' }));
+    try {
+      await expect(modules.undo.undoTurn(conversationId, loopId, { authorize })).resolves.toEqual({ done: 1, notDone: [] });
+      expect(link).not.toHaveBeenCalled();
+    } finally {
+      link.mockRestore();
+    }
+    expect(await read('old.bin')).toBe(ORIGINAL);
+    expect(await nodeFs.readdir(local)).toEqual(['old.bin']);
+  });
+
+  it('leaves no part of a deleted file in the folder when the app stopped while putting it back, and clears its copy at the next start', async () => {
+    await nodeFs.writeFile(path.join(local, 'old.bin'), ORIGINAL);
+    const { conversationId, loopId } = await writeBackTask({ 'old.bin': ORIGINAL }, {});
+    // The app stops halfway through copying the kept file into the folder.
+    const copyFile = vi.spyOn(mainFs, 'copyFile').mockImplementationOnce(async (_source, target) => {
+      await mainFs.writeFile(target, ORIGINAL.slice(0, SIZE / 2));
+      throw new Error('The app stopped');
+    });
+    try {
+      await modules.undo.undoTurn(conversationId, loopId, { authorize }).catch(() => null);
+    } finally {
+      copyFile.mockRestore();
+    }
+    expect(await present(path.join(local, 'old.bin'))).toBe(false);
+
+    await app.close();
+    app = startDeskApp(server, { appData: disk.appData, chooseFolder: async () => pick });
+    await expect(modules.undo.planTurnUndo(conversationId, loopId, 'undo', { authorize })).resolves.toEqual({
+      willRestore: [{ path: `${local}/old.bin`, display: 'old.bin', action: 'put-back' }],
+      wontRestore: [],
+    });
+    expect(await nodeFs.readdir(local)).toEqual([]);
+    await expect(modules.undo.undoTurn(conversationId, loopId, { authorize })).resolves.toEqual({ done: 1, notDone: [] });
+    expect(await read('old.bin')).toBe(ORIGINAL);
+    expect(await nodeFs.readdir(local)).toEqual(['old.bin']);
   });
 
   it('treats a replacement directory as missing when undoing a cloud deletion', async () => {

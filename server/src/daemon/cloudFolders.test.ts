@@ -264,6 +264,60 @@ describe('cloud folders', () => {
     expect((await call('cloudFolders.files.list', { folderId })).items.map((item: { path: string }) => item.path)).toEqual(['plain.txt']);
   });
 
+  it('refuses a put whose name some computer holds as the same file as another one in the folder', async () => {
+    const folderId = await create('Shared');
+    const bytes = Buffer.from('x');
+    expect(await put(folderId, 'docs/i.txt', bytes)).toEqual({ ok: true });
+    expect(await put(folderId, 'docs/Café.txt'.normalize('NFC'), bytes)).toEqual({ ok: true });
+    for (const path of ['docs/I.txt', 'docs/ı.txt', 'Docs/new.txt', 'docs/Café.txt'.normalize('NFD'), 'docs/CAFÉ.txt'.normalize('NFC')]) {
+      await expect(put(folderId, path, bytes)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    }
+    // The same spelling is the same file: the put replaces it.
+    expect(await put(folderId, 'docs/i.txt', Buffer.from('y'))).toEqual({ ok: true });
+    expect((await call('cloudFolders.files.list', { folderId })).items.map((item: { path: string }) => item.path))
+      .toEqual(['docs/Café.txt'.normalize('NFC'), 'docs/i.txt']);
+  });
+
+  describe('a put the folder refuses once its bytes arrived', () => {
+    const bytes = Buffer.from('report');
+    let folderId: string;
+    let root: string;
+
+    beforeEach(async () => {
+      folderId = await create('Shared');
+      root = join(fixture.store.dataDir, 'cloud-folders', folderId);
+      // Room for one file of this size: a second offer is made only once the first gave its space back.
+      available = bytes.length;
+    });
+
+    const offer = (path: string) =>
+      call('cloudFolders.files.put', { folderId, path, size: bytes.length, sha256: sha(bytes), mtime: MTIME, executable: false, clientRequestId: randomUUID() });
+
+    /** The refusal reached the computer, the bytes and their space are gone, and the same connection takes the next file. */
+    async function refusedThenServed(answer: unknown) {
+      expect(answer).toEqual({ ok: false, reason: 'refused', error: { code: RpcErrorCode.invalidParams, message: expect.any(String) } });
+      expect(readdirSync(join(fixture.store.dataDir, 'staging', 'cloud-folders'))).toEqual([]);
+      expect(readdirSync(join(fixture.store.dataDir, 'cloud-folder-staging', folderId))).toEqual([]);
+      expect(await bulkUpload(bulk, await offer('next.txt'), bytes)).toEqual({ ok: true });
+      expect(readFileSync(join(root, 'next.txt'), 'utf8')).toBe('report');
+    }
+
+    it('answers with the refusal when the folder took another spelling of the name some computer holds as the same file', async () => {
+      const put = await offer('i.txt');
+      // A task writes the other spelling while the bytes are on their way.
+      writeFileSync(join(root, 'ı.txt'), 'task');
+      await refusedThenServed(await bulkUpload(bulk, put, bytes));
+      expect(readdirSync(root).sort()).toEqual(['next.txt', 'ı.txt']);
+    });
+
+    it('answers with the refusal when a folder took the place of the file meanwhile', async () => {
+      const put = await offer('notes.txt');
+      mkdirSync(join(root, 'notes.txt'));
+      await refusedThenServed(await bulkUpload(bulk, put, bytes));
+      expect(lstatSync(join(root, 'notes.txt')).isDirectory()).toBe(true);
+    });
+  });
+
   it('neither lists nor sends a file that has another hard link, whose content may come from outside the folder', async () => {
     const folderId = await create('Shared');
     const root = join(fixture.store.dataDir, 'cloud-folders', folderId);

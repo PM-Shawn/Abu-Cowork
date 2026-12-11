@@ -1,12 +1,16 @@
 import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sha, startDeskApp, startDeskServer, type DeskApp, type DeskServer } from '@/test/cloudDesktop';
 import { createConversationPaths } from '@/core/session/conversationPaths';
 import { chooseWriteBackFolder, writeBack, writeBackPending } from './writeBack';
 
 const LOOP = '10000000-0000-4000-8000-000000000002';
+
+/** The file system module the main process requires, so a test can stop one of its calls halfway. */
+const mainFs: typeof import('node:fs/promises') = createRequire(import.meta.url)('node:fs/promises');
 
 // Which folders a write-back may change: only the one this computer sent the task from or the
 // one the person picked in the main process's dialog. A folder the renderer names is checked
@@ -326,6 +330,65 @@ describe('folders a write-back may change', () => {
     expect(app.records.removals()).toEqual([]);
     const turn = path.join(createConversationPaths(appData).changesDir(task.conversationId), LOOP, 'write-back');
     await expect(fs.access(path.join(turn, 'entries.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('leaves no part of a file under its name when the app stopped while putting it back, and puts it back whole at the next start', async () => {
+    const task = await server.task({ base: { 'notes.txt': 'notes' }, files: {} });
+    const appData = path.join(server.dir, 'app');
+    app = startDeskApp(server, { appData });
+    app.chooseFor(task.conversationId, local);
+    const original = path.join(local, 'notes.txt');
+    const hidden = path.join(local, '.abu-cloud-remove.10000000-0000-4000-8000-000000000003');
+    await recordRemoval(task.conversationId, hidden, original);
+    await fs.rename(original, hidden);
+    // The app stops halfway through copying the hidden file back.
+    const copyFile = vi.spyOn(mainFs, 'copyFile').mockImplementationOnce(async (_source, target) => {
+      await mainFs.writeFile(target, 'no');
+      throw new Error('The app stopped');
+    });
+    try {
+      await expect(app.deps.host('writeBack.list', { serverId: app.deps.serverId })).rejects.toThrow('The app stopped');
+    } finally {
+      copyFile.mockRestore();
+    }
+    expect(await fs.access(original).then(() => true, () => false)).toBe(false);
+    const [copy] = app.records.removals().map((removal) => removal.restoringName);
+    expect(copy).toMatch(/^\.abu-cloud-restore\./u);
+    expect((await fs.readdir(local)).sort()).toEqual([path.basename(hidden), copy].sort());
+    await app.close();
+
+    app = startDeskApp(server, { appData });
+    await app.deps.host('writeBack.list', { serverId: app.deps.serverId });
+    expect(await fs.readdir(local)).toEqual(['notes.txt']);
+    expect(await fs.readFile(original, 'utf8')).toBe('notes');
+    expect(app.records.removals()).toEqual([]);
+  });
+
+  it('keeps a file the person saved under the name while the put-back copied, and the deleted one in the turn backup', async () => {
+    const task = await server.task({ base: { 'notes.txt': 'notes' }, files: {} });
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app') });
+    app.chooseFor(task.conversationId, local);
+    const original = path.join(local, 'notes.txt');
+    const hidden = path.join(local, '.abu-cloud-remove.10000000-0000-4000-8000-000000000003');
+    const kept = { conversationId: task.conversationId, loopId: LOOP, root: local, absolute: original, after: { kind: 'absent' } };
+    await recordRemoval(task.conversationId, hidden, original);
+    await fs.rename(original, hidden);
+    const copy = mainFs.copyFile.bind(mainFs);
+    const copyFile = vi.spyOn(mainFs, 'copyFile').mockImplementationOnce(async (source, target, mode) => {
+      await copy(source, target, mode);
+      await mainFs.writeFile(original, 'saved by the person');
+    });
+    try {
+      await app.deps.host('writeBack.list', { serverId: app.deps.serverId });
+    } finally {
+      copyFile.mockRestore();
+    }
+    expect(await fs.readdir(local)).toEqual(['notes.txt']);
+    expect(await fs.readFile(original, 'utf8')).toBe('saved by the person');
+    expect(app.records.removals()).toEqual([]);
+    await fs.rename(original, path.join(local, 'saved.txt'));
+    await expect(app.copies.restore({ ...kept, direction: 'undo', path: original })).resolves.toBe('done');
+    expect(await fs.readFile(original, 'utf8')).toBe('notes');
   });
 
   it.skipIf(process.platform === 'win32')('keeps the new file and the link in the turn backup when the name of a deleted link was taken', async () => {

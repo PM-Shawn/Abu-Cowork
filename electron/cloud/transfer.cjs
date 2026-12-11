@@ -13,6 +13,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { CHUNK_BYTES, linkStaysInFolder, scanFolder, uploadExclusion } = require('./scanWorker.cjs');
 const { folderIdentity, sameFolderIdentity } = require('./folderIdentity.cjs');
+const { placeCopy } = require('./writeBackCopies.cjs');
 
 const READ_CHUNK = 256 * 1024;
 const CHANGED = Symbol('changed');
@@ -95,7 +96,7 @@ async function lstatOrNull(file) {
   }
 }
 
-/** The server's one-line answer to an upload stream: `{ok: true}` or `{ok: false, reason}`. */
+/** The server's one-line answer to an upload stream (`bulkUploadAckSchema`). */
 async function readAck(channel) {
   let reply = Buffer.alloc(0);
   for (let chunk = await channel.read(MAX_ACK_BYTES); chunk !== null; chunk = await channel.read(MAX_ACK_BYTES)) {
@@ -104,9 +105,9 @@ async function readAck(channel) {
   }
   const line = reply.toString('utf8');
   if (!line.endsWith('\n') || line.indexOf('\n') !== line.length - 1) throw hostError('invalid', 'Invalid upload acknowledgement');
-  const result = JSON.parse(line);
-  if (result?.ok !== true && (result?.ok !== false || typeof result.reason !== 'string')) throw hostError('invalid', 'Invalid upload acknowledgement');
-  return result;
+  const result = protocol().bulkUploadAckSchema.safeParse(JSON.parse(line));
+  if (!result.success) throw hostError('invalid', 'Invalid upload acknowledgement');
+  return result.data;
 }
 
 /** 「名（云端）.ext」, then 「名（云端 2）.ext」, 「名（云端 3）.ext」... (tech plan §11.2 step 3). */
@@ -701,9 +702,14 @@ function createTransferHost(options) {
    * Restores interrupted deletes when the parent is available: the hidden entry is put back under
    * its name, and the hidden name is deleted once the name holds the same content. If the name
    * holds something else, the new entry keeps its name and the hidden entry goes into the turn backup.
+   * A copy an earlier put-back left under its temporary name (`restoringName`) is deleted first.
    */
-  async function recoverRemoval({ hidden, original, root, rootIdentity, parentIdentity, conversationId, loopId }) {
+  async function recoverRemoval({ hidden, original, root, rootIdentity, parentIdentity, conversationId, loopId, restoringName = null }) {
     if (!sameFolderIdentity(folderIdentity(root), rootIdentity) || !sameFolderIdentity(folderIdentity(path.dirname(original)), parentIdentity)) return;
+    if (restoringName !== null) {
+      await fs.rm(path.join(path.dirname(original), restoringName), { force: true });
+      records.setRestoring(hidden, null);
+    }
     const entry = await inspectEntry(hidden);
     if (entry.kind === 'absent') {
       records.forgetRemoval(hidden);
@@ -711,7 +717,7 @@ function createTransferHost(options) {
     }
     const turn = { conversationId, loopId };
     let current = await inspectEntry(original);
-    if (current.kind === 'absent' && (await putBack(hidden, original, entry))) current = await inspectEntry(original);
+    if (current.kind === 'absent' && (await putBack(hidden, original, entry)) === 'placed') current = await inspectEntry(original);
     // Restored when the original name holds what the hidden one does, whichever step put it there.
     if (sameContent(current, entry)) await dropKept(turn, original);
     else if (!(await keepBefore(turn, root, original, ABSENT, entry, hidden))) return;
@@ -736,17 +742,17 @@ function createTransferHost(options) {
 
   /**
    * Recreates the original name without replacing an entry saved there in the meantime: a file
-   * is copied (a clone on APFS), a link made again with its target. No hard link is made, which
-   * would follow a link on macOS and which some volumes (exFAT) do not have.
+   * is copied (a clone on APFS), a link made again with its target, under a temporary name the
+   * removal's row keeps (`restoringName`) and renamed to the original once it holds `entry`.
+   * No hard link is made, which would follow a link on macOS and which some volumes (exFAT) do
+   * not have.
    */
   async function putBack(hidden, absolute, entry) {
-    if (entry.kind !== 'file' && entry.kind !== 'symlink') return false;
-    const operation = entry.kind === 'symlink'
-      ? fs.symlink(await fs.readlink(hidden), absolute)
-      : fs.copyFile(hidden, absolute, fs.constants.COPYFILE_EXCL);
-    return operation.then(() => true, (error) => {
-      if (error.code === 'EEXIST') return false;
-      throw error;
+    if (entry.kind !== 'file' && entry.kind !== 'symlink') return 'differs';
+    const content = entry.kind === 'symlink' ? { ...entry, linkTarget: await fs.readlink(hidden) } : { ...entry, source: hidden };
+    return placeCopy(absolute, content, {
+      remember: (temporary) => records.setRestoring(hidden, path.basename(temporary)),
+      forget: () => records.setRestoring(hidden, null),
     });
   }
 
@@ -758,6 +764,7 @@ function createTransferHost(options) {
   async function dispatch(action, request, server) {
     if (action.startsWith('writeBack.')) await withRemovals(async () => {
       for (const removal of records.removals()) await recoverRemoval(removal);
+      await copies.recover();
     });
     switch (action) {
       // The preview before sending: what would be sent, with nothing kept to resume.

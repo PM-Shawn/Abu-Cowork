@@ -6,7 +6,8 @@
  * a record written before the computer slept or the app quit is there when it comes back.
  * Every row is checked against `src/core/cloud/uploadRecords.ts` when it is read and written.
  * Beside them, the last upload speed measured to each server (tech plan §11.1), the folder
- * each task's results may be written into and the write-back deletes in progress.
+ * each task's results may be written into, the write-back deletes in progress and the copies an
+ * undo of a write-back is writing.
  */
 
 const fs = require('node:fs');
@@ -59,7 +60,13 @@ function createUploadRecords(dataDir) {
         parent_device TEXT NOT NULL,
         parent_inode TEXT NOT NULL,
         conversation_id TEXT NOT NULL,
-        loop_id TEXT NOT NULL
+        loop_id TEXT NOT NULL,
+        restoring_name TEXT
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS restore_copies (
+        temporary TEXT PRIMARY KEY,
+        parent_device TEXT NOT NULL,
+        parent_inode TEXT NOT NULL
       ) STRICT;
     `);
     db.exec(`PRAGMA user_version = ${VERSION}; COMMIT;`);
@@ -129,10 +136,36 @@ function createUploadRecords(dataDir) {
       return db.prepare('SELECT * FROM removals ORDER BY rowid').all()
         .map((row) => ({ hidden: row.hidden, original: row.original, root: row.root,
           rootIdentity: { device: row.root_device, inode: row.root_inode },
-          parentIdentity: { device: row.parent_device, inode: row.parent_inode }, conversationId: row.conversation_id, loopId: row.loop_id }));
+          parentIdentity: { device: row.parent_device, inode: row.parent_inode }, conversationId: row.conversation_id, loopId: row.loop_id,
+          restoringName: row.restoring_name }));
+    },
+    /**
+     * The name, beside `original`, a put-back copies the hidden entry to before renaming it to
+     * `original`; null once that name is gone. Written before the copy exists, so a name left
+     * at start names a copy that may not be whole.
+     */
+    setRestoring(hidden, name) {
+      db.prepare('UPDATE removals SET restoring_name = ? WHERE hidden = ?').run(name, hidden);
     },
     forgetRemoval(hidden) {
       db.prepare('DELETE FROM removals WHERE hidden = ?').run(hidden);
+    },
+    /**
+     * A copy an undo or put-back of a write-back's turn is writing at `temporary`, beside the
+     * file it will be renamed to, in the folder with the identity `parentIdentity`. Written
+     * before the copy exists and forgotten once the name is gone, so a row left at start names
+     * a copy to delete.
+     */
+    addRestoreCopy(temporary, parentIdentity) {
+      db.prepare('INSERT INTO restore_copies (temporary, parent_device, parent_inode) VALUES (?, ?, ?)')
+        .run(temporary, parentIdentity.device, parentIdentity.inode);
+    },
+    restoreCopies() {
+      return db.prepare('SELECT * FROM restore_copies ORDER BY rowid').all()
+        .map((row) => ({ temporary: row.temporary, parentIdentity: { device: row.parent_device, inode: row.parent_inode } }));
+    },
+    forgetRestoreCopy(temporary) {
+      db.prepare('DELETE FROM restore_copies WHERE temporary = ?').run(temporary);
     },
     close() {
       db.close();

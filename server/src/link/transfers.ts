@@ -2,7 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, mkdirSync, rmSync, statfsSync } from 'node:fs';
 import { open, stat, type FileHandle } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { BULK_CLOSE_CHANGED, bulkHeaderSchema, MAX_LIBRARY_FILE_BYTES, MAX_SPEED_TEST_BYTES, RpcErrorCode, type BulkHeader } from '@abu/protocol';
+import {
+  BULK_CLOSE_CHANGED, bulkHeaderSchema, MAX_LIBRARY_FILE_BYTES, MAX_SPEED_TEST_BYTES, RpcErrorCode, type BulkHeader, type BulkUploadAck,
+} from '@abu/protocol';
 import type { LinkConnection, LinkStream } from '@abu/link-native';
 import type { Clock } from '../store/store';
 import { LineReader } from './lines';
@@ -44,8 +46,33 @@ interface Upload {
   confirmed: boolean;
   active: boolean;
   expiresAt: number;
-  /** Takes the staged file once its digest matched, before the sender is told. */
+  /** Takes the staged file once its digest matched, before the sender is told; what it throws is the sender's answer (`handOver`). */
   onConfirmed?: (stagedPath: string) => void;
+}
+
+/** Why an upload stream was not taken: a reason of the stream itself, or the owner's refusal as a JSON-RPC error. */
+type Refusal = Exclude<Extract<BulkUploadAck, { ok: false }>['reason'], 'refused'> | { code: number; message: string };
+
+function ackFor(refusal: Refusal | undefined): BulkUploadAck {
+  if (refusal === undefined) return { ok: true };
+  if (typeof refusal === 'string') return { ok: false, reason: refusal };
+  return { ok: false, reason: 'refused', error: refusal };
+}
+
+/**
+ * Gives a staged upload to its owner (`onConfirmed`). What the owner refuses becomes the
+ * sender's answer: an `RpcFailure` with its own code, anything else as an internal error whose
+ * cause goes to the server's log only.
+ */
+function handOver(upload: Upload): { code: number; message: string } | undefined {
+  try {
+    upload.onConfirmed?.(upload.stagedPath);
+    return undefined;
+  } catch (error) {
+    if (error instanceof RpcFailure) return { code: error.code, message: error.message };
+    console.error(`[transfers] the owner of upload ${upload.file.path} failed to take it:`, error);
+    return { code: RpcErrorCode.internalError, message: 'The server could not keep the uploaded file' };
+  }
 }
 
 /**
@@ -302,7 +329,7 @@ export class TransferRegistry {
     const test = this.speedTests.get(header.transferId);
     if (test?.deviceId === deviceId) return this.receiveSpeedTest(stream, rest, header, connection);
     const upload = this.uploads.get(header.transferId);
-    let reason: string | undefined;
+    let reason: Refusal | undefined;
     if (!upload || upload.deviceId !== deviceId) reason = 'unknownTransfer';
     else if (upload.active) reason = 'transferInProgress';
     else if (header.offset !== upload.received) reason = 'offsetMismatch';
@@ -325,7 +352,7 @@ export class TransferRegistry {
         upload.active = false;
       }
     }
-    await stream.write(Buffer.from(JSON.stringify(reason ? { ok: false, reason } : { ok: true }) + '\n'));
+    await stream.write(Buffer.from(JSON.stringify(ackFor(reason)) + '\n'));
     await stream.finish();
     return true;
   }
@@ -407,7 +434,7 @@ export class TransferRegistry {
     return false;
   }
 
-  private async stageUpload(stream: LinkStream, rest: Uint8Array, upload: Upload, id: string): Promise<string | undefined> {
+  private async stageUpload(stream: LinkStream, rest: Uint8Array, upload: Upload, id: string): Promise<Refusal | undefined> {
     let retain = false;
     try {
       const handle = await open(upload.stagedPath, upload.received === 0 ? 'w' : 'a', 0o600);
@@ -439,7 +466,9 @@ export class TransferRegistry {
       const hash = createHash('sha256');
       for await (const chunk of createReadStream(upload.stagedPath)) hash.update(chunk);
       if (hash.digest('hex') !== upload.file.sha256) return 'digestMismatch';
-      upload.onConfirmed?.(upload.stagedPath);
+      // Refused, the upload ends here: the staged bytes and their space go in `finally`.
+      const refused = handOver(upload);
+      if (refused) return refused;
       upload.confirmed = true;
       retain = true;
     } finally {

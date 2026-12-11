@@ -25,7 +25,7 @@ describe('cloud transfer host checks', () => {
       openBulk: async () => { throw new Error('No connection expected'); },
       pairedServerId: () => server.serverId,
       chooseFolder: async () => { throw new Error('No dialog expected'); },
-      copies: createWriteBackCopies({ appDataDir: path.join(dataDir, 'app'), trash: async () => { throw new Error('No undo expected'); } }),
+      copies: createWriteBackCopies({ appDataDir: path.join(dataDir, 'app'), records, trash: async () => { throw new Error('No undo expected'); } }),
     });
   });
 
@@ -93,7 +93,7 @@ describe('cloud transfer host checks', () => {
       },
       pairedServerId: () => paired,
       chooseFolder: async () => { throw new Error('No dialog expected'); },
-      copies: createWriteBackCopies({ appDataDir: path.join(dataDir, 'bulk'), trash: async () => { throw new Error('No undo expected'); } }),
+      copies: createWriteBackCopies({ appDataDir: path.join(dataDir, 'bulk'), records, trash: async () => { throw new Error('No undo expected'); } }),
       // Each reading of the clock is 10 seconds later, so a speed test sends one block.
       clock: () => (tick += 10_000),
     });
@@ -128,6 +128,7 @@ describe('cloud transfer host checks', () => {
     const closed = vi.fn(() => { throw new Error('Waited for the peer'); });
     const bulkHost = createTransferHost({
       dataDir, records, pairedServerId: () => server.serverId,
+      copies: createWriteBackCopies({ appDataDir: dataDir, records, trash: async () => { throw new Error('No undo expected'); } }),
       openBulk: async () => ({ close, closed, openStream: async () => ({
         write: async () => {}, read: async () => Buffer.from('report'),
       }) }),

@@ -4,7 +4,7 @@
  * is queued. Every step is kept in the main process's records, so an upload that stopped (the
  * computer slept, the app quit) goes on from where it was with `resumeCloudTasks`.
  */
-import { RpcErrorCode, uploadChunkSizes, uploadSpaceNeeded } from '@abu/protocol';
+import { RpcErrorCode, uploadChunkSizes, uploadSpaceNeeded, type BulkUploadAck } from '@abu/protocol';
 import { CloudRpcError, type CloudClient } from './client';
 import type { CloudAction } from './bridge';
 import type { CloudTaskRequest, FolderScan, UploadPatch, UploadRecord } from './uploadRecords';
@@ -40,6 +40,17 @@ export class UploadChunkError extends Error {
     this.name = 'UploadChunkError';
     this.reason = reason;
   }
+}
+
+/**
+ * Throws what an upload stream's answer that is not `ok` means: a refusal of the server
+ * (`refused`) is the RPC error it carries, handled as that error answering a request; any other
+ * reason is an `UploadChunkError`.
+ */
+export function requireUploaded(ack: BulkUploadAck): void {
+  if (ack.ok) return;
+  if (ack.reason === 'refused') throw new CloudRpcError(ack.error.code, ack.error.message);
+  throw new UploadChunkError(ack.reason);
 }
 
 /**
@@ -140,10 +151,9 @@ export async function sendCloudTask(deps: CloudTaskDeps, prepared: UploadRecord,
       offer = null;
     }
     if (offer) {
-      const ack = await deps.host<{ ok: boolean; reason?: string }>('upload.chunk', {
+      requireUploaded(await deps.host<BulkUploadAck>('upload.chunk', {
         serverId: deps.serverId, clientRequestId: record.clientRequestId, chunkSha256: digest, header: offer,
-      });
-      if (!ack.ok) throw new UploadChunkError(ack.reason ?? 'unknown');
+      }));
     }
     await update({ confirmed: [...record.confirmed, digest] });
     onProgress({ phase: 'uploading', sentBytes: sent(), totalBytes: scan.totalBytes });

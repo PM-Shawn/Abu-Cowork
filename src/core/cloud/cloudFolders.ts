@@ -3,8 +3,8 @@
  * again, and for scheduled tasks that run while the computer is off. The person creates one,
  * adds files from this computer, looks at them, saves them back and deletes them.
  */
-import type { CloudTaskDeps } from './uploadPlan';
-import { UploadChunkError } from './uploadPlan';
+import type { BulkUploadAck } from '@abu/protocol';
+import { requireUploaded, type CloudTaskDeps } from './uploadPlan';
 
 export interface PickedFile {
   token: string;
@@ -33,7 +33,8 @@ export const listCloudFolderFiles = async (deps: CloudTaskDeps, folderId: string
 /**
  * Adds files of this computer to a cloud folder, at the top of it under their own names; a
  * file of the same name is replaced. Sensitive files (tech plan §11.1) are refused by the main
- * process with the code `excluded`.
+ * process with the code `excluded`. A file the server refuses once its bytes arrived (the folder
+ * holds another spelling of its name) is the `CloudRpcError` of that refusal, and is not sent again.
  */
 export async function addFilesToCloudFolder(deps: CloudTaskDeps, folderId: string, paths: string[],
   onFile: (file: PickedFile) => void = () => {}): Promise<PickedFile[]> {
@@ -44,8 +45,7 @@ export async function addFilesToCloudFolder(deps: CloudTaskDeps, folderId: strin
       folderId, path: file.name, size: file.size, sha256: file.sha256, mtime: file.mtime, executable: file.executable,
       clientRequestId: deps.newRequestId(),
     });
-    const ack = await deps.host<{ ok: boolean; reason?: string }>('file.send', { serverId: deps.serverId, token: file.token, header: offer });
-    if (!ack.ok) throw new UploadChunkError(ack.reason ?? 'unknown');
+    requireUploaded(await deps.host<BulkUploadAck>('file.send', { serverId: deps.serverId, token: file.token, header: offer }));
     added.push(file);
     onFile(file);
   }

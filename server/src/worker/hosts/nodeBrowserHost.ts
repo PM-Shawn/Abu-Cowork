@@ -23,7 +23,7 @@ import type { RuntimeBrowserDialogReceipt } from '@/core/browser/runtimeBrowserO
 import { createNodeBrowserNetwork } from './nodeBrowserNetwork';
 import { createNodeBrowserDownloads } from './nodeBrowserDownloads';
 import type { AuthorizedBrowserCall, NodeBrowserInvocation } from './nodeBrowserCatalog';
-import { NodeBrowserActionError } from './nodeBrowserWorld';
+import { NodeBrowserActionError, type NodeBrowserActionOutcome } from './nodeBrowserWorld';
 import { prepareBrowserUpload } from './nodeBrowserFiles';
 
 declare const __NODE_BROWSER_CONTENT_SOURCE__: string;
@@ -38,6 +38,14 @@ function frameAncestry<T extends { frameId: string; parentFrameId?: string }>(fr
     id = frame.parentFrameId;
   }
   return chain;
+}
+
+/** An action's data for the model; after a navigation it carries where the document went. */
+function actionData(outcome: NodeBrowserActionOutcome): unknown {
+  if (outcome.navigated === undefined) return outcome.value;
+  if (outcome.value === undefined) return { success: true, navigation: outcome.navigated };
+  return outcome.value !== null && typeof outcome.value === 'object' && !Array.isArray(outcome.value)
+    ? { ...outcome.value, navigation: outcome.navigated } : { value: outcome.value, navigation: outcome.navigated };
 }
 
 type NetworkBinding = Awaited<ReturnType<Awaited<ReturnType<typeof createNodeBrowserNetwork>>['bind']>>;
@@ -427,7 +435,7 @@ export async function createNodeBrowserHost(options: {
     }
     if (errors.length === 1) throw errors[0];
     if (errors.length > 1) throw new AggregateError(errors, 'Browser cancellation acknowledgements failed');
-    return outcome.value;
+    return actionData(outcome.value);
   }
   async function keyboard(tab: Tab, payload: Record<string, unknown>, invocation: NodeBrowserInvocation) {
     await tab.resource.page.bringToFront();
@@ -456,15 +464,18 @@ export async function createNodeBrowserHost(options: {
     const expected = record.frameId === 'f0' ? invocation.authorization.expectedOrigin
       : invocation.authorization.expectedFrameOrigins?.[record.frameId];
     if (!expected || record.origin !== expected) throw new RuntimeCapabilityFailure('The focused document has no matching origin approval');
-    await record.world.currentFrame();
+    await record.world.unsent();
     invocation.signal.throwIfAborted();
     const event = keyEventFor({ key: String(payload.key), modifiers: payload.modifiers as string[] | undefined });
-    await tab.resource.session.send('Input.dispatchKeyEvent', { ...event, type: event.text ? 'keyDown' : 'rawKeyDown', unmodifiedText: event.text });
-    await record.world.currentFrame();
+    const message = `Key press: ${String(payload.key)}`;
+    const pressed = await record.world.issue(() => tab.resource.session.send('Input.dispatchKeyEvent',
+      { ...event, type: event.text ? 'keyDown' : 'rawKeyDown', unmodifiedText: event.text }));
+    // The key's release belongs to the document that received the press.
+    if (pressed.navigated !== undefined) return { success: true, message, navigation: pressed.navigated };
     invocation.signal.throwIfAborted();
     await tab.resource.session.send('Input.dispatchKeyEvent', { key: event.key, code: event.code, windowsVirtualKeyCode: event.windowsVirtualKeyCode,
       modifiers: event.modifiers, type: 'keyUp' });
-    return { success: true, message: `Key press: ${String(payload.key)}` };
+    return { success: true, message };
   }
   const backend = {
     isConnected: () => lifecycle.browser.isConnected() && !closing,
@@ -618,7 +629,7 @@ export async function createNodeBrowserHost(options: {
             invocation.signal.addEventListener('abort', cancel, { once: true });
             try {
               invocation.signal.throwIfAborted();
-              data = await main.world.evaluateMain(String(payload.code));
+              data = actionData(await main.world.evaluateMain(String(payload.code)));
             } finally { invocation.signal.removeEventListener('abort', cancel); }
           } else if (action === 'keyboard') data = await keyboard(tab, payload, invocation);
           else if (action === 'download') {

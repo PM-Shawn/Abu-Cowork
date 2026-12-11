@@ -165,13 +165,16 @@ it.each(['completed', 'retry'] as const)(
     const workerPath = join(dir.path, 'worker.mjs');
     await mkdir(profile);
     await buildWorker({ outfile: workerPath });
-    // The click shows the sign-in form on the same page, so the takeover starts after the click took effect.
+    // The click takes the tab to the sign-in page, so the takeover starts after the click took effect.
     let clicks = 0;
     const web = createServer((req, res) => {
-      if (req.url === '/clicked') { clicks++; res.writeHead(204).end(); return; }
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.end('<button id="go" onclick="new Image().src=\'/clicked\';document.getElementById(\'p\').hidden=false">Sign in</button>'
-        + '<input type="password" id="p" hidden>');
+      if (req.url === '/login') {
+        clicks++;
+        res.end('<title>Sign in</title><input type="password" id="p">');
+        return;
+      }
+      res.end('<button id="go" onclick="location.href=\'/login\'">Sign in</button>');
     });
     web.listen(0, '127.0.0.1');
     await once(web, 'listening');

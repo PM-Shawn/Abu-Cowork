@@ -547,6 +547,41 @@ describe('worker', () => {
     expect(requested.filter(url => url.startsWith('/paid'))).toEqual([]);
   }, 30_000);
 
+  it.each([
+    ['a click on a link', '<a id="go" href="/next?ref=abc">Next</a>', 'click', (tabId: number) => ({ tabId, locator: '{"css":"#go"}' })],
+    ['a click that submits a form', '<form action="/next" method="get"><input name="q" value="private"><button id="go">Send</button></form>',
+      'click', (tabId: number) => ({ tabId, locator: '{"css":"#go"}' })],
+    ['a click that calls location.assign', '<button id="go" onclick="location.assign(\'/next?step=2\')">Next</button>',
+      'click', (tabId: number) => ({ tabId, locator: '{"css":"#go"}' })],
+    ['Enter in a form field', '<form action="/next" method="get"><input id="q" name="q" value="private"></form><script>document.getElementById(\'q\').focus()</script>',
+      'keyboard', (tabId: number) => ({ tabId, key: 'Enter' })],
+  ])('returns one result naming the new page when %s navigates the tab', async (_kind, control, tool, input) => {
+    const requested: string[] = [];
+    const site = await twoSiteServer((url, response) => {
+      requested.push(url);
+      if (url === '/start?session=secret') response.end(`<title>Start</title>${control}`);
+      else if (url.startsWith('/next')) response.end('<title>Next</title><p>Arrived</p>');
+      else response.writeHead(404).end();
+    });
+    const waits: Record<string, unknown>[] = [];
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/start?session=secret' } }] };
+      if (index === 1) {
+        const { tabId } = JSON.parse(toolResults(call)['abu-browser__create_tab']) as { tabId: number };
+        return { calls: [{ id: 'go', name: 'abu-browser__' + tool, input: input(tabId) }] };
+      }
+      return 'Finished.';
+    }, params => waits.push(params));
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(waits).toEqual([]);
+    expect(run.model.calls).toHaveLength(3);
+    expect(run.model.calls[2].messages.filter(message => message.role === 'tool')).toHaveLength(2);
+    const result = JSON.parse(toolResults(run.model.calls[2])['abu-browser__' + tool]) as { success: boolean; navigation: string };
+    expect(result).toMatchObject({ success: true, navigation: `The action was sent and the page navigated to ${site.page}/next. `
+      + 'Take a fresh snapshot before acting; do not replay the action.' });
+    expect(requested.filter(url => url.startsWith('/next'))).toHaveLength(1);
+  }, 30_000);
+
   it('writes the characters of a confirmed frame only into the field it showed focused while the page moves the focus', async () => {
     const characters = 40;
     const hits = { top: 0, frame: 0 };

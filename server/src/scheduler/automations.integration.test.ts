@@ -60,6 +60,18 @@ it('keeps released history on the server and grants only the requesting computer
   expect(service.schedules.require(task.id).runs).toEqual([run]);
 }, 60_000);
 
+it('gives a scheduled conversation its own task folder before its environment is created', async () => {
+  fixture = await startRunFixture({ workerPath, scratch, answer: () => 'Ready', mountWorkspaces: true });
+  connect();
+  service.schedules.upsert(task);
+  service.start();
+  await vi.advanceTimersByTimeAsync(30_000);
+  await until(fixture, () => ['completed', 'error'].includes(service.schedules.get(task.id)?.runs[0]?.status ?? 'running'));
+  const record = service.schedules.require(task.id).runs[0];
+  expect(record.status).toBe('completed');
+  expect(existsSync(join(fixture.store.dataDir, 'workspaces', record.conversationId))).toBe(true);
+}, 60_000);
+
 it('delivers a scheduled approval through the W8 notification router while the desktop is offline', async () => {
   fixture = await startRunFixture({ workerPath, scratch, answer: () => ({ calls: [
     { name: 'run_command', id: 'review', input: { command: 'rm -f note.txt' } },

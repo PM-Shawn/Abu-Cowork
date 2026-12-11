@@ -9,6 +9,14 @@ interface NativeFrameTree {
 
 export class NodeBrowserActionError extends Error {}
 
+/** The page navigated or its frames changed while they were being read; reading again later can succeed. */
+export class PageChangedDuringObservation extends RuntimeCapabilityFailure {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PageChangedDuringObservation';
+  }
+}
+
 /** One native document's isolated world. Callers own both result and cancel ACK. */
 export function createNodeBrowserWorld(options: {
   session: CDPSession;
@@ -45,9 +53,8 @@ export function createNodeBrowserWorld(options: {
   options.session.on('Runtime.executionContextDestroyed', destroyed);
   options.session.on('Runtime.executionContextsCleared', cleared);
 
-  async function currentFrame() {
-    options.assertActive();
-    if (disposed) throw new RuntimeCapabilityFailure('Browser world is disposed');
+  /** This world's document as the frame tree shows it now, or undefined once the frame holds another document. */
+  async function liveFrame() {
     const result = await options.session.send('Page.getFrameTree');
     const find = (tree: NativeFrameTree): NativeFrameTree['frame'] | undefined => {
       if (tree.frame.id === options.frameId) return tree.frame;
@@ -58,7 +65,13 @@ export function createNodeBrowserWorld(options: {
       return undefined;
     };
     const frame = find(result.frameTree);
-    if (!frame || frame.loaderId !== options.loaderId) throw new RuntimeCapabilityFailure('Browser document changed; observe it again');
+    return frame?.loaderId === options.loaderId ? frame : undefined;
+  }
+  async function currentFrame() {
+    options.assertActive();
+    if (disposed) throw new RuntimeCapabilityFailure('Browser world is disposed');
+    const frame = await liveFrame();
+    if (!frame) throw new PageChangedDuringObservation('Browser document changed; observe it again');
     const origin = normalizeBrowserOrigin(frame.securityOrigin);
     if (!origin) throw new RuntimeCapabilityFailure('Browser frame has no authorized web origin');
     options.assertActive();
@@ -136,20 +149,70 @@ export function createNodeBrowserWorld(options: {
     void original.then(() => { pending.delete(original); }, () => { pending.delete(original); });
     return original;
   }
+  async function inspectionWorld(): Promise<number> {
+    return (await options.session.send('Page.createIsolatedWorld', { frameId: options.frameId, worldName: 'abu-browser-inspection' }))
+      .executionContextId;
+  }
   async function inspect<T>(read: () => T): Promise<T> {
     const before = await currentFrame();
-    const { executionContextId } = await options.session.send('Page.createIsolatedWorld', {
-      frameId: options.frameId, worldName: 'abu-browser-inspection',
-    });
     const result = await options.session.send('Runtime.callFunctionOn', {
-      executionContextId, functionDeclaration: read.toString(), returnByValue: true,
+      executionContextId: await inspectionWorld(), functionDeclaration: read.toString(), returnByValue: true,
     });
     if (result.exceptionDetails || (await currentFrame()).url !== before.url) {
-      throw new RuntimeCapabilityFailure('Browser document changed during inspection');
+      throw new PageChangedDuringObservation('Browser document changed during inspection');
     }
     return result.result.value as T;
   }
-  return Object.freeze({ initialize, currentFrame, start, evaluateMain, inspect, dispose(): void {
+  /** The backend identity of the node `find` returns in this document, or null when it returns null. */
+  async function inspectNode(find: () => Node | null): Promise<number | null> {
+    const before = await currentFrame();
+    const result = await options.session.send('Runtime.callFunctionOn', {
+      executionContextId: await inspectionWorld(), functionDeclaration: find.toString(), returnByValue: false,
+    });
+    if (result.exceptionDetails) throw new PageChangedDuringObservation('Browser document changed during inspection');
+    const objectId = result.result.objectId;
+    const backendNodeId = objectId ? (await options.session.send('DOM.describeNode', { objectId })).node.backendNodeId : null;
+    if (objectId) await options.session.send('Runtime.releaseObject', { objectId });
+    if ((await currentFrame()).url !== before.url) throw new PageChangedDuringObservation('Browser document changed during inspection');
+    return backendNodeId;
+  }
+  /**
+   * Calls `call` with the node itself in this document's inspection world. Null when the document or the node is no
+   * longer on the page.
+   */
+  async function callOnNode<A, R>(backendNodeId: number, call: (node: Node, argument: A) => R, argument: A): Promise<{ value: R } | null> {
+    const present = async () => {
+      options.assertActive();
+      if (disposed || !await liveFrame()) return false;
+      await options.session.send('DOM.getDocument', { depth: 0 });
+      const [nodeId] = (await options.session.send('DOM.pushNodesByBackendIdsToFrontend', { backendNodeIds: [backendNodeId] })).nodeIds;
+      return nodeId !== 0;
+    };
+    if (!await present()) return null;
+    const [called] = await Promise.allSettled([(async () => {
+      const { object } = await options.session.send('DOM.resolveNode', { backendNodeId, executionContextId: await inspectionWorld() });
+      if (!object.objectId) throw new RuntimeCapabilityFailure('Browser node has no object in its document');
+      const result = await options.session.send('Runtime.callFunctionOn', {
+        objectId: object.objectId, functionDeclaration: call.toString(), arguments: [{ objectId: object.objectId }, { value: argument }],
+        returnByValue: true,
+      });
+      // The call can make the document leave, as a field that submits its form does; its objects leave with it.
+      const [released] = await Promise.allSettled([options.session.send('Runtime.releaseObject', { objectId: object.objectId })]);
+      if (released.status === 'rejected' && await present()) throw released.reason;
+      return result;
+    })()]);
+    if (called.status === 'rejected') {
+      // The document or the node can leave the page between the check and the call; only then is the call refused.
+      if (await present()) throw called.reason;
+      return null;
+    }
+    const result = called.value;
+    if (result.exceptionDetails) {
+      throw new RuntimeCapabilityFailure('Browser node call failed: ' + (result.exceptionDetails.exception?.description ?? result.exceptionDetails.text));
+    }
+    return { value: result.result.value as R };
+  }
+  return Object.freeze({ initialize, currentFrame, start, evaluateMain, inspect, inspectNode, callOnNode, dispose(): void {
     if (pending.size) throw new RuntimeCapabilityFailure('Browser operations must finish before releasing their world');
     disposed = true;
     options.session.off('Runtime.executionContextCreated', created);

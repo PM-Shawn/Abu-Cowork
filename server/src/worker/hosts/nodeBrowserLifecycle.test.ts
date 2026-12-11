@@ -21,3 +21,22 @@ it('passes complete CDP messages over a fragmented UTF-8 pipe and observes closu
   pipe.destroy();
   await closed.promise;
 });
+
+it('settles what one CDP message starts before it delivers the next message of the same read', async () => {
+  // Playwright attaches its event listeners in the continuation of a reply, as its own transports allow.
+  const pipe = new Duplex({ read() {}, write(_data, _encoding, done) { done(); } });
+  const transport = cdpTransport(pipe);
+  const delivered: string[] = [];
+  const closed = Promise.withResolvers<void>();
+  transport.onmessage = message => {
+    const { id } = message as { id: number };
+    delivered.push(`message ${id}`);
+    void Promise.resolve().then(() => delivered.push(`continued ${id}`));
+  };
+  transport.onclose = () => closed.resolve();
+  transport.open();
+  pipe.push(Buffer.from('{"id":1,"result":{}}\0{"id":2,"result":{}}\0'));
+  pipe.push(null);
+  await closed.promise;
+  expect(delivered).toEqual(['message 1', 'continued 1', 'message 2', 'continued 2']);
+});

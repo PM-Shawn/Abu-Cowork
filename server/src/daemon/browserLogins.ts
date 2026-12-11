@@ -17,9 +17,11 @@ interface LoginVersion {
 }
 interface AppliedLogin extends LoginVersion { ref: string }
 
-function siteOfHost(host: string): string {
-  const hostname = host.toLowerCase().replace(/^\.|\.$/g, '');
-  return getDomain(hostname, { allowPrivateDomains: true }) ?? hostname;
+/** The registrable domain of a WHATWG host name; a final dot stays, because the browser keeps such a host apart. */
+function siteOfHost(hostname: string): string {
+  const domain = getDomain(hostname, { allowPrivateDomains: true });
+  if (!domain) return hostname;
+  return hostname.endsWith('.') && !domain.endsWith('.') ? domain + '.' : domain;
 }
 
 export function loginSite(url: string): string {
@@ -80,7 +82,7 @@ function scopedState(state: StorageState, origins: string[]): StorageState {
         const url = new URL(origin);
         return cookie.partitionKey === url.protocol + '//' + siteOfHost(url.hostname);
       })) && hosts.some(host => host === cookieHost(cookie) ||
-        (cookie.domain.startsWith('.') && host.endsWith(cookie.domain) && siteOfHost(host) === siteOfHost(cookie.domain)))),
+        (cookie.domain.startsWith('.') && host.endsWith(cookie.domain) && siteOfHost(host) === siteOfHost(cookieHost(cookie))))),
     origins: state.origins.filter(entry => origins.includes(entry.origin)),
   };
 }

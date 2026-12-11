@@ -115,6 +115,8 @@ interface Attempt {
   settingsRevision?: number;
   browserPermissions?: unknown;
   settingsUpdate?: Promise<unknown>;
+  /** The worker was stopped because it did not take changed website permissions. */
+  permissionsRefused?: boolean;
   /** The worker answered `worker.start`; before that a stop waits for it. */
   started: boolean;
   stopRequested: boolean;
@@ -313,12 +315,12 @@ export class RunService {
         attempt.settingsUpdate = attempt.worker.request('worker.settings', { revision: ++attempt.settingsRevision,
           settings: { browserPermissionConfigV2: config } });
       }
-      let applied = false;
-      try {
-        await attempt.settingsUpdate;
-        applied = true;
-      } finally {
-        if (!applied && attempt.worker.running()) await attempt.worker.kill();
+      // The settings are saved whatever a worker answers. A worker that did not take the new
+      // permissions is stopped, and its run continues on a new worker from its saved state.
+      const [delivered] = await Promise.allSettled([attempt.settingsUpdate]);
+      if (delivered.status === 'rejected' && attempt.worker.running()) {
+        attempt.permissionsRefused = true;
+        await attempt.worker.kill();
       }
     }));
   }
@@ -614,7 +616,9 @@ export class RunService {
     const settled = code === 0 && attempt.settled
       ? (attempt.stopRequested && attempt.settled.stopReason === 'error' ? { stopReason: 'aborted', roundsUsed: attempt.settled.roundsUsed } : attempt.settled)
       : undefined;
-    if (attempt.parked && (run.state === 'waiting' || run.state === 'queued')) {
+    if ((attempt.parked && (run.state === 'waiting' || run.state === 'queued'))
+      || (attempt.permissionsRefused && !settled && run.state === 'running')) {
+      // A worker stopped for refused permissions is handled as one that held a page for the person.
       await this.interruptBrowserRun(run, 'pageClosed');
     } else if (run.state !== 'running') {
       await this.pauseEnvironment(runId, conversationId);

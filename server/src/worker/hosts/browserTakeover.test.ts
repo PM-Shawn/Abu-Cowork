@@ -5,7 +5,7 @@ import type { DaemonChannel } from '../daemonChannel';
 import { createBrowserTakeover } from './browserTakeover';
 
 const detail = { site: 'workspace.example', origin: 'https://workspace.example', targetId: 'target' };
-const context = async () => ({ url: detail.origin, focusOrigin: null });
+const context = async () => ({ url: detail.origin, focusOrigin: null, field: null });
 function pageFixture() {
   const browser = Object.assign(new EventEmitter(), { isConnected: () => true });
   const events = Object.assign(new EventEmitter(), { frames: () => [], isClosed: () => false,

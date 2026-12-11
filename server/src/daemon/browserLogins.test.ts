@@ -66,6 +66,19 @@ it('groups login by registrable domain, including private suffixes', () => {
   expect(loginSite('https://two.github.io')).toBe('two.github.io');
 });
 
+it('keys logins by every host name the address standard parses, underscores and a final dot included', () => {
+  expect(loginSite('http://my_nas:5000/login')).toBe('my_nas');
+  expect(loginSite('http://ci.build_server.internal/')).toBe('build_server.internal');
+  expect(loginSite('https://a_b.github.io/')).toBe('a_b.github.io');
+  expect(loginSite('https://www.shop.example./')).toBe('shop.example.');
+  expect(loginSite('https://shop.example/')).toBe('shop.example');
+  const parse = (key: string) => methods['browserLogins.delete'].params.safeParse({ site: key, clientRequestId: '00000000-0000-4000-8000-000000000016' }).success;
+  for (const key of ['my_nas', 'build_server.internal', 'a_b.github.io', 'shop.example.', '127.0.0.1', '[::1]']) expect(parse(key), key).toBe(true);
+  for (const key of ['', '::1', 'EXAMPLE.com', 'shop.example:443', 'user@shop.example', 'shop.example/path', '0x7f.1']) expect(parse(key), key).toBe(false);
+  for (const key of ['my_nas', 'shop.example.']) logins.beginTakeover(key)(state, ['https://' + key]);
+  expect(methods['browserLogins.list'].result.parse(logins.list()).items.map(item => item.site)).toEqual(['my_nas', 'shop.example.']);
+});
+
 it('saves the visited site and identity provider under one encrypted login', () => {
   logins.beginTakeover(site)(state, visited);
   expect(logins.list()).toEqual({ items: [{ site, updatedAt: fixture.clock() }] });

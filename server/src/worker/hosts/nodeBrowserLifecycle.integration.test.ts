@@ -10,6 +10,7 @@ import { testDir } from '../../testing/fixtures';
 import type { DaemonChannel, DaemonParams } from '../daemonChannel';
 import { createNodeBrowserLifecycle } from './nodeBrowserLifecycle';
 import { createNodeBrowserPage } from './nodeBrowserPage';
+import { PageChangedDuringObservation } from './nodeBrowserWorld';
 import { screenContext } from './browserWait';
 
 it('opens a private context over the environment pipe and inserts composed text into its displayed page', async () => {
@@ -33,7 +34,7 @@ it('opens a private context over the environment pipe and inserts composed text 
       const resource = await createNodeBrowserPage({ page, context: host.context, source: '',
         reserveReferences: () => 0, assertActive() {}, notifyFailure(error) { throw error; } });
       const session = await host.context.newCDPSession(page);
-      const cast = new Screencast(session, () => screenContext(resource), () => 1);
+      const cast = new Screencast(session, () => screenContext(resource), () => 1, error => error instanceof PageChangedDuringObservation);
       const frame = Promise.withResolvers<void>();
       const display = new AbortController();
       const transfer = cast.serve(async () => frame.resolve(), display.signal);

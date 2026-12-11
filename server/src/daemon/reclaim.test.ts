@@ -42,11 +42,21 @@ describe('reclaimForStart', () => {
 
   it('defers the run when reclaiming every paused environment is insufficient', async () => {
     const reclaimed: string[] = [];
-    // A second running run on 4 GB: 2 × 3 GiB already exceeds 3.5 GiB.
+    // A second running run on 4 GB: 2 × 3 GiB already exceeds 3.5 GiB, so no paused environment is stopped.
     const result = await reclaimForStart({
       running: 1, totalMemoryBytes: 4 * GIB,
       paused: [paused('a', 1, GIB, reclaimed), paused('b', 2, GIB, reclaimed)],
     });
-    expect(result).toEqual({ reclaimed: ['a', 'b'], fits: false });
+    expect(result).toEqual({ reclaimed: [], fits: false });
+    expect(reclaimed).toEqual([]);
+  });
+
+  it('keeps every paused environment while a waiting page leaves no room for the next run', async () => {
+    const reclaimed: string[] = [];
+    // A 1 GiB waiting page and a 3 GiB environment exceed 3.5 GiB with nothing paused.
+    const result = await reclaimForStart({ running: 0, totalMemoryBytes: 4 * GIB, residentBytes: GIB,
+      paused: [paused('report-with-background-command', 1, 0.2 * GIB, reclaimed), paused('another-conversation', 2, 0.1 * GIB, reclaimed)] });
+    expect(result).toEqual({ reclaimed: [], fits: false });
+    expect(reclaimed).toEqual([]);
   });
 });

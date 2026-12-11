@@ -35,6 +35,11 @@ export async function createNodeBrowserNetwork(options: {
   conversationId: string;
   runId: string;
   permitsDocument(url: string, parent: string | null, invocation?: NodeBrowserInvocation): boolean;
+  /**
+   * Whether a window the page `openerId` opens belongs to the person's takeover of that page. Such a window is a tab
+   * of the takeover; its documents are checked by `permitsDocument` like every other document.
+   */
+  takeoverOpens(openerId: string): boolean;
   notifyFailure(error: RuntimeCapabilityFailure): void;
 }) {
   const session = await options.browser.newBrowserCDPSession();
@@ -72,6 +77,11 @@ export async function createNodeBrowserNetwork(options: {
     frameOwners.set(info.targetId, record);
     return record;
   }
+  function takeoverWindow(info: NativeTarget): boolean {
+    const opener = info.openerId === undefined ? undefined : targets.get(info.openerId);
+    return info.type === 'page' && !!opener && !opener.destroyed && opener.contextId === info.browserContextId
+      && options.takeoverOpens(opener.nativeId);
+  }
   async function resolveFrame(frameId: string, infos: NativeTarget[], request?: { frameId: string; url: string; document: boolean }): Promise<TargetRecord | undefined> {
     const existing = frameOwners.get(frameId);
     if (existing && !existing.destroyed) return existing;
@@ -93,6 +103,7 @@ export async function createNodeBrowserNetwork(options: {
       if (frameOwners.get(frameId) === record) return record;
     }
     if (!target || target.type !== 'page' || !target.openerId || !request?.document || request.frameId !== frameId) return undefined;
+    if (takeoverWindow(target)) return register(target);
     const source = targets.get(target.openerId);
     const lease = source && leases.get(source.nativeId);
     if (!source?.page || !lease || source.destroyed || source.contextId !== target.browserContextId
@@ -144,7 +155,9 @@ export async function createNodeBrowserNetwork(options: {
       const info = (await page.session.send('Target.getTargetInfo')).targetInfo;
       const tree = await page.nativeTree();
       if (info.type !== 'page' || info.targetId !== tree.frame.id) throw new RuntimeCapabilityFailure('Browser page target identity differs');
-      if (!created && !targets.has(info.targetId)) throw new RuntimeCapabilityFailure('This popup has no admitted original operation');
+      if (!created && !targets.has(info.targetId) && !takeoverWindow(info)) {
+        throw new RuntimeCapabilityFailure('This popup has no admitted original operation');
+      }
       const record = register(info);
       if (record.page && record.page !== page) throw new RuntimeCapabilityFailure('Browser target already belongs to another Page');
       record.page = page;
@@ -154,6 +167,7 @@ export async function createNodeBrowserNetwork(options: {
       page.session.on('Page.frameDetached', event => { frameOwners.delete(event.frameId); });
       return Object.freeze({
         nativeId: record.nativeId,
+        openerId: info.openerId,
         approvedNavigation(url: string): void { policy.approvedNavigation(record.contents, url); },
         begin(loaderId: string, invocation: NodeBrowserInvocation, popupEligible: boolean) {
           if (closing || leases.has(record.nativeId)) throw new RuntimeCapabilityFailure('This page already has an active browser operation');

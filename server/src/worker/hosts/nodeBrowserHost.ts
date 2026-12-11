@@ -28,6 +28,18 @@ import { prepareBrowserUpload } from './nodeBrowserFiles';
 
 declare const __NODE_BROWSER_CONTENT_SOURCE__: string;
 
+/** The frame an action targets and each frame above it up to the top document, as the permission gate judges them. */
+function frameAncestry<T extends { frameId: string; parentFrameId?: string }>(frames: readonly T[], frameId: string): T[] {
+  const chain: T[] = [];
+  for (let id: string | undefined = frameId; id !== undefined;) {
+    const frame = frames.find(candidate => candidate.frameId === id);
+    if (!frame || chain.includes(frame)) throw new RuntimeCapabilityFailure('Browser frame ancestry is unavailable');
+    chain.push(frame);
+    id = frame.parentFrameId;
+  }
+  return chain;
+}
+
 type NetworkBinding = Awaited<ReturnType<Awaited<ReturnType<typeof createNodeBrowserNetwork>>['bind']>>;
 interface Tab {
   id: number;
@@ -88,7 +100,9 @@ export async function createNodeBrowserHost(options: {
       const permission = invocation?.authorization;
       return !!permission && (embeddedIn ? embeddedIn === permission.expectedOrigin
         && Object.values(permission.expectedFrameOrigins ?? {}).includes(origin) : origin === permission.expectedOrigin);
-    } });
+    },
+    takeoverOpens: openerId => [...tabs.values()].some(tab => tab.network.nativeId === openerId && options.takeover.holds(tab.resource.page)),
+  });
   const tabs = new Map<number, Tab>();
   let tabSequence = 0;
   let references = 0;
@@ -268,7 +282,12 @@ export async function createNodeBrowserHost(options: {
       await Promise.allSettled([...creating]);
       if (explicitPages.has(page)) return;
       const resource = await makeResource(page);
-      await register(resource, false);
+      const tab = await register(resource, false);
+      // A window the person opened during a takeover becomes what the screen shows.
+      const opener = [...tabs.values()].find(candidate => candidate.network.nativeId === tab.network.openerId);
+      if (opener && options.takeover.holds(opener.resource.page)) {
+        await options.takeover.opened(page, opener.resource.page, () => screenContext(resource));
+      }
     })();
     own(original);
   });
@@ -330,7 +349,7 @@ export async function createNodeBrowserHost(options: {
     const frames = !navigation && tab ? await tab.resource.frames() : [];
     const explicit = typeof input.frameId === 'string' ? input.frameId : undefined;
     if (explicit && !frames.some(frame => frame.frameId === explicit)) return 'Error: Unknown browser frame';
-    const relevant = explicit ? frames.filter(frame => frame.frameId === explicit) : frames;
+    const relevant = explicit ? frameAncestry(frames, explicit) : frames;
     const origins = Object.fromEntries(relevant.flatMap(frame => frame.origin ? [[frame.frameId, frame.origin]] : []));
     const approvedConfig = options.config();
     const gate = listing ? undefined : evaluateCloudBrowserAction({ config: approvedConfig, mode: options.mode,
@@ -516,7 +535,7 @@ export async function createNodeBrowserHost(options: {
           const target = typeof payload.frameId === 'string' ? tab.resource.resolve(payload.frameId) : main;
           const navigating = action === 'navigate' && typeof payload.url === 'string';
           const topUrl = navigating ? String(payload.url) : tab.resource.page.url();
-          const relevant = navigating ? [] : typeof payload.frameId === 'string' ? [target] : frames;
+          const relevant = navigating ? [] : typeof payload.frameId === 'string' ? frameAncestry(frames, payload.frameId) : frames;
           const facts = { mode: options.mode, ceiling: options.ceiling, name: invocation.toolName, input: invocation.input,
             topUrl, frames: relevant };
           const latestConfig = options.config();

@@ -21,8 +21,9 @@ import { testDir, testStore } from '../testing/fixtures';
 import { BrowserLogins } from './browserLogins';
 import { registerBrowserTakeoverMethods } from './browserTakeover';
 import { REMINDER_DELAY_MS } from './reminders';
+import { pendingItems } from './waits';
 import { LocalEnvDriver } from './testing/localEnvDriver';
-import { runOf, startRunFixture, stateIs, until } from './testing/runFixture';
+import { runOf, startRunFixture, stateIs, toolResults, until } from './testing/runFixture';
 
 it.each([ALPN.session, ALPN.bulk])('rejects an unpaired browser connection on %s before opening its stream', async alpn => {
   const fixture = testStore();
@@ -145,6 +146,138 @@ it('keeps the page across the reminder, accepts input from its paired owner and 
     expect(JSON.stringify(fixture.model.calls[1])).toMatch(/denied|blocked/i);
     expect(new BrowserLogins(store).load('127.0.0.1')?.state.origins[0]?.localStorage)
       .toContainEqual({ name: 'entry', value: '项目记录' });
+  } finally {
+    await fixture.close();
+    vi.useRealTimers();
+    chrome.kill();
+    await exited;
+    browserPipe.destroy();
+    hostPipe.destroy();
+    await new Promise<void>((resolve, reject) => web.close(err => err ? reject(err) : resolve()));
+    dir.remove();
+  }
+}, 60_000);
+
+it.each(['completed', 'retry'] as const)(
+  'after a restart during the sign-in a click opened, hands the model one closed-page result and asks the person about the click (%s)', async choice => {
+    const dir = testDir();
+    const profile = join(dir.path, 'profile');
+    const workerPath = join(dir.path, 'worker.mjs');
+    await mkdir(profile);
+    await buildWorker({ outfile: workerPath });
+    // The click shows the sign-in form on the same page, so the takeover starts after the click took effect.
+    let clicks = 0;
+    const web = createServer((req, res) => {
+      if (req.url === '/clicked') { clicks++; res.writeHead(204).end(); return; }
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.end('<button id="go" onclick="new Image().src=\'/clicked\';document.getElementById(\'p\').hidden=false">Sign in</button>'
+        + '<input type="password" id="p" hidden>');
+    });
+    web.listen(0, '127.0.0.1');
+    await once(web, 'listening');
+    const url = 'http://127.0.0.1:' + (web.address() as AddressInfo).port + '/';
+    const local = new LocalEnvDriver(join(dir.path, 'env'));
+    const chrome = spawn(chromium.executablePath(), ['--headless', '--remote-debugging-pipe', '--no-first-run', '--disable-background-networking',
+      '--user-data-dir=' + profile], { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
+    const exited = once(chrome, 'exit');
+    const [hostPipe, browserPipe] = duplexPair();
+    browserPipe.pipe(chrome.stdio[3] as Writable);
+    (chrome.stdio[4] as Readable).pipe(browserPipe);
+    const config = createBrowserPermissionConfig();
+    config.defaults.browse = 'allow';
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    vi.setSystemTime(new Date('2026-12-01T00:00:00Z'));
+    const fixture = await startRunFixture({
+      workerPath, scratch: dir.path, driver: { imageVersion: 'fixture', envDriver: {
+        open: id => local.open(id),
+        create: async id => ({ ...await local.create(id), cdp: () => hostPipe }),
+      } },
+      settings: base => ({ ...base, settings: { ...base.settings, browserPermissionConfigV2: structuredClone(config) } }),
+      answer: (call, index) => {
+        if (index === 0) return { calls: [{ id: 'open-page', name: 'abu-browser__create_tab', input: { url } }] };
+        if (index === 1) {
+          const { tabId } = JSON.parse(toolResults(call)['abu-browser__create_tab']) as { tabId: number };
+          return { calls: [{ id: 'sign-in', name: 'abu-browser__click', input: { tabId, locator: '{"css":"#go"}' } }] };
+        }
+        return 'Finished.';
+      },
+    });
+    try {
+      const conversationId = 'click-then-sign-in';
+      fixture.createConversation(conversationId);
+      fixture.service.enqueue({ conversationId, source: 'user', message: 'Sign in', hidden: false });
+      await until(fixture, stateIs(fixture, conversationId, 'waiting', 'failed', 'finished'));
+      expect(runOf(fixture, conversationId), runOf(fixture, conversationId).error ?? undefined).toMatchObject({ state: 'waiting', waiting_for: 'login' });
+      expect(fixture.store.db.prepare("SELECT state FROM external_ops WHERE tool_use_id = 'sign-in'").get()).toEqual({ state: 'started' });
+      await fixture.restart();
+      await until(fixture, stateIs(fixture, conversationId, 'waiting', 'failed', 'finished'));
+      const runId = runOf(fixture, conversationId).id;
+      expect(fixture.store.db.prepare("SELECT state, json_extract(detail,'$.reason') AS reason FROM approvals WHERE run_id = ?").all(runId))
+        .toEqual([{ state: 'cancelled', reason: 'serverRestarted' }]);
+      const [item, ...rest] = pendingItems(fixture.store, runId);
+      expect(rest).toEqual([]);
+      expect(item).toMatchObject({ kind: 'outcome' });
+      expect(item.summary).toContain('abu-browser__click');
+      fixture.service.resolveOutcome({ opId: item.id, revision: item.revision, choice });
+      await until(fixture, stateIs(fixture, conversationId, 'finished', 'failed'));
+      expect(runOf(fixture, conversationId), runOf(fixture, conversationId).error ?? undefined).toMatchObject({ state: 'finished' });
+      expect(fixture.model.calls).toHaveLength(3);
+      const { messages } = fixture.model.calls[2];
+      const click = messages.flatMap(message => message.tool_calls ?? []).find(call => call.function.name === 'abu-browser__click')!;
+      expect(messages.filter(message => message.role === 'tool' && message.tool_call_id === click.id).map(message => message.content))
+        .toEqual(['Error: The browser page closed because the server restarted.']);
+      expect(clicks).toBe(1);
+    } finally {
+      await fixture.close();
+      vi.useRealTimers();
+      chrome.kill();
+      await exited;
+      browserPipe.destroy();
+      hostPipe.destroy();
+      await new Promise<void>((resolve, reject) => web.close(err => err ? reject(err) : resolve()));
+      dir.remove();
+    }
+  }, 90_000);
+
+it('opens a page whose host name has an underscore', async () => {
+  const dir = testDir();
+  const profile = join(dir.path, 'profile');
+  const workerPath = join(dir.path, 'worker.mjs');
+  await mkdir(profile);
+  await buildWorker({ outfile: workerPath });
+  const web = createServer((_req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.end('<title>Build dashboard</title>');
+  });
+  web.listen(0, '127.0.0.1');
+  await once(web, 'listening');
+  const url = 'http://ci.build_server.internal:' + (web.address() as AddressInfo).port + '/';
+  const local = new LocalEnvDriver(join(dir.path, 'env'));
+  const chrome = spawn(chromium.executablePath(), ['--headless', '--remote-debugging-pipe', '--no-first-run', '--disable-background-networking',
+    '--host-resolver-rules=MAP ci.build_server.internal 127.0.0.1', '--user-data-dir=' + profile], { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
+  const exited = once(chrome, 'exit');
+  const [hostPipe, browserPipe] = duplexPair();
+  browserPipe.pipe(chrome.stdio[3] as Writable);
+  (chrome.stdio[4] as Readable).pipe(browserPipe);
+  const config = createBrowserPermissionConfig();
+  config.defaults.browse = 'allow';
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  vi.setSystemTime(new Date('2026-12-01T00:00:00Z'));
+  const fixture = await startRunFixture({
+    workerPath, scratch: dir.path, driver: { imageVersion: 'fixture', envDriver: {
+      open: id => local.open(id),
+      create: async id => ({ ...await local.create(id), cdp: () => hostPipe }),
+    } },
+    settings: base => ({ ...base, settings: { ...base.settings, browserPermissionConfigV2: structuredClone(config) } }),
+    answer: (_call, index) => index === 0 ? { calls: [{ id: 'open-page', name: 'abu-browser__create_tab', input: { url } }] } : 'Finished.',
+  });
+  try {
+    const conversationId = 'underscore-host';
+    fixture.createConversation(conversationId);
+    fixture.service.enqueue({ conversationId, source: 'user', message: 'Open the dashboard', hidden: false });
+    await until(fixture, stateIs(fixture, conversationId, 'waiting', 'failed', 'finished'));
+    expect(runOf(fixture, conversationId), runOf(fixture, conversationId).error ?? undefined).toMatchObject({ state: 'finished' });
+    expect(Object.values(toolResults(fixture.model.calls[1]))).toContainEqual(expect.stringContaining('Build dashboard'));
   } finally {
     await fixture.close();
     vi.useRealTimers();

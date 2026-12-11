@@ -139,7 +139,9 @@ export class BrowserTakeover {
       if (input.kind === 'frameAck') lease.displayed = true;
     });
     lease.inputTail = Promise.allSettled([delivered]).then(([result]) => {
-      if (lease.displayed && result.status === 'rejected') lease.inputFailed = true;
+      // Input refused because the focus moved or its frame is no longer the confirmed one never reached the page.
+      const refused = result.status === 'rejected' && result.reason instanceof RpcFailure && result.reason.code === RpcErrorCode.focusChanged;
+      if (lease.displayed && result.status === 'rejected' && !refused) lease.inputFailed = true;
     });
     await delivered;
   }

@@ -15,7 +15,8 @@ import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { BrowserPipe } from '../daemon/browserPipe';
 import type { DaemonResult } from './daemonChannel';
 import { createNodeContinuation } from './hosts/nodeContinuation';
-import { createDaemonStore, requestsOf, startAttempt, type AttemptOptions, type DaemonStore, type WorkerAttempt } from './testing/testDaemon';
+import { createDaemonStore, requestsOf, startAttempt, type AttemptOptions, type DaemonStore, type WorkerAttempt,
+  type WorkerRequest } from './testing/testDaemon';
 import { startFakeModel, type ModelAnswer, type ModelCall } from './testing/fakeModelServer';
 
 // The real worker bundle runs as a child process against a test daemon that
@@ -154,22 +155,35 @@ async function twoSiteServer(handler: (url: string, response: ServerResponse) =>
  * A worker whose browser tools drive a real Chromium through `env.cdp`. Logins are keyed by
  * hostname and none is saved; the person declines every browser step the worker hands over.
  */
-async function chromiumWorker(answer: Parameters<typeof fixture>[0], onWait: (params: Record<string, unknown>) => void) {
-  const run = await fixture(answer);
+type InterceptAnswer = Awaited<ReturnType<NonNullable<AttemptOptions['intercept']>>>;
+
+/** A Chromium of the run's own, reached as the daemon reaches it: over the remote debugging pipe. */
+async function ownedChromium(root: string) {
   const executable = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ?? chromium.executablePath();
   await fs.access(executable);
   const child = spawn(executable, ['--headless', '--remote-debugging-pipe', '--no-first-run', '--disable-background-networking',
-    '--user-data-dir=' + path.join(run.root, 'chromium')], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+    '--user-data-dir=' + path.join(root, 'chromium')], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
   const chromiumExit = once(child, 'close');
   const pipe = new BrowserPipe({ sink: child.stdio[3] as Writable, source: child.stdio[4] as Readable });
   cleanups.push(async () => { pipe.close(); child.kill(); await chromiumExit; });
-  let asked = false;
-  type Answer = Awaited<ReturnType<NonNullable<AttemptOptions['intercept']>>>;
-  const options = run.options({ start: { permissionMode: 'autonomous' }, intercept: async (request): Promise<Answer> => {
-    if (request.method === 'env.cdp') {
+  return {
+    pipe,
+    /** Answers `env.cdp` from the pipe; any other request is left to the caller. */
+    relay(request: WorkerRequest): Promise<InterceptAnswer> | undefined {
+      if (request.method !== 'env.cdp') return undefined;
       const response = request.params.op === 'read' ? pipe.read() : pipe.write(String(request.params.data));
       return response.then(result => ({ result }), (error: Error) => ({ error: { code: WORKER_ERROR_CODES.requestDenied, message: error.message } }));
-    }
+    },
+  };
+}
+
+async function chromiumWorker(answer: Parameters<typeof fixture>[0], onWait: (params: Record<string, unknown>) => void) {
+  const run = await fixture(answer);
+  const { pipe, relay } = await ownedChromium(run.root);
+  let asked = false;
+  const options = run.options({ start: { permissionMode: 'autonomous' }, intercept: async (request): Promise<InterceptAnswer> => {
+    const relayed = relay(request);
+    if (relayed) return relayed;
     if (request.method === 'browser.login.load') return { result: { site: new URL(String(request.params.url)).hostname } };
     if (request.method === 'browser.login.invalidate' || request.method === 'browser.login.refresh') return { result: { ok: true } };
     if (request.method === 'wait.enter') {
@@ -183,6 +197,63 @@ async function chromiumWorker(answer: Parameters<typeof fixture>[0], onWait: (pa
   } });
   options.settings.browserPermissionConfigV2 = createBrowserPermissionConfig();
   return { run, attempt: await launch(options) };
+}
+
+interface ScreenFrame { frameId: number; url: string; focusOrigin: string | null }
+
+/**
+ * A worker that hands the page it opens to the person. The test plays the desktop: it opens the display,
+ * confirms frames, sends input and finishes the wait with allow.
+ */
+async function takeoverWorker(url: string, intercept?: AttemptOptions['intercept'], after?: Parameters<typeof fixture>[0]) {
+  const run = await fixture((call, index) => index === 0 ? { calls: [{ id: 'visit', name: 'abu-browser__create_tab', input: { url } }] }
+    : after ? after(call, index) : 'Finished.');
+  const { pipe, relay } = await ownedChromium(run.root);
+  const waiting = Promise.withResolvers<string>();
+  const answered = Promise.withResolvers<void>();
+  const frames: ScreenFrame[] = [];
+  let arrived = Promise.withResolvers<void>();
+  const options = run.options({ start: { permissionMode: 'autonomous' }, intercept: async (request, attempt): Promise<InterceptAnswer> => {
+    const relayed = relay(request);
+    if (relayed) return relayed;
+    const replaced = await intercept?.(request, attempt);
+    if (replaced) return replaced;
+    if (request.method === 'browser.login.load') return { result: { site: new URL(String(request.params.url)).hostname } };
+    if (request.method === 'browser.login.invalidate' || request.method === 'browser.login.refresh') return { result: { ok: true } };
+    if (request.method === 'wait.enter') {
+      waiting.resolve(String(request.params.toolUseId));
+      await answered.promise;
+      return { result: { ok: true } };
+    }
+    if (request.method === 'browser.frame') {
+      const data = Buffer.from(String(request.params.data), 'base64');
+      frames.push(JSON.parse(data.subarray(0, data.indexOf(10)).toString()) as ScreenFrame);
+      arrived.resolve();
+      return { result: { ok: true } };
+    }
+    if (request.method === 'run.settled') pipe.close();
+    return undefined;
+  } });
+  options.settings.browserPermissionConfigV2 = createBrowserPermissionConfig();
+  const attempt = await launch(options);
+  const toolUseId = await Promise.race([waiting.promise,
+    attempt.exited.then(() => { throw new Error('The worker ended before the handoff: ' + attempt.stderr()); })]);
+  const lease = { toolUseId, transferId: 'display-1' };
+  return {
+    run, attempt, lease,
+    input: (input: Record<string, unknown>) => attempt.request('worker.browser.input', { ...lease, input }),
+    async nextFrame(): Promise<ScreenFrame> {
+      while (!frames.length) {
+        arrived = Promise.withResolvers<void>();
+        await arrived.promise;
+      }
+      return frames.shift()!;
+    },
+    finish() {
+      run.store.approvals.set(toolUseId, { decision: 'allow' });
+      answered.resolve();
+    },
+  };
 }
 
 describe('worker', () => {
@@ -298,7 +369,8 @@ describe('worker', () => {
 
     const waiting = Promise.withResolvers<string>();
     const done = Promise.withResolvers<void>();
-    const firstFrame = Promise.withResolvers<Buffer>();
+    const frames: Buffer[] = [];
+    let arrived = Promise.withResolvers<void>();
     const first = await openWorker(async request => {
       if (request.method === 'wait.enter') {
         expect(request.params).toMatchObject({ kind: 'login', detail: { site: '127.0.0.1', origin: app } });
@@ -307,7 +379,8 @@ describe('worker', () => {
         return { result: { ok: true } };
       }
       if (request.method === 'browser.frame') {
-        firstFrame.resolve(Buffer.from(String(request.params.data), 'base64'));
+        frames.push(Buffer.from(String(request.params.data), 'base64'));
+        arrived.resolve();
         return { result: { ok: true } };
       }
     });
@@ -320,14 +393,26 @@ describe('worker', () => {
     expect(first.run.model.calls).toHaveLength(1);
     expect(await first.attempt.request('worker.browser.open', lease)).toMatchObject({ result: { ok: true } });
     const serving = first.attempt.request('worker.browser.serve', lease);
-    const frame = await Promise.race([firstFrame.promise, serving.then(reply => { throw new Error(JSON.stringify(reply)); })]);
-    const newline = frame.indexOf(10);
-    expect(JSON.parse(frame.subarray(0, newline).toString())).toMatchObject({ frameId: 1, size: frame.length - newline - 1 });
-    expect(await first.attempt.request('worker.browser.input', { ...lease, input: { kind: 'frameAck', frameId: 1 } })).toMatchObject({ result: { ok: true } });
+    const servingFailed = serving.then(reply => { throw new Error(JSON.stringify(reply)); });
+    // The desktop confirms frames until one shows the password field focused, as the person sees it.
+    let shown: { frameId: number; focusOrigin: string | null };
+    for (let frameId = 1; ; frameId++) {
+      while (!frames.length) {
+        arrived = Promise.withResolvers<void>();
+        await Promise.race([arrived.promise, servingFailed]);
+      }
+      const frame = frames.shift()!;
+      const newline = frame.indexOf(10);
+      shown = JSON.parse(frame.subarray(0, newline).toString()) as typeof shown;
+      expect(shown).toMatchObject({ frameId, size: frame.length - newline - 1 });
+      expect(await first.attempt.request('worker.browser.input', { ...lease, input: { kind: 'frameAck', frameId } })).toMatchObject({ result: { ok: true } });
+      if (shown.focusOrigin === app) break;
+    }
     // Text typed against a frame the desktop never confirmed reaches no page.
-    expect(await first.attempt.request('worker.browser.input', { ...lease, input: { kind: 'text', frameId: 2, text: '登录成功' } }))
+    expect(await first.attempt.request('worker.browser.input', { ...lease, input: { kind: 'text', frameId: shown.frameId + 1, text: '登录成功' } }))
       .toMatchObject({ error: { code: RpcErrorCode.focusChanged } });
-    expect(await first.attempt.request('worker.browser.input', { ...lease, input: { kind: 'text', frameId: 1, text: '登录成功' } })).toMatchObject({ result: { ok: true } });
+    expect(await first.attempt.request('worker.browser.input', { ...lease, input: { kind: 'text', frameId: shown.frameId, text: '登录成功' } }))
+      .toMatchObject({ result: { ok: true } });
     await Promise.race([signedIn.promise, stoppedEarly, chromiumStopped]);
     const snapshot = await first.attempt.request('worker.browser.snapshot', lease);
     expect(snapshot.result).toMatchObject({ visitedOrigins: [app, identity], state: {
@@ -418,6 +503,194 @@ describe('worker', () => {
     expect(toolResults(run.model.calls[3])['abu-browser__click']).toBe('The person declined the browser step.');
     expect(requested).not.toContain('/paid');
   }, 30_000);
+
+  it('hands a click in a document nested under an embedded checkout to the person before the page receives it', async () => {
+    const release = Promise.withResolvers<void>();
+    const loaded = Promise.withResolvers<void>();
+    const requested: string[] = [];
+    const waits: { params: Record<string, unknown>; paidBefore: string[] }[] = [];
+    const site = await twoSiteServer(async (url, response) => {
+      requested.push(url);
+      if (url === '/order') response.end('<title>Order</title><iframe src="/checkout" width=600 height=400></iframe>');
+      else if (url === '/checkout') {
+        await release.promise;
+        response.end('<h1>Checkout</h1><iframe src="/fields" width=300 height=150></iframe>');
+      } else if (url === '/fields') {
+        response.end('<button id="pay" onclick="new Image().src = \'/paid-inner\'">Pay</button><img src="/fields-ready">');
+      } else if (url === '/fields-ready') {
+        loaded.resolve();
+        response.writeHead(204).end();
+      } else response.writeHead(204).end();
+    });
+    let tabId = 0;
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/order' } }] };
+      if (index === 1) {
+        ({ tabId } = JSON.parse(toolResults(call)['abu-browser__create_tab']) as { tabId: number });
+        release.resolve();
+        await loaded.promise;
+        return { calls: [{ id: 'look', name: 'abu-browser__snapshot', input: { tabId, frameId: 'f0' } }] };
+      }
+      if (index === 2) {
+        const snapshot = toolResults(call)['abu-browser__snapshot'];
+        if (!snapshot.startsWith('{')) return 'Finished.';
+        const { frames } = JSON.parse(snapshot) as { frames: { frameId: string; url: string }[] };
+        const fields = frames.find(frame => frame.url === site.page + '/fields')!;
+        return { calls: [{ id: 'pay', name: 'abu-browser__click', input: { tabId, locator: '{"css":"#pay"}', frameId: fields.frameId } }] };
+      }
+      return 'Finished.';
+    }, params => waits.push({ params, paidBefore: requested.filter(url => url.startsWith('/paid')) }));
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(waits).toEqual([{ params: expect.objectContaining({ kind: 'payment', detail: expect.objectContaining({ site: '127.0.0.1', origin: site.page }) }),
+      paidBefore: [] }]);
+    expect(toolResults(run.model.calls[3])['abu-browser__click']).toBe('The person declined the browser step.');
+    expect(requested.filter(url => url.startsWith('/paid'))).toEqual([]);
+  }, 30_000);
+
+  it('writes the characters of a confirmed frame only into the field it showed focused while the page moves the focus', async () => {
+    const characters = 40;
+    const hits = { top: 0, frame: 0 };
+    const reported = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<void>();
+    const site = await twoSiteServer(async (url, response) => {
+      // The host page moves the focus between its own field and the embedded sign-in form every 6 ms.
+      if (url === '/') response.end(`<title>Portal</title><input id="mine"><iframe id="f" src="${site.embedded}/login" width=300 height=100></iframe>`
+        + '<script>mine.addEventListener("input", () => { new Image().src = "/got-top?n=" + mine.value.length; });'
+        + 'let on = false; setInterval(() => { on = !on; if (on) mine.focus(); else document.getElementById("f").focus(); }, 6);</script>'
+        + '<script src="/held.js"></script>');
+      else if (url === '/login') response.end('<input type="password" id="p" autofocus oninput="new Image().src = \'/got-frame?n=\' + this.value.length">'
+        + '<script>window.addEventListener("focus", () => p.focus()); p.focus();</script><img src="/login-ready">');
+      else if (url === '/login-ready') {
+        ready.resolve();
+        response.writeHead(204).end();
+      } else if (url === '/held.js') {
+        await ready.promise;
+        response.setHeader('content-type', 'text/javascript');
+        response.end('');
+      } else {
+        if (url.startsWith('/got-top')) hits.top++;
+        if (url.startsWith('/got-frame')) hits.frame++;
+        if (hits.top + hits.frame === characters) reported.resolve();
+        response.writeHead(204).end();
+      }
+    });
+    const session = await takeoverWorker(site.page + '/');
+    expect(await session.attempt.request('worker.browser.open', session.lease)).toMatchObject({ result: { ok: true } });
+    const serving = session.attempt.request('worker.browser.serve', session.lease);
+    let delivered = 0;
+    for (let confirmed = 0; delivered < characters; confirmed++) {
+      expect(confirmed).toBeLessThan(5000);
+      const frame = await session.nextFrame();
+      expect(await session.input({ kind: 'frameAck', frameId: frame.frameId })).toMatchObject({ result: { ok: true } });
+      if (frame.focusOrigin !== site.embedded) continue;
+      expect(await session.input({ kind: 'text', frameId: frame.frameId, text: 'a' }), session.attempt.stderr()).toMatchObject({ result: { ok: true } });
+      delivered++;
+    }
+    await reported.promise;
+    expect(hits).toEqual({ top: 0, frame: characters });
+    expect(await session.attempt.request('worker.browser.close', session.lease)).toMatchObject({ result: { ok: true } });
+    expect(await serving).toMatchObject({ result: { ok: true } });
+    session.finish();
+    expect(await settle(session.attempt), session.attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+  }, 60_000);
+
+  it('shows a window the person opens during the takeover, returns to the page when it closes and continues the step there', async () => {
+    const requested: string[] = [];
+    const typed = Promise.withResolvers<void>();
+    const site = await twoSiteServer((url, response) => {
+      requested.push(url);
+      if (url === '/typed?n=6') typed.resolve();
+      // Each page fills the screen with the control the person presses.
+      if (url === '/') response.end('<title>Sign in</title><input type="password" autofocus style="position:fixed;left:0;top:320px"'
+        + ' oninput="new Image().src = \'/typed?n=\' + this.value.length">'
+        + '<a id="help" href="/help" target="_blank" style="position:fixed;left:0;top:0;width:400px;height:300px;display:block">Help</a>');
+      else if (url === '/help') response.end('<title>Help</title><button onclick="window.close()" style="position:fixed;left:0;top:0;width:400px;height:300px">Close</button>');
+      else if (url === '/terms') response.end('<title>Terms</title>terms');
+      else response.writeHead(204).end();
+    });
+    const session = await takeoverWorker(site.page + '/', undefined, (_call, index) => index === 1
+      ? { calls: [{ id: 'tabs', name: 'abu-browser__get_tabs', input: {} }] } : 'Finished.');
+    expect(await session.attempt.request('worker.browser.open', session.lease)).toMatchObject({ result: { ok: true } });
+    const serving = session.attempt.request('worker.browser.serve', session.lease);
+    /** Confirms frames until one shows `path`, and returns it. */
+    const shows = async (path: string) => {
+      for (;;) {
+        const frame = await session.nextFrame();
+        expect(await session.input({ kind: 'frameAck', frameId: frame.frameId })).toMatchObject({ result: { ok: true } });
+        if (new URL(frame.url).pathname === path) return frame;
+      }
+    };
+    const press = async (frame: ScreenFrame, y = 100) => {
+      const mouse = { kind: 'mouse', frameId: frame.frameId, x: 100, y, button: 'left', clickCount: 1 };
+      expect(await session.input({ ...mouse, type: 'mousePressed' })).toMatchObject({ result: { ok: true } });
+      expect(await session.input({ ...mouse, type: 'mouseReleased' })).toMatchObject({ result: { ok: true } });
+    };
+    await press(await shows('/'));
+    const help = await shows('/help');
+    expect(requested).toContain('/help');
+    await press(help);
+    // The screen shows the page again; the field the person presses takes the text.
+    await press(await shows('/'), 330);
+    let back = await shows('/');
+    while (back.focusOrigin !== site.page) back = await shows('/');
+    expect(await session.input({ kind: 'text', frameId: back.frameId, text: 'secret' }), session.attempt.stderr()).toMatchObject({ result: { ok: true } });
+    await typed.promise;
+    // A second window stays open until the person finishes; it closes with the takeover.
+    await press(back);
+    await shows('/help');
+    expect(await session.attempt.request('worker.browser.close', session.lease)).toMatchObject({ result: { ok: true } });
+    expect(await serving).toMatchObject({ result: { ok: true } });
+    session.finish();
+    expect(await settle(session.attempt), session.attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(toolResults(session.run.model.calls[1])['abu-browser__create_tab']).toContain('The person completed the browser step.');
+    const tabs = toolResults(session.run.model.calls[2])['abu-browser__get_tabs'];
+    expect(tabs).toContain(site.page + '/');
+    expect(tabs).not.toContain('/help');
+  }, 60_000);
+
+  it('saves a sign-in the person completes with another website in a window the page opened', async () => {
+    const granted = Promise.withResolvers<void>();
+    const site = await twoSiteServer((url, response) => {
+      // The page signs in through an identity website on another origin, in a window of its own.
+      if (url === '/') response.end('<title>Sign in</title><input type="password">'
+        + `<a href="${site.embedded}/authorize" target="_blank" style="position:fixed;left:0;top:0;width:400px;height:300px;display:block">Sign in with the provider</a>`);
+      else if (url === '/authorize') {
+        response.setHeader('set-cookie', 'provider=connected; Path=/');
+        response.end('<title>Provider</title><button onclick="localStorage.setItem(\'provider\', \'connected\'); new Image().src = \'/granted\'"'
+          + ' style="position:fixed;left:0;top:0;width:400px;height:300px">Allow</button>');
+      } else if (url === '/granted') {
+        granted.resolve();
+        response.writeHead(204).end();
+      } else response.writeHead(204).end();
+    });
+    const session = await takeoverWorker(site.page + '/');
+    expect(await session.attempt.request('worker.browser.open', session.lease)).toMatchObject({ result: { ok: true } });
+    const serving = session.attempt.request('worker.browser.serve', session.lease);
+    const shows = async (origin: string) => {
+      for (;;) {
+        const frame = await session.nextFrame();
+        expect(await session.input({ kind: 'frameAck', frameId: frame.frameId })).toMatchObject({ result: { ok: true } });
+        if (new URL(frame.url).origin === origin) return frame;
+      }
+    };
+    const press = async (frame: ScreenFrame) => {
+      const mouse = { kind: 'mouse', frameId: frame.frameId, x: 100, y: 100, button: 'left', clickCount: 1 };
+      expect(await session.input({ ...mouse, type: 'mousePressed' })).toMatchObject({ result: { ok: true } });
+      expect(await session.input({ ...mouse, type: 'mouseReleased' })).toMatchObject({ result: { ok: true } });
+    };
+    await press(await shows(site.page));
+    await press(await shows(site.embedded));
+    await granted.promise;
+    const snapshot = await session.attempt.request('worker.browser.snapshot', session.lease);
+    expect(snapshot.result).toMatchObject({ visitedOrigins: [site.page, site.embedded], state: {
+      cookies: expect.arrayContaining([expect.objectContaining({ domain: 'localhost', name: 'provider', value: 'connected' })]),
+      origins: expect.arrayContaining([expect.objectContaining({ origin: site.embedded, localStorage: [{ name: 'provider', value: 'connected' }] })]),
+    } });
+    expect(await session.attempt.request('worker.browser.close', session.lease)).toMatchObject({ result: { ok: true } });
+    expect(await serving).toMatchObject({ result: { ok: true } });
+    session.finish();
+    expect(await settle(session.attempt), session.attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+  }, 60_000);
 
   it('asks the person to sign in to the embedded website whose password field is on the page', async () => {
     const ready = Promise.withResolvers<void>();

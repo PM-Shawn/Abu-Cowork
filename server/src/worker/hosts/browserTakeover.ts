@@ -1,26 +1,36 @@
 import type { CDPSession, Frame, Page } from 'playwright-core';
-import { Screencast, type ScreenContext } from '../../daemon/screencast';
+import { Screencast, type ScreenContext, type ScreenSource } from '../../daemon/screencast';
 import type { DaemonChannel } from '../daemonChannel';
 import type { BrowserHandoffKind, WaitDetail } from '../waits';
 import { captureBrowserStorage } from './browserLoginState';
+import { PageChangedDuringObservation } from './nodeBrowserWorld';
 
 type BrowserInput = Parameters<Screencast['input']>[0];
 
 interface TransferIdentity { toolUseId: string; transferId: string }
 interface Transfer {
   id: string;
-  session: CDPSession;
+  /** One session per window of the takeover, so the screen can return to a window at once. */
+  sessions: Map<Window, CDPSession>;
   cast: Screencast;
   signal: AbortController;
   serving?: Promise<void>;
   closing?: Promise<void>;
 }
+/** The page that waits for the person, or a window opened from it during the takeover. */
+interface Window {
+  page: Page;
+  opener?: Window;
+  context: () => Promise<ScreenContext>;
+  documentVersion: number;
+  unwatch(): void;
+}
 interface Handoff {
   toolUseId: string;
   page: Page;
   origins: Set<string>;
-  context: () => Promise<ScreenContext>;
-  documentVersion: number;
+  windows: Window[];
+  shown: Window;
   transfer?: Transfer;
   opening?: Promise<void>;
 }
@@ -54,11 +64,64 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
       try {
         if (active.serving) await Promise.allSettled([active.serving]);
       } finally {
-        try { if (!signal.aborted && !handoff.page.isClosed()) await active.session.detach(); }
-        finally { if (handoff.transfer === active) handoff.transfer = undefined; }
+        try {
+          if (!signal.aborted) {
+            for (const [window, session] of active.sessions) if (!window.page.isClosed()) await session.detach();
+          }
+        } finally { if (handoff.transfer === active) handoff.transfer = undefined; }
       }
     })();
     return active.closing;
+  }
+
+  function source(handoff: Handoff, active: Transfer, window: Window): ScreenSource {
+    return { session: active.sessions.get(window)!, context: window.context, documentVersion: () => window.documentVersion,
+      opened: window !== handoff.windows[0], closed: () => window.page.isClosed() };
+  }
+
+  /** Shows `window` on the screen of the takeover, when the screen is open. */
+  function show(handoff: Handoff, window: Window): void {
+    handoff.shown = window;
+    const active = handoff.transfer;
+    if (active && !active.closing && active.sessions.has(window)) active.cast.show(source(handoff, active, window));
+  }
+
+  /** Follows the documents of a window; a new top document the person reached counts among the sites of the login. */
+  function watch(handoff: Handoff, window: Window): void {
+    const { page, opener } = window;
+    const changed = () => { window.documentVersion++; };
+    const visited = () => {
+      const parsed = new URL(page.mainFrame().url());
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') handoff.origins.add(parsed.origin);
+    };
+    const navigated = (frame: Frame) => {
+      changed();
+      if (handoff.transfer && frame === page.mainFrame()) visited();
+    };
+    // A window opened from the screen may have reached its first document before it is followed.
+    if (opener && handoff.transfer) visited();
+    const closed = () => {
+      window.unwatch();
+      handoff.windows = handoff.windows.filter(candidate => candidate !== window);
+      // The screen returns to the window that opened this one, or the nearest one still open above it.
+      let next = window.opener;
+      while (next && !handoff.windows.includes(next)) next = next.opener;
+      if (handoff.shown === window && next) show(handoff, next);
+    };
+    window.unwatch = () => {
+      page.off('framenavigated', navigated);
+      page.off('frameattached', changed);
+      page.off('framedetached', changed);
+      if (opener) page.off('close', closed);
+    };
+    page.on('framenavigated', navigated);
+    page.on('frameattached', changed);
+    page.on('framedetached', changed);
+    if (opener) page.once('close', closed);
+  }
+
+  function createWindow(page: Page, opener: Window | undefined, context: () => Promise<ScreenContext>): Window {
+    return { page, opener, context, documentVersion: 0, unwatch() {} };
   }
 
   return {
@@ -69,18 +132,10 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
       if (waiting) throw new Error('Another browser page already needs the person');
       const browser = page.context().browser();
       if (!browser?.isConnected() || page.isClosed()) throw new Error('The browser page is unavailable for handoff');
-      const handoff: Handoff = { toolUseId, page, context, documentVersion: 0, origins: new Set([new URL(String(detail.origin)).origin]) };
-      const changed = () => { handoff.documentVersion++; };
-      const navigated = (frame: Frame) => {
-        changed();
-        if (!handoff.transfer || frame !== page.mainFrame()) return;
-        const parsed = new URL(frame.url());
-        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') handoff.origins.add(parsed.origin);
-      };
+      const original = createWindow(page, undefined, context);
+      const handoff: Handoff = { toolUseId, page, origins: new Set([new URL(String(detail.origin)).origin]), windows: [original], shown: original };
+      watch(handoff, original);
       waiting = handoff;
-      page.on('framenavigated', navigated);
-      page.on('frameattached', changed);
-      page.on('framedetached', changed);
       const stopped = Promise.withResolvers<never>();
       const abort = () => stopped.reject(signal.reason);
       const pageClosed = () => stopped.reject(new Error('The browser page closed during the handoff'));
@@ -99,25 +154,57 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
         return decision.decision === 'allow';
       } finally {
         signal.removeEventListener('abort', abort);
-        page.off('framenavigated', navigated);
-        page.off('frameattached', changed);
-        page.off('framedetached', changed);
         page.off('close', pageClosed);
         browser.off('disconnected', disconnected);
         try {
           if (handoff.opening) await Promise.allSettled([handoff.opening]);
           if (handoff.transfer) await closeTransfer(handoff, handoff.transfer);
-        } finally { waiting = undefined; }
+        } finally {
+          waiting = undefined;
+          // The step goes on in the page that waited; the windows opened during the takeover close with it.
+          const windows = handoff.windows;
+          handoff.windows = [];
+          for (const window of windows) window.unwatch();
+          if (!signal.aborted && browser.isConnected()) {
+            for (const window of windows.slice(1)) if (!window.page.isClosed()) await window.page.close();
+          }
+        }
       }
+    },
+    /** Whether `page` is the page waiting for the person or a window opened from it during the takeover. */
+    holds(page: Page): boolean {
+      return waiting?.windows.some(window => window.page === page) ?? false;
+    },
+    /** A window `opener` opened during the takeover: the screen shows it until it closes. */
+    async opened(page: Page, opener: Page, context: () => Promise<ScreenContext>) {
+      const handoff = waiting;
+      const parent = handoff?.windows.find(window => window.page === opener);
+      if (!handoff || !parent) throw new Error('The window was opened outside the browser takeover');
+      const window = createWindow(page, parent, context);
+      watch(handoff, window);
+      handoff.windows.push(window);
+      const active = handoff.transfer;
+      if (active && !active.closing && !active.sessions.has(window)) {
+        const session = await page.context().newCDPSession(page);
+        if (handoff.transfer === active && !active.sessions.has(window)) active.sessions.set(window, session);
+        else if (!page.isClosed()) await session.detach();
+      }
+      if (handoff.windows.includes(window)) show(handoff, window);
     },
     async open(identity: TransferIdentity) {
       const handoff = current(identity);
       if (handoff.opening || handoff.transfer) throw new Error('The browser page already has a transfer');
       const opening = (async () => {
-        await handoff.page.bringToFront();
-        const session = await handoff.page.context().newCDPSession(handoff.page);
-        handoff.transfer = { id: identity.transferId, session, cast: new Screencast(session, handoff.context, () => handoff.documentVersion),
+        await handoff.shown.page.bringToFront();
+        const sessions = new Map<Window, CDPSession>();
+        for (const window of handoff.windows) sessions.set(window, await window.page.context().newCDPSession(window.page));
+        const original = handoff.windows[0];
+        const active: Transfer = { id: identity.transferId, sessions,
+          cast: new Screencast(sessions.get(original)!, original.context, () => original.documentVersion,
+            error => error instanceof PageChangedDuringObservation),
           signal: new AbortController() };
+        handoff.transfer = active;
+        if (handoff.shown !== original) active.cast.show(source(handoff, active, handoff.shown));
         signal.throwIfAborted();
       })();
       handoff.opening = opening;

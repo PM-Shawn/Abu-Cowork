@@ -10,11 +10,13 @@ export function cdpTransport(stream: Duplex): ConnectOverCDPTransport & { open()
     open() {
       if (opened) return;
       opened = true;
-      packets.on('data', (packet: string) => transport.onmessage?.(JSON.parse(packet) as object));
+      // Each message gets a task of its own, as in Playwright's own transports: Playwright attaches the
+      // listeners for a page's events in the continuation of a reply that can share a read with those events.
+      packets.on('data', (packet: string) => setImmediate(() => transport.onmessage?.(JSON.parse(packet) as object)));
       stream.once('error', () => packets.destroy(new Error('Browser connection failed')));
       stream.once('close', () => packets.destroy());
       packets.once('error', () => stream.destroy());
-      packets.once('close', () => transport.onclose?.());
+      packets.once('close', () => setImmediate(() => transport.onclose?.()));
       stream.pipe(packets);
     },
     send(message) {

@@ -11,10 +11,9 @@ const backupItem = z.strictObject({ id, createdAt: timestamp, size: uint, sha256
 const backupDownload = transfer.extend({ kind: z.literal('backup'), ...backupItem.shape, fileName: name });
 const restored = z.strictObject({ restored: z.literal(true), dataEpoch: id });
 const takeover = { conversationId: id, transferId: id };
+// A site key is a host name exactly as the WHATWG URL parser returns it; an IPv6 address keeps its brackets.
 export const BrowserLoginSiteSchema = z.string().refine(host =>
-  (z.hostname().safeParse(host).success || (host.startsWith('[') && host.endsWith(']') &&
-    z.ipv6().safeParse(host.slice(1, -1)).success)) &&
-  URL.canParse('https://' + host) && new URL('https://' + host).hostname === host);
+  host !== '' && URL.canParse('http://' + host) && new URL('http://' + host).hostname === host);
 
 const browserInput = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('frameAck'), frameId: uint }),

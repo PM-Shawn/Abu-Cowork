@@ -1,7 +1,7 @@
 import type { BrowserContext, CDPSession, Frame, Page } from 'playwright-core';
 import { RuntimeCapabilityFailure } from '@/core/tools/runtimeCapabilityFailure';
 import { normalizeBrowserOrigin } from '@/core/permissions/browserToolPolicy';
-import { createNodeBrowserWorld } from './nodeBrowserWorld';
+import { createNodeBrowserWorld, PageChangedDuringObservation } from './nodeBrowserWorld';
 
 interface FrameTree {
   frame: { id: string; loaderId: string; securityOrigin: string; url: string };
@@ -59,7 +59,7 @@ export function createNodeBrowserFrameObservations() {
       const current = state(session);
       const previous = current.frames.get(frameId);
       if (current.revision !== revision || previous?.detached || !loaderId) {
-        throw new RuntimeCapabilityFailure('Browser frame changed during observation');
+        throw new PageChangedDuringObservation('Browser frame changed during observation');
       }
       const frame = previous?.valid && previous.loaderId === loaderId && previous.parentId === parentId ? previous
         : { loaderId, parentId, generation: next(), valid: true, detached: false };
@@ -317,10 +317,10 @@ export async function createNodeBrowserPage(options: {
     const current = (await session.send('Page.getFrameTree')).frameTree.frame;
     check();
     if (current.id !== original.frame.id || current.loaderId !== original.frame.loaderId) {
-      throw new RuntimeCapabilityFailure('Browser document changed during observation');
+      throw new PageChangedDuringObservation('Browser document changed during observation');
     }
     for (const [owned, revision] of revisions) {
-      if (observations.begin(owned) !== revision) throw new RuntimeCapabilityFailure('Browser events changed during observation');
+      if (observations.begin(owned) !== revision) throw new PageChangedDuringObservation('Browser events changed during observation');
     }
     for (const [id, record] of records) {
       if (!live.has(id)) { record.world.dispose(); records.delete(id); }

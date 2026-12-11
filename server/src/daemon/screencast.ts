@@ -2,7 +2,30 @@ import { MAX_SCREEN_FRAME_BYTES, RpcErrorCode, ScreencastFrameHeaderSchema, type
 import type { z } from 'zod';
 
 type BrowserInput = z.output<(typeof methods)['browser.takeover.input']['params']>['input'];
-export type ScreenContext = { url: string; focusOrigin: string | null };
+
+/** Text, or a key event that types a character, as it is written into one field. */
+export interface FieldInput {
+  type: 'text' | 'keyDown' | 'rawKeyDown' | 'keyUp' | 'char';
+  text: string;
+  key?: string;
+  code?: string;
+  modifiers?: number;
+  autoRepeat?: boolean;
+}
+
+/** The element that had the focus in a shown frame. `write` is false once it is gone or takes no input. */
+export interface FocusedField { write(input: FieldInput): Promise<boolean> }
+
+export type ScreenContext = { url: string; focusOrigin: string | null; field: FocusedField | null };
+
+/** Text and the key events of a character without Alt, Control or Meta; the field receives them instead of the page. */
+function fieldInput(input: Exclude<BrowserInput, { kind: 'frameAck' | 'mouse' }>): FieldInput | undefined {
+  if (input.kind === 'text') return { type: 'text', text: input.text };
+  const text = input.text ?? '';
+  const character = ((input.modifiers ?? 0) & 7) === 0 && Array.from(input.key).length === 1;
+  if (!text && input.type !== 'char' && !character) return undefined;
+  return { type: input.type, text, key: input.key, code: input.code, modifiers: input.modifiers, autoRepeat: input.autoRepeat };
+}
 
 /** The input was aimed at a frame other than the one now shown; nothing reached the page. */
 class FocusChanged extends Error {
@@ -28,26 +51,68 @@ interface CastSession {
   send(method: 'Page.startScreencast', params: { format: 'jpeg'; quality: number; maxWidth: number }): Promise<unknown>;
   send(method: 'Page.screencastFrameAck', params: { sessionId: number }): Promise<unknown>;
   send(method: 'Page.stopScreencast'): Promise<unknown>;
-  send(method: 'Input.dispatchMouseEvent' | 'Input.dispatchKeyEvent' | 'Input.insertText', params: Record<string, unknown>): Promise<unknown>;
+  send(method: 'Input.dispatchMouseEvent' | 'Input.dispatchKeyEvent', params: Record<string, unknown>): Promise<unknown>;
 }
+
+/** Consecutive frames whose page changed while it was read, after which the screen ends with that error. */
+const MAX_CHANGED_READS = 50;
+
+/** A page the screen shows: its CDP session, what the screen reads from it and its document version. */
+export interface ScreenSource {
+  session: CastSession;
+  context: () => Promise<ScreenContext>;
+  documentVersion: () => number;
+  /**
+   * A window opened while the screen was shown. Its session closing leaves the screen waiting for the page it
+   * returns to; the session of any other page closing ends the screen.
+   */
+  opened: boolean;
+  /** The page closed; its session takes no more requests, even before it reports that it closed. */
+  closed(): boolean;
+}
+
+interface Shown { id: number; field: FocusedField | null; session: CastSession }
+
+const SCREENCAST = { format: 'jpeg', quality: 60, maxWidth: 800 } as const;
 
 /** The desktop acknowledges wire frame IDs. Chromium acknowledges CDP session IDs. */
 export class Screencast {
-  private readonly session: CastSession;
+  private source: ScreenSource;
   private frameId = 0;
-  private pending?: { id: number; focusOrigin: string | null; acknowledged(): void };
+  private pending?: Shown & { acknowledged(): void };
   private started = false;
-  private displayed?: { id: number; focusOrigin: string | null };
-  private readonly context: () => Promise<ScreenContext>;
-  private readonly documentVersion: () => number;
+  private serving = false;
+  private moved = false;
+  /** The frame the desktop was confirming when the screen moved to another page. */
+  private left?: number;
+  private wake?: () => void;
+  private displayed?: Shown;
+  private readonly pageChanged: (error: unknown) => boolean;
 
-  constructor(session: CastSession, context: () => Promise<ScreenContext>, documentVersion: () => number) {
-    this.session = session;
-    this.context = context;
-    this.documentVersion = documentVersion;
+  /** `pageChanged` tells a read that failed because the page changed under it; that frame is skipped. */
+  constructor(session: CastSession, context: () => Promise<ScreenContext>, documentVersion: () => number,
+    pageChanged: (error: unknown) => boolean) {
+    this.source = { session, context, documentVersion, opened: false, closed: () => false };
+    this.pageChanged = pageChanged;
+  }
+
+  /** Moves the screen to another page. Frames of the page it leaves are no longer shown, and input aimed at them is refused. */
+  show(source: ScreenSource) {
+    this.source = source;
+    this.moved = true;
+    this.displayed = undefined;
+    this.left = this.pending?.id;
+    this.pending?.acknowledged();
+    this.pending = undefined;
+    this.wake?.();
   }
 
   acknowledge(id: number) {
+    // The desktop may still confirm the frame it was shown when the screen moved; that frame takes no input.
+    if (id === this.left) {
+      this.left = undefined;
+      return;
+    }
     if (!this.pending || id !== this.pending.id) throw new Error('Unexpected browser frame acknowledgement');
     this.displayed = this.pending;
     this.pending.acknowledged();
@@ -56,24 +121,24 @@ export class Screencast {
 
   async input(input: BrowserInput) {
     if (input.kind === 'frameAck') return this.acknowledge(input.frameId);
-    const { kind, frameId, ...params } = input;
     const displayed = this.displayed;
-    if (!displayed) throw new Error('The browser is not being displayed');
-    if (frameId !== displayed.id) throw new FocusChanged();
-    // Characters go only to the website the confirmed frame named as focused.
-    const typesText = input.kind === 'text' || (input.kind === 'key' && (input.text !== undefined || input.type === 'char'));
-    if (typesText && (!displayed.focusOrigin || (await this.observe()).value?.focusOrigin !== displayed.focusOrigin ||
-      this.displayed !== displayed)) {
-      throw new FocusChanged();
+    if (!displayed) throw this.moved && this.serving ? new FocusChanged() : new Error('The browser is not being displayed');
+    if (input.frameId !== displayed.id) throw new FocusChanged();
+    // Characters are written into the element the confirmed frame showed focused, whatever has the focus now.
+    const typed = input.kind === 'mouse' ? undefined : fieldInput(input);
+    if (typed) {
+      if (!displayed.field || !await displayed.field.write(typed)) throw new FocusChanged();
+      return;
     }
-    const methods = { mouse: 'Input.dispatchMouseEvent', key: 'Input.dispatchKeyEvent', text: 'Input.insertText' } as const;
-    await this.session.send(methods[kind], params);
+    if (input.kind === 'text') throw new Error('Text input reaches the page only through its field');
+    const { kind, frameId: _frameId, ...params } = input;
+    await displayed.session.send(kind === 'mouse' ? 'Input.dispatchMouseEvent' : 'Input.dispatchKeyEvent', params);
   }
 
-  private async observe() {
-    const version = this.documentVersion();
-    const [result] = await Promise.allSettled([this.context()]);
-    if (version !== this.documentVersion()) return { version };
+  private async observe(source: ScreenSource) {
+    const version = source.documentVersion();
+    const [result] = await Promise.allSettled([source.context()]);
+    if (version !== source.documentVersion()) return { version };
     if (result.status === 'rejected') throw result.reason;
     return { version, value: result.value };
   }
@@ -82,66 +147,102 @@ export class Screencast {
     signal.throwIfAborted();
     if (this.started) throw new Error('The screencast has already started');
     this.started = true;
-    const frames: { frame: Frame; context: Promise<[PromiseSettledResult<Awaited<ReturnType<Screencast['observe']>>>]> }[] = [];
+    this.serving = true;
+    const frames: { frame: Frame; source: ScreenSource;
+      context: Promise<[PromiseSettledResult<Awaited<ReturnType<Screencast['observe']>>>]> }[] = [];
     let wake = Promise.withResolvers<void>();
     let closed = false;
-    let disconnected = false;
     let overflow = false;
+    let changedReads = 0;
+    // Sources whose session closed; nothing more is sent to them.
+    const gone = new Set<ScreenSource>();
+    const open = (source: ScreenSource) => !gone.has(source) && !source.closed();
     const stop = () => {
       closed = true;
+      this.serving = false;
       this.displayed = undefined;
       wake.resolve();
       this.pending?.acknowledged();
       this.pending = undefined;
     };
-    const receive = (frame: Frame) => {
-      if (frames.length >= 3 || frame.data.length > 4 * Math.ceil(MAX_SCREEN_FRAME_BYTES / 3)) {
-        overflow = true;
-        stop();
-        return;
-      }
-      if (closed) return;
-      frames.push({ frame, context: Promise.allSettled([this.observe()]) });
-      wake.resolve();
+    const listen = (source: ScreenSource) => {
+      const receive = (frame: Frame) => {
+        if (frames.length >= 3 || frame.data.length > 4 * Math.ceil(MAX_SCREEN_FRAME_BYTES / 3)) {
+          overflow = true;
+          stop();
+          return;
+        }
+        if (closed) return;
+        frames.push({ frame, source, context: Promise.allSettled([this.observe(source)]) });
+        wake.resolve();
+      };
+      const disconnect = () => {
+        gone.add(source);
+        if (!source.opened) stop();
+      };
+      source.session.on('Page.screencastFrame', receive);
+      source.session.on('close', disconnect);
+      return () => {
+        source.session.off('Page.screencastFrame', receive);
+        source.session.off('close', disconnect);
+      };
     };
-    const disconnect = () => { disconnected = true; stop(); };
-    this.session.on('Page.screencastFrame', receive);
-    this.session.on('close', disconnect);
+    let shown = this.source;
+    let unlisten = listen(shown);
+    this.wake = () => wake.resolve();
     signal.addEventListener('abort', stop, { once: true });
     try {
-      await this.session.send('Page.startScreencast', { format: 'jpeg', quality: 60, maxWidth: 800 });
+      await shown.session.send('Page.startScreencast', SCREENCAST);
       while (!closed) {
+        if (this.source !== shown) {
+          unlisten();
+          const left = shown;
+          const dropped = frames.splice(0);
+          await Promise.all(dropped.map(queued => queued.context));
+          if (open(left)) await left.session.send('Page.stopScreencast');
+          shown = this.source;
+          unlisten = listen(shown);
+          await shown.session.send('Page.startScreencast', SCREENCAST);
+          continue;
+        }
         const queued = frames.shift();
         if (!queued) {
           wake = Promise.withResolvers<void>();
           await wake.promise;
           continue;
         }
-        const { frame } = queued;
+        const { frame, source } = queued;
         const [observed] = await queued.context;
         if (closed) break;
-        if (observed.status === 'rejected') throw observed.reason;
-        if (!observed.value.value || observed.value.version !== this.documentVersion()) {
-          await this.session.send('Page.screencastFrameAck', { sessionId: frame.sessionId });
+        if (source !== this.source) continue;
+        if (observed.status === 'rejected' && (!this.pageChanged(observed.reason) || ++changedReads >= MAX_CHANGED_READS)) {
+          throw observed.reason;
+        }
+        if (observed.status === 'rejected' || !observed.value.value || observed.value.version !== source.documentVersion()) {
+          if (open(source)) await source.session.send('Page.screencastFrameAck', { sessionId: frame.sessionId });
           continue;
         }
+        changedReads = 0;
         const bytes = Buffer.from(frame.data, 'base64');
+        const { url, focusOrigin, field } = observed.value.value;
         const header = ScreencastFrameHeaderSchema.parse({ frameId: ++this.frameId, size: bytes.length,
-          width: frame.metadata.deviceWidth, height: frame.metadata.deviceHeight, ...observed.value.value });
+          width: frame.metadata.deviceWidth, height: frame.metadata.deviceHeight, url, focusOrigin });
         const ack = Promise.withResolvers<void>();
-        this.pending = { id: header.frameId, focusOrigin: header.focusOrigin, acknowledged: ack.resolve };
+        this.pending = { id: header.frameId, field, session: source.session, acknowledged: ack.resolve };
         await write(Buffer.concat([Buffer.from(JSON.stringify(header) + '\n'), bytes]));
         await ack.promise;
-        if (!closed) await this.session.send('Page.screencastFrameAck', { sessionId: frame.sessionId });
+        if (!closed && source === this.source && open(source)) {
+          await source.session.send('Page.screencastFrameAck', { sessionId: frame.sessionId });
+        }
       }
       if (overflow) throw new Error('Chromium exceeded the screencast frame limit');
     } finally {
       stop();
-      this.session.off('Page.screencastFrame', receive);
-      this.session.off('close', disconnect);
+      this.wake = undefined;
+      unlisten();
       signal.removeEventListener('abort', stop);
       await Promise.all(frames.map(queued => queued.context));
-      if (!disconnected) await this.session.send('Page.stopScreencast');
+      if (open(shown)) await shown.session.send('Page.stopScreencast');
     }
   }
 }

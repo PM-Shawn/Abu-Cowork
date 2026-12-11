@@ -11,15 +11,19 @@ import { createEventLog } from '../link/events';
 import { RunService } from './runs';
 import { LocalEnvDriver } from './testing/localEnvDriver';
 import { createBrowserPermissionConfig } from '@/core/permissions/browserPermissionConfig';
+import { RpcErrorCode } from '@abu/protocol';
+import { RpcFailure } from '../link/rpcFailure';
 
 /** A run service on a 4 GiB server whose workers start and wait until the test settles them. */
 async function waitingBrowserService(test: (fixture: {
   service: RunService;
   config: ReturnType<typeof createBrowserPermissionConfig>;
-  workers: { handler: workerProcess.WorkerHandler; settings: ReturnType<typeof vi.fn>; started: Promise<void>; exit(): void }[];
+  workers: { handler: workerProcess.WorkerHandler; settings: ReturnType<typeof vi.fn>; started: Promise<void>; exit(): void;
+    refuseSettings: boolean; alive: boolean }[];
   enqueue(conversationId: string): string;
   enterLogin(worker: workerProcess.WorkerHandler): Promise<unknown>;
   declineLogin(): void;
+  store: ReturnType<typeof testStore>['store'];
 }) => Promise<void>) {
   vi.useFakeTimers();
   const fixture = testStore();
@@ -34,12 +38,17 @@ async function waitingBrowserService(test: (fixture: {
     const done = Promise.withResolvers<number>();
     const started = Promise.withResolvers<void>();
     const settings = vi.fn();
-    const exit = () => done.resolve(0);
-    workers.push({ handler, settings, started: started.promise, exit });
-    return { exited: done.promise, kill: async () => { exit(); return 0; }, running: () => true, stderr: () => '',
+    const worker: Parameters<typeof test>[0]['workers'][number] = { handler, settings, started: started.promise,
+      exit: () => { worker.alive = false; done.resolve(0); }, refuseSettings: false, alive: true };
+    workers.push(worker);
+    return { exited: done.promise, kill: async () => { worker.alive = false; done.resolve(137); return 137; },
+      running: () => worker.alive, stderr: () => '',
       request: async (method, params) => {
         if (method === 'worker.start') started.resolve();
-        if (method === 'worker.settings') settings(structuredClone(params));
+        if (method === 'worker.settings') {
+          if (worker.refuseSettings) throw new Error('worker.settings was refused: the worker stopped answering');
+          settings(structuredClone(params));
+        }
         return { ok: true };
       } };
   });
@@ -49,7 +58,7 @@ async function waitingBrowserService(test: (fixture: {
     deviceTools: () => [], egress: () => { throw new Error('Unexpected network request'); } });
   try {
     await test({
-      service, config, workers,
+      service, config, workers, store,
       enqueue(conversationId) {
         store.db.prepare(`INSERT INTO conversations (id,title,location,status,permission_mode,model,created_at,updated_at)
           VALUES (?,?,'cloud','idle','standard','{}',0,0)`).run(conversationId, conversationId);
@@ -86,6 +95,42 @@ it('sends changed website permissions to the running worker and to the worker wa
     expect(workers[0].settings).toHaveBeenCalledTimes(3);
     declineLogin();
     await waiting;
+  }));
+
+it('keeps the saved permissions when a running worker refuses them, and continues the task on a new worker', () =>
+  waitingBrowserService(async ({ service, config, workers, enqueue }) => {
+    const a = enqueue('a');
+    await vi.waitUntil(() => workers[0]);
+    await workers[0].started;
+    workers[0].refuseSettings = true;
+    config.defaults.browse = 'deny';
+    await service.syncBrowserPermissions();
+    expect(workers[0].alive).toBe(false);
+    await vi.waitUntil(() => workers[1]);
+    await workers[1].started;
+    expect(service.run(a)).toMatchObject({ state: 'running', error: null });
+    await workers[1].handler.request('run.settled', { stopReason: 'completed', roundsUsed: 1 });
+    workers[1].exit();
+    await vi.waitUntil(() => service.run(a).state === 'finished');
+  }));
+
+it('keeps the saved permissions when the worker holding a page for the person refuses them, and continues on a new worker', () =>
+  waitingBrowserService(async ({ service, config, workers, enqueue, enterLogin, store }) => {
+    const a = enqueue('a');
+    await vi.waitUntil(() => workers[0]);
+    await workers[0].started;
+    const waiting = enterLogin(workers[0].handler);
+    await vi.waitUntil(() => service.run(a).state === 'waiting');
+    workers[0].refuseSettings = true;
+    config.defaults.browse = 'deny';
+    await service.syncBrowserPermissions();
+    expect(workers[0].alive).toBe(false);
+    await expect(waiting).rejects.toThrow();
+    await vi.waitUntil(() => workers[1]);
+    await workers[1].started;
+    expect(service.run(a)).toMatchObject({ state: 'running', error: null });
+    expect(store.db.prepare("SELECT state, json_extract(detail,'$.reason') AS reason FROM approvals").all())
+      .toEqual([{ state: 'cancelled', reason: 'pageClosed' }]);
   }));
 
 it('keeps a 3 GiB environment queued while a page waiting for the person holds 1 GiB, then starts the queue in order', () =>
@@ -185,6 +230,58 @@ it('records the final login after the last accepted input and closes the display
   } finally {
     delivered.resolve();
     detached.resolve();
+    fixture.dispose();
+  }
+});
+
+it('finishes after input refused for a moved focus or an expired frame, and fails done only after accepted input failed', async () => {
+  const fixture = testStore();
+  const transfers = new TransferRegistry(fixture.clock);
+  const displayed = Promise.withResolvers<void>();
+  const stopped = Promise.withResolvers<void>();
+  const state = { cookies: [], origins: [] };
+  const worker: Pick<WorkerProcess, 'running' | 'request'> = {
+    running: () => true,
+    async request(method, params) {
+      const input = params.input as { kind: string; frameId: number; text?: string } | undefined;
+      switch (method) {
+        case 'worker.browser.open': break;
+        case 'worker.browser.serve': displayed.resolve(); await stopped.promise; break;
+        case 'worker.browser.snapshot': return { state, visitedOrigins: ['https://shop.example'] };
+        case 'worker.browser.input':
+          // Frame 1 expired when frame 2 was confirmed; the focused field of frame 2 left the page for 'moved'.
+          if (input!.kind !== 'frameAck' && (input!.frameId !== 2 || input!.text === 'moved')) throw new RpcFailure(RpcErrorCode.focusChanged, 'focusChanged');
+          if (input!.text === 'broken') throw new Error('The page stopped answering');
+          break;
+        case 'worker.browser.close': stopped.resolve(); break;
+        default: throw new Error('Unexpected worker request');
+      }
+      return { ok: true };
+    },
+  };
+  const wait = new BrowserTakeover('original-tool', 'shop.example', worker, new TaskBrowserLogins(new BrowserLogins(fixture.store)));
+  try {
+    const offer = wait.open('owner', transfers);
+    const stream = { read: async () => Buffer.from(JSON.stringify(offer) + '\n'), write: async () => {}, finish: async () => {} } as LinkStream;
+    const acceptBi = vi.fn().mockResolvedValueOnce(stream).mockRejectedValue(new Error('Connection closed'));
+    const serving = expect(transfers.serve({ acceptBi, close: () => {} }, 'owner', () => {})).rejects.toThrow('Connection closed');
+    await displayed.promise;
+    const id = offer.transferId;
+    await wait.input('owner', id, { kind: 'frameAck', frameId: 1 });
+    await wait.input('owner', id, { kind: 'frameAck', frameId: 2 });
+    await expect(wait.input('owner', id, { kind: 'text', frameId: 2, text: 'broken' })).rejects.toThrow('The page stopped answering');
+    await expect(wait.snapshot('owner', id)).rejects.toMatchObject({ code: RpcErrorCode.inputFailed });
+    await expect(wait.input('owner', id, { kind: 'text', frameId: 1, text: 'expired' })).rejects.toMatchObject({ code: RpcErrorCode.focusChanged });
+    await expect(wait.input('owner', id, { kind: 'text', frameId: 2, text: 'moved' })).rejects.toMatchObject({ code: RpcErrorCode.focusChanged });
+    await wait.input('owner', id, { kind: 'text', frameId: 2, text: 'typed' });
+    const snapshot = await wait.snapshot('owner', id);
+    expect(snapshot).toEqual({ state, visitedOrigins: ['https://shop.example'] });
+    wait.save('owner', id, snapshot);
+    wait.resume();
+    await wait.continuation;
+    await serving;
+  } finally {
+    stopped.resolve();
     fixture.dispose();
   }
 });

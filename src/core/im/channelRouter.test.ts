@@ -190,6 +190,7 @@ vi.mock('@/i18n', () => ({
 
 import { imChannelRouter } from './channelRouter';
 import { sessionMapper } from './sessionMapper';
+import { resolveCapability } from './authGate';
 
 // Access private methods via type cast for testing
 type RouterInternal = {
@@ -1370,5 +1371,134 @@ describe('handleMessage dedup', () => {
     // the Rust-side connection, leaving this TS cache intact across reconnects.
     router.recentMessageIds.set('dingtalk:after-stop', FIXED_TIMESTAMP);
     expect(router.recentMessageIds.size).toBe(1);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────
+// The allowlist mark of the sender, computed with the capability and carried
+// in the run's IM context. `recall` opens past conversations on it.
+// ─────────────────────────────────────────────────────────────────
+
+describe('sender allowlist mark in the IM context', () => {
+  let realResolveCapability: typeof resolveCapability;
+
+  beforeEach(async () => {
+    // This file stubs resolveCapability; these tests run the real one.
+    realResolveCapability = (await vi.importActual<typeof import('./authGate')>('./authGate')).resolveCapability;
+    vi.mocked(resolveCapability).mockImplementation(realResolveCapability);
+    const internal = getInternal();
+    internal.recentMessageIds.clear();
+    internal.runningCount = 0;
+    internal.activeSessions.clear();
+    internal.sessionQueues.clear();
+    internal.queuedMessages.length = 0;
+    for (const k of Object.keys(mockChannels)) delete mockChannels[k];
+    mockRunAgentLoop.mockReset();
+    mockRunAgentLoop.mockResolvedValue({ reason: 'completed' });
+  });
+
+  afterEach(() => {
+    vi.mocked(resolveCapability).mockImplementation(() => ({ allowed: true, capability: 'safe_tools' }) as never);
+    const internal = getInternal();
+    internal.runningCount = 0;
+    internal.activeSessions.clear();
+    internal.sessionQueues.clear();
+    for (const k of Object.keys(mockChannels)) delete mockChannels[k];
+  });
+
+  function dispatch(allowedUsers: string[], senderId: string): void {
+    mockChannels['ch1'] = makeChannel({ responseMode: 'all_messages', allowedUsers });
+    getInternal().dispatchMessage(makeMessage({
+      senderId,
+      isDirect: true,
+      replyContext: { platform: 'dingtalk', sessionWebhook: 'https://hook.example.com', messageId: `m-${senderId}` },
+    }));
+  }
+
+  it('an empty allowlist starts the run with the sender not marked', async () => {
+    dispatch([], 'u1');
+    await vi.waitFor(() => expect(mockRunAgentLoop).toHaveBeenCalledOnce());
+    expect(mockRunAgentLoop.mock.calls[0][2].imContext.senderInAllowlist).toBe(false);
+  });
+
+  it('a sender named in the allowlist starts the run marked', async () => {
+    dispatch(['u1', 'u2'], 'u1');
+    await vi.waitFor(() => expect(mockRunAgentLoop).toHaveBeenCalledOnce());
+    expect(mockRunAgentLoop.mock.calls[0][2].imContext.senderInAllowlist).toBe(true);
+  });
+
+  it('a sender outside a non-empty allowlist starts no run', async () => {
+    dispatch(['u2'], 'u1');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockRunAgentLoop).not.toHaveBeenCalled();
+  });
+
+  it('a message taken from the global queue carries the mark of its own sender', async () => {
+    const internal = getInternal();
+    const channel = makeChannel({ responseMode: 'all_messages', allowedUsers: ['u1'] });
+    mockChannels[channel.id] = channel;
+    internal.runningCount = 4;
+    internal.queuedMessages.push({
+      message: makeMessage({ senderId: 'u1', isDirect: true }),
+      channelId: channel.id,
+      sessionKey: 'test:chat1:window',
+    });
+
+    internal.processQueue();
+
+    await vi.waitFor(() => expect(mockRunAgentLoop).toHaveBeenCalledOnce());
+    expect(mockRunAgentLoop.mock.calls[0][2].imContext.senderInAllowlist).toBe(true);
+    await vi.waitFor(() => expect(internal.activeSessions.size).toBe(0));
+  });
+
+  it.each([
+    ['a sender in the allowlist', ['u1'], true],
+    ['an empty allowlist', [] as string[], false],
+  ])('a message moved from the global queue into its busy session\'s queue carries the mark: %s', async (_name, allowedUsers, expected) => {
+    const internal = getInternal();
+    const sessionKey = 'test:chat1:window';
+    const channel = makeChannel({ responseMode: 'all_messages', allowedUsers });
+    mockChannels[channel.id] = channel;
+    internal.runningCount = 3;
+    internal.activeSessions.add(sessionKey);
+    internal.queuedMessages.push({
+      message: makeMessage({ senderId: 'u1', isDirect: true, text: 'queued twice' }),
+      channelId: channel.id,
+      sessionKey,
+    });
+
+    internal.processQueue();
+
+    expect(mockRunAgentLoop).not.toHaveBeenCalled();
+    expect(internal.sessionQueues.get(sessionKey)).toEqual([
+      expect.objectContaining({ senderInAllowlist: expected }),
+    ]);
+  });
+
+  it('a message that waited behind a running turn of its session keeps the mark of its own sender', async () => {
+    const internal = getInternal();
+    let settleFirst!: () => void;
+    mockRunAgentLoop.mockImplementationOnce(() => new Promise((resolve) => {
+      settleFirst = () => resolve({ reason: 'completed' });
+    }));
+    mockChannels['ch1'] = makeChannel({ responseMode: 'all_messages', allowedUsers: ['u1', 'u2'] });
+    const send = (senderId: string) => internal.dispatchMessage(makeMessage({
+      senderId,
+      text: `from ${senderId}`,
+      replyContext: { platform: 'dingtalk', sessionWebhook: 'https://hook.example.com', messageId: `q-${senderId}` },
+    }));
+
+    send('u1');
+    await vi.waitFor(() => expect(mockRunAgentLoop).toHaveBeenCalledOnce());
+    // The mark is queued with the message, like its capability.
+    send('u2');
+    expect([...internal.sessionQueues.values()].flat()).toEqual([
+      expect.objectContaining({ senderInAllowlist: true }),
+    ]);
+    settleFirst();
+
+    await vi.waitFor(() => expect(mockRunAgentLoop).toHaveBeenCalledTimes(2));
+    expect(mockRunAgentLoop.mock.calls[1][2].imContext.senderInAllowlist).toBe(true);
+    await vi.waitFor(() => expect(internal.activeSessions.size).toBe(0));
   });
 });

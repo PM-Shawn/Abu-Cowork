@@ -5,8 +5,17 @@ import { RpcFailure } from './rpcFailure';
 
 /** How long a `clientRequestId` keeps its answer (tech plan §8.1, "幂等"). */
 export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+/**
+ * How long a handoff request's outcome stays: its receipt, the answer kept with it and the
+ * refusal of a move back. A later request with the same id is a new request.
+ */
+export const HANDOFF_RECORD_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const REFUSAL_PREFIX = 'handoff:refusal:';
 
 export function pruneRequestResults(store: Store): void {
+  const expired = store.now() - HANDOFF_RECORD_TTL_MS;
+  store.db.prepare('DELETE FROM handoff_receipts WHERE created_at <= ?').run(expired);
+  store.db.prepare('DELETE FROM settings WHERE substr(key,1,?)=? AND updated_at <= ?').run(REFUSAL_PREFIX.length, REFUSAL_PREFIX, expired);
   store.db.prepare(`DELETE FROM request_results WHERE created_at <= ? AND NOT EXISTS (
     SELECT 1 FROM handoff_receipts h WHERE h.device_id=request_results.device_id AND h.request_id=request_results.request_id
   )`).run(store.now() - IDEMPOTENCY_TTL_MS);
@@ -118,8 +127,8 @@ export class IdempotencyCache {
         return { error: { code: error.code, message: error.message } };
       });
       if (!existing) db.prepare('INSERT INTO request_results VALUES (?,?,?,?,?)').run(deviceId, clientRequestId, digest, JSON.stringify(reply), now());
-      if (method === 'handoff.toCloud') db.prepare('INSERT OR IGNORE INTO handoff_receipts VALUES(?,?,?)')
-        .run(deviceId, clientRequestId, 'error' in reply ? 'rejected' : 'accepted');
+      if (method === 'handoff.toCloud') db.prepare('INSERT OR IGNORE INTO handoff_receipts(device_id,request_id,state,conversation_id,created_at) VALUES(?,?,?,?,?)')
+        .run(deviceId, clientRequestId, 'error' in reply ? 'rejected' : 'accepted', String(params.conversationId), now());
       return reply;
     });
     if ('error' in outcome) throw new RpcFailure(outcome.error.code, outcome.error.message);

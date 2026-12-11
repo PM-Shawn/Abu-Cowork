@@ -85,6 +85,8 @@ export interface RunFixture {
   createConversation(id: string, title?: string): void;
   /** Stops the current service as a killed daemon would and starts a new one. */
   restart(): Promise<RunService>;
+  /** Opens the store again and starts a service over it, after a restore closed and replaced the data. */
+  reopen(): Promise<RunService>;
   close(): Promise<void>;
   /** Path of the conversation's `run-state.json`. */
   runState(conversationId: string): string;
@@ -105,8 +107,8 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
   const resourceDir = path.join(root, 'resources');
   await fs.mkdir(path.join(resourceDir, 'builtin-skills'), { recursive: true });
   await fs.mkdir(dataDir, { recursive: true });
-  const store = openStore(path.join(dataDir, 'abu.db'), () => Date.now());
-  const events = createEventLog(store);
+  let store = openStore(path.join(dataDir, 'abu.db'), () => Date.now());
+  let events = createEventLog(store);
   const published: EventRecord[] = [];
   events.listen((event) => published.push(event));
   const env = new LocalEnvDriver(path.join(root, 'env'), options.environmentMemory ?? 0, poke,
@@ -168,10 +170,18 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
       fixture.service = watch(await start());
       return fixture.service;
     },
+    async reopen() {
+      fixture.store = store = openStore(path.join(dataDir, 'abu.db'), () => Date.now());
+      fixture.events = events = createEventLog(store);
+      events.listen((event) => published.push(event));
+      fixture.service = watch(await start());
+      return fixture.service;
+    },
     async close() {
       await fixture.service.halt();
       await model.close();
-      store.close();
+      // A restore that stopped before `reopen` has closed the store already.
+      if (store.db.isOpen) store.close();
       await fs.rm(root, { recursive: true, force: true });
     },
     runState(conversationId) {

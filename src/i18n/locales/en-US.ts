@@ -3874,6 +3874,7 @@ const enUS: TranslationDict = {
     runFailedWatchPermissionDenied: 'The server may not read this folder, so watching stopped. Check the folder\'s permissions on the server, then pause and resume the trigger.',
     runFailedWatchLimitReached: 'The server can watch no more folders, so watching stopped. Watch fewer folders, then pause and resume the trigger.',
     runFailedWatchTooLarge: 'The watched folder holds too many files and folders, so watching stopped. Watch a smaller folder inside it.',
+    runStoppedRestoredElsewhere: 'The server restored an earlier backup. This conversation continued on your computer, so the cloud run stopped.',
     management: {
       storage: 'Storage usage',
       folders: 'Cloud folders',

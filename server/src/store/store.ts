@@ -19,6 +19,11 @@ export interface Store {
   readonly now: Clock;
   readonly secrets: SecretBox;
   transaction<T>(fn: () => T, onRollback?: (error: unknown) => T): T;
+  /**
+   * Runs `work` once the current transaction commits, or now outside a transaction. Work
+   * registered inside a savepoint that rolls back, or a transaction that rolls back, never runs.
+   */
+  afterCommit(work: () => void): void;
   close(): void;
 }
 
@@ -66,25 +71,34 @@ export function openStore(path: string, now: Clock = Date.now): Store {
   migrate(db);
 
   let depth = 0;
+  let committed: Array<() => void> = [];
   const transaction = <T>(fn: () => T, onRollback?: (error: unknown) => T): T => {
     if (depth > 0 && !onRollback) return fn();
     const savepoint = depth > 0 ? `nested_${depth}` : null;
+    const registered = committed.length;
     db.exec(savepoint ? `SAVEPOINT ${savepoint}` : 'BEGIN IMMEDIATE');
     depth++;
+    let result: T;
     try {
-      const result = fn();
+      result = fn();
       db.exec(savepoint ? `RELEASE SAVEPOINT ${savepoint}` : 'COMMIT');
-      return result;
     } catch (error) {
       if (savepoint && db.isTransaction) {
         db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
         db.exec(`RELEASE SAVEPOINT ${savepoint}`);
       } else if (db.isTransaction) db.exec('ROLLBACK');
+      committed.length = savepoint ? registered : 0;
       if (onRollback) return onRollback(error);
       throw error;
     } finally {
       depth--;
     }
+    if (!savepoint) {
+      const work = committed;
+      committed = [];
+      for (const item of work) item();
+    }
+    return result;
   };
 
   return {
@@ -93,6 +107,10 @@ export function openStore(path: string, now: Clock = Date.now): Store {
     now,
     secrets: createSecretBox(db, dataDir, now),
     transaction,
+    afterCommit: (work) => {
+      if (depth > 0) committed.push(work);
+      else work();
+    },
     close: () => db.close(),
   };
 }

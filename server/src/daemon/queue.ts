@@ -34,18 +34,21 @@ export function dequeue(store: Store, runId: string): void {
   store.db.prepare('DELETE FROM run_queue WHERE run_id = ?').run(runId);
 }
 
+// A conversation that is moving back starts no queued run, except a schedule or trigger run
+// that never started: it runs to its first step boundary so the move carries its task.
+const MOVING_BACK = `EXISTS (SELECT 1 FROM settings s WHERE s.key = 'handoff:mirror-reservation:' || r.conversation_id)
+  AND NOT (r.started_at IS NULL AND r.source IN ('schedule', 'trigger'))`;
+
 export function queueHead(store: Store): string | undefined {
-  const row = store.db.prepare(`SELECT q.run_id FROM run_queue q WHERE NOT EXISTS (
-    SELECT 1 FROM runs r JOIN settings s ON s.key='handoff:mirror-reservation:' || r.conversation_id WHERE r.id=q.run_id
-  ) ORDER BY q.enqueued_seq LIMIT 1`).get() as { run_id: string } | undefined;
+  const row = store.db.prepare(`SELECT q.run_id FROM run_queue q JOIN runs r ON r.id = q.run_id WHERE NOT (${MOVING_BACK})
+    ORDER BY q.enqueued_seq LIMIT 1`).get() as { run_id: string } | undefined;
   return row?.run_id;
 }
 
 /** The first queued run that has saved no continuation state, so it starts from its message. */
 export function firstFreshInQueue(store: Store): string | undefined {
   const row = store.db.prepare(`
-    SELECT q.run_id FROM run_queue q JOIN runs r ON r.id = q.run_id WHERE r.state_revision IS NULL
-      AND NOT EXISTS (SELECT 1 FROM settings s WHERE s.key = 'handoff:mirror-reservation:' || r.conversation_id)
+    SELECT q.run_id FROM run_queue q JOIN runs r ON r.id = q.run_id WHERE r.state_revision IS NULL AND NOT (${MOVING_BACK})
     ORDER BY q.enqueued_seq LIMIT 1
   `).get() as { run_id: string } | undefined;
   return row?.run_id;

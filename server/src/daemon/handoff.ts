@@ -1,4 +1,4 @@
-import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { getI18n } from '@/i18n';
 import { join } from 'node:path';
@@ -15,6 +15,8 @@ import type { MethodRouter, Session } from '../link/session';
 import type { Store } from '../store/store';
 import type { RunService } from './runs';
 import { conversationDirectory, RUN_STATE_FILENAME } from './runState';
+import { removeAfterCommit, renameAfterCommit } from './fileOps';
+import { handoffCheckpoint, restoreHeldRun, stagedLedger } from './heldRuns';
 import { checkMirrorQuota, conversationEntry, conversationFileSize, mirrorFitsQuota, mirrorStorageSize, PENDING_MIRROR_PREFIX, recordMirrorCursor, writeConversationFile } from './mirrors';
 import { workspaceDirectory } from './workspaces';
 
@@ -30,37 +32,29 @@ const PENDING_LIMIT = 20;
 const PENDING_PAGE_SIZE = 5;
 const HANDOFF_LIMIT_BYTES = 64 * 1024 ** 2;
 const HANDOFF_CHUNK_BYTES = 8 * 1024 ** 2;
-export const handoffCheckpoint = (requestId: string) => 'handoff-' + requestId + '.boundary';
 const refusalKey = (id: string, requestId: string) => 'handoff:refusal:' + JSON.stringify([id, requestId]);
-const stagedLedger = (requestId: string) => 'handoff-' + requestId + '.jsonl';
+/** The suffix of a transferred file until its transfer commits. */
+const INCOMING = '.incoming';
 
 function storageFull(error: unknown): boolean {
   return error instanceof Error && (('code' in error && (error.code === 'ENOSPC' || error.code === 'SQLITE_FULL' || error.code === RpcErrorCode.diskFull))
     || ('errcode' in error && typeof error.errcode === 'number' && (error.errcode & 255) === 13));
 }
 
-function discardStagedFiles(directory: string, requestId: string): void {
+/** The files a move back stages in the conversation's directory. */
+function stagedFiles(requestId: string): string[] {
   const staged = stagedLedger(requestId);
-  for (const name of [staged, staged + '.new', staged + '.install', staged + '.original', handoffCheckpoint(requestId)]) {
-    rmSync(join(directory, name), { force: true });
-  }
+  return [staged, staged + '.new', staged + '.install', handoffCheckpoint(requestId)];
 }
 
 function refuseHandoff(store: Store, id: string, pending: { id: string; deviceId: string }, reason: 'cancelled' | 'diskFull',
   restore: () => void): void {
-  const directory = conversationDirectory(store.dataDir, id);
-  const staged = join(directory, stagedLedger(pending.id));
-  // A process exit after the rename can leave SQLite at ready with the mirror already installed.
-  if (existsSync(staged) && !existsSync(staged + '.install') &&
-      store.db.prepare('SELECT value FROM settings WHERE key=?').get(readyKey(id))?.value === 'ready') {
-    if (existsSync(staged + '.original')) renameSync(staged + '.original', join(directory, 'messages.jsonl'));
-    else rmSync(join(directory, 'messages.jsonl'), { force: true });
-  }
   clearHandoff(store, id);
   restore();
-  store.db.prepare('INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,?,?,?)')
+  store.db.prepare(`INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,?,?,?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at,updated_by_device_id=excluded.updated_by_device_id`)
     .run(refusalKey(id, pending.id), reason, store.now(), pending.deviceId);
-  discardStagedFiles(directory, pending.id);
+  removeAfterCommit(store, id, stagedFiles(pending.id));
 }
 
 export function cancelStoppedHandoff(store: Store, id: string, restore: () => void) {
@@ -68,6 +62,27 @@ export function cancelStoppedHandoff(store: Store, id: string, restore: () => vo
   if (!pending) return;
   refuseHandoff(store, id, pending, 'cancelled', restore);
   return { conversationId: id, requestId: pending.id, deviceId: pending.deviceId };
+}
+
+/** Cancels the conversation's move back in any state, one whose preparation ended included. */
+export function revokeHandoff(store: Store, id: string, restore: () => void) {
+  const pending = pendingHandoff(store, id);
+  if (!pending) return;
+  refuseHandoff(store, id, pending, 'cancelled', restore);
+  return { conversationId: id, requestId: pending.id, deviceId: pending.deviceId };
+}
+
+/**
+ * A restored backup cancels every move back it recorded unfinished, within the caller's
+ * transaction: held runs return to the state they had, and the computer that asked gets
+ * `cancelled` when it completes.
+ */
+export function revokeAllHandoffs(store: Store): void {
+  const prefix = key('');
+  for (const row of store.db.prepare('SELECT key FROM settings WHERE substr(key,1,?)=?').all(prefix.length, prefix)) {
+    const id = String(row.key).slice(prefix.length);
+    revokeHandoff(store, id, () => restoreHeldRun(store, id));
+  }
 }
 
 function clearHandoff(store: Store, id: string): void {
@@ -154,9 +169,13 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
   }
 
   router.register('handoff.settle', ({ requestId }, { device }) => store.transaction(() => {
-    store.db.prepare("INSERT OR IGNORE INTO handoff_receipts VALUES(?,?,'abandoned')").run(device.deviceId, requestId);
-    const row = store.db.prepare('SELECT state FROM handoff_receipts WHERE device_id=? AND request_id=?').get(device.deviceId, requestId)!;
-    return methods['handoff.settle'].result.parse(row);
+    store.db.prepare("INSERT OR IGNORE INTO handoff_receipts(device_id,request_id,state,created_at) VALUES(?,?,'abandoned',?)")
+      .run(device.deviceId, requestId, store.now());
+    const row = store.db.prepare(`SELECT r.state, c.location FROM handoff_receipts r
+      LEFT JOIN conversations c ON c.id=r.conversation_id AND c.deleted_at IS NULL WHERE r.device_id=? AND r.request_id=?`).get(device.deviceId, requestId)!;
+    // An accepted transfer whose conversation is no longer in the cloud (a restored backup, a
+    // completed move back, a deletion) leaves the conversation with the computer.
+    return methods['handoff.settle'].result.parse({ state: row.state === 'accepted' && row.location !== 'cloud' ? 'abandoned' : row.state });
   }));
 
   const idleMs = 5 * 60_000;
@@ -211,14 +230,22 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     } else mkdirSync(workspaceDirectory(store.dataDir, 'empty', id), { recursive: true });
     const dir = conversationDirectory(store.dataDir, id);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    for (const [name, contents] of Object.entries(packet.files)) {
-      writeConversationFile(dir, name, typeof contents === 'string' || contents === null ? contents : JSON.stringify(contents));
-    }
     const locationNote = { id: randomUUID(), role: 'system', content: getI18n().cloudRun.movedToCloud, timestamp: store.now(), plannedSteps: packet.plannedSteps };
     const previous = ledger.trimEnd();
     const transferredLedger = (previous ? previous + '\n' : '') + JSON.stringify(locationNote) + '\n';
-    writeConversationFile(dir, 'messages.jsonl', transferredLedger);
-    writeConversationFile(dir, 'handoff-plan.json', JSON.stringify({ todos: packet.todos, plannedSteps: packet.plannedSteps, ledgerChars: transferredLedger.length }));
+    const files: Record<string, string | null> = Object.fromEntries(Object.entries(packet.files)
+      .map(([name, contents]) => [name, typeof contents === 'string' || contents === null ? contents : JSON.stringify(contents)]));
+    files['messages.jsonl'] = transferredLedger;
+    files['handoff-plan.json'] = JSON.stringify({ todos: packet.todos, plannedSteps: packet.plannedSteps, ledgerChars: transferredLedger.length });
+    // The files replace the conversation's (a mirror of a conversation that was on the computer) once the transfer commits.
+    for (const [name, contents] of Object.entries(files)) {
+      if (contents === null) {
+        removeAfterCommit(store, id, [name]);
+        continue;
+      }
+      writeConversationFile(dir, name + INCOMING, contents);
+      renameAfterCommit(store, id, name + INCOMING, name);
+    }
     store.db.prepare(`INSERT INTO conversations (id,title,location,origin_device_id,origin_path,workspace_kind,workspace_id,permission_mode,model,status,created_at,updated_at)
       VALUES (?,?,'cloud',?,?,?,?,?,?,'queued',?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,location='cloud',device_id=NULL,
       origin_device_id=excluded.origin_device_id,origin_path=excluded.origin_path,workspace_kind=excluded.workspace_kind,workspace_id=excluded.workspace_id,
@@ -251,12 +278,10 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     }
     const data = Buffer.from(payload);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    discardStagedFiles(directory, requestId);
+    for (const name of stagedFiles(requestId)) rmSync(join(directory, name), { force: true });
     writeConversationFile(directory, stagedLedger(requestId), packet.files['messages.jsonl']);
     const staged = join(directory, stagedLedger(requestId));
     linkSync(staged, staged + '.install');
-    const ledger = join(directory, 'messages.jsonl');
-    if (existsSync(ledger)) linkSync(ledger, join(directory, stagedLedger(requestId) + '.original'));
     if (service().activeRun(id)?.state === 'running') linkSync(join(directory, RUN_STATE_FILENAME), join(directory, handoffCheckpoint(requestId)));
     store.transaction(() => {
       store.db.prepare('DELETE FROM handoff_packages WHERE conversation_id=?').run(id);
@@ -280,7 +305,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
         if (pending?.id !== requestId) return;
         store.transaction(() => {
           if (state !== 'ready') {
-            discardStagedFiles(conversationDirectory(store.dataDir, id), requestId);
+            removeAfterCommit(store, id, stagedFiles(requestId));
             store.db.prepare('DELETE FROM handoff_packages WHERE conversation_id=?').run(id);
             store.db.prepare('DELETE FROM settings WHERE key=?').run(reservationKey(id));
           }
@@ -367,6 +392,8 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     insert.run(key(id), clientRequestId, deviceId, store.now());
     insert.run(readyKey(id), 'preparing', deviceId, store.now());
     insert.run(reservationKey(id), String(bytes), deviceId, store.now());
+    // A request whose earlier answer expired is a new request: the refusal of the earlier one goes.
+    store.db.prepare('DELETE FROM settings WHERE key=?').run(refusalKey(id, clientRequestId));
     context.afterReply(() => { void prepare(id, clientRequestId); });
     return { ok: true };
   });
@@ -381,13 +408,29 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     service().cancelHandoff(id);
     return { ok: true };
   });
+  router.register('handoff.reclaim', ({ conversationId: id }, { device }) => {
+    const row = store.db.prepare('SELECT location,device_id FROM conversations WHERE id=? AND deleted_at IS NULL').get(id);
+    if (!row) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown conversation');
+    if (row.location !== 'cloud') {
+      if (row.device_id === device.deviceId) return { ok: true };
+      alreadyHandled();
+    }
+    service().reclaimConversation(id);
+    // The conversation keeps its time: the computer's newer index replaces the restored one
+    // with its next mirror, which starts from the first line without a cursor.
+    store.db.prepare("UPDATE conversations SET location='device',device_id=? WHERE id=?").run(device.deviceId, id);
+    store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
+    increaseRevision(store, id, device.deviceId);
+    service().goals.activations.delete(id);
+    return { ok: true };
+  });
   router.onFailure('handoff.toDevice.complete', ({ conversationId: id, requestId }, device, error) => {
     if (!storageFull(error)) return error;
     const pending = pendingHandoff(store, id);
-    if (pending?.id === requestId && pending.deviceId === device.deviceId) {
-      store.transaction(() => refuseHandoff(store, id, pending, 'diskFull', () => service().restoreHandoffRun(id)));
-      service().cancelHandoff(id);
-    }
+    // A completion that committed and then failed to change its files keeps them recorded for the next start.
+    if (pending?.id !== requestId || pending.deviceId !== device.deviceId) return error;
+    store.transaction(() => refuseHandoff(store, id, pending, 'diskFull', () => service().restoreHandoffRun(id)));
+    service().cancelHandoff(id);
     return new RpcFailure(RpcErrorCode.diskFull, 'Insufficient storage to complete the handoff');
   });
   router.register('handoff.toDevice.complete', ({ conversationId: id, requestId }, { device, afterReply }) => {
@@ -412,10 +455,9 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     clearHandoff(store, id);
     increaseRevision(store, id, device.deviceId);
     recordMirrorCursor(store, id, device.deviceId, name);
-    const install = join(directory, name + '.install');
-    if (existsSync(install)) renameSync(install, join(directory, 'messages.jsonl'));
+    renameAfterCommit(store, id, name + '.install', 'messages.jsonl');
+    removeAfterCommit(store, id, stagedFiles(requestId));
     service().goals.activations.delete(id);
-    afterReply(() => discardStagedFiles(directory, requestId));
     return { ok: true };
   });
 }

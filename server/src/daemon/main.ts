@@ -26,6 +26,7 @@ import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
 import { createResults, registerResultMethods } from './results';
 import { registerMirrorMethods } from './mirrors';
 import { registerHandoffMethods } from './handoff';
+import { applyFileOps } from './fileOps';
 import { registerRemoteMethods } from './remote';
 import { createUploads, registerUploadMethods } from './uploads';
 import { createTasks, markWriteBackPending, registerTaskMethods } from './workspaces';
@@ -93,6 +94,8 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const adminGid = prepareAdminDirectory(options.adminSocket, options.adminGroup);
   mkdirSync(options.dataDir, { recursive: true, mode: 0o750 });
   const store = openStore(join(options.dataDir, 'abu.db'));
+  // File changes of handoff steps that committed before the previous daemon stopped.
+  applyFileOps(store);
   rmSync(libraryStagingDirectory(store), { recursive: true, force: true });
   // Offers live in memory: staged downloads and unfinished folder files of a previous run are
   // no longer anyone's. Upload chunks stay; their uploads resume.

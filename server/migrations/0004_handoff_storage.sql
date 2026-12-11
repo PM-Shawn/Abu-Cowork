@@ -19,7 +19,22 @@ CREATE TABLE handoff_receipts (
   device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
   request_id TEXT NOT NULL,
   state TEXT NOT NULL CHECK (state IN ('accepted','rejected','abandoned')),
+  -- The conversation a `handoff.toCloud` request carried; empty for a request that never arrived.
+  conversation_id TEXT,
+  created_at INTEGER NOT NULL,
   PRIMARY KEY(device_id,request_id)
+);
+
+-- File changes of a conversation that follow a committed handoff change: written in its
+-- transaction, carried out after the commit, and finished at the next start when a stop
+-- came in between. Names are relative to the conversation's directory.
+CREATE TABLE handoff_file_ops (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conversation_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('rename','remove')),
+  source TEXT NOT NULL,
+  target TEXT,
+  CHECK ((kind = 'rename') = (target IS NOT NULL))
 );
 
 CREATE TABLE handoff_packages (

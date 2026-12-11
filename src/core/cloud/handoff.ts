@@ -613,7 +613,33 @@ export function resumePendingHandoffs(): Promise<void> {
   const host = deps();
   const hasOutgoing = Object.values(useHandoffStore.getState().outgoing).some(move => move.serverId === host.serverId && move.deviceId === host.deviceId);
   const outgoing = hasOutgoing ? reconcileOutgoing(host) : undefined;
-  return Promise.all([completed, outgoing, recoverPending(host, hasOutgoing)]).then(() => {});
+  return Promise.all([completed, outgoing, recoverPending(host, hasOutgoing)]).then(() => reclaimAfterRestore(host));
+}
+
+/**
+ * After the server restored a backup (its `dataEpoch` changed), a conversation it shows in the
+ * cloud that this computer has taken back and can write stays with this computer: the newer work
+ * here wins over the backup, and the server stops its run there.
+ */
+async function reclaimAfterRestore(host: CloudTaskDeps): Promise<void> {
+  const epoch = cloudConnection.connectionClock()?.hello.dataEpoch;
+  if (epoch === undefined) return;
+  requirePair(host.serverId, host.deviceId);
+  const checked = useHandoffStore.getState().epochs[host.serverId];
+  if (checked === epoch) return;
+  if (checked !== undefined) {
+    const { entries } = await loadIndex();
+    const { items } = await host.call('conversations.list', {});
+    for (const item of items) {
+      const { outgoing, incoming, installed } = useHandoffStore.getState();
+      const meta = entries[item.id];
+      if (item.location !== 'cloud' || !meta || meta.readOnly || requests.has(item.id) || outgoing[item.id] || incoming[item.id] || installed[item.id]) continue;
+      await host.call('handoff.reclaim', { conversationId: item.id, clientRequestId: host.newRequestId() });
+      requirePair(host.serverId, host.deviceId);
+      state(item.id, 'device');
+    }
+  }
+  useHandoffStore.setState(({ epochs }) => ({ epochs: { ...epochs, [host.serverId]: epoch } }));
 }
 
 async function recoverPending(host: CloudTaskDeps, checkingOutgoing: boolean): Promise<void> {

@@ -36,7 +36,7 @@ const PERSISTED_STORES = [
   { key: 'abu-voice-input', minVersion: 1 },
   { key: 'abu-render-memory', minVersion: 1 },
   { key: 'abu-run-location', minVersion: 1 },
-  { key: 'abu-cloud-handoff', minVersion: 3 },
+  { key: 'abu-cloud-handoff', minVersion: 4 },
 ] as const;
 
 // Import all stores to trigger persist initialization
@@ -114,6 +114,22 @@ describe('Store version compliance', () => {
       expect(triggerStore.getState().pendingAdoptions).toEqual({});
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('keeps unfinished moves and starts the checked data epochs when loading the version 3 handoff store', async () => {
+    const { useHandoffStore } = await import('@/core/cloud/handoffStore');
+    const outgoing = { c: { serverId: 's', deviceId: 'd', requestId: 'r', queuedInputs: [] } };
+    try {
+      localStorage.setItem('abu-cloud-handoff', JSON.stringify({ version: 3, state: { outgoing, incoming: {}, installed: {} } }));
+      await useHandoffStore.persist.rehydrate();
+      expect(useHandoffStore.getState()).toMatchObject({ outgoing, incoming: {}, installed: {}, epochs: {} });
+      useHandoffStore.setState({ epochs: { s: 'epoch' } });
+      expect(JSON.parse(localStorage.getItem('abu-cloud-handoff')!)).toEqual({
+        version: 4, state: { outgoing, incoming: {}, installed: {}, epochs: { s: 'epoch' } },
+      });
+    } finally {
+      useHandoffStore.setState({ outgoing: {}, epochs: {} });
     }
   });
 

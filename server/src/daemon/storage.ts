@@ -253,6 +253,7 @@ export function registerStorageMethods(router: MethodRouter, store: Store, runs:
     environmentId(id);
     const result = store.db.prepare('UPDATE conversations SET deleted_at=COALESCE(deleted_at,?) WHERE id=?').run(store.now(), id);
     if (!result.changes) throw new Error('Unknown conversation');
+    runs.deleteConversation(id);
     return { ok: true };
   });
   let cleaning: Promise<void> | undefined;

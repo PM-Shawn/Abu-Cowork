@@ -16,10 +16,20 @@ interface HandoffStore {
   outgoing: Record<string, OutgoingMove>;
   incoming: Record<string, IncomingMove>;
   installed: Record<string, InstalledMove>;
+  /** Per server, the `dataEpoch` whose conversations this computer last checked for ones it took back. */
+  epochs: Record<string, string>;
 }
-export const useHandoffStore = create<HandoffStore>()(persist(() => ({ conversations: {}, outgoing: {}, incoming: {}, installed: {} }), {
-  name: 'abu-cloud-handoff', version: 3,
-  partialize: ({ outgoing, incoming, installed }) => ({ outgoing, incoming, installed }),
+type PersistedHandoffs = Pick<HandoffStore, 'outgoing' | 'incoming' | 'installed' | 'epochs'>;
+export const useHandoffStore = create<HandoffStore>()(persist(() => ({ conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {} }), {
+  name: 'abu-cloud-handoff', version: 4,
+  partialize: ({ outgoing, incoming, installed, epochs }): PersistedHandoffs => ({ outgoing, incoming, installed, epochs }),
+  migrate: (persisted, version) => {
+    let state = persisted as PersistedHandoffs;
+    // Versions before 3 kept nothing that is still read.
+    if (version < 3) state = { outgoing: {}, incoming: {}, installed: {}, epochs: {} };
+    if (version < 4) state = { ...state, epochs: {} };
+    return state;
+  },
 }));
 
 export function stopHandoffContinuation(id: string, remainingFrom?: number): void {

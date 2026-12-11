@@ -124,12 +124,14 @@ const pendingItem = z.strictObject({ id, revision: uint, detail: jsonObject });
 export const notifyKind = z.enum(['done', 'action', 'failed', 'scheduleDone', 'retrying', 'goalStopped']);
 /**
  * Why a run failed or an automation occurrence did not start: the reason of a failed `run.state`
- * and the error of a refused schedule or trigger run. The desktop words each reason in its
- * interface language (`runFailureText`).
+ * and the error of a refused schedule or trigger run. `restoredElsewhere` is the error a run that
+ * `handoff.reclaim` stopped records in its automation history. The desktop words each reason in
+ * its interface language (`runFailureText`).
  */
 export const runFailureReason = z.enum([
   'settingsNotSynced', 'noModelConfigured',
   'eventTooLarge', 'eventQueueFull', 'watchPermissionDenied', 'watchLimitReached', 'watchTooLarge',
+  'restoredElsewhere',
 ]);
 
 export const taskEvents = {

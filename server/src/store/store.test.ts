@@ -17,6 +17,7 @@ const TABLES = [
   'schedule_runs', 'triggers', 'trigger_runs', 'notifications', 'push_registrations',
   'library_entries', 'browser_logins', 'connectors', 'device_connectors', 'shares', 'storage_usage', 'updates',
   'backups', 'events', 'gate_operations', 'request_results', 'handoff_packages', 'mirror_chunks', 'handoff_receipts',
+  'handoff_file_ops',
 ];
 
 describe('store', () => {

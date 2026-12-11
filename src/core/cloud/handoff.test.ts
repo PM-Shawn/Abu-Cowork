@@ -17,7 +17,7 @@ import toCloudFixture from '../../../protocol/fixtures/v1/handoff.toCloud.reques
 
 const env = vi.hoisted(() => ({
   call: vi.fn(), request: vi.fn(), findRunSessionForConversation: vi.fn(), updateIndexEntry: vi.fn(), atomicWriteText: vi.fn(),
-  dispatch: vi.fn(), status: 'connected', serverId: 'server',
+  dispatch: vi.fn(), status: 'connected', serverId: 'server', dataEpoch: 'epoch-1',
   readConversationFiles: vi.fn(),
   loadIndex: vi.fn(),
   loadMessages: vi.fn(),
@@ -31,6 +31,7 @@ const packetFiles = () => ({
 });
 vi.mock('./connection', () => ({ cloudConnection: {
   call: env.call, getSnapshot: () => ({ status: env.status, server: { deviceId: 'office', serverId: env.serverId } }),
+  connectionClock: () => env.status === 'connected' ? { hello: { dataEpoch: env.dataEpoch }, correction: 0 } : null,
   prepareCall: (method: string, params: unknown) => ({
     line: JSON.stringify({ jsonrpc: '2.0', id: 9, method, params }) + '\n', send: () => env.call(method, params),
   }),
@@ -59,11 +60,12 @@ vi.mock('@/core/session/conversationFsRenderer', () => ({ rendererConversationFs
 beforeEach(() => {
   env.status = 'connected';
   env.serverId = 'server';
+  env.dataEpoch = 'epoch-1';
   vi.clearAllMocks();
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(readyFixture.params.payload.package.files['index.json'].entries['conversation-1'].updatedAt);
   drainQueuedInputs('notes');
-  useHandoffStore.setState({ conversations: {}, outgoing: {}, incoming: {}, installed: {} });
+  useHandoffStore.setState({ conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {} });
   env.readConversationFiles.mockResolvedValue(packetFiles());
   env.loadIndex.mockResolvedValue({ version: 1, entries: { notes: env.meta } });
   env.installedFiles.clear();
@@ -90,6 +92,30 @@ it('rejects a recovered move that this computer never requested', async () => {
   expect(env.call).not.toHaveBeenCalledWith('handoff.pending.read', expect.anything());
   expect(env.dispatch).not.toHaveBeenCalled();
   expect(env.call).toHaveBeenCalledWith('handoff.cancel', expect.objectContaining({ conversationId: 'notes', requestId: ready.requestId }));
+});
+
+it('takes back the conversations it continued once the server data epoch changes', async () => {
+  env.loadIndex.mockResolvedValue({ version: 1, entries: {
+    notes: env.meta, copy: { ...env.meta, id: 'copy', readOnly: true }, local: { ...env.meta, id: 'local' },
+  } });
+  env.call.mockImplementation(async (method: string) => {
+    if (method === 'conversations.list') return { items: ['notes', 'copy', 'elsewhere'].map(id => ({ id, location: 'cloud' }))
+      .concat({ id: 'local', location: 'device' }) };
+    if (method === 'handoff.pending') return { items: [], nextAfter: null };
+    return { ok: true };
+  });
+  const reclaimed = () => env.call.mock.calls.filter(([method]) => method === 'handoff.reclaim').map(([, params]) => params.conversationId);
+  // The first connection to a server records its epoch: nothing was restored.
+  await resumePendingHandoffs();
+  expect(reclaimed()).toEqual([]);
+  expect(useHandoffStore.getState().epochs).toEqual({ server: 'epoch-1' });
+  env.dataEpoch = 'epoch-2';
+  await resumePendingHandoffs();
+  expect(reclaimed()).toEqual(['notes']);
+  expect(useHandoffStore.getState().epochs).toEqual({ server: 'epoch-2' });
+  expect(useHandoffStore.getState().conversations.notes).toBe('device');
+  await resumePendingHandoffs();
+  expect(reclaimed()).toEqual(['notes']);
 });
 
 it('leaves an oversized conversation writable without sending the request', async () => {
@@ -374,7 +400,7 @@ it('continues the restored queue after exiting between two desktop dispatches', 
     ] } };
   await expect(receiveHandoffReady(ready)).rejects.toThrow('Renderer exited');
   const storage = localStorage.getItem('abu-cloud-handoff')!;
-  expect(JSON.parse(storage)).toMatchObject({ version: 3, state: { installed: { [id]: { completed: true } } } });
+  expect(JSON.parse(storage)).toMatchObject({ version: 4, state: { installed: { [id]: { completed: true } } } });
   useHandoffStore.setState({ installed: {}, incoming: {} });
   localStorage.setItem('abu-cloud-handoff', storage);
   await useHandoffStore.persist.rehydrate();

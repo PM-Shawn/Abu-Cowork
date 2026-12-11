@@ -42,6 +42,8 @@ export const handoffMethods = {
   'handoff.settle': { params: z.strictObject({ requestId: clientRequestId }), result: z.strictObject({ state: z.enum(['accepted', 'rejected', 'abandoned']) }) },
   'handoff.toDevice.complete': { params: mutation({ conversationId: id, requestId: id }), result: z.union([ack, z.strictObject({ state: z.literal('cancelled') })]) },
   'handoff.cancel': { params: mutation({ conversationId: id, requestId: id.optional() }), result: ack },
+  /** The computer continued a conversation the restored server shows in the cloud: its location becomes this computer. */
+  'handoff.reclaim': { params: conversationMutation, result: ack },
   'handoff.readCopy': { params: z.union([
     z.strictObject({ conversationId: id, offset: z.literal(0) }),
     z.strictObject({ conversationId: id, offset: uint.positive(), snapshotId: z.uuidv4() }),

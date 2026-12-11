@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { z } from 'zod';
+import { revokeAllHandoffs } from '../daemon/handoff';
 import { packKey } from '../link/keys';
 import { createServerIdentity } from '../store/identity';
 import { getSetting, setSetting } from '../store/settings';
@@ -151,6 +152,7 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
       if (!Number.isSafeInteger(generation)) throw new Error('Invalid server address generation');
       setSetting(staged, 'addressGeneration', String(generation));
       setSetting(staged, 'dataEpoch', epoch);
+      revokeAllHandoffs(staged);
       staged.db.prepare("DELETE FROM storage_usage WHERE scope='backup'").run();
       for (const bucket of ['auto', 'undo', 'staging'] as const) measureBackupUsage(staged, bucket, store.dataDir);
       if (staged.db.prepare('PRAGMA main.foreign_key_check').get()) throw new Error('Broken database reference in backup');

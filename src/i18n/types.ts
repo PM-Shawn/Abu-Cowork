@@ -4712,6 +4712,7 @@ export interface TranslationDict {
     runFailedWatchPermissionDenied: string;
     runFailedWatchLimitReached: string;
     runFailedWatchTooLarge: string;
+    runStoppedRestoredElsewhere: string;
     management: {
       storage: string;
       folders: string;

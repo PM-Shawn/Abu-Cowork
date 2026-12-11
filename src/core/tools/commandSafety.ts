@@ -21,6 +21,13 @@ export interface CommandAnalysis {
 export interface ConfirmationInfo {
   teamIdentity?: import('../agent/teamConfirmationIdentity').TeamConfirmationIdentity;
   command: string;
+  /**
+   * Command confirmations: the model's own one-line statement of what the command is for, in
+   * plain words (`commandPurpose`). It explains the step to a person who cannot read the
+   * command. It is the model's claim, so the approval window shows it as a marked line beside
+   * the system's own title and `reason` and the exact command; nothing decides on it.
+   */
+  purpose?: string;
   level: DangerLevel;
   reason: string;
   /**

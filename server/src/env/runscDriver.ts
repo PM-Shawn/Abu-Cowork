@@ -11,7 +11,7 @@ import { attachEnvironment } from './frames';
 
 export const envctlSocket = '/run/abu/envctl.sock';
 type Request = { op: string; [key: string]: unknown };
-type Reply = { bytes?: number; includesWorkspace?: boolean; initialWorkspaceBytes?: number };
+type Reply = { bytes?: number; includesWorkspace?: boolean; initialWorkspaceBytes?: number; projectQuota?: boolean };
 
 /** An error envctl replied with. `retryable`: a task changed the tree while envctl read it. */
 export class EnvctlFailure extends Error {
@@ -76,13 +76,13 @@ function checkedTree(request: Tree): Tree {
  * Tasks write as uid 1000 and may make their folders private; envctl measures them as root. It
  * uses the environment's project quota where the filesystem keeps one; that quota also covers the
  * environment's task folder (`includesWorkspace`), with what the folder held when the environment
- * was created (`initialWorkspaceBytes`).
+ * was created (`initialWorkspaceBytes`). `projectQuota` tells which way the bytes were measured.
  */
-export async function envctlUsage(request: Tree): Promise<{ bytes: number; includesWorkspace: boolean; initialWorkspaceBytes: number }> {
-  const { bytes, includesWorkspace, initialWorkspaceBytes } = await action({ op: 'usage', ...checkedTree(request) });
-  if (!Number.isSafeInteger(bytes) || bytes! < 0 || typeof includesWorkspace !== 'boolean'
+export async function envctlUsage(request: Tree): Promise<{ bytes: number; includesWorkspace: boolean; initialWorkspaceBytes: number; projectQuota: boolean }> {
+  const { bytes, includesWorkspace, initialWorkspaceBytes, projectQuota } = await action({ op: 'usage', ...checkedTree(request) });
+  if (!Number.isSafeInteger(bytes) || bytes! < 0 || typeof includesWorkspace !== 'boolean' || typeof projectQuota !== 'boolean'
     || !Number.isSafeInteger(initialWorkspaceBytes) || initialWorkspaceBytes! < 0) throw new Error('Invalid envctl usage reply');
-  return { bytes: bytes!, includesWorkspace, initialWorkspaceBytes: initialWorkspaceBytes! };
+  return { bytes: bytes!, includesWorkspace, initialWorkspaceBytes: initialWorkspaceBytes!, projectQuota };
 }
 
 /**

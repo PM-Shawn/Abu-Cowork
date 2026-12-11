@@ -724,3 +724,59 @@ fn removes_a_tree_and_the_links_in_it_without_following_them() {
     assert!(outside.path().join("kept/file").exists());
     assert!(remove_tree(&dir.path().join("missing")).is_err());
 }
+
+/// A filesystem mounted at the path it holds, detached when the value goes.
+#[cfg(target_os = "macos")]
+struct Mounted(std::path::PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        let detached = std::process::Command::new("/usr/bin/hdiutil").arg("detach").arg(&self.0).output().unwrap();
+        assert!(detached.status.success(), "{}", String::from_utf8_lossy(&detached.stderr));
+    }
+}
+
+// Linux check W15 round 8 item 6: a filesystem mounted inside an environment's tree is never
+// entered, whether or not the caller unmounted it first.
+#[cfg(target_os = "macos")]
+#[test]
+fn refuses_to_remove_a_tree_that_holds_another_filesystem() {
+    use abu_envctl::remove_tree;
+    use std::process::Command;
+    let dir = fixture();
+    let image = dir.path().join("image.dmg");
+    let created = Command::new("/usr/bin/hdiutil").args(["create", "-size", "2m", "-fs", "HFS+", "-volname", "held", "-layout", "NONE"]).arg(&image).output().unwrap();
+    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    let point = dir.path().join("bundle/upper/home/mounted");
+    fs::create_dir_all(&point).unwrap();
+    let attached = Command::new("/usr/bin/hdiutil").args(["attach", "-nobrowse", "-noautoopen", "-mountpoint"]).arg(&point).arg(&image).output().unwrap();
+    assert!(attached.status.success(), "{}", String::from_utf8_lossy(&attached.stderr));
+    let mounted = Mounted(point.clone());
+    fs::write(point.join("kept"), "other filesystem").unwrap();
+    assert!(remove_tree(&dir.path().join("bundle")).is_err());
+    assert_eq!(fs::read_to_string(point.join("kept")).unwrap(), "other filesystem");
+    drop(mounted);
+}
+
+// Linux check W15 round 8 item 6: a bind mount from the same filesystem has the same device number;
+// its mount ID tells it apart. Needs root: `cargo test --test requests -- --ignored`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs root to bind mount"]
+fn refuses_to_remove_a_tree_that_holds_a_bind_mount_from_the_same_filesystem() {
+    use abu_envctl::remove_tree;
+    use std::process::Command;
+    let dir = fixture();
+    fs::create_dir_all(dir.path().join("outside/kept")).unwrap();
+    fs::write(dir.path().join("outside/kept/file"), "outside").unwrap();
+    // Two levels: the mount sits below a directory the walk enters first.
+    let point = dir.path().join("bundle/upper/home/abu/mounted");
+    fs::create_dir_all(&point).unwrap();
+    assert!(Command::new("/usr/bin/mount").arg("--bind").arg(dir.path().join("outside")).arg(&point).status().unwrap().success());
+    let refused = remove_tree(&dir.path().join("bundle"));
+    let kept = fs::read_to_string(dir.path().join("outside/kept/file"));
+    assert!(Command::new("/usr/bin/umount").arg(&point).status().unwrap().success());
+    assert!(refused.is_err());
+    assert_eq!(kept.unwrap(), "outside");
+}

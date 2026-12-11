@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 libc = "=0.2.191"
-rustix = { version = "=1.1.4", features = ["fs"] }
+rustix = { version = "=1.1.4", features = ["fs", "process"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.151"
 

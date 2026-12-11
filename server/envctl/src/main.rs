@@ -65,8 +65,8 @@ fn serve(mut peer: UnixStream, group: u32, runtime: Arc<runtime::Runtime>, locks
         Ok(runtime::Reply::Attach(relay)) => { peer.set_read_timeout(None)?; relay.attach(peer) }
         Ok(runtime::Reply::Done) => reply(&mut peer, json!({"ok":true})),
         Ok(runtime::Reply::Bytes(bytes)) => reply(&mut peer, json!({"ok":true,"bytes":bytes})),
-        Ok(runtime::Reply::Usage { bytes, includes_workspace, initial_workspace_bytes }) => reply(&mut peer,
-            json!({"ok":true,"bytes":bytes,"includesWorkspace":includes_workspace,"initialWorkspaceBytes":initial_workspace_bytes})),
+        Ok(runtime::Reply::Usage { bytes, includes_workspace, initial_workspace_bytes, project_quota }) => reply(&mut peer,
+            json!({"ok":true,"bytes":bytes,"includesWorkspace":includes_workspace,"initialWorkspaceBytes":initial_workspace_bytes,"projectQuota":project_quota})),
         // Only a tree a task changed while it was read is worth another attempt.
         Err(error) => reply(&mut peer, json!({"error":error.to_string(),"retryable":abu_envctl::retryable(&error)})),
     }
@@ -146,6 +146,35 @@ mod lock_tests {
         // The runsc process was ended.
         let pid: i32 = fs::read_to_string(dir.path().join("hang.pid")).unwrap().trim().parse().unwrap();
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    }
+}
+
+#[cfg(test)]
+mod environment_lock_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    // Linux check W15 round 8 item 7: a usage or grant request for an environment runs after the
+    // request that holds the environment, a delete for one, and never alongside it.
+    #[test]
+    fn usage_and_grant_for_an_environment_wait_for_the_request_that_holds_it() {
+        let runtime = Arc::new(runtime::Runtime::new(runtime::Host::installed()));
+        let locks = Arc::new(EnvLocks::default());
+        let held: abu_envctl::Id = serde_json::from_str("\"held\"").unwrap();
+        for op in ["usage", "grantAccess"] {
+            let delete = locks.lock(&held);
+            let (sent, answered) = mpsc::channel();
+            let waiting = {
+                let (runtime, locks) = (runtime.clone(), locks.clone());
+                let request = serde_json::from_str::<Request>(&format!(r#"{{"op":"{op}","envId":"held"}}"#)).unwrap();
+                thread::spawn(move || sent.send(respond(request, &runtime, &locks, 1000, 1000).map(|_| ()).map_err(|error| error.to_string())).unwrap())
+            };
+            assert!(answered.recv_timeout(Duration::from_millis(300)).is_err(), "{op} ran while the environment was held");
+            drop(delete);
+            // The request runs once the environment is free; this host has no environment to read.
+            assert!(answered.recv_timeout(Duration::from_secs(10)).unwrap().is_err());
+            waiting.join().unwrap();
+        }
     }
 }
 

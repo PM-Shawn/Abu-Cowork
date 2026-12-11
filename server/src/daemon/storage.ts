@@ -144,9 +144,11 @@ export function fileBytes(path: string, options: {
 /**
  * Allocated bytes of a conversation environment's writable layer. With project quotas these also
  * cover the environment's task folder (`includesWorkspace`), which is then not measured again, and
- * `initialWorkspaceBytes` is what that folder held when the environment was created.
+ * `initialWorkspaceBytes` is what that folder held when the environment was created. A project
+ * quota (`projectQuota`) also charges files a task deleted and keeps open; a walk of the folders
+ * cannot see them.
  */
-export type EnvironmentUsage = { bytes: number; includesWorkspace: boolean; initialWorkspaceBytes: number };
+export type EnvironmentUsage = { bytes: number; includesWorkspace: boolean; initialWorkspaceBytes: number; projectQuota: boolean };
 
 /** Measures the folders a task writes in. Drivers whose tasks write as another account measure as root. */
 export interface SpaceMeter {
@@ -159,7 +161,7 @@ const changedWhileRead = (error: unknown) => error instanceof EnvctlFailure && e
 
 export function localSpaceMeter(dataDir: string): SpaceMeter {
   return {
-    environmentBytes: async id => ({ bytes: fileBytes(join(dataDir, 'envs', environmentId(id), 'upper')), includesWorkspace: false, initialWorkspaceBytes: 0 }),
+    environmentBytes: async id => ({ bytes: fileBytes(join(dataDir, 'envs', environmentId(id), 'upper')), includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: false }),
     workspaceBytes: async (root, id) => fileBytes(join(dataDir, root, environmentId(id)), { required: true }),
   };
 }
@@ -190,7 +192,7 @@ async function conversationBytes(data: string, row: Conversation, meter: SpaceMe
   const workspaceId = environmentId(row.workspace_id ?? id);
   const hasEnvironment = lstatSync(join(data, 'envs', id, 'upper'), { throwIfNoEntry: false })?.isDirectory();
   const hasWorkspace = row.workspace_kind !== 'cloudFolder' && lstatSync(join(data, 'workspaces', workspaceId), { throwIfNoEntry: false });
-  const environment = hasEnvironment ? await meter.environmentBytes(id) : { bytes: 0, includesWorkspace: false, initialWorkspaceBytes: 0 };
+  const environment = hasEnvironment ? await meter.environmentBytes(id) : { bytes: 0, includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: false };
   return {
     upperBytes: environment.bytes,
     workspaceBytes: hasWorkspace && !environment.includesWorkspace ? await meter.workspaceBytes('workspaces', workspaceId) : 0,
@@ -312,10 +314,11 @@ export function notifyLowSpace(store: Store, events: EventLog, freeBytes: number
 }
 
 /**
- * `upperBytes` is the writable layer; with a project quota it also holds the task folder, and
- * `initialWorkspaceBytes` what that folder held when the environment was created.
+ * `upperBytes` is the writable layer; with a project quota (`projectQuota`) it also holds the task
+ * folder, and `initialWorkspaceBytes` what that folder held when the environment was created.
+ * `startedAt` is when the run started.
  */
-type Sample = { runId: string; upperBytes: number; workspaceBytes: number; initialWorkspaceBytes: number };
+type Sample = { runId: string; upperBytes: number; workspaceBytes: number; initialWorkspaceBytes: number; startedAt: number; projectQuota: boolean };
 export type DiskFailureReason = 'writableLimit' | 'lowSpace' | 'workspaceUnreadable';
 type DiskFailure = { runId: string; reason: DiskFailureReason };
 
@@ -328,6 +331,12 @@ const cleanupRetryLimitMs = 60 * 60_000;
 /** The same error of one deleted conversation is logged again after this. */
 const cleanupLogMs = 60 * 60_000;
 
+/**
+ * Runs to stop: those above their writable limit and, while less than 5 GiB remains, the one that
+ * grew most since the last check. When no run measured any growth, the most recently started run
+ * without a project quota stops, one per check while space stays low: without a quota a task can
+ * hide what it writes in files it deleted and keeps open, which no walk measures.
+ */
 export function diskPressureFailures(current: Sample[], previous: ReadonlyMap<string, number>, freeBytes: number): DiskFailure[] {
   const failures: DiskFailure[] = [];
   let largestGrowth = 0;
@@ -347,7 +356,12 @@ export function diskPressureFailures(current: Sample[], previous: ReadonlyMap<st
       growingRun = run.runId;
     }
   }
-  if (freeBytes < 5 * gib && growingRun) failures.push({ runId: growingRun, reason: 'lowSpace' });
+  if (freeBytes >= 5 * gib) return failures;
+  const newest = current
+    .filter(run => !run.projectQuota && !failures.some(failure => failure.runId === run.runId))
+    .reduce<Sample | undefined>((found, run) => !found || run.startedAt > found.startedAt ? run : found, undefined);
+  const stopped = growingRun ?? newest?.runId;
+  if (stopped) failures.push({ runId: stopped, reason: 'lowSpace' });
   return failures;
 }
 
@@ -425,9 +439,9 @@ export function startStorageMonitor(store: Store, events: EventLog, options: {
     // folder and creates no environment without it, so a folder missing here was removed
     // after the environment was created.
     const rows = store.db.prepare(`
-      SELECT r.id AS runId,c.id,c.workspace_kind,c.workspace_id FROM runs r
+      SELECT r.id AS runId,r.started_at AS startedAt,c.id,c.workspace_kind,c.workspace_id FROM runs r
       JOIN conversations c ON c.id=r.conversation_id WHERE r.state='running' AND r.env_state='running' ORDER BY r.id
-    `).all() as (Conversation & { runId: string })[];
+    `).all() as (Conversation & { runId: string; startedAt: number })[];
     const samples: Sample[] = [];
     const kept = new Map<string, number>();
     const changing = new Map<string, number>();
@@ -437,7 +451,10 @@ export function startStorageMonitor(store: Store, events: EventLog, options: {
       try {
         const environment = await options.meter.environmentBytes(row.id);
         const workspaceBytes = environment.includesWorkspace ? 0 : await options.meter.workspaceBytes(root, row.workspace_id ?? row.id);
-        sample = { runId: row.runId, workspaceBytes, upperBytes: environment.bytes, initialWorkspaceBytes: environment.initialWorkspaceBytes };
+        sample = {
+          runId: row.runId, workspaceBytes, upperBytes: environment.bytes, initialWorkspaceBytes: environment.initialWorkspaceBytes,
+          startedAt: row.startedAt, projectQuota: environment.projectQuota,
+        };
       } catch (error) {
         // The next check measures again; until then the run keeps its last known size. A run whose
         // tree keeps changing under every measurement leaves its disk use unknown, so it stops.

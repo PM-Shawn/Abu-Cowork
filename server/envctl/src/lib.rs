@@ -53,13 +53,14 @@ pub enum Request {
 }
 
 impl Request {
-    /// The environment whose lifecycle the request changes or reads.
+    /// The environment the request changes or reads, whose lock it holds.
     pub fn env_id(&self) -> Option<&Id> {
         match self {
             Self::Create { env_id, .. } | Self::Start { env_id } | Self::Exec { env_id } | Self::Pause { env_id }
             | Self::Resume { env_id } | Self::Stop { env_id } | Self::Delete { env_id } | Self::MemoryCurrent { env_id }
             | Self::AddWorkspaceBytes { env_id, .. } => Some(env_id),
-            Self::Usage { .. } | Self::GrantAccess { .. } | Self::AdoptRestored { .. } => None,
+            Self::Usage { env_id, .. } | Self::GrantAccess { env_id, .. } => env_id.as_ref(),
+            Self::AdoptRestored { .. } => None,
         }
     }
 }
@@ -290,18 +291,33 @@ fn walk(root: &OwnedFd, top: Stat, visit: &mut impl FnMut(&Entry, &Stat) -> io::
     Ok(whole)
 }
 
+/// The ID of the mount a directory is on (Linux 5.8 and later), which tells a bind mount from the
+/// directory it sits in.
+#[cfg(target_os = "linux")]
+fn mount_id(directory: BorrowedFd<'_>) -> io::Result<Option<u64>> {
+    use rustix::fs::{AtFlags, StatxFlags, statx};
+    let found = statx(directory, c"", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)?;
+    if found.stx_mask & StatxFlags::MNT_ID.bits() == 0 { return Err(io::Error::other("The kernel reports no mount ID")); }
+    Ok(Some(found.stx_mnt_id))
+}
+
+// macOS has no bind mounts; another filesystem has another device number.
+#[cfg(not(target_os = "linux"))]
+fn mount_id(_: BorrowedFd<'_>) -> io::Result<Option<u64>> { Ok(None) }
+
 /// Removes the directory at `path` with everything under it, as `walk_tree` reads a tree: a level
 /// at a time on the heap, with a fixed number of descriptors open whatever the depth and width of
 /// the tree, through `*at` calls that never follow a link. A link is removed as itself. A directory
-/// on another filesystem is an error, as is a directory a task moved meanwhile, since the
-/// environment's processes have ended before its tree goes. A bind mount from the same filesystem
-/// cannot be told apart this way: the caller unmounts those first.
+/// a task moved meanwhile is an error, since the environment's processes have ended before its
+/// tree goes. So is a mount inside the tree, which is never entered: one of another filesystem has
+/// another device number, and a bind mount from the same filesystem another mount ID.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
     use rustix::fs::{AtFlags, statat, unlinkat};
     let parent = File::open(path.parent().ok_or_else(|| io::Error::other("Expected a directory below another"))?)?;
     let top_name = CString::new(path.file_name().ok_or_else(|| io::Error::other("Expected a named directory"))?.as_encoded_bytes())?;
     let root = openat(&parent, &top_name, DIRECTORY_ONLY, Mode::empty())?;
     let top = fstat(&root)?;
+    let top_mount = mount_id(root.as_fd())?;
     let names = read_names(root.as_fd())?.ok_or_else(|| io::Error::other("Directory vanished before its removal"))?;
     let mut levels = vec![Level { name: CString::default(), stat: top, names, next: 0 }];
     // The directory of the deepest level; `None` while that is the root.
@@ -329,6 +345,9 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
         if stat.st_dev != top.st_dev { return Err(io::Error::other("A filesystem is mounted inside the tree")); }
         let opened = openat(directory, &name, DIRECTORY_ONLY, Mode::empty())?;
         let stat = fstat(&opened)?;
+        if stat.st_dev != top.st_dev || mount_id(opened.as_fd())? != top_mount {
+            return Err(io::Error::other("A filesystem is mounted inside the tree"));
+        }
         let names = read_names(opened.as_fd())?.ok_or_else(|| io::Error::other("Directory vanished before its removal"))?;
         levels.push(Level { name, stat, names, next: 0 });
         current = Some(opened);
@@ -551,11 +570,13 @@ pub fn memory_limit(total: u64) -> io::Result<u64> {
     Ok((total - (1 << 30)).min(4 << 30))
 }
 
-/// How many files a task's process may hold open at once, as `RLIMIT_NOFILE` in the bundle, which
-/// runsc applies in the sandbox (`runsc/boot/limits.go` `createLimitSet`). An open regular file
-/// holds a host descriptor in the sandbox process, whose own limit is the service's 65536: a task
-/// stays far below it, and the sandbox keeps room for the descriptors it needs itself. Ordinary
-/// development work holds far fewer files open than this.
+/// How many files each process of a task may hold open at once, as `RLIMIT_NOFILE` in the bundle,
+/// which runsc applies in the sandbox (`runsc/boot/limits.go` `createLimitSet`). The limit counts
+/// per process: a task that starts several processes can hold more files in all. An open regular
+/// file holds a host descriptor in the environment's own sandbox and gofer processes, whose limit
+/// is the service's 65536; a task that reaches it makes only its own environment fail to open
+/// files, since every other environment has processes of its own, and the environment's lock and
+/// `cgroup.kill` end them all. Ordinary development work holds far fewer files open than this.
 pub const TASK_OPEN_FILES: u64 = 8192;
 
 pub fn oci_config(env_id: &Id, workspace: &str, skills: &str, total: u64) -> io::Result<serde_json::Value> {

@@ -215,7 +215,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       ? async (dataDir, root, id) => handRestoredFolder(join(dataDir, root, id), process.getuid!(), 1000, 1000)
       : undefined);
   const meter: SpaceMeter = driver instanceof DockerDriver
-    ? { environmentBytes: async id => ({ bytes: await driver.writableBytes(id), includesWorkspace: false, initialWorkspaceBytes: 0 }), workspaceBytes: localSpaceMeter(store.dataDir).workspaceBytes }
+    ? { environmentBytes: async id => ({ bytes: await driver.writableBytes(id), includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: false }), workspaceBytes: localSpaceMeter(store.dataDir).workspaceBytes }
     : driver instanceof RunscDriver ? driver.meter : localSpaceMeter(store.dataDir);
   const registerStorage = () => {
     if (!runs || !driver) {

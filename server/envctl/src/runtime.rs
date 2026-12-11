@@ -20,6 +20,9 @@ const TOOL_LIMIT: Duration = Duration::from_secs(60);
 /// How long the kernel may take to end an environment's processes after `cgroup.kill`: it sends
 /// SIGKILL to each at once, and they end when next scheduled.
 const KILL_LIMIT: Duration = Duration::from_secs(10);
+/// How much a call may write to stdout and to stderr each. `runsc list` of a host full of
+/// environments and the error text of any tool stay far below it; more means the call misbehaves.
+const OUTPUT_LIMIT: usize = 16 << 20;
 const POLL: Duration = Duration::from_millis(10);
 
 /// The runsc executable, the cgroup that holds the environments' cgroups, and how long a runsc
@@ -56,40 +59,109 @@ impl fmt::Display for TimedOut {
 
 impl std::error::Error for TimedOut {}
 
+#[cfg(test)]
 pub fn timed_out(error: &io::Error) -> bool { error.get_ref().is_some_and(|inner| inner.is::<TimedOut>()) }
 
-/// Waits for `child` for at most `limit`; past it, ends the process with SIGKILL.
+/// The program and the last arguments of a call, for its errors.
+fn describe(program: &Command) -> String {
+    let name = Path::new(program.get_program()).file_name().unwrap_or_default().to_string_lossy();
+    let args: Vec<_> = program.get_args().map(|arg| arg.to_string_lossy()).collect();
+    let call = args.iter().rev().take(3).rev().map(|arg| arg.as_ref()).collect::<Vec<_>>().join(" ");
+    format!("{name} {call}")
+}
+
+fn past_limit(program: &Command, limit: Duration) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, TimedOut(format!("{} did not finish within {} s and was ended", describe(program), limit.as_secs())))
+}
+
+/// Starts `cmd` in a process group of its own, so that what it starts can be ended with it.
+fn spawn(cmd: &mut Command) -> io::Result<Child> {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0).spawn()
+}
+
+/// Whether `child` has exited. It stays unreaped, so its process ID, which names its group, is not
+/// given to another process before `end` or `wait`.
+fn exited(child: &Child) -> io::Result<bool> {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    Ok(waitid(WaitId::Pid(Pid::from_child(child)), WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT)?.is_some())
+}
+
+/// Ends `child` with every process left in its group, and reaps it.
+fn end(child: &mut Child) -> io::Result<()> {
+    use rustix::{io::Errno, process::{Pid, Signal, kill_process_group}};
+    match kill_process_group(Pid::from_child(child), Signal::KILL) {
+        // Only an exited `child` is left of the group; macOS answers EPERM for a group whose
+        // processes have all exited and wait to be reaped.
+        Ok(()) | Err(Errno::SRCH) => {}
+        Err(Errno::PERM) if exited(child)? => {}
+        Err(error) => return Err(error.into()),
+    }
+    child.wait()?;
+    Ok(())
+}
+
+/// Waits for `child`, started by `spawn`, for at most `limit`; past it, ends its process group.
 fn finish(mut child: Child, limit: Duration, program: &Command) -> io::Result<ExitStatus> {
     let started = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? { return Ok(status); }
+    while !exited(&child)? {
         if started.elapsed() >= limit {
-            child.kill()?;
-            child.wait()?;
-            let name = Path::new(program.get_program()).file_name().unwrap_or_default().to_string_lossy();
-            let args: Vec<_> = program.get_args().map(|arg| arg.to_string_lossy()).collect();
-            let call = args.iter().rev().take(3).rev().map(|arg| arg.as_ref()).collect::<Vec<_>>().join(" ");
-            return Err(io::Error::new(io::ErrorKind::TimedOut, TimedOut(format!("{name} {call} did not finish within {} s and was ended", limit.as_secs()))));
+            end(&mut child)?;
+            return Err(past_limit(program, limit));
         }
         thread::sleep(POLL);
     }
+    child.wait()
 }
 
-/// Runs `cmd` for at most `limit` and returns its output. A process that outlives the limit is
-/// ended, and its output is no longer waited for.
+/// What a call writes to one of its pipes, read up to one byte past `OUTPUT_LIMIT`.
+struct Output { reader: Option<thread::JoinHandle<io::Result<Vec<u8>>>>, bytes: Option<Vec<u8>> }
+
+impl Output {
+    fn read(pipe: impl Read + Send + 'static) -> Self {
+        let reader = thread::spawn(move || -> io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            pipe.take(OUTPUT_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        });
+        Self { reader: Some(reader), bytes: None }
+    }
+
+    /// Whether the pipe was read to its end or past the limit.
+    fn done(&mut self) -> io::Result<bool> {
+        if self.reader.as_ref().is_some_and(thread::JoinHandle::is_finished) {
+            self.bytes = Some(self.reader.take().unwrap().join().unwrap()?);
+        }
+        Ok(self.bytes.is_some())
+    }
+
+    fn too_long(&self) -> bool { self.bytes.as_ref().is_some_and(|bytes| bytes.len() > OUTPUT_LIMIT) }
+}
+
+/// Runs `cmd` and returns its output. The limit counts from its start until it has exited and
+/// both its pipes are closed, so a process it left holding them is ended with it at the limit, as
+/// is a call that writes more than `OUTPUT_LIMIT`.
 fn run(cmd: &mut Command, limit: Duration) -> io::Result<Vec<u8>> {
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let reader = |pipe: Option<Box<dyn Read + Send>>| thread::spawn(move || -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        pipe.unwrap().read_to_end(&mut bytes)?;
-        Ok(bytes)
-    });
-    let stdout = reader(child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
-    let stderr = reader(child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
-    let status = finish(child, limit, cmd)?;
-    let (stdout, stderr) = (stdout.join().unwrap()?, stderr.join().unwrap()?);
-    if !status.success() { return Err(io::Error::other(format!("{status}: {}", String::from_utf8_lossy(&stderr)))); }
-    Ok(stdout)
+    let started = Instant::now();
+    let mut child = spawn(cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
+    let (mut stdout, mut stderr) = (Output::read(child.stdout.take().unwrap()), Output::read(child.stderr.take().unwrap()));
+    let waited = (|| -> io::Result<bool> {
+        loop {
+            let read = stdout.done()? & stderr.done()?;
+            if stdout.too_long() || stderr.too_long() { return Ok(false); }
+            if read && exited(&child)? { return Ok(true); }
+            if started.elapsed() >= limit { return Err(past_limit(cmd, limit)); }
+            thread::sleep(POLL);
+        }
+    })();
+    if !matches!(waited, Ok(true)) {
+        end(&mut child)?;
+        waited?;
+        return Err(io::Error::other(format!("{} wrote more than {} MiB of output and was ended", describe(cmd), OUTPUT_LIMIT >> 20)));
+    }
+    let status = child.wait()?;
+    if !status.success() { return Err(io::Error::other(format!("{status}: {}", String::from_utf8_lossy(&stderr.bytes.unwrap())))); }
+    Ok(stdout.bytes.unwrap())
 }
 
 fn protected(dir: &Path) -> io::Result<()> {
@@ -116,7 +188,7 @@ fn ensure_directory(path: &Path) -> io::Result<()> {
 fn mounted(path: &Path) -> io::Result<bool> {
     let mut cmd = command("/usr/bin/mountpoint");
     cmd.arg("--quiet").arg(path).stdin(Stdio::null());
-    match finish(cmd.spawn()?, TOOL_LIMIT, &cmd)?.code() {
+    match finish(spawn(&mut cmd)?, TOOL_LIMIT, &cmd)?.code() {
         Some(0) => Ok(true), Some(32) => Ok(false), _ => Err(io::Error::other("Cannot inspect mountpoint")),
     }
 }
@@ -205,7 +277,7 @@ struct Live { relay: Arc<Relay> }
 /// runs while one is held: `live`, the streams of the running environments, and `projects`, the
 /// counter of quota projects.
 pub struct Runtime { host: Host, live: Mutex<HashMap<Id, Live>>, projects: Mutex<()> }
-pub enum Reply { Done, Attach(Arc<Relay>), Bytes(u64), Usage { bytes: u64, includes_workspace: bool, initial_workspace_bytes: u64 } }
+pub enum Reply { Done, Attach(Arc<Relay>), Bytes(u64), Usage { bytes: u64, includes_workspace: bool, initial_workspace_bytes: u64, project_quota: bool } }
 
 /// The tree a usage or grant request names: an environment's writable layer or a task folder.
 enum Target { Environment(Id), Workspace(Workspace) }
@@ -235,7 +307,7 @@ fn open_target(target: &Target) -> io::Result<File> {
 }
 
 /// Measures disk use as root, so folders a task made private to its own account are included.
-/// It runs outside the lifecycle mutex: reading a large tree must not hold up other environments.
+/// For an environment it holds that environment's lock only: reading a large tree holds up no other.
 pub fn usage(env_id: Option<Id>, workspace: Option<Workspace>) -> io::Result<Reply> {
     let target = target(env_id, workspace)?;
     if let Target::Environment(id) = &target {
@@ -250,14 +322,15 @@ pub fn usage(env_id: Option<Id>, workspace: Option<Workspace>) -> io::Result<Rep
                 bytes: project_usage(&bundle, serde_json::from_slice(&fs::read(bundle.join("project-id"))?)?)?,
                 includes_workspace,
                 initial_workspace_bytes: if includes_workspace { serde_json::from_slice(&fs::read(bundle.join("workspace-bytes"))?)? } else { 0 },
+                project_quota: true,
             });
         }
     }
-    Ok(Reply::Usage { bytes: abu_envctl::allocated_bytes(open_target(&target)?)?, includes_workspace: false, initial_workspace_bytes: 0 })
+    Ok(Reply::Usage { bytes: abu_envctl::allocated_bytes(open_target(&target)?)?, includes_workspace: false, initial_workspace_bytes: 0, project_quota: false })
 }
 
 /// Lets the daemon, which runs as abu without capabilities, read and write what the task account
-/// made private: see `grant_access`. Like `usage`, it runs outside the lifecycle mutex.
+/// made private: see `grant_access`. Like `usage`, it holds only the lock of the environment it names.
 pub fn grant(env_id: Option<Id>, workspace: Option<Workspace>, abu_gid: u32) -> io::Result<Reply> {
     abu_envctl::grant_access(open_target(&target(env_id, workspace)?)?, TASK_UID, abu_gid)?;
     Ok(Reply::Done)
@@ -417,9 +490,6 @@ impl Runtime {
         let options = format!("lowerdir={},upperdir={}/upper,workdir={}/work", lower.display(), bundle.display(), bundle.display());
         let (host, guest) = UnixStream::pair()?;
         let relay = Arc::new(Relay::new(host)?);
-        let mut cmd = self.host.runsc();
-        cmd.arg("create").arg("--bundle").arg(bundle).arg(id.get())
-            .stdin(Stdio::from(OwnedFd::from(guest.try_clone()?))).stdout(Stdio::from(OwnedFd::from(guest))).stderr(Stdio::inherit());
         let created = (|| -> io::Result<()> {
             for (source, dest) in [(&workspace, &workspace_mount), (&skills, &skills_mount)] {
                 run(command("/usr/bin/mount").args(["--no-canonicalize", "--bind"]).arg(fd_path(source)).arg(dest), TOOL_LIMIT)?;
@@ -429,11 +499,13 @@ impl Runtime {
             if root.uid() != 0 || root.gid() != 0 || root.mode() & 0o7777 != 0o755 {
                 return Err(io::Error::other("Invalid overlay root ownership or permissions"));
             }
-            if !finish(cmd.spawn()?, self.host.limit, &cmd)?.success() { return Err(io::Error::other("runsc create failed")); }
+            self.create_sandbox(id, bundle, guest)?;
             if !restoring { persist(&saved, &serde_json::to_vec(&binding)?)?; }
             Ok(())
         })();
         if let Err(error) = created {
+            // Its reader ends once the socket is shut.
+            relay.close()?;
             if !fresh { self.remove(id, false).map_err(|cleanup| io::Error::other(format!("{error}; environment cleanup: {cleanup}")))?; }
             return Err(error);
         }
@@ -441,34 +513,36 @@ impl Runtime {
         Ok(quota)
     }
 
-    /// Deletes the environment's sandbox. A sandbox that stopped answering leaves `runsc delete`
-    /// waiting for it: past the time limit, every process of the environment, the sandbox and its
-    /// gofer included, is ended through its cgroup, which runsc puts both in, and the sandbox is
-    /// deleted again.
-    pub(crate) fn end_sandbox(&self, id: &Id) -> io::Result<()> {
-        if !self.exists(id)? { return Ok(()); }
-        let delete = || run(self.host.runsc().args(["delete", "--force", id.get()]), self.host.limit);
-        match delete() {
-            Err(error) if timed_out(&error) => {
-                self.kill_processes(id).map_err(|kill| io::Error::other(format!("{error}; ending its processes: {kill}")))?;
-                delete()?;
-            }
-            result => { result?; }
-        }
-        Ok(())
+    /// Starts the sandbox, its stdin and stdout on `guest`. A creation that fails or does not finish
+    /// can leave the sandbox and its gofer running: they are ended as `end_sandbox` ends them.
+    fn create_sandbox(&self, id: &Id, bundle: &Path, guest: UnixStream) -> io::Result<()> {
+        let mut cmd = self.host.runsc();
+        cmd.arg("create").arg("--bundle").arg(bundle).arg(id.get())
+            .stdin(Stdio::from(OwnedFd::from(guest.try_clone()?))).stdout(Stdio::from(OwnedFd::from(guest))).stderr(Stdio::inherit());
+        let created = match finish(spawn(&mut cmd)?, self.host.limit, &cmd) {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(status) => io::Error::other(format!("runsc create failed: {status}")),
+            Err(error) => error,
+        };
+        drop(cmd);
+        self.end_sandbox(id).map_err(|cleanup| io::Error::other(format!("{created}; ending the environment: {cleanup}")))?;
+        Err(created)
     }
 
-    /// Ends every process in the environment's cgroup and waits until the cgroup is empty.
-    fn kill_processes(&self, id: &Id) -> io::Result<()> {
+    /// Ends the environment. Every process in its cgroup, where runsc puts the sandbox and its
+    /// gofer, is ended first, so a sandbox that stopped answering holds up nothing; then runsc's
+    /// record of the sandbox is deleted. `runsc list` only tells whether runsc keeps such a record:
+    /// when it fails or does not return, the record is deleted all the same (`delete --force`
+    /// passes over an unknown sandbox).
+    pub(crate) fn end_sandbox(&self, id: &Id) -> io::Result<()> {
         let cgroup = self.host.cgroup.join(id.get());
-        fs::write(cgroup.join("cgroup.kill"), "1")?;
-        let started = Instant::now();
-        while !fs::read_to_string(cgroup.join("cgroup.events"))?.lines().any(|line| line == "populated 0") {
-            if started.elapsed() >= KILL_LIMIT {
-                return Err(io::Error::other(format!("Environment processes still ran {} s after cgroup.kill", KILL_LIMIT.as_secs())));
-            }
-            thread::sleep(POLL);
-        }
+        if cgroup.try_exists()? && populated(&cgroup)? { kill_processes(&cgroup)?; }
+        let listed = self.exists(id);
+        if matches!(listed, Ok(false)) { return Ok(()); }
+        run(self.host.runsc().args(["delete", "--force", id.get()]), self.host.limit).map_err(|error| match &listed {
+            Err(list) => io::Error::other(format!("{error}; runsc list: {list}")),
+            Ok(_) => error,
+        })?;
         Ok(())
     }
 
@@ -478,7 +552,8 @@ impl Runtime {
         let bundle = Path::new(DATA).join("envs").join(id.get());
         protected(&bundle)?;
         self.end_sandbox(id)?;
-        self.live.lock().unwrap().remove(id);
+        // Its reader ends, and so does a connection attached to it.
+        if let Some(live) = self.live.lock().unwrap().remove(id) { live.relay.close()?; }
         for leaf in ["merged", "skills-mount", "workspace-mount"] {
             let path = bundle.join(leaf);
             if path.try_exists()? && mounted(&path)? { run(command("/usr/bin/umount").arg(&path), TOOL_LIMIT)?; }
@@ -486,6 +561,29 @@ impl Runtime {
         if destroy { abu_envctl::remove_tree(&bundle)?; }
         Ok(())
     }
+}
+
+/// Whether the cgroup holds a process, as the kernel reports it in `cgroup.events`.
+fn populated(cgroup: &Path) -> io::Result<bool> {
+    let events = fs::read_to_string(cgroup.join("cgroup.events"))?;
+    match events.lines().find_map(|line| line.strip_prefix("populated ")) {
+        Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        _ => Err(io::Error::other(format!("Unexpected cgroup.events: {events}"))),
+    }
+}
+
+/// Ends every process in the cgroup and waits until it is empty.
+fn kill_processes(cgroup: &Path) -> io::Result<()> {
+    fs::write(cgroup.join("cgroup.kill"), "1")?;
+    let started = Instant::now();
+    while populated(cgroup)? {
+        if started.elapsed() >= KILL_LIMIT {
+            return Err(io::Error::other(format!("Environment processes still ran {} s after cgroup.kill", KILL_LIMIT.as_secs())));
+        }
+        thread::sleep(POLL);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -508,41 +606,160 @@ mod tests {
         assert!(args.contains(&"--directfs=false"), "{args:?}");
     }
 
-    // Linux check W15 item 10: `runsc delete` of a sandbox that stopped answering never returns. Its
-    // processes are ended through the environment's cgroup, and the second delete finds them gone.
-    #[test]
-    fn a_delete_that_never_returns_ends_the_environment_through_its_cgroup_and_deletes_again() {
-        use std::os::unix::fs::PermissionsExt;
+    use std::{os::unix::process::ExitStatusExt, process::Child};
+
+    fn scratch() -> tempfile::TempDir {
         let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent");
         fs::create_dir_all(&scratch).unwrap();
-        let dir = tempfile::tempdir_in(scratch).unwrap();
-        let root = dir.path();
-        let runsc = root.join("runsc");
-        fs::write(&runsc, format!(concat!(
-            "#!/bin/sh\n",
-            "for arg; do case \"$arg\" in list) echo '[{{\"id\":\"stuck\"}}]'; exit 0;; esac; done\n",
-            "echo \"$*\" >> {root}/calls\n",
-            "if [ -e {root}/killed ]; then exit 0; fi\n",
-            "exec sleep 600\n"), root = root.display())).unwrap();
+        tempfile::tempdir_in(scratch).unwrap()
+    }
+
+    /// A stand-in for runsc that records each call in `calls`, then runs `body` with the call's
+    /// arguments; `$dir` is the test's directory.
+    fn runtime(dir: &Path, body: &str, limit: Duration) -> Runtime {
+        use std::os::unix::fs::PermissionsExt;
+        let runsc = dir.join("runsc");
+        fs::write(&runsc, format!("#!/bin/sh\ndir={}\necho \"$*\" >> \"$dir/calls\"\ncase \" $* \" in\n{body}\nesac\nexit 0\n", dir.display())).unwrap();
         fs::set_permissions(&runsc, fs::Permissions::from_mode(0o755)).unwrap();
-        // The cgroup filesystem: the kernel empties the cgroup once `cgroup.kill` is written.
-        let cgroup = root.join("cgroup/stuck");
+        Runtime::new(Host { runsc, cgroup: dir.join("cgroup"), limit })
+    }
+
+    fn calls(dir: &Path) -> Vec<String> { fs::read_to_string(dir.join("calls")).unwrap().lines().map(str::to_owned).collect() }
+
+    fn id(text: &str) -> Id { serde_json::from_str(&format!("\"{text}\"")).unwrap() }
+
+    /// An environment whose cgroup holds a process that stands for its sandbox, and the kernel's
+    /// part of `cgroup.kill`: once it is written, the process ends and the cgroup reports itself
+    /// empty.
+    struct Environment { cgroup: PathBuf, sandbox: Child, kernel: Option<thread::JoinHandle<()>> }
+
+    // A test that fails leaves no stand-in running.
+    impl Drop for Environment {
+        fn drop(&mut self) {
+            if self.sandbox.try_wait().unwrap().is_none() {
+                self.sandbox.kill().unwrap();
+                self.sandbox.wait().unwrap();
+            }
+        }
+    }
+
+    fn environment(dir: &Path, id: &str) -> Environment {
+        let cgroup = dir.join("cgroup").join(id);
         fs::create_dir_all(&cgroup).unwrap();
         fs::write(cgroup.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        let sandbox = Command::new("/bin/sleep").arg("600").spawn().unwrap();
         let kernel = {
-            let (cgroup, killed) = (cgroup.clone(), root.join("killed"));
-            std::thread::spawn(move || {
-                while fs::read_to_string(cgroup.join("cgroup.kill")).is_err() { std::thread::sleep(Duration::from_millis(10)); }
-                fs::write(&killed, "").unwrap();
-                fs::write(cgroup.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+            let (cgroup, pid) = (cgroup.clone(), sandbox.id() as i32);
+            thread::spawn(move || {
+                let began = Instant::now();
+                while !cgroup.join("cgroup.kill").exists() {
+                    if began.elapsed() > Duration::from_secs(30) { return; }
+                    thread::sleep(POLL);
+                }
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+                // The kernel's file changes at once, as one rename does.
+                fs::write(cgroup.join("events.next"), "populated 0\nfrozen 0\n").unwrap();
+                fs::rename(cgroup.join("events.next"), cgroup.join("cgroup.events")).unwrap();
             })
         };
-        let runtime = Runtime::new(Host { runsc, cgroup: root.join("cgroup"), limit: Duration::from_secs(1) });
-        let id: Id = serde_json::from_str("\"stuck\"").unwrap();
-        runtime.end_sandbox(&id).unwrap();
-        kernel.join().unwrap();
-        assert_eq!(fs::read_to_string(cgroup.join("cgroup.kill")).unwrap(), "1");
-        let calls = fs::read_to_string(root.join("calls")).unwrap();
-        assert_eq!(calls.lines().filter(|line| line.ends_with("delete --force stuck")).count(), 2, "{calls}");
+        Environment { cgroup, sandbox, kernel: Some(kernel) }
     }
+
+    impl Environment {
+        /// Whether `cgroup.kill` ended the sandbox.
+        fn ended(&mut self) -> bool {
+            self.kernel.take().unwrap().join().unwrap();
+            if !self.cgroup.join("cgroup.kill").exists() { return false; }
+            fs::read_to_string(self.cgroup.join("cgroup.kill")).unwrap() == "1" && self.sandbox.wait().unwrap().signal() == Some(libc::SIGKILL)
+        }
+    }
+
+    /// Whether the process `pid` has gone, waiting a moment for its new parent to reap it.
+    fn gone(pid: i32) -> bool {
+        let began = Instant::now();
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            if began.elapsed() > Duration::from_secs(5) { return false; }
+            thread::sleep(POLL);
+        }
+        true
+    }
+
+    // Linux check W15 round 8 item 1: a sandbox that stopped answering keeps `runsc delete` waiting.
+    // Its processes are ended through the cgroup first, and the delete then finds them gone.
+    #[test]
+    fn ends_the_processes_of_an_environment_through_its_cgroup_before_deleting_it() {
+        let dir = scratch();
+        let runtime = runtime(dir.path(), r#"*" list "*) echo '[{"id":"stuck"}]';;
+*" delete "*) [ -e "$dir/cgroup/stuck/cgroup.kill" ] || exec sleep 600;;"#, Duration::from_secs(5));
+        let mut environment = environment(dir.path(), "stuck");
+        runtime.end_sandbox(&id("stuck")).unwrap();
+        assert!(environment.ended());
+        assert_eq!(calls(dir.path()).iter().filter(|call| call.ends_with("delete --force stuck")).count(), 1);
+    }
+
+    // Linux check W15 round 8 item 1: runsc lists nothing for the environment while its cgroup still
+    // holds processes, for one when `runsc create` failed before runsc recorded its sandbox.
+    #[test]
+    fn ends_the_processes_of_an_environment_runsc_does_not_list() {
+        let dir = scratch();
+        let runtime = runtime(dir.path(), r#"*" list "*) echo '[]';;"#, Duration::from_secs(5));
+        let mut environment = environment(dir.path(), "orphan");
+        runtime.end_sandbox(&id("orphan")).unwrap();
+        assert!(environment.ended());
+        assert!(!calls(dir.path()).iter().any(|call| call.contains(" delete ")));
+    }
+
+    // Linux check W15 round 8 item 1: `runsc list` that does not return (it waits for another
+    // sandbox's state, for one) neither keeps the environment running nor its runsc state.
+    #[test]
+    fn ends_and_deletes_an_environment_while_runsc_list_does_not_return() {
+        let dir = scratch();
+        let runtime = runtime(dir.path(), r#"*" list "*) exec sleep 600;;"#, Duration::from_secs(3));
+        let mut environment = environment(dir.path(), "other");
+        runtime.end_sandbox(&id("other")).unwrap();
+        assert!(environment.ended());
+        assert_eq!(calls(dir.path()).iter().filter(|call| call.ends_with("delete --force other")).count(), 1);
+    }
+
+    // Linux check W15 round 8 item 1: `runsc create` past its limit leaves the sandbox it started,
+    // which runs outside its process group; the failed creation ends it through the cgroup.
+    #[test]
+    fn a_creation_past_its_limit_leaves_no_process_of_the_environment() {
+        let dir = scratch();
+        let runtime = runtime(dir.path(), r#"*" list "*) echo '[{"id":"late"}]';;
+*" create "*) exec sleep 600;;"#, Duration::from_secs(3));
+        let mut environment = environment(dir.path(), "late");
+        let (_host, guest) = UnixStream::pair().unwrap();
+        let error = runtime.create_sandbox(&id("late"), dir.path(), guest).unwrap_err();
+        assert!(timed_out(&error), "{error}");
+        assert!(environment.ended());
+        assert!(calls(dir.path()).iter().any(|call| call.ends_with("delete --force late")));
+    }
+
+    // Linux check W15 round 8 item 4: runsc exits but a process it left holds its output pipe. The
+    // call ends at its limit with every process of its group.
+    #[test]
+    fn a_call_ends_at_its_limit_while_a_process_it_left_holds_its_output() {
+        let dir = scratch();
+        let runtime = runtime(dir.path(), r#"*" start "*) sleep 600 & echo $! > "$dir/left";;"#, Duration::from_secs(3));
+        let began = Instant::now();
+        let error = runtime.dispatch(start("held")).map(|_| ()).unwrap_err();
+        assert!(timed_out(&error), "{error}");
+        assert!(began.elapsed() < Duration::from_secs(10));
+        assert!(gone(fs::read_to_string(dir.path().join("left")).unwrap().trim().parse().unwrap()));
+    }
+
+    // Linux check W15 round 8 item 4: a call that writes more than `OUTPUT_LIMIT` is ended.
+    #[test]
+    fn a_call_whose_output_exceeds_its_limit_is_ended() {
+        let dir = scratch();
+        let runtime = runtime(dir.path(), r#"*" start "*) echo $$ > "$dir/loud"; exec head -c 67108864 /dev/zero;;"#, Duration::from_secs(30));
+        let began = Instant::now();
+        let error = runtime.dispatch(start("loud")).map(|_| ()).unwrap_err();
+        assert!(!timed_out(&error) && error.to_string().contains("output"), "{error}");
+        assert!(began.elapsed() < Duration::from_secs(10));
+        assert!(gone(fs::read_to_string(dir.path().join("loud")).unwrap().trim().parse().unwrap()));
+    }
+
+    fn start(id: &str) -> Request { serde_json::from_str(&format!(r#"{{"op":"start","envId":"{id}"}}"#)).unwrap() }
 }

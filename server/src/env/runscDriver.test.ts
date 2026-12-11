@@ -102,22 +102,23 @@ function replyWith(requests: Record<string, unknown>[], replies: Record<string, 
 it('measures writable layers and task folders through envctl and rejects a failed or malformed measurement', async () => {
   const requests: Record<string, unknown>[] = [];
   const replies = [
-    { ok: true, bytes: 8192, includesWorkspace: true, initialWorkspaceBytes: 4096 },
-    { ok: true, bytes: 4096, includesWorkspace: false, initialWorkspaceBytes: 0 },
-    { ok: true, bytes: 12288, includesWorkspace: false, initialWorkspaceBytes: 0 },
-    { ok: true, bytes: 2048, includesWorkspace: false, initialWorkspaceBytes: 0 },
-    { error: 'Permission denied', retryable: false }, { ok: true, bytes: -1, includesWorkspace: false, initialWorkspaceBytes: 0 },
+    { ok: true, bytes: 8192, includesWorkspace: true, initialWorkspaceBytes: 4096, projectQuota: true },
+    { ok: true, bytes: 4096, includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: false },
+    { ok: true, bytes: 12288, includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: false },
+    { ok: true, bytes: 2048, includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: false },
+    { error: 'Permission denied', retryable: false }, { ok: true, bytes: -1, includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: false },
     { ok: true, bytes: 1 }, { ok: true, bytes: 1, includesWorkspace: false },
-    { ok: true, bytes: 1, includesWorkspace: true, initialWorkspaceBytes: -1 },
+    { ok: true, bytes: 1, includesWorkspace: true, initialWorkspaceBytes: -1, projectQuota: true },
+    { ok: true, bytes: 1, includesWorkspace: false, initialWorkspaceBytes: 0 },
   ];
   replyWith(requests, replies);
   const { meter } = new RunscDriver();
-  expect(await meter.environmentBytes('task')).toEqual({ bytes: 8192, includesWorkspace: true, initialWorkspaceBytes: 4096 });
+  expect(await meter.environmentBytes('task')).toEqual({ bytes: 8192, includesWorkspace: true, initialWorkspaceBytes: 4096, projectQuota: true });
   expect(await meter.workspaceBytes('workspaces', 'files')).toBe(4096);
   expect(await meter.workspaceBytes('cloud-folders', 'shared')).toBe(12288);
-  expect(await meter.environmentBytes('plain')).toEqual({ bytes: 2048, includesWorkspace: false, initialWorkspaceBytes: 0 });
+  expect(await meter.environmentBytes('plain')).toEqual({ bytes: 2048, includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: false });
   await expect(meter.environmentBytes('task')).rejects.toThrow('Permission denied');
-  for (let malformed = 0; malformed < 4; malformed++) await expect(meter.environmentBytes('task')).rejects.toThrow('Invalid envctl usage reply');
+  for (let malformed = 0; malformed < 5; malformed++) await expect(meter.environmentBytes('task')).rejects.toThrow('Invalid envctl usage reply');
   await expect(meter.environmentBytes('../task')).rejects.toThrow();
   expect(requests.slice(0, 4)).toEqual([
     { op: 'usage', envId: 'task' },
@@ -125,7 +126,7 @@ it('measures writable layers and task folders through envctl and rejects a faile
     { op: 'usage', workspace: { kind: 'cloudFolder', id: 'shared' } },
     { op: 'usage', envId: 'plain' },
   ]);
-  expect(requests).toHaveLength(9);
+  expect(requests).toHaveLength(10);
 });
 
 it('hands restored task and cloud folders from the server account to the task account through envctl', async () => {

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { uint8ArrayToBase64 } from './base64';
 import { base64ImageHeaderSize, imageHeaderSize } from './imageHeaderSize';
 
@@ -43,17 +43,11 @@ describe('base64ImageHeaderSize', () => {
     expect(base64ImageHeaderSize(uint8ArrayToBase64(jpeg(5000, 3000, 50_000)))).toEqual({ w: 5000, h: 3000 });
   });
 
-  it('gives null for data that is not base64 or holds no size', () => {
-    expect(base64ImageHeaderSize('not base64 !!')).toBeNull();
+  it('gives null for Base64 data that holds no size', () => {
     expect(base64ImageHeaderSize(uint8ArrayToBase64(new Uint8Array(200)))).toBeNull();
   });
 
-  describe('errors other than invalid Base64', () => {
-    afterEach(() => vi.unstubAllGlobals());
-
-    it('surface instead of reading as "no size"', () => {
-      vi.stubGlobal('atob', () => { throw new RangeError('decoder defect'); });
-      expect(() => base64ImageHeaderSize('AAAA')).toThrow(new RangeError('decoder defect'));
-    });
+  it('throws for data that is not Base64 (its caller, judgeImage, refuses such data first)', () => {
+    expect(() => base64ImageHeaderSize('not base64 !!')).toThrow(expect.objectContaining({ name: 'InvalidCharacterError' }));
   });
 });

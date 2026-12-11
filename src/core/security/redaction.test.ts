@@ -376,4 +376,24 @@ describe('redactSensitiveMediaText', () => {
       expect(redactSensitiveMediaText(text)).toBe(text);
     });
   });
+
+  describe('long input', () => {
+    // Every case reads its text once: a quadratic scan takes seconds on these.
+    it.each([
+      ['a path followed by 10,000 `)`', '见 /tmp/a' + ')'.repeat(10_000)],
+      ['a path followed by 50,000 `)`', '见 /tmp/a' + ')'.repeat(50_000)],
+      ['a path followed by 50,000 `]`', '见 /tmp/a' + ']'.repeat(50_000)],
+      ['5,000 `/home/u<n>`, space-separated', Array.from({ length: 5_000 }, (_, i) => `/home/u${i}`).join(' ')],
+      ['`/Users/a ` 6,000 times', '/Users/a '.repeat(6_000)],
+      ['`C:\\Users\\a ` 5,000 times', 'C:\\Users\\a '.repeat(5_000)],
+      ['`客/` 25,000 times', '客/'.repeat(25_000)],
+      ['`e.g./x` 8,000 times', 'e.g./x'.repeat(8_000)],
+      ['`\\/` 25,000 times', '\\/'.repeat(25_000)],
+    ])('finishes %s in under 100 ms', (_, text) => {
+      redactSensitiveMediaText('见 /tmp/a)');
+      const start = performance.now();
+      redactSensitiveMediaText(text);
+      expect(performance.now() - start).toBeLessThan(100);
+    });
+  });
 });

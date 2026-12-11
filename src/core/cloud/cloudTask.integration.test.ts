@@ -18,7 +18,8 @@ import { pendingItems } from '../../../server/src/daemon/waits';
 import { createUploads, registerUploadMethods } from '../../../server/src/daemon/uploads';
 import { createTasks, registerTaskMethods } from '../../../server/src/daemon/workspaces';
 import type { CloudAction } from './bridge';
-import { addFilesToCloudFolder, createCloudFolder, listCloudFolderFiles, saveCloudFolderFile } from './cloudFolders';
+import { messageWithAttachments, planCloudAttachments } from './attachments';
+import { addAttachmentsToCloudFolder, addFilesToCloudFolder, createCloudFolder, listCloudFolderFiles, saveCloudFolderFile } from './cloudFolders';
 import { RpcErrorCode, UPLOAD_ENTRY_BYTES } from '@abu/protocol';
 import {
   checkSpace, estimateUpload, estimateUploadSeconds, prepareCloudTask, resumeCloudTasks, scanFolder, sendCloudTask, startCloudTask, type CloudTaskDeps,
@@ -87,6 +88,7 @@ function undoRecorder() {
   const turns: string[] = [];
   const loops: string[] = [];
   const recorder: WriteBackRecorder = {
+    conversationOf: (conversationId) => conversationId,
     begin: async (conversationId, loopId) => {
       turns.push(conversationId);
       loops.push(loopId);
@@ -523,6 +525,78 @@ describe('cloud tasks from this computer', () => {
 
     expect(await writeBack(writeBackDeps(app.deps, undoRecorder().recorder), sent.conversationId, root)).toMatchObject({ status: 'done' });
     expect(writes).toEqual([{ directory: root, name: 'tool.sh', replace: true, mode: undefined }]);
+  }, 60_000);
+
+  it('sends the attached image and files with the folder, and writes nothing of the attachment folder back', async () => {
+    await open(script({ TASK_ATTACH: [{ calls: [{ id: 'read', name: 'run_command', input: {
+      command: "cat .abu-attachments/photo.png notes.txt > seen.txt && printf 'edited' > .abu-attachments/photo.png",
+    } }] }, 'Done.'] }));
+    const root = await folder({ 'notes.txt': 'notes' });
+    const desktop = path.join(home, 'Desktop');
+    await fs.mkdir(desktop);
+    await fs.writeFile(path.join(desktop, 'photo.png'), 'png');
+    const plan = planCloudAttachments([path.join(root, 'notes.txt'), path.join(desktop, 'photo.png')], root);
+    const message = messageWithAttachments('TASK_ATTACH', plan.paths);
+    const app = startApp();
+
+    const prepared = await prepareCloudTask(app.deps, { root, task: { message, ...TASK }, attachments: plan.staged });
+    const sent = await sendCloudTask(app.deps, prepared);
+    if (sent.status !== 'created') throw new Error('not created');
+    const uploaded = workspace(sent.conversationId);
+    expect(await read(path.join(uploaded, '.abu-attachments', 'photo.png'))).toBe('png');
+    expect(await read(path.join(uploaded, 'notes.txt'))).toBe('notes');
+    // The task reads where each attachment is from its message.
+    expect(await settle(sent.conversationId)).toBe('finished');
+    const [request] = fixture.model.calls.filter((call) => JSON.stringify(call.messages).includes('TASK_ATTACH'));
+    expect(JSON.stringify(request!.messages)).toContain('[Attachment: `/workspace/.abu-attachments/photo.png`]');
+    expect(JSON.stringify(request!.messages)).toContain('[Attachment: `/workspace/notes.txt`]');
+    // The copy the upload read is gone with its record.
+    expect(await fs.readdir(path.join(home, 'app-data', 'cloud-attachments'))).toEqual([]);
+
+    const result = await writeBack(writeBackDeps(app.deps, undoRecorder().recorder), sent.conversationId, root);
+    expect(result).toMatchObject({ status: 'done', applied: [{ path: 'seen.txt', outcome: 'written', newSha256: sha('pngnotes') }] });
+    expect((await fs.readdir(root)).sort()).toEqual(['notes.txt', 'seen.txt']);
+    expect(await pendingWriteBacks(app.deps)).toEqual([]);
+  }, 60_000);
+
+  it('sends only the attachments of a task without a folder of this computer, and asks for no write-back', async () => {
+    await open(script({ TASK_IMAGE: [{ calls: [{ id: 'read', name: 'run_command', input: { command: 'cp .abu-attachments/photo.png copy.png' } }] }, 'Done.'] }));
+    const desktop = path.join(home, 'Desktop');
+    await fs.mkdir(desktop);
+    await fs.writeFile(path.join(desktop, 'photo.png'), 'png');
+    const plan = planCloudAttachments([path.join(desktop, 'photo.png')], null);
+    const app = startApp();
+
+    const prepared = await prepareCloudTask(app.deps, {
+      root: null, task: { message: messageWithAttachments('TASK_IMAGE', plan.paths), ...TASK }, attachments: plan.staged,
+    });
+    expect(prepared.scan).toBeNull();
+    const sent = await sendCloudTask(app.deps, prepared);
+    if (sent.status !== 'created') throw new Error('not created');
+    expect(await settle(sent.conversationId)).toBe('finished');
+    expect(await read(path.join(workspace(sent.conversationId), 'copy.png'))).toBe('png');
+    const { items } = await session.client.call('conversations.list', {});
+    expect(items.find((item) => item.id === sent.conversationId)).toMatchObject({ workspaceKind: 'upload', origin: { deviceId: session.device.deviceId } });
+    expect(items.find((item) => item.id === sent.conversationId)?.origin).not.toHaveProperty('path');
+    expect(await pendingWriteBacks(app.deps)).toEqual([]);
+  }, 60_000);
+
+  it('puts the attachments of a task in a cloud folder into a folder of the task', async () => {
+    await open(script({ TASK_CLOUD_ATTACH: [{ calls: [{ id: 'read', name: 'run_command', input: { command: 'cp .abu-attachments/m1/photo.png copy.png' } }] }, 'Done.'] }));
+    const desktop = path.join(home, 'Desktop');
+    await fs.mkdir(desktop);
+    await fs.writeFile(path.join(desktop, 'photo.png'), 'png');
+    const app = startApp();
+    const folderId = await createCloudFolder(app.deps, 'Material');
+    const plan = planCloudAttachments([path.join(desktop, 'photo.png')], null, 'm1');
+
+    await addAttachmentsToCloudFolder(app.deps, folderId, plan.staged, 'm1');
+    const created = await startCloudTask(app.deps, { task: { message: messageWithAttachments('TASK_CLOUD_ATTACH', plan.paths), ...TASK }, cloudFolderId: folderId });
+    expect(await settle(created.conversationId)).toBe('finished');
+    expect(await listCloudFolderFiles(app.deps, folderId)).toMatchObject(expect.arrayContaining([
+      expect.objectContaining({ path: '.abu-attachments/m1/photo.png', sha256: sha('png') }),
+      expect.objectContaining({ path: 'copy.png', sha256: sha('png') }),
+    ]));
   }, 60_000);
 
   it('saves a result of a task without a folder, and fills a cloud folder from this computer', async () => {

@@ -2,19 +2,31 @@ import { useMemo, useRef, useState } from 'react';
 import { useI18n } from '@/i18n';
 import { AppIcons } from '@/components/ds/icons';
 import { Select, type SelectOption } from '@/components/ds/select';
+import { useCloudConnection } from '@/hooks/useCloudConnection';
+import { useRunLocationStore, type RunLocation } from '@/stores/runLocationStore';
 import ConnectServerPage from './ConnectServerPage';
 
-type RunLocation = 'local' | 'cloud';
-
 /**
- * 「这台电脑」「云端」 under the composer (PRD S1). Choosing 「云端」 opens 「连接服务器」; when
- * that page closes the run location is 「这台电脑」 again. Sending a task to the cloud is W13.
+ * 「这台电脑」「云端」 under the composer (PRD S1, S3).
+ * Defaults to 「这台电脑」 on the first new conversation and remembers the last choice afterwards.
+ * When no server is paired yet, picking 「云端」 opens 「连接服务器」 and returns to 「这台电脑」 if closed unpaired.
  */
-export default function RunLocationSelect() {
+export default function RunLocationSelect({ onLocationChange }: { onLocationChange?: (location: RunLocation) => void }) {
   const { t } = useI18n();
-  const [location, setLocation] = useState<RunLocation>('local');
+  const { connection, snapshot } = useCloudConnection();
+  const lastRunLocation = useRunLocationStore((s) => s.lastRunLocation);
+  const setLastRunLocation = useRunLocationStore((s) => s.setLastRunLocation);
   const [connectOpen, setConnectOpen] = useState(false);
+  const [pendingConnect, setPendingConnect] = useState(false);
   const openAfterClose = useRef(false);
+
+  const isPaired = snapshot.server !== null;
+  const effectiveLocation: RunLocation = pendingConnect
+    ? 'cloud'
+    : isPaired
+      ? lastRunLocation
+      : 'local';
+
   const options = useMemo<SelectOption[]>(() => [
     { value: 'local', label: t.cloud.thisComputer, icon: AppIcons.monitor },
     { value: 'cloud', label: t.cloud.title, icon: AppIcons.cloud },
@@ -23,15 +35,25 @@ export default function RunLocationSelect() {
   return (
     <>
       <Select
-        value={location}
+        value={effectiveLocation}
         options={options}
         label={t.cloud.runLocation}
         onValueChange={(value) => {
-          setLocation(value as RunLocation);
-          if (value === 'cloud') openAfterClose.current = true;
+          const next = value as RunLocation;
+          if (next === 'cloud' && !isPaired) {
+            setPendingConnect(true);
+            openAfterClose.current = true;
+            return;
+          }
+          setPendingConnect(false);
+          setLastRunLocation(next);
+          onLocationChange?.(next);
         }}
         onReselect={(value) => {
-          if (value === 'cloud') openAfterClose.current = true;
+          if (value === 'cloud' && !isPaired) {
+            setPendingConnect(true);
+            openAfterClose.current = true;
+          }
         }}
         onCloseAutoFocus={() => {
           if (!openAfterClose.current) return;
@@ -43,7 +65,16 @@ export default function RunLocationSelect() {
         open={connectOpen}
         onOpenChange={(open) => {
           setConnectOpen(open);
-          if (!open) setLocation('local');
+          if (!open) {
+            setPendingConnect(false);
+            if (connection.getSnapshot().server !== null) {
+              setLastRunLocation('cloud');
+              onLocationChange?.('cloud');
+            } else {
+              setLastRunLocation('local');
+              onLocationChange?.('local');
+            }
+          }
         }}
       />
     </>

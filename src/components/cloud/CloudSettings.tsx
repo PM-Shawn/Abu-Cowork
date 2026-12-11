@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useI18n } from '@/i18n';
 import { Button } from '@/components/ds/button';
 import { InlineMessage } from '@/components/ds/inline-message';
@@ -9,7 +9,9 @@ import SettingsSectionHeader from '@/components/settings/SettingsSectionHeader';
 import { ErrorBoundary } from '@/components/common/ErrorBoundary';
 import { useCloudConnection } from '@/hooks/useCloudConnection';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { createCloudTaskDeps } from '@/core/cloud/cloudTaskRuntime';
 import ConnectServerPage from './ConnectServerPage';
+import CloudFoldersPanel from './CloudFoldersPanel';
 import DevicesPanel from './DevicesPanel';
 import CloudManagement from './CloudManagement';
 import { observeBackupConnection } from '@/core/cloud/backupCopy';
@@ -22,6 +24,10 @@ export default function CloudSettings() {
   const [connectOpen, setConnectOpen] = useState(false);
   const { status, server } = snapshot;
   useEffect(() => { observeBackupConnection(connection); }, [connection]);
+  const folderDeps = useMemo(
+    () => (status === 'connected' && server ? createCloudTaskDeps(connection) : null),
+    [connection, status, server],
+  );
 
   return (
     <div className="space-y-6" data-testid="cloud-settings">
@@ -73,6 +79,7 @@ export default function CloudSettings() {
 
       {status === 'connected' && server && (
         <>
+          {folderDeps && <CloudFoldersPanel deps={folderDeps} revision={snapshot.revision} />}
           <DevicesPanel connection={connection} thisDeviceId={server.deviceId} revision={snapshot.revision} />
           <ErrorBoundary key={server.serverId}><CloudManagement connection={connection} server={server} revision={snapshot.revision} /></ErrorBoundary>
         </>

@@ -56,7 +56,8 @@ it('writes the v1 results back and sends the v1 receipt naming their revision', 
   });
   const writeBackDeps = {
     ...value, newRequestId: () => applied.params.clientRequestId,
-    recorder: { begin: async () => {}, capture: async () => {}, end: async () => {} }, join: (root: string, path: string) => `${root}/${path}`,
+    recorder: { conversationOf: (conversationId: string) => conversationId, begin: async () => {}, capture: async () => {}, end: async () => {} },
+    join: (root: string, path: string) => `${root}/${path}`,
   };
   await writeBack(writeBackDeps, applied.params.conversationId, '/Users/me/Reports');
 
@@ -85,7 +86,7 @@ it('keeps the v1 upload as having no space and sends nothing when the server ans
     patch: { state: 'noSpace', space: { neededBytes: noSpace.result.neededBytes, freeBytes: 0 } } } }]);
   expect(rpcCalls.map((call) => call.method)).toEqual(['uploads.begin']);
   // The computer's own check before sending comes to the same number.
-  expect(checkSpace(prepared.scan.files, new Set(), 0)).toEqual({ fits: false, neededBytes: noSpace.result.neededBytes, freeBytes: 0 });
+  expect(checkSpace(prepared.scan!.files, new Set(), 0)).toEqual({ fits: false, neededBytes: noSpace.result.neededBytes, freeBytes: 0 });
 });
 
 it('passes the v1 speed test offer to the main process and reports the v1 free space', async () => {

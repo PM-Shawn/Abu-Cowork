@@ -7,7 +7,8 @@
 import { RpcErrorCode, uploadChunkSizes, uploadSpaceNeeded, type BulkUploadAck } from '@abu/protocol';
 import { CloudRpcError, type CloudClient } from './client';
 import type { CloudAction } from './bridge';
-import type { CloudTaskRequest, FolderScan, UploadPatch, UploadRecord } from './uploadRecords';
+import type { CloudAttachment } from './attachments';
+import { uploadBytes, uploadScans, type CloudTaskRequest, type FolderScan, type UploadPatch, type UploadRecord } from './uploadRecords';
 
 export { UPLOAD_EXCLUDED_NAMES } from './uploadExclusions';
 
@@ -105,9 +106,14 @@ export async function estimateUpload(deps: CloudTaskDeps): Promise<UploadEstimat
   return { freeBytes: answer.freeBytes, capacityKind: answer.capacityKind, bytesPerSecond: measured.bytesPerSecond };
 }
 
-/** Scans the folder and keeps the task to send with it; nothing goes to the server yet. */
-export function prepareCloudTask(deps: CloudTaskDeps, input: { root: string; task: CloudTaskRequest }): Promise<UploadRecord> {
-  return deps.host<UploadRecord>('upload.prepare', { serverId: deps.serverId, root: input.root, task: input.task });
+/**
+ * Scans the folder, copies the attachments in the main process and keeps the task to send with
+ * them; nothing goes to the server yet. `root` is null for a task that sends only attachments.
+ */
+export function prepareCloudTask(deps: CloudTaskDeps, input: { root: string | null; task: CloudTaskRequest; attachments?: CloudAttachment[] }): Promise<UploadRecord> {
+  return deps.host<UploadRecord>('upload.prepare', {
+    serverId: deps.serverId, root: input.root, task: input.task, attachments: input.attachments ?? [],
+  });
 }
 
 /**
@@ -121,9 +127,12 @@ export async function sendCloudTask(deps: CloudTaskDeps, prepared: UploadRecord,
     record = await deps.host<UploadRecord>('upload.update', { serverId: deps.serverId, clientRequestId: record.clientRequestId, patch });
   };
   const { scan } = record;
-  const sizes = uploadChunkSizes(scan.files);
+  // The folder and the attachments go as one upload.
+  const files = uploadScans(record).flatMap((part) => part.files);
+  const totalBytes = uploadBytes(record);
+  const sizes = uploadChunkSizes(files);
   const begun = await deps.call('uploads.begin', {
-    files: scan.files.map(({ localPath: _local, ...file }) => file) as never,
+    files: files.map(({ localPath: _local, ...file }) => file) as never,
     clientRequestId: record.clientRequestId,
   });
   // The server checks the space with the rule `checkSpace` uses, counting what it already holds.
@@ -134,7 +143,7 @@ export async function sendCloudTask(deps: CloudTaskDeps, prepared: UploadRecord,
   const missing = new Set(begun.missing);
   await update({ uploadId: begun.uploadId, state: 'uploading', confirmed: [...sizes.keys()].filter((digest) => !missing.has(digest)) });
   const sent = () => record.confirmed.reduce((sum, digest) => sum + (sizes.get(digest) ?? 0), 0);
-  onProgress({ phase: 'uploading', sentBytes: sent(), totalBytes: scan.totalBytes });
+  onProgress({ phase: 'uploading', sentBytes: sent(), totalBytes });
 
   for (const digest of begun.missing) {
     let putRequestId = record.putRequestIds[digest];
@@ -156,16 +165,17 @@ export async function sendCloudTask(deps: CloudTaskDeps, prepared: UploadRecord,
       }));
     }
     await update({ confirmed: [...record.confirmed, digest] });
-    onProgress({ phase: 'uploading', sentBytes: sent(), totalBytes: scan.totalBytes });
+    onProgress({ phase: 'uploading', sentBytes: sent(), totalBytes });
   }
 
-  onProgress({ phase: 'committing', sentBytes: scan.totalBytes, totalBytes: scan.totalBytes });
+  onProgress({ phase: 'committing', sentBytes: totalBytes, totalBytes });
   await deps.call('uploads.commit', { uploadId: begun.uploadId, clientRequestId: record.commitRequestId });
-  onProgress({ phase: 'creating', sentBytes: scan.totalBytes, totalBytes: scan.totalBytes });
+  onProgress({ phase: 'creating', sentBytes: totalBytes, totalBytes });
   const created = await deps.call('tasks.create', {
     ...record.task,
     workspace: { kind: 'upload', uploadId: begun.uploadId },
-    origin: { deviceId: deps.deviceId, path: scan.root },
+    // Only a folder of this computer gets the results written back.
+    origin: scan ? { deviceId: deps.deviceId, path: scan.root } : { deviceId: deps.deviceId },
     clientRequestId: record.createRequestId,
   });
   await deps.host('upload.created', { serverId: deps.serverId, clientRequestId: record.clientRequestId, conversationId: created.conversationId });

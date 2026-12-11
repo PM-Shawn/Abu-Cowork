@@ -345,7 +345,10 @@ describe('undoing a write-back', () => {
     const task = await server.task({ base: { 'old.bin': ORIGINAL }, files: {} });
     app.chooseFor(task.conversationId, local);
     // The app stops after the delete: the turn was never ended, so nothing settled it.
-    const stopped = { begin: async () => {}, capture: async () => {}, end: async () => { throw new Error('The app stopped'); } };
+    const stopped = {
+      conversationOf: (conversationId: string) => conversationId,
+      begin: async () => {}, capture: async () => {}, end: async () => { throw new Error('The app stopped'); },
+    };
     await expect(modules.writeBack.writeBack(app.writeBackDeps(stopped), task.conversationId, local)).rejects.toThrow('The app stopped');
     expect(await present(path.join(local, 'old.bin'))).toBe(false);
 

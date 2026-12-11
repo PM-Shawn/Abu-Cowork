@@ -4,6 +4,7 @@
  * adds files from this computer, looks at them, saves them back and deletes them.
  */
 import type { BulkUploadAck } from '@abu/protocol';
+import { attachmentFolder, type CloudAttachment } from './attachments';
 import { requireUploaded, type CloudTaskDeps } from './uploadPlan';
 
 export interface PickedFile {
@@ -40,16 +41,29 @@ export async function addFilesToCloudFolder(deps: CloudTaskDeps, folderId: strin
   onFile: (file: PickedFile) => void = () => {}): Promise<PickedFile[]> {
   const added: PickedFile[] = [];
   for (const path of paths) {
-    const file = await deps.host<PickedFile>('file.describe', { serverId: deps.serverId, path });
-    const offer = await deps.call('cloudFolders.files.put', {
-      folderId, path: file.name, size: file.size, sha256: file.sha256, mtime: file.mtime, executable: file.executable,
-      clientRequestId: deps.newRequestId(),
-    });
-    requireUploaded(await deps.host<BulkUploadAck>('file.send', { serverId: deps.serverId, token: file.token, header: offer }));
+    const file = await putFile(deps, folderId, path, (name) => name);
     added.push(file);
     onFile(file);
   }
   return added;
+}
+
+/** Sends one file of this computer to `target(its name)` in a cloud folder. */
+async function putFile(deps: CloudTaskDeps, folderId: string, source: string, target: (name: string) => string): Promise<PickedFile> {
+  const file = await deps.host<PickedFile>('file.describe', { serverId: deps.serverId, path: source });
+  const offer = await deps.call('cloudFolders.files.put', {
+    folderId, path: target(file.name), size: file.size, sha256: file.sha256, mtime: file.mtime, executable: file.executable,
+    clientRequestId: deps.newRequestId(),
+  });
+  requireUploaded(await deps.host<BulkUploadAck>('file.send', { serverId: deps.serverId, token: file.token, header: offer }));
+  return file;
+}
+
+/** The attachments of a task that works in a cloud folder, into the task's own `.abu-attachments/<group>/`. */
+export async function addAttachmentsToCloudFolder(deps: CloudTaskDeps, folderId: string, attachments: CloudAttachment[], group: string): Promise<void> {
+  for (const attachment of attachments) {
+    await putFile(deps, folderId, attachment.source, () => `${attachmentFolder(group)}/${attachment.name}`);
+  }
 }
 
 /** Saves a file of a cloud folder into a folder the person picked (`chooseSaveFolder`); returns the name it got. */

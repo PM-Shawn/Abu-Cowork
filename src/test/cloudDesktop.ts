@@ -80,7 +80,9 @@ export function filePublisher(writes: PublisherWrite[] = [], publishing?: Publis
 }
 
 /** A recorder that keeps nothing: the tests that use it look at the folder alone. */
-export const noRecorder: WriteBackRecorder = { begin: async () => {}, capture: async () => {}, end: async () => {} };
+export const noRecorder: WriteBackRecorder = {
+  conversationOf: (conversationId) => conversationId, begin: async () => {}, capture: async () => {}, end: async () => {},
+};
 
 export interface DeskServer {
   store: ReturnType<typeof testStore>['store'];

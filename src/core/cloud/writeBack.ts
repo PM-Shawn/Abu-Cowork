@@ -10,6 +10,7 @@
 import { portablePathKey } from '@abu/protocol';
 import { beginTurn, endTurn } from '@/core/session/turnChanges';
 import { snapshotBeforeAiEdit } from '@/utils/aiEditSnapshots';
+import { isCloudAttachmentPath } from './attachments';
 import { resumeCloudTasks, type CloudTaskDeps } from './uploadPlan';
 import { CloudHostError } from './bridge';
 import type { AppliedFile, FileChange, FolderIdentity, WriteBackRecord } from './uploadRecords';
@@ -23,15 +24,21 @@ export type LocalFile =
 
 type InspectedFolder = { rootExists: false } | { rootExists: true; rootIdentity: FolderIdentity; files: Record<string, LocalFile> };
 
-/** Keeps a file as it is before the write-back changes it, for undo (`TurnUndoDialog`). */
+/**
+ * Keeps a file as it is before the write-back changes it, for undo (`TurnUndoDialog`). The turn
+ * belongs to `conversationOf(the server's conversation)`, the conversation of this computer that
+ * shows the task; `begin` and `capture` are given that conversation.
+ */
 export interface WriteBackRecorder {
+  conversationOf(conversationId: string): string;
   begin(conversationId: string, loopId: string, root: string): Promise<void>;
   capture(conversationId: string, loopId: string, absolutePath: string): Promise<void>;
   end(loopId: string, root: string): Promise<void>;
 }
 
-/** The write-back as one turn of the conversation's changes. */
+/** The write-back as one turn of the conversation's changes, under the server's conversation id. */
 export const turnRecorder: WriteBackRecorder = {
+  conversationOf: (conversationId) => conversationId,
   begin: (conversationId, loopId, root) => beginTurn(conversationId, loopId, root),
   capture: (conversationId, loopId, absolutePath) => snapshotBeforeAiEdit(absolutePath, { loopId, conversationId }),
   end: (loopId, root) => endTurn(loopId, { workspacePath: root }),
@@ -83,7 +90,9 @@ export async function writeBack(deps: WriteBackDeps, conversationId: string, roo
 }
 
 async function writeBackPass(deps: WriteBackDeps, conversationId: string, root: string, refreshed: Set<string>): Promise<WriteBackResult> {
-  const listed = await deps.call('results.changes', { conversationId });
+  const received = await deps.call('results.changes', { conversationId });
+  // The attachments went with the task; they were never in this folder.
+  const listed = { ...received, changes: received.changes.filter((change) => !isCloudAttachmentPath(change.path)) };
   let record = await savedRecord(deps, conversationId);
   const completed = record && record.changes.every((change) => Object.hasOwn(record!.outcomes, change.path));
   // A lost reply can leave a complete local record after the server has applied its receipt.
@@ -127,13 +136,14 @@ async function writeBackPass(deps: WriteBackDeps, conversationId: string, root: 
   await deps.host('writeBack.save', { serverId: deps.serverId, record });
 
   const loopId = deps.newRequestId();
+  const turn = { conversationId: deps.recorder.conversationOf(conversationId), loopId };
   let changed = false;
   let activePath = '';
-  if (pending.length > 0) await deps.recorder.begin(conversationId, loopId, root);
+  if (pending.length > 0) await deps.recorder.begin(turn.conversationId, loopId, root);
   try {
     for (const change of pending) {
       activePath = change.path;
-      const outcome = await writeFile(deps, record, loopId, change, inspected.files[change.path]);
+      const outcome = await writeFile(deps, record, turn, change, inspected.files[change.path]);
       record = {
         ...record,
         outcomes: { ...record.outcomes, [change.path]: outcome.applied },
@@ -165,9 +175,15 @@ async function writeBackPass(deps: WriteBackDeps, conversationId: string, root: 
   return { status: 'done', conversationId, root, applied, asideNames: record.asideNames, loopId: pending.length > 0 ? loopId : null };
 }
 
-async function writeFile(deps: WriteBackDeps, record: WriteBackRecord, loopId: string, change: FileChange, local: LocalFile)
-  : Promise<{ applied: AppliedFile; asideName?: string }> {
+/**
+ * Writes one result. `turn` names the turn of changes the write-back is recorded as: its loop,
+ * and the conversation of this computer that holds it, which the main process keeps the
+ * overwritten files under for undo.
+ */
+async function writeFile(deps: WriteBackDeps, record: WriteBackRecord, turn: { conversationId: string; loopId: string }, change: FileChange,
+  local: LocalFile): Promise<{ applied: AppliedFile; asideName?: string }> {
   const { conversationId, root, rootIdentity } = record;
+  const { conversationId: turnConversationId, loopId } = turn;
   const absolute = deps.join(root, change.path);
   const base = change.kind === 'created' ? null : change.baseSha256;
 
@@ -179,9 +195,9 @@ async function writeFile(deps: WriteBackDeps, record: WriteBackRecord, loopId: s
     // §11.2 step 4: delete only what the computer still has as it was uploaded.
     if (local.kind === 'absent') return { applied: { path: change.path, outcome: 'deleted' } };
     if ((local.kind === 'file' || local.kind === 'symlink') && local.sha256 === base) {
-      await deps.recorder.capture(conversationId, loopId, absolute);
+      await deps.recorder.capture(turnConversationId, loopId, absolute);
       const { removed } = await deps.host<{ removed: boolean }>('writeBack.remove', {
-        serverId: deps.serverId, conversationId, loopId, root, rootIdentity, path: change.path, expectedSha256: base,
+        serverId: deps.serverId, conversationId, turnConversationId, loopId, root, rootIdentity, path: change.path, expectedSha256: base,
       });
       if (removed) return { applied: { path: change.path, outcome: 'deleted' } };
     }
@@ -196,14 +212,14 @@ async function writeFile(deps: WriteBackDeps, record: WriteBackRecord, loopId: s
 
   if (!isLink && !await stageResult(deps, conversationId, change, record.revision)) throw new ResultsChangedError();
   const put = (how: 'create' | 'replace' | 'aside') => deps.host<Placed>(isLink ? 'writeBack.link' : 'writeBack.place', {
-    serverId: deps.serverId, conversationId, loopId, root, rootIdentity, path: change.path, sha256: change.newSha256, how,
+    serverId: deps.serverId, conversationId, turnConversationId, loopId, root, rootIdentity, path: change.path, sha256: change.newSha256, how,
     executable: change.executable, ...(isLink ? { linkTarget: change.linkTarget } : {}), ...(how === 'replace' ? { expectedSha256: base } : {}),
   });
 
   // §11.2 step 2: the computer's file is as it was uploaded, or there is no file of that name
   // (a new file, or a folder the person picked in place of the one that is gone).
   if (local.kind === 'absent' || (sameKind && localSha === base)) {
-    await deps.recorder.capture(conversationId, loopId, absolute);
+    await deps.recorder.capture(turnConversationId, loopId, absolute);
     const placed = await put(local.kind === 'absent' ? 'create' : 'replace');
     if (placed.placed) return { applied: { path: change.path, outcome: 'written', newSha256: change.newSha256 } };
   }

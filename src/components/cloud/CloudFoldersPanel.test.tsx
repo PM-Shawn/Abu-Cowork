@@ -1,0 +1,161 @@
+// @vitest-environment happy-dom
+/// <reference types="@testing-library/jest-dom" />
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { RpcErrorCode } from '@abu/protocol';
+import { DesignSystemProvider } from '@/components/ds/provider';
+import { setLanguage } from '@/i18n';
+import type { CloudTaskDeps } from '@/core/cloud/uploadPlan';
+import { passSettleInterval } from '@/test/dsWindows';
+import CloudFoldersPanel from './CloudFoldersPanel';
+
+const T = 1_796_860_800_000;
+
+function fakeCloudFolderDeps(sendAnswer: Record<string, unknown> = { ok: true }) {
+  let folders = [{ id: 'f1', name: '每周资料', createdAt: T }];
+  const filesByFolder: Record<string, Array<{ path: string; size: number; sha256: string; mtime: number; executable: boolean }>> = {
+    f1: [{ path: 'data.xlsx', size: 4096, sha256: 'a'.repeat(64), mtime: T, executable: false }],
+  };
+  const call = vi.fn(async (method: string, params: Record<string, unknown>) => {
+    if (method === 'cloudFolders.list') return { items: folders };
+    if (method === 'cloudFolders.create') {
+      const id = `f${folders.length + 1}`;
+      folders = [...folders, { id, name: String(params.name), createdAt: T }];
+      filesByFolder[id] = [];
+      return { folderId: id };
+    }
+    if (method === 'cloudFolders.delete') {
+      folders = folders.filter((f) => f.id !== params.folderId);
+      return { ok: true };
+    }
+    if (method === 'cloudFolders.files.list') {
+      return { items: filesByFolder[String(params.folderId)] ?? [] };
+    }
+    if (method === 'cloudFolders.files.put') {
+      const fid = String(params.folderId);
+      filesByFolder[fid] = [
+        ...(filesByFolder[fid] ?? []).filter((f) => f.path !== params.path),
+        {
+          path: String(params.path),
+          size: Number(params.size),
+          sha256: String(params.sha256),
+          mtime: Number(params.mtime),
+          executable: Boolean(params.executable),
+        },
+      ];
+      return { transferId: 't1', kind: 'upload', offset: 0 };
+    }
+    if (method === 'cloudFolders.files.get') {
+      return { transferId: 't2', kind: 'download', offset: 0 };
+    }
+    if (method === 'cloudFolders.files.delete') {
+      const fid = String(params.folderId);
+      filesByFolder[fid] = (filesByFolder[fid] ?? []).filter((f) => f.path !== params.path);
+      return { ok: true };
+    }
+    throw new Error(`Unexpected method ${method}`);
+  });
+  const host = vi.fn(async (action: string, req: Record<string, unknown>) => {
+    if (action === 'file.describe') {
+      const name = String(req.path).split('/').pop()!;
+      return { token: 'tok-1', name, size: 1024, sha256: 'b'.repeat(64), mtime: T, executable: false };
+    }
+    if (action === 'file.send') return sendAnswer;
+    if (action === 'file.chooseFolder') return '/Users/demo/Downloads';
+    if (action === 'file.save') return { placed: true, path: String(req.name) };
+    throw new Error(`Unexpected action ${action}`);
+  });
+  let seq = 0;
+  const deps: CloudTaskDeps = {
+    call: call as unknown as CloudTaskDeps['call'],
+    host: host as unknown as CloudTaskDeps['host'],
+    serverId: 's1',
+    deviceId: 'd1',
+    newRequestId: () => `00000000-0000-4000-8000-${String(++seq).padStart(12, '0')}`,
+  };
+  return { deps, call, host };
+}
+
+describe('CloudFoldersPanel', () => {
+  beforeEach(() => {
+    setLanguage('zh-CN');
+    vi.mocked(openDialog).mockReset();
+  });
+
+  afterEach(() => {
+    cleanup();
+    setLanguage('system');
+  });
+
+  it('creates a folder, views files, uploads, downloads to computer, and deletes file and folder', async () => {
+    const { deps, call, host } = fakeCloudFolderDeps();
+    render(
+      <DesignSystemProvider>
+        <CloudFoldersPanel deps={deps} revision={1} />
+      </DesignSystemProvider>,
+    );
+
+    expect(await screen.findByText('每周资料')).toBeInTheDocument();
+
+    // Create a new cloud folder.
+    fireEvent.click(screen.getByRole('button', { name: '新建云端文件夹' }));
+    const createDialog = await screen.findByRole('dialog', { name: '新建云端文件夹' });
+    fireEvent.change(within(createDialog).getByLabelText('文件夹名称'), { target: { value: '月报素材' } });
+    fireEvent.click(within(createDialog).getByRole('button', { name: '创建' }));
+    expect(await screen.findByRole('button', { name: '月报素材' })).toBeInTheDocument();
+
+    // Open existing folder and view its files.
+    fireEvent.click(screen.getByRole('button', { name: '每周资料' }));
+    expect(await screen.findByText('data.xlsx')).toBeInTheDocument();
+
+    // Upload a file into the opened folder.
+    vi.mocked(openDialog).mockResolvedValueOnce(['/Users/demo/notes.txt']);
+    fireEvent.click(screen.getByRole('button', { name: '上传文件' }));
+    expect(await screen.findByText('notes.txt')).toBeInTheDocument();
+
+    // Download a file to computer, into the folder picked in the main process's dialog.
+    fireEvent.click(screen.getAllByRole('button', { name: '下载到电脑' })[0]);
+    await waitFor(() => expect(host).toHaveBeenCalledWith('file.save', expect.objectContaining({
+      folder: '/Users/demo/Downloads',
+      name: 'data.xlsx',
+    })));
+
+    // Delete a file with confirmation.
+    const files = screen.getByRole('list', { name: '每周资料' });
+    expect(within(files).getByText('data.xlsx').closest('li')).toHaveTextContent('4.0 KB');
+    fireEvent.click(within(files).getAllByRole('button', { name: '删除' })[0]);
+    const fileConfirm = await screen.findByRole('alertdialog', { name: '删除文件？' });
+    expect(fileConfirm).toHaveTextContent('data.xlsx');
+    passSettleInterval();
+    fireEvent.click(within(fileConfirm).getByRole('button', { name: '删除' }));
+    await waitFor(() => expect(screen.queryByText('data.xlsx')).toBeNull());
+
+    // Delete a cloud folder with confirmation.
+    const folderSection = screen.getByTestId('cloud-folders-list');
+    fireEvent.click(within(folderSection).getAllByRole('button', { name: '删除' })[0]);
+    const folderConfirm = await screen.findByRole('alertdialog', { name: '删除云端文件夹？' });
+    expect(folderConfirm).toHaveTextContent('每周资料');
+    passSettleInterval();
+    fireEvent.click(within(folderConfirm).getByRole('button', { name: '删除' }));
+    await waitFor(() => expect(call).toHaveBeenCalledWith('cloudFolders.delete', expect.objectContaining({ folderId: 'f1' })));
+    await waitFor(() => expect(within(folderSection).queryByText('每周资料')).toBeNull());
+  });
+
+  it('says why a file the folder holds in another spelling was not uploaded', async () => {
+    const { deps } = fakeCloudFolderDeps({
+      ok: false, reason: 'refused', error: { code: RpcErrorCode.invalidParams, message: 'DATA.xlsx and data.xlsx are one name on some computers' },
+    });
+    render(
+      <DesignSystemProvider>
+        <CloudFoldersPanel deps={deps} revision={1} />
+      </DesignSystemProvider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: '每周资料' }));
+    expect(await screen.findByText('data.xlsx')).toBeInTheDocument();
+
+    vi.mocked(openDialog).mockResolvedValueOnce(['/Users/demo/DATA.xlsx']);
+    fireEvent.click(screen.getByRole('button', { name: '上传文件' }));
+    expect(await screen.findByText('上传失败：和另一个文件只差大小写或写法，在有些电脑上会被当成同一个文件')).toBeInTheDocument();
+  });
+});

@@ -37,7 +37,8 @@ describe('folders a write-back may change', () => {
   });
 
   const request = (conversationId: string, root: string) => ({
-    serverId: server.session.identity.serverId, conversationId, loopId: 'loop-1', root, path: 'notes.txt', expectedSha256: sha('notes'),
+    serverId: server.session.identity.serverId, conversationId, turnConversationId: conversationId, loopId: 'loop-1', root, path: 'notes.txt',
+    expectedSha256: sha('notes'),
   });
 
   async function recordRemoval(conversationId: string, hidden: string, original: string) {

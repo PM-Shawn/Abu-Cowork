@@ -15,7 +15,7 @@
  */
 import type { ComponentProps } from 'react';
 import { describe, it, expect, vi, afterEach, beforeAll, beforeEach } from 'vitest';
-import { act, render, screen, cleanup, fireEvent, within } from '@testing-library/react';
+import { act, render, screen, cleanup, fireEvent, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { initLanguage } from '@/i18n';
@@ -23,6 +23,16 @@ import { passSettleInterval } from '@/test/dsWindows';
 import ProjectItem from './ProjectItem';
 import type { Project } from '@/types/project';
 import type { ConversationMeta } from '@/core/session/conversationStorage';
+import { cloudConnection } from '@/core/cloud/connection';
+import { useHandoffStore } from '@/core/cloud/handoffStore';
+
+const handoff = vi.hoisted(() => ({
+  handoffToCloud: vi.fn(async (_id: string) => {}),
+  moveBackToThisComputer: vi.fn(async (_id: string) => {}),
+  cancelHandoff: vi.fn(async (_id: string) => {}),
+  getHandoffDeviceConnectors: vi.fn(async (_id: string): Promise<{ id: string; name: string }[]> => []),
+}));
+vi.mock('@/core/cloud/handoff', () => handoff);
 
 const mocks = vi.hoisted(() => ({
   chat: {} as Record<string, unknown>,
@@ -1039,5 +1049,33 @@ describe('ProjectItem — task rows', () => {
       await act(() => vi.runOnlyPendingTimersAsync());
       expect(field).toHaveFocus();
     });
+  });
+});
+
+describe('ProjectItem — moving a task between this computer and the cloud', () => {
+  beforeEach(() => {
+    vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({
+      status: 'connected', server: { deviceId: 'office', serverId: 'server', serverName: '我的服务器', serverEndpointId: 'e1' }, revision: 1,
+    });
+    vi.spyOn(cloudConnection, 'subscribe').mockReturnValue(() => {});
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    handoff.moveBackToThisComputer.mockClear();
+    useHandoffStore.setState({ sent: {} });
+  });
+
+  it('offers 移回这台电脑 for a task in the cloud and starts it once the menu has gone', async () => {
+    useHandoffStore.setState({ sent: { c0: { serverId: 'server', deviceId: 'office', requestId: 'r1', queuedInputs: [], messageCount: 1 } } });
+    const user = userEvent.setup();
+    renderItem([{ ...makeConv(0), readOnly: true }]);
+    fireEvent.contextMenu(screen.getByText('对话0'));
+    const menu = await screen.findByRole('menu');
+    expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+      '重命名', '导出会话', '移出项目', '移回这台电脑', '删除会话',
+    ]);
+    await user.click(within(menu).getByRole('menuitem', { name: '移回这台电脑' }));
+    await waitFor(() => expect(handoff.moveBackToThisComputer).toHaveBeenCalledExactlyOnceWith('c0'));
+    expect(mocks.chat.switchConversation).not.toHaveBeenCalled();
   });
 });

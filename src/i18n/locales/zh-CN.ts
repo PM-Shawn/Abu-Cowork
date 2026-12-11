@@ -3954,6 +3954,12 @@ const zhCN: TranslationDict = {
     missingFolderPrompt: '原文件夹已移走或改名，请选择存放位置。',
     chooseSaveLocation: '选择存放位置',
     saveToComputer: '保存到电脑',
+    notWrittenBackCount: '没有写回的文件（{count}）',
+    moveToCloud: '交给云端继续',
+    moveToDevice: '移回这台电脑',
+    waitingToMoveToCloud: '做完这一步后交给云端',
+    waitingToMoveToDevice: '做完这一步后移回这台电脑',
+    allowRemoteControl: '允许远程控制这台电脑',
   },
 
   cloudRun: {

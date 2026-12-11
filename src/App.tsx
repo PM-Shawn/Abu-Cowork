@@ -54,6 +54,7 @@ import { startClientLifecycle } from '@/core/app/clientLifecycle';
 import { startAutomationConnection } from '@/core/cloud/automationConnection';
 import { isCloudAvailable } from '@/core/cloud/bridge';
 import { startCloudTaskWatch } from '@/core/cloud/cloudTaskRuntime';
+import CloudInterruptionPrompts from '@/components/cloud/CloudInterruptionPrompts';
 
 // Initialize platform detection at module load time (before any component renders)
 // so that isWindows()/isMacOS() return correct values immediately
@@ -332,6 +333,7 @@ function App() {
     if (!isCloudAvailable()) return;
     return startCloudTaskWatch();
   }, []);
+  const [cloudAvailable] = useState(isCloudAvailable);
   const hasRunningAgent = useChatStore((s) =>
     Object.values(s.conversations).some((c) => c.status === 'running')
   );
@@ -1008,6 +1010,7 @@ function App() {
         {mac && <WindowTitleBar {...windowTitleBarProps} />}
 
         <ToasterMount />
+        {cloudAvailable && <CloudInterruptionPrompts />}
 
         <ImageLightbox />
 

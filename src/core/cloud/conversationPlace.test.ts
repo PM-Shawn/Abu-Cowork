@@ -1,0 +1,118 @@
+import { describe, expect, it } from 'vitest';
+import type { PairedServer } from './client';
+import { conversationPlace, type ConversationPlaceInput } from './conversationPlace';
+
+const SERVER = { serverId: 'server', deviceId: 'office' } as PairedServer;
+
+function input(patch: {
+  status?: ConversationPlaceInput['snapshot']['status'];
+  server?: PairedServer | null;
+  entry?: ConversationPlaceInput['entry'] | null;
+  handoff?: Partial<ConversationPlaceInput['handoff']>;
+  cloudTasks?: Partial<ConversationPlaceInput['cloudTasks']>;
+} = {}): ConversationPlaceInput {
+  return {
+    snapshot: { status: patch.status ?? 'connected', server: patch.server === undefined ? SERVER : patch.server },
+    entry: patch.entry === null ? undefined : patch.entry ?? { readOnly: false },
+    handoff: { conversations: {}, outgoing: {}, incoming: {}, installed: {}, sent: {}, serverConversations: {}, ...patch.handoff },
+    cloudTasks: { links: {}, sends: {}, uploadRequests: {}, conversations: {}, ...patch.cloudTasks },
+  };
+}
+
+const MOVE = { serverId: 'server', deviceId: 'office', requestId: 'request' };
+const SENT = { ...MOVE, queuedInputs: [], messageCount: 3 };
+
+describe('conversationPlace', () => {
+  describe('a conversation of this computer', () => {
+    it('offers 交给云端继续 while the server is connected', () => {
+      expect(conversationPlace('notes', input())).toEqual({
+        location: 'device', move: 'toCloud', moveAvailable: true, waiting: null, uploading: false,
+      });
+    });
+
+    it('offers no move while no server is connected', () => {
+      for (const status of ['loading', 'unpaired', 'connecting', 'offline', 'failed', 'serverTooOld', 'clientTooOld'] as const) {
+        expect(conversationPlace('notes', input({ status, server: status === 'unpaired' || status === 'loading' ? null : SERVER })))
+          .toMatchObject({ location: 'device', move: null });
+      }
+    });
+
+    it('offers no move for a conversation that is not listed, imported or a read-only copy', () => {
+      expect(conversationPlace('notes', input({ entry: null })).move).toBeNull();
+      expect(conversationPlace('notes', input({ entry: { importedFrom: { schemaVersion: 1, importedAt: 1 } } })).move).toBeNull();
+      expect(conversationPlace('notes', input({ entry: { readOnly: true } })).move).toBeNull();
+    });
+
+    it('waits for the step in progress and holds the menu item while the move is under way', () => {
+      expect(conversationPlace('notes', input({ handoff: { conversations: { notes: 'waitingForCloudBoundary' } } }))).toEqual({
+        location: 'device', move: 'toCloud', moveAvailable: false, waiting: 'toCloud', uploading: false,
+      });
+      expect(conversationPlace('notes', input({ entry: { readOnly: true }, handoff: { conversations: { notes: 'uploading' } } }))).toEqual({
+        location: 'device', move: 'toCloud', moveAvailable: false, waiting: null, uploading: true,
+      });
+      expect(conversationPlace('notes', input({
+        entry: { readOnly: true }, handoff: { conversations: { notes: 'checkingLocation' }, outgoing: { notes: { ...MOVE, queuedInputs: [], locationRevision: 0 } } },
+      }))).toMatchObject({ location: 'device', move: 'toCloud', moveAvailable: false });
+    });
+
+    it('is on this computer again once it moved back, whatever older records say', () => {
+      expect(conversationPlace('notes', input({ handoff: { conversations: { notes: 'device' }, sent: { notes: SENT } } })))
+        .toMatchObject({ location: 'device', move: 'toCloud', moveAvailable: true });
+    });
+
+    it('keeps no record of a move to another server', () => {
+      expect(conversationPlace('notes', input({ handoff: { sent: { notes: { ...SENT, serverId: 'old-server' } } } })))
+        .toMatchObject({ location: 'device', move: 'toCloud' });
+    });
+  });
+
+  describe('a conversation in the cloud', () => {
+    it('is in the cloud after a move this computer made, also after a restart, and offers 移回这台电脑', () => {
+      expect(conversationPlace('notes', input({ entry: { readOnly: true }, handoff: { sent: { notes: SENT } } }))).toEqual({
+        location: 'cloud', move: 'toDevice', moveAvailable: true, waiting: null, uploading: false,
+      });
+      expect(conversationPlace('notes', input({ entry: { readOnly: true }, handoff: { conversations: { notes: 'cloud' } } })))
+        .toMatchObject({ location: 'cloud', move: 'toDevice', moveAvailable: true });
+    });
+
+    it('is in the cloud as a cloud task sent from this computer', () => {
+      expect(conversationPlace('local-1', input({ cloudTasks: { links: { 'local-1': 'cloud-9' } } })))
+        .toMatchObject({ location: 'cloud', move: 'toDevice', moveAvailable: true });
+    });
+
+    it('follows the server list, under the server name of the conversation', () => {
+      const listed = { id: 'cloud-9', title: 'Notes', location: 'cloud' as const, status: 'running' as const, updatedAt: 1 };
+      expect(conversationPlace('notes', input({
+        handoff: { serverConversations: { notes: { serverId: 'server', conversationId: 'cloud-9' } } },
+        cloudTasks: { conversations: { 'cloud-9': listed } },
+      }))).toMatchObject({ location: 'cloud', move: 'toDevice' });
+      expect(conversationPlace('notes', input({
+        handoff: { sent: { notes: SENT } },
+        cloudTasks: { conversations: { notes: { ...listed, id: 'notes', location: 'device', deviceId: 'office' } } },
+      }))).toMatchObject({ location: 'device', move: 'toCloud' });
+    });
+
+    it('shows a cloud task that is still being sent in the cloud, with no move', () => {
+      const send = { phase: 'uploading' as const, sentBytes: 0, totalBytes: 1, request: { task: { message: 'm', permissionMode: 'smart' as const, model: { providerId: 'p', modelId: 'm' } }, localFolderPath: null, attachments: [], messageId: 'm1' } };
+      expect(conversationPlace('local-1', input({ cloudTasks: { sends: { 'local-1': send } } })))
+        .toMatchObject({ location: 'cloud', move: null });
+      expect(conversationPlace('local-1', input({ cloudTasks: { uploadRequests: { 'local-1': { clientRequestId: 'c', messageId: 'm1' } } } })))
+        .toMatchObject({ location: 'cloud', move: null });
+    });
+
+    it('waits for the step in progress before moving back, and holds the menu item until the move is done', () => {
+      expect(conversationPlace('notes', input({
+        entry: { readOnly: true }, handoff: { conversations: { notes: 'waitingForDeviceBoundary' }, incoming: { notes: MOVE } },
+      }))).toEqual({ location: 'cloud', move: 'toDevice', moveAvailable: false, waiting: 'toDevice', uploading: false });
+      for (const phase of ['writingBack', 'needsFolder'] as const) {
+        expect(conversationPlace('notes', input({ entry: { readOnly: true }, handoff: { conversations: { notes: phase }, incoming: { notes: MOVE } } })))
+          .toMatchObject({ location: 'cloud', move: 'toDevice', moveAvailable: false, waiting: null });
+      }
+    });
+
+    it('shows where it is while no server is connected, with no move', () => {
+      expect(conversationPlace('notes', input({ status: 'offline', entry: { readOnly: true }, handoff: { sent: { notes: SENT } } })))
+        .toMatchObject({ location: 'cloud', move: null });
+    });
+  });
+});

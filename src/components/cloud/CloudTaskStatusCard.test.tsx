@@ -167,7 +167,7 @@ describe('CloudTaskStatus', () => {
     expect(screen.getByText('云端删除了 notes.txt，它在电脑上改过，已保留')).toBeInTheDocument();
   });
 
-  it('lists the files a write-back left in the cloud, as the files not uploaded are listed', () => {
+  it('lists the files a write-back left in the cloud under 没有写回的文件', () => {
     useCloudTaskStore.getState().addWriteBackTurn(LOCAL_ID, {
       loopId: null,
       asideNames: {},
@@ -175,7 +175,8 @@ describe('CloudTaskStatus', () => {
       excluded: [{ name: 'Report.md', reason: 'nameConflict' }, { name: 'pipe', reason: 'special' }],
     });
     renderStatus();
-    fireEvent.click(screen.getByRole('button', { name: '不上传的文件（2）' }));
+    expect(screen.queryByRole('button', { name: '不上传的文件（2）' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '没有写回的文件（2）' }));
     expect(screen.getByText('Report.md')).toBeInTheDocument();
     expect(screen.getByText('pipe')).toBeInTheDocument();
     expect(screen.getAllByText('和另一个文件只差大小写或写法，在有些电脑上会被当成同一个文件')).toHaveLength(1);

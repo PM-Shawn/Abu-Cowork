@@ -39,6 +39,7 @@ import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { readTextFile } from '@tauri-apps/plugin-fs';
 import ShareExportDialog from '@/components/share/ShareExportDialog';
 import ImportedBadge from './ImportedBadge';
+import ConversationMoveMenuItems from '@/components/cloud/ConversationMoveMenuItems';
 import { RowMenus } from './RowMenus';
 import { conversationRowElement, conversationRowProps, useConversationRowFocus } from './conversationRowFocus';
 import { opensOnKey } from './rowKeys';
@@ -138,6 +139,8 @@ export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps
   const renameAfterClose = useRef<string | null>(null);
   // The conversation whose export window opens once the row menu has gone.
   const exportAfterClose = useRef<string | null>(null);
+  // 交给云端继续, 移回这台电脑 or the cancel of a waiting move, started once the row menu has gone.
+  const moveAfterClose = useRef<(() => void) | null>(null);
   // After a conversation is deleted the focus goes on to a row, never to the window.
   const rowFocus = useConversationRowFocus();
   // 删除会话: the record is read first, for the offer to undo; a task whose record cannot be read
@@ -233,13 +236,17 @@ export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps
     deletion.menuClosed();
     const renameId = renameAfterClose.current;
     const exportId = exportAfterClose.current;
+    const move = moveAfterClose.current;
     renameAfterClose.current = null;
     exportAfterClose.current = null;
+    moveAfterClose.current = null;
     if (renameId) {
       event.preventDefault();
       setEditingId(renameId);
     } else if (exportId) {
       void handleExport(exportId);
+    } else if (move) {
+      move();
     } else {
       // 删除会话 took the row away while the menu was closing: the focus goes on to a row.
       rowFocus.afterMenuClose(event);
@@ -251,6 +258,7 @@ export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps
     if (!open) return;
     renameAfterClose.current = null;
     exportAfterClose.current = null;
+    moveAfterClose.current = null;
     rowFocus.forget();
     deletion.menuOpened();
   };
@@ -294,6 +302,7 @@ export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps
             )}
           </MenuSub>
         )}
+        <ConversationMoveMenuItems conversationId={convId} onChoose={(run) => { moveAfterClose.current = run; }} />
         <MenuSeparator />
         <MenuItem icon={AppIcons.delete} tone="danger" onSelect={() => deletion.fromMenu(convId)}>
           {t.sidebar.deleteConversation}

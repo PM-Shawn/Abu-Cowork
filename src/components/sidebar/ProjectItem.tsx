@@ -15,6 +15,7 @@ import { Spinner } from '@/components/ds/spinner';
 import { FOCUS_RING } from '@/components/ds/styles';
 import { TextField } from '@/components/ds/text-field';
 import ImportedBadge from './ImportedBadge';
+import ConversationMoveMenuItems from '@/components/cloud/ConversationMoveMenuItems';
 import { RowMenus } from './RowMenus';
 import { conversationRowElement, conversationRowProps, useConversationRowFocus } from './conversationRowFocus';
 import { useDeleteConversation } from './useDeleteConversation';
@@ -221,6 +222,7 @@ export default function ProjectItem({ project, conversations, expanded, onNewTas
       <MenuItem icon={AppIcons.remove} onSelect={() => setConversationProject(convId, undefined)}>
         {t.project.removeFromProject}
       </MenuItem>
+      <ConversationMoveMenuItems conversationId={convId} onChoose={(run) => { afterMenuClose.current = { run, holdFocus: false }; }} />
       <MenuSeparator />
       <MenuItem icon={AppIcons.delete} tone="danger" onSelect={() => deletion.fromMenu(convId)}>
         {t.sidebar.deleteConversation}

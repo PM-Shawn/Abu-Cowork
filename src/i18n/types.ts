@@ -4790,6 +4790,14 @@ export interface TranslationDict {
     missingFolderPrompt: string;
     chooseSaveLocation: string;
     saveToComputer: string;
+    /** The title of the files a write-back left in the cloud. */
+    notWrittenBackCount: string;
+    moveToCloud: string;
+    moveToDevice: string;
+    /** Shown while a move waits for the step in progress to finish; the move can be cancelled. */
+    waitingToMoveToCloud: string;
+    waitingToMoveToDevice: string;
+    allowRemoteControl: string;
   };
 
   // Written by the server: tool results it records for a run and the texts

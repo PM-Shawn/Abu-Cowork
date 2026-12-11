@@ -184,7 +184,7 @@ export default function CloudTaskStatus({ conversationId, onRunHere }: {
           ))}
           {latestTurn.excluded && latestTurn.excluded.length > 0 && (
             <div className="rounded-panel border border-separator bg-surface px-3 py-2">
-              <Disclosure title={format(t.cloud.excludedFilesCount, { count: latestTurn.excluded.length })}>
+              <Disclosure title={format(t.cloud.notWrittenBackCount, { count: latestTurn.excluded.length })}>
                 <ul className="space-y-1 text-ui-sm text-label-secondary">
                   {latestTurn.excluded.map((item) => (
                     <li key={item.name}>

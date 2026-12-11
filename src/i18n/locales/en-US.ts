@@ -3952,6 +3952,12 @@ const enUS: TranslationDict = {
     missingFolderPrompt: 'The original folder was moved or renamed. Choose where to save the results.',
     chooseSaveLocation: 'Choose location',
     saveToComputer: 'Save to computer',
+    notWrittenBackCount: 'Files not written back ({count})',
+    moveToCloud: 'Continue in the cloud',
+    moveToDevice: 'Move back to this computer',
+    waitingToMoveToCloud: 'Moving to the cloud after this step',
+    waitingToMoveToDevice: 'Moving back to this computer after this step',
+    allowRemoteControl: 'Allow remote control of this computer',
   },
 
   cloudRun: {

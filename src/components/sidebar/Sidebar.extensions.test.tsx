@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 /// <reference types="@testing-library/jest-dom" />
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { keepClosingLayersOnScreen } from '@/test/dsWindows';
@@ -12,6 +12,7 @@ import { useAppStore } from '@/stores/appStore';
 import { LABS_APPS } from '@/core/labs/registry';
 import { DEFAULT_APP_CONFIG } from '@/data/defaultAppConfig';
 import { GENERAL_APP_ID, type AppDefinition } from '@/types/app';
+import { cloudConnection } from '@/core/cloud/connection';
 
 // The sidebar's main navigation carries ONE entry for the Extensions view —
 // 「扩展」 / "Extensions" — which replaced the retired 工具箱 / Toolbox. This
@@ -72,6 +73,13 @@ vi.mock('@/components/share/ShareExportDialog', () => ({
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
 vi.mock('@tauri-apps/plugin-fs', () => ({ readTextFile: vi.fn() }));
 vi.mock('@/utils/platform', () => ({ isMacOS: () => true, isWindows: () => false }));
+const handoff = vi.hoisted(() => ({
+  handoffToCloud: vi.fn(async (_id: string) => {}),
+  moveBackToThisComputer: vi.fn(async (_id: string) => {}),
+  cancelHandoff: vi.fn(async (_id: string) => {}),
+  getHandoffDeviceConnectors: vi.fn(async (_id: string): Promise<{ id: string; name: string }[]> => []),
+}));
+vi.mock('@/core/cloud/handoff', () => handoff);
 
 import Sidebar from './Sidebar';
 import { UNDO_OFFER_MS } from './undoOffer';
@@ -295,6 +303,33 @@ describe('Sidebar — Recents row menu', () => {
     // An open menu hides the rest of the page from screen readers.
     expect(screen.getByRole('button', { name: '更多操作', hidden: true })).toHaveAttribute('aria-expanded', 'true');
     expect(chat.state.switchConversation).not.toHaveBeenCalled();
+  });
+
+  describe('with a server connected', () => {
+    beforeEach(() => {
+      vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({
+        status: 'connected', server: { deviceId: 'office', serverId: 'server', serverName: '我的服务器', serverEndpointId: 'e1' }, revision: 1,
+      });
+      vi.spyOn(cloudConnection, 'subscribe').mockReturnValue(() => {});
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+      handoff.handoffToCloud.mockClear();
+    });
+
+    it('offers 交给云端继续 for a task on this computer and starts it once the menu has gone', async () => {
+      const user = userEvent.setup();
+      renderSidebar();
+      await user.click(screen.getByRole('button', { name: '更多操作' }));
+      const menu = await screen.findByRole('menu');
+      expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
+        '重命名', '导出会话', '移入项目', '交给云端继续', '删除会话',
+      ]);
+      await user.click(within(menu).getByRole('menuitem', { name: '交给云端继续' }));
+      expect(screen.queryByRole('menu')).toBeNull();
+      await waitFor(() => expect(handoff.handoffToCloud).toHaveBeenCalledExactlyOnceWith('c1'));
+      expect(chat.state.switchConversation).not.toHaveBeenCalled();
+    });
   });
 
   it('lists the projects inside the 移入项目 submenu', async () => {

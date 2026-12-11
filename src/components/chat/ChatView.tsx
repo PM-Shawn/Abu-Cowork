@@ -93,7 +93,8 @@ import TeamAvatar from '@/components/team/TeamAvatar';
 import AppHome, { AppHomeScenes } from './AppHome';
 import ConversationAppBadge from './ConversationAppBadge';
 import ConversationAppNotice from './ConversationAppNotice';
-import ConversationLocationBadge from '@/components/cloud/ConversationLocationBadge';
+import ConversationLocationMenu from '@/components/cloud/ConversationLocationMenu';
+import HandoffWaitingBar from '@/components/cloud/HandoffWaitingBar';
 import CloudTaskStatus from '@/components/cloud/CloudTaskStatusCard';
 import { cloudConnection } from '@/core/cloud/connection';
 import { CloudDisconnectedError } from '@/core/cloud/client';
@@ -245,7 +246,6 @@ export default function ChatView({
 }: ChatViewProps) {
   const activeConvId = useChatStore((s) => s.activeConversationId);
   const activeConv = useActiveConversation();
-  const cloudSnapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
   const activeConvIsCloud = useIsCloudConversation(activeConvId);
   // Results written back on moving to this computer, or the choice of a folder for them.
   const activeConvHasCloudResults = useCloudTaskStore((s) => Boolean(activeConvId && (s.needsFolder[activeConvId] || s.writeBackTurns[activeConvId])));
@@ -1693,9 +1693,7 @@ export default function ChatView({
           </span>
         )}
         {activeConv.appBinding && appBindingShown(activeConv.appBinding, appsLabOn) && !isRenamingTitle && <ConversationAppBadge binding={activeConv.appBinding} />}
-        {!isRenamingTitle && (activeConvIsCloud || cloudSnapshot.server !== null) && (
-          <ConversationLocationBadge location={activeConvIsCloud ? 'cloud' : 'local'} />
-        )}
+        {!isRenamingTitle && <ConversationLocationMenu conversationId={activeConv.id} />}
         {titleTeamLeader && !isRenamingTitle && (
           <span
             data-testid="chat-title-team-badge"
@@ -1991,6 +1989,7 @@ export default function ChatView({
               top-right edge; they enter the transcript when the loop drains them */}
           <QueuedMessagesStrip conversationId={activeConv.id} locked={sendingToCloud} localReadOnly={activeConv.readOnly} />
           {activeConv.appBinding && appBindingShown(activeConv.appBinding, appsLabOn) && <ConversationAppNotice binding={activeConv.appBinding} />}
+          <HandoffWaitingBar conversationId={activeConv.id} />
           {(activeConvIsCloud || activeConvHasCloudResults) && (
             <CloudTaskStatus
               key={activeConv.id}

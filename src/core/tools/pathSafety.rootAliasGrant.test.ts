@@ -58,7 +58,7 @@ describe('pathSafety · grants whose spelling resolves to the filesystem root', 
   it('a "/." grant is dropped and grants nothing', async () => {
     authorizeWorkspace('/.');
     expect(getAuthorizedDirs()).toEqual([]);
-    expect(getAuthorizedWritablePaths()).toEqual([]);
+    expect(await getAuthorizedWritablePaths()).toEqual([]);
 
     const hosts = await checkReadPath('/etc/hosts');
     expect(hosts.allowed).toBe(false);
@@ -113,7 +113,7 @@ describe('pathSafety · grants whose spelling resolves to the filesystem root', 
     authorizeWorkspace(`${WORKSPACE}/./sub//`);
     authorizeWorkspace(`${WORKSPACE}/sub`);
     expect(getAuthorizedDirs()).toEqual([`${WORKSPACE}/sub`]);
-    expect(getAuthorizedWritablePaths()).toEqual([`${WORKSPACE}/sub`]);
+    expect(await getAuthorizedWritablePaths()).toEqual([`${WORKSPACE}/sub`]);
     expect(await checkReadPath(`${WORKSPACE}/sub/index.ts`)).toMatchObject({ allowed: true });
     expect((await checkReadPath(`${WORKSPACE}/index.ts`)).allowed).toBe(false);
 

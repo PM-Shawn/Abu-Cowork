@@ -1022,10 +1022,19 @@ export interface TranslationDict {
     running: string;
     /** Shown in tool-call detail when the task was aborted mid-execution */
     cancelled: string;
-    /** Tool-row labels of background commands; {command} is the command text, or its id */
+    /** Tool-row labels of background commands; {command} is the model's plain-language purpose for
+     *  runInBackground, the command text (or its id) for the other two */
     runInBackground: string;
     readBackgroundCommandOutput: string;
     stopBackgroundCommand: string;
+    /** A command step the model gave no usable purpose for: a generic sentence, never the command */
+    commandFallback: string;
+    commandFallbackBackground: string;
+    /** Step titles of connector tools; {server} is the connector's name */
+    connectorStep: string;
+    connectorBrowser: string;
+    /** A tool with no plain name of its own */
+    toolFallback: string;
     /** Tool views: command, file read, search, directory and web page results */
     exitCode: string;
     commandEnded: string;
@@ -4057,6 +4066,9 @@ export interface TranslationDict {
 
   // Command Confirmation Dialog
   commandConfirm: {
+    /** A command's purpose in the model's own words, as a marked line above the command at every
+     *  level; {purpose} */
+    purposeLine: string;
     title: string;
     titleDanger: string;
     titleBlock: string;
@@ -5120,11 +5132,40 @@ export interface TranslationDict {
       sectionMemories: string;
       /** {count} */
       sectionTasks: string;
-      /** {title}, {count}, {time} */
+      /** {title}, {id}, {count}, {time} */
       convLine: string;
       untitled: string;
       /** {count} */
       sectionConversations: string;
+      /** {count} */
+      sectionConversationHits: string;
+      /** {title}, {id}, {time}, {snippet} (the match, plain text) */
+      convHitLine: string;
+      /** One page of a conversation: {title}, {id}, {from}, {to}, {total} (segments) */
+      convReadHeader: string;
+      convReadUser: string;
+      /** {role}: a later segment of a long message */
+      convReadContinued: string;
+      convReadAssistant: string;
+      /** {count}: characters of the message still to come */
+      convReadTruncated: string;
+      /** {id}, {offset}: how to ask for the next page */
+      convReadNext: string;
+      convReadEnd: string;
+      /** {id} */
+      convReadNotFound: string;
+      /** {title} */
+      convReadEmpty: string;
+      /** {offset}, {total} */
+      convReadOffsetBeyond: string;
+      /** IM run with a sender not in the channel's non-empty allowlist: a conversation is not read */
+      convReadNotAllowed: string;
+      /** Run of a trigger whose source is an IM channel: a conversation is not read, whoever sent the message */
+      convReadNotAllowedImTrigger: string;
+      /** Either case above: appended to a keyword search, which matched titles only */
+      convSearchTitlesOnly: string;
+      /** The full-text catalog search failed: appended to a keyword search, which matched titles only */
+      convSearchFailed: string;
       /** {query} */
       noResultsQuery: string;
       noResultsEmpty: string;
@@ -5421,6 +5462,26 @@ export interface TranslationDict {
       updated: string;
       /** Update failed. {error} */
       updateFailed: string;
+    };
+    // read_file's document reading (core/tools/fileRead)
+    fileRead: {
+      /** The PDF needs a password to open. */
+      pdfPasswordProtected: string;
+      /** The PDF reader could not open the file. {detail} */
+      pdfDamaged: string;
+      /** The PDF reader itself raised an error that is not about the file. {detail} */
+      pdfReaderFailed: string;
+      /** The file is over the document reader's input limit. {name}, {size}, {limit} */
+      tooLarge: string;
+      /** A picture file the viewer could not open. {detail} */
+      pictureUnopenable: string;
+      /** A .docx/.xlsx/.pptx that could not be opened. {detail} */
+      officeDamaged: string;
+      /** A .docx/.xlsx/.pptx that is an encrypted (password-protected) package. */
+      officePasswordProtected: string;
+      officeTooLarge: string;
+      /** A .docx/.pptx that holds an older binary Office file. {ext}, {format} */
+      officeOldFormat: string;
     };
     // read_file / write_file / edit_file
     file: {

@@ -4707,6 +4707,7 @@ export interface TranslationDict {
     devicesUnavailable: string;
     runFailedSettingsNotSynced: string;
     runFailedNoModelConfigured: string;
+    noModelConfiguredToSend: string;
     runFailedEventTooLarge: string;
     runFailedEventQueueFull: string;
     runFailedWatchPermissionDenied: string;
@@ -4752,6 +4753,7 @@ export interface TranslationDict {
     handoffQueuedDeviceInput: string;
     deviceOutcomeUnknown: string;
     movedToDevice: string;
+    localCopyTitle: string;
     stepNotExecuted: string;
     localDispatchUnavailable: string;
     deviceFileTooLarge: string;

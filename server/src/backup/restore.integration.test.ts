@@ -7,7 +7,7 @@ import { expect, it } from 'vitest';
 import { createServerIdentity } from '../store/identity';
 import { RunStateStore } from '../daemon/runState';
 import { createPairingCode } from '../store/pairingCodes';
-import { deviceByPublicKey, registerDevice } from '../store/devices';
+import { deviceByPublicKey, registerDevice, removeDevices } from '../store/devices';
 import { getSetting } from '../store/settings';
 import { openStore } from '../store/store';
 import { testDir, testStore } from '../testing/fixtures';
@@ -230,4 +230,40 @@ it('measures retained files when deleting an old archive that has no storage_usa
     expect(existsSync(file)).toBe(false);
     expect(store.db.prepare("SELECT bytes FROM storage_usage WHERE scope='backup' AND scope_id='staging'").get()?.bytes).toBe(4);
   } finally { dispose(); }
+});
+
+it('releases conversations on a computer removed or re-paired after a restore when undoing the restore', async () => {
+  const { store, dir, clock } = testStore();
+  try {
+    createServerIdentity(store);
+    const removed = registerDevice(store, { publicKey: 'pk-removed', name: 'Removed', type: 'desktop', appVersion: '1', protocolVersion: 1 });
+    const repaired = registerDevice(store, { publicKey: 'pk-repaired', name: 'Repaired', type: 'desktop', appVersion: '1', protocolVersion: 1 });
+    const place = store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at)
+      VALUES(?,'Notes','device','before-restore',?,'running',1,2)`);
+    place.run('on-removed', removed.deviceId);
+    place.run('on-repaired', repaired.deviceId);
+    const mirror = store.db.prepare('INSERT INTO conversation_mirrors(conversation_id,device_id,received_lines,updated_at,ledger_bytes) VALUES(?,?,1,1,10)');
+    mirror.run('on-removed', removed.deviceId);
+    mirror.run('on-repaired', repaired.deviceId);
+    const scratch = mkdtempSync(join(dir.path, 'snapshot-'));
+    const undo = join(dir.path, 'backups/undo');
+    mkdirSync(undo, { recursive: true });
+    await pipeline(createPayload(store, scratch, false, '1', { originalSize: 0, manifestSha256: '' }),
+      createGzip(), createWriteStream(join(undo, 'current.tar.gz')));
+    // After the restore, one computer is removed and the other is removed and paired again under a new ID.
+    removeDevices(store, [removed.deviceId, repaired.deviceId]);
+    const replacement = registerDevice(store, { publicKey: 'pk-repaired', name: 'Repaired again', type: 'desktop', appVersion: '1', protocolVersion: 1 });
+    expect(replacement.deviceId).not.toBe(repaired.deviceId);
+    await undoRestore(store, { stopRuns: async () => {}, restart: () => {} });
+    const reopened = openStore(join(dir.path, 'abu.db'), clock);
+    try {
+      expect(reopened.db.prepare('SELECT removed_at FROM devices WHERE id=?').get(removed.deviceId)?.removed_at).not.toBeNull();
+      expect(reopened.db.prepare('SELECT removed_at FROM devices WHERE id=?').get(repaired.deviceId)?.removed_at).not.toBeNull();
+      expect(deviceByPublicKey(reopened, 'pk-repaired')?.deviceId).toBe(replacement.deviceId);
+      const placeOf = (id: string) => reopened.db.prepare('SELECT location,device_id,location_epoch,status FROM conversations WHERE id=?').get(id);
+      expect(placeOf('on-removed')).toEqual({ location: 'cloud', device_id: null, location_epoch: 'before-restore', status: 'finished' });
+      expect(placeOf('on-repaired')).toEqual({ location: 'cloud', device_id: null, location_epoch: 'before-restore', status: 'finished' });
+      expect(reopened.db.prepare('SELECT count(*) AS count FROM conversation_mirrors').get()).toEqual({ count: 0 });
+    } finally { reopened.close(); }
+  } finally { if (store.db.isOpen) store.close(); dir.remove(); }
 });

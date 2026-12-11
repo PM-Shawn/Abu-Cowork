@@ -347,18 +347,27 @@ export class RunService {
 
   handoffModel(model: unknown) {
     this.texts();
-    return methods['tasks.create'].params.shape.model.parse(model ?? this.options.settings()!.settings.activeModel);
+    const parsed = methods['tasks.create'].params.shape.model.safeParse(model ?? this.options.settings()!.settings.activeModel);
+    if (!parsed.success) throw new RpcFailure(RpcErrorCode.noModelConfigured, 'No model is configured on the computer');
+    return parsed.data;
   }
 
   /**
    * The permission mode and model a new task gets from the synced settings, for a conversation
    * that has none of its own; none while no desktop has synced its settings.
    */
-  defaultRunSettings(): { permissionMode: string; model: string } | undefined {
+  defaultRunSettings(needs: { permissionMode: boolean; model: boolean } = { permissionMode: true, model: true }): { permissionMode?: string; model?: string } | undefined {
     const settings = this.options.settings()?.settings;
     if (!settings) return undefined;
     const create = methods['tasks.create'].params.shape;
-    return { permissionMode: create.permissionMode.parse(settings.permissionMode), model: JSON.stringify(create.model.parse(settings.activeModel)) };
+    const permissionMode = needs.permissionMode ? create.permissionMode.parse(settings.permissionMode) : undefined;
+    let model: string | undefined;
+    if (needs.model) {
+      const parsed = create.model.safeParse(settings.activeModel);
+      if (!parsed.success) throw new RpcFailure(RpcErrorCode.noModelConfigured, 'No model is configured on the computer');
+      model = JSON.stringify(parsed.data);
+    }
+    return { permissionMode, model };
   }
 
   transferableInputs(id: string) {

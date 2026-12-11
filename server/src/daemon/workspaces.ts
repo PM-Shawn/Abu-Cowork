@@ -91,7 +91,8 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
         .get(conversationId) as { permission_mode: string | null; model: string | null } | undefined;
       if (!conversation) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
       // A conversation a computer gave back to the cloud has no run settings: it takes those a new task gets.
-      const defaults = conversation.permission_mode && conversation.model ? undefined : runs().defaultRunSettings();
+      const needs = { permissionMode: !conversation.permission_mode, model: !conversation.model };
+      const defaults = needs.permissionMode || needs.model ? runs().defaultRunSettings(needs) : undefined;
       runs().enqueue({ conversationId, source: 'user', message, hidden: false, createdByDeviceId: deviceId }, () => {
         // The message is written under the current number: a place a restored backup brought back is no longer taken back.
         store.db.prepare(`UPDATE conversations SET location_epoch=${DATA_EPOCH_SQL},permission_mode=COALESCE(permission_mode,?),model=COALESCE(model,?) WHERE id=?`)

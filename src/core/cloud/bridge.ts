@@ -26,6 +26,12 @@ export function showCloudDiskFull(): string {
   return title;
 }
 
+export function showCloudNoModelConfigured(): string {
+  const title = getI18n().cloud.noModelConfiguredToSend;
+  useToastStore.getState().addToast({ type: 'error', title });
+  return title;
+}
+
 type CloudReply = { ok: true; value: unknown } | { ok: false; error: { code: string; message: string } };
 
 interface CloudShell {

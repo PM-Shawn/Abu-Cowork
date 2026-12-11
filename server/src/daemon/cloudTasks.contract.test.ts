@@ -1,12 +1,19 @@
+import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { RpcErrorCode } from '@abu/protocol';
 import listRequest from '../../../protocol/fixtures/v1/conversations.list.request.json';
 import listed from '../../../protocol/fixtures/v1/conversations.list.response.json';
 import estimated from '../../../protocol/fixtures/v1/uploads.estimate.response.json';
+import noModelError from '../../../protocol/fixtures/v1/failed/tasks.send.error.json';
+import sendRequest from '../../../protocol/fixtures/v1/tasks.send.request.json';
+import { createEventLog } from '../link/events';
 import { MethodRouter } from '../link/session';
 import { TransferRegistry } from '../link/transfers';
 import { DATA_EPOCH_SQL } from '../store/settings';
 import { testStore } from '../testing/fixtures';
+import { LocalEnvDriver } from './testing/localEnvDriver';
 import { openFileSession, type FileSession } from './testing/fileServer';
+import { RunService } from './runs';
 import { createUploads, registerUploadMethods, RESERVED_BYTES } from './uploads';
 import { createTasks, registerTaskMethods } from './workspaces';
 
@@ -58,4 +65,30 @@ it('lists cloud conversations with what a queued or waiting one waits for, as th
 it('answers the space before sending and offers the speed test as the shared response', async () => {
   const result = await session.client.call('uploads.estimate', { speedTest: true });
   expect(result).toEqual({ ...estimated.result, speedTest: { ...estimated.result.speedTest, transferId: expect.any(String) } });
+});
+
+it('answers tasks.send with the shared noModelConfigured error when neither the conversation nor the synced settings hold a model', async () => {
+  const events = createEventLog(fixture.store);
+  const service = await RunService.start({
+    store: fixture.store, events: () => events, deviceTools: () => [],
+    settings: () => ({ revision: 1, settings: { language: 'en-US', permissionMode: 'standard' } }),
+    cpus: 2, totalMemoryBytes: 4 * 1024 ** 3, imageVersion: 'test', resourceDir: fixture.store.dataDir,
+    envDriver: new LocalEnvDriver(join(fixture.store.dataDir, 'env')), workerPath: join(fixture.store.dataDir, 'worker.mjs'),
+    egress: () => { throw new Error('Unexpected worker'); },
+  });
+  const router = new MethodRouter();
+  registerTaskMethods(router, createTasks(fixture.store, () => service));
+  const desk = await openFileSession(fixture.store, { router, events, name: 'NoModel' });
+  try {
+    fixture.store.db.prepare(`INSERT INTO conversations (id, title, location, location_epoch, status, created_at, updated_at)
+      VALUES (?, 'Notes', 'cloud', 'before-restore', 'finished', 1, 2)`).run(sendRequest.params.conversationId);
+    await expect(desk.client.call('tasks.send', sendRequest.params)).rejects.toMatchObject({
+      code: RpcErrorCode.noModelConfigured,
+      message: noModelError.error.message,
+    });
+    expect(noModelError.error.code).toBe(RpcErrorCode.noModelConfigured);
+  } finally {
+    await desk.close();
+    await service.halt();
+  }
 });

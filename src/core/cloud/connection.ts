@@ -22,6 +22,7 @@ import {
   localCursorStorage,
   registerServer,
   showCloudDiskFull,
+  showCloudNoModelConfigured,
 } from './bridge';
 import {
   CLOSE_NOT_PAIRED,
@@ -165,6 +166,7 @@ export class CloudConnection {
       cursor: this.deps.cursor(server.serverId),
       onReset: () => this.bumpRevision(),
       onDiskFull: showCloudDiskFull,
+      onNoModelConfigured: showCloudNoModelConfigured,
     });
     this.client = client;
     this.update({ status: 'connecting', reason: undefined });

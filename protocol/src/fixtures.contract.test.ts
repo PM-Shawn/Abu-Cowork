@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import type { ZodType } from 'zod';
 import {
-  CAPABILITIES, ProtocolError, channelGroup, checkCompatibility, decodeLine,
+  CAPABILITIES, ProtocolError, RpcErrorCode, channelGroup, checkCompatibility, decodeLine,
   decodePairFrames, encodeLine, encodePairFrame, events, futureHttp, futureMethods, methods,
 } from './index.ts';
 import type { PairFrame } from './index.ts';
@@ -47,6 +47,9 @@ describe('v1 fixtures', () => {
       expect(rpcMethods.get(name)?.params.parse(message.params)).toEqual(message.params);
     } else if (direction === 'response' && 'result' in message) {
       expect(rpcMethods.get(name)?.result.parse(message.result)).toEqual(message.result);
+    } else if (direction === 'error' && 'error' in message) {
+      expect(rpcMethods.has(name)).toBe(true);
+      expect(Object.values(RpcErrorCode)).toContain(message.error.code);
     } else {
       throw new Error(`Unexpected fixture shape: ${file}`);
     }

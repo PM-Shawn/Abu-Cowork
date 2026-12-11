@@ -71,7 +71,7 @@ export function registerDevice(store: Store, device: NewDevice): Device {
   });
 }
 
-export function getDevice(store: Store, deviceId: string): Device | undefined {
+export function getDevice(store: Pick<Store, 'db'>, deviceId: string): Device | undefined {
   const row = store.db.prepare('SELECT * FROM devices WHERE id = ? AND removed_at IS NULL').get(deviceId) as DeviceRow | undefined;
   return row && fromRow(row);
 }
@@ -98,7 +98,7 @@ export function renameDevice(store: Store, deviceId: string, name: string): void
  * to write takes it back with `handoff.reclaim`, until a message sent to it in the cloud sets the
  * place under the current number. The mirror cursor came with the backup and goes.
  */
-export function releaseToCloud(store: Store, conversationId: string, deviceId: string): void {
+export function releaseToCloud(store: Pick<Store, 'db' | 'now'>, conversationId: string, deviceId: string): void {
   store.db.prepare("UPDATE conversations SET location='cloud',device_id=NULL,status='finished' WHERE id=?").run(conversationId);
   store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(conversationId);
   store.db.prepare(`INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,'1',?,?)
@@ -110,7 +110,7 @@ export function releaseToCloud(store: Store, conversationId: string, deviceId: s
  * Marks devices removed and returns their public keys. The conversations a restored backup shows
  * on a removed computer go back to the cloud (`releaseToCloud`); a place set since the restore stays.
  */
-export function removeDevices(store: Store, deviceIds: string[]): Device[] {
+export function removeDevices(store: Pick<Store, 'db' | 'now' | 'transaction'>, deviceIds: string[]): Device[] {
   return store.transaction(() => {
     const removed: Device[] = [];
     for (const id of deviceIds) {

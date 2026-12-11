@@ -4,8 +4,10 @@ import { CLOSE_REMOVED, CloudClient, type CloudLink, type PairedServer } from '.
 import { useHandoffStore } from './handoffStore';
 import hello from '../../../protocol/fixtures/v1/session.hello.response.json';
 import toCloud from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
-import { methods } from '@abu/protocol';
+import { methods, RpcErrorCode } from '@abu/protocol';
 import { clearInputQueue, getQueuedInputs, isUserInputQueuePaused } from '@/core/agent/userInputQueue';
+import { getLanguageSetting, setLanguage } from '@/i18n';
+import { useToastStore } from '@/stores/toastStore';
 import { CloudConnection, RECONNECT_DELAYS_MS, type CloudConnectionDeps } from './connection';
 
 const SERVER: PairedServer = { deviceId: 'd1', serverId: 's1', serverName: 'Office', serverEndpointId: 'e1', ownAddress: '127.0.0.1' };
@@ -81,6 +83,39 @@ describe('CloudConnection', () => {
       expect(getQueuedInputs('notes')).toEqual(replies);
       expect(isUserInputQueuePaused('notes')).toBe(true);
     } finally { clearInputQueue('notes'); connected.stop(); }
+  });
+
+  it.each([
+    ['zh-CN', '电脑上还没有选择模型，先在电脑上选好模型再发送'],
+    ['en-US', 'No model is selected on your computer. Select a model on your computer before sending.'],
+  ] as const)('shows a localized prompt when the server refuses a send because no model is configured (%s)', async (locale, expectedMessage) => {
+    const previousLocale = getLanguageSetting();
+    setLanguage(locale);
+    useToastStore.setState({ toasts: [] });
+    let next = Promise.withResolvers<string[]>();
+    const transport = { open: async () => ({
+      read: () => next.promise,
+      send: async (line: string) => {
+        const { method, id } = JSON.parse(line);
+        const reply = method === 'session.hello' ? { jsonrpc: '2.0', id, result: hello.result }
+          : method === 'events.subscribe' ? { jsonrpc: '2.0', id, result: { currentSeq: 0 } }
+          : { jsonrpc: '2.0', id, error: { code: RpcErrorCode.noModelConfigured, message: 'No model is configured on the computer' } };
+        const waiting = next;
+        queueMicrotask(() => { next = Promise.withResolvers<string[]>(); waiting.resolve([JSON.stringify(reply)]); });
+      },
+      close: () => {},
+    }) };
+    const connected = new CloudConnection(deps({ transport }));
+    try {
+      await connected.start();
+      await expect(connected.call('tasks.send', { conversationId: 'notes', message: 'Hi', clientRequestId: '00000000-0000-4000-8000-000000000006' }))
+        .rejects.toMatchObject({ code: RpcErrorCode.noModelConfigured, message: expectedMessage });
+      expect(useToastStore.getState().toasts.map(toast => toast.title)).toContain(expectedMessage);
+    } finally {
+      connected.stop();
+      useToastStore.setState({ toasts: [] });
+      setLanguage(previousLocale);
+    }
   });
 
   it('forgets the transfers to the cloud recorded with a server once the server removed this computer', async () => {

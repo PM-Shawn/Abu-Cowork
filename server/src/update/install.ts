@@ -124,14 +124,15 @@ export function restoreUpdateSnapshot(install: string, data: string): void {
       const error = '新版本启动失败，已恢复上一个版本';
       const status = { state: 'rolledBack', fromVersion: from, toVersion: to, error };
       db.exec('BEGIN IMMEDIATE');
+      // The new number comes first, so `mergeSnapshotDevices` sees snapshot places as preceding the rollback.
+      db.prepare("INSERT INTO settings(key,value,updated_at) VALUES('dataEpoch',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at")
+        .run(randomUUID(), now);
       const live = new DatabaseSync(join(data, 'abu.db'));
       try {
         // A retry after a power loss must still see revocations from the trial's WAL.
         if (live.prepare('PRAGMA journal_mode=DELETE').get()?.journal_mode !== 'delete') throw new Error('Could not checkpoint the trial database');
         mergeSnapshotDevices(live, db);
       } finally { live.close(); }
-      db.prepare("INSERT INTO settings(key,value,updated_at) VALUES('dataEpoch',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at")
-        .run(randomUUID(), now);
       db.prepare('INSERT INTO updates(id,from_version,to_version,state,started_at,finished_at,error) VALUES(?,?,?,?,?,?,?)')
         .run(randomUUID(), from, to, status.state, now, now, error);
       db.prepare("INSERT INTO events(type,payload,created_at) VALUES('update.status',?,?)").run(JSON.stringify(status), now);

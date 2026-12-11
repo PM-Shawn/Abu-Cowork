@@ -18,6 +18,8 @@ export const RpcErrorCode = {
   /** An approval, answer or outcome choice arrived after another device already settled it. */
   alreadyHandled: -32005,
   diskFull: -32006,
+  /** The server has no model to run a task with; choose one on a paired computer first. */
+  noModelConfigured: -32008,
 } as const;
 export type RpcErrorCode = typeof RpcErrorCode[keyof typeof RpcErrorCode];
 

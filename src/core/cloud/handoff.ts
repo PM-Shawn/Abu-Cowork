@@ -18,7 +18,7 @@ import { getQueuedInputs, removeQueuedInput, restoreDequeuedUserInput, setQueueR
 import { createLogger } from '@/core/logging/logger';
 import { beginConversationHandoff, isConversationHandoffActive } from './localDispatchHandoff';
 import { parseNamespacedToolName } from '@/core/mcp/toolName';
-import { getI18n } from '@/i18n';
+import { format, getI18n } from '@/i18n';
 import { cloudConnection } from './connection';
 import { CloudRpcError } from './client';
 import { base64ToUint8Array } from '@/utils/base64';
@@ -569,7 +569,7 @@ async function installedDetailsPath(id: string): Promise<string> {
   return join(createConversationPaths(await appDataDir()).conversationDir(id), 'handoff-install.json');
 }
 
-async function installFiles(id: string, files: Ready['package']['files']) {
+async function installFiles(id: string, files: Pick<Ready['package']['files'], 'messages.jsonl' | 'checkpoint.json' | 'stream-snapshot.json'>) {
   const paths = createConversationPaths(await appDataDir());
   const directory = paths.conversationDir(id);
   await releaseConversationWriter(id);
@@ -748,7 +748,10 @@ async function takeBack(host: CloudTaskDeps, id: string, item: ListedConversatio
   const taken: TakenAway | undefined = unreceived && meta ? { ...unreceived, messageCount: meta.messageCount ?? 0 }
     : sent?.serverId === host.serverId && sent.deviceId === host.deviceId ? sent : undefined;
   const readOnly = async () => {
-    if (meta && !meta.readOnly) await setReadOnly(id, true);
+    if (meta && !meta.readOnly) {
+      await keepLocalCopyIfAhead(host, id, meta);
+      await setReadOnly(id, true);
+    }
     state(id, 'cloud');
     if (unreceived) finishUnreceived(id, unreceived, false);
   };
@@ -801,6 +804,52 @@ function finishUnreceived(id: string, move: OutgoingMove, writable: boolean) {
   setOutgoing(id);
 }
 
+/** Items whose id is absent from `known`. */
+function missingFrom<T extends { id: string }>(items: readonly T[], known: readonly { id: string }[]): T[] {
+  const ids = new Set(known.map(item => item.id));
+  return items.filter(item => !ids.has(item.id));
+}
+
+async function readServerMessages(host: CloudTaskDeps, id: string): Promise<{ id: string }[]> {
+  const messages: { id: string }[] = [];
+  let fromLine = 0;
+  for (;;) {
+    const page = await host.call('conversations.read', { id, fromLine, limit: 1000 });
+    requirePair(host.serverId, host.deviceId);
+    for (const line of page.lines) messages.push({ id: line.id });
+    if (!page.lines.length || page.lastLine + 1 >= page.totalLines) return messages;
+    fromLine = page.lastLine + 1;
+  }
+}
+
+/**
+ * Preserves local messages that the server does not hold by saving this computer's writable copy
+ * as a new local conversation before the original conversation becomes read-only.
+ */
+async function keepLocalCopyIfAhead(host: CloudTaskDeps, id: string, meta: ConversationEntry): Promise<void> {
+  await flushStreamSnapshots();
+  await flushWrites();
+  const localMessages = await loadMessages(id, { strictRead: true });
+  requirePair(host.serverId, host.deviceId);
+  if (!localMessages.length) return;
+  const serverMessages = await readServerMessages(host, id);
+  if (!missingFrom(localMessages, serverMessages).length) return;
+  const files = await readConversationFiles(meta);
+  requirePair(host.serverId, host.deviceId);
+  const copyId = crypto.randomUUID();
+  const title = format(getI18n().cloudRun.localCopyTitle, { title: meta.title });
+  // The copy is a plain local conversation: the original keeps its schedule, trigger, IM channel and goal.
+  const { imChannelId: _im, imPlatform: _platform, scheduledTaskId: _schedule, triggerId: _trigger, goal: _goal, ...kept } = meta;
+  const entry: ConversationEntry = { ...kept, id: copyId, title, readOnly: false, messageCount: localMessages.length };
+  await installFiles(copyId, files);
+  await updateIndexEntry(entry);
+  await flushIndex();
+  useChatStore.setState(s => {
+    s.conversationIndex[copyId] = entry;
+    s.conversations[copyId] = { ...entry, messages: localMessages, status: 'idle' };
+  });
+}
+
 /**
  * The computer writes the conversation again once the server holds it here: the mirror sends the
  * conversation from its first line while the copy stays as it is, and only after the server took
@@ -825,8 +874,9 @@ async function continueHere(host: CloudTaskDeps, id: string, meta: ConversationE
     // An input the cloud received is a user message of the copy after the transfer, under the input's own id.
     const messages = (await loadMessages(id, { strictRead: true })).slice(taken.messageCount);
     requirePair(host.serverId, host.deviceId);
-    const received = new Set(messages.filter(message => message.role === 'user').map(message => message.id));
-    for (const input of taken.queuedInputs.filter(input => !received.has(input.id)).reverse()) restoreDequeuedUserInput(id, input);
+    for (const input of missingFrom(taken.queuedInputs, messages.filter(message => message.role === 'user')).reverse()) {
+      restoreDequeuedUserInput(id, input);
+    }
     if (taken.armed) armGoal(id, taken.armed, Date.now());
   }
   if (unreceived) finishUnreceived(id, unreceived, true);
@@ -934,7 +984,7 @@ async function reconcileOutgoing(host: CloudTaskDeps): Promise<Map<string, Outgo
   }
   const { items: conversations } = await listConversations(host);
   for (const item of conversations) {
-    if (item.location === 'cloud' && item.origin?.deviceId === host.deviceId) await refreshCloudCopy(item.id);
+    if (item.location === 'cloud' && item.locationCurrent && item.origin?.deviceId === host.deviceId) await refreshCloudCopy(item.id);
   }
   return unreceived;
 }

@@ -966,6 +966,27 @@ describe('RunService', () => {
       } finally { await desk.close(); }
     }, 60_000);
 
+    it('refuses tasks.send with noModelConfigured when a released conversation and synced settings have no model', async () => {
+      const fixture = await open({
+        answer: script({ TASK_A: ['Done.'] }),
+        settings: synced => ({ ...synced, settings: { ...synced.settings, activeModel: { providerId: '', modelId: '' } } }),
+      });
+      const router = new MethodRouter();
+      registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+      registerTaskMethods(router, createTasks(fixture.store, () => fixture.service));
+      const desk = await openFileSession(fixture.store, { router });
+      try {
+        fixture.store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at)
+          VALUES('a','Notes','device','epoch-of-the-backup',?,'finished',1,2)`).run(desk.device.deviceId);
+        expect(await desk.client.call('handoff.release', { conversationId: 'a', clientRequestId: newRequestId() })).toEqual({ ok: true });
+        await expect(desk.client.call('tasks.send', { conversationId: 'a', message: 'TASK_A', clientRequestId: newRequestId() }))
+          .rejects.toMatchObject({ code: RpcErrorCode.noModelConfigured });
+        expect(fixture.store.db.prepare("SELECT location,location_epoch,model FROM conversations WHERE id='a'").get())
+          .toEqual({ location: 'cloud', location_epoch: 'epoch-of-the-backup', model: null });
+        expect(fixture.store.db.prepare("SELECT count(*) AS count FROM runs WHERE conversation_id='a'").get()).toEqual({ count: 0 });
+      } finally { await desk.close(); }
+    }, 60_000);
+
     it('notifies on entering the wait and again after two hours, never refuses by time, and keeps the reminder time across a restart at one hour', async () => {
       const fixture = await open({ answer: script({ TASK_A: [{ calls: [RM] }, 'Removed.'] }) });
       fixture.createConversation('a', 'Clean build');

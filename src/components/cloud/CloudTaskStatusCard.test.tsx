@@ -125,6 +125,12 @@ describe('CloudTaskStatus', () => {
     expect(screen.getByRole('button', { name: '重新上传' })).toBeInTheDocument();
   });
 
+  it('says a folder of the same name is in the cloud folder when it refused an attachment for that', () => {
+    useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'nameTakenByFolder' } }));
+    renderStatus();
+    expect(screen.getByText('上传失败：已经有同名的文件夹')).toBeInTheDocument();
+  });
+
   it('shows both sizes when the folder does not fit, with 改用这台电脑 and no 重新上传', () => {
     useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'noSpace', neededBytes: 20 * 1024 * 1024, freeBytes: 5 * 1024 * 1024 }));
     renderStatus();

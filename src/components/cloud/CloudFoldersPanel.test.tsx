@@ -116,6 +116,7 @@ describe('CloudFoldersPanel', () => {
 
     // Download a file to computer, into the folder picked in the main process's dialog.
     fireEvent.click(screen.getAllByRole('button', { name: '下载到电脑' })[0]);
+    await waitFor(() => expect(host).toHaveBeenCalledWith('file.chooseFolder', { serverId: 's1', title: '下载到电脑' }));
     await waitFor(() => expect(host).toHaveBeenCalledWith('file.save', expect.objectContaining({
       folder: '/Users/demo/Downloads',
       name: 'data.xlsx',
@@ -157,5 +158,22 @@ describe('CloudFoldersPanel', () => {
     vi.mocked(openDialog).mockResolvedValueOnce(['/Users/demo/DATA.xlsx']);
     fireEvent.click(screen.getByRole('button', { name: '上传文件' }));
     expect(await screen.findByText('上传失败：和另一个文件只差大小写或写法，在有些电脑上会被当成同一个文件')).toBeInTheDocument();
+  });
+
+  it('says a folder of the same name is there when the cloud folder refused a file for that', async () => {
+    const { deps } = fakeCloudFolderDeps({
+      ok: false, reason: 'refused', error: { code: RpcErrorCode.nameTakenByFolder, message: 'drafts is a folder' },
+    });
+    render(
+      <DesignSystemProvider>
+        <CloudFoldersPanel deps={deps} revision={1} />
+      </DesignSystemProvider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: '每周资料' }));
+    expect(await screen.findByText('data.xlsx')).toBeInTheDocument();
+
+    vi.mocked(openDialog).mockResolvedValueOnce(['/Users/demo/drafts']);
+    fireEvent.click(screen.getByRole('button', { name: '上传文件' }));
+    expect(await screen.findByText('上传失败：已经有同名的文件夹')).toBeInTheDocument();
   });
 });

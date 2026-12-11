@@ -1973,9 +1973,10 @@ function registerTauriHost(app, options = {}) {
     libraryRoot: path.join(app.getPath('home'), '.abu'),
     secrets: deviceSecrets,
     // 「选择存放位置」: the main process keeps the folder the person picks as one results may go into.
-    chooseFolder: async () => {
+    // macOS shows `message` in the panel; the other systems show `title`.
+    chooseFolder: async (title) => {
       const win = getMainWindow();
-      const options = { properties: ['openDirectory', 'createDirectory'] };
+      const options = { properties: ['openDirectory', 'createDirectory'], ...(title ? { title, message: title } : {}) };
       const result = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
       return result.canceled || result.filePaths.length === 0 ? null : result.filePaths[0];
     },

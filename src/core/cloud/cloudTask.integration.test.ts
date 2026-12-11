@@ -156,7 +156,7 @@ describe('cloud tasks from this computer', () => {
   /** The Electron main process as it is after the app starts: records on disk, no connection yet. */
   function startApp(options: {
     platform?: string; writes?: PublisherWrite[]; fail?: (action: string, request: Record<string, unknown>) => void; clock?: () => number;
-    chooseFolder?: () => Promise<string | null>;
+    chooseFolder?: (title?: string) => Promise<string | null>;
   } = {}) {
     const records = createUploadRecords(path.join(home, 'app-data'));
     recordSets.push(records);
@@ -505,7 +505,7 @@ describe('cloud tasks from this computer', () => {
     const deps = writeBackDeps(app.deps, undoRecorder().recorder);
     expect(await writeBackPending(deps)).toEqual([{ status: 'needsFolder', conversationId: sent.conversationId }]);
     await fs.mkdir(picked);
-    expect(await chooseWriteBackFolder(deps, sent.conversationId)).toBe(picked);
+    expect(await chooseWriteBackFolder(deps, sent.conversationId, '选择存放位置')).toBe(picked);
     expect(await writeBack(deps, sent.conversationId, picked)).toMatchObject({ status: 'done', root: picked, asideNames: {} });
     expect(await read(path.join(picked, 'notes.txt'))).toBe('cloud');
     expect(await read(path.join(home, 'Moved', 'notes.txt'))).toBe('notes');
@@ -602,14 +602,19 @@ describe('cloud tasks from this computer', () => {
   it('saves a result of a task without a folder, and fills a cloud folder from this computer', async () => {
     await open(script({ TASK_EMPTY: [{ calls: [{ id: 'edit', name: 'run_command', input: { command: "printf 'made' > made.txt" } }] }, 'Done.'] }));
     const downloads = path.join(home, 'Downloads');
-    const app = startApp({ chooseFolder: async () => downloads });
+    const titles: Array<string | undefined> = [];
+    const app = startApp({ chooseFolder: async (title) => {
+      titles.push(title);
+      return downloads;
+    } });
     const created = await startCloudTask(app.deps, { task: { message: 'TASK_EMPTY', ...TASK } });
     expect(await settle(created.conversationId)).toBe('finished');
     const { changes } = await session.client.call('results.changes', { conversationId: created.conversationId });
     await fs.mkdir(downloads);
     await expect(saveResultFile(app.deps, { conversationId: created.conversationId, change: changes[0], folder: downloads }))
       .rejects.toMatchObject({ code: 'invalid' });
-    expect(await chooseSaveFolder(app.deps)).toBe(downloads);
+    expect(await chooseSaveFolder(app.deps, '保存到电脑')).toBe(downloads);
+    expect(titles).toEqual(['保存到电脑']);
     await fs.writeFile(path.join(downloads, 'made.txt'), 'mine');
     expect(await saveResultFile(app.deps, { conversationId: created.conversationId, change: changes[0], folder: downloads })).toBe('made（云端）.txt');
     expect(await read(path.join(downloads, 'made（云端）.txt'))).toBe('made');

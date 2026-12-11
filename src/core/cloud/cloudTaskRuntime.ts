@@ -169,6 +169,8 @@ function sendFailure(error: unknown): CloudSendFailure {
   if (error instanceof CloudHostError && error.code === 'excluded') return { kind: 'excluded' };
   // The cloud folder refused an attachment: its name is taken there in another spelling.
   if (error instanceof CloudRpcError && error.code === RpcErrorCode.invalidParams) return { kind: 'nameConflict' };
+  // A folder in the cloud folder holds the attachment's name.
+  if (error instanceof CloudRpcError && error.code === RpcErrorCode.nameTakenByFolder) return { kind: 'nameTakenByFolder' };
   return { kind: 'other', message: error instanceof Error ? error.message : String(error) };
 }
 
@@ -247,25 +249,25 @@ export async function abandonCloudSend(connection: CloudConnection, localId: str
 
 /**
  * 「选择存放位置」: writes back a conversation whose original folder is gone into a folder the
- * person picks in the main process's dialog, which keeps it as the task's folder.
+ * person picks in the main process's dialog titled `title`, which keeps it as the task's folder.
  */
-export async function pickAndWriteBackMissingFolder(connection: CloudConnection, localId: string): Promise<void> {
+export async function pickAndWriteBackMissingFolder(connection: CloudConnection, localId: string, title: string): Promise<void> {
   const cloudId = useCloudTaskStore.getState().links[localId];
   if (!cloudId) throw new Error('This conversation has no cloud task');
   const deps = createCloudTaskDeps(connection);
   if (!deps) throw new Error('No cloud server is paired');
-  const picked = await chooseWriteBackFolder(deps, cloudId);
+  const picked = await chooseWriteBackFolder(deps, cloudId, title);
   if (picked === null) return;
   await writeBackToConversation(connection, cloudId, picked);
 }
 
-/** 「保存到电脑」: saves one result file of a task without a folder into a folder the person picks. */
-export async function pickAndSaveResultFile(connection: CloudConnection, localId: string, change: FileChange): Promise<string | null> {
+/** 「保存到电脑」: saves one result file of a task without a folder into a folder the person picks in a dialog titled `title`. */
+export async function pickAndSaveResultFile(connection: CloudConnection, localId: string, change: FileChange, title: string): Promise<string | null> {
   const cloudId = useCloudTaskStore.getState().links[localId];
   if (!cloudId) throw new Error('This conversation has no cloud task');
   const deps = createCloudTaskDeps(connection);
   if (!deps) throw new Error('No cloud server is paired');
-  const picked = await chooseSaveFolder(deps);
+  const picked = await chooseSaveFolder(deps, title);
   if (picked === null) return null;
   return saveResultFile(deps, { conversationId: cloudId, change, folder: picked });
 }

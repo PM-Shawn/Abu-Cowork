@@ -23,6 +23,8 @@ const SPEED_TEST_MS = 2000;
 /** An upload's speed is kept once it has sent this much; a few small files say little. */
 const MIN_MEASURED_BYTES = 1024 * 1024;
 const MAX_ASIDE_NAMES = 1000;
+/** The longest title the window may give a folder dialog. */
+const MAX_DIALOG_TITLE = 200;
 const SHA256 = /^[0-9a-f]{64}$/u;
 
 function hostError(code, message) {
@@ -227,7 +229,7 @@ function createNativePublisher(createNativeFileSession) {
  *   publisher: ReturnType<typeof import('./temporaryNames.cjs').recordStaging>,
  *   openBulk: (server: object) => Promise<{ openStream(): Promise<{ write(b: Uint8Array): Promise<void>, finish(): Promise<void>, read(n: number): Promise<Uint8Array | null> }>, closed(): Promise<{ code: number, reason: string } | null>, close(): Promise<void> }>,
  *   pairedServerId: () => string | null,
- *   chooseFolder: () => Promise<string | null>,
+ *   chooseFolder: (title?: string) => Promise<string | null>,
  *   copies: ReturnType<typeof import('./writeBackCopies.cjs').createWriteBackCopies>,
  *   platform?: string,
  *   scan?: typeof scanFolder,
@@ -554,9 +556,13 @@ function createTransferHost(options) {
     if (turn !== null) await copies.drop({ ...turn, absolute });
   }
 
-  /** The folder the person picks in the system dialog, or null when they cancel. */
-  async function pickFolder() {
-    const picked = await chooseFolder();
+  /**
+   * The folder the person picks in the system dialog titled `title` (the window's words for the
+   * action, such as 「选择存放位置」), or null when they cancel.
+   */
+  async function pickFolder(title) {
+    if (typeof title !== 'string' || title.trim() === '' || title.length > MAX_DIALOG_TITLE) throw hostError('invalid', 'Invalid dialog title');
+    const picked = await chooseFolder(title);
     return picked === null ? null : absoluteFolder(picked);
   }
 
@@ -864,7 +870,7 @@ function createTransferHost(options) {
       }
       case 'writeBack.chooseFolder': {
         const conversationId = conversationFolder(request.conversationId);
-        const picked = await pickFolder();
+        const picked = await pickFolder(request.title);
         if (picked !== null) records.setFolder(server.serverId, conversationId, picked);
         return picked;
       }
@@ -916,7 +922,7 @@ function createTransferHost(options) {
       case 'file.describe': return describeFile(request);
       case 'file.send': return overBulk(() => sendFile(server, request));
       case 'file.chooseFolder': {
-        const picked = await pickFolder();
+        const picked = await pickFolder(request.title);
         if (picked !== null) saveFolders.add(picked);
         return picked;
       }

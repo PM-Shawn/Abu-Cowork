@@ -4757,6 +4757,7 @@ export interface TranslationDict {
     excludedFilesCount: string;
     /** Why a file of 「不上传的文件」 is left out when another file differs from it only in letter case or spelling. */
     excludedNameConflict: string;
+    nameTakenByFolder: string;
     notEnoughSpace: string;
     standardModeWaitHint: string;
     localOnlyConnectorsNotice: string;

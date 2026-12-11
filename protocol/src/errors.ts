@@ -17,6 +17,8 @@ export const RpcErrorCode = {
   notFound: -32004,
   /** An approval, answer or outcome choice arrived after another device already settled it. */
   alreadyHandled: -32005,
+  /** A file was sent to a name a folder holds in the cloud folder. */
+  nameTakenByFolder: -32006,
 } as const;
 export type RpcErrorCode = typeof RpcErrorCode[keyof typeof RpcErrorCode];
 

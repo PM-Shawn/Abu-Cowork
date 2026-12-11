@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { closeSync, constants, copyFileSync, fchmodSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, unlinkSync } from 'node:fs';
+import { closeSync, constants, copyFileSync, fchmodSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, unlinkSync, type Stats } from 'node:fs';
 import { join } from 'node:path';
 import { methods, portablePathKey, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
@@ -38,6 +38,12 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
     if (other !== undefined) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} and ${other} are one name on some computers`);
   }
 
+  /** Refuses a put onto `existing` unless it is a file; a folder there has an answer of its own. */
+  function replaceableFile(existing: Stats | undefined, path: string): void {
+    if (existing?.isDirectory()) throw new RpcFailure(RpcErrorCode.nameTakenByFolder, `${path} is a folder`);
+    if (existing && !existing.isFile()) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a file`);
+  }
+
   /** A path whose folders on the way are real folders or not there yet, each name spelled as the folder holds it. */
   function writablePath(root: string, path: string): string {
     const parts = path.split('/');
@@ -51,8 +57,7 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
     }
     spelledAsIs(readdirSync(current), parts.at(-1)!, path);
     const target = join(root, path);
-    const existing = lstatSync(target, { throwIfNoEntry: false });
-    if (existing && !existing.isFile()) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not a file`);
+    replaceableFile(lstatSync(target, { throwIfNoEntry: false }), path);
     return target;
   }
 
@@ -190,8 +195,7 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
           // may have changed it while the bytes arrived.
           inFolder(folder, folders, () => {
             spelledAsIs(readdirSync('.'), name, params.path);
-            const existing = lstatSync(name, { throwIfNoEntry: false });
-            if (existing && !existing.isFile()) throw new RpcFailure(RpcErrorCode.invalidParams, `${params.path} is not a file`);
+            replaceableFile(lstatSync(name, { throwIfNoEntry: false }), params.path);
             store.db.prepare(`INSERT INTO cloud_folder_puts (device_id, request_id, folder_id, path, sha256, size, transfer_id, state, temp_name)
               VALUES (?, ?, ?, ?, ?, ?, ?, 'publishing', ?)`)
               .run(deviceId, params.clientRequestId, params.folderId, params.path, file.sha256, file.size, transferId, tempName);

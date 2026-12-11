@@ -160,6 +160,8 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
       } else if (error instanceof CloudRpcError && error.code === RpcErrorCode.invalidParams) {
         // The cloud folder holds the name in another spelling.
         setErrorText(format(t.cloud.uploadFailed, { reason: t.cloud.excludedNameConflict }));
+      } else if (error instanceof CloudRpcError && error.code === RpcErrorCode.nameTakenByFolder) {
+        setErrorText(format(t.cloud.uploadFailed, { reason: t.cloud.nameTakenByFolder }));
       } else {
         setErrorText(failureText(error));
       }
@@ -170,7 +172,7 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
 
   const handleDownloadFile = async (file: CloudFolderFileItem) => {
     if (!selectedFolderId || busyId) return;
-    const folder = await chooseSaveFolder(deps);
+    const folder = await chooseSaveFolder(deps, t.cloud.downloadToComputer);
     if (folder === null) return;
     setBusyId(`download:${file.path}`);
     setErrorText(null);

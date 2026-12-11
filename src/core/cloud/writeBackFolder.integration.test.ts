@@ -10,6 +10,8 @@ import { createConversationPaths } from '@/core/session/conversationPaths';
 import { chooseWriteBackFolder, writeBack, writeBackPending } from './writeBack';
 
 const LOOP = '10000000-0000-4000-8000-000000000002';
+/** The title the window gives the dialog of 「选择存放位置」. */
+const CHOOSE = '选择存放位置';
 
 // Which folders a write-back may change: only the one this computer sent the task from or the
 // one the person picked in the main process's dialog. A folder the renderer names is checked
@@ -61,9 +63,19 @@ describe('folders a write-back may change', () => {
 
   it('writes into the folder the person picked in the dialog, and into no other folder the renderer names', async () => {
     const task = await server.task({ base: { 'notes.txt': 'notes' }, files: { 'notes.txt': 'cloud' } });
-    app = startDeskApp(server, { appData: path.join(server.dir, 'app'), chooseFolder: async () => local });
+    const titles: Array<string | undefined> = [];
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app'), chooseFolder: async (title) => {
+      titles.push(title);
+      return local;
+    } });
 
-    expect(await chooseWriteBackFolder(app.deps, task.conversationId)).toBe(local);
+    expect(await chooseWriteBackFolder(app.deps, task.conversationId, CHOOSE)).toBe(local);
+    // The dialog shows the window's title for the action.
+    expect(titles).toEqual([CHOOSE]);
+    // A dialog without a title is not shown.
+    await expect(app.host.dispatch('writeBack.chooseFolder', { conversationId: task.conversationId, title: '' }, { serverId: server.session.identity.serverId }))
+      .rejects.toMatchObject({ code: 'invalid' });
+    expect(titles).toEqual([CHOOSE]);
     await expect(app.host.dispatch('writeBack.remove', request(task.conversationId, elsewhere), { serverId: server.session.identity.serverId }))
       .rejects.toMatchObject({ code: 'invalid' });
     expect(await writeBack(app.writeBackDeps(), task.conversationId, local)).toMatchObject({ status: 'done', root: local });
@@ -74,7 +86,7 @@ describe('folders a write-back may change', () => {
   it.skipIf(process.platform === 'win32')('refuses a picked folder that has become a link to another folder', async () => {
     const task = await server.task({ base: { 'notes.txt': 'notes' }, files: { 'notes.txt': 'cloud' } });
     app = startDeskApp(server, { appData: path.join(server.dir, 'app'), chooseFolder: async () => local });
-    await chooseWriteBackFolder(app.deps, task.conversationId);
+    await chooseWriteBackFolder(app.deps, task.conversationId, CHOOSE);
     await fs.rename(local, path.join(server.dir, 'moved'));
     await fs.symlink(elsewhere, local);
 
@@ -87,7 +99,7 @@ describe('folders a write-back may change', () => {
   it('asks for a folder again when another folder of the same name took the place of the chosen one', async () => {
     const task = await server.task({ base: { 'notes.txt': 'notes' }, files: { 'notes.txt': 'cloud' } });
     app = startDeskApp(server, { appData: path.join(server.dir, 'app'), chooseFolder: async () => local });
-    await chooseWriteBackFolder(app.deps, task.conversationId);
+    await chooseWriteBackFolder(app.deps, task.conversationId, CHOOSE);
     await fs.rename(local, path.join(server.dir, 'moved'));
     await fs.mkdir(local);
     await fs.writeFile(path.join(local, 'notes.txt'), 'notes');
@@ -103,7 +115,7 @@ describe('folders a write-back may change', () => {
   it('writes pending results at the next connection into the folder the person picked in place of the one the task came from', async () => {
     const task = await server.task({ base: {}, files: { 'report.txt': 'cloud' } });
     app = startDeskApp(server, { appData: path.join(server.dir, 'app'), chooseFolder: async () => elsewhere });
-    await chooseWriteBackFolder(app.deps, task.conversationId);
+    await chooseWriteBackFolder(app.deps, task.conversationId, CHOOSE);
 
     expect(await writeBackPending(app.writeBackDeps())).toEqual([expect.objectContaining({ status: 'done', root: elsewhere })]);
     expect(await fs.readFile(path.join(elsewhere, 'report.txt'), 'utf8')).toBe('cloud');
@@ -112,7 +124,7 @@ describe('folders a write-back may change', () => {
   it('writes every result into a newly selected directory at the same path before sending a receipt', async () => {
     const task = await server.task({ base: {}, files: { 'a.txt': 'first', 'b.txt': 'second' } });
     app = startDeskApp(server, { appData: path.join(server.dir, 'app'), chooseFolder: async () => local });
-    await chooseWriteBackFolder(app.deps, task.conversationId);
+    await chooseWriteBackFolder(app.deps, task.conversationId, CHOOSE);
     const deps = app.writeBackDeps();
     const interrupted: typeof deps.call = async (method, params) => {
       if (method === 'results.get' && 'path' in params && params.path === 'b.txt') throw new Error('Interrupted');
@@ -124,7 +136,7 @@ describe('folders a write-back may change', () => {
     await fs.mkdir(local);
     await expect(writeBack(deps, task.conversationId, local)).resolves.toMatchObject({ status: 'needsFolder' });
 
-    await chooseWriteBackFolder(app.deps, task.conversationId);
+    await chooseWriteBackFolder(app.deps, task.conversationId, CHOOSE);
     const call: typeof deps.call = async (method, params) => {
       if (method === 'results.applied') {
         expect((await fs.readdir(local)).sort()).toEqual(['a.txt', 'b.txt']);
@@ -158,7 +170,7 @@ describe('folders a write-back may change', () => {
     const task = await server.task({ base: {}, files: { 'a.txt': 'first', 'b.txt': 'second' } });
     let selected = local;
     app = startDeskApp(server, { appData: path.join(server.dir, 'app'), chooseFolder: async () => selected });
-    await chooseWriteBackFolder(app.deps, task.conversationId);
+    await chooseWriteBackFolder(app.deps, task.conversationId, CHOOSE);
     const deps = app.writeBackDeps();
     const interrupted: typeof deps.call = async (method, params) => {
       if (method === 'results.get' && 'path' in params && params.path === 'b.txt') throw new Error('Interrupted');
@@ -167,7 +179,7 @@ describe('folders a write-back may change', () => {
     await expect(writeBack({ ...deps, call: interrupted }, task.conversationId, local)).rejects.toThrow('Interrupted');
     selected = path.join(server.dir, 'moved');
     await fs.rename(local, selected);
-    await chooseWriteBackFolder(app.deps, task.conversationId);
+    await chooseWriteBackFolder(app.deps, task.conversationId, CHOOSE);
 
     const host: typeof deps.host = async (action, params) => {
       if (action === 'writeBack.inspect') expect(params.paths).not.toContain('a.txt');

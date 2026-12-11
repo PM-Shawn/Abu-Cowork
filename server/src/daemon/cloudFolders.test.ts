@@ -278,6 +278,10 @@ describe('cloud folders', () => {
     expect(methods['cloudFolders.files.put'].params.safeParse(request).success).toBe(false);
     await expect(put(folderId, 'escape/x.txt', bytes)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
     await expect(put(folderId, 'plain.txt/x.txt', bytes)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    // A link in the place of the file is no file; a folder there has an answer of its own.
+    await expect(put(folderId, 'escape', bytes)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    mkdirSync(join(root, 'drafts'));
+    await expect(put(folderId, 'drafts', bytes)).rejects.toMatchObject({ code: RpcErrorCode.nameTakenByFolder });
     await expect(call('cloudFolders.files.get', { folderId, path: 'escape' })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
     expect((await call('cloudFolders.files.list', { folderId })).items.map((item: { path: string }) => item.path)).toEqual(['plain.txt']);
   });
@@ -329,8 +333,8 @@ describe('cloud folders', () => {
       call('cloudFolders.files.put', { folderId, path, size: bytes.length, sha256: sha(bytes), mtime: MTIME, executable: false, clientRequestId: randomUUID() });
 
     /** The refusal reached the computer, the bytes and their space are gone, and the same connection takes the next file. */
-    async function refusedThenServed(answer: unknown) {
-      expect(answer).toEqual({ ok: false, reason: 'refused', error: { code: RpcErrorCode.invalidParams, message: expect.any(String) } });
+    async function refusedThenServed(answer: unknown, code: number = RpcErrorCode.invalidParams) {
+      expect(answer).toEqual({ ok: false, reason: 'refused', error: { code, message: expect.any(String) } });
       expect(readdirSync(join(fixture.store.dataDir, 'staging', 'cloud-folders'))).toEqual([]);
       expect(readdirSync(join(fixture.store.dataDir, 'cloud-folder-staging', folderId))).toEqual([]);
       expect(await bulkUpload(bulk, await offer('next.txt'), bytes)).toEqual({ ok: true });
@@ -348,7 +352,7 @@ describe('cloud folders', () => {
     it('answers with the refusal when a folder took the place of the file meanwhile', async () => {
       const put = await offer('notes.txt');
       mkdirSync(join(root, 'notes.txt'));
-      await refusedThenServed(await bulkUpload(bulk, put, bytes));
+      await refusedThenServed(await bulkUpload(bulk, put, bytes), RpcErrorCode.nameTakenByFolder);
       expect(lstatSync(join(root, 'notes.txt')).isDirectory()).toBe(true);
     });
   });

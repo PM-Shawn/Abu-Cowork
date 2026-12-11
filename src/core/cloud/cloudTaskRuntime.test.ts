@@ -322,6 +322,23 @@ describe('cloud task runtime', () => {
       expect(useCloudTaskStore.getState().sends['local-2']).toMatchObject({ phase: 'failed', failure: { kind: 'nameConflict' } });
       expect(useCloudTaskStore.getState().links['local-2']).toBeUndefined();
     });
+
+    it('stops with its own reason when a folder in the cloud folder holds the name of an attachment', async () => {
+      installHost({
+        'file.describe': () => ({ token: 't-1', name: 'photo.png', size: 3, sha256: SHA('e'), mtime: 1, executable: false }),
+        'file.send': () => ({ ok: false, reason: 'refused', error: { code: RpcErrorCode.nameTakenByFolder, message: '.abu-attachments/m2/photo.png is a folder' } }),
+      });
+      const { connection } = fakeConnection(async (method) => {
+        if (method === 'cloudFolders.files.put') return { transferId: 't1', kind: 'upload', offset: 0 };
+        throw new Error(`unexpected ${method}`);
+      });
+
+      await sendCloudTaskFromConversation(connection, 'local-2', {
+        task: TASK, localFolderPath: null, cloudFolderId: 'cf-1', attachments: ['/Users/demo/Desktop/photo.png'], messageId: 'm2',
+      });
+
+      expect(useCloudTaskStore.getState().sends['local-2']).toMatchObject({ phase: 'failed', failure: { kind: 'nameTakenByFolder' } });
+    });
   });
 
   describe('startCloudTaskWatch', () => {

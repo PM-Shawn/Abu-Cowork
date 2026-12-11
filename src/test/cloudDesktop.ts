@@ -151,7 +151,7 @@ export function startDeskApp(server: DeskServer, options: {
   platform?: string;
   call?: CloudTaskDeps['call'];
   /** The folder the person picks in the system dialog; null cancels. */
-  chooseFolder?: () => Promise<string | null>;
+  chooseFolder?: (title?: string) => Promise<string | null>;
   publishing?: Publishing;
 }): DeskApp {
   const records = createUploadRecords(options.appData);

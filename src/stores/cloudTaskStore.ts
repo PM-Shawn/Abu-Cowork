@@ -70,9 +70,15 @@ export interface CloudSendState {
 
 /**
  * Why a send stopped: the connection to the server dropped, an attachment is a sensitive file,
- * the cloud folder already holds another spelling of an attachment's name, or what else went wrong.
+ * the cloud folder already holds another spelling of an attachment's name, a folder there holds
+ * an attachment's name, or what else went wrong.
  */
-export type CloudSendFailure = { kind: 'offline' } | { kind: 'excluded' } | { kind: 'nameConflict' } | { kind: 'other'; message: string };
+export type CloudSendFailure =
+  | { kind: 'offline' }
+  | { kind: 'excluded' }
+  | { kind: 'nameConflict' }
+  | { kind: 'nameTakenByFolder' }
+  | { kind: 'other'; message: string };
 
 export interface CloudUploadRequest {
   /** The upload record's `clientRequestId` in the main process. */

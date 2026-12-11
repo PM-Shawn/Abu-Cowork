@@ -32,6 +32,7 @@ function sendFailureReason(t: TranslationDict, send: CloudSendState): string {
     case 'offline': return t.cloud.serverOffline;
     case 'excluded': return t.cloud.cloudFileExcluded;
     case 'nameConflict': return t.cloud.excludedNameConflict;
+    case 'nameTakenByFolder': return t.cloud.nameTakenByFolder;
     case 'other': return send.failure.message;
     case undefined: return '';
   }
@@ -95,7 +96,7 @@ export default function CloudTaskStatus({ conversationId, onRunHere }: {
     if (choosing) return;
     setChoosing(true);
     try {
-      await pickAndWriteBackMissingFolder(cloudConnection, conversationId);
+      await pickAndWriteBackMissingFolder(cloudConnection, conversationId, t.cloud.chooseSaveLocation);
     } finally {
       setChoosing(false);
     }
@@ -105,7 +106,7 @@ export default function CloudTaskStatus({ conversationId, onRunHere }: {
     if (savingPath) return;
     setSavingPath(file.path);
     try {
-      const saved = await pickAndSaveResultFile(cloudConnection, conversationId, file);
+      const saved = await pickAndSaveResultFile(cloudConnection, conversationId, file, t.cloud.saveToComputer);
       if (saved) useToastStore.getState().addToast({ type: 'success', title: format(t.cloud.savedFileNotice, { name: saved }) });
     } finally {
       setSavingPath(null);

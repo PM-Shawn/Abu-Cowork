@@ -3920,6 +3920,7 @@ const enUS: TranslationDict = {
     estimatedMinutes: 'About {count} min',
     excludedFilesCount: 'Files not uploaded ({count})',
     excludedNameConflict: 'Differs from another file only in letter case or spelling; some computers treat the two as one file',
+    nameTakenByFolder: 'A folder with the same name is already there',
     notEnoughSpace: 'Folder size ({needed}) exceeds free space on the server ({free}). Cannot send.',
     standardModeWaitHint: 'When your approval is needed, the task pauses and waits for you to return',
     localOnlyConnectorsNotice: 'These connectors are only available on this computer; the task will pause and wait for this computer when they are needed: {names}',

@@ -334,16 +334,19 @@ export function watchCloudTasks(watch: CloudTaskWatch): () => void {
 
 /**
  * 「选择存放位置」 for a task whose folder is gone: the system dialog in the main process, which
- * keeps the picked folder as the one the task's results may be written into. Null when the
- * person cancels.
+ * keeps the picked folder as the one the task's results may be written into. The dialog shows
+ * `title`. Null when the person cancels.
  */
-export function chooseWriteBackFolder(deps: CloudTaskDeps, conversationId: string): Promise<string | null> {
-  return deps.host<string | null>('writeBack.chooseFolder', { serverId: deps.serverId, conversationId });
+export function chooseWriteBackFolder(deps: CloudTaskDeps, conversationId: string, title: string): Promise<string | null> {
+  return deps.host<string | null>('writeBack.chooseFolder', { serverId: deps.serverId, conversationId, title });
 }
 
-/** 「选择存放位置」 for saving single files (`saveResultFile`, `saveCloudFolderFile`). Null when the person cancels. */
-export function chooseSaveFolder(deps: CloudTaskDeps): Promise<string | null> {
-  return deps.host<string | null>('file.chooseFolder', { serverId: deps.serverId });
+/**
+ * The folder for saving single files (`saveResultFile`, `saveCloudFolderFile`), in the main
+ * process's dialog showing `title`. Null when the person cancels.
+ */
+export function chooseSaveFolder(deps: CloudTaskDeps, title: string): Promise<string | null> {
+  return deps.host<string | null>('file.chooseFolder', { serverId: deps.serverId, title });
 }
 
 /**

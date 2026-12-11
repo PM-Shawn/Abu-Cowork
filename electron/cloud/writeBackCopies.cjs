@@ -159,7 +159,7 @@ async function copyChecked(source, target, sha256) {
  * `trash` moves a file to the system trash, as undoing the file tools does; `publisher` writes a
  * kept file back into the person's folder and `temporaryNames` keeps each temporary name an undo
  * writes there until it is gone.
- * @param {{ appDataDir: string, publisher: ReturnType<typeof import('./temporaryNames.cjs').recordStaging>, temporaryNames: ReturnType<typeof import('./temporaryNames.cjs').createTemporaryNames>, trash: (absolute: string) => Promise<void>, chooseFolder?: () => Promise<string | null> }} options
+ * @param {{ appDataDir: string, publisher: ReturnType<typeof import('./temporaryNames.cjs').recordStaging>, temporaryNames: ReturnType<typeof import('./temporaryNames.cjs').createTemporaryNames>, trash: (absolute: string) => Promise<void>, chooseFolder?: (title?: string) => Promise<string | null> }} options
  */
 function createWriteBackCopies(options) {
   const { publisher, temporaryNames } = options;

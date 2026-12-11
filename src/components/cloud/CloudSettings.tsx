@@ -82,7 +82,8 @@ export default function CloudSettings() {
         </InlineMessage>
       )}
 
-      {status !== 'loading' && (
+      {/* Offered only for a paired server: a choice made before pairing would hold for whatever server is paired later. */}
+      {server && status !== 'loading' && status !== 'unpaired' && (
         <SettingGroup>
           <SettingRow title={t.cloud.allowRemoteControl} htmlFor="cloud-allow-remote-control">
             <Switch id="cloud-allow-remote-control" checked={allowRemoteControl} onCheckedChange={setAllowRemoteControl} />

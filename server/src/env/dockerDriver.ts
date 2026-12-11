@@ -1,4 +1,4 @@
-import { acquireEnvironment, environmentId, environmentLimits, proxyEnvironment, validateLimits, withProbeDirectory, type EnvDriver, type EnvHandle, type ImageKind, type Workspace } from './driver';
+import { acquireEnvironment, environmentId, environmentLimits, proxyEnvironment, validateLimits, withProbeDirectory, type EnvDriver, type EnvHandle, type ImageKind, type RuntimeEnvDriver, type Workspace } from './driver';
 import { chmod, lstat, mkdir, readdir, rename, rm } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
@@ -112,9 +112,9 @@ function verifyConfig(container: Container, runtime: string) {
   }
 }
 
-export class DockerDriver implements EnvDriver {
+export class DockerDriver implements RuntimeEnvDriver {
+  readonly totalMemoryBytes: number;
   private readonly runtime: 'runsc' | 'runc';
-  private readonly total: number;
   private readonly quota: boolean;
   private readonly mount: DataMount;
   private readonly socket: string;
@@ -125,7 +125,7 @@ export class DockerDriver implements EnvDriver {
   constructor(runtime: 'runsc' | 'runc', total: number, quota: boolean, mount: DataMount, socket: string, dataDir = '/var/lib/abu') {
     this.dataDir = dataDir;
     this.runtime = runtime;
-    this.total = total;
+    this.totalMemoryBytes = total;
     this.quota = quota;
     this.mount = mount;
     this.socket = socket;
@@ -209,8 +209,8 @@ export class DockerDriver implements EnvDriver {
   }
 
   private async createContainer(id: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal) {
-    validateLimits(opts.limits, this.total);
-    const args = dockerCreateArgs(id, this.runtime, opts.imageVersion, opts.imageKind, opts.workspace, this.total, this.quota, this.mount, opts.limits.upperBytes);
+    validateLimits(opts.limits, this.totalMemoryBytes);
+    const args = dockerCreateArgs(id, this.runtime, opts.imageVersion, opts.imageKind, opts.workspace, this.totalMemoryBytes, this.quota, this.mount, opts.limits.upperBytes);
     const binding = JSON.stringify(args);
     args.splice(-1, 0, '--label', taskLabel + '=' + id, '--label', bindingLabel + '=' + binding);
     const existing = await this.command(['container', 'ls', '--all', '--quiet', '--filter', 'name=^/' + id + '$'], signal);

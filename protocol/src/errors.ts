@@ -22,6 +22,10 @@ export const RpcErrorCode = {
   nameTakenByFolder: -32007,
   /** A file was sent into a folder whose name a file holds in the cloud folder (`a.txt/b.txt`). */
   nameTakenByFile: -32008,
+  /** The conversation's file changes of a move did not finish; the server finishes them when it starts again. */
+  fileChangesUnfinished: -32009,
+  /** A step of the conversation has an outcome no one has confirmed yet, so it does not move. */
+  outcomeUnknown: -32010,
 } as const;
 export type RpcErrorCode = typeof RpcErrorCode[keyof typeof RpcErrorCode];
 

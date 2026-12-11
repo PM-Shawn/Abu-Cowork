@@ -38,6 +38,14 @@ export interface EnvDriver {
   create(envId: string, opts: { workspace: Workspace; imageVersion: string; imageKind: ImageKind; limits: Limits }): Promise<EnvHandle>;
   open(envId: string): Promise<EnvHandle>;
 }
+/**
+ * The driver of a runtime. Its environments are sized against `totalMemoryBytes`, the memory
+ * that runtime has: Docker's `MemTotal`, which is a virtual machine's under Docker Desktop, or
+ * the host's for envctl.
+ */
+export interface RuntimeEnvDriver extends EnvDriver {
+  readonly totalMemoryBytes: number;
+}
 
 export async function withProbeDirectory<T>(base: string, id: string, run: (path: string) => Promise<T>) {
   const path = join(base, environmentId(id));

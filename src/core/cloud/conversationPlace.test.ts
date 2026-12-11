@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { PairedServer } from './client';
-import { conversationPlace, type ConversationPlaceInput } from './conversationPlace';
+import { cloudConversationOf, conversationPlace, type ConversationPlaceInput } from './conversationPlace';
 
 const SERVER = { serverId: 'server', deviceId: 'office' } as PairedServer;
 
@@ -114,5 +114,30 @@ describe('conversationPlace', () => {
       expect(conversationPlace('notes', input({ status: 'offline', entry: { readOnly: true }, handoff: { sent: { notes: SENT } } })))
         .toMatchObject({ location: 'cloud', move: null });
     });
+  });
+});
+
+describe('cloudConversationOf', () => {
+  it('names the cloud task a conversation sent, by the server conversation it is linked to', () => {
+    expect(cloudConversationOf('notes', input({ cloudTasks: { links: { notes: 'task-1' } } }))).toBe('task-1');
+  });
+
+  it('names a conversation moved to the paired server, by the id that server gave it or else its own', () => {
+    expect(cloudConversationOf('notes', input({ handoff: { conversations: { notes: 'cloud' }, sent: { notes: SENT } } }))).toBe('notes');
+    expect(cloudConversationOf('notes', input({ handoff: { sent: { notes: SENT } } }))).toBe('notes');
+    expect(cloudConversationOf('notes', input({
+      handoff: { sent: { notes: SENT }, serverConversations: { notes: { serverId: 'server', conversationId: 'task-1' } } },
+    }))).toBe('task-1');
+    expect(cloudConversationOf('notes', input({
+      status: 'offline', handoff: { conversations: { notes: 'waitingForDeviceBoundary' }, sent: { notes: SENT } },
+    }))).toBe('notes');
+  });
+
+  it('names none for a conversation on this computer, moving to the cloud, or sent to another server', () => {
+    expect(cloudConversationOf('notes', input())).toBeUndefined();
+    expect(cloudConversationOf('notes', input({ handoff: { conversations: { notes: 'device' }, sent: { notes: SENT } } }))).toBeUndefined();
+    expect(cloudConversationOf('notes', input({ handoff: { conversations: { notes: 'uploading' } } }))).toBeUndefined();
+    expect(cloudConversationOf('notes', input({ handoff: { sent: { notes: { ...SENT, serverId: 'other' } } } }))).toBeUndefined();
+    expect(cloudConversationOf('notes', input({ server: null, handoff: { sent: { notes: SENT } } }))).toBeUndefined();
   });
 });

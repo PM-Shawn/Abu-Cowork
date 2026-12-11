@@ -9,6 +9,7 @@ import { readTaskPreferences } from '@/core/cloud/migrationManifest';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { adminCall } from '../cli/adminClient';
+import { environmentLimits } from '../env/driver';
 import { native } from '../link/native';
 import { defaultVersions } from '../link/services';
 import { testDir, type TestDir } from '../testing/fixtures';
@@ -134,7 +135,7 @@ describe('admin socket', () => {
 });
 
 describe('daemon runs', () => {
-  it('fails a task sent before the desktop synced its settings, keeps serving, and runs the next task with the synced settings', async () => {
+  it('fails a task sent before the desktop synced its settings, keeps serving, and runs the next task with the synced settings in an environment sized to the runtime', async () => {
     const dir = testDir();
     const port = 27950;
     const workerPath = join(dir.path, 'worker.mjs');
@@ -143,10 +144,13 @@ describe('daemon runs', () => {
     await buildWorker({ outfile: workerPath });
     const model = await startFakeModel(script({ TASK_B: ['B done.'] }));
     const socket = join(dir.path, 'admin.sock');
+    // A runtime with less memory than the host, as Docker Desktop's virtual machine has.
+    const env = new LocalEnvDriver(join(dir.path, 'env'));
+    env.totalMemoryBytes = 3 * 2 ** 30 + 12_345;
     const daemon = await startDaemon({
       dataDir: join(dir.path, 'data'), adminSocket: socket, adminGroup: execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim(),
       port, versions: defaultVersions('0.63.0'),
-      runs: { envDriver: () => new LocalEnvDriver(join(dir.path, 'env')), imageVersion: 'test-image', workerPath, resourceDir },
+      runs: { envDriver: () => env, imageVersion: 'test-image', workerPath, resourceDir },
     });
     const { store, identity } = daemon.services();
     const desktop = pairTestDevice(store, identity, port);
@@ -193,6 +197,8 @@ describe('daemon runs', () => {
       expect(model.authorizations).toEqual(['Bearer daemon-synced-key']);
       expect((model.calls[0] as { max_tokens?: number }).max_tokens).toBe(1024);
       expect(store.db.prepare('SELECT kind FROM notifications ORDER BY rowid').all()).toEqual([{ kind: 'done' }]);
+      expect(env.limits.size).toBeGreaterThan(0);
+      for (const limits of env.limits.values()) expect(limits).toEqual(environmentLimits(env.totalMemoryBytes));
     } finally {
       session.close();
       await desktop.host.closeAll();

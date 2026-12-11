@@ -6,8 +6,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { Menu } from '@/components/ds/menu';
 import { Button } from '@/components/ds/button';
+import { RpcErrorCode } from '@abu/protocol';
 import { setLanguage } from '@/i18n';
+import { CloudRpcError } from '@/core/cloud/client';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
+import { MoveNoSpaceError, MoveRefusedError } from '@/core/cloud/moveFailure';
 import { useHandoffStore, type HandoffState } from '@/core/cloud/handoffStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
@@ -111,8 +114,38 @@ describe('ConversationLocationMenu', () => {
     const menu = await openMenu('这台电脑');
     fireEvent.click(within(menu).getByRole('menuitem', { name: '交给云端继续' }));
     await waitFor(() => expect(handoff.handoffToCloud).toHaveBeenCalledExactlyOnceWith(ID));
-    await waitFor(() => expect(useToastStore.getState().toasts.map((toast) => toast.title)).toEqual(['已将对话交给云端继续。']));
+    await waitFor(() => expect(useToastStore.getState().toasts.map((toast) => toast.title)).toEqual(['已交给云端，可以合上电脑了']));
     expect(screen.getByTestId('conversation-location-badge')).toHaveTextContent('云端');
+  });
+
+  it('keeps the focus on the tag when its move goes away, and opens no menu from it then', async () => {
+    const snapshot = { current: { status: 'connected', server: SERVER, revision: 1 } as CloudSnapshot };
+    const listeners = new Set<() => void>();
+    vi.spyOn(cloudConnection, 'getSnapshot').mockImplementation(() => snapshot.current);
+    vi.spyOn(cloudConnection, 'subscribe').mockImplementation((listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    });
+    renderInProvider(<ConversationLocationMenu conversationId={ID} />);
+    const tag = screen.getByRole('button', { name: '这台电脑' });
+    act(() => tag.focus());
+
+    act(() => {
+      snapshot.current = { status: 'offline', server: SERVER, revision: 2 };
+      for (const listener of listeners) listener();
+    });
+    expect(document.activeElement).toBe(tag);
+    expect(tag).toHaveAttribute('aria-disabled', 'true');
+    fireEvent.keyDown(tag, { key: 'Enter', code: 'Enter' });
+    fireEvent.click(tag);
+    expect(screen.queryByRole('menu')).toBeNull();
+
+    act(() => {
+      snapshot.current = { status: 'connected', server: SERVER, revision: 3 };
+      for (const listener of listeners) listener();
+    });
+    expect(screen.getByRole('button', { name: '这台电脑' })).toBe(tag);
+    expect(tag).not.toHaveAttribute('aria-disabled');
   });
 
   it('offers 移回这台电脑 from the tag of a conversation in the cloud', async () => {
@@ -141,6 +174,7 @@ describe('ConversationMoveMenuItems', () => {
     renderInProvider(<MenuWithMoves />);
     fireEvent.click(within(await openMenu('更多操作')).getByRole('menuitem', { name: '交给云端继续' }));
     const question = await screen.findByRole('alertdialog', { name: '交给云端继续' });
+    expect(question).toHaveTextContent('Weekly report');
     expect(question).toHaveTextContent('以下连接器只能在这台电脑上用，用到时任务会暂停等这台电脑：Figma、本地数据库');
     passSettleInterval();
     fireEvent.click(within(question).getByRole('button', { name: '取消' }));
@@ -154,14 +188,89 @@ describe('ConversationMoveMenuItems', () => {
     await waitFor(() => expect(handoff.handoffToCloud).toHaveBeenCalledExactlyOnceWith(ID));
   });
 
-  it('says why the conversation stayed here when it cannot move', async () => {
+  it('asks nothing and moves nothing for a conversation deleted while its connectors were read', async () => {
     connect('connected');
-    handoff.handoffToCloud.mockImplementation(async () => { throw new Error('这个对话太大，暂时不能交给云端继续。'); });
+    handoff.getHandoffDeviceConnectors.mockImplementation(async () => {
+      useChatStore.setState({ conversationIndex: {} } as never);
+      return [{ id: 'c1', name: 'Figma' }];
+    });
+    renderInProvider(<MenuWithMoves />);
+    fireEvent.click(within(await openMenu('更多操作')).getByRole('menuitem', { name: '交给云端继续' }));
+    await waitFor(() => expect(handoff.getHandoffDeviceConnectors).toHaveBeenCalledOnce());
+    await act(async () => {});
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(handoff.handoffToCloud).not.toHaveBeenCalled();
+    expect(useToastStore.getState().toasts).toEqual([]);
+  });
+
+  it('moves nothing when the conversation is deleted while the connector question is open', async () => {
+    connect('connected');
+    handoff.getHandoffDeviceConnectors.mockImplementation(async () => [{ id: 'c1', name: 'Figma' }]);
+    renderInProvider(<MenuWithMoves />);
+    fireEvent.click(within(await openMenu('更多操作')).getByRole('menuitem', { name: '交给云端继续' }));
+    const question = await screen.findByRole('alertdialog', { name: '交给云端继续' });
+    act(() => useChatStore.setState({ conversationIndex: {} } as never));
+    passSettleInterval();
+    fireEvent.click(within(question).getByRole('button', { name: '交给云端继续' }));
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    await act(async () => {});
+    expect(handoff.handoffToCloud).not.toHaveBeenCalled();
+    expect(useToastStore.getState().toasts).toEqual([]);
+  });
+
+  it.each([
+    ['too large', new MoveRefusedError('tooLarge', 'The conversation is too large'), '这个对话太大，暂时不能交给云端继续。'],
+    ['a queued message that needs this computer', new MoveRefusedError('queuedDeviceInput', 'A queued message needs this computer'),
+      '排队中的消息需要使用这台电脑。请处理或移除这条消息后，再将对话交给云端。'],
+    ['in the cloud or deleted meanwhile', new MoveRefusedError('unavailable', 'This conversation is unavailable for handoff'), '这个对话现在不能交给云端继续。'],
+    ['a move already under way', new MoveRefusedError('moving', 'A location change is already in progress'), '这个对话正在切换运行位置，或刚刚切换过，请稍后再试。'],
+    ['moved elsewhere on the server', new CloudRpcError(RpcErrorCode.alreadyHandled, 'The conversation location has already changed'),
+      '这个对话正在切换运行位置，或刚刚切换过，请稍后再试。'],
+    ['a folder that does not fit', new MoveNoSpaceError(2 * 1024 * 1024, 1024), '文件夹大小 2.0 MB，超过服务器剩余空间 1.0 KB，无法交给云端继续。'],
+    ['a full server', new CloudRpcError(RpcErrorCode.diskFull, 'The conversation package exceeds its storage limit'), '服务器剩余空间不足，对话没有移动。'],
+    ['file changes the server has not finished', new CloudRpcError(RpcErrorCode.fileChangesUnfinished, 'The conversation has file changes that did not finish'),
+      '服务器上这个对话的文件还没有改完，服务器重新启动后再试。'],
+    ['anything else', new Error('EACCES: permission denied, open /Users/demo/.abu/secret.json'), '这次没有完成，请稍后再试。'],
+  ])('says in its own words why the conversation stayed here: %s', async (_cause, error, words) => {
+    connect('connected');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    handoff.handoffToCloud.mockImplementation(async () => { throw error; });
     renderInProvider(<MenuWithMoves />);
     fireEvent.click(within(await openMenu('更多操作')).getByRole('menuitem', { name: '交给云端继续' }));
     await waitFor(() => expect(useToastStore.getState().toasts).toEqual([
-      expect.objectContaining({ type: 'error', title: '交给云端继续', message: '这个对话太大，暂时不能交给云端继续。' }),
+      expect.objectContaining({ type: 'error', title: '交给云端继续', message: words }),
     ]));
+    expect(warn).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['no longer on the server', new MoveRefusedError('gone', 'The conversation is no longer on the server'), '这个对话已经不在服务器上了。'],
+    ['unknown to the server', new CloudRpcError(RpcErrorCode.notFound, 'Unknown conversation'), '这个对话已经不在服务器上了。'],
+    ['a step whose result is unknown', new CloudRpcError(RpcErrorCode.outcomeUnknown, 'The outcome of a step is unknown'),
+      '这一步在原电脑上的结果还不确定。请确认结果后再移回对话。'],
+  ])('says in its own words why the conversation stayed in the cloud: %s', async (_cause, error, words) => {
+    connect('connected');
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    listConversation(true);
+    useHandoffStore.setState({ sent: { [ID]: SENT } });
+    handoff.moveBackToThisComputer.mockImplementation(async () => { throw error; });
+    renderInProvider(<MenuWithMoves />);
+    fireEvent.click(within(await openMenu('更多操作')).getByRole('menuitem', { name: '移回这台电脑' }));
+    await waitFor(() => expect(useToastStore.getState().toasts).toEqual([
+      expect.objectContaining({ type: 'error', title: '移回这台电脑', message: words }),
+    ]));
+  });
+
+  it('writes the cause of a failed move to the console without the secrets it holds', async () => {
+    connect('connected');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const token = 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789';
+    handoff.handoffToCloud.mockImplementation(async () => { throw new Error(`Request refused. Authorization: Bearer ${token}`); });
+    renderInProvider(<MenuWithMoves />);
+    fireEvent.click(within(await openMenu('更多操作')).getByRole('menuitem', { name: '交给云端继续' }));
+    await waitFor(() => expect(warn).toHaveBeenCalledOnce());
+    expect(warn.mock.calls[0].join(' ')).toContain('Request refused');
+    expect(warn.mock.calls[0].join(' ')).not.toContain(token);
   });
 
   it('reports no move when the move was cancelled while it waited', async () => {

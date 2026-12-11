@@ -34,7 +34,7 @@ import { compareByRecentActivity } from '@/core/session/conversationActivity';
 import type { ConversationStatus } from '@/types';
 import ProjectsSection from '@/components/sidebar/ProjectsSection';
 import CloudNeedsActionSection, { CloudRunStatusText } from '@/components/cloud/CloudNeedsActionSection';
-import { useCloudWaitingConversations } from '@/stores/cloudTaskStore';
+import { useCloudWaitingConversations } from '@/hooks/useConversationMove';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { readTextFile } from '@tauri-apps/plugin-fs';
 import ShareExportDialog from '@/components/share/ShareExportDialog';

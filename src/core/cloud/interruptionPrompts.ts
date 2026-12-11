@@ -18,8 +18,9 @@ export interface InterruptionPromptDeps {
 
 /**
  * Offers 「交给云端继续」 for each conversation a sleep or a quit interrupted, once the server is
- * connected: when the app opens, and when the computer wakes up. Every record is cleared once read,
- * so each interruption is offered once; with no server paired the records are cleared unoffered.
+ * connected: when the app opens, and when the computer wakes up. Every record is cleared once it is
+ * decided with the connection unchanged since the check began, so each interruption is offered
+ * once; with no server paired the records are cleared unoffered.
  */
 export function watchInterruptions(deps: InterruptionPromptDeps): () => void {
   let stopped = false;
@@ -30,6 +31,8 @@ export function watchInterruptions(deps: InterruptionPromptDeps): () => void {
     for (const id of await deps.list()) {
       if (stopped) return;
       const entry = status === 'connected' ? await deps.entry(id) : undefined;
+      // A connection that changed meanwhile leaves the rest for the next check, where it is decided again.
+      if (stopped || deps.connection.getSnapshot().status !== status) return;
       if (entry && deps.canHandOff(id, entry)) deps.prompt(id, entry.title);
       await deps.dismiss(id);
     }

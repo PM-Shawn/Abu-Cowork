@@ -84,7 +84,7 @@ describe('CloudTaskStatus', () => {
     expect(screen.getByText('正在上传（4.0 MB / 8.0 MB）')).toBeInTheDocument();
   });
 
-  it('follows the linked cloud task: queue place, hand-off, and a wait for the person', () => {
+  it('follows the linked cloud task: queue place, hand-off, a wait for the person, its end and a failure', () => {
     useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1');
     useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'queued', queuePosition: 3 });
     renderStatus();
@@ -97,7 +97,13 @@ describe('CloudTaskStatus', () => {
     expect(screen.getByText('等你确认')).toBeInTheDocument();
 
     act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'finished' }));
-    expect(screen.getByTestId('cloud-task-status')).toBeEmptyDOMElement();
+    expect(screen.getByTestId('cloud-task-status')).toHaveTextContent('已结束');
+
+    act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'stopped' }));
+    expect(screen.getByTestId('cloud-task-status')).toHaveTextContent('已结束');
+
+    act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'failed' }));
+    expect(screen.getByTestId('cloud-task-status')).toHaveTextContent('出错了');
   });
 
   it('shows why the upload stopped, offers 重新上传, and 改用这台电脑 runs the message on this computer instead', async () => {

@@ -63,6 +63,27 @@ export function conversationPlace(id: string, { snapshot, entry, handoff, cloudT
   };
 }
 
+/**
+ * The id the server knows the conversation `id` of this computer by while the conversation is in
+ * the cloud, where its messages go (`tasks.send`) and whose run state it shows: the cloud task it
+ * sent, else a move of it to the paired server that the server accepted and no move back has ended.
+ */
+export function cloudConversationOf(id: string, { snapshot, handoff, cloudTasks }: {
+  snapshot: Pick<CloudSnapshot, 'server'>;
+  handoff: Pick<HandoffRecords, 'conversations' | 'sent' | 'serverConversations'>;
+  cloudTasks: Pick<CloudTaskRecords, 'links'>;
+}): string | undefined {
+  const linked = cloudTasks.links[id];
+  if (linked) return linked;
+  const server = snapshot.server;
+  const phase = handoff.conversations[id];
+  if (!server || (phase !== undefined && phase !== 'cloud' && !MOVING_TO_DEVICE.has(phase))) return undefined;
+  const sent = handoff.sent[id];
+  if (sent?.serverId !== server.serverId || sent.deviceId !== server.deviceId) return undefined;
+  const named = handoff.serverConversations[id];
+  return named?.serverId === server.serverId ? named.conversationId : id;
+}
+
 function placeOf(
   id: string,
   phase: HandoffState | undefined,

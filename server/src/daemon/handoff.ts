@@ -284,7 +284,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     if (pending?.id !== requestId) return false;
     const identity = { conversationId: id, deviceId: pending.deviceId, requestId };
     const bytes = mirrorStorageSize(directory);
-    if (hasUnknownOutcome(id)) throw new RpcFailure(RpcErrorCode.invalidParams, getI18n().cloudRun.deviceOutcomeUnknown);
+    if (hasUnknownOutcome(id)) throw new RpcFailure(RpcErrorCode.outcomeUnknown, getI18n().cloudRun.deviceOutcomeUnknown);
     const packet = files && bytes <= HANDOFF_LIMIT_BYTES ? bundle(id, true) : null;
     if (!packet) throw new RpcFailure(RpcErrorCode.diskFull, 'The conversation package exceeds its storage limit');
     const payload = JSON.stringify(handoffPayload.parse({ ...identity, package: packet, changes: files }));
@@ -397,7 +397,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     if (!row || row.location !== 'cloud' || pendingHandoff(store, id) || expected !== locationRevision(store, id)) alreadyHandled();
     if (row.workspace_kind === 'cloudFolder') throw new RpcFailure(RpcErrorCode.invalidParams, 'A cloud folder stays on the server');
     if (deviceId !== context.device.deviceId || context.device.type !== 'desktop') throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid receiving computer');
-    if (hasUnknownOutcome(id)) throw new RpcFailure(RpcErrorCode.invalidParams, getI18n().cloudRun.deviceOutcomeUnknown);
+    if (hasUnknownOutcome(id)) throw new RpcFailure(RpcErrorCode.outcomeUnknown, getI18n().cloudRun.deviceOutcomeUnknown);
     const count = store.db.prepare('SELECT count(*) AS total FROM settings WHERE key LIKE ? AND updated_by_device_id=?')
       .get(key('') + '%', deviceId);
     if (Number(count?.total) >= PENDING_LIMIT) throw new RpcFailure(RpcErrorCode.diskFull, 'This computer has reached its pending conversation transfer limit');

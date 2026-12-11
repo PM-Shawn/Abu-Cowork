@@ -541,5 +541,23 @@ describe('cloud task runtime', () => {
       });
       stop();
     });
+
+    it('starts no cloud task from the folder upload of a conversation moving to the cloud, stopped or still going', async () => {
+      const moving = uploadRecord({ handoffConversationId: 'notes', task: { ...TASK, message: 'Continue the conversation.' } });
+      const host = installHost({ 'upload.list': () => [moving], 'writeBack.list': () => [] });
+      const { connection } = fakeConnection(async (method) => {
+        if (method === 'conversations.list') return { items: [] };
+        if (method === 'cloudFolders.list') return { items: [] };
+        throw new Error(`unexpected ${method}`);
+      });
+
+      const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
+      await vi.waitFor(() => expect(connection.call).toHaveBeenCalledWith('cloudFolders.list', expect.anything()));
+      await vi.waitFor(() => expect(host).toHaveBeenCalledWith('writeBack.list', expect.anything()));
+      expect(connection.call).not.toHaveBeenCalledWith('uploads.begin', expect.anything());
+      expect(connection.call).not.toHaveBeenCalledWith('tasks.create', expect.anything());
+      expect(useCloudTaskStore.getState().links).toEqual({});
+      stop();
+    });
   });
 });

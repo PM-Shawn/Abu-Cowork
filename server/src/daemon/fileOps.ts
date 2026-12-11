@@ -84,7 +84,7 @@ export function applyFileOps(store: Store): void {
 }
 
 function unfinishedFailure(): RpcFailure {
-  return new RpcFailure(RpcErrorCode.internalError, 'The conversation has file changes that did not finish; they finish when the server restarts');
+  return new RpcFailure(RpcErrorCode.fileChangesUnfinished, 'The conversation has file changes that did not finish; they finish when the server restarts');
 }
 
 /** Refuses a request of a conversation whose file changes wait for the next start. */

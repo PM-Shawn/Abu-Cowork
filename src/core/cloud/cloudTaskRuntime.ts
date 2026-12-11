@@ -339,6 +339,8 @@ export function startCloudTaskWatch(
     // the main process's records, each in its conversation.
     const uploadRequests = Object.entries(useCloudTaskStore.getState().uploadRequests);
     for (const record of await unfinishedUploads(deps)) {
+      // The folder of a conversation moving to the cloud belongs to that move (`handoffToCloud`).
+      if (record.handoffConversationId) continue;
       const [localId, upload] = uploadRequests.find(([, entry]) => entry.clientRequestId === record.clientRequestId) ?? [];
       // The record already holds the attachments and the message that names them.
       const request = upload ? { task: record.task, localFolderPath: record.scan?.root ?? null, attachments: [], messageId: upload.messageId } : undefined;

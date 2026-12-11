@@ -306,7 +306,7 @@ it('installs the goal of a transfer to the cloud after its commit, and at the ne
   expect(existsSync(goalFile)).toBe(false);
   expect(f.db.prepare('SELECT goal_id,armed,rounds_used,elapsed_ms FROM goal_state WHERE conversation_id=?').get(id))
     .toEqual({ goal_id: 'goal-1', armed: 1, rounds_used: 1, elapsed_ms: 5000 });
-  const unfinished = { code: RpcErrorCode.internalError, message: expect.stringContaining('did not finish') };
+  const unfinished = { code: RpcErrorCode.fileChangesUnfinished, message: expect.stringContaining('did not finish') };
   await expect(f.desk.client.call('handoff.readCopy', { conversationId: id, offset: 0 })).rejects.toMatchObject(unfinished);
   await expect(f.desk.client.call('handoff.toCloud', transfer)).rejects.toMatchObject(unfinished);
   applyFileOps(f.store);
@@ -325,7 +325,7 @@ it('returns the error of a completion whose file change fails after its commit a
   storageFault.renameTarget = ledger;
   await expect(f.desk.client.call('handoff.toDevice.complete', completion)).rejects.toMatchObject({ code: RpcErrorCode.internalError });
   storageFault.renameTarget = '';
-  const unfinished = { code: RpcErrorCode.internalError, message: expect.stringContaining('did not finish') };
+  const unfinished = { code: RpcErrorCode.fileChangesUnfinished, message: expect.stringContaining('did not finish') };
   // The same request asked again, and every other handoff request of the conversation, get the error.
   await expect(f.desk.client.call('handoff.toDevice.complete', completion)).rejects.toMatchObject(unfinished);
   await expect(f.cancel(requestId)).rejects.toMatchObject(unfinished);
@@ -363,7 +363,7 @@ it('starts no run of a transferred conversation and refuses its run requests whi
   f.db.prepare("INSERT INTO approvals(id,run_id,conversation_id,tool_use_id,summary,revision,state,created_at) VALUES('approval',?,?,'tool-a','Run',0,'pending',1)").run(runId, id);
   f.db.prepare("INSERT INTO questions(id,run_id,conversation_id,tool_use_id,prompt,revision,state,created_at) VALUES('question',?,?,'tool-q','{}',0,'pending',1)").run(runId, id);
   f.db.prepare("INSERT INTO external_ops(id,run_id,conversation_id,tool_use_id,tool_name,input_digest,state,revision,started_at) VALUES('op',?,?,'tool-o','http_fetch','x','uncertain',0,1)").run(runId, id);
-  const unfinished = { code: RpcErrorCode.internalError, message: expect.stringContaining('did not finish') };
+  const unfinished = { code: RpcErrorCode.fileChangesUnfinished, message: expect.stringContaining('did not finish') };
   const client = f.desk.client;
   await expect(client.call('tasks.send', { conversationId: id, message: 'Go on', clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
   await expect(client.call('tasks.stop', { conversationId: id, clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);

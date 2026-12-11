@@ -4,6 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { setLanguage } from '@/i18n';
+import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
+import { useHandoffStore } from '@/core/cloud/handoffStore';
+import { useIsCloudConversation } from '@/hooks/useConversationMove';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 import CloudNeedsActionSection, { CloudRunStatusText } from './CloudNeedsActionSection';
@@ -113,5 +116,48 @@ describe('Cloud sidebar waiting and queued states', () => {
       useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'running' });
     });
     expect(screen.queryByRole('region', { name: '等你处理' })).toBeNull();
+  });
+
+  it('lists a conversation handed to the cloud from this computer under 等你处理 while it waits, with the words of its wait', () => {
+    const snapshot: CloudSnapshot = { status: 'connected', server: { deviceId: 'office', serverId: 'server', serverName: '我的服务器', serverEndpointId: 'e1' }, revision: 1 };
+    vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue(snapshot);
+    vi.spyOn(cloudConnection, 'subscribe').mockReturnValue(() => {});
+    useChatStore.setState({ conversationIndex: { notes: { id: 'notes', title: '周报', createdAt: 1, updatedAt: 1, messageCount: 2, readOnly: true } } } as never);
+    useHandoffStore.setState({
+      conversations: { notes: 'cloud' },
+      sent: { notes: { serverId: 'server', deviceId: 'office', requestId: 'r1', queuedInputs: [], messageCount: 2 } },
+    });
+    useCloudTaskStore.getState().applyRunState({ conversationId: 'notes', state: 'waiting', waitingFor: 'question' });
+
+    render(
+      <DesignSystemProvider>
+        <CloudNeedsActionSection activeConversationId={null} onSelect={vi.fn()} />
+      </DesignSystemProvider>,
+    );
+    const section = screen.getByRole('region', { name: '等你处理' });
+    expect(within(section).getByRole('button', { name: /周报/ })).toHaveTextContent('等你确认');
+
+    act(() => useHandoffStore.setState({ conversations: { notes: 'device' }, sent: {} }));
+    expect(screen.queryByRole('region', { name: '等你处理' })).toBeNull();
+    useHandoffStore.setState({ conversations: {} });
+    vi.restoreAllMocks();
+  });
+
+  it('treats a conversation handed to the cloud from this computer as a cloud conversation', () => {
+    const snapshot: CloudSnapshot = { status: 'connected', server: { deviceId: 'office', serverId: 'server', serverName: '我的服务器', serverEndpointId: 'e1' }, revision: 1 };
+    vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue(snapshot);
+    vi.spyOn(cloudConnection, 'subscribe').mockReturnValue(() => {});
+    useHandoffStore.setState({
+      conversations: { notes: 'cloud' },
+      sent: { notes: { serverId: 'server', deviceId: 'office', requestId: 'r1', queuedInputs: [], messageCount: 2 } },
+    });
+    function Probe({ id }: { id: string }) {
+      return <span data-testid={id}>{String(useIsCloudConversation(id))}</span>;
+    }
+    render(<><Probe id="notes" /><Probe id="other" /></>);
+    expect(screen.getByTestId('notes')).toHaveTextContent('true');
+    expect(screen.getByTestId('other')).toHaveTextContent('false');
+    useHandoffStore.setState({ conversations: {}, sent: {} });
+    vi.restoreAllMocks();
   });
 });

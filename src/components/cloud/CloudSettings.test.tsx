@@ -9,8 +9,10 @@ import { useRemoteControlStore } from '@/core/cloud/remoteControl';
 import { CloudConnectionContext } from '@/hooks/useCloudConnection';
 import CloudSettings from './CloudSettings';
 
-function fakeConnection(status: CloudSnapshot['status']) {
-  const snapshot: CloudSnapshot = { status, server: null, revision: 1 };
+const SERVER = { deviceId: 'office', serverId: 'server', serverName: '我的服务器', serverEndpointId: 'e1' };
+
+function fakeConnection(status: CloudSnapshot['status'], server: CloudSnapshot['server'] = null) {
+  const snapshot: CloudSnapshot = { status, server, revision: 1 };
   return {
     subscribe: () => () => {},
     getSnapshot: () => snapshot,
@@ -27,10 +29,22 @@ describe('CloudSettings', () => {
     setLanguage('system');
   });
 
-  it('offers 允许远程控制这台电脑, off until it is turned on, and writes the choice the remote requests read', () => {
+  it('offers no 允许远程控制这台电脑 before a server is paired', () => {
     render(
       <DesignSystemProvider>
         <CloudConnectionContext.Provider value={fakeConnection('unpaired')}>
+          <CloudSettings />
+        </CloudConnectionContext.Provider>
+      </DesignSystemProvider>,
+    );
+    expect(screen.getByRole('button', { name: '连接服务器' })).toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: '允许远程控制这台电脑' })).toBeNull();
+  });
+
+  it('offers 允许远程控制这台电脑 while a server is paired, off until it is turned on, and writes the choice the remote requests read', () => {
+    render(
+      <DesignSystemProvider>
+        <CloudConnectionContext.Provider value={fakeConnection('offline', SERVER)}>
           <CloudSettings />
         </CloudConnectionContext.Provider>
       </DesignSystemProvider>,

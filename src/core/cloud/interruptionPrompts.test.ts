@@ -73,6 +73,31 @@ describe('watchInterruptions', () => {
     stop();
   });
 
+  it('keeps the record of a conversation whose check found the server gone meanwhile, and offers it at the next connection', async () => {
+    const { deps, connection, remaining } = setup('connected', ['notes'], { notes: 'Weekly report' }, new Set(['notes']));
+    const entry = deps.entry;
+    let drop = true;
+    deps.entry = async (id: string) => {
+      // The connection drops while the conversation is read.
+      if (drop) {
+        drop = false;
+        connection.set('offline');
+      }
+      return entry(id);
+    };
+    const stop = watchInterruptions(deps);
+    await vi.waitFor(() => expect(deps.list).toHaveBeenCalledOnce());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(deps.prompt).not.toHaveBeenCalled();
+    expect(deps.dismiss).not.toHaveBeenCalled();
+    expect(remaining()).toEqual(['notes']);
+
+    connection.set('connected');
+    await vi.waitFor(() => expect(deps.prompt).toHaveBeenCalledExactlyOnceWith('notes', 'Weekly report'));
+    expect(remaining()).toEqual([]);
+    stop();
+  });
+
   it('stops listening once it is stopped', async () => {
     const { deps, connection, wake } = setup('offline', ['notes'], { notes: 'Weekly report' }, new Set(['notes']));
     const stop = watchInterruptions(deps);

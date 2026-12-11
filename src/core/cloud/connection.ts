@@ -8,7 +8,6 @@ import { channelGroup, type CompatibilityResult, type methods } from '@abu/proto
 import type { z } from 'zod';
 import { watchRemoteControl } from './remoteControl';
 import { watchConversationMirrors } from './conversationMirror';
-import { localConversationId } from './handoffStore';
 import type { AutomationSession } from './scheduleLocation';
 import { APP_VERSION } from '@/utils/version';
 import { restoreDequeuedUserInput } from '@/core/agent/userInputQueue';
@@ -209,9 +208,8 @@ export class CloudConnection {
             (event.payload as { deviceId: string }).deviceId === server.deviceId) {
           void import('./handoff').then(({ resumePendingHandoffs }) => resumePendingHandoffs());
         }
-        if ((event.type === 'conversation.lines' || event.type === 'conversation.mirrorChanged') && event.conversationId && this.deps.onConnected) {
-          const id = localConversationId(event.conversationId, server.serverId);
-          void import('./handoff').then(({ refreshCloudCopy }) => refreshCloudCopy(id));
+        if ((event.type === 'conversation.lines' || event.type === 'conversation.mirrorChanged') && this.deps.onConnected) {
+          void import('./handoff').then(({ followConversationLines }) => followConversationLines(server.serverId, event));
         }
         for (const listener of this.eventListeners) listener(event);
       });

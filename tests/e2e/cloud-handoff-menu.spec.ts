@@ -1,7 +1,7 @@
 /**
  * S7 交给云端继续、移回这台电脑 and S20 允许远程控制这台电脑, in the real Electron shell with no
  * server connected: a conversation offers no move between this computer and the cloud, its title
- * shows no location tag, and 「设置 → 云端」 shows 「允许远程控制这台电脑」 turned off. The moves
+ * shows no location tag, and 「设置 → 云端」 offers no 「允许远程控制这台电脑」 before a server is paired. The moves
  * themselves need a connected server; their menus and waits are covered by
  * `src/components/cloud/ConversationMove.test.tsx`.
  */
@@ -44,7 +44,7 @@ async function openApp(): Promise<Page> {
   return page;
 }
 
-test('Given no server is connected, When a conversation of this computer is open, Then neither its title nor its menu offers a move, and remote control is off', async () => {
+test('Given no server is connected, When a conversation of this computer is open, Then neither its title nor its menu offers a move, and remote control is not offered', async () => {
   const page = await openApp();
   const input = page.getByPlaceholder(CHAT_PLACEHOLDER);
   await input.fill('整理这周的周报');
@@ -69,12 +69,10 @@ test('Given no server is connected, When a conversation of this computer is open
   await page.keyboard.press('Escape');
   await expect(menu).toBeHidden();
 
-  // 「设置 → 云端」 shows 「允许远程控制这台电脑」, off.
+  // 「设置 → 云端」 offers 「允许远程控制这台电脑」 only once a server is paired.
   await page.getByRole('button', { name: /^(我|Me|登录 \/ 注册|Sign in \/ Sign up)$/ }).first().click();
   await page.getByRole('menuitem', { name: /^(设置|Settings)$/ }).click();
   await page.getByRole('navigation', { name: '设置' }).getByRole('button', { name: '云端' }).click();
   await expect(page.getByText('还没有连接服务器')).toBeVisible();
-  const remoteControl = page.getByRole('switch', { name: '允许远程控制这台电脑' });
-  await expect(remoteControl).toBeVisible();
-  await expect(remoteControl).not.toBeChecked();
+  await expect(page.getByRole('switch', { name: '允许远程控制这台电脑' })).toHaveCount(0);
 });

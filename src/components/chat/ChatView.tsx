@@ -99,7 +99,9 @@ import CloudTaskStatus from '@/components/cloud/CloudTaskStatusCard';
 import { cloudConnection } from '@/core/cloud/connection';
 import { CloudDisconnectedError } from '@/core/cloud/client';
 import { sendCloudTaskFromConversation } from '@/core/cloud/cloudTaskRuntime';
-import { useCloudTaskStore, useIsCloudConversation } from '@/stores/cloudTaskStore';
+import { cloudConversationOf } from '@/core/cloud/conversationPlace';
+import { useIsCloudConversation } from '@/hooks/useConversationMove';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { appBindingShown, useAppsLabOn, useSelectedApp } from '@/stores/appStore';
 import { GENERAL_APP_ID } from '@/types/app';
 import {
@@ -897,7 +899,9 @@ export default function ChatView({
         useToastStore.getState().addToast({ type: 'info', title: t.cloud.attachmentsWithNewTaskOnly });
         return false;
       }
-      const cloudId = useCloudTaskStore.getState().links[activeConv.id];
+      const cloudId = cloudConversationOf(activeConv.id, {
+        snapshot: cloudConnection.getSnapshot(), handoff: useHandoffStore.getState(), cloudTasks: useCloudTaskStore.getState(),
+      });
       // The task is still being sent: the message stays in the composer until the task exists.
       if (!cloudId) return false;
       try {
@@ -969,8 +973,8 @@ export default function ChatView({
     // default). Returning false hands the text back to the composer — opening
     // settings used to swallow whatever the user had typed.
     if (!ensureConversationModelUsable(activeConv ?? undefined, t.chat)) return false;
-    // A cloud task runs on the server: the text goes there as typed, and this conversation
-    // shows its upload, its state and its results.
+    // A conversation in the cloud runs on the server: the text goes there as typed, and this
+    // conversation shows its upload, its state and its results.
     if (cloudOptions || (activeConv && activeConvIsCloud)) return sendToCloud(text, images, cloudOptions, onAccepted);
     let imageEdit: MediaJobRecord | undefined;
     let imageAccepted = false;
@@ -1997,7 +2001,7 @@ export default function ChatView({
               onRunHere={(text) => { void runAgentLoopDispatched(activeConv.id, text, { initiatedBy: 'user' }); }}
             />
           )}
-          {/* A cloud task takes follow-ups in its read-only copy: they go to the server (`tasks.send`). */}
+          {/* A conversation in the cloud takes follow-ups in its read-only copy: they go to the server (`tasks.send`). */}
           {(sendingToCloud || (activeConv.readOnly && !activeConv.importedFrom && !activeConvIsCloud))
             ? <p role="status" className="text-ui text-label-secondary">{t.cloudRun.localDispatchUnavailable}</p>
             : <ChatInput variant="chat" onSend={handleSend} />}

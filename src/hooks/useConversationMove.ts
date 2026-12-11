@@ -1,13 +1,17 @@
 import { useMemo, useSyncExternalStore } from 'react';
 import { useShallow } from 'zustand/react/shallow';
+import { RpcErrorCode } from '@abu/protocol';
 import { format, useI18n } from '@/i18n';
+import type { TranslationDict } from '@/i18n/types';
 import { useConfirm } from '@/components/ds/confirm-context';
-import { CloudDisconnectedError } from '@/core/cloud/client';
+import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
+import { formatCloudBytes } from '@/core/cloud/cloudTaskRuntime';
 import { cloudConnection } from '@/core/cloud/connection';
-import { conversationPlace, type ConversationPlace } from '@/core/cloud/conversationPlace';
+import { logMoveFailure, MoveNoSpaceError, MoveRefusedError, type MoveRefusal } from '@/core/cloud/moveFailure';
+import { cloudConversationOf, conversationPlace, type ConversationPlace } from '@/core/cloud/conversationPlace';
 import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { useChatStore } from '@/stores/chatStore';
-import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
 
 /** Where the conversation `id` runs and the move its menus offer; null for no conversation. */
@@ -34,31 +38,115 @@ export function useConversationPlace(id: string | null): ConversationPlace | nul
   });
 }
 
+/** The id the server knows the conversation `id` by while it is in the cloud (`cloudConversationOf`). */
+export function useCloudConversationId(id: string | null | undefined): string | undefined {
+  const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
+  const link = useCloudTaskStore((s) => (id ? s.links[id] : undefined));
+  const handoff = useHandoffStore(useShallow((s) => (id ? { phase: s.conversations[id], sent: s.sent[id], named: s.serverConversations[id] } : null)));
+  if (!id || !handoff) return undefined;
+  const only = <T>(value: T | undefined): Record<string, T> => (value === undefined ? {} : { [id]: value });
+  return cloudConversationOf(id, {
+    snapshot,
+    handoff: { conversations: only(handoff.phase), sent: only(handoff.sent), serverConversations: only(handoff.named) },
+    cloudTasks: { links: only(link) },
+  });
+}
+
+/** Whether the conversation `id` is in the cloud: a cloud task sent or being sent, or a move there. */
+export function useIsCloudConversation(id: string | null | undefined): boolean {
+  const sending = useCloudTaskStore((s) => Boolean(id && (s.sends[id] || s.uploadRequests[id])));
+  return useCloudConversationId(id) !== undefined || sending;
+}
+
+/**
+ * The conversations of this computer in the cloud whose run waits for the person (「等你处理」),
+ * the one that waited last first: cloud tasks it sent and conversations it moved there.
+ */
+export function useCloudWaitingConversations(): string[] {
+  const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
+  const links = useCloudTaskStore((s) => s.links);
+  const listed = useCloudTaskStore((s) => s.conversations);
+  const handoff = useHandoffStore(useShallow((s) => ({ conversations: s.conversations, sent: s.sent, serverConversations: s.serverConversations })));
+  return useMemo(() => {
+    const ids = new Set([...Object.keys(links), ...Object.keys(handoff.sent)]);
+    return [...ids]
+      .flatMap((localId) => {
+        const cloudId = cloudConversationOf(localId, { snapshot, handoff, cloudTasks: { links } });
+        const conversation = cloudId === undefined ? undefined : listed[cloudId];
+        return conversation?.status === 'waiting' ? [{ localId, updatedAt: conversation.updatedAt }] : [];
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .map((entry) => entry.localId);
+  }, [snapshot, links, listed, handoff]);
+}
+
+/** The server's state of the conversation `id` while it is in the cloud: its run, queue place and wait. */
+export function useCloudConversationState(id: string | null | undefined): CloudConversationState | undefined {
+  const cloudId = useCloudConversationId(id);
+  return useCloudTaskStore((s) => (cloudId ? s.conversations[cloudId] : undefined));
+}
+
+function refusalText(t: TranslationDict, reason: MoveRefusal): string {
+  switch (reason) {
+    case 'unavailable': return t.cloud.moveUnavailable;
+    case 'moving': return t.cloud.moveInProgress;
+    case 'gone': return t.cloud.moveConversationGone;
+    case 'tooLarge': return t.cloudRun.handoffConversationTooLarge;
+    case 'queuedDeviceInput': return t.cloudRun.handoffQueuedDeviceInput;
+  }
+}
+
+function serverText(t: TranslationDict, code: number): string {
+  switch (code) {
+    case RpcErrorCode.notFound: return t.cloud.moveConversationGone;
+    case RpcErrorCode.alreadyHandled: return t.cloud.moveInProgress;
+    case RpcErrorCode.diskFull: return t.cloud.moveServerSpaceLow;
+    case RpcErrorCode.fileChangesUnfinished: return t.cloud.moveFileChangesUnfinished;
+    case RpcErrorCode.outcomeUnknown: return t.cloudRun.deviceOutcomeUnknown;
+    default: return t.cloud.moveFailed;
+  }
+}
+
+/**
+ * Why a move of a conversation between this computer and the cloud did not happen, in the
+ * interface's words; the cause itself goes to the console only (`logMoveFailure`).
+ */
+function moveFailureText(t: TranslationDict, error: unknown, connected: boolean): string {
+  logMoveFailure(error);
+  if (error instanceof CloudDisconnectedError || !connected) return t.cloud.serverOffline;
+  if (error instanceof MoveRefusedError) return refusalText(t, error.reason);
+  if (error instanceof MoveNoSpaceError) {
+    return format(t.cloud.moveNotEnoughSpace, { needed: formatCloudBytes(error.neededBytes), free: formatCloudBytes(error.freeBytes) });
+  }
+  if (error instanceof CloudRpcError) return serverText(t, error.code);
+  return t.cloud.moveFailed;
+}
+
 /** 「交给云端继续」, 「移回这台电脑」 and the cancel of a move that waits for the step in progress. */
 export function useConversationMoves() {
   const { t } = useI18n();
   const confirm = useConfirm();
   const addToast = useToastStore((s) => s.addToast);
   return useMemo(() => {
-    const failureText = (error: unknown) => {
-      if (error instanceof CloudDisconnectedError || cloudConnection.getSnapshot().status !== 'connected') return t.cloud.serverOffline;
-      return error instanceof Error ? error.message : String(error);
-    };
+    const failureText = (error: unknown) => moveFailureText(t, error, cloudConnection.getSnapshot().status === 'connected');
     const titleOf = (move: 'toCloud' | 'toDevice') => (move === 'toCloud' ? t.cloud.moveToCloud : t.cloud.moveToDevice);
     return {
       toCloud: async (id: string) => {
         // The move's code loads with the first move: the views that offer it open with the app.
         const { getHandoffDeviceConnectors, handoffToCloud } = await import('@/core/cloud/handoff');
         try {
-          // Connectors only this computer has are listed before the conversation leaves it.
+          // Connectors only this computer has are listed before the conversation leaves it, in a
+          // question named by the conversation; one deleted meanwhile is asked about and moved nowhere.
           const connectors = await getHandoffDeviceConnectors(id);
           if (connectors.length > 0) {
+            const title = useChatStore.getState().conversationIndex[id]?.title;
+            if (title === undefined) return;
             const confirmed = await confirm({
               title: t.cloud.moveToCloud,
-              message: format(t.cloud.localOnlyConnectorsNotice, { names: connectors.map((connector) => connector.name).join('、') }),
+              message: `${title}\n${format(t.cloud.localOnlyConnectorsNotice, { names: connectors.map((connector) => connector.name).join('、') })}`,
               confirmLabel: t.cloud.moveToCloud,
             });
-            if (!confirmed) return;
+            if (!confirmed || !useChatStore.getState().conversationIndex[id]) return;
           }
           await handoffToCloud(id);
         } catch (error) {

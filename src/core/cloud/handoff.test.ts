@@ -180,6 +180,69 @@ it('keeps the folder it sent as the one the results come back to', async () => {
   expect(host.mock.calls.map(([action]) => action)).not.toContain('upload.forget');
 });
 
+it('refuses 交给云端继续 for a conversation already in the cloud or gone, and leaves where it is as it was', async () => {
+  const sent = { serverId: 'server', deviceId: 'office', requestId: 'r1', queuedInputs: [], messageCount: 1 };
+  useChatStore.setState({ conversationIndex: { notes: { ...env.meta, readOnly: true } } });
+  useHandoffStore.setState({ conversations: { notes: 'cloud' }, sent: { notes: sent } });
+  const phases: unknown[] = [];
+  const stop = useHandoffStore.subscribe((store) => phases.push(store.conversations.notes));
+
+  await expect(handoffToCloud('notes')).rejects.toThrow('This conversation is unavailable for handoff');
+  useChatStore.setState({ conversationIndex: {} });
+  await expect(handoffToCloud('notes')).rejects.toThrow('This conversation is unavailable for handoff');
+  stop();
+  expect(phases).toEqual([]);
+  expect(useHandoffStore.getState().conversations.notes).toBe('cloud');
+  expect(env.call).not.toHaveBeenCalled();
+  // No move is left claimed: once the conversation is on this computer again it moves as before.
+  useChatStore.setState({ conversationIndex: { notes: env.meta } });
+  useHandoffStore.setState({ conversations: { notes: 'device' }, sent: {} });
+  await handoffToCloud('notes');
+  expect(env.call).toHaveBeenCalledWith('handoff.toCloud', expect.objectContaining({ conversationId: 'notes' }));
+  expect(useHandoffStore.getState().conversations.notes).toBe('cloud');
+});
+
+it('forgets the folder upload of a move to the cloud that stopped or that the server refused, so no task is made of it later', async () => {
+  const meta = { ...env.meta, workspacePath: NOTES_FOLDER };
+  env.loadIndex.mockResolvedValue({ version: 1, entries: { notes: meta } });
+  useChatStore.setState({ conversationIndex: { notes: meta } });
+  const record = {
+    kind: 'upload', clientRequestId: 'upload-1', serverId: 'server', handoffConversationId: 'notes',
+    scan: { root: NOTES_FOLDER, totalBytes: 1, files: [{ path: 'a.txt', localPath: 'a.txt', kind: 'file', size: 1, sha256: 'a'.repeat(64), mtime: 1, executable: false, chunks: ['a'.repeat(64)] }], excluded: [] },
+    task: { message: 'Continue the conversation.', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } },
+    commitRequestId: 'commit-1', createRequestId: 'create-1', putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
+  };
+  const host = installHost({
+    'upload.list': () => [],
+    'upload.prepare': () => record,
+    'upload.update': (request) => ({ ...record, ...(request.patch as object) }),
+    'upload.forget': () => null,
+  });
+
+  // The connection drops in the middle of the upload.
+  env.call.mockImplementation(async (method: string) => {
+    if (method === 'conversations.list') return { items: [] };
+    if (method === 'uploads.begin') return { uploadId: 'upload-on-server', missing: ['a'.repeat(64)] };
+    if (method === 'uploads.put') throw new Error('The connection closed');
+    return { ok: true };
+  });
+  await expect(handoffToCloud('notes')).rejects.toThrow('The connection closed');
+  expect(host).toHaveBeenCalledWith('upload.forget', { serverId: 'server', clientRequestId: 'upload-1' });
+  expect(useHandoffStore.getState().conversations.notes).toBe('device');
+
+  // The server refuses the move once the folder is there.
+  host.mockClear();
+  env.call.mockImplementation(async (method: string) => {
+    if (method === 'conversations.list') return { items: [] };
+    if (method === 'uploads.begin') return { uploadId: 'upload-on-server', missing: [] };
+    if (method === 'handoff.toCloud') throw new CloudRpcError(-32_000, 'refused');
+    return { ok: true };
+  });
+  await expect(handoffToCloud('notes')).rejects.toThrow('refused');
+  expect(host).toHaveBeenCalledWith('upload.forget', { serverId: 'server', clientRequestId: 'upload-1' });
+  expect(useHandoffStore.getState().conversations.notes).toBe('device');
+});
+
 it('writes the changed files back into the folder the conversation came from when it moves back', async () => {
   const requestId = readyFixture.params.payload.requestId;
   useChatStore.setState({ conversationIndex: { notes: { ...env.meta, readOnly: true, workspacePath: NOTES_FOLDER } } });
@@ -307,7 +370,7 @@ it('takes back the conversations it continued once the server data epoch changes
 
 it('leaves an oversized conversation writable without sending the request', async () => {
   env.readConversationFiles.mockResolvedValueOnce({ ...packetFiles(), 'messages.jsonl': '本'.repeat(6 * 1024 * 1024) });
-  await expect(handoffToCloud('notes')).rejects.toThrow('This conversation is too large to continue in the cloud.');
+  await expect(handoffToCloud('notes')).rejects.toMatchObject({ name: 'MoveRefusedError', reason: 'tooLarge' });
   expect(env.call).not.toHaveBeenCalledWith('handoff.toCloud', expect.anything());
   expect(env.updateIndexEntry).not.toHaveBeenCalled();
   expect(useHandoffStore.getState().conversations.notes).toBe('device');
@@ -324,6 +387,22 @@ it('restarts an expired cloud copy at offset zero', async () => {
     { conversationId: id, offset: 0 }, { conversationId: id, offset: 3, snapshotId: 'old' }, { conversationId: id, offset: 0 },
   ]);
   expect([...env.installedFiles.values()]).toContain(packetFiles()['messages.jsonl']);
+});
+
+it('says a move back the server could not prepare did not happen, keeps the server text in the console, and cancels it', async () => {
+  vi.useFakeTimers();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const requestId = readyFixture.params.payload.requestId;
+  useHandoffStore.setState({ incoming: { notes: { serverId: 'server', deviceId: 'office', requestId } } });
+  env.call.mockResolvedValueOnce({ items: [{ conversationId: 'notes', requestId, state: 'failed', message: 'EIO: i/o error, read' }], nextAfter: null });
+  await resumePendingHandoffs();
+  const toasts = useToastStore.getState().toasts;
+  expect(toasts).toEqual([expect.objectContaining({ type: 'error', title: getI18n().cloud.moveToDevice, message: getI18n().cloud.moveFailed })]);
+  expect(JSON.stringify(toasts)).not.toContain('EIO');
+  expect(warn.mock.calls.flat().join(' ')).toContain('EIO');
+  expect(env.call).toHaveBeenCalledWith('handoff.cancel', expect.objectContaining({ conversationId: 'notes', requestId }));
+  useToastStore.setState({ toasts: [] });
+  warn.mockRestore();
 });
 
 it('shows the disk-space notice and cancels the matching pending move', async () => {
@@ -450,7 +529,7 @@ it('accepts exactly 16 MiB with the request ID that will be sent', async () => {
   await handoffToCloud('notes');
   files['messages.jsonl'] += 'x';
   useChatStore.setState({ conversationIndex: { notes: env.meta } });
-  await expect(handoffToCloud('notes')).rejects.toThrow(getI18n().cloudRun.handoffConversationTooLarge);
+  await expect(handoffToCloud('notes')).rejects.toMatchObject({ name: 'MoveRefusedError', reason: 'tooLarge' });
 });
 
 it('resumes an acknowledged local installation while the server is offline', async () => {
@@ -501,7 +580,7 @@ it('installs the next page while another local continuation is waiting', async (
 
 it('keeps a queued team confirmation and its local authorization on this computer', async () => {
   enqueueUserInput('notes', 'Continue the team task', false, 'confirmation-1', true);
-  await expect(handoffToCloud('notes')).rejects.toThrow('A queued message needs this computer.');
+  await expect(handoffToCloud('notes')).rejects.toMatchObject({ name: 'MoveRefusedError', reason: 'queuedDeviceInput' });
   expect(env.call).not.toHaveBeenCalledWith('handoff.toCloud', expect.anything());
   expect(getQueuedInputs('notes')).toMatchObject([{ text: 'Continue the team task', teamConfirmationRetryId: 'confirmation-1', continuesTeamTask: true }]);
 });
@@ -513,7 +592,7 @@ it('keeps a queued image edit and its captured source on this computer', async (
     attachmentRefs: [{ kind: 'source', fileRef: { originalPath: '/source.png', captureId: 'capture', contentDigest: 'a'.repeat(64) },
       mimeType: 'image/png', width: 100, height: 100, byteLength: 100 }], backendId: 'images', capabilityVersion: '1',
   });
-  await expect(handoffToCloud('notes')).rejects.toThrow(getI18n().cloudRun.handoffQueuedDeviceInput);
+  await expect(handoffToCloud('notes')).rejects.toMatchObject({ name: 'MoveRefusedError', reason: 'queuedDeviceInput' });
   expect(env.call).not.toHaveBeenCalledWith('handoff.toCloud', expect.anything());
   expect(getQueuedInputs('notes')).toMatchObject([{ imageEditRequest: { id: 'edit', sourceCaptureId: 'capture' } }]);
 });

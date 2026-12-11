@@ -1,6 +1,9 @@
 import { EventEmitter } from 'node:events';
 import { expect, it, vi } from 'vitest';
-import { Screencast, type FieldInput, type ScreenContext } from './screencast';
+import { Screencast, type FieldInput, type ScreenContext, type ScreenSource } from './screencast';
+
+/** The page of a test records no input of the person. */
+const unrecorded: ScreenSource['received'] = () => () => {};
 import { ScreencastFrameHeaderSchema } from '@abu/protocol';
 
 it('limits a JPEG to 12 MiB before reading its body', () => {
@@ -23,7 +26,7 @@ it('waits for the desktop acknowledgement before delivering the next JPEG and ty
   const signIn = field();
   const host = field();
   let context: ScreenContext = { url, focusOrigin: 'https://identity.example', field: signIn.field };
-  const cast = new Screencast(session, async () => context, () => 1, () => false, () => false);
+  const cast = new Screencast(session, async () => context, () => 1, () => false, () => false, unrecorded);
   const frames: Buffer[] = [];
   const first = Promise.withResolvers<void>();
   const second = Promise.withResolvers<void>();
@@ -106,7 +109,7 @@ it.each([[49, 'shows the next frame'], [50, 'ends']] as const)('after %i frames 
   const cast = new Screencast(session, async () => {
     if (++reads <= changes) throw new PageChanged('Browser events changed during observation');
     return { url: 'https://shop.example/', focusOrigin: null, field: null };
-  }, () => 1, error => error instanceof PageChanged, () => false);
+  }, () => 1, error => error instanceof PageChanged, () => false, unrecorded);
   const shown = Promise.withResolvers<string>();
   const abort = new AbortController();
   const serving = cast.serve(async bytes => {
@@ -158,7 +161,7 @@ it('ends the screen when Chromium has held a newer picture than the one shown fo
   try {
     // Every picture after the first waits for a read of the page that does not answer.
     const { read } = heldReads();
-    const screen = display(new Screencast(paintingSession(16), read, () => 0, () => false, () => false));
+    const screen = display(new Screencast(paintingSession(16), read, () => 0, () => false, () => false, unrecorded));
     await vi.advanceTimersByTimeAsync(16);
     expect(screen.state.shown).toBe(1);
     await vi.advanceTimersByTimeAsync(16 + 9_999);
@@ -173,7 +176,7 @@ it('counts no time toward the stall while the page navigates or loads', async ()
   try {
     const { read, release } = heldReads();
     let navigating = false;
-    const screen = display(new Screencast(paintingSession(16), read, () => 0, () => false, () => navigating));
+    const screen = display(new Screencast(paintingSession(16), read, () => 0, () => false, () => navigating, unrecorded));
     await vi.advanceTimersByTimeAsync(16);
     expect(screen.state.shown).toBe(1);
     // The page starts navigating before the stall would end the screen, and loads for 30 s.
@@ -202,7 +205,7 @@ it('passes over pictures read while the documents changed without counting them,
     // The documents change while each of the first four pictures is read, then hold still.
     const documentVersion = () => ++looks <= 8 ? (looks % 2 ? version : ++version) : version;
     const screen = display(new Screencast(still, async () => ({ url: 'https://shop.example/', focusOrigin: null, field: null }),
-      documentVersion, () => false, () => false));
+      documentVersion, () => false, () => false, unrecorded));
     await vi.advanceTimersByTimeAsync(60_000);
     expect(screen.state).toEqual({ shown: 1, outcome: 'serving' });
     expect(still.send.mock.calls.filter(([method]) => method === 'Page.startScreencast')).toHaveLength(5);
@@ -215,12 +218,12 @@ it('keeps the screen of a page that changes, and of one Chromium sends no new pi
   vi.useFakeTimers();
   try {
     const read = async () => ({ url: 'https://shop.example/', focusOrigin: null, field: null });
-    const changing = display(new Screencast(paintingSession(500), read, () => 0, () => false, () => false));
+    const changing = display(new Screencast(paintingSession(500), read, () => 0, () => false, () => false, unrecorded));
     const still = castingSession();
     still.send.mockImplementation(async (method: string) => {
       if (method === 'Page.startScreencast') queueMicrotask(() => still.emit('Page.screencastFrame', { sessionId: 7, data: 'AQI=', metadata: { deviceWidth: 1, deviceHeight: 1 } }));
     });
-    const quiet = display(new Screencast(still, read, () => 0, () => false, () => false));
+    const quiet = display(new Screencast(still, read, () => 0, () => false, () => false, unrecorded));
     await vi.advanceTimersByTimeAsync(60_000);
     expect(changing.state).toEqual({ shown: 120, outcome: 'serving' });
     expect(quiet.state).toEqual({ shown: 1, outcome: 'serving' });
@@ -232,7 +235,7 @@ it('keeps the screen of a page that changes, and of one Chromium sends no new pi
 it('ends the screen at once when reading the page fails for another reason', async () => {
   const session = castingSession();
   const cast = new Screencast(session, async () => { throw new Error('Browser page is closed'); }, () => 1, error => error instanceof PageChanged,
-    () => false);
+    () => false, unrecorded);
   await expect(cast.serve(async () => {}, new AbortController().signal)).rejects.toThrow('Browser page is closed');
 });
 
@@ -241,7 +244,7 @@ it('moves the screen to a window opened from it and back when that window closes
   const window = castingSession();
   let windowClosed = false;
   const read = (url: string) => async () => ({ url, focusOrigin: null, field: null });
-  const cast = new Screencast(page, read('https://shop.example/'), () => 1, () => false, () => false);
+  const cast = new Screencast(page, read('https://shop.example/'), () => 1, () => false, () => false, unrecorded);
   const urls: string[] = [];
   let arrived = Promise.withResolvers<void>();
   const abort = new AbortController();
@@ -257,7 +260,7 @@ it('moves the screen to a window opened from it and back when that window closes
   const left = await next();
   // The desktop still confirms the frame it was shown while the screen moves; that frame takes no input.
   cast.show({ session: window, context: read('https://identity.example/'), documentVersion: () => 1, navigating: () => false,
-    opened: true, closed: () => windowClosed });
+    opened: true, closed: () => windowClosed, received: unrecorded });
   await expect(cast.input({ kind: 'mouse', frameId: left, type: 'mousePressed', x: 1, y: 1 })).rejects.toThrow('focusChanged');
   await cast.input({ kind: 'frameAck', frameId: left });
   await expect(cast.input({ kind: 'mouse', frameId: left, type: 'mousePressed', x: 1, y: 1 })).rejects.toThrow('focusChanged');
@@ -273,7 +276,7 @@ it('moves the screen to a window opened from it and back when that window closes
   window.emit('close');
   const calls = window.send.mock.calls.length;
   cast.show({ session: page, context: read('https://shop.example/'), documentVersion: () => 1, navigating: () => false,
-    opened: false, closed: () => false });
+    opened: false, closed: () => false, received: unrecorded });
   await next();
   expect(urls.at(-1)).toBe('https://shop.example/');
   expect(window.send.mock.calls.length).toBe(calls);
@@ -284,7 +287,7 @@ it('moves the screen to a window opened from it and back when that window closes
 it('refuses text when the confirmed frame showed no focused field', async () => {
   const session = Object.assign(new EventEmitter(), { send: vi.fn(async () => {}) });
   const cast = new Screencast(session, async () => ({ url: 'https://shop.example/', focusOrigin: null, field: null }), () => 1, () => false,
-    () => false);
+    () => false, unrecorded);
   const delivered = Promise.withResolvers<void>();
   const abort = new AbortController();
   const transfer = cast.serve(async () => delivered.resolve(), abort.signal);
@@ -294,6 +297,43 @@ it('refuses text when the confirmed frame showed no focused field', async () => 
   await expect(cast.input({ kind: 'text', frameId: 1, text: 'a' })).rejects.toThrow('focusChanged');
   await cast.input({ kind: 'key', frameId: 1, type: 'keyDown', key: 'Backspace' });
   expect(session.send).toHaveBeenCalledWith('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace' });
+  abort.abort();
+  await transfer;
+});
+
+it('tells the page of each input of the person as it reaches the page, and of a press of a button or a key, or text', async () => {
+  const order: string[] = [];
+  const session = Object.assign(new EventEmitter(), { send: vi.fn(async (method: string, params?: object) => {
+    if (method.startsWith('Input.')) order.push('send ' + (params as { type: string }).type);
+  }) });
+  const writing = { text: true, holdsFocus: async () => true, write: vi.fn(async () => { order.push('write'); return true; }) };
+  const received: ScreenSource['received'] = pressed => {
+    order.push('received ' + pressed);
+    return () => { order.push('applied'); };
+  };
+  const cast = new Screencast(session, async () => ({ url: 'https://shop.example/', focusOrigin: 'https://shop.example', field: writing }),
+    () => 1, () => false, () => false, received);
+  const delivered = Promise.withResolvers<void>();
+  const abort = new AbortController();
+  const transfer = cast.serve(async () => delivered.resolve(), abort.signal);
+  session.emit('Page.screencastFrame', { sessionId: 1, data: 'AQI=', metadata: { deviceWidth: 1, deviceHeight: 1 } });
+  await delivered.promise;
+  await cast.input({ kind: 'frameAck', frameId: 1 });
+  order.length = 0;
+  await cast.input({ kind: 'mouse', frameId: 1, type: 'mouseMoved', x: 1, y: 1 });
+  await cast.input({ kind: 'mouse', frameId: 1, type: 'mousePressed', x: 1, y: 1, button: 'left' });
+  await cast.input({ kind: 'mouse', frameId: 1, type: 'mouseReleased', x: 1, y: 1, button: 'left' });
+  await cast.input({ kind: 'text', frameId: 1, text: 'a' });
+  await cast.input({ kind: 'key', frameId: 1, type: 'rawKeyDown', key: 'Tab' });
+  await cast.input({ kind: 'key', frameId: 1, type: 'keyUp', key: 'Tab' });
+  expect(order).toEqual([
+    'received false', 'send mouseMoved', 'applied',
+    'received true', 'send mousePressed', 'applied',
+    'received false', 'send mouseReleased', 'applied',
+    'received true', 'write', 'applied',
+    'received true', 'send rawKeyDown', 'applied',
+    'received false', 'send keyUp', 'applied',
+  ]);
   abort.abort();
   await transfer;
 });
@@ -311,7 +351,7 @@ it('applies the person\'s inputs in the order they arrive while a write into the
     return true;
   }) };
   const cast = new Screencast(session, async () => ({ url: 'https://shop.example/', focusOrigin: 'https://shop.example', field: writing }),
-    () => 1, () => false, () => false);
+    () => 1, () => false, () => false, unrecorded);
   const delivered = Promise.withResolvers<void>();
   const abort = new AbortController();
   const transfer = cast.serve(async () => delivered.resolve(), abort.signal);
@@ -336,7 +376,7 @@ it('presses a character key on a control the confirmed frame showed focused whil
   const state = { holds: true };
   const control = { text: false, write: vi.fn(async () => true), holdsFocus: async () => state.holds };
   const cast = new Screencast(session, async () => ({ url: 'https://shop.example/', focusOrigin: 'https://shop.example', field: control }),
-    () => 1, () => false, () => false);
+    () => 1, () => false, () => false, unrecorded);
   const delivered = Promise.withResolvers<void>();
   const abort = new AbortController();
   const transfer = cast.serve(async () => delivered.resolve(), abort.signal);

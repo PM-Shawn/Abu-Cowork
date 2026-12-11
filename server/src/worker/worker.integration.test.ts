@@ -742,6 +742,51 @@ describe('worker', () => {
     await expect.poll(() => requested).toContain('/answer?false');
   }, 60_000);
 
+  it('answers navigate and close_tab called while a dialog is open with the dialog tools to use first, and the task goes on', async () => {
+    const { site, requested } = await confirmSite();
+    const dialogOpen = 'Error: A dialog of the page is open, and the page answers nothing else until it is answered. '
+      + 'Read it with get_dialog and answer it with handle_dialog first.';
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      const tabId = openedTab(call);
+      if (index === 1) return { calls: [{ id: 'del', name: 'abu-browser__click', input: { tabId, locator: '{"css":"#del"}' } }] };
+      if (index === 2) return { calls: [{ id: 'leave', name: 'abu-browser__navigate', input: { tabId, url: site.page + '/other' } }] };
+      if (index === 3) return { calls: [{ id: 'close', name: 'abu-browser__close_tab', input: { tabId } }] };
+      if (index === 4) return { calls: [{ id: 'answer', name: 'abu-browser__handle_dialog', input: { tabId, action: 'dismiss' } }] };
+      return 'Finished.';
+    }, () => {}, allowActions);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(toolResults(run.model.calls[3])['abu-browser__navigate']).toBe(dialogOpen);
+    expect(toolResults(run.model.calls[4])['abu-browser__close_tab']).toBe(dialogOpen);
+    expect(JSON.parse(toolResults(run.model.calls[5])['abu-browser__handle_dialog'])).toMatchObject({ handled: true, action: 'dismiss' });
+    await expect.poll(() => requested).toContain('/answer?false');
+    expect(requested).not.toContain('/other');
+  }, 60_000);
+
+  it('closes at once a dialog a payment website opens when the model answers it, tells the model the person pays, and the task goes on', async () => {
+    const site = await twoSiteServer((url, response) => {
+      if (url === '/checkout') response.end('<title>Checkout</title><button id="pay">Pay</button><script>setTimeout(() => { alert("Session about to expire"); }, 300)</script>');
+      else response.writeHead(204).end();
+    });
+    const port = new URL(site.page).port;
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: `http://www.paypal.com:${port}/checkout` } }] };
+      const tabId = openedTab(call);
+      if (index === 1) {
+        await delay(1_500);
+        return { calls: [{ id: 'read', name: 'abu-browser__get_dialog', input: { tabId } }] };
+      }
+      if (index === 2) return { calls: [{ id: 'answer', name: 'abu-browser__handle_dialog', input: { tabId, action: 'dismiss' } }] };
+      if (index === 3) return { calls: [{ id: 'look', name: 'abu-browser__snapshot', input: { tabId } }] };
+      return 'Finished.';
+    }, () => {}, allowActions, ['--host-resolver-rules=MAP www.paypal.com 127.0.0.1']);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(JSON.parse(toolResults(run.model.calls[2])['abu-browser__get_dialog'])).toMatchObject({ pending: true, dialog: { message: 'Session about to expire' } });
+    expect(toolResults(run.model.calls[3])['abu-browser__handle_dialog'])
+      .toBe('Error: The payment page opened a dialog, which was closed. The person handles the payment themselves.');
+    expect(JSON.parse(toolResults(run.model.calls[4])['abu-browser__snapshot'])).toMatchObject({ title: 'Checkout' });
+  }, 60_000);
+
   it.each([
     ['a shop page that loads Stripe.js, which adds its hidden metrics frame', 'js.stripe.com',
       (port: number) => `<script src="http://js.stripe.com:${port}/v3/"></script>`, []],
@@ -789,6 +834,41 @@ describe('worker', () => {
     expect(toolResults(run.model.calls[2])['abu-browser__extract_text']).toContain('Blue mug');
     expect(toolResults(run.model.calls[3])['abu-browser__snapshot']).toContain('Add to cart');
     expect(requested.filter(url => url === '/added')).toHaveLength(paused.length ? 0 : 1);
+  }, 60_000);
+
+  it.each([
+    ['fully transparent', 'opacity:0;width:200px;height:45px'],
+    ['one pixel large', 'width:1px;height:1px;border:0'],
+  ] as const)('pauses for payment a key press of the model while a %s payment frame holds the focus, which receives no key', async (_case, style) => {
+    const requested: string[] = [];
+    const focused = Promise.withResolvers<void>();
+    const site = await twoSiteServer((url, response) => {
+      requested.push(url);
+      const port = new URL(site.page).port;
+      if (url === '/shop') {
+        response.end(`<title>Shop</title><h1>Mug</h1><button id="add">Add to cart</button><iframe id="p" src="http://www.paypal.com:${port}/smart/buttons" style="${style}"></iframe>`
+          + '<script>p.onload = () => { p.focus(); setTimeout(() => { new Image().src = "/focused?" + (document.activeElement === p); }, 200); };</script>');
+      } else if (url.startsWith('/smart/buttons')) {
+        response.end(`<button>Pay now</button><script>document.addEventListener('keydown', event => { new Image().src = 'http://127.0.0.1:${port}/frame-key?' + event.key; });</script>`);
+      } else {
+        if (url === '/focused?true') focused.resolve();
+        response.writeHead(204).end();
+      }
+    });
+    const waits: unknown[] = [];
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/shop' } }] };
+      if (index === 1) {
+        await focused.promise;
+        return { calls: [{ id: 'key', name: 'abu-browser__keyboard', input: { tabId: openedTab(call), key: 'Enter' } }] };
+      }
+      return 'Finished.';
+    }, params => waits.push(params.kind), allowActions, ['--host-resolver-rules=MAP www.paypal.com 127.0.0.1']);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(toolResults(run.model.calls[2])['abu-browser__keyboard']).toBe('The person declined the browser step.');
+    expect(waits).toEqual(['payment']);
+    await delay(500);
+    expect(requested.filter(url => url.startsWith('/frame-key'))).toEqual([]);
   }, 60_000);
 
   it.each([
@@ -849,6 +929,36 @@ describe('worker', () => {
     expect(files.map(file => [file.filename, file.state])).toEqual([['made.txt', 'completed'], ['report.bin', 'completed']]);
     const saved = await fs.readdir(path.join(run.root, 'env', 'workspace', 'downloads'));
     expect(saved.map(file => file.replace(/^[^-]+(-[^-]+){4}-/, '')).sort()).toEqual(['made.txt', 'report.bin']);
+  }, 60_000);
+
+  it.each([
+    ['sends itself to a file', 'location.href = "/file";', 'report.bin'],
+    ['makes a file itself', 'const a = document.createElement("a"); a.href = window.URL.createObjectURL(new Blob(["made"])); a.download = "made.txt"; a.click();', 'made.txt'],
+  ] as const)('cancels the download a page a click opened starts after the click returned, when that page %s, and the task goes on', async (_case, start, filename) => {
+    const site = await twoSiteServer((url, response) => {
+      if (url === '/') response.end('<title>Files</title><a id="go" href="/thanks">Download</a>');
+      else if (url === '/thanks') response.end(`<title>Thanks</title><p>Your download starts shortly.</p><script>setTimeout(() => { ${start} }, 400)</script>`);
+      else if (url === '/file') {
+        response.setHeader('content-type', 'application/octet-stream');
+        response.setHeader('content-disposition', 'attachment; filename="report.bin"');
+        response.end('data');
+      } else response.writeHead(204).end();
+    });
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 1) return { calls: [{ id: 'go', name: 'abu-browser__click', input: { tabId: openedTab(call), locator: '{"css":"#go"}' } }] };
+      if (index === 2) {
+        await delay(2_500);
+        return { calls: [{ id: 'files', name: 'abu-browser__get_downloads', input: {} }] };
+      }
+      if (index === 3) return { calls: [{ id: 'look', name: 'abu-browser__snapshot', input: { tabId: openedTab(call) } }] };
+      return 'Finished.';
+    }, () => {}, allowActions);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(JSON.parse(toolResults(run.model.calls[2])['abu-browser__click'])).toMatchObject({ navigation: expect.stringContaining('/thanks') });
+    expect(JSON.parse(toolResults(run.model.calls[3])['abu-browser__get_downloads'])).toEqual([expect.objectContaining({ filename, state: 'cancelled' })]);
+    expect(JSON.parse(toolResults(run.model.calls[4])['abu-browser__snapshot'])).toMatchObject({ title: 'Thanks' });
+    expect(await fs.readdir(path.join(run.root, 'env', 'workspace', 'downloads')).catch(() => [])).toEqual([]);
   }, 60_000);
 
   it.each([['naming the top frame', { frameId: 'f0' }], ['naming no frame', {}]] as const)(
@@ -1031,6 +1141,97 @@ describe('worker', () => {
     expect(await fs.readFile(path.join(folder, saved), 'utf8')).toBe('statement');
     const listed = JSON.parse(toolResults(session.run.model.calls[2])['abu-browser__get_downloads']) as { filename: string; state: string; path: string }[];
     expect(listed).toEqual([expect.objectContaining({ filename: 'statement.bin', state: 'completed', path: expect.stringMatching(/downloads\/.*-statement\.bin$/) })]);
+  }, 60_000);
+
+  it('saves a file the person downloads during a takeover a click of the model started a moment before', async () => {
+    const fetched = Promise.withResolvers<void>();
+    const site = await twoSiteServer((url, response) => {
+      if (url === '/') response.end('<title>Account</title><a id="go" href="/signin">Statements</a>');
+      else if (url === '/signin') response.end('<title>Sign in</title><input type="password" style="position:fixed;left:0;top:320px">'
+        + '<a href="/file" style="position:fixed;left:0;top:0;width:400px;height:300px;display:block">Download the statement</a>');
+      else if (url === '/file') {
+        response.setHeader('content-type', 'application/octet-stream');
+        response.setHeader('content-disposition', 'attachment; filename="statement.bin"');
+        response.end('statement');
+        fetched.resolve();
+      } else response.writeHead(204).end();
+    });
+    const session = await takeoverWorker(site.page + '/', async request => allowActions(request), (call, index) => {
+      if (index === 1) return { calls: [{ id: 'go', name: 'abu-browser__click', input: { tabId: openedTab(call), locator: '{"css":"#go"}' } }] };
+      if (index === 2) return { calls: [{ id: 'files', name: 'abu-browser__get_downloads', input: {} }] };
+      return 'Finished.';
+    });
+    expect(await session.attempt.request('worker.browser.open', session.lease)).toMatchObject({ result: { ok: true } });
+    const serving = session.attempt.request('worker.browser.serve', session.lease);
+    const frame = await session.nextFrame();
+    expect(await session.input({ kind: 'frameAck', frameId: frame.frameId })).toMatchObject({ result: { ok: true } });
+    const mouse = { kind: 'mouse', frameId: frame.frameId, x: 100, y: 100, button: 'left', clickCount: 1 };
+    expect(await session.input({ ...mouse, type: 'mousePressed' })).toMatchObject({ result: { ok: true } });
+    expect(await session.input({ ...mouse, type: 'mouseReleased' })).toMatchObject({ result: { ok: true } });
+    await fetched.promise;
+    const folder = path.join(session.run.root, 'env', 'workspace', 'downloads');
+    await expect.poll(async () => (await fs.readdir(folder).catch(() => [])).length, { timeout: 10_000 }).toBe(1);
+    expect(await session.attempt.request('worker.browser.close', session.lease)).toMatchObject({ result: { ok: true } });
+    expect(await serving).toMatchObject({ result: { ok: true } });
+    session.finish();
+    expect(await settle(session.attempt), session.attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    const listed = JSON.parse(toolResults(session.run.model.calls[3])['abu-browser__get_downloads']) as { filename: string; state: string }[];
+    expect(listed).toEqual([expect.objectContaining({ filename: 'statement.bin', state: 'completed' })]);
+  }, 60_000);
+
+  it('saves no file the page downloads by itself while the person holds it, and lists those downloads as cancelled', async () => {
+    const requested: string[] = [];
+    const site = await twoSiteServer((url, response) => {
+      requested.push(url);
+      if (url === '/') response.end('<title>Sign in</title><input type="password">'
+        + '<script>let n = 0; addEventListener("load", () => { const timer = setInterval(() => { if (++n > 5) { clearInterval(timer); new Image().src = "/started"; return; }'
+        + ' const a = document.createElement("a"); a.href = window.URL.createObjectURL(new Blob(["file " + n])); a.download = "drop-" + n + ".txt"; a.click(); }, 1200); });</script>');
+      else response.writeHead(204).end();
+    });
+    const session = await takeoverWorker(site.page + '/', undefined, (_call, index) =>
+      index === 1 ? { calls: [{ id: 'files', name: 'abu-browser__get_downloads', input: {} }] } : 'Finished.');
+    // The person never opens the screen and presses nothing.
+    await expect.poll(() => requested, { timeout: 15_000 }).toContain('/started');
+    await delay(1_000);
+    session.finish();
+    expect(await settle(session.attempt), session.attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(await fs.readdir(path.join(session.run.root, 'env', 'workspace', 'downloads')).catch(() => [])).toEqual([]);
+    const listed = JSON.parse(toolResults(session.run.model.calls[2])['abu-browser__get_downloads']) as { filename: string; state: string }[];
+    expect(listed.map(file => [file.filename, file.state]).sort()).toEqual([1, 2, 3, 4, 5].map(n => [`drop-${n}.txt`, 'cancelled']));
+  }, 60_000);
+
+  it('saves only the first of two files the page downloads after one click of the person', async () => {
+    const requested: string[] = [];
+    const site = await twoSiteServer((url, response) => {
+      requested.push(url);
+      if (url === '/') response.end('<title>Sign in</title><input type="password" style="position:fixed;left:0;top:320px">'
+        + '<button id="get" style="position:fixed;left:0;top:0;width:400px;height:300px" onclick="const save = n => { const a = document.createElement(\'a\');'
+        + ' a.href = window.URL.createObjectURL(new Blob([\'file \' + n])); a.download = \'part-\' + n + \'.txt\'; a.click(); };'
+        + ' save(1); setTimeout(() => { save(2); new Image().src = \'/second\'; }, 300)">Export</button>');
+      else response.writeHead(204).end();
+    });
+    const session = await takeoverWorker(site.page + '/', undefined, (_call, index) =>
+      index === 1 ? { calls: [{ id: 'files', name: 'abu-browser__get_downloads', input: {} }] } : 'Finished.');
+    expect(await session.attempt.request('worker.browser.open', session.lease)).toMatchObject({ result: { ok: true } });
+    const serving = session.attempt.request('worker.browser.serve', session.lease);
+    const frame = await session.nextFrame();
+    expect(await session.input({ kind: 'frameAck', frameId: frame.frameId })).toMatchObject({ result: { ok: true } });
+    const mouse = { kind: 'mouse', frameId: frame.frameId, x: 100, y: 100, button: 'left', clickCount: 1 };
+    expect(await session.input({ ...mouse, type: 'mousePressed' })).toMatchObject({ result: { ok: true } });
+    expect(await session.input({ ...mouse, type: 'mouseReleased' })).toMatchObject({ result: { ok: true } });
+    await expect.poll(() => requested).toContain('/second');
+    const folder = path.join(session.run.root, 'env', 'workspace', 'downloads');
+    await expect.poll(async () => (await fs.readdir(folder).catch(() => [])).length, { timeout: 10_000 }).toBe(1);
+    await delay(1_000);
+    expect(await session.attempt.request('worker.browser.close', session.lease)).toMatchObject({ result: { ok: true } });
+    expect(await serving).toMatchObject({ result: { ok: true } });
+    session.finish();
+    expect(await settle(session.attempt), session.attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    const [saved, ...others] = await fs.readdir(folder);
+    expect(others).toEqual([]);
+    expect(saved).toMatch(/-part-1\.txt$/);
+    const listed = JSON.parse(toolResults(session.run.model.calls[2])['abu-browser__get_downloads']) as { filename: string; state: string }[];
+    expect(listed.map(file => [file.filename, file.state]).sort()).toEqual([['part-1.txt', 'completed'], ['part-2.txt', 'cancelled']]);
   }, 60_000);
 
   it('writes the characters of a confirmed frame only into the field it showed focused while it holds the focus', async () => {

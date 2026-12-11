@@ -89,9 +89,14 @@ export interface ScreenSource {
   opened: boolean;
   /** The page closed; its session takes no more requests, even before it reports that it closed. */
   closed(): boolean;
+  /**
+   * An input of the person is reaching the page; `pressed` tells a press of a mouse button or a key, or text. The
+   * returned function is called once the input was applied.
+   */
+  received: (pressed: boolean) => () => void;
 }
 
-interface Shown { id: number; field: FocusedField | null; session: CastSession }
+interface Shown { id: number; field: FocusedField | null; session: CastSession; received: ScreenSource['received'] }
 
 const SCREENCAST = { format: 'jpeg', quality: 60, maxWidth: 800 } as const;
 
@@ -113,8 +118,8 @@ export class Screencast {
 
   /** `pageChanged` tells a read that failed because the page changed under it; that frame is skipped. */
   constructor(session: CastSession, context: () => Promise<ScreenContext>, documentVersion: () => number,
-    pageChanged: (error: unknown) => boolean, navigating: () => boolean) {
-    this.source = { session, context, documentVersion, navigating, opened: false, closed: () => false };
+    pageChanged: (error: unknown) => boolean, navigating: () => boolean, received: ScreenSource['received']) {
+    this.source = { session, context, documentVersion, navigating, opened: false, closed: () => false, received };
     this.pageChanged = pageChanged;
   }
 
@@ -156,11 +161,15 @@ export class Screencast {
     if (input.frameId !== displayed.id) throw new FocusChanged();
     // Characters go to the element the confirmed frame showed focused, and only while it holds the focus.
     const typed = input.kind === 'mouse' ? undefined : fieldInput(input);
+    const pressed = input.kind === 'text' || input.type === 'mousePressed' || input.type === 'keyDown' || input.type === 'rawKeyDown';
     if (typed) {
       const field = displayed.field;
       if (!field) throw new FocusChanged();
       if (field.text) {
-        if (!await field.write(typed)) throw new FocusChanged();
+        const applied = displayed.received(pressed);
+        try {
+          if (!await field.write(typed)) throw new FocusChanged();
+        } finally { applied(); }
         return;
       }
       // A control, or the page with no element focused, takes the key itself. Known limit: the check and the key are
@@ -170,7 +179,10 @@ export class Screencast {
     }
     if (input.kind === 'text') throw new Error('Text input reaches the page only through its field');
     const { kind, frameId: _frameId, ...params } = input;
-    await displayed.session.send(kind === 'mouse' ? 'Input.dispatchMouseEvent' : 'Input.dispatchKeyEvent', params);
+    const applied = displayed.received(pressed);
+    try {
+      await displayed.session.send(kind === 'mouse' ? 'Input.dispatchMouseEvent' : 'Input.dispatchKeyEvent', params);
+    } finally { applied(); }
   }
 
   private async observe(source: ScreenSource) {
@@ -301,7 +313,7 @@ export class Screencast {
         const header = ScreencastFrameHeaderSchema.parse({ frameId: ++this.frameId, size: bytes.length,
           width: frame.metadata.deviceWidth, height: frame.metadata.deviceHeight, url, focusOrigin });
         const ack = Promise.withResolvers<void>();
-        this.pending = { id: header.frameId, field, session: source.session, acknowledged: ack.resolve };
+        this.pending = { id: header.frameId, field, session: source.session, received: source.received, acknowledged: ack.resolve };
         await write(Buffer.concat([Buffer.from(JSON.stringify(header) + '\n'), bytes]));
         await ack.promise;
         if (!closed && source === this.source && open(source)) {

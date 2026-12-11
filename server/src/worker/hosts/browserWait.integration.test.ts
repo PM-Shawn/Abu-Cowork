@@ -43,7 +43,7 @@ async function typeInto(resource: NodeBrowserPage, text: string) {
  */
 async function screenOf(page: Page, resource: NodeBrowserPage) {
   const cast = new Screencast(await page.context().newCDPSession(page), () => screenContext(resource), () => 0,
-    error => error instanceof PageChangedDuringObservation, () => resource.navigating());
+    error => error instanceof PageChangedDuringObservation, () => resource.navigating(), () => () => {});
   const delivered: { frameId: number; url: string }[] = [];
   let arrived = Promise.withResolvers<void>();
   const display = new AbortController();
@@ -366,7 +366,7 @@ it('keeps showing the sign-in page while its embedded advert navigates every 60 
   page.on('frameattached', changed);
   page.on('framedetached', changed);
   const cast = new Screencast(await page.context().newCDPSession(page), () => screenContext(resource), () => version,
-    error => error instanceof PageChangedDuringObservation, () => resource.navigating());
+    error => error instanceof PageChangedDuringObservation, () => resource.navigating(), () => () => {});
   const display = new AbortController();
   let typed = 0;
   const refusals: unknown[] = [];
@@ -409,7 +409,7 @@ async function watchedScreen(page: Page, resource: NodeBrowserPage) {
   page.on('frameattached', changed);
   page.on('framedetached', changed);
   const cast = new Screencast(await page.context().newCDPSession(page), () => screenContext(resource), () => version,
-    error => error instanceof PageChangedDuringObservation, () => resource.navigating());
+    error => error instanceof PageChangedDuringObservation, () => resource.navigating(), () => () => {});
   const shown: { at: number; url: string; version: number }[] = [];
   const display = new AbortController();
   const serving = cast.serve(async bytes => {

@@ -53,6 +53,9 @@ function stillOpening(url: string): string {
 const DIALOG_TOOLS = ['abu-browser__get_dialog', 'abu-browser__handle_dialog'];
 /** Tools that replace or close the page without reading it. */
 const LEAVING_TOOLS = ['abu-browser__navigate', 'abu-browser__close_tab'];
+const KEY_FOCUS_MOVED = 'The keyboard focus is in another frame than the one the key was checked for; the key was not pressed. '
+  + 'Take a fresh snapshot before acting.';
+const PAYMENT_DIALOG_CLOSED = 'Error: The payment page opened a dialog, which was closed. The person handles the payment themselves.';
 
 /** An action's data for the model; after a navigation it carries where the document went. */
 function actionData(outcome: NodeBrowserActionOutcome): unknown {
@@ -142,19 +145,20 @@ export async function createNodeBrowserHost(options: {
   const downloads = await createNodeBrowserDownloads({ session: network.session, directory,
     browserContextId: lifecycle.browserContextId,
     workspace: ENV_WORKSPACE, maxBytes: 64 * 1024 * 1024, env: options.env,
-    async assertDocument(frameId, loaderId) {
+    async sameDocument(frameId, loaderId) {
       for (const tab of tabs.values()) {
         const record = tab.resource.findNative(frameId);
         if (!record) continue;
         const actual = await record.world.currentFrame();
-        if (actual.id === frameId && actual.loaderId === loaderId) return;
+        if (actual.id === frameId && actual.loaderId === loaderId) return true;
       }
-      throw new RuntimeCapabilityFailure('The original download document changed');
+      return false;
     },
-    heldByPerson(frameId) {
+    personDownload(frameId) {
       // The top frame of a page carries the page's target id.
       const tab = [...tabs.values()].find(candidate => candidate.network.nativeId === frameId || candidate.resource.findNative(frameId));
-      return tab && options.takeover.holds(tab.resource.page) ? options.signal : undefined;
+      if (!tab || !options.takeover.holds(tab.resource.page)) return undefined;
+      return options.takeover.claimDownload(tab.resource.page) ? options.signal : null;
     }, notifyFailure: failed });
   lifecycle.context.once('close', () => { network.beginClosing(); downloads.browserClosed(); });
   options.signal.addEventListener('abort', () => { network.beginClosing(); }, { once: true });
@@ -433,7 +437,7 @@ export async function createNodeBrowserHost(options: {
       { site, origin, targetId: target.nativeId }, { read: () => screenContext(tab.resource), navigating: () => tab.resource.navigating() }),
     async () => {
       if (!options.signal.aborted && !tab.resource.page.isClosed()) await network.closeTakeoverWindows(tab.network.nativeId);
-    });
+    }, tab.network.nativeId);
     if (!allowed) return { success: false, message: 'The person declined the browser step.' };
     logins.completed(site);
     const frames = await tab.resource.frames();
@@ -457,8 +461,8 @@ export async function createNodeBrowserHost(options: {
     const navigation = (name === 'abu-browser__create_tab' || name === 'abu-browser__navigate') && typeof input.url === 'string';
     const listing = ['abu-browser__get_tabs', 'abu-browser__list_tabs', 'abu-browser__get_downloads', 'abu-browser__connection_status'].includes(name);
     const tab = listing || name === 'abu-browser__create_tab' ? undefined : tabFor(input);
-    // While the page answers no command, only the dialog tools, and the tools that replace or close the page, run; they
-    // judge the frames the last scan observed.
+    // While a dialog is open only the dialog tools run, and while the top document is still opening only the tools that
+    // replace or close the page; they judge the frames the last scan observed.
     if (tab && dialogOpen(tab) && !DIALOG_TOOLS.includes(name)) return DIALOG_OPEN;
     const opening = tab?.resource.opening();
     if (opening !== undefined && !LEAVING_TOOLS.includes(name)) return stillOpening(opening);
@@ -469,8 +473,9 @@ export async function createNodeBrowserHost(options: {
     if (explicit && !frames.some(frame => frame.frameId === explicit)) return 'Error: Unknown browser frame';
     const relevant = explicit ? frameAncestry(frames, explicit) : frames;
     const origins = Object.fromEntries(relevant.flatMap(frame => frame.origin ? [[frame.frameId, frame.origin]] : []));
-    // A dialog answer acts on the document that opened the dialog.
-    const acted = explicit ?? (name === 'abu-browser__handle_dialog' && tab?.dialog ? tab.resource.dialogSource(tab.dialog.opening).frameId : 'f0');
+    // A dialog answer acts on the document that opened the dialog, and a key sent to no frame on the focused document.
+    const acted = explicit ?? (name === 'abu-browser__handle_dialog' && tab?.dialog ? tab.resource.dialogSource(tab.dialog.opening).frameId
+      : name === 'abu-browser__keyboard' && tab && readPage ? (await focusedRecord(tab)).frameId : 'f0');
     const paymentFrames = tab && !navigation && actsOnPage(name, input) ? await paymentFramesOf(tab, frames, acted, readPage) : [];
     const approvedConfig = options.config();
     const gate = listing ? undefined : evaluateCloudBrowserAction({ config: approvedConfig, mode: options.mode,
@@ -479,7 +484,15 @@ export async function createNodeBrowserHost(options: {
     const handled = await options.daemon.request('approvals.lookup', { toolUseId });
     if (handled) return handled.decision === 'allow' ? 'The person completed the browser step.' : 'The person declined the browser step.';
     if (tab && gate?.outcome === 'pauseForPayment') {
-      if (!readPage) return 'Error: The dialog belongs to a payment page; the task does not answer it.';
+      if (!readPage) {
+        if (tab.pairing) await tab.pairing;
+        // A dialog of a payment website keeps the page from answering until it closes; the person pays there.
+        if (isHighRiskUrl(tab.resource.page.url()) && tab.dialog && !tab.dialog.responding) {
+          await answerDialog(tab, false, undefined, true);
+          return PAYMENT_DIALOG_CLOSED;
+        }
+        return 'Error: The dialog belongs to a payment page; the task does not answer it.';
+      }
       return (await handoff(tab, 'payment', toolUseId, paymentTarget(tab, paymentFrames), name, input)).message;
     }
     if (tab && !navigation && readPage) {
@@ -566,30 +579,24 @@ export async function createNodeBrowserHost(options: {
     if (invocation.signal.aborted) stop();
     try { return await operation.result; } finally { invocation.signal.removeEventListener('abort', stop); }
   }
-  async function keyboard(tab: Tab, payload: Record<string, unknown>, invocation: NodeBrowserInvocation): Promise<NodeBrowserActionOutcome> {
+  /**
+   * The frame whose document receives a key pressed on the page: the one document that holds the focus with no frame
+   * focused in it (a frame that holds the focus passes it on to its own document), else the top document.
+   */
+  async function focusedRecord(tab: Tab) {
     await tab.resource.page.bringToFront();
-    let record = tab.resource.resolve();
-    let session = record.session;
-    let document = (await session.send('DOM.getDocument', { depth: 0 })).root.nodeId;
-    for (let depth = 0; ; depth++) {
-      if (depth > 8) throw new RuntimeCapabilityFailure('Focused document exceeds the frame limit');
-      const focus = await session.send('DOM.querySelector', { nodeId: document, selector: ':focus' });
-      if (!focus.nodeId) break;
-      const { node } = await session.send('DOM.describeNode', { nodeId: focus.nodeId, depth: 1, pierce: true });
-      if (!['IFRAME', 'FRAME'].includes(node.nodeName)) break;
-      if (!node.frameId) throw new RuntimeCapabilityFailure('Focused frame identity is unavailable');
-      const next = tab.resource.resolveNative(node.frameId);
-      if (next.session !== session) {
-        session = next.session;
-        document = (await session.send('DOM.getDocument', { depth: 0 })).root.nodeId;
-      } else {
-        const backend = node.contentDocument?.backendNodeId;
-        if (!backend) throw new RuntimeCapabilityFailure('Focused frame document is unavailable');
-        document = (await session.send('DOM.pushNodesByBackendIdsToFrontend', { backendNodeIds: [backend] })).nodeIds[0];
-        if (!document) throw new RuntimeCapabilityFailure('Focused frame document identity changed');
-      }
-      record = next;
+    const holding = [];
+    for (const frame of await tab.resource.frames()) {
+      const record = tab.resource.resolve(frame.frameId);
+      if (await record.world.focusedNode() !== null) holding.push(record);
     }
+    if (holding.length > 1) throw new RuntimeCapabilityFailure('More than one document holds the keyboard focus');
+    return holding[0] ?? tab.resource.resolve();
+  }
+  /** Presses a key in the focused document, which has to be the frame `judged` the payment check judged. */
+  async function keyboard(tab: Tab, payload: Record<string, unknown>, invocation: NodeBrowserInvocation, judged: string): Promise<NodeBrowserActionOutcome> {
+    const record = await focusedRecord(tab);
+    if (record.frameId !== judged) throw new NodeBrowserActionError(KEY_FOCUS_MOVED);
     const expected = record.frameId === 'f0' ? invocation.authorization.expectedOrigin
       : invocation.authorization.expectedFrameOrigins?.[record.frameId];
     if (!expected || record.origin !== expected) throw new RuntimeCapabilityFailure('The focused document has no matching origin approval');
@@ -683,8 +690,11 @@ export async function createNodeBrowserHost(options: {
           const navigating = action === 'navigate' && typeof payload.url === 'string';
           const topUrl = navigating ? String(payload.url) : tab.resource.page.url();
           const relevant = navigating ? [] : typeof payload.frameId === 'string' ? frameAncestry(frames, payload.frameId) : frames;
+          // A key the model sends to no frame goes to the document that holds the focus.
+          const actedFrame = typeof payload.frameId === 'string' ? payload.frameId
+            : action === 'keyboard' && readPage ? (await focusedRecord(tab)).frameId : 'f0';
           const paymentFrames = !navigating && actsOnPage(invocation.toolName, invocation.input)
-            ? await paymentFramesOf(tab, frames, typeof payload.frameId === 'string' ? payload.frameId : 'f0', readPage) : [];
+            ? await paymentFramesOf(tab, frames, actedFrame, readPage) : [];
           const facts = { mode: options.mode, ceiling: options.ceiling, name: invocation.toolName, input: invocation.input,
             topUrl, frames: relevant, paymentFrames };
           const latestConfig = options.config();
@@ -769,7 +779,7 @@ export async function createNodeBrowserHost(options: {
             if (invocation.authorization.expectedOrigin !== main.origin) throw new RuntimeCapabilityFailure('Script origin changed after approval');
             invocation.signal.throwIfAborted();
             data = outcomeData(await untilStopped(main.world.evaluateMain(String(payload.code)), invocation));
-          } else if (action === 'keyboard') data = outcomeData(await keyboard(tab, payload, invocation));
+          } else if (action === 'keyboard') data = outcomeData(await keyboard(tab, payload, invocation, actedFrame));
           else if (action === 'download') {
             const frame = tab.resource.resolve(typeof payload.frameId === 'string' ? payload.frameId : 'f0');
             if (payload.expectedOrigin !== frame.origin) throw new RuntimeCapabilityFailure('Download origin changed after approval');

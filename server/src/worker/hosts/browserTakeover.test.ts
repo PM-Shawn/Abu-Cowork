@@ -62,12 +62,17 @@ it.each([
   ['the failure of closing the windows after a takeover that ended', undefined, new Error('Target.closeTarget: Internal error'), 'Internal error'],
 ] as const)('closes the takeover\'s windows after it ends and throws %s', async (_case, takeover, closing, thrown) => {
   const closed = vi.fn(async () => { throw closing; });
-  await expect(closingTakeoverWindows(takeover ? Promise.reject(takeover) : Promise.resolve(true), closed)).rejects.toThrow(thrown);
-  expect(closed).toHaveBeenCalledOnce();
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    await expect(closingTakeoverWindows(takeover ? Promise.reject(takeover) : Promise.resolve(true), closed, 'TARGET-1')).rejects.toThrow(thrown);
+    expect(closed).toHaveBeenCalledOnce();
+    // A closing failure the takeover's own failure hides leaves one line naming the page and the error.
+    expect(logged.mock.calls).toEqual(takeover ? [['[browser] Closing the windows of a takeover failed', 'TARGET-1', closing.message]] : []);
+  } finally { logged.mockRestore(); }
 });
 
 it('closes the takeover\'s windows after it ends and returns the person\'s answer', async () => {
   const closed = vi.fn(async () => {});
-  await expect(closingTakeoverWindows(Promise.resolve(false), closed)).resolves.toBe(false);
+  await expect(closingTakeoverWindows(Promise.resolve(false), closed, 'TARGET-1')).resolves.toBe(false);
   expect(closed).toHaveBeenCalledOnce();
 });

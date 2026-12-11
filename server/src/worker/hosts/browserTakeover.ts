@@ -4,6 +4,7 @@ import type { DaemonChannel } from '../daemonChannel';
 import type { BrowserHandoffKind, WaitDetail } from '../waits';
 import { captureBrowserStorage } from './browserLoginState';
 import { PageChangedDuringObservation } from './nodeBrowserWorld';
+import { DOWNLOAD_CLAIM_MS } from './nodeBrowserDownloads';
 
 type BrowserInput = Parameters<Screencast['input']>[0];
 
@@ -18,13 +19,19 @@ interface Transfer {
   closing?: Promise<void>;
 }
 /**
- * The takeover's answer, once `closeWindows` has closed the windows it leaves behind. A failure of the takeover is
- * thrown before a failure of closing them.
+ * The takeover's answer, once `closeWindows` has closed the windows the takeover of page `targetId` leaves behind. A
+ * failure of the takeover is thrown before a failure of closing them, which is then logged.
  */
-export async function closingTakeoverWindows<T>(waiting: Promise<T>, closeWindows: () => Promise<void>): Promise<T> {
+export async function closingTakeoverWindows<T>(waiting: Promise<T>, closeWindows: () => Promise<void>, targetId: string): Promise<T> {
   const [waited] = await Promise.allSettled([waiting]);
   const [closed] = await Promise.allSettled([closeWindows()]);
-  if (waited.status === 'rejected') throw waited.reason;
+  if (waited.status === 'rejected') {
+    if (closed.status === 'rejected') {
+      console.error('[browser] Closing the windows of a takeover failed', targetId,
+        closed.reason instanceof Error ? closed.reason.message : String(closed.reason));
+    }
+    throw waited.reason;
+  }
   if (closed.status === 'rejected') throw closed.reason;
   return waited.value;
 }
@@ -58,8 +65,34 @@ export class BrowserHandoffRequired extends Error {
   }
 }
 
+/**
+ * What the person's inputs to one page claim: the first download the page begins from a press of a mouse button or a
+ * key, or text, until `DOWNLOAD_CLAIM_MS` after the inputs since that press were applied.
+ */
+interface PersonClaim { claimed: boolean; open: boolean; applying: number; expiry?: ReturnType<typeof setTimeout> }
+
 export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, signal: AbortSignal) {
   let waiting: Handoff | undefined;
+  const claims = new WeakMap<Page, PersonClaim>();
+
+  /** Records the person's inputs to `page` as they reach it. */
+  function received(page: Page): ScreenSource['received'] {
+    return pressed => {
+      let claim = claims.get(page);
+      if (pressed) {
+        clearTimeout(claim?.expiry);
+        claim = { claimed: false, open: true, applying: 0 };
+        claims.set(page, claim);
+      }
+      if (!claim?.open) return () => {};
+      const current = claim;
+      current.applying++;
+      clearTimeout(current.expiry);
+      return () => {
+        if (--current.applying === 0) current.expiry = setTimeout(() => { current.open = false; }, DOWNLOAD_CLAIM_MS);
+      };
+    };
+  }
 
   function current({ toolUseId }: Pick<TransferIdentity, 'toolUseId'>): Handoff {
     signal.throwIfAborted();
@@ -90,7 +123,8 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
 
   function source(handoff: Handoff, active: Transfer, window: Window): ScreenSource {
     return { session: active.sessions.get(window)!, context: window.screen.read, documentVersion: () => window.documentVersion,
-      navigating: window.screen.navigating, opened: window !== handoff.windows[0], closed: () => window.page.isClosed() };
+      navigating: window.screen.navigating, opened: window !== handoff.windows[0], closed: () => window.page.isClosed(),
+      received: received(window.page) };
   }
 
   /** Shows `window` on the screen of the takeover, when the screen is open. */
@@ -180,7 +214,11 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
           // The step goes on in the page that waited; the windows opened during the takeover close with it.
           const windows = handoff.windows;
           handoff.windows = [];
-          for (const window of windows) window.unwatch();
+          for (const window of windows) {
+            window.unwatch();
+            clearTimeout(claims.get(window.page)?.expiry);
+            claims.delete(window.page);
+          }
           if (!signal.aborted && browser.isConnected()) {
             for (const window of windows.slice(1)) if (!window.page.isClosed()) await window.page.close();
           }
@@ -190,6 +228,13 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
     /** Whether `page` is the page waiting for the person or a window opened from it during the takeover. */
     holds(page: Page): boolean {
       return waiting?.windows.some(window => window.page === page) ?? false;
+    },
+    /** Whether an input of the person still claims a download `page` begins; each claim is taken once. */
+    claimDownload(page: Page): boolean {
+      const claim = claims.get(page);
+      if (!claim?.open || claim.claimed) return false;
+      claim.claimed = true;
+      return true;
     },
     /** A window `opener` opened during the takeover: the screen shows it until it closes. */
     async opened(page: Page, opener: Page, screen: ScreenReader) {
@@ -217,7 +262,7 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
         const original = handoff.windows[0];
         const active: Transfer = { id: identity.transferId, sessions,
           cast: new Screencast(sessions.get(original)!, original.screen.read, () => original.documentVersion,
-            error => error instanceof PageChangedDuringObservation, original.screen.navigating),
+            error => error instanceof PageChangedDuringObservation, original.screen.navigating, received(original.page)),
           signal: new AbortController() };
         handoff.transfer = active;
         if (handoff.shown !== original) active.cast.show(source(handoff, active, handoff.shown));

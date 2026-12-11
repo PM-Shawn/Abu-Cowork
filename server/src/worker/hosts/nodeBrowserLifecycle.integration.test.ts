@@ -35,7 +35,7 @@ it('opens a private context over the environment pipe and inserts composed text 
         reserveReferences: () => 0, assertActive() {}, notifyFailure(error) { throw error; } });
       const session = await host.context.newCDPSession(page);
       const cast = new Screencast(session, () => screenContext(resource), () => 1, error => error instanceof PageChangedDuringObservation,
-        () => resource.navigating());
+        () => resource.navigating(), () => () => {});
       const frame = Promise.withResolvers<void>();
       const display = new AbortController();
       const transfer = cast.serve(async () => frame.resolve(), display.signal);

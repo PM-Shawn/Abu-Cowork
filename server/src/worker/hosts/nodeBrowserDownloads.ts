@@ -34,7 +34,8 @@ export const DOWNLOAD_CLAIM_MS = 3_000;
 
 /**
  * Chromium GUIDs and native frame leases own downloads through their original end. A download that begins in a page
- * the person holds during a takeover is the person's, and is saved for the task as well.
+ * the person holds during a takeover is the person's: it is saved for the task when an input of the person claims it,
+ * and cancelled otherwise.
  */
 export async function createNodeBrowserDownloads(options: {
   session: CDPSession;
@@ -43,9 +44,13 @@ export async function createNodeBrowserDownloads(options: {
   workspace: string;
   maxBytes: number;
   env: EnvFiles;
-  assertDocument(frameId: string, loaderId: string): Promise<void>;
-  /** The run's signal when the frame belongs to a page the person holds in a takeover. */
-  heldByPerson(frameId: string): AbortSignal | undefined;
+  /** Whether the frame still shows the document `loaderId` names. */
+  sameDocument(frameId: string, loaderId: string): Promise<boolean>;
+  /**
+   * For a frame of a page the person holds in a takeover: the run's signal when an input of the person claims the
+   * download, and null when none does. Undefined for a page the person does not hold.
+   */
+  personDownload(frameId: string): AbortSignal | null | undefined;
   notifyFailure(error: RuntimeCapabilityFailure): void;
 }) {
   const records = new Map<string, DownloadRecord>();
@@ -76,11 +81,14 @@ export async function createNodeBrowserDownloads(options: {
     record.path = target;
   }
   const began = (event: { guid: string; frameId: string; url: string; suggestedFilename: string }) => {
-    const found = leases.get(event.frameId);
+    // A page the person holds is theirs: no lease of an earlier action of the model claims its downloads.
+    const person = options.personDownload(event.frameId);
+    const found = person === undefined ? leases.get(event.frameId) : undefined;
     const lease = found && !found.claimed && !found.invocation.signal.aborted ? found : undefined;
-    const person = lease ? undefined : options.heldByPerson(event.frameId);
-    const signal = lease?.invocation.signal ?? person;
-    if (closing || !signal || signal.aborted) {
+    // Set once the action ended: the lease claims the download within `DOWNLOAD_CLAIM_MS` after.
+    const lingering = lease?.expiry !== undefined;
+    const signal = person === undefined ? lease?.invocation.signal : person;
+    if (closing || (signal === undefined && person !== null) || signal?.aborted) {
       observe(options.session.send('Browser.cancelDownload', { guid: event.guid, browserContextId: options.browserContextId }));
       return;
     }
@@ -105,13 +113,31 @@ export async function createNodeBrowserDownloads(options: {
       },
     };
     records.set(record.id, record);
+    /** Ends the download with nothing saved for the task, and removes what Chromium already wrote. */
+    const discard = async () => {
+      record.state = 'cancelled';
+      await record.cancel();
+      await nativeEnd;
+      if (record.nativeCompleted) await options.env.remove(path.posix.join(options.directory, record.id));
+    };
+    if (!signal) {
+      // The person's page began it, and no input of the person claims it.
+      const discarded = discard();
+      record.completion = discarded;
+      observe(discarded);
+      return;
+    }
     if (lease) lease.claimed = record;
     // The person's page is theirs to move; a model action's download belongs to the document the action reached.
-    const verified = lease ? options.assertDocument(event.frameId, lease.loaderId) : undefined;
+    const verified = lease ? options.sameDocument(event.frameId, lease.loaderId) : true;
     const abort = () => { observe(record.cancel()); };
     const completion = (async () => {
       try {
-        await verified;
+        if (!await verified) {
+          // A later document of the frame began it after the action ended: it is no result of the action.
+          if (lingering) return await discard();
+          throw new RuntimeCapabilityFailure('The original download document changed');
+        }
         await nativeEnd;
         if (record.nativeCompleted) { await save(record, signal); record.state = 'completed'; }
       } catch (cause) {

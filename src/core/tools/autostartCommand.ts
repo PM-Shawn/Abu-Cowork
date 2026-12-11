@@ -1049,21 +1049,23 @@ function changesFolder(stage: Stage, context: LineContext): boolean {
     return true;
   }
   const value = pathValue(target, context.reading);
-  const { folder } = context;
-  if (value === '-') {
-    moveTo(context.previousFolder);
-  } else if (value.includes(COMPUTED)) {
-    moveTo({ kind: 'unknown' });
-  } else if (isAbsolutePath(value)) {
-    moveTo(folderAt('known', value));
-  } else if (folder.kind === 'known') {
-    moveTo(folderAt('known', canonicalPath(`${folder.path}/${value}`)));
-  } else if (folder.kind === 'start') {
-    moveTo(folderAt('start', canonicalPath(folder.rel ? `${folder.rel}/${value}` : value)));
-  } else {
-    moveTo({ kind: 'unknown' });
-  }
+  moveTo(value === '-' ? context.previousFolder : folderFor(value, context.folder));
   return true;
+}
+
+/** The folder a folder word leads to from `folder` (`cd <dir>`, `start /d <dir>`, `Start-Process -WorkingDirectory <dir>`). */
+function folderFor(value: string, folder: WorkingFolder): WorkingFolder {
+  if (value.includes(COMPUTED)) return { kind: 'unknown' };
+  if (isAbsolutePath(value)) return folderAt('known', value);
+  if (folder.kind === 'known') return folderAt('known', canonicalPath(`${folder.path}/${value}`));
+  if (folder.kind === 'start') return folderAt('start', canonicalPath(folder.rel ? `${folder.rel}/${value}` : value));
+  return { kind: 'unknown' };
+}
+
+/** The context of a program started in another folder: the folder of its `start /d` or `-WorkingDirectory` word, read as `cd` reads it. */
+function startedIn(context: LineContext, folderWord: string | undefined, reading: ShellReading): LineContext {
+  if (folderWord === undefined) return context;
+  return { ...context, previousFolder: context.folder, folder: folderFor(pathValue(folderWord, reading), context.folder) };
 }
 
 /** The working folder at a canonical path; unknown past `MAX_FOLDER_DEPTH` segments or `MAX_FOLDER_LENGTH` characters. */
@@ -1421,7 +1423,12 @@ function startProcessParameter(name: string): string | null {
   return matches.length === 1 ? matches[0] : null;
 }
 
-function powerShellArgs(words: string[]): PowerShellArgs {
+/**
+ * A cmdlet's words as named parameters and positional words. A parameter in
+ * `POWERSHELL_SWITCHES`, or one `isSwitch` names (a cmdlet's own switch under
+ * any prefix of its name), takes no value.
+ */
+function powerShellArgs(words: string[], isSwitch: (name: string) => boolean = () => false): PowerShellArgs {
   const result: PowerShellArgs = { named: [], positional: [] };
   for (let index = 0; index < words.length; index++) {
     const match = /^-([A-Za-z][\w-]*)(?::([\s\S]*))?$/.exec(words[index]);
@@ -1429,7 +1436,7 @@ function powerShellArgs(words: string[]): PowerShellArgs {
       result.positional.push(words[index]);
     } else if (match[2] !== undefined) {
       result.named.push({ name: match[1].toLowerCase(), value: match[2] });
-    } else if (POWERSHELL_SWITCHES.has(match[1].toLowerCase()) || index + 1 >= words.length) {
+    } else if (POWERSHELL_SWITCHES.has(match[1].toLowerCase()) || isSwitch(match[1].toLowerCase()) || index + 1 >= words.length) {
       result.named.push({ name: match[1].toLowerCase(), value: null });
     } else {
       result.named.push({ name: match[1].toLowerCase(), value: words[++index] });
@@ -1878,11 +1885,13 @@ function judgeStage(stage: Stage, index: number, stages: Stage[], context: LineC
       return;
     }
     case 'copy-item': case 'move-item': {
-      const ps = powerShellArgs(args);
+      // Copy-Item has one parameter that starts with `r`: `-r`, `-rec` are `-Recurse` (`cp -r <src> <dest>`).
+      const recurse = (name: string) => stage.program === 'copy-item' && 'recurse'.startsWith(name);
+      const ps = powerShellArgs(args, recurse);
       const sources = (named(ps, 'path', 'literalpath') ?? ps.positional[0]);
       const destination = named(ps, 'destination') ?? (named(ps, 'path', 'literalpath') ? ps.positional[0] : ps.positional[1]);
       // A folder copied with `-Recurse` lands with all it holds (`judgeUnixCopy`).
-      const tree = stage.program === 'copy-item' && ps.named.some(({ name }) => name === 'recurse');
+      const tree = ps.named.some(({ name }) => recurse(name));
       if (destination) {
         writes(destination, context, sources ? [sources] : undefined);
         if (sources) {
@@ -2852,12 +2861,17 @@ function judgeHandedScript(stage: Stage, index: number, stages: Stage[], context
   }
   if (stage.program === 'start-process') {
     if (reading === 'cmd') {
-      // cmd's `start ["title"] [/d <dir>] [/b /wait /min …] <program> <arguments>`.
+      // cmd's `start ["title"] [/d <dir>] [/b /wait /min …] <program> <arguments>`: the program runs in the folder of `/d`.
       let at = /^"/.test(rest[0] ?? '') ? 1 : 0;
-      while (at < rest.length && /^\//.test(rest[at])) at += /^\/(?:d|node|affinity)$/i.test(rest[at]) ? 2 : 1;
+      let folderWord: string | undefined;
+      while (at < rest.length && /^\//.test(rest[at])) {
+        if (/^\/d$/i.test(rest[at])) folderWord = rest[at + 1];
+        at += /^\/(?:d|node|affinity)$/i.test(rest[at]) ? 2 : 1;
+      }
       if (at >= rest.length) return false;
-      const inner = parseStage(rest.slice(at).join(' '), context);
-      judgeStage(inner, 0, [inner], context);
+      const runIn = startedIn(context, folderWord, reading);
+      const inner = parseStage(rest.slice(at).join(' '), runIn);
+      judgeStage(inner, 0, [inner], runIn);
       return true;
     }
     // `Start-Process [-FilePath] <file> [[-ArgumentList] <string[]>]`: PowerShell joins the elements of the list
@@ -2880,6 +2894,11 @@ function judgeHandedScript(stage: Stage, index: number, stages: Stage[], context
     for (const name of ['filepath', 'argumentlist']) {
       if (!bound.has(name) && unnamed.length > 0) bound.set(name, unnamed.shift() as string);
     }
+    // PowerShell writes the program's output and errors to the files of the two redirections, from its own location.
+    for (const name of ['redirectstandardoutput', 'redirectstandarderror']) {
+      const target = bound.get(name);
+      if (target !== undefined) writes(target, context);
+    }
     const file = bound.get('filepath');
     const list = bound.get('argumentlist');
     if (file === undefined) return false;
@@ -2889,7 +2908,7 @@ function judgeHandedScript(stage: Stage, index: number, stages: Stage[], context
     if (elements.some((element) => pathValue(element, reading).includes(COMPUTED))) findings.unclear = true;
     const program = shellValue(file, reading);
     const commandLine = [/\s/.test(program) ? `"${program}"` : program, ...elements.map((element) => shellValue(element, reading))].join(' ');
-    const asRun = nested(context, 'cmd');
+    const asRun = startedIn(nested(context, 'cmd'), bound.get('workingdirectory'), reading);
     const inner = parseStage(commandLine, asRun);
     judgeStage(inner, 0, [inner], asRun);
     return true;

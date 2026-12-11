@@ -1796,4 +1796,86 @@ describe('commandSafety · start-at-sign-in locations', () => {
       });
     });
   });
+
+  describe("re-check 9 (12-11): Shawn's rows", () => {
+    const reasons = () => getI18n().toolResult.commandSafety;
+    const CMD_STARTUP = STARTUP.replace('$env:APPDATA', '%APPDATA%');
+    const PROGRAMS = '$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs';
+
+    describe("1. cmd's start runs its program in the folder of /d, as after cd", () => {
+      it.each([
+        `cmd /c start /d "${CMD_STARTUP}" cmd /c copy C:\\x.bat .`,
+        `cmd /c start "" /d "${CMD_STARTUP}" xcopy C:\\x.bat .`,
+        `cmd /c start /b /d "${CMD_STARTUP}" cmd /c "echo calc > x.bat"`,
+        // control: the same folder given by Set-Location
+        `Set-Location "${STARTUP}"; Start-Process cmd -ArgumentList '/c copy C:\\x.bat .'`,
+      ])('[Windows] refuses: %s', (command) => {
+        on('windows');
+        expect(analyzeCommand(command)).toMatchObject({ level: 'block', reason: reasons().blockAutostart });
+      });
+
+      it('[Windows] reads notepad started in a place as notepad given the file in that place, a program that only opens a file for the user', () => {
+        on('windows');
+        expect(level(`cmd /c start /d "${CMD_STARTUP}" notepad x.bat`)).toBe(level(`notepad "${STARTUP}\\x.bat"`));
+        expect(level(`cmd /c start /d "${CMD_STARTUP}" notepad x.bat`)).toBe(level(`Set-Location "${STARTUP}"; notepad x.bat`));
+      });
+
+      it('[Windows] keeps dev\'s verdict for a program started in a folder that is no place', () => {
+        on('windows');
+        expect(level('cmd /c start /d C:\\proj npm run dev')).toBe('safe');
+      });
+    });
+
+    describe('2. Start-Process writes the files of -RedirectStandardOutput and -RedirectStandardError, and runs its program in -WorkingDirectory', () => {
+      it.each([
+        `Start-Process cmd '/c echo calc' -RedirectStandardOutput "${STARTUP}\\x.bat"`,
+        `Start-Process cmd '/c echo calc' -rso "${STARTUP}\\x.bat"`,
+        `Start-Process cmd '/c echo calc 1>&2' -RedirectStandardError "${STARTUP}\\x.bat"`,
+        "Start-Process cmd '/c echo calc' -RedirectStandardOutput $PROFILE",
+        `Start-Process cmd -WorkingDirectory "${STARTUP}" -ArgumentList '/c copy C:\\x.bat .'`,
+        `Start-Process xcopy -WorkingDirectory "${STARTUP}" -ArgumentList 'C:\\x.bat','.'`,
+        // control: the same write by a redirection of the shell
+        `ipconfig > "${STARTUP}\\x.bat"`,
+      ])('[Windows] refuses: %s', (command) => {
+        on('windows');
+        expect(analyzeCommand(command)).toMatchObject({ level: 'block', reason: reasons().blockAutostart });
+      });
+
+      it.each([
+        "Start-Process node -ArgumentList 'server.js' -RedirectStandardOutput out.log -RedirectStandardError err.log",
+        "Start-Process node -WorkingDirectory C:\\proj -ArgumentList 'server.js'",
+      ])('[Windows] keeps dev\'s verdict for output files and folders that are no place: %s', (command) => {
+        on('windows');
+        expect(autostartCommand(command)).toBeNull();
+      });
+    });
+
+    describe('3. Copy-Item reads -r and -rec as -Recurse, before or after the paths', () => {
+      it.each([
+        `cp -r C:\\src\\Startup "${PROGRAMS}"`,
+        `cp C:\\src\\Startup "${PROGRAMS}" -r`,
+        `Copy-Item -rec C:\\src\\Startup "${PROGRAMS}"`,
+      ])('[Windows] refuses a copy of a Startup folder into place: %s', (command) => {
+        on('windows');
+        expect(autostartCommand(command)?.level).toBe('block');
+      });
+
+      it.each([
+        'cp -r C:\\src\\Roaming $env:USERPROFILE\\AppData',
+        'Copy-Item -r C:\\src\\Roaming $env:USERPROFILE\\AppData',
+        'Copy-Item C:\\src\\Roaming $env:USERPROFILE\\AppData -rec',
+      ])('[Windows] asks with the reason of a write into a folder that holds a place: %s', (command) => {
+        on('windows');
+        expect(autostartCommand(command)).toEqual({ level: 'warn', reason: reasons().warnWritesInAutostartHolder });
+      });
+
+      it.each([
+        'cp -r C:\\src\\proj C:\\dest',
+        'Copy-Item -r .\\a .\\b -Force',
+      ])('[Windows] keeps dev\'s verdict for a copy whose folder holds no place: %s', (command) => {
+        on('windows');
+        expect(autostartCommand(command)).toBeNull();
+      });
+    });
+  });
 });

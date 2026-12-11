@@ -50,10 +50,6 @@ test.afterEach(async () => {
   dataRoot = undefined;
 });
 
-function commandCall(id: string, command: string): MockReplyPlan {
-  return { kind: 'tool-call', toolCallId: id, toolName: 'run_command', arguments: { command } };
-}
-
 /**
  * Long output from `node -e` instead of seq / head / tr / /dev/zero, which PowerShell does not have.
  * Double quotes outside and single quotes inside read the same in zsh, bash and PowerShell.
@@ -66,9 +62,16 @@ function countTo(n: number): string {
   return `node -e "for(let i=1;i<=${n};i++)console.log(i)"`;
 }
 
-/** The step's title: the command cut to 20 characters, as the work process shows it. */
-function stepTitle(command: string): string {
-  return `执行 ${command.length > 20 ? `${command.slice(0, 20)}...` : command}`;
+/** The plain-language purpose each command carries; a step is titled by it, not by the command. */
+const PURPOSES: Record<string, string> = {
+  [COUNT_TO_60]: '数到六十',
+  'echo hi': '打一声招呼',
+  [ONE_LONG_LINE]: '写出一整行字母',
+  [COUNT_TO_30000]: '数到三万',
+};
+
+function commandCall(id: string, command: string): MockReplyPlan {
+  return { kind: 'tool-call', toolCallId: id, toolName: 'run_command', arguments: { command, purpose: PURPOSES[command] } };
 }
 
 function finalReply(): MockReplyPlan {
@@ -221,7 +224,7 @@ test('a long result folds to its first and last lines and shows all of it, a sho
   await runTurn(page);
   await showSteps(page);
 
-  const long = await openBlock(stepRow(page, stepTitle(COUNT_TO_60)), '结果');
+  const long = await openBlock(stepRow(page, PURPOSES[COUNT_TO_60]), '结果');
   const showAll = long.getByRole('button', { name: '显示全部 60 行', exact: true });
   await expect(showAll).toBeVisible();
   expect(await shownLines(long)).not.toContain('30');
@@ -231,13 +234,13 @@ test('a long result folds to its first and last lines and shows all of it, a sho
   await expect(showAll).toHaveCount(0);
   await shot(page, '02-all');
 
-  const short = await openBlock(stepRow(page, '执行 echo hi'), '结果');
+  const short = await openBlock(stepRow(page, PURPOSES['echo hi']), '结果');
   await expect(short).toContainText('hi');
   await expect(short.getByRole('button', { name: /^显示全部/ })).toHaveCount(0);
 
   const reopened = await reopenConversation();
   await showSteps(reopened);
-  const afterRestart = await openBlock(stepRow(reopened, stepTitle(COUNT_TO_60)), '结果');
+  const afterRestart = await openBlock(stepRow(reopened, PURPOSES[COUNT_TO_60]), '结果');
   await afterRestart.getByRole('button', { name: '显示全部 60 行', exact: true }).click();
   expect(await shownLines(afterRestart)).toContain('30');
   await shot(reopened, '03-all-after-restart');
@@ -252,7 +255,7 @@ test('one long line folds by characters and shows all of it', async () => {
   await runTurn(page);
   await showSteps(page);
 
-  const area = await openBlock(stepRow(page, stepTitle(ONE_LONG_LINE)), '结果');
+  const area = await openBlock(stepRow(page, PURPOSES[ONE_LONG_LINE]), '结果');
   const showAll = area.getByRole('button', { name: /^显示全部 \d+ 个字符$/ });
   await expect(showAll).toBeVisible();
   await shot(page, '04-chars-folded');
@@ -270,7 +273,7 @@ test('where Abu read only the start and end of a long output, the result says ho
   await runTurn(page);
   await showSteps(page);
 
-  const area = await openBlock(stepRow(page, stepTitle(COUNT_TO_30000)), '结果');
+  const area = await openBlock(stepRow(page, PURPOSES[COUNT_TO_30000]), '结果');
   await area.getByRole('button', { name: /^显示全部 \d+ 行$/ }).click();
   await expect(area.getByText(/^内容过长，阿布没有读取中间的 \d+ 个字符$/)).toBeVisible();
   expect(await shownLines(area)).toContain('30000');
@@ -309,7 +312,7 @@ test('a finished step shows all of its result while the turn is still running', 
   await expect(page.getByText('正在整理结果')).toBeVisible({ timeout: REPLY_TIMEOUT });
   await openGroup(page);
 
-  const area = await openBlock(stepRow(page, stepTitle(COUNT_TO_60)), '结果');
+  const area = await openBlock(stepRow(page, PURPOSES[COUNT_TO_60]), '结果');
   await area.getByRole('button', { name: '显示全部 60 行', exact: true }).click();
   expect(await shownLines(area)).toContain('30');
   await shot(page, '07-all-while-running');

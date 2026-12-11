@@ -41,6 +41,7 @@
  *    does not give into a folder that holds a place (the home folder,
  *    `~/Library`, `~/.config`), given as a path or relative to a known working
  *    folder (`rsync -a dotfiles/ ~/`, `tar x -C ~`, `cd ~ && unzip x.zip`,
+ *    a folder copied whole as `~/Library` (`cp -r src/Library ~`),
  *    `git pull` or `echo x > "$f"` in the home folder), with a reason of its
  *    own, as the line need not name a place; when a stage that is not a read
  *    (a write, a link, a removal, a program it does not model) is given a path
@@ -769,9 +770,11 @@ function writes(word: string, context: LineContext, onSelf?: string[]): void {
  * given as a path or relative to a known working folder (`cd ~ && unzip x`),
  * with its own reason: the line need not name a place.
  */
-function writesInto(word: string, context: LineContext): void {
+function writesInto(word: string, context: LineContext, onSelf?: string[]): void {
   for (const value of expanded(word, context)) {
     const { place, segments } = locate(value, context);
+    // `cp -r ~/Library .` in the home folder copies the folder onto itself, which `cp` refuses.
+    if (onSelf?.some((source) => sameFile(value, source, context))) continue;
     if (place === 'autostart') context.findings.block = true;
     else if (place === 'maybe') {
       context.findings.unclear = true;
@@ -1873,11 +1876,14 @@ function judgeStage(stage: Stage, index: number, stages: Stage[], context: LineC
       const ps = powerShellArgs(args);
       const sources = (named(ps, 'path', 'literalpath') ?? ps.positional[0]);
       const destination = named(ps, 'destination') ?? (named(ps, 'path', 'literalpath') ? ps.positional[0] : ps.positional[1]);
+      // A folder copied with `-Recurse` lands with all it holds (`judgeUnixCopy`).
+      const tree = stage.program === 'copy-item' && ps.named.some(({ name }) => name === 'recurse');
       if (destination) {
         writes(destination, context, sources ? [sources] : undefined);
         if (sources) {
           const name = baseName(sources, context);
           if (name === null) writesInto(destination, context);
+          else if (tree) writesInto(joinWord(destination, name), context, [sources]);
           else writes(joinWord(destination, name), context, [sources]);
         } else {
           writesInto(destination, context);
@@ -2282,11 +2288,22 @@ const COPY_VALUED: Record<string, string[]> = {
   ditto: ['--arch', '--bom'],
 };
 
+/** The flags that make `cp`, `rsync` and `scp` copy folders whole, and the short options of each that take a value. */
+const RECURSIVE_COPY: Record<string, { flags: string; valued: string }> = {
+  cp: { flags: 'rRa', valued: 'St' },
+  rsync: { flags: 'ra', valued: 'efBT' },
+  scp: { flags: 'r', valued: 'iPoFclSJ' },
+};
+
 /**
  * `cp`, `mv`, `install`, `ln`, `rsync`, `scp`, `ditto`: the destination and
  * each source's name inside it; contents copied in (`rsync src/`, `ditto`) as
  * names not given; `mv` out of an autostart place takes the entry away; `ln`
- * makes a second name for its source.
+ * makes a second name for its source. A folder copied whole (`cp -r`, `rsync
+ * -a`, `scp -r`) lands as `<destination>/<name>` with all it holds, merged
+ * into a folder of that name that is there (`cp -r src/Library ~` writes
+ * `~/Library/LaunchAgents/…`): files of names not given written into that
+ * folder.
  */
 function judgeUnixCopy(stage: Stage, context: LineContext): void {
   const { reading } = context;
@@ -2312,6 +2329,9 @@ function judgeUnixCopy(stage: Stage, context: LineContext): void {
   }
   const remote = (word: string) => /^(?:[^/\\\s]{2,}:|rsync:\/\/)/.test(shellValue(word, reading));
   if (stage.program === 'ln') for (const source of sources) links(source, context);
+  const recursive = RECURSIVE_COPY[stage.program];
+  const tree = recursive !== undefined && ([...recursive.flags].some((flag) => hasShortFlag(args, flag, recursive.valued, reading))
+    || vals.some((value) => /^--(?:recursive|archive)$/.test(value)));
   if (destination === undefined) return;
   if ((stage.program === 'rsync' || stage.program === 'scp') && remote(destination)) {
     // A copy to this machine over ssh lands in its home folder (a relative path starts there).
@@ -2323,6 +2343,7 @@ function judgeUnixCopy(stage: Stage, context: LineContext): void {
   for (const source of sources) {
     const name = stage.program === 'ditto' ? null : baseName(source, context);
     if (name === null) writesInto(destination, context);
+    else if (tree) writesInto(joinWord(destination, name), context, [source]);
     else writes(joinWord(destination, name), context, [source]);
   }
   if (stage.program === 'mv') for (const source of sources) removes(source, context);

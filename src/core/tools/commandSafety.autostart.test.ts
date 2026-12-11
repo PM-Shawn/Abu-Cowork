@@ -1635,6 +1635,57 @@ describe('commandSafety · start-at-sign-in locations', () => {
       });
     });
 
+    describe('3. a recursive copy writes into the folder it makes or merges into', () => {
+      it.each([
+        ['cp -r /tmp/src/Library ~', undefined],
+        ['cp -R /tmp/src/.config ~', undefined],
+        ['rsync -a /tmp/src/Library ~', undefined],
+        ['cp -r /tmp/src/Library .', '/Users/alice'],
+        ['cp -a /tmp/src/Library ~/', undefined],
+        ['rsync -r /tmp/src/.config ~/', undefined],
+        ['scp -r host:src/Library ~', undefined],
+        ['ditto /tmp/src/Library ~/Library', undefined],
+      ] as const)('[macOS] asks with the reason of a write into a folder that holds a place: %s (cwd %s)', (command, cwd) => {
+        on('macos');
+        expect(autostartCommand(command, { cwd })).toEqual({ level: 'warn', reason: reasons().warnWritesInAutostartHolder });
+      });
+
+      it('[Windows] asks for Copy-Item -Recurse into $env:USERPROFILE\\AppData', () => {
+        on('windows');
+        expect(autostartCommand('Copy-Item C:\\src\\Roaming -Destination $env:USERPROFILE\\AppData -Recurse -Force'))
+          .toEqual({ level: 'warn', reason: reasons().warnWritesInAutostartHolder });
+      });
+
+      it.each([
+        'cp -R /tmp/LaunchAgents ~/Library',
+        'cp -r /tmp/src/LaunchAgents ~/Library/',
+        'rsync -a /tmp/src/LaunchAgents ~/Library',
+      ])('[macOS] still refuses a copy whose folder is an autostart place: %s', (command) => {
+        on('macos');
+        expect(autostartCommand(command)?.level).toBe('block');
+      });
+
+      it('[Windows] still refuses Copy-Item -Recurse of a Startup folder into place', () => {
+        on('windows');
+        expect(autostartCommand('Copy-Item C:\\src\\Startup -Destination "$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs" -Recurse')?.level).toBe('block');
+      });
+
+      it.each([
+        'cp /tmp/src/Library ~',
+        'cp -r /tmp/src/proj ~',
+        'cp -r /tmp/src/Library ~/backup/',
+        'rsync -a /tmp/src/Library /tmp/dest/',
+      ])('[macOS] keeps dev\'s verdict for a copy that is not recursive, or whose folder holds no place: %s', (command) => {
+        on('macos');
+        expect(autostartCommand(command)).toBeNull();
+      });
+
+      it('[Windows] keeps dev\'s verdict for Copy-Item without -Recurse, which copies the folder alone', () => {
+        on('windows');
+        expect(autostartCommand('Copy-Item C:\\src\\Roaming -Destination $env:USERPROFILE\\AppData')).toBeNull();
+      });
+    });
+
     describe('7. a $SHELL not read yet, or not readable, is a shell the rule does not model', () => {
       it('[macOS] asks about a line that names a place, and refuses what zsh / bash would refuse', () => {
         on('macos');

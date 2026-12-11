@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { hostname, totalmem } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { text } from 'node:stream/consumers';
@@ -10,8 +10,8 @@ import { build } from 'esbuild';
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { environmentLimits, type EnvHandle } from './driver';
 import { takeEgressDomains } from './egressProxy';
-import { packageFixture, wheelName } from './packageFixture';
-import { envctlSocket, RunscDriver } from './runscDriver';
+import { debPaths, packageFixture, wheelName } from './packageFixture';
+import { cgroupState, envctlSocket, RunscDriver } from './runscDriver';
 import { selectEnvDriver, selectProbeDriver } from './select';
 import { serverConnectorProbe } from '../daemon/connectors';
 
@@ -21,7 +21,8 @@ const home = (path: string) => ({ root: 'home' as const, path });
 const workspace = (path: string) => ({ root: 'workspace' as const, path });
 const scanner = fileURLToPath(new URL('./markerScan.py', import.meta.url));
 
-it.runIf(process.platform === 'linux' && Boolean(process.env.ABU_CONNECTOR_IMAGE_VERSION))(
+// The installer places the connector image beside the task image of the same version.
+it.runIf(process.platform === 'linux' && process.env.ABU_TEST_DOCKER_SERVER !== '1' && Boolean(process.env.ABU_TEST_IMAGE_VERSION))(
   'probes a stdio connector in the installed environment and cleans both mount sources', { timeout: 120_000 }, async () => {
     const fixture = await build({
       stdin: { contents: `
@@ -33,7 +34,7 @@ it.runIf(process.platform === 'linux' && Boolean(process.env.ABU_CONNECTOR_IMAGE
       `, resolveDir: process.cwd() }, platform: 'node', format: 'cjs', bundle: true, write: false,
     });
     let envId: string | undefined;
-    const probe = serverConnectorProbe({ dataDir: '/var/lib/abu' }, async (signal, remaining) => {
+    const probe = serverConnectorProbe({ dataDir: '/var/lib/abu' }, process.env.ABU_TEST_IMAGE_VERSION, async (signal, remaining) => {
       const driver = await selectProbeDriver(signal, remaining);
       if (!driver) throw new Error('Driver selection timed out');
       const prepare = driver.withProbeDirectories.bind(driver);
@@ -106,7 +107,7 @@ it.runIf(process.platform === 'linux' && process.env.ABU_TEST_DOCKER_SERVER === 
     onTestFinished(() => { vi.unstubAllEnvs(); });
     const imageVersion = process.env.ABU_TEST_IMAGE_VERSION;
     if (!imageVersion) throw new Error('ABU_TEST_IMAGE_VERSION must name the installed task image');
-    const env = await selectEnvDriver().create(id, { workspace: { kind: 'upload', id }, imageVersion,
+    const env = await selectEnvDriver().create(id, { workspace: { kind: 'upload', id }, imageVersion, imageKind: 'task',
       limits: environmentLimits(Number(stdout.trim())) });
     try {
       expect(Buffer.from(await env.file.read(workspace('origin'))).toString()).toBe('abu-data workspace');
@@ -135,7 +136,7 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
   async function fixture(upperBytes = 20 * 2 ** 30) {
     const dir = await mkdtemp(join(workspaceBase, 'w6-test-'));
     const id = basename(dir);
-    const opts = { workspace: { kind: 'empty' as const, id }, imageVersion, limits: { ...environmentLimits(totalmem()), upperBytes } };
+    const opts = { workspace: { kind: 'empty' as const, id }, imageVersion, imageKind: 'task' as const, limits: { ...environmentLimits(totalmem()), upperBytes } };
     let env: EnvHandle | undefined;
     onTestFinished(async () => {
       if (env) await env.destroy();
@@ -147,11 +148,44 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     return { dir, id, env, opts, recreate: async () => env = await driver.create(id, opts) };
   }
 
-  it('starts as uid 1000 and can list the 0755 overlay root', async () => {
+  it('starts as uid 1000 and owns the 0755 root directory', async () => {
     const { env } = await fixture();
     expect(await checked(env, ['id', '-u'])).toBe('1000');
     expect(await checked(env, ['ls', '/'])).toContain('workspace');
-    expect(await checked(env, ['stat', '-c', '%a', '/'])).toBe('755');
+    expect(await checked(env, ['stat', '-c', '%U:%G %a', '/'])).toBe('abu:abu 755');
+  });
+
+  it('gives the task user every entry of the root file system', { timeout: 600_000 }, async () => {
+    const { env } = await fixture();
+    // /usr/local/bin/envd is the root-owned agent of images/<version>/envd, bound read-only over the root file system by design.
+    const mounts = ['/proc', '/sys', '/dev', '/workspace', '/opt/abu-skills', '/usr/local/bin/envd', '/etc/hosts', '/etc/hostname', '/etc/resolv.conf'];
+    const others = await checked(env, ['find', '/', '-xdev', '(', ...mounts.flatMap(path => ['-o', '-path', path]).slice(1), ')', '-prune',
+      '-o', '(', '!', '-user', 'abu', '-o', '-type', 'd', '!', '-perm', '-u=rwx', ')', '-print']);
+    expect(others).toBe('');
+    // gVisor and the Linux kernel report a missing name in the task's own directories the same way.
+    const missing = 'import os, sys\nfor path in sys.argv[1:]:\n    for remove in (os.unlink, os.rmdir):\n' +
+      '        try: remove(path)\n        except OSError as error: print(error.errno)';
+    expect(await checked(env, ['python3', '-c', missing, '/usr.dpkg-tmp', '/usr/games/none.dpkg-tmp'])).toBe('2\n2\n2\n2');
+  });
+
+  it.each(['workspace', 'home'] as const)('creates and moves files and directories under new names in %s', async root => {
+    const { env } = await fixture();
+    const at = (path: string) => ({ root, path });
+    const names = async () => (await env.file.list(at('w6-names'))).map(entry => entry.name);
+    await env.file.mkdir(at('w6-names'));
+    await env.file.write(at('w6-names/created'), Buffer.from('first'));
+    expect(await names()).toEqual(['created']);
+    await env.file.rename(at('w6-names/created'), 'w6-names/moved');
+    expect(Buffer.from(await env.file.read(at('w6-names/moved'))).toString()).toBe('first');
+    await env.file.mkdir(at('w6-names/folder'));
+    await env.file.write(at('w6-names/folder/note'), Buffer.from('nested'));
+    await env.file.rename(at('w6-names/folder'), 'w6-names/renamed');
+    expect(Buffer.from(await env.file.read(at('w6-names/renamed/note'))).toString()).toBe('nested');
+    expect(await names()).toEqual(['moved', 'renamed']);
+    await env.file.mkdir(at('w6-names/other'));
+    await expect(env.file.rename(at('w6-names/other'), 'w6-names/renamed')).rejects.toThrow(/\(os error \d+\)$/u);
+    expect(Buffer.from(await env.file.read(at('w6-names/renamed/note'))).toString()).toBe('nested');
+    expect(await names()).toEqual(['moved', 'other', 'renamed']);
   });
 
   it('isolates files and processes between two environments', async () => {
@@ -179,14 +213,11 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
   it('limits memory allocation and reports memory.current', async () => {
     const { env, opts, id } = await fixture();
     const observer = await fixture();
-    const cgroup = join('/sys/fs/cgroup/system.slice/abu-envctl.service', id);
-    expect((await readFile(join(cgroup, 'memory.max'), 'utf8')).trim()).toBe(String(opts.limits.memoryBytes));
-    const oomKills = async () => {
-      const events = await readFile(join(cgroup, 'memory.events'), 'utf8');
-      const value = /^oom_kill (\d+)$/mu.exec(events);
-      if (!value) throw new Error('Missing oom_kill counter');
-      return Number(value[1]);
-    };
+    // The environment's cgroup directory is 0700 root; envctl reports its limits and counters.
+    expect(await cgroupState(id)).toMatchObject({
+      memoryMax: String(opts.limits.memoryBytes), cpuMax: '200000 100000', pidsMax: String(opts.limits.pids),
+    });
+    const oomKills = async () => (await cgroupState(id)).oomKills;
     const before = await oomKills();
     expect(await env.memoryCurrent()).toBeGreaterThan(0);
     const allocation = 'import sys; blocks = [bytearray(1024*1024) for _ in range(int(sys.argv[1]) + 16)]';
@@ -239,6 +270,16 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     expect(await readKnown()).toBe('workspace content');
   });
 
+  it('writes and reads back a file of the largest size a file request carries', async () => {
+    const { env } = await fixture();
+    // envd's MAX_READ: the reply frame is larger than the socket buffer, so envd waits for room while it writes.
+    const bytes = Buffer.alloc(64 * 2 ** 20, 'r');
+    bytes.write('end', bytes.length - 3);
+    await env.file.write(workspace('largest'), bytes);
+    expect(Buffer.from(await env.file.read(workspace('largest'))).equals(bytes)).toBe(true);
+    expect(await checked(env, ['stat', '-c', '%s', '/workspace/largest'])).toBe(String(bytes.length));
+  });
+
   it('freezes pending command input until resume', async () => {
     const { env, dir } = await fixture();
     const observer = await fixture();
@@ -266,7 +307,7 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
       import {environmentLimits} from './server/src/env/driver';
       import {totalmem} from 'node:os';
       const [id,imageVersion]=process.argv.slice(2);
-      const env=await new RunscDriver().create(id,{workspace:{kind:'empty',id},imageVersion,limits:environmentLimits(totalmem())});
+      const env=await new RunscDriver().create(id,{workspace:{kind:'empty',id},imageVersion,imageKind:'task',limits:environmentLimits(totalmem())});
       await env.file.write({root:'home',path:'before-pause'},Buffer.from('retained'));
       await env.pause();
       process.exit(0);
@@ -295,6 +336,96 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     expect(await checked(restored, ['cat', '/etc/w6-probe', '/usr/share/w6-probe'])).toBe('config\ninstalled');
   });
 
+  it('keeps its mount points and its agent whatever the task tries, and is recreated inside its own root', { timeout: 600_000 }, async () => {
+    const f = await fixture();
+    const other = await fixture();
+    const hostEntries = async () => ({ root: (await readdir('/')).sort(), etc: (await readdir('/etc')).sort() });
+    const before = await hostEntries();
+    // The overlay root refuses to rename a directory of the image (redirect_dir=off), and a mount point cannot be
+    // removed or moved, so no step can take a mount point or the agent out of its place.
+    const attempts = [
+      'import errno, json, os',
+      'def attempt(action, *paths):',
+      '    try: getattr(os, action)(*paths)',
+      '    except OSError as error: return errno.errorcode[error.errno]',
+      '    return "done"',
+      'print(json.dumps({',
+      '    "rename /usr/local/bin": attempt("rename", "/usr/local/bin", "/usr/local/bin-moved"),',
+      '    "rename /opt": attempt("rename", "/opt", "/opt-moved"),',
+      '    "remove /usr/local/bin/envd": attempt("remove", "/usr/local/bin/envd"),',
+      '    "rename /usr/local/bin/envd": attempt("rename", "/usr/local/bin/envd", "/usr/local/bin/envd-moved"),',
+      '    "rmdir /workspace": attempt("rmdir", "/workspace"),',
+      '    "rename /workspace": attempt("rename", "/workspace", "/workspace-moved"),',
+      '    "rename /opt/abu-skills": attempt("rename", "/opt/abu-skills", "/opt/abu-skills-moved"),',
+      '}))',
+    ].join('\n');
+    expect(JSON.parse(await checked(f.env, ['python', '-c', attempts]))).toEqual({
+      'rename /usr/local/bin': 'EXDEV', 'rename /opt': 'EXDEV',
+      'remove /usr/local/bin/envd': 'EBUSY', 'rename /usr/local/bin/envd': 'EBUSY',
+      'rmdir /workspace': 'EBUSY', 'rename /workspace': 'EBUSY', 'rename /opt/abu-skills': 'EBUSY',
+    });
+    expect(await checked(f.env, ['/usr/bin/stat', '-c', '%F', '/workspace', '/opt/abu-skills', '/usr/local/bin/envd']))
+      .toBe('directory\ndirectory\nregular file');
+    expect(await checked(f.env, ['/bin/sh', '-c', 'echo running'])).toBe('running');
+    await f.env.reclaim();
+    const restored = await f.recreate();
+    expect(await checked(restored, ['/usr/bin/id', '-u'])).toBe('1000');
+    expect(await checked(restored, ['/usr/bin/stat', '-c', '%F', '/workspace', '/opt/abu-skills', '/usr/local/bin/envd']))
+      .toBe('directory\ndirectory\nregular file');
+    await restored.file.write(workspace('w6-agent-marker'), Buffer.from('inside'));
+    await checked(restored, ['/bin/sh', '-c', 'echo task > /workspace/w6-task-marker']);
+    expect(await readFile(join(f.dir, 'w6-agent-marker'), 'utf8')).toBe('inside');
+    expect(await readFile(join(f.dir, 'w6-task-marker'), 'utf8')).toBe('task\n');
+    // The agent at its path is the installed program, and the task cannot change or remove it.
+    expect(await checked(restored, ['/bin/sh', '-c', 'head -c 4 /usr/local/bin/envd | od -An -tx1'])).toBe('7f 45 4c 46');
+    for (const command of ['echo changed > /usr/local/bin/envd', 'rm /usr/local/bin/envd', 'chmod 777 /usr/local/bin/envd']) {
+      expect((await run(restored, ['/bin/sh', '-c', command])).code, command).toBeGreaterThan(0);
+    }
+    expect((await run(restored, ['/bin/sh', '-c', 'echo changed > /opt/abu-skills/w6-skill'])).code).toBeGreaterThan(0);
+    expect(await hostEntries()).toEqual(before);
+    expect(await checked(other.env, ['/bin/sh', '-c', 'echo ok && ls /workspace'])).toBe('ok');
+  });
+
+  it('recreates and deletes an environment at the same cost whatever tree the task left in its root', { timeout: 900_000 }, async () => {
+    const f = await fixture();
+    const other = await fixture();
+    // In its home the task leaves a tree deeper than a process may hold directories open, beside many files.
+    const prepare = [
+      'import os', 'os.makedirs("/home/abu/deep")', 'os.chdir("/home/abu/deep")',
+      'for i in range(200000): open("f%d" % i, "w").close()',
+      'for i in range(70000): os.mkdir("d"); os.chdir("d")',
+    ].join('\n');
+    await checked(f.env, ['python', '-c', prepare]);
+    await f.env.reclaim();
+    const requests: number[] = [];
+    let recreating = true;
+    const watching = (async () => {
+      while (recreating) {
+        const started = performance.now();
+        await other.env.memoryCurrent();
+        requests.push(performance.now() - started);
+      }
+    })();
+    const started = performance.now();
+    const restored = await f.recreate();
+    const recreated = performance.now() - started;
+    recreating = false;
+    await watching;
+    expect(recreated).toBeLessThan(15_000);
+    expect(Math.max(...requests)).toBeLessThan(5_000);
+    expect(await checked(restored, ['/bin/sh', '-c', 'head -c 4 /usr/local/bin/envd | od -An -tx1'])).toBe('7f 45 4c 46');
+    // The home keeps the tree across recreation, and no mount point needed restoring.
+    expect(await checked(restored, ['/bin/sh', '-c', 'ls -f /home/abu/deep | wc -l'])).toBe('200003');
+    expect(await checked(restored, ['/bin/sh', '-c', 'ls -a /usr/local/bin | grep -c "^\\.abu-replaced-" || true'])).toBe('0');
+    const removing = performance.now();
+    await restored.destroy();
+    expect(performance.now() - removing).toBeLessThan(15_000);
+    expect(existsSync(join('/var/lib/abu/envs', f.id))).toBe(false);
+    expect(await checked(other.env, ['/bin/sh', '-c', 'echo ok'])).toBe('ok');
+    // The identifier is free at once, while the old bundle is still being deleted.
+    expect(await checked(await f.recreate(), ['/bin/sh', '-c', 'test ! -e /home/abu/deep && echo empty'])).toBe('empty');
+  });
+
   it('enforces the 64 MiB upper directory project quota', async context => {
     const mount = await execFileAsync('findmnt', ['-no', 'OPTIONS', '-T', '/var/lib/abu/envs']);
     context.skip(!/(?:^|,)(?:pquota|prjquota)(?:,|$)/u.test(mount.stdout.trim()), 'Filesystem has no project quotas');
@@ -310,9 +441,14 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     await env.file.write(home('w6.list'), Buffer.from('deb [trusted=yes] http://w6.test/apt ./\n'));
     const apt = ['apt-get', '-o', 'Dir::Etc::sourcelist=/home/abu/w6.list', '-o', 'Dir::Etc::sourceparts=-'];
     await checked(env, [...apt, 'update']);
-    await checked(env, [...apt, 'install', '-y', 'w6probe']);
+    const install = await run(env, [...apt, 'install', '-y', 'w6probe']);
+    expect(install.code, install.stderr).toBe(0);
+    expect(install.stdout + install.stderr).not.toContain('Permission denied');
     expect(await checked(env, ['dpkg-query', '-W', 'w6probe'])).toContain('1.0');
-    expect(await checked(env, ['cat', '/usr/share/w6probe/payload'])).toBe('w6-debian');
+    expect(await checked(env, ['cat', ...debPaths.map(path => '/' + path)])).toBe(debPaths.map(() => 'w6-debian').join('\n'));
+    expect(await checked(env, ['cat', '/var/log/dpkg.log'])).toContain('status installed w6probe:all 1.0');
+    await checked(env, [...apt, 'remove', '-y', 'w6probe']);
+    expect((await run(env, ['ls', ...debPaths.map(path => '/' + path)])).code).toBeGreaterThan(0);
     const requests = () => packages.takeRequests(id);
     expect(requests()).toContain('http /apt/w6probe.deb');
     await checked(env, ['pip', 'install', '--no-index', '--no-deps', 'http://w6.test/' + wheelName]);

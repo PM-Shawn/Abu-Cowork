@@ -58,7 +58,7 @@ export interface DaemonOptions {
 }
 
 export interface RunsConfig {
-  envDriver: () => EnvDriver;
+  envDriver: (dataDir: string) => EnvDriver;
   imageVersion: string;
   workerPath: string;
   resourceDir: string;
@@ -132,7 +132,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const localWebhook = options.runs && options.webhookOrigin ? createWebhookServer(webhooks) : undefined;
   if (options.runs) {
     runs = await RunService.start({
-      store, events: () => link.events, envDriver: options.runs.envDriver(), imageVersion: options.runs.imageVersion,
+      store, events: () => link.events, envDriver: options.runs.envDriver(options.dataDir), imageVersion: options.runs.imageVersion,
       cpus: availableParallelism(), totalMemoryBytes: totalmem(),
       workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir,
       // What the paired desktops synced, read again for each run.
@@ -148,7 +148,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     }
   }
   const settingsSynced = () => runs?.settingsSynced();
-  let scanLibrary = registerMigrationMethods(store, link, settingsSynced);
+  let scanLibrary = registerMigrationMethods(store, link, settingsSynced, options.runs?.imageVersion);
   const librarySweep = setInterval(() => scanLibrary(), 1_000);
   librarySweep.unref();
   const entry: PairEntry = await pairing.startEntry(options.port, undefined, store.now);
@@ -240,7 +240,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
         // The endpoint is bound with its relay list, so it is bound again with the new one.
         await link.stop();
         link = await startLink();
-        scanLibrary = registerMigrationMethods(store, link, settingsSynced);
+        scanLibrary = registerMigrationMethods(store, link, settingsSynced, options.runs?.imageVersion);
         await options.extend?.(services());
         return { relay: config.relayUrl };
       }

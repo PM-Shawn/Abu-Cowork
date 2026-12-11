@@ -51,7 +51,11 @@ fn serve(mut peer: UnixStream, group: u32, runtime: Arc<Mutex<runtime::Runtime>>
     match outcome {
         Ok(runtime::Reply::Attach(relay)) => { peer.set_read_timeout(None)?; relay.attach(peer) }
         Ok(runtime::Reply::Done) => reply(&mut peer, json!({"ok":true})),
-        Ok(runtime::Reply::Memory(bytes)) => reply(&mut peer, json!({"ok":true,"bytes":bytes})),
+        Ok(runtime::Reply::Memory(state)) => {
+            let mut value = serde_json::to_value(state)?;
+            value["ok"] = true.into();
+            reply(&mut peer, value)
+        }
         Err(error) => reply(&mut peer, json!({"error":error.to_string()})),
     }
 }

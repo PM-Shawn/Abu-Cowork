@@ -31,6 +31,11 @@ printf '%s' "$version" | jq -Re 'capture("^(?<major>[0-9]+)\\.[0-9]+").major | t
   { printf 'Docker Engine 需要至少 26.0，目前 %s。\n' "$version" >&2; exit 1; }
 printf '%s' "$info" | jq -e --arg runtime "$ABU_TASK_RUNTIME" '.CgroupVersion == "2" and (.Runtimes | has($runtime))' >/dev/null ||
   { printf 'Docker 需要 cgroup v2 和已注册的 %s 运行时。\n' "$ABU_TASK_RUNTIME" >&2; exit 1; }
+# runsc keeps a container's writes in its own memory unless Docker starts it with --overlay2=none;
+# the last overlay2 flag is the one runsc uses.
+[ "$ABU_TASK_RUNTIME" != runsc ] ||
+  printf '%s' "$info" | jq -e '[.Runtimes.runsc.runtimeArgs // [] | .[] | select(test("^--?overlay2(=|$)"))] | last == "--overlay2=none"' >/dev/null ||
+  { printf '%s\n' 'Docker 登记 runsc 运行时时缺少参数 --overlay2=none。请在 /etc/docker/daemon.json 的 "runtimes" 里给 runsc 加上 "runtimeArgs": ["--overlay2=none"]，然后重启 Docker。' >&2; exit 1; }
 docker container inspect --format '{{json .}}' "$(hostname)" |
   jq -e --arg volume "${ABU_DATA_VOLUME:-}" --arg directory "${ABU_HOST_DATA_DIR:-}" '
     .HostConfig as $config | "/var/lib/abu" as $target |

@@ -129,7 +129,7 @@ export async function reportUpdateHealth(input: {
     await driver.withProbeDirectories(store.dataDir, id, async () => {
       signal.throwIfAborted();
       const env = await driver.create(id, {
-        workspace: { kind: 'empty', id }, imageVersion, limits: environmentLimits(totalmem()),
+        workspace: { kind: 'empty', id }, imageVersion, imageKind: 'task', limits: environmentLimits(totalmem()),
       }, signal);
       await env.destroy();
     });

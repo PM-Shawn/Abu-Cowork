@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync, sign, createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, symlinkSync, statSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, symlinkSync, statSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -18,6 +18,29 @@ function fixture() {
 function shell(code: string, ...args: string[]) {
   const source = readFileSync(installer, 'utf8').split('\n').slice(0, -2).join('\n');
   return spawnSync('sh', ['-c', `${source}\nset -eu\n${code}`, 'installer-test', ...args], { encoding: 'utf8' });
+}
+
+// Runs the start checks of the server container against a Docker CLI that answers with `info` and one data mount.
+function containerEntry(runtime: string, info: unknown, expectedVolume: string, type: string, source: string, explicit: boolean) {
+  const file = readFileSync('server/docker/server.Dockerfile', 'utf8');
+  const entry = file.split("COPY <<'ENTRYPOINT' /usr/local/bin/abu-container\n")[1].split('mkdir -p "$HOME"')[0];
+  const target = '/var/lib/abu';
+  const inspect = {
+    Mounts: [{ Type: type, Source: source, Name: type === 'volume' ? source : '', Destination: target, RW: true }],
+    HostConfig: { Mounts: null, Binds: explicit ? [source + ':' + target] : null },
+  };
+  const script = `docker() {
+    case "$1" in
+      info) printf '%s' "$TEST_INFO" ;;
+      inspect|container) printf '%s' "$TEST_INSPECT" ;;
+      *) return 3 ;;
+    esac
+  }
+  ${entry}`;
+  return spawnSync('sh', ['-c', script], { encoding: 'utf8', env: {
+    ...process.env, ABU_TASK_RUNTIME: runtime, ABU_DATA_VOLUME: expectedVolume, ABU_HOST_DATA_DIR: '', TEST_INSPECT: JSON.stringify(inspect),
+    TEST_INFO: JSON.stringify(info),
+  } });
 }
 
 afterEach(() => {
@@ -111,27 +134,26 @@ describe('安装命令', () => {
     ['26.0.0', 'volume', 'abu-data', true, 'abu-data', true, ''],
     ['28.5.2', 'bind', '/srv/abu', true, '', true, ''],
   ] as const)('validates Docker %s and %s %s', (version, type, source, explicit, expectedVolume, accepted, message) => {
-    const file = readFileSync('server/docker/server.Dockerfile', 'utf8');
-    const entry = file.split("COPY <<'ENTRYPOINT' /usr/local/bin/abu-container\n")[1].split('mkdir -p "$HOME"')[0];
-    const target = '/var/lib/abu';
-    const inspect = {
-      Mounts: [{ Type: type, Source: source, Name: type === 'volume' ? source : '', Destination: target, RW: true }],
-      HostConfig: { Mounts: null, Binds: explicit ? [source + ':' + target] : null },
-    };
-    const script = `docker() {
-      case "$1" in
-        info) printf '%s' "$TEST_INFO" ;;
-        inspect|container) printf '%s' "$TEST_INSPECT" ;;
-        *) return 3 ;;
-      esac
-    }
-    ${entry}`;
-    const result = spawnSync('sh', ['-c', script], { encoding: 'utf8', env: {
-      ...process.env, ABU_TASK_RUNTIME: 'runsc', ABU_DATA_VOLUME: expectedVolume, ABU_HOST_DATA_DIR: '', TEST_INSPECT: JSON.stringify(inspect),
-      TEST_INFO: JSON.stringify({ ServerVersion: version, CgroupVersion: '2', Runtimes: { runsc: {} } }),
-    } });
+    const result = containerEntry('runsc', { ServerVersion: version, CgroupVersion: '2', Runtimes: { runsc: { runtimeArgs: ['--overlay2=none'] } } },
+      expectedVolume, type, source, explicit);
     expect(result.status === 0).toBe(accepted);
     expect(result.stderr).toContain(message);
+  });
+  it.each([
+    ['runsc', undefined, false],
+    ['runsc', [], false],
+    ['runsc', ['--overlay2=root:self'], false],
+    ['runsc', ['--overlay2=none', '--overlay2', 'root:self'], false],
+    ['runsc', ['--overlay2=root:self', '-overlay2=none'], false],
+    ['runsc', ['--debug', '--overlay2=none'], true],
+    ['runsc', ['--overlay2=root:self', '--overlay2=none'], true],
+    ['runc', undefined, true],
+  ] as const)('requires --overlay2=none for %s registered with %j', (runtime, runtimeArgs, accepted) => {
+    const registered = { path: '/usr/local/bin/' + runtime, ...(runtimeArgs ? { runtimeArgs } : {}) };
+    const result = containerEntry(runtime, { ServerVersion: '28.5.2', CgroupVersion: '2', Runtimes: { [runtime]: registered } },
+      'abu-data', 'volume', 'abu-data', true);
+    expect(result.status === 0, result.stderr).toBe(accepted);
+    if (!accepted) expect(result.stderr).toContain('"runtimeArgs": ["--overlay2=none"]');
   });
   it('rejects an existing directory link and an unexpected directory owner', () => {
     const work = fixture();
@@ -143,6 +165,66 @@ describe('安装命令', () => {
     expect(check('link', uid).status).not.toBe(0);
     expect(check('home', uid + 1).stderr).toContain('属主');
     expect(check('home', uid).status).toBe(0);
+  });
+
+  it('requires runsc together with every program of its gvisor-bin directory', () => {
+    const release = (tools: string) => spawnSync(process.execPath, ['--input-type=module', '-e',
+      `import {checkGvisor} from './scripts/release-server.mjs'; await checkGvisor(process.argv[1])`, tools], { encoding: 'utf8' });
+    const both = (tools: string) => [shell('check_gvisor "$1"', tools), release(tools)];
+    const tools = fixture();
+    const program = (name: string, mode = 0o755) => {
+      writeFileSync(join(tools, name), '');
+      chmodSync(join(tools, name), mode);
+    };
+    program('runsc');
+    for (const result of both(tools)) expect(result.stderr).toContain('gvisor-bin');
+    mkdirSync(join(tools, 'gvisor-bin'));
+    program('gvisor-bin/runsc-fd-parking');
+    for (const result of both(tools)) expect(result.stderr).toContain('gvisor_sentry');
+    program('gvisor-bin/gvisor_sentry');
+    for (const result of both(tools)) expect(result.status, result.stderr).toBe(0);
+    for (const [name, mode] of [['gvisor-bin/runsc-fd-parking', 0o644], ['gvisor-bin/gvisor_sentry', 0o775], ['runsc', 0o644]] as const) {
+      program(name, mode);
+      for (const result of both(tools)) {
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain(name);
+      }
+      program(name);
+    }
+    symlinkSync('gvisor_sentry', join(tools, 'gvisor-bin/linked'));
+    for (const result of both(tools)) expect(result.stderr).toContain('gvisor-bin/linked');
+    rmSync(join(tools, 'gvisor-bin/linked'));
+    rmSync(join(tools, 'runsc'));
+    for (const result of both(tools)) expect(result.status).not.toBe(0);
+    const install = readFileSync(installer, 'utf8');
+    expect(install.indexOf('check_gvisor "$staged_tools"')).toBeGreaterThan(install.indexOf('cp -a "$work/program/supervisor/." "$staged_tools/"'));
+    expect(install.indexOf('check_gvisor "$staged_tools"')).toBeLessThan(install.indexOf('switch_link "$staged_tools" /opt/abu/installed-tools'));
+  });
+
+  it('requires the task image to carry a Linux envd program', () => {
+    const work = fixture();
+    const elf = Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.alloc(60)]);
+    writeFileSync(join(work, 'envd'), elf);
+    expect(shell('check_envd "$1"', join(work, 'envd')).status).toBe(0);
+    writeFileSync(join(work, 'script'), '#!/bin/sh\n');
+    expect(shell('check_envd "$1"', join(work, 'script')).stderr).toContain('不是 Linux 程序');
+    symlinkSync('envd', join(work, 'link'));
+    for (const name of ['link', 'missing', '.']) expect(shell('check_envd "$1"', join(work, name)).stderr).toContain('缺少 envd');
+
+    const archive = (name: string, content?: Buffer) => {
+      const tree = join(work, name);
+      mkdirSync(join(tree, 'usr/local/bin'), { recursive: true });
+      if (content) writeFileSync(join(tree, 'usr/local/bin/envd'), content);
+      expect(spawnSync('tar', ['-cf', tree + '.tar', '-C', tree, '.']).status).toBe(0);
+      return spawnSync(process.execPath, ['--input-type=module', '-e',
+        `import {validateTaskAgent} from './scripts/release-server.mjs'; await validateTaskAgent(process.argv[1], 'x64', process.argv[2])`,
+        tree + '.tar', work], { encoding: 'utf8' });
+    };
+    expect(archive('empty').stderr).toContain('Missing usr/local/bin/envd');
+    expect(archive('text', Buffer.from('#!/bin/sh\n')).stderr).toContain('Expected a Linux x64 ELF executable for envd');
+    const install = readFileSync(installer, 'utf8');
+    expect(install).toContain('install -o root -g root -m 0755 "$work/task-rootfs/usr/local/bin/envd" "$work/envd"');
+    expect(install.indexOf('check_envd "$work/task-rootfs/usr/local/bin/envd"')).toBeLessThan(install.indexOf('install -o root -g root -m 0755 "$work/task-rootfs'));
   });
 
   it('validates every release setting before checking privileges', () => {

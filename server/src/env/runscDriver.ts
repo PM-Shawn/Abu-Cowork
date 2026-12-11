@@ -9,8 +9,11 @@ import { attachEnvironment } from './frames';
 
 export const envctlSocket = '/run/abu/envctl.sock';
 type Request = { op: string; envId: string; [key: string]: unknown };
+type Reply = Record<string, unknown>;
+/** Usage and limits that envctl reads from the environment's cgroup. */
+export interface CgroupState { bytes: number; memoryMax: string; cpuMax: string; pidsMax: string; oomKills: number }
 
-export async function envctlRequest(wire: Duplex, request: Request): Promise<{ bytes?: number }> {
+export async function envctlRequest(wire: Duplex, request: Request): Promise<Reply> {
   let acknowledged = false;
   try {
     const json = Buffer.from(JSON.stringify(request));
@@ -18,7 +21,7 @@ export async function envctlRequest(wire: Duplex, request: Request): Promise<{ b
     wire.write(Buffer.concat([json, Buffer.from('\n')]));
     let reply = Buffer.alloc(0);
     let tail: Buffer | undefined;
-    let result: { bytes?: number } | undefined;
+    let result: Reply | undefined;
     for await (const chunk of wire.iterator({ destroyOnReturn: false })) {
       reply = Buffer.concat([reply, chunk]);
       if (reply.length < 4) continue;
@@ -49,6 +52,15 @@ async function action(request: Request, signal?: AbortSignal) {
   return reply;
 }
 
+export async function cgroupState(envId: string): Promise<CgroupState> {
+  const { bytes, memoryMax, cpuMax, pidsMax, oomKills } = await action({ op: 'memoryCurrent', envId: environmentId(envId) });
+  const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+  if (!count(bytes) || !count(oomKills) || typeof memoryMax !== 'string' || typeof cpuMax !== 'string' || typeof pidsMax !== 'string') {
+    throw new Error('Invalid cgroup state');
+  }
+  return { bytes, memoryMax, cpuMax, pidsMax, oomKills };
+}
+
 export class RunscDriver implements EnvDriver {
   private readonly proxy: (id: string) => EgressProxy;
   constructor(proxy = (id: string) => new EgressProxy(id)) { this.proxy = proxy; }
@@ -61,10 +73,10 @@ export class RunscDriver implements EnvDriver {
   private async createEnvironment(envId: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal) {
     environmentId(envId);
     validateLimits(opts.limits, totalmem());
-    const { workspace, imageVersion, limits: { upperBytes, memoryBytes } } = opts;
+    const { workspace, imageVersion, imageKind, limits: { upperBytes, memoryBytes } } = opts;
     signal?.throwIfAborted();
     // Wait for ownership of an in-flight allocation so the probe can always delete it.
-    await action({ op: 'create', envId, workspace, imageVersion, upperBytes, memoryBytes });
+    await action({ op: 'create', envId, workspace, imageVersion, imageKind, upperBytes, memoryBytes });
     let ready = false;
     try {
       await action({ op: 'start', envId }, signal);
@@ -93,11 +105,7 @@ export class RunscDriver implements EnvDriver {
       pause: () => perform('pause'), resume: () => perform('resume'),
       reclaim: async () => { await perform('stop'); wire.destroy(); },
       destroy: async () => { await perform('delete'); wire.destroy(); },
-      memoryCurrent: async () => {
-        const { bytes } = await action({ op: 'memoryCurrent', envId });
-        if (bytes === undefined || !Number.isSafeInteger(bytes) || bytes < 0) throw new Error('Invalid memory.current');
-        return bytes;
-      },
+      memoryCurrent: async () => (await cgroupState(envId)).bytes,
     }, this.proxy(envId));
     const ready = handle.ready();
     void ready.then(undefined, error => wire.destroy(error));

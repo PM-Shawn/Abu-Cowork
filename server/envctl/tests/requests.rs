@@ -105,7 +105,7 @@ fn measures_allocated_blocks_once_per_inode_without_following_links() {
 }
 
 #[test]
-fn reports_entries_a_task_removes_while_the_tree_is_read_as_a_changed_tree() {
+fn skips_entries_a_task_removes_while_the_tree_is_read() {
     use abu_envctl::allocated_bytes;
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
     let dir = fixture();
@@ -249,7 +249,7 @@ fn adopts_restored_entries_of_the_server_account_for_the_task_account() {
 #[test]
 fn only_a_tree_changed_while_it_is_walked_is_worth_another_attempt() {
     use abu_envctl::{retryable, walk_tree};
-    use std::io;
+    use std::{cell::Cell, io};
     let dir = fixture();
     fs::create_dir(dir.path().join("folder")).unwrap();
     fs::write(dir.path().join("folder/file"), "x").unwrap();
@@ -258,10 +258,15 @@ fn only_a_tree_changed_while_it_is_walked_is_worth_another_attempt() {
     assert!(!retryable(&missing));
     assert!(!retryable(&io::Error::from_raw_os_error(libc::ENOENT)));
     assert!(!retryable(&io::Error::from_raw_os_error(libc::ENOTDIR)));
-    let changed = walk_tree(open(dir.path()), |_, _| Err(io::Error::from_raw_os_error(libc::ENOENT))).unwrap_err();
+    let attempts = Cell::new(0);
+    let start = || attempts.set(attempts.get() + 1);
+    let changed = walk_tree(open(dir.path()), start, |_, _, _| Err(io::Error::from_raw_os_error(libc::ENOENT))).unwrap_err();
     assert!(retryable(&changed), "{changed}");
-    let failed = walk_tree(open(dir.path()), |_, _| Err(io::Error::from_raw_os_error(libc::EIO))).unwrap_err();
+    // envctl walks a changed tree again at once, three walks in all, before it reports the change.
+    assert_eq!(attempts.replace(0), 3);
+    let failed = walk_tree(open(dir.path()), start, |_, _, _| Err(io::Error::from_raw_os_error(libc::EIO))).unwrap_err();
     assert!(!retryable(&failed), "{failed}");
+    assert_eq!(attempts.get(), 1);
 }
 
 #[test]
@@ -289,7 +294,8 @@ fn a_walk_never_leaves_the_tree_when_a_task_replaces_a_directory_above_it() {
     }
     let mut visited = HashSet::new();
     let mut swapped = false;
-    let walked = walk_tree(open(root), |entry, stat| {
+    let attempts = std::cell::Cell::new(0);
+    let walked = walk_tree(open(root), || attempts.set(attempts.get() + 1), |_, entry, stat| {
         visited.insert(stat.st_ino);
         let trigger = fs::symlink_metadata(root.join("a/b/c/1-trigger")).ok().map(|meta| meta.ino());
         if !swapped && matches!(entry, Entry::File(_)) && Some(stat.st_ino) == trigger {
@@ -304,9 +310,10 @@ fn a_walk_never_leaves_the_tree_when_a_task_replaces_a_directory_above_it() {
         Ok(())
     });
     assert!(swapped);
-    // The walk could not return to the directory the task moved away, so it missed what was left there.
-    let error = walked.unwrap_err();
-    assert!(abu_envctl::retryable(&error), "{error}");
+    // The first walk could not return to the directory the task moved away; the next one walked
+    // the tree as the task left it.
+    walked.unwrap();
+    assert_eq!(attempts.get(), 2);
     let stray: Vec<_> = visited.intersection(&outside_inodes).collect();
     assert!(stray.is_empty(), "visited outside entries: {stray:?}");
     // What stays inside the tree is still visited after the move.
@@ -464,30 +471,111 @@ fn moving_tree(root: &Path, files: usize, size: usize) -> std::collections::Hash
 }
 
 // Review W15e finding 1: once the walk is in the first directory below b, the task moves that
-// directory to the top and renames b. The walk cannot return to b, so it reports the tree changed.
+// directory to the top and renames b. The walk cannot return to b, so envctl walks the tree again
+// at once and measures all of it.
 #[test]
-fn a_walk_that_cannot_return_to_a_directory_reports_the_tree_changed() {
-    use abu_envctl::{Entry, retryable, walk_tree};
+fn a_walk_that_cannot_return_to_a_directory_walks_the_tree_again() {
+    use abu_envctl::{Entry, allocated_bytes, walk_tree};
+    use std::cell::Cell;
     let dir = fixture();
     let root = dir.path();
     let owner = moving_tree(root, 1, 65536);
-    let mut moved = false;
-    let error = walk_tree(open(root), |entry, stat| {
+    let whole = allocated_bytes(open(root)).unwrap();
+    let (attempts, mut moved) = (Cell::new(0), false);
+    let bytes = walk_tree(open(root), || { attempts.set(attempts.get() + 1); 0u64 }, |total, entry, stat| {
+        *total += stat.st_blocks as u64 * 512;
         if !moved && matches!(entry, Entry::File(_)) {
             fs::rename(root.join(format!("a/b/d{}", owner[&stat.st_ino])), root.join("moved")).unwrap();
             fs::rename(root.join("a/b"), root.join("a/bb")).unwrap();
             moved = true;
         }
         Ok(())
-    }).unwrap_err();
+    }).unwrap();
     assert!(moved);
+    assert_eq!(attempts.get(), 2);
+    assert_eq!(bytes, whole);
+}
+
+// A task that makes every walk lose a level: after three walks that could not return to a
+// directory, envctl reports the tree changed.
+#[test]
+fn a_tree_that_loses_a_directory_under_every_walk_reports_it_changed() {
+    use abu_envctl::{Entry, retryable, walk_tree};
+    use std::cell::Cell;
+    let dir = fixture();
+    let root = dir.path();
+    let owner = moving_tree(root, 1, 4096);
+    let (attempts, moved_away) = (Cell::new(0), Cell::new(None::<usize>));
+    // The task puts the tree back before each walk, so each walk meets the same move.
+    let start = || {
+        if let Some(directory) = moved_away.take() {
+            fs::rename(root.join("a/bb"), root.join("a/b")).unwrap();
+            fs::rename(root.join("moved"), root.join(format!("a/b/d{directory}"))).unwrap();
+        }
+        attempts.set(attempts.get() + 1);
+        false
+    };
+    let error = walk_tree(open(root), start, |moved, entry, stat| {
+        if !*moved && matches!(entry, Entry::File(_)) {
+            let directory = owner[&stat.st_ino];
+            fs::rename(root.join(format!("a/b/d{directory}")), root.join("moved")).unwrap();
+            fs::rename(root.join("a/b"), root.join("a/bb")).unwrap();
+            moved_away.set(Some(directory));
+            *moved = true;
+        }
+        Ok(())
+    }).unwrap_err();
     assert!(retryable(&error), "{error}");
+    assert_eq!(attempts.get(), 3);
+}
+
+// A build writes and removes files without pause while the folder is measured. Every measurement
+// finishes, with no fewer bytes than the folder holds without the build's files and no more than
+// it holds with as many of them as the build keeps at once.
+#[test]
+fn measures_every_time_while_a_task_writes_and_removes_files() {
+    use abu_envctl::allocated_bytes;
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
+    let dir = fixture();
+    let root = dir.path().to_path_buf();
+    fs::create_dir_all(root.join("src")).unwrap();
+    for file in 0..2000 { fs::write(root.join(format!("src/f{file}")), "x").unwrap(); }
+    fs::create_dir(root.join("build")).unwrap();
+    let object = |index: u64| root.join(format!("build/obj-{}", index % 50));
+    for index in 0..50 { fs::write(object(index), "object").unwrap(); }
+    let most = allocated_bytes(open(&root)).unwrap();
+    for index in 0..50 { fs::remove_file(object(index)).unwrap(); }
+    let least = allocated_bytes(open(&root)).unwrap();
+    let (stop, writes) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+    let build = {
+        let (root, stop, writes) = (root.clone(), stop.clone(), writes.clone());
+        std::thread::spawn(move || {
+            let mut index = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let path = root.join(format!("build/obj-{}", index % 50));
+                fs::write(&path, "object").unwrap();
+                if index % 2 == 1 { fs::remove_file(&path).unwrap(); }
+                index += 1;
+                writes.store(index, Ordering::Relaxed);
+            }
+        })
+    };
+    let measured: Vec<_> = (0..100).map(|_| allocated_bytes(open(&root))).collect();
+    stop.store(true, Ordering::Relaxed);
+    build.join().unwrap();
+    assert!(writes.load(Ordering::Relaxed) > 0);
+    let failed: Vec<_> = measured.iter().filter_map(|result| result.as_ref().err()).collect();
+    assert!(failed.is_empty(), "{} of 100 measurements failed: {}", failed.len(), failed[0]);
+    let bytes: Vec<u64> = measured.into_iter().map(Result::unwrap).collect();
+    assert!(bytes.iter().all(|bytes| (least..=most).contains(bytes)), "between {least} and {most}: {bytes:?}");
 }
 
 // Review W15e finding 1: a task keeps moving directories out of the tree and back while it is
-// measured. Every measurement is the whole tree or a retryable error, never a smaller number.
+// measured. A walk that loses a level is walked again; a directory the task moved before the walk
+// opened it can be missed, so a measurement finishes with at most the whole tree or reports the
+// tree changed.
 #[test]
-fn measures_the_whole_tree_or_reports_it_changed_while_a_task_moves_directories() {
+fn measures_at_most_the_whole_tree_or_reports_it_changed_while_a_task_moves_directories() {
     use abu_envctl::allocated_bytes;
     use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
     let dir = fixture();
@@ -517,7 +605,7 @@ fn measures_the_whole_tree_or_reports_it_changed_while_a_task_moves_directories(
     stop.store(true, Ordering::Relaxed);
     task.join().unwrap();
     assert!(rounds.load(Ordering::Relaxed) > 0);
-    assert!(measured.iter().all(|bytes| *bytes == whole), "whole tree {whole}, measured {measured:?}");
+    assert!(measured.iter().all(|bytes| *bytes <= whole), "whole tree {whole}, measured {measured:?}");
 }
 
 // Review W15e finding 2: a grant leaves entries that already give the abu group access exactly as
@@ -610,4 +698,29 @@ fn upload_requests_name_one_environment_and_a_byte_count() {
     let request: Request = serde_json::from_str(r#"{"op":"addWorkspaceBytes","envId":"task-1","bytes":4096}"#).unwrap();
     assert!(matches!(request, Request::AddWorkspaceBytes { bytes: 4096, .. }));
     assert_eq!(request.env_id().map(|id| id.get().to_owned()), Some("task-1".to_owned()));
+}
+
+// Linux check W15 item 8: deleting an environment removes its bundle with everything a task left
+// in it, and removes the links in it without following them.
+#[test]
+fn removes_a_tree_and_the_links_in_it_without_following_them() {
+    use abu_envctl::remove_tree;
+    let dir = fixture();
+    let bundle = dir.path().join("bundle");
+    fs::create_dir_all(bundle.join("upper/home/abu/nested/inner")).unwrap();
+    fs::write(bundle.join("upper/home/abu/nested/inner/file"), "task").unwrap();
+    fs::write(bundle.join("upper/home/abu/nested/file"), "task").unwrap();
+    let outside = fixture();
+    fs::create_dir(outside.path().join("kept")).unwrap();
+    fs::write(outside.path().join("kept/file"), "outside").unwrap();
+    symlink(outside.path().join("kept"), bundle.join("upper/home/abu/directory-link")).unwrap();
+    symlink(outside.path().join("kept/file"), bundle.join("upper/home/abu/file-link")).unwrap();
+    remove_tree(&bundle).unwrap();
+    assert!(!bundle.exists());
+    assert_eq!(fs::read_to_string(outside.path().join("kept/file")).unwrap(), "outside");
+    // The tree itself is never reached through a link.
+    symlink(outside.path().join("kept"), dir.path().join("linked")).unwrap();
+    assert!(remove_tree(&dir.path().join("linked")).is_err());
+    assert!(outside.path().join("kept/file").exists());
+    assert!(remove_tree(&dir.path().join("missing")).is_err());
 }

@@ -497,7 +497,9 @@ it.runIf(process.platform !== 'win32')('hands restored entries of the server acc
   chmodSync(join(folder, 'nested/run.sh'), 0o770);
   symlinkSync('nested/run.sh', join(folder, 'link'));
   const groups = spawnSync('id', ['-G'], { encoding: 'utf8' }).stdout.trim().split(' ').map(Number);
-  const group = process.getuid!() === 0 ? 4242 : groups.find(gid => gid !== statSync(folder).gid)!;
+  const second = groups.find(gid => gid !== statSync(folder).gid);
+  if (process.getuid!() !== 0 && second === undefined) throw new Error('This test needs the account to belong to a second group');
+  const group = process.getuid!() === 0 ? 4242 : second!;
   const linkGroup = lstatSync(join(folder, 'link')).gid;
   handRestoredFolder(folder, process.getuid!() + 1, process.getuid!(), group);
   expect(statSync(folder).gid).not.toBe(group);

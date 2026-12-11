@@ -1,7 +1,7 @@
 // Review F2: a walk keeps a fixed number of descriptors open, whatever the width and depth of the
 // tree. This file holds one test, because the descriptor limit applies to the whole test process.
-use abu_envctl::{adopt_restored, allocated_bytes, grant_access};
-use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, renameat, statat, unlinkat};
+use abu_envctl::{adopt_restored, allocated_bytes, grant_access, remove_tree};
+use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, statat};
 use std::{fs, os::{fd::OwnedFd, unix::fs::{MetadataExt, PermissionsExt}}, path::Path};
 
 const WIDE: usize = 3000;
@@ -16,20 +16,6 @@ fn deepest(root: &Path) -> OwnedFd {
     let mut current = directory(&OwnedFd::from(fs::File::open(root).unwrap()), "deep");
     for _ in 1..DEEP { current = directory(&current, "d"); }
     current
-}
-
-/// Removes the chain without holding a descriptor per level: each level moves up to the top before it goes.
-fn remove_chain(root: &Path) {
-    let top = OwnedFd::from(fs::File::open(root).unwrap());
-    loop {
-        let level = directory(&top, "deep");
-        unlinkat(&level, "file", AtFlags::empty()).ok();
-        let nested = renameat(&level, "d", &top, "next").is_ok();
-        drop(level);
-        unlinkat(&top, "deep", AtFlags::REMOVEDIR).unwrap();
-        if !nested { break; }
-        renameat(&top, "next", &top, "deep").unwrap();
-    }
 }
 
 fn other_group(path: &Path) -> u32 {
@@ -86,5 +72,14 @@ fn walks_wide_and_deep_trees_under_a_limit_of_256_open_descriptors() {
     assert_eq!((wide.permissions().mode() & 0o060, wide.gid()), (0o060, abu));
     let bottom = statat(deepest(root), "file", AtFlags::SYMLINK_NOFOLLOW).unwrap();
     assert_eq!((bottom.st_mode & 0o060, bottom.st_gid), (0o060, abu));
-    remove_chain(root);
+
+    // Deleting an environment removes its trees the same way, on this test thread's stack as it is.
+    limit.rlim_cur = 256;
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+    let removed = (remove_tree(&root.join("deep")), remove_tree(&root.join("wide")));
+    limit.rlim_cur = original;
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+    removed.0.unwrap();
+    removed.1.unwrap();
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
 }

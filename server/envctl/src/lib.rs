@@ -123,12 +123,6 @@ fn skip_changed<T>(result: rustix::io::Result<T>) -> io::Result<Option<T>> {
 
 fn same_entry(a: &Stat, b: &Stat) -> bool { a.st_dev == b.st_dev && a.st_ino == b.st_ino }
 
-/// Whether a directory's entries were added, removed or renamed since `before` was taken. Changes
-/// of owner, group or mode, which a grant makes, leave the modification time as it is.
-fn entries_changed(before: &Stat, after: &Stat) -> bool {
-    (before.st_mtime, before.st_mtime_nsec) != (after.st_mtime, after.st_mtime_nsec)
-}
-
 fn is_directory(stat: &Stat) -> bool { matches!(FileType::from_raw_mode(stat.st_mode), FileType::Directory) }
 
 /// An entry of a tree walk. Directories and regular files come with a descriptor opened without
@@ -230,36 +224,42 @@ fn reopen(root: &OwnedFd, child: OwnedFd, levels: &mut Vec<Level>) -> io::Result
 /// above it and left through "..", so a task that swaps a directory for a link never moves the walk
 /// outside the tree.
 ///
-/// A task that adds, removes or moves entries while the tree is walked can move a part of it where
-/// the walk has been or will not go. The walk then still visits what it reaches and ends with a
-/// `retryable` error: an entry vanished or changed type before it was opened, a directory's entries
-/// changed between reading its names and leaving it, or the walk could not return to a directory
-/// above. An `Ok` walk visited every entry that was in the tree the whole time.
-pub fn walk_tree(root: File, mut visit: impl FnMut(&Entry, &Stat) -> io::Result<()>) -> io::Result<()> {
+/// Entries a task writes, removes or replaces while the tree is walked are visited as the walk finds
+/// them: one that vanished or changed type before it was opened, or a directory removed before its
+/// names were read, is passed over. A task that moves away a directory the walk is below can leave
+/// it unable to return there, and the names that level still held unvisited. The tree is then walked
+/// again at once, `start` giving each walk its state, three walks in all; after that the error is
+/// `retryable`. A task that moves a directory not yet visited to where the walk has been can still
+/// make one walk miss it.
+pub fn walk_tree<S>(root: File, mut start: impl FnMut() -> S, mut visit: impl FnMut(&mut S, &Entry, &Stat) -> io::Result<()>) -> io::Result<S> {
+    const WALKS: usize = 3;
     let root = OwnedFd::from(root);
     let top = fstat(&root)?;
     if !is_directory(&top) { return Err(io::Error::other("Expected a directory")); }
-    let changed = |error: io::Error| io::Error::new(error.kind(), TreeChanged(error));
-    match walk(&root, top, &mut visit) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(changed(io::Error::other("A task changed the tree while it was walked"))),
-        Err(error) if changed_entry(&error) => Err(changed(error)),
-        Err(error) => Err(error),
+    for walks in 1.. {
+        let mut state = start();
+        let walked = walk(&root, top, &mut |entry, stat| visit(&mut state, entry, stat));
+        let changed = match walked {
+            Ok(true) => return Ok(state),
+            Ok(false) => io::Error::other("A task moved away a directory the walk could not return to"),
+            Err(error) if changed_entry(&error) => error,
+            Err(error) => return Err(error),
+        };
+        if walks == WALKS { return Err(io::Error::new(changed.kind(), TreeChanged(changed))); }
     }
+    unreachable!()
 }
 
-/// Walks the tree; `Ok(false)` when a task changed it meanwhile (see `walk_tree`).
+/// Walks the tree once; `Ok(false)` when it could not return to a directory (see `walk_tree`).
 fn walk(root: &OwnedFd, top: Stat, visit: &mut impl FnMut(&Entry, &Stat) -> io::Result<()>) -> io::Result<bool> {
     visit(&Entry::Directory(root.as_fd()), &top)?;
-    let Some(names) = read_names(root.as_fd())? else { return Ok(false) };
+    let Some(names) = read_names(root.as_fd())? else { return Ok(true) };
     let mut levels = vec![Level { name: CString::default(), stat: top, names, next: 0 }];
     let mut whole = true;
     // The directory of the deepest level; `None` while that is the root.
     let mut current: Option<OwnedFd> = None;
     while let Some(level) = levels.last_mut() {
         if level.next == level.names.len() {
-            let left = skip_changed(fstat(current.as_ref().unwrap_or(root)))?;
-            whole &= left.is_some_and(|stat| !entries_changed(&level.stat, &stat));
             levels.pop();
             current = match (levels.len(), current.take()) {
                 (0 | 1, _) | (_, None) => None,
@@ -274,26 +274,67 @@ fn walk(root: &OwnedFd, top: Stat, visit: &mut impl FnMut(&Entry, &Stat) -> io::
         let name = std::mem::take(&mut level.names[level.next]);
         level.next += 1;
         let directory = current.as_ref().unwrap_or(root).as_fd();
-        let Some((opened, stat)) = open_entry(directory, &name)? else {
-            whole = false;
-            continue;
-        };
+        let Some((opened, stat)) = open_entry(directory, &name)? else { continue };
         if stat.st_dev != top.st_dev { continue; }
         match opened {
             Opened::Other => visit(&Entry::Other, &stat)?,
             Opened::File(fd) => visit(&Entry::File(fd.as_fd()), &stat)?,
             Opened::Directory(fd) => {
                 visit(&Entry::Directory(fd.as_fd()), &stat)?;
-                let Some(names) = read_names(fd.as_fd())? else {
-                    whole = false;
-                    continue;
-                };
+                let Some(names) = read_names(fd.as_fd())? else { continue };
                 levels.push(Level { name, stat, names, next: 0 });
                 current = Some(fd);
             }
         }
     }
     Ok(whole)
+}
+
+/// Removes the directory at `path` with everything under it, as `walk_tree` reads a tree: a level
+/// at a time on the heap, with a fixed number of descriptors open whatever the depth and width of
+/// the tree, through `*at` calls that never follow a link. A link is removed as itself. A directory
+/// on another filesystem is an error, as is a directory a task moved meanwhile, since the
+/// environment's processes have ended before its tree goes. A bind mount from the same filesystem
+/// cannot be told apart this way: the caller unmounts those first.
+pub fn remove_tree(path: &Path) -> io::Result<()> {
+    use rustix::fs::{AtFlags, statat, unlinkat};
+    let parent = File::open(path.parent().ok_or_else(|| io::Error::other("Expected a directory below another"))?)?;
+    let top_name = CString::new(path.file_name().ok_or_else(|| io::Error::other("Expected a named directory"))?.as_encoded_bytes())?;
+    let root = openat(&parent, &top_name, DIRECTORY_ONLY, Mode::empty())?;
+    let top = fstat(&root)?;
+    let names = read_names(root.as_fd())?.ok_or_else(|| io::Error::other("Directory vanished before its removal"))?;
+    let mut levels = vec![Level { name: CString::default(), stat: top, names, next: 0 }];
+    // The directory of the deepest level; `None` while that is the root.
+    let mut current: Option<OwnedFd> = None;
+    while let Some(level) = levels.last_mut() {
+        if level.next == level.names.len() {
+            let removed = levels.pop().unwrap();
+            let Some(child) = current.take() else { break };
+            let depth = levels.len();
+            if depth > 1 {
+                current = reopen(&root, child, &mut levels)?;
+                if levels.len() != depth { return Err(io::Error::other("A directory moved while its tree was removed")); }
+            }
+            unlinkat(current.as_ref().unwrap_or(&root), &removed.name, AtFlags::REMOVEDIR)?;
+            continue;
+        }
+        let name = std::mem::take(&mut level.names[level.next]);
+        level.next += 1;
+        let directory = current.as_ref().unwrap_or(&root);
+        let Some(stat) = skip_changed(statat(directory, &name, AtFlags::SYMLINK_NOFOLLOW))? else { continue };
+        if !is_directory(&stat) {
+            skip_changed(unlinkat(directory, &name, AtFlags::empty()))?;
+            continue;
+        }
+        if stat.st_dev != top.st_dev { return Err(io::Error::other("A filesystem is mounted inside the tree")); }
+        let opened = openat(directory, &name, DIRECTORY_ONLY, Mode::empty())?;
+        let stat = fstat(&opened)?;
+        let names = read_names(opened.as_fd())?.ok_or_else(|| io::Error::other("Directory vanished before its removal"))?;
+        levels.push(Level { name, stat, names, next: 0 });
+        current = Some(opened);
+    }
+    drop(root);
+    Ok(unlinkat(&parent, &top_name, AtFlags::REMOVEDIR)?)
 }
 
 /// Gives an entry from `walk_tree`, as `stat` shows it, the owner (when given), the group and then
@@ -340,7 +381,7 @@ struct FsXattr { xflags: u32, extsize: u32, nextents: u32, projid: u32, cowextsi
 pub fn assign_project(root: File, project: u32) -> io::Result<()> {
     use rustix::{fs::open, ioctl::{Getter, Setter, ioctl, opcode}};
     const FS_XFLAG_PROJINHERIT: u32 = 0x200;
-    walk_tree(root, |entry, _| {
+    walk_tree(root, || (), |_, entry, _| {
         let reopened;
         let fd = match entry {
             Entry::Directory(fd) => *fd,
@@ -381,7 +422,7 @@ pub fn project_space(device: &Path, project: u32) -> io::Result<u64> {
 /// stay; setuid and setgid bits of files are dropped; links, FIFOs, sockets and devices are
 /// neither opened nor changed.
 pub fn grant_access(root: File, task_uid: u32, abu_gid: u32) -> io::Result<()> {
-    walk_tree(root, |entry, stat| {
+    walk_tree(root, || (), |_, entry, stat| {
         if stat.st_uid != task_uid { return Ok(()); }
         match entry {
             Entry::Directory(_) => change(entry, stat, None, abu_gid, (stat.st_mode & 0o1777) | 0o2070),
@@ -395,7 +436,7 @@ pub fn grant_access(root: File, task_uid: u32, abu_gid: u32) -> io::Result<()> {
 /// regular file that account owns to the task account and the abu group, modes as they are, so
 /// tasks may change modes and times of what they get back.
 pub fn adopt_restored(root: File, server_uid: u32, task_uid: u32, abu_gid: u32) -> io::Result<()> {
-    walk_tree(root, |entry, stat| {
+    walk_tree(root, || (), |_, entry, stat| {
         if stat.st_uid != server_uid || matches!(entry, Entry::Other) { return Ok(()); }
         change(entry, stat, Some(task_uid), abu_gid, stat.st_mode & 0o7777)
     })
@@ -463,13 +504,11 @@ pub fn server_peer(peer_uid: u32) -> io::Result<()> {
 }
 
 /// Allocated bytes (`st_blocks * 512`) of the tree under `root` on its filesystem, counting each
-/// inode once; links are not followed. A tree a task changed while it was read gives the
-/// `retryable` error of `walk_tree`, never a smaller number.
+/// inode once; links are not followed. A task changing the tree meanwhile is handled as
+/// `walk_tree` describes.
 pub fn allocated_bytes(root: File) -> io::Result<u64> {
-    let mut seen = HashSet::new();
-    let mut total = 0;
-    walk_tree(root, |_, stat| {
-        if seen.insert(stat.st_ino) { total += stat.st_blocks as u64 * 512; }
+    let (_, total) = walk_tree(root, || (HashSet::new(), 0), |(seen, total), _, stat| {
+        if seen.insert(stat.st_ino) { *total += stat.st_blocks as u64 * 512; }
         Ok(())
     })?;
     Ok(total)

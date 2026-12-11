@@ -5,7 +5,7 @@ use abu_envctl::{EnvLocks, Request};
 #[cfg(target_os = "linux")]
 use abu_envctl::group_allowed;
 use serde_json::{Value, json};
-use std::{fs, io::{self, BufReader, Write}, os::unix::{fs::{FileTypeExt, MetadataExt, PermissionsExt}, net::{UnixListener, UnixStream}}, path::Path, sync::{Arc, Mutex}, thread, time::Duration};
+use std::{fs, io::{self, BufReader, Write}, os::unix::{fs::{FileTypeExt, MetadataExt, PermissionsExt}, net::{UnixListener, UnixStream}}, path::Path, sync::Arc, thread, time::Duration};
 
 // Each connection accepts one JSON line and returns a u32be-prefixed reply.
 // Following a successful exec reply it carries bidirectional envd frames.
@@ -43,24 +43,24 @@ fn authorize(_: &UnixStream, _: u32) -> io::Result<u32> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "envctl requires Linux peer credentials"))
 }
 
-fn serve(mut peer: UnixStream, group: u32, runtime: Arc<Mutex<runtime::Runtime>>, locks: Arc<EnvLocks>) -> io::Result<()> {
+/// Serves one request. Requests for one environment wait for each other; requests for other
+/// environments go on meanwhile, whatever runsc call or walk one of them waits for.
+fn respond(request: Request, runtime: &runtime::Runtime, locks: &EnvLocks, peer_uid: u32, group: u32) -> io::Result<runtime::Reply> {
+    let _environment = request.env_id().map(|id| locks.lock(id));
+    match request {
+        Request::Usage { env_id, workspace } => runtime::usage(env_id, workspace),
+        Request::GrantAccess { env_id, workspace } => runtime::grant(env_id, workspace, group),
+        Request::AdoptRestored { workspace } => runtime::adopt(workspace, peer_uid, group),
+        Request::AddWorkspaceBytes { env_id, bytes } => runtime::add_workspace_bytes(env_id, bytes, peer_uid),
+        request => runtime.dispatch(request),
+    }
+}
+
+fn serve(mut peer: UnixStream, group: u32, runtime: Arc<runtime::Runtime>, locks: Arc<EnvLocks>) -> io::Result<()> {
     let peer_uid = authorize(&peer, group)?;
     peer.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let outcome = (|| -> io::Result<_> {
-        let request = abu_envctl::read_request(BufReader::with_capacity(1, &mut peer))?;
-        // Requests for one environment wait for each other; the lifecycle mutex is taken only for
-        // the steps that change state shared by all environments.
-        let _environment = request.env_id().map(|id| locks.lock(id));
-        match request {
-            Request::Usage { env_id, workspace } => runtime::usage(env_id, workspace),
-            Request::GrantAccess { env_id, workspace } => runtime::grant(env_id, workspace, group),
-            Request::AdoptRestored { workspace } => runtime::adopt(workspace, peer_uid, group),
-            Request::AddWorkspaceBytes { env_id, bytes } => runtime::add_workspace_bytes(env_id, bytes, peer_uid),
-            Request::Create { env_id, workspace, image_version, upper_bytes, memory_bytes } =>
-                runtime::create(&runtime, env_id, workspace, image_version, upper_bytes, memory_bytes),
-            request => runtime.lock().unwrap().dispatch(request),
-        }
-    })();
+    let outcome = abu_envctl::read_request(BufReader::with_capacity(1, &mut peer))
+        .and_then(|request| respond(request, &runtime, &locks, peer_uid, group));
     match outcome {
         Ok(runtime::Reply::Attach(relay)) => { peer.set_read_timeout(None)?; relay.attach(peer) }
         Ok(runtime::Reply::Done) => reply(&mut peer, json!({"ok":true})),
@@ -91,7 +91,7 @@ fn main() -> io::Result<()> {
     let listener = UnixListener::bind(&path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
     fs::set_permissions(parent, fs::Permissions::from_mode(0o1770))?;
-    let runtime = Arc::new(Mutex::new(runtime::Runtime::default()));
+    let runtime = Arc::new(runtime::Runtime::new(runtime::Host::installed()));
     let locks = Arc::new(EnvLocks::default());
     for peer in listener.incoming() {
         let peer = peer?;
@@ -101,6 +101,52 @@ fn main() -> io::Result<()> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    use std::{os::unix::fs::PermissionsExt, sync::mpsc, time::Instant};
+
+    /// A stand-in for runsc: `start` of the environment `hang` never returns, every other call returns at once.
+    fn hanging_runsc(dir: &Path) -> std::path::PathBuf {
+        let path = dir.join("runsc");
+        fs::write(&path, format!("#!/bin/sh\nfor last; do :; done\nif [ \"$last\" = hang ]; then echo $$ > {}/hang.pid; exec sleep 600; fi\nexit 0\n", dir.display())).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    // Linux check W15 item 10: a runsc call of one environment that never returns ends at its time
+    // limit, and requests for other environments are served meanwhile.
+    #[test]
+    fn a_runsc_call_that_never_returns_ends_at_its_limit_and_holds_up_no_other_environment() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent");
+        fs::create_dir_all(&scratch).unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let host = runtime::Host { runsc: hanging_runsc(dir.path()), cgroup: dir.path().join("cgroup"), limit: Duration::from_secs(2) };
+        let (runtime, locks) = (Arc::new(runtime::Runtime::new(host)), Arc::new(EnvLocks::default()));
+        let start = |id: &str| serde_json::from_str::<Request>(&format!(r#"{{"op":"start","envId":"{id}"}}"#)).unwrap();
+        let (sent, hung) = mpsc::channel();
+        let began = Instant::now();
+        let waiting = {
+            let (runtime, locks, request) = (runtime.clone(), locks.clone(), start("hang"));
+            thread::spawn(move || sent.send(respond(request, &runtime, &locks, 1000, 1000).map(|_| ())).unwrap())
+        };
+        while !dir.path().join("hang.pid").exists() { thread::sleep(Duration::from_millis(10)); }
+        // Another environment starts while runsc for the first one has not returned.
+        respond(start("other"), &runtime, &locks, 1000, 1000).unwrap();
+        assert!(hung.try_recv().is_err());
+        let memory = serde_json::from_str::<Request>(r#"{"op":"memoryCurrent","envId":"missing"}"#).unwrap();
+        assert!(respond(memory, &runtime, &locks, 1000, 1000).is_err());
+        assert!(hung.try_recv().is_err());
+        let error = hung.recv_timeout(Duration::from_secs(30)).unwrap().unwrap_err();
+        waiting.join().unwrap();
+        assert!(runtime::timed_out(&error), "{error}");
+        assert!(began.elapsed() >= Duration::from_secs(2));
+        // The runsc process was ended.
+        let pid: i32 = fs::read_to_string(dir.path().join("hang.pid")).unwrap().trim().parse().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

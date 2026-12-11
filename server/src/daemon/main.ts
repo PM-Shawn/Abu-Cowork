@@ -38,6 +38,7 @@ import { WebhookTls } from '../scheduler/tls';
 import { createWebhookHandler, createWebhookServer } from '../scheduler/webhooks';
 import { RpcFailure } from '../link/rpcFailure';
 import { RpcErrorCode } from '@abu/protocol';
+import { reportUpdateHealth } from '../update/check';
 
 export const DEFAULT_DATA_DIR = '/var/lib/abu';
 // `/run/abu` belongs to abu-envctl (root, mode 1770), so the daemon keeps its own directory.
@@ -64,6 +65,12 @@ export interface DaemonOptions {
   runs?: RunsConfig;
   webhookOrigin?: string;
   acmeDirectoryUrl?: string;
+  /**
+   * Set while the supervisor tries this release after an update (`ABU_UPDATE_TRIAL=1`): once
+   * everything serves, the daemon checks a worker and a task environment and reports health,
+   * or stops. `{}` checks with the real environment driver and reports to the supervisor.
+   */
+  updateTrial?: Parameters<typeof reportUpdateHealth>[1];
 }
 
 export interface RunsConfig {
@@ -102,6 +109,7 @@ function absoluteDaemonPaths(options: DaemonOptions): DaemonOptions {
 
 export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   const options = absoluteDaemonPaths(input);
+  if (options.updateTrial && !options.runs) throw new Error('An update trial checks the task runtime, which this daemon does not run');
   const adminGid = prepareAdminDirectory(options.adminSocket, options.adminGroup);
   mkdirSync(options.dataDir, { recursive: true, mode: 0o750 });
   // Work in a task's folder returns here, a folder no task can move (`inFolder`).
@@ -290,7 +298,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   };
   const admin: AdminSocket = await startAdminSocket(options.adminSocket, handler, adminGid);
 
-  return {
+  const daemon: Daemon = {
     services,
     async stop() {
       clearInterval(librarySweep);
@@ -309,6 +317,20 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       holdWorkingFolder(startedIn);
     },
   };
+  if (options.updateTrial && options.runs) {
+    // The database is migrated, the link and the pairing entry listen, the admin socket answers
+    // and the run queue has recovered. The supervisor keeps this release once the report
+    // arrives; a release that cannot report stops serving, and the supervisor restores the
+    // previous one when the process ends.
+    let reported = false;
+    try {
+      await reportUpdateHealth({ store, link, ...options.runs }, options.updateTrial);
+      reported = true;
+    } finally {
+      if (!reported) await daemon.stop();
+    }
+  }
+  return daemon;
 }
 
 export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: string; adminSocket?: string; adminGroup?: string; port?: string }, serverVersion: string, workerPath: string): DaemonOptions {
@@ -325,6 +347,7 @@ export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: stri
   };
   return absoluteDaemonPaths({
     dataDir: args.dataDir ?? env.ABU_DATA_DIR ?? DEFAULT_DATA_DIR,
+    updateTrial: env.ABU_UPDATE_TRIAL === '1' ? {} : undefined,
     webhookOrigin: env.ABU_WEBHOOK_ORIGIN,
     acmeDirectoryUrl: env.ABU_ACME_DIRECTORY_URL,
     adminSocket: args.adminSocket ?? env.ABU_ADMIN_SOCKET ?? DEFAULT_ADMIN_SOCKET,

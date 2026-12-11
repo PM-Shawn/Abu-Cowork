@@ -127,7 +127,11 @@ export async function supervise(install: string, data: string, systemd: boolean)
     const child = fork(join(version, 'bin', 'abu-server.mjs'), ['daemon'], {
       cwd: version,
       execPath: join(version, 'node', 'bin', 'node'),
-      env: { ...process.env, ABU_DATA_DIR: data, ABU_RESOURCE_DIR: process.env.ABU_RESOURCE_DIR ?? join(version, 'resources') },
+      env: {
+        ...process.env, ABU_DATA_DIR: data, ABU_RESOURCE_DIR: process.env.ABU_RESOURCE_DIR ?? join(version, 'resources'),
+        // The daemon reports health only on a trial start, the one `waitForStartup` waits for.
+        ABU_UPDATE_TRIAL: trial ? '1' : '0',
+      },
     });
     const finished = new Promise<number>((done) => {
       child.once('exit', (code) => done(code ?? 1));

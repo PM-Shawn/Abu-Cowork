@@ -122,6 +122,79 @@ describe('supervisor startup', () => {
     }
   });
 
+  /**
+   * The links and the empty marker `install.sh` leaves before it restarts `abu.service` to try
+   * a release: `current` and `install-trial` name the new release, `previous` the running one.
+   */
+  function installerTrial(root: string, servers: { old: string; new: string }) {
+    const install = join(root, 'opt');
+    const data = join(root, 'data');
+    for (const version of ['old', 'new'] as const) {
+      const directory = join(install, 'versions', version);
+      mkdirSync(join(directory, 'bin'), { recursive: true });
+      mkdirSync(join(directory, 'node', 'bin'), { recursive: true });
+      symlinkSync(process.execPath, join(directory, 'node', 'bin', 'node'));
+      writeFileSync(join(directory, 'bin', 'abu-server.mjs'), servers[version]);
+      mkdirSync(join(install, 'host-tools', version), { recursive: true });
+    }
+    for (const [name, target] of Object.entries({
+      previous: 'versions/old', current: 'versions/new', 'install-trial': 'versions/new',
+      'previous-tools': 'host-tools/old', 'installed-tools': 'host-tools/new',
+    })) symlinkSync(join(install, target), join(install, name));
+    mkdirSync(join(data, 'update'), { recursive: true });
+    writeFileSync(join(data, 'update', 'pending'), '');
+    return { install, data };
+  }
+
+  it('keeps the release the installer is trying once it reports health', async () => {
+    mkdirSync(resolve('.agent'), { recursive: true });
+    const root = mkdtempSync(resolve('.agent/supervisor-trial-'));
+    try {
+      const { install, data } = installerTrial(root, {
+        old: 'process.exitCode = 3;',
+        // The daemon reports health only when the supervisor says this start is a trial.
+        new: "if (process.env.ABU_UPDATE_TRIAL === '1') process.send({ type: 'abu:healthy' }); else process.exitCode = 3;",
+      });
+      await expect(supervise(install, data, true)).resolves.toBe(0);
+      expect(readlinkSync(join(install, 'current'))).toBe(join(install, 'versions/new'));
+      expect(readlinkSync(join(install, 'installed-tools'))).toBe(join(install, 'host-tools/new'));
+      expect(existsSync(join(data, 'update', 'pending'))).toBe(false);
+      // `--restore-current` runs after every stop and leaves a finished trial alone.
+      expect(restorePendingVersion(install, data, vi.fn())).toBe(false);
+      expect(readlinkSync(join(install, 'current'))).toBe(join(install, 'versions/new'));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('restores the previous release and its helper tools when the trial never reports health', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    mkdirSync(resolve('.agent'), { recursive: true });
+    const root = mkdtempSync(resolve('.agent/supervisor-trial-'));
+    try {
+      const witness = join(root, 'previous-started.json');
+      const { install, data } = installerTrial(root, {
+        old: `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(witness)}, JSON.stringify({ trial: process.env.ABU_UPDATE_TRIAL }));`,
+        // Serves without ever reporting health.
+        new: 'setInterval(() => {}, 1_000);',
+      });
+      const trial = supervise(install, data, true);
+      await vi.advanceTimersByTimeAsync(120_000);
+      // systemd sees the restore status, and `ExecStopPost=… --restore-current` runs as root.
+      await expect(trial).resolves.toBe(75);
+      expect(restorePendingVersion(install, data)).toBe(true);
+      expect(readlinkSync(join(install, 'current'))).toBe(join(install, 'versions/old'));
+      expect(readlinkSync(join(install, 'installed-tools'))).toBe(join(install, 'host-tools/old'));
+      expect(existsSync(join(install, 'install-trial'))).toBe(false);
+      // The restarted service runs the previous release as an ordinary start and ends the trial.
+      await expect(supervise(install, data, true)).resolves.toBe(0);
+      expect(JSON.parse(readFileSync(witness, 'utf8'))).toEqual({ trial: '0' });
+      expect(existsSync(join(data, 'update', 'pending'))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('passes ABU_DATA_DIR and the active version ABU_RESOURCE_DIR to the daemon', async () => {
     mkdirSync(resolve('.agent'), { recursive: true });
     const root = mkdtempSync(resolve('.agent/supervisor-env-'));

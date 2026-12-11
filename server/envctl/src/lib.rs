@@ -47,6 +47,9 @@ pub enum Request {
     GrantAccess { env_id: Option<Id>, workspace: Option<Workspace> },
     /// Hands what a restore wrote in a task or cloud folder from the daemon's account to the task account.
     AdoptRestored { workspace: Workspace },
+    /// The daemon put `bytes` of the user's files in the task folder of an environment with a
+    /// project quota; the project's limit grows by as much.
+    AddWorkspaceBytes { env_id: Id, bytes: u64 },
 }
 
 impl Request {
@@ -54,7 +57,8 @@ impl Request {
     pub fn env_id(&self) -> Option<&Id> {
         match self {
             Self::Create { env_id, .. } | Self::Start { env_id } | Self::Exec { env_id } | Self::Pause { env_id }
-            | Self::Resume { env_id } | Self::Stop { env_id } | Self::Delete { env_id } | Self::MemoryCurrent { env_id } => Some(env_id),
+            | Self::Resume { env_id } | Self::Stop { env_id } | Self::Delete { env_id } | Self::MemoryCurrent { env_id }
+            | Self::AddWorkspaceBytes { env_id, .. } => Some(env_id),
             Self::Usage { .. } | Self::GrantAccess { .. } | Self::AdoptRestored { .. } => None,
         }
     }
@@ -118,6 +122,12 @@ fn skip_changed<T>(result: rustix::io::Result<T>) -> io::Result<Option<T>> {
 }
 
 fn same_entry(a: &Stat, b: &Stat) -> bool { a.st_dev == b.st_dev && a.st_ino == b.st_ino }
+
+/// Whether a directory's entries were added, removed or renamed since `before` was taken. Changes
+/// of owner, group or mode, which a grant makes, leave the modification time as it is.
+fn entries_changed(before: &Stat, after: &Stat) -> bool {
+    (before.st_mtime, before.st_mtime_nsec) != (after.st_mtime, after.st_mtime_nsec)
+}
 
 fn is_directory(stat: &Stat) -> bool { matches!(FileType::from_raw_mode(stat.st_mode), FileType::Directory) }
 
@@ -218,70 +228,98 @@ fn reopen(root: &OwnedFd, child: OwnedFd, levels: &mut Vec<Level>) -> io::Result
 /// a fixed number of descriptors open whatever the width and depth of the tree. Each directory's
 /// names are read when it is entered; a directory is entered through the descriptor of the one
 /// above it and left through "..", so a task that swaps a directory for a link never moves the walk
-/// outside the tree. Entries that vanish or change type are skipped. An error met inside the tree
-/// because a task changed it is `retryable`.
+/// outside the tree.
+///
+/// A task that adds, removes or moves entries while the tree is walked can move a part of it where
+/// the walk has been or will not go. The walk then still visits what it reaches and ends with a
+/// `retryable` error: an entry vanished or changed type before it was opened, a directory's entries
+/// changed between reading its names and leaving it, or the walk could not return to a directory
+/// above. An `Ok` walk visited every entry that was in the tree the whole time.
 pub fn walk_tree(root: File, mut visit: impl FnMut(&Entry, &Stat) -> io::Result<()>) -> io::Result<()> {
     let root = OwnedFd::from(root);
     let top = fstat(&root)?;
     if !is_directory(&top) { return Err(io::Error::other("Expected a directory")); }
-    walk(&root, top, &mut visit).map_err(|error| if changed_entry(&error) { io::Error::new(error.kind(), TreeChanged(error)) } else { error })
+    let changed = |error: io::Error| io::Error::new(error.kind(), TreeChanged(error));
+    match walk(&root, top, &mut visit) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(changed(io::Error::other("A task changed the tree while it was walked"))),
+        Err(error) if changed_entry(&error) => Err(changed(error)),
+        Err(error) => Err(error),
+    }
 }
 
-fn walk(root: &OwnedFd, top: Stat, visit: &mut impl FnMut(&Entry, &Stat) -> io::Result<()>) -> io::Result<()> {
+/// Walks the tree; `Ok(false)` when a task changed it meanwhile (see `walk_tree`).
+fn walk(root: &OwnedFd, top: Stat, visit: &mut impl FnMut(&Entry, &Stat) -> io::Result<()>) -> io::Result<bool> {
     visit(&Entry::Directory(root.as_fd()), &top)?;
-    let Some(names) = read_names(root.as_fd())? else { return Ok(()) };
+    let Some(names) = read_names(root.as_fd())? else { return Ok(false) };
     let mut levels = vec![Level { name: CString::default(), stat: top, names, next: 0 }];
+    let mut whole = true;
     // The directory of the deepest level; `None` while that is the root.
     let mut current: Option<OwnedFd> = None;
     while let Some(level) = levels.last_mut() {
         if level.next == level.names.len() {
+            let left = skip_changed(fstat(current.as_ref().unwrap_or(root)))?;
+            whole &= left.is_some_and(|stat| !entries_changed(&level.stat, &stat));
             levels.pop();
             current = match (levels.len(), current.take()) {
                 (0 | 1, _) | (_, None) => None,
-                (_, Some(child)) => reopen(root, child, &mut levels)?,
+                (depth, Some(child)) => {
+                    let parent = reopen(root, child, &mut levels)?;
+                    whole &= levels.len() == depth;
+                    parent
+                }
             };
             continue;
         }
         let name = std::mem::take(&mut level.names[level.next]);
         level.next += 1;
         let directory = current.as_ref().unwrap_or(root).as_fd();
-        let Some((opened, stat)) = open_entry(directory, &name)? else { continue };
+        let Some((opened, stat)) = open_entry(directory, &name)? else {
+            whole = false;
+            continue;
+        };
         if stat.st_dev != top.st_dev { continue; }
         match opened {
             Opened::Other => visit(&Entry::Other, &stat)?,
             Opened::File(fd) => visit(&Entry::File(fd.as_fd()), &stat)?,
             Opened::Directory(fd) => {
                 visit(&Entry::Directory(fd.as_fd()), &stat)?;
-                let Some(names) = read_names(fd.as_fd())? else { continue };
+                let Some(names) = read_names(fd.as_fd())? else {
+                    whole = false;
+                    continue;
+                };
                 levels.push(Level { name, stat, names, next: 0 });
                 current = Some(fd);
             }
         }
     }
-    Ok(())
+    Ok(whole)
 }
 
-/// Changes the owner (when given), the group and then the mode of an entry from `walk_tree`
-/// through its descriptor; a change of owner or group can clear setuid and setgid bits, which the
-/// mode puts back as given.
-fn change(entry: &Entry, owner: Option<u32>, group: u32, mode: RawMode) -> io::Result<()> {
+/// Gives an entry from `walk_tree`, as `stat` shows it, the owner (when given), the group and then
+/// the mode through its descriptor. A change of owner or group can clear setuid and setgid bits,
+/// which the mode puts back as given. An entry that has them already is left untouched, so its
+/// change time stays and nothing watching it sees a change.
+fn change(entry: &Entry, stat: &Stat, owner: Option<u32>, group: u32, mode: RawMode) -> io::Result<()> {
     use rustix::fs::{Gid, Uid, fchmod, fchown};
+    let owned = owner.is_none_or(|uid| stat.st_uid == uid) && stat.st_gid == group;
+    if owned && stat.st_mode & 0o7777 == mode { return Ok(()); }
     let (owner, group, mode) = (owner.map(Uid::from_raw), Some(Gid::from_raw(group)), Mode::from_raw_mode(mode));
     match entry {
         Entry::Directory(fd) => {
-            fchown(fd, owner, group)?;
+            if !owned { fchown(fd, owner, group)?; }
             fchmod(fd, mode)?;
         }
         // An O_PATH descriptor takes neither fchown nor fchmod. AT_EMPTY_PATH and its /proc entry
         // name exactly the opened file.
         #[cfg(target_os = "linux")]
         Entry::File(fd) => {
-            rustix::fs::chownat(fd, c"", owner, group, rustix::fs::AtFlags::EMPTY_PATH)?;
+            if !owned { rustix::fs::chownat(fd, c"", owner, group, rustix::fs::AtFlags::EMPTY_PATH)?; }
             rustix::fs::chmod(format!("/proc/self/fd/{}", fd.as_raw_fd()), mode)?;
         }
         #[cfg(not(target_os = "linux"))]
         Entry::File(fd) => {
-            fchown(fd, owner, group)?;
+            if !owned { fchown(fd, owner, group)?; }
             fchmod(fd, mode)?;
         }
         Entry::Other => return Err(io::Error::other("Expected a directory or a regular file")),
@@ -346,8 +384,8 @@ pub fn grant_access(root: File, task_uid: u32, abu_gid: u32) -> io::Result<()> {
     walk_tree(root, |entry, stat| {
         if stat.st_uid != task_uid { return Ok(()); }
         match entry {
-            Entry::Directory(_) => change(entry, None, abu_gid, (stat.st_mode & 0o1777) | 0o2070),
-            Entry::File(_) => change(entry, None, abu_gid, (stat.st_mode & 0o777) | 0o060),
+            Entry::Directory(_) => change(entry, stat, None, abu_gid, (stat.st_mode & 0o1777) | 0o2070),
+            Entry::File(_) => change(entry, stat, None, abu_gid, (stat.st_mode & 0o777) | 0o060),
             Entry::Other => Ok(()),
         }
     })
@@ -359,7 +397,7 @@ pub fn grant_access(root: File, task_uid: u32, abu_gid: u32) -> io::Result<()> {
 pub fn adopt_restored(root: File, server_uid: u32, task_uid: u32, abu_gid: u32) -> io::Result<()> {
     walk_tree(root, |entry, stat| {
         if stat.st_uid != server_uid || matches!(entry, Entry::Other) { return Ok(()); }
-        change(entry, Some(task_uid), abu_gid, stat.st_mode & 0o7777)
+        change(entry, stat, Some(task_uid), abu_gid, stat.st_mode & 0o7777)
     })
 }
 
@@ -369,8 +407,64 @@ pub fn project_limit_kib(upper_bytes: u64, initial_workspace_bytes: u64) -> u64 
     upper_bytes.saturating_add(initial_workspace_bytes).div_ceil(1024)
 }
 
+/// Replaces the file at `path` with `bytes`; a reader finds the old contents or the new ones.
+pub fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let staging = path.with_extension("pending");
+    let mut file = File::create(&staging)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(staging, path)?;
+    File::open(path.parent().unwrap())?.sync_all()
+}
+
+fn read_marker<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+/// Records an environment's project quota in its bundle: the room of its writable layer
+/// (`upper-bytes`), what its task folder held when it was first created (`workspace-bytes`, which
+/// `measure` gives once, so an environment created again after a restart keeps it), and the
+/// project itself (`project-id`) last, so a usage request that finds the project finds the rest.
+/// Returns the task folder bytes the limit adds to the writable layer's room.
+pub fn record_project(bundle: &Path, project: u32, upper_bytes: u64, measure: impl FnOnce() -> io::Result<u64>) -> io::Result<u64> {
+    persist(&bundle.join("upper-bytes"), &serde_json::to_vec(&upper_bytes)?)?;
+    let marker = bundle.join("workspace-bytes");
+    let initial = if marker.try_exists()? {
+        read_marker(&marker)?
+    } else {
+        let bytes = measure()?;
+        persist(&marker, &serde_json::to_vec(&bytes)?)?;
+        bytes
+    };
+    let id = bundle.join("project-id");
+    if !id.try_exists()? { persist(&id, &serde_json::to_vec(&project)?)?; }
+    Ok(initial)
+}
+
+/// Adds `bytes` the daemon put in an environment's task folder to what the folder counts for the
+/// limit. Returns the room of the writable layer and the task folder bytes of the new limit.
+pub fn add_workspace_bytes(bundle: &Path, bytes: u64) -> io::Result<(u64, u64)> {
+    if !bundle.join("project-id").try_exists()? { return Err(io::Error::other("Environment has no project quota")); }
+    let upper = read_marker(&bundle.join("upper-bytes"))?;
+    let marker = bundle.join("workspace-bytes");
+    let total = read_marker::<u64>(&marker)?.checked_add(bytes).ok_or_else(|| io::Error::other("Task folder size overflows"))?;
+    persist(&marker, &serde_json::to_vec(&total)?)?;
+    Ok((upper, total))
+}
+
+/// Restored files are handed over and uploads reported by the daemon's own account only: neither
+/// root nor the task account.
+pub fn server_peer(peer_uid: u32) -> io::Result<()> {
+    if peer_uid == 0 || peer_uid == TASK_UID {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Only the server account sends this request"));
+    }
+    Ok(())
+}
+
 /// Allocated bytes (`st_blocks * 512`) of the tree under `root` on its filesystem, counting each
-/// inode once. Entries a task removes while the tree is read are skipped; links are not followed.
+/// inode once; links are not followed. A tree a task changed while it was read gives the
+/// `retryable` error of `walk_tree`, never a smaller number.
 pub fn allocated_bytes(root: File) -> io::Result<u64> {
     let mut seen = HashSet::new();
     let mut total = 0;

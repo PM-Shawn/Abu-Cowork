@@ -3,7 +3,7 @@ import { createConnection, type Socket } from 'node:net';
 import { totalmem } from 'node:os';
 import { lstatSync } from 'node:fs';
 import { expect, it, vi } from 'vitest';
-import { EnvctlFailure, envctlAdoptRestored, envctlGrantAccess, envctlRequest, envctlSocket, envctlUsage, RunscDriver } from './runscDriver';
+import { EnvctlFailure, envctlAddWorkspaceBytes, envctlAdoptRestored, envctlGrantAccess, envctlRequest, envctlSocket, envctlUsage, RunscDriver } from './runscDriver';
 import { environmentLimits } from './driver';
 import { decodeFrames, encodeFrame } from './frames';
 
@@ -139,6 +139,20 @@ it('hands restored task and cloud folders from the server account to the task ac
     { op: 'adoptRestored', workspace: { kind: 'upload', id: 'files' } },
     { op: 'adoptRestored', workspace: { kind: 'cloudFolder', id: 'shared' } },
     { op: 'adoptRestored', workspace: { kind: 'upload', id: 'files' } },
+  ]);
+});
+
+// Decision 9: what the server puts in a task folder for the user raises the environment's limit.
+it('reports files the server put in the task folder of an environment to envctl', async () => {
+  const requests: Record<string, unknown>[] = [];
+  replyWith(requests, [{ ok: true }, { error: 'Environment has no project quota', retryable: false }]);
+  await envctlAddWorkspaceBytes('task', 4096);
+  await expect(envctlAddWorkspaceBytes('task', 1)).rejects.toThrow('Environment has no project quota');
+  for (const bytes of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) await expect(envctlAddWorkspaceBytes('task', bytes)).rejects.toThrow();
+  await expect(envctlAddWorkspaceBytes('../task', 1)).rejects.toThrow();
+  expect(requests).toEqual([
+    { op: 'addWorkspaceBytes', envId: 'task', bytes: 4096 },
+    { op: 'addWorkspaceBytes', envId: 'task', bytes: 1 },
   ]);
 });
 

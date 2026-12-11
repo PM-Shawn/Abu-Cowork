@@ -361,7 +361,7 @@ export function releaseManifest({ version, imageVersion, files, containers }, is
 export function programEntries(cpu) {
   return [
     'bin/abu', 'bin/abu-server.mjs', 'bin/abu-worker.mjs', 'bin/abu-docker-update.mjs', 'node/bin/node', 'migrations/0001_init.sql', 'migrations/0002_automations.sql',
-    'migrations/0003_external_ops_reminded_at.sql', 'resources/builtin-skills/init/SKILL.md',
+    'migrations/0003_external_ops_reminded_at.sql', 'migrations/0004_conversation_files_deleted.sql', 'resources/builtin-skills/init/SKILL.md',
     'supervisor/abu-envctl', 'supervisor/abu-envctl.service', 'supervisor/runsc', 'supervisor/abu-supervisor.mjs', 'supervisor/abu-update.mjs',
     'node_modules/@abu/link-native/index.cjs', 'node_modules/@abu/link-native/package.json',
     `node_modules/@abu/link-native/abu-link-native.linux-${cpu}-gnu.node`,

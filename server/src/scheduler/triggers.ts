@@ -121,13 +121,15 @@ function inspect(path: string, relative: string, remaining: readonly string[], r
           inspect(join(stablePath, child), relative ? `${relative}/${child}` : child, rest, reader);
           return;
         }
-        if (relative) reader.add(relative, `dir:${identity(opened)}:${opened.mode}`);
+        if (relative) reader.add(relative, `dir:${identity(opened)}`);
         for (const name of readdirSync(stablePath).sort()) {
           inspect(join(stablePath, name), relative ? `${relative}/${name}` : name, [], reader, false);
         }
       });
     } else if (remaining.length === 0 && stat.isFile() && relative !== '') {
-      reader.add(relative, `file:${identity(stat)}:${stat.size}:${stat.mode}:${stat.mtimeNs}:${stat.ctimeNs}`);
+      // A file is modified when its content may have changed: its size, modification time or inode.
+      // Owner, group and mode changes, which a grant makes, are no change to the file.
+      reader.add(relative, `file:${identity(stat)}:${stat.size}:${stat.mtimeNs}`);
       if (explicit && process.platform !== 'linux' && realpathSync.native(path) === path) reader.watch(path, relative, stat);
     }
   } catch (error) {
@@ -315,10 +317,16 @@ export class TriggerSources {
     for (const id of this.failures.keys()) if (!retain.has(id)) this.failures.delete(id);
   }
 
-  /** Reads a file source once as its watcher would; one the server could not watch is refused. */
-  check(source: FileSource): void {
+  /**
+   * Reads a file source once as its watcher would, after the same grant; one the server could not
+   * watch is refused, and a grant that fails refuses the save with its own error.
+   */
+  async check(source: FileSource): Promise<void> {
     const components = pathComponents(source.path);
     if (!source.cloudFolderId || !components) return;
+    if (hasTaskFolderGrant() && folderIdPattern.test(source.cloudFolderId)) {
+      await grantTaskFolder(this.store.dataDir, 'cloud-folders', source.cloudFolderId);
+    }
     try {
       inspect(this.folderRoot, '', [source.cloudFolderId, ...components], countedReader().reader);
     } catch (error) {

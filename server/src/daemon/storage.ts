@@ -265,6 +265,7 @@ export function deleteConversationFiles(store: Store, id: string): void {
   // Keep the share paths in SQLite until all file removals have succeeded.
   for (const [scope, name] of paths) rmSync(join(dataDir, scope, name), { recursive: true, force: true });
   store.transaction(() => {
+    db.prepare('UPDATE conversations SET files_deleted_at=? WHERE id=?').run(store.now(), id);
     db.prepare('DELETE FROM shares WHERE conversation_id=?').run(id);
     db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
     db.prepare("DELETE FROM storage_usage WHERE scope='conversation' AND scope_id=?").run(id);
@@ -321,6 +322,12 @@ type DiskFailure = { runId: string; reason: DiskFailureReason };
 /** Measurements in a row that found a run's tree changed before the run stops (about five minutes). */
 const changedMeasurementLimit = 10;
 
+/** A deleted conversation that could not be cleaned is tried again after this, then twice as long each time. */
+const cleanupRetryMs = 30_000;
+const cleanupRetryLimitMs = 60 * 60_000;
+/** The same error of one deleted conversation is logged again after this. */
+const cleanupLogMs = 60 * 60_000;
+
 export function diskPressureFailures(current: Sample[], previous: ReadonlyMap<string, number>, freeBytes: number): DiskFailure[] {
   const failures: DiskFailure[] = [];
   let largestGrowth = 0;
@@ -357,26 +364,43 @@ export function registerStorageMethods(router: MethodRouter, store: Store, runs:
     return { ok: true };
   });
   let cleaning: Promise<void> | undefined;
+  // Deleted conversations whose environment or files could not be removed: when to try again, and
+  // what was last logged when.
+  const failures = new Map<string, { attempts: number; next: number; logged: string; loggedAt: number }>();
+  const remove = async (id: string) => {
+    const environment = store.db.prepare("SELECT 1 FROM runs WHERE conversation_id=? AND env_state!='none' LIMIT 1").get(id);
+    if (environment) {
+      await driver.destroy(id);
+      store.db.prepare("UPDATE runs SET env_state='none' WHERE conversation_id=?").run(id);
+    }
+    const row = store.db.prepare('SELECT id, workspace_kind, workspace_id FROM conversations WHERE id=?').get(id) as Conversation;
+    if (row.workspace_kind !== 'cloudFolder') await grantTaskFolder(store.dataDir, 'workspaces', row.workspace_id ?? id);
+    deleteConversationFiles(store, id);
+  };
   const clean = async () => {
-    const deleted = store.db.prepare('SELECT id FROM conversations WHERE deleted_at IS NOT NULL').all() as { id: string }[];
+    const deleted = store.db.prepare('SELECT id FROM conversations WHERE deleted_at IS NOT NULL AND files_deleted_at IS NULL').all() as { id: string }[];
     for (const { id } of deleted) {
       if (runs.activeRun(id)) {
         runs.stopConversation(id);
         continue;
       }
-      const environment = store.db.prepare("SELECT 1 FROM runs WHERE conversation_id=? AND env_state!='none' LIMIT 1").get(id);
-      if (environment) {
-        await driver.destroy(id);
-        store.db.prepare("UPDATE runs SET env_state='none' WHERE conversation_id=?").run(id);
-      }
-      const row = store.db.prepare('SELECT id, workspace_kind, workspace_id FROM conversations WHERE id=?').get(id) as Conversation;
-      // Files that cannot be removed now hold up only their own conversation; it stays marked
-      // deleted and the next sweep tries it again.
+      const failed = failures.get(id);
+      const now = store.now();
+      if (failed && now < failed.next) continue;
+      // An environment or files that cannot be removed now hold up only their own conversation;
+      // it stays marked deleted and is tried again later and later.
       try {
-        if (row.workspace_kind !== 'cloudFolder') await grantTaskFolder(store.dataDir, 'workspaces', row.workspace_id ?? id);
-        deleteConversationFiles(store, id);
+        await remove(id);
+        failures.delete(id);
       } catch (error) {
-        console.error('Removing the files of deleted conversation failed', id, error);
+        const attempts = (failed?.attempts ?? 0) + 1;
+        const text = String(error);
+        const log = !failed || failed.logged !== text || now - failed.loggedAt >= cleanupLogMs;
+        if (log) console.error('Removing deleted conversation failed', id, error);
+        failures.set(id, {
+          attempts, next: now + Math.min(cleanupRetryMs * 2 ** (attempts - 1), cleanupRetryLimitMs),
+          logged: text, loggedAt: log ? now : failed!.loggedAt,
+        });
       }
     }
   };

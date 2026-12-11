@@ -70,6 +70,17 @@ fn fixture() -> tempfile::TempDir {
 
 fn open(path: &Path) -> fs::File { fs::File::open(path).unwrap() }
 
+/// A walk a task raced either finished or reports the tree changed, which another attempt may get past.
+fn finished_or_changed<T>(result: std::io::Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            assert!(abu_envctl::retryable(&error), "{error}");
+            None
+        }
+    }
+}
+
 #[test]
 fn measures_allocated_blocks_once_per_inode_without_following_links() {
     use abu_envctl::allocated_bytes;
@@ -94,7 +105,7 @@ fn measures_allocated_blocks_once_per_inode_without_following_links() {
 }
 
 #[test]
-fn skips_entries_a_task_removes_while_the_tree_is_read() {
+fn reports_entries_a_task_removes_while_the_tree_is_read_as_a_changed_tree() {
     use abu_envctl::allocated_bytes;
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
     let dir = fixture();
@@ -111,13 +122,13 @@ fn skips_entries_a_task_removes_while_the_tree_is_read() {
             }
         })
     };
-    for _ in 0..200 { allocated_bytes(open(&root)).unwrap(); }
+    for _ in 0..200 { finished_or_changed(allocated_bytes(open(&root))); }
     done.store(true, Ordering::Relaxed);
     churn.join().unwrap();
 }
 
 // Review F2: a package manager swaps package directories for links to a local package while the
-// folder is measured. Every measurement succeeds.
+// folder is measured. Every measurement finishes or reports the tree changed.
 #[test]
 fn measures_while_a_task_swaps_directories_for_links() {
     use abu_envctl::allocated_bytes;
@@ -146,7 +157,7 @@ fn measures_while_a_task_swaps_directories_for_links() {
             swaps
         })
     };
-    for _ in 0..2000 { allocated_bytes(open(&root)).unwrap(); }
+    for _ in 0..2000 { finished_or_changed(allocated_bytes(open(&root))); }
     done.store(true, Ordering::Relaxed);
     assert!(churn.join().unwrap() > 0);
 }
@@ -278,7 +289,7 @@ fn a_walk_never_leaves_the_tree_when_a_task_replaces_a_directory_above_it() {
     }
     let mut visited = HashSet::new();
     let mut swapped = false;
-    walk_tree(open(root), |entry, stat| {
+    let walked = walk_tree(open(root), |entry, stat| {
         visited.insert(stat.st_ino);
         let trigger = fs::symlink_metadata(root.join("a/b/c/1-trigger")).ok().map(|meta| meta.ino());
         if !swapped && matches!(entry, Entry::File(_)) && Some(stat.st_ino) == trigger {
@@ -291,8 +302,11 @@ fn a_walk_never_leaves_the_tree_when_a_task_replaces_a_directory_above_it() {
             symlink(outside.path().join("b"), root.join("a-moved/b")).unwrap();
         }
         Ok(())
-    }).unwrap();
+    });
     assert!(swapped);
+    // The walk could not return to the directory the task moved away, so it missed what was left there.
+    let error = walked.unwrap_err();
+    assert!(abu_envctl::retryable(&error), "{error}");
     let stray: Vec<_> = visited.intersection(&outside_inodes).collect();
     assert!(stray.is_empty(), "visited outside entries: {stray:?}");
     // What stays inside the tree is still visited after the move.
@@ -360,7 +374,7 @@ fn grant_access_skips_entries_a_task_swaps_for_links_meanwhile() {
     let me = fs::metadata(&root).unwrap().uid();
     let abu = other_group(&root);
     let outside_group = group(&outside.path().join("closed/file"));
-    for _ in 0..2000 { grant_access(open(&root), me, abu).unwrap(); }
+    for _ in 0..2000 { finished_or_changed(grant_access(open(&root), me, abu)); }
     done.store(true, Ordering::Relaxed);
     churn.join().unwrap();
     assert_eq!(mode(&outside.path().join("closed")), 0o700);
@@ -434,4 +448,166 @@ fn checks_directory_identity_and_peer_groups() {
     assert!(group_allowed(42, 42, &[]));
     assert!(group_allowed(42, 20, &[42]));
     assert!(!group_allowed(42, 20, &[41]));
+}
+
+/// root/a/b/d0..d19, each with `files` files of `size` bytes; the inode of each first file with its directory.
+fn moving_tree(root: &Path, files: usize, size: usize) -> std::collections::HashMap<u64, usize> {
+    use std::os::unix::fs::MetadataExt;
+    let mut owner = std::collections::HashMap::new();
+    for directory in 0..20 {
+        let path = root.join(format!("a/b/d{directory}"));
+        fs::create_dir_all(&path).unwrap();
+        for file in 0..files { fs::write(path.join(format!("f{file}")), vec![1u8; size]).unwrap(); }
+        owner.insert(fs::metadata(path.join("f0")).unwrap().ino(), directory);
+    }
+    owner
+}
+
+// Review W15e finding 1: once the walk is in the first directory below b, the task moves that
+// directory to the top and renames b. The walk cannot return to b, so it reports the tree changed.
+#[test]
+fn a_walk_that_cannot_return_to_a_directory_reports_the_tree_changed() {
+    use abu_envctl::{Entry, retryable, walk_tree};
+    let dir = fixture();
+    let root = dir.path();
+    let owner = moving_tree(root, 1, 65536);
+    let mut moved = false;
+    let error = walk_tree(open(root), |entry, stat| {
+        if !moved && matches!(entry, Entry::File(_)) {
+            fs::rename(root.join(format!("a/b/d{}", owner[&stat.st_ino])), root.join("moved")).unwrap();
+            fs::rename(root.join("a/b"), root.join("a/bb")).unwrap();
+            moved = true;
+        }
+        Ok(())
+    }).unwrap_err();
+    assert!(moved);
+    assert!(retryable(&error), "{error}");
+}
+
+// Review W15e finding 1: a task keeps moving directories out of the tree and back while it is
+// measured. Every measurement is the whole tree or a retryable error, never a smaller number.
+#[test]
+fn measures_the_whole_tree_or_reports_it_changed_while_a_task_moves_directories() {
+    use abu_envctl::allocated_bytes;
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
+    let dir = fixture();
+    let root = dir.path().to_path_buf();
+    moving_tree(&root, 50, 4096);
+    let whole = allocated_bytes(open(&root)).unwrap();
+    let (stop, rounds) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+    let task = {
+        let (root, stop, rounds) = (root.clone(), stop.clone(), rounds.clone());
+        std::thread::spawn(move || {
+            let mut directory = 0;
+            while !stop.load(Ordering::Relaxed) {
+                fs::rename(root.join(format!("a/b/d{directory}")), root.join("moved")).unwrap();
+                fs::rename(root.join("a/b"), root.join("a/bb")).unwrap();
+                std::thread::yield_now();
+                fs::rename(root.join("a/bb"), root.join("a/b")).unwrap();
+                fs::rename(root.join("moved"), root.join(format!("a/b/d{directory}"))).unwrap();
+                directory = (directory + 1) % 20;
+                rounds.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+    let mut measured = Vec::new();
+    for _ in 0..30 {
+        if let Some(bytes) = finished_or_changed(allocated_bytes(open(&root))) { measured.push(bytes); }
+    }
+    stop.store(true, Ordering::Relaxed);
+    task.join().unwrap();
+    assert!(rounds.load(Ordering::Relaxed) > 0);
+    assert!(measured.iter().all(|bytes| *bytes == whole), "whole tree {whole}, measured {measured:?}");
+}
+
+// Review W15e finding 2: a grant leaves entries that already give the abu group access exactly as
+// they are, so their change time stays and a trigger watching the folder sees nothing.
+#[test]
+fn grant_leaves_entries_that_already_give_the_group_access_untouched() {
+    use abu_envctl::grant_access;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+    let dir = fixture();
+    let root = dir.path();
+    fs::create_dir(root.join("folder")).unwrap();
+    fs::write(root.join("folder/file"), "file").unwrap();
+    fs::write(root.join("folder/closed"), "closed").unwrap();
+    let abu = other_group(root);
+    for (path, bits) in [("", 0o2770), ("folder", 0o2770), ("folder/file", 0o660), ("folder/closed", 0o600)] {
+        chown(root.join(path), None, Some(abu)).unwrap();
+        fs::set_permissions(root.join(path), fs::Permissions::from_mode(bits)).unwrap();
+    }
+    let changed_at = |path: &str| {
+        let meta = fs::symlink_metadata(root.join(path)).unwrap();
+        (meta.ctime(), meta.ctime_nsec())
+    };
+    let before = ["", "folder", "folder/file"].map(changed_at);
+    let closed = changed_at("folder/closed");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let me = fs::metadata(root).unwrap().uid();
+    grant_access(open(root), me, abu).unwrap();
+    assert_eq!(["", "folder", "folder/file"].map(changed_at), before);
+    assert_eq!(mode(&root.join("folder/closed")), 0o660);
+    assert_ne!(changed_at("folder/closed"), closed);
+}
+
+fn marker(bundle: &Path, name: &str) -> u64 { serde_json::from_slice(&fs::read(bundle.join(name)).unwrap()).unwrap() }
+
+// Review W15e, to be confirmed 1: a usage request that finds the project ID also finds the task
+// folder's size, so the size is written first. An environment created again after a restart keeps
+// the size measured the first time, whatever the task wrote since.
+#[test]
+fn writes_the_task_folder_size_before_the_project_id_and_keeps_it() {
+    use abu_envctl::record_project;
+    let bundle = fixture();
+    let bundle = bundle.path();
+    let measured = record_project(bundle, 0x4000_0007, 20 << 30, || {
+        assert!(!bundle.join("project-id").exists());
+        Ok(4096)
+    }).unwrap();
+    assert_eq!(measured, 4096);
+    assert_eq!([marker(bundle, "project-id"), marker(bundle, "workspace-bytes"), marker(bundle, "upper-bytes")], [0x4000_0007, 4096, 20 << 30]);
+    assert_eq!(record_project(bundle, 0x4000_0007, 20 << 30, || panic!("measured again")).unwrap(), 4096);
+    assert_eq!(marker(bundle, "workspace-bytes"), 4096);
+}
+
+// Decision 9: files the server puts in a task folder for the user raise the environment's limit;
+// what a task writes there does not.
+#[test]
+fn an_upload_raises_the_project_limit_and_a_task_write_does_not() {
+    use abu_envctl::{add_workspace_bytes, project_limit_kib, record_project};
+    let bundle = fixture();
+    let bundle = bundle.path();
+    assert!(add_workspace_bytes(bundle, 1).is_err());
+    record_project(bundle, 7, 64 << 20, || Ok(1 << 20)).unwrap();
+    let before = project_limit_kib(64 << 20, 1 << 20);
+    assert_eq!(add_workspace_bytes(bundle, 3 << 20).unwrap(), (64 << 20, 4 << 20));
+    assert_eq!(project_limit_kib(64 << 20, 4 << 20), before + (3 << 10));
+    assert_eq!(marker(bundle, "workspace-bytes"), 4 << 20);
+    assert_eq!(record_project(bundle, 7, 64 << 20, || panic!("measured again")).unwrap(), 4 << 20);
+    assert!(add_workspace_bytes(bundle, u64::MAX).is_err());
+    assert_eq!(marker(bundle, "workspace-bytes"), 4 << 20);
+}
+
+#[test]
+fn only_the_server_account_reports_uploads_or_hands_restored_files_over() {
+    use abu_envctl::{TASK_UID, server_peer};
+    assert!(server_peer(0).is_err());
+    assert!(server_peer(TASK_UID).is_err());
+    assert!(server_peer(999).is_ok());
+}
+
+#[test]
+fn upload_requests_name_one_environment_and_a_byte_count() {
+    for request in [
+        r#"{"op":"addWorkspaceBytes","envId":"task-1"}"#,
+        r#"{"op":"addWorkspaceBytes","envId":"../task","bytes":1}"#,
+        r#"{"op":"addWorkspaceBytes","envId":"task-1","bytes":-1}"#,
+        r#"{"op":"addWorkspaceBytes","workspace":{"kind":"upload","id":"files"},"bytes":1}"#,
+        r#"{"op":"addWorkspaceBytes","envId":"task-1","bytes":1,"limit":1}"#,
+    ] {
+        assert!(serde_json::from_str::<Request>(request).is_err(), "{request}");
+    }
+    let request: Request = serde_json::from_str(r#"{"op":"addWorkspaceBytes","envId":"task-1","bytes":4096}"#).unwrap();
+    assert!(matches!(request, Request::AddWorkspaceBytes { bytes: 4096, .. }));
+    assert_eq!(request.env_id().map(|id| id.get().to_owned()), Some("task-1".to_owned()));
 }

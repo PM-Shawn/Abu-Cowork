@@ -1,4 +1,4 @@
-use abu_envctl::{Id, Kind, Request, TASK_UID, Workspace, checked_directory, oci_config};
+use abu_envctl::{Id, Kind, Request, TASK_UID, Workspace, checked_directory, oci_config, persist};
 use crate::relay::Relay;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs::{self, File, Permissions}, io, os::{fd::{AsRawFd, OwnedFd}, unix::{fs::{MetadataExt, PermissionsExt}, net::UnixStream}}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Arc, Mutex}};
@@ -64,12 +64,9 @@ struct Filesystem { target: PathBuf, options: String, fstype: String }
 /// This part allocates the project under the lifecycle mutex; `Quota::apply` walks the task folder
 /// under the environment's own lock.
 fn prepare_quota(bundle: &Path, upper_bytes: u64, workspace: Option<&File>, fresh: bool) -> io::Result<Option<Quota>> {
-    let bytes = run(command("/usr/bin/findmnt").args(["--json", "--output", "TARGET,OPTIONS,FSTYPE", "--target"]).arg(bundle))?;
-    let info: FindMount = serde_json::from_slice(&bytes)?;
-    let [fs] = info.filesystems.as_slice() else { return Err(io::Error::other("Ambiguous filesystem")); };
-    if !fs.options.split(',').any(|option| matches!(option, "prjquota" | "pquota")) { return Ok(None); }
-    if !matches!(fs.fstype.as_str(), "ext4" | "xfs") { return Err(io::Error::other("Unsupported project quota filesystem")); }
+    let Some(target) = project_filesystem(bundle)? else { return Ok(None) };
     let marker = bundle.join("project-id");
+    // A new project is recorded in the bundle by `Quota::apply`, after the task folder's size.
     let project: u32 = if marker.try_exists()? {
         serde_json::from_slice(&std::fs::read(&marker)?)?
     } else {
@@ -78,16 +75,31 @@ fn prepare_quota(bundle: &Path, upper_bytes: u64, workspace: Option<&File>, fres
         let id: u32 = if counter.try_exists()? { serde_json::from_slice(&std::fs::read(&counter)?)? } else { 0x4000_0000 };
         let next = id.checked_add(1).ok_or_else(|| io::Error::other("Project IDs exhausted"))?;
         persist(&counter, &serde_json::to_vec(&next)?)?;
-        persist(&marker, &serde_json::to_vec(&id)?)?;
         id
     };
     for subdir in ["upper", "work"] {
         run(command("/usr/bin/chattr").args(["-p", &project.to_string(), "+P"]).arg(bundle.join(subdir)))?;
     }
     Ok(Some(Quota {
-        bundle: bundle.to_path_buf(), target: fs.target.clone(), project, upper_bytes, fresh,
+        bundle: bundle.to_path_buf(), target, project, upper_bytes, fresh,
         workspace: workspace.map(File::try_clone).transpose()?,
     }))
+}
+
+/// The mount point of the filesystem that holds `bundle`, when it keeps project quotas.
+fn project_filesystem(bundle: &Path) -> io::Result<Option<PathBuf>> {
+    let bytes = run(command("/usr/bin/findmnt").args(["--json", "--output", "TARGET,OPTIONS,FSTYPE", "--target"]).arg(bundle))?;
+    let info: FindMount = serde_json::from_slice(&bytes)?;
+    let [fs] = info.filesystems.as_slice() else { return Err(io::Error::other("Ambiguous filesystem")); };
+    if !fs.options.split(',').any(|option| matches!(option, "prjquota" | "pquota")) { return Ok(None); }
+    if !matches!(fs.fstype.as_str(), "ext4" | "xfs") { return Err(io::Error::other("Unsupported project quota filesystem")); }
+    Ok(Some(fs.target.clone()))
+}
+
+fn set_project_limit(target: &Path, project: u32, upper_bytes: u64, workspace_bytes: u64) -> io::Result<()> {
+    let limit = abu_envctl::project_limit_kib(upper_bytes, workspace_bytes).to_string();
+    run(command("/usr/sbin/setquota").args(["-P", &project.to_string(), "0", &limit, "0", "0"]).arg(target))?;
+    Ok(())
 }
 
 /// The project quota of an environment that `Runtime::create` set up and that still waits for its
@@ -96,24 +108,13 @@ pub struct Quota { bundle: PathBuf, target: PathBuf, project: u32, upper_bytes: 
 
 impl Quota {
     /// The task folder's contents when the environment was created are charged to the project as
-    /// well, so the limit adds them to the writable layer's room. They are measured once and kept
-    /// in the bundle, so an environment created again after a restart keeps its limit.
+    /// well, so the limit adds them to the writable layer's room: see `record_project`.
     fn apply(self) -> io::Result<()> {
-        let initial = match &self.workspace {
-            None => 0,
-            Some(workspace) => {
-                let marker = self.bundle.join("workspace-bytes");
-                if marker.try_exists()? {
-                    serde_json::from_slice(&fs::read(&marker)?)?
-                } else {
-                    let bytes = abu_envctl::allocated_bytes(workspace.try_clone()?)?;
-                    persist(&marker, &serde_json::to_vec(&bytes)?)?;
-                    bytes
-                }
-            }
-        };
-        let limit = abu_envctl::project_limit_kib(self.upper_bytes, initial).to_string();
-        run(command("/usr/sbin/setquota").args(["-P", &self.project.to_string(), "0", &limit, "0", "0"]).arg(&self.target))?;
+        let initial = abu_envctl::record_project(&self.bundle, self.project, self.upper_bytes, || match &self.workspace {
+            None => Ok(0),
+            Some(workspace) => abu_envctl::allocated_bytes(workspace.try_clone()?),
+        })?;
+        set_project_limit(&self.target, self.project, self.upper_bytes, initial)?;
         if let Some(workspace) = self.workspace { assign_project(workspace, self.project)?; }
         Ok(())
     }
@@ -143,16 +144,6 @@ use abu_envctl::assign_project;
 #[cfg(not(target_os = "linux"))]
 fn assign_project(_: File, _: u32) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "Project quotas require Linux"))
-}
-
-fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    let staging = path.with_extension("pending");
-    let mut file = File::create(&staging)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(staging, path)?;
-    File::open(path.parent().unwrap())?.sync_all()
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -221,8 +212,22 @@ pub fn grant(env_id: Option<Id>, workspace: Option<Workspace>, abu_gid: u32) -> 
 /// Hands what a restore wrote in a task or cloud folder from the daemon's account, the peer that
 /// asks, to the task account: see `adopt_restored`.
 pub fn adopt(workspace: Workspace, peer_uid: u32, abu_gid: u32) -> io::Result<Reply> {
-    if peer_uid == 0 || peer_uid == TASK_UID { return Err(io::Error::other("Only the server account hands restored files over")); }
+    abu_envctl::server_peer(peer_uid)?;
     abu_envctl::adopt_restored(task_folder(&workspace)?, peer_uid, TASK_UID, abu_gid)?;
+    Ok(Reply::Done)
+}
+
+/// The daemon put the user's files in an environment's task folder: the project's limit grows by
+/// their size, so they take none of the task's room. The caller holds the environment's lock, so
+/// no creation of the environment runs meanwhile.
+pub fn add_workspace_bytes(env_id: Id, bytes: u64, peer_uid: u32) -> io::Result<Reply> {
+    abu_envctl::server_peer(peer_uid)?;
+    checked_directory(&Path::new(DATA).join("envs"), env_id.get())?;
+    let bundle = bundle_path(&env_id);
+    let (upper, workspace) = abu_envctl::add_workspace_bytes(&bundle, bytes)?;
+    let project: u32 = serde_json::from_slice(&fs::read(bundle.join("project-id"))?)?;
+    let target = project_filesystem(&bundle)?.ok_or_else(|| io::Error::other("Environment filesystem keeps no project quotas"))?;
+    set_project_limit(&target, project, upper, workspace)?;
     Ok(Reply::Done)
 }
 
@@ -266,7 +271,8 @@ impl Runtime {
     /// `adopt` take it themselves where they need it.
     pub fn dispatch(&mut self, request: Request) -> io::Result<Reply> {
         match request {
-            Request::Create { .. } | Request::Usage { .. } | Request::GrantAccess { .. } | Request::AdoptRestored { .. } => {
+            Request::Create { .. } | Request::Usage { .. } | Request::GrantAccess { .. } | Request::AdoptRestored { .. }
+            | Request::AddWorkspaceBytes { .. } => {
                 return Err(io::Error::other("Request is served outside the lifecycle mutex"));
             }
             Request::Exec { env_id } => return Ok(Reply::Attach(self.live.get(&env_id).ok_or_else(|| io::Error::other("Environment has no live streams"))?.relay.clone())),

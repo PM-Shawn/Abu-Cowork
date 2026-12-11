@@ -500,7 +500,7 @@ it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('gets access
 });
 
 it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('skips a deleted conversation whose files cannot be removed, removes the others, measures the day and tries it again later', async () => {
-  const { store } = setup();
+  const { store, clock } = setup();
   const driver = new LocalEnvDriver(join(store.dataDir, 'testing-environments'));
   const runs = await RunService.start({
     store, events: () => createEventLog(store), envDriver: driver, imageVersion: 'test', workerPath: '', resourceDir: store.dataDir,
@@ -534,6 +534,7 @@ it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('skips a del
     // The day's measurement still ran.
     expect(environmentBytes.mock.calls).toEqual([['kept']]);
     chmodSync(locked, 0o700);
+    clock.advance(30_000);
     await cleanDeleted();
     expect(existsSync(join(store.dataDir, 'workspaces/one'))).toBe(false);
   } finally {
@@ -543,6 +544,77 @@ it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('skips a del
     await runs.halt();
   }
 });
+
+// Review W15e finding 3: a deleted conversation whose files or environment cannot be removed is tried
+// again after 30 seconds, then after twice as long each time up to an hour, and an error that stays
+// the same is logged once an hour. A conversation whose files are gone is not taken up again.
+it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('tries a deleted conversation again later and later, logs the same error once an hour and leaves a cleaned one alone', async () => {
+  const { store, clock } = setup();
+  const driver = new LocalEnvDriver(join(store.dataDir, 'testing-environments'));
+  const runs = await RunService.start({
+    store, events: () => createEventLog(store), envDriver: driver, imageVersion: 'test', workerPath: '', resourceDir: store.dataDir,
+    settings: () => ({ revision: 1, settings: {} }), cpus: 2, totalMemoryBytes: 4 * gib, deviceTools: () => [],
+    egress: () => { throw new Error('Unexpected task execution'); },
+  });
+  const locked = join(store.dataDir, 'workspaces/one/locked');
+  const start = clock();
+  const attempts: Record<string, number[]> = { one: [], two: [], three: [] };
+  const seconds = () => (clock() - start) / 1000;
+  // The grant runs once per attempt at a conversation's files; with the local driver it changes nothing.
+  setTaskFolderGrant(async (_dataDir, _root, id) => { attempts[id].push(seconds()); });
+  const destroy = driver.destroy.bind(driver);
+  driver.destroy = async id => {
+    if (id !== 'three') return destroy(id);
+    attempts.three.push(seconds());
+    throw new Error('Environment did not stop');
+  };
+  const logs: Record<string, number[]> = { one: [], two: [], three: [] };
+  const logged = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+    for (const id of Object.keys(logs)) if (args.includes(id)) logs[id].push(seconds());
+  });
+  try {
+    for (const id of ['one', 'two', 'three']) {
+      store.db.prepare("INSERT INTO conversations(id,title,location,status,created_at,updated_at,deleted_at) VALUES(?,'','cloud','finished',0,0,1)").run(id);
+      mkdirSync(join(store.dataDir, 'workspaces', id), { recursive: true });
+    }
+    store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,env_state) VALUES('run-three','three','user','finished','paused')").run();
+    mkdirSync(locked);
+    writeFileSync(join(locked, 'file'), 'kept');
+    chmodSync(locked, 0o500);
+    const cleanDeleted = registerStorageMethods(new MethodRouter(), store, runs, driver, localSpaceMeter(store.dataDir));
+    // Three hours of the monitor's checks, one every ten seconds.
+    for (let tick = 0; tick <= 1080; tick += 1) {
+      await cleanDeleted();
+      clock.advance(10_000);
+    }
+    const tries = [0, 30, 90, 210, 450, 930, 1890, 3810, 7410];
+    expect(attempts.one).toEqual(tries);
+    expect(attempts.three).toEqual(tries);
+    expect(attempts.two).toEqual([0]);
+    expect(existsSync(join(store.dataDir, 'workspaces/two'))).toBe(false);
+    expect(logs.one).toEqual([0, 3810, 7410]);
+    expect(logs.three).toEqual([0, 3810, 7410]);
+    expect(logs.two).toEqual([]);
+    // Once its files can go, the conversation is cleaned at its next try and then left alone.
+    chmodSync(locked, 0o700);
+    driver.destroy = destroy;
+    for (let tick = 0; tick <= 400; tick += 1) {
+      await cleanDeleted();
+      clock.advance(10_000);
+    }
+    expect(attempts.one).toEqual([...tries, 11010]);
+    expect(existsSync(join(store.dataDir, 'workspaces/one'))).toBe(false);
+    // The environment stops this time, so the grant before the files go is the attempt's second step.
+    expect(attempts.three).toEqual([...tries, 11010]);
+    expect(existsSync(join(store.dataDir, 'workspaces/three'))).toBe(false);
+    expect(attempts.two).toEqual([0]);
+  } finally {
+    if (existsSync(locked)) chmodSync(locked, 0o700);
+    setTaskFolderGrant(undefined);
+    logged.mockRestore();
+    await runs.halt();
+  }
+}, 60_000);
 
 it('finishes interrupted environment disposal before restarting tasks and keeps workspace files', async () => {
   const { store } = setup();

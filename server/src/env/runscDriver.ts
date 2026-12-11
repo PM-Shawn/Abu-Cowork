@@ -95,6 +95,17 @@ export async function envctlAdoptRestored(workspace: { kind: 'upload' | 'cloudFo
 }
 
 /**
+ * Files the daemon puts in the task folder of an environment for the user take none of the task's
+ * room: with a project quota, envctl raises the environment's limit by their size. Call it after
+ * the files are written; envctl refuses an environment without a project quota.
+ */
+export async function envctlAddWorkspaceBytes(envId: string, bytes: number): Promise<void> {
+  environmentId(envId);
+  if (!Number.isSafeInteger(bytes) || bytes < 0) throw new Error('Invalid task folder byte count');
+  await action({ op: 'addWorkspaceBytes', envId, bytes });
+}
+
+/**
  * The daemon runs as abu without capabilities. Before it reads or writes a tree a task wrote,
  * envctl gives the abu group what the task account has there. A task changing the tree meanwhile
  * makes it fail with a retryable `EnvctlFailure`.

@@ -55,6 +55,7 @@ fn serve(mut peer: UnixStream, group: u32, runtime: Arc<Mutex<runtime::Runtime>>
             Request::Usage { env_id, workspace } => runtime::usage(env_id, workspace),
             Request::GrantAccess { env_id, workspace } => runtime::grant(env_id, workspace, group),
             Request::AdoptRestored { workspace } => runtime::adopt(workspace, peer_uid, group),
+            Request::AddWorkspaceBytes { env_id, bytes } => runtime::add_workspace_bytes(env_id, bytes, peer_uid),
             Request::Create { env_id, workspace, image_version, upper_bytes, memory_bytes } =>
                 runtime::create(&runtime, env_id, workspace, image_version, upper_bytes, memory_bytes),
             request => runtime.lock().unwrap().dispatch(request),

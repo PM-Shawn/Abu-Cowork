@@ -12,7 +12,7 @@ interface AutomationMethods {
   ensureCertificate(): Promise<void>;
   sourcesChanged(): void;
   /** Refuses a file source the server could not watch. */
-  checkSource(source: FileSource): void;
+  checkSource(source: FileSource): Promise<void>;
 }
 
 type ScheduleInput = z.output<typeof methods['schedules.upsert']['params']>;
@@ -65,7 +65,7 @@ export function registerAutomationMethods(router: MethodRouter, services: Automa
     requireFolder(trigger.action.cloudFolderId);
     if (trigger.source.type === 'file') {
       requireFolder(trigger.source.cloudFolderId);
-      services.checkSource(trigger.source);
+      await services.checkSource(trigger.source);
     }
     if (trigger.source.type === 'http') await services.ensureCertificate();
   }

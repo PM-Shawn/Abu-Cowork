@@ -314,7 +314,8 @@ write_service() {
   printf '%s\n' \
     '[Unit]' 'Description=Abu server' 'After=network-online.target abu-envctl.service' \
     'Wants=network-online.target' 'Requires=abu-envctl.service' 'OnFailure=abu-install-recovery.service' \
-    '[Service]' 'User=abu' 'Group=abu' 'Type=exec' 'Restart=on-failure' 'OOMScoreAdjust=-900' 'KillMode=mixed' \
+    'StartLimitIntervalSec=600' 'StartLimitBurst=5' \
+    '[Service]' 'User=abu' 'Group=abu' 'Type=exec' 'Restart=on-failure' 'RestartSec=5s' 'OOMScoreAdjust=-900' 'KillMode=mixed' \
     'RuntimeDirectory=abu-admin' 'RuntimeDirectoryMode=0750' \
     "Environment=ABU_ADMIN_SOCKET=/run/abu-admin/admin.sock ABU_SUPERVISOR_SYSTEMD=1 HOME=/var/lib/abu/home ABU_ENV_IMAGE_VERSION=$image_version" \
     'EnvironmentFile=-/opt/abu/current/image.env' \

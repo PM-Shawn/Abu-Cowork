@@ -170,6 +170,18 @@ describe('安装命令', () => {
     expect(result.stderr).toContain(message);
   });
 
+  it('restarts the server 5 seconds after a failure and stops restarting after 5 starts in 10 minutes', () => {
+    const work = fixture();
+    // `install` would copy the unit into /etc/systemd/system.
+    expect(shell('install() { :; }; work="$1"; image_version=test; write_service', work).status).toBe(0);
+    const unit = readFileSync(join(work, 'abu.service'), 'utf8').split('\n');
+    const service = unit.indexOf('[Service]');
+    const unitSection = unit.slice(unit.indexOf('[Unit]'), service);
+    const serviceSection = unit.slice(service, unit.indexOf('[Install]'));
+    expect(serviceSection).toEqual(expect.arrayContaining(['Restart=on-failure', 'RestartSec=5s']));
+    expect(unitSection).toEqual(expect.arrayContaining(['StartLimitIntervalSec=600', 'StartLimitBurst=5']));
+  });
+
   it('接受最低配置及已经过宿主内存检查的 Linux', () => {
     expect(shell('check_hardware Linux 2 3584 37 15 5.6 yes no').status).toBe(0);
     expect(shell('check_hardware Linux 2 3000 37 15 6.1 yes yes').status).toBe(0);

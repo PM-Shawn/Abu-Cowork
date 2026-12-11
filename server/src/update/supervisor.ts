@@ -53,9 +53,13 @@ function switchToPrevious(install: string, from = 'previous', to = 'current', pa
   }
 }
 
-export function restoreInstalledTools(install: string): boolean {
+/**
+ * Returns the server and its helpers to the release before an installer trial that failed. A
+ * trial that passed removed its pending marker: a later failure of the server keeps the release.
+ */
+export function restoreInstalledTools(install: string, data: string): boolean {
   const trial = join(install, 'install-trial');
-  if (!existsSync(trial)) return false;
+  if (!existsSync(trial) || !lstatSync(pendingMarker(data), { throwIfNoEntry: false })?.isFile()) return false;
   const current = realpathSync(join(install, 'current'));
   if (current !== realpathSync(trial) && current !== realpathSync(join(install, 'previous'))) return false;
   switchToPrevious(install, 'previous-tools', 'installed-tools', 'host-tools');
@@ -91,7 +95,7 @@ export function restorePendingVersion(install: string, data: string, log = conso
     const versions = realpathSync(join(install, 'versions'));
     if (text === '') {
       const trial = join(install, 'install-trial');
-      if (existsSync(trial) && current === realpathSync(trial) && dirname(current) === versions) return restoreInstalledTools(install);
+      if (existsSync(trial) && current === realpathSync(trial) && dirname(current) === versions) return restoreInstalledTools(install, data);
     } else {
       const marker = JSON.parse(text);
       if (marker?.to === basename(current) && marker.from === basename(previous) && current !== previous &&
@@ -175,7 +179,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     probe.once('connect', () => probe.destroy())
       .once('error', () => { process.exitCode = 1; });
   } else if (process.argv[2] === '--restore-install') {
-    if (restoreInstalledTools(install)) restartRestoredServices();
+    if (restoreInstalledTools(install, data)) restartRestoredServices();
   } else if (process.argv[2] === '--restore-current') {
     if (process.env.EXIT_CODE === 'exited' && process.env.EXIT_STATUS === String(RESTORE_EXIT)) {
       // systemd runs this command as root. Only edit root-controlled version links.

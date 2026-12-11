@@ -1,5 +1,5 @@
 import * as fs from 'node:fs/promises';
-import { createWriteStream, existsSync, statSync, writeFileSync } from 'node:fs';
+import { createWriteStream, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
@@ -17,6 +17,8 @@ import { createLocalStepExecutor } from '@/core/cloud/localStepExecutor';
 import { listDeviceTools, replaceDeviceTools } from './connectors';
 import { openFileSession } from './testing/fileServer';
 import { registerHandoffMethods } from './handoff';
+import { registerMirrorMethods } from './mirrors';
+import { setSetting } from '../store/settings';
 import { newRequestId } from '../testing/linkFixture';
 import cloudPackage from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import { RECOVERED_OUTPUT_BYTES } from './commandLog';
@@ -825,6 +827,82 @@ describe('RunService', () => {
       await until(fixture, stateIs(fixture, 'a', 'stopped'));
       expect(existsSync(fixture.runState('a'))).toBe(false);
       expect(await fs.readFile(path.join(workspaceOf(fixture, 'a'), 'note.txt'), 'utf8')).toBe('STEP_ONE');
+    }, 60_000);
+
+    it('stops the run of a conversation a computer takes back at its step boundary, and takes the mirror of the computer only after the worker stopped', async () => {
+      const held = heldAnswer();
+      const fixture = await open({ answer: script({ TASK_A: [{ calls: [WRITE('ONE')] }, () => held.promise, 'Not reached.'] }) });
+      const router = new MethodRouter();
+      registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+      registerMirrorMethods(router, fixture.store, fixture.events);
+      const desk = await openFileSession(fixture.store, { router });
+      try {
+        fixture.createConversation('a');
+        fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+        await until(fixture, () => fixture.model.calls.length === 2);
+        const ledger = path.join(fixture.store.dataDir, 'conversations', 'a', 'messages.jsonl');
+        const lines = () => readFileSync(ledger, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line) as { id: string; content?: unknown });
+        const written = lines().length;
+        // The server is restored from a backup; this computer continued the conversation after it.
+        setSetting(fixture.store, 'dataEpoch', 'restored');
+        expect(await desk.client.call('handoff.reclaim', { conversationId: 'a', clientRequestId: newRequestId() })).toEqual({ ok: true });
+        const desk1 = { id: 'desk-1', role: 'user' as const, content: 'Written on the computer', timestamp: 9 };
+        const mirror = () => desk.client.call('conversations.mirror', { id: 'a', index: { version: 1, entries: { a: { id: 'a', title: 'Report', createdAt: 1, updatedAt: Date.now() } } },
+          ledgerFromLine: 0, lines: [desk1], checkpoint: null, clientRequestId: newRequestId() });
+        await expect(mirror()).rejects.toMatchObject({ code: RpcErrorCode.internalError, message: expect.stringContaining('did not finish') });
+        // The worker finishes its step and writes it into the conversation after the reclaim.
+        held.release({ calls: [WRITE('TWO')] });
+        await until(fixture, stateIs(fixture, 'a', 'stopped', 'failed', 'finished', 'stoppedForHandoff'));
+        expect(runOf(fixture, 'a')).toMatchObject({ state: 'stopped', error: 'restoredElsewhere' });
+        expect(lines().length).toBeGreaterThan(written);
+        expect(await mirror()).toEqual({ ok: true });
+        expect(lines()).toEqual([desk1]);
+      } finally { await desk.close(); }
+    }, 60_000);
+
+    it('aborts the worker of a run a computer takes back 10 seconds after the stop, and ends its process 10 seconds later', async () => {
+      const requests: string[] = [];
+      let kills = 0;
+      const spawn = workerProcess.spawnWorker;
+      // A worker that takes neither the stop at its step boundary nor the abort.
+      using workers = vi.spyOn(workerProcess, 'spawnWorker').mockImplementation(launch => {
+        const worker = spawn(launch);
+        return { ...worker,
+          request: ((method, params) => {
+            requests.push(method);
+            return method === 'worker.stopAtStepBoundary' || method === 'worker.abort' ? Promise.resolve({ ok: true }) : worker.request(method, params);
+          }) as typeof worker.request,
+          kill: () => { kills++; return worker.kill(); } };
+      });
+      const held = heldAnswer();
+      const fixture = await open({ answer: script({ TASK_A: [() => held.promise] }) });
+      const router = new MethodRouter();
+      registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+      const desk = await openFileSession(fixture.store, { router });
+      try {
+        fixture.createConversation('a');
+        fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+        await until(fixture, () => fixture.model.calls.length === 1);
+        expect(workers).toHaveBeenCalledTimes(1);
+        setSetting(fixture.store, 'dataEpoch', 'restored');
+        expect(await desk.client.call('handoff.reclaim', { conversationId: 'a', clientRequestId: newRequestId() })).toEqual({ ok: true });
+        const stops = () => requests.filter(method => method === 'worker.stopAtStepBoundary' || method === 'worker.abort');
+        await vi.advanceTimersByTimeAsync(0);
+        expect(stops()).toEqual(['worker.stopAtStepBoundary']);
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect(stops()).toEqual(['worker.stopAtStepBoundary']);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(stops()).toEqual(['worker.stopAtStepBoundary', 'worker.abort']);
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect(kills).toBe(0);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(kills).toBe(1);
+        await until(fixture, stateIs(fixture, 'a', 'stopped', 'failed', 'finished'));
+        expect(runOf(fixture, 'a')).toMatchObject({ state: 'stopped', error: 'restoredElsewhere' });
+      } finally {
+        held.release('Too late.');
+        await desk.close();
+      }
     }, 60_000);
 
     it('notifies on entering the wait and again after two hours, never refuses by time, and keeps the reminder time across a restart at one hour', async () => {

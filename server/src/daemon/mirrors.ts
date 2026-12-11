@@ -116,13 +116,26 @@ export function writeConversationFile(directory: string, name: string, contents:
   renameSync(file + '.new', file);
 }
 
+/**
+ * Refuses the mirror of a conversation whose cloud run a reclaim stopped and whose worker has not
+ * stopped yet: the worker can still write the ledger. The computer mirrors it at its next connection.
+ */
+function requireStoppedRun(store: Store, conversationId: string): void {
+  if (store.db.prepare("SELECT 1 FROM runs WHERE conversation_id=? AND state='running' LIMIT 1").get(conversationId)) {
+    throw new RpcFailure(RpcErrorCode.internalError, 'The cloud run of the conversation did not finish stopping; the computer mirrors it at its next connection');
+  }
+}
+
 export function registerMirrorMethods(router: MethodRouter, store: Store, events: EventLog): void {
-  router.guard('conversations.mirror', ({ id }) => requireFinishedFileOps(store, id));
-  router.guard('conversations.mirror.chunk', ({ conversationId }) => requireFinishedFileOps(store, conversationId));
+  router.guard('conversations.mirror', ({ id }) => { requireFinishedFileOps(store, id); requireStoppedRun(store, id); });
+  router.guard('conversations.mirror.chunk', ({ conversationId }) => { requireFinishedFileOps(store, conversationId); requireStoppedRun(store, conversationId); });
   function append({ id, index, ledgerFromLine, lines, checkpoint }: z.output<typeof methods['conversations.mirror']['params']>, { device }: MethodContext) {
     const meta = conversationEntry(id, index);
     const current = store.db.prepare('SELECT id, location, device_id, deleted_at, updated_at FROM conversations WHERE id = ? COLLATE NOCASE').get(id);
-    if (device.type !== 'desktop' || (!current && meta.createdAt <= device.pairedAt) ||
+    // A server restored after the computer paired cannot tell which of the computer's older
+    // conversations it held before: the computer's mirror of one it takes back makes it again.
+    const restoredSincePairing = Number(store.db.prepare("SELECT updated_at FROM settings WHERE key='dataEpoch'").get()?.updated_at ?? 0) > device.pairedAt;
+    if (device.type !== 'desktop' || (!current && meta.createdAt <= device.pairedAt && !restoredSincePairing) ||
         (current && (current.id !== id || current.location !== 'device' || current.device_id !== device.deviceId || current.deleted_at !== null))) {
       throw new RpcFailure(RpcErrorCode.invalidParams, 'This computer cannot mirror that conversation');
     }

@@ -438,10 +438,14 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       FROM conversations WHERE id=? AND deleted_at IS NULL`).get(id);
     if (!row) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown conversation');
     if (device.type !== 'desktop') invalidSender();
-    // The first computer that takes the conversation back holds it; any other one finds it elsewhere.
-    if (row.location !== 'cloud') return row.device_id === device.deviceId ? { ok: true } : { state: 'elsewhere' };
-    // A computer takes back only a place in the cloud that the restored backup holds.
-    if (row.current) invalidSender();
+    if (row.current) {
+      // A place set since the restore: the first computer that took the conversation back holds
+      // it, any other one finds it elsewhere, and a place in the cloud stays there.
+      if (row.location === 'cloud') invalidSender();
+      return row.device_id === device.deviceId ? { ok: true } : { state: 'elsewhere' };
+    }
+    // A place the restored backup holds, in the cloud or on any computer: the first computer
+    // that asks takes the conversation, and the cloud's run of it stops.
     service().reclaimConversation(id);
     // The conversation keeps its time through the run's stop: the computer's index replaces the
     // restored one with its next mirror, which starts from the first line without a cursor.

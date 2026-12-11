@@ -18,6 +18,9 @@ const conversationItem = z.strictObject({
   id,
   title: z.string(),
   location: z.enum(['cloud', 'device']),
+  // The location was set under the server's current `dataEpoch`; false for a location a
+  // restored backup brought back.
+  locationCurrent: z.boolean(),
   deviceId: id.optional(),
   deviceName: id.optional(),
   remoteControl: z.enum(['allowed', 'disabled', 'offline']).optional(),
@@ -67,7 +70,8 @@ const conversationMutation = mutation({ conversationId: id });
 export const taskMethods = {
   'conversations.list': {
     params: empty,
-    result: z.strictObject({ items: z.array(conversationItem) }),
+    // `deletedIds`: conversations deleted on the server whose records it still keeps.
+    result: z.strictObject({ items: z.array(conversationItem), deletedIds: z.array(id) }),
   },
   'conversations.read': {
     params: page,

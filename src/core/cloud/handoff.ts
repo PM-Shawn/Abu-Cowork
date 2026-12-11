@@ -623,81 +623,117 @@ export function resumePendingHandoffs(): Promise<void> {
   const host = deps();
   const hasOutgoing = Object.values(useHandoffStore.getState().outgoing).some(move => move.serverId === host.serverId && move.deviceId === host.deviceId);
   const outgoing = hasOutgoing ? reconcileOutgoing(host) : undefined;
-  return Promise.all([completed, outgoing, recoverPending(host, hasOutgoing)]).then(() => takeBackShownHere(host)).then(() => reclaimAfterRestore(host));
+  return Promise.all([completed, outgoing, recoverPending(host, hasOutgoing)])
+    .then(([, settled, settledLater]) => takeBackHeld(host, new Map([...settled ?? [], ...settledLater ?? []])));
 }
 
+type ListedConversation = z.output<typeof methods['conversations.list']['result']>['items'][number];
+type ConversationEntry = Awaited<ReturnType<typeof loadIndex>>['entries'][string];
+/** What a transfer to the cloud took from the conversation: its queued inputs, its message count and its armed goal. */
+type TakenAway = Pick<OutgoingMove, 'queuedInputs' | 'armed'> & { messageCount: number };
+
 /**
- * A read-only copy of a conversation this computer sent to the cloud, which the server shows on
- * this computer (it restored a backup taken before the transfer): the computer continues it,
- * with the queued inputs the cloud never received, and mirrors it again from its first line.
- * A copy the server shows on another computer stays read-only. The record of a transfer whose
- * conversation the server deleted, or shows on another computer, goes: no restore gives it back here.
+ * Each conversation this computer holds (a copy it can write, a transfer to the cloud it sent, or
+ * one the server never received) by where the server shows it. The computer writes a conversation
+ * only once the server confirms it: the server shows it here under its current `dataEpoch`, or the
+ * computer takes it back with `handoff.reclaim`. A conversation that fails waits for the next
+ * connection and the others go on; the epoch is recorded once every conversation is handled.
  */
-async function takeBackShownHere(host: CloudTaskDeps): Promise<void> {
+async function takeBackHeld(host: CloudTaskDeps, unreceived: Map<string, OutgoingMove>): Promise<void> {
+  const epoch = cloudConnection.connectionClock()?.hello.dataEpoch;
   const { entries } = await loadIndex();
-  const { items } = await host.call('conversations.list', {});
+  const { items, deletedIds } = await host.call('conversations.list', {});
   requirePair(host.serverId, host.deviceId);
   const listed = new Map(items.map(item => [item.id, item]));
-  for (const [id, move] of Object.entries(useHandoffStore.getState().sent)) {
-    if (move.serverId !== host.serverId || move.deviceId !== host.deviceId) continue;
-    const item = listed.get(id);
-    if (!item || (item.location === 'device' && item.deviceId !== host.deviceId)) setSent(id);
+  const deleted = new Set(deletedIds);
+  const sentHere = Object.entries(useHandoffStore.getState().sent)
+    .filter(([, move]) => move.serverId === host.serverId && move.deviceId === host.deviceId).map(([id]) => id);
+  const held = new Set([
+    ...Object.values(entries).filter(meta => !meta.readOnly && !meta.importedFrom).map(meta => meta.id), ...sentHere, ...unreceived.keys(),
+  ]);
+  for (const id of held) {
+    const { outgoing, incoming, installed } = useHandoffStore.getState();
+    if (requests.has(id) || (outgoing[id] && !unreceived.has(id)) || incoming[id] || installed[id]) continue;
+    await takeBack(host, id, listed.get(id), deleted.has(id), unreceived.get(id)).then(undefined, (error: unknown) => {
+      logger.warn('A held conversation waits for the next connection', { conversationId: id, error: error instanceof Error ? error.message : String(error) });
+    });
+    requirePair(host.serverId, host.deviceId);
   }
-  for (const item of items) {
-    const { outgoing, incoming, installed, sent } = useHandoffStore.getState();
-    const meta = entries[item.id];
-    if (item.location !== 'device' || item.deviceId !== host.deviceId || !meta?.readOnly || meta.importedFrom ||
-        requests.has(item.id) || outgoing[item.id] || incoming[item.id] || installed[item.id]) continue;
-    const move = sent[item.id]?.serverId === host.serverId && sent[item.id].deviceId === host.deviceId ? sent[item.id] : undefined;
-    if (move) {
-      // An input the cloud received is a user message of the copy after the transfer, under the input's own id.
-      const messages = (await loadMessages(item.id, { strictRead: true })).slice(move.messageCount);
-      requirePair(host.serverId, host.deviceId);
-      const received = new Set(messages.filter(message => message.role === 'user').map(message => message.id));
-      for (const input of move.queuedInputs.filter(input => !received.has(input.id)).reverse()) restoreDequeuedUserInput(item.id, input);
+  if (epoch !== undefined) useHandoffStore.setState(({ epochs }) => ({ epochs: { ...epochs, [host.serverId]: epoch } }));
+}
+
+async function takeBack(host: CloudTaskDeps, id: string, item: ListedConversation | undefined, deleted: boolean, unreceived: OutgoingMove | undefined) {
+  const meta: ConversationEntry | undefined = (await loadIndex()).entries[id];
+  const sent = useHandoffStore.getState().sent[id];
+  const taken: TakenAway | undefined = unreceived && meta ? { ...unreceived, messageCount: meta.messageCount ?? 0 }
+    : sent?.serverId === host.serverId && sent.deviceId === host.deviceId ? sent : undefined;
+  const readOnly = async () => {
+    if (meta && !meta.readOnly) await setReadOnly(id, true);
+    state(id, 'cloud');
+    if (unreceived) finishUnreceived(id, unreceived, false);
+  };
+  if (deleted || !meta) {
+    setSent(id);
+    if (unreceived) finishUnreceived(id, unreceived, false);
+    return;
+  }
+  if (!item) {
+    // The server restored a backup taken before the conversation reached it: a conversation this
+    // computer sent there comes back here, and its first mirror makes it on the server again.
+    if (taken) await continueHere(host, id, meta, taken, unreceived, true);
+    return;
+  }
+  const here = item.location === 'device' && item.deviceId === host.deviceId;
+  if (item.locationCurrent) {
+    if (here) {
+      if (meta.readOnly || unreceived) await continueHere(host, id, meta, taken, unreceived, false);
+      else setSent(id);
+      return;
     }
-    await setReadOnly(item.id, false);
-    setSent(item.id);
-    state(item.id, 'device');
-    await mirrorReclaimedConversation(host.call, host, { ...meta, readOnly: false });
+    await readOnly();
+    if (item.location === 'device') setSent(id);
+    return;
   }
+  // The place comes from the backup the server restored.
+  const result = await host.call('handoff.reclaim', { conversationId: id, clientRequestId: host.newRequestId() });
+  requirePair(host.serverId, host.deviceId);
+  if ('state' in result) await readOnly();
+  else await continueHere(host, id, meta, taken, unreceived, true);
 }
 
 /**
- * After the server restored a backup (its `dataEpoch` changed), a conversation it shows in the
- * cloud that this computer has taken back and can write stays with this computer: the newer work
- * here wins over the backup, and the server stops its run there. When another computer took it
- * back first, the copy here becomes read-only. The epoch is recorded once every conversation is handled.
+ * The transfer the server never received ends: the conversation's queue takes inputs again, and a
+ * conversation that stays read-only drops the inputs the transfer held, as an accepted one does.
  */
-async function reclaimAfterRestore(host: CloudTaskDeps): Promise<void> {
-  const epoch = cloudConnection.connectionClock()?.hello.dataEpoch;
-  if (epoch === undefined) return;
-  requirePair(host.serverId, host.deviceId);
-  const checked = useHandoffStore.getState().epochs[host.serverId];
-  if (checked === epoch) return;
-  if (checked !== undefined) {
-    const { entries } = await loadIndex();
-    const { items } = await host.call('conversations.list', {});
-    for (const item of items) {
-      const { outgoing, incoming, installed } = useHandoffStore.getState();
-      const meta = entries[item.id];
-      if (item.location !== 'cloud' || !meta || meta.readOnly || requests.has(item.id) || outgoing[item.id] || incoming[item.id] || installed[item.id]) continue;
-      const result = await host.call('handoff.reclaim', { conversationId: item.id, clientRequestId: host.newRequestId() });
-      requirePair(host.serverId, host.deviceId);
-      if ('state' in result) {
-        // Another computer took it back first: this copy is read-only, as one another computer holds.
-        await setReadOnly(item.id, true);
-        state(item.id, 'cloud');
-        continue;
-      }
-      state(item.id, 'device');
-      await mirrorReclaimedConversation(host.call, host, meta);
-    }
-  }
-  useHandoffStore.setState(({ epochs }) => ({ epochs: { ...epochs, [host.serverId]: epoch } }));
+function finishUnreceived(id: string, move: OutgoingMove, writable: boolean) {
+  setQueueReadOnly(id);
+  if (!writable) for (const input of move.queuedInputs) removeQueuedInput(id, input.id);
+  setOutgoing(id);
 }
 
-async function recoverPending(host: CloudTaskDeps, checkingOutgoing: boolean): Promise<void> {
+/**
+ * The computer writes the conversation again: a read-only copy gets back the queued inputs the
+ * cloud never received and its armed goal, and `mirror` sends it again from its first line.
+ */
+async function continueHere(host: CloudTaskDeps, id: string, meta: ConversationEntry, taken: TakenAway | undefined,
+    unreceived: OutgoingMove | undefined, mirror: boolean) {
+  // A copy this computer has written since holds the inputs already.
+  if ((meta.readOnly || unreceived) && taken) {
+    // An input the cloud received is a user message of the copy after the transfer, under the input's own id.
+    const messages = (await loadMessages(id, { strictRead: true })).slice(taken.messageCount);
+    requirePair(host.serverId, host.deviceId);
+    const received = new Set(messages.filter(message => message.role === 'user').map(message => message.id));
+    for (const input of taken.queuedInputs.filter(input => !received.has(input.id)).reverse()) restoreDequeuedUserInput(id, input);
+    if (taken.armed) armGoal(id, taken.armed, Date.now());
+  }
+  if (unreceived) finishUnreceived(id, unreceived, true);
+  await setReadOnly(id, false);
+  state(id, 'device');
+  if (mirror) await mirrorReclaimedConversation(host.call, host, { ...meta, readOnly: false });
+  setSent(id);
+}
+
+async function recoverPending(host: CloudTaskDeps, checkingOutgoing: boolean): Promise<Map<string, OutgoingMove> | undefined> {
   const incomingAtStart = Object.entries(useHandoffStore.getState().incoming);
   const missing = new Map(incomingAtStart);
   const readyItems: { conversationId: string; requestId: string }[] = [];
@@ -767,32 +803,39 @@ async function recoverPending(host: CloudTaskDeps, checkingOutgoing: boolean): P
     setIncoming(id);
     state(id, 'cloud');
   }
-  await Promise.all([...installs, ...readyItems.map(recoverItem), !checkingOutgoing && reconcileOutgoing(host)]);
+  const [unreceived] = await Promise.all([checkingOutgoing ? undefined : reconcileOutgoing(host), ...installs, ...readyItems.map(recoverItem)]);
+  return unreceived;
 }
 
-async function reconcileOutgoing(host: CloudTaskDeps) {
+/**
+ * Settles the transfers to the cloud whose answer this computer never read. An accepted one ends
+ * as sent; one the server never received stays recorded and is returned, for `takeBackHeld` to
+ * decide by where the server shows the conversation.
+ */
+async function reconcileOutgoing(host: CloudTaskDeps): Promise<Map<string, OutgoingMove>> {
+  const unreceived = new Map<string, OutgoingMove>();
   for (const [id, move] of Object.entries(useHandoffStore.getState().outgoing)) {
     if (move.serverId !== host.serverId || move.deviceId !== host.deviceId || requests.has(id)) continue;
     const result = await host.call('handoff.settle', { conversationId: id, locationRevision: move.locationRevision, requestId: move.requestId });
     requirePair(host.serverId, host.deviceId);
     if (useHandoffStore.getState().outgoing[id]?.requestId !== move.requestId) continue;
-    const onDevice = result.state !== 'accepted';
-    if (!onDevice) {
-      const { entries } = await loadIndex();
-      setSent(id, { serverId: move.serverId, deviceId: move.deviceId, requestId: move.requestId, queuedInputs: move.queuedInputs, messageCount: entries[id]?.messageCount ?? 0 });
+    if (result.state !== 'accepted') {
+      unreceived.set(id, move);
+      continue;
     }
-    if (onDevice) for (const item of [...move.queuedInputs].reverse()) restoreDequeuedUserInput(id, item);
-    await setReadOnly(id, !onDevice);
+    const { entries } = await loadIndex();
+    setSent(id, { serverId: move.serverId, deviceId: move.deviceId, requestId: move.requestId, queuedInputs: move.queuedInputs, messageCount: entries[id]?.messageCount ?? 0 });
+    await setReadOnly(id, true);
     setQueueReadOnly(id);
-    if (!onDevice) for (const item of move.queuedInputs) removeQueuedInput(id, item.id);
-    if (onDevice && move.armed) armGoal(id, move.armed, Date.now());
-    state(id, onDevice ? 'device' : 'cloud');
+    for (const item of move.queuedInputs) removeQueuedInput(id, item.id);
+    state(id, 'cloud');
     setOutgoing(id);
   }
   const { items: conversations } = await host.call('conversations.list', {});
   for (const item of conversations) {
     if (item.location === 'cloud' && item.origin?.deviceId === host.deviceId) await refreshCloudCopy(item.id);
   }
+  return unreceived;
 }
 
 export const interruptedConversations = () => invokeCloud<string[]>('interruptions.list');

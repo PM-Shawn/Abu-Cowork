@@ -3,6 +3,7 @@ import listed from '../../../protocol/fixtures/v1/conversations.list.response.js
 import estimated from '../../../protocol/fixtures/v1/uploads.estimate.response.json';
 import { MethodRouter } from '../link/session';
 import { TransferRegistry } from '../link/transfers';
+import { DATA_EPOCH_SQL } from '../store/settings';
 import { testStore } from '../testing/fixtures';
 import { openFileSession, type FileSession } from './testing/fileServer';
 import { createUploads, registerUploadMethods, RESERVED_BYTES } from './uploads';
@@ -26,15 +27,20 @@ afterEach(async () => {
 });
 
 it('lists cloud conversations with what a queued or waiting one waits for, as the shared response', async () => {
-  const insert = fixture.store.db.prepare(`INSERT INTO conversations (id, title, location, device_id, origin_device_id, origin_path,
-    workspace_kind, workspace_id, status, write_back_pending, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`);
+  const insert = fixture.store.db.prepare(`INSERT INTO conversations (id, title, location, location_epoch, device_id, origin_device_id, origin_path,
+    workspace_kind, workspace_id, status, write_back_pending, created_at, updated_at)
+    VALUES (?, ?, ?, CASE WHEN ? THEN ${DATA_EPOCH_SQL} ELSE 'before-the-restore' END, ?, ?, ?, ?, ?, ?, ?, 1, ?)`);
   const items = listed.result.items as Array<{
-    id: string; title: string; location: string; deviceId?: string; status: string; updatedAt: number;
+    id: string; title: string; location: string; locationCurrent: boolean; deviceId?: string; status: string; updatedAt: number;
     workspaceKind?: string; origin?: { deviceId: string; path?: string }; writeBackPending?: boolean;
   }>;
   for (const item of items) {
-    insert.run(item.id, item.title, item.location, item.deviceId ?? null, item.origin?.deviceId ?? null, item.origin?.path ?? null,
-      item.workspaceKind ?? null, item.workspaceKind ? item.id : null, item.status, item.writeBackPending ? 1 : 0, item.updatedAt);
+    insert.run(item.id, item.title, item.location, item.locationCurrent ? 1 : 0, item.deviceId ?? null, item.origin?.deviceId ?? null,
+      item.origin?.path ?? null, item.workspaceKind ?? null, item.workspaceKind ? item.id : null, item.status, item.writeBackPending ? 1 : 0, item.updatedAt);
+  }
+  for (const id of listed.result.deletedIds) {
+    fixture.store.db.prepare(`INSERT INTO conversations (id, title, location, workspace_kind, status, created_at, updated_at, deleted_at)
+      VALUES (?, 'Deleted', 'cloud', 'empty', 'idle', 1, 1, 1)`).run(id);
   }
   const run = fixture.store.db.prepare("INSERT INTO runs (id, conversation_id, source, state) VALUES (?, ?, 'user', ?)");
   run.run('run-3', 'conversation-3', 'queued');

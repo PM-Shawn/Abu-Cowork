@@ -150,6 +150,11 @@ interface Attempt {
   /** The worker answered `worker.start`; before that a stop waits for it. */
   started: boolean;
   stopRequested: boolean;
+  /** A reclaim's stop: the step boundary first, then the abort, then the end of the process. */
+  escalatingStop?: boolean;
+  stopTimer?: ReturnType<typeof setTimeout>;
+  /** The worker's process was ended after the escalating stop. */
+  killedAfterStop?: boolean;
   lateDeviceOutcome?: boolean;
   settled?: Settled;
   /** The tool result of an operation the person confirmed, in the language the attempt started with. */
@@ -176,6 +181,11 @@ class RunRefusal extends Error {
 }
 
 const ACTIVE_STATES = "('queued', 'running', 'waiting')";
+/** A reclaim's stop aborts a worker that did not stop at its step boundary after this long. */
+const STOP_ABORT_MS = 10_000;
+/** ...and ends the process of a worker that did not take the abort after this long. */
+const STOP_KILL_MS = 10_000;
+
 const TERMINAL_BY_REASON: Record<string, RunState> = {
   completed: 'finished', max_turns: 'finished', no_progress: 'finished', awaiting_user: 'finished',
   aborted: 'stopped', error: 'failed', stoppedForHandoff: 'stoppedForHandoff',
@@ -787,7 +797,27 @@ export class RunService {
     });
     attempt.started = true;
     // A stop that came while the worker was starting.
-    if (attempt.stopRequested) await this.abort(attempt);
+    if (attempt.stopRequested) await this.sendStop(attempt);
+  }
+
+  /**
+   * A stop aborts the worker. A reclaim's stop asks it to stop at its next step boundary, aborts
+   * it 10 seconds later and ends its process 10 seconds after that.
+   */
+  private async sendStop(attempt: Attempt): Promise<void> {
+    if (!attempt.escalatingStop) return this.abort(attempt);
+    if (attempt.stopTimer) return;
+    const worker = attempt.worker!;
+    attempt.stopTimer = setTimeout(() => {
+      this.track(this.abort(attempt));
+      attempt.stopTimer = setTimeout(() => {
+        attempt.killedAfterStop = true;
+        this.track(worker.kill().then(() => {}));
+      }, STOP_KILL_MS);
+    }, STOP_ABORT_MS);
+    await worker.request('worker.stopAtStepBoundary', { runId: attempt.runId }).then(undefined, (error: unknown) => {
+      if (worker.running()) throw error;
+    });
   }
 
   /** Asks the worker to stop at its next step boundary; a worker that exits meanwhile has stopped. */
@@ -814,6 +844,7 @@ export class RunService {
     if (this.halted || this.attempts.get(runId) !== attempt) return;
     const reason = error instanceof Error ? error.message : String(error);
     console.error(`[runs] run ${runId} could not start:`, error);
+    clearTimeout(attempt.stopTimer);
     this.attempts.delete(runId);
     await attempt.worker?.kill();
     if (this.halted) return;
@@ -828,14 +859,18 @@ export class RunService {
 
   private async finishAttempt(attempt: Attempt, code: number): Promise<void> {
     const { runId, conversationId } = attempt;
+    clearTimeout(attempt.stopTimer);
     if (this.halted || this.attempts.get(runId) !== attempt) return;
     this.attempts.delete(runId);
     const run = this.run(runId);
-    // A worker aborted before its agent loop began reports the abort as an error: the
-    // person stopped the run, so it ends as stopped.
+    // A worker aborted before its agent loop began reports the abort as an error, and one a
+    // reclaim stopped at its step boundary reports a stop for a handoff: the run was stopped,
+    // so it ends as stopped, as does one whose process the reclaim's stop ended.
+    const aborted = (attempt.stopRequested && attempt.settled?.stopReason === 'error') ||
+      (attempt.escalatingStop && attempt.settled?.stopReason === 'stoppedForHandoff');
     const settled = code === 0 && attempt.settled
-      ? (attempt.stopRequested && attempt.settled.stopReason === 'error' ? { stopReason: 'aborted', roundsUsed: attempt.settled.roundsUsed } : attempt.settled)
-      : undefined;
+      ? (aborted ? { stopReason: 'aborted', roundsUsed: attempt.settled.roundsUsed } : attempt.settled)
+      : attempt.killedAfterStop ? { stopReason: 'aborted', roundsUsed: 0 } : undefined;
     if (run.state !== 'running') {
       await this.pauseEnvironment(runId, conversationId);
     } else if (settled?.stopReason === 'suspended') {
@@ -1190,7 +1225,7 @@ export class RunService {
       const run = this.activeRun(conversationId);
       // `recordEnd` keeps this reason for a run that ends as stopped.
       if (run && reason) this.store.db.prepare('UPDATE runs SET error = ? WHERE id = ?').run(reason, run.id);
-      if (run) this.stopRun(run.id);
+      if (run) this.stopRun(run.id, reason === 'restoredElsewhere');
       if (revoked) {
         this.options.events().publishEvent('handoff.pendingChanged', conversationId, revoked);
         this.changed();
@@ -1201,9 +1236,9 @@ export class RunService {
   /**
    * Writes the stop to SQLite before it returns: a running run is marked to stop at its
    * next step boundary (a restart then ends it as stopped), a queued or waiting run ends.
-   * The worker's abort and the cleanup go on afterwards.
+   * The worker's stop and the cleanup go on afterwards; `escalating` is the stop of a reclaim.
    */
-  private stopRun(runId: string): void {
+  private stopRun(runId: string, escalating = false): void {
     const run = this.run(runId);
     if (run.state === 'running') {
       this.store.db.prepare('UPDATE runs SET stop_at_step_boundary = 1 WHERE id = ?').run(runId);
@@ -1211,8 +1246,9 @@ export class RunService {
       // A run the restart has not recovered yet ends as stopped when it does.
       if (!attempt) return;
       attempt.stopRequested = true;
-      // Before `worker.start` is answered, `startAttempt` sends the abort once it is.
-      if (attempt.started) this.track(this.abort(attempt));
+      attempt.escalatingStop ||= escalating;
+      // Before `worker.start` is answered, `startAttempt` sends the stop once it is.
+      if (attempt.started) this.track(this.sendStop(attempt));
       return;
     }
     if (run.state !== 'queued' && run.state !== 'waiting') return;
@@ -1327,6 +1363,7 @@ export class RunService {
     this.stopWatchingFileOps();
     this.reminders.stop();
     this.goals.stop();
+    for (const attempt of this.attempts.values()) clearTimeout(attempt.stopTimer);
     await Promise.all([...this.attempts.values()].map((attempt) => attempt.worker?.kill()));
     while (this.work.size) await Promise.allSettled([...this.work]);
     this.jobRecords.close();

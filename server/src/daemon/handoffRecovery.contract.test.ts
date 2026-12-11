@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import initSql from '../../migrations/0001_init.sql?raw';
+import automationsSql from '../../migrations/0002_automations.sql?raw';
+import remindedAtSql from '../../migrations/0003_external_ops_reminded_at.sql?raw';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import toCloud from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import mirrorChunk from '../../../protocol/fixtures/v1/conversations.mirror.chunk.request.json';
@@ -9,8 +13,9 @@ import { createEventLog } from '../link/events';
 import { MethodRouter, oversizedMirrorReply } from '../link/session';
 import { pruneRequestResults } from '../link/idempotency';
 import { registerDevice, removeDevices } from '../store/devices';
-import { getSetting, setSetting } from '../store/settings';
-import { testStore } from '../testing/fixtures';
+import { DATA_EPOCH_SQL, getSetting, setSetting } from '../store/settings';
+import { openStore } from '../store/store';
+import { manualClock, testDir, testStore } from '../testing/fixtures';
 import { newRequestId } from '../testing/linkFixture';
 import { registerHandoffMethods } from './handoff';
 import { applyFileOps, renameAfterCommit } from './fileOps';
@@ -55,7 +60,8 @@ async function open() {
   const folder = join(dir, 'conversations', 'notes');
   mkdirSync(join(folder, 'runs'), { recursive: true });
   const db = store.db;
-  db.prepare("INSERT INTO conversations(id,title,location,status,permission_mode,origin_device_id,created_at,updated_at) VALUES('notes','Notes','cloud','finished','standard',?,1,2)").run(deviceId);
+  db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,status,permission_mode,origin_device_id,created_at,updated_at)
+    VALUES('notes','Notes','cloud',${DATA_EPOCH_SQL},'finished','standard',?,1,2)`).run(deviceId);
   const input = { id: 'second', text: 'Second note', timestamp: 2 };
   function queueQuestion() {
     db.exec("INSERT INTO runs(id,conversation_id,source,state,waiting_for,started_at) VALUES('run','notes','user','waiting','question',1)");
@@ -328,8 +334,106 @@ it('refuses to take back a conversation whose place in the cloud was set after t
   expect(place(id)).toMatchObject({ location: 'cloud', device_id: null });
 });
 
+const mirrorNotes = (client: typeof f.desk.client, id: string) => client.call('conversations.mirror', {
+  id: 'notes', index: { version: 1, entries: { notes: { id: 'notes', title: 'Notes', createdAt: 1, updatedAt: 9 } } },
+  ledgerFromLine: 0, lines: [{ id, role: 'user', content: 'Written on a computer', timestamp: 9 }], checkpoint: null, clientRequestId: newRequestId() });
+
+it('lists whether each place was set under the current data number, and the deleted conversations whose records remain', async () => {
+  f.db.prepare("INSERT INTO conversations(id,title,location,status,permission_mode,created_at,updated_at) VALUES('gone','Gone','cloud','finished','standard',1,2)").run();
+  const list = () => f.desk.client.call('conversations.list', {});
+  expect((await list()).items.find(item => item.id === 'notes')).toMatchObject({ locationCurrent: true });
+  await f.desk.client.call('conversations.delete', { id: 'gone', clientRequestId: newRequestId() });
+  f.backup()();
+  const restored = await list();
+  expect(restored.items.map(item => [item.id, item.locationCurrent])).toEqual([['notes', false]]);
+  expect(restored.deletedIds).toEqual(['gone']);
+  expect(await reclaim(f.desk.client, 'notes')).toEqual({ ok: true });
+  expect((await list()).items.find(item => item.id === 'notes')).toMatchObject({ location: 'device', deviceId: f.deviceId, locationCurrent: true });
+  // The cleanup removes the files of a deleted conversation and keeps its record.
+  await f.sweep();
+  expect((await list()).deletedIds).toEqual(['gone']);
+});
+
+it('lets any computer take back a conversation a computer held before the restore, and answers by the place set since', async () => {
+  const other = await openFileSession(f.store, { router: f.router, events: f.events, name: 'Other' });
+  try {
+    const requestId = newRequestId();
+    await f.ready(() => other.client.call('handoff.toDevice.request', { conversationId: 'notes', deviceId: other.device.deviceId, locationRevision: 0, clientRequestId: requestId }));
+    expect(await other.client.call('handoff.toDevice.complete', { conversationId: 'notes', requestId, clientRequestId: newRequestId() })).toEqual({ ok: true });
+    // The backup shows the conversation on the other computer; this computer continued it after the backup.
+    f.backup()();
+    expect(await reclaim(f.desk.client, 'notes')).toEqual({ ok: true });
+    expect(place('notes')).toEqual({ location: 'device', device_id: f.deviceId, location_epoch: getSetting(f.store, 'dataEpoch') });
+    expect(await reclaim(other.client, 'notes')).toEqual({ state: 'elsewhere' });
+    expect(await reclaim(f.desk.client, 'notes')).toEqual({ ok: true });
+    await expect(mirrorNotes(other.client, 'other')).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    expect(await mirrorNotes(f.desk.client, 'desk')).toEqual({ ok: true });
+    // After another restore the computer the backup shows takes back its own conversation under the new number.
+    f.backup()();
+    expect(place('notes')).toMatchObject({ device_id: f.deviceId });
+    expect(place('notes')!.location_epoch).not.toBe(getSetting(f.store, 'dataEpoch'));
+    expect(await reclaim(f.desk.client, 'notes')).toEqual({ ok: true });
+    expect(place('notes')).toEqual({ location: 'device', device_id: f.deviceId, location_epoch: getSetting(f.store, 'dataEpoch') });
+  } finally { await other.close(); }
+});
+
+it('gives the conversation back to the computer whose transfer a restored server never received, from the computer the backup shows', async () => {
+  const other = await openFileSession(f.store, { router: f.router, events: f.events, name: 'Other' });
+  try {
+    const requestId = newRequestId();
+    await f.ready(() => other.client.call('handoff.toDevice.request', { conversationId: 'notes', deviceId: other.device.deviceId, locationRevision: 0, clientRequestId: requestId }));
+    expect(await other.client.call('handoff.toDevice.complete', { conversationId: 'notes', requestId, clientRequestId: newRequestId() })).toEqual({ ok: true });
+    f.backup()();
+    // This computer sent the conversation to the cloud at a later revision; the restored server holds no receipt.
+    expect(await f.desk.client.call('handoff.settle', { conversationId: 'notes', locationRevision: 3, requestId: newRequestId() })).toEqual({ state: 'abandoned' });
+    await expect(mirrorNotes(f.desk.client, 'desk')).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    expect(await reclaim(f.desk.client, 'notes')).toEqual({ ok: true });
+    expect(await mirrorNotes(f.desk.client, 'desk')).toEqual({ ok: true });
+    await expect(mirrorNotes(other.client, 'other')).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+  } finally { await other.close(); }
+});
+
+it('refuses the mirrors of a conversation taken back while its cloud run has not stopped', async () => {
+  f.db.exec("INSERT INTO runs(id,conversation_id,source,state,started_at) VALUES('run','notes','user','running',1)");
+  f.backup()();
+  expect(await reclaim(f.desk.client, 'notes')).toEqual({ ok: true });
+  expect(f.db.prepare("SELECT state,stop_at_step_boundary,error FROM runs WHERE id='run'").get())
+    .toEqual({ state: 'running', stop_at_step_boundary: 1, error: 'restoredElsewhere' });
+  const unfinished = { code: RpcErrorCode.internalError, message: expect.stringContaining('did not finish') };
+  await expect(mirrorNotes(f.desk.client, 'desk')).rejects.toMatchObject(unfinished);
+  await expect(f.desk.client.call('conversations.mirror.chunk', { ...mirrorChunk.params, conversationId: 'notes', clientRequestId: newRequestId() }))
+    .rejects.toMatchObject(unfinished);
+  f.db.exec("UPDATE runs SET state='stopped' WHERE id='run'");
+  expect(await mirrorNotes(f.desk.client, 'desk')).toEqual({ ok: true });
+});
+
+it('refuses, with no restore, to take back a cloud conversation the server held before it recorded where places were set', async () => {
+  const dir = testDir();
+  try {
+    const path = join(dir.path, 'abu.db');
+    const old = new DatabaseSync(path);
+    for (const sql of [initSql, automationsSql, remindedAtSql]) old.exec(sql);
+    old.exec('PRAGMA user_version = 3');
+    old.prepare("INSERT INTO settings(key,value,updated_at) VALUES('dataEpoch','epoch-before-the-upgrade',1)").run();
+    old.prepare("INSERT INTO conversations(id,title,location,status,permission_mode,created_at,updated_at) VALUES('older','Older','cloud','finished','standard',1,2)").run();
+    old.close();
+    const store = openStore(path, manualClock());
+    try {
+      expect(store.db.prepare("SELECT location_epoch FROM conversations WHERE id='older'").get()).toEqual({ location_epoch: 'epoch-before-the-upgrade' });
+      const router = new MethodRouter();
+      registerHandoffMethods(router, store, () => { throw new Error('Unexpected run service'); }, createEventLog(store), async () => []);
+      const desk = await openFileSession(store, { router, name: 'Never held it' });
+      try {
+        await expect(reclaim(desk.client, 'older')).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+        expect(store.db.prepare("SELECT location,device_id FROM conversations WHERE id='older'").get()).toEqual({ location: 'cloud', device_id: null });
+      } finally { await desk.close(); }
+    } finally { store.close(); }
+  } finally { dir.remove(); }
+});
+
 it('keeps the time of a conversation a computer takes back when the reclaim stops its run', async () => {
   f.queueQuestion();
+  f.backup()();
   f.clock.advance(60 * 60_000);
   expect(await f.desk.client.call('handoff.reclaim', { conversationId: 'notes', clientRequestId: newRequestId() })).toEqual({ ok: true });
   expect(f.db.prepare("SELECT state,error FROM runs WHERE id='run'").get()).toEqual({ state: 'stopped', error: 'restoredElsewhere' });
@@ -339,6 +443,7 @@ it('keeps the time of a conversation a computer takes back when the reclaim stop
 it('takes the title, index and checkpoint of the first mirror after a reclaim, older ones included', async () => {
   f.queueQuestion();
   writeFileSync(join(f.folder, 'index.json'), JSON.stringify({ version: 1, entries: { notes: { id: 'notes', title: 'Notes', createdAt: 1, updatedAt: 2 } } }));
+  f.backup()();
   expect(await f.desk.client.call('handoff.reclaim', { conversationId: 'notes', clientRequestId: newRequestId() })).toEqual({ ok: true });
   const mirror = (title: string, updatedAt: number, checkpoint: { kept: boolean } | null) => f.desk.client.call('conversations.mirror', {
     id: 'notes', index: { version: 1, entries: { notes: { id: 'notes', title, createdAt: 1, updatedAt } } }, ledgerFromLine: 0,

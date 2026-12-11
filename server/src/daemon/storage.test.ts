@@ -149,6 +149,7 @@ it('releases a completed environment before removing its conversation through th
   const runs = await RunService.start({
     store, events: () => createEventLog(store), envDriver: driver, imageVersion: 'test', workerPath: '', resourceDir: store.dataDir,
     settings: () => ({ revision: 1, settings: {} }), cpus: 2, totalMemoryBytes: 4 * gib, deviceTools: () => [],
+    connectors: () => [], connectorDriver: () => { throw new Error('Unexpected connector environment'); },
     egress: () => { throw new Error('Unexpected task execution'); },
   });
   try {

@@ -3,7 +3,7 @@ import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, stat
 import { dirname, join } from 'node:path';
 import { finished } from 'node:stream/promises';
 import { methods, RpcErrorCode, type runFailureReason } from '@abu/protocol';
-import type { DaemonMethod, DeviceToolDefinition } from '@abu/protocol/worker';
+import { WORKER_ERROR_CODES, type DaemonMethod, type DeviceToolDefinition } from '@abu/protocol/worker';
 import type { z } from 'zod';
 import { buildScheduledRunPermissionCeiling, isRunPermissionCeiling, type RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
 import { TOOL_NAMES as tools } from '@/core/tools/toolNames';
@@ -31,6 +31,7 @@ import { dequeue, enqueue, firstFreshInQueue, queueHead, queuePositions, slotCou
 import { reclaimForStart, type PausedEnvironment } from './reclaim';
 import { commandOutputDirectory, commandOutputPath, decideInterruptedTurn, type RecoveryTexts } from './recovery';
 import { Reminders } from './reminders';
+import { openRunConnectors, type MigratedConnector, type RunConnectors, type SelectConnectorDriver } from './runConnectors';
 import { conversationDirectory, RUN_STATE_FILENAME, RunStateStore, syncDirectory } from './runState';
 import {
   answerQuestion, beginOperation, cancelPending, completeOperation, decideApproval, enterWait, lookupAnswers, lookupApproval,
@@ -68,6 +69,13 @@ export interface RunServiceOptions {
    * itself, brought to the server as definitions by `migration.apply` (W9 `listDeviceTools`).
    */
   deviceTools: () => DeviceToolDefinition[];
+  /**
+   * The connectors the desktops brought to the server (`readMigratedConnectors`): a run
+   * takes the ones present when it first starts, and each attempt connects them as they are then.
+   */
+  connectors: () => MigratedConnector[];
+  /** The driver of the connector environment an attempt's stdio connectors run in. */
+  connectorDriver: SelectConnectorDriver;
   deviceSessions?: () => SessionRegistry;
   /** The egress of an environment, for the worker's `env.fetch`. */
   egress: (envId: string) => EgressProxy;
@@ -92,6 +100,8 @@ interface EndTexts { notifyDone: string; notifyFailed: string; catchupTaskName: 
 
 interface StartFile {
   deviceTools?: DeviceToolDefinition[];
+  /** IDs of the connectors on the server when the run first started. */
+  connectors?: string[];
   message: string;
   hidden: boolean;
   queuedInput?: Pick<HandoffInput, 'id' | 'timestamp'>;
@@ -120,6 +130,8 @@ interface Settled {
 
 interface Attempt {
   deviceTools?: DeviceToolDefinition[];
+  /** The attempt's connector connections and environment; closed when the attempt ends. */
+  connectors?: RunConnectors;
   runId: string;
   conversationId: string;
   source: RunSource;
@@ -161,6 +173,12 @@ const TERMINAL_BY_REASON: Record<string, RunState> = {
 
 function startFilePath(dataDir: string, conversationId: string, runId: string): string {
   return join(conversationDirectory(dataDir, conversationId), 'runs', `${runId}.json`);
+}
+
+function writeStartFile(path: string, start: StartFile): void {
+  writeFileSync(`${path}.tmp`, JSON.stringify(start), { mode: 0o600, flush: true });
+  renameSync(`${path}.tmp`, path);
+  syncDirectory(dirname(path));
 }
 
 /**
@@ -516,9 +534,7 @@ export class RunService {
         deviceTools: this.toolsForConversation(request.conversationId) };
       // The run's record names this file once the transaction commits: it is on disk before that.
       mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(`${path}.tmp`, JSON.stringify(start), { mode: 0o600, flush: true });
-      renameSync(`${path}.tmp`, path);
-      syncDirectory(dirname(path));
+      writeStartFile(path, start);
       this.store.db.prepare(`INSERT INTO runs (id, conversation_id, source, state, env_state, created_by_device_id, run_permission_ceiling, catchup)
         VALUES (?, ?, ?, 'queued', 'none', ?, ?, ?)`).run(runId, request.conversationId, request.source, request.createdByDeviceId ?? null,
           request.runPermissionCeiling ? JSON.stringify(request.runPermissionCeiling) : null, Number(request.catchup === true));
@@ -716,12 +732,36 @@ export class RunService {
     const resume = this.runStates.revision(runId) > 0;
     attempt.deviceTools = start.deviceTools ?? this.toolsForConversation(conversationId);
     const persisted = this.run(runId).run_permission_ceiling;
-    const ceiling: unknown = persisted === null ? undefined : JSON.parse(persisted);
+    const stored: unknown = persisted === null ? undefined : JSON.parse(persisted);
     if (attempt.source === 'schedule' || attempt.source === 'trigger') {
-      if (!isRunPermissionCeiling(ceiling) || ceiling.source !== (attempt.source === 'schedule' ? 'scheduler' : 'trigger')) {
+      if (!isRunPermissionCeiling(stored) || stored.source !== (attempt.source === 'schedule' ? 'scheduler' : 'trigger')) {
         throw new Error('The stored automation permission ceiling is missing or invalid');
       }
     }
+    // A run takes the connectors on the server when it first starts; a change synced later
+    // reaches the next run, and the run's later attempts keep its list.
+    const current = this.options.connectors();
+    if (!start.connectors) {
+      start.connectors = current.map(entry => entry.id);
+      writeStartFile(startFilePath(this.store.dataDir, conversationId, runId), start);
+    }
+    const ids = start.connectors;
+    attempt.connectors = await openRunConnectors({
+      connectors: current.filter(entry => ids.includes(entry.id)),
+      taken: new Set(attempt.deviceTools.map(tool => tool.name)),
+      egress: () => this.options.egress(conversationId), dataDir: this.store.dataDir, imageVersion: this.options.imageVersion,
+      select: this.options.connectorDriver, log: line => console.warn(line),
+    });
+    if (this.halted) {
+      await attempt.connectors.close();
+      return;
+    }
+    const serverTools = attempt.connectors.tools;
+    // A scheduled run may use every tool its host offers (`buildScheduledRunPermissionCeiling`);
+    // the run's connector tools are known once its connectors answered.
+    const ceiling = isRunPermissionCeiling(stored) && stored.capability === 'scheduled'
+      ? { ...stored, allowedTools: [...stored.allowedTools ?? [], ...serverTools.map(tool => tool.name)] }
+      : stored;
     const worker = spawnWorker({
       workerPath: this.options.workerPath, dataDir: this.store.dataDir, resourceDir: this.options.resourceDir,
       handler: {
@@ -746,6 +786,7 @@ export class RunService {
       ...(start.goal ? { goal: start.goal } : {}),
       envId: conversationId,
       deviceTools: attempt.deviceTools,
+      serverTools,
     });
     attempt.started = true;
     // A stop that came while the worker was starting.
@@ -778,6 +819,7 @@ export class RunService {
     console.error(`[runs] run ${runId} could not start:`, error);
     this.attempts.delete(runId);
     await attempt.worker?.kill();
+    await attempt.connectors?.close();
     if (this.halted) return;
     await this.pauseEnvironment(runId, conversationId);
     if (this.halted) return;
@@ -792,6 +834,10 @@ export class RunService {
     const { runId, conversationId } = attempt;
     if (this.halted || this.attempts.get(runId) !== attempt) return;
     this.attempts.delete(runId);
+    // Whatever the worker's exit means for the run (its end, a stop, a wait, a move to a
+    // computer), the attempt's connectors and their environment go with it.
+    await attempt.connectors?.close();
+    if (this.halted) return;
     const run = this.run(runId);
     // A worker aborted before its agent loop began reports the abort as an error: the
     // person stopped the run, so it ends as stopped.
@@ -1030,6 +1076,9 @@ export class RunService {
             this.afterAnswer(runId);
           })
           : { deferred: true };
+      case 'connector.call':
+        if (!attempt.connectors) throw new WorkerRequestFailure(WORKER_ERROR_CODES.requestDenied, 'No connector tools were offered to the run');
+        return attempt.connectors.call(params.name as string, params.input as Record<string, unknown>);
       case 'run.settled':
         attempt.settled = params as unknown as Settled;
         return { ok: true };
@@ -1282,6 +1331,7 @@ export class RunService {
     this.reminders.stop();
     this.goals.stop();
     await Promise.all([...this.attempts.values()].map((attempt) => attempt.worker?.kill()));
+    await Promise.all([...this.attempts.values()].map((attempt) => attempt.connectors?.close()));
     while (this.work.size) await Promise.allSettled([...this.work]);
     this.jobRecords.close();
   }

@@ -73,7 +73,7 @@ async function fixture(answer: (call: ModelCall, index: number) => ModelAnswer):
     runId: 'run-1', conversationId: 'conversation-1', mode: 'new',
     history: { source: 'ledger', ledgerWatermark: 0 }, message: 'Do the task.', hidden: false,
     permissionMode: 'standard', model: { providerId: 'test-provider', modelId: 'test-model' },
-    envId: 'env-1', deviceTools: [],
+    envId: 'env-1', deviceTools: [], serverTools: [],
   };
   return {
     root, model, store,

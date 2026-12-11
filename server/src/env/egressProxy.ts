@@ -151,6 +151,12 @@ export class EgressProxy {
   }
 
   accept(stream: Duplex) { this.server.emit('connection', stream); }
+
+  /**
+   * A TCP connection to a permitted address of `url`'s host, the same dial as the
+   * environment's own requests; `undefined` when the host has no permitted address.
+   */
+  open(url: URL): Promise<Duplex | undefined> { return this.dial(url); }
   domains(): Record<string, number> { return Object.fromEntries(visits.get(this.envId) ?? []); }
 
   /** `env.fetch`: one HTTP request of the worker, through the same numeric-address dial. */

@@ -7,19 +7,21 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { methods } from '@abu/protocol';
 import type { DeviceToolDefinition } from '@abu/protocol/worker';
 import type { z } from 'zod';
-import { environmentLimits, proxyEnvironment, type ExecSession } from '../env/driver';
+import { environmentLimits, proxyEnvironment, type EnvHandle, type ExecSession } from '../env/driver';
 import { permittedAddresses } from '../env/egressProxy';
 import { selectProbeDriver } from '../env/select';
 import type { Store } from '../store/store';
 
 type ProbeMethod = typeof methods['connectors.probe'];
 export type Connector = z.output<ProbeMethod['params']>['connector'];
-type StdioConnector = Extract<Connector, { transport: 'stdio' }>;
+export type StdioConnector = Extract<Connector, { transport: 'stdio' }>;
+export type HttpConnector = Extract<Connector, { transport: 'http' }>;
 type ProbeOutcome = z.output<ProbeMethod['result']>;
 export type ConnectorProbe = (connector: Connector) => Promise<ProbeOutcome>;
 export type DeviceConnectors = NonNullable<z.output<typeof methods['migration.apply']['params']>['deviceTools']>;
 
-const PROBE_TIMEOUT_MS = 60_000;
+/** How long a connector may take to start and list its tools, in a probe and at a run's start. */
+export const PROBE_TIMEOUT_MS = 60_000;
 const STDIO_PROBE_BYTES = 8 * 1024 * 1024;
 
 export function replaceDeviceTools(store: Store, deviceId: string, entries: DeviceConnectors): void {
@@ -97,15 +99,32 @@ export function createConnectorProbe(deps: {
   };
 }
 
-export async function probeStdioSession(process: ExecSession, signal: AbortSignal, remaining = () => PROBE_TIMEOUT_MS): Promise<boolean> {
+/** A connector environment: no task folder, the connector image of `imageVersion`. */
+export function connectorEnvironment(id: string, imageVersion: string) {
+  return { workspace: { kind: 'empty' as const, id }, imageVersion, imageKind: 'connector' as const, limits: environmentLimits(totalmem()) };
+}
+
+/** Starts a stdio connector in its environment; its credentials reach that process alone. */
+export function startStdioConnector(env: EnvHandle, connector: StdioConnector): ExecSession {
+  return env.exec([connector.command, ...connector.args ?? []], {
+    cwd: '/workspace', env: { ...connector.env, ...proxyEnvironment }, stdin: true,
+  });
+}
+
+/** An MCP client and its transport over the streams of a connector process in its environment. */
+export function stdioClient(process: ExecSession): { client: Client; transport: StdioServerTransport } {
   const stdin = process.stdin;
   if (!stdin) throw new Error('Connector environment did not open stdin');
   // The SDK's stream-backed stdio transport also works on the client side of existing streams.
   const transport = new StdioServerTransport(process.stdout, stdin, { maxBufferSize: STDIO_PROBE_BYTES });
-  const client = new Client({ name: 'Abu', version: '1.0.0' });
   process.stderr.resume();
   const close = () => transport.close();
   void process.exit.then(close, close);
+  return { client: new Client({ name: 'Abu', version: '1.0.0' }), transport };
+}
+
+export async function probeStdioSession(process: ExecSession, signal: AbortSignal, remaining = () => PROBE_TIMEOUT_MS): Promise<boolean> {
+  const { client, transport } = stdioClient(process);
   try {
     return await client.connect(transport, { signal, timeout: remaining() })
       .then(() => client.listTools({}, { signal, timeout: remaining() }))
@@ -129,10 +148,7 @@ export function serverConnectorProbe(store: Pick<Store, 'dataDir'>, imageVersion
       if (!driver || signal.aborted || remaining() === 0) return false;
       return driver.withProbeDirectories(store.dataDir, id, async () => {
         if (signal.aborted || remaining() === 0) return false;
-        const env = await driver.create(id, {
-          workspace: { kind: 'empty', id }, imageVersion, imageKind: 'connector',
-          limits: environmentLimits(totalmem()),
-        }, signal).then(handle => handle, (failure: unknown) => {
+        const env = await driver.create(id, connectorEnvironment(id, imageVersion), signal).then(handle => handle, (failure: unknown) => {
           if (signal.aborted && (failure === signal.reason || (failure instanceof Error && failure.cause === signal.reason))) {
             return null;
           }
@@ -141,10 +157,7 @@ export function serverConnectorProbe(store: Pick<Store, 'dataDir'>, imageVersion
         if (!env) return false;
         try {
           if (signal.aborted || remaining() === 0) return false;
-          const child = env.exec([connector.command, ...connector.args ?? []], {
-            cwd: '/workspace', env: { ...connector.env, ...proxyEnvironment }, stdin: true,
-          });
-          return await probeStdioSession(child, signal, remaining);
+          return await probeStdioSession(startStdioConnector(env, connector), signal, remaining);
         } finally {
           await env.destroy();
         }

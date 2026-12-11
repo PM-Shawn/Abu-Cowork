@@ -1,9 +1,10 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { PassThrough, type Duplex } from 'node:stream';
-import type { DirEntry, EnvDriver, EnvHandle, EnvPath, ExecSession, Workspace } from '../../env/driver';
+import { withProbeDirectory, type DirEntry, type EnvDriver, type EnvHandle, type EnvPath, type ExecSession, type Workspace } from '../../env/driver';
 
 // A task environment for daemon tests on a machine without envctl or Docker: three
 // directories stand in for `/workspace`, `/home/abu` and the read-only
@@ -163,9 +164,33 @@ export class LocalEnvDriver implements EnvDriver {
       },
       memoryCurrent: async () => environment.memoryBytes,
       destroy: async () => {
+        // A deleted environment's processes end with it, as in a deleted sandbox.
+        await Promise.all([...environment.processes].map((child) => {
+          const closed = once(child, 'close');
+          child.kill('SIGKILL');
+          return closed;
+        }));
         await fs.rm(path.join(this.root, envId), { recursive: true, force: true });
         this.environments.delete(envId);
       },
     };
+  }
+}
+
+/**
+ * The connector environment's driver for daemon tests: a local environment that, like
+ * envctl, gets its folder in the data directory's `workspaces` for the environment's life.
+ */
+export class LocalConnectorDriver extends LocalEnvDriver {
+  /** Every environment it created, in order. */
+  readonly created: string[] = [];
+
+  override async create(envId: string, opts?: { workspace: Workspace }): Promise<EnvHandle> {
+    this.created.push(envId);
+    return super.create(envId, opts);
+  }
+
+  withProbeDirectories<T>(dataDir: string, envId: string, run: () => Promise<T>): Promise<T> {
+    return withProbeDirectory(path.join(dataDir, 'workspaces'), envId, run);
   }
 }

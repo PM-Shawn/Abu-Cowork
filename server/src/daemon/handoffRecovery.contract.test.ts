@@ -40,6 +40,7 @@ async function open() {
   const driver = new LocalEnvDriver(dir, 0, () => {});
   const service = await RunService.start({ store, events: () => events, cpus: 2, totalMemoryBytes: 4 * 1024 ** 3,
     settings: () => ({ revision: 1, settings: { language: 'en-US', activeModel: { providerId: 'p', modelId: 'm' } } }), deviceTools: () => [],
+    connectors: () => [], connectorDriver: () => { throw new Error('Unexpected connector environment'); },
     envDriver: driver, imageVersion: 'test', resourceDir: dir, workerPath: join(dir, 'worker.mjs'),
     egress: () => { throw new Error('Unexpected worker request'); } });
   const changes = vi.fn(async (): Promise<[]> => []);

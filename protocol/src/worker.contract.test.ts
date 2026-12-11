@@ -40,7 +40,7 @@ describe('worker protocol fixtures', () => {
     const expected = [
       ...['worker.start', 'worker.stopAtStepBoundary', 'worker.cancelStopAtStepBoundary', 'worker.abort', 'worker.settings', 'state.load', 'state.save',
         'approvals.lookup', 'questions.lookup', 'env.exec', 'env.file', 'env.cdp', 'env.fetch', 'env.job.start',
-        'env.job.read', 'env.job.stop', 'ops.begin', 'ops.complete', 'wait.enter', 'localStep.invoke', 'run.settled']
+        'env.job.read', 'env.job.stop', 'ops.begin', 'ops.complete', 'wait.enter', 'localStep.invoke', 'connector.call', 'run.settled']
         .flatMap(name => [`${name}.request`, `${name}.response`]),
       'run.lines.notification',
     ];
@@ -51,12 +51,31 @@ describe('worker protocol fixtures', () => {
 describe('worker protocol rules', () => {
   const start = {
     runId: 'run-1', conversationId: 'conv-1', history: { source: 'ledger', ledgerWatermark: 0 },
-    permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' }, envId: 'env-1', deviceTools: [],
+    permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' }, envId: 'env-1', deviceTools: [], serverTools: [],
   };
 
   it('requires the opening message for a new run and not for a resumed one', () => {
     expect(() => parseWorkerParams('worker.start', { ...start, mode: 'new' })).toThrow(ProtocolError);
     expect(parseWorkerParams('worker.start', { ...start, mode: 'resume' })).toMatchObject({ mode: 'resume', hidden: false });
+  });
+
+  it('gives the worker connector tools without the connection or its credentials', () => {
+    const tool = { name: 'github__search', description: 'Search', inputSchema: { type: 'object' }, location: 'server', externalEffect: 'none' };
+    expect(parseWorkerParams('worker.start', { ...start, mode: 'resume', serverTools: [tool] })).toMatchObject({ serverTools: [tool] });
+    for (const extra of [{ headers: { authorization: 'Bearer token' } }, { env: { TOKEN: 'token' } }, { url: 'https://mcp.example' }]) {
+      expect(() => parseWorkerParams('worker.start', { ...start, mode: 'resume', serverTools: [{ ...tool, ...extra }] })).toThrow(ProtocolError);
+    }
+    expect(() => parseWorkerParams('worker.start', { ...start, mode: 'resume', serverTools: [{ ...tool, externalEffect: 'perCall' }] })).toThrow(ProtocolError);
+    const withoutServerTools: Record<string, unknown> = { ...start };
+    delete withoutServerTools.serverTools;
+    expect(() => parseWorkerParams('worker.start', { ...withoutServerTools, mode: 'resume' })).toThrow(ProtocolError);
+  });
+
+  it('accepts a connector call result as a tool result', () => {
+    expect(parseWorkerResult('connector.call', 'text')).toBe('text');
+    const image = [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } }];
+    expect(parseWorkerResult('connector.call', image)).toEqual(image);
+    expect(() => parseWorkerResult('connector.call', { content: [] })).toThrow(ProtocolError);
   });
 
   it('rejects unknown methods and unexpected fields', () => {

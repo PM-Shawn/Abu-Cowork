@@ -130,6 +130,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     ceiling: start.runPermissionCeiling,
     delegate: (input, context) => delegate(input, context),
     daemon, env, conversationId, runId, signal, permissionMode: start.permissionMode as PermissionMode, deviceTools: start.deviceTools,
+    serverTools: start.serverTools,
   });
   const writer = createNodeConversationWriter({
     appDataDir: directories.appDataDir, appVersion: __APP_VERSION__,

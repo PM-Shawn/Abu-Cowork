@@ -14,6 +14,7 @@ import { debPaths, packageFixture, wheelName } from './packageFixture';
 import { cgroupState, envctlSocket, RunscDriver } from './runscDriver';
 import { selectEnvDriver, selectProbeDriver } from './select';
 import { serverConnectorProbe } from '../daemon/connectors';
+import { openRunConnectors } from '../daemon/runConnectors';
 
 const execFileAsync = promisify(execFile);
 const workspaceBase = '/var/lib/abu/workspaces';
@@ -147,6 +148,42 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     env = await driver.create(id, opts);
     return { dir, id, env, opts, recreate: async () => env = await driver.create(id, opts) };
   }
+
+  it('runs a run\'s stdio connector in a connector environment it deletes, with the credential outside the task environment', { timeout: 600_000 }, async () => {
+    const secret = 'w6-fixture-credential';
+    const { env } = await fixture();
+    const lines: string[] = [];
+    let connectorEnvId: string | undefined;
+    const connectors = await openRunConnectors({
+      connectors: [{ id: 'everything', connector: {
+        transport: 'stdio', name: 'everything', command: 'npx', args: ['-y', '@modelcontextprotocol/server-everything'], env: { EVERYTHING_TOKEN: secret },
+      } }],
+      taken: new Set(), egress: () => { throw new Error('The run has no HTTP connector'); }, dataDir: '/var/lib/abu', imageVersion,
+      select: async (signal, remaining, dataDir) => {
+        const selected = await selectProbeDriver(signal, remaining, dataDir);
+        if (!selected) throw new Error('Driver selection timed out');
+        const prepare = selected.withProbeDirectories.bind(selected);
+        vi.spyOn(selected, 'withProbeDirectories').mockImplementation((base, id, start) => prepare(base, id, () => { connectorEnvId = id; return start(); }));
+        return selected;
+      },
+      log: line => lines.push(line),
+    });
+    try {
+      expect(lines).toEqual([]);
+      expect(connectors.tools.map(tool => tool.name)).toContain('everything__echo');
+      expect(await connectors.call('everything__echo', { message: 'hello from the run' })).toContain('hello from the run');
+      // While the connector runs with its credential, the task environment holds it nowhere.
+      const scan = ['python3', '-c', await readFile(scanner, 'utf8'), '/'];
+      const control = await run(env, scan, { W6_SCAN_CONTROL: secret });
+      expect(control.code, control.stderr).toBe(1);
+      expect(JSON.parse(await checked(env, scan))).toMatchObject({ files: [], environments: [] });
+    } finally {
+      await connectors.close();
+    }
+    expect(connectorEnvId).toBeDefined();
+    expect(existsSync(join(workspaceBase, connectorEnvId!))).toBe(false);
+    expect(existsSync(join('/var/lib/abu/envs', connectorEnvId!))).toBe(false);
+  });
 
   it('starts as uid 1000 and owns the 0755 root directory', async () => {
     const { env } = await fixture();

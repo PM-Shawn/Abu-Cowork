@@ -60,6 +60,7 @@ async function connect(store: Store) {
   const events = createEventLog(store);
   const router = new MethodRouter();
   const service = await RunService.start({ store, events: () => events, deviceTools: () => [],
+    connectors: () => [], connectorDriver: () => { throw new Error('Unexpected connector environment'); },
     settings: () => ({ revision: 1, settings: { language: 'en-US', activeModel: { providerId: 'p', modelId: 'm' } } }),
     cpus: 2, totalMemoryBytes: 4 * 1024 ** 3, imageVersion: 'test', resourceDir: store.dataDir,
     envDriver: new LocalEnvDriver(join(store.dataDir, 'env')), workerPath: join(store.dataDir, 'worker.mjs'),

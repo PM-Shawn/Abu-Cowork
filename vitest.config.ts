@@ -13,8 +13,11 @@ export default defineConfig({
       // Specific subpaths must come before the generic prefix
       { find: '@modelcontextprotocol/sdk/client/index.js', replacement: path.resolve(__dirname, './src/test/__mocks__/mcp.ts') },
       { find: '@modelcontextprotocol/sdk/client/stdio.js', replacement: path.resolve(__dirname, './src/test/__mocks__/mcp.ts') },
-      { find: '@modelcontextprotocol/sdk/client/streamableHttp.js', replacement: path.resolve(__dirname, './src/test/__mocks__/mcp.ts') },
-      { find: '@modelcontextprotocol/sdk/client/sse.js', replacement: path.resolve(__dirname, './src/test/__mocks__/mcp.ts') },
+      // A run's HTTP connectors connect from the daemon with these transports, and the
+      // daemon tests reach a real MCP server over HTTP with them.
+      { find: '@modelcontextprotocol/sdk/client/streamableHttp.js', replacement: path.resolve(__dirname, './node_modules/@modelcontextprotocol/sdk/dist/esm/client/streamableHttp.js') },
+      { find: '@modelcontextprotocol/sdk/client/sse.js', replacement: path.resolve(__dirname, './node_modules/@modelcontextprotocol/sdk/dist/esm/client/sse.js') },
+      { find: '@modelcontextprotocol/sdk/server/streamableHttp.js', replacement: path.resolve(__dirname, './node_modules/@modelcontextprotocol/sdk/dist/esm/server/streamableHttp.js') },
       { find: '@modelcontextprotocol/sdk/validation/cfworker', replacement: path.resolve(__dirname, './src/test/__mocks__/mcp.ts') },
       // Own stub file (not mcp.ts): test files that vi.mock the client entry would
       // otherwise replace the shared module and drop the notification schemas.

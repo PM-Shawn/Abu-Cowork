@@ -16,11 +16,11 @@ import { defaultVersions, startLinkServices, type LinkServices } from '../link/s
 import type { ServerVersions } from '../link/session';
 import type { EnvDriver } from '../env/driver';
 import { EgressProxy } from '../env/egressProxy';
-import { selectEnvDriver } from '../env/select';
+import { selectEnvDriver, selectProbeDriver } from '../env/select';
 import { AdminError, prepareAdminDirectory, startAdminSocket, type AdminHandler, type AdminSocket } from './adminSocket';
 import { listDeviceTools } from './connectors';
 import { registerRunMethods, RunService } from './runs';
-import { registerMigrationMethods } from './migration';
+import { readMigratedConnectors, registerMigrationMethods } from './migration';
 import { libraryStagingDirectory } from './library';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
 import { holdWorkingFolder } from './heldFolder';
@@ -186,6 +186,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir,
       // What the paired desktops synced, read again for each run.
       settings: () => readWorkerSettings(store), deviceTools: () => listDeviceTools(store),
+      connectors: () => readMigratedConnectors(store), connectorDriver: selectProbeDriver,
       deviceSessions: () => link.registry, egress: (envId) => new EgressProxy(envId),
       onRunEnded: (conversationId) => markWriteBackPending(store, conversationId),
     });

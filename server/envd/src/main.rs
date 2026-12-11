@@ -25,8 +25,15 @@ fn main() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } < 0 { return Err(io::Error::last_os_error()); }
-        if std::process::id() == 1 { return supervise(); }
     }
+    let mut args = std::env::args_os().skip(1);
+    match (args.next(), args.next()) {
+        (None, _) => {}
+        (Some(arg), None) if arg == "own-root" => return envd::root::own_root(),
+        _ => return Err(io::Error::other("Unexpected arguments")),
+    }
+    #[cfg(target_os = "linux")]
+    if std::process::id() == 1 { return supervise(); }
     // Frames go through Stream, which waits out EAGAIN, so no frame is cut short or interleaved.
     let out = Arc::new(Mutex::new(BufWriter::new(Stream::new(io::stdout().as_fd().try_clone_to_owned()?))));
     let mut agent = Agent::with_skills(Path::new("/workspace"), Path::new("/home/abu"), Path::new("/opt/abu-skills"), out.clone())?;

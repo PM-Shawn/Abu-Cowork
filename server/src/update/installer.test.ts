@@ -20,6 +20,29 @@ function shell(code: string, ...args: string[]) {
   return spawnSync('sh', ['-c', `${source}\nset -eu\n${code}`, 'installer-test', ...args], { encoding: 'utf8' });
 }
 
+// Runs the start checks of the server container against a Docker CLI that answers with `info` and one data mount.
+function containerEntry(runtime: string, info: unknown, expectedVolume: string, type: string, source: string, explicit: boolean) {
+  const file = readFileSync('server/docker/server.Dockerfile', 'utf8');
+  const entry = file.split("COPY <<'ENTRYPOINT' /usr/local/bin/abu-container\n")[1].split('mkdir -p "$HOME"')[0];
+  const target = '/var/lib/abu';
+  const inspect = {
+    Mounts: [{ Type: type, Source: source, Name: type === 'volume' ? source : '', Destination: target, RW: true }],
+    HostConfig: { Mounts: null, Binds: explicit ? [source + ':' + target] : null },
+  };
+  const script = `docker() {
+    case "$1" in
+      info) printf '%s' "$TEST_INFO" ;;
+      inspect|container) printf '%s' "$TEST_INSPECT" ;;
+      *) return 3 ;;
+    esac
+  }
+  ${entry}`;
+  return spawnSync('sh', ['-c', script], { encoding: 'utf8', env: {
+    ...process.env, ABU_TASK_RUNTIME: runtime, ABU_DATA_VOLUME: expectedVolume, ABU_HOST_DATA_DIR: '', TEST_INSPECT: JSON.stringify(inspect),
+    TEST_INFO: JSON.stringify(info),
+  } });
+}
+
 afterEach(() => {
   for (const path of directories.splice(0)) rmSync(path, { recursive: true, force: true });
 });
@@ -111,27 +134,26 @@ describe('安装命令', () => {
     ['26.0.0', 'volume', 'abu-data', true, 'abu-data', true, ''],
     ['28.5.2', 'bind', '/srv/abu', true, '', true, ''],
   ] as const)('validates Docker %s and %s %s', (version, type, source, explicit, expectedVolume, accepted, message) => {
-    const file = readFileSync('server/docker/server.Dockerfile', 'utf8');
-    const entry = file.split("COPY <<'ENTRYPOINT' /usr/local/bin/abu-container\n")[1].split('mkdir -p "$HOME"')[0];
-    const target = '/var/lib/abu';
-    const inspect = {
-      Mounts: [{ Type: type, Source: source, Name: type === 'volume' ? source : '', Destination: target, RW: true }],
-      HostConfig: { Mounts: null, Binds: explicit ? [source + ':' + target] : null },
-    };
-    const script = `docker() {
-      case "$1" in
-        info) printf '%s' "$TEST_INFO" ;;
-        inspect|container) printf '%s' "$TEST_INSPECT" ;;
-        *) return 3 ;;
-      esac
-    }
-    ${entry}`;
-    const result = spawnSync('sh', ['-c', script], { encoding: 'utf8', env: {
-      ...process.env, ABU_TASK_RUNTIME: 'runsc', ABU_DATA_VOLUME: expectedVolume, ABU_HOST_DATA_DIR: '', TEST_INSPECT: JSON.stringify(inspect),
-      TEST_INFO: JSON.stringify({ ServerVersion: version, CgroupVersion: '2', Runtimes: { runsc: {} } }),
-    } });
+    const result = containerEntry('runsc', { ServerVersion: version, CgroupVersion: '2', Runtimes: { runsc: { runtimeArgs: ['--overlay2=none'] } } },
+      expectedVolume, type, source, explicit);
     expect(result.status === 0).toBe(accepted);
     expect(result.stderr).toContain(message);
+  });
+  it.each([
+    ['runsc', undefined, false],
+    ['runsc', [], false],
+    ['runsc', ['--overlay2=root:self'], false],
+    ['runsc', ['--overlay2=none', '--overlay2', 'root:self'], false],
+    ['runsc', ['--overlay2=root:self', '-overlay2=none'], false],
+    ['runsc', ['--debug', '--overlay2=none'], true],
+    ['runsc', ['--overlay2=root:self', '--overlay2=none'], true],
+    ['runc', undefined, true],
+  ] as const)('requires --overlay2=none for %s registered with %j', (runtime, runtimeArgs, accepted) => {
+    const registered = { path: '/usr/local/bin/' + runtime, ...(runtimeArgs ? { runtimeArgs } : {}) };
+    const result = containerEntry(runtime, { ServerVersion: '28.5.2', CgroupVersion: '2', Runtimes: { [runtime]: registered } },
+      'abu-data', 'volume', 'abu-data', true);
+    expect(result.status === 0, result.stderr).toBe(accepted);
+    if (!accepted) expect(result.stderr).toContain('"runtimeArgs": ["--overlay2=none"]');
   });
   it('rejects an existing directory link and an unexpected directory owner', () => {
     const work = fixture();

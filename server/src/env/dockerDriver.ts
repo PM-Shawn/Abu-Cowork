@@ -228,19 +228,30 @@ export class DockerDriver implements EnvDriver {
       // Keep the create receipt even after cancellation so cleanup addresses the allocated container.
       containerId = await this.docker(...args);
     }
-    let ready = false;
+    let ready = false, rootUnowned = false;
     try {
       if (!existing) await this.inspect(id, containerId, binding, signal);
       await this.command(['start', containerId], signal);
+      rootUnowned = true;
+      await this.ownRoot(containerId, signal);
+      rootUnowned = false;
       const handle = await this.attach(id, containerId, signal);
       ready = true;
       return handle;
     } finally {
       if (!ready) {
-        if (existing) await this.docker('stop', '-t', '0', containerId);
+        if (existing && !rootUnowned) await this.docker('stop', '-t', '0', containerId);
         else await this.docker('rm', '--force', containerId);
       }
     }
+  }
+
+  // Docker gives each container a root directory of its own, owned by root. After every start and
+  // before the first attach, while envd is the only process, a privileged exec gives `/` to the task
+  // user. It runs only the static envd that the data directory mounts read-only, so nothing the task
+  // left in its root runs with privileges. A container whose root it cannot give is removed.
+  private async ownRoot(containerId: string, signal?: AbortSignal) {
+    await this.command(['exec', '--privileged', '--user', '0:0', containerId, '/usr/local/bin/envd', 'own-root'], signal);
   }
 
   private async memory(containerId: string): Promise<number> {

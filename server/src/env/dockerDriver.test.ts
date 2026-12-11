@@ -45,11 +45,21 @@ function fixture(rejectAttach = false, agentPlaced = true) {
     Destination: m.Target, RW: !m.ReadOnly }));
   const networks = { none: {} };
   let status = '';
+  let ownRoot: () => void = () => {};
   const commands: string[] = [];
+  // Docker commands, attachments and the requests sent over them, in the order they happen.
+  const events: string[] = [];
   boundary.cli.mockImplementation(async (exe: string, argv: string[]) => {
     expect(exe).toBe('docker');
     const args = argv.slice(2);
     commands.push(args[0]);
+    events.push(args[0]);
+    if (args[0] === 'exec') {
+      expect(args).toEqual(['exec', '--privileged', '--user', '0:0', container, '/usr/local/bin/envd', 'own-root']);
+      expect(status).toBe('running');
+      ownRoot();
+      return { stdout: '' };
+    }
     if (args[0] === 'container' && args[1] === 'ls') return { stdout: status ? container : '' };
     if (args[0] === 'container' && args[1] === 'inspect') return { stdout: JSON.stringify([{ Id: container, State: { Status: status },
       Config: { Labels: labels }, HostConfig: host, Mounts: mounts, NetworkSettings: { Networks: networks } }]) };
@@ -85,10 +95,12 @@ function fixture(rejectAttach = false, agentPlaced = true) {
     return { stdout: '' };
   });
   boundary.attach.mockImplementation(() => {
+    events.push('attach');
     const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill: vi.fn() });
     child.stdin.on('data', bytes => {
       for (const frame of decodeFrames(bytes).frames) {
         const op = JSON.parse(frame.payload.toString()).op;
+        events.push('request ' + op);
         const content = rejectAttach ? { error: 'attach refused' } : { result: op === 'list' ? [] : null };
         child.stdout.write(encodeFrame({ channel: 0, id: frame.id, payload: Buffer.from(JSON.stringify(content)) }));
       }
@@ -96,8 +108,15 @@ function fixture(rejectAttach = false, agentPlaced = true) {
     return child;
   });
   let copyAgent = (target: string) => { writeFileSync(target, 'from the image', { mode: 0o755 }); };
-  return { driver, opts, commands, labels, host, mounts, networks, dataDir, setStatus(value: string) { status = value; },
-    setCopy(copy: typeof copyAgent) { copyAgent = copy; } };
+  return { driver, opts, commands, events, labels, host, mounts, networks, dataDir, setStatus(value: string) { status = value; },
+    setCopy(copy: typeof copyAgent) { copyAgent = copy; }, setOwnRoot(run: () => void) { ownRoot = run; } };
+}
+
+// Each start is followed by own-root before the attachment that carries the first request.
+function startsOwnRootFirst(events: string[]) {
+  const starts = events.flatMap((event, index) => event === 'start' ? [index] : []);
+  expect(starts.length).toBeGreaterThan(0);
+  for (const start of starts) expect(events.slice(start, start + 4)).toEqual(['start', 'exec', 'container', 'attach']);
 }
 
 it('copies the agent out of the task image once and starts containers with that read-only copy', async () => {
@@ -107,7 +126,7 @@ it('copies the agent out of the task image once and starts containers with that 
   expect(readFileSync(agent, 'utf8')).toBe('from the image');
   expect(statSync(agent).mode & 0o777).toBe(0o555);
   expect(readdirSync(join(f.dataDir, 'images/v1'))).toEqual(['envd']);
-  expect(f.commands).toEqual(['container', 'create', 'cp', 'rm', 'create', 'container', 'start', 'container']);
+  expect(f.commands).toEqual(['container', 'create', 'cp', 'rm', 'create', 'container', 'start', 'exec', 'container']);
   expect(JSON.parse(f.labels['org.abu.binding'])).toContain('type=volume,src=data,volume-subpath=images/v1/envd,dst=/usr/local/bin/envd,readonly');
   await env.destroy();
   await (await f.driver.create('second', f.opts)).destroy();
@@ -198,6 +217,37 @@ it('checks a paused container before establishing a new attachment', async () =>
   await restored.resume();
   expect(await restored.file.list({ root: 'home', path: '.' })).toEqual([]);
   await restored.destroy();
+});
+
+it('gives the root to the task user after each start, before the first request, and on recreate after reclaim', async () => {
+  const f = fixture();
+  const env = await f.driver.create('root', f.opts);
+  expect(await env.file.list({ root: 'home', path: '.' })).toEqual([]);
+  await env.reclaim();
+  const restored = await f.driver.create('root', f.opts);
+  expect(await restored.file.list({ root: 'home', path: '.' })).toEqual([]);
+  expect(f.events.filter(event => event === 'exec')).toHaveLength(2);
+  startsOwnRootFirst(f.events);
+  expect(f.events.indexOf('request list')).toBeGreaterThan(f.events.indexOf('attach'));
+  await restored.destroy();
+});
+
+it.each([
+  ['a new container', false],
+  ['a reclaimed container', true],
+])('removes %s whose root own-root cannot give to the task user', async (_name, reclaimed) => {
+  const f = fixture();
+  if (reclaimed) await (await f.driver.create('unowned', f.opts)).reclaim();
+  f.setOwnRoot(() => { throw new Error('Command failed: envd own-root: / belongs to 0:0'); });
+  const before = f.events.length;
+  await expect(f.driver.create('unowned', f.opts)).rejects.toThrow('/ belongs to 0:0');
+  const tried = f.events.slice(before);
+  expect(tried.slice(tried.indexOf('start'))).toEqual(['start', 'exec', 'rm']);
+  expect(tried).not.toContain('attach');
+  f.setOwnRoot(() => {});
+  const fresh = await f.driver.create('unowned', f.opts);
+  expect(f.commands.filter(op => op === 'create')).toHaveLength(2);
+  await fresh.destroy();
 });
 
 it('attaches, pauses and reuses the same writable container after reclaim', async () => {

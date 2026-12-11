@@ -12,6 +12,7 @@ import sendResponse from '../../../protocol/fixtures/v1/tasks.send.response.json
 import estimated from '../../../protocol/fixtures/v1/uploads.estimate.response.json';
 import abortRequest from '../../../protocol/fixtures/v1/uploads.abort.request.json';
 import abortResponse from '../../../protocol/fixtures/v1/uploads.abort.response.json';
+import abortByBeginRequest from '../../../protocol/fixtures/v1/beginLost/uploads.abort.request.json';
 import beginRequest from '../../../protocol/fixtures/v1/uploads.begin.request.json';
 import beginAttachmentsRequest from '../../../protocol/fixtures/v1/attachments/uploads.begin.request.json';
 import noSpace from '../../../protocol/fixtures/v1/noSpace/uploads.begin.response.json';
@@ -109,6 +110,15 @@ it('gives up an upload named by the shared request and answers the shared respon
   if ('noSpace' in begun) throw new Error('Expected space for the folder');
   const request = methods['uploads.abort'].params.parse(abortRequest.params);
   expect(await session.client.call('uploads.abort', { ...request, uploadId: begun.uploadId })).toEqual(abortResponse.result);
+  expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM uploads').get()).toEqual({ count: 0 });
+});
+
+it('gives up an upload by the shared request that began it and answers the shared response', async () => {
+  const begun = await session.client.call('uploads.begin', methods['uploads.begin'].params.parse(beginRequest.params));
+  if ('noSpace' in begun) throw new Error('Expected space for the folder');
+  const request = methods['uploads.abort'].params.parse(abortByBeginRequest.params);
+  expect(request).toMatchObject({ beginRequestId: beginRequest.params.clientRequestId });
+  expect(await session.client.call('uploads.abort', request)).toEqual(abortResponse.result);
   expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM uploads').get()).toEqual({ count: 0 });
 });
 

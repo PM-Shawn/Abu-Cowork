@@ -157,10 +157,11 @@ describe('cloud task runtime', () => {
 
     it('stops at no space with both sizes, and 改用这台电脑 forgets the upload', async () => {
       const record = uploadRecord();
+      let kept = record;
       const host = installHost({
         'upload.prepare': () => record,
-        'upload.update': (request) => ({ ...record, ...(request.patch as object) }),
-        'upload.list': () => [record],
+        'upload.update': (request) => { kept = { ...kept, ...(request.patch as object) }; return kept; },
+        'upload.list': () => [kept],
         'upload.forget': () => null,
       });
       // The server kept nothing of a folder that does not fit: nothing is given up there.
@@ -170,6 +171,7 @@ describe('cloud task runtime', () => {
       });
 
       await sendCloudTaskFromConversation(connection, 'local-1', { task: TASK, localFolderPath: '/Users/demo/reports', attachments: [], messageId: 'm1' });
+      expect(kept.state).toBe('noSpace');
       expect(useCloudTaskStore.getState().sends['local-1']).toMatchObject({ phase: 'noSpace', neededBytes: 2048, freeBytes: 1000 });
 
       await abandonCloudSend(connection, 'local-1');

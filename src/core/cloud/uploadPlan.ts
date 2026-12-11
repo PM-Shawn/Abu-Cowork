@@ -289,15 +289,16 @@ async function putFollowUpAttachments(
       attachmentGroup: input.messageId,
       attachmentConversationId: input.conversationId,
     });
-    let committed = false;
+    let settled = false;
     try {
       const uploaded = await uploadPreparedFolder(deps, prepared, onProgress);
+      settled = true;
       if (uploaded.status === 'noSpace') return uploaded;
-      committed = true;
       return { status: 'committed', sha256: sortedDigests(uploadScans(prepared).flatMap((part) => part.files.map((file) => file.sha256))) };
     } finally {
-      // The committed files belong to the conversation now; an upload that stopped short is given up.
-      if (committed) await forgetUpload(deps, prepared);
+      // The committed files belong to the conversation now, and the server answered `noSpace`
+      // keeping nothing; an upload that stopped short is given up.
+      if (settled) await forgetUpload(deps, prepared);
       else await abortUpload(deps, prepared);
     }
   } finally {
@@ -365,12 +366,16 @@ export function forgetUpload(deps: CloudTaskDeps, record: UploadRecord): Promise
 /**
  * Gives up an upload this computer began: the server removes what it kept and frees its place
  * among this computer's unfinished uploads (`uploads.abort`), then the record here is forgotten.
- * The server knows the upload once it began, which the record of the main process notes
- * (`uploadId`). A record whose upload the server did not take back stays for the next attempt.
+ * The upload is named by the `uploadId` the record of the main process notes, else by the
+ * request that began it, whose answer may have been lost (`beginRequestId`, the record's
+ * `clientRequestId`). A record whose upload the server did not take back stays for the next attempt.
+ * After an answer of `noSpace` the server kept nothing, and is not asked.
  */
 export async function abortUpload(deps: CloudTaskDeps, record: UploadRecord): Promise<null> {
   const current = (await unfinishedUploads(deps)).find((entry) => entry.clientRequestId === record.clientRequestId);
-  if (current?.uploadId) await deps.call('uploads.abort', { uploadId: current.uploadId, clientRequestId: deps.newRequestId() });
+  if (current?.state !== 'noSpace') await deps.call('uploads.abort', current?.uploadId
+    ? { uploadId: current.uploadId, clientRequestId: deps.newRequestId() }
+    : { beginRequestId: record.clientRequestId, clientRequestId: deps.newRequestId() });
   return forgetUpload(deps, record);
 }
 

@@ -808,15 +808,20 @@ function createTransferHost(options) {
    */
   async function openSource(source, sentAs) {
     const absolute = absoluteFolder(source);
-    const real = path.join(await fs.realpath(path.dirname(absolute)), path.basename(absolute));
-    const checked = await fs.lstat(real);
+    const named = path.join(await fs.realpath(path.dirname(absolute)), path.basename(absolute));
+    const checked = await fs.lstat(named);
     if (!checked.isFile()) throw hostError('invalid', 'Only a file can be sent to the cloud');
+    // The disk may find the file under another spelling of its name (APFS folds ſ to s); the
+    // rules judge the name the disk keeps.
+    const real = await fs.realpath(named);
     const handle = await fs.open(real, OPEN_SOURCE);
     try {
       const stat = await handle.stat();
       if (!stat.isFile() || stat.dev !== checked.dev || stat.ino !== checked.ino) throw hostError('sourceChanged', `${sentAs} changed while it was read`);
+      // A folder of the path that became a link while the file was opened leads somewhere else.
+      if (await fs.realpath(path.dirname(real)) !== path.dirname(real)) throw hostError('sourceChanged', `${sentAs} changed while it was read`);
       const relative = real.split(path.sep).filter(Boolean).join('/');
-      if ((await uploadExclusion(real, stat, relative)) !== null || (await uploadExclusion(real, stat, sentAs)) !== null) {
+      if ((await uploadExclusion(real, stat, relative, handle)) !== null || (await uploadExclusion(real, stat, sentAs, handle)) !== null) {
         throw hostError('excluded', 'This file is never sent to the cloud');
       }
       return { handle, stat, real };
@@ -834,7 +839,8 @@ function createTransferHost(options) {
       for (let position = 0; ;) {
         const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
         if (bytesRead === 0) break;
-        await copy.write(buffer, 0, bytesRead);
+        // A write may take part of the chunk; the rest is written until none is left.
+        for (let written = 0; written < bytesRead;) written += (await copy.write(buffer, written, bytesRead - written)).bytesWritten;
         position += bytesRead;
       }
       await copy.chmod(stat.mode & 0o777);

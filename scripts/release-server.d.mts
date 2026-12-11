@@ -1,5 +1,7 @@
 export function programEntries(cpu: 'x64' | 'arm64'): string[];
 export function bundlePrograms(program: string): Promise<void>;
+export function bundleSharp(program: string, cpu: 'x64' | 'arm64', directory: string): Promise<void>;
+export function checkSharp(program: string, cpu: 'x64' | 'arm64'): Promise<void>;
 export function checkReleaseText(text: string, name: string): void;
 export function validateEnvctl(path: string, cpu: 'x64' | 'arm64'): void;
 export function validateLima(path: string, cpu: 'x64' | 'arm64'): void;

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import { chmod, copyFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -40,6 +40,8 @@ const arch = opts.arch ?? process.arch;
 if (arch !== 'x64' && arch !== 'arm64') throw new Error('--arch must be x64 or arm64');
 const nativeHost = process.platform === 'linux' && process.arch === arch;
 const version = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version;
+const locked = JSON.parse(await readFile(join(root, 'package-lock.json'), 'utf8')).packages;
+const sharpVersion = locked['node_modules/sharp'].version;
 if (!/^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$/.test(version)) throw new Error('Invalid server version');
 // The environment drivers use the same identifier for the rootfs directory and Docker tag.
 const imageVersion = `v${version.replaceAll('-', '-h').replaceAll('.', '-d')}`;
@@ -149,7 +151,56 @@ export async function checkGvisor(directory) {
   }
 }
 
-async function prepareNative(program) {
+/** The JavaScript of sharp and the packages it loads, the same on every platform. */
+const SHARP_SCRIPTS = ['sharp', 'detect-libc', '@img/colour'];
+const sharpNatives = cpu => [`@img/sharp-linux-${cpu}`, `@img/sharp-libvips-linux-${cpu}`];
+
+/** Downloads the tarball package-lock.json pins for `name`, checks its integrity and unpacks it into `destination`. */
+async function fetchLocked(name, directory, destination) {
+  const entry = locked[`node_modules/${name}`];
+  const [algorithm, expected] = entry?.integrity?.split('-') ?? [];
+  if (!entry?.resolved || algorithm !== 'sha512' || !expected) throw new Error(`package-lock.json pins no sha512 tarball for ${name}`);
+  const archive = join(directory, `${name.replace('/', '-')}-${entry.version}.tgz`);
+  run('curl', ['-fsSL', '--proto', '=https', '-o', archive, entry.resolved]);
+  if (Buffer.from(await digest(archive, 'sha512'), 'hex').toString('base64') !== expected) throw new Error(`Integrity mismatch for ${name}`);
+  await mkdir(destination, { recursive: true });
+  run('tar', ['-xzf', archive, '-C', destination, '--strip-components=1']);
+}
+
+/**
+ * Puts sharp beside the worker, which scales images with it (`read_file`): its JavaScript from
+ * this checkout and the Linux `cpu` build of its addon and of libvips, as package-lock.json pins them.
+ */
+export async function bundleSharp(program, cpu, directory) {
+  const modules = join(program, 'node_modules');
+  for (const name of SHARP_SCRIPTS) await cp(join(root, 'node_modules', name), join(modules, name), { recursive: true });
+  for (const name of sharpNatives(cpu)) await fetchLocked(name, directory, join(modules, name));
+  await checkSharp(program, cpu);
+}
+
+function validateLibrary(path, cpu, name) {
+  const info = execFileSync('file', ['-b', path], { encoding: 'utf8' });
+  if (!info.startsWith('ELF 64-bit') || !info.includes('shared object') || !info.includes(cpu === 'x64' ? 'x86-64' : 'ARM aarch64')) {
+    throw new Error(`Expected a Linux ${cpu} shared library for ${name}`);
+  }
+}
+
+/** Requires the sharp addon and libvips of the Linux `cpu` build in `program`. */
+export async function checkSharp(program, cpu) {
+  const present = async name => {
+    if (!existsSync(join(program, name)) || !(await lstat(join(program, name))).isFile()) throw new Error(`Missing ${name}`);
+    return join(program, name);
+  };
+  await present('node_modules/sharp/package.json');
+  const addon = `node_modules/@img/sharp-linux-${cpu}/lib/sharp-linux-${cpu}-${sharpVersion}.node`;
+  validateLibrary(await present(addon), cpu, addon);
+  const libvips = `node_modules/@img/sharp-libvips-linux-${cpu}`;
+  const binary = JSON.parse(await readFile(await present(`${libvips}/package.json`), 'utf8')).exports['./binary'];
+  const library = join(libvips, binary);
+  validateLibrary(await present(library), cpu, library);
+}
+
+async function prepareNative(program, stage) {
   const crate = join(server, 'envctl');
   let envctl = opts.envctl;
   if (!envctl) {
@@ -173,6 +224,7 @@ async function prepareNative(program) {
   await copyFile(join(addonDir, 'index.cjs'), join(destination, 'index.cjs'));
   await copyFile(join(addonDir, 'package.json'), join(destination, 'package.json'));
   await copyFile(source, join(destination, addon));
+  await bundleSharp(program, arch, stage);
 }
 
 export async function bundlePrograms(program) {
@@ -286,6 +338,10 @@ async function buildRelease(stage, cn, global, key) {
     const helper = join(stage, 'companion-abu-envctl');
     await writeFile(helper, execFileSync('tar', ['-xOf', archive, './supervisor/abu-envctl'], { maxBuffer: 128 * 1024 ** 2 }));
     validateEnvctl(helper, other);
+    const companionProgram = join(stage, 'companion-program');
+    await mkdir(companionProgram);
+    run('tar', ['-xf', archive, '-C', companionProgram, './node_modules/sharp', './node_modules/@img']);
+    await checkSharp(companionProgram, other);
   }
   const template = parse(await readFile(join(server, 'install/lima-abu.yaml'), 'utf8'));
   const guestFiles = await prepareGuestImages(template, opts.assets, output, global);
@@ -295,7 +351,7 @@ async function buildRelease(stage, cn, global, key) {
   await mkdir(join(program, 'bin'), { recursive: true });
   await mkdir(join(program, 'supervisor'), { recursive: true });
   await mkdir(join(program, 'node/bin'), { recursive: true });
-  await prepareNative(program);
+  await prepareNative(program, stage);
   await bundlePrograms(program);
 
   const nodeName = `node-v${nodeVersion}-linux-${arch}`;
@@ -363,6 +419,10 @@ export function programEntries(cpu) {
     'supervisor/gvisor-bin/gvisor_sentry',
     'node_modules/@abu/link-native/index.cjs', 'node_modules/@abu/link-native/package.json',
     `node_modules/@abu/link-native/abu-link-native.linux-${cpu}-gnu.node`,
+    'node_modules/sharp/package.json', 'node_modules/sharp/dist/index.mjs',
+    'node_modules/detect-libc/package.json', 'node_modules/@img/colour/package.json',
+    `node_modules/@img/sharp-linux-${cpu}/package.json`, `node_modules/@img/sharp-linux-${cpu}/lib/sharp-linux-${cpu}-${sharpVersion}.node`,
+    `node_modules/@img/sharp-libvips-linux-${cpu}/package.json`,
   ];
 }
 

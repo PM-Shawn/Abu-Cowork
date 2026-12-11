@@ -58,31 +58,33 @@ async function hashFile(absolute, size) {
 
 /**
  * What `isExcludedFromUpload` needs to know of the entry at `absolute`: its kind and, for a
- * `.key` file, its first bytes (a Keynote deck is a zip file).
+ * `.key` file, its first bytes (a Keynote deck is a zip file), read from `opened` when the
+ * caller holds the file open, else from the file at `absolute`.
  */
-async function uploadEntry(absolute, stat, relative) {
+async function uploadEntry(absolute, stat, relative, opened) {
   const { KEY_HEAD_BYTES, needsKeyHead } = require('../../src/core/cloud/uploadExclusions.ts');
   if (stat.isDirectory()) return { kind: 'directory' };
   if (!stat.isFile()) return { kind: 'other' };
   if (!needsKeyHead(relative)) return { kind: 'file' };
-  const handle = await fs.open(absolute, 'r');
+  const handle = opened ?? await fs.open(absolute, 'r');
   try {
     const head = Buffer.alloc(KEY_HEAD_BYTES);
     const { bytesRead } = await handle.read(head, 0, KEY_HEAD_BYTES, 0);
     return { kind: 'file', head: head.subarray(0, bytesRead) };
   } finally {
-    await handle.close();
+    if (!opened) await handle.close();
   }
 }
 
 /**
  * Why the entry at `absolute` is never sent (§11.1), for a folder scan and a single picked file
  * alike: `sensitive` (its name or content), `hardLink` (another name of the same file may sit
- * anywhere); null when nothing keeps it back.
+ * anywhere); null when nothing keeps it back. A picked file is judged by the content of the
+ * handle its caller holds (`opened`).
  */
-async function uploadExclusion(absolute, stat, relative) {
+async function uploadExclusion(absolute, stat, relative, opened) {
   const { isExcludedFromUpload } = require('../../src/core/cloud/uploadExclusions.ts');
-  if (isExcludedFromUpload(relative, await uploadEntry(absolute, stat, relative))) return 'sensitive';
+  if (isExcludedFromUpload(relative, await uploadEntry(absolute, stat, relative, opened))) return 'sensitive';
   if (stat.isFile() && stat.nlink > 1) return 'hardLink';
   return null;
 }

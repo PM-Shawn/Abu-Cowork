@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTemporaryNames } from './temporaryNames.cjs';
@@ -8,6 +9,8 @@ import { createUploadRecords } from './uploadRecords.cjs';
 import { createWriteBackCopies } from './writeBackCopies.cjs';
 
 const scratch = path.join(process.cwd(), '.agent', 'cloud-transfer-tests');
+/** The module object the main process calls, so a test can act between its steps. */
+const fsModule = createRequire(import.meta.url)('node:fs/promises') as typeof fs;
 const SHA = 'b'.repeat(64);
 const server = { serverId: 'server-1' };
 const noWrites = { select: async () => { throw new Error('No write expected'); } };
@@ -372,6 +375,65 @@ describe('cloud transfer host checks', () => {
       await expect(host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source: photo, name: 'photo.png' }] }, server))
         .rejects.toMatchObject({ code: 'excluded' });
       expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+    });
+
+    it.skipIf(process.platform !== 'darwin')('judges a file by the name the disk keeps, when the window spells it with a letter the disk folds', async () => {
+      const key = path.join(dataDir, 'keys', 'id_rsa');
+      await fs.mkdir(path.dirname(key));
+      await fs.writeFile(key, 'secret');
+      // APFS finds id_rsa under the spelling with ſ (U+017F); lower case and NFC keep the ſ.
+      const folded = path.join(dataDir, 'keys', 'id_rſa');
+      expect((await fs.stat(folded)).ino).toBe((await fs.stat(key)).ino);
+      await expect(host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source: folded, name: 'notes.txt' }] }, server))
+        .rejects.toMatchObject({ code: 'excluded' });
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+      await expect(host.dispatch('file.describe', { path: folded }, server)).rejects.toMatchObject({ code: 'excluded' });
+    });
+
+    it.skipIf(process.platform === 'win32')('refuses a file whose folder became a link to another place while it was opened', async () => {
+      const notes = path.join(dataDir, 'docs', 'notes.txt');
+      await fs.mkdir(path.dirname(notes));
+      await fs.writeFile(notes, 'notes');
+      const elsewhere = path.join(dataDir, '.ssh');
+      // The same file, under a folder the rules leave out, once docs is a link to it.
+      const original = fsModule.open;
+      const swap = vi.spyOn(fsModule, 'open').mockImplementation(async (...args: Parameters<typeof fsModule.open>) => {
+        if (args[0] === notes) {
+          await fs.rename(path.dirname(notes), elsewhere);
+          await fs.symlink(elsewhere, path.dirname(notes));
+        }
+        return original(...args);
+      });
+      try {
+        await expect(host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source: notes, name: 'notes.txt' }] }, server))
+          .rejects.toMatchObject({ code: 'sourceChanged' });
+      } finally {
+        swap.mockRestore();
+      }
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+    });
+
+    it('copies every byte of the attachment when the disk takes a chunk in two writes', async () => {
+      const photo = path.join(dataDir, 'photo.png');
+      const bytes = Buffer.alloc(300 * 1024);
+      for (let index = 0; index < bytes.length; index++) bytes[index] = index % 251;
+      await fs.writeFile(photo, bytes);
+      const probe = await fs.open(photo, 'r');
+      const prototype = Object.getPrototypeOf(probe) as { write: (...args: unknown[]) => Promise<{ bytesWritten: number }> };
+      await probe.close();
+      const original = prototype.write;
+      // Every write takes at most 1000 bytes and reports how many it took.
+      const short = vi.spyOn(prototype, 'write').mockImplementation(function (this: unknown, ...args: unknown[]) {
+        const [buffer, offset, length, ...rest] = args;
+        return original.call(this, buffer, offset, typeof length === 'number' ? Math.min(length, 1000) : length, ...rest);
+      });
+      let prepared: { clientRequestId: string };
+      try {
+        prepared = await host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source: photo, name: 'photo.png' }] }, server);
+      } finally {
+        short.mockRestore();
+      }
+      expect((await fs.readFile(path.join(stage(prepared.clientRequestId), '.abu-attachments', 'photo.png'))).equals(bytes)).toBe(true);
     });
 
     it.each(['../x.png', 'a/b.png', '', '..', 'x`.png'])('refuses the attachment name %j', async (name) => {

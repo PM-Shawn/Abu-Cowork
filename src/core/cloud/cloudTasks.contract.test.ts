@@ -12,6 +12,7 @@ import beginAttachmentsRequest from '../../../protocol/fixtures/v1/attachments/u
 import noSpace from '../../../protocol/fixtures/v1/noSpace/uploads.begin.response.json';
 import abortRequest from '../../../protocol/fixtures/v1/uploads.abort.request.json';
 import abortResponse from '../../../protocol/fixtures/v1/uploads.abort.response.json';
+import abortByBeginRequest from '../../../protocol/fixtures/v1/beginLost/uploads.abort.request.json';
 import type { CloudAction } from './bridge';
 import { checkSpace, estimateUpload, sendCloudFollowUpMessage, sendCloudTask, type CloudTaskDeps } from './uploadPlan';
 import { uploadRecordSchema } from './uploadRecords';
@@ -199,7 +200,7 @@ it('stops without sending tasks.send when uploads.begin answers noSpace for foll
   });
   expect(outcome).toEqual({ status: 'noSpace', neededBytes: noSpace.result.neededBytes, freeBytes: 0 });
   expect(rpcCalls.map((call) => call.method)).toEqual(['uploads.begin']);
-  expect(hostCalls.map((call) => call.action)).toEqual(['upload.prepare', 'upload.update', 'upload.list', 'upload.forget']);
+  expect(hostCalls.map((call) => call.action)).toEqual(['upload.prepare', 'upload.update', 'upload.forget']);
 });
 
 it('gives up v1 follow-up attachments that did not finish with the shared uploads.abort request', async () => {
@@ -238,4 +239,43 @@ it('gives up v1 follow-up attachments that did not finish with the shared upload
     attachments: ['/Users/me/photo.png'], task,
   })).rejects.toThrow('digestMismatch');
   expect(methods['uploads.abort'].params.parse(rpcCalls.at(-1)!.params)).toEqual(abortParams);
+});
+
+it('gives up v1 follow-up attachments whose uploads.begin got no answer with the shared uploads.abort request by the request that began them', async () => {
+  const beginParams = methods['uploads.begin'].params.parse(beginAttachmentsRequest.params);
+  const sendParams = methods['tasks.send'].params.parse(sendAttachmentsRequest.params);
+  const abortParams = methods['uploads.abort'].params.parse(abortByBeginRequest.params);
+  const task = { message: sendParams.message, permissionMode: 'standard' as const, model: { providerId: 'provider-1', modelId: 'model-1' } };
+  if (!('beginRequestId' in abortParams)) throw new Error('Expected the request that began the upload');
+  const current = uploadRecordSchema.parse({
+    kind: 'upload', clientRequestId: abortParams.beginRequestId, serverId: 'server-1', scan: null,
+    attachments: { root: '/app/cloud-attachments/req', identity: { device: '1', inode: '2' },
+      files: beginParams.files.map((file) => ({ ...file, localPath: file.path })), totalBytes: 3, excluded: [] },
+    attachmentConversationId: sendParams.conversationId, task,
+    commitRequestId: '00000000-0000-4000-8000-000000000202', createRequestId: '00000000-0000-4000-8000-000000000203',
+    putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
+  });
+  const { value, rpcCalls } = deps({ 'uploads.abort': methods['uploads.abort'].result.parse(abortResponse.result) }, {});
+  const answered = value.call;
+  value.call = (async (method: string, params: unknown) => {
+    if (method === 'uploads.begin') {
+      rpcCalls.push({ method, params });
+      throw new Error('The answer did not arrive');
+    }
+    return answered(method as never, params as never);
+  }) as CloudTaskDeps['call'];
+  value.newRequestId = () => abortParams.clientRequestId;
+  value.host = async <T,>(action: CloudAction) => {
+    if (action === 'upload.prepare' || action === 'upload.update') return current as T;
+    if (action === 'upload.list') return [current] as T;
+    if (action === 'upload.forget') return null as T;
+    throw new Error(`unexpected host action ${action}`);
+  };
+
+  await expect(sendCloudFollowUpMessage(value, {
+    conversationId: sendParams.conversationId, messageId: sendParams.clientRequestId, message: sendParams.message,
+    attachments: ['/Users/me/photo.png'], task,
+  })).rejects.toThrow('The answer did not arrive');
+  expect(rpcCalls.map((call) => call.method)).toEqual(['uploads.begin', 'uploads.abort']);
+  expect(methods['uploads.abort'].params.parse(rpcCalls[1]!.params)).toEqual(abortParams);
 });

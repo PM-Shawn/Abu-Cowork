@@ -363,6 +363,27 @@ describe('uploads', () => {
     expect(uploadIds()).toEqual([open.uploadId]);
   });
 
+  it('gives up an upload by the request that began it, when the computer never got the answer of uploads.begin', async () => {
+    const notes = Buffer.from('notes');
+    const beginRequestId = randomUUID();
+    const lost = await begin([fileEntry('notes.txt', notes)], beginRequestId);
+    const abortBy = (id: string, client: FileSession['client'] = session.client) =>
+      client.call('uploads.abort', { beginRequestId: id, clientRequestId: randomUUID() });
+
+    const other = await openFileSession(fixture.store, { router: session.router, name: 'other' });
+    try {
+      await expect(abortBy(beginRequestId, other.client)).rejects.toMatchObject({ code: RpcErrorCode.notFound });
+    } finally { await other.close(); }
+    expect(uploadIds()).toEqual([lost.uploadId]);
+    expect(await abortBy(beginRequestId)).toEqual({ ok: true });
+    expect(uploadIds()).toEqual([]);
+    expect(existsSync(join(fixture.store.dataDir, 'uploads', lost.uploadId))).toBe(false);
+    // A request that never reached the server began nothing, and is answered the same.
+    expect(await abortBy(randomUUID())).toEqual({ ok: true });
+    // An upload is named one way.
+    expect(methods['uploads.abort'].params.safeParse({ uploadId: lost.uploadId, beginRequestId, clientRequestId: randomUUID() }).success).toBe(false);
+  });
+
   it('refuses a chunk that arrives after its upload was given up, and keeps nothing of it', async () => {
     const bytes = Buffer.from('late');
     const started = await begin([fileEntry('late.txt', bytes)]);

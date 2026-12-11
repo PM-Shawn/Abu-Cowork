@@ -587,6 +587,15 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       return { ok: true };
     },
 
+    /**
+     * `abort` for an upload the computer knows by the `clientRequestId` of its `uploads.begin`
+     * alone, whose answer never arrived. A request that began nothing is answered the same.
+     */
+    abortBegun(deviceId: string, beginRequestId: string): { ok: true } {
+      const row = store.db.prepare('SELECT id FROM uploads WHERE client_request_id = ?').get(beginRequestId) as { id: string } | undefined;
+      return row ? this.abort(deviceId, row.id) : { ok: true };
+    },
+
     put(deviceId: string, params: PutParams): Transfer {
       const row = upload(deviceId, params.uploadId);
       if (row.state === 'committing') retryable('The upload is no longer open');
@@ -666,7 +675,9 @@ export function registerUploadMethods(router: MethodRouter, uploads: Uploads): v
     (params, context) => uploads.begin(context.device.deviceId, params));
   router.registerPrepared('uploads.put', (params, context) => uploads.preparePut(context.device.deviceId, params),
     (params, context) => uploads.put(context.device.deviceId, params));
-  router.register('uploads.abort', (params, context) => uploads.abort(context.device.deviceId, params.uploadId));
+  router.register('uploads.abort', (params, context) => ('uploadId' in params
+    ? uploads.abort(context.device.deviceId, params.uploadId)
+    : uploads.abortBegun(context.device.deviceId, params.beginRequestId)));
   router.registerPrepared('uploads.commit',
     (params, context) => uploads.assemble(context.device.deviceId, params.uploadId),
     (params, context, assembled) => uploads.commit(params.uploadId, assembled, context.afterReply));

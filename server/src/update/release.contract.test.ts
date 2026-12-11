@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { basename, join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { bundlePrograms, programEntries } from '../../../scripts/release-server.mjs';
+import { bundlePrograms, checkSharp, programEntries } from '../../../scripts/release-server.mjs';
 import { resolveWorkerPath } from '../cli/main';
 import { DAEMON_REQUIRED_ENV, REQUIRED_DAEMON_ENV_VARS, WORKER_FILENAME, daemonOptionsFrom } from '../daemon/main';
 
@@ -86,6 +86,31 @@ describe('server release and installer contract', () => {
     }
     const buildWorkerSource = readFileSync(resolve('scripts/build-worker.mjs'), 'utf8');
     expect(buildWorkerSource).toContain(`'server/dist/${workerName}'`);
+  });
+
+  it.each(['x64', 'arm64'] as const)('lists the sharp addon and libvips of linux-%s among the program files', (cpu) => {
+    const sharpVersion = (JSON.parse(readFileSync(resolve('package-lock.json'), 'utf8')) as { packages: Record<string, { version: string }> })
+      .packages['node_modules/sharp'].version;
+    expect(programEntries(cpu)).toEqual(expect.arrayContaining([
+      'node_modules/sharp/package.json', 'node_modules/sharp/dist/index.mjs',
+      `node_modules/@img/sharp-linux-${cpu}/lib/sharp-linux-${cpu}-${sharpVersion}.node`,
+      `node_modules/@img/sharp-libvips-linux-${cpu}/package.json`,
+    ]));
+    expect(programEntries(cpu).filter(entry => /linux-(x64|arm64)/.test(entry) && !entry.includes(`linux-${cpu}`))).toEqual([]);
+  });
+
+  it.each(['x64', 'arm64'] as const)('refuses a release whose sharp lacks the linux-%s addon, or has another build of it', async (cpu) => {
+    const target = createScratchDir(`sharp-${cpu}-`);
+    const sharpVersion = JSON.parse(readFileSync(resolve('node_modules/sharp/package.json'), 'utf8')).version as string;
+    const addon = `node_modules/@img/sharp-linux-${cpu}/lib/sharp-linux-${cpu}-${sharpVersion}.node`;
+    await expect(checkSharp(target, cpu)).rejects.toThrow('Missing node_modules/sharp/package.json');
+    mkdirSync(join(target, 'node_modules/sharp'), { recursive: true });
+    writeFileSync(join(target, 'node_modules/sharp/package.json'), readFileSync(resolve('node_modules/sharp/package.json')));
+    await expect(checkSharp(target, cpu)).rejects.toThrow(`Missing ${addon}`);
+    // The program of this computer is no Linux shared library of either target.
+    mkdirSync(join(target, addon, '..'), { recursive: true });
+    writeFileSync(join(target, addon), readFileSync(process.execPath).subarray(0, 4096));
+    await expect(checkSharp(target, cpu)).rejects.toThrow(`Expected a Linux ${cpu} shared library for ${addon}`);
   });
 
   it('builds the offline release layout and launches bin/abu with ABU_RESOURCE_DIR', { timeout: SPAWN_TIMEOUT_MS }, () => {

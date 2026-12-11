@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ack, empty, id, mutation, sha256, timestamp, transfer, uint } from './common.ts';
+import { ack, clientRequestId, empty, id, mutation, sha256, timestamp, transfer, uint } from './common.ts';
 
 const relativePath = z.string().min(1).refine((path) =>
   !/^[a-z]:/iu.test(path) && !path.includes('\\') && !path.includes('\u0000') && !path.startsWith('/'), {
@@ -98,9 +98,14 @@ export const fileMethods = {
    * The computer gives up an upload it began: an upload not yet committed, or a folder committed
    * for no task yet, is removed with what it kept, and leaves room for another. Attachments
    * already committed into a conversation and a folder a task works in stay. An upload that is
-   * already gone is answered the same.
+   * already gone is answered the same. The upload is named by its `uploadId`, or, when the
+   * answer of `uploads.begin` never arrived, by the `clientRequestId` of that request
+   * (`beginRequestId`); a request that began nothing is answered the same.
    */
-  'uploads.abort': { params: mutation({ uploadId: id }), result: ack },
+  'uploads.abort': {
+    params: z.union([mutation({ uploadId: id }), mutation({ beginRequestId: clientRequestId })]),
+    result: ack,
+  },
   /** `revision` counts the runs whose results the folder holds; each run that ends adds one. */
   'results.changes': {
     params: z.strictObject({ conversationId: id }),

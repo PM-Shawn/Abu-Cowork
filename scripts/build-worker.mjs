@@ -95,6 +95,9 @@ export async function buildWorker({ outfile, entry = path.resolve(root, 'server/
     minify: false,
     metafile: true,
     logLevel: 'error',
+    // Scales images for read_file with its native parts, which the server release ships in
+    // node_modules beside the worker (scripts/release-server.mjs `bundleSharp`).
+    external: ['sharp'],
     ...SIDECAR_BUILD_RESOLUTION,
     plugins: [workerBindings, shimPlugin, bundleGraphGuardPlugin],
     banner: {

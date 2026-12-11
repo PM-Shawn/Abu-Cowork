@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { CHUNK_BYTES, linkStaysInFolder, scanFolder } from './scanWorker.cjs';
+import { CHUNK_BYTES, linkStaysInFolder, scanFolder, uploadExclusion } from './scanWorker.cjs';
 
 const sha = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
 const scratch = path.join(process.cwd(), '.agent', 'cloud-scan-tests');
@@ -154,5 +154,20 @@ describe('folder scan before a cloud task', () => {
     ['a/b', '../c', true], ['a/b', '../../c', false], ['b', '/etc/passwd', false], ['b', 'C:/x', false], ['a/b', './c/../../d', true], ['a/b', './c/../../../d', false],
   ])('a link at %s to %s stays in the folder: %s', (at, target, inside) => {
     expect(linkStaysInFolder(at, target)).toBe(inside);
+  });
+
+  it('reads the first bytes of a .key file from the open file it is given, whatever its name holds by then', async () => {
+    const deck = path.join(root, 'deck.key');
+    await fs.writeFile(deck, '-----BEGIN PRIVATE KEY-----\n');
+    const handle = await fs.open(deck, 'r');
+    try {
+      const stat = await handle.stat();
+      // A Keynote deck (a zip file) put in its place after it was opened decides nothing.
+      await fs.rm(deck);
+      await fs.writeFile(deck, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x0a]));
+      expect(await uploadExclusion(deck, stat, 'deck.key', handle)).toBe('sensitive');
+    } finally {
+      await handle.close();
+    }
   });
 });

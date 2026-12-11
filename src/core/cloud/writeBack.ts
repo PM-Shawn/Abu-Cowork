@@ -36,10 +36,16 @@ export interface WriteBackRecorder {
   end(loopId: string, root: string): Promise<void>;
 }
 
-/** The write-back as one turn of the conversation's changes, under the server's conversation id. */
+/**
+ * The write-back as one turn of the conversation's changes, under the server's conversation id.
+ * The turn begins without a folder: every file it changes is captured before the change, so it
+ * needs no list of the folder, and the folder may be one the conversation does not work in (one
+ * picked for a moved folder) or belong to a conversation not open since the app started. `end`
+ * shows the paths relative to the folder.
+ */
 export const turnRecorder: WriteBackRecorder = {
   conversationOf: (conversationId) => conversationId,
-  begin: (conversationId, loopId, root) => beginTurn(conversationId, loopId, root),
+  begin: (conversationId, loopId) => beginTurn(conversationId, loopId, null),
   capture: (conversationId, loopId, absolutePath) => snapshotBeforeAiEdit(absolutePath, { loopId, conversationId }),
   end: (loopId, root) => endTurn(loopId, { workspacePath: root }),
 };

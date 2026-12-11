@@ -187,7 +187,7 @@ export class DockerDriver implements RuntimeEnvDriver {
     };
     await mkdir(directory, { recursive: true, mode: 0o755 });
     if ((await readdir(directory)).includes('envd')) { await check(target); return; }
-    const source = await this.docker('create', '--network=none', image);
+    const source = await this.docker('create', '--pull=never', '--network=none', image);
     if (!/^[0-9a-f]{64}$/u.test(source)) throw new Error('Unexpected Docker container identifier');
     const staged = posix.join(directory, '.envd-' + source.slice(0, 12));
     try {
@@ -215,6 +215,9 @@ export class DockerDriver implements RuntimeEnvDriver {
     const binding = JSON.stringify(args);
     args.splice(-1, 0, '--label', taskLabel + '=' + id, '--label', bindingLabel + '=' + binding);
     const existing = await this.command(['container', 'ls', '--all', '--quiet', '--filter', 'name=^/' + id + '$'], signal);
+    // Docker refuses a bind source that does not exist; the skills folder of a new environment
+    // exists from here on, as envctl makes it for runsc. The task folder comes from the server.
+    await mkdir(posix.join(this.dataDir, 'envs', environmentId(id), 'skills'), { recursive: true, mode: 0o755 });
     let containerId: string;
     if (existing) {
       const container = await this.inspect(id, undefined, binding, signal);

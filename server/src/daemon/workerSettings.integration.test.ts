@@ -292,7 +292,7 @@ describe('notices and goal retries while no desktop has synced its settings', ()
     const laptop = desktop(fixture, 'laptop');
     await laptop.provider('synced-key-1');
     fixture.createConversation('g', 'Goal');
-    expect(createConversationGoal('g', { objective: 'GOAL_OBJECTIVE', maxRounds: 2 }).ok).toBe(true);
+    expect(createConversationGoal('g', { objective: 'GOAL_OBJECTIVE', maxRounds: 2, by: 'person' }).ok).toBe(true);
 
     const unhandled = await unhandledDuring(async () => {
       kickGoalDriver('g');

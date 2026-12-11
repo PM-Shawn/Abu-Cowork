@@ -45,6 +45,7 @@ export const goalActivation = z.strictObject({
   retry: z.strictObject({ attempt: uint, at: timestamp }).optional(),
   retriesUsed: uint.optional(),
   retryNotifiedAt: timestamp.optional(),
+  armedRevision: z.int().positive().optional(),
 });
 export const conversationGoal = z.strictObject({ state: goalState, activation: goalActivation.nullable() });
 /** A goal change the goal's own state refused: the `GoalTransitionResult` failure of the desktop. */
@@ -162,6 +163,8 @@ export const taskMethods = {
     ]),
   },
   // `goalId` is the goal the person acted on; another goal in its place refuses with `stale-revision`.
+  // `/goal edit` and the goal bar's edit: the objective of the goal named; the run in progress goes on.
+  'goals.edit': { params: mutation({ conversationId: id, goalId: id, objective: z.string().min(1).max(2000) }), result: goalChange },
   'goals.pause': { params: mutation({ conversationId: id, goalId: id }), result: goalChange },
   'goals.resume': { params: mutation({ conversationId: id, goalId: id, extraRounds: z.int().positive().optional() }), result: goalChange },
   'goals.clear': { params: mutation({ conversationId: id, goalId: id }), result: goalChange },

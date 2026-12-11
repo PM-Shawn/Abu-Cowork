@@ -42,7 +42,7 @@ import { requiresHostFileExecution } from '../tools/fileToolTargets';
 import { TOOL_NAMES } from '../tools/toolNames';
 import { withResponseFinalizer } from '../sidecar/responseFinalization';
 import type { ToolExecutionContext, Conversation, ConversationStatus, Message, MessageContent, ToolExecutionMetadata, UpstreamErrorDetails } from '../../types';
-import type { GoalState } from '../goal/goalTypes';
+import { goalRef, type GoalRef, type GoalState } from '../goal/goalTypes';
 import type { ComputerUseModelTier } from '../llm/modelCapabilities';
 import {
   onSidecarNotification,
@@ -4514,8 +4514,15 @@ async function runAgentLoopDispatchedInternal(
  * nothing left to run. `result` is the LAST run's result (what the
  * conversation is left with). Goal mode's round driver hangs off this seam;
  * registration keeps this module free of a static dependency on it.
+ * `startedUnder` is the conversation's goal when that last run started (null
+ * when it had none): a run the person's pause stopped can end only after
+ * they resumed or replaced the goal.
  */
-export type DispatchSettledListener = (conversationId: string, result: AgentLoopDispatchResult) => void;
+export type DispatchSettledListener = (
+  conversationId: string,
+  result: AgentLoopDispatchResult,
+  run: { startedUnder: GoalRef | null },
+) => void;
 
 const dispatchSettledListeners = new Set<DispatchSettledListener>();
 
@@ -4524,10 +4531,10 @@ export function onDispatchSettled(listener: DispatchSettledListener): () => void
   return () => { dispatchSettledListeners.delete(listener); };
 }
 
-function notifyDispatchSettled(conversationId: string, result: AgentLoopDispatchResult): void {
+function notifyDispatchSettled(conversationId: string, result: AgentLoopDispatchResult, startedUnder: GoalRef | null): void {
   for (const listener of dispatchSettledListeners) {
     try {
-      listener(conversationId, result);
+      listener(conversationId, result, { startedUnder });
     } catch (error) {
       logger.warn('dispatch-settled listener failed', {
         conversationId,
@@ -4543,6 +4550,12 @@ async function runDispatchedTurns(
   dispatchSettled: Promise<void>,
   options?: AgentLoopOptions,
 ): Promise<AgentLoopDispatchResult> {
+  // The goal each run of this dispatch starts under, for the goal driver at the settle.
+  const currentGoal = (): GoalRef | null => {
+    const goal = getConversationReader().getConversation(conversationId)?.goal;
+    return goal ? goalRef(goal) : null;
+  };
+  let lastRunGoal = currentGoal();
   const initialResult = await runSingleAgentLoopDispatched(conversationId, userMessage, dispatchSettled, options);
   const initialMessageTaken = initialResult.reason !== 'error' || initialResult.messageTaken;
   let previousResult = initialResult;
@@ -4557,6 +4570,7 @@ async function runDispatchedTurns(
       const queuedInput = dequeueNextUserInput(conversationId);
       if (!queuedInput) break;
       queuedInputInFlight = queuedInput;
+      lastRunGoal = currentGoal();
       const handoffResult = await runSingleAgentLoopDispatched(
         conversationId,
         queuedInput.text,
@@ -4598,7 +4612,7 @@ async function runDispatchedTurns(
       reason: 'error',
       error: error instanceof Error ? error.message : String(error),
       messageTaken: error instanceof AgentLoopDispatchError ? error.messageTaken : initialMessageTaken,
-    });
+    }, lastRunGoal);
     if (queuedInputInFlight) {
       if (!(error instanceof AgentLoopDispatchError) || !error.messageTaken) {
         restoreDequeuedUserInput(conversationId, queuedInputInFlight);
@@ -4615,6 +4629,6 @@ async function runDispatchedTurns(
     throw wrapAgentLoopDispatchError(error, true);
   }
 
-  notifyDispatchSettled(conversationId, previousResult);
+  notifyDispatchSettled(conversationId, previousResult, lastRunGoal);
   return initialResult;
 }

@@ -890,6 +890,7 @@ export default function ChatView({
     images: ImageAttachment[] | undefined,
     cloudOptions: CloudSendOptions | undefined,
     onAccepted?: () => void,
+    goalObjective?: string,
   ): Promise<boolean | void> => {
     if (!cloudOptions) {
       if (!activeConv) throw new Error('A cloud message needs its conversation');
@@ -940,6 +941,7 @@ export default function ChatView({
       ...(cloudOptions.cloudFolderId ? { cloudFolderId: cloudOptions.cloudFolderId } : {}),
       attachments: [...cloudOptions.files, ...imagePaths],
       messageId,
+      ...(goalObjective ? { goalObjective } : {}),
     });
   };
 
@@ -959,7 +961,7 @@ export default function ChatView({
       if (!replace) return false;
       replacesGoalId = current.id;
     }
-    const outcome = await applyCloudGoalCommand(cloudId, command, replacesGoalId);
+    const outcome = await applyCloudGoalCommand(cloudId, command, { replacesGoalId });
     useToastStore.getState().addToast({
       type: outcome.ok ? 'success' : 'error', title: outcome.message, ...(outcome.detail ? { message: outcome.detail } : {}),
     });
@@ -994,6 +996,16 @@ export default function ChatView({
     // default). Returning false hands the text back to the composer — opening
     // settings used to swallow whatever the user had typed.
     if (!ensureConversationModelUsable(activeConv ?? undefined, t.chat)) return false;
+    // `/goal <objective>` for a new cloud task: the objective is the task's message, and the
+    // goal is set on the task once it exists.
+    if (cloudOptions && goalCommand?.kind === 'create') {
+      const objective = goalCommand.objective.trim();
+      if (!objective) {
+        useToastStore.getState().addToast({ type: 'error', title: t.chat.goal.emptyObjective });
+        return false;
+      }
+      return sendToCloud(objective, images, { ...cloudOptions, taskMessage: objective }, onAccepted, objective);
+    }
     // A cloud task runs on the server: the text goes there as typed, and this conversation
     // shows its upload, its state and its results.
     if (cloudOptions || (activeConv && activeConvIsCloud)) return sendToCloud(text, images, cloudOptions, onAccepted);

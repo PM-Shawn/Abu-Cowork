@@ -245,8 +245,7 @@ function GoalBar({ conversationId }: { conversationId: string }) {
                 onClick={() => run({ kind: canPause ? 'pause' : 'resume' })}
               />
             )}
-            {/* The server has no way to edit a goal: a cloud goal is paused, resumed or cleared. */}
-            {!cloudId && <IconButton ref={editButtonRef} size="sm" icon={AppIcons.rename} label={g.actionEdit} onClick={startEdit} />}
+            <IconButton ref={editButtonRef} size="sm" icon={AppIcons.rename} label={g.actionEdit} onClick={startEdit} />
             <IconButton size="sm" icon={AppIcons.close} label={g.actionClear} onClick={() => void askClear()} />
           </>
         )}

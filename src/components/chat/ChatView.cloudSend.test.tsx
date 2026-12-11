@@ -138,6 +138,46 @@ describe('ChatView cloud sends', () => {
     ].join('\n'));
   });
 
+  it('starts a cloud task from /goal <objective> on the new-task page with the objective as its message, then sets the goal on it', async () => {
+    installHost();
+    writeComposerDraft(WELCOME_COMPOSER_DRAFT_KEY, {
+      text: '/goal 把合同整理成汇总表', images: [], files: [], references: [], selectedSkill: null, selectedAgent: null,
+    });
+    const goal = {
+      state: {
+        id: 'goal-9', revision: 1, objective: '把合同整理成汇总表', phase: 'active' as const, maxRounds: 256, roundsStarted: 0,
+        consecutiveIdleRounds: 0, elapsedMs: 0, createdAt: 1_796_860_800_000, updatedAt: 1_796_860_800_000,
+      },
+      activation: { goalId: 'goal-9', armed: true, armedAt: 1_796_860_800_000, armedRevision: 1 },
+    };
+    const order: string[] = [];
+    call.mockImplementation(async (method: string) => {
+      order.push(method);
+      if (method === 'cloudFolders.list') return { items: [] };
+      if (method === 'tasks.create') return { conversationId: 'cloud-9', queuePosition: 0 };
+      // The task's run is in progress: its message already carries the objective.
+      if (method === 'goals.set') return { ok: true, goal, objectiveSent: false };
+      throw new Error(`unexpected ${method}`);
+    });
+    render(<ChatView />);
+    const g = getI18n().chat.goal;
+
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }));
+
+    await waitFor(() => expect(call).toHaveBeenCalledWith('goals.set', {
+      conversationId: 'cloud-9', objective: '把合同整理成汇总表', clientRequestId: expect.any(String),
+    }));
+    expect(call).toHaveBeenCalledWith('tasks.create', expect.objectContaining({ message: '把合同整理成汇总表' }));
+    expect(order.filter((method) => method !== 'cloudFolders.list')).toEqual(['tasks.create', 'goals.set']);
+    const convId = useChatStore.getState().activeConversationId!;
+    expect(useCloudTaskStore.getState().links[convId]).toBe('cloud-9');
+    expect(useChatStore.getState().conversations[convId]!.messages.map((message) => message.content)).toEqual(['把合同整理成汇总表']);
+    await waitFor(() => expect(screen.getByTestId('goal-bar').textContent).toContain('把合同整理成汇总表'));
+    expect(useToastStore.getState().toasts).toEqual([expect.objectContaining({ type: 'success', title: format(g.created, { objective: '把合同整理成汇总表' }) })]);
+    // The goal is the cloud's: this computer keeps none and drives none.
+    expect(useChatStore.getState().conversations[convId]!.goal).toBeUndefined();
+  });
+
   it('keeps a follow-up with an image or a file in the composer and says they go only with a new cloud task', async () => {
     const convId = useChatStore.getState().createConversation();
     const first = { id: 'm1', role: 'user' as const, content: '整理周报', timestamp: 1_796_860_800_000 };
@@ -233,6 +273,50 @@ describe('ChatView cloud sends', () => {
       expect(useChatStore.getState().conversations[convId]!.goal).toBeUndefined();
     });
 
+    it('sends /goal edit <objective> to the server, and the goal bar shows the objective it answers', async () => {
+      const convId = cloudConversation(ACTIVE, '/goal edit 每份合同都标出到期日和金额');
+      const edited = { state: { ...ACTIVE.state, revision: 3, objective: '每份合同都标出到期日和金额' }, activation: ACTIVE.activation };
+      call.mockImplementation(async (method: string) => {
+        if (method === 'goals.edit') return { ok: true, goal: edited };
+        throw new Error(`unexpected ${method}`);
+      });
+      render(<ChatView />);
+      const g = getI18n().chat.goal;
+
+      fireEvent.click(screen.getByRole('button', { name: /发送/ }));
+
+      await waitFor(() => expect(call).toHaveBeenCalledWith('goals.edit', {
+        conversationId: 'cloud-1', goalId: 'goal-1', objective: '每份合同都标出到期日和金额', clientRequestId: expect.any(String),
+      }));
+      await waitFor(() => expect(screen.getByTestId('goal-bar').textContent).toContain('每份合同都标出到期日和金额'));
+      expect(useToastStore.getState().toasts).toEqual([expect.objectContaining({ type: 'success', title: g.edited })]);
+      expect(useChatStore.getState().conversations[convId]!.goal).toBeUndefined();
+      expect(useChatStore.getState().conversations[convId]!.messages).toHaveLength(1);
+    });
+
+    it('edits the cloud goal from the goal bar through the server', async () => {
+      cloudConversation(ACTIVE);
+      const edited = { state: { ...ACTIVE.state, revision: 3, objective: '只整理今年的合同' }, activation: ACTIVE.activation };
+      call.mockImplementation(async (method: string) => {
+        if (method === 'goals.edit') return { ok: true, goal: edited };
+        throw new Error(`unexpected ${method}`);
+      });
+      render(<ChatView />);
+      const g = getI18n().chat.goal;
+
+      fireEvent.click(screen.getByRole('button', { name: g.actionEdit }));
+      const field = screen.getByRole('textbox', { name: g.actionEdit });
+      fireEvent.change(field, { target: { value: '只整理今年的合同' } });
+      fireEvent.click(screen.getByRole('button', { name: g.actionSave }));
+
+      await waitFor(() => expect(call).toHaveBeenCalledWith('goals.edit', {
+        conversationId: 'cloud-1', goalId: 'goal-1', objective: '只整理今年的合同', clientRequestId: expect.any(String),
+      }));
+      await waitFor(() => expect(screen.getByTestId('goal-bar').textContent).toContain('只整理今年的合同'));
+      // As on the computer, the bar's buttons say nothing when they work.
+      expect(useToastStore.getState().toasts).toEqual([]);
+    });
+
     it('clears the cloud goal from the goal bar through the server', async () => {
       cloudConversation(PAUSED);
       call.mockImplementation(async (method: string) => {
@@ -241,8 +325,6 @@ describe('ChatView cloud sends', () => {
       });
       render(<ChatView />);
       const g = getI18n().chat.goal;
-      // Editing has no server method: the cloud goal bar offers resume and clear.
-      expect(screen.queryByRole('button', { name: g.actionEdit })).toBeNull();
 
       fireEvent.click(screen.getByRole('button', { name: g.actionClear }));
       const dialog = await screen.findByRole('alertdialog');

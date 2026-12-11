@@ -51,7 +51,7 @@ function seed(over: Partial<Conversation> = {}): void {
 }
 
 function createGoal(objective = 'Extract every contract into summary.xlsx'): GoalState {
-  const result = createConversationGoal('c1', { objective, maxRounds: 10 });
+  const result = createConversationGoal('c1', { objective, maxRounds: 10, by: 'person' });
   if (!result.ok) throw new Error(result.error);
   return result.goal;
 }

@@ -29,7 +29,9 @@ import type { SettingsMirror } from '../../../../sidecar/src/settingsMirrorInsta
 import { createNodeConversationFs } from '../../../../sidecar/src/conversationFsNode';
 import { createNodeConversationWriter } from '../../../../sidecar/src/conversationWriterNode';
 import { runtimeHostContext } from '../../../../sidecar/src/runtimeHostContext';
-import { handleAgentStart, handleAgentRun, buildAgentRunPayloadDigest, type AgentRunParams } from '../../../../sidecar/src/agentLoopHost';
+import {
+  handleAgentStart, handleAgentRun, handleStateConvPatch, buildAgentRunPayloadDigest, type AgentRunParams,
+} from '../../../../sidecar/src/agentLoopHost';
 import type { PortFrame } from '../../../../sidecar/src/portFrameCoalescer';
 import { loadMessages } from '../../../../sidecar/src/shims/conversationStorageRun';
 import type { DaemonChannel } from '../daemonChannel';
@@ -130,6 +132,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     ceiling: start.runPermissionCeiling,
     delegate: (input, context) => delegate(input, context),
     daemon, env, conversationId, runId, signal, permissionMode: start.permissionMode as PermissionMode, deviceTools: start.deviceTools,
+    goalChanged: (goal) => handleStateConvPatch({ runId, patch: { goal } }),
   });
   const writer = createNodeConversationWriter({
     appDataDir: directories.appDataDir, appVersion: __APP_VERSION__,
@@ -341,6 +344,8 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
       conversation = {
         id: conversationId, title: start.message!.slice(0, 80), createdAt: now, updatedAt: now, status: 'running',
         messages, workspacePath: ENV_WORKSPACE, model: baseModel,
+        // The goal block of each model request reads it, as on the desktop.
+        ...(start.goalState ? { goal: start.goalState } : {}),
       };
     }
     if (conversation.model && (conversation.model.providerId !== baseModel.providerId || conversation.model.modelId !== baseModel.modelId)) {

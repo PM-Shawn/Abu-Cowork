@@ -32,7 +32,7 @@ function seed(goal?: GoalState): void {
 }
 
 function mustCreate(objective = 'extract all contracts'): GoalState {
-  const result = createConversationGoal('c1', { objective, maxRounds: 5 });
+  const result = createConversationGoal('c1', { objective, maxRounds: 5, by: 'person' });
   if (!result.ok) throw new Error(result.error);
   return result.goal;
 }
@@ -56,7 +56,7 @@ describe('goalService', () => {
       cancelRun: () => { throw new Error('Unexpected cancellation in goal persistence test'); },
     });
     try {
-      const result = createConversationGoal('c1', { objective: 'Extract contracts', now: 100 });
+      const result = createConversationGoal('c1', { objective: 'Extract contracts', now: 100, by: 'person' });
       if (!result.ok) throw new Error(result.error);
       const created = result.goal;
       expect(record.goal).toEqual(created);
@@ -71,9 +71,9 @@ describe('goalService', () => {
 
   describe('round budget', () => {
     it('uses the built-in budget unless the caller names one', () => {
-      expect(createConversationGoal('c1', { objective: 'o' })).toMatchObject({ ok: true, goal: { maxRounds: 256 } });
+      expect(createConversationGoal('c1', { objective: 'o', by: 'person' })).toMatchObject({ ok: true, goal: { maxRounds: 256 } });
       clearConversationGoal('c1', goalRef(getGoal('c1')!));
-      expect(createConversationGoal('c1', { objective: 'o', maxRounds: 12 })).toMatchObject({ ok: true, goal: { maxRounds: 12 } });
+      expect(createConversationGoal('c1', { objective: 'o', maxRounds: 12, by: 'person' })).toMatchObject({ ok: true, goal: { maxRounds: 12 } });
     });
 
     it('resuming a goal whose budget is spent adds more rounds; the caller\'s own number wins', () => {
@@ -82,9 +82,22 @@ describe('goalService', () => {
         ...goal, revision: goal.revision + 1, phase: 'blocked', roundsStarted: 5,
         blockedReason: { code: 'round-limit', message: '' },
       });
-      expect(resumeConversationGoal('c1', goalRef(getGoal('c1')!))).toMatchObject({ ok: true, goal: { phase: 'active', maxRounds: 25 } });
+      expect(resumeConversationGoal('c1', goalRef(getGoal('c1')!), { by: 'person' })).toMatchObject({ ok: true, goal: { phase: 'active', maxRounds: 25 } });
       pauseConversationGoal('c1', goalRef(getGoal('c1')!));
-      expect(resumeConversationGoal('c1', goalRef(getGoal('c1')!), 3)).toMatchObject({ ok: true, goal: { maxRounds: 28 } });
+      expect(resumeConversationGoal('c1', goalRef(getGoal('c1')!), { by: 'person', extraRounds: 3 })).toMatchObject({ ok: true, goal: { maxRounds: 28 } });
+    });
+
+    it('records the revision the person set or resumed the goal at; an arming by the model records none', () => {
+      const created = mustCreate();
+      expect(getGoalActivation('c1', created.id)?.armedRevision).toBe(created.revision);
+      pauseConversationGoal('c1', goalRef(getGoal('c1')!));
+      const resumed = resumeConversationGoal('c1', goalRef(getGoal('c1')!), { by: 'person' });
+      if (!resumed.ok) throw new Error(resumed.error);
+      expect(getGoalActivation('c1', created.id)?.armedRevision).toBe(resumed.goal.revision);
+      pauseConversationGoal('c1', goalRef(getGoal('c1')!));
+      resumeConversationGoal('c1', goalRef(getGoal('c1')!), { by: 'model' });
+      expect(getGoalActivation('c1', created.id)).toMatchObject({ armed: true });
+      expect(getGoalActivation('c1', created.id)?.armedRevision).toBeUndefined();
     });
   });
 
@@ -105,7 +118,7 @@ describe('goalService', () => {
       pauseConversationGoal('c1', goalRef(getGoal('c1')!));
       expect(getGoal('c1')?.elapsedMs).toBe(40_000);
       vi.setSystemTime(2_000_000);
-      resumeConversationGoal('c1', goalRef(getGoal('c1')!));
+      resumeConversationGoal('c1', goalRef(getGoal('c1')!), { by: 'person' });
       expect(getGoal('c1')?.elapsedMs).toBe(40_000);
       vi.setSystemTime(2_005_000);
       completeConversationGoal('c1', goalRef(getGoal('c1')!), { summary: 's', evidence: ['e'] });
@@ -143,14 +156,14 @@ describe('goalService', () => {
       expect(getGoalActivation('c1', 'g-old')).toEqual({ goalId: 'g-old', armed: false, disarmReason: 'restart' });
       // The driver cannot start a round on a disarmed goal.
       expect(startConversationGoalRound('c1', goalRef(restored))).toMatchObject({ ok: false });
-      const resumed = resumeConversationGoal('c1', goalRef(restored));
+      const resumed = resumeConversationGoal('c1', goalRef(restored), { by: 'person' });
       expect(resumed.ok).toBe(true);
       expect(isGoalArmed('c1', 'g-old')).toBe(true);
     });
 
     it('resume refuses a goal that is already running', () => {
       const goal = mustCreate();
-      expect(resumeConversationGoal('c1', goalRef(goal))).toMatchObject({ ok: false, error: 'invalid-transition' });
+      expect(resumeConversationGoal('c1', goalRef(goal), { by: 'person' })).toMatchObject({ ok: false, error: 'invalid-transition' });
     });
   });
 
@@ -162,7 +175,7 @@ describe('goalService', () => {
       expect(getGoal('c1')?.phase).toBe('active');
 
       // Disarming may have added working time, which is a write of its own.
-      const resumed = resumeConversationGoal('c1', goalRef(getGoal('c1')!));
+      const resumed = resumeConversationGoal('c1', goalRef(getGoal('c1')!), { by: 'person' });
       if (!resumed.ok) throw new Error(resumed.error);
       goal = resumed.goal;
       const paused = pauseConversationGoal('c1', goalRef(goal));

@@ -4137,6 +4137,26 @@ describe('agentLoopRunner', () => {
         expect(endTurnMock).toHaveBeenCalledTimes(1);
       });
 
+      it('tells the settle listeners the goal the run started under, though the goal changed while it ran', async () => {
+        const { runAgentLoopDispatched, onDispatchSettled } = await importFresh();
+        getSidecarStatusMock.mockReturnValue('stopped');
+        getConversationMock.mockReturnValue({ id: 'conv-1', title: 't', messages: [], status: 'idle', goal: { id: 'goal-1', revision: 3 } });
+        runAgentLoopMock.mockImplementationOnce(async () => {
+          // The person paused and resumed the goal while this run was ending.
+          getConversationMock.mockReturnValue({ id: 'conv-1', title: 't', messages: [], status: 'idle', goal: { id: 'goal-1', revision: 5 } });
+          return { reason: 'aborted' };
+        });
+        const listener = vi.fn();
+        const unsubscribe = onDispatchSettled(listener);
+        try {
+          await runAgentLoopDispatched('conv-1', 'hello');
+        } finally { unsubscribe(); }
+
+        expect(listener).toHaveBeenCalledExactlyOnceWith('conv-1', expect.objectContaining({ reason: 'aborted' }), {
+          startedUnder: { id: 'goal-1', revision: 3 },
+        });
+      });
+
       it('returns the result of the run when settling the record fails', async () => {
         const { runAgentLoopDispatched } = await importFresh();
         getSidecarStatusMock.mockReturnValue('stopped');

@@ -2,13 +2,13 @@ import { getI18n, format } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { describeTransitionFailure, goalStatusMessage, type GoalCommand, type GoalCommandOutcome } from '@/core/goal/goalCommand';
-import { CloudDisconnectedError } from './client';
+import { CloudDisconnectedError, type CloudClient } from './client';
 import { cloudConnection } from './connection';
 
 /**
  * `/goal` in a conversation that is in the cloud: its cloud task, or a conversation handed to
- * the cloud. The server keeps and drives the goal (`goals.set`, `goals.pause`, `goals.resume`,
- * `goals.clear`); this computer shows the goal the server last told it.
+ * the cloud. The server keeps and drives the goal (`goals.set`, `goals.edit`, `goals.pause`,
+ * `goals.resume`, `goals.clear`); this computer shows the goal the server last told it.
  */
 
 export interface CloudGoalOutcome extends GoalCommandOutcome {
@@ -34,22 +34,28 @@ function offline(): CloudGoalOutcome {
   return { ok: false, message: t.serverOffline, detail: t.serverOfflineHint };
 }
 
-/**
- * Runs a `/goal` command of the cloud conversation `cloudId` on the server. `replacesGoalId`
- * names the unfinished goal the person agreed to replace with a new one.
- */
-export async function applyCloudGoalCommand(cloudId: string, command: GoalCommand, replacesGoalId?: string): Promise<CloudGoalOutcome> {
+export interface CloudGoalCommandOptions {
+  /** The unfinished goal the person agreed to replace with a new one. */
+  replacesGoalId?: string;
+  /** The connection the command goes through. */
+  call?: CloudClient['call'];
+}
+
+/** Runs a `/goal` command of the cloud conversation `cloudId` on the server. */
+export async function applyCloudGoalCommand(
+  cloudId: string,
+  command: GoalCommand,
+  { replacesGoalId, call = cloudConnection.call }: CloudGoalCommandOptions = {},
+): Promise<CloudGoalOutcome> {
   const t = getI18n().chat.goal;
   const goal = useCloudTaskStore.getState().goals[cloudId];
   try {
     switch (command.kind) {
       case 'status':
         return { ok: true, message: goal ? goalStatusMessage(goal.state) : t.noGoal };
-      case 'edit':
-        return { ok: false, message: t.notAvailable };
       case 'create': {
         if (!command.objective.trim()) return { ok: false, message: t.emptyObjective };
-        const answer = await cloudConnection.call('goals.set', {
+        const answer = await call('goals.set', {
           conversationId: cloudId, objective: command.objective.trim(), ...(replacesGoalId ? { replacesGoalId } : {}), clientRequestId: crypto.randomUUID(),
         });
         if (!answer.ok) return { ok: false, message: describeTransitionFailure(answer) };
@@ -60,9 +66,17 @@ export async function applyCloudGoalCommand(cloudId: string, command: GoalComman
     }
     if (!goal) return { ok: false, message: t.noGoal };
     const target = { conversationId: cloudId, goalId: goal.state.id, clientRequestId: crypto.randomUUID() };
-    const answer = command.kind === 'pause' ? await cloudConnection.call('goals.pause', target)
-      : command.kind === 'resume' ? await cloudConnection.call('goals.resume', { ...target, ...(command.extraRounds ? { extraRounds: command.extraRounds } : {}) })
-        : await cloudConnection.call('goals.clear', target);
+    if (command.kind === 'edit') {
+      const objective = command.objective.trim();
+      if (!objective) return { ok: false, message: t.emptyObjective };
+      const edited = await call('goals.edit', { ...target, objective });
+      if (!edited.ok) return { ok: false, message: describeTransitionFailure(edited) };
+      useCloudTaskStore.getState().applyGoal(cloudId, edited.goal);
+      return { ok: true, message: t.edited };
+    }
+    const answer = command.kind === 'pause' ? await call('goals.pause', target)
+      : command.kind === 'resume' ? await call('goals.resume', { ...target, ...(command.extraRounds ? { extraRounds: command.extraRounds } : {}) })
+        : await call('goals.clear', target);
     if (!answer.ok) return { ok: false, message: describeTransitionFailure(answer) };
     useCloudTaskStore.getState().applyGoal(cloudId, answer.goal);
     return { ok: true, message: command.kind === 'pause' ? t.paused : command.kind === 'resume' ? t.resumed : t.cleared };

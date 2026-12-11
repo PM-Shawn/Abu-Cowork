@@ -127,7 +127,7 @@ export function createGoalFromCommand(conversationId: string, objective: string,
   const t = getI18n().chat.goal;
   const precheck = checkGoalCreatable(conversationId, objective);
   if (!precheck.ok) return precheck;
-  const result = createConversationGoal(conversationId, { objective, maxRounds });
+  const result = createConversationGoal(conversationId, { objective, maxRounds, by: 'person' });
   if (!result.ok) return { ok: false, message: describeTransitionFailure(result) };
   return { ok: true, message: format(t.created, { objective: result.goal.objective }) };
 }
@@ -155,7 +155,7 @@ export function applyGoalCommand(conversationId: string | undefined, command: Ex
       return { ok: true, message: t.paused };
     }
     case 'resume':
-      result = resumeConversationGoal(conversationId, goalRef(goal), command.extraRounds);
+      result = resumeConversationGoal(conversationId, goalRef(goal), { by: 'person', extraRounds: command.extraRounds });
       if (!result.ok) return { ok: false, message: describeTransitionFailure(result) };
       kickGoalDriver(conversationId);
       return { ok: true, message: t.resumed };

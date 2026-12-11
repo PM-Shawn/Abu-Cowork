@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { ack, base64, empty, id, jsonObject, jsonValue, sha256, uint } from './methods/common.ts';
-import { permissionMode, taskEvents } from './methods/tasks.ts';
+import { goalState, permissionMode, taskEvents } from './methods/tasks.ts';
 import { ProtocolError } from './errors.ts';
 import { localStepFields, localStepResult } from './methods/handoff.ts';
 
@@ -56,6 +56,8 @@ const startParams = z.strictObject({
   ]).optional(),
   model: z.strictObject({ providerId: id, modelId: id }),
   goal: z.strictObject({ goalId: id, revision: uint, round: uint }).optional(),
+  // The conversation's goal as the run starts, for the goal block of each model request.
+  goalState: goalState.optional(),
   projectKey: id.optional(),
   envId: id,
   deviceTools: z.array(deviceTool),
@@ -152,6 +154,12 @@ export const daemonMethods = {
   'run.settled': {
     params: z.strictObject({ stopReason, roundsUsed: uint, error: z.string().optional() }),
     result: ack,
+  },
+  // A `manage_goal` call of the run's model. The daemon owns the goal: it applies the call
+  // with the authority of the run and answers the tool result and the goal after it.
+  'goal.manage': {
+    params: z.strictObject({ input: jsonObject }),
+    result: z.strictObject({ result: z.string(), goal: goalState.nullable() }),
   },
 };
 

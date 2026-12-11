@@ -43,7 +43,18 @@ export interface GoalActivation {
   retriesUsed?: number;
   /** Time the user was notified about sustained retries in this streak. */
   retryNotifiedAt?: number;
+  /**
+   * The goal's revision when the person armed it (set or resumed it). A run
+   * that started before that, under another goal or an earlier revision of
+   * this one, does not decide what this arming does: the round a pause
+   * stopped may end only after the person resumed or replaced the goal.
+   * Absent for an arming the model or a handoff made.
+   */
+  armedRevision?: number;
 }
+
+/** Who armed a goal: the person (`/goal`, the goal bar, the server's goal methods) or the model (`manage_goal`). */
+export type GoalArmedBy = 'person' | 'model';
 
 type Listener = (conversationId: string) => void;
 
@@ -65,8 +76,10 @@ export function isGoalArmed(conversationId: string, goalId: string | undefined):
   return getGoalActivation(conversationId, goalId)?.armed === true;
 }
 
-export function armGoal(conversationId: string, goalId: string, now: number): void {
-  getGoalActivationStore().set(conversationId, { goalId, armed: true, armedAt: now });
+export function armGoal(conversationId: string, goalId: string, now: number, armedRevision?: number): void {
+  getGoalActivationStore().set(conversationId, {
+    goalId, armed: true, armedAt: now, ...(armedRevision !== undefined ? { armedRevision } : {}),
+  });
   notify(conversationId);
 }
 

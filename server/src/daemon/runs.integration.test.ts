@@ -5,8 +5,9 @@ import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handoffPayload, methods, RpcErrorCode } from '@abu/protocol';
-import { getI18n } from '@/i18n';
+import { format, getI18n } from '@/i18n';
 import { createConversationGoal } from '@/core/goal/goalService';
+import { GOAL_BLOCK_AFTER_ROUNDS } from '@/core/goal/goalTypes';
 import { kickGoalDriver, resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import type { EnvDriver, EnvHandle } from '../env/driver';
@@ -1074,7 +1075,7 @@ describe('RunService', () => {
       }) });
       const goalFile = path.join(fixture.root, 'data', 'conversations', 'g', 'goal.json');
       fixture.createConversation('g', 'Goal');
-      expect(createConversationGoal('g', { objective: 'GOAL_OBJECTIVE', maxRounds: 3 }).ok).toBe(true);
+      expect(createConversationGoal('g', { objective: 'GOAL_OBJECTIVE', maxRounds: 3, by: 'person' }).ok).toBe(true);
       kickGoalDriver('g');
       await until(fixture, () => fixture.model.calls.length === 1);
       await vi.advanceTimersByTimeAsync(3 * MINUTE);
@@ -1104,7 +1105,7 @@ describe('RunService', () => {
     it('retries a failed round after 1, 5 and 15 minutes, then every 15 minutes, and notifies once when the 15-minute retries begin', async () => {
       const fixture = await open({ answer: script({ '<goal_round': Array.from({ length: 6 }, () => ({ status: 400 })) }) });
       fixture.createConversation('g', 'Goal');
-      createConversationGoal('g', { objective: 'GOAL_OBJECTIVE', maxRounds: 20 });
+      createConversationGoal('g', { objective: 'GOAL_OBJECTIVE', maxRounds: 20, by: 'person' });
       kickGoalDriver('g');
       const failed = (count: number) => () => runsOf(fixture.store, 'g').filter((run) => run.state === 'failed').length === count;
       await until(fixture, failed(1));
@@ -1195,6 +1196,163 @@ describe('RunService', () => {
         expect(goalOf(fixture, 'g')).toBeUndefined();
         expect(goalChanges(fixture, 'g').at(-1)).toBeNull();
       } finally { first.release('Not used.'); second.release('Not used.'); await desk.close(); }
+    }, 90_000);
+
+    /** Whether the model was shown `text` in the request it got at `index`. */
+    const shown = (fixture: RunFixture, index: number, text: string) =>
+      JSON.stringify(fixture.model.calls[index].messages).includes(JSON.stringify(text).slice(1, -1));
+    const manageGoal = (id: string, input: Record<string, unknown>) => ({ id, name: 'manage_goal', input });
+
+    it('the model completes the goal with manage_goal and its evidence: the goal is complete, no other round starts, and the computers hear it', async () => {
+      const fixture = await open({ answer: script({
+        '<goal_round': [
+          { calls: [WRITE('DONE', 'done.txt'), manageGoal('call-complete-1', { action: 'complete', summary: 'All written.' })] },
+          { calls: [manageGoal('call-complete-2', { action: 'complete', summary: 'All written.', evidence: ['done.txt holds DONE'] })] },
+          'Goal done.',
+          // Only for a goal that stayed active: two idle rounds stop it.
+          'Idle.', 'Idle.',
+        ],
+        COMPLETE_OBJECTIVE: ['Started.'],
+      }) });
+      const desk = await goalSession(fixture);
+      try {
+        fixture.createConversation('g', 'Goal');
+        await desk.client.call('goals.set', { conversationId: 'g', objective: 'COMPLETE_OBJECTIVE', maxRounds: 5, clientRequestId: newRequestId() });
+        await until(fixture, () => runsOf(fixture.store, 'g').length >= 2 && !fixture.service.activeRun('g'));
+        await vi.advanceTimersByTimeAsync(60 * MINUTE);
+
+        const t = getI18n().toolResult.goal;
+        // The round's model sees the goal; after the completion it is asked for the closing note.
+        expect(shown(fixture, 1, '## Active goal')).toBe(true);
+        expect(shown(fixture, 1, 'Objective: COMPLETE_OBJECTIVE')).toBe(true);
+        // A completion without evidence is refused; the one with evidence completes the goal.
+        expect(shown(fixture, 2, t.missingEvidence)).toBe(true);
+        expect(shown(fixture, 3, t.completed)).toBe(true);
+        expect(shown(fixture, 3, '## Goal complete')).toBe(true);
+        expect(goalOf(fixture, 'g')).toMatchObject({
+          phase: 'complete', roundsStarted: 1, completion: { summary: 'All written.', evidence: ['done.txt holds DONE'] },
+        });
+        expect(fixture.model.calls).toHaveLength(4);
+        expect(runsOf(fixture.store, 'g').map((run) => [run.source, run.state])).toEqual([['user', 'finished'], ['goal', 'finished']]);
+        expect(await fs.readFile(path.join(workspaceOf(fixture, 'g'), 'done.txt'), 'utf8')).toBe('DONE');
+        expect(goalChanges(fixture, 'g').at(-1)).toMatchObject({ state: { phase: 'complete' }, activation: { armed: false } });
+      } finally { await desk.close(); }
+    }, 90_000);
+
+    it('manage_goal has the authority of its run: the person\'s message can set a goal, a goal round cannot pause it', async () => {
+      const fixture = await open({ answer: script({
+        '<goal_round': [
+          { calls: [manageGoal('call-pause', { action: 'pause' })] },
+          { calls: [manageGoal('call-complete', { action: 'complete', summary: 'Done.', evidence: ['nothing left'] })] },
+          'Goal done.',
+          'Idle.', 'Idle.',
+        ],
+        KEEP_GOING_UNTIL_DONE: [{ calls: [manageGoal('call-create', { action: 'create', objective: 'MODEL_OBJECTIVE' })] }, 'Goal set.'],
+      }) });
+      const desk = await goalSession(fixture);
+      try {
+        fixture.createConversation('g', 'Goal');
+        fixture.service.enqueue({ conversationId: 'g', source: 'user', message: 'KEEP_GOING_UNTIL_DONE', hidden: false });
+        await until(fixture, () => runsOf(fixture.store, 'g').length >= 2 && !fixture.service.activeRun('g'));
+
+        const t = getI18n().toolResult.goal;
+        expect(shown(fixture, 1, format(t.created, { objective: 'MODEL_OBJECTIVE' }))).toBe(true);
+        expect(shown(fixture, 3, t.deniedNeedsHuman)).toBe(true);
+        expect(goalOf(fixture, 'g')).toMatchObject({ objective: 'MODEL_OBJECTIVE', phase: 'complete', roundsStarted: 1 });
+        expect(runsOf(fixture.store, 'g').map((run) => [run.source, run.state])).toEqual([['user', 'finished'], ['goal', 'finished']]);
+      } finally { await desk.close(); }
+    }, 90_000);
+
+    it(`the model blocks the goal with manage_goal after ${GOAL_BLOCK_AFTER_ROUNDS} rounds, not before: the goal is blocked with its reason, no other round starts, and the computers hear it`, async () => {
+      const block = (id: string) => manageGoal(id, { action: 'block', reason: 'The contract archive needs a password.' });
+      const fixture = await open({ answer: script({
+        '<goal_round': [
+          { calls: [WRITE('ONE', 'one.txt'), block('call-block-1')] }, 'Round one done.',
+          { calls: [WRITE('TWO', 'two.txt')] }, 'Round two done.',
+          { calls: [block('call-block-3')] }, 'Blocked.',
+          // Only for a goal that stayed active: two idle rounds stop it.
+          'Idle.', 'Idle.',
+        ],
+        BLOCK_OBJECTIVE: ['Started.'],
+      }) });
+      const desk = await goalSession(fixture);
+      try {
+        fixture.createConversation('g', 'Goal');
+        await desk.client.call('goals.set', { conversationId: 'g', objective: 'BLOCK_OBJECTIVE', maxRounds: 10, clientRequestId: newRequestId() });
+        await until(fixture, () => runsOf(fixture.store, 'g').length >= 4 && !fixture.service.activeRun('g'));
+        await vi.advanceTimersByTimeAsync(60 * MINUTE);
+
+        const t = getI18n().toolResult.goal;
+        expect(shown(fixture, 2, format(t.deniedBlockTooEarly, { min: GOAL_BLOCK_AFTER_ROUNDS, rounds: 1 }))).toBe(true);
+        expect(shown(fixture, 6, format(t.blocked, { reason: 'The contract archive needs a password.' }))).toBe(true);
+        expect(goalOf(fixture, 'g')).toMatchObject({
+          phase: 'blocked', roundsStarted: 3, blockedReason: { code: 'model-reported', message: 'The contract archive needs a password.' },
+        });
+        expect(fixture.model.calls).toHaveLength(7);
+        expect(runsOf(fixture.store, 'g').map((run) => run.state)).toEqual(['finished', 'finished', 'finished', 'finished']);
+        expect(goalChanges(fixture, 'g').at(-1)).toMatchObject({ state: { phase: 'blocked' }, activation: { armed: false } });
+      } finally { await desk.close(); }
+    }, 90_000);
+
+    it('goals.resume while the round goals.pause stopped is still ending: the stopped round leaves the goal running and the next round starts', async () => {
+      const first = heldAnswer();
+      const second = heldAnswer();
+      const fixture = await open({ answer: script({
+        '<goal_round': [() => first.promise, () => second.promise],
+        RESUME_OBJECTIVE: ['Started.'],
+      }) });
+      const desk = await goalSession(fixture);
+      const call = <M extends 'goals.set' | 'goals.pause' | 'goals.resume' | 'goals.clear'>(method: M, params: Record<string, unknown>) =>
+        desk.client.call(method, { conversationId: 'g', ...params, clientRequestId: newRequestId() } as never);
+      try {
+        fixture.createConversation('g', 'Goal');
+        const set = await call('goals.set', { objective: 'RESUME_OBJECTIVE' }) as { goal: { state: { id: string } } };
+        const goalId = set.goal.state.id;
+        await until(fixture, () => fixture.model.calls.length === 2);
+
+        // The model still holds the round's answer: the stopped round has not ended when the person resumes.
+        expect(await call('goals.pause', { goalId })).toMatchObject({ ok: true, goal: { state: { phase: 'paused' } } });
+        expect(await call('goals.resume', { goalId })).toMatchObject({ ok: true, goal: { state: { phase: 'active' }, activation: { armed: true } } });
+        expect(fixture.service.activeRun('g')).toBeDefined();
+        first.release('Not used.');
+        await until(fixture, () => fixture.model.calls.length === 3 || goalOf(fixture, 'g')?.phase !== 'active');
+
+        expect(goalOf(fixture, 'g')).toMatchObject({ id: goalId, phase: 'active', roundsStarted: 2 });
+        expect(runsOf(fixture.store, 'g').map((run) => [run.source, run.state])).toEqual([['user', 'finished'], ['goal', 'stopped'], ['goal', 'running']]);
+        expect(goalChanges(fixture, 'g').at(-1)).toMatchObject({ state: { phase: 'active' }, activation: { armed: true } });
+        expect(await call('goals.clear', { goalId })).toEqual({ ok: true, goal: null });
+      } finally { first.release('Not used.'); second.release('Not used.'); await desk.close(); }
+    }, 90_000);
+
+    it('goals.set replacing the goal whose round goals.pause stopped: the new goal stays active and starts its first round once the stopped one ends', async () => {
+      const first = heldAnswer();
+      const next = heldAnswer();
+      const fixture = await open({ answer: script({
+        '<goal_round': [() => first.promise, () => next.promise],
+        FIRST_OBJECTIVE: ['Started.'],
+      }) });
+      const desk = await goalSession(fixture);
+      const call = <M extends 'goals.set' | 'goals.pause' | 'goals.clear'>(method: M, params: Record<string, unknown>) =>
+        desk.client.call(method, { conversationId: 'g', ...params, clientRequestId: newRequestId() } as never);
+      try {
+        fixture.createConversation('g', 'Goal');
+        const set = await call('goals.set', { objective: 'FIRST_OBJECTIVE' }) as { goal: { state: { id: string } } };
+        const firstId = set.goal.state.id;
+        await until(fixture, () => fixture.model.calls.length === 2);
+
+        expect(await call('goals.pause', { goalId: firstId })).toMatchObject({ ok: true, goal: { state: { phase: 'paused' } } });
+        const replaced = await call('goals.set', { objective: 'NEXT_OBJECTIVE', replacesGoalId: firstId }) as
+          { ok: true; objectiveSent: boolean; goal: { state: { id: string } } };
+        // The stopped round is still ending: the new goal goes on after it.
+        expect(replaced).toMatchObject({ ok: true, objectiveSent: false, goal: { state: { objective: 'NEXT_OBJECTIVE', phase: 'active' } } });
+        first.release('Not used.');
+        await until(fixture, () => fixture.model.calls.length === 3 || goalOf(fixture, 'g')?.phase !== 'active');
+
+        expect(goalOf(fixture, 'g')).toMatchObject({ id: replaced.goal.state.id, phase: 'active', roundsStarted: 1 });
+        expect(JSON.stringify(fixture.model.calls[2].messages)).toContain('NEXT_OBJECTIVE');
+        expect(runsOf(fixture.store, 'g').map((run) => [run.source, run.state])).toEqual([['user', 'finished'], ['goal', 'stopped'], ['goal', 'running']]);
+        expect(await call('goals.clear', { goalId: replaced.goal.state.id })).toEqual({ ok: true, goal: null });
+      } finally { first.release('Not used.'); next.release('Not used.'); await desk.close(); }
     }, 90_000);
 
     it('goes on with the goal of a conversation handed to the cloud, and hands it back with its rounds when it moves back', async () => {

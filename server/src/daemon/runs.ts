@@ -6,6 +6,7 @@ import { methods, RpcErrorCode, type runFailureReason } from '@abu/protocol';
 import type { DaemonMethod, DeviceToolDefinition } from '@abu/protocol/worker';
 import type { z } from 'zod';
 import type { GoalTransitionResult } from '@/core/goal/goalTransitions';
+import type { GoalRef } from '@/core/goal/goalTypes';
 import { buildScheduledRunPermissionCeiling, isRunPermissionCeiling, type RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
 import { TOOL_NAMES as tools } from '@/core/tools/toolNames';
 import { format, getI18n, setLanguage } from '@/i18n';
@@ -113,6 +114,13 @@ interface RunRow {
   started_at: number | null; ended_at: number | null; error: string | null;
   /** JSON `EndTexts` and `RecoveryTexts` of the run's last attempt. */
   end_texts: string | null; recovery_texts: string | null;
+  /** The conversation's goal when the run was queued; null when it had none. */
+  goal_id: string | null; goal_revision: number | null;
+}
+
+/** The goal a run started under, for the goal driver when the run settles. */
+function startedUnder(run: Pick<RunRow, 'goal_id' | 'goal_revision'>): GoalRef | null {
+  return run.goal_id === null ? null : { id: run.goal_id, revision: run.goal_revision! };
 }
 
 interface Settled {
@@ -137,6 +145,8 @@ interface Attempt {
   outcomeConfirmed?: string;
   /** The end notice texts, in the language the attempt started with. */
   endTexts?: EndTexts;
+  /** The run carries the person's own message: a goal can be set, edited, paused or resumed from it. */
+  personInitiated?: boolean;
 }
 
 export type RunFailureReason = z.output<typeof runFailureReason>;
@@ -525,9 +535,11 @@ export class RunService {
       writeFileSync(`${path}.tmp`, JSON.stringify(start), { mode: 0o600, flush: true });
       renameSync(`${path}.tmp`, path);
       syncDirectory(dirname(path));
-      this.store.db.prepare(`INSERT INTO runs (id, conversation_id, source, state, env_state, created_by_device_id, run_permission_ceiling, catchup)
-        VALUES (?, ?, ?, 'queued', 'none', ?, ?, ?)`).run(runId, request.conversationId, request.source, request.createdByDeviceId ?? null,
-          request.runPermissionCeiling ? JSON.stringify(request.runPermissionCeiling) : null, Number(request.catchup === true));
+      const goal = readConversationGoal(this.store, request.conversationId)?.state;
+      this.store.db.prepare(`INSERT INTO runs (id, conversation_id, source, state, env_state, created_by_device_id, run_permission_ceiling, catchup,
+        goal_id, goal_revision) VALUES (?, ?, ?, 'queued', 'none', ?, ?, ?, ?, ?)`).run(runId, request.conversationId, request.source,
+          request.createdByDeviceId ?? null, request.runPermissionCeiling ? JSON.stringify(request.runPermissionCeiling) : null,
+          Number(request.catchup === true), goal?.id ?? null, goal?.revision ?? null);
       enqueue(this.store, runId);
       this.setConversationStatus(request.conversationId, 'queued');
     });
@@ -706,6 +718,7 @@ export class RunService {
     const settings = this.options.settings();
     if (!settings) throw new RunRefusal(SETTINGS_NOT_SYNCED);
     const start = JSON.parse(readFileSync(startFilePath(this.store.dataDir, conversationId, runId), 'utf8')) as StartFile;
+    attempt.personInitiated = (attempt.source === 'user' || attempt.source === 'handoff') && !start.hidden && !start.goal;
     // The run's own paused environment resumes for it: it is counted as running, and its
     // processes (a background command among them) stay.
     const reclaimed = await reclaimForStart({
@@ -739,6 +752,7 @@ export class RunService {
     });
     attempt.worker = worker;
     void worker.exited.then((code) => this.track(this.finishAttempt(attempt, code)));
+    const goal = readConversationGoal(this.store, conversationId)?.state;
     await worker.request('worker.settings', { revision: settings.revision, settings: settings.settings });
     await worker.request('worker.start', {
       runId, conversationId,
@@ -750,6 +764,7 @@ export class RunService {
       ...(ceiling === undefined ? {} : { runPermissionCeiling: ceiling }),
       model: JSON.parse(conversation.model) as { providerId: string; modelId: string },
       ...(start.goal ? { goal: start.goal } : {}),
+      ...(goal ? { goalState: goal } : {}),
       envId: conversationId,
       deviceTools: attempt.deviceTools,
     });
@@ -789,7 +804,7 @@ export class RunService {
     if (this.halted) return;
     await this.end(runId, 'failed', error instanceof RunRefusal ? error.reason : `The run could not start: ${reason}${this.stderrTail(attempt)}`, attempt.endTexts);
     if (this.halted) return;
-    if (!this.startNextHandoffInput(conversationId)) this.goals.onRunSettled(conversationId, 'error');
+    if (!this.startNextHandoffInput(conversationId)) this.goals.onRunSettled(conversationId, 'error', startedUnder(this.run(runId)));
     this.changed();
     this.pump();
   }
@@ -833,7 +848,7 @@ export class RunService {
       else await this.end(runId, 'failed', `The worker exited with code ${code}${this.stderrTail(attempt)}`, attempt.endTexts);
       if (this.halted) return;
       if (!pendingHandoff(this.store, conversationId) && !this.startNextHandoffInput(conversationId)) {
-        this.goals.onRunSettled(conversationId, settled ? settled.stopReason : 'error');
+        this.goals.onRunSettled(conversationId, settled ? settled.stopReason : 'error', startedUnder(run));
       }
     }
     if (this.halted) return;
@@ -1036,6 +1051,12 @@ export class RunService {
             this.afterAnswer(runId);
           })
           : { deferred: true };
+      case 'goal.manage':
+        if (!this.useSyncedLanguage()) throw new Error('No desktop has synced its settings to this server');
+        return this.goals.manageGoal(conversationId, params.input as Record<string, unknown>, {
+          conversationId, loopId: runId,
+          ...(attempt.personInitiated ? { initiatedBy: 'user' as const, interactionMode: 'foreground' as const } : { interactionMode: 'background' as const }),
+        });
       case 'run.settled':
         attempt.settled = params as unknown as Settled;
         return { ok: true };
@@ -1162,6 +1183,11 @@ export class RunService {
     return { ok: true, goal: readConversationGoal(this.store, conversationId)!, objectiveSent };
   }
 
+  editGoal(conversationId: string, goalId: string, objective: string): GoalChange {
+    this.requireCloudConversation(conversationId);
+    return this.goalAnswer(conversationId, this.goals.editGoal(conversationId, goalId, objective));
+  }
+
   pauseGoal(conversationId: string, goalId: string): GoalChange {
     this.requireCloudConversation(conversationId);
     return this.goalAnswer(conversationId, this.goals.pauseGoal(conversationId, goalId));
@@ -1229,7 +1255,7 @@ export class RunService {
     this.recordEnd(runId, 'stopped');
     this.track(this.afterEnd(run, 'stopped').then(() => {
       if (this.halted) return;
-      if (run.source === 'goal') this.goals.onRunSettled(run.conversation_id, 'aborted');
+      if (run.source === 'goal') this.goals.onRunSettled(run.conversation_id, 'aborted', startedUnder(run));
       this.pump();
     }));
   }
@@ -1248,7 +1274,7 @@ export class RunService {
       await this.recoverRun(run).catch(async (error: unknown) => {
         console.error(`[runs] run ${run.id} could not recover:`, error);
         await this.end(run.id, 'failed', `The run could not recover after the restart: ${error instanceof Error ? error.message : String(error)}`);
-        this.goals.onRunSettled(run.conversation_id, 'error');
+        this.goals.onRunSettled(run.conversation_id, 'error', startedUnder(run));
       });
     }
   }
@@ -1258,7 +1284,7 @@ export class RunService {
       // The person stopped the run before the restart.
       await this.pauseEnvironment(run.id, run.conversation_id);
       await this.end(run.id, 'stopped');
-      this.goals.onRunSettled(run.conversation_id, 'aborted');
+      this.goals.onRunSettled(run.conversation_id, 'aborted', startedUnder(run));
       return;
     }
     const saved = await this.runStates.load(run.conversation_id, run.id);
@@ -1272,7 +1298,7 @@ export class RunService {
       }
       await this.pauseEnvironment(run.id, run.conversation_id);
       await this.end(run.id, TERMINAL_BY_REASON[reason] ?? 'finished');
-      this.goals.onRunSettled(run.conversation_id, reason);
+      this.goals.onRunSettled(run.conversation_id, reason, startedUnder(run));
       return;
     }
     if (status === 'suspended' && pendingItems(this.store, run.id).length > 0) {
@@ -1347,6 +1373,7 @@ export function registerRunMethods(router: MethodRouter, runs: () => RunService)
   router.guard('tasks.stop', ({ conversationId }) => finished(conversationId));
   router.guard('goals.continue', ({ conversationId }) => finished(conversationId));
   router.guard('goals.set', ({ conversationId }) => finished(conversationId));
+  router.guard('goals.edit', ({ conversationId }) => finished(conversationId));
   router.guard('goals.pause', ({ conversationId }) => finished(conversationId));
   router.guard('goals.resume', ({ conversationId }) => finished(conversationId));
   router.guard('goals.clear', ({ conversationId }) => finished(conversationId));
@@ -1365,6 +1392,7 @@ export function registerRunMethods(router: MethodRouter, runs: () => RunService)
     return { ok: true };
   });
   router.register('goals.set', (params, context) => runs().setGoal(params, context.device.deviceId));
+  router.register('goals.edit', ({ conversationId, goalId, objective }) => runs().editGoal(conversationId, goalId, objective));
   router.register('goals.pause', ({ conversationId, goalId }) => runs().pauseGoal(conversationId, goalId));
   router.register('goals.resume', ({ conversationId, goalId, extraRounds }) => runs().resumeGoal(conversationId, goalId, extraRounds));
   router.register('goals.clear', ({ conversationId, goalId }) => runs().clearGoal(conversationId, goalId));

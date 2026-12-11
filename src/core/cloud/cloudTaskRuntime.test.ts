@@ -531,5 +531,43 @@ describe('cloud task runtime', () => {
       });
       stop();
     });
+
+    it('sets the goal of a /goal task whose upload stopped, once the upload ends', async () => {
+      const stopped = uploadRecord();
+      useCloudTaskStore.getState().setUploadRequest('local-1', { clientRequestId: stopped.clientRequestId, messageId: 'm1', goalObjective: '整理报表' });
+      installHost({
+        'upload.list': () => [stopped],
+        'upload.update': (request) => ({ ...stopped, ...(request.patch as object) }),
+        'upload.created': () => null,
+        'writeBack.list': () => [],
+      });
+      const goal = {
+        state: {
+          id: 'goal-1', revision: 1, objective: '整理报表', phase: 'active' as const, maxRounds: 256, roundsStarted: 0,
+          consecutiveIdleRounds: 0, elapsedMs: 0, createdAt: 1, updatedAt: 1,
+        },
+        activation: { goalId: 'goal-1', armed: true, armedAt: 1, armedRevision: 1 },
+      };
+      const methods: string[] = [];
+      const { connection } = fakeConnection(async (method, params) => {
+        methods.push(method);
+        if (method === 'conversations.list') return { items: [] };
+        if (method === 'cloudFolders.list') return { items: [] };
+        if (method === 'uploads.begin') return { uploadId: 'u1', missing: [], freeBytes: 1024, capacityKind: 'disk' };
+        if (method === 'uploads.commit') return { workspaceId: 'w1' };
+        if (method === 'tasks.create') return { conversationId: 'cloud-1', queuePosition: 0 };
+        if (method === 'goals.set') {
+          expect(params).toMatchObject({ conversationId: 'cloud-1', objective: '整理报表' });
+          return { ok: true, goal, objectiveSent: false };
+        }
+        throw new Error(`unexpected ${method}`);
+      });
+
+      const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
+      await vi.waitFor(() => expect(useCloudTaskStore.getState().goals['cloud-1']?.state.objective).toBe('整理报表'));
+      expect(methods.indexOf('tasks.create')).toBeLessThan(methods.indexOf('goals.set'));
+      expect(useCloudTaskStore.getState().links['local-1']).toBe('cloud-1');
+      stop();
+    });
   });
 });

@@ -62,6 +62,8 @@ export interface CloudSendRequest {
   attachments: string[];
   /** The id of the user message the send added to the conversation. */
   messageId: string;
+  /** The objective of `/goal <objective>` that started the task: its goal, set once the task exists. */
+  goalObjective?: string;
 }
 
 /** A send of this computer that has not created its cloud task yet, keyed by local id. */
@@ -92,6 +94,8 @@ export interface CloudUploadRequest {
   /** The upload record's `clientRequestId` in the main process. */
   clientRequestId: string;
   messageId: string;
+  /** The objective of `/goal <objective>` that started the task, set as its goal once the upload ends. */
+  goalObjective?: string;
 }
 
 /** One write-back shown in a conversation: its turn of changes and what was kept aside. */
@@ -249,7 +253,9 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
     }),
     {
       name: 'abu-cloud-tasks',
-      version: 1,
+      // v2: an upload request may carry `goalObjective`; a v1 blob is read as it is.
+      version: 2,
+      migrate: (persisted) => persisted as CloudTaskStore,
       partialize: (state) => ({ links: state.links, writeBackTurns: state.writeBackTurns, uploadRequests: state.uploadRequests }),
     },
   ),

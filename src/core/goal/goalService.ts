@@ -8,6 +8,7 @@ import {
   startArmedClock,
   suspendArmedClock,
   takeArmedElapsed,
+  type GoalArmedBy,
   type GoalDisarmReason,
 } from './goalActivation';
 import {
@@ -65,9 +66,14 @@ function disarmIfInactive(conversationId: string, result: GoalTransitionResult):
   return result;
 }
 
+/** The arming of `goal` by `by`: the person's arming fences the runs that started before it. */
+function arm(conversationId: string, goal: GoalState, now: number, by: GoalArmedBy): void {
+  armGoal(conversationId, goal.id, now, by === 'person' ? goal.revision : undefined);
+}
+
 export function createConversationGoal(
   conversationId: string,
-  input: { objective: string; maxRounds?: number; now?: number },
+  input: { objective: string; maxRounds?: number; now?: number; by: GoalArmedBy },
 ): GoalTransitionResult {
   const now = input.now ?? Date.now();
   const result = commit(conversationId, createGoal(getGoal(conversationId), {
@@ -76,7 +82,7 @@ export function createConversationGoal(
     maxRounds: clampMaxRounds(input.maxRounds, GOAL_DEFAULT_MAX_ROUNDS),
     now,
   }), now);
-  if (result.ok) armGoal(conversationId, result.goal.id, now);
+  if (result.ok) arm(conversationId, result.goal, now, input.by);
   return result;
 }
 
@@ -98,16 +104,16 @@ export function pauseConversationGoal(conversationId: string, ref: GoalRef): Goa
 export function resumeConversationGoal(
   conversationId: string,
   ref: GoalRef,
-  extraRounds?: number,
+  input: { by: GoalArmedBy; extraRounds?: number },
 ): GoalTransitionResult {
   const current = getGoal(conversationId);
   if (current && current.phase === 'active' && isGoalArmed(conversationId, current.id)) {
     return { ok: false, error: 'invalid-transition', phase: current.phase };
   }
-  const extra = extraRounds ?? (current && current.roundsStarted >= current.maxRounds ? GOAL_RESUME_EXTRA_ROUNDS : undefined);
+  const extra = input.extraRounds ?? (current && current.roundsStarted >= current.maxRounds ? GOAL_RESUME_EXTRA_ROUNDS : undefined);
   const now = Date.now();
   const result = commit(conversationId, resumeGoal(current, ref, { now, extraRounds: extra }), now);
-  if (result.ok) armGoal(conversationId, result.goal.id, now);
+  if (result.ok) arm(conversationId, result.goal, now, input.by);
   return result;
 }
 

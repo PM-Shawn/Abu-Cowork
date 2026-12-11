@@ -4,6 +4,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import setRequest from '../../../protocol/fixtures/v1/goals.set.request.json';
 import pauseRequest from '../../../protocol/fixtures/v1/goals.pause.request.json';
+import editRequest from '../../../protocol/fixtures/v1/goals.edit.request.json';
+import editResponse from '../../../protocol/fixtures/v1/goals.edit.response.json';
 import resumeRequest from '../../../protocol/fixtures/v1/goals.resume.request.json';
 import resumeResponse from '../../../protocol/fixtures/v1/goals.resume.response.json';
 import clearRequest from '../../../protocol/fixtures/v1/goals.clear.request.json';
@@ -18,7 +20,7 @@ import { registerRunMethods, RunService } from './runs';
 import { openFileSession } from './testing/fileServer';
 import { LocalEnvDriver } from './testing/localEnvDriver';
 
-// The four `/goal` methods of a cloud conversation against the shared fixtures. The
+// The five `/goal` methods of a cloud conversation against the shared fixtures. The
 // conversation has a run waiting for an answer, so no request here starts a worker.
 
 const NOW = 1_796_860_800_000;
@@ -43,7 +45,7 @@ async function open() {
   const goalEvents = () => published.filter((event) => event.type === 'goal.changed' && event.conversationId === ID).map((event) => event.payload);
   return {
     store, desk, router, service, goalEvents,
-    call: <M extends 'goals.set' | 'goals.pause' | 'goals.resume' | 'goals.clear'>(method: M, params: Record<string, unknown>) =>
+    call: <M extends 'goals.set' | 'goals.edit' | 'goals.pause' | 'goals.resume' | 'goals.clear'>(method: M, params: Record<string, unknown>) =>
       desk.client.call(method, { ...params, clientRequestId: newRequestId() } as never),
     close: async () => { stopListening(); await desk.close(); await service.halt(); dispose(); },
   };
@@ -84,6 +86,30 @@ it('sets, pauses and clears a cloud conversation\'s goal with the shared shapes 
   expect(f.goalEvents().at(-1)).toEqual({ conversationId: ID, goal: null });
 });
 
+it('edits a cloud conversation\'s goal with the shared shapes and tells the change as goal.changed; the run in progress goes on', async () => {
+  expect(methods['goals.edit'].params.parse(editRequest.params)).toEqual(editRequest.params);
+  expect(methods['goals.edit'].result.parse(editResponse.result)).toEqual(editResponse.result);
+  const set = methods['goals.set'].result.parse(await f.call('goals.set', setRequest.params));
+  if (!set.ok) throw new Error('The goal was not set');
+  const goalId = set.goal.state.id;
+
+  const edited = methods['goals.edit'].result.parse(await f.call('goals.edit', { ...editRequest.params, goalId }));
+  expect(edited).toEqual({
+    ok: true,
+    goal: {
+      state: expect.objectContaining({ id: goalId, objective: editRequest.params.objective, phase: 'active', revision: set.goal.state.revision + 1 }),
+      activation: expect.objectContaining({ armed: true }),
+    },
+  });
+  expect(f.goalEvents().at(-1)).toEqual({ conversationId: ID, goal: edited.ok && edited.goal });
+  expect(f.store.db.prepare("SELECT state FROM runs WHERE id='run'").get()).toEqual({ state: 'waiting' });
+
+  expect(await f.call('goals.edit', { conversationId: ID, goalId: 'goal-other', objective: 'Other' })).toEqual({ ok: false, error: 'stale-revision' });
+  expect(await f.call('goals.edit', { conversationId: ID, goalId, objective: '   ' })).toEqual({ ok: false, error: 'empty-objective' });
+  await f.call('goals.clear', { conversationId: ID, goalId });
+  expect(await f.call('goals.edit', { conversationId: ID, goalId, objective: 'Again' })).toEqual({ ok: false, error: 'no-goal' });
+});
+
 it('answers a change the goal does not allow with the shared refusal, and a different goal as stale', async () => {
   const goal = {
     id: resumeRequest.params.goalId, revision: 5, objective: 'Finish the weekly report', phase: 'complete', maxRounds: 256, roundsStarted: 3,
@@ -117,8 +143,9 @@ it('takes the goal requests of a phone as of a computer', async () => {
 });
 
 it('refuses the goal requests of a conversation on a computer, deleted or moving, as the run requests are', async () => {
-  const requests: Array<['goals.set' | 'goals.pause' | 'goals.resume' | 'goals.clear', Record<string, unknown>]> = [
+  const requests: Array<['goals.set' | 'goals.edit' | 'goals.pause' | 'goals.resume' | 'goals.clear', Record<string, unknown>]> = [
     ['goals.set', { conversationId: ID, objective: 'Go on' }],
+    ['goals.edit', { conversationId: ID, goalId: 'goal-1', objective: 'Go on' }],
     ['goals.pause', { conversationId: ID, goalId: 'goal-1' }],
     ['goals.resume', { conversationId: ID, goalId: 'goal-1' }],
     ['goals.clear', { conversationId: ID, goalId: 'goal-1' }],

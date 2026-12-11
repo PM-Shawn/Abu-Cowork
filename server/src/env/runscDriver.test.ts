@@ -3,7 +3,7 @@ import { createConnection, type Socket } from 'node:net';
 import { totalmem } from 'node:os';
 import { lstatSync } from 'node:fs';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { cgroupState, EnvctlFailure, envctlAddWorkspaceBytes, envctlAdoptRestored, envctlGrantAccess, envctlRequest, envctlSocket, envctlUsage, RunscDriver } from './runscDriver';
+import { cgroupState, EnvctlFailure, EnvctlVersionMismatch, envctlAddWorkspaceBytes, envctlAdoptRestored, envctlGrantAccess, envctlRequest, envctlSocket, envctlUsage, RunscDriver } from './runscDriver';
 import { environmentLimits } from './driver';
 import { decodeFrames, encodeFrame } from './frames';
 
@@ -157,8 +157,10 @@ it('measures writable layers and task folders through envctl and rejects a faile
     { ok: true, bytes: 12288, includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: false },
     { ok: true, bytes: 2048, includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: false },
     { error: 'Permission denied', retryable: false }, { ok: true, bytes: -1, includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: false },
-    { ok: true, bytes: 1 }, { ok: true, bytes: 1, includesWorkspace: false },
+    { ok: true, bytes: 1, projectQuota: false }, { ok: true, bytes: 1, includesWorkspace: false, projectQuota: false },
     { ok: true, bytes: 1, includesWorkspace: true, initialWorkspaceBytes: -1, projectQuota: true },
+    { ok: true, bytes: 1, includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: 'no' },
+    // The reply of an abu-envctl from before project quotas.
     { ok: true, bytes: 1, includesWorkspace: false, initialWorkspaceBytes: 0 },
   ];
   replyWith(requests, replies);
@@ -169,6 +171,9 @@ it('measures writable layers and task folders through envctl and rejects a faile
   expect(await meter.environmentBytes('plain')).toEqual({ bytes: 2048, includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: false });
   await expect(meter.environmentBytes('task')).rejects.toThrow('Permission denied');
   for (let malformed = 0; malformed < 5; malformed++) await expect(meter.environmentBytes('task')).rejects.toThrow('Invalid envctl usage reply');
+  const older = await meter.environmentBytes('task').catch((error: unknown) => error);
+  expect(older).toBeInstanceOf(EnvctlVersionMismatch);
+  expect(older).toMatchObject({ name: 'EnvctlVersionMismatch', message: expect.stringContaining('install command') });
   await expect(meter.environmentBytes('../task')).rejects.toThrow();
   expect(requests.slice(0, 4)).toEqual([
     { op: 'usage', envId: 'task' },
@@ -176,7 +181,7 @@ it('measures writable layers and task folders through envctl and rejects a faile
     { op: 'usage', workspace: { kind: 'cloudFolder', id: 'shared' } },
     { op: 'usage', envId: 'plain' },
   ]);
-  expect(requests).toHaveLength(10);
+  expect(requests).toHaveLength(11);
 });
 
 // Linux check W15 round 9 item 3: removing a tree a task made 135000 levels deep takes minutes.

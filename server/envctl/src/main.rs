@@ -1,7 +1,7 @@
 mod relay;
 mod runtime;
 
-use abu_envctl::{EnvLocks, Request};
+use abu_envctl::{EnvLocks, Id, Request};
 #[cfg(target_os = "linux")]
 use abu_envctl::group_allowed;
 use serde_json::{Value, json};
@@ -56,11 +56,30 @@ fn respond(request: Request, runtime: &runtime::Runtime, locks: &EnvLocks, peer_
     }
 }
 
-fn serve(mut peer: UnixStream, group: u32, runtime: Arc<runtime::Runtime>, locks: Arc<EnvLocks>) -> io::Result<()> {
-    let peer_uid = authorize(&peer, group)?;
-    peer.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let outcome = abu_envctl::read_request(BufReader::with_capacity(1, &mut peer))
-        .and_then(|request| respond(request, &runtime, &locks, peer_uid, group));
+/// Serves one connection. A failure names the environment of the request when it has one.
+fn serve(peer: UnixStream, group: u32, runtime: &runtime::Runtime, locks: &EnvLocks) -> Result<(), (Option<Id>, io::Error)> {
+    let peer_uid = authorize(&peer, group).map_err(|error| (None, error))?;
+    serve_request(peer, peer_uid, group, runtime, locks)
+}
+
+/// Reads the request of an authorized peer and answers it.
+fn serve_request(mut peer: UnixStream, peer_uid: u32, group: u32, runtime: &runtime::Runtime, locks: &EnvLocks) -> Result<(), (Option<Id>, io::Error)> {
+    peer.set_read_timeout(Some(Duration::from_secs(5))).map_err(|error| (None, error))?;
+    let request = abu_envctl::read_request(BufReader::with_capacity(1, &mut peer));
+    let env = request.as_ref().ok().and_then(Request::env_id).cloned();
+    let outcome = request.and_then(|request| respond(request, runtime, locks, peer_uid, group));
+    answer(peer, outcome).map_err(|error| (env, error))
+}
+
+/// The log line of a connection that failed, with the environment of its request when it has one.
+fn request_failure(env: Option<&Id>, error: &io::Error) -> String {
+    match env {
+        Some(id) => format!("Environment {} request: {error}", id.get()),
+        None => format!("Environment request: {error}"),
+    }
+}
+
+fn answer(mut peer: UnixStream, outcome: io::Result<runtime::Reply>) -> io::Result<()> {
     match outcome {
         Ok(runtime::Reply::Attach(relay)) => { peer.set_read_timeout(None)?; relay.attach(peer) }
         Ok(runtime::Reply::Done) => reply(&mut peer, json!({"ok":true})),
@@ -101,7 +120,7 @@ fn main() -> io::Result<()> {
         let peer = peer?;
         let (runtime, locks) = (runtime.clone(), locks.clone());
         thread::spawn(move || {
-            if let Err(error) = serve(peer, group, runtime, locks) { eprintln!("Environment request: {error}"); }
+            if let Err((env, error)) = serve(peer, group, &runtime, &locks) { eprintln!("{}", request_failure(env.as_ref(), &error)); }
         });
     }
     Ok(())
@@ -184,6 +203,43 @@ mod environment_lock_tests {
             assert!(answered.recv_timeout(Duration::from_secs(10)).unwrap().is_err());
             waiting.join().unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod request_log_tests {
+    use super::*;
+
+    // Linux check W15 round 11 item 8: a peer that leaves before its answer is written fails the
+    // request, and the log line names the environment of the request.
+    #[test]
+    fn names_the_environment_of_a_request_whose_peer_left() {
+        let runtime = runtime::Runtime::new(runtime::Host::installed());
+        let locks = EnvLocks::default();
+        let held: Id = serde_json::from_str("\"left\"").unwrap();
+        thread::scope(|scope| {
+            // The environment is held, so the request waits once it was read; its peer leaves meanwhile.
+            let holder = locks.lock(&held);
+            let (mut client, peer) = UnixStream::pair().unwrap();
+            let served = scope.spawn(|| serve_request(peer, 1000, 1000, &runtime, &locks));
+            client.write_all(b"{\"op\":\"memoryCurrent\",\"envId\":\"left\"}\n").unwrap();
+            thread::sleep(Duration::from_millis(300));
+            drop(client);
+            drop(holder);
+            let (env, error) = served.join().unwrap().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "{error}");
+            assert_eq!(request_failure(env.as_ref(), &error), format!("Environment left request: {error}"));
+
+            // A peer that leaves in the middle of its request names no environment.
+            let (mut client, peer) = UnixStream::pair().unwrap();
+            let served = scope.spawn(|| serve_request(peer, 1000, 1000, &runtime, &locks));
+            client.write_all(b"{\"op\":").unwrap();
+            thread::sleep(Duration::from_millis(300));
+            drop(client);
+            let (env, error) = served.join().unwrap().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "{error}");
+            assert_eq!(request_failure(env.as_ref(), &error), format!("Environment request: {error}"));
+        });
     }
 }
 

@@ -26,6 +26,14 @@ export class EnvctlFailure extends Error {
   }
 }
 
+/** abu-envctl replied in an older protocol than this server needs; only the install command updates it. */
+export class EnvctlVersionMismatch extends Error {
+  constructor(missing: string) {
+    super(`abu-envctl replied without ${missing}: it is older than this server needs; run the install command to update the server`);
+    this.name = 'EnvctlVersionMismatch';
+  }
+}
+
 export async function envctlRequest(wire: Duplex, request: Request): Promise<Reply> {
   let acknowledged = false;
   try {
@@ -83,6 +91,7 @@ function checkedTree(request: Tree): Tree {
  */
 export async function envctlUsage(request: Tree): Promise<{ bytes: number; includesWorkspace: boolean; initialWorkspaceBytes: number; projectQuota: boolean }> {
   const { bytes, includesWorkspace, initialWorkspaceBytes, projectQuota } = await action({ op: 'usage', ...checkedTree(request) });
+  if (projectQuota === undefined) throw new EnvctlVersionMismatch('projectQuota');
   if (!count(bytes) || typeof includesWorkspace !== 'boolean' || typeof projectQuota !== 'boolean'
     || !count(initialWorkspaceBytes)) throw new Error('Invalid envctl usage reply');
   return { bytes, includesWorkspace, initialWorkspaceBytes, projectQuota };

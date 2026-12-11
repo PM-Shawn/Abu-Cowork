@@ -1,3 +1,4 @@
+use crate::runtime::Log;
 use std::{io::{self, Read, Write}, net::Shutdown, os::{fd::AsRawFd, unix::net::UnixStream}, sync::{Arc, Mutex}, thread};
 
 // One reader owns the guest stdout for its whole lifetime. A new daemon connection
@@ -87,7 +88,8 @@ impl Relay {
     /// The guest's socket is made non-blocking for both directions, since the reader and the sender
     /// share it. A send that the socket has no room for then returns at once: on macOS a send with
     /// MSG_DONTWAIT on a blocking socket can still wait while the reader waits in `recv`.
-    pub fn new(guest: UnixStream) -> io::Result<Self> {
+    /// A failure of the guest's output goes to `log` after `label`, which names the environment.
+    pub fn new(guest: UnixStream, log: Log, label: String) -> io::Result<Self> {
         guest.set_nonblocking(true)?;
         let mut reader = Waiting(guest.try_clone()?);
         let attached = Arc::new(Mutex::new(None::<UnixStream>));
@@ -102,7 +104,10 @@ impl Relay {
                 }
                 Ok(())
             })();
-            if let Err(error) = result { eprintln!("Environment output: {error}"); }
+            if let Err(error) = result {
+                let mut log = log.lock().unwrap();
+                writeln!(log, "{label}: {error}").and_then(|()| log.flush()).expect("Writing a failed environment output to the log");
+            }
             if let Some(peer) = sink.lock().unwrap().as_ref() { let _ = peer.shutdown(Shutdown::Both); }
         });
         Ok(Self { guest, attached, pending: Mutex::default() })
@@ -141,6 +146,31 @@ impl Relay {
 mod tests {
     use super::*;
 
+    /// A relay whose failures go to a log the test can read.
+    fn relay(guest: UnixStream) -> (Relay, Arc<Mutex<Vec<u8>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        (Relay::new(guest, log.clone(), "Environment test output".to_owned()).unwrap(), log)
+    }
+
+    // Linux check W15 round 11 item 8: the log names the environment whose output failed.
+    #[test]
+    fn logs_a_failure_of_the_guest_output_with_its_environment() {
+        let (mut guest, host) = UnixStream::pair().unwrap();
+        let (relay, log) = relay(host);
+        let (mut client, peer) = UnixStream::pair().unwrap();
+        thread::scope(|scope| {
+            let attached = scope.spawn(|| relay.attach(peer));
+            acknowledged(&mut client);
+            // A frame shorter than any envd sends ends the reader.
+            guest.write_all(&[0, 0, 0, 1, 0]).unwrap();
+            client.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            assert_eq!(client.read(&mut [0; 1]).unwrap(), 0);
+            drop(client);
+            attached.join().unwrap().unwrap();
+        });
+        assert_eq!(String::from_utf8(log.lock().unwrap().clone()).unwrap(), "Environment test output: Invalid environment frame\n");
+    }
+
     fn acknowledged(client: &mut UnixStream) {
         let mut header = [0; 4];
         client.read_exact(&mut header).unwrap();
@@ -153,7 +183,7 @@ mod tests {
     fn transfers_a_pending_frame_to_a_new_connection_when_the_guest_is_frozen() {
         let (mut guest, host) = UnixStream::pair().unwrap();
         let (mut client, peer) = UnixStream::pair().unwrap();
-        let relay = Relay::new(host).unwrap();
+        let (relay, _) = relay(host);
         let mut frame = vec![0; 4 + (4 << 20)];
         frame[..4].copy_from_slice(&(4u32 << 20).to_be_bytes());
         thread::scope(|scope| {
@@ -178,7 +208,7 @@ mod tests {
         use std::{sync::mpsc, time::Duration};
         let (mut guest, host) = UnixStream::pair().unwrap();
         let (mut client, peer) = UnixStream::pair().unwrap();
-        let relay = Arc::new(Relay::new(host).unwrap());
+        let relay = Arc::new(relay(host).0);
         let mut frame = vec![0; 4 + (4 << 20)];
         frame[..4].copy_from_slice(&(4u32 << 20).to_be_bytes());
         let (done, finished) = mpsc::channel();
@@ -213,7 +243,7 @@ mod tests {
     fn closing_a_relay_ends_its_reader_and_the_attached_connection() {
         let (_guest, host) = UnixStream::pair().unwrap();
         let (mut client, peer) = UnixStream::pair().unwrap();
-        let relay = Arc::new(Relay::new(host).unwrap());
+        let relay = Arc::new(relay(host).0);
         let attached = { let relay = relay.clone(); thread::spawn(move || relay.attach(peer)) };
         acknowledged(&mut client);
         client.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
@@ -226,7 +256,7 @@ mod tests {
     #[test]
     fn reconnects_at_frame_boundaries_after_an_incomplete_request() {
         let (mut guest, stream) = UnixStream::pair().unwrap();
-        let relay = Relay::new(stream).unwrap();
+        let (relay, _) = relay(stream);
         let frame = [0, 0, 0, 6, 1, 0, 0, 0, 1, 42];
         thread::scope(|scope| {
             for round in 0..2 {

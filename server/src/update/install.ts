@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   closeSync, copyFileSync, existsSync, fsyncSync, linkSync, mkdirSync, mkdtempSync, openSync,
-  readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
+  readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -84,6 +84,15 @@ export function markPendingUpdate(data: string, from: string, to: string, marker
     linkSync(join(stage, 'marker'), join(update, marker));
     syncFile(update);
   } finally { rmSync(stage, { recursive: true, force: true }); }
+}
+
+/** The update helper refused the update before it changed anything, so no supervisor recovery is due. */
+export function clearRefusedUpdate(data: string, from: string, to: string): void {
+  const activating = join(data, 'update', 'activating');
+  const marker = JSON.parse(readFileSync(activating, 'utf8'));
+  if (marker.from !== from || marker.to !== to) throw new Error('Update marker belongs to a different update');
+  unlinkSync(activating);
+  syncFile(dirname(activating));
 }
 
 export function markActivated(data: string) {

@@ -26,6 +26,8 @@ export const release = z.object({
   version: releaseId, imageVersion: releaseId,
   // When the publisher signed this manifest; a server refuses one older than the newest it accepted.
   issuedAt: z.iso.datetime(),
+  // The abu-envctl protocol (server/envctl/protocol.json) the release needs.
+  envctlProtocol: z.int().positive(),
   containers: z.strictObject({ x64: images.optional(), arm64: images.optional() }).optional(),
   files: z.record(z.string().min(1), z.strictObject({ version: releaseId, size: z.int().nonnegative(), sha256: z.string().regex(/^[0-9a-f]{64}$/u) })),
 });
@@ -41,6 +43,17 @@ export class UpdateFailure extends Error {
   constructor(code: UpdateErrorCode, message: string, options?: ErrorOptions) {
     super(message, options);
     this.code = code;
+  }
+}
+
+/**
+ * The update helper refused the release before it changed any installed file: the release needs
+ * an abu-envctl newer than the one the install command put in place.
+ */
+export class ActivationRefused extends UpdateFailure {
+  constructor() {
+    super('installCommandRequired', 'The release needs a newer abu-envctl than the installed one');
+    this.name = 'ActivationRefused';
   }
 }
 

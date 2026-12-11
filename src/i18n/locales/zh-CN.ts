@@ -3902,6 +3902,7 @@ const zhCN: TranslationDict = {
         notEnoughSpace: '服务器剩余空间不足，没有安装新版本。',
         installFailed: '新版本没有安装成功，服务器仍在使用当前版本。',
         healthCheckFailed: '新版本启动失败，已恢复上一个版本。',
+        installCommandRequired: '这个新版本不能自动安装，服务器仍在使用当前版本。请使用安装命令更新服务器。',
       },
       autoBackupFailed: '今天的自动备份试了 3 次都没有完成，明天会再试。',
       password: '备份密码',

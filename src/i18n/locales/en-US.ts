@@ -3900,6 +3900,7 @@ const enUS: TranslationDict = {
         notEnoughSpace: 'The server is low on space, so the new version was not installed.',
         installFailed: 'The new version was not installed. The server is still running the current version.',
         healthCheckFailed: 'The new version could not start. The previous version has been restored.',
+        installCommandRequired: 'This new version cannot be installed automatically. The server is still running the current version. Run the install command to update the server.',
       },
       autoBackupFailed: 'Today\'s automatic backup failed 3 times. It will try again tomorrow.',
       password: 'Backup password',

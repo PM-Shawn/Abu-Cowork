@@ -9,9 +9,9 @@ import { RpcFailure } from '../link/rpcFailure';
 import { requireDesktop, type MethodRouter } from '../link/session';
 import type { Store } from '../store/store';
 import {
-  UpdateFailure, UpdateService, acceptManifest, releaseArtifacts, signedUpdate, stageArtifact, updateFailureCode, type Download,
+  ActivationRefused, UpdateFailure, UpdateService, acceptManifest, releaseArtifacts, signedUpdate, stageArtifact, updateFailureCode, type Download,
 } from './check';
-import { markActivated, markPendingUpdate, updateSnapshot, waitingForTasks } from './install';
+import { clearRefusedUpdate, markActivated, markPendingUpdate, updateSnapshot, waitingForTasks } from './install';
 import { releaseConfiguration } from './releaseConfig';
 import { launchDockerUpdate, prepareDockerUpdate, restartDocker } from './docker';
 
@@ -29,7 +29,13 @@ async function activate(from: string, to: string) {
   socket.end(JSON.stringify({ from, to }));
   const response = [];
   for await (const chunk of socket) response.push(chunk);
-  if (Buffer.concat(response).toString('utf8') !== 'activated\n') throw new Error('Release activation failed');
+  activationReply(Buffer.concat(response).toString('utf8'));
+}
+
+/** Reads the update helper's reply (`Activation` of host.ts); any other reply may follow a partial switch. */
+export function activationReply(reply: string): void {
+  if (reply === 'installCommandRequired\n') throw new ActivationRefused();
+  if (reply !== 'activated\n') throw new Error('Release activation failed');
 }
 
 function restart() {
@@ -177,6 +183,8 @@ export class UpdateManager {
       await (this.options.activate ?? activate)(version, to);
       markActivated(store.dataDir);
     } catch (error) {
+      // The helper changed nothing, so the update ends as one that failed before activation.
+      if (error instanceof ActivationRefused) clearRefusedUpdate(store.dataDir, version, to);
       if (!existsSync(intent) && !existsSync(join(update, 'pending'))) {
         if (this.controller.signal.aborted) return;
         console.error('Update failed', error);

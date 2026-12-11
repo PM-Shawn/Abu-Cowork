@@ -4730,7 +4730,8 @@ export interface TranslationDict {
       // Shown when the newest release information the server confirmed is more than 30 days old.
       stale: string;
       updateErrors: Record<
-        'signatureInvalid' | 'manifestOutdated' | 'downloadFailed' | 'artifactMismatch' | 'notEnoughSpace' | 'installFailed' | 'healthCheckFailed',
+        'signatureInvalid' | 'manifestOutdated' | 'downloadFailed' | 'artifactMismatch' | 'notEnoughSpace' | 'installFailed' | 'healthCheckFailed'
+        | 'installCommandRequired',
         string
       >;
       autoBackupFailed: string;

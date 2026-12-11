@@ -20,7 +20,7 @@ check_hardware() {
       if [ "$host_checked" = no ] && [ "$memory" -lt 3584 ]; then
         printf '内存需要至少 3.5 GiB，目前 %s MiB\n' "$memory" >&2; failed=1
       fi
-      if ! version_at_least "$version" 5.6; then printf 'Linux 内核需要至少 5.6，目前 %s\n' "$version" >&2; failed=1; fi
+      if ! version_at_least "$version" 5.14; then printf 'Linux 内核需要至少 5.14，目前 %s\n' "$version" >&2; failed=1; fi
       if [ "$cgroup" != yes ]; then printf '需要 cgroup v2，目前未启用\n' >&2; failed=1; fi
       ;;
     Darwin)

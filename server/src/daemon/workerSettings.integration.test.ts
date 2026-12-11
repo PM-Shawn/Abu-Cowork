@@ -377,7 +377,7 @@ describe('notices and goal retries while no desktop has synced its settings', ()
       await vi.advanceTimersByTimeAsync(0);
       // The recovered run waits in the queue for synced settings, with no environment running for it.
       expect(runOf(fixture, 'a')).toMatchObject({ state: 'queued', error: null });
-      await fixture.service.failForDisk(id, 'workspaceUnreadable');
+      await fixture.service.failForDisk(id, 'workspaceUnreadable', false);
       expect(runOf(fixture, 'a')).toMatchObject({ state: 'queued', error: null });
 
       const office = desktop(fixture, 'office');

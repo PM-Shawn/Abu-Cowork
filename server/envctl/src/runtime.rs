@@ -27,6 +27,11 @@ const KILL_LIMIT: Duration = Duration::from_secs(10);
 /// environments and the error text of any tool stay far below it; more means the call misbehaves.
 const OUTPUT_LIMIT: usize = 16 << 20;
 const POLL: Duration = Duration::from_millis(10);
+/// How much of one line of a sandbox's errors the log takes; the rest of the line is read and passed over.
+const ERROR_LINE_LIMIT: usize = 8 << 10;
+/// How much of one sandbox's errors the log takes in all, the environment's prefix of each line
+/// included. gVisor reports a failure in a few lines, far below it.
+const ERROR_TOTAL_LIMIT: usize = 1 << 20;
 
 /// Where envctl writes what it did and what sandboxes report: the service's journal.
 pub type Log = Arc<Mutex<dyn Write + Send>>;
@@ -448,9 +453,16 @@ fn project_usage(_: &Path, _: u32) -> io::Result<u64> {
 
 // Deleting a bundle takes as long as the task's files are many, so it runs on its own thread,
 // apart from the requests of every environment, and walks the tree as `remove_tree` does. What a
-// stopped service leaves is deleted at its next start.
-fn discard(removed: PathBuf) {
-    thread::spawn(move || abu_envctl::remove_tree(&removed).expect("Deleting a removed environment directory"));
+// stopped service leaves is deleted at its next start. The log tells how long it took, after
+// `label`, which names the environment.
+fn discard(log: Log, label: String, removed: PathBuf) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let started = Instant::now();
+        abu_envctl::remove_tree(&removed).expect("Deleting a removed environment directory");
+        let mut log = log.lock().unwrap();
+        writeln!(log, "{label}: bundle removed after {} ms", started.elapsed().as_millis())
+            .and_then(|()| log.flush()).expect("Writing a bundle removal to the log");
+    })
 }
 
 pub fn prepare_service() -> io::Result<()> {
@@ -463,10 +475,23 @@ pub fn prepare_service() -> io::Result<()> {
     for dir in ["/var/lib/abu/envs", "/var/lib/abu/images", "/run/abu-envctl"] { protected(Path::new(dir))?; }
     ensure_directory(Path::new(STATE))?;
     ensure_directory(Path::new(REMOVED))?;
-    for entry in fs::read_dir(REMOVED)? { discard(entry?.path()); }
-    let cgroup = Path::new(CGROUP);
+    let log: Log = Arc::new(Mutex::new(io::stderr()));
+    for entry in fs::read_dir(REMOVED)? {
+        let removed = entry?.path();
+        discard(log.clone(), format!("Removed environment directory {}", removed.display()), removed);
+    }
+    prepare_cgroup(Path::new(CGROUP))
+}
+
+/// Moves envctl into the `.manager` child of `cgroup` and gives the environments' cgroups the
+/// controllers they are limited by. Ending an environment writes its cgroup's `cgroup.kill`, which
+/// the kernel has from Linux 5.14 on; envctl does not start on an older one.
+fn prepare_cgroup(cgroup: &Path) -> io::Result<()> {
     let manager = cgroup.join(".manager");
     if !manager.try_exists()? { fs::create_dir(&manager)?; }
+    if !manager.join("cgroup.kill").try_exists()? {
+        return Err(io::Error::other("The kernel has no cgroup.kill: abu-envctl needs Linux 5.14 or later"));
+    }
     fs::write(manager.join("cgroup.procs"), std::process::id().to_string())?;
     fs::write(cgroup.join("cgroup.subtree_control"), "+cpu +memory +pids")
 }
@@ -565,7 +590,7 @@ impl Runtime {
         persist(&bundle.join("config.json"), &serde_json::to_vec(&config)?)?;
         let options = overlay_options(&lower, bundle);
         let (host, guest) = UnixStream::pair()?;
-        let relay = Arc::new(Relay::new(host)?);
+        let relay = Arc::new(Relay::new(host, self.host.log.clone(), format!("Environment {} output", id.get()))?);
         let created = (|| -> io::Result<()> {
             for (source, dest) in [(&workspace, &workspace_mount), (&skills, &skills_mount)] {
                 run(command("/usr/bin/mount").args(["--no-canonicalize", "--bind"]).arg(fd_path(source)).arg(dest), TOOL_LIMIT)?;
@@ -618,23 +643,41 @@ impl Runtime {
     /// its gofer have closed it. gVisor makes the descriptors it takes as stdio non-blocking in the
     /// file description it shares with every process that holds them (`pkg/sentry/fsimpl/host`
     /// `newInode`), so the sandbox gets a description of its own and the log's stays blocking.
+    /// The log takes at most `ERROR_LINE_LIMIT` of a line and `ERROR_TOTAL_LIMIT` in all, so the
+    /// thread holds the log's lock for no more than that much writing; what comes after the total
+    /// is still read, so the sandbox never waits on a full pipe.
     fn sandbox_errors(&self, id: &Id) -> io::Result<Stdio> {
         use std::io::BufRead;
         let (errors, written) = io::pipe()?;
         let (log, prefix) = (self.host.log.clone(), format!("Environment {}: ", id.get()));
         thread::spawn(move || {
             let mut errors = io::BufReader::new(errors);
-            let mut line = Vec::new();
+            let mut line = Vec::with_capacity(ERROR_LINE_LIMIT + 32);
+            let mut logged = 0;
             let copied = (|| -> io::Result<()> {
-                while errors.read_until(b'\n', &mut line)? > 0 {
+                loop {
+                    line.clear();
+                    // One byte past the limit tells a line of exactly the limit from a longer one.
+                    if (&mut errors).take(ERROR_LINE_LIMIT as u64 + 1).read_until(b'\n', &mut line)? == 0 { return Ok(()); }
+                    if line.len() > ERROR_LINE_LIMIT && !line.ends_with(b"\n") {
+                        line.truncate(ERROR_LINE_LIMIT);
+                        line.extend_from_slice(b" [line cut at 8 KiB]");
+                        errors.skip_until(b'\n')?;
+                    }
                     if !line.ends_with(b"\n") { line.push(b'\n'); }
+                    logged += prefix.len() + line.len();
                     let mut log = log.lock().unwrap();
+                    if logged > ERROR_TOTAL_LIMIT {
+                        writeln!(log, "{prefix}sandbox errors past 1 MiB are not logged")?;
+                        log.flush()?;
+                        drop(log);
+                        io::copy(&mut errors, &mut io::sink())?;
+                        return Ok(());
+                    }
                     log.write_all(prefix.as_bytes())?;
                     log.write_all(&line)?;
                     log.flush()?;
-                    line.clear();
                 }
-                Ok(())
             })();
             if let Err(error) = copied { panic!("Copying {prefix}sandbox errors into the log: {error}"); }
         });
@@ -645,15 +688,23 @@ impl Runtime {
     /// gofer, is ended first, so a sandbox that stopped answering holds up nothing; then runsc's
     /// record of the sandbox is deleted. `runsc list` only tells whether runsc keeps such a record:
     /// when it fails or does not return, the record is deleted all the same (`delete --force`
-    /// passes over an unknown sandbox).
-    /// Each step goes to the log with its time, and nothing of the task's.
+    /// passes over an unknown sandbox). `runsc delete` removes the cgroup; with no record runsc
+    /// removes nothing, and the empty cgroup is removed here.
+    /// Each step goes to the log with its time, and nothing of the task's. A log that cannot be
+    /// written ends these steps with its error: the environment is then not known to have ended.
     pub(crate) fn end_sandbox(&self, id: &Id) -> io::Result<()> {
         let cgroup = self.host.cgroup.join(id.get());
         if cgroup.try_exists()? && populated(&cgroup)? { self.kill_processes(id, &cgroup)?; }
         let started = Instant::now();
         let listed = self.exists(id);
         if let Err(error) = &listed { self.note(id, format_args!("runsc list failed after {} ms: {error}", started.elapsed().as_millis()))?; }
-        if matches!(listed, Ok(false)) { return Ok(()); }
+        if matches!(listed, Ok(false)) {
+            if cgroup.try_exists()? {
+                fs::remove_dir(&cgroup)?;
+                self.note(id, format_args!("cgroup removed; runsc kept no record of the sandbox"))?;
+            }
+            return Ok(());
+        }
         let started = Instant::now();
         let deleted = run(self.host.runsc().args(["delete", "--force", id.get()]), self.host.limit);
         let took = started.elapsed().as_millis();
@@ -695,7 +746,10 @@ impl Runtime {
             let path = bundle.join(leaf);
             if path.try_exists()? && mounted(&path)? { run(command("/usr/bin/umount").arg(&path), TOOL_LIMIT)?; }
         }
-        if destroy { discard(set_aside(&bundle, Path::new(REMOVED), &format!("{}.", id.get()))?); }
+        if destroy {
+            let removed = set_aside(&bundle, Path::new(REMOVED), &format!("{}.", id.get()))?;
+            discard(self.host.log.clone(), format!("Environment {}", id.get()), removed);
+        }
         Ok(())
     }
 }
@@ -750,6 +804,22 @@ mod tests {
     }
 
     fn runtime(dir: &Path, body: &str, limit: Duration) -> Runtime { logged(dir, body, limit).0 }
+
+    #[test]
+    fn refuses_a_kernel_without_cgroup_kill_and_takes_the_manager_cgroup_on_one_with_it() {
+        let dir = scratch();
+        let cgroup = dir.path().join("cgroup");
+        fs::create_dir(&cgroup).unwrap();
+        let error = prepare_cgroup(&cgroup).unwrap_err();
+        assert_eq!(error.to_string(), "The kernel has no cgroup.kill: abu-envctl needs Linux 5.14 or later");
+        assert!(!cgroup.join(".manager/cgroup.procs").exists() && !cgroup.join("cgroup.subtree_control").exists());
+
+        // A kernel from 5.14 on gives every cgroup its `cgroup.kill`.
+        fs::write(cgroup.join(".manager/cgroup.kill"), "").unwrap();
+        prepare_cgroup(&cgroup).unwrap();
+        assert_eq!(fs::read_to_string(cgroup.join(".manager/cgroup.procs")).unwrap(), std::process::id().to_string());
+        assert_eq!(fs::read_to_string(cgroup.join("cgroup.subtree_control")).unwrap(), "+cpu +memory +pids");
+    }
 
     fn lines(log: &Mutex<Vec<u8>>) -> Vec<String> { String::from_utf8(log.lock().unwrap().clone()).unwrap().lines().map(str::to_owned).collect() }
 
@@ -837,16 +907,42 @@ mod tests {
             && lines[2].starts_with("Environment stuck: runsc delete --force finished after "), "{lines:?}");
     }
 
+    // Linux check W15 round 11 item 8: the bundle is deleted on a thread of its own after the
+    // environment ended; the log tells how long it took, and for which environment.
+    #[test]
+    fn logs_how_long_deleting_a_removed_bundle_took() {
+        let dir = scratch();
+        let removed = dir.path().join("gone.0");
+        fs::create_dir_all(removed.join("upper/deep")).unwrap();
+        fs::write(removed.join("upper/deep/file"), "left by the task").unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        discard(log.clone(), "Environment gone".to_owned(), removed.clone()).join().unwrap();
+        assert!(!removed.exists());
+        let lines = lines(&log);
+        assert!(lines.len() == 1 && lines[0].starts_with("Environment gone: bundle removed after ") && lines[0].ends_with(" ms"), "{lines:?}");
+    }
+
     // Linux check W15 round 8 item 1: runsc lists nothing for the environment while its cgroup still
     // holds processes, for one when `runsc create` failed before runsc recorded its sandbox.
+    // Linux check W15 round 11 item 5: without a record of the sandbox runsc removes none of its
+    // cgroups, so ending the environment removes the empty cgroup.
     #[test]
-    fn ends_the_processes_of_an_environment_runsc_does_not_list() {
+    fn ends_the_processes_of_an_environment_runsc_does_not_list_and_removes_its_cgroup() {
         let dir = scratch();
-        let runtime = runtime(dir.path(), r#"*" list "*) echo '[]';;"#, Duration::from_secs(5));
+        // cgroupfs shows its interface files in every cgroup and rmdir passes over them; the
+        // stand-in takes them away by the time the cgroup is empty and runsc is asked.
+        let (runtime, log) = logged(dir.path(), r#"*" list "*) rm "$dir/cgroup/orphan/"cgroup.*; echo '[]';;"#, Duration::from_secs(5));
         let mut environment = environment(dir.path(), "orphan");
         runtime.end_sandbox(&id("orphan")).unwrap();
-        assert!(environment.ended());
+        environment.kernel.take().unwrap().join().unwrap();
+        assert_eq!(environment.sandbox.wait().unwrap().signal(), Some(libc::SIGKILL));
         assert!(!calls(dir.path()).iter().any(|call| call.contains(" delete ")));
+        assert!(!environment.cgroup.exists());
+        let lines = lines(&log);
+        assert!(lines.len() == 3 && lines[2] == "Environment orphan: cgroup removed; runsc kept no record of the sandbox", "{lines:?}");
+        // An environment with neither a cgroup nor a record has nothing to remove.
+        runtime.end_sandbox(&id("orphan")).unwrap();
+        assert_eq!(self::lines(&log).len(), 3);
     }
 
     // Linux check W15 round 8 item 1: `runsc list` that does not return (it waits for another
@@ -894,6 +990,52 @@ mod tests {
             thread::sleep(POLL);
         }
         assert_eq!(lines(&log), ["Environment chatty: sandbox says", "Environment chatty: and later"]);
+    }
+
+    /// Waits until the log holds a line that starts with `start`.
+    fn wait_for(log: &Mutex<Vec<u8>>, start: &str) {
+        let began = Instant::now();
+        while !noted(log, start, "") {
+            assert!(began.elapsed() < Duration::from_secs(10), "{:?}", lines(log).iter().map(|line| &line[..line.len().min(80)]).collect::<Vec<_>>());
+            thread::sleep(POLL);
+        }
+    }
+
+    // Linux check W15 round 11 item 3: a sandbox that writes errors with no line end holds no more
+    // than one line's limit in memory, and the log takes no more of a line than that.
+    #[test]
+    fn cuts_a_sandbox_error_line_at_8_kib_and_passes_over_the_rest_of_it() {
+        let dir = scratch();
+        let (runtime, log) = logged(dir.path(), r#"*" create "*) head -c 20000 /dev/zero | tr '\0' x >&2; echo >&2; echo next >&2
+  head -c 8192 /dev/zero | tr '\0' w >&2; echo >&2; head -c 9000 /dev/zero | tr '\0' y >&2;;"#, Duration::from_secs(5));
+        let (_host, guest) = UnixStream::pair().unwrap();
+        runtime.create_sandbox(&id("long"), dir.path(), guest).unwrap();
+        wait_for(&log, "Environment long: y");
+        assert_eq!(lines(&log), [
+            format!("Environment long: {} [line cut at 8 KiB]", "x".repeat(8192)),
+            "Environment long: next".to_owned(),
+            format!("Environment long: {}", "w".repeat(8192)),
+            format!("Environment long: {} [line cut at 8 KiB]", "y".repeat(8192)),
+        ]);
+    }
+
+    // Linux check W15 round 11 item 3: the log takes about 1 MiB of one sandbox's errors; the rest is
+    // still read, so the sandbox never waits on a full pipe.
+    #[test]
+    fn logs_about_1_mib_of_a_sandbox_errors_and_reads_the_rest() {
+        let dir = scratch();
+        // `runsc create` returns only once the whole 2 MiB was read.
+        let (runtime, log) = logged(dir.path(), r#"*" create "*) yes "$(head -c 999 /dev/zero | tr '\0' z)" | head -n 2048 >&2;;"#, Duration::from_secs(10));
+        let (_host, guest) = UnixStream::pair().unwrap();
+        runtime.create_sandbox(&id("loud"), dir.path(), guest).unwrap();
+        wait_for(&log, "Environment loud: sandbox errors past 1 MiB");
+        let lines = lines(&log);
+        let (last, logged) = lines.split_last().unwrap();
+        assert_eq!(last, "Environment loud: sandbox errors past 1 MiB are not logged");
+        let line = format!("Environment loud: {}", "z".repeat(999));
+        assert!(logged.iter().all(|logged| *logged == line), "{}", logged.len());
+        let bytes: usize = logged.iter().map(|line| line.len() + 1).sum();
+        assert!(bytes <= 1 << 20 && bytes > (1 << 20) - 1024, "{bytes}");
     }
 
     // Linux check W15 round 8 item 4: runsc exits but a process it left holds its output pipe. The

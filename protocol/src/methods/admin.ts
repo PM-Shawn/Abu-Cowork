@@ -4,6 +4,8 @@ import { ack, base64, empty, id, mutation, name, sha256, timestamp, transfer, ui
 /** Why the last update attempt did not finish; the server log holds the details. */
 const updateErrorCodes = [
   'signatureInvalid', 'manifestOutdated', 'downloadFailed', 'artifactMismatch', 'notEnoughSpace', 'installFailed', 'healthCheckFailed',
+  // The release needs server components that only the install command updates.
+  'installCommandRequired',
 ] as const;
 const updateStatus = z.strictObject({
   state: z.enum(['idle', 'available', 'waitingForTasks', 'downloading', 'installing', 'rolledBack']),

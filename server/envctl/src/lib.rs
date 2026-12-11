@@ -47,6 +47,9 @@ impl ImageKind {
     }
 }
 
+/// A request of the daemon. `server/envctl/protocol.json` numbers the requests and replies: a
+/// change the daemon relies on raises it, and a release that needs a higher number than the
+/// installed abu-envctl's is installed only by the install command.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum Request {

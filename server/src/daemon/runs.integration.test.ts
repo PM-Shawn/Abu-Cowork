@@ -97,7 +97,7 @@ describe('RunService', () => {
     const id = fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
     await until(fixture, () => fixture.model.calls.length === 1);
     fixture.service.enqueue({ conversationId: 'b', source: 'user', message: 'TASK_B', hidden: false });
-    await fixture.service.failForDisk(id, 'workspaceUnreadable');
+    await fixture.service.failForDisk(id, 'workspaceUnreadable', false);
     held.release({ calls: [WRITE('CURRENT_STEP')] });
     await until(fixture, stateIs(fixture, 'b', 'finished'));
     expect(await fs.readFile(path.join(workspaceOf(fixture, 'a'), 'note.txt'), 'utf8')).toBe('CURRENT_STEP');
@@ -116,7 +116,7 @@ describe('RunService', () => {
     const partial = path.join(workspaceOf(fixture, 'a'), 'partial.txt');
     while (!existsSync(partial)) await new Promise(resolve => setImmediate(resolve));
     fixture.service.enqueue({ conversationId: 'b', source: 'user', message: 'TASK_B', hidden: false });
-    await fixture.service.failForDisk(id, reason);
+    await fixture.service.failForDisk(id, reason, false);
     await until(fixture, stateIs(fixture, 'b', 'finished'));
     expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: reason });
     expect(runStates(fixture.published, 'a').at(-1)).toMatchObject({ state: 'failed', reason });
@@ -136,7 +136,7 @@ describe('RunService', () => {
     const started = path.join(workspaceOf(fixture, 'a'), 'started');
     while (!existsSync(started)) await new Promise(resolve => setImmediate(resolve));
     await until(fixture, () => fixture.model.calls.length === 2);
-    await fixture.service.failForDisk(id, reason);
+    await fixture.service.failForDisk(id, reason, false);
     await until(fixture, stateIs(fixture, 'a', 'failed'));
     expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: reason });
     const records = (fixture.store.db.prepare("SELECT record FROM background_jobs WHERE conversation_id = 'a'").all() as Array<{ record: string }>)
@@ -144,6 +144,30 @@ describe('RunService', () => {
     expect(records).toEqual([expect.objectContaining({ toolUseId: 'call-bg', status: 'interrupted', interrupted: true, done: true, output: 'BG_MARKER\n' })]);
     expect(fixture.env.environments.get('a')!.processes.size).toBe(0);
     expect(execFileSync('ps', ['-axo', 'command'], { encoding: 'utf8' }).split('\n').map(line => line.trim())).not.toContain('sleep 6029');
+  }, 60_000);
+
+  it('stops the environment of a run that ends for lowSpace without a project quota, keeps its files, and creates it again for the next run', async () => {
+    const fixture = await open({ answer: script({
+      TASK_A: [{ calls: [{ id: 'call-long', name: 'run_command', input: { command: 'echo partial > partial.txt; sleep 6047' } }] }, 'Not reached.'],
+      TASK_NEXT: ['Finished.'],
+    }) });
+    fixture.createConversation('a');
+    const id = fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+    const partial = path.join(workspaceOf(fixture, 'a'), 'partial.txt');
+    while (!existsSync(partial)) await new Promise(resolve => setImmediate(resolve));
+    await fixture.service.failForDisk(id, 'lowSpace', true);
+    await until(fixture, stateIs(fixture, 'a', 'failed'));
+    // The stop ends every process of the environment, so files they deleted and kept open give their space back.
+    expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: 'lowSpace', env_state: 'reclaimed' });
+    expect(fixture.env.environments.get('a')!.state).toBe('reclaimed');
+    expect(fixture.env.log.filter(entry => entry.endsWith(':a'))).toEqual(['create:a', 'reclaim:a']);
+    expect(await fs.readFile(partial, 'utf8')).toBe('partial\n');
+
+    fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_NEXT', hidden: false });
+    await until(fixture, stateIs(fixture, 'a', 'finished'));
+    expect(runsOf(fixture.store, 'a').map(run => run.state)).toEqual(['failed', 'finished']);
+    expect(fixture.env.log.filter(entry => entry.endsWith(':a'))).toEqual(['create:a', 'reclaim:a', 'create:a', 'pause:a']);
+    expect(await fs.readFile(partial, 'utf8')).toBe('partial\n');
   }, 60_000);
 
   it.each([false, true])('reserves the package at a running step boundary before stopping (disk full: %s)', async full => {

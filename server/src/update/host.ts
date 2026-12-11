@@ -1,10 +1,11 @@
+import type { KeyObject } from 'node:crypto';
 import { constants, existsSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { z } from 'zod';
 import gt from 'semver/functions/gt.js';
-import { installVerifiedRelease, releaseArtifacts } from './check';
+import { fetchUpdate, installVerifiedRelease, releaseArtifacts, type Download } from './check';
 import { activateUpdate, pruneOldVersions, syncFile } from './install';
 import { releaseConfiguration } from './releaseConfig';
 
@@ -14,7 +15,39 @@ const install = '/opt/abu';
 const data = '/var/lib/abu';
 const readDirectory = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 
-async function apply(input: unknown) {
+const envctlProtocol = z.strictObject({ version: z.int().positive() });
+
+/**
+ * The protocol of the abu-envctl the install command put in place, from the file it installed
+ * beside it; an abu-envctl installed before protocol numbers has no file and counts as 0.
+ */
+export function installedEnvctlProtocol(tools: string): number {
+  const file = join(tools, 'envctl-protocol.json');
+  if (!existsSync(file)) return 0;
+  return envctlProtocol.parse(JSON.parse(readFileSync(file, 'utf8'))).version;
+}
+
+/** `installCommandRequired`: the helper refused the release before it changed any installed file. */
+export type Activation = 'activated' | 'installCommandRequired';
+
+/**
+ * abu-envctl, the supervisor and runsc change only through the install command, so a release
+ * that needs a newer abu-envctl protocol is refused before anything is installed or switched.
+ */
+export async function installAndActivate(input: {
+  from: string; to: string; install: string; images: string; tools: string; architecture: 'x64' | 'arm64';
+  base: URL; publicKey: KeyObject; get: Download; confirmPending: () => Promise<void>;
+}): Promise<Activation> {
+  const manifest = await fetchUpdate(input.base, input.publicKey, input.get);
+  if (manifest.envctlProtocol > installedEnvctlProtocol(input.tools)) return 'installCommandRequired';
+  await installVerifiedRelease({ install: input.install, images: input.images, base: input.base, publicKey: input.publicKey,
+    version: input.to, architecture: input.architecture, get: input.get });
+  await input.confirmPending();
+  activateUpdate(input.install, input.from, input.to);
+  return 'activated';
+}
+
+async function apply(input: unknown): Promise<Activation> {
   const { from, to } = request.parse(input);
   const release = releaseConfiguration();
   if (!release) throw new Error('Missing pinned release public key');
@@ -29,8 +62,8 @@ async function apply(input: unknown) {
   try {
     const directory = await open(`/proc/self/fd/${update.fd}/release-${to}`, readDirectory);
     try {
-      await installVerifiedRelease({ install, images: join(data, 'images'), version: to, architecture,
-        ...release, get: async url => {
+      return await installAndActivate({ from, to, install, images: join(data, 'images'), tools: join(install, 'installed-tools'),
+        architecture, ...release, get: async url => {
           const name = basename(url.pathname);
           if (!allowed.has(name)) throw new Error('Unexpected artifact name');
           const file = await open(`/proc/self/fd/${directory.fd}/${name}`, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -40,17 +73,17 @@ async function apply(input: unknown) {
             throw new Error('Invalid staged artifact');
           }
           return new Response(Readable.toWeb(file.createReadStream()) as ReadableStream<Uint8Array<ArrayBuffer>>);
+        }, confirmPending: async () => {
+          const pending = await open(`/proc/self/fd/${update.fd}/activating`, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+          try {
+            const info = await pending.stat();
+            const bytes = Buffer.alloc(1025);
+            if (!info.isFile() || info.uid === 0 || info.size > 1024 ||
+                (await pending.read(bytes)).bytesRead !== info.size) throw new Error('Invalid update marker');
+            const marker = request.parse(JSON.parse(bytes.toString('utf8', 0, info.size)));
+            if (marker.from !== from || marker.to !== to) throw new Error('Update request is no longer pending');
+          } finally { await pending.close(); }
         } });
-      const pending = await open(`/proc/self/fd/${update.fd}/activating`, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      try {
-        const info = await pending.stat();
-        const bytes = Buffer.alloc(1025);
-        if (!info.isFile() || info.uid === 0 || info.size > 1024 ||
-            (await pending.read(bytes)).bytesRead !== info.size) throw new Error('Invalid update marker');
-        const marker = request.parse(JSON.parse(bytes.toString('utf8', 0, info.size)));
-        if (marker.from !== from || marker.to !== to) throw new Error('Update request is no longer pending');
-        activateUpdate(install, from, to);
-      } finally { await pending.close(); }
     } finally { await directory.close(); }
   } finally { await update.close(); }
 }
@@ -79,7 +112,6 @@ if (import.meta.main) {
       if (size > 1024) throw new Error('Update request exceeds 1024 bytes');
       chunks.push(chunk);
     }
-    await apply(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-    process.stdout.write('activated\n');
+    process.stdout.write(await apply(JSON.parse(Buffer.concat(chunks).toString('utf8'))) + '\n');
   }
 }

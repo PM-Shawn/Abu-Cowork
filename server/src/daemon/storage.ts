@@ -321,7 +321,14 @@ export function notifyLowSpace(store: Store, events: EventLog, freeBytes: number
  */
 type Sample = { runId: string; upperBytes: number; workspaceBytes: number; initialWorkspaceBytes: number; startedAt: number; projectQuota: boolean };
 export type DiskFailureReason = 'writableLimit' | 'lowSpace' | 'workspaceUnreadable';
-type DiskFailure = { runId: string; reason: DiskFailureReason };
+/**
+ * `stopEnvironment`: the run's environment stops with it (envctl `stop`, writable layer kept), so
+ * the files its processes deleted and keep open give their space back at once.
+ */
+type DiskFailure = { runId: string; reason: DiskFailureReason; stopEnvironment: boolean };
+
+/** Below this much free space the storage check stops runs. */
+const lowSpaceBytes = 5 * gib;
 
 /** Measurements in a row that found a run's tree changed before the run stops (about five minutes). */
 const changedMeasurementLimit = 10;
@@ -336,17 +343,19 @@ const cleanupLogMs = 60 * 60_000;
  * Runs to stop: those above their writable limit and, while less than 5 GiB remains, the one that
  * grew most since the last check. When no run measured any growth, the most recently started run
  * without a project quota stops, one per check while space stays low: without a quota a task can
- * hide what it writes in files it deleted and keeps open, which no walk measures.
+ * hide what it writes in files it deleted and keeps open, which no walk measures. Only a run that
+ * had started by `lowSince`, the check that found space low first, can be that run: one started
+ * later did not make space low. A run without a project quota stops with its environment.
  */
-export function diskPressureFailures(current: Sample[], previous: ReadonlyMap<string, number>, freeBytes: number): DiskFailure[] {
+export function diskPressureFailures(current: Sample[], previous: ReadonlyMap<string, number>, freeBytes: number, lowSince: number | undefined): DiskFailure[] {
   const failures: DiskFailure[] = [];
   let largestGrowth = 0;
-  let growingRun: string | undefined;
+  let growingRun: Sample | undefined;
   for (const run of current) {
     // The same room envctl gives the project quota: the writable layer's limit on top of what the
     // task folder held when the environment was created.
     if (run.upperBytes > 20 * gib + run.initialWorkspaceBytes) {
-      failures.push({ runId: run.runId, reason: 'writableLimit' });
+      failures.push({ runId: run.runId, reason: 'writableLimit', stopEnvironment: false });
       continue;
     }
     const before = previous.get(run.runId);
@@ -354,16 +363,39 @@ export function diskPressureFailures(current: Sample[], previous: ReadonlyMap<st
     const growth = run.upperBytes + run.workspaceBytes - before;
     if (growth > largestGrowth) {
       largestGrowth = growth;
-      growingRun = run.runId;
+      growingRun = run;
     }
   }
-  if (freeBytes >= 5 * gib) return failures;
+  if (freeBytes >= lowSpaceBytes) return failures;
+  if (lowSince === undefined) throw new Error('Low disk space has no time it began');
   const newest = current
-    .filter(run => !run.projectQuota && !failures.some(failure => failure.runId === run.runId))
+    .filter(run => !run.projectQuota && run.startedAt <= lowSince && !failures.some(failure => failure.runId === run.runId))
     .reduce<Sample | undefined>((found, run) => !found || run.startedAt > found.startedAt ? run : found, undefined);
-  const stopped = growingRun ?? newest?.runId;
-  if (stopped) failures.push({ runId: stopped, reason: 'lowSpace' });
+  const stopped = growingRun ?? newest;
+  if (stopped) failures.push({ runId: stopped.runId, reason: 'lowSpace', stopEnvironment: !stopped.projectQuota });
   return failures;
+}
+
+/**
+ * The storage check's choice of runs to stop across checks. A low-space episode lasts from the
+ * check that finds less than 5 GiB free until one finds 5 GiB again; an episode in which no run is
+ * left to stop is logged once.
+ */
+export function lowSpaceWatch(now: () => number) {
+  let lowSince: number | undefined;
+  let reported = false;
+  return (current: Sample[], previous: ReadonlyMap<string, number>, freeBytes: number): DiskFailure[] => {
+    if (freeBytes >= lowSpaceBytes) {
+      lowSince = undefined;
+      reported = false;
+    } else lowSince ??= now();
+    const failures = diskPressureFailures(current, previous, freeBytes, lowSince);
+    if (lowSince !== undefined && !reported && !failures.some(failure => failure.reason === 'lowSpace')) {
+      reported = true;
+      console.warn(`Disk space is low (${freeBytes} bytes free) and no run that started before it ran low is left to stop`);
+    }
+    return failures;
+  };
 }
 
 /** A committed tombstone prevents new runs. Cleanup can resume on the next daemon sweep. */
@@ -425,10 +457,11 @@ export function registerStorageMethods(router: MethodRouter, store: Store, runs:
 
 export function startStorageMonitor(store: Store, events: EventLog, options: {
   meter: SpaceMeter;
-  failRun(runId: string, reason: DiskFailure['reason']): Promise<void>;
+  failRun(runId: string, reason: DiskFailure['reason'], stopEnvironment: boolean): Promise<void>;
   cleanDeleted(): Promise<void>;
 }) {
   let previous = new Map<string, number>();
+  const pressureFailures = lowSpaceWatch(() => store.now());
   // Runs whose last measurements in a row found their tree changed, with how many there were.
   let changed = new Map<string, number>();
   let lastScan: number | undefined;
@@ -472,15 +505,15 @@ export function startStorageMonitor(store: Store, events: EventLog, options: {
         // A failed measurement leaves the run's disk use unknown, so the run stops at its next step.
         console.error('Storage measurement failed for run', row.runId, error);
         if (store.db.prepare("SELECT 1 FROM runs WHERE id=? AND state='running'").get(row.runId)) {
-          await options.failRun(row.runId, 'workspaceUnreadable');
+          await options.failRun(row.runId, 'workspaceUnreadable', false);
         }
         continue;
       }
       samples.push(sample);
     }
-    for (const failure of diskPressureFailures(samples, previous, freeBytes)) {
+    for (const failure of pressureFailures(samples, previous, freeBytes)) {
       if (store.db.prepare("SELECT 1 FROM runs WHERE id=? AND state='running'").get(failure.runId)) {
-        await options.failRun(failure.runId, failure.reason);
+        await options.failRun(failure.runId, failure.reason, failure.stopEnvironment);
       }
     }
     previous = new Map([...kept, ...samples.map(run => [run.runId, run.upperBytes + run.workspaceBytes] as const)]);

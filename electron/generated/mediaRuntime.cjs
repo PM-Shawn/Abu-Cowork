@@ -52740,7 +52740,8 @@ var zhCN = {
         artifactMismatch: "下载的文件和发布的新版本不一致，没有安装。",
         notEnoughSpace: "服务器剩余空间不足，没有安装新版本。",
         installFailed: "新版本没有安装成功，服务器仍在使用当前版本。",
-        healthCheckFailed: "新版本启动失败，已恢复上一个版本。"
+        healthCheckFailed: "新版本启动失败，已恢复上一个版本。",
+        installCommandRequired: "这个新版本不能自动安装，服务器仍在使用当前版本。请使用安装命令更新服务器。"
       },
       autoBackupFailed: "今天的自动备份试了 3 次都没有完成，明天会再试。",
       password: "备份密码",
@@ -57516,7 +57517,8 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
         artifactMismatch: "The downloaded files do not match the published version, so nothing was installed.",
         notEnoughSpace: "The server is low on space, so the new version was not installed.",
         installFailed: "The new version was not installed. The server is still running the current version.",
-        healthCheckFailed: "The new version could not start. The previous version has been restored."
+        healthCheckFailed: "The new version could not start. The previous version has been restored.",
+        installCommandRequired: "This new version cannot be installed automatically. The server is still running the current version. Run the install command to update the server."
       },
       autoBackupFailed: "Today's automatic backup failed 3 times. It will try again tomorrow.",
       password: "Backup password",

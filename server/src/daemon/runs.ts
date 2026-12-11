@@ -133,6 +133,8 @@ interface Attempt {
   /** The commands the worker is waiting on (`env.exec`). */
   commands: Set<ExecSession>;
   diskFailure?: DiskFailureReason;
+  /** The environment stops when the attempt ends; other attempts pause theirs. */
+  stopEnvironment?: boolean;
   pausedForUpdate?: boolean;
   lateDeviceOutcome?: boolean;
   settled?: Settled;
@@ -209,13 +211,16 @@ export class RunService {
    * Ends a running run for a disk reason. Lack of space and a task over its writable limit stop
    * the worker, the command it runs and the conversation's background commands at once (those read
    * as interrupted, with their output kept); unreadable task files wait for the step boundary.
-   * Files already written stay in the environment either way.
+   * Files already written stay in the environment either way. With `stopEnvironment` the
+   * environment stops when the attempt ends (envctl `stop`, its writable layer kept), which ends
+   * every process in it; the next run creates it again.
    */
-  async failForDisk(runId: string, reason: DiskFailureReason): Promise<void> {
+  async failForDisk(runId: string, reason: DiskFailureReason, stopEnvironment: boolean): Promise<void> {
     const attempt = this.attempts.get(runId);
     if (!attempt || this.run(runId).state !== 'running') return;
     this.store.db.prepare("UPDATE runs SET error=?, stop_at_step_boundary=1 WHERE id=?").run(reason, runId);
     attempt.diskFailure = reason;
+    attempt.stopEnvironment = stopEnvironment;
     if (reason === 'workspaceUnreadable') return;
     // The worker goes first, so it takes no further step with the stopped command's result.
     await Promise.all([
@@ -709,6 +714,21 @@ export class RunService {
     this.store.db.prepare("UPDATE runs SET env_state = 'paused' WHERE id = ?").run(runId);
   }
 
+  /** Sets aside the environment of an attempt that ended: stopped for a disk failure that asks for it, else paused. */
+  private async setAsideEnvironment(attempt: Attempt): Promise<void> {
+    const { runId, conversationId } = attempt;
+    if (!attempt.stopEnvironment) {
+      await this.pauseEnvironment(runId, conversationId);
+      return;
+    }
+    if (this.run(runId).env_state !== 'running') return;
+    await (await this.handle(conversationId)).reclaim();
+    this.handles.delete(conversationId);
+    // The next instance marks the commands the stop ended as interrupted.
+    this.envJobs.delete(conversationId);
+    this.store.db.prepare("UPDATE runs SET env_state = 'reclaimed' WHERE id = ?").run(runId);
+  }
+
   // ── Attempts ───────────────────────────────────────────────────────────
 
   private ledgerBytes(conversationId: string): number {
@@ -837,7 +857,7 @@ export class RunService {
     this.attempts.delete(runId);
     await attempt.worker?.kill();
     if (this.halted) return;
-    await this.pauseEnvironment(runId, conversationId);
+    await this.setAsideEnvironment(attempt);
     if (this.halted) return;
     await this.end(runId, 'failed', this.run(runId).error ?? (error instanceof RunRefusal ? error.reason : `The run could not start: ${reason}${this.stderrTail(attempt)}`), attempt.endTexts);
     if (this.halted) return;
@@ -857,7 +877,7 @@ export class RunService {
       ? (attempt.stopRequested && attempt.settled.stopReason === 'error' ? { stopReason: 'aborted', roundsUsed: attempt.settled.roundsUsed } : attempt.settled)
       : undefined;
     if (run.state === 'running' && run.error) {
-      await this.pauseEnvironment(runId, conversationId);
+      await this.setAsideEnvironment(attempt);
       if (this.halted) return;
       await this.end(runId, 'failed', run.error);
       this.goals.onRunSettled(conversationId, 'error');

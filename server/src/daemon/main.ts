@@ -275,7 +275,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     const service = runs;
     const cleanDeleted = registerStorageMethods(link.router, store, service, driver, meter);
     stopStorage = startStorageMonitor(store, link.events, {
-      cleanDeleted, failRun: (id, reason) => service.failForDisk(id, reason), meter,
+      cleanDeleted, failRun: (id, reason, stopEnvironment) => service.failForDisk(id, reason, stopEnvironment), meter,
     });
   };
   registerStorage();

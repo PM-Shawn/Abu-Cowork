@@ -245,12 +245,13 @@ describe('安装命令', () => {
   });
 
   it.each([
-    ['Linux 处理器', 'Linux 1 3584 37 15 5.6 yes no', '处理器需要至少 2 核，目前 1 核'],
-    ['Linux 内存', 'Linux 2 3583 37 15 5.6 yes no', '内存需要至少 3.5 GiB，目前 3583 MiB'],
-    ['磁盘总容量', 'Linux 2 3584 36 15 5.6 yes no', '磁盘总容量需要至少 37 GiB，目前 36 GiB'],
-    ['磁盘剩余空间', 'Linux 2 3584 37 14 5.6 yes no', '磁盘剩余空间需要至少 15 GiB，目前 14 GiB'],
-    ['Linux 内核', 'Linux 2 3584 37 15 5.5.9 yes no', 'Linux 内核需要至少 5.6，目前 5.5.9'],
-    ['cgroup v2', 'Linux 2 3584 37 15 5.6 no no', '需要 cgroup v2，目前未启用'],
+    ['Linux 处理器', 'Linux 1 3584 37 15 5.14 yes no', '处理器需要至少 2 核，目前 1 核'],
+    ['Linux 内存', 'Linux 2 3583 37 15 5.14 yes no', '内存需要至少 3.5 GiB，目前 3583 MiB'],
+    ['磁盘总容量', 'Linux 2 3584 36 15 5.14 yes no', '磁盘总容量需要至少 37 GiB，目前 36 GiB'],
+    ['磁盘剩余空间', 'Linux 2 3584 37 14 5.14 yes no', '磁盘剩余空间需要至少 15 GiB，目前 14 GiB'],
+    ['Linux 内核', 'Linux 2 3584 37 15 5.13.19 yes no', 'Linux 内核需要至少 5.14，目前 5.13.19'],
+    ['Linux 内核（发行版后缀）', 'Linux 2 3584 37 15 5.10.0-28-amd64 yes no', 'Linux 内核需要至少 5.14，目前 5.10.0-28-amd64'],
+    ['cgroup v2', 'Linux 2 3584 37 15 5.14 no no', '需要 cgroup v2，目前未启用'],
     ['macOS 版本', 'Darwin 2 5632 37 15 13.4 no no', 'macOS 需要至少 13.5，目前 13.4'],
     ['macOS 宿主内存', 'Darwin 2 5631 37 15 13.5 no no', '内存需要至少 5.5 GiB，目前 5631 MiB'],
   ])('拒绝不满足要求的%s', (_name, args, message) => {
@@ -298,7 +299,8 @@ describe('安装命令', () => {
   });
 
   it('接受最低配置及已经过宿主内存检查的 Linux', () => {
-    expect(shell('check_hardware Linux 2 3584 37 15 5.6 yes no').status).toBe(0);
+    expect(shell('check_hardware Linux 2 3584 37 15 5.14 yes no').status).toBe(0);
+    expect(shell('check_hardware Linux 2 3584 37 15 5.14.0-427.el9.x86_64 yes no').status).toBe(0);
     expect(shell('check_hardware Linux 2 3000 37 15 6.1 yes yes').status).toBe(0);
     expect(shell('check_hardware Darwin 2 5632 37 15 13.5 no no').status).toBe(0);
   });

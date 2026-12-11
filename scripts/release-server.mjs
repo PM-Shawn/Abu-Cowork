@@ -13,6 +13,9 @@ const root = resolve(import.meta.dirname, '..');
 const server = join(root, 'server');
 const nodeVersion = '24.14.0';
 const runscVersion = '20261207.1';
+const envctlProtocolFile = join(server, 'envctl/protocol.json');
+const envctlProtocol = JSON.parse(await readFile(envctlProtocolFile, 'utf8')).version;
+if (!Number.isSafeInteger(envctlProtocol) || envctlProtocol < 1) throw new Error('Invalid envctl protocol version');
 const main = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 const opts = parseArgs({ args: main ? process.argv.slice(2) : [], options: {
   arch: { type: 'string' },
@@ -222,6 +225,8 @@ export async function bundlePrograms(program, release) {
   await cp(join(server, 'migrations'), join(program, 'migrations'), { recursive: true });
   await cp(join(root, 'builtin-skills'), join(program, 'resources/builtin-skills'), { recursive: true });
   await copyFile(join(server, 'envctl/abu-envctl.service'), join(program, 'supervisor/abu-envctl.service'));
+  // The install command copies supervisor/ to installed-tools; the update helper reads the protocol there.
+  await copyFile(envctlProtocolFile, join(program, 'supervisor/envctl-protocol.json'));
   await writeFile(join(program, 'bin/abu'), [
     '#!/bin/sh',
     'set -eu',
@@ -385,9 +390,12 @@ async function buildRelease(stage, cn, global, key) {
   console.log(`Release: ${relative(root, target)}/${artifact}`);
 }
 
-/** The signed manifest; `issuedAt` lets a server refuse a manifest older than one it accepted. */
+/**
+ * The signed manifest; `issuedAt` lets a server refuse a manifest older than one it accepted, and
+ * `envctlProtocol` lets its update helper refuse a release the installed abu-envctl cannot serve.
+ */
 export function releaseManifest({ version, imageVersion, files, containers }, issuedAt) {
-  return Buffer.from(`${JSON.stringify({ version, imageVersion, issuedAt: issuedAt.toISOString(), files, containers }, null, 2)}\n`);
+  return Buffer.from(`${JSON.stringify({ version, imageVersion, issuedAt: issuedAt.toISOString(), envctlProtocol, files, containers }, null, 2)}\n`);
 }
 
 export function programEntries(cpu) {
@@ -395,7 +403,7 @@ export function programEntries(cpu) {
     'bin/abu', 'bin/abu-server.mjs', 'bin/abu-worker.mjs', 'bin/abu-docker-update.mjs', 'node/bin/node', 'migrations/0001_init.sql', 'migrations/0002_automations.sql',
     'migrations/0003_external_ops_reminded_at.sql', 'migrations/0004_cloud_transfers.sql', 'migrations/0005_handoff_storage.sql',
     'migrations/0006_conversation_files_deleted.sql', 'resources/builtin-skills/init/SKILL.md',
-    'supervisor/abu-envctl', 'supervisor/abu-envctl.service', 'supervisor/runsc', 'supervisor/abu-supervisor.mjs', 'supervisor/abu-update.mjs',
+    'supervisor/abu-envctl', 'supervisor/abu-envctl.service', 'supervisor/envctl-protocol.json', 'supervisor/runsc', 'supervisor/abu-supervisor.mjs', 'supervisor/abu-update.mjs',
     'supervisor/gvisor-bin/gvisor_sentry',
     'node_modules/@abu/link-native/index.cjs', 'node_modules/@abu/link-native/package.json',
     `node_modules/@abu/link-native/abu-link-native.linux-${cpu}-gnu.node`,

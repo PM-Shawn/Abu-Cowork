@@ -15,7 +15,7 @@ import { LocalEnvDriver } from './testing/localEnvDriver';
 import { RunService } from './runs';
 import { testStore } from '../testing/fixtures';
 import {
-  checkDiskSpace, deleteConversationFiles, diskPressureFailures, fileBytes, localSpaceMeter, notifyLowSpace, recordStorageChange,
+  checkDiskSpace, deleteConversationFiles, diskPressureFailures, fileBytes, localSpaceMeter, lowSpaceWatch, notifyLowSpace, recordStorageChange,
   registerManagementSettings, registerStorageMethods, reserveSpace, startStorageMonitor, storageUsage, type EnvironmentUsage,
 } from './storage';
 import { registerDevice } from '../store/devices';
@@ -170,7 +170,7 @@ it('measures allocated blocks and counts a hard-linked file once', () => {
   const measured = fileBytes(upper);
   expect(measured).toBe(allocated(upper, sparse, join(upper, 'data')));
   expect(measured).toBeLessThan(2 * 2 ** 20 + 64 * 1024);
-  expect(diskPressureFailures([{ runId: 'one', upperBytes: measured, workspaceBytes: 0, initialWorkspaceBytes: 0, startedAt: 0, projectQuota: false }], new Map(), 100 * gib)).toEqual([]);
+  expect(diskPressureFailures([{ runId: 'one', upperBytes: measured, workspaceBytes: 0, initialWorkspaceBytes: 0, startedAt: 0, projectQuota: false }], new Map(), 100 * gib, undefined)).toEqual([]);
 });
 
 it('fails a run whose measurement fails and keeps measuring the others', async () => {
@@ -188,7 +188,7 @@ it('fails a run whose measurement fails and keeps measuring the others', async (
       failRun, meter: { workspaceBytes: async () => 0, environmentBytes }, cleanDeleted: async () => {},
     });
     await stop();
-    expect(failRun.mock.calls).toEqual([['one', 'workspaceUnreadable']]);
+    expect(failRun.mock.calls).toEqual([['one', 'workspaceUnreadable', false]]);
     expect(environmentBytes.mock.calls).toEqual([['one'], ['two']]);
     expect(String(logged.mock.calls[0])).toContain('Cannot measure the environment');
   } finally {
@@ -309,7 +309,7 @@ it('charges a run its project quota once and keeps a run whose tree a task chang
       failRun, meter: { workspaceBytes, environmentBytes }, cleanDeleted: async () => {},
     });
     await stop();
-    expect(failRun.mock.calls).toEqual([['one', 'writableLimit']]);
+    expect(failRun.mock.calls).toEqual([['one', 'writableLimit', false]]);
     // The running runs, then the daily scan; the project quota of `one` covers its task folder.
     expect(workspaceBytes.mock.calls).toEqual([['workspaces', 'three'], ['workspaces', 'three']]);
   } finally {
@@ -385,10 +385,13 @@ it('selects runs above their writable limit and the largest measured growth when
     { runId: 'two', upperBytes: gib, workspaceBytes: 3 * gib, initialWorkspaceBytes: 0, startedAt: 1, projectQuota: false },
     { runId: 'three', upperBytes: 6 * gib, workspaceBytes: gib, initialWorkspaceBytes: 0, startedAt: 2, projectQuota: false },
   ];
-  expect(diskPressureFailures(current, old, 4 * gib)).toEqual([
-    { runId: 'one', reason: 'writableLimit' }, { runId: 'two', reason: 'lowSpace' },
+  expect(diskPressureFailures(current, old, 4 * gib, 10)).toEqual([
+    { runId: 'one', reason: 'writableLimit', stopEnvironment: false }, { runId: 'two', reason: 'lowSpace', stopEnvironment: true },
   ]);
-  expect(diskPressureFailures(current.slice(1), old, 5 * gib)).toEqual([]);
+  expect(diskPressureFailures(current.slice(1), old, 5 * gib, undefined)).toEqual([]);
+  // A run with a project quota that grew most stops with its environment kept.
+  const quota = current.map(run => ({ ...run, projectQuota: true }));
+  expect(diskPressureFailures(quota.slice(1), old, 4 * gib, 10)).toEqual([{ runId: 'two', reason: 'lowSpace', stopEnvironment: false }]);
 });
 
 it('stops the most recently started run at each check while less than 5 GiB remains and no run measures any growth', () => {
@@ -399,21 +402,59 @@ it('stops the most recently started run at each check while less than 5 GiB rema
   const previous = new Map(running.map(({ runId }) => [runId, 2 * gib]));
   const stopped: string[] = [];
   for (let check = 0; check < 4; check++) {
-    const failures = diskPressureFailures(running, previous, 4 * gib);
+    const failures = diskPressureFailures(running, previous, 4 * gib, 3_000);
     expect(failures.length).toBeLessThanOrEqual(1);
-    for (const failure of failures) expect(failure.reason).toBe('lowSpace');
+    for (const failure of failures) expect(failure).toMatchObject({ reason: 'lowSpace', stopEnvironment: true });
     stopped.push(...failures.map(({ runId }) => runId));
     running = running.filter(({ runId }) => !stopped.includes(runId));
   }
   expect(stopped).toEqual(['third', 'second', 'first']);
   // A run measured for the first time has no growth either.
-  expect(diskPressureFailures([run('a', 1), run('b', 2)], new Map(), 4 * gib)).toEqual([{ runId: 'b', reason: 'lowSpace' }]);
+  expect(diskPressureFailures([run('a', 1), run('b', 2)], new Map(), 4 * gib, 2)).toEqual([{ runId: 'b', reason: 'lowSpace', stopEnvironment: true }]);
+  // A run that started after space ran low did not hide what made it low, so it is not stopped without growth.
+  expect(diskPressureFailures([run('a', 1), run('b', 2)], new Map(), 4 * gib, 1)).toEqual([{ runId: 'a', reason: 'lowSpace', stopEnvironment: true }]);
+  expect(diskPressureFailures([run('b', 2)], new Map(), 4 * gib, 1)).toEqual([]);
   // A run stopped for its writable limit is not stopped twice.
-  expect(diskPressureFailures([run('a', 1), { ...run('b', 2), upperBytes: 21 * gib }], new Map(), 4 * gib))
-    .toEqual([{ runId: 'b', reason: 'writableLimit' }, { runId: 'a', reason: 'lowSpace' }]);
-  expect(diskPressureFailures([run('a', 1), run('b', 2)], previous, 5 * gib)).toEqual([]);
+  expect(diskPressureFailures([run('a', 1), { ...run('b', 2), upperBytes: 21 * gib }], new Map(), 4 * gib, 2))
+    .toEqual([{ runId: 'b', reason: 'writableLimit', stopEnvironment: false }, { runId: 'a', reason: 'lowSpace', stopEnvironment: true }]);
+  expect(diskPressureFailures([run('a', 1), run('b', 2)], previous, 5 * gib, undefined)).toEqual([]);
   // A project quota charges every file a task keeps, so runs with one stop only for their growth.
-  expect(diskPressureFailures([run('a', 1, true), run('b', 2, true)], previous, 4 * gib)).toEqual([]);
+  expect(diskPressureFailures([run('a', 1, true), run('b', 2, true)], previous, 4 * gib, 2)).toEqual([]);
+});
+
+it('stops no run without growth that started after space ran low, and logs once per low-space episode that none was stopped', () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    let now = 1_000;
+    const check = lowSpaceWatch(() => now);
+    const run = (runId: string, startedAt: number) =>
+      ({ runId, upperBytes: gib, workspaceBytes: gib, initialWorkspaceBytes: 0, startedAt, projectQuota: false });
+    // Space runs low: the newest run that had started stops, and its environment stops with it.
+    expect(check([run('old', 500), run('older', 400)], new Map(), 4 * gib)).toEqual([{ runId: 'old', reason: 'lowSpace', stopEnvironment: true }]);
+    now = 31_000;
+    expect(check([run('older', 400)], new Map(), 4 * gib)).toEqual([{ runId: 'older', reason: 'lowSpace', stopEnvironment: true }]);
+    // Runs that started after space ran low are not stopped in turn, and that is logged once.
+    now = 61_000;
+    expect(check([run('fresh', 40_000)], new Map(), 4 * gib)).toEqual([]);
+    now = 91_000;
+    expect(check([run('fresh', 40_000), run('fresher', 70_000)], new Map(), 4 * gib)).toEqual([]);
+    expect(warn.mock.calls).toEqual([[`Disk space is low (${4 * gib} bytes free) and no run that started before it ran low is left to stop`]]);
+    // A run that grows is still stopped.
+    now = 121_000;
+    expect(check([run('fresh', 40_000), run('fresher', 70_000)], new Map([['fresh', 2 * gib], ['fresher', gib]]), 4 * gib))
+      .toEqual([{ runId: 'fresher', reason: 'lowSpace', stopEnvironment: true }]);
+    // Space recovers, which ends the episode; the next one stops the runs that had started by then.
+    now = 151_000;
+    expect(check([run('fresh', 40_000)], new Map(), 6 * gib)).toEqual([]);
+    now = 181_000;
+    expect(check([run('fresh', 40_000), run('late', 170_000)], new Map(), 4 * gib)).toEqual([{ runId: 'late', reason: 'lowSpace', stopEnvironment: true }]);
+    now = 211_000;
+    expect(check([run('fresh', 40_000)], new Map(), 4 * gib)).toEqual([{ runId: 'fresh', reason: 'lowSpace', stopEnvironment: true }]);
+    now = 241_000;
+    expect(check([run('new', 220_000)], new Map(), 3 * gib)).toEqual([]);
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(warn.mock.calls[1]).toEqual([`Disk space is low (${3 * gib} bytes free) and no run that started before it ran low is left to stop`]);
+  } finally { warn.mockRestore(); }
 });
 
 it('leaves a run with a project quota its writable limit on top of what its task folder held when the environment was created', async () => {
@@ -422,7 +463,9 @@ it('leaves a run with a project quota its writable limit on top of what its task
     { runId: 'uploaded', upperBytes: 23 * gib, workspaceBytes: 0, initialWorkspaceBytes: 4 * gib, startedAt: 0, projectQuota: true },
     { runId: 'grown', upperBytes: 25 * gib, workspaceBytes: 0, initialWorkspaceBytes: 4 * gib, startedAt: 0, projectQuota: true },
     { runId: 'plain', upperBytes: 21 * gib, workspaceBytes: 0, initialWorkspaceBytes: 0, startedAt: 0, projectQuota: false },
-  ], new Map(), 100 * gib)).toEqual([{ runId: 'grown', reason: 'writableLimit' }, { runId: 'plain', reason: 'writableLimit' }]);
+  ], new Map(), 100 * gib, undefined)).toEqual([
+    { runId: 'grown', reason: 'writableLimit', stopEnvironment: false }, { runId: 'plain', reason: 'writableLimit', stopEnvironment: false },
+  ]);
   const { store } = setup();
   for (const id of ['uploaded', 'grown']) runningConversation(store, id);
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
@@ -435,7 +478,7 @@ it('leaves a run with a project quota its writable limit on top of what its task
       },
     });
     await stop();
-    expect(failRun.mock.calls).toEqual([['grown', 'writableLimit']]);
+    expect(failRun.mock.calls).toEqual([['grown', 'writableLimit', false]]);
   } finally { vi.useRealTimers(); }
 });
 
@@ -458,11 +501,11 @@ it('stops a run after ten measurements in a row found its tree changed, and at o
     for (let tick = 1; tick <= 10; tick++) {
       if (tick > 1) await vi.advanceTimersByTimeAsync(30_000);
       await vi.waitFor(() => expect(cleanDeleted).toHaveBeenCalledTimes(tick));
-      if (tick === 9) expect(failRun.mock.calls).toEqual([['removed', 'workspaceUnreadable']]);
+      if (tick === 9) expect(failRun.mock.calls).toEqual([['removed', 'workspaceUnreadable', false]]);
     }
     await stop();
     // `settling` measured once in between, so it never failed ten times in a row.
-    expect(failRun.mock.calls).toEqual([['removed', 'workspaceUnreadable'], ['changing', 'workspaceUnreadable']]);
+    expect(failRun.mock.calls).toEqual([['removed', 'workspaceUnreadable', false], ['changing', 'workspaceUnreadable', false]]);
   } finally {
     logged.mockRestore();
     vi.useRealTimers();

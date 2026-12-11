@@ -26,14 +26,19 @@ function createScratchDir(prefix: string): string {
 // Synchronous child-process spawns of the bundled server measured 5205 ms under concurrent Vitest runs.
 const SPAWN_TIMEOUT_MS = 15_000;
 
-it('writes a release manifest the server accepts, carrying the time it was issued', () => {
+it('writes a release manifest the server accepts, carrying the time it was issued and the envctl protocol it needs', () => {
   const sha256 = 'a'.repeat(64);
   const written = releaseManifest({
     version: '1.2.3', imageVersion: 'v1-d1-d0', files: { 'install.sh': { sha256, size: 1, version: '1.2.3' } }, containers: undefined,
   }, new Date(Date.UTC(2026, 11, 10, 3)));
+  const { version: envctlProtocol } = JSON.parse(readFileSync(resolve('server/envctl/protocol.json'), 'utf8')) as { version: number };
   expect(release.parse(JSON.parse(written.toString('utf8')))).toEqual({
-    version: '1.2.3', imageVersion: 'v1-d1-d0', issuedAt: '2026-12-10T03:00:00.000Z', files: { 'install.sh': { sha256, size: 1, version: '1.2.3' } },
+    version: '1.2.3', imageVersion: 'v1-d1-d0', issuedAt: '2026-12-10T03:00:00.000Z', envctlProtocol,
+    files: { 'install.sh': { sha256, size: 1, version: '1.2.3' } },
   });
+  // A manifest from before the protocol number tells nothing about envctl, so the server refuses it.
+  const { envctlProtocol: _omitted, ...older } = JSON.parse(written.toString('utf8')) as Record<string, unknown>;
+  expect(release.safeParse(older).success).toBe(false);
 });
 
 describe('server release and installer contract', () => {
@@ -112,6 +117,14 @@ describe('server release and installer contract', () => {
       expect(bundled).not.toContain('__ABU_RELEASE_PUBLIC_KEY__');
     }
     expect(programEntries('arm64')).toContain('supervisor/abu-update.mjs');
+  });
+
+  it('ships the protocol of its abu-envctl beside it, where the install command puts the installed tools', () => {
+    const declared = readFileSync(resolve('server/envctl/protocol.json'), 'utf8');
+    const { version } = JSON.parse(declared) as { version: number };
+    expect(Number.isSafeInteger(version) && version > 0).toBe(true);
+    expect(readFileSync(join(program, 'supervisor/envctl-protocol.json'), 'utf8')).toBe(declared);
+    for (const cpu of ['x64', 'arm64'] as const) expect(programEntries(cpu)).toContain('supervisor/envctl-protocol.json');
   });
 
   it('enters each packaged helper through the installed directory symlink', { timeout: SPAWN_TIMEOUT_MS }, () => {

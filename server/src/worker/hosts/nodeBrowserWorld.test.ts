@@ -179,7 +179,9 @@ describe('native browser main world identity', () => {
     try {
       const result = world.start('click', {}, 1_000).result;
       await vi.advanceTimersByTimeAsync(1_000);
-      await expect(result).resolves.toEqual({ value: true, navigated: NAVIGATED });
+      await expect(result).resolves.toEqual({
+        value: true, navigated: NAVIGATED, document: { frameId: 'native-frame', loaderId: 'another-loader' },
+      });
     } finally { world.dispose(); }
   });
   it('reports the address a requested navigation is still opening after the wait, asking the frame nothing more', async () => {
@@ -255,7 +257,9 @@ describe('native browser main world identity', () => {
       await vi.advanceTimersByTimeAsync(0);
       navigate();
       await expect(operation.cancel(new Error('stopped'))).resolves.toBeUndefined();
-      await expect(operation.result).resolves.toEqual({ value: true, navigated: NAVIGATED });
+      await expect(operation.result).resolves.toEqual({
+        value: true, navigated: NAVIGATED, document: { frameId: 'native-frame', loaderId: 'another-loader' },
+      });
     } finally { world.dispose(); }
   });
 });

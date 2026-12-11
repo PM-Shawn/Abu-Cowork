@@ -18,9 +18,16 @@ export class NodeBrowserActionError extends Error {}
  */
 /**
  * What an action did. `stopped`: a navigation it requested ended with no document committed, as a download, a 204
- * answer or a cancelled load ends.
+ * answer or a cancelled load ends. `document`: the native frame and document a navigation the action requested
+ * committed.
  */
-export interface NodeBrowserActionOutcome { value?: unknown; navigated?: string; opening?: boolean; stopped?: boolean }
+export interface NodeBrowserActionOutcome {
+  value?: unknown;
+  navigated?: string;
+  opening?: boolean;
+  stopped?: boolean;
+  document?: { frameId: string; loaderId: string };
+}
 
 const NOT_SENT = 'The page changed before the action was sent; the action did not run. Take a fresh snapshot before acting.';
 /** The browser left a command unanswered before the action reached the page. */
@@ -182,6 +189,8 @@ export function createNodeBrowserWorld(options: {
     // The frame whose navigation was requested: this one, or the top frame of the session.
     let navigating: string | undefined;
     let committed: string | undefined;
+    // The document the requested navigation committed.
+    let reached: { frameId: string; loaderId: string } | undefined;
     let left = false;
     const seen = Promise.withResolvers<void>();
     const settled = Promise.withResolvers<'settled'>();
@@ -196,11 +205,11 @@ export function createNodeBrowserWorld(options: {
     const onNavigated = (event: { frame: { id: string; loaderId: string; url: string } }) => {
       if (mine(event.frame.id)) {
         if (event.frame.loaderId !== options.loaderId) committed = event.frame.url;
-        settled.resolve('settled');
       } else if (navigating !== undefined && event.frame.id === navigating) {
         committed = event.frame.url;
-        settled.resolve('settled');
-      }
+      } else return;
+      if (committed !== undefined && navigating === event.frame.id) reached = { frameId: event.frame.id, loaderId: event.frame.loaderId };
+      settled.resolve('settled');
     };
     const onDetached = (event: { frameId: string }) => { if (mine(event.frameId)) { left = true; settled.resolve('settled'); } };
     let stopped = false;
@@ -242,7 +251,7 @@ export function createNodeBrowserWorld(options: {
         return { ...(sent.status === 'fulfilled' ? { value: sent.value } : {}), navigated, ...more };
       };
       // The top document that navigated takes this frame with it.
-      if (committed !== undefined) return outcome(notice(`navigated to ${addressOf(committed)}`));
+      if (committed !== undefined) return outcome(notice(`navigated to ${addressOf(committed)}`), reached ? { document: reached } : {});
       if (left) return outcome(notice('left the page'));
       if (opening) {
         return outcome(`The action was sent and ${target} is still opening ${addressOf(requested!)}. Observe it again later; do not replay the action.`,
@@ -348,6 +357,15 @@ export function createNodeBrowserWorld(options: {
    * focus is on no element.
    */
   async function focusedNode(): Promise<number | null> {
+    const target = await focusTarget();
+    return target && 'node' in target ? target.node : null;
+  }
+  /**
+   * Where the focus of this document is: on an element (`node`, as `focusedNode` names it), on a frame element, whose
+   * native frame (`frame`, absent while the element holds no frame) then holds the focus, or nowhere (null) when the
+   * document has no focus.
+   */
+  async function focusTarget(): Promise<{ node: number } | { frame: string | undefined } | null> {
     const before = await currentFrame();
     const context = await inspectionWorld();
     const held: string[] = [];
@@ -357,12 +375,12 @@ export function createNodeBrowserWorld(options: {
       if (result.result.objectId) held.push(result.result.objectId);
       return result.result.objectId;
     };
-    const find = async () => {
+    const find = async (): Promise<{ node: number } | { frame: string | undefined } | null> => {
       let objectId = await call({ executionContextId: context }, '() => document.hasFocus() ? document.activeElement : null');
       for (let depth = 0; objectId; depth++) {
         if (depth > 32) throw new RuntimeCapabilityFailure('Focused element exceeds the shadow root limit');
         const { node } = await options.session.send('DOM.describeNode', { objectId, depth: 1, pierce: true });
-        if (node.nodeName === 'IFRAME' || node.nodeName === 'FRAME') return null;
+        if (node.nodeName === 'IFRAME' || node.nodeName === 'FRAME') return { frame: node.frameId };
         // The browser's own shadow root of a control (the parts of a date field) belongs to that control.
         const shadow = node.shadowRoots?.find(root => root.shadowRootType !== 'user-agent');
         // A shadow host whose own tree holds the focus passes it on to the element focused there.
@@ -374,7 +392,7 @@ export function createNodeBrowserWorld(options: {
         })();
         if (!inner) {
           if ((await currentFrame()).url !== before.url) throw new PageChangedDuringObservation('Browser document changed during inspection');
-          return node.backendNodeId;
+          return { node: node.backendNodeId };
         }
         objectId = inner;
       }
@@ -431,7 +449,7 @@ export function createNodeBrowserWorld(options: {
     if (disposed) throw new RuntimeCapabilityFailure('Browser world is disposed');
     await options.session.send('Input.insertText', { text });
   }
-  return Object.freeze({ initialize, currentFrame, unsent, input, start, evaluateMain, inspect, focusedNode, callOnNode, insertText, dispose(): void {
+  return Object.freeze({ initialize, currentFrame, unsent, input, start, evaluateMain, inspect, focusedNode, focusTarget, callOnNode, insertText, dispose(): void {
     if (pending.size) throw new RuntimeCapabilityFailure('Browser operations must finish before releasing their world');
     disposed = true;
     options.session.off('Runtime.executionContextCreated', created);

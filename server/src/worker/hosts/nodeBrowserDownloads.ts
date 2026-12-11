@@ -22,15 +22,24 @@ interface DownloadRecord {
 }
 interface Lease {
   invocation: NodeBrowserInvocation;
+  /** The document whose downloads are the action's; it moves to the document a navigation of the action committed. */
   loaderId: string;
   claimed?: DownloadRecord;
   arrive(record: DownloadRecord): void;
+  /** Resolved once the action has settled which document is its own. */
+  decided: Promise<void>;
+  decide(): void;
   /** Set once the action ended: the lease still claims a download that begins before it expires. */
   expiry?: ReturnType<typeof setTimeout>;
 }
 
 /** How long after an action ends a download its document begins is still the action's: a script or a slow answer starts it late. */
 export const DOWNLOAD_CLAIM_MS = 3_000;
+
+/** The website a download came from; a `blob:` address names the site that made the file. */
+function downloadOrigin(url: string): string {
+  return new URL(url).origin;
+}
 
 /**
  * Chromium GUIDs and native frame leases own downloads through their original end. A download that begins in a page
@@ -85,8 +94,6 @@ export async function createNodeBrowserDownloads(options: {
     const person = options.personDownload(event.frameId);
     const found = person === undefined ? leases.get(event.frameId) : undefined;
     const lease = found && !found.claimed && !found.invocation.signal.aborted ? found : undefined;
-    // Set once the action ended: the lease claims the download within `DOWNLOAD_CLAIM_MS` after.
-    const lingering = lease?.expiry !== undefined;
     const signal = person === undefined ? lease?.invocation.signal : person;
     if (closing || (signal === undefined && person !== null) || signal?.aborted) {
       observe(options.session.send('Browser.cancelDownload', { guid: event.guid, browserContextId: options.browserContextId }));
@@ -127,16 +134,22 @@ export async function createNodeBrowserDownloads(options: {
       observe(discarded);
       return;
     }
-    if (lease) lease.claimed = record;
-    // The person's page is theirs to move; a model action's download belongs to the document the action reached.
-    const verified = lease ? options.sameDocument(event.frameId, lease.loaderId) : true;
+    // The person's page is theirs to move; a model action's download belongs to the document the action reached, which
+    // is known once the action has settled where it went.
+    const verified = lease ? lease.decided.then(() => options.sameDocument(event.frameId, lease.loaderId)) : Promise.resolve(true);
     const abort = () => { observe(record.cancel()); };
     const completion = (async () => {
       try {
         if (!await verified) {
-          // A later document of the frame began it after the action ended: it is no result of the action.
-          if (lingering) return await discard();
-          throw new RuntimeCapabilityFailure('The original download document changed');
+          // Another document of the frame began it: it is no result of the action.
+          console.error('[browser] Cancelled a download another document began', downloadOrigin(record.url));
+          return await discard();
+        }
+        if (lease) {
+          // The first download the action's document begins is the action's; a later one is cancelled.
+          if (lease.claimed) return await discard();
+          lease.claimed = record;
+          lease.arrive(record);
         }
         await nativeEnd;
         if (record.nativeCompleted) { await save(record, signal); record.state = 'completed'; }
@@ -154,7 +167,6 @@ export async function createNodeBrowserDownloads(options: {
     record.completion = completion;
     signal.addEventListener('abort', abort, { once: true });
     observe(completion);
-    lease?.arrive(record);
   };
   const progress = (event: { guid: string; state: string; receivedBytes: number; totalBytes: number }) => {
     const record = records.get(event.guid);
@@ -204,8 +216,10 @@ export async function createNodeBrowserDownloads(options: {
   return Object.freeze({
     list: () => [...records.values()].map(publicRecord),
     /**
-     * Gives the next download `frameId` begins to `invocation`. Disposed when the action ends, the lease still claims a
-     * download that begins within `DOWNLOAD_CLAIM_MS`, unless another action of the document arms its own first.
+     * Gives the next download the document `loaderId` of frame `frameId` begins to `invocation`; a download another
+     * document begins is cancelled. `settle` tells, once the action has run, the document a navigation of the action
+     * committed, whose downloads are then the action's instead. Disposed when the action ends, the lease still claims
+     * a download that begins within `DOWNLOAD_CLAIM_MS`, unless another action of the frame arms its own first.
      */
     arm(frameId: string, loaderId: string, invocation: NodeBrowserInvocation) {
       const previous = leases.get(frameId);
@@ -213,12 +227,29 @@ export async function createNodeBrowserDownloads(options: {
       clearTimeout(previous?.expiry);
       let arrive!: (record: DownloadRecord) => void;
       const arrived = new Promise<DownloadRecord>(resolve => { arrive = resolve; });
-      const lease: Lease = { invocation, loaderId, arrive };
-      leases.set(frameId, lease);
+      const decision = Promise.withResolvers<void>();
+      const lease: Lease = { invocation, loaderId, arrive, decided: decision.promise, decide: decision.resolve };
+      let key = frameId;
+      leases.set(key, lease);
       return Object.freeze({ arrived, get claimed() { return lease.claimed; },
+        settle(next?: { frameId: string; loaderId: string }): void {
+          const other = next && next.frameId !== key ? leases.get(next.frameId) : undefined;
+          // A frame whose own action still runs keeps its lease.
+          if (next && leases.get(key) === lease && lease.expiry === undefined && (!other || other.expiry !== undefined)) {
+            if (next.frameId !== key) {
+              clearTimeout(other?.expiry);
+              leases.delete(key);
+              key = next.frameId;
+              leases.set(key, lease);
+            }
+            lease.loaderId = next.loaderId;
+          }
+          lease.decide();
+        },
         dispose(): void {
-          if (leases.get(frameId) !== lease || lease.expiry !== undefined) return;
-          lease.expiry = setTimeout(() => { if (leases.get(frameId) === lease) leases.delete(frameId); }, DOWNLOAD_CLAIM_MS);
+          lease.decide();
+          if (leases.get(key) !== lease || lease.expiry !== undefined) return;
+          lease.expiry = setTimeout(() => { if (leases.get(key) === lease) leases.delete(key); }, DOWNLOAD_CLAIM_MS);
         } });
     },
     wait(id: string, timeoutMs: number, signal: AbortSignal) {

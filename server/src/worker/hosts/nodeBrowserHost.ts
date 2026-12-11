@@ -25,10 +25,23 @@ import type { RuntimeBrowserDialogReceipt } from '@/core/browser/runtimeBrowserO
 import { createNodeBrowserNetwork } from './nodeBrowserNetwork';
 import { createNodeBrowserDownloads, DOWNLOAD_CLAIM_MS } from './nodeBrowserDownloads';
 import type { AuthorizedBrowserCall, NodeBrowserInvocation } from './nodeBrowserCatalog';
-import { addressOf, NodeBrowserActionError, NOT_SENT_UNANSWERED, SENT_UNANSWERED, type NodeBrowserActionOutcome } from './nodeBrowserWorld';
+import { addressOf, NodeBrowserActionError, NOT_SENT_UNANSWERED, PageChangedDuringObservation, SENT_UNANSWERED,
+  type NodeBrowserActionOutcome } from './nodeBrowserWorld';
+import { KEY_FOCUS_UNKNOWN, keyTarget } from './browserKeyFocus';
 import { prepareBrowserUpload } from './nodeBrowserFiles';
 
 declare const __NODE_BROWSER_CONTENT_SOURCE__: string;
+
+interface DocumentTree { frame: { id: string; loaderId: string }; childFrames?: DocumentTree[] }
+/** The document native frame `frameId` of `tree` shows, or undefined when the tree holds no such frame. */
+function frameDocument(tree: DocumentTree, frameId: string): string | undefined {
+  if (tree.frame.id === frameId) return tree.frame.loaderId;
+  for (const child of tree.childFrames ?? []) {
+    const found = frameDocument(child, frameId);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
 
 /** The frame an action targets and each frame above it up to the top document, as the permission gate judges them. */
 function frameAncestry<T extends { frameId: string; parentFrameId?: string }>(frames: readonly T[], frameId: string): T[] {
@@ -149,8 +162,8 @@ export async function createNodeBrowserHost(options: {
       for (const tab of tabs.values()) {
         const record = tab.resource.findNative(frameId);
         if (!record) continue;
-        const actual = await record.world.currentFrame();
-        if (actual.id === frameId && actual.loaderId === loaderId) return true;
+        // The frame tree shows the frame's document now, also one no observation recorded yet.
+        return frameDocument((await record.session.send('Page.getFrameTree')).frameTree, frameId) === loaderId;
       }
       return false;
     },
@@ -471,11 +484,17 @@ export async function createNodeBrowserHost(options: {
     const frames = navigation || !tab ? [] : readPage ? await tab.resource.frames() : tab.resource.observed();
     const explicit = typeof input.frameId === 'string' ? input.frameId : undefined;
     if (explicit && !frames.some(frame => frame.frameId === explicit)) return 'Error: Unknown browser frame';
-    const relevant = explicit ? frameAncestry(frames, explicit) : frames;
+    // A dialog answer acts on the document that opened the dialog, and a key sent to no frame on the focused document,
+    // which is the only document the key reaches.
+    if (name === 'abu-browser__handle_dialog' && tab?.pairing) await tab.pairing;
+    const source = name === 'abu-browser__handle_dialog' && tab?.dialog ? tab.resource.dialogSource(tab.dialog.opening) : undefined;
+    const focused = !explicit && name === 'abu-browser__keyboard' && tab && readPage ? await focusedRecord(tab) : undefined;
+    if (focused && 'refused' in focused) return 'Error: ' + focused.refused;
+    if (focused && !frames.some(frame => frame.frameId === focused.frameId)) return 'Error: ' + KEY_FOCUS_UNKNOWN;
+    const reached = explicit ?? focused?.frameId;
+    const relevant = reached ? frameAncestry(frames, reached) : frames;
     const origins = Object.fromEntries(relevant.flatMap(frame => frame.origin ? [[frame.frameId, frame.origin]] : []));
-    // A dialog answer acts on the document that opened the dialog, and a key sent to no frame on the focused document.
-    const acted = explicit ?? (name === 'abu-browser__handle_dialog' && tab?.dialog ? tab.resource.dialogSource(tab.dialog.opening).frameId
-      : name === 'abu-browser__keyboard' && tab && readPage ? (await focusedRecord(tab)).frameId : 'f0');
+    const acted = explicit ?? source?.frameId ?? focused?.frameId ?? 'f0';
     const paymentFrames = tab && !navigation && actsOnPage(name, input) ? await paymentFramesOf(tab, frames, acted, readPage) : [];
     const approvedConfig = options.config();
     const gate = listing ? undefined : evaluateCloudBrowserAction({ config: approvedConfig, mode: options.mode,
@@ -485,9 +504,9 @@ export async function createNodeBrowserHost(options: {
     if (handled) return handled.decision === 'allow' ? 'The person completed the browser step.' : 'The person declined the browser step.';
     if (tab && gate?.outcome === 'pauseForPayment') {
       if (!readPage) {
-        if (tab.pairing) await tab.pairing;
-        // A dialog of a payment website keeps the page from answering until it closes; the person pays there.
-        if (isHighRiskUrl(tab.resource.page.url()) && tab.dialog && !tab.dialog.responding) {
+        // A dialog of a payment website, on the page or in the frame that opened it, keeps the page from answering
+        // until it closes; the person pays there.
+        if (source && tab.dialog && !tab.dialog.responding && [tab.resource.page.url(), source.url].some(url => isHighRiskUrl(url))) {
           await answerDialog(tab, false, undefined, true);
           return PAYMENT_DIALOG_CLOSED;
         }
@@ -579,23 +598,28 @@ export async function createNodeBrowserHost(options: {
     if (invocation.signal.aborted) stop();
     try { return await operation.result; } finally { invocation.signal.removeEventListener('abort', stop); }
   }
-  /**
-   * The frame whose document receives a key pressed on the page: the one document that holds the focus with no frame
-   * focused in it (a frame that holds the focus passes it on to its own document), else the top document.
-   */
+  /** The document that receives a key pressed on the page (`keyTarget`), or why no key may be pressed. */
   async function focusedRecord(tab: Tab) {
     await tab.resource.page.bringToFront();
-    const holding = [];
-    for (const frame of await tab.resource.frames()) {
-      const record = tab.resource.resolve(frame.frameId);
-      if (await record.world.focusedNode() !== null) holding.push(record);
+    return keyTarget(() => tab.resource.resolve(), record => record.world.focusTarget(), nativeId => tab.resource.findNative(nativeId),
+      async () => { await tab.resource.frames(); });
+  }
+  /**
+   * Whether the document of `record` still receives the keys of the page: it has the focus, on an element. The check
+   * and the key are two browser commands, so a page that moves its focus in between receives that key elsewhere.
+   */
+  async function keepsFocus(record: ReturnType<NodeBrowserPage['resolve']>): Promise<boolean> {
+    const [target] = await Promise.allSettled([record.world.focusTarget()]);
+    if (target.status === 'rejected') {
+      if (target.reason instanceof PageChangedDuringObservation) return false;
+      throw target.reason;
     }
-    if (holding.length > 1) throw new RuntimeCapabilityFailure('More than one document holds the keyboard focus');
-    return holding[0] ?? tab.resource.resolve();
+    return !!target.value && 'node' in target.value;
   }
   /** Presses a key in the focused document, which has to be the frame `judged` the payment check judged. */
   async function keyboard(tab: Tab, payload: Record<string, unknown>, invocation: NodeBrowserInvocation, judged: string): Promise<NodeBrowserActionOutcome> {
     const record = await focusedRecord(tab);
+    if ('refused' in record) throw new NodeBrowserActionError(record.refused);
     if (record.frameId !== judged) throw new NodeBrowserActionError(KEY_FOCUS_MOVED);
     const expected = record.frameId === 'f0' ? invocation.authorization.expectedOrigin
       : invocation.authorization.expectedFrameOrigins?.[record.frameId];
@@ -603,11 +627,16 @@ export async function createNodeBrowserHost(options: {
     invocation.signal.throwIfAborted();
     const event = keyEventFor({ key: String(payload.key), modifiers: payload.modifiers as string[] | undefined });
     const message = `Key press: ${String(payload.key)}`;
-    const pressed = await untilStopped(record.world.input(() => tab.resource.session.send('Input.dispatchKeyEvent',
-      { ...event, type: event.text ? 'keyDown' : 'rawKeyDown', unmodifiedText: event.text })), invocation);
+    const pressed = await untilStopped(record.world.input(async () => {
+      if (!await keepsFocus(record)) throw new NodeBrowserActionError(KEY_FOCUS_MOVED);
+      return tab.resource.session.send('Input.dispatchKeyEvent', { ...event, type: event.text ? 'keyDown' : 'rawKeyDown', unmodifiedText: event.text });
+    }), invocation);
     // The key's release belongs to the document that received the press.
     if (pressed.navigated !== undefined) return { ...pressed, value: { success: true, message } };
     invocation.signal.throwIfAborted();
+    if (!await keepsFocus(record)) {
+      return { value: { success: true, message: `${message}. The keyboard focus moved to another frame while the key was down; its release was not sent.` } };
+    }
     await tab.resource.session.send('Input.dispatchKeyEvent', { key: event.key, code: event.code, windowsVirtualKeyCode: event.windowsVirtualKeyCode,
       modifiers: event.modifiers, type: 'keyUp' });
     return { value: { success: true, message } };
@@ -689,10 +718,13 @@ export async function createNodeBrowserHost(options: {
           const target = typeof payload.frameId === 'string' ? tab.resource.resolve(payload.frameId) : main;
           const navigating = action === 'navigate' && typeof payload.url === 'string';
           const topUrl = navigating ? String(payload.url) : tab.resource.page.url();
-          const relevant = navigating ? [] : typeof payload.frameId === 'string' ? frameAncestry(frames, payload.frameId) : frames;
-          // A key the model sends to no frame goes to the document that holds the focus.
-          const actedFrame = typeof payload.frameId === 'string' ? payload.frameId
-            : action === 'keyboard' && readPage ? (await focusedRecord(tab)).frameId : 'f0';
+          // A key the model sends to no frame goes to the document that holds the focus, and reaches no other.
+          const focused = typeof payload.frameId !== 'string' && action === 'keyboard' && readPage ? await focusedRecord(tab) : undefined;
+          if (focused && 'refused' in focused) throw new NodeBrowserActionError(focused.refused);
+          if (focused && !frames.some(frame => frame.frameId === focused.frameId)) throw new NodeBrowserActionError(KEY_FOCUS_UNKNOWN);
+          const reached = typeof payload.frameId === 'string' ? payload.frameId : focused?.frameId;
+          const relevant = navigating ? [] : reached ? frameAncestry(frames, reached) : frames;
+          const actedFrame = reached ?? 'f0';
           const paymentFrames = !navigating && actsOnPage(invocation.toolName, invocation.input)
             ? await paymentFramesOf(tab, frames, actedFrame, readPage) : [];
           const facts = { mode: options.mode, ceiling: options.ceiling, name: invocation.toolName, input: invocation.input,
@@ -795,7 +827,10 @@ export async function createNodeBrowserHost(options: {
                 if (invocation.signal.aborted) abortWait();
               });
               try {
-                await dom(tab, 'click', payload, invocation, limitMs);
+                // A page the click opened in the frame or the whole tab, as a "your download starts shortly" page
+                // does, begins the download the person asked for.
+                const reached = (await dom(tab, 'click', payload, invocation, limitMs)).document;
+                armed.settle(reached && (reached.frameId === frame.nativeId || reached.frameId === tab.network.nativeId) ? reached : undefined);
                 const claimed = await Promise.race([armed.arrived, stopped, new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), waitMs); })]);
                 invocation.signal.throwIfAborted();
                 data = claimed ? await downloads.wait(claimed.id, waitMs, invocation.signal)
@@ -823,6 +858,8 @@ export async function createNodeBrowserHost(options: {
             const armed = action === 'click' ? downloads.arm(target.nativeId, target.loaderId, invocation) : undefined;
             try {
               const outcome = await dom(tab, action, forwarded, invocation, limitMs);
+              // A click's downloads are those of the document it acted on.
+              armed?.settle();
               data = outcomeData(outcome);
               // A navigation that ended with no document is a download Chromium reports just after it ends.
               const claimed = armed && !armed.claimed && outcome.stopped ? await claimWithin(armed, invocation) : armed?.claimed;

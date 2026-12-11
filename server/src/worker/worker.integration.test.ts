@@ -787,6 +787,42 @@ describe('worker', () => {
     expect(JSON.parse(toolResults(run.model.calls[4])['abu-browser__snapshot'])).toMatchObject({ title: 'Checkout' });
   }, 60_000);
 
+  it('closes at once a dialog a payment frame of a shop page opens when the model answers it, and the task goes on', async () => {
+    const frameReady = Promise.withResolvers<void>();
+    const site = await twoSiteServer((url, response) => {
+      const port = new URL(site.page).port;
+      if (url === '/shop') response.end(`<title>Shop</title><h1>Mug</h1><iframe src="http://www.paypal.com:${port}/smart/buttons" width="200" height="45"></iframe>`);
+      else if (url.startsWith('/smart/buttons')) {
+        response.end('<button>Pay now</button><script>new Image().src = "/frame-ready";'
+          + 'setTimeout(() => { alert("Session about to expire"); }, 2500)</script>');
+      } else {
+        if (url === '/frame-ready') frameReady.resolve();
+        response.writeHead(204).end();
+      }
+    });
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/shop' } }] };
+      const tabId = openedTab(call);
+      if (index === 1) {
+        // The model reads the page once the payment frame shows its own document, before the frame asks anything.
+        await frameReady.promise;
+        return { calls: [{ id: 'read-page', name: 'abu-browser__snapshot', input: { tabId } }] };
+      }
+      if (index === 2) {
+        await delay(3_000);
+        return { calls: [{ id: 'read', name: 'abu-browser__get_dialog', input: { tabId } }] };
+      }
+      if (index === 3) return { calls: [{ id: 'answer', name: 'abu-browser__handle_dialog', input: { tabId, action: 'dismiss' } }] };
+      if (index === 4) return { calls: [{ id: 'look', name: 'abu-browser__snapshot', input: { tabId } }] };
+      return 'Finished.';
+    }, () => {}, allowActions, ['--host-resolver-rules=MAP www.paypal.com 127.0.0.1']);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(JSON.parse(toolResults(run.model.calls[3])['abu-browser__get_dialog'])).toMatchObject({ pending: true, dialog: { message: 'Session about to expire' } });
+    expect(toolResults(run.model.calls[4])['abu-browser__handle_dialog'])
+      .toBe('Error: The payment page opened a dialog, which was closed. The person handles the payment themselves.');
+    expect(JSON.parse(toolResults(run.model.calls[5])['abu-browser__snapshot'])).toMatchObject({ title: 'Shop' });
+  }, 60_000);
+
   it.each([
     ['a shop page that loads Stripe.js, which adds its hidden metrics frame', 'js.stripe.com',
       (port: number) => `<script src="http://js.stripe.com:${port}/v3/"></script>`, []],
@@ -870,6 +906,87 @@ describe('worker', () => {
     await delay(500);
     expect(requested.filter(url => url.startsWith('/frame-key'))).toEqual([]);
   }, 60_000);
+
+  it('sends no key release into a payment frame the page focuses when the key goes down', async () => {
+    const requested: string[] = [];
+    const focused = Promise.withResolvers<void>();
+    const site = await twoSiteServer((url, response) => {
+      requested.push(url);
+      const port = new URL(site.page).port;
+      if (url === '/shop') {
+        response.end(`<title>Shop</title><input id="q"><iframe id="p" src="http://www.paypal.com:${port}/smart/buttons" style="width:1px;height:1px;border:0"></iframe>`
+          + '<script>q.onkeydown = event => { new Image().src = "/top-key?" + event.key; p.focus(); };'
+          + ' p.onload = () => { q.focus(); new Image().src = "/focused?" + (document.activeElement === q); };</script>');
+      } else if (url.startsWith('/smart/buttons')) {
+        response.end(`<script>document.addEventListener('keyup', event => { new Image().src = 'http://127.0.0.1:${port}/frame-keyup?' + event.key; });</script>`);
+      } else {
+        if (url === '/focused?true') focused.resolve();
+        response.writeHead(204).end();
+      }
+    });
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/shop' } }] };
+      if (index === 1) {
+        await focused.promise;
+        return { calls: [{ id: 'key', name: 'abu-browser__keyboard', input: { tabId: openedTab(call), key: 'a' } }] };
+      }
+      return 'Finished.';
+    }, () => {}, allowActions, ['--host-resolver-rules=MAP www.paypal.com 127.0.0.1']);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(JSON.parse(toolResults(run.model.calls[2])['abu-browser__keyboard'])).toMatchObject({ success: true,
+      message: 'Key press: a. The keyboard focus moved to another frame while the key was down; its release was not sent.' });
+    expect(requested).toContain('/top-key?a');
+    await delay(500);
+    expect(requested.filter(url => url.startsWith('/frame-keyup'))).toEqual([]);
+  }, 60_000);
+
+  it.each([
+    ['a sandboxed frame', (port: number) => `<iframe id="s" sandbox="allow-scripts" srcdoc="${frameKeys(port)}"></iframe>`],
+    ['a frame of a data address', (port: number) => `<iframe id="s" src="data:text/html,${encodeURIComponent(frameKeys(port))}"></iframe>`],
+  ] as const)('presses the key of the model in the top document of a page that embeds %s, and refuses it while that frame holds the focus', async (_case, embed) => {
+    const requested: string[] = [];
+    const focused = Promise.withResolvers<void>();
+    const framed = Promise.withResolvers<void>();
+    const site = await twoSiteServer((url, response) => {
+      requested.push(url);
+      const port = Number(new URL(site.page).port);
+      if (url === '/page') {
+        // The page moves the focus into the frame a moment after the first key.
+        response.end(`<title>Page</title><input id="q" onkeydown="new Image().src = '/top-key?' + event.key;`
+          + ` setTimeout(() => { s.focus(); new Image().src = '/framed?' + (document.activeElement === s); }, 300)">${embed(port)}`
+          + '<script>s.onload = () => { q.focus(); new Image().src = "/focused?" + (document.activeElement === q); };</script>');
+      } else {
+        if (url === '/focused?true') focused.resolve();
+        if (url === '/framed?true') framed.resolve();
+        response.writeHead(204).end();
+      }
+    });
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/page' } }] };
+      const tabId = openedTab(call);
+      if (index === 1) {
+        await focused.promise;
+        return { calls: [{ id: 'top', name: 'abu-browser__keyboard', input: { tabId, key: 'Enter' } }] };
+      }
+      if (index === 2) {
+        await framed.promise;
+        return { calls: [{ id: 'framed', name: 'abu-browser__keyboard', input: { tabId, key: 'x' } }] };
+      }
+      return 'Finished.';
+    }, () => {}, allowActions);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(JSON.parse(toolResults(run.model.calls[2])['abu-browser__keyboard'])).toEqual({ success: true, message: 'Key press: Enter' });
+    expect(requested).toContain('/top-key?Enter');
+    expect(toolResults(run.model.calls[3])['abu-browser__keyboard'])
+      .toBe('Error: The keyboard focus is in an embedded document that is not a web page; the key was not pressed.');
+    await delay(500);
+    expect(requested.filter(url => url.startsWith('/frame-key'))).toEqual([]);
+  }, 60_000);
+
+  /** A frame document that reports each key it receives to the page's server. */
+  function frameKeys(port: number) {
+    return `<script>document.addEventListener('keydown', event => { new Image().src = 'http://127.0.0.1:${port}/frame-key?' + event.key; });</script>`;
+  }
 
   it.each([
     ['an empty window that the page then sends to its address', 'const w = window.open(\'\', \'_blank\'); setTimeout(() => { w.location = \'/next\'; }, 100);'],
@@ -958,6 +1075,53 @@ describe('worker', () => {
     expect(JSON.parse(toolResults(run.model.calls[2])['abu-browser__click'])).toMatchObject({ navigation: expect.stringContaining('/thanks') });
     expect(JSON.parse(toolResults(run.model.calls[3])['abu-browser__get_downloads'])).toEqual([expect.objectContaining({ filename, state: 'cancelled' })]);
     expect(JSON.parse(toolResults(run.model.calls[4])['abu-browser__snapshot'])).toMatchObject({ title: 'Thanks' });
+    expect(await fs.readdir(path.join(run.root, 'env', 'workspace', 'downloads')).catch(() => [])).toEqual([]);
+  }, 60_000);
+
+  it.each([
+    ['sends itself to the file', 'location.href = "/file";', 'report.bin'],
+    ['makes the file itself', 'const a = document.createElement("a"); a.href = window.URL.createObjectURL(new Blob(["made"])); a.download = "made.txt"; a.click();', 'made.txt'],
+  ] as const)('saves the file of the download tool from the page its click opened, which %s 2 s later', async (_case, start, filename) => {
+    const site = await twoSiteServer((url, response) => {
+      if (url === '/') response.end('<title>Files</title><a id="go" href="/thanks">Download</a>');
+      else if (url === '/thanks') response.end(`<title>Thanks</title><p>Your download starts shortly.</p><script>setTimeout(() => { ${start} }, 2000)</script>`);
+      else if (url === '/file') {
+        response.setHeader('content-type', 'application/octet-stream');
+        response.setHeader('content-disposition', 'attachment; filename="report.bin"');
+        response.end('data');
+      } else response.writeHead(204).end();
+    });
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 1) return { calls: [{ id: 'get', name: 'abu-browser__download', input: { tabId: openedTab(call), action: 'click', locator: '{"css":"#go"}', timeoutMs: 8_000 } }] };
+      return 'Finished.';
+    }, () => {}, allowActions);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(JSON.parse(toolResults(run.model.calls[2])['abu-browser__download'])).toMatchObject({ started: true, complete: true, download: { filename, state: 'completed' } });
+    const [saved, ...others] = await fs.readdir(path.join(run.root, 'env', 'workspace', 'downloads'));
+    expect(others).toEqual([]);
+    expect(saved.endsWith('-' + filename)).toBe(true);
+  }, 60_000);
+
+  it('cancels a download another document of the page begins while the download tool waits, which then finds none, and the task goes on', async () => {
+    const site = await twoSiteServer((url, response) => {
+      if (url === '/') response.end('<title>Files</title><button id="nothing">Prepare</button><script>setTimeout(() => { location.href = "/other"; }, 1500)</script>');
+      else if (url === '/other') response.end('<title>Other</title><script>setTimeout(() => { location.href = "/file"; }, 200)</script>');
+      else if (url === '/file') {
+        response.setHeader('content-type', 'application/octet-stream');
+        response.setHeader('content-disposition', 'attachment; filename="report.bin"');
+        response.end('data');
+      } else response.writeHead(204).end();
+    });
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 1) return { calls: [{ id: 'get', name: 'abu-browser__download', input: { tabId: openedTab(call), action: 'click', locator: '{"css":"#nothing"}', timeoutMs: 5_000 } }] };
+      if (index === 2) return { calls: [{ id: 'files', name: 'abu-browser__get_downloads', input: {} }] };
+      return 'Finished.';
+    }, () => {}, allowActions);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(JSON.parse(toolResults(run.model.calls[2])['abu-browser__download'])).toEqual({ started: false, message: 'That click produced no download. Nothing was saved.' });
+    expect(JSON.parse(toolResults(run.model.calls[3])['abu-browser__get_downloads'])).toEqual([expect.objectContaining({ filename: 'report.bin', state: 'cancelled' })]);
     expect(await fs.readdir(path.join(run.root, 'env', 'workspace', 'downloads')).catch(() => [])).toEqual([]);
   }, 60_000);
 

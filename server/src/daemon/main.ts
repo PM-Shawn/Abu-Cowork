@@ -25,6 +25,10 @@ import { libraryStagingDirectory } from './library';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
 import { holdWorkingFolder } from './heldFolder';
 import { createResults, registerResultMethods } from './results';
+import { registerMirrorMethods } from './mirrors';
+import { registerHandoffMethods } from './handoff';
+import { applyFileOps } from './fileOps';
+import { registerRemoteMethods } from './remote';
 import { createUploads, registerUploadMethods, type Uploads } from './uploads';
 import { createTasks, markWriteBackPending, registerTaskMethods } from './workspaces';
 import { readWorkerSettings } from './workerSettings';
@@ -104,6 +108,8 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   const startedIn = process.cwd();
   holdWorkingFolder(options.dataDir);
   const store = openStore(join(options.dataDir, 'abu.db'));
+  // File changes of handoff steps that committed before the previous daemon stopped.
+  applyFileOps(store);
   rmSync(libraryStagingDirectory(store), { recursive: true, force: true });
   // Offers live in memory: staged downloads and unfinished folder files of a previous run are
   // no longer anyone's. Upload chunks stay; their uploads resume.
@@ -150,11 +156,15 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     uploads?.stop();
     uploads = createUploads(store, started.transfers);
     registerUploadMethods(started.router, uploads);
-    registerResultMethods(started.router, createResults(store, started.transfers));
+    registerMirrorMethods(started.router, store, started.events);
+    registerRemoteMethods(started.router, store, started.registry);
+    const results = createResults(store, started.transfers);
+    registerResultMethods(started.router, results);
     registerCloudFolderMethods(started.router, createCloudFolders(store, started.transfers));
     if (options.runs) {
+      registerHandoffMethods(started.router, store, () => runs!, started.events, async (id) => (await results.changes(id)).changes);
       registerRunMethods(started.router, () => runs!);
-      registerTaskMethods(started.router, createTasks(store, () => runs!));
+      registerTaskMethods(started.router, createTasks(store, () => runs!, started.registry));
     }
     if (automation) registerAutomations(started, automation);
     return started;
@@ -168,7 +178,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir,
       // What the paired desktops synced, read again for each run.
       settings: () => readWorkerSettings(store), deviceTools: () => listDeviceTools(store),
-      egress: (envId) => new EgressProxy(envId),
+      deviceSessions: () => link.registry, egress: (envId) => new EgressProxy(envId),
       onRunEnded: (conversationId) => markWriteBackPending(store, conversationId),
     });
     automation = new AutomationService(store, runs, () => link.events);

@@ -6,6 +6,7 @@ import type { ComponentProps, ReactElement } from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import ChatView from './ChatView';
+import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useEnterpriseStore } from '@/stores/enterpriseStore';
@@ -62,7 +63,7 @@ vi.mock('./ChatMessageList', async () => {
 
 // The frame is under test; the message rows, the composer and the strips above it are not.
 vi.mock('./MessageGroup', () => ({ default: () => null }));
-vi.mock('./ChatInput', () => ({ default: () => null }));
+vi.mock('./ChatInput', () => ({ default: () => <div data-testid="chat-composer" /> }));
 vi.mock('./AgentStatusStrip', () => ({ default: () => null }));
 vi.mock('./QueuedMessagesStrip', () => ({ default: () => null }));
 
@@ -178,7 +179,17 @@ describe('ChatView frame', () => {
 
   afterEach(() => {
     cleanup();
+    useHandoffStore.setState({ outgoing: {} });
     vi.useRealTimers();
+  });
+
+  it('replaces the composer with the read-only notice while awaiting the cloud receipt', async () => {
+    const id = setupConversation();
+    render(<ChatView />);
+    expect(await screen.findByTestId('chat-composer')).toBeInTheDocument();
+    act(() => useHandoffStore.setState({ outgoing: { [id]: { serverId: 'server', deviceId: 'office', requestId: 'move', queuedInputs: [], locationRevision: 0 } } }));
+    expect(screen.queryByTestId('chat-composer')).toBeNull();
+    expect(screen.getByText(getI18n().cloudRun.localDispatchUnavailable)).toBeInTheDocument();
   });
 
   it('shows one loading line while a task is read from disk', () => {

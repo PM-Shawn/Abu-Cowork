@@ -7,6 +7,7 @@ import { initPlatform, isWindows } from '../../../utils/platform';
 import { extractUsername } from '../../../utils/pathUtils';
 import { invokeTaskCommand, isTaskCommandAbortedError } from './scopedCommand';
 import { FileOperationDenied } from '@/core/tools/fileOperation';
+import type { ReadFileAccess } from '@/core/tools/fileOperationHost';
 
 export interface CommandOutput {
   stdout: string;
@@ -125,23 +126,23 @@ export const ARCHIVE_EXTENSIONS = new Set(['.zip', '.tar', '.tar.gz', '.tgz', '.
  * - .docx: Extracts XML text from the docx zip structure (no Python needed)
  * - .pptx: Falls back to Python python-pptx
  */
-export async function extractOfficeText(filePath: string, ext: string, context?: ToolExecutionContext): Promise<string> {
+export async function extractOfficeText(filePath: string, ext: string, context?: ToolExecutionContext, files: ReadFileAccess | undefined = context?.files): Promise<string> {
   if (ext === '.xlsx' || ext === '.xls') {
-    return extractXlsxText(filePath, context);
+    return extractXlsxText(filePath, files);
   }
   if (ext === '.docx') {
-    return extractDocxText(filePath, context);
+    return extractDocxText(filePath, files);
   }
   if (ext === '.pptx') {
-    return extractPptxViaPython(filePath, context);
+    return extractPptxViaPython(filePath, context, files);
   }
   return `Error: Unsupported Office format: ${ext}`;
 }
 
 /** Extract Excel text using the xlsx npm package (already in dependencies) */
-async function extractXlsxText(filePath: string, context?: ToolExecutionContext): Promise<string> {
+async function extractXlsxText(filePath: string, files?: ReadFileAccess): Promise<string> {
   try {
-    const data = new Uint8Array(await (context?.files?.readFile(filePath) ?? readBinFile(filePath)));
+    const data = new Uint8Array(await (files?.readFile(filePath) ?? readBinFile(filePath)));
     const XLSX = await import('xlsx');
     const workbook = XLSX.read(data, { type: 'array' });
     const lines: string[] = [];
@@ -166,9 +167,9 @@ async function extractXlsxText(filePath: string, context?: ToolExecutionContext)
 }
 
 /** Extract Word document text by parsing the docx XML structure (docx = zip of XML files) */
-async function extractDocxText(filePath: string, context?: ToolExecutionContext): Promise<string> {
+async function extractDocxText(filePath: string, files?: ReadFileAccess): Promise<string> {
   try {
-    const data = new Uint8Array(await (context?.files?.readFile(filePath) ?? readBinFile(filePath)));
+    const data = new Uint8Array(await (files?.readFile(filePath) ?? readBinFile(filePath)));
     // docx is a zip file — use fflate to decompress and read word/document.xml
     const { unzipSync } = await import('fflate');
     const unzipped = unzipSync(data);
@@ -221,12 +222,12 @@ for i, slide in enumerate(prs.slides, 1):
             print(shape.text)`;
 
 /** Extract PowerPoint text via Python (python-pptx) — no JS alternative */
-async function extractPptxViaPython(filePath: string, context?: ToolExecutionContext): Promise<string> {
+async function extractPptxViaPython(filePath: string, context?: ToolExecutionContext, files?: ReadFileAccess): Promise<string> {
   const pyBin = isWindows() ? 'python' : 'python3';
 
   try {
-    const output = context?.files
-      ? await context.files.runProcessor(filePath, pyBin, ['-c', PPTX_SCRIPT, null])
+    const output = files
+      ? await files.runProcessor(filePath, pyBin, ['-c', PPTX_SCRIPT, null])
       : await invokeTaskCommand<CommandOutput>('run_argv_command', {
       program: pyBin,
       args: ['-c', PPTX_SCRIPT, filePath],
@@ -249,10 +250,10 @@ async function extractPptxViaPython(filePath: string, context?: ToolExecutionCon
 /**
  * List contents of an archive file using system commands.
  */
-export async function listArchiveContents(filePath: string, ext: string, context?: ToolExecutionContext): Promise<string> {
-  if (context?.files) {
+export async function listArchiveContents(filePath: string, ext: string, context?: ToolExecutionContext, files: ReadFileAccess | undefined = context?.files): Promise<string> {
+  if (files) {
     if (ext === '.gz') {
-      const output = await context.files.runProcessor(filePath, 'file', [null]);
+      const output = await files.runProcessor(filePath, 'file', [null]);
       return output.code === 0 ? output.stdout : `Error listing archive: ${output.stderr}`;
     }
     const script = ext === '.zip'
@@ -261,7 +262,7 @@ export async function listArchiveContents(filePath: string, ext: string, context
     if (!['.zip', '.tar', '.tar.gz', '.tgz'].includes(ext)) {
       return `Archive listing not supported for ${ext}. Use run_command to extract.`;
     }
-    const output = await context.files.runProcessor(filePath, isWindows() ? 'python' : 'python3', ['-c', script, null]);
+    const output = await files.runProcessor(filePath, isWindows() ? 'python' : 'python3', ['-c', script, null]);
     return output.code === 0 ? output.stdout || 'Archive is empty.' : `Error listing archive: ${output.stderr}`;
   }
   // Windows zip uses a complex inline .NET PowerShell pipeline; keep that

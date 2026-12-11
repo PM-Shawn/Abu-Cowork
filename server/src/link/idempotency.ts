@@ -5,9 +5,20 @@ import { RetryableRpcFailure, RpcFailure } from './rpcFailure';
 
 /** How long a `clientRequestId` keeps its answer (tech plan §8.1, "幂等"). */
 export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+/**
+ * How long a handoff request's outcome stays: its receipt, the answer kept with it and the
+ * refusal of a move back. A later request with the same id is a new request.
+ */
+export const HANDOFF_RECORD_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const REFUSAL_PREFIX = 'handoff:refusal:';
 
 export function pruneRequestResults(store: Store): void {
-  store.db.prepare('DELETE FROM request_results WHERE created_at <= ?').run(store.now() - IDEMPOTENCY_TTL_MS);
+  const expired = store.now() - HANDOFF_RECORD_TTL_MS;
+  store.db.prepare('DELETE FROM handoff_receipts WHERE created_at <= ?').run(expired);
+  store.db.prepare('DELETE FROM settings WHERE substr(key,1,?)=? AND updated_at <= ?').run(REFUSAL_PREFIX.length, REFUSAL_PREFIX, expired);
+  store.db.prepare(`DELETE FROM request_results WHERE created_at <= ? AND NOT EXISTS (
+    SELECT 1 FROM handoff_receipts h WHERE h.device_id=request_results.device_id AND h.request_id=request_results.request_id
+  )`).run(store.now() - IDEMPOTENCY_TTL_MS);
 }
 
 function canonical(value: unknown): unknown {
@@ -39,9 +50,42 @@ const ASKED_AGAIN = new Set(['library.files.put', 'uploads.begin', 'uploads.put'
  */
 export class IdempotencyCache {
   private readonly store: Store;
+  private readonly forwarding = new Map<string, { digest: string; reply: Promise<unknown> }>();
 
   constructor(store: Store) {
     this.store = store;
+  }
+
+  async forward(deviceId: string, method: string, params: Record<string, unknown>, send: () => Promise<unknown>): Promise<unknown> {
+    const requestId = String(params.clientRequestId);
+    const key = JSON.stringify([deviceId, requestId]);
+    const digest = digestOf(method, params);
+    const conflict = () => new RpcFailure(RpcErrorCode.requestConflict, 'Request content changed');
+    const inFlight = this.forwarding.get(key);
+    if (inFlight) {
+      if (inFlight.digest !== digest) throw conflict();
+      return inFlight.reply;
+    }
+    const { db } = this.store;
+    pruneRequestResults(this.store);
+    const existing = db.prepare('SELECT digest,result FROM request_results WHERE device_id=? AND request_id=?').get(deviceId, requestId);
+    if (existing) {
+      if (existing.digest !== digest) throw conflict();
+      const outcome: Outcome = JSON.parse(String(existing.result));
+      if ('error' in outcome) throw new RpcFailure(outcome.error.code, outcome.error.message);
+      return outcome.result;
+    }
+    // A daemon restart after delivery cannot safely repeat an operation on another computer.
+    const uncertain = { error: { code: RpcErrorCode.internalError, message: 'The remote computer did not confirm the outcome' } };
+    db.prepare('INSERT INTO request_results VALUES (?,?,?,?,?)').run(deviceId, requestId, digest, JSON.stringify(uncertain), this.store.now());
+    const save = (outcome: Outcome) => db.prepare('UPDATE request_results SET result=? WHERE device_id=? AND request_id=?')
+      .run(JSON.stringify(outcome), deviceId, requestId);
+    const reply = Promise.resolve().then(send).then(result => { save({ result }); return result; }, (error: unknown) => {
+      if (error instanceof RpcFailure) save({ error: { code: error.code, message: error.message } });
+      throw error;
+    });
+    this.forwarding.set(key, { digest, reply });
+    try { return await reply; } finally { this.forwarding.delete(key); }
   }
 
   async runPrepared(deviceId: string, method: string, params: Record<string, unknown>, prepare: () => Promise<void>, work: () => unknown) {
@@ -68,10 +112,17 @@ export class IdempotencyCache {
         if (!ASKED_AGAIN.has(method)) return JSON.parse(String(existing.result)) as Outcome;
       }
       const reply = this.store.transaction<Outcome>(() => {
+        if (method === 'handoff.toCloud' && db.prepare('SELECT 1 FROM handoff_receipts WHERE device_id=? AND request_id=?').get(deviceId, clientRequestId)) {
+          throw new RpcFailure(RpcErrorCode.alreadyHandled, 'This handoff request was already settled');
+        }
         const result = work();
         if (result instanceof Promise) throw new Error('A request mutation must finish inside its database transaction');
         return { result };
       }, error => {
+        if (method === 'handoff.toCloud' && !(error instanceof RpcFailure)) {
+          console.error('[handoff] Transfer failed:', error);
+          return { error: { code: RpcErrorCode.internalError, message: 'Cloud handoff failed' } };
+        }
         if (!(error instanceof RpcFailure) || error instanceof RetryableRpcFailure) throw error;
         return { error: { code: error.code, message: error.message } };
       });
@@ -80,6 +131,8 @@ export class IdempotencyCache {
       if (!existing && !uploadNeedsSpace) {
         db.prepare('INSERT INTO request_results VALUES (?,?,?,?,?)').run(deviceId, clientRequestId, digest, JSON.stringify(reply), now());
       }
+      if (method === 'handoff.toCloud') db.prepare('INSERT OR IGNORE INTO handoff_receipts(device_id,request_id,state,conversation_id,created_at) VALUES(?,?,?,?,?)')
+        .run(deviceId, clientRequestId, 'error' in reply ? 'rejected' : 'accepted', String(params.conversationId), now());
       return reply;
     });
     if ('error' in outcome) throw new RpcFailure(outcome.error.code, outcome.error.message);

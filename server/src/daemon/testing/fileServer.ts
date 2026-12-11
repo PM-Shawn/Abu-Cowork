@@ -165,7 +165,8 @@ function sessionTransport(device: Device, deps: SessionDeps) {
       write: async (bytes: Uint8Array) => { responses.write(Buffer.from(bytes).toString()); },
     };
     const session = new Session({ acceptBi: async () => stream } as unknown as LinkConnection, device, deps);
-    serving.push(session.run().finally(() => session.dispose()));
+    deps.registry.add(session);
+    serving.push(session.run().finally(() => { session.dispose(); deps.registry.delete(session); }));
     return {
       send: async (line) => { requests.write(Buffer.from(line)); },
       read: async () => { const next = await output.next(); return next.done ? { closeCode: null } : [next.value as string]; },
@@ -187,6 +188,7 @@ export interface FileSession {
 /** Registers `device` (a desktop) and connects its CloudClient to a session with `router`. */
 export async function openFileSession(store: Store, options: {
   router?: MethodRouter;
+  registry?: SessionRegistry;
   events?: EventLog;
   name?: string;
   platform?: 'darwin' | 'win32' | 'linux';
@@ -196,7 +198,7 @@ export async function openFileSession(store: Store, options: {
   const events = options.events ?? createEventLog(store);
   const router = options.router ?? new MethodRouter();
   const deps: SessionDeps = {
-    store, identity, events, router, registry: new SessionRegistry(), idempotency: new IdempotencyCache(store),
+    store, identity, events, router, registry: options.registry ?? new SessionRegistry(), idempotency: new IdempotencyCache(store),
     versions: { serverVersion: '1', protocolVersion: 1, minClientProtocol: 1, capabilities: [] },
   };
   const { transport, serving } = sessionTransport(device, deps);

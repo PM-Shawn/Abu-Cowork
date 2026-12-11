@@ -62,6 +62,7 @@ export const uploadRecordSchema = z.strictObject({
   scan: folderScanSchema.nullable(),
   /** The attachments, copied under `.abu-attachments/` of a folder of the main process (`attachments.ts`). */
   attachments: folderScanSchema.optional(),
+  handoffConversationId: z.string().min(1).optional(),
   task: cloudTaskRequestSchema,
   commitRequestId: requestId,
   createRequestId: requestId,

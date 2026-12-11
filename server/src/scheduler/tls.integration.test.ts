@@ -23,6 +23,8 @@ import { defaultVersions } from '../link/services';
 import { MethodRouter, Session, SessionRegistry } from '../link/session';
 import { createEventLog } from '../link/events';
 import { IdempotencyCache } from '../link/idempotency';
+import { TransferRegistry } from '../link/transfers';
+import { createCloudFolders, registerCloudFolderMethods } from '../daemon/cloudFolders';
 import { registerAutomationMethods } from './schedules';
 import { SqliteSchedules, SqliteTriggers } from './stores';
 
@@ -181,6 +183,7 @@ it('returns the ACME refusal to the paired desktop without saving the trigger, t
   const triggers = new SqliteTriggers(store);
   registerAutomationMethods(router, { schedules: new SqliteSchedules(store), triggers,
     origin: () => 'https://' + host, ensureCertificate: () => manager.ensureCertificate(), sourcesChanged: () => {}, checkSource: () => {} });
+  registerCloudFolderMethods(router, createCloudFolders(store, new TransferRegistry(store.now)));
   const trigger = {
     id: 'monitor', name: 'Monitor', status: 'active', location: 'cloud', timezone: 'UTC',
     source: { type: 'http' }, filter: { type: 'always' }, action: { prompt: 'Report' },

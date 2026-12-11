@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { pairChannel } from '../pairing.ts';
-import { ack, base64, empty, id, mutation, name, timestamp, uint, versionNumber } from './common.ts';
+import { ack, base64, empty, id, jsonObject, mutation, name, timestamp, uint, versionNumber } from './common.ts';
 
 const capabilities = z.array(id);
 const deviceType = z.enum(['desktop', 'mobile', 'web']);
@@ -32,6 +32,7 @@ export const sessionMethods = {
     params: z.strictObject({
       active: z.boolean(), foregroundConversationId: id.nullable().optional(),
       allowRemoteControl: z.boolean().optional(),
+      computerTool: z.strictObject({ description: z.string(), inputSchema: jsonObject }).optional(),
     }),
     result: ack,
   },

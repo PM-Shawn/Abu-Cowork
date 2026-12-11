@@ -187,6 +187,8 @@ export async function bundlePrograms(program) {
     platform: 'node',
     target: 'node24',
     external: ['@abu/link-native'],
+    // The package's `main` is a UMD build whose `require` calls the bundler cannot follow.
+    alias: { 'jsonc-parser': 'jsonc-parser/lib/esm/main.js' },
     banner: { js: "import { createRequire as __releaseRequire } from 'node:module';\nconst require = __releaseRequire(import.meta.url);" },
   });
   await buildWorker({ outfile: join(program, 'bin/abu-worker.mjs') });
@@ -355,7 +357,7 @@ async function buildRelease(stage, cn, global, key) {
 export function programEntries(cpu) {
   return [
     'bin/abu', 'bin/abu-server.mjs', 'bin/abu-worker.mjs', 'node/bin/node', 'migrations/0001_init.sql', 'migrations/0002_automations.sql',
-    'migrations/0003_external_ops_reminded_at.sql', 'migrations/0004_cloud_transfers.sql',
+    'migrations/0003_external_ops_reminded_at.sql', 'migrations/0004_cloud_transfers.sql', 'migrations/0005_handoff_storage.sql',
     'resources/builtin-skills/init/SKILL.md',
     'supervisor/abu-envctl', 'supervisor/abu-envctl.service', 'supervisor/runsc', 'supervisor/abu-supervisor.mjs',
     'supervisor/gvisor-bin/gvisor_sentry',

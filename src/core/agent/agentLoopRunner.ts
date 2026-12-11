@@ -184,6 +184,7 @@ import { AgentLoopDispatchError, wrapAgentLoopDispatchError } from './agentLoopD
 import { isPayloadTooLargeError } from '../ipc/payloadTooLarge';
 import { paramsBuildDisplayMessage } from './paramsBuildFailure';
 import { waitForConversationStarts } from './conversationStartHold';
+import { isConversationHandoffActive, trackLocalDispatch } from '@/core/cloud/localDispatchHandoff';
 import { recordFileVersion, recordedFileVersion, type FileVersion } from '../tools/fileReadRecords';
 import {
   isInProcessAgentEnvironment,
@@ -515,6 +516,11 @@ export function findRunSessionForConversation(conversationId: string): RunSessio
     if (session.conversationId === conversationId) return session;
   }
   return undefined;
+}
+
+export function findHandoffRunSessions(conversationId: string): RunSession[] {
+  return [...sessions.values()].filter(session =>
+    session.conversationId === conversationId && !session.terminal && !session.terminalPublished);
 }
 
 /**
@@ -3368,13 +3374,18 @@ async function runSingleAgentLoopDispatchedWithOwnership(
   conversationId: string,
   userMessage: string,
   ownership: { messageTaken: boolean },
+  markPrepared: () => void,
   options?: AgentLoopOptions,
 ): Promise<AgentLoopDispatchResult> {
   // A redo holds the conversation while it restores files and starts its own
   // run. Every other dispatch waits here first, so the guard below reads the
   // conversation as it is once the redo's run is registered (or has stopped).
   await waitForConversationStarts(conversationId, options?.startHold);
-  const entryConversation = getConversationReader().getConversation(conversationId);
+  const reader = getConversationReader();
+  const entryConversation = reader.getConversation(conversationId);
+  if (entryConversation?.readOnly || reader.getIndexEntry(conversationId)?.readOnly) {
+    return { reason: 'error', error: getI18n().cloudRun.localDispatchUnavailable, messageTaken: false };
+  }
   const inProcessEnvironment = isInProcessAgentEnvironment();
 
   // ── Concurrency guard — see doc above for the two-venue rationale. This
@@ -3441,6 +3452,8 @@ async function runSingleAgentLoopDispatchedWithOwnership(
   // foreground snapshot is task-scoped, so an in-process run, a sidecar run,
   // and any safe pre-commit fallback must all use this exact same identifier.
   const ownedLoopId = options?.loopId ?? generateRunId();
+  const existingHandoffMessage = options?.handoffMessageId && entryConversation?.messages.find(message =>
+    message.id === options?.handoffMessageId && message.runId === ownedLoopId && message.role === 'user');
   options = { ...options, loopId: ownedLoopId };
   if (isInteractiveDesktop(options, entryConversation)) {
     try {
@@ -3500,6 +3513,7 @@ async function runSingleAgentLoopDispatchedWithOwnership(
     // Environment choice (web preview / unit tests): there is no desktop
     // process bridge, so the loop runs in this renderer. Not a failure
     // fallback — Electron never reaches this branch (#549).
+    options.onHandoffDispatchReady?.();
     await ensureBuiltinBrowserRuntime();
     // The loop registers its own run, so this venue begins the record last
     // before handing over to it.
@@ -3509,7 +3523,8 @@ async function runSingleAgentLoopDispatchedWithOwnership(
       const result = await runAgentLoop(
         conversationId,
         userMessage,
-        rendererRuntimeOptions({ ...options, ...(teamTask ? { teamTaskId: teamTask.taskId } : {}) }, (messageId) => {
+        rendererRuntimeOptions({ ...options, ...(teamTask ? { teamTaskId: teamTask.taskId } : {}),
+          ...(existingHandoffMessage ? { prePersistedUserMessageId: existingHandoffMessage.id } : {}) }, (messageId) => {
           ownership.messageTaken = true;
           localUserMessageId = messageId;
           if (messageId) {
@@ -3572,7 +3587,7 @@ async function runSingleAgentLoopDispatchedWithOwnership(
   ensureHandlersRegistered();
 
   const runId = ownedLoopId;
-  const clientMessageId = options?.imageEditRequest?.messageId ?? `msg-${runId}`;
+  const clientMessageId = options?.imageEditRequest?.messageId ?? options?.handoffMessageId ?? `msg-${runId}`;
   logger.debug('agent-loop path selected', { path: 'sidecar', runId, conversationId });
   const runtimeStartedAt = Date.now();
   startRuntimeRun(runId, 'sidecar', 'local_message_persisting', conversationId);
@@ -3582,7 +3597,9 @@ async function runSingleAgentLoopDispatchedWithOwnership(
   const shellAbortController = abortRegistry.getAbortController(conversationId);
   options?.onAbortControllerReady?.(shellAbortController);
   const shellChatDelta = getChatDelta();
-  useChatStore.getState().addMessage(conversationId, {
+  if (existingHandoffMessage) {
+    useChatStore.getState().updateUserMessageRun(conversationId, clientMessageId, { state: 'pending' });
+  } else useChatStore.getState().addMessage(conversationId, {
     id: clientMessageId,
     clientMessageId,
     runId,
@@ -3594,6 +3611,7 @@ async function runSingleAgentLoopDispatchedWithOwnership(
     loopId: runId,
     // Goal mode: an automatic round opens with an internal row, rendered as a
     // round marker rather than a user bubble (see AgentLoopOptions.goalRound).
+    ...(options?.hiddenHandoffMessage ? { isSystem: true } : {}),
     ...(options?.goalRound ? { isSystem: true, goalRound: options.goalRound } : {}),
   });
   ownership.messageTaken = true;
@@ -3687,6 +3705,7 @@ async function runSingleAgentLoopDispatchedWithOwnership(
     // Browser readiness and prompt preparation happen only after the user
     // message is visible and durable, so either operation can fail without
     // making the user's input disappear.
+    options?.onHandoffDispatchReady?.();
     await ensureBuiltinBrowserRuntime();
     params = await buildAgentRunParams(
       runId,
@@ -3959,6 +3978,8 @@ async function runSingleAgentLoopDispatchedWithOwnership(
       0,
       session.transportAbortController!.signal,
     ).then((raw) => ({ source: 'rpc' as const, raw }));
+    // The sidecar has accepted the start and can now honor a handoff boundary.
+    markPrepared();
     const terminalOutcome = terminalPromise.then((terminal) => ({ source: 'terminal' as const, terminal }));
     const outcome = await Promise.race([rpcOutcome, terminalOutcome]);
 
@@ -4350,19 +4371,27 @@ async function runSingleAgentLoopDispatchedWithOwnership(
 async function runSingleAgentLoopDispatched(
   conversationId: string,
   userMessage: string,
+  dispatchSettled: Promise<void>,
   options?: AgentLoopOptions,
 ): Promise<AgentLoopDispatchResult> {
+  const markPrepared = trackLocalDispatch(conversationId, dispatchSettled);
+  if (!markPrepared) {
+    return { reason: 'error', error: getI18n().cloudRun.localDispatchUnavailable, messageTaken: false };
+  }
   const ownership = { messageTaken: false };
   try {
     return await runSingleAgentLoopDispatchedWithOwnership(
       conversationId,
       userMessage,
       ownership,
+      markPrepared,
       options,
     );
   } catch (error) {
     if (!ownership.messageTaken) throw error;
     throw wrapAgentLoopDispatchError(error, true);
+  } finally {
+    markPrepared();
   }
 }
 
@@ -4398,6 +4427,11 @@ export function runAgentLoopDispatched(
     options?.startHold?.release();
     return Promise.reject(new Error('Agent dispatch is unavailable during application exit'));
   }
+  const reader = getConversationReader();
+  if (isConversationHandoffActive(conversationId) || reader.getConversation(conversationId)?.readOnly || reader.getIndexEntry(conversationId)?.readOnly) {
+    options?.startHold?.release();
+    return Promise.resolve({ reason: 'error', error: getI18n().cloudRun.localDispatchUnavailable, messageTaken: false });
+  }
   const key = Symbol();
   let finish!: () => void;
   const entry = { conversationId, settled: new Promise<void>(resolve => { finish = resolve; }), controller: undefined as AbortController | undefined };
@@ -4407,7 +4441,7 @@ export function runAgentLoopDispatched(
   });
   activeDispatches.set(key, entry);
   let controllerDelivered = false;
-  return runAgentLoopDispatchedInternal(conversationId, userMessage, {
+  return runAgentLoopDispatchedInternal(conversationId, userMessage, entry.settled, {
     ...options,
     ...(operationOwner ? { operationOwner } : {}),
     onAbortControllerReady: controller => {
@@ -4434,6 +4468,7 @@ export function runAgentLoopDispatched(
 async function runAgentLoopDispatchedInternal(
   conversationId: string,
   userMessage: string,
+  dispatchSettled: Promise<void>,
   options?: AgentLoopOptions,
 ): Promise<AgentLoopDispatchResult> {
   /**
@@ -4456,7 +4491,7 @@ async function runAgentLoopDispatchedInternal(
   const downloadsSinceSeq = options?.initiatedBy === 'user' ? getBrowserSignalCursor() : null;
   let result: AgentLoopDispatchResult | undefined;
   try {
-    result = await runDispatchedTurns(conversationId, userMessage, options);
+    result = await runDispatchedTurns(conversationId, userMessage, dispatchSettled, options);
     return result;
   } finally {
     // In `finally` on purpose: a run that was stopped or failed halfway may
@@ -4505,15 +4540,16 @@ function notifyDispatchSettled(conversationId: string, result: AgentLoopDispatch
 async function runDispatchedTurns(
   conversationId: string,
   userMessage: string,
+  dispatchSettled: Promise<void>,
   options?: AgentLoopOptions,
 ): Promise<AgentLoopDispatchResult> {
-  const initialResult = await runSingleAgentLoopDispatched(conversationId, userMessage, options);
+  const initialResult = await runSingleAgentLoopDispatched(conversationId, userMessage, dispatchSettled, options);
   const initialMessageTaken = initialResult.reason !== 'error' || initialResult.messageTaken;
   let previousResult = initialResult;
   let queuedInputInFlight: ReturnType<typeof dequeueNextUserInput>;
 
   try {
-    while (dispatchBarriers.size === 0 && (
+    while (!options?.handoffHasMoreInputs && dispatchBarriers.size === 0 && !isConversationHandoffActive(conversationId) && (
       previousResult.reason === 'completed'
       || previousResult.reason === 'max_turns'
       || previousResult.reason === 'no_progress'
@@ -4524,6 +4560,7 @@ async function runDispatchedTurns(
       const handoffResult = await runSingleAgentLoopDispatched(
         conversationId,
         queuedInput.text,
+        dispatchSettled,
         // User queue entries are authored by the desktop composer (or by the
         // two concurrency guards, which only admit interactive desktop sends).
         // They are not owned by the run that happened to be active when they

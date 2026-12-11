@@ -1,8 +1,9 @@
 import { z } from 'zod';
-import { ack, id, jsonObject, jsonValue, mutation } from './common.ts';
+import { ack, base64, clientRequestId, id, jsonObject, jsonValue, mutation, sha256, uint } from './common.ts';
 import { fileChanges } from './files.ts';
-import { permissionMode, taskMethods, taskOrigin } from './tasks.ts';
+import { handoffQueuedInput, permissionMode, taskMethods, taskOrigin } from './tasks.ts';
 
+export { handoffQueuedInput };
 const handoffPackage = z.strictObject({
   formatVersion: z.literal(1),
   files: z.strictObject({
@@ -14,32 +15,79 @@ const handoffPackage = z.strictObject({
   goal: z.strictObject({ state: jsonObject, armed: z.boolean() }).nullable(),
   todos: z.array(jsonObject),
   plannedSteps: z.array(jsonObject),
+  queuedInputs: z.array(handoffQueuedInput).optional(),
   permissionMode,
 });
 const conversationMutation = mutation({ conversationId: id });
+const handoffChunk = z.strictObject({ data: base64.max(11184812), nextOffset: uint.nullable() });
+const handoffIdentity = { conversationId: id, deviceId: id, requestId: id };
+const pendingIdentity = { conversationId: id, requestId: id };
+export const handoffPayload = z.strictObject({ ...handoffIdentity, package: handoffPackage, changes: fileChanges });
+export const localStepIdentity = { toolUseId: id, argsSha256: sha256 };
+export const localStepFields = {
+  ...localStepIdentity, deviceId: id, tool: id, input: jsonObject, reason: z.string().min(1),
+  approved: z.strictObject(localStepIdentity).optional(),
+};
+export const localStepResult = z.union([
+  z.strictObject({ result: jsonValue }), z.strictObject({ deferred: z.literal(true) }),
+  z.strictObject({ approvalRequired: z.strictObject({ toolName: id, summary: z.string().min(1) }) }),
+]);
 
 export const handoffMethods = {
   'handoff.toCloud': {
-    params: mutation({ conversationId: id, package: handoffPackage, uploadId: id.optional(), origin: taskOrigin }),
+    params: mutation({ conversationId: id, locationRevision: uint.default(0), package: handoffPackage, uploadId: id.optional(), origin: taskOrigin }),
     result: ack,
   },
-  'handoff.toDevice.request': { params: mutation({ conversationId: id, deviceId: id }), result: ack },
-  'handoff.toDevice.complete': { params: conversationMutation, result: ack },
-  'handoff.cancel': { params: conversationMutation, result: ack },
+  'handoff.toDevice.request': { params: mutation({ conversationId: id, deviceId: id, locationRevision: uint.default(0) }), result: ack },
+  /**
+   * The outcome of a transfer to the cloud; `locationRevision` is the one the transfer carried.
+   * Without its receipt (expired, or a restored server never received the request) the answer is
+   * where the conversation is now: `accepted` while it is in the cloud at a later location
+   * revision, `abandoned` otherwise.
+   */
+  'handoff.settle': {
+    params: z.strictObject({ conversationId: id, locationRevision: uint, requestId: clientRequestId }),
+    result: z.strictObject({ state: z.enum(['accepted', 'rejected', 'abandoned']) }),
+  },
+  /**
+   * `cancelled` when the move back was refused, or when no move back is pending, its records have
+   * expired and the conversation is not on the calling computer; an ack when it completed or the
+   * conversation is there.
+   */
+  'handoff.toDevice.complete': { params: mutation({ conversationId: id, requestId: id }), result: z.union([ack, z.strictObject({ state: z.literal('cancelled') })]) },
+  'handoff.cancel': { params: mutation({ conversationId: id, requestId: id.optional() }), result: ack },
+  /**
+   * The computer continued a conversation the restored server shows in the cloud: its location becomes this computer.
+   * Only the computer the conversation came from may ask.
+   */
+  'handoff.reclaim': { params: conversationMutation, result: ack },
+  'handoff.readCopy': { params: z.union([
+    z.strictObject({ conversationId: id, offset: z.literal(0) }),
+    z.strictObject({ conversationId: id, offset: uint.positive(), snapshotId: z.uuidv4() }),
+  ]), result: handoffChunk.extend({ snapshotId: z.uuidv4() }) },
+  'handoff.pending': { params: z.strictObject({ after: id.optional() }), result: z.strictObject({ items: z.array(z.discriminatedUnion('state', [
+    z.strictObject({ ...pendingIdentity, state: z.enum(['preparing', 'ready', 'diskFull']) }),
+    z.strictObject({ ...pendingIdentity, state: z.literal('failed'), message: z.string() }),
+  ])), nextAfter: id.nullable() }) },
+  'handoff.pending.read': {
+    params: z.strictObject({ conversationId: id, requestId: id, offset: uint }),
+    result: handoffChunk,
+  },
   'localStep.run': {
     params: mutation({
-      stepId: id, conversationId: id, deviceId: id, tool: id,
-      input: jsonObject, reason: z.string().min(1),
+      stepId: id, conversationId: id, runId: id.optional(), ...localStepFields,
     }),
-    result: z.strictObject({ result: jsonValue }),
+    result: localStepResult,
   },
   'remote.task.create': taskMethods['tasks.create'],
   'remote.task.send': taskMethods['tasks.send'],
-  'remote.task.stop': taskMethods['tasks.stop'],
-  'remote.approval.decide': taskMethods['approvals.decide'],
+  'remote.task.stop': { params: taskMethods['tasks.stop'].params, result: ack },
+  'remote.approval.decide': { params: taskMethods['approvals.decide'].params.extend({ conversationId: id }), result: ack },
   'remote.handoff': { params: conversationMutation, result: ack },
 };
 
 export const handoffEvents = {
-  'handoff.ready': z.strictObject({ conversationId: id, package: handoffPackage, changes: fileChanges }),
+  'handoff.ready': handoffPayload,
+  'handoff.pendingChanged': z.strictObject(handoffIdentity),
+  'localStep.denied': z.strictObject({ conversationId: id, runId: id, deviceId: id, toolName: id, ...localStepIdentity }),
 };

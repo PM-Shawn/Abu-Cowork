@@ -178,6 +178,7 @@ export function deleteConversationFiles(store: Store, id: string): void {
   store.transaction(() => {
     db.prepare('DELETE FROM shares WHERE conversation_id=?').run(id);
     db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
+    db.prepare('DELETE FROM mirror_chunks WHERE conversation_id=?').run(id);
     db.prepare("DELETE FROM storage_usage WHERE scope='conversation' AND scope_id=?").run(id);
     if (removeWorkspace) db.prepare('DELETE FROM file_manifests WHERE workspace_id=?').run(workspace);
   });
@@ -252,6 +253,7 @@ export function registerStorageMethods(router: MethodRouter, store: Store, runs:
     environmentId(id);
     const result = store.db.prepare('UPDATE conversations SET deleted_at=COALESCE(deleted_at,?) WHERE id=?').run(store.now(), id);
     if (!result.changes) throw new Error('Unknown conversation');
+    runs.deleteConversation(id);
     return { ok: true };
   });
   let cleaning: Promise<void> | undefined;

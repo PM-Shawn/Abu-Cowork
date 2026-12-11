@@ -1,17 +1,30 @@
-import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs/promises';
-import { existsSync, statSync, writeFileSync } from 'node:fs';
+import { createWriteStream, existsSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { createGzip } from 'node:zlib';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { RpcErrorCode } from '@abu/protocol';
+import { handoffPayload, methods, RpcErrorCode } from '@abu/protocol';
+import { getI18n } from '@/i18n';
 import { createConversationGoal } from '@/core/goal/goalService';
 import { kickGoalDriver, resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import type { EnvDriver, EnvHandle } from '../env/driver';
-import { MethodRouter } from '../link/session';
+import { MethodRouter, SessionRegistry, type MethodContext } from '../link/session';
+import { registerDevice } from '../store/devices';
+import { createLocalStepExecutor } from '@/core/cloud/localStepExecutor';
+import { listDeviceTools, replaceDeviceTools } from './connectors';
+import { openFileSession } from './testing/fileServer';
+import { registerHandoffMethods } from './handoff';
+import { newRequestId } from '../testing/linkFixture';
+import cloudPackage from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import { RECOVERED_OUTPUT_BYTES } from './commandLog';
 import { REMINDER_DELAY_MS } from './reminders';
 import { registerRunMethods } from './runs';
+import { AutomationService } from '../scheduler/timer';
+import { createPayload } from '../backup/create';
+import { undoRestore } from '../backup/restore';
+import * as workerProcess from './workerProcess';
 import { LocalEnvDriver } from './testing/localEnvDriver';
 import { completeOperation, pendingItems } from './waits';
 import {
@@ -21,6 +34,17 @@ import {
 // The daemon's run service with real worker processes, a local task environment and a
 // loopback model. The clock is fake: reminders, goal retries and the time recorded in
 // SQLite move only when a test advances it.
+
+// A daemon that stops between a committed handoff change and its file changes: the rename
+// onto `renameTarget` fails, the way it never happens when the process ends first.
+const storageFault = vi.hoisted(() => ({ renameTarget: '' }));
+vi.mock('node:fs', async original => {
+  const fs = await original<typeof import('node:fs')>();
+  return { ...fs, renameSync: (...args: Parameters<typeof fs.renameSync>) => {
+    if (args[1] === storageFault.renameTarget) throw Object.assign(new Error('The daemon stopped'), { code: 'EIO' });
+    fs.renameSync(...args);
+  } };
+});
 
 const scratch = path.join(process.cwd(), '.agent', 'daemon-run-tests');
 const workerPath = path.join(scratch, 'worker.mjs');
@@ -40,6 +64,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  storageFault.renameTarget = '';
   for (const fixture of fixtures.splice(0)) await fixture.close();
   vi.useRealTimers();
 });
@@ -63,6 +88,586 @@ const RM = { id: 'call-rm', name: 'run_command', input: { command: 'rm -f note.t
 const WRITE = (content: string, file = 'note.txt') => ({ id: `call-write-${content}`, name: 'write_file', input: { path: file, content } });
 
 describe('RunService', () => {
+  it.each([false, true])('reserves the package at a running step boundary before stopping (disk full: %s)', async full => {
+    const first = heldAnswer();
+    const fixture = await open({ answer: (_call, index) => index === 0 ? first.promise : 'Finished after writing' });
+    const router = new MethodRouter();
+    registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+    const desk = await openFileSession(fixture.store, { router });
+    const conversationId = 'writing';
+    const requestId = newRequestId();
+    const changed = Promise.withResolvers<void>();
+    const off = fixture.events.listen(event => { if (event.type === 'handoff.pendingChanged') changed.resolve(); });
+    try {
+      fixture.createConversation(conversationId);
+      fixture.service.enqueue({ conversationId, source: 'user', message: 'Write the note', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 1);
+      if (full) {
+        fixture.store.db.function('disk_full', () => { throw Object.assign(new Error('Disk full'), { code: 'ENOSPC' }); });
+        fixture.store.db.exec('CREATE TEMP TRIGGER full_stage BEFORE INSERT ON handoff_packages BEGIN SELECT disk_full(); END');
+      }
+      await desk.client.call('handoff.toDevice.request', { conversationId, deviceId: desk.device.deviceId, clientRequestId: requestId });
+      first.release({ calls: [WRITE('complete')] });
+      await changed.promise;
+      if (full) {
+        expect(await desk.client.call('handoff.pending', {})).toMatchObject({ items: [{ state: 'diskFull' }] });
+        await until(fixture, stateIs(fixture, conversationId, 'finished'));
+        expect(fixture.model.calls).toHaveLength(2);
+      } else {
+        const part = await desk.client.call('handoff.pending.read', { conversationId, requestId, offset: 0 });
+        const returned = handoffPayload.parse(JSON.parse(Buffer.from(part.data, 'base64').toString()));
+        expect(returned.package.files['messages.jsonl']).toContain('call-write-complete');
+        expect(runOf(fixture, conversationId).state).toBe('stoppedForHandoff');
+        expect(fixture.model.calls).toHaveLength(1);
+      }
+      expect(await fs.readFile(path.join(workspaceOf(fixture, conversationId), 'note.txt'), 'utf8')).toBe('complete');
+    } finally { off(); first.release('Finished'); await desk.close(); }
+  }, 60_000);
+  it('returns unprocessed handoff inputs when stopping a waiting cloud conversation', async () => {
+    const fixture = await open({ answer: () => 'Finished' });
+    const router = new MethodRouter();
+    registerRunMethods(router, () => fixture.service);
+    const desk = await openFileSession(fixture.store, { router });
+    try {
+      const id = 'notes';
+      fixture.createConversation(id);
+      await fs.mkdir(path.join(fixture.store.dataDir, 'conversations', id), { recursive: true });
+      fixture.store.db.exec("INSERT INTO runs(id,conversation_id,source,state,waiting_for,started_at) VALUES ('r','notes','user','waiting','question',1)");
+      const remaining = [{ id: 'second', text: 'Check the totals', timestamp: 2 }];
+      fixture.service.queueHandoffInputs(id, remaining, 'Continue');
+      const stop = { conversationId: id, clientRequestId: newRequestId() };
+      expect(await desk.client.call('tasks.stop', stop)).toEqual({ ok: true, queuedInputs: remaining });
+      expect(await desk.client.call('tasks.stop', stop)).toEqual({ ok: true, queuedInputs: remaining });
+      expect(fixture.service.pendingHandoffInputs(id)).toEqual([]);
+      fixture.service.enqueue({ conversationId: id, source: 'user', message: 'Start over', hidden: false });
+      await until(fixture, stateIs(fixture, id, 'finished'));
+    } finally { await desk.close(); }
+  });
+  it('resumes the saved worker boundary after final confirmation runs out of space', async () => {
+    const first = heldAnswer();
+    const fixture = await open({ answer: (_call, index) => index === 0 ? first.promise : 'Finished after writing' });
+    const router = new MethodRouter();
+    registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+    const desk = await openFileSession(fixture.store, { router });
+    const conversationId = 'writing';
+    const requestId = newRequestId();
+    const ready = Promise.withResolvers<void>();
+    const off = fixture.events.listen(event => { if (event.type === 'handoff.pendingChanged') ready.resolve(); });
+    try {
+      fixture.createConversation(conversationId);
+      fixture.service.enqueue({ conversationId, source: 'user', message: 'Write the note', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 1);
+      await desk.client.call('handoff.toDevice.request', { conversationId, deviceId: desk.device.deviceId, clientRequestId: requestId });
+      first.release({ calls: [WRITE('complete')] });
+      await ready.promise;
+      fixture.store.db.function('disk_full', () => { throw Object.assign(new Error('Full'), { code: 'SQLITE_FULL' }); });
+      fixture.store.db.exec('CREATE TEMP TRIGGER full_cursor BEFORE INSERT ON conversation_mirrors BEGIN SELECT disk_full(); END');
+      await expect(desk.client.call('handoff.toDevice.complete', { conversationId, requestId, clientRequestId: newRequestId() }))
+        .rejects.toMatchObject({ code: RpcErrorCode.diskFull });
+      await until(fixture, stateIs(fixture, conversationId, 'finished'));
+      expect(fixture.model.calls).toHaveLength(2);
+      expect(await fs.readFile(path.join(workspaceOf(fixture, conversationId), 'note.txt'), 'utf8')).toBe('complete');
+    } finally { off(); first.release('Finished'); await desk.close(); }
+  }, 60_000);
+  it.each([false, true])('preserves transferred follow-up order (move back before processing: %s)', async moveBack => {
+    const held = heldAnswer();
+    const fixture = await open({ answer: (_call, index) => moveBack && index === 0 ? held.promise : 'Done.' });
+    const router = new MethodRouter();
+    registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+    const device = registerDevice(fixture.store, { publicKey: 'desktop-key', name: 'Desktop', type: 'desktop', appVersion: '1', protocolVersion: 1 });
+    const context = { device, session: {} as MethodContext['session'], afterReply: (work: () => void) => work() };
+    const { conversationId, package: packet, clientRequestId } = cloudPackage.params;
+    const queuedInputs = [{ id: 'first', text: 'Check the numbers', timestamp: 1 }, { id: 'second', text: 'Update the chart', timestamp: 2 }];
+    if (moveBack) {
+      fixture.createConversation('held');
+      fixture.service.enqueue({ conversationId: 'held', source: 'user', message: 'Wait', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 1);
+    }
+    try {
+      const toCloud = methods['handoff.toCloud'].params.parse({ conversationId, clientRequestId, origin: { deviceId: device.deviceId },
+        package: { ...packet, goal: null, queuedInputs } });
+      expect(router.get('handoff.toCloud')!(toCloud as never, context)).toEqual({ ok: true });
+      if (!moveBack) {
+        await until(fixture, () => runsOf(fixture.store, conversationId).length === 3 && stateIs(fixture, conversationId, 'finished')());
+        expect(fixture.model.calls.map(call => call.messages.filter(message => message.role === 'user' &&
+          typeof message.content === 'string' && !message.content.startsWith('<runtime-context>')).at(-1)?.content)).toEqual([
+          'Check the numbers', 'Update the chart', 'The conversation has moved. Continue from the last completed step without repeating completed work.',
+        ]);
+        return;
+      }
+      expect(fixture.service.activeRun(conversationId)?.state).toBe('queued');
+      const requestId = newRequestId();
+      const ready = Promise.withResolvers<void>();
+      const off = fixture.events.listen(event => { if (event.type === 'handoff.pendingChanged') ready.resolve(); });
+      try {
+        router.get('handoff.toDevice.request')!({ conversationId, clientRequestId: requestId, deviceId: device.deviceId, locationRevision: 1 } as never, context);
+        await ready.promise;
+        const chunk = methods['handoff.pending.read'].result.parse(router.get('handoff.pending.read')!({ conversationId, requestId, offset: 0 } as never, context));
+        const payload = handoffPayload.parse(JSON.parse(Buffer.from(chunk.data, 'base64').toString('utf8')));
+        expect(payload.package.queuedInputs).toEqual(queuedInputs);
+        expect(router.get('handoff.toDevice.complete')!({ conversationId, requestId, clientRequestId: newRequestId() } as never, context)).toEqual({ ok: true });
+        expect(fixture.service.pendingHandoffInputs(conversationId)).toEqual([]);
+        expect(fixture.model.calls).toHaveLength(1);
+      } finally { off(); }
+    } finally { held.release('Done.'); }
+  }, 60_000);
+
+  it('waits for move back before a computer tool can run, even with remote control enabled', async () => {
+    const sessions = new SessionRegistry();
+    const input = { action: 'list_windows' };
+    const fixture = await open({ sessions, answer: script({ INSPECT_WINDOWS: [
+      { calls: [{ id: 'call-computer', name: 'computer', input }] }, 'Done.',
+    ] }) });
+    const router = new MethodRouter();
+    registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+    const office = await openFileSession(fixture.store, { name: 'Office', router, registry: sessions, events: fixture.events });
+    const remoteStep = vi.fn(async () => ({ result: 'Remote windows' }));
+    office.client.onDeviceRequest('localStep.run', remoteStep);
+    const ready = Promise.withResolvers<unknown>();
+    const off = fixture.events.listen(event => { if (event.type === 'handoff.pendingChanged') ready.resolve(event.payload); });
+    try {
+      await office.client.sendPresence(true, { description: 'Inspect a window', inputSchema: {
+        type: 'object', properties: { action: { type: 'string' } }, required: ['action'],
+      } });
+      await office.client.call('session.hello', { deviceId: office.device.deviceId, appVersion: '1', platform: 'darwin',
+        protocolVersion: 1, minServerProtocol: 1, capabilities: [] });
+      expect(sessions.remoteSession(office.device.deviceId)).toBeDefined();
+      const conversationId = 'inspect-windows';
+      fixture.createConversation(conversationId);
+      fixture.service.enqueue({ conversationId, source: 'user', message: 'INSPECT_WINDOWS', hidden: false });
+      await until(fixture, stateIs(fixture, conversationId, 'waiting', 'finished', 'failed'));
+      expect(remoteStep).not.toHaveBeenCalled();
+      expect(runStates(fixture.published, conversationId).at(-1)).toMatchObject({ state: 'waiting', waitingFor: 'localStep',
+        pending: { detail: { tool: 'computer', input, deviceId: office.device.deviceId, deviceName: 'Office' } } });
+      const run = runOf(fixture, conversationId);
+      expect(fixture.published).toContainEqual(expect.objectContaining({ type: 'notification', payload: expect.objectContaining({
+        runId: run.id, kind: 'action', text: getI18n().cloudRun.notifyLocalStep.replace('{summary}', 'Run computer on the computer'),
+      }) }));
+      expect(fixture.store.db.prepare('SELECT state FROM external_ops WHERE run_id=?').all(run.id)).toEqual([]);
+      const requestId = newRequestId();
+      await office.client.call('handoff.toDevice.request', { conversationId, deviceId: office.device.deviceId, clientRequestId: requestId });
+      expect(await ready.promise).toMatchObject({ conversationId, requestId });
+      const chunk = await office.client.call('handoff.pending.read', { conversationId, requestId, offset: 0 });
+      expect(JSON.parse(Buffer.from(chunk.data, 'base64').toString())).toMatchObject({ conversationId, requestId, package: { files: {
+        'messages.jsonl': expect.stringContaining(getI18n().cloudRun.stepNotExecuted),
+      } } });
+      await office.client.call('handoff.toDevice.complete', { conversationId, requestId, clientRequestId: newRequestId() });
+      expect(fixture.store.db.prepare('SELECT location, device_id FROM conversations WHERE id=?').get(conversationId))
+        .toEqual({ location: 'device', device_id: office.device.deviceId });
+      expect(pendingItems(fixture.store, run.id)).toEqual([]);
+      expect(remoteStep).not.toHaveBeenCalled();
+    } finally {
+      off();
+      await office.close();
+    }
+  }, 60_000);
+
+  it.each([true, false])('resumes a device approval answered on a second computer (allow=%s)', async allow => {
+    const sessions = new SessionRegistry();
+    const fixture = await open({ sessions, answer: (_call, index) => index ? 'Done.' :
+      { calls: [{ id: 'call-office', name: toolName, input: { note: 'Review' } }] } });
+    const router = new MethodRouter();
+    registerRunMethods(router, () => fixture.service);
+    const office = await openFileSession(fixture.store, { name: 'Office', router, registry: sessions, events: fixture.events });
+    const laptop = await openFileSession(fixture.store, { name: 'Laptop', router, registry: sessions, events: fixture.events });
+    const writes: string[] = [];
+    const closed: string[] = [];
+    const denials: string[] = [];
+    const ended = Promise.withResolvers<string>();
+    replaceDeviceTools(fixture.store, office.device.deviceId, [{ connectorId: 'office', name: 'Office', reason: 'localOnly',
+      tools: [{ name: 'notes__write', description: 'Write a note', inputSchema: { type: 'object', properties: { note: { type: 'string' } } } }] }]);
+    const toolName = listDeviceTools(fixture.store)[0].name;
+    const { openLocalStepRecords } = await import('../../../electron/cloud/localStepRecords.cjs');
+    const journal = openLocalStepRecords(':memory:');
+    const handler = createLocalStepExecutor({ serverId: office.identity.serverId, deviceId: office.device.deviceId,
+      records: async (action, params) => journal.dispatch(action, params), allowed: () => true,
+      execute: async (params, confirm, signal) => {
+        signal.addEventListener('abort', () => closed.push(params.toolUseId));
+        if (!await confirm('Write this note?')) return 'Declined';
+        writes.push(String(params.input.note));
+        return 'Note written';
+      },
+    });
+    office.client.onDeviceRequest('localStep.run', handler.invoke);
+    try {
+      office.client.onDeviceStepDenied(params => { denials.push('Office'); return handler.deny(params); });
+      laptop.client.onDeviceStepDenied(() => { denials.push('Laptop'); });
+      office.client.onDeviceRunFinished(runId => { handler.releaseRun(runId); ended.resolve(runId); });
+      await office.client.subscribe(null, () => {});
+      await laptop.client.subscribe(null, () => {});
+      await office.client.sendPresence(true);
+      await office.client.call('session.hello', { deviceId: office.device.deviceId, appVersion: '1', platform: 'darwin', protocolVersion: 1, minServerProtocol: 1, capabilities: [] });
+      fixture.createConversation('notes');
+      fixture.service.enqueue({ conversationId: 'notes', source: 'user', message: 'Write the note', hidden: false });
+      await until(fixture, stateIs(fixture, 'notes', 'waiting', 'failed'));
+      const [item] = pendingItems(fixture.store, runOf(fixture, 'notes').id);
+      expect(item).toMatchObject({ kind: 'approval', summary: 'Write this note?' });
+      expect(writes).toEqual([]);
+      await laptop.client.call('approvals.decide', { clientRequestId: newRequestId(), approvalId: item.id, revision: item.revision, allow });
+      await until(fixture, stateIs(fixture, 'notes', 'finished', 'failed', 'waiting'));
+      expect(runOf(fixture, 'notes').state).toBe('finished');
+      expect(await ended.promise).toBe(runOf(fixture, 'notes').id);
+      expect(denials).toEqual(allow ? [] : ['Office']);
+      expect(closed).toEqual(['call-office']);
+      expect(writes).toEqual(allow ? ['Review'] : []);
+      expect(toolResults(fixture.model.calls[1])[toolName]).toContain(allow ? 'Office' : 'cancelled');
+    } finally {
+      handler.dispose();
+      journal.close();
+      await laptop.close();
+      await office.close();
+    }
+  }, 60_000);
+  it('moves a waiting approval once, closes its card and carries the unfinished tool result', async () => {
+    const fixture = await open({ answer: script({ TASK_A: [{ calls: [RM] }] }) });
+    fixture.createConversation('a');
+    const router = new MethodRouter();
+    registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+    const first = await openFileSession(fixture.store, { router, events: fixture.events, name: 'Office' });
+    const second = await openFileSession(fixture.store, { router, events: fixture.events, name: 'Laptop' });
+    const ready = Promise.withResolvers<Record<string, unknown>>();
+    const off = fixture.events.listen(event => { if (event.type === 'handoff.pendingChanged') ready.resolve(event.payload as Record<string, unknown>); });
+    try {
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, stateIs(fixture, 'a', 'waiting'));
+      const requestId = newRequestId();
+      await first.client.call('handoff.toDevice.request', { conversationId: 'a', deviceId: first.device.deviceId, clientRequestId: requestId });
+      await expect(second.client.call('handoff.toDevice.request', { conversationId: 'a', deviceId: second.device.deviceId, clientRequestId: newRequestId() }))
+        .rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
+      expect(await ready.promise).toMatchObject({ requestId, deviceId: first.device.deviceId });
+      const chunk = await first.client.call('handoff.pending.read', { conversationId: 'a', requestId, offset: 0 });
+      const payload = JSON.parse(Buffer.from(chunk.data, 'base64').toString());
+      expect(JSON.stringify(payload.package)).toContain(getI18n().cloudRun.stepNotExecuted);
+      expect(pendingItems(fixture.store, runOf(fixture, 'a').id)).toEqual([]);
+      await expect(second.client.call('handoff.toDevice.complete', { conversationId: 'a', requestId, clientRequestId: newRequestId() }))
+        .rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
+      await first.client.call('handoff.toDevice.complete', { conversationId: 'a', requestId, clientRequestId: newRequestId() });
+      expect(fixture.store.db.prepare("SELECT location, device_id FROM conversations WHERE id='a'").get()).toMatchObject({ location: 'device', device_id: first.device.deviceId });
+    } finally { off(); await first.close(); await second.close(); }
+  }, 60_000);
+  it('continues a transferred ledger with a hidden message and cancels a move back during a step', async () => {
+    const first = heldAnswer();
+    const fixture = await open({ answer: script({ 'Collect the project notes.': [() => first.promise, 'Done.'] }) });
+    const router = new MethodRouter();
+    registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+    const session = await openFileSession(fixture.store, { router, events: fixture.events });
+    const { conversationId, package: bundle } = cloudPackage.params;
+    const transfer = { ...structuredClone(bundle), formatVersion: 1 as const, goal: null, permissionMode: 'standard' as const, queuedInputs: [] };
+    const entry = transfer.files['index.json'].entries['conversation-2'];
+    Object.assign(entry, { model: { providerId: 'test-provider', modelId: 'test-model' } });
+    const args = () => ({ conversationId, clientRequestId: newRequestId() });
+    try {
+      const accepted = args();
+      await session.client.call('handoff.toCloud', { ...accepted, package: transfer, origin: { deviceId: session.device.deviceId } });
+      expect(await session.client.call('handoff.settle', { conversationId, locationRevision: 0, requestId: accepted.clientRequestId })).toEqual({ state: 'accepted' });
+      await until(fixture, () => fixture.model.calls.length === 1);
+      expect(fixture.model.calls[0].messages.some(message => message.content === 'Collect the project notes.')).toBe(true);
+      await expect(session.client.call('handoff.toCloud', { ...args(), package: transfer, origin: { deviceId: session.device.deviceId } }))
+        .rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
+      await expect(session.client.call('handoff.toDevice.request', { ...args(), deviceId: session.device.deviceId, locationRevision: 0 }))
+        .rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
+      await session.client.call('handoff.toDevice.request', { ...args(), deviceId: session.device.deviceId, locationRevision: 1 });
+      await session.client.call('handoff.cancel', args());
+      first.release({ calls: [{ id: 'list', name: 'list_directory', input: { path: '/workspace' } }] });
+      await until(fixture, stateIs(fixture, conversationId, 'finished', 'stoppedForHandoff', 'failed'));
+      expect(runsOf(fixture.store, conversationId)).toMatchObject([{ state: 'finished', source: 'handoff' }]);
+      expect(fixture.published.some(event => event.type === 'handoff.pendingChanged')).toBe(false);
+    } finally {
+      first.release('Done.');
+      await session.close();
+    }
+  }, 60_000);
+  it.each(['before its commit', 'after its commit and before its file changes'] as const)(
+    'cancels and stops a move back held at a running step boundary after the daemon stopped %s', async when => {
+      const first = heldAnswer();
+      const second = heldAnswer();
+      const blocker = heldAnswer();
+      const fixture = await open({ answer: script({
+        'Write the note': [() => first.promise, () => second.promise],
+        'Hold the slot': [() => blocker.promise, () => blocker.promise],
+      }) });
+      const router = new MethodRouter();
+      registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+      registerRunMethods(router, () => fixture.service);
+      const desk = await openFileSession(fixture.store, { router });
+      const id = 'writing';
+      const requestId = newRequestId();
+      const ready = Promise.withResolvers<void>();
+      const off = fixture.events.listen(event => { if (event.type === 'handoff.pendingChanged') ready.resolve(); });
+      const boundary = path.join(fixture.store.dataDir, 'conversations', id, `handoff-${requestId}.boundary`);
+      const cancel = () => desk.client.call('handoff.cancel', { conversationId: id, requestId, clientRequestId: newRequestId() });
+      try {
+        fixture.createConversation(id);
+        fixture.service.enqueue({ conversationId: id, source: 'user', message: 'Write the note', hidden: false });
+        await until(fixture, () => fixture.model.calls.length === 1);
+        await desk.client.call('handoff.toDevice.request', { conversationId: id, deviceId: desk.device.deviceId, clientRequestId: requestId });
+        first.release({ calls: [WRITE('complete')] });
+        await ready.promise;
+        expect(runOf(fixture, id).state).toBe('stoppedForHandoff');
+        expect(existsSync(boundary)).toBe(true);
+        // Another task holds the only slot, so a restored run waits in the queue.
+        fixture.createConversation('busy');
+        fixture.service.enqueue({ conversationId: 'busy', source: 'user', message: 'Hold the slot', hidden: false });
+        await until(fixture, () => fixture.model.calls.length === 2);
+        if (when === 'before its commit') {
+          fixture.store.db.exec("CREATE TEMP TRIGGER interrupt_reply BEFORE INSERT ON request_results BEGIN SELECT RAISE(ABORT,'stopped before commit'); END");
+          await expect(cancel()).rejects.toMatchObject({ code: RpcErrorCode.internalError });
+          fixture.store.db.exec('DROP TRIGGER interrupt_reply');
+          expect(runOf(fixture, id).state).toBe('stoppedForHandoff');
+        } else {
+          storageFault.renameTarget = fixture.runState(id);
+          await expect(cancel()).rejects.toMatchObject({ code: RpcErrorCode.internalError });
+          storageFault.renameTarget = '';
+          expect(runOf(fixture, id).state).toBe('queued');
+          expect(fixture.store.db.prepare('SELECT kind FROM handoff_file_ops ORDER BY id').all().map(row => row.kind)[0]).toBe('rename');
+        }
+        expect(existsSync(boundary)).toBe(true);
+        await fixture.restart();
+        expect(await cancel()).toEqual({ ok: true });
+        expect(await desk.client.call('handoff.pending', {})).toEqual({ items: [], nextAfter: null });
+        expect(existsSync(boundary)).toBe(false);
+        expect(fixture.store.db.prepare('SELECT count(*) AS n FROM handoff_file_ops').get()).toEqual({ n: 0 });
+        if (when !== 'before its commit') {
+          // The restored run took the free slot first and continues from its boundary.
+          await until(fixture, () => fixture.model.calls.length === 3);
+          expect(toolResults(fixture.model.calls[2]).write_file).toBeDefined();
+        }
+        expect(await desk.client.call('tasks.stop', { conversationId: id, clientRequestId: newRequestId() })).toEqual({ ok: true });
+        second.release('Stopped anyway');
+        await until(fixture, stateIs(fixture, id, 'stopped'));
+      } finally {
+        off();
+        first.release('Finished');
+        second.release('Finished');
+        blocker.release('Released');
+        await desk.close();
+      }
+    }, 60_000);
+  it('moves back a conversation whose scheduled run waits in the queue after the run reaches its first step boundary', async () => {
+    const blocker = heldAnswer();
+    const fixture = await open({ answer: script({
+      'Hold the only slot': [() => blocker.promise],
+      'Send the weekly report': [{ calls: [WRITE('weekly')] }, 'Sent.'],
+    }) });
+    const automations = new AutomationService(fixture.store, fixture.service, () => fixture.events);
+    const router = new MethodRouter();
+    registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+    const desk = await openFileSession(fixture.store, { router });
+    const requestId = newRequestId();
+    const ready = Promise.withResolvers<void>();
+    const off = fixture.events.listen(event => { if (event.type === 'handoff.pendingChanged') ready.resolve(); });
+    try {
+      fixture.createConversation('busy');
+      fixture.service.enqueue({ conversationId: 'busy', source: 'user', message: 'Hold the only slot', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 1);
+      automations.schedules.upsert({
+        id: 'weekly', name: 'Weekly report', status: 'active', location: 'cloud', timezone: 'UTC',
+        schedule: { frequency: 'daily', time: { hour: 8, minute: 1 } }, prompt: 'Send the weekly report',
+        createdAt: 1, updatedAt: 1, totalRuns: 0, runs: [],
+      });
+      automations.start();
+      await vi.advanceTimersByTimeAsync(90_000);
+      const id = String(fixture.store.db.prepare("SELECT conversation_id FROM runs WHERE source='schedule'").get()!.conversation_id);
+      expect(runOf(fixture, id).state).toBe('queued');
+      await desk.client.call('handoff.toDevice.request', { conversationId: id, deviceId: desk.device.deviceId, clientRequestId: requestId });
+      expect(await desk.client.call('handoff.pending', {})).toMatchObject({ items: [{ conversationId: id, state: 'preparing' }] });
+      blocker.release('Released');
+      await ready.promise;
+      expect(runOf(fixture, id).state).toBe('stoppedForHandoff');
+      const part = await desk.client.call('handoff.pending.read', { conversationId: id, requestId, offset: 0 });
+      const returned = handoffPayload.parse(JSON.parse(Buffer.from(part.data, 'base64').toString()));
+      expect(returned.package.files['messages.jsonl']).toContain('Send the weekly report');
+      expect(await desk.client.call('handoff.toDevice.complete', { conversationId: id, requestId, clientRequestId: newRequestId() })).toEqual({ ok: true });
+      await until(fixture, stateIs(fixture, id, 'stoppedForHandoff'));
+      const runId = runOf(fixture, id).id;
+      expect(automations.schedules.require('weekly')).toMatchObject({ totalRuns: 1, runs: [{ id: runId, conversationId: id, status: 'error' }] });
+      expect(fixture.store.db.prepare('SELECT ended_at FROM schedule_runs WHERE run_id=?').get(runId)).toEqual({ ended_at: fixture.store.now() });
+    } finally { off(); automations.stop(); blocker.release('Released'); await desk.close(); }
+  }, 60_000);
+  it('answers the question of a run held for a move back after restoring a backup taken while the move was ready', async () => {
+    const question = { questions: [{ header: 'Scope', question: 'Which folder?', multiSelect: false, options: [{ label: 'reports' }, { label: 'drafts' }] }] };
+    const fixture = await open({ answer: script({ 'Review the notes': [{ calls: [{ id: 'call-ask', name: 'ask_user_question', input: question }] }, 'Reviewed.'] }) });
+    const serve = () => {
+      const router = new MethodRouter();
+      registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+      return openFileSession(fixture.store, { router });
+    };
+    let desk = await serve();
+    const requestId = newRequestId();
+    const ready = Promise.withResolvers<void>();
+    const off = fixture.events.listen(event => { if (event.type === 'handoff.pendingChanged') ready.resolve(); });
+    try {
+      fixture.createConversation('notes');
+      fixture.service.enqueue({ conversationId: 'notes', source: 'user', message: 'Review the notes', hidden: false });
+      await until(fixture, stateIs(fixture, 'notes', 'waiting'));
+      await desk.client.call('handoff.toDevice.request', { conversationId: 'notes', deviceId: desk.device.deviceId, clientRequestId: requestId });
+      await ready.promise;
+      expect(runOf(fixture, 'notes').state).toBe('stoppedForHandoff');
+      const work = path.join(fixture.root, 'snapshot');
+      const undo = path.join(fixture.store.dataDir, 'backups', 'undo');
+      await fs.mkdir(work);
+      await fs.mkdir(undo, { recursive: true });
+      await pipeline(createPayload(fixture.store, work, false, '1', { originalSize: 0, manifestSha256: '' }), createGzip(),
+        createWriteStream(path.join(undo, 'current.tar.gz')));
+      await desk.close();
+      await undoRestore(fixture.store, { stopRuns: () => fixture.service.halt(), restart: async () => { await fixture.reopen(); } });
+      desk = await serve();
+      // The restore cancelled the move back: the computer that asked gets `cancelled`.
+      expect(await desk.client.call('handoff.pending', {})).toEqual({ items: [], nextAfter: null });
+      expect(fixture.store.db.prepare("SELECT key FROM settings WHERE key LIKE 'handoff:%' AND key NOT LIKE 'handoff:refusal:%'").all()).toEqual([]);
+      expect(runOf(fixture, 'notes').state).toBe('waiting');
+      expect(await desk.client.call('handoff.cancel', { conversationId: 'notes', requestId, clientRequestId: newRequestId() })).toEqual({ ok: true });
+      expect(await desk.client.call('handoff.toDevice.complete', { conversationId: 'notes', requestId, clientRequestId: newRequestId() }))
+        .toEqual({ state: 'cancelled' });
+      const [item] = pendingItems(fixture.store, runOf(fixture, 'notes').id);
+      expect(item).toMatchObject({ kind: 'question', summary: 'Which folder?', revision: 0 });
+      fixture.service.answerQuestion({ questionId: item.id, revision: item.revision, answer: 'reports', deviceId: desk.device.deviceId });
+      await until(fixture, stateIs(fixture, 'notes', 'finished'));
+      expect(toolResults(fixture.model.calls[1]).ask_user_question).toContain('reports');
+    } finally { off(); await desk.close(); }
+  }, 60_000);
+  it('continues a run held at a running step boundary after restoring a backup taken while its move back was ready', async () => {
+    const first = heldAnswer();
+    const fixture = await open({ answer: script({ 'Write the note': [() => first.promise, 'Written.'] }) });
+    const serve = () => {
+      const router = new MethodRouter();
+      registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+      return openFileSession(fixture.store, { router });
+    };
+    let desk = await serve();
+    const requestId = newRequestId();
+    const ready = Promise.withResolvers<void>();
+    const off = fixture.events.listen(event => { if (event.type === 'handoff.pendingChanged') ready.resolve(); });
+    try {
+      fixture.createConversation('writing');
+      fixture.service.enqueue({ conversationId: 'writing', source: 'user', message: 'Write the note', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 1);
+      await desk.client.call('handoff.toDevice.request', { conversationId: 'writing', deviceId: desk.device.deviceId, clientRequestId: requestId });
+      first.release({ calls: [WRITE('complete')] });
+      await ready.promise;
+      expect(runOf(fixture, 'writing').state).toBe('stoppedForHandoff');
+      const work = path.join(fixture.root, 'snapshot');
+      const undo = path.join(fixture.store.dataDir, 'backups', 'undo');
+      await fs.mkdir(work);
+      await fs.mkdir(undo, { recursive: true });
+      await pipeline(createPayload(fixture.store, work, false, '1', { originalSize: 0, manifestSha256: '' }), createGzip(),
+        createWriteStream(path.join(undo, 'current.tar.gz')));
+      await desk.close();
+      await undoRestore(fixture.store, { stopRuns: () => fixture.service.halt(), restart: async () => { await fixture.reopen(); } });
+      desk = await serve();
+      expect(await desk.client.call('handoff.toDevice.complete', { conversationId: 'writing', requestId, clientRequestId: newRequestId() }))
+        .toEqual({ state: 'cancelled' });
+      // The run continues from the step boundary where the move back stopped it.
+      await until(fixture, stateIs(fixture, 'writing', 'finished'));
+      expect(fixture.model.calls).toHaveLength(2);
+      expect(toolResults(fixture.model.calls[1]).write_file).toBeDefined();
+      expect(existsSync(path.join(fixture.store.dataDir, 'conversations', 'writing', `handoff-${requestId}.boundary`))).toBe(false);
+    } finally { off(); first.release('Finished'); await desk.close(); }
+  }, 60_000);
+  it('continues a run whose move back is cancelled after its worker took the stop at a step boundary', async () => {
+    const first = heldAnswer();
+    const spawn = workerProcess.spawnWorker;
+    let cancelAtExit: (() => Promise<unknown>) | undefined;
+    // The cancel arrives once the worker has stopped at its boundary and before the daemon handles its exit.
+    using workers = vi.spyOn(workerProcess, 'spawnWorker').mockImplementation(launch => {
+      const worker = spawn(launch);
+      return { ...worker, exited: worker.exited.then(async code => {
+        const cancel = cancelAtExit;
+        cancelAtExit = undefined;
+        if (cancel) expect(await cancel()).toEqual({ ok: true });
+        return code;
+      }) };
+    });
+    const fixture = await open({ answer: script({ 'Write the note': [() => first.promise, 'Written.'] }) });
+    const router = new MethodRouter();
+    registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+    const desk = await openFileSession(fixture.store, { router });
+    const id = 'writing';
+    const requestId = newRequestId();
+    try {
+      fixture.createConversation(id);
+      fixture.service.enqueue({ conversationId: id, source: 'user', message: 'Write the note', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 1);
+      await desk.client.call('handoff.toDevice.request', { conversationId: id, deviceId: desk.device.deviceId, clientRequestId: requestId });
+      cancelAtExit = () => desk.client.call('handoff.cancel', { conversationId: id, requestId, clientRequestId: newRequestId() });
+      first.release({ calls: [WRITE('complete')] });
+      await until(fixture, () => workers.mock.calls.length === 2 || stateIs(fixture, id, 'finished', 'stoppedForHandoff', 'failed')());
+      expect(cancelAtExit).toBeUndefined();
+      // The run went back to the queue and continues from its boundary in a second worker.
+      await until(fixture, stateIs(fixture, id, 'finished', 'stoppedForHandoff', 'failed'));
+      expect(runsOf(fixture.store, id)).toMatchObject([{ state: 'finished', error: null }]);
+      expect(fixture.model.calls).toHaveLength(2);
+      expect(toolResults(fixture.model.calls[1]).write_file).toBeDefined();
+      expect(await desk.client.call('handoff.pending', {})).toEqual({ items: [], nextAfter: null });
+      expect(fixture.published.some(event => event.type === 'handoff.pendingChanged')).toBe(false);
+    } finally { first.release('Finished'); await desk.close(); }
+  }, 60_000);
+
+  it('continues from its boundary a run whose move back is cancelled after its worker took the stop and before the daemon was killed', async () => {
+    const first = heldAnswer();
+    const spawn = workerProcess.spawnWorker;
+    const stopped = Promise.withResolvers<void>();
+    let holdExit = true;
+    // The daemon is killed after the worker stopped at its boundary and before it handles the exit.
+    using workers = vi.spyOn(workerProcess, 'spawnWorker').mockImplementation(launch => {
+      const worker = spawn(launch);
+      if (!holdExit) return worker;
+      holdExit = false;
+      return { ...worker, exited: worker.exited.then(() => {
+        stopped.resolve();
+        return new Promise<number>(() => {});
+      }) };
+    });
+    const fixture = await open({ answer: script({ 'Write the note': [() => first.promise, 'Written.'] }) });
+    const router = new MethodRouter();
+    registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+    const desk = await openFileSession(fixture.store, { router });
+    const id = 'writing';
+    const requestId = newRequestId();
+    try {
+      fixture.createConversation(id);
+      fixture.service.enqueue({ conversationId: id, source: 'user', message: 'Write the note', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 1);
+      await desk.client.call('handoff.toDevice.request', { conversationId: id, deviceId: desk.device.deviceId, clientRequestId: requestId });
+      first.release({ calls: [WRITE('complete')] });
+      await stopped.promise;
+      expect(await desk.client.call('handoff.cancel', { conversationId: id, requestId, clientRequestId: newRequestId() })).toEqual({ ok: true });
+      await fixture.restart();
+      await until(fixture, stateIs(fixture, id, 'finished', 'stoppedForHandoff', 'failed', 'stopped'));
+      expect(runsOf(fixture.store, id)).toMatchObject([{ state: 'finished', error: null }]);
+      expect(workers.mock.calls).toHaveLength(2);
+      expect(fixture.model.calls).toHaveLength(2);
+      expect(toolResults(fixture.model.calls[1]).write_file).toBeDefined();
+      expect(await desk.client.call('handoff.pending', {})).toEqual({ items: [], nextAfter: null });
+    } finally { first.release('Finished'); await desk.close(); }
+  }, 60_000);
+
+  it('starts the run of a transfer to the cloud on the transferred ledger once the next start makes its file changes', async () => {
+    const fixture = await open({ answer: script({ 'Collect the project notes.': ['Collected.', 'Checked.', 'Continued.'] }) });
+    const router = new MethodRouter();
+    registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+    const desk = await openFileSession(fixture.store, { router });
+    const { conversationId: id, package: packet } = cloudPackage.params;
+    try {
+      const folder = path.join(fixture.store.dataDir, 'conversations', id);
+      await fs.mkdir(folder, { recursive: true });
+      writeFileSync(path.join(folder, 'messages.jsonl'), JSON.stringify({ id: 'mirrored', role: 'user', timestamp: 1, content: 'MIRRORED_LINE' }) + '\n');
+      fixture.store.db.prepare("INSERT INTO conversations(id,title,location,device_id,status,created_at,updated_at) VALUES(?,'Notes','device',?,'idle',1,2)")
+        .run(id, desk.device.deviceId);
+      storageFault.renameTarget = path.join(folder, 'messages.jsonl');
+      await expect(desk.client.call('handoff.toCloud', { conversationId: id, locationRevision: 0, clientRequestId: newRequestId(),
+        origin: { deviceId: desk.device.deviceId }, package: { ...packet, goal: null } } as never)).rejects.toMatchObject({ code: RpcErrorCode.internalError });
+      storageFault.renameTarget = '';
+      await vi.advanceTimersByTimeAsync(0);
+      expect(runOf(fixture, id)).toMatchObject({ source: 'handoff', state: 'queued' });
+      expect(fixture.model.calls).toHaveLength(0);
+      await fixture.restart();
+      await until(fixture, () => runsOf(fixture.store, id).length === 2 && stateIs(fixture, id, 'finished')());
+      const history = JSON.stringify(fixture.model.calls[0].messages);
+      expect(history).toContain('Collect the project notes.');
+      expect(history).not.toContain('MIRRORED_LINE');
+    } finally { await desk.close(); }
+  }, 60_000);
   describe('queue', () => {
     it('runs one task at a time on 2 cores 4 GB, pushes queue positions as they change, and starts the next run while one waits', async () => {
       const first = heldAnswer();
@@ -88,7 +693,7 @@ describe('RunService', () => {
         { conversationId: 'c', state: 'queued', queuePosition: 1 },
         { conversationId: 'c', state: 'queued', queuePosition: 0 },
         { conversationId: 'c', state: 'running' },
-        { conversationId: 'c', state: 'finished' },
+        { conversationId: 'c', runId: runOf(fixture, 'c').id, state: 'finished' },
       ]);
     }, 60_000);
 
@@ -175,7 +780,7 @@ describe('RunService', () => {
       expect(existsSync(fixture.runState('a'))).toBe(false);
       expect(pendingItems(fixture.store, runOf(fixture, 'a').id)).toEqual([]);
       expect(await fs.readFile(path.join(workspaceOf(fixture, 'a'), 'note.txt'), 'utf8')).toBe('KEPT_MARKER');
-      expect(runStates(fixture.published, 'a').at(-1)).toEqual({ conversationId: 'a', state: 'stopped' });
+      expect(runStates(fixture.published, 'a').at(-1)).toEqual({ conversationId: 'a', runId: runOf(fixture, 'a').id, state: 'stopped' });
     }, 60_000);
 
     it('stops a running run at its next step boundary and keeps the file it already wrote', async () => {
@@ -272,12 +877,85 @@ describe('RunService', () => {
       expect(runsOf(fixture.store, 'a')).toHaveLength(1);
     }, 60_000);
 
+    it('ends a scheduled run and restarts after the only synced settings were removed during the run', async () => {
+      const first = heldAnswer();
+      let synced = true;
+      const fixture = await open({ answer: () => first.promise, settings: value => synced ? value : undefined });
+      fixture.createConversation('weekly', 'Weekly report');
+      fixture.service.enqueue({ conversationId: 'weekly', source: 'schedule', message: 'Send the weekly report', hidden: false,
+        runPermissionCeiling: fixture.service.scheduledPermissionCeiling() });
+      await until(fixture, () => fixture.model.calls.length === 1);
+      synced = false;
+      first.release('Finished');
+      await until(fixture, stateIs(fixture, 'weekly', 'finished'));
+      expect(fixture.published.filter(event => event.type === 'notification').map(event => event.payload))
+        .toEqual([expect.objectContaining({ kind: 'scheduleDone', text: 'Task finished: Weekly report' })]);
+      await fixture.restart();
+      expect(runOf(fixture, 'weekly').state).toBe('finished');
+    }, 60_000);
+
+    it('ends a run whose recovery fails as failed and recovers the other runs', async () => {
+      const held = heldAnswer();
+      const fixture = await open({ cpus: 4, totalMemoryBytes: 8 * GIB,
+        answer: script({ TASK_A: [() => held.promise, 'A done.'], TASK_B: [{ calls: [WRITE('B')] }, () => held.promise, 'B done.'] }) });
+      for (const id of ['a', 'b']) fixture.createConversation(id);
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      fixture.service.enqueue({ conversationId: 'b', source: 'user', message: 'TASK_B', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 3);
+      await fixture.service.halt();
+      // The state file of b's run is gone while SQLite still names its revision.
+      await fs.rm(fixture.runState('b'));
+      held.release('Done.');
+      await fixture.restart();
+      await until(fixture, () => stateIs(fixture, 'a', 'finished')() && stateIs(fixture, 'b', 'failed')());
+      expect(runOf(fixture, 'b').error).toContain('no state file');
+      expect(runStates(fixture.published, 'b').at(-1)).toEqual({ conversationId: 'b', runId: runOf(fixture, 'b').id, state: 'failed' });
+    }, 60_000);
+
+    it.each(['schedule', 'user'] as const)('starts and ends a %s run whose start file a restart cannot read as failed, with its end notice', async (source) => {
+      const held = heldAnswer();
+      const fixture = await open({ answer: script({ TASK: [{ calls: [WRITE('B')] }, () => held.promise, 'Done.'] }) });
+      fixture.createConversation('weekly', 'Weekly report');
+      fixture.service.enqueue({ conversationId: 'weekly', source, message: 'TASK', hidden: false,
+        ...(source === 'schedule' ? { runPermissionCeiling: fixture.service.scheduledPermissionCeiling() } : {}) });
+      await until(fixture, () => fixture.model.calls.length === 2);
+      await fixture.service.halt();
+      held.release('Done.');
+      // What a power cut leaves of a start file that was being written.
+      await fs.writeFile(path.join(fixture.store.dataDir, 'conversations', 'weekly', 'runs', `${runOf(fixture, 'weekly').id}.json`), '');
+      await fixture.restart();
+      const notices = () => fixture.published.filter(event => event.type === 'notification').map(event => event.payload);
+      await until(fixture, () => stateIs(fixture, 'weekly', 'failed')() && notices().length > 0);
+      expect(runOf(fixture, 'weekly').error).toContain('Unexpected end of JSON input');
+      expect(notices()).toEqual([expect.objectContaining({ kind: 'failed', text: expect.stringContaining('Weekly report') })]);
+    }, 60_000);
+
     it('writes "the server restarted, the command was interrupted" for a command that was running and goes on', async () => {
       const fixture = await open({ answer: script({ TASK_A: [{ calls: [{ id: 'call-sleep', name: 'run_command', input: { command: 'sleep 30' } }] }, 'Noted.'] }) });
       fixture.createConversation('a');
       fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
       await until(fixture, () => fixture.env.environments.get('a')?.processes.size === 1);
       await fixture.restart();
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      expect(toolResults(fixture.model.calls[1]).run_command).toContain('The server restarted and this command was interrupted.');
+      for (const child of fixture.env.environments.get('a')!.processes) child.kill('SIGKILL');
+    }, 60_000);
+
+    it('makes the restart decision with no synced settings in the language its attempt started with', async () => {
+      let synced = true;
+      const fixture = await open({ settings: value => synced ? value : undefined,
+        answer: script({ TASK_A: [{ calls: [{ id: 'call-sleep', name: 'run_command', input: { command: 'sleep 30' } }] }, 'Noted.'] }) });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, () => fixture.env.environments.get('a')?.processes.size === 1);
+      synced = false;
+      await fixture.restart();
+      // The decision is written and the run waits in the queue for settings to continue with.
+      await until(fixture, stateIs(fixture, 'a', 'queued'));
+      expect(JSON.stringify(JSON.parse(await fs.readFile(fixture.runState('a'), 'utf8'))))
+        .toContain('The server restarted and this command was interrupted.');
+      synced = true;
+      fixture.service.settingsSynced();
       await until(fixture, stateIs(fixture, 'a', 'finished'));
       expect(toolResults(fixture.model.calls[1]).run_command).toContain('The server restarted and this command was interrupted.');
       for (const child of fixture.env.environments.get('a')!.processes) child.kill('SIGKILL');
@@ -540,6 +1218,7 @@ describe('RunService', () => {
     }, 60_000);
 
     it('waits for the person when the worker dies with an external operation in flight, and goes on with the answer', async () => {
+      using workers = vi.spyOn(workerProcess, 'spawnWorker');
       const pageBody = heldAnswer();
       const fixture = await open({
         answer: script({ TASK_A: [{ calls: [{ id: 'call-fetch', name: 'http_fetch', input: { url: `${PAGE_URL}/orders`, extract: 'raw' } }] }, 'Done.'] }),
@@ -548,7 +1227,8 @@ describe('RunService', () => {
       fixture.createConversation('a', 'Orders');
       fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
       await until(fixture, () => fixture.model.pages.length === 1);
-      killWorker();
+      expect(workers).toHaveBeenCalledTimes(1);
+      await workers.mock.results[0].value.kill();
       await until(fixture, stateIs(fixture, 'a', 'waiting', 'failed'));
       const run = runOf(fixture, 'a');
       expect(run).toMatchObject({ state: 'waiting', waiting_for: 'outcome', error: null });
@@ -564,12 +1244,14 @@ describe('RunService', () => {
     }, 60_000);
 
     it('ends a run whose worker dies with no external operation in flight as failed with the exit code', async () => {
+      using workers = vi.spyOn(workerProcess, 'spawnWorker');
       const held = heldAnswer();
       const fixture = await open({ answer: script({ TASK_A: [() => held.promise] }) });
       fixture.createConversation('a');
       fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
       await until(fixture, () => fixture.model.calls.length === 1);
-      killWorker();
+      expect(workers).toHaveBeenCalledTimes(1);
+      await workers.mock.results[0].value.kill();
       await until(fixture, stateIs(fixture, 'a', 'failed', 'waiting'));
       expect(runOf(fixture, 'a').error).toMatch(/^The worker exited with code -1/);
       held.release('Too late.');
@@ -670,10 +1352,3 @@ describe('RunService', () => {
 });
 
 const STOP_REQUEST = '00000000-0000-4000-8000-000000000001';
-
-/** Kills the one worker process of the test, as the kernel would. */
-function killWorker(): void {
-  const pids = execFileSync('pgrep', ['-f', workerPath], { encoding: 'utf8' }).trim().split('\n').map(Number);
-  expect(pids).toHaveLength(1);
-  process.kill(pids[0], 'SIGKILL');
-}

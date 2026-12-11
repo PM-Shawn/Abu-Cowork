@@ -1,4 +1,4 @@
-import type { AgentLoopResult } from '@/core/agent/agentLoop';
+import type { AgentLoopOptions, AgentLoopResult } from '@/core/agent/agentLoop';
 import { getConversationReader } from '@/core/agent/ports/conversationReader';
 import { isConversationRunningInSidecar } from '@/core/agent/sidecarRunPredicate';
 import { getQueuedInputs } from '@/core/agent/userInputQueue';
@@ -190,20 +190,24 @@ function blockedMessage(code: GoalBlockedCode, goal: GoalState): string {
   }
 }
 
-function canStartRoundNow(conversationId: string, conversation: Conversation): boolean {
+function canStartRoundNow(conversationId: string, conversation: Conversation, receivingHandoff = false): boolean {
   if (conversation.status === 'running' || isConversationRunningInSidecar(conversationId)) return false;
   // A human follow-up waits in the queue — it goes first; its own settle re-drives.
-  return getQueuedInputs(conversationId).length === 0;
+  return receivingHandoff || getQueuedInputs(conversationId).length === 0;
 }
 
-async function startNextRound(conversationId: string): Promise<void> {
+type HandoffRound = Pick<AgentLoopOptions, 'handoffMessageId' | 'loopId' | 'onHandoffDispatchReady' | 'initiatedBy'> & {
+  roundAlreadyCounted: boolean;
+};
+
+export async function startNextRound(conversationId: string, handoff?: HandoffRound): Promise<void> {
   const conversation = getConversationReader().getConversation(conversationId);
   const goal = conversation?.goal;
   if (!conversation || !goal || goal.phase !== 'active' || !isGoalArmed(conversationId, goal.id)) return;
-  if (!canStartRoundNow(conversationId, conversation)) return;
+  if (!canStartRoundNow(conversationId, conversation, Boolean(handoff))) return;
   getRunLauncher();
 
-  const started = startConversationGoalRound(conversationId, goalRef(goal));
+  const started = handoff?.roundAlreadyCounted ? { ok: true as const, goal } : startConversationGoalRound(conversationId, goalRef(goal));
   if (!started.ok) return;
   const round = started.goal.roundsStarted;
   inFlightRounds.set(conversationId, { goalId: started.goal.id, startIndex: conversation.messages.length });
@@ -216,7 +220,9 @@ async function startNextRound(conversationId: string): Promise<void> {
       ...(conversation.permissionMode ? { permissionMode: conversation.permissionMode } : {}),
     }, {
       requireNewRun: true,
-      initiatedBy: 'user',
+      initiatedBy: handoff?.initiatedBy ?? 'user',
+      ...(handoff && { handoffMessageId: handoff.handoffMessageId, loopId: handoff.loopId,
+        onHandoffDispatchReady: handoff.onHandoffDispatchReady }),
       goalRound: { goalId: started.goal.id, revision: started.goal.revision, round },
     });
   } catch {

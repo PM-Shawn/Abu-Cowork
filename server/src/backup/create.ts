@@ -15,6 +15,7 @@ import { RpcErrorCode } from '@abu/protocol';
 import { create as createTar, Pack } from 'tar';
 import { RpcFailure } from '../link/rpcFailure';
 import { environmentId } from '../env/driver';
+import { handoffCheckpoint, stagedLedger, type HeldRun } from '../daemon/heldRuns';
 import { getSetting, setSetting } from '../store/settings';
 import { SCHEMA_VERSION, type Store } from '../store/store';
 import {
@@ -71,26 +72,45 @@ export function removeBackup(store: Store, id: string, kind: BackupKind): void {
 export function removeManualBackup(store: Store, id: string): void { removeBackup(store, id, 'manual'); }
 
 function captureRunFiles(store: Store, db: DatabaseSync, directory: string): void {
+  const copy = (file: string) => {
+    const src = join(store.dataDir, file), dest = join(directory, file);
+    if (!lstatSync(src).isFile()) throw new Error('Invalid run file: ' + file);
+    mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+    copyFileSync(src, dest, constants.COPYFILE_FICLONE);
+  };
+  const copyState = (base: string, run: string, revision: unknown) => {
+    const file = join(base, 'run-state.json');
+    const saved = join(store.dataDir, file);
+    if (!existsSync(saved) && !revision) return;
+    const state = JSON.parse(readFileSync(saved, 'utf8'));
+    if (state.runId !== run && !revision) return;
+    const expected = Number(revision ?? 0);
+    if (state.runId !== run || (state.revision !== expected && state.revision !== expected + 1)) throw new Error('Backup run revision mismatch: ' + run);
+    copy(file);
+  };
   const active = db.prepare("SELECT id, conversation_id, state, state_revision FROM runs WHERE state IN ('queued','running','waiting','retrying','uploading')").all();
   for (const row of active) {
     const run = environmentId(String(row.id)), conversation = environmentId(String(row.conversation_id));
     const base = join('conversations', conversation);
-    const copy = (file: string) => {
-      const src = join(store.dataDir, file), dest = join(directory, file);
-      if (!lstatSync(src).isFile()) throw new Error('Invalid run file: ' + file);
-      mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
-      copyFileSync(src, dest, constants.COPYFILE_FICLONE);
-    };
     const start = join(base, 'runs', run + '.json');
     if (row.state !== 'uploading' || existsSync(join(store.dataDir, start))) copy(start);
-    const file = join(base, 'run-state.json');
-    const saved = join(store.dataDir, file);
-    if (!existsSync(saved) && !row.state_revision) continue;
-    const state = JSON.parse(readFileSync(saved, 'utf8'));
-    if (state.runId !== run && !row.state_revision) continue;
-    const expected = Number(row.state_revision ?? 0);
-    if (state.runId !== run || (state.revision !== expected && state.revision !== expected + 1)) throw new Error('Backup run revision mismatch: ' + run);
-    copy(file);
+    copyState(base, run, row.state_revision);
+  }
+  // A run held for an unfinished move back: restoring the backup cancels the move, and the
+  // run continues from these files.
+  const held = db.prepare(`SELECT r.id, r.conversation_id, r.state_revision, h.value AS held FROM runs r
+    JOIN settings h ON h.key = 'handoff:held-run:' || r.conversation_id
+    JOIN settings p ON p.key = 'handoff:pending:' || r.conversation_id WHERE r.state = 'stoppedForHandoff'`).all();
+  for (const row of held) {
+    const run = environmentId(String(row.id)), conversation = environmentId(String(row.conversation_id));
+    const { runId, requestId, state } = JSON.parse(String(row.held)) as HeldRun;
+    if (runId !== run) throw new Error('Backup held run mismatch: ' + run);
+    const base = join('conversations', conversation);
+    copy(join(base, 'runs', run + '.json'));
+    if (state === 'running') copy(join(base, handoffCheckpoint(environmentId(requestId))));
+    else copyState(base, run, row.state_revision);
+    const staged = join(base, stagedLedger(environmentId(requestId)));
+    if (existsSync(join(store.dataDir, staged))) copy(staged);
   }
 }
 

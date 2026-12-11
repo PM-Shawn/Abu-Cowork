@@ -117,16 +117,15 @@ export function prepareCloudTask(deps: CloudTaskDeps, input: { root: string | nu
 }
 
 /**
- * Sends a prepared folder and starts its task. Called again with the same record (after a
- * failure, a restart or the computer waking up), it asks the server what is still missing and
- * sends only that.
+ * Sends a prepared folder and its attachments and commits the upload. Called again with the same
+ * record (after a failure, a restart or the computer waking up), it asks the server what is still
+ * missing and sends only that.
  */
-export async function sendCloudTask(deps: CloudTaskDeps, prepared: UploadRecord, onProgress: (progress: UploadProgress) => void = () => {}): Promise<SendResult> {
+export async function uploadPreparedFolder(deps: CloudTaskDeps, prepared: UploadRecord, onProgress: (progress: UploadProgress) => void) {
   let record = prepared;
   const update = async (patch: UploadPatch) => {
     record = await deps.host<UploadRecord>('upload.update', { serverId: deps.serverId, clientRequestId: record.clientRequestId, patch });
   };
-  const { scan } = record;
   // The folder and the attachments go as one upload.
   const files = uploadScans(record).flatMap((part) => part.files);
   const totalBytes = uploadBytes(record);
@@ -138,7 +137,7 @@ export async function sendCloudTask(deps: CloudTaskDeps, prepared: UploadRecord,
   // The server checks the space with the rule `checkSpace` uses, counting what it already holds.
   if ('noSpace' in begun) {
     await update({ state: 'noSpace', space: { neededBytes: begun.neededBytes, freeBytes: begun.freeBytes } });
-    return { status: 'noSpace', neededBytes: begun.neededBytes, freeBytes: begun.freeBytes };
+    return { status: 'noSpace' as const, neededBytes: begun.neededBytes, freeBytes: begun.freeBytes };
   }
   const missing = new Set(begun.missing);
   await update({ uploadId: begun.uploadId, state: 'uploading', confirmed: [...sizes.keys()].filter((digest) => !missing.has(digest)) });
@@ -170,6 +169,15 @@ export async function sendCloudTask(deps: CloudTaskDeps, prepared: UploadRecord,
 
   onProgress({ phase: 'committing', sentBytes: totalBytes, totalBytes });
   await deps.call('uploads.commit', { uploadId: begun.uploadId, clientRequestId: record.commitRequestId });
+  return { status: 'committed' as const, uploadId: begun.uploadId };
+}
+
+/** Sends a prepared folder and its attachments (`uploadPreparedFolder`) and starts its task. */
+export async function sendCloudTask(deps: CloudTaskDeps, record: UploadRecord, onProgress: (progress: UploadProgress) => void = () => {}): Promise<SendResult> {
+  const begun = await uploadPreparedFolder(deps, record, onProgress);
+  if (begun.status === 'noSpace') return begun;
+  const { scan } = record;
+  const totalBytes = uploadBytes(record);
   onProgress({ phase: 'creating', sentBytes: totalBytes, totalBytes });
   const created = await deps.call('tasks.create', {
     ...record.task,
@@ -194,7 +202,7 @@ export function unfinishedUploads(deps: CloudTaskDeps): Promise<UploadRecord[]> 
 export async function resumeCloudTasks(deps: CloudTaskDeps, onProgress: (record: UploadRecord, progress: UploadProgress) => void = () => {}) {
   const results: Array<{ record: UploadRecord; result: SendResult }> = [];
   for (const record of await unfinishedUploads(deps)) {
-    if (record.state !== 'uploading') continue;
+    if (record.state !== 'uploading' || record.handoffConversationId) continue;
     results.push({ record, result: await sendCloudTask(deps, record, (progress) => onProgress(record, progress)) });
   }
   return results;

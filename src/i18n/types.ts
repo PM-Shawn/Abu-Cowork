@@ -4713,6 +4713,7 @@ export interface TranslationDict {
     runFailedWatchPermissionDenied: string;
     runFailedWatchLimitReached: string;
     runFailedWatchTooLarge: string;
+    runStoppedRestoredElsewhere: string;
     management: {
       storage: string;
       folders: string;
@@ -4802,6 +4803,14 @@ export interface TranslationDict {
     notifyApproval: string;
     notifyQuestion: string;
     notifyLocalStep: string;
+    movedToCloud: string;
+    handoffConversationTooLarge: string;
+    handoffQueuedDeviceInput: string;
+    deviceOutcomeUnknown: string;
+    movedToDevice: string;
+    stepNotExecuted: string;
+    localDispatchUnavailable: string;
+    deviceFileTooLarge: string;
     notifyLogin: string;
     notifyVerification: string;
     notifyPayment: string;

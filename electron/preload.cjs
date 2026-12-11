@@ -594,6 +594,8 @@ function invokeSpeech(action, request = {}) {
 
 const CLOUD_CHANNEL = 'abu:cloud';
 const CLOUD_ACTIONS = new Set([
+  'mirror.watch', 'interruptions.list', 'interruptions.dismiss',
+  'localStep.lookup', 'localStep.begin', 'localStep.complete',
   'device.describe', 'server.get', 'server.forget', 'pair.register',
   'link.open', 'link.send', 'link.read', 'link.close', 'bulk.download', 'bulk.upload',
   'library.snapshot', 'library.apply', 'migration.read', 'migration.save',

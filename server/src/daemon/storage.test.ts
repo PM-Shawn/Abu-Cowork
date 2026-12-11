@@ -6,6 +6,7 @@ import { MethodRouter } from '../link/session';
 import { LocalEnvDriver } from './testing/localEnvDriver';
 import { RunService } from './runs';
 import { testStore } from '../testing/fixtures';
+import { registerDevice } from '../store/devices';
 import { checkDiskSpace, deleteConversationFiles, diskPressureFailures, notifyLowSpace, recordStorageChange, registerManagementSettings, registerStorageMethods, reserveSpace, startStorageMonitor, storageUsage } from './storage';
 
 const gib = 2 ** 30;
@@ -83,7 +84,9 @@ it('accounts for file growth and replacement in the same SQLite transaction as t
 it('deletes conversation files, a private workspace and mirror records and preserves shared folders', () => {
   const { store } = setup();
   store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('one','','cloud','finished',0,0)");
-  store.db.exec("INSERT INTO conversation_mirrors VALUES ('one','device',5,0)");
+  const { deviceId } = registerDevice(store, { publicKey: 'desktop', type: 'desktop', name: 'Office', appVersion: '1', protocolVersion: 1 });
+  store.db.prepare("INSERT INTO conversation_mirrors VALUES ('one',?,5,3,0)").run(deviceId);
+  store.db.prepare("INSERT INTO mirror_chunks VALUES (?,'one','transfer',0,x'616263')").run(deviceId);
   const tokenHash = 'c'.repeat(64);
   store.db.prepare("INSERT INTO shares (share_id,token_hash,conversation_id,path,created_at) VALUES ('share',?,'one','file',0)").run(tokenHash);
   mkdirSync(join(store.dataDir, 'shares', tokenHash), { recursive: true });
@@ -98,6 +101,7 @@ it('deletes conversation files, a private workspace and mirror records and prese
   expect(existsSync(join(store.dataDir, 'shares', tokenHash))).toBe(false);
   expect(existsSync(join(store.dataDir, 'cloud-folders/shared/file'))).toBe(true);
   expect(store.db.prepare('SELECT count(*) AS n FROM conversation_mirrors').get()).toEqual({ n: 0 });
+  expect(store.db.prepare('SELECT count(*) AS n FROM mirror_chunks').get()).toEqual({ n: 0 });
 });
 
 it('refuses to remove conversation files through a linked workspace root', () => {

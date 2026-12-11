@@ -23,7 +23,7 @@ const FS_RAW_WRITE_COMMANDS = new Set([
 const TEXT_RAW_BODY_COMMANDS = new Map([
   ['mcp_write', {
     required: ['id'],
-    optional: ['method', 'rpcId', 'runId', 'clientMessageId', 'payloadDigest'],
+    optional: ['method', 'rpcId', 'runId', 'conversationId', 'clientMessageId', 'payloadDigest'],
     singleLine: true,
   }],
   ['append_file_text', { required: ['path'], optional: [], singleLine: false }],

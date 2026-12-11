@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { format } from 'node:util';
 import type { SettingsState } from '@/stores/settingsStore';
-import { requestStopAtStepBoundary } from '@/core/agent/agentLoop';
+import { cancelStopAtStepBoundary, requestStopAtStepBoundary } from '@/core/agent/agentLoop';
 import { setSkillNamePolicy } from '@/core/skill/skillNamePolicy';
 import type { SupportedLocale } from '@/i18n/types';
 import { parseWorkerParams, parseWorkerResult, workerInboundMessage, WORKER_EXIT_CODES, type WorkerStartParams } from '@abu/protocol/worker';
@@ -125,9 +125,11 @@ async function dispatch(method: string, raw: unknown): Promise<unknown> {
       return { ok: true };
     }
     case 'worker.stopAtStepBoundary':
+    case 'worker.cancelStopAtStepBoundary':
       if (!start || params.runId !== start.runId) throw new RpcError(-32602, 'Request belongs to another run');
-      handoffRequested = true;
-      requestStopAtStepBoundary(start.conversationId);
+      handoffRequested = method === 'worker.stopAtStepBoundary';
+      if (handoffRequested) requestStopAtStepBoundary(start.conversationId);
+      else cancelStopAtStepBoundary(start.conversationId);
       return { ok: true };
     case 'worker.abort':
       if (!start || params.runId !== start.runId) throw new RpcError(-32602, 'Request belongs to another run');

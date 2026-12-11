@@ -94,6 +94,49 @@ test('cloud startup and server lookup work without loading native networking', a
   await host.dispose();
 });
 
+test('preload sends success, refusal and approval replies through the cloud host', async t => {
+  const { createCloudHost, cloudReply } = require('./cloud/linkHost.cjs');
+  const { createInterruptions } = require('./cloud/interruptions.cjs');
+  const dir = fs.mkdtempSync(path.join(process.cwd(), '.agent/cloud-control-'));
+  const dataDir = path.join(dir, 'cloud');
+  const interruptions = createInterruptions(dataDir);
+  interruptions.mark([{ conversationId: 'notes', state: 'running' }]);
+  fs.writeFileSync(path.join(dataDir, 'server.json'), JSON.stringify({
+    deviceId: 'desktop', serverId: 'office', serverName: 'Office', serverEndpointId: 'registered',
+  }));
+  const sent = [];
+  const stream = { write: async bytes => sent.push(bytes.toString()), finish: async () => {} };
+  const connection = { openBi: async () => stream, close: () => {} };
+  const native = { LinkEndpoint: { bind: async () => ({ connect: async () => connection, close: async () => {} }) } };
+  const host = createCloudHost({ dataDir, interruptions, native, secrets: { get: () => Buffer.alloc(32).toString('base64') },
+    onConversationChanged() {} });
+  t.after(async () => { await host.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const bridge = loadShellBridgeWithArgv([], (channel, payload) => {
+    assert.equal(channel, 'abu:cloud');
+    return cloudReply(host, payload);
+  });
+  const { value: linkId } = await bridge.cloud('link.open', { serverId: 'office' });
+  const replies = [
+    { result: { ok: true } }, { error: { code: -32602, message: 'Denied' } },
+    { result: { approvalRequired: { toolName: 'read_device_file', summary: 'Read?' } } },
+  ].map((reply, i) => JSON.stringify({ jsonrpc: '2.0', id: 'device-' + (i + 1), ...reply }) + '\n');
+  for (const line of replies) assert.equal((await bridge.cloud('link.send', { linkId, line })).ok, true);
+  assert.deepEqual(sent, replies);
+  assert.deepEqual(await bridge.cloud('mirror.watch', { serverId: 'office' }), { ok: true, value: null });
+  assert.deepEqual((await bridge.cloud('interruptions.list')).value, ['notes']);
+  assert.equal((await bridge.cloud('interruptions.dismiss', { conversationId: 'notes' })).ok, true);
+  assert.deepEqual((await bridge.cloud('interruptions.list')).value, []);
+  const step = { serverId: 'office', deviceId: 'desktop', conversationId: 'notes', toolUseId: 'step-1',
+    argsSha256: '0'.repeat(64), tool: 'read_device_file' };
+  assert.deepEqual(await bridge.cloud('localStep.lookup', step), { ok: true, value: null });
+  assert.equal((await bridge.cloud('localStep.begin', step)).ok, true);
+  assert.equal((await bridge.cloud('localStep.complete', { ...step, reply: { result: 'note' } })).ok, true);
+  const reopened = createCloudHost({ dataDir });
+  try {
+    assert.deepEqual(await reopened.dispatch('localStep.lookup', step), { result: 'note' });
+  } finally { await reopened.dispose(); }
+});
+
 test('a failed control stream propagates its own error without waiting for the connection', async () => {
   const { createLinkHost } = require('./cloud/linkHost.cjs');
   const failure = new Error('Stream reset');
@@ -1239,7 +1282,7 @@ test('preload exposes only narrow file, media, diagnostics, and receive-only sid
 });
 
 // Evaluates preload.cjs with the given launch arguments and returns the shell bridge.
-function loadShellBridgeWithArgv(argv) {
+function loadShellBridgeWithArgv(argv, invoke = async () => undefined) {
   const exposed = new Map();
   const context = {
     process: { argv },
@@ -1248,7 +1291,7 @@ function loadShellBridgeWithArgv(argv) {
       return {
         contextBridge: { exposeInMainWorld: (key, value) => exposed.set(key, value) },
         ipcRenderer: {
-          invoke: async () => undefined,
+          invoke,
           on: () => {},
           send: () => {},
           sendSync: () => null,

@@ -842,6 +842,7 @@ function createTransferHost(options) {
         }
         return records.put(uploadRecordSchema.parse({
           kind: 'upload', clientRequestId, serverId: server.serverId, scan: scanned, ...(staged ? { attachments: staged } : {}), task,
+          ...(request.handoffConversationId !== undefined && { handoffConversationId: request.handoffConversationId }),
           commitRequestId: randomUUID(), createRequestId: randomUUID(), putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
         }));
       }

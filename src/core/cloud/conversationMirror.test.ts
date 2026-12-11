@@ -1,0 +1,65 @@
+import { expect, it, vi } from 'vitest';
+import { allowConversationMirror, mirrorConversation, recordFirstConnection, watchConversationMirrors } from './conversationMirror';
+import * as storage from '@/core/session/conversationStorage';
+import { CloudRpcError, type CloudClient } from './client';
+import { RpcErrorCode } from '@abu/protocol';
+
+it('keeps the first connection time separate for distinct server and device identities', () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const endpoint = { serverEndpointId: 'endpoint', serverName: 'Office' };
+  try {
+    vi.setSystemTime(100);
+    expect(recordFirstConnection({ ...endpoint, serverId: 'one:two', deviceId: 'three' })).toBe(100);
+    vi.setSystemTime(200);
+    expect(recordFirstConnection({ ...endpoint, serverId: 'one', deviceId: 'two:three' })).toBe(200);
+  } finally { vi.useRealTimers(); }
+});
+
+it('checks local grants and continues with the next mirror after diskFull', async () => {
+  vi.useFakeTimers();
+  const server = { serverId: 'server', deviceId: 'office', serverEndpointId: 'paired', serverName: 'Office' };
+  const meta = (id: string, createdAt: number) => ({ id, title: id, createdAt, updatedAt: createdAt, messageCount: 0 });
+  using index = vi.spyOn(storage, 'loadIndex').mockResolvedValue({ version: 1, entries: {
+    private: meta('private', 1), moved: meta('moved', 2), fresh: meta('fresh', 101),
+  } });
+  const controller = new AbortController();
+  const call = vi.fn(async (method: string, params: { id?: string }) => {
+    if (params.id === 'moved') throw new CloudRpcError(RpcErrorCode.diskFull, 'Mirror quota exceeded');
+    return method === 'conversations.list'
+      ? { items: [{ id: 'private', location: 'device', deviceId: 'office', receivedLines: 0 }] } : { ok: true };
+  });
+  vi.stubGlobal('__ABU_SHELL__', { cloud: async () => ({ ok: true, value: null }) });
+  try {
+    vi.setSystemTime(100);
+    expect(recordFirstConnection(server)).toBe(100);
+    vi.setSystemTime(200);
+    allowConversationMirror('other', 'office', 'private');
+    allowConversationMirror('server', 'office', 'moved');
+    await watchConversationMirrors({ call } as unknown as CloudClient, server, controller.signal);
+    expect(index).toHaveBeenCalledOnce();
+    expect(call.mock.calls.filter(([method]) => method === 'conversations.mirror').map(([, params]) => params))
+      .toEqual([expect.objectContaining({ id: 'moved' }), expect.objectContaining({ id: 'fresh' })]);
+  } finally {
+    controller.abort();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});
+
+it('sends physical ledger lines after the acknowledged cursor and skips older conversations', async () => {
+  const calls: unknown[] = [];
+  const call = (async (_method: string, params: unknown) => { calls.push(params); return { ok: true }; }) as CloudClient['call'];
+  const data = {
+    id: 'notes', index: { version: 1, entries: { notes: { id: 'notes', title: 'Notes', createdAt: 11, updatedAt: 13 } } },
+    lines: [1, 2].map(i => ({ id: String(i), role: 'user' as const, timestamp: 11, content: String(i) })), checkpoint: null,
+  };
+  await mirrorConversation(call, data, { connectedAt: 11 });
+  expect(calls).toEqual([]);
+  await mirrorConversation(call, data, { connectedAt: 10, received: 1 });
+  expect(calls).toEqual([expect.objectContaining({ id: 'notes', ledgerFromLine: 1, lines: [data.lines[1]] })]);
+  calls.length = 0;
+  await mirrorConversation(call, data, { connectedAt: 20, received: 1 });
+  expect(calls).toEqual([]);
+  await mirrorConversation(call, data, { connectedAt: 20, received: 1, locallyApproved: true });
+  expect(calls).toEqual([expect.objectContaining({ ledgerFromLine: 1, lines: [data.lines[1]] })]);
+});

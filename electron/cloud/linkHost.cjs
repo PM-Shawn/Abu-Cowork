@@ -297,6 +297,8 @@ function createCloudHost(options) {
   let names;
   let publisher;
   let recovered = false;
+  let mirrorWatcher;
+  let stepRecords;
   function uploadRecords() {
     return transferRecords ??= require('./uploadRecords.cjs').createUploadRecords(dataDir);
   }
@@ -411,6 +413,14 @@ function createCloudHost(options) {
 
   async function dispatch(action, request = {}) {
     switch (action) {
+      case 'localStep.lookup':
+      case 'localStep.begin':
+      case 'localStep.complete': {
+        const server = readServer();
+        if (!server || server.serverId !== request.serverId || server.deviceId !== request.deviceId) throw hostError('invalid', 'Unknown paired computer');
+        stepRecords ??= require('./localStepRecords.cjs').openLocalStepRecords(path.join(dataDir, 'local-steps.sqlite'));
+        return stepRecords.dispatch(action, request);
+      }
       case 'device.describe': return describeDevice();
       case 'server.get': return readServer();
       case 'server.forget':
@@ -433,7 +443,10 @@ function createCloudHost(options) {
       case 'link.send': {
         if (typeof request.line !== 'string' || Buffer.byteLength(request.line) > MAX_LINE_BYTES) throw hostError('invalid', 'Invalid control line');
         const message = require('../../protocol/src/index.ts').decodeLine(request.line);
-        if (!('method' in message) || message.method === 'event' || message.method.startsWith('pair.')) {
+        const allowed = 'method' in message
+          ? message.method !== 'event' && !message.method.startsWith('pair.')
+          : typeof message.id === 'string' && /^device-[1-9][0-9]*$/.test(message.id);
+        if (!allowed) {
           throw hostError('invalid', 'Expected a desktop control request');
         }
         return links().send(request.linkId, request.line);
@@ -456,7 +469,20 @@ function createCloudHost(options) {
       case 'turnCopies.assess':
       case 'turnCopies.restore': return require('./writeBackCopies.cjs').dispatchTurnCopies(writeBackCopies(), action, request);
       case 'library.snapshot': return library.snapshot();
+      case 'mirror.watch': {
+        if (readServer()?.serverId !== request.serverId) throw hostError('invalid', 'Unknown paired server');
+        if (!mirrorWatcher) {
+          const root = path.join(path.dirname(dataDir), 'conversations');
+          fs.mkdirSync(root, { recursive: true });
+          mirrorWatcher = fs.watch(root, { recursive: true }, (_event, file) => {
+            if (!file || ['index.json', 'checkpoint.json', 'messages.jsonl'].includes(path.basename(file))) options.onConversationChanged();
+          });
+        }
+        return null;
+      }
       case 'library.apply': return library.apply(request.path, request.bytes, request.sha256, request.expectedSha256);
+      case 'interruptions.list': return options.interruptions.list();
+      case 'interruptions.dismiss': options.interruptions.dismiss(request.conversationId); return null;
       case 'migration.read':
       case 'migration.save': {
         const server = readServer();
@@ -484,6 +510,8 @@ function createCloudHost(options) {
   }
 
   async function dispose() {
+    stepRecords?.close();
+    mirrorWatcher?.close();
     pairing?.disposeAll();
     await transfers?.dispose();
     transferRecords?.close();

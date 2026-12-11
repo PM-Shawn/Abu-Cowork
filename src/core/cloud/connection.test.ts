@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CloudHostError } from './bridge';
-import type { CloudLink, PairedServer } from './client';
+import { CloudClient, type CloudLink, type PairedServer } from './client';
+import hello from '../../../protocol/fixtures/v1/session.hello.response.json';
+import toCloud from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
+import { methods } from '@abu/protocol';
+import { clearInputQueue, getQueuedInputs, isUserInputQueuePaused } from '@/core/agent/userInputQueue';
 import { CloudConnection, RECONNECT_DELAYS_MS, type CloudConnectionDeps } from './connection';
 
 const SERVER: PairedServer = { deviceId: 'd1', serverId: 's1', serverName: 'Office', serverEndpointId: 'e1', ownAddress: '127.0.0.1' };
@@ -27,6 +31,76 @@ describe('CloudConnection', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it.each(['receipt timeout', 'send error'])('sends the measured request and closes the link after a handoff %s', async failure => {
+    const helloReply = Promise.withResolvers<string[]>();
+    const closed = Promise.withResolvers<{ closeCode: null }>();
+    let greeted = false;
+    const send = vi.fn(async (line: string) => {
+      const request = JSON.parse(line);
+      if (request.method === 'session.hello') helloReply.resolve([JSON.stringify({ ...hello, id: request.id })]);
+      else if (failure === 'send error') throw new Error('Transport lost');
+    });
+    const client = new CloudClient({ server: SERVER, appVersion: '1', platform: 'darwin', onReset: () => {},
+      cursor: { load: () => null, save: () => {} }, transport: { open: async () => ({
+        send, read: () => { if (greeted) return closed.promise; greeted = true; return helloReply.promise; },
+        close: () => closed.resolve({ closeCode: null }),
+      }) } });
+    await client.connect();
+    const request = client.prepareCall('handoff.toCloud', methods['handoff.toCloud'].params.parse(toCloud.params));
+    const receipt = expect(request.send()).rejects.toThrow();
+    expect(send).toHaveBeenLastCalledWith(request.line);
+    if (failure === 'receipt timeout') {
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(client.state).toBe('connected');
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    await receipt;
+    expect(client.state).toBe('disconnected');
+  });
+
+  it('returns stopped cloud inputs to the paused desktop queue in order', async () => {
+    const replies = [{ id: 'first', text: 'First', timestamp: 1 }, { id: 'second', text: 'Second', timestamp: 2 }];
+    let next = Promise.withResolvers<string[]>();
+    const transport = { open: async () => ({
+      read: () => next.promise,
+      send: async (line: string) => {
+        const { method, id } = JSON.parse(line);
+        const result = method === 'session.hello' ? hello.result : method === 'events.subscribe' ? { currentSeq: 0 } : { ok: true, queuedInputs: replies };
+        const waiting = next;
+        queueMicrotask(() => { next = Promise.withResolvers<string[]>(); waiting.resolve([JSON.stringify({ jsonrpc: '2.0', id, result })]); });
+      },
+      close: () => {},
+    }) };
+    const connected = new CloudConnection(deps({ transport }));
+    try {
+      await connected.start();
+      await connected.call('tasks.stop', { conversationId: 'notes', clientRequestId: '00000000-0000-4000-8000-000000000006' });
+      expect(getQueuedInputs('notes')).toEqual(replies);
+      expect(isUserInputQueuePaused('notes')).toBe(true);
+    } finally { clearInputQueue('notes'); connected.stop(); }
+  });
+
+  it('rejects the pending caller when its reply fails schema validation', async () => {
+    let next = Promise.withResolvers<string[]>();
+    const transport = { open: async () => ({
+      read: () => next.promise,
+      send: async (line: string) => {
+        const { id, method } = JSON.parse(line);
+        const response = next;
+        queueMicrotask(() => {
+          next = Promise.withResolvers<string[]>();
+          response.resolve([JSON.stringify({ jsonrpc: '2.0', id, result: method === 'session.hello' ? hello.result : { items: [] } })]);
+        });
+      },
+      close: () => {},
+    }) };
+    const client = new CloudClient({ server: SERVER, appVersion: '1', platform: 'darwin', onReset: () => {},
+      cursor: { load: () => null, save: () => {} }, transport });
+    await client.connect();
+    await expect(client.call('handoff.pending', {})).rejects.toThrow(/nextAfter/);
+    expect(client.state).toBe('disconnected');
   });
 
   describe('while the server is offline', () => {

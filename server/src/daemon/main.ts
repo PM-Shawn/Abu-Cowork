@@ -31,7 +31,8 @@ import { createWebhookHandler, createWebhookServer } from '../scheduler/webhooks
 import { RpcFailure } from '../link/rpcFailure';
 import { RpcErrorCode } from '@abu/protocol';
 import { DockerDriver } from '../env/dockerDriver';
-import { RunscDriver } from '../env/runscDriver';
+import { envctlGrantAccess, RunscDriver } from '../env/runscDriver';
+import { setTaskFolderGrant } from '../env/taskFolders';
 import {
   localSpaceMeter, notifyLowSpace, registerManagementSettings, registerStorageMethods, startStorageMonitor, storageUsage, type SpaceMeter,
 } from './storage';
@@ -203,9 +204,12 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       await once(localWebhook, 'listening');
     }
   }
-  // The server container runs Docker tasks' folders as root; runsc tasks write as uid 1000, so envctl measures them.
+  // The server container runs Docker tasks' folders as root; runsc tasks write as uid 1000, so envctl
+  // measures them and opens them to the daemon before it reads, packs or deletes them itself.
+  setTaskFolderGrant(driver instanceof RunscDriver ? (_dataDir, root, id) =>
+    envctlGrantAccess({ workspace: { kind: root === 'cloud-folders' ? 'cloudFolder' : 'upload', id } }) : undefined);
   const meter: SpaceMeter = driver instanceof DockerDriver
-    ? { environmentBytes: id => driver.writableBytes(id), workspaceBytes: localSpaceMeter(store.dataDir).workspaceBytes }
+    ? { environmentBytes: async id => ({ bytes: await driver.writableBytes(id), includesWorkspace: false }), workspaceBytes: localSpaceMeter(store.dataDir).workspaceBytes }
     : driver instanceof RunscDriver ? driver.meter : localSpaceMeter(store.dataDir);
   const registerStorage = () => {
     if (!runs || !driver) {

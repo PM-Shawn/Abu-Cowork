@@ -50,25 +50,36 @@ export function dockerCreateArgs(
   ];
 }
 
-// Same rule as `fileBytes`: allocated blocks, each inode once, entries removed meanwhile skipped.
+// Same rule as `fileBytes`: allocated blocks, each inode once. Directories are opened with
+// O_NOFOLLOW and read through their descriptor; entries a task removed or replaced with another
+// type meanwhile are skipped. The container is Linux; the plain path serves development machines.
 export const layerUsageScript = `
-const { lstatSync, readdirSync } = require('node:fs');
+const { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync } = require('node:fs');
 const seen = new Set();
-function walk(path, root) {
-  let stat;
-  try { stat = lstatSync(path); } catch (error) { if (!root && error.code === 'ENOENT') return 0; throw error; }
+const changed = error => ['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error.code);
+const child = (fd, path, name) => (process.platform === 'linux' ? '/proc/self/fd/' + fd : path) + '/' + name;
+function count(stat) {
+  if (seen.has(stat.ino)) return 0;
+  seen.add(stat.ino);
+  return stat.blocks * 512;
+}
+function walk(current, shown) {
+  const stat = lstatSync(current);
   if (stat.dev !== top.dev) return 0;
-  const inode = stat.ino;
-  let bytes = seen.has(inode) ? 0 : stat.blocks * 512;
-  seen.add(inode);
-  if (!stat.isDirectory()) return bytes;
-  let names;
-  try { names = readdirSync(path); } catch (error) { if (!root && error.code === 'ENOENT') return bytes; throw error; }
-  for (const name of names) bytes += walk(path + '/' + name, false);
-  return bytes;
+  if (!stat.isDirectory()) return count(stat);
+  const fd = openSync(current, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const opened = fstatSync(fd);
+    if (opened.dev !== top.dev) return 0;
+    let bytes = count(opened);
+    for (const name of readdirSync(child(fd, shown, ''))) {
+      try { bytes += walk(child(fd, shown, name), shown + '/' + name); } catch (error) { if (!changed(error)) throw error; }
+    }
+    return bytes;
+  } finally { closeSync(fd); }
 }
 const top = lstatSync(process.argv[1]);
-process.stdout.write(String(walk(process.argv[1], true)));
+process.stdout.write(String(walk(process.argv[1], process.argv[1])));
 `;
 
 /**

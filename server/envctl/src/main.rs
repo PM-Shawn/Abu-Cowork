@@ -47,6 +47,7 @@ fn serve(mut peer: UnixStream, group: u32, runtime: Arc<Mutex<runtime::Runtime>>
     let outcome = (|| -> io::Result<_> {
         match abu_envctl::read_request(BufReader::with_capacity(1, &mut peer))? {
             Request::Usage { env_id, workspace } => runtime::usage(env_id, workspace),
+            Request::GrantAccess { env_id, workspace } => runtime::grant(env_id, workspace),
             request => runtime.lock().unwrap().dispatch(request),
         }
     })();
@@ -54,7 +55,9 @@ fn serve(mut peer: UnixStream, group: u32, runtime: Arc<Mutex<runtime::Runtime>>
         Ok(runtime::Reply::Attach(relay)) => { peer.set_read_timeout(None)?; relay.attach(peer) }
         Ok(runtime::Reply::Done) => reply(&mut peer, json!({"ok":true})),
         Ok(runtime::Reply::Bytes(bytes)) => reply(&mut peer, json!({"ok":true,"bytes":bytes})),
-        Err(error) => reply(&mut peer, json!({"error":error.to_string()})),
+        Ok(runtime::Reply::Usage { bytes, includes_workspace }) => reply(&mut peer, json!({"ok":true,"bytes":bytes,"includesWorkspace":includes_workspace})),
+        // A tree a task changed while it was read is worth another attempt.
+        Err(error) => reply(&mut peer, json!({"error":error.to_string(),"retryable":abu_envctl::changed_entry(&error)})),
     }
 }
 

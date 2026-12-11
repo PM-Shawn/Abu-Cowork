@@ -5,12 +5,12 @@ import * as native from '@abu/link-native';
 import { ALPN, RpcErrorCode } from '@abu/protocol';
 import { CLOSE_NOT_PAIRED, CLOSE_REMOVED, CloudClient, CloudRpcError, type CloudEvent } from '@/core/cloud/client';
 import { createServerIdentity, type ServerIdentity } from '../store/identity';
-import { listDevices } from '../store/devices';
+import { listDevices, registerDevice } from '../store/devices';
 import { setSetting } from '../store/settings';
 import type { Store } from '../store/store';
 import { testStore, type ManualClock } from '../testing/fixtures';
 import { deviceWithKey, memoryCursor, newRequestId, pairTestDevice, type TestDevice } from '../testing/linkFixture';
-import { generateEd25519 } from './keys';
+import { endpointIdOf, generateEd25519 } from './keys';
 import { defaultVersions, startLinkServices, type LinkServices } from './services';
 import { EVENT_RETENTION_MS } from './events';
 
@@ -248,6 +248,38 @@ describe('server sessions', () => {
       services.events.publishEvent('pair.mobileRegistered', null, { deviceId: 'm3', name: 'Phone 3', model: 'iPhone' });
       await both;
       expect(received.map((event) => (event.payload as { deviceId: string }).deviceId)).toEqual(['m2', 'm3']);
+    });
+
+    it('sends update, low storage and failed automatic backup events to desktops only, kept and live', async () => {
+      const office = pair();
+      const key = generateEd25519();
+      const phoneDevice = registerDevice(store, {
+        publicKey: endpointIdOf(key.publicKey), name: 'Phone', type: 'mobile', appVersion: '0.63.0', protocolVersion: 1,
+      });
+      const phone = deviceWithKey(phoneDevice, key.seed, identity, port);
+      devices.push(phone);
+      const publishAll = (marker: string) => {
+        services.events.publishEvent('update.status', null, { state: 'available', fromVersion: '1.0.0', toVersion: '1.1.0' });
+        services.events.publishEvent('storage.low', null, { freeBytes: 1024 });
+        services.events.publishEvent('backup.autoFailed', null, { failedAt: clock() });
+        services.events.publishEvent('pair.mobileRegistered', null, { deviceId: marker, name: 'Phone', model: 'iPhone' });
+      };
+      publishAll('kept');
+      const seen = async (device: TestDevice) => {
+        const received: CloudEvent[] = [];
+        const done = Promise.withResolvers<void>();
+        await (await connected(device)).subscribe(0, (event) => {
+          received.push(event);
+          if ((event.payload as { deviceId?: string }).deviceId === 'live') done.resolve();
+        });
+        return { received, done: done.promise };
+      };
+      const desktopEvents = await seen(office), phoneEvents = await seen(phone);
+      publishAll('live');
+      await within(Promise.all([desktopEvents.done, phoneEvents.done]), 10_000, 'the live events');
+      const managed = ['update.status', 'storage.low', 'backup.autoFailed', 'pair.mobileRegistered'];
+      expect(desktopEvents.received.map(event => event.type)).toEqual([...managed, ...managed]);
+      expect(phoneEvents.received.map(event => event.type)).toEqual(['pair.mobileRegistered', 'pair.mobileRegistered']);
     });
 
     it('closes only the session whose device dropped while its events were being sent', async () => {

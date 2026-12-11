@@ -1,9 +1,14 @@
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import {
-  chmodSync, closeSync, existsSync, ftruncateSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, statSync, symlinkSync, writeFileSync,
+  chmodSync, closeSync, constants, existsSync, ftruncateSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync,
+  statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { environmentLimits } from '../env/driver';
+import { EnvctlFailure } from '../env/runscDriver';
+import { setTaskFolderGrant } from '../env/taskFolders';
 import { createEventLog } from '../link/events';
 import { MethodRouter } from '../link/session';
 import { LocalEnvDriver } from './testing/localEnvDriver';
@@ -23,20 +28,31 @@ function setup() {
 }
 afterEach(() => { for (const fixture of fixtures.splice(0)) fixture.dispose(); });
 
-const scanFault = vi.hoisted(() => ({ directory: '' }));
+const scanFault = vi.hoisted(() => ({ directory: '', swap: '', swapTo: '' }));
 vi.mock('node:fs', async original => {
   const fs = await original<typeof import('node:fs')>();
   return { ...fs, readdirSync(...args: Parameters<typeof fs.readdirSync>) {
     const entries = fs.readdirSync(...args);
-    if (args[0] === scanFault.directory) {
+    if (scanFault.directory && fs.realpathSync.native(String(args[0])) === scanFault.directory) {
       scanFault.directory = '';
       fs.unlinkSync(join(String(args[0]), 'removed'));
     }
     return entries;
+  }, openSync(...args: Parameters<typeof fs.openSync>) {
+    // A task replaces the directory with a link after the walk saw a directory there.
+    if (scanFault.swap && String(args[0]).endsWith('/' + scanFault.swap)) {
+      scanFault.swap = '';
+      fs.renameSync(String(args[0]), String(args[0]) + '.moved');
+      fs.symlinkSync(scanFault.swapTo, String(args[0]));
+    }
+    return fs.openSync(...args);
   } };
 });
 
 const allocated = (...paths: string[]) => paths.reduce((sum, path) => sum + lstatSync(path).blocks * 512, 0);
+
+/** A writable layer measured without the task folder. */
+const separate = (bytes: number) => ({ bytes, includesWorkspace: false });
 
 function runningConversation(store: ReturnType<typeof testStore>['store'], id: string) {
   store.db.prepare("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES(?,'','cloud','running',0,0)").run(id);
@@ -56,7 +72,7 @@ it('skips a workspace entry that a task removes after it was listed and fails no
     const failRun = vi.fn(async () => {});
     const local = localSpaceMeter(store.dataDir);
     const workspaceBytes = vi.fn(local.workspaceBytes);
-    const environmentBytes = vi.fn(async () => 0);
+    const environmentBytes = vi.fn(async () => separate(0));
     const stop = startStorageMonitor(store, createEventLog(store), {
       failRun, meter: { workspaceBytes, environmentBytes }, cleanDeleted: async () => {},
     });
@@ -69,6 +85,74 @@ it('skips a workspace entry that a task removes after it was listed and fails no
     vi.useRealTimers();
   }
 }, 30_000);
+
+it('skips a directory a task replaces with a link to another folder after the walk saw it', () => {
+  const { store } = setup();
+  const workspace = join(store.dataDir, 'workspaces/one');
+  const outside = join(store.dataDir, 'outside');
+  mkdirSync(join(workspace, 'swapped'), { recursive: true });
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'large'), Buffer.alloc(2 ** 20, 1));
+  writeFileSync(join(workspace, 'kept'), 'kept');
+  for (const content of [false, true]) {
+    scanFault.swap = 'swapped';
+    scanFault.swapTo = outside;
+    try {
+      const measured = fileBytes(workspace, { content, checkReadableFiles: true, entryOverhead: 1 });
+      // The workspace and `kept` are counted; the link that took the directory's place is gone from the walk.
+      expect(measured).toBe(content ? 2 + 4 : 2 + allocated(workspace, join(workspace, 'kept')));
+    } finally {
+      scanFault.swap = '';
+      if (existsSync(join(workspace, 'swapped.moved'))) {
+        rmSync(join(workspace, 'swapped'));
+        renameSync(join(workspace, 'swapped.moved'), join(workspace, 'swapped'));
+      }
+    }
+  }
+});
+
+// The walk reaches entries through the directory it holds open (/proc/self/fd), which only Linux offers.
+it.runIf(process.platform === 'linux')('never counts or opens what a link swapped in for a task directory points at', async () => {
+  const { store } = setup();
+  const workspace = join(store.dataDir, 'workspaces/task');
+  const outside = join(store.dataDir, 'outside');
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(outside);
+  const big = openSync(join(outside, 'big'), 'w');
+  ftruncateSync(big, 1_000_000_007);
+  closeSync(big);
+  expect(spawnSync('mkfifo', [join(outside, 'f')]).status).toBe(0);
+  // Another process blocks in opening the FIFO for writing until something opens it for reading.
+  const writer = spawn(process.execPath, ['-e', 'require("node:fs").openSync(process.argv[1], "w")', join(outside, 'f')], { stdio: 'ignore' });
+  const churn = spawn(process.execPath, ['-e', `
+    const { mkdirSync, renameSync, symlinkSync, writeFileSync } = require('node:fs');
+    const [workspace, outside] = process.argv.slice(1);
+    const real = workspace + '/d', parked = workspace + '/d.real', link = workspace + '/d.link';
+    mkdirSync(real);
+    writeFileSync(real + '/f', 'task file');
+    process.send('ready');
+    for (;;) {
+      symlinkSync(outside, link);
+      renameSync(real, parked);
+      renameSync(link, real);
+      renameSync(real, link);
+      renameSync(parked, real);
+      renameSync(link, workspace + '/d.old');
+    }`, workspace, outside], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  try {
+    await once(churn, 'message');
+    for (let run = 0; run < 3000; run++) {
+      expect(fileBytes(workspace, { entryOverhead: 4096, content: true, checkReadableFiles: true })).toBeLessThan(1_000_000_007);
+      expect(fileBytes(workspace)).toBeLessThan(1_000_000_007);
+    }
+    expect(writer.exitCode).toBeNull();
+  } finally {
+    churn.kill();
+    // Release the writer by opening the FIFO for reading ourselves.
+    closeSync(openSync(join(outside, 'f'), constants.O_RDONLY | constants.O_NONBLOCK));
+    writer.kill();
+  }
+}, 120_000);
 
 it('measures allocated blocks and counts a hard-linked file once', () => {
   const { store } = setup();
@@ -97,7 +181,7 @@ it('fails a run whose measurement fails and keeps measuring the others', async (
     const failRun = vi.fn(async () => {});
     const environmentBytes = vi.fn(async (id: string) => {
       if (id === 'one') throw new Error('Cannot measure the environment');
-      return 0;
+      return separate(0);
     });
     const stop = startStorageMonitor(store, createEventLog(store), {
       failRun, meter: { workspaceBytes: async () => 0, environmentBytes }, cleanDeleted: async () => {},
@@ -135,7 +219,7 @@ it('measures the workspace a local test environment writes in, where the real dr
     const failRun = vi.fn(async () => {});
     const local = localSpaceMeter(store.dataDir);
     const workspaceBytes = vi.fn(local.workspaceBytes);
-    const environmentBytes = vi.fn(async () => 0);
+    const environmentBytes = vi.fn(async () => separate(0));
     const stop = startStorageMonitor(store, createEventLog(store), {
       failRun, meter: { workspaceBytes, environmentBytes }, cleanDeleted: async () => {},
     });
@@ -174,13 +258,64 @@ it('measures task folders through the environment meter, which reads folders the
   const locked = join(store.dataDir, 'workspaces/one/tmp.private');
   mkdirSync(locked, { mode: 0o000 });
   try {
-    const meter = { workspaceBytes: vi.fn(async () => 7 * 4096), environmentBytes: vi.fn(async () => 5 * 4096) };
+    const meter = { workspaceBytes: vi.fn(async () => 7 * 4096), environmentBytes: vi.fn(async () => separate(5 * 4096)) };
     const usage = await storageUsage(store, meter);
     expect(meter.workspaceBytes.mock.calls).toEqual([['workspaces', 'one'], ['cloud-folders', 'shared']]);
     expect(meter.environmentBytes.mock.calls).toEqual([['one']]);
     expect(usage).toMatchObject({ conversations: [{ conversationId: 'one', bytes: 12 * 4096 + allocated(join(store.dataDir, 'conversations/one')) }], cloudFolders: 7 * 4096 });
   } finally { chmodSync(locked, 0o700); }
 });
+
+it('counts a task folder once when the environment project quota already covers it', async () => {
+  const { store } = setup();
+  store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('one','','cloud','finished',0,0)");
+  for (const dir of ['workspaces/one', 'conversations/one', 'cloud-folders/shared', 'envs/one/upper']) mkdirSync(join(store.dataDir, dir), { recursive: true });
+  const meter = { workspaceBytes: vi.fn(async () => 7 * 4096), environmentBytes: vi.fn(async () => ({ bytes: 9 * 4096, includesWorkspace: true })) };
+  const usage = await storageUsage(store, meter);
+  expect(meter.workspaceBytes.mock.calls).toEqual([['cloud-folders', 'shared']]);
+  expect(usage.conversations).toEqual([{ conversationId: 'one', title: '', bytes: 9 * 4096 + allocated(join(store.dataDir, 'conversations/one')) }]);
+});
+
+it('keeps the last size of a conversation whose tree a task changed while envctl read it, and fails on other envctl errors', async () => {
+  const { store } = setup();
+  store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('one','','cloud','finished',0,0)");
+  for (const dir of ['workspaces/one', 'conversations/one', 'envs/one/upper']) mkdirSync(join(store.dataDir, dir), { recursive: true });
+  recordStorageChange(store, 'conversation', 'one', 777);
+  const failing = (retryable: boolean) => ({
+    workspaceBytes: async () => 0,
+    environmentBytes: async (): Promise<{ bytes: number; includesWorkspace: boolean }> => { throw new EnvctlFailure('Not a directory (os error 20)', retryable); },
+  });
+  expect((await storageUsage(store, failing(true))).conversations).toEqual([{ conversationId: 'one', title: '', bytes: 777 }]);
+  await expect(storageUsage(store, failing(false))).rejects.toThrow('Not a directory');
+});
+
+it('charges a run its project quota once and keeps a run whose tree a task changed during the measurement', async () => {
+  const { store } = setup();
+  for (const id of ['one', 'two', 'three']) {
+    runningConversation(store, id);
+    mkdirSync(join(store.dataDir, 'envs', id, 'upper'), { recursive: true });
+  }
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const failRun = vi.fn(async () => {});
+    const workspaceBytes = vi.fn(async () => 0);
+    const environmentBytes = vi.fn(async (id: string) => {
+      if (id === 'two') throw new EnvctlFailure('No such file or directory (os error 2)', true);
+      return { bytes: id === 'one' ? 21 * gib : 0, includesWorkspace: id === 'one' };
+    });
+    const stop = startStorageMonitor(store, createEventLog(store), {
+      failRun, meter: { workspaceBytes, environmentBytes }, cleanDeleted: async () => {},
+    });
+    await stop();
+    expect(failRun.mock.calls).toEqual([['one', 'writableLimit']]);
+    // The running runs, then the daily scan; the project quota of `one` covers its task folder.
+    expect(workspaceBytes.mock.calls).toEqual([['workspaces', 'three'], ['workspaces', 'three']]);
+  } finally {
+    logged.mockRestore();
+    vi.useRealTimers();
+  }
+}, 30_000);
 
 it('accounts for file growth and replacement in the same SQLite transaction as the writer', () => {
   const { store } = setup();
@@ -276,6 +411,39 @@ it.each(['paused', 'reclaimed'] as const)('releases a %s environment before remo
     expect(driver.environments.has('one')).toBe(false);
     expect(store.db.prepare("SELECT deleted_at FROM conversations WHERE id='one'").get()?.deleted_at).toBe(store.now());
   } finally { await runs.halt(); }
+});
+
+it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('gets access to a task folder from envctl before it deletes the folder', async () => {
+  const { store } = setup();
+  const driver = new LocalEnvDriver(join(store.dataDir, 'testing-environments'));
+  const runs = await RunService.start({
+    store, events: () => createEventLog(store), envDriver: driver, imageVersion: 'test', workerPath: '', resourceDir: store.dataDir,
+    settings: () => ({ revision: 1, settings: {} }), cpus: 2, totalMemoryBytes: 4 * gib, deviceTools: () => [],
+    egress: () => { throw new Error('Unexpected task execution'); },
+  });
+  const granted: string[] = [];
+  setTaskFolderGrant(async (dataDir, root, id) => {
+    granted.push(root + '/' + id);
+    chmodSync(join(dataDir, root, id, 'private'), 0o700);
+  });
+  try {
+    store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('one','','cloud','finished',0,0)");
+    // A folder the task closed even to the daemon's account; the stand-in for envctl opens it.
+    mkdirSync(join(store.dataDir, 'workspaces/one/private'), { recursive: true });
+    writeFileSync(join(store.dataDir, 'workspaces/one/private/result'), 'result');
+    chmodSync(join(store.dataDir, 'workspaces/one/private'), 0o000);
+    const router = new MethodRouter();
+    const cleanDeleted = registerStorageMethods(router, store, runs, driver, localSpaceMeter(store.dataDir));
+    const context = { prepared: undefined } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
+    await router.get('conversations.delete')!({ id: 'one', clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' }, context);
+    await cleanDeleted();
+    expect(granted).toEqual(['workspaces/one']);
+    expect(existsSync(join(store.dataDir, 'workspaces/one'))).toBe(false);
+  } finally {
+    setTaskFolderGrant(undefined);
+    if (existsSync(join(store.dataDir, 'workspaces/one/private'))) chmodSync(join(store.dataDir, 'workspaces/one/private'), 0o700);
+    await runs.halt();
+  }
 });
 
 it('finishes interrupted environment disposal before restarting tasks and keeps workspace files', async () => {

@@ -116,6 +116,129 @@ fn skips_entries_a_task_removes_while_the_tree_is_read() {
     churn.join().unwrap();
 }
 
+// Review F2: a package manager swaps package directories for links to a local package while the
+// folder is measured. Every measurement succeeds.
+#[test]
+fn measures_while_a_task_swaps_directories_for_links() {
+    use abu_envctl::allocated_bytes;
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    let dir = fixture();
+    let root = dir.path().to_path_buf();
+    for package in 0..50 {
+        let package = root.join("node_modules").join(format!("pkg-{package}"));
+        fs::create_dir_all(&package).unwrap();
+        for file in 0..20 { fs::write(package.join(format!("{file}.js")), "x").unwrap(); }
+    }
+    fs::create_dir_all(root.join("packages/local")).unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let churn = {
+        let (root, done) = (root.clone(), done.clone());
+        std::thread::spawn(move || {
+            let mut swaps = 0u64;
+            while !done.load(Ordering::Relaxed) {
+                let victim = root.join("node_modules").join(format!("pkg-{}", swaps % 50));
+                fs::remove_dir_all(&victim).unwrap();
+                symlink("../packages/local", &victim).unwrap();
+                fs::remove_file(&victim).unwrap();
+                fs::create_dir(&victim).unwrap();
+                swaps += 1;
+            }
+            swaps
+        })
+    };
+    for _ in 0..2000 { allocated_bytes(open(&root)).unwrap(); }
+    done.store(true, Ordering::Relaxed);
+    assert!(churn.join().unwrap() > 0);
+}
+
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+#[test]
+fn grants_the_group_access_to_entries_of_the_task_account_only() {
+    use abu_envctl::grant_access;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = fixture();
+    let root = dir.path();
+    fs::create_dir_all(root.join("private/deeper")).unwrap();
+    fs::write(root.join("private/data"), "data").unwrap();
+    fs::write(root.join("private/run.sh"), "#!/bin/sh\n").unwrap();
+    for (path, bits) in [("", 0o700), ("private", 0o700), ("private/deeper", 0o500), ("private/data", 0o600), ("private/run.sh", 0o700)] {
+        fs::set_permissions(root.join(path), fs::Permissions::from_mode(bits)).unwrap();
+    }
+    let outside = fixture();
+    fs::write(outside.path().join("target"), "outside").unwrap();
+    fs::set_permissions(outside.path().join("target"), fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(outside.path().join("target"), root.join("private/link")).unwrap();
+    let before: Vec<u32> = ["", "private", "private/deeper", "private/data", "private/run.sh"].iter().map(|path| mode(&root.join(path))).collect();
+    // Entries of another account stay as they are.
+    let me = fs::metadata(root).unwrap().uid();
+    grant_access(open(root), me.wrapping_add(1)).unwrap();
+    assert_eq!(["", "private", "private/deeper", "private/data", "private/run.sh"].map(|path| mode(&root.join(path))).to_vec(), before);
+    grant_access(open(root), me).unwrap();
+    assert_eq!(["", "private", "private/deeper", "private/data", "private/run.sh"].map(|path| mode(&root.join(path))),
+        [0o2770, 0o2770, 0o2570, 0o660, 0o760]);
+    // The link is neither followed nor changed.
+    assert_eq!(mode(&outside.path().join("target")), 0o600);
+}
+
+#[test]
+fn grant_access_skips_entries_a_task_swaps_for_links_meanwhile() {
+    use abu_envctl::grant_access;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    let dir = fixture();
+    let root = dir.path().to_path_buf();
+    let outside = fixture();
+    fs::create_dir(outside.path().join("closed")).unwrap();
+    fs::write(outside.path().join("closed/file"), "outside").unwrap();
+    fs::set_permissions(outside.path().join("closed/file"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(outside.path().join("closed"), fs::Permissions::from_mode(0o700)).unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let churn = {
+        let (root, outside, done) = (root.clone(), outside.path().join("closed"), done.clone());
+        std::thread::spawn(move || {
+            let (real, parked, link) = (root.join("d"), root.join("d.real"), root.join("d.link"));
+            fs::create_dir(&real).unwrap();
+            fs::write(real.join("file"), "task").unwrap();
+            while !done.load(Ordering::Relaxed) {
+                symlink(&outside, &link).unwrap();
+                fs::rename(&real, &parked).unwrap();
+                fs::rename(&link, &real).unwrap();
+                fs::rename(&real, &link).unwrap();
+                fs::rename(&parked, &real).unwrap();
+                fs::remove_file(&link).unwrap();
+            }
+        })
+    };
+    let me = fs::metadata(&root).unwrap().uid();
+    for _ in 0..2000 { grant_access(open(&root), me).unwrap(); }
+    done.store(true, Ordering::Relaxed);
+    churn.join().unwrap();
+    assert_eq!(mode(&outside.path().join("closed")), 0o700);
+    assert_eq!(mode(&outside.path().join("closed/file")), 0o600);
+    grant_access(open(&root), me).unwrap();
+    assert_eq!((mode(&root.join("d")) & 0o2070, mode(&root.join("d/file")) & 0o060), (0o2070, 0o060));
+}
+
+#[test]
+fn grant_requests_name_one_environment_or_one_task_folder() {
+    for request in [
+        r#"{"op":"grantAccess","envId":"../other"}"#,
+        r#"{"op":"grantAccess","workspace":{"kind":"upload","id":"../w"}}"#,
+        r#"{"op":"grantAccess","envId":"task-1","path":"/etc"}"#,
+        r#"{"op":"grantAccess","workspace":{"kind":"upload","id":"files"},"mode":511}"#,
+    ] {
+        assert!(serde_json::from_str::<Request>(request).is_err(), "{request}");
+    }
+    assert!(matches!(serde_json::from_str(r#"{"op":"grantAccess","envId":"task-1"}"#).unwrap(),
+        Request::GrantAccess { env_id: Some(_), workspace: None }));
+    assert!(matches!(serde_json::from_str(r#"{"op":"grantAccess","workspace":{"kind":"cloudFolder","id":"shared"}}"#).unwrap(),
+        Request::GrantAccess { env_id: None, workspace: Some(_) }));
+}
+
 #[test]
 fn reads_one_bounded_json_request_and_preserves_trailing_frames() {
     use std::io::{Cursor, Read};

@@ -1,8 +1,8 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -15,7 +15,7 @@ import { deviceByPublicKey, registerDevice, removeDevices } from '../store/devic
 import { MethodRouter, type MethodContext } from '../link/session';
 import { getSetting } from '../store/settings';
 import { openStore } from '../store/store';
-import { hasServiceCapabilities, manualClock, testDir } from '../testing/fixtures';
+import { manualClock, testDir } from '../testing/fixtures';
 import { createBackup, listBackups, removeManualBackup, setBackupKey } from './create';
 import { registerBackupSettings, runAutoBackup, setAutoBackup } from './auto';
 import { localSpaceMeter, storageUsage } from '../daemon/storage';
@@ -23,11 +23,21 @@ import { checkRestoreSpace, expireUndoPoint, restoreBackup, undoRestore } from '
 import { undoPoint } from './undo';
 import { verifyBackup } from './verify';
 import type { Manifest } from './format';
+import { EnvctlFailure } from '../env/runscDriver';
+import { setTaskFolderGrant } from '../env/taskFolders';
+import { RpcErrorCode } from '@abu/protocol';
 
-const fault = vi.hoisted(() => ({ directory: '', readsUntilFailure: 0, vanishing: '', readsUntilVanish: 0 }));
+const fault = vi.hoisted(() => ({ directory: '', readsUntilFailure: 0, vanishing: '', readsUntilVanish: 0, relinked: '' }));
 vi.mock('node:fs', async original => {
   const fs = await original<typeof import('node:fs')>();
-  return { ...fs, readdirSync(...args: Parameters<typeof fs.readdirSync>) {
+  return { ...fs, readlinkSync(...args: Parameters<typeof fs.readlinkSync>) {
+    // A task replaces the link with a directory right after the backup saw the link.
+    if (fault.relinked && String(args[0]).endsWith('/' + fault.relinked)) {
+      fs.unlinkSync(args[0]);
+      fs.mkdirSync(args[0]);
+    }
+    return fs.readlinkSync(...args);
+  }, readdirSync(...args: Parameters<typeof fs.readdirSync>) {
     if (fault.directory && fs.realpathSync.native(args[0]) === fault.directory && --fault.readsUntilFailure === 0) {
       throw Object.assign(new Error('Directory unavailable'), { code: 'EACCES', path: args[0] });
     }
@@ -283,48 +293,185 @@ it.each([1, 2])('skips files a task removes after listing %i and restores the re
   expect(readFileSync(join(target.dir, 'workspaces/folder/kept'), 'utf8')).toBe('result');
 });
 
-// A task closes folders to everyone but its own account. Mode 000 lets no account in through
-// file permissions, the owner included, so only the service's capabilities can open them.
-function closeToAll(path: string) {
-  for (const child of readdirSync(path, { withFileTypes: true })) {
-    if (child.isDirectory()) closeToAll(join(path, child.name));
-    else chmodSync(join(path, child.name), 0o000);
-  }
-  chmodSync(path, 0o000);
-}
-
-it.runIf(hasServiceCapabilities())('backs up, restores over and undoes task folders closed to the server account', async () => {
+it('saves task folder links as their text and lists FIFOs as skipped, then restores the same links', async () => {
   const s = server();
   const identity = await key(s.store);
-  const lifecycle = { stopRuns: async () => {}, restart: () => {} };
-  for (const [root, text] of [['workspaces/folder', 'result'], ['cloud-folders/shared', 'shared']]) {
-    mkdirSync(join(s.dir, root, 'private'), { recursive: true });
-    writeFileSync(join(s.dir, root, 'private/file'), text);
-    closeToAll(join(s.dir, root, 'private'));
-  }
+  const folder = join(s.dir, 'workspaces/folder');
+  const links = {
+    '.venv/bin/python': '/usr/bin/python3',
+    '.venv/bin/python3': 'python',
+    latest: 'document',
+    alias: 'latest',
+    outside: '../../secrets/master.key',
+  };
+  mkdirSync(join(folder, '.venv/bin'), { recursive: true });
+  for (const [name, target] of Object.entries(links)) symlinkSync(target, join(folder, name));
+  expect(spawnSync('mkfifo', [join(folder, 'pipe')]).status).toBe(0);
+  mkdirSync(join(s.dir, 'cloud-folders/shared'), { recursive: true });
+  expect(spawnSync('mkfifo', [join(s.dir, 'cloud-folders/shared/pipe')]).status).toBe(0);
   const archive = await createBackup(s.store, 'manual');
-  writeFileSync(join(s.dir, 'workspaces/later'), 'after the backup');
-  await restoreBackup(s.store, archive.path, identity, lifecycle);
-  const restored = openStore(join(s.dir, 'abu.db'), s.clock);
-  cleanup.push(() => { if (restored.db.isOpen) restored.close(); });
-  expect(readFileSync(join(s.dir, 'workspaces/folder/private/file'), 'utf8')).toBe('result');
-  expect(readFileSync(join(s.dir, 'cloud-folders/shared/private/file'), 'utf8')).toBe('shared');
-  expect(existsSync(join(s.dir, 'workspaces/later'))).toBe(false);
-  closeToAll(join(s.dir, 'workspaces/folder/private'));
-  await undoRestore(restored, lifecycle);
-  expect(readFileSync(join(s.dir, 'workspaces/later'), 'utf8')).toBe('after the backup');
-  expect(readFileSync(join(s.dir, 'workspaces/folder/private/file'), 'utf8')).toBe('result');
+  const checked = await verifyBackup(archive.path, identity, join(s.dir, 'checked'));
+  expect(checked.manifest.skipped).toEqual([
+    { path: 'workspaces/folder/pipe', type: 'FIFO' }, { path: 'cloud-folders/shared/pipe', type: 'FIFO' },
+  ]);
+  expect(checked.manifest.members.filter(m => m.type === 'SymbolicLink').map(m => [m.path, m.link])).toEqual(
+    Object.entries(links).map(([name, text]) => ['workspaces/folder/' + name, text]).sort(([a], [b]) => a < b ? -1 : 1));
+  const target = server();
+  await restoreBackup(target.store, archive.path, identity, { stopRuns: async () => {}, restart: () => {} });
+  const restored = join(target.dir, 'workspaces/folder');
+  for (const [name, text] of Object.entries(links)) expect(readlinkSync(join(restored, name)), name).toBe(text);
+  expect(lstatSync(join(restored, 'pipe'), { throwIfNoEntry: false })).toBeUndefined();
+  expect(lstatSync(join(target.dir, 'cloud-folders/shared/pipe'), { throwIfNoEntry: false })).toBeUndefined();
 });
 
-it('requires a complete resolution of linked workspace files', async () => {
+it('skips a link a task replaces with a directory after the backup saw the link', async () => {
   const s = server();
-  await key(s.store);
-  const path = join(s.dir, 'workspaces/folder');
-  mkdirSync(path, { recursive: true });
-  symlinkSync('document', join(path, 'latest'));
-  symlinkSync('latest', join(path, 'alias'));
-  await expect(createBackup(s.store, 'manual')).rejects.toThrow();
+  const identity = await key(s.store);
+  const folder = join(s.dir, 'workspaces/folder');
+  mkdirSync(folder, { recursive: true });
+  symlinkSync('document', join(folder, 'swapped'));
+  writeFileSync(join(folder, 'kept'), 'result');
+  fault.relinked = 'swapped';
+  let archive;
+  try { archive = await createBackup(s.store, 'manual'); }
+  finally { fault.relinked = ''; }
+  const checked = await verifyBackup(archive.path, identity, join(s.dir, 'checked'));
+  expect(checked.manifest.members.map(m => m.path).filter(path => path.startsWith('workspaces/'))).toEqual(['workspaces/folder', 'workspaces/folder/kept']);
 });
+
+// The walk reaches entries through the directory it holds open (/proc/self/fd), which only Linux offers.
+it.runIf(process.platform === 'linux')('backs up a task folder whose directory a task keeps swapping for a link, and saves nothing outside it', async () => {
+  const s = server();
+  const identity = await key(s.store);
+  const outside = join(s.dir, 'outside');
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'f'), 'OUTSIDE-MARKER');
+  const workspace = join(s.dir, 'workspaces/task');
+  mkdirSync(workspace, { recursive: true });
+  const churn = spawn(process.execPath, ['-e', `
+    const { mkdirSync, renameSync, symlinkSync, writeFileSync } = require('node:fs');
+    const [workspace, outside] = process.argv.slice(1);
+    const real = workspace + '/d', parked = workspace + '/d.real', link = workspace + '/d.link';
+    mkdirSync(real);
+    writeFileSync(real + '/f', 'task file');
+    process.send('ready');
+    for (;;) {
+      symlinkSync(outside, link);
+      renameSync(real, parked);
+      renameSync(link, real);
+      renameSync(real, link);
+      renameSync(parked, real);
+      renameSync(link, workspace + '/d.old');
+    }`, workspace, outside], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  function marked(directory: string): string[] {
+    return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) return marked(path);
+      return entry.isFile() && readFileSync(path, 'utf8').includes('OUTSIDE-MARKER') ? [path] : [];
+    });
+  }
+  try {
+    await once(churn, 'message');
+    for (let round = 0; round < 20; round++) {
+      const archive = await createBackup(s.store, 'manual');
+      const staging = join(s.dir, 'checked-' + round);
+      await verifyBackup(archive.path, identity, staging);
+      expect(marked(join(staging, 'workspaces'))).toEqual([]);
+      removeManualBackup(s.store, archive.id);
+    }
+  } finally { churn.kill(); }
+}, 120_000);
+
+it('gives restored task and cloud folders the abu group with read and write for the group', async () => {
+  const source = server();
+  const identity = await key(source.store);
+  for (const root of ['workspaces/folder', 'cloud-folders/shared']) {
+    mkdirSync(join(source.dir, root, 'private/deeper'), { recursive: true });
+    chmodSync(join(source.dir, root, 'private'), 0o700);
+    writeFileSync(join(source.dir, root, 'private/data'), 'data', { mode: 0o600 });
+    writeFileSync(join(source.dir, root, 'private/run.sh'), '#!/bin/sh\n', { mode: 0o700 });
+  }
+  const archive = await createBackup(source.store, 'manual');
+  const target = server();
+  let store = target.store;
+  const lifecycle = { stopRuns: async () => {}, restart: () => {
+    store = openStore(join(target.dir, 'abu.db'), target.clock);
+    const opened = store;
+    cleanup.push(() => { if (opened.db.isOpen) opened.close(); });
+  } };
+  const modes = () => Object.fromEntries(['workspaces/folder', 'cloud-folders/shared'].flatMap(root =>
+    ['', '/private', '/private/deeper', '/private/data', '/private/run.sh'].map(path => {
+      const stat = lstatSync(join(target.dir, root + path));
+      return [root + path, [(stat.mode & 0o7777).toString(8), stat.gid]];
+    })));
+  const expected = Object.fromEntries(['workspaces/folder', 'cloud-folders/shared'].flatMap(root => [
+    [root, ['2770', process.getgid!()]], [root + '/private', ['2770', process.getgid!()]], [root + '/private/deeper', ['2770', process.getgid!()]],
+    [root + '/private/data', ['660', process.getgid!()]], [root + '/private/run.sh', ['770', process.getgid!()]],
+  ]));
+  await restoreBackup(store, archive.path, identity, lifecycle);
+  expect(modes()).toEqual(expected);
+  await undoRestore(store, lifecycle);
+  for (const root of ['workspaces/folder', 'cloud-folders/shared']) expect(existsSync(join(target.dir, root))).toBe(false);
+  await restoreBackup(store, archive.path, identity, lifecycle);
+  writeFileSync(join(target.dir, 'workspaces/folder/private/data'), 'changed');
+  await restoreBackup(store, archive.path, identity, lifecycle);
+  await undoRestore(store, lifecycle);
+  expect(readFileSync(join(target.dir, 'workspaces/folder/private/data'), 'utf8')).toBe('changed');
+  expect(modes()).toEqual(expected);
+});
+
+it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+  'gets access to every task and cloud folder from envctl before it measures, packs or replaces them, and refuses with a retryable error while a task changes one',
+  async () => {
+    const source = server();
+    const identity = await key(source.store);
+    const target = server();
+    cleanup.push(() => {
+      for (const dir of [source.dir, target.dir]) {
+        for (const root of ['workspaces/a', 'workspaces/b', 'cloud-folders/shared']) {
+          if (existsSync(join(dir, root, 'private'))) chmodSync(join(dir, root, 'private'), 0o700);
+        }
+      }
+    });
+    // envctl gives the daemon what the task account has; here the folders are the daemon's own,
+    // closed even to it, and the stand-in opens them.
+    const close = (dir: string) => {
+      for (const root of ['workspaces/a', 'workspaces/b', 'cloud-folders/shared']) {
+        mkdirSync(join(dir, root, 'private'), { recursive: true });
+        writeFileSync(join(dir, root, 'private/data'), root);
+        chmodSync(join(dir, root, 'private'), 0o000);
+      }
+    };
+    const granted: string[] = [];
+    setTaskFolderGrant(async (dataDir, root, id) => {
+      granted.push(root + '/' + id);
+      chmodSync(join(dataDir, root, id, 'private'), 0o700);
+    });
+    cleanup.push(() => setTaskFolderGrant(undefined));
+    close(source.dir);
+    const archive = await createBackup(source.store, 'manual');
+    expect(granted.sort()).toEqual(['cloud-folders/shared', 'workspaces/a', 'workspaces/b']);
+    close(target.dir);
+    granted.length = 0;
+    let store = target.store;
+    const lifecycle = { stopRuns: async () => { close(target.dir); }, restart: () => {
+      store = openStore(join(target.dir, 'abu.db'), target.clock);
+      const opened = store;
+      cleanup.push(() => { if (opened.db.isOpen) opened.close(); });
+    } };
+    await restoreBackup(store, archive.path, identity, lifecycle);
+    // Once to measure the current data, and again after the runs stopped, before it is packed and replaced.
+    expect(granted.sort()).toEqual(['cloud-folders/shared', 'cloud-folders/shared', 'workspaces/a', 'workspaces/a', 'workspaces/b', 'workspaces/b']);
+    expect(readFileSync(join(target.dir, 'workspaces/a/private/data'), 'utf8')).toBe('workspaces/a');
+    close(target.dir);
+    await undoRestore(store, lifecycle);
+    expect(readFileSync(join(target.dir, 'cloud-folders/shared/private/data'), 'utf8')).toBe('cloud-folders/shared');
+    await key(store);
+    setTaskFolderGrant(async () => { throw new EnvctlFailure('Not a directory (os error 20)', true); });
+    await expect(createBackup(store, 'manual')).rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
+    setTaskFolderGrant(async () => { throw new EnvctlFailure('Permission denied (os error 13)', false); });
+    await expect(createBackup(store, 'manual')).rejects.toThrow('Permission denied');
+  });
 
 it('checks the recorded archive digest before stopping any runs', async () => {
   const s = server(), identity = await key(s.store);
@@ -360,10 +507,7 @@ it('keeps seven automatic archives, retries space once and leaves unrelated file
   expect(existsSync(manual.path)).toBe(true);
 });
 
-// A file's mode refuses no reader holding the daemon's service capabilities, nor root.
-const modeRefusesReader = process.getuid?.() !== 0 && !hasServiceCapabilities();
-
-it.runIf(modeRefusesReader)('retries a failed automatic backup an hour later and records the day only once a backup is written', async () => {
+it('retries a failed automatic backup an hour later and records the day only once a backup is written', async () => {
   const s = server();
   await key(s.store);
   setAutoBackup(s.store, 'pc');
@@ -391,7 +535,7 @@ it.runIf(modeRefusesReader)('retries a failed automatic backup an hour later and
   expect(failed).not.toHaveBeenCalled();
 });
 
-it.runIf(modeRefusesReader)('stops after the third failed automatic backup of a day and tells the computer once', async () => {
+it('stops after the third failed automatic backup of a day and tells the computer once', async () => {
   const s = server();
   await key(s.store);
   setAutoBackup(s.store, 'pc');
@@ -483,11 +627,11 @@ it('verifies a backup made while a second process appends messages and rewrites 
 it.each(['hash', 'schema version', 'integrity_check', 'link resolution'])('refuses an authenticated archive with a failed %s check before changing current data', async fault => {
   const s = server(), identity = await key(s.store);
   if (fault === 'link resolution') {
-    const workspace = join(s.dir, 'workspaces/c');
-    mkdirSync(workspace, { recursive: true });
-    writeFileSync(join(workspace, 'doc'), 'complete');
-    symlinkSync('doc', join(workspace, 'latest'));
-    symlinkSync('latest', join(workspace, 'alias'));
+    const conversation = join(s.dir, 'conversations/c');
+    mkdirSync(conversation, { recursive: true });
+    writeFileSync(join(conversation, 'doc'), 'complete');
+    symlinkSync('doc', join(conversation, 'latest'));
+    symlinkSync('latest', join(conversation, 'alias'));
   }
   const original = await createBackup(s.store, 'manual');
   const outer = testDir(), inner = testDir();
@@ -501,7 +645,7 @@ it.each(['hash', 'schema version', 'integrity_check', 'link resolution'])('refus
   const mpath = join(inner.path, 'manifest.json');
   const manifest: Manifest = JSON.parse(readFileSync(mpath, 'utf8'));
   if (fault === 'link resolution') {
-    const member = manifest.members.find(m => m.path === 'workspaces/c/latest')!;
+    const member = manifest.members.find(m => m.path === 'conversations/c/latest')!;
     member.link = 'new';
     member.sha256 = createHash('sha256').update('new').digest('hex');
     unlinkSync(join(inner.path, member.path));

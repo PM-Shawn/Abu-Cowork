@@ -3,7 +3,7 @@ import { createConnection, type Socket } from 'node:net';
 import { totalmem } from 'node:os';
 import { lstatSync } from 'node:fs';
 import { expect, it, vi } from 'vitest';
-import { envctlRequest, envctlSocket, RunscDriver } from './runscDriver';
+import { EnvctlFailure, envctlGrantAccess, envctlRequest, envctlSocket, envctlUsage, RunscDriver } from './runscDriver';
 import { environmentLimits } from './driver';
 import { decodeFrames, encodeFrame } from './frames';
 
@@ -85,9 +85,7 @@ it('creates through envctl with the requested quota and uses a separate connecti
   } finally { vi.mocked(lstatSync).mockRestore(); }
 });
 
-it('measures writable layers and task folders through envctl and rejects a failed or malformed measurement', async () => {
-  const requests: Record<string, unknown>[] = [];
-  const replies = [{ ok: true, bytes: 8192 }, { ok: true, bytes: 4096 }, { ok: true, bytes: 12288 }, { error: 'Permission denied' }, { ok: true, bytes: -1 }];
+function replyWith(requests: Record<string, unknown>[], replies: Record<string, unknown>[]) {
   vi.mocked(createConnection).mockImplementation(() => {
     const [client, peer] = duplexPair();
     peer.once('data', bytes => {
@@ -99,17 +97,55 @@ it('measures writable layers and task folders through envctl and rejects a faile
     });
     return client as Socket;
   });
+}
+
+it('measures writable layers and task folders through envctl and rejects a failed or malformed measurement', async () => {
+  const requests: Record<string, unknown>[] = [];
+  const replies = [
+    { ok: true, bytes: 8192, includesWorkspace: true }, { ok: true, bytes: 4096, includesWorkspace: false },
+    { ok: true, bytes: 12288, includesWorkspace: false }, { ok: true, bytes: 2048, includesWorkspace: false },
+    { error: 'Permission denied', retryable: false }, { ok: true, bytes: -1, includesWorkspace: false }, { ok: true, bytes: 1 },
+  ];
+  replyWith(requests, replies);
   const { meter } = new RunscDriver();
-  expect(await meter.environmentBytes('task')).toBe(8192);
+  expect(await meter.environmentBytes('task')).toEqual({ bytes: 8192, includesWorkspace: true });
   expect(await meter.workspaceBytes('workspaces', 'files')).toBe(4096);
   expect(await meter.workspaceBytes('cloud-folders', 'shared')).toBe(12288);
+  expect(await meter.environmentBytes('plain')).toEqual({ bytes: 2048, includesWorkspace: false });
   await expect(meter.environmentBytes('task')).rejects.toThrow('Permission denied');
   await expect(meter.environmentBytes('task')).rejects.toThrow('Invalid envctl usage reply');
+  await expect(meter.environmentBytes('task')).rejects.toThrow('Invalid envctl usage reply');
   await expect(meter.environmentBytes('../task')).rejects.toThrow();
-  expect(requests.slice(0, 3)).toEqual([
+  expect(requests.slice(0, 4)).toEqual([
     { op: 'usage', envId: 'task' },
     { op: 'usage', workspace: { kind: 'upload', id: 'files' } },
     { op: 'usage', workspace: { kind: 'cloudFolder', id: 'shared' } },
+    { op: 'usage', envId: 'plain' },
   ]);
-  expect(requests).toHaveLength(5);
+  expect(requests).toHaveLength(7);
 });
+
+it('reports whether envctl found the tree changed by a task while it read it', async () => {
+  replyWith([], [{ error: 'No such file or directory (os error 2)', retryable: true }, { error: 'Permission denied (os error 13)', retryable: false }]);
+  const changed = await envctlUsage({ envId: 'task' }).catch((error: unknown) => error);
+  expect(changed).toBeInstanceOf(EnvctlFailure);
+  expect(changed).toMatchObject({ retryable: true, message: 'No such file or directory (os error 2)' });
+  await expect(envctlUsage({ envId: 'task' })).rejects.toMatchObject({ retryable: false });
+});
+
+it('grants the abu group access to a writable layer or a task folder through envctl', async () => {
+  const requests: Record<string, unknown>[] = [];
+  replyWith(requests, [{ ok: true }, { ok: true }, { ok: true }, { error: 'Not a directory (os error 20)', retryable: true }]);
+  await envctlGrantAccess({ envId: 'task' });
+  await envctlGrantAccess({ workspace: { kind: 'upload', id: 'files' } });
+  await envctlGrantAccess({ workspace: { kind: 'cloudFolder', id: 'shared' } });
+  await expect(envctlGrantAccess({ envId: 'task' })).rejects.toMatchObject({ retryable: true });
+  await expect(envctlGrantAccess({ envId: '../task' })).rejects.toThrow();
+  expect(requests).toEqual([
+    { op: 'grantAccess', envId: 'task' },
+    { op: 'grantAccess', workspace: { kind: 'upload', id: 'files' } },
+    { op: 'grantAccess', workspace: { kind: 'cloudFolder', id: 'shared' } },
+    { op: 'grantAccess', envId: 'task' },
+  ]);
+});
+

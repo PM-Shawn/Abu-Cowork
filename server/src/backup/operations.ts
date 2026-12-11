@@ -10,6 +10,7 @@ import type { Store } from '../store/store';
 import { autoCopyDevice } from './auto';
 import { createBackup, getBackup, type BackupRecord } from './create';
 import { checkRestoreSpace, restoreBackup, undoRestore, type RestoreLifecycle } from './restore';
+import { grantTaskFolders } from '../env/taskFolders';
 
 /** The byte-array transport reads the complete offer into memory. */
 const MAX_BUFFERED_BACKUP = 16 * 1024 * 1024;
@@ -83,6 +84,7 @@ export function registerBackupOperations(router: MethodRouter, store: Store, tra
   router.registerDurable('backup.restore', async (params, context, record) => {
     const device = requireDesktop(context);
     if (params.stage === 'prepare') {
+      await grantTaskFolders(store.dataDir);
       checkRestoreSpace(store, params.size, params.originalSize);
       const uploads = requireRestoreUploads(transfers);
       const offer = uploads.offer(device, join(store.dataDir, 'restore-staging'), params.size, params.clientRequestId);

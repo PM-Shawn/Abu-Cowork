@@ -1,6 +1,6 @@
 import {
-  closeSync, constants, existsSync, fsyncSync, lstatSync, openSync, readdirSync,
-  renameSync, rmSync, statfsSync, writeSync,
+  accessSync, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, openSync, readdirSync,
+  renameSync, rmSync, statfsSync, writeSync, type Stats,
 } from 'node:fs';
 import { join } from 'node:path';
 import type { EventLog } from '../link/events';
@@ -10,6 +10,8 @@ import { RpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
 import { getSetting, setSetting } from '../store/settings';
 import { environmentId, type EnvDriver } from '../env/driver';
+import { EnvctlFailure } from '../env/runscDriver';
+import { grantTaskFolder } from '../env/taskFolders';
 import type { RunService } from './runs';
 import { slotCount } from './queue';
 import { undoPoint } from '../backup/undo';
@@ -70,45 +72,91 @@ export function isUnreadableEntry(error: unknown): error is NodeJS.ErrnoExceptio
 export const isMissing = (error: unknown) => error instanceof Error && 'code' in error && error.code === 'ENOENT';
 
 /**
- * Allocated bytes under a path, counting each inode once. An entry that a task removes after
- * its directory was listed is skipped. `content` counts the file contents a copy would read
- * instead (each path at its full length), which is what a backup has to store.
+ * A task removed the entry, or replaced it with an entry of another type, while a walk read it.
+ * Opening a link with O_NOFOLLOW fails with ELOOP, and with O_DIRECTORY also with ENOTDIR.
+ */
+export function isChangedEntry(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && ['ENOENT', 'ENOTDIR', 'ELOOP'].includes(String(error.code));
+}
+
+/**
+ * Names an entry through the directory the walk holds open. On Linux the name resolves from that
+ * directory, so a task that swaps one of its directories for a link never moves the walk outside
+ * the tree. Other systems have no such path; there it is the plain path (development only).
+ */
+export function openedChild(fd: number, path: string, name: string): string {
+  return join(process.platform === 'linux' ? '/proc/self/fd/' + fd : path, name);
+}
+
+/**
+ * Allocated bytes under a path, counting each inode once. `content` counts the file contents a
+ * copy would read instead (each path at its full length), which is what a backup has to store.
+ * Directories are opened with O_NOFOLLOW and read through their descriptor; links are never
+ * followed and FIFOs, sockets and devices never opened. An entry a task removes or replaces with
+ * another type meanwhile is skipped.
  */
 export function fileBytes(path: string, options: {
   entryOverhead?: number; required?: boolean; checkReadableFiles?: boolean; content?: boolean;
 } = {}): number {
   const overhead = options.entryOverhead ?? 0;
   const seen = new Set<string>();
-  function measure(current: string): number {
-    const stat = lstatSync(current);
-    // Opening honours the daemon's capabilities, which access(2) ignores for an account other than root.
-    // O_NONBLOCK keeps a file a task swaps for a FIFO meanwhile from holding the open.
-    if (stat.isFile() && options.checkReadableFiles) closeSync(openSync(current, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK));
+  function count(stat: Stats): number {
     const inode = stat.dev + ':' + stat.ino;
     const own = options.content ? (stat.isFile() ? stat.size : 0) : seen.has(inode) ? 0 : stat.blocks * 512;
     seen.add(inode);
-    if (!stat.isDirectory()) return overhead + own;
-    return readdirSync(current).reduce((bytes, name) => bytes + walk(join(current, name), false), overhead + own);
+    return overhead + own;
   }
-  function walk(current: string, required: boolean): number {
-    try { return measure(current); } catch (error) {
-      if (required || !isMissing(error)) throw error;
-      return 0;
+  function measure(current: string, shown: string): number {
+    try { return measureEntry(current, shown); } catch (error) {
+      // Callers name the entry that failed by its path in the tree, never by the descriptor the walk reached it through.
+      if (error instanceof Error && 'path' in error && String(error.path).startsWith('/proc/self/fd/')) error.path = shown;
+      throw error;
     }
   }
-  return walk(path, options.required ?? false);
+  function measureEntry(current: string, shown: string): number {
+    const stat = lstatSync(current);
+    if (stat.isFile() && options.checkReadableFiles) {
+      // access(2) answers for the daemon's account without opening the file. It follows a link
+      // a task put in the file's place meanwhile, so a refusal counts only for a file still there.
+      try { accessSync(current, constants.R_OK); } catch (error) {
+        if (!lstatSync(current, { throwIfNoEntry: false })?.isFile()) return 0;
+        throw error;
+      }
+    }
+    if (!stat.isDirectory()) return count(stat);
+    const fd = openSync(current, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try {
+      let bytes = count(fstatSync(fd));
+      for (const name of readdirSync(openedChild(fd, shown, ''))) {
+        try { bytes += measure(openedChild(fd, shown, name), join(shown, name)); } catch (error) {
+          if (!isChangedEntry(error)) throw error;
+        }
+      }
+      return bytes;
+    } finally { closeSync(fd); }
+  }
+  try { return measure(path, path); } catch (error) {
+    if (options.required || !isMissing(error)) throw error;
+    return 0;
+  }
 }
 
 /** Measures the folders a task writes in. Drivers whose tasks write as another account measure as root. */
 export interface SpaceMeter {
-  /** Allocated bytes of the conversation environment's writable layer. */
-  environmentBytes(conversationId: string): Promise<number>;
+  /**
+   * Allocated bytes of the conversation environment's writable layer. With project quotas these
+   * also cover the environment's task folder (`includesWorkspace`), which is then not measured again.
+   */
+  environmentBytes(conversationId: string): Promise<{ bytes: number; includesWorkspace: boolean }>;
   workspaceBytes(root: 'workspaces' | 'cloud-folders', id: string): Promise<number>;
 }
 
+/** envctl found the tree changed by a task while it read it; the next measurement reads it again. */
+const changedWhileRead = (error: unknown) => error instanceof EnvctlFailure && error.retryable;
+
 export function localSpaceMeter(dataDir: string): SpaceMeter {
   return {
-    environmentBytes: async id => fileBytes(join(dataDir, 'envs', environmentId(id), 'upper')),
+    environmentBytes: async id => ({ bytes: fileBytes(join(dataDir, 'envs', environmentId(id), 'upper')), includesWorkspace: false }),
     workspaceBytes: async (root, id) => fileBytes(join(dataDir, root, environmentId(id)), { required: true }),
   };
 }
@@ -139,9 +187,10 @@ async function conversationBytes(data: string, row: Conversation, meter: SpaceMe
   const workspaceId = environmentId(row.workspace_id ?? id);
   const hasEnvironment = lstatSync(join(data, 'envs', id, 'upper'), { throwIfNoEntry: false })?.isDirectory();
   const hasWorkspace = row.workspace_kind !== 'cloudFolder' && lstatSync(join(data, 'workspaces', workspaceId), { throwIfNoEntry: false });
+  const environment = hasEnvironment ? await meter.environmentBytes(id) : { bytes: 0, includesWorkspace: false };
   return {
-    upperBytes: hasEnvironment ? await meter.environmentBytes(id) : 0,
-    workspaceBytes: hasWorkspace ? await meter.workspaceBytes('workspaces', workspaceId) : 0,
+    upperBytes: environment.bytes,
+    workspaceBytes: hasWorkspace && !environment.includesWorkspace ? await meter.workspaceBytes('workspaces', workspaceId) : 0,
     ledgerBytes: fileBytes(join(data, 'conversations', id)),
   };
 }
@@ -151,7 +200,7 @@ export async function storageUsage(store: Store, meter: SpaceMeter) {
   const rows = db.prepare('SELECT id, title, workspace_kind, workspace_id FROM conversations WHERE deleted_at IS NULL ORDER BY id').all() as (Conversation & { title: string })[];
   async function measured(scope: string, id: string, read: () => Promise<number>): Promise<number | undefined> {
     try { return await read(); } catch (error) {
-      if (!isUnreadableEntry(error)) throw error;
+      if (!isUnreadableEntry(error) && !changedWhileRead(error)) throw error;
       const last = db.prepare('SELECT bytes FROM storage_usage WHERE scope=? AND scope_id=?').get(scope, id);
       return last && Number(last.bytes);
     }
@@ -308,6 +357,8 @@ export function registerStorageMethods(router: MethodRouter, store: Store, runs:
         await driver.destroy(id);
         store.db.prepare("UPDATE runs SET env_state='none' WHERE conversation_id=?").run(id);
       }
+      const row = store.db.prepare('SELECT id, workspace_kind, workspace_id FROM conversations WHERE id=?').get(id) as Conversation;
+      if (row.workspace_kind !== 'cloudFolder') await grantTaskFolder(store.dataDir, 'workspaces', row.workspace_id ?? id);
       deleteConversationFiles(store, id);
     }
   };
@@ -334,13 +385,21 @@ export function startStorageMonitor(store: Store, events: EventLog, options: {
       JOIN conversations c ON c.id=r.conversation_id WHERE r.state='running' AND r.env_state='running' ORDER BY r.id
     `).all() as (Conversation & { runId: string })[];
     const samples: Sample[] = [];
+    const kept = new Map<string, number>();
     for (const row of rows) {
       const root = row.workspace_kind === 'cloudFolder' ? 'cloud-folders' : 'workspaces';
       let sample: Sample;
       try {
-        const workspaceBytes = await options.meter.workspaceBytes(root, row.workspace_id ?? row.id);
-        sample = { runId: row.runId, workspaceBytes, upperBytes: await options.meter.environmentBytes(row.id) };
+        const environment = await options.meter.environmentBytes(row.id);
+        const workspaceBytes = environment.includesWorkspace ? 0 : await options.meter.workspaceBytes(root, row.workspace_id ?? row.id);
+        sample = { runId: row.runId, workspaceBytes, upperBytes: environment.bytes };
       } catch (error) {
+        // The next check measures again; until then the run keeps its last known size.
+        if (changedWhileRead(error)) {
+          const before = previous.get(row.runId);
+          if (before !== undefined) kept.set(row.runId, before);
+          continue;
+        }
         // A failed measurement leaves the run's disk use unknown, so the run stops at its next step.
         console.error('Storage measurement failed for run', row.runId, error);
         if (store.db.prepare("SELECT 1 FROM runs WHERE id=? AND state='running'").get(row.runId)) {
@@ -355,7 +414,7 @@ export function startStorageMonitor(store: Store, events: EventLog, options: {
         await options.failRun(failure.runId, failure.reason);
       }
     }
-    previous = new Map(samples.map(run => [run.runId, run.upperBytes + run.workspaceBytes]));
+    previous = new Map([...kept, ...samples.map(run => [run.runId, run.upperBytes + run.workspaceBytes] as const)]);
     await options.cleanDeleted();
     const day = new Date(store.now()).setHours(0, 0, 0, 0);
     if (lastScan !== day) {

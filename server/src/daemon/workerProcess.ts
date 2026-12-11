@@ -43,20 +43,8 @@ export interface WorkerProcess {
 
 const STDERR_TAIL = 16 * 1024;
 
-/**
- * The command that starts a worker. A Linux installation names setpriv in ABU_WORKER_SETPRIV
- * (abu.service): the daemon holds CAP_DAC_READ_SEARCH and CAP_DAC_OVERRIDE to read and write
- * the folders tasks close, and the worker starts with every capability set cleared and with
- * no_new_privs, so no setuid program it runs gains them back.
- */
-export function workerCommand(workerPath: string, setpriv: string | undefined): [string, string[]] {
-  if (setpriv === undefined) return [process.execPath, [workerPath]];
-  return [setpriv, ['--inh-caps=-all', '--ambient-caps=-all', '--bounding-set=-all', '--no-new-privs', '--', process.execPath, workerPath]];
-}
-
 export function spawnWorker(launch: WorkerLaunch): WorkerProcess {
-  const [file, args] = workerCommand(launch.workerPath, process.env.ABU_WORKER_SETPRIV);
-  const child = spawn(file, args, {
+  const child = spawn(process.execPath, [launch.workerPath], {
     cwd: launch.dataDir,
     env: { PATH: process.env.PATH, ABU_DATA_DIR: launch.dataDir, ABU_RESOURCE_DIR: launch.resourceDir },
     stdio: ['pipe', 'pipe', 'pipe'],

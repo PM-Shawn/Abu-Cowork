@@ -8,6 +8,7 @@ import type { Store } from '../store/store';
 import { getSetting } from '../store/settings';
 import { backupEstimate, createBackup, listBackups, removeBackup, setBackupKey, type BackupOptions } from './create';
 import { backupBusy, diskAvailable, sha256 } from './format';
+import { grantTaskFolders } from '../env/taskFolders';
 
 export { autoCopyDevice, setAutoBackup };
 
@@ -98,6 +99,7 @@ export async function runAutoBackup(store: Store, options: AutoBackupOptions): P
   let written = false;
   try {
     const available = options.availableBytes ?? diskAvailable;
+    await grantTaskFolders(store.dataDir);
     const required = backupEstimate(store);
     let free = available(store.dataDir);
     // Only the day's first attempt makes room, so retries never remove more than one old backup.

@@ -186,6 +186,9 @@ function errorReply(id: string | number | null, code: number, message: string): 
   return encodeLine({ jsonrpc: '2.0', id, error: { code, message } });
 }
 
+// Server management events, like settings.changed, reach paired desktops only.
+const desktopEvents = new Set(['update.status', 'storage.low', 'backup.autoFailed']);
+
 function eventLine(event: EventRecord): string {
   return encodeLine({
     jsonrpc: '2.0',
@@ -402,6 +405,7 @@ export class Session {
       }
       if (event.seq <= lastSent) return;
       lastSent = event.seq;
+      if (desktopEvents.has(event.type) && this.device.type !== 'desktop') return;
       void this.write(eventLine(event));
     };
     const stop = this.deps.events.listen((event) => (live ? send(event) : queued.push(event)));

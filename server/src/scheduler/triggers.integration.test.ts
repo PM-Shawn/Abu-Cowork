@@ -5,7 +5,6 @@ import { RpcErrorCode } from '@abu/protocol';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { FileSource, Trigger } from '@/types/trigger';
 import { openStore, type Store } from '../store/store';
-import { hasServiceCapabilities } from '../testing/fixtures';
 import { SqliteTriggers } from './stores';
 import { MAX_WATCHED_DIRECTORIES, MAX_WATCHED_ENTRIES, TriggerSources } from './triggers';
 
@@ -157,8 +156,8 @@ it('uses the desktop cron timing and resets the interval on reconfiguration, pau
   expect(published).toHaveLength(2);
 });
 
-// A folder's mode refuses no reader on Windows, nor root or the daemon's service capabilities anywhere.
-it.skipIf(process.platform === 'win32' || process.getuid?.() === 0 || hasServiceCapabilities())(
+// A folder's mode refuses no reader on Windows, nor root anywhere.
+it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
   'stops only the trigger whose folder the server may not read, reports it once, and tries again after a pause',
   () => {
     const open = addCloudFolder('shared');

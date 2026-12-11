@@ -1,5 +1,8 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { Script } from 'node:vm';
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { hostname, totalmem } from 'node:os';
 import { basename, join, resolve } from 'node:path';
@@ -86,6 +89,44 @@ it.skipIf(process.platform === 'win32')('measures a writable layer by allocated 
   expect(Number(stdout)).toBe(expected);
   expect(Number(stdout)).toBeLessThan(2 * 2 ** 20 + 64 * 1024);
 });
+
+// The throwaway container is Linux, where the script reads a directory only through its descriptor.
+it.runIf(process.platform === 'linux')('measures a writable layer while a task swaps a directory for a link or a file, and counts nothing outside it', async () => {
+  await mkdir('.agent', { recursive: true });
+  const root = await mkdtemp(resolve('.agent/w15-layer-'));
+  onTestFinished(async () => { await rm(root, { recursive: true }); });
+  const layer = join(root, 'layer'), outside = join(root, 'outside');
+  await mkdir(join(layer, 'node_modules'), { recursive: true });
+  await mkdir(outside);
+  await writeFile(join(outside, 'large'), Buffer.alloc(16 * 2 ** 20, 1));
+  const churn = spawn(process.execPath, ['-e', `
+    const { mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } = require('node:fs');
+    const [modules, outside] = process.argv.slice(1);
+    const real = modules + '/pkg', parked = modules + '/pkg.real', link = modules + '/pkg.link';
+    mkdirSync(real);
+    writeFileSync(real + '/index.js', 'task file');
+    process.send('ready');
+    for (;;) {
+      symlinkSync(outside, link);
+      renameSync(real, parked);
+      renameSync(link, real);
+      rmSync(real);
+      writeFileSync(real, 'file');
+      rmSync(real);
+      renameSync(parked, real);
+    }`, join(layer, 'node_modules'), outside], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  onTestFinished(() => { churn.kill(); });
+  await once(churn, 'message');
+  // The script as the throwaway container runs it, many times within one process.
+  const script = new Script(layerUsageScript);
+  const require = createRequire(import.meta.url);
+  for (let run = 0; run < 5000; run++) {
+    let output = '';
+    script.runInNewContext({ require, process: { platform: process.platform, argv: ['node', layer], stdout: { write: (text: string) => { output = text; } } } });
+    expect(output).toMatch(/^\d+$/u);
+    expect(Number(output)).toBeLessThan(16 * 2 ** 20);
+  }
+}, 120_000);
 
 // ABU_DOCKER_TEST_IMAGE names a local image that contains node, for example node:22.18.0-bookworm.
 it.runIf(Boolean(process.env.ABU_DOCKER_TEST_IMAGE))('reads an overlay2 writable layer from a throwaway container, private folders included', { timeout: 120_000 }, async () => {
@@ -337,16 +378,20 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     expect(result.stderr).toMatch(/quota exceeded|No space left/iu);
   });
 
-  it('measures the writable layer by its project quota usage, a removed file a task still holds open included', async context => {
+  it('measures the writable layer and the task folder by their project quota usage, removed files a task still holds open included', async context => {
     const mount = await execFileAsync('findmnt', ['-no', 'OPTIONS', '-T', '/var/lib/abu/envs']);
     context.skip(!/(?:^|,)(?:pquota|prjquota)(?:,|$)/u.test(mount.stdout.trim()), 'Filesystem has no project quotas');
     const { env, id } = await fixture();
     const before = await envctlUsage({ envId: id });
-    const holder = env.exec(['sh', '-c', 'exec 3>/home/abu/held; dd if=/dev/zero bs=1M count=8 conv=fsync >&3 2>/dev/null; rm /home/abu/held; echo ready; exec sleep 600'],
-      { cwd: '/workspace', env: {} });
+    expect(before.includesWorkspace).toBe(true);
+    const holder = env.exec(['sh', '-c', [
+      'exec 3>/home/abu/held 4>/workspace/held',
+      'dd if=/dev/zero bs=1M count=8 conv=fsync >&3 2>/dev/null', 'dd if=/dev/zero bs=1M count=8 conv=fsync >&4 2>/dev/null',
+      'rm /home/abu/held /workspace/held', 'echo ready', 'exec sleep 600',
+    ].join('; ')], { cwd: '/workspace', env: {} });
     onTestFinished(() => holder.terminate());
     await new Promise<void>(resolve => holder.stdout.on('data', (chunk: Buffer) => { if (chunk.toString().includes('ready')) resolve(); }));
-    expect(await envctlUsage({ envId: id }) - before).toBeGreaterThanOrEqual(8 * 2 ** 20);
+    expect((await envctlUsage({ envId: id })).bytes - before.bytes).toBeGreaterThanOrEqual(16 * 2 ** 20);
   });
 
   it('installs apt, pip and npm packages and runs HTTPS Git, curl and Node fetch through the proxy', async () => {

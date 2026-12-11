@@ -1,4 +1,4 @@
-use abu_envctl::{Id, Request, Workspace, checked_directory, oci_config};
+use abu_envctl::{Id, Kind, Request, TASK_UID, Workspace, checked_directory, oci_config};
 use crate::relay::Relay;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs::{self, File, Permissions}, io, os::{fd::{AsRawFd, OwnedFd}, unix::{fs::{MetadataExt, PermissionsExt}, net::UnixStream}}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::Arc};
@@ -59,7 +59,9 @@ struct FindMount { filesystems: Vec<Filesystem> }
 #[derive(Deserialize)]
 struct Filesystem { target: PathBuf, options: String, fstype: String }
 
-fn configure_quota(bundle: &Path, upper_bytes: u64) -> io::Result<()> {
+/// With project quotas, the writable layer and the task folder (`workspace`; a shared cloud folder
+/// is counted on its own) share one project, so the quota limits and measures both together.
+fn configure_quota(bundle: &Path, upper_bytes: u64, workspace: Option<&File>) -> io::Result<()> {
     let bytes = run(command("/usr/bin/findmnt").args(["--json", "--output", "TARGET,OPTIONS,FSTYPE", "--target"]).arg(bundle))?;
     let info: FindMount = serde_json::from_slice(&bytes)?;
     let [fs] = info.filesystems.as_slice() else { return Err(io::Error::other("Ambiguous filesystem")); };
@@ -82,7 +84,15 @@ fn configure_quota(bundle: &Path, upper_bytes: u64) -> io::Result<()> {
     for subdir in ["upper", "work"] {
         run(command("/usr/bin/chattr").args(["-p", &id, "+P"]).arg(bundle.join(subdir)))?;
     }
+    if let Some(workspace) = workspace { assign_project(workspace.try_clone()?, project)?; }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+use abu_envctl::assign_project;
+#[cfg(not(target_os = "linux"))]
+fn assign_project(_: File, _: u32) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "Project quotas require Linux"))
 }
 
 fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -100,41 +110,66 @@ struct Binding { workspace: Workspace, image: Id }
 struct Live { relay: Arc<Relay> }
 #[derive(Default)]
 pub struct Runtime { live: HashMap<Id, Live> }
-pub enum Reply { Done, Attach(Arc<Relay>), Bytes(u64) }
+pub enum Reply { Done, Attach(Arc<Relay>), Bytes(u64), Usage { bytes: u64, includes_workspace: bool } }
+
+/// The tree a usage or grant request names: an environment's writable layer or a task folder.
+enum Target { Environment(Id), Workspace(Workspace) }
+
+fn target(env_id: Option<Id>, workspace: Option<Workspace>) -> io::Result<Target> {
+    match (env_id, workspace) {
+        (Some(id), None) => Ok(Target::Environment(id)),
+        (None, Some(workspace)) => Ok(Target::Workspace(workspace)),
+        _ => Err(io::Error::other("The request needs either an environment or a workspace")),
+    }
+}
+
+fn upper(id: &Id) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let bundle = checked_directory(&Path::new(DATA).join("envs"), id.get())?;
+    Ok(File::from(openat(&bundle, "upper", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?))
+}
+
+fn task_folder(workspace: &Workspace) -> io::Result<File> {
+    let base = Path::new(DATA).join(workspace.kind.directory());
+    if base.canonicalize()? != base { return Err(io::Error::other("Invalid workspace base")); }
+    checked_directory(&base, workspace.id.get())
+}
+
+fn open_target(target: &Target) -> io::Result<File> {
+    match target { Target::Environment(id) => upper(id), Target::Workspace(workspace) => task_folder(workspace) }
+}
 
 /// Measures disk use as root, so folders a task made private to its own account are included.
 /// It runs outside the lifecycle mutex: reading a large tree must not hold up other environments.
 pub fn usage(env_id: Option<Id>, workspace: Option<Workspace>) -> io::Result<Reply> {
-    let data = Path::new(DATA);
-    let bytes = match (env_id, workspace) {
-        (Some(id), None) => {
-            let bundle = checked_directory(&data.join("envs"), id.get())?;
-            let project = bundle_path(&id).join("project-id");
-            if project.try_exists()? {
-                // The project quota also charges files that were deleted while a task keeps them open.
-                project_usage(&bundle_path(&id), serde_json::from_slice(&fs::read(project)?)?)?
-            } else {
-                abu_envctl::allocated_bytes(File::from(rustix::fs::openat(&bundle, "upper",
-                    rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
-                    rustix::fs::Mode::empty())?))?
-            }
+    let target = target(env_id, workspace)?;
+    if let Target::Environment(id) = &target {
+        let bundle = bundle_path(id);
+        checked_directory(&Path::new(DATA).join("envs"), id.get())?;
+        if bundle.join("project-id").try_exists()? {
+            // The project quota also charges files that were deleted while a task keeps them open,
+            // and covers the environment's task folder, which got the project when it was created.
+            let binding: Binding = serde_json::from_slice(&fs::read(bundle.join("binding.json"))?)?;
+            return Ok(Reply::Usage {
+                bytes: project_usage(&bundle, serde_json::from_slice(&fs::read(bundle.join("project-id"))?)?)?,
+                includes_workspace: binding.workspace.kind != Kind::CloudFolder,
+            });
         }
-        (None, Some(workspace)) => {
-            let base = data.join(workspace.kind.directory());
-            if base.canonicalize()? != base { return Err(io::Error::other("Invalid workspace base")); }
-            abu_envctl::allocated_bytes(checked_directory(&base, workspace.id.get())?)?
-        }
-        _ => return Err(io::Error::other("Usage needs either an environment or a workspace")),
-    };
-    Ok(Reply::Bytes(bytes))
+    }
+    Ok(Reply::Usage { bytes: abu_envctl::allocated_bytes(open_target(&target)?)?, includes_workspace: false })
+}
+
+/// Lets the daemon, which runs as abu without capabilities, read and write what the task account
+/// made private: see `grant_access`. Like `usage`, it runs outside the lifecycle mutex.
+pub fn grant(env_id: Option<Id>, workspace: Option<Workspace>) -> io::Result<Reply> {
+    abu_envctl::grant_access(open_target(&target(env_id, workspace)?)?, TASK_UID)?;
+    Ok(Reply::Done)
 }
 
 fn bundle_path(id: &Id) -> PathBuf { Path::new(DATA).join("envs").join(id.get()) }
 
 #[cfg(target_os = "linux")]
 fn project_usage(bundle: &Path, project: u32) -> io::Result<u64> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    const PRJQUOTA: libc::c_int = 2;
     #[derive(Deserialize)]
     struct Sources { filesystems: Vec<Source> }
     #[derive(Deserialize)]
@@ -142,14 +177,7 @@ fn project_usage(bundle: &Path, project: u32) -> io::Result<u64> {
     let bytes = run(command("/usr/bin/findmnt").args(["--json", "--output", "SOURCE", "--target"]).arg(bundle))?;
     let info: Sources = serde_json::from_slice(&bytes)?;
     let [fs] = info.filesystems.as_slice() else { return Err(io::Error::other("Ambiguous filesystem")); };
-    let device = CString::new(fs.source.as_os_str().as_bytes())?;
-    let mut quota: libc::dqblk = unsafe { std::mem::zeroed() };
-    let id = libc::c_int::try_from(project).map_err(io::Error::other)?;
-    if unsafe { libc::quotactl(libc::QCMD(libc::Q_GETQUOTA, PRJQUOTA), device.as_ptr(), id, (&raw mut quota).cast()) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if quota.dqb_valid & libc::QIF_SPACE == 0 { return Err(io::Error::other("Project quota reported no space usage")); }
-    Ok(quota.dqb_curspace)
+    abu_envctl::project_space(&fs.source, project)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -191,6 +219,7 @@ impl Runtime {
                 return Ok(Reply::Bytes(value.trim().parse().map_err(io::Error::other)?));
             }
             Request::Usage { env_id, workspace } => return usage(env_id, workspace),
+            Request::GrantAccess { env_id, workspace } => return grant(env_id, workspace),
             Request::Start { env_id } => { run(runsc().args(["start", env_id.get()]))?; }
             Request::Pause { env_id } => { run(runsc().args(["pause", env_id.get()]))?; }
             Request::Resume { env_id } => { run(runsc().args(["resume", env_id.get()]))?; }
@@ -248,7 +277,7 @@ impl Runtime {
         protected(&image)?;
         let lower = image.join("task-rootfs");
         protected(&lower)?;
-        configure_quota(bundle, upper_bytes)?;
+        configure_quota(bundle, upper_bytes, (binding.workspace.kind != Kind::CloudFolder).then_some(&workspace))?;
         let fd_path = |file: &File| format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
         let workspace_mount = bundle.join("workspace-mount");
         let skills_mount = bundle.join("skills-mount");

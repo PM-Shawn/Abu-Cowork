@@ -15,6 +15,7 @@ import { createPayload } from './create';
 import { mergeSnapshotDevices } from './devices';
 import { RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
+import { grantTaskFolders } from '../env/taskFolders';
 import {
   backupBusy, dataSize, diskAvailable, measureBackupUsage, payloadRoots, requireSpace, stagingMarker, withBackupOperation,
 } from './format';
@@ -215,6 +216,7 @@ async function restore(store: Store, lifecycle: RestoreLifecycle, archive?: { fi
     try {
       writeFileSync(join(work, stagingMarker), '', { mode: 0o600 });
       const staged = join(work, 'data');
+      await grantTaskFolders(dir);
       if (archive) {
         const verified = await verifyBackup(archive.file, archive.identity, staged, format => {
           requireSpace(diskAvailable(dir), Math.max(statSync(archive.file).size * 3, format.originalSize) + dataSize(store));
@@ -228,6 +230,8 @@ async function restore(store: Store, lifecycle: RestoreLifecycle, archive?: { fi
         await unpackPayload(createReadStream(join(undoDirectory(store), createdAt + '.tar.gz')), staged, diskAvailable(dir), false);
       }
       await lifecycle.stopRuns();
+      // Tasks may have closed folders until they stopped; the current data is packed and replaced next.
+      await grantTaskFolders(dir);
       let epoch: string;
       let recover: (() => void) | undefined;
       try {

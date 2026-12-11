@@ -10,8 +10,19 @@ import { attachEnvironment } from './frames';
 
 export const envctlSocket = '/run/abu/envctl.sock';
 type Request = { op: string; [key: string]: unknown };
+type Reply = { bytes?: number; includesWorkspace?: boolean };
 
-export async function envctlRequest(wire: Duplex, request: Request): Promise<{ bytes?: number }> {
+/** An error envctl replied with. `retryable`: a task changed the tree while envctl read it. */
+export class EnvctlFailure extends Error {
+  readonly retryable: boolean;
+  constructor(message: string, retryable: boolean) {
+    super(message);
+    this.name = 'EnvctlFailure';
+    this.retryable = retryable;
+  }
+}
+
+export async function envctlRequest(wire: Duplex, request: Request): Promise<Reply> {
   let acknowledged = false;
   try {
     const json = Buffer.from(JSON.stringify(request));
@@ -19,7 +30,7 @@ export async function envctlRequest(wire: Duplex, request: Request): Promise<{ b
     wire.write(Buffer.concat([json, Buffer.from('\n')]));
     let reply = Buffer.alloc(0);
     let tail: Buffer | undefined;
-    let result: { bytes?: number } | undefined;
+    let result: Reply | undefined;
     for await (const chunk of wire.iterator({ destroyOnReturn: false })) {
       reply = Buffer.concat([reply, chunk]);
       if (reply.length < 4) continue;
@@ -27,7 +38,10 @@ export async function envctlRequest(wire: Duplex, request: Request): Promise<{ b
       if (length < 1 || length > 65536) throw new Error('Invalid envctl reply length');
       if (reply.length < 4 + length) continue;
       const message = JSON.parse(reply.toString('utf8', 4, 4 + length));
-      if (message.ok !== true) throw new Error(message.error ?? 'Invalid envctl reply');
+      if (message.ok !== true) {
+        if (typeof message.error !== 'string') throw new Error('Invalid envctl reply');
+        throw new EnvctlFailure(message.error, message.retryable === true);
+      }
       result = message;
       tail = reply.subarray(4 + length);
       break;
@@ -50,16 +64,31 @@ async function action(request: Request, signal?: AbortSignal) {
   return reply;
 }
 
+type Tree = { envId: string } | { workspace: { kind: 'upload' | 'cloudFolder'; id: string } };
+
+function checkedTree(request: Tree): Tree {
+  environmentId('envId' in request ? request.envId : request.workspace.id);
+  return request;
+}
+
 /**
  * Tasks write as uid 1000 and may make their folders private; envctl measures them as root. It
- * uses the environment's project quota where the filesystem keeps one.
+ * uses the environment's project quota where the filesystem keeps one; that quota also covers the
+ * environment's task folder (`includesWorkspace`).
  */
-export async function envctlUsage(request: { envId: string } | { workspace: { kind: 'upload' | 'cloudFolder'; id: string } }): Promise<number> {
-  if ('envId' in request) environmentId(request.envId);
-  else environmentId(request.workspace.id);
-  const { bytes } = await action({ op: 'usage', ...request });
-  if (!Number.isSafeInteger(bytes) || bytes! < 0) throw new Error('Invalid envctl usage reply');
-  return bytes!;
+export async function envctlUsage(request: Tree): Promise<{ bytes: number; includesWorkspace: boolean }> {
+  const { bytes, includesWorkspace } = await action({ op: 'usage', ...checkedTree(request) });
+  if (!Number.isSafeInteger(bytes) || bytes! < 0 || typeof includesWorkspace !== 'boolean') throw new Error('Invalid envctl usage reply');
+  return { bytes: bytes!, includesWorkspace };
+}
+
+/**
+ * The daemon runs as abu without capabilities. Before it reads or writes a tree a task wrote,
+ * envctl gives the abu group what the task account has there. A task changing the tree meanwhile
+ * makes it fail with a retryable `EnvctlFailure`.
+ */
+export async function envctlGrantAccess(request: Tree): Promise<void> {
+  await action({ op: 'grantAccess', ...checkedTree(request) });
 }
 
 export class RunscDriver implements EnvDriver {
@@ -67,8 +96,8 @@ export class RunscDriver implements EnvDriver {
   constructor(proxy = (id: string) => new EgressProxy(id)) { this.proxy = proxy; }
   readonly meter = {
     environmentBytes: (id: string) => envctlUsage({ envId: id }),
-    workspaceBytes: (root: 'workspaces' | 'cloud-folders', id: string) =>
-      envctlUsage({ workspace: { kind: root === 'cloud-folders' ? 'cloudFolder' : 'upload', id } }),
+    workspaceBytes: async (root: 'workspaces' | 'cloud-folders', id: string) =>
+      (await envctlUsage({ workspace: { kind: root === 'cloud-folders' ? 'cloudFolder' : 'upload', id } })).bytes,
   };
   withProbeDirectories<T>(dataDir: string, envId: string, run: () => Promise<T>) {
     return withProbeDirectory(join(dataDir, 'workspaces'), envId, run);

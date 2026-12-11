@@ -198,14 +198,8 @@ print_pairing() {
   fi
 }
 
-require_setpriv() {
-  setpriv=$(command -v setpriv) ||
-    fail '服务器需要 setpriv（util-linux）：服务器用它在启动任务进程前去掉读写任务文件夹的权限。请先安装 util-linux，再运行安装命令。'
-}
-
 install_linux() {
   [ "$(ps -p 1 -o comm=)" = systemd ] || fail '服务器需要 systemd'
-  require_setpriv
   pkg="abu-server-$release_version-linux-$arch.tar.zst"
   task="abu-task-$release_version-linux-$arch-rootfs.tar.zst"
   connector="abu-connector-$release_version-linux-$arch-rootfs.tar.zst"
@@ -340,9 +334,8 @@ write_service() {
     '[Unit]' 'Description=Abu server' 'After=network-online.target abu-envctl.service' \
     'Wants=network-online.target' 'Requires=abu-envctl.service' 'OnFailure=abu-install-recovery.service' \
     '[Service]' 'User=abu' 'Group=abu' 'Type=exec' 'Restart=on-failure' 'OOMScoreAdjust=-900' 'KillMode=mixed' \
-    'AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE' 'CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE' \
     'RuntimeDirectory=abu-admin' 'RuntimeDirectoryMode=0750' \
-    "Environment=ABU_WORKER_SETPRIV=$setpriv" \
+    'ProtectSystem=strict' 'ReadWritePaths=/var/lib/abu /run/abu-admin' 'ProtectHome=true' 'PrivateTmp=true' \
     "Environment=ABU_ADMIN_SOCKET=/run/abu-admin/admin.sock ABU_SUPERVISOR_SYSTEMD=1 ABU_MIRROR=${mirror:-global} HOME=/var/lib/abu/home ABU_ENV_IMAGE_VERSION=$image_version" \
     'EnvironmentFile=-/opt/abu/current/image.env' \
     'ExecStartPre=+/usr/bin/flock /run/abu-recovery.lock /usr/sbin/runuser -u abu -- /opt/abu/bin/node /opt/abu/bin/abu-supervisor.mjs --recover-data' \

@@ -97,19 +97,28 @@ async function scan(root, platform, onProgress) {
   if (isExcludedFromUpload(rootParts.join('/'), { kind: 'directory' })) {
     return { root, identity, files: [], excluded: [{ path: path.basename(realRoot).normalize('NFC'), reason: 'sensitive' }], totalBytes: 0 };
   }
+  const { portablePathKey } = require('../../protocol/src/libraryFiles.mjs');
   const files = [];
   const excluded = [];
-  const names = new Set();
   let totalBytes = 0;
   let lastProgress = 0;
 
   async function walk(directory, localPrefix) {
     const entries = (await fs.readdir(directory)).sort();
+    // Names some computer holds as one file (`portablePathKey`, as the results compare them) are
+    // all left out, with what is inside them: the task could change them and none would come back.
+    const spellings = new Map();
+    for (const name of entries) {
+      const key = portablePathKey(name.normalize('NFC'));
+      spellings.set(key, (spellings.get(key) ?? 0) + 1);
+    }
     for (const name of entries) {
       const localPath = localPrefix ? `${localPrefix}/${name}` : name;
       const relative = localPath.normalize('NFC');
-      if (names.has(relative)) throw new Error(`Two files are named ${relative}`);
-      names.add(relative);
+      if (spellings.get(portablePathKey(name.normalize('NFC'))) > 1) {
+        if (!excluded.some((entry) => entry.path === relative)) excluded.push({ path: relative, reason: 'nameConflict' });
+        continue;
+      }
       const absolute = path.join(directory, name);
       const stat = await fs.lstat(absolute);
       const exclusion = await uploadExclusion(absolute, stat, relative);

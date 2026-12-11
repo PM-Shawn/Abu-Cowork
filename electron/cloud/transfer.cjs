@@ -698,8 +698,9 @@ function createTransferHost(options) {
   }
 
   /**
-   * Restores interrupted deletes when the parent is available. If the original name has been
-   * taken, the hidden entry stays in the turn backup and the new entry keeps its name.
+   * Restores interrupted deletes when the parent is available: the hidden entry is put back under
+   * its name, and the hidden name is deleted once the name holds the same content. If the name
+   * holds something else, the new entry keeps its name and the hidden entry goes into the turn backup.
    */
   async function recoverRemoval({ hidden, original, root, rootIdentity, parentIdentity, conversationId, loopId }) {
     if (!sameFolderIdentity(folderIdentity(root), rootIdentity) || !sameFolderIdentity(folderIdentity(path.dirname(original)), parentIdentity)) return;
@@ -709,16 +710,20 @@ function createTransferHost(options) {
       return;
     }
     const turn = { conversationId, loopId };
-    const previous = await lstatOrNull(hidden);
-    const current = await lstatOrNull(original);
-    if (previous === null) return;
-    const restored = current === null
-      ? await putBack(hidden, original, entry)
-      : current.dev === previous.dev && current.ino === previous.ino;
-    if (restored) await dropKept(turn, original);
+    let current = await inspectEntry(original);
+    if (current.kind === 'absent' && (await putBack(hidden, original, entry))) current = await inspectEntry(original);
+    // Restored when the original name holds what the hidden one does, whichever step put it there.
+    if (sameContent(current, entry)) await dropKept(turn, original);
     else if (!(await keepBefore(turn, root, original, ABSENT, entry, hidden))) return;
     await fs.unlink(hidden);
     records.forgetRemoval(hidden);
+  }
+
+  /** Whether two inspected entries hold the same: a file's digest, a link's target. */
+  function sameContent(current, entry) {
+    if (current.kind !== entry.kind) return false;
+    if (entry.kind === 'symlink') return current.linkTarget === entry.linkTarget;
+    return entry.kind === 'file' && current.sha256 === entry.sha256;
   }
 
   // Recovery and deletion share a queue so recovery only sees interrupted moves.
@@ -729,10 +734,16 @@ function createTransferHost(options) {
     return run;
   }
 
-  /** Recreates the original name without replacing a file saved there in the meantime. */
+  /**
+   * Recreates the original name without replacing an entry saved there in the meantime: a file
+   * is copied (a clone on APFS), a link made again with its target. No hard link is made, which
+   * would follow a link on macOS and which some volumes (exFAT) do not have.
+   */
   async function putBack(hidden, absolute, entry) {
     if (entry.kind !== 'file' && entry.kind !== 'symlink') return false;
-    const operation = entry.kind === 'symlink' && platform === 'win32' ? fs.symlink(entry.linkTarget, absolute) : fs.link(hidden, absolute);
+    const operation = entry.kind === 'symlink'
+      ? fs.symlink(await fs.readlink(hidden), absolute)
+      : fs.copyFile(hidden, absolute, fs.constants.COPYFILE_EXCL);
     return operation.then(() => true, (error) => {
       if (error.code === 'EEXIST') return false;
       throw error;

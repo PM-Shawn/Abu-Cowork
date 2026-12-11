@@ -35,4 +35,11 @@ describe('names every computer can hold', () => {
     expect(portablePathKey('Café.txt')).toBe(portablePathKey('Café.txt'.normalize('NFD')));
     expect(portablePathKey('a/b.txt')).not.toBe(portablePathKey('a/c.txt'));
   });
+
+  it('gives one key to names NTFS compares as one through its uppercase table', () => {
+    // NTFS turns each character into its uppercase: dotless ı becomes I, as i does.
+    expect(portablePathKey('ı.txt')).toBe(portablePathKey('I.txt'));
+    expect(portablePathKey('ı.txt')).toBe(portablePathKey('i.txt'));
+    expect(portablePathKey('dır/report.txt')).toBe(portablePathKey('DIR/Report.txt'));
+  });
 });

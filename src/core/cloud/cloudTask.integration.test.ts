@@ -333,6 +333,27 @@ describe('cloud tasks from this computer', () => {
     await expect(fs.lstat(path.join(root, 'notes（云端）.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
   }, 120_000);
 
+  it('leaves names some computer holds as one file out of the upload, so the task leaves no result on the server for them', async () => {
+    await open(script({ TASK_NAMES: [{ calls: [{ id: 'edit', name: 'run_command', input: { command: "printf 'cloud notes' > notes.txt" } }] }, 'Done.'] }));
+    // Two names this volume keeps apart and Windows holds as one file (dotless ı is I there, as i is).
+    const root = await folder({ 'notes.txt': 'notes', 'ı.txt': 'dotless', 'i.txt': 'dotted' });
+    const app = startApp();
+
+    const prepared = await prepareCloudTask(app.deps, { root, task: { message: 'TASK_NAMES', ...TASK } });
+    expect(prepared.scan.excluded).toEqual([{ path: 'i.txt', reason: 'nameConflict' }, { path: 'ı.txt', reason: 'nameConflict' }]);
+    const sent = await sendCloudTask(app.deps, prepared);
+    if (sent.status !== 'created') throw new Error('not created');
+    expect(await fs.readdir(workspace(sent.conversationId))).toEqual(['notes.txt']);
+    expect(await settle(sent.conversationId)).toBe('finished');
+
+    expect(await session.client.call('results.changes', { conversationId: sent.conversationId })).toMatchObject({ excluded: [] });
+    const [result] = await writeBackPending(writeBackDeps(app.deps, undoRecorder().recorder));
+    expect(result).toMatchObject({ status: 'done', applied: [{ path: 'notes.txt', outcome: 'written', newSha256: sha('cloud notes') }] });
+    expect(await read(path.join(root, 'notes.txt'))).toBe('cloud notes');
+    expect(await read(path.join(root, 'ı.txt'))).toBe('dotless');
+    expect(await read(path.join(root, 'i.txt'))).toBe('dotted');
+  }, 120_000);
+
   it('goes on with an upload the computer stopped in the middle of, sending only the chunks the server does not have', async () => {
     await open(script({ TASK_BIG: ['Done.'] }));
     const big = Buffer.alloc(9 * 1024 * 1024 + 5);

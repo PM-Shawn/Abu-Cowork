@@ -1,3 +1,4 @@
+import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -268,6 +269,104 @@ describe('folders a write-back may change', () => {
     await expect(app.copies.restore({ ...kept, direction: 'undo', path: original })).resolves.toBe('done');
     expect(await fs.readFile(original, 'utf8')).toBe('notes');
     expect(await fs.readFile(path.join(local, 'saved.txt'), 'utf8')).toBe('saved by the person');
+  });
+
+  it.skipIf(process.platform === 'win32')('puts an interrupted delete of a link back as the same link, leaving its target alone', async () => {
+    const task = await server.task({ base: {}, files: {} });
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app') });
+    app.chooseFor(task.conversationId, local);
+    const original = path.join(local, 'ref');
+    const hidden = path.join(local, '.abu-cloud-remove.10000000-0000-4000-8000-000000000003');
+    await fs.symlink('notes.txt', original);
+    await recordRemoval(task.conversationId, hidden, original);
+    await fs.rename(original, hidden);
+
+    await app.deps.host('writeBack.list', { serverId: app.deps.serverId });
+    expect((await fs.lstat(original)).isSymbolicLink()).toBe(true);
+    expect(await fs.readlink(original)).toBe('notes.txt');
+    expect((await fs.lstat(path.join(local, 'notes.txt'))).nlink).toBe(1);
+    expect((await fs.readdir(local)).sort()).toEqual(['notes.txt', 'ref']);
+    expect(app.records.removals()).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')('puts an interrupted delete of a link to a missing file back, and every conversation keeps writing back', async () => {
+    const task = await server.task({ base: {}, files: {} });
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app') });
+    app.chooseFor(task.conversationId, local);
+    const original = path.join(local, 'ref');
+    const hidden = path.join(local, '.abu-cloud-remove.10000000-0000-4000-8000-000000000003');
+    await fs.symlink('missing.txt', original);
+    await recordRemoval(task.conversationId, hidden, original);
+    await fs.rename(original, hidden);
+    const other = await server.task({ base: {}, files: { 'report.txt': 'report' } });
+    app.chooseFor(other.conversationId, elsewhere);
+
+    await expect(app.host.dispatch('writeBack.inspect', { ...request(other.conversationId, elsewhere), paths: [] },
+      { serverId: server.session.identity.serverId })).resolves.toMatchObject({ rootExists: true });
+    expect(await fs.readlink(original)).toBe('missing.txt');
+    expect((await fs.readdir(local)).sort()).toEqual(['notes.txt', 'ref']);
+    expect(app.records.removals()).toEqual([]);
+  });
+
+  it('finishes a put-back the app stopped after copying the file, and keeps no delete in the turn', async () => {
+    const task = await server.task({ base: { 'notes.txt': 'notes' }, files: {} });
+    const appData = path.join(server.dir, 'app');
+    app = startDeskApp(server, { appData });
+    app.chooseFor(task.conversationId, local);
+    const original = path.join(local, 'notes.txt');
+    const hidden = path.join(local, '.abu-cloud-remove.10000000-0000-4000-8000-000000000003');
+    await recordRemoval(task.conversationId, hidden, original);
+    await fs.rename(original, hidden);
+    // The put-back copied the hidden file under its own name; the app stopped before deleting the hidden one.
+    await fs.copyFile(hidden, original);
+
+    await app.deps.host('writeBack.list', { serverId: app.deps.serverId });
+    expect(await fs.readdir(local)).toEqual(['notes.txt']);
+    expect(await fs.readFile(original, 'utf8')).toBe('notes');
+    expect(app.records.removals()).toEqual([]);
+    const turn = path.join(createConversationPaths(appData).changesDir(task.conversationId), LOOP, 'write-back');
+    await expect(fs.access(path.join(turn, 'entries.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the new file and the link in the turn backup when the name of a deleted link was taken', async () => {
+    const task = await server.task({ base: {}, files: {} });
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app') });
+    app.chooseFor(task.conversationId, local);
+    const original = path.join(local, 'ref');
+    const hidden = path.join(local, '.abu-cloud-remove.10000000-0000-4000-8000-000000000003');
+    const kept = { conversationId: task.conversationId, loopId: LOOP, root: local, absolute: original, after: { kind: 'absent' } };
+    await fs.symlink('missing.txt', original);
+    await recordRemoval(task.conversationId, hidden, original);
+    await fs.rename(original, hidden);
+    await fs.writeFile(original, 'saved by the person');
+
+    await app.deps.host('writeBack.list', { serverId: app.deps.serverId });
+    expect(await fs.readFile(original, 'utf8')).toBe('saved by the person');
+    expect((await fs.readdir(local)).sort()).toEqual(['notes.txt', 'ref']);
+    expect(app.records.removals()).toEqual([]);
+    await fs.rename(original, path.join(local, 'saved.txt'));
+    await expect(app.copies.restore({ ...kept, direction: 'undo', path: original })).resolves.toBe('done');
+    expect(await fs.readlink(original)).toBe('missing.txt');
+  });
+
+  it.skipIf(process.platform === 'win32')('puts back a link the person made in place of the file just before it was moved aside', async () => {
+    const task = await server.task({ base: { 'notes.txt': 'notes' }, files: {} });
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app') });
+    app.chooseFor(task.conversationId, local);
+    const original = path.join(local, 'notes.txt');
+    const addRemoval = app.records.addRemoval;
+    app.records.addRemoval = (removal) => {
+      addRemoval(removal);
+      // The person replaces the file with a link to a missing file between the check and the move.
+      fsSync.rmSync(original);
+      fsSync.symlinkSync('missing.txt', original);
+    };
+
+    await expect(app.host.dispatch('writeBack.remove', { ...request(task.conversationId, local), loopId: LOOP },
+      { serverId: server.session.identity.serverId })).resolves.toEqual({ removed: false });
+    expect(await fs.readlink(original)).toBe('missing.txt');
+    expect(await fs.readdir(local)).toEqual(['notes.txt']);
+    expect(app.records.removals()).toEqual([]);
   });
 
   it.runIf(process.platform !== 'win32' && process.getuid?.() !== 0)('retries an interrupted removal after directory permissions are restored', async () => {

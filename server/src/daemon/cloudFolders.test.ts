@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import { MethodRouter } from '../link/session';
@@ -137,13 +137,14 @@ describe('cloud folders', () => {
     async function stoppedPut(renamed: boolean) {
       const folderId = await create('Reports');
       const root = join(fixture.store.dataDir, 'cloud-folders', folderId);
+      const staging = join(fixture.store.dataDir, 'cloud-folder-staging', folderId);
       const request = { folderId, path: 'reports/weekly.md', size: bytes.length, sha256: sha(bytes), mtime: MTIME, executable: true, clientRequestId: randomUUID() };
       const offer = await call('cloudFolders.files.put', request);
       expect(await bulkUpload(bulk, offer, bytes)).toEqual({ ok: true });
       const parent = join(root, 'reports');
       const target = join(parent, 'weekly.md');
-      const tempName = `.abu-upload-${offer.transferId}`;
-      const temp = join(parent, tempName);
+      const tempName = `upload-${offer.transferId}`;
+      const temp = join(staging, tempName);
       fixture.store.db.prepare("UPDATE cloud_folder_puts SET state = 'publishing', temp_name = ? WHERE request_id = ?")
         .run(tempName, request.clientRequestId);
       if (!renamed) {
@@ -151,8 +152,60 @@ describe('cloud folders', () => {
         writeFileSync(target, bytes);
         chmodSync(target, 0o660);
       }
-      return { root, parent, target, temp, tempName, request, offer };
+      return { root, staging, parent, target, temp, tempName, request, offer };
     }
+
+    /** Calls `observe` inside the statement that changes `cloud_folder_puts`, before (`BEFORE INSERT`) or after (`AFTER DELETE`) it. */
+    function observeAt(when: 'BEFORE INSERT' | 'AFTER DELETE', observe: () => void) {
+      fixture.store.db.function('observe_put', () => {
+        observe();
+        return null;
+      });
+      fixture.store.db.exec(`CREATE TEMP TRIGGER observe_put ${when} ON cloud_folder_puts BEGIN SELECT observe_put(); END`);
+      return () => fixture.store.db.exec('DROP TRIGGER temp.observe_put');
+    }
+
+    it('keeps the file being published out of the folder up to its record, and the next start empties the staging folder', async () => {
+      const folderId = await create('Reports');
+      const root = join(fixture.store.dataDir, 'cloud-folders', folderId);
+      const staging = join(fixture.store.dataDir, 'cloud-folder-staging', folderId);
+      const seen: { folder: string[]; staging: string[] }[] = [];
+      // The moment the daemon could stop between copying the file and recording it.
+      const stop = observeAt('BEFORE INSERT', () => seen.push({ folder: readdirSync(join(root, 'reports')), staging: readdirSync(staging) }));
+      const request = { folderId, path: 'reports/weekly.md', size: bytes.length, sha256: sha(bytes), mtime: MTIME, executable: false, clientRequestId: randomUUID() };
+      expect(await bulkUpload(bulk, await call('cloudFolders.files.put', request), bytes)).toEqual({ ok: true });
+      stop();
+      expect(seen).toEqual([{ folder: [], staging: [expect.stringMatching(/^upload-/u)] }]);
+
+      // What that stop leaves: a staged file with no record.
+      writeFileSync(join(staging, `upload-${randomUUID()}`), 'half of the report');
+      await restart();
+      expect(readdirSync(staging)).toEqual([]);
+      expect(readdirSync(join(root, 'reports'))).toEqual(['weekly.md']);
+      expect((await call('cloudFolders.files.list', { folderId })).items.map((item: { path: string }) => item.path)).toEqual(['reports/weekly.md']);
+    });
+
+    it('keeps the file out of the folder when the daemon stops between forgetting an unrenamed put and deleting its file', async () => {
+      const { root, staging, temp } = await stoppedPut(false);
+      const seen: { folder: string[]; staging: string[] }[] = [];
+      const stop = observeAt('AFTER DELETE', () => seen.push({ folder: readdirSync(join(root, 'reports')), staging: readdirSync(staging) }));
+      await restart();
+      stop();
+      expect(seen).toEqual([{ folder: ['weekly.md'], staging: [basename(temp)] }]);
+      expect(readdirSync(staging)).toEqual([]);
+
+      // What that stop leaves: the staged file, with its record gone.
+      writeFileSync(temp, bytes);
+      await restart();
+      expect(readdirSync(staging)).toEqual([]);
+      expect(readdirSync(join(root, 'reports'))).toEqual(['weekly.md']);
+    });
+
+    it('deletes the staging folder of a folder that is deleted', async () => {
+      const { staging, request } = await stoppedPut(false);
+      await call('cloudFolders.delete', { folderId: request.folderId, clientRequestId: randomUUID() });
+      expect(existsSync(staging)).toBe(false);
+    });
 
     it('answers a repeated put as finished when the target changed before recovery', async () => {
       const { target, request, offer } = await stoppedPut(true);
@@ -174,8 +227,8 @@ describe('cloud folders', () => {
       expect(lstatSync(target).mode & 0o777).toBe(0o770);
     });
 
-    it.skipIf(process.platform === 'win32')('leaves a pending put alone while its parent is replaced by a link', async () => {
-      const { root, parent, tempName, request } = await stoppedPut(false);
+    it.skipIf(process.platform === 'win32')('settles a pending put without entering its folder while its parent is replaced by a link', async () => {
+      const { root, parent, temp, tempName, request } = await stoppedPut(false);
       const original = join(root, 'original');
       const outside = join(fixture.store.dataDir, 'outside');
       renameSync(parent, original);
@@ -184,18 +237,14 @@ describe('cloud folders', () => {
       symlinkSync(outside, parent);
 
       await restart();
-      await expect(call('cloudFolders.files.put', request)).rejects.toThrow('The file folder is unavailable');
       expect(readFileSync(join(outside, tempName), 'utf8')).toBe('outside content');
-      expect(existsSync(join(original, tempName))).toBe(true);
-
+      expect(existsSync(temp)).toBe(false);
       rmSync(parent);
       renameSync(original, parent);
-      available = 0;
-      await expect(call('cloudFolders.files.put', request)).rejects.toThrow('failed on the server');
-      available = 64 * 1024 ** 3;
       const again = await call('cloudFolders.files.put', request);
       expect(again.offset).toBe(0);
-      expect(existsSync(join(parent, tempName))).toBe(false);
+      expect(await bulkUpload(bulk, again, bytes)).toEqual({ ok: true });
+      expect(readdirSync(parent)).toEqual(['weekly.md']);
     });
   });
 

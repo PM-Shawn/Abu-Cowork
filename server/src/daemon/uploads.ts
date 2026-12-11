@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, writeFileSync } from 'node:fs';
-import { chmod, mkdir, open, readFile, rename, rm, stat, symlink, unlink, utimes } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, readFile, rename, rm, stat, symlink, unlink, utimes } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { methods, RpcErrorCode, UPLOAD_CHUNK_BYTES, uploadChunkSizes, uploadSpaceNeeded } from '@abu/protocol';
+import { methods, portablePathKey, RpcErrorCode, UPLOAD_CHUNK_BYTES, uploadChunkSizes, uploadSpaceNeeded } from '@abu/protocol';
 import type { z } from 'zod';
 import type { MethodRouter } from '../link/session';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
@@ -62,7 +62,11 @@ function retryable(message: string): never {
   throw new RetryableRpcFailure(RpcErrorCode.invalidParams, message);
 }
 
-/** NFC names, no two entries with one name, nothing below a file or a link, and one size per chunk. */
+/**
+ * NFC names, no two entries and no two spellings of a folder that a computer holds as one name
+ * (`portablePathKey`, as the results compare them), nothing below a file or a link, and one size
+ * per chunk.
+ */
 function normalizeManifest(files: ManifestFile[]): ManifestFile[] {
   const normalized = files.map((file) => ({
     ...file,
@@ -71,18 +75,26 @@ function normalizeManifest(files: ManifestFile[]): ManifestFile[] {
     chunks: file.chunks.map((chunk) => chunk.toLowerCase()),
     ...(file.kind === 'symlink' ? { linkTarget: file.linkTarget.normalize('NFC') } : {}),
   })) as ManifestFile[];
-  const names = new Set<string>();
+  const names = new Map<string, string>();
   for (const file of normalized) {
-    if (names.has(file.path)) invalid(`Two files are named ${file.path}`);
-    names.add(file.path);
+    const key = portablePathKey(file.path);
+    const named = names.get(key);
+    if (named !== undefined) invalid(`${named} and ${file.path} are one name on some computers`);
+    names.set(key, file.path);
     if (Buffer.byteLength(file.path) > MAX_PATH_BYTES || file.path.split('/').some((part) => Buffer.byteLength(part) > MAX_NAME_BYTES)) {
       invalid(`The name ${file.path} is too long`);
     }
   }
+  const folders = new Map<string, string>();
   for (const file of normalized) {
     const parts = file.path.split('/');
     for (let depth = 1; depth < parts.length; depth++) {
-      if (names.has(parts.slice(0, depth).join('/'))) invalid(`${file.path} is inside another file or link`);
+      const folder = parts.slice(0, depth).join('/');
+      const key = portablePathKey(folder);
+      if (names.has(key)) invalid(`${file.path} is inside another file or link`);
+      const spelled = folders.get(key) ?? folder;
+      if (spelled !== folder) invalid(`${spelled} and ${folder} are one name on some computers`);
+      folders.set(key, folder);
     }
   }
   const sizes = new Map<string, number>();
@@ -128,17 +140,75 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
     return [...uploadChunkSizes(manifest(uploadId)).keys()].filter((digest) => !saved.has(digest));
   }
 
-  function checkSavedChunks(uploadId: string): void {
-    const rows = store.db.prepare('SELECT sha256, size FROM upload_chunks WHERE upload_id = ?').all(uploadId) as
-      Array<{ sha256: string; size: number }>;
-    const forget = store.db.prepare('DELETE FROM upload_chunks WHERE upload_id = ? AND sha256 = ?');
-    for (const { sha256, size } of rows) {
-      const path = join(directory(uploadId), 'chunks', sha256);
-      const stat = lstatSync(path, { throwIfNoEntry: false });
-      if (stat?.isFile() && stat.size === size && createHash('sha256').update(readFileSync(path)).digest('hex') === sha256) continue;
-      rmSync(path, { recursive: true, force: true });
-      forget.run(uploadId, sha256);
+  const chunkPath = (uploadId: string, digest: string) => join(directory(uploadId), 'chunks', digest);
+  const savedChunks = (uploadId: string) => store.db.prepare('SELECT sha256, size FROM upload_chunks WHERE upload_id = ?').all(uploadId) as
+    Array<{ sha256: string; size: number }>;
+
+  /** Saved chunks whose content was read and matched in this run of the daemon: digests by upload. */
+  const readChunks = new Map<string, Set<string>>();
+  const chunkRead = (uploadId: string, digest: string) => readChunks.get(uploadId)?.has(digest) === true;
+  function markChunkRead(uploadId: string, digest: string): void {
+    const digests = readChunks.get(uploadId) ?? new Set<string>();
+    digests.add(digest);
+    readChunks.set(uploadId, digests);
+  }
+  /** The reading of an upload's saved chunks in progress; every request of the upload waits for the same one. */
+  const readings = new Map<string, Promise<void>>();
+
+  /** A saved chunk is taken again: its file and its record go. */
+  function forgetChunk(uploadId: string, digest: string): void {
+    rmSync(chunkPath(uploadId, digest), { recursive: true, force: true });
+    store.db.prepare('DELETE FROM upload_chunks WHERE upload_id = ? AND sha256 = ?').run(uploadId, digest);
+    readChunks.get(uploadId)?.delete(digest);
+  }
+
+  /** Whether a saved chunk still has its file at its size; one that lost it is taken again. */
+  function chunkIntact(uploadId: string, digest: string, size: number): boolean {
+    const stat = lstatSync(chunkPath(uploadId, digest), { throwIfNoEntry: false });
+    if (stat?.isFile() && stat.size === size) return true;
+    forgetChunk(uploadId, digest);
+    return false;
+  }
+
+  /**
+   * Reads the saved chunks of an upload not yet read in this run, streaming and outside any
+   * transaction, so the daemon answers other requests meanwhile; a chunk whose content no longer
+   * matches its digest is taken again. A request that arrives during the reading waits for it.
+   */
+  function readSavedChunks(uploadId: string): Promise<void> {
+    let reading = readings.get(uploadId);
+    if (reading === undefined) {
+      reading = (async () => {
+        for (const { sha256, size } of savedChunks(uploadId)) {
+          // A commit moves the chunks into the folder it assembles; it checks each file itself.
+          if (committing.has(uploadId)) return;
+          if (chunkRead(uploadId, sha256)) continue;
+          const path = chunkPath(uploadId, sha256);
+          const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+            if (error.code === 'ENOENT') return null;
+            throw error;
+          });
+          const matches = info?.isFile() === true && info.size === size && (await digestFile(path)) === sha256;
+          if (committing.has(uploadId)) return;
+          if (matches) markChunkRead(uploadId, sha256);
+          else forgetChunk(uploadId, sha256);
+        }
+      })().finally(() => readings.delete(uploadId));
+      readings.set(uploadId, reading);
     }
+    return reading;
+  }
+
+  /** Waits for the reading of the saved chunks of an open upload of the device, before its request transaction. */
+  async function prepareSavedChunks(deviceId: string, uploadId: string | undefined): Promise<void> {
+    if (uploadId === undefined) return;
+    const row = store.db.prepare('SELECT device_id, state FROM uploads WHERE id = ?').get(uploadId) as Pick<UploadRow, 'device_id' | 'state'> | undefined;
+    if (row?.device_id === deviceId && row.state === 'open') await readSavedChunks(uploadId);
+  }
+
+  /** Inside the request transaction: each saved chunk still has its file at its size. */
+  function checkSavedChunks(uploadId: string): void {
+    for (const { sha256, size } of savedChunks(uploadId)) chunkIntact(uploadId, sha256, size);
   }
 
   function upload(deviceId: string, uploadId: string): UploadRow {
@@ -164,6 +234,7 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
   function removeUploadDirectory(uploadId: string): void {
     rmSync(directory(uploadId), { recursive: true, force: true });
     manifests.delete(uploadId);
+    readChunks.delete(uploadId);
   }
 
   /**
@@ -181,6 +252,8 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
     }
     rmSync(assembled, { recursive: true, force: true });
     rmSync(target, { recursive: true, force: true });
+    // The commit may have failed on a chunk that changed on disk: every chunk is read again.
+    readChunks.delete(uploadId);
     const chunks = join(directory(uploadId), 'chunks');
     store.transaction(() => {
       const rows = store.db.prepare('SELECT sha256 FROM upload_chunks WHERE upload_id = ?').all(uploadId) as Array<{ sha256: string }>;
@@ -290,6 +363,8 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
     renameSync(stagedPath, join(chunks, digest));
     store.db.prepare('INSERT OR IGNORE INTO upload_chunks (upload_id, sha256, size, received_at) VALUES (?, ?, ?, ?)')
       .run(uploadId, digest, size, store.now());
+    // The transfer checked its digest as it arrived.
+    markChunkRead(uploadId, digest);
     touch(uploadId);
   }
 
@@ -297,6 +372,23 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
     /** Ends the hourly look for idle uploads; the link services that served them have stopped. */
     stop(): void {
       clearInterval(idleSweep);
+    },
+
+    /**
+     * Before the transaction of a begin or a put: the saved chunks of the open upload it names are
+     * read (`readSavedChunks`), so the transaction only checks their sizes.
+     */
+    prepareBegin(deviceId: string, params: BeginParams): Promise<void> {
+      const existing = store.db.prepare('SELECT id, device_id, state FROM uploads WHERE client_request_id = ?')
+        .get(params.clientRequestId) as UploadRow | undefined;
+      if (existing === undefined || existing.device_id !== deviceId) return Promise.resolve();
+      // A commit that failed opens the upload again first, so its chunks are read before the transaction.
+      if (existing.state === 'committing' && !committing.has(existing.id)) settleCommit(existing.id);
+      return prepareSavedChunks(deviceId, existing.id);
+    },
+
+    preparePut(deviceId: string, params: PutParams): Promise<void> {
+      return prepareSavedChunks(deviceId, params.uploadId);
     },
 
     /** What the computer shows before sending; nothing is recorded (tech plan §11.1). */
@@ -352,7 +444,7 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       const digest = params.chunkSha256.toLowerCase();
       const size = uploadChunkSizes(manifest(row.id)).get(digest);
       if (size === undefined) invalid('The chunk is not part of the upload');
-      if (received(row.id).has(digest)) throw new RetryableRpcFailure(RpcErrorCode.alreadyHandled, 'The chunk is already saved');
+      if (received(row.id).has(digest) && chunkIntact(row.id, digest, size)) throw new RetryableRpcFailure(RpcErrorCode.alreadyHandled, 'The chunk is already saved');
       if (size > freeBytes()) retryable('Not enough space on the server');
       touch(row.id);
       const transferId = transfers.offerUpload(deviceId, join(directory(row.id), 'staging'), { path: digest, sha256: digest, size },
@@ -414,8 +506,10 @@ export type Uploads = ReturnType<typeof createUploads>;
 
 export function registerUploadMethods(router: MethodRouter, uploads: Uploads): void {
   router.register('uploads.estimate', (params, context) => uploads.estimate(context.device.deviceId, params));
-  router.register('uploads.begin', (params, context) => uploads.begin(context.device.deviceId, params));
-  router.register('uploads.put', (params, context) => uploads.put(context.device.deviceId, params));
+  router.registerPrepared('uploads.begin', (params, context) => uploads.prepareBegin(context.device.deviceId, params),
+    (params, context) => uploads.begin(context.device.deviceId, params));
+  router.registerPrepared('uploads.put', (params, context) => uploads.preparePut(context.device.deviceId, params),
+    (params, context) => uploads.put(context.device.deviceId, params));
   router.registerPrepared('uploads.commit',
     (params, context) => uploads.assemble(context.device.deviceId, params.uploadId),
     (params, context, assembled) => uploads.commit(params.uploadId, assembled, context.afterReply));

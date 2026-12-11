@@ -117,10 +117,31 @@ describe('folder scan before a cloud task', () => {
     expect((await fs.readFile(path.join(root, file.localPath), 'utf8'))).toBe('menu');
   });
 
-  it.skipIf(process.platform !== 'linux')('refuses a folder holding the same name in NFD and NFC', async () => {
+  it.skipIf(process.platform !== 'linux')('leaves out both spellings of a name held in NFD and NFC', async () => {
     await fs.writeFile(path.join(root, 'Cafe\u0301.txt'), 'a');
     await fs.writeFile(path.join(root, 'Caf\u00e9.txt'), 'b');
-    await expect(scanFolder(root)).rejects.toThrow('Two files are named');
+    await fs.writeFile(path.join(root, 'menu.txt'), 'c');
+    const scan = await scanFolder(root);
+    expect(scan.files.map((file: { path: string }) => file.path)).toEqual(['menu.txt']);
+    expect(scan.excluded).toEqual([{ path: 'Caf\u00e9.txt', reason: 'nameConflict' }]);
+  });
+
+  it('leaves out every name another computer holds as the same file, with what is inside them', async () => {
+    // This volume keeps dotless \u0131 and i apart; Windows holds them as one name (both are I in its uppercase table).
+    await fs.writeFile(path.join(root, '\u0131.txt'), 'dotless');
+    await fs.writeFile(path.join(root, 'i.txt'), 'dotted');
+    await fs.mkdir(path.join(root, 'd\u0131r'));
+    await fs.writeFile(path.join(root, 'd\u0131r', 'a.txt'), 'a');
+    await fs.mkdir(path.join(root, 'dir'));
+    await fs.writeFile(path.join(root, 'dir', 'b.txt'), 'b');
+    await fs.writeFile(path.join(root, 'notes.txt'), 'notes');
+    const scan = await scanFolder(root);
+    expect(scan.files.map((file: { path: string }) => file.path)).toEqual(['notes.txt']);
+    expect(scan.excluded).toEqual([
+      { path: 'dir', reason: 'nameConflict' }, { path: 'd\u0131r', reason: 'nameConflict' },
+      { path: 'i.txt', reason: 'nameConflict' }, { path: '\u0131.txt', reason: 'nameConflict' },
+    ]);
+    expect(scan.totalBytes).toBe(5);
   });
 
   it('refuses a path that is not an absolute folder', async () => {

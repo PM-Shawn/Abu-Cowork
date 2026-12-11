@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { closeSync, constants, copyFileSync, fchmodSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, renameSync, rmSync, unlinkSync } from 'node:fs';
+import { closeSync, constants, copyFileSync, fchmodSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
+import { environmentId } from '../env/driver';
 import type { MethodRouter } from '../link/session';
-import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
+import { RpcFailure } from '../link/rpcFailure';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
 import { inFolder } from './heldFolder';
@@ -46,28 +47,40 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
     return target;
   }
 
+  /**
+   * Where a put keeps its file until it is published: beside the cloud folders, on the same file
+   * system, so publishing is one rename and the person's folder never holds a half-written file.
+   */
+  const stagingRoot = join(store.dataDir, 'cloud-folder-staging');
+  const stagingFolder = (folderId: string) => join(stagingRoot, environmentId(folderId));
+
   function markPublished(deviceId: string, requestId: string): void {
     store.db.prepare("UPDATE cloud_folder_puts SET state = 'published', temp_name = NULL WHERE device_id = ? AND request_id = ?")
       .run(deviceId, requestId);
   }
 
-  /** Settle a publication in its checked parent folder without looking at the target file. */
-  function recoverPut(put: PublishingPut): boolean {
-    const root = workspaceDirectory(store.dataDir, 'cloudFolder', put.folder_id);
-    return inFolder(root, put.path.split('/').slice(0, -1), () => {
-      if (lstatSync(put.temp_name, { throwIfNoEntry: false })) {
-        // Forget the unfinished request first so another interruption still leaves it eligible for upload.
-        store.db.prepare('DELETE FROM cloud_folder_puts WHERE device_id = ? AND request_id = ?').run(put.device_id, put.request_id);
-        unlinkSync(put.temp_name);
-      } else {
-        markPublished(put.device_id, put.request_id);
-      }
-      return true;
-    }, { unavailable: () => false });
+  /** Settle a publication by its staged file alone: still there means the rename never happened. */
+  function recoverPut(put: PublishingPut): void {
+    const temp = join(stagingFolder(put.folder_id), put.temp_name);
+    if (lstatSync(temp, { throwIfNoEntry: false })) {
+      // Forget the unfinished request first so another interruption still leaves it eligible for upload.
+      store.db.prepare('DELETE FROM cloud_folder_puts WHERE device_id = ? AND request_id = ?').run(put.device_id, put.request_id);
+      unlinkSync(temp);
+    } else {
+      markPublished(put.device_id, put.request_id);
+    }
   }
 
   const pendingPuts = `SELECT device_id, request_id, folder_id, path, temp_name FROM cloud_folder_puts WHERE state = 'publishing'`;
   for (const put of store.db.prepare(pendingPuts).all() as PublishingPut[]) recoverPut(put);
+  // What a put left in staging without a record (the daemon stopped between the copy and the record).
+  mkdirSync(stagingRoot, { recursive: true, mode: 0o700 });
+  const recorded = new Set((store.db.prepare(pendingPuts).all() as PublishingPut[]).map((put) => join(stagingFolder(put.folder_id), put.temp_name)));
+  for (const folder of readdirSync(stagingRoot)) {
+    for (const name of readdirSync(join(stagingRoot, folder))) {
+      if (!recorded.has(join(stagingRoot, folder, name))) rmSync(join(stagingRoot, folder, name), { recursive: true, force: true });
+    }
+  }
 
   return {
     list() {
@@ -91,6 +104,7 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
       store.db.prepare('UPDATE cloud_folders SET deleted_at = ? WHERE id = ?').run(store.now(), folderId);
       store.db.prepare('DELETE FROM cloud_folder_puts WHERE folder_id = ?').run(folderId);
       rmSync(root, { recursive: true, force: true });
+      rmSync(stagingFolder(folderId), { recursive: true, force: true });
       return { ok: true as const };
     },
 
@@ -139,32 +153,34 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
       const transferId: string = transfers.offerUpload(deviceId, staging, file, params.clientRequestId, (stagedPath) => {
         const folders = params.path.split('/');
         const name = folders.pop()!;
-        // Checked again in the folder held: a task may have changed it while the bytes arrived.
-        inFolder(folderRoot(params.folderId), folders, () => {
-          const existing = lstatSync(name, { throwIfNoEntry: false });
-          if (existing && !existing.isFile()) throw new RpcFailure(RpcErrorCode.invalidParams, `${params.path} is not a file`);
-          const tempName = `.abu-upload-${randomUUID()}`;
-          copyFileSync(stagedPath, tempName, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
-          let recorded = false;
+        const tempName = `upload-${randomUUID()}`;
+        const temp = join(stagingFolder(params.folderId), tempName);
+        mkdirSync(stagingFolder(params.folderId), { recursive: true, mode: 0o700 });
+        copyFileSync(stagedPath, temp, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+        let recorded = false;
+        try {
+          const fd = openSync(temp, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
           try {
-            const fd = openSync(tempName, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-            try {
-              const stat = fstatSync(fd);
-              if (!stat.isFile() || stat.nlink !== 1) throw new RpcFailure(RpcErrorCode.invalidParams, `${params.path} is not a file`);
-              fchmodSync(fd, params.executable ? 0o770 : 0o660);
-              futimesSync(fd, params.mtime / 1000, params.mtime / 1000);
-            } finally {
-              closeSync(fd);
-            }
+            const stat = fstatSync(fd);
+            if (!stat.isFile() || stat.nlink !== 1) throw new RpcFailure(RpcErrorCode.invalidParams, `${params.path} is not a file`);
+            fchmodSync(fd, params.executable ? 0o770 : 0o660);
+            futimesSync(fd, params.mtime / 1000, params.mtime / 1000);
+          } finally {
+            closeSync(fd);
+          }
+          // Checked again in the folder held: a task may have changed it while the bytes arrived.
+          inFolder(folderRoot(params.folderId), folders, () => {
+            const existing = lstatSync(name, { throwIfNoEntry: false });
+            if (existing && !existing.isFile()) throw new RpcFailure(RpcErrorCode.invalidParams, `${params.path} is not a file`);
             store.db.prepare(`INSERT INTO cloud_folder_puts (device_id, request_id, folder_id, path, sha256, size, transfer_id, state, temp_name)
               VALUES (?, ?, ?, ?, ?, ?, ?, 'publishing', ?)`)
               .run(deviceId, params.clientRequestId, params.folderId, params.path, file.sha256, file.size, transferId, tempName);
             recorded = true;
-            renameSync(tempName, name);
-          } finally {
-            if (!recorded) rmSync(tempName, { force: true });
-          }
-        }, { create: true });
+            renameSync(temp, name);
+          }, { create: true });
+        } finally {
+          if (!recorded) rmSync(temp, { force: true });
+        }
         markPublished(deviceId, params.clientRequestId);
         unlinkSync(stagedPath);
       });
@@ -175,7 +191,7 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
     recoverPendingPut(deviceId: string, params: PutParams): void {
       const pending = store.db.prepare(`${pendingPuts} AND device_id = ? AND request_id = ?`)
         .get(deviceId, params.clientRequestId) as PublishingPut | undefined;
-      if (pending && !recoverPut(pending)) throw new RetryableRpcFailure(RpcErrorCode.invalidParams, 'The file folder is unavailable');
+      if (pending) recoverPut(pending);
     },
 
     async get(deviceId: string, folderId: string, path: string) {

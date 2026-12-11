@@ -24,7 +24,14 @@ export function isPortableName(name) {
 
 /**
  * The shared manifest key treats canonical spellings and Unicode case variants as one name.
+ * Each character with a single-character uppercase takes it first, as NTFS compares names
+ * through its uppercase table (dotless ı is I there, as i is); Unicode case folding follows.
  */
 export function portablePathKey(path) {
-  return caseFold(path.normalize('NFD')).normalize('NFC');
+  let upper = '';
+  for (const character of path.normalize('NFC')) {
+    const mapped = character.toUpperCase();
+    upper += [...mapped].length === 1 ? mapped : character;
+  }
+  return caseFold(upper.normalize('NFD')).normalize('NFC');
 }

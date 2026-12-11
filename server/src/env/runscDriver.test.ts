@@ -2,7 +2,7 @@ import { duplexPair } from 'node:stream';
 import { createConnection, type Socket } from 'node:net';
 import { totalmem } from 'node:os';
 import { lstatSync } from 'node:fs';
-import { expect, it, vi } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import { EnvctlFailure, envctlAddWorkspaceBytes, envctlAdoptRestored, envctlGrantAccess, envctlRequest, envctlSocket, envctlUsage, RunscDriver } from './runscDriver';
 import { environmentLimits } from './driver';
 import { decodeFrames, encodeFrame } from './frames';
@@ -83,6 +83,49 @@ it('creates through envctl with the requested quota and uses a separate connecti
     await driver.destroy('gone');
     expect(operations.slice(8)).toEqual([{ op: 'delete', envId: 'kept' }]);
   } finally { vi.mocked(lstatSync).mockRestore(); }
+});
+
+/**
+ * A stand-in for envctl and envd: every request and every control frame succeeds, a command runs
+ * until its environment is deleted, and a delete closes the environment's connection, as envctl
+ * does once the environment's sandbox has ended.
+ */
+function holdCommands() {
+  const attached: ReturnType<typeof duplexPair>[1][] = [];
+  vi.mocked(createConnection).mockImplementation(() => {
+    const [client, peer] = duplexPair();
+    peer.once('data', bytes => {
+      const { op } = JSON.parse(bytes.toString());
+      peer.write(Buffer.concat([Buffer.from([0, 0, 0, 11]), Buffer.from('{"ok":true}')]));
+      if (op === 'exec') {
+        attached.push(peer);
+        peer.on('data', buffer => {
+          for (const frame of decodeFrames(buffer).frames) {
+            if (frame.channel === 0) peer.write(encodeFrame({ channel: 0, id: frame.id, payload: Buffer.from('{"result":null}') }));
+          }
+        });
+        return;
+      }
+      if (op === 'delete') for (const connection of attached.splice(0)) connection.end();
+      peer.end();
+    });
+    return client as Socket;
+  });
+}
+
+// Linux check W15 round 10: a command a test leaves running ends when the test's environment is
+// deleted, and the test takes that end as its result.
+it('ends a command that still runs when its environment is deleted', async () => {
+  holdCommands();
+  const ended: Promise<string>[] = [];
+  // Hooks run last registered first: this one runs once the environment below is deleted.
+  onTestFinished(async () => { expect(await Promise.all(ended)).toEqual(['Environment disconnected']); });
+  const env = await new RunscDriver().create('held', {
+    workspace: { kind: 'empty', id: 'held' }, imageVersion: 'v2', limits: environmentLimits(totalmem()),
+  });
+  onTestFinished(() => env.destroy());
+  const holder = env.exec(['sleep', '600'], { cwd: '/workspace', env: {} });
+  ended.push(holder.exit.then(code => `exit ${code}`, (error: Error) => error.message));
 });
 
 function replyWith(requests: Record<string, unknown>[], replies: Record<string, unknown>[]) {

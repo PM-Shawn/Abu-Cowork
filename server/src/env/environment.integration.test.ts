@@ -382,6 +382,10 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
   it('measures the writable layer and the task folder by their project quota usage, removed files a task still holds open included', async context => {
     const mount = await execFileAsync('findmnt', ['-no', 'OPTIONS', '-T', '/var/lib/abu/envs']);
     context.skip(!/(?:^|,)(?:pquota|prjquota)(?:,|$)/u.test(mount.stdout.trim()), 'Filesystem has no project quotas');
+    const ended: Promise<string>[] = [];
+    // Hooks run last registered first: this one runs once the fixture's environment is deleted,
+    // which ends the holder.
+    onTestFinished(async () => { expect(await Promise.all(ended)).toEqual(['Environment disconnected']); });
     const { env, id } = await fixture();
     const before = await envctlUsage({ envId: id });
     expect(before.includesWorkspace).toBe(true);
@@ -390,7 +394,7 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
       'dd if=/dev/zero bs=1M count=8 conv=fsync >&3 2>/dev/null', 'dd if=/dev/zero bs=1M count=8 conv=fsync >&4 2>/dev/null',
       'rm /home/abu/held /workspace/held', 'echo ready', 'exec sleep 600',
     ].join('; ')], { cwd: '/workspace', env: {} });
-    onTestFinished(() => holder.terminate());
+    ended.push(holder.exit.then(code => `exit ${code}`, (error: Error) => error.message));
     await new Promise<void>(resolve => holder.stdout.on('data', (chunk: Buffer) => { if (chunk.toString().includes('ready')) resolve(); }));
     expect((await envctlUsage({ envId: id })).bytes - before.bytes).toBeGreaterThanOrEqual(16 * 2 ** 20);
   });

@@ -5426,6 +5426,8 @@ export interface TranslationDict {
       tooLarge: string;
       /** A picture file the viewer could not open. {detail} */
       pictureUnopenable: string;
+      /** A limit (time, output size) stopped the picture viewer before it answered. {detail} */
+      pictureViewerStopped: string;
     };
     // read_file / write_file / edit_file
     file: {

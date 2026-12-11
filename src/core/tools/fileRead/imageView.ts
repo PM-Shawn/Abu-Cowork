@@ -27,7 +27,7 @@ export async function readImageView(
       return { kind: 'aborted' };
     case 'limit':
       // The time limit or the output limit stopped the viewer: a smaller region is less work and less output.
-      return { kind: 'done', result: `Error: The picture viewer was stopped before it finished (${outcome.detail}). Try a smaller region.` };
+      return { kind: 'done', result: format(getI18n().toolResult.fileRead.pictureViewerStopped, { detail: outcome.detail }) };
     case 'failed':
       // The program names the one failure that is the file's: Pillow could not open or decode it.
       // Any other exception is a defect of the viewer and is the read's error.

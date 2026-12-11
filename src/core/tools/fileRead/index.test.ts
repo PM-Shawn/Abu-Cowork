@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { getLanguageSetting, setLanguage } from '@/i18n';
 import type { ToolDefinition, ToolExecutionContext } from '@/types';
 import type { ToolFileAccess } from '@/core/tools/fileOperation';
 import { readFileTool } from '@/core/tools/definitions/fileTools';
@@ -155,6 +156,18 @@ describe('withDocumentReading dispatch', () => {
     const crashed = files({ code: 1, stdout: '', stderr: 'Segmentation fault' });
     expect(await tool.execute({ path: '/d/scan.png', region: { x0: 0, y0: 0, x1: 1, y1: 1 } }, { files: crashed }))
       .toBe('Error reading file: The document reader (the bundled Python) did not run to its end: Segmentation fault');
+  });
+
+  it('words a stopped viewer in the user\'s language', async () => {
+    const previous = getLanguageSetting();
+    setLanguage('zh-CN');
+    try {
+      const slow = files({ code: -1, stdout: '', stderr: '\n[Command timed out after 30s and was killed]' });
+      expect(await tool.execute({ path: '/d/scan.png', region: { x0: 0, y0: 0, x1: 1, y1: 1 } }, { files: slow }))
+        .toBe('Error: 图片查看器没看完就被停止了（it ran for more than 30 seconds）。换一块小一些的区域可以看完。');
+    } finally {
+      setLanguage(previous);
+    }
   });
 });
 

@@ -21,7 +21,8 @@ const home = (path: string) => ({ root: 'home' as const, path });
 const workspace = (path: string) => ({ root: 'workspace' as const, path });
 const scanner = fileURLToPath(new URL('./markerScan.py', import.meta.url));
 
-it.runIf(process.platform === 'linux' && Boolean(process.env.ABU_CONNECTOR_IMAGE_VERSION))(
+// The installer places the connector image beside the task image of the same version.
+it.runIf(process.platform === 'linux' && process.env.ABU_TEST_DOCKER_SERVER !== '1' && Boolean(process.env.ABU_TEST_IMAGE_VERSION))(
   'probes a stdio connector in the installed environment and cleans both mount sources', { timeout: 120_000 }, async () => {
     const fixture = await build({
       stdin: { contents: `
@@ -33,7 +34,7 @@ it.runIf(process.platform === 'linux' && Boolean(process.env.ABU_CONNECTOR_IMAGE
       `, resolveDir: process.cwd() }, platform: 'node', format: 'cjs', bundle: true, write: false,
     });
     let envId: string | undefined;
-    const probe = serverConnectorProbe({ dataDir: '/var/lib/abu' }, async (signal, remaining) => {
+    const probe = serverConnectorProbe({ dataDir: '/var/lib/abu' }, process.env.ABU_TEST_IMAGE_VERSION, async (signal, remaining) => {
       const driver = await selectProbeDriver(signal, remaining);
       if (!driver) throw new Error('Driver selection timed out');
       const prepare = driver.withProbeDirectories.bind(driver);
@@ -106,7 +107,7 @@ it.runIf(process.platform === 'linux' && process.env.ABU_TEST_DOCKER_SERVER === 
     onTestFinished(() => { vi.unstubAllEnvs(); });
     const imageVersion = process.env.ABU_TEST_IMAGE_VERSION;
     if (!imageVersion) throw new Error('ABU_TEST_IMAGE_VERSION must name the installed task image');
-    const env = await selectEnvDriver().create(id, { workspace: { kind: 'upload', id }, imageVersion,
+    const env = await selectEnvDriver().create(id, { workspace: { kind: 'upload', id }, imageVersion, imageKind: 'task',
       limits: environmentLimits(Number(stdout.trim())) });
     try {
       expect(Buffer.from(await env.file.read(workspace('origin'))).toString()).toBe('abu-data workspace');
@@ -135,7 +136,7 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
   async function fixture(upperBytes = 20 * 2 ** 30) {
     const dir = await mkdtemp(join(workspaceBase, 'w6-test-'));
     const id = basename(dir);
-    const opts = { workspace: { kind: 'empty' as const, id }, imageVersion, limits: { ...environmentLimits(totalmem()), upperBytes } };
+    const opts = { workspace: { kind: 'empty' as const, id }, imageVersion, imageKind: 'task' as const, limits: { ...environmentLimits(totalmem()), upperBytes } };
     let env: EnvHandle | undefined;
     onTestFinished(async () => {
       if (env) await env.destroy();
@@ -156,7 +157,8 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
 
   it('gives the task user every entry of the root file system', { timeout: 600_000 }, async () => {
     const { env } = await fixture();
-    const mounts = ['/proc', '/sys', '/dev', '/workspace', '/opt/abu-skills', '/etc/hosts', '/etc/hostname', '/etc/resolv.conf'];
+    // /usr/local/bin/envd is the root-owned agent of images/<version>/envd, bound read-only over the root file system by design.
+    const mounts = ['/proc', '/sys', '/dev', '/workspace', '/opt/abu-skills', '/usr/local/bin/envd', '/etc/hosts', '/etc/hostname', '/etc/resolv.conf'];
     const others = await checked(env, ['find', '/', '-xdev', '(', ...mounts.flatMap(path => ['-o', '-path', path]).slice(1), ')', '-prune',
       '-o', '(', '!', '-user', 'abu', '-o', '-type', 'd', '!', '-perm', '-u=rwx', ')', '-print']);
     expect(others).toBe('');
@@ -268,6 +270,16 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     expect(await readKnown()).toBe('workspace content');
   });
 
+  it('writes and reads back a file of the largest size a file request carries', async () => {
+    const { env } = await fixture();
+    // envd's MAX_READ: the reply frame is larger than the socket buffer, so envd waits for room while it writes.
+    const bytes = Buffer.alloc(64 * 2 ** 20, 'r');
+    bytes.write('end', bytes.length - 3);
+    await env.file.write(workspace('largest'), bytes);
+    expect(Buffer.from(await env.file.read(workspace('largest'))).equals(bytes)).toBe(true);
+    expect(await checked(env, ['stat', '-c', '%s', '/workspace/largest'])).toBe(String(bytes.length));
+  });
+
   it('freezes pending command input until resume', async () => {
     const { env, dir } = await fixture();
     const observer = await fixture();
@@ -358,9 +370,10 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
   it('recreates and deletes an environment at the same cost whatever tree the task left on a mount point', { timeout: 900_000 }, async () => {
     const f = await fixture();
     const other = await fixture();
-    // Deeper than a process may hold directories open, beside many files.
+    // The task moves the directory that holds the agent's read-only mount aside and leaves, where the agent is
+    // mounted, a tree deeper than a process may hold directories open, beside many files.
     const prepare = [
-      'import os', 'os.remove("/usr/local/bin/envd")', 'os.mkdir("/usr/local/bin/envd")', 'os.chdir("/usr/local/bin/envd")',
+      'import os', 'os.rename("/usr/local/bin", "/usr/local/bin-moved")', 'os.makedirs("/usr/local/bin/envd")', 'os.chdir("/usr/local/bin/envd")',
       'for i in range(200000): open("f%d" % i, "w").close()',
       'for i in range(70000): os.mkdir("d"); os.chdir("d")',
     ].join('\n');

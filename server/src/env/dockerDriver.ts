@@ -1,4 +1,4 @@
-import { acquireEnvironment, environmentId, environmentLimits, proxyEnvironment, validateLimits, withProbeDirectory, type EnvDriver, type EnvHandle, type Workspace } from './driver';
+import { acquireEnvironment, environmentId, environmentLimits, proxyEnvironment, validateLimits, withProbeDirectory, type EnvDriver, type EnvHandle, type ImageKind, type Workspace } from './driver';
 import { chmod, lstat, mkdir, readdir, rename, rm } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
@@ -32,11 +32,12 @@ function mountSource(data: DataMount, subpath: string): string {
 }
 
 export function dockerCreateArgs(
-  id: string, runtime: 'runsc' | 'runc', version: string, workspace: Workspace,
+  id: string, runtime: 'runsc' | 'runc', version: string, imageKind: ImageKind, workspace: Workspace,
   totalBytes: number, supportsQuota: boolean, data: DataMount = { hostDirectory: '/var/lib/abu' }, upperBytes = 20 * 2 ** 30,
 ): string[] {
   const { memoryBytes, cpus, pids } = environmentLimits(totalBytes);
   if (runtime !== 'runsc' && runtime !== 'runc') throw new Error('Invalid task runtime');
+  if (imageKind !== 'task' && imageKind !== 'connector') throw new Error('Invalid image kind');
   if (!['upload', 'empty', 'cloudFolder'].includes(workspace.kind)) throw new Error('Invalid workspace kind');
   const folder = workspace.kind === 'cloudFolder' ? 'cloud-folders' : 'workspaces';
   return [
@@ -48,7 +49,7 @@ export function dockerCreateArgs(
     // The agent is the copy the driver keeps beside the image, over whatever the task left at that path.
     '--mount', `${mountSource(data, `images/${environmentId(version)}/envd`)},dst=/usr/local/bin/envd,readonly`,
     ...Object.entries(proxyEnvironment).flatMap(([key, value]) => ['--env', `${key}=${value}`]),
-    `abu-task:${environmentId(version)}`,
+    `abu-${imageKind}:${environmentId(version)}`,
   ];
 }
 
@@ -209,7 +210,7 @@ export class DockerDriver implements EnvDriver {
 
   private async createContainer(id: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal) {
     validateLimits(opts.limits, this.total);
-    const args = dockerCreateArgs(id, this.runtime, opts.imageVersion, opts.workspace, this.total, this.quota, this.mount, opts.limits.upperBytes);
+    const args = dockerCreateArgs(id, this.runtime, opts.imageVersion, opts.imageKind, opts.workspace, this.total, this.quota, this.mount, opts.limits.upperBytes);
     const binding = JSON.stringify(args);
     args.splice(-1, 0, '--label', taskLabel + '=' + id, '--label', bindingLabel + '=' + binding);
     const existing = await this.command(['container', 'ls', '--all', '--quiet', '--filter', 'name=^/' + id + '$'], signal);

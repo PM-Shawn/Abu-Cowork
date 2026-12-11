@@ -1,4 +1,4 @@
-use abu_envctl::{CgroupState, Id, Request, TASK_GID, TASK_UID, Workspace, cgroup_state, checked_directory, delete_tree, oci_config, set_aside};
+use abu_envctl::{CgroupState, Id, ImageKind, Request, TASK_GID, TASK_UID, Workspace, cgroup_state, checked_directory, delete_tree, oci_config, set_aside};
 use crate::relay::Relay;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs::{self, File, Permissions}, io, os::{fd::{AsRawFd, OwnedFd}, unix::{fs::{MetadataExt, PermissionsExt}, net::UnixStream}}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::Arc, thread};
@@ -154,7 +154,7 @@ fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
-struct Binding { workspace: Workspace, image: Id }
+struct Binding { workspace: Workspace, image: Id, image_kind: ImageKind }
 struct Live { relay: Arc<Relay> }
 #[derive(Default)]
 pub struct Runtime { live: HashMap<Id, Live> }
@@ -187,13 +187,13 @@ pub fn prepare_service() -> io::Result<()> {
 impl Runtime {
     pub fn dispatch(&mut self, request: Request) -> io::Result<Reply> {
         match request {
-            Request::Create { env_id, workspace, image_version, memory_bytes, upper_bytes } => {
+            Request::Create { env_id, workspace, image_version, image_kind, memory_bytes, upper_bytes } => {
                 let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
                 let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
                 if pages <= 0 || page_size <= 0 { return Err(io::Error::other("Cannot determine host memory")); }
                 let total = pages as u64 * page_size as u64;
                 abu_envctl::validate_limits(total, memory_bytes, upper_bytes)?;
-                self.create(env_id, Binding { workspace, image: image_version }, total, upper_bytes)?;
+                self.create(env_id, Binding { workspace, image: image_version, image_kind }, total, upper_bytes)?;
             }
             Request::Exec { env_id } => return Ok(Reply::Attach(self.live.get(&env_id).ok_or_else(|| io::Error::other("Environment has no live streams"))?.relay.clone())),
             Request::MemoryCurrent { env_id } => {
@@ -252,7 +252,7 @@ impl Runtime {
         fs::set_permissions(bundle, Permissions::from_mode(0o710))?;
         let image = data.join("images").join(binding.image.get());
         protected(&image)?;
-        let lower = image.join("task-rootfs");
+        let lower = image.join(binding.image_kind.rootfs());
         protected(&lower)?;
         let envd = image.join("envd");
         installed_program(&envd, 0)?;

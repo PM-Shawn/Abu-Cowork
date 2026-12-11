@@ -73,10 +73,10 @@ export class RunscDriver implements EnvDriver {
   private async createEnvironment(envId: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal) {
     environmentId(envId);
     validateLimits(opts.limits, totalmem());
-    const { workspace, imageVersion, limits: { upperBytes, memoryBytes } } = opts;
+    const { workspace, imageVersion, imageKind, limits: { upperBytes, memoryBytes } } = opts;
     signal?.throwIfAborted();
     // Wait for ownership of an in-flight allocation so the probe can always delete it.
-    await action({ op: 'create', envId, workspace, imageVersion, upperBytes, memoryBytes });
+    await action({ op: 'create', envId, workspace, imageVersion, imageKind, upperBytes, memoryBytes });
     let ready = false;
     try {
       await action({ op: 'start', envId }, signal);

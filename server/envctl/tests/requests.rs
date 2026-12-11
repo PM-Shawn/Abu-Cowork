@@ -10,9 +10,11 @@ fn validates_all_identifiers_and_refuses_extra_arguments() {
     for json in [
         r#"{"op":"pause","envId":"safe","path":"/etc"}"#,
         r#"{"op":"exec","envId":"safe","cmd":"sh"}"#,
-        r#"{"op":"create","envId":"ok","imageVersion":"../v","workspace":{"kind":"empty","id":"ok"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
-        r#"{"op":"create","envId":"ok","imageVersion":"v1","workspace":{"kind":"upload","id":"../w"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
-        r#"{"op":"create","envId":"ok","imageVersion":"v1","workspace":{"kind":"other","id":"ok"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
+        r#"{"op":"create","envId":"ok","imageVersion":"../v","imageKind":"task","workspace":{"kind":"empty","id":"ok"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
+        r#"{"op":"create","envId":"ok","imageVersion":"v1","imageKind":"task","workspace":{"kind":"upload","id":"../w"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
+        r#"{"op":"create","envId":"ok","imageVersion":"v1","imageKind":"task","workspace":{"kind":"other","id":"ok"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
+        r#"{"op":"create","envId":"ok","imageVersion":"v1","workspace":{"kind":"empty","id":"ok"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
+        r#"{"op":"create","envId":"ok","imageVersion":"v1","imageKind":"../task","workspace":{"kind":"empty","id":"ok"},"memoryBytes":4294967296,"upperBytes":67108864}"#,
     ] {
         assert!(serde_json::from_str::<Request>(json).is_err(), "{json}");
     }
@@ -20,7 +22,16 @@ fn validates_all_identifiers_and_refuses_extra_arguments() {
     for op in ["start", "exec", "resume", "stop", "delete"] {
         assert!(serde_json::from_value::<Request>(serde_json::json!({"op":op,"envId":"task-1"})).is_ok());
     }
-    assert!(serde_json::from_str::<Request>(r#"{"op":"create","envId":"task-1","imageVersion":"v1","workspace":{"kind":"upload","id":"files"},"memoryBytes":4294967296,"upperBytes":67108864}"#).is_ok());
+    assert!(serde_json::from_str::<Request>(r#"{"op":"create","envId":"task-1","imageVersion":"v1","imageKind":"task","workspace":{"kind":"upload","id":"files"},"memoryBytes":4294967296,"upperBytes":67108864}"#).is_ok());
+}
+
+#[test]
+fn starts_each_kind_of_environment_from_the_root_file_system_of_its_image() {
+    for (kind, rootfs) in [("task", "task-rootfs"), ("connector", "connector-rootfs")] {
+        let json = format!(r#"{{"op":"create","envId":"probe-1","imageVersion":"v1","imageKind":"{kind}","workspace":{{"kind":"empty","id":"probe-1"}},"memoryBytes":4294967296,"upperBytes":67108864}}"#);
+        let Request::Create { image_kind, .. } = serde_json::from_str::<Request>(&json).unwrap() else { panic!("{json}") };
+        assert_eq!(image_kind.rootfs(), rootfs);
+    }
 }
 
 #[test]

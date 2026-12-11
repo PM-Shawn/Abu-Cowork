@@ -27,7 +27,7 @@ function fixture(rejectAttach = false, agentPlaced = true) {
     writeFileSync(join(dataDir, 'images/v1/envd'), 'installed', { mode: 0o555 });
   }
   const driver = new DockerDriver('runsc', 8 * 2 ** 30, true, { volume: 'data' }, '/var/run/docker.sock', dataDir);
-  const opts = { workspace: { kind: 'empty' as const, id: 'files' }, imageVersion: 'v1', limits: environmentLimits(8 * 2 ** 30) };
+  const opts = { workspace: { kind: 'empty' as const, id: 'files' }, imageVersion: 'v1', imageKind: 'task' as const, limits: environmentLimits(8 * 2 ** 30) };
   const container = 'a'.repeat(64);
   const agentSource = 'b'.repeat(64);
   const labels: Record<string, string> = {};
@@ -229,6 +229,7 @@ it('rejects live duplicates, changed bindings and containers owned by another ap
   await expect(driver.create('task', opts)).rejects.toThrow('already exists');
   await env.reclaim();
   await expect(driver.create('task', { ...opts, imageVersion: 'v2' })).rejects.toThrow('binding');
+  await expect(driver.create('task', { ...opts, imageKind: 'connector' })).rejects.toThrow('binding');
   labels['org.abu.environment'] = 'someone-else';
   await expect(driver.open('task')).rejects.toThrow('Unexpected Docker container');
 });

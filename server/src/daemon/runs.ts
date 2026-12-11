@@ -459,7 +459,7 @@ export class RunService {
       case 'reclaimed':
         // A reclaimed environment is created again over the writable layer it kept.
         handle = await this.options.envDriver.create(conversationId, {
-          workspace: this.workspace(conversationId), imageVersion: this.options.imageVersion,
+          workspace: this.workspace(conversationId), imageVersion: this.options.imageVersion, imageKind: 'task',
           limits: environmentLimits(this.options.totalMemoryBytes),
         });
         this.handles.set(conversationId, handle);

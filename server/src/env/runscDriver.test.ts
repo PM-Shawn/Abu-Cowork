@@ -63,8 +63,8 @@ it('creates through envctl with the requested quota and uses a separate connecti
   });
   const limits = { ...environmentLimits(totalmem()), upperBytes: 64 * 2 ** 20 };
   const workspace = { kind: 'empty' as const, id: 'files' };
-  const env = await new RunscDriver().create('task', { workspace, limits, imageVersion: 'v2' });
-  expect(operations[0]).toEqual({ op: 'create', envId: 'task', workspace, imageVersion: 'v2',
+  const env = await new RunscDriver().create('task', { workspace, limits, imageVersion: 'v2', imageKind: 'connector' });
+  expect(operations[0]).toEqual({ op: 'create', envId: 'task', workspace, imageVersion: 'v2', imageKind: 'connector',
     memoryBytes: limits.memoryBytes, upperBytes: limits.upperBytes });
   await env.pause();
   expect(await env.memoryCurrent()).toBe(9876);

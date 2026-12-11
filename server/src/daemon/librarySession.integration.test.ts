@@ -58,7 +58,7 @@ it('subscribes without offline library notifications and pulls the missed file',
   const router = new MethodRouter();
   const registry = new SessionRegistry();
   const transfers = new TransferRegistry(clock);
-  const scan = registerMigrationMethods(store, { endpointId: identity.endpointId, events, router, registry, transfers, stop: async () => {} }, () => {});
+  const scan = registerMigrationMethods(store, { endpointId: identity.endpointId, events, router, registry, transfers, stop: async () => {} }, () => {}, undefined);
   const { transport, serving } = sessionTransport(device, {
     store, identity, events, router, registry, idempotency: new IdempotencyCache(store),
     versions: { serverVersion: '1', protocolVersion: 1, minClientProtocol: 1, capabilities: ['library'] },
@@ -104,7 +104,7 @@ it.each(['online', 'after reconnect'] as const)('applies shared setting deletion
     versions: { serverVersion: '1', protocolVersion: 1, minClientProtocol: 1, capabilities: ['library'] } };
   let preferencesApplied = 0;
   registerMigrationMethods(store, { ...deps, endpointId: identity.endpointId, transfers: new TransferRegistry(clock), stop: async () => {} },
-    () => { preferencesApplied++; });
+    () => { preferencesApplied++; }, undefined);
   const desktop = (name: string) => {
     const device = registerDevice(store, { type: 'desktop', name, publicKey: name, appVersion: '1', protocolVersion: 1 });
     const server = { serverId: identity.serverId, serverEndpointId: identity.endpointId, serverName: 'Cloud', deviceId: device.deviceId };

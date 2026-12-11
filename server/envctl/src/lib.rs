@@ -29,10 +29,21 @@ impl Kind {
 #[serde(deny_unknown_fields)]
 pub struct Workspace { pub kind: Kind, pub id: Id }
 
+/// The root file system an environment starts from: `images/<version>/<kind>-rootfs`.
+/// Tasks run in the task image, connector probes in the connector image of the same version.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ImageKind { Task, Connector }
+impl ImageKind {
+    pub fn rootfs(self) -> &'static str {
+        match self { Self::Task => "task-rootfs", Self::Connector => "connector-rootfs" }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum Request {
-    Create { env_id: Id, workspace: Workspace, image_version: Id, upper_bytes: u64, memory_bytes: u64 },
+    Create { env_id: Id, workspace: Workspace, image_version: Id, image_kind: ImageKind, upper_bytes: u64, memory_bytes: u64 },
     Start { env_id: Id }, Exec { env_id: Id }, Pause { env_id: Id }, Resume { env_id: Id },
     Stop { env_id: Id }, Delete { env_id: Id }, MemoryCurrent { env_id: Id },
 }

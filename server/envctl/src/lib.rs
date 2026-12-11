@@ -551,6 +551,13 @@ pub fn memory_limit(total: u64) -> io::Result<u64> {
     Ok((total - (1 << 30)).min(4 << 30))
 }
 
+/// How many files a task's process may hold open at once, as `RLIMIT_NOFILE` in the bundle, which
+/// runsc applies in the sandbox (`runsc/boot/limits.go` `createLimitSet`). An open regular file
+/// holds a host descriptor in the sandbox process, whose own limit is the service's 65536: a task
+/// stays far below it, and the sandbox keeps room for the descriptors it needs itself. Ordinary
+/// development work holds far fewer files open than this.
+pub const TASK_OPEN_FILES: u64 = 8192;
+
 pub fn oci_config(env_id: &Id, workspace: &str, skills: &str, total: u64) -> io::Result<serde_json::Value> {
     let mut env = vec!["HOME=/home/abu".to_string(), "USER=abu".into(), "LANG=C.UTF-8".into(),
         "PATH=/home/abu/.local/bin:/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
@@ -564,6 +571,7 @@ pub fn oci_config(env_id: &Id, workspace: &str, skills: &str, total: u64) -> io:
         "ociVersion":"1.0.2", "root":{"path":"merged","readonly":false},
         "process":{"terminal":false,"user":{"uid":TASK_UID,"gid":1000,"additionalGids":[unsafe { libc::getegid() }]},"args":["/usr/local/bin/envd"],
             "cwd":"/workspace","env":env,"noNewPrivileges":true,
+            "rlimits":[{"type":"RLIMIT_NOFILE","hard":TASK_OPEN_FILES,"soft":TASK_OPEN_FILES}],
             "capabilities":{"bounding":[],"effective":[],"permitted":[],"inheritable":[],"ambient":[]}},
         "mounts":[
             {"destination":"/proc","type":"proc","source":"proc","options":["nosuid","noexec","nodev"]},

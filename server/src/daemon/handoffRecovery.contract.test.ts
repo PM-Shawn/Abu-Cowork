@@ -368,6 +368,9 @@ it('starts no run of a transferred conversation and refuses its run requests whi
   await expect(client.call('tasks.send', { conversationId: id, message: 'Go on', clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
   await expect(client.call('tasks.stop', { conversationId: id, clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
   await expect(client.call('goals.continue', { conversationId: id, clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
+  // Attachments of a message go into the conversation's folder only once its file changes have finished.
+  expect(() => f.router.check('uploads.begin', { conversationId: id, files: [], clientRequestId: newRequestId() })).toThrow(expect.objectContaining(unfinished));
+  expect(() => f.router.check('uploads.begin', { files: [], clientRequestId: newRequestId() })).not.toThrow();
   await expect(client.call('approvals.decide', { approvalId: 'approval', revision: 0, allow: true, clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
   await expect(client.call('questions.answer', { questionId: 'question', revision: 0, answer: 'Yes', clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
   await expect(client.call('outcomes.resolve', { opId: 'op', revision: 0, choice: 'completed', clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);

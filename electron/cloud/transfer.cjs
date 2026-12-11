@@ -783,11 +783,12 @@ function createTransferHost(options) {
    * file (`portablePathKey`) are refused, and so is a name the scan leaves out without listing it
    * (the app's temporary names).
    */
-  async function stageAttachments(clientRequestId, attachments) {
-    const { CLOUD_ATTACHMENT_DIR, isAttachmentName } = require('../../src/core/cloud/attachments.ts');
+  async function stageAttachments(clientRequestId, attachments, group) {
+    const { attachmentFolder, isAttachmentName } = require('../../src/core/cloud/attachments.ts');
     const { portablePathKey } = protocol();
+    if (group !== undefined && !isAttachmentName(group)) throw hostError('invalid', 'Invalid attachment group');
     const root = attachmentRoot(clientRequestId);
-    const folder = path.join(root, CLOUD_ATTACHMENT_DIR);
+    const folder = path.join(root, attachmentFolder(group));
     await fs.mkdir(folder, { recursive: true });
     try {
       const names = new Set();
@@ -828,9 +829,12 @@ function createTransferHost(options) {
         const attachments = request.attachments ?? [];
         if (!Array.isArray(attachments)) throw hostError('invalid', 'Invalid attachments');
         if (root === null && attachments.length === 0) throw hostError('invalid', 'An upload needs a folder or attachments');
+        const attachmentGroup = request.attachmentGroup;
+        const attachmentConversationId = request.attachmentConversationId;
+        if (attachmentConversationId !== undefined) conversationFolder(attachmentConversationId);
         const scanned = root === null ? null : await scanRoot(root);
         const clientRequestId = randomUUID();
-        const staged = attachments.length > 0 ? await stageAttachments(clientRequestId, attachments) : undefined;
+        const staged = attachments.length > 0 ? await stageAttachments(clientRequestId, attachments, attachmentGroup) : undefined;
         if (scanned && staged) {
           // Another spelling of an attachment's place counts as taken: some computer holds the two as one file.
           const { portablePathKey } = protocol();
@@ -843,6 +847,7 @@ function createTransferHost(options) {
         return records.put(uploadRecordSchema.parse({
           kind: 'upload', clientRequestId, serverId: server.serverId, scan: scanned, ...(staged ? { attachments: staged } : {}), task,
           ...(request.handoffConversationId !== undefined && { handoffConversationId: request.handoffConversationId }),
+          ...(attachmentConversationId !== undefined && { attachmentConversationId }),
           commitRequestId: randomUUID(), createRequestId: randomUUID(), putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
         }));
       }

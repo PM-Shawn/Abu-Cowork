@@ -26,12 +26,14 @@ import { localOnlyConnectorIds } from './migrationManifest';
 import {
   forgetUpload,
   prepareCloudTask,
+  sendCloudFollowUpMessage,
   sendCloudTask,
+  sendingFollowUp,
   startCloudTask,
   unfinishedUploads,
   type CloudTaskDeps,
 } from './uploadPlan';
-import { uploadBytes, type FileChange, type UploadRecord } from './uploadRecords';
+import { uploadBytes, type CloudTaskRequest, type FileChange, type UploadRecord } from './uploadRecords';
 import {
   chooseSaveFolder,
   chooseWriteBackFolder,
@@ -164,6 +166,18 @@ function showWriteBackResult(result: WriteBackResult): void {
   }
 }
 
+/** Why a send failed, in the words the conversation shows. */
+export function cloudSendFailureReason(t: TranslationDict, failure: CloudSendFailure | undefined): string {
+  switch (failure?.kind) {
+    case 'offline': return t.cloud.serverOffline;
+    case 'excluded': return t.cloud.cloudFileExcluded;
+    case 'nameConflict': return t.cloud.excludedNameConflict;
+    case 'nameTakenByFolder': return t.cloud.nameTakenByFolder;
+    case 'other': return failure.message;
+    case undefined: return '';
+  }
+}
+
 function sendFailure(error: unknown): CloudSendFailure {
   if (error instanceof CloudDisconnectedError) return { kind: 'offline' };
   if (error instanceof CloudHostError && error.code === 'excluded') return { kind: 'excluded' };
@@ -172,6 +186,62 @@ function sendFailure(error: unknown): CloudSendFailure {
   // A folder in the cloud folder holds the attachment's name.
   if (error instanceof CloudRpcError && error.code === RpcErrorCode.nameTakenByFolder) return { kind: 'nameTakenByFolder' };
   return { kind: 'other', message: error instanceof Error ? error.message : String(error) };
+}
+
+export type CloudFollowUpOutcome =
+  | { status: 'sent' }
+  | { status: 'noSpace'; neededBytes: number; freeBytes: number }
+  | { status: 'failed'; failure: CloudSendFailure };
+
+/** The cloud folder a cloud conversation works in, read from the server when this computer has not listed it yet. */
+async function conversationCloudFolder(deps: CloudTaskDeps, cloudId: string): Promise<string | undefined> {
+  const known = useCloudTaskStore.getState().conversations[cloudId];
+  const item = known?.workspaceKind !== undefined
+    ? known
+    : (await deps.call('conversations.list', {})).items.find((entry) => entry.id === cloudId);
+  return item?.cloudFolderId;
+}
+
+/**
+ * Sends a later message of the cloud conversation `cloudId` with the files it attaches
+ * (`sendCloudFollowUpMessage`); the conversation `localId` shows the upload while it lasts. A
+ * failure is answered with what the person is told, as a failed new task is (`sendFailure`).
+ */
+export async function sendCloudFollowUpFromConversation(
+  connection: CloudConnection,
+  localId: string,
+  cloudId: string,
+  input: {
+    message: string;
+    messageId: string;
+    attachments: string[];
+    task: CloudTaskRequest;
+  },
+): Promise<CloudFollowUpOutcome> {
+  const deps = createCloudTaskDeps(connection);
+  if (!deps) throw new Error('No cloud server is paired');
+  const request: CloudSendRequest = { task: input.task, localFolderPath: null, attachments: input.attachments, messageId: input.messageId };
+  const store = useCloudTaskStore.getState();
+  store.setSend(localId, { phase: 'preparing', sentBytes: 0, totalBytes: 0, request });
+  try {
+    const cloudFolderId = await conversationCloudFolder(deps, cloudId);
+    return await sendCloudFollowUpMessage(deps, {
+      conversationId: cloudId,
+      message: input.message,
+      messageId: input.messageId,
+      attachments: input.attachments,
+      ...(cloudFolderId ? { cloudFolderId } : {}),
+      task: input.task,
+    }, (progress) => {
+      store.setSend(localId, { phase: 'uploading', sentBytes: progress.sentBytes, totalBytes: progress.totalBytes, request });
+    });
+  } catch (error) {
+    const failure = sendFailure(error);
+    if (failure.kind === 'other') console.error('[cloud] sending a message with attachments failed', error);
+    return { status: 'failed', failure };
+  } finally {
+    store.setSend(localId, null);
+  }
 }
 
 /**
@@ -332,6 +402,11 @@ export function startCloudTaskWatch(
     // the main process's records, each in its conversation.
     const uploadRequests = Object.entries(useCloudTaskStore.getState().uploadRequests);
     for (const record of await unfinishedUploads(deps)) {
+      if (record.attachmentConversationId !== undefined) {
+        // The attachments of a message are sent with it; a window that stopped sending them left this record.
+        if (!sendingFollowUp(record.attachmentConversationId)) await forgetUpload(deps, record);
+        continue;
+      }
       const [localId, upload] = uploadRequests.find(([, entry]) => entry.clientRequestId === record.clientRequestId) ?? [];
       // The record already holds the attachments and the message that names them.
       const request = upload ? { task: record.task, localFolderPath: record.scan?.root ?? null, attachments: [], messageId: upload.messageId } : undefined;

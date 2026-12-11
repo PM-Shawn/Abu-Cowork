@@ -4,12 +4,14 @@ import { chmod, lstat, mkdir, open, readFile, rename, rm, stat, symlink, unlink,
 import { dirname, join } from 'node:path';
 import { methods, portablePathKey, RpcErrorCode, UPLOAD_CHUNK_BYTES, uploadChunkSizes, uploadSpaceNeeded } from '@abu/protocol';
 import type { z } from 'zod';
+import { CLOUD_ATTACHMENT_DIR } from '@/core/cloud/attachments';
 import type { MethodRouter } from '../link/session';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
+import { inFolder } from './heldFolder';
 import { digestFile } from './results';
-import { workspaceDirectory } from './workspaces';
+import { attachmentGroup, cloudConversationWorkspace, spelledAsIs, workspaceDirectory, type ConversationWorkspace } from './workspaces';
 
 /** Files are sent in chunks of 4 MiB, each named by its sha256 (tech plan §11.1). */
 export const CHUNK_BYTES = UPLOAD_CHUNK_BYTES;
@@ -38,6 +40,7 @@ type Transfer = z.input<(typeof methods)['uploads.put']['result']>;
 interface UploadRow {
   id: string;
   device_id: string;
+  target_id: string | null;
   /**
    * `committing` from the start of a commit until its folder is recorded: the folder is
    * assembled and moved into place meanwhile, and a daemon that stops in between finishes the
@@ -60,6 +63,25 @@ export function invalid(message: string): never {
 
 function retryable(message: string): never {
   throw new RetryableRpcFailure(RpcErrorCode.invalidParams, message);
+}
+
+/** The one message folder every file of an upload into a conversation goes to (`.abu-attachments/<group>/<name>`). */
+function attachmentGroupOf(files: ManifestFile[]): string {
+  if (files.length === 0) invalid('An upload into a conversation holds at least one file');
+  const groups = new Set(files.map((file) => {
+    if (file.kind !== 'file') invalid('Only regular files can be attached');
+    return attachmentGroup(file.path);
+  }));
+  if (groups.size !== 1) invalid('Attachments in one upload must share one message folder');
+  return [...groups][0];
+}
+
+/** The folder of the cloud conversation an upload goes into; a cloud folder takes files by `cloudFolders.files.put`. */
+function targetWorkspace(store: Store, conversationId: string): ConversationWorkspace {
+  const workspace = cloudConversationWorkspace(store, conversationId);
+  if (!workspace) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
+  if (workspace.kind === 'cloudFolder') invalid('Use cloudFolders.files.put for a cloud folder conversation');
+  return workspace;
 }
 
 /**
@@ -212,22 +234,57 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
   }
 
   function upload(deviceId: string, uploadId: string): UploadRow {
-    const row = store.db.prepare('SELECT id, device_id, state, total_bytes FROM uploads WHERE id = ?').get(uploadId) as UploadRow | undefined;
+    const row = store.db.prepare('SELECT id, device_id, target_id, state, total_bytes FROM uploads WHERE id = ?').get(uploadId) as UploadRow | undefined;
     if (!row || row.device_id !== deviceId) throw new RpcFailure(RpcErrorCode.notFound, 'Upload not found');
     return row;
   }
 
-  /** Records the folder moved into place as the upload's workspace; runs inside a transaction. */
+  /**
+   * The conversation an upload goes into, named when it began (`uploads.begin` with
+   * `conversationId`); `null` for the folder of a new task. Read only while the upload is not yet
+   * committed: `tasks.create` and a handoff name the task of a committed upload in the same column.
+   */
+  function targetConversation(uploadId: string): string | null {
+    return (store.db.prepare('SELECT target_id FROM uploads WHERE id = ?').get(uploadId) as { target_id: string | null }).target_id;
+  }
+
+  /**
+   * Records the folder moved into place as the upload's workspace; runs inside a transaction.
+   * Attachments of a conversation are added to its workspace's manifest: their message folder was
+   * not in the workspace when they were moved there (`assemble`), so a row they replace names a
+   * file that is no longer on disk.
+   */
   function recordCommit(uploadId: string): void {
-    const insert = store.db.prepare(`INSERT INTO file_manifests (workspace_id, path, kind, size, sha256, mtime, executable, link_target)
+    const conversationId = targetConversation(uploadId);
+    const workspaceId = conversationId === null ? uploadId : targetWorkspace(store, conversationId).id;
+    const insert = store.db.prepare(`INSERT OR REPLACE INTO file_manifests (workspace_id, path, kind, size, sha256, mtime, executable, link_target)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
-    store.db.prepare('DELETE FROM file_manifests WHERE workspace_id = ?').run(uploadId);
+    if (conversationId === null) store.db.prepare('DELETE FROM file_manifests WHERE workspace_id = ?').run(uploadId);
     for (const file of manifest(uploadId)) {
-      insert.run(uploadId, file.path, file.kind, file.size, file.sha256, file.mtime, file.executable ? 1 : 0,
+      insert.run(workspaceId, file.path, file.kind, file.size, file.sha256, file.mtime, file.executable ? 1 : 0,
         file.kind === 'symlink' ? file.linkTarget : null);
     }
     store.db.prepare("UPDATE uploads SET state = 'committed', committed_at = ? WHERE id = ? AND state = 'committing'").run(store.now(), uploadId);
     store.db.prepare('DELETE FROM upload_chunks WHERE upload_id = ?').run(uploadId);
+  }
+
+  /**
+   * Moves the assembled message folder of an upload into `.abu-attachments/` of its conversation's
+   * workspace, held against links (`inFolder`). The conversation is read again after the folder
+   * was assembled, in the same synchronous step as the move, so a conversation deleted meanwhile
+   * is answered `notFound` and gets no file. A message folder that is already there, in any
+   * spelling, is kept.
+   */
+  function moveAttachments(uploadId: string, conversationId: string): void {
+    const group = attachmentGroupOf(manifest(uploadId));
+    const path = `${CLOUD_ATTACHMENT_DIR}/${group}`;
+    const workspace = targetWorkspace(store, conversationId);
+    const assembled = join(directory(uploadId), 'assembled', CLOUD_ATTACHMENT_DIR, group);
+    inFolder(workspace.root, [CLOUD_ATTACHMENT_DIR], () => {
+      spelledAsIs(readdirSync('.'), group, path);
+      if (lstatSync(group, { throwIfNoEntry: false })) invalid(`${path} already exists`);
+      renameSync(assembled, group);
+    }, { create: true, entering: (name) => spelledAsIs(readdirSync('.'), name, path) });
   }
 
   /** Removes what a recorded upload kept while it was sent. */
@@ -243,15 +300,34 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
    * without the half-assembled folder, and asks again for every chunk that is no longer on disk.
    */
   function settleCommit(uploadId: string): void {
-    const target = workspaceDirectory(store.dataDir, 'upload', uploadId);
+    const conversationId = targetConversation(uploadId);
     const assembled = join(directory(uploadId), 'assembled');
-    if (existsSync(target) && !existsSync(assembled)) {
-      store.transaction(() => recordCommit(uploadId));
-      removeUploadDirectory(uploadId);
-      return;
+    if (conversationId === null) {
+      const target = workspaceDirectory(store.dataDir, 'upload', uploadId);
+      if (existsSync(target) && !existsSync(assembled)) {
+        store.transaction(() => recordCommit(uploadId));
+        removeUploadDirectory(uploadId);
+        return;
+      }
+      rmSync(assembled, { recursive: true, force: true });
+      rmSync(target, { recursive: true, force: true });
+    } else {
+      // The message folder leaves `assembled` for the conversation's workspace in one rename, and
+      // `.abu-attachments` stays behind it; a message folder of another upload found in the
+      // workspace is no sign of this one.
+      const group = attachmentGroupOf(manifest(uploadId));
+      const workspace = cloudConversationWorkspace(store, conversationId);
+      const moved = workspace !== undefined && existsSync(join(assembled, CLOUD_ATTACHMENT_DIR))
+        && !existsSync(join(assembled, CLOUD_ATTACHMENT_DIR, group))
+        && inFolder(workspace.root, [CLOUD_ATTACHMENT_DIR], () => lstatSync(group, { throwIfNoEntry: false })?.isDirectory() === true,
+          { unavailable: () => false });
+      if (moved) {
+        store.transaction(() => recordCommit(uploadId));
+        removeUploadDirectory(uploadId);
+        return;
+      }
+      rmSync(assembled, { recursive: true, force: true });
     }
-    rmSync(assembled, { recursive: true, force: true });
-    rmSync(target, { recursive: true, force: true });
     // The commit may have failed on a chunk that changed on disk: every chunk is read again.
     readChunks.delete(uploadId);
     const chunks = join(directory(uploadId), 'chunks');
@@ -339,15 +415,15 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
    * a folder committed for no task and its manifest, the records and what is kept in memory.
    */
   function removeIdleUploads(): void {
-    const idle = store.db.prepare(`SELECT id FROM uploads WHERE ${UNFINISHED} AND last_active_at <= ?`)
-      .all(store.now() - UPLOAD_IDLE_MS) as Array<{ id: string }>;
-    for (const { id } of idle) {
+    const idle = store.db.prepare(`SELECT id, target_id FROM uploads WHERE ${UNFINISHED} AND last_active_at <= ?`)
+      .all(store.now() - UPLOAD_IDLE_MS) as Array<{ id: string; target_id: string | null }>;
+    for (const { id, target_id } of idle) {
       if (committing.has(id)) continue;
       removeUploadDirectory(id);
-      rmSync(workspaceDirectory(store.dataDir, 'upload', id), { recursive: true, force: true });
+      if (target_id === null) rmSync(workspaceDirectory(store.dataDir, 'upload', id), { recursive: true, force: true });
       store.transaction(() => {
         store.db.prepare('DELETE FROM upload_chunks WHERE upload_id = ?').run(id);
-        store.db.prepare('DELETE FROM file_manifests WHERE workspace_id = ?').run(id);
+        if (target_id === null) store.db.prepare('DELETE FROM file_manifests WHERE workspace_id = ?').run(id);
         store.db.prepare('DELETE FROM uploads WHERE id = ?').run(id);
       });
     }
@@ -406,10 +482,13 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
      */
     begin(deviceId: string, params: BeginParams): BeginResult {
       removeIdleUploads();
-      const existing = store.db.prepare('SELECT id, device_id, state, total_bytes FROM uploads WHERE client_request_id = ?')
+      const existing = store.db.prepare('SELECT id, device_id, target_id, state, total_bytes FROM uploads WHERE client_request_id = ?')
         .get(params.clientRequestId) as UploadRow | undefined;
       if (existing) {
-        if (existing.device_id !== deviceId) throw new RpcFailure(RpcErrorCode.requestConflict, 'This clientRequestId belongs to another upload');
+        // A new task's upload gets its task in `target_id` once `tasks.create` takes it, and is still begun without one.
+        if (existing.device_id !== deviceId || (params.conversationId !== undefined && existing.target_id !== params.conversationId)) {
+          throw new RpcFailure(RpcErrorCode.requestConflict, 'This clientRequestId belongs to another upload');
+        }
         // A commit that failed: the upload opens again and asks for what it lost.
         if (existing.state === 'committing' && !committing.has(existing.id)) settleCommit(existing.id);
         const { state } = upload(deviceId, existing.id);
@@ -422,6 +501,10 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
         return { uploadId: existing.id, missing: missing(existing.id), freeBytes: free, capacityKind: 'disk' };
       }
       const files = normalizeManifest(params.files);
+      if (params.conversationId !== undefined) {
+        targetWorkspace(store, params.conversationId);
+        attachmentGroupOf(files);
+      }
       const free = freeBytes();
       const neededBytes = uploadSpaceNeeded(files, new Set());
       if (neededBytes > free) return { noSpace: true, neededBytes, freeBytes: free, capacityKind: 'disk' };
@@ -433,7 +516,7 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       manifests.set(uploadId, files);
       const total = files.reduce((sum, file) => sum + (file.kind === 'file' ? file.size : 0), 0);
       store.db.prepare(`INSERT INTO uploads (id, client_request_id, device_id, purpose, target_id, state, total_bytes, created_at, last_active_at)
-        VALUES (?, ?, ?, 'task', NULL, 'open', ?, ?, ?)`).run(uploadId, params.clientRequestId, deviceId, total, store.now(), store.now());
+        VALUES (?, ?, ?, 'task', ?, 'open', ?, ?, ?)`).run(uploadId, params.clientRequestId, deviceId, params.conversationId ?? null, total, store.now(), store.now());
       return { uploadId, missing: missing(uploadId), freeBytes: free, capacityKind: 'disk' };
     },
 
@@ -469,6 +552,8 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       if (row.state !== 'open') invalid('The upload is no longer open');
       const absent = missing(uploadId);
       if (absent.length > 0) retryable(`${absent.length} chunks have not arrived`);
+      const conversationId = targetConversation(uploadId);
+      if (conversationId !== null) targetWorkspace(store, conversationId);
       const neededBytes = uploadSpaceNeeded(manifest(uploadId), received(uploadId));
       if (neededBytes > freeBytes()) retryable('Not enough space on the server');
       committing.add(uploadId);
@@ -477,6 +562,10 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
         touch(uploadId);
         store.db.prepare("UPDATE uploads SET state = 'committing' WHERE id = ? AND state = 'open'").run(uploadId);
         await assembleFolder(uploadId);
+        if (conversationId !== null) {
+          moveAttachments(uploadId, conversationId);
+          return { moved: true };
+        }
         const target = workspaceDirectory(store.dataDir, 'upload', uploadId);
         rmSync(target, { recursive: true, force: true });
         mkdirSync(dirname(target), { recursive: true, mode: 0o750 });

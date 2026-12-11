@@ -9,6 +9,7 @@ import type { UploadRecord } from './uploadRecords';
 import type { WriteBackRecorder } from './writeBack';
 import {
   abandonCloudSend,
+  sendCloudFollowUpFromConversation,
   sendCloudTaskFromConversation,
   startCloudTaskWatch,
 } from './cloudTaskRuntime';
@@ -341,6 +342,178 @@ describe('cloud task runtime', () => {
     });
   });
 
+  describe('sendCloudFollowUpFromConversation', () => {
+    it('uploads follow-up attachments to the conversation workspace and calls tasks.send with their relative paths', async () => {
+      const msgId = '00000000-0000-4000-8000-000000000501';
+      useCloudTaskStore.getState().setConversations([{
+        id: 'cloud-1', title: '周报', location: 'cloud', status: 'finished', updatedAt: 1,
+        workspaceKind: 'upload', origin: { deviceId: 'd1' },
+      }]);
+      const record = uploadRecord({
+        scan: null,
+        attachmentConversationId: 'cloud-1',
+        attachments: {
+          ...SCAN,
+          root: '/app/cloud-attachments/req',
+          files: [
+            { ...SCAN.files[0]!, path: `.abu-attachments/${msgId}/photo.png`, localPath: `.abu-attachments/${msgId}/photo.png` },
+            { ...SCAN.files[0]!, path: `.abu-attachments/${msgId}/photo (2).png`, localPath: `.abu-attachments/${msgId}/photo (2).png` },
+          ],
+        },
+      });
+      const host = installHost({
+        'upload.prepare': () => record,
+        'upload.update': (request) => ({ ...record, ...(request.patch as object) }),
+        'upload.forget': () => null,
+      });
+      const rpcCalls: Array<[string, Record<string, unknown>]> = [];
+      const { connection } = fakeConnection(async (method, params) => {
+        rpcCalls.push([method, params]);
+        if (method === 'uploads.begin') return { uploadId: 'u-att', missing: [], freeBytes: 1024, capacityKind: 'disk' };
+        if (method === 'uploads.commit') return { workspaceId: 'ws-1' };
+        if (method === 'tasks.send') return { runId: 'run-2' };
+        throw new Error(`unexpected ${method}`);
+      });
+
+      const outcome = await sendCloudFollowUpFromConversation(connection, 'local-1', 'cloud-1', {
+        messageId: msgId,
+        message: '继续处理这两张图',
+        attachments: ['/Users/demo/Desktop/photo.png', '/Users/demo/Downloads/photo.png'],
+        task: TASK,
+      });
+
+      expect(outcome).toEqual({ status: 'sent' });
+      expect(host.mock.calls.find(([action]) => action === 'upload.prepare')![1]).toMatchObject({
+        root: null,
+        attachmentGroup: msgId,
+        attachmentConversationId: 'cloud-1',
+        attachments: [
+          { source: '/Users/demo/Desktop/photo.png', name: 'photo.png' },
+          { source: '/Users/demo/Downloads/photo.png', name: 'photo (2).png' },
+        ],
+      });
+      expect(rpcCalls.map(([method]) => method)).toEqual(['uploads.begin', 'uploads.commit', 'tasks.send']);
+      expect(rpcCalls[0]![1]).toMatchObject({ conversationId: 'cloud-1' });
+      expect(rpcCalls[2]![1]).toEqual({
+        conversationId: 'cloud-1',
+        message: '继续处理这两张图',
+        attachments: [`.abu-attachments/${msgId}/photo.png`, `.abu-attachments/${msgId}/photo (2).png`],
+        clientRequestId: msgId,
+      });
+    });
+
+    it('uses addAttachmentsToCloudFolder for a follow-up in a cloud folder conversation', async () => {
+      const msgId = '00000000-0000-4000-8000-000000000502';
+      useCloudTaskStore.getState().setConversations([{
+        id: 'cloud-cf', title: '共享资料', location: 'cloud', status: 'finished', updatedAt: 1,
+        workspaceKind: 'cloudFolder', cloudFolderId: 'cf-1', origin: { deviceId: 'd1' },
+      }]);
+      const host = installHost({
+        'file.describe': () => ({ token: 'tok-1', name: 'photo.png', size: 3, sha256: SHA('e'), mtime: 1, executable: false }),
+        'file.send': () => ({ ok: true }),
+      });
+      const rpcCalls: Array<[string, Record<string, unknown>]> = [];
+      const { connection } = fakeConnection(async (method, params) => {
+        rpcCalls.push([method, params]);
+        if (method === 'cloudFolders.files.put') return { transferId: 't-1', kind: 'upload', offset: 0 };
+        if (method === 'tasks.send') return { runId: 'run-cf' };
+        throw new Error(`unexpected ${method}`);
+      });
+
+      const outcome = await sendCloudFollowUpFromConversation(connection, 'local-cf', 'cloud-cf', {
+        messageId: msgId,
+        message: '看看这张',
+        attachments: ['/Users/demo/Desktop/photo.png'],
+        task: TASK,
+      });
+
+      expect(outcome).toEqual({ status: 'sent' });
+      expect(rpcCalls.map(([method]) => method)).toEqual(['cloudFolders.files.put', 'tasks.send']);
+      expect(rpcCalls[0]![1]).toMatchObject({ folderId: 'cf-1', path: `.abu-attachments/${msgId}/photo.png` });
+      expect(rpcCalls[1]![1]).toEqual({
+        conversationId: 'cloud-cf',
+        message: '看看这张',
+        attachments: [`.abu-attachments/${msgId}/photo.png`],
+        clientRequestId: msgId,
+      });
+      expect(host).toHaveBeenCalledWith('file.send', expect.objectContaining({ token: 'tok-1' }));
+    });
+
+    it('returns noSpace and does not call tasks.send when the server has no room', async () => {
+      const msgId = '00000000-0000-4000-8000-000000000503';
+      useCloudTaskStore.getState().setConversations([{
+        id: 'cloud-1', title: '周报', location: 'cloud', status: 'finished', updatedAt: 1,
+        workspaceKind: 'upload', origin: { deviceId: 'd1' },
+      }]);
+      const record = uploadRecord({
+        scan: null,
+        attachmentConversationId: 'cloud-1',
+        attachments: { ...SCAN, root: '/app/cloud-attachments/req', files: [{ ...SCAN.files[0]!, path: `.abu-attachments/${msgId}/photo.png`, localPath: `.abu-attachments/${msgId}/photo.png` }] },
+      });
+      const host = installHost({
+        'upload.prepare': () => record,
+        'upload.update': (request) => ({ ...record, ...(request.patch as object) }),
+        'upload.forget': () => null,
+      });
+      const { connection } = fakeConnection(async (method) => {
+        if (method === 'uploads.begin') return { noSpace: true, neededBytes: 4096, freeBytes: 512, capacityKind: 'disk' };
+        throw new Error(`unexpected ${method}`);
+      });
+
+      const outcome = await sendCloudFollowUpFromConversation(connection, 'local-1', 'cloud-1', {
+        messageId: msgId, message: '发图', attachments: ['/Users/demo/Desktop/photo.png'], task: TASK,
+      });
+
+      expect(outcome).toEqual({ status: 'noSpace', neededBytes: 4096, freeBytes: 512 });
+      expect(host).toHaveBeenCalledWith('upload.forget', { serverId: 's1', clientRequestId: record.clientRequestId });
+    });
+
+    it('reports excluded, nameConflict, nameTakenByFolder, and offline failures without sending tasks.send', async () => {
+      const msgId = '00000000-0000-4000-8000-000000000504';
+      useCloudTaskStore.getState().setConversations([
+        {
+          id: 'cloud-1', title: '周报', location: 'cloud', status: 'finished', updatedAt: 1,
+          workspaceKind: 'upload', origin: { deviceId: 'd1' },
+        },
+        {
+          id: 'cloud-cf', title: '共享资料', location: 'cloud', status: 'finished', updatedAt: 1,
+          workspaceKind: 'cloudFolder', cloudFolderId: 'cf-1', origin: { deviceId: 'd1' },
+        },
+      ]);
+      const excludedHost = vi.fn(async () => ({ ok: false, error: { code: 'excluded', message: 'sensitive' } }));
+      (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: excludedHost };
+      const { connection: unusedConn } = fakeConnection(async (method) => { throw new Error(`unexpected ${method}`); });
+      expect(await sendCloudFollowUpFromConversation(unusedConn, 'local-1', 'cloud-1', {
+        messageId: msgId, message: 'key', attachments: ['/Users/demo/.ssh/id_rsa'], task: TASK,
+      })).toEqual({ status: 'failed', failure: { kind: 'excluded' } });
+
+      installHost({
+        'file.describe': () => ({ token: 'tok-1', name: 'Photo.png', size: 3, sha256: SHA('e'), mtime: 1, executable: false }),
+        'file.send': () => ({ ok: false, reason: 'refused', error: { code: RpcErrorCode.invalidParams, message: 'same name' } }),
+      });
+      const { connection: cfConn } = fakeConnection(async (method) => {
+        if (method === 'cloudFolders.files.put') return { transferId: 't-1', kind: 'upload', offset: 0 };
+        throw new Error(`unexpected ${method}`);
+      });
+      expect(await sendCloudFollowUpFromConversation(cfConn, 'local-cf', 'cloud-cf', {
+        messageId: msgId, message: 'conflict', attachments: ['/Users/demo/Photo.png'], task: TASK,
+      })).toEqual({ status: 'failed', failure: { kind: 'nameConflict' } });
+
+      installHost({
+        'file.describe': () => ({ token: 'tok-1', name: 'photo.png', size: 3, sha256: SHA('e'), mtime: 1, executable: false }),
+        'file.send': () => ({ ok: false, reason: 'refused', error: { code: RpcErrorCode.nameTakenByFolder, message: 'folder exists' } }),
+      });
+      expect(await sendCloudFollowUpFromConversation(cfConn, 'local-cf', 'cloud-cf', {
+        messageId: msgId, message: 'folder', attachments: ['/Users/demo/photo.png'], task: TASK,
+      })).toEqual({ status: 'failed', failure: { kind: 'nameTakenByFolder' } });
+
+      const { connection: offlineConn } = fakeConnection(async () => { throw new CloudDisconnectedError(); });
+      expect(await sendCloudFollowUpFromConversation(offlineConn, 'local-1', 'cloud-1', {
+        messageId: msgId, message: 'plain', attachments: [], task: TASK,
+      })).toEqual({ status: 'failed', failure: { kind: 'offline' } });
+    });
+  });
+
   describe('startCloudTaskWatch', () => {
     it('reads the server on connecting, asks for a folder when the original is gone, and follows run.state in the linked conversation', async () => {
       useCloudTaskStore.getState().link('local-1', 'cloud-1');
@@ -500,6 +673,48 @@ describe('cloud task runtime', () => {
         phase: 'noSpace', neededBytes: 9000, freeBytes: 10, request: { messageId: 'm2', localFolderPath: '/Users/demo/reports' },
       });
       stop();
+    });
+
+    it('removes the attachments a closed window left of a message it was sending, and leaves those being sent', async () => {
+      const msgId = '00000000-0000-4000-8000-000000000505';
+      const attachments = (group: string) => ({
+        ...SCAN, root: '/app/cloud-attachments/f', files: [{ ...SCAN.files[0]!, path: `.abu-attachments/${group}/a.png`, localPath: `.abu-attachments/${group}/a.png` }],
+      });
+      const left = uploadRecord({ clientRequestId: '00000000-0000-4000-8000-000000000022', scan: null, attachmentConversationId: 'cloud-9', attachments: attachments('m9') });
+      const sending = uploadRecord({ clientRequestId: '00000000-0000-4000-8000-000000000023', scan: null, attachmentConversationId: 'cloud-1', attachments: attachments(msgId) });
+      useCloudTaskStore.getState().setConversations([{
+        id: 'cloud-1', title: '周报', location: 'cloud', status: 'finished', updatedAt: 1, workspaceKind: 'upload', origin: { deviceId: 'd1' },
+      }]);
+      const prepared = Promise.withResolvers<UploadRecord>();
+      const records = [left];
+      const host = installHost({
+        'upload.prepare': () => { records.push(sending); return prepared.promise; },
+        'upload.list': () => [...records],
+        'upload.forget': (request) => {
+          records.splice(records.findIndex((record) => record.clientRequestId === request.clientRequestId), 1);
+          return null;
+        },
+        'writeBack.list': () => [],
+      });
+      const { connection } = fakeConnection(async (method) => {
+        if (method === 'conversations.list') return { items: [] };
+        if (method === 'cloudFolders.list') return { items: [] };
+        throw new Error(`unexpected ${method}`);
+      });
+      // The message is being sent: its record is made and its upload has not begun.
+      const sent = sendCloudFollowUpFromConversation(connection, 'local-1', 'cloud-1', {
+        messageId: msgId, message: '发图', attachments: ['/Users/demo/Desktop/a.png'], task: TASK,
+      });
+      await vi.waitFor(() => expect(records).toContain(sending));
+
+      const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
+      await vi.waitFor(() => expect(host).toHaveBeenCalledWith('upload.forget', { serverId: 's1', clientRequestId: left.clientRequestId }));
+      await vi.waitFor(() => expect(host).toHaveBeenCalledWith('writeBack.list', expect.anything()));
+      expect(records).toEqual([sending]);
+      expect(connection.call).not.toHaveBeenCalledWith('uploads.begin', expect.anything());
+      stop();
+      prepared.reject(new Error('stopped by the test'));
+      expect(await sent).toMatchObject({ status: 'failed' });
     });
   });
 });

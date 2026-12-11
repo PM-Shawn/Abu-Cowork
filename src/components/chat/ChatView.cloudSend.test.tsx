@@ -13,10 +13,12 @@ import { useSettingsStore } from '@/stores/settingsStore';
 import { useToastStore } from '@/stores/toastStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
 import { installDesktopGoalPorts } from '@/core/goal/desktopPorts';
-import { getI18n, getLanguageSetting, setLanguage } from '@/i18n';
+import { format, getI18n, getLanguageSetting, setLanguage } from '@/i18n';
+import { formatCloudBytes } from '@/core/cloud/cloudTaskRuntime';
 import {
   clearAllComposerDrafts,
   getComposerDraftKey,
+  readComposerDraft,
   WELCOME_COMPOSER_DRAFT_KEY,
   writeComposerDraft,
 } from '@/stores/composerDraftStore';
@@ -80,7 +82,7 @@ describe('ChatView cloud sends', () => {
     }));
     useEnterpriseStore.setState({ mode: { kind: 'personal' }, initialized: true });
     useToastStore.setState(useToastStore.getInitialState(), true);
-    useCloudTaskStore.setState({ links: {}, sends: {}, uploadRequests: {}, cloudFolders: [] });
+    useCloudTaskStore.setState({ links: {}, conversations: {}, sends: {}, uploadRequests: {}, cloudFolders: [] });
     useRunLocationStore.setState({ lastRunLocation: 'cloud' });
     const snapshot: CloudSnapshot = { status: 'connected', server: SERVER, revision: 1 };
     vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue(snapshot);
@@ -98,7 +100,7 @@ describe('ChatView cloud sends', () => {
     vi.restoreAllMocks();
     clearAllComposerDrafts();
     delete (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__;
-    useCloudTaskStore.setState({ links: {}, sends: {}, uploadRequests: {}, cloudFolders: [] });
+    useCloudTaskStore.setState({ links: {}, conversations: {}, sends: {}, uploadRequests: {}, cloudFolders: [] });
     useRunLocationStore.setState({ lastRunLocation: DEFAULT_RUN_LOCATION });
     setLanguage(language);
   });
@@ -137,24 +139,194 @@ describe('ChatView cloud sends', () => {
     ].join('\n'));
   });
 
-  it('keeps a follow-up with an image or a file in the composer and says they go only with a new cloud task', async () => {
+  it('uploads follow-up image and file attachments into .abu-attachments/<messageId>/ and calls tasks.send', async () => {
     const convId = useChatStore.getState().createConversation();
     const first = { id: 'm1', role: 'user' as const, content: '整理周报', timestamp: 1_796_860_800_000 };
     useChatStore.getState().addMessage(convId, first);
     useCloudTaskStore.getState().link(convId, 'cloud-1');
-    installHost();
+    useCloudTaskStore.getState().setConversations([{
+      id: 'cloud-1', title: '整理周报', location: 'cloud', status: 'finished', updatedAt: 1,
+      workspaceKind: 'upload', origin: { deviceId: SERVER.deviceId },
+    }]);
+
+    let preparedRecord: Record<string, unknown> | null = null;
+    const host = vi.fn(async (action: string, request: Record<string, unknown> = {}) => {
+      if (action === 'upload.prepare') {
+        const group = String(request.attachmentGroup);
+        const list = request.attachments as Array<{ source: string; name: string }>;
+        preparedRecord = {
+          kind: 'upload',
+          clientRequestId: '00000000-0000-4000-8000-000000000601',
+          serverId: SERVER.serverId,
+          scan: null,
+          attachments: {
+            root: '/app/cloud-attachments/req',
+            totalBytes: 6,
+            excluded: [],
+            files: list.map((item) => ({
+              kind: 'file', path: `.abu-attachments/${group}/${item.name}`, localPath: `.abu-attachments/${group}/${item.name}`,
+              size: 3, sha256: 'a'.repeat(64), mtime: 1, executable: false, chunks: ['a'.repeat(64)],
+            })),
+          },
+          attachmentConversationId: request.attachmentConversationId,
+          task: request.task,
+          commitRequestId: '00000000-0000-4000-8000-000000000602',
+          createRequestId: '00000000-0000-4000-8000-000000000603',
+          putRequestIds: {},
+          uploadId: null,
+          confirmed: [],
+          state: 'uploading',
+        };
+        return { ok: true, value: preparedRecord };
+      }
+      if (action === 'upload.update') {
+        preparedRecord = { ...preparedRecord, ...(request.patch as object) };
+        return { ok: true, value: preparedRecord };
+      }
+      if (action === 'upload.forget') return { ok: true, value: null };
+      return { ok: true, value: action === 'upload.list' || action === 'writeBack.list' ? [] : null };
+    });
+    (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: host };
+
+    call.mockImplementation(async (method: string) => {
+      if (method === 'cloudFolders.list') return { items: [] };
+      if (method === 'uploads.begin') return { uploadId: 'u-follow', missing: [], freeBytes: 4096, capacityKind: 'disk' };
+      if (method === 'uploads.commit') return { workspaceId: 'ws-1' };
+      if (method === 'tasks.send') return { runId: 'run-2' };
+      throw new Error(`unexpected ${method}`);
+    });
+
     writeComposerDraft(getComposerDraftKey(convId), {
-      text: '再看这个', images: [IMAGE], files: [], references: [], selectedSkill: null, selectedAgent: null,
+      text: '再看这张图和这份表', images: [IMAGE], files: [FILE], references: [], selectedSkill: null, selectedAgent: null,
     });
     render(<ChatView />);
 
     fireEvent.click(screen.getByRole('button', { name: /发送/ }));
 
+    await waitFor(() => expect(call).toHaveBeenCalledWith('tasks.send', expect.anything()));
+    const messages = useChatStore.getState().conversations[convId]!.messages;
+    expect(messages).toHaveLength(2);
+    const followUp = messages[1]!;
+    expect(followUp.content).toEqual([
+      expect.objectContaining({ type: 'image', filePath: expect.stringMatching(/\/images\/.+_0\.png$/u) }),
+      { type: 'text', text: '[Attachment: `/Users/demo/Desktop/sales.xlsx`]\n\n再看这张图和这份表' },
+    ]);
+    const imagePath = (followUp.content as Array<{ filePath?: string }>)[0]!.filePath!;
+    const imageName = imagePath.split('/').pop()!;
+    const sendParams = call.mock.calls.find(([method]) => method === 'tasks.send')![1] as Record<string, unknown>;
+    expect(sendParams).toEqual({
+      conversationId: 'cloud-1',
+      message: '再看这张图和这份表',
+      attachments: [
+        `.abu-attachments/${followUp.id}/sales.xlsx`,
+        `.abu-attachments/${followUp.id}/${imageName}`,
+      ],
+      clientRequestId: followUp.id,
+    });
+    expect(useToastStore.getState().toasts).toEqual([]);
+  });
+
+  it('does not call tasks.send and shows the existing notEnoughSpace message when uploads.begin answers noSpace', async () => {
+    const convId = useChatStore.getState().createConversation();
+    const first = { id: 'm1', role: 'user' as const, content: '整理周报', timestamp: 1_796_860_800_000 };
+    useChatStore.getState().addMessage(convId, first);
+    useCloudTaskStore.getState().link(convId, 'cloud-1');
+    useCloudTaskStore.getState().setConversations([{
+      id: 'cloud-1', title: '整理周报', location: 'cloud', status: 'finished', updatedAt: 1,
+      workspaceKind: 'upload', origin: { deviceId: SERVER.deviceId },
+    }]);
+
+    const host = vi.fn(async (action: string, request: Record<string, unknown> = {}) => {
+      if (action === 'upload.prepare') {
+        const group = String(request.attachmentGroup);
+        return {
+          ok: true,
+          value: {
+            kind: 'upload',
+            clientRequestId: '00000000-0000-4000-8000-000000000604',
+            serverId: SERVER.serverId,
+            scan: null,
+            attachments: {
+              root: '/app/cloud-attachments/req',
+              totalBytes: 2048,
+              excluded: [],
+              files: [{
+                kind: 'file', path: `.abu-attachments/${group}/sales.xlsx`, localPath: `.abu-attachments/${group}/sales.xlsx`,
+                size: 2048, sha256: 'a'.repeat(64), mtime: 1, executable: false, chunks: ['a'.repeat(64)],
+              }],
+            },
+            attachmentConversationId: 'cloud-1',
+            task: request.task,
+            commitRequestId: '00000000-0000-4000-8000-000000000605',
+            createRequestId: '00000000-0000-4000-8000-000000000606',
+            putRequestIds: {},
+            uploadId: null,
+            confirmed: [],
+            state: 'uploading',
+          },
+        };
+      }
+      if (action === 'upload.forget') return { ok: true, value: null };
+      return { ok: true, value: action === 'upload.list' || action === 'writeBack.list' ? [] : null };
+    });
+    (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: host };
+
+    call.mockImplementation(async (method: string) => {
+      if (method === 'cloudFolders.list') return { items: [] };
+      if (method === 'uploads.begin') return { noSpace: true, neededBytes: 4096, freeBytes: 512, capacityKind: 'disk' };
+      throw new Error(`unexpected ${method}`);
+    });
+
+    writeComposerDraft(getComposerDraftKey(convId), {
+      text: '再看这个', images: [IMAGE], files: [FILE], references: [], selectedSkill: null, selectedAgent: null,
+    });
+    render(<ChatView />);
+
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }));
+
+    const expected = format(getI18n().cloud.notEnoughSpace, { needed: formatCloudBytes(4096), free: formatCloudBytes(512) });
     await waitFor(() => expect(useToastStore.getState().toasts).toEqual([
-      expect.objectContaining({ title: getI18n().cloud.attachmentsWithNewTaskOnly }),
+      expect.objectContaining({ title: expected }),
     ]));
     expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
     expect(useChatStore.getState().conversations[convId]!.messages).toEqual([first]);
+    // The words, the image and the file are all back in the composer for the next try.
     expect(screen.getByRole('textbox')).toHaveProperty('value', '再看这个');
+    await waitFor(() => expect(readComposerDraft(getComposerDraftKey(convId))).toMatchObject({
+      text: '再看这个', images: [expect.objectContaining({ id: IMAGE.id, data: IMAGE.data })], files: [FILE],
+    }));
+    expect(host).toHaveBeenCalledWith('upload.forget', expect.objectContaining({ clientRequestId: '00000000-0000-4000-8000-000000000604' }));
+  });
+
+  it('does not call tasks.send and shows the existing uploadFailed message when preparing a follow-up attachment fails', async () => {
+    const convId = useChatStore.getState().createConversation();
+    const first = { id: 'm1', role: 'user' as const, content: '整理周报', timestamp: 1_796_860_800_000 };
+    useChatStore.getState().addMessage(convId, first);
+    useCloudTaskStore.getState().link(convId, 'cloud-1');
+    useCloudTaskStore.getState().setConversations([{
+      id: 'cloud-1', title: '整理周报', location: 'cloud', status: 'finished', updatedAt: 1,
+      workspaceKind: 'upload', origin: { deviceId: SERVER.deviceId },
+    }]);
+
+    const host = vi.fn(async (action: string) => {
+      if (action === 'upload.prepare') return { ok: false, error: { code: 'excluded', message: 'sensitive' } };
+      return { ok: true, value: action === 'upload.list' || action === 'writeBack.list' ? [] : null };
+    });
+    (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: host };
+
+    writeComposerDraft(getComposerDraftKey(convId), {
+      text: '发个密钥', images: [], files: [FILE], references: [], selectedSkill: null, selectedAgent: null,
+    });
+    render(<ChatView />);
+
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }));
+
+    const expected = format(getI18n().cloud.uploadFailed, { reason: getI18n().cloud.cloudFileExcluded });
+    await waitFor(() => expect(useToastStore.getState().toasts).toEqual([
+      expect.objectContaining({ title: expected }),
+    ]));
+    expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
+    expect(useChatStore.getState().conversations[convId]!.messages).toEqual([first]);
+    expect(screen.getByRole('textbox')).toHaveProperty('value', '发个密钥');
   });
 });

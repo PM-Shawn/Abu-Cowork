@@ -82,7 +82,7 @@ import { ConnectedCloudPreSend } from '@/components/cloud/CloudPreSendBar';
 import { isCloudAvailable } from '@/core/cloud/bridge';
 import { useRunLocationStore } from '@/stores/runLocationStore';
 import { CloudConnectionContext } from '@/hooks/useCloudConnection';
-import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { useCloudTaskStore, useIsCloudConversation } from '@/stores/cloudTaskStore';
 import PromoteToProjectHint from '@/components/chat/PromoteToProjectHint';
 import PermissionModeChip from '@/components/chat/PermissionModeChip';
 import { serializeReferences } from '@/utils/referenceSerializer';
@@ -160,8 +160,10 @@ export function shouldShowWorkspaceContextBar(
   return variant === 'welcome' && !boundWorkspacePath;
 }
 
-/** A new task sent to the cloud: with a cloud folder, a folder of this computer, or neither. */
+/** A task or follow-up message sent to the cloud. */
 export interface CloudSendOptions {
+  /** True for a follow-up message in an existing cloud conversation. */
+  followUp?: boolean;
   cloudFolderId?: string;
   localFolderPath: string | null;
   /** The message as the cloud task reads it: the attached files are named where the task sees them. */
@@ -911,6 +913,7 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
   const cloudSnapshot = useSyncExternalStore(cloud.subscribe, cloud.getSnapshot);
   // The run location shows 「云端」 only while a server is paired (RunLocationSelect).
   const isCloudNewTask = isWelcome && cloudAvailable && cloudSnapshot.server !== null && runLocation === 'cloud';
+  const activeConvIsCloud = useIsCloudConversation(activeConv?.id);
   const [localWorkspace, setLocalWorkspace] = useState<string | null>(() => {
     const convId = useChatStore.getState().activeConversationId;
     const conv = convId ? useChatStore.getState().conversations[convId] : null;
@@ -1983,13 +1986,16 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
       selectedAgent,
     };
     let sendResult: void | Promise<boolean | void>;
+    // The message and the files of this computer it attaches, as the cloud task reads them.
+    const cloudMessage = { taskMessage: compose(false), files: files.flatMap((file) => (file.path ? [file.path] : [])) };
     const cloudSendOptions: CloudSendOptions | undefined = isCloudNewTask && sendMode !== 'forceLocal'
       ? {
         ...(selectedCloudFolder ? { cloudFolderId: selectedCloudFolder.id, localFolderPath: null } : { localFolderPath: localWorkspace }),
-        taskMessage: compose(false),
-        files: files.flatMap((file) => (file.path ? [file.path] : [])),
+        ...cloudMessage,
       }
-      : undefined;
+      : !isCloudNewTask && activeConvIsCloud
+        ? { followUp: true, localFolderPath: null, ...cloudMessage }
+        : undefined;
     // Release the lock at acceptance: once the message is in the transcript it
     // can never be handed back (see shouldRestoreComposerAfterDispatch), so
     // double-send protection is no longer needed and holding on would drop
@@ -1999,7 +2005,7 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
     const onAccepted = () => finishPendingSend();
     try {
       sendResult = cloudSendOptions
-        ? onSend(message, images.length > 0 ? images : undefined, cloudSendOptions.localFolderPath, onAccepted, undefined, cloudSendOptions)
+        ? onSend(message, images.length > 0 ? images : undefined, cloudSendOptions.followUp ? undefined : cloudSendOptions.localFolderPath, onAccepted, undefined, cloudSendOptions)
         : onSend(message, images.length > 0 ? images : undefined, isWelcome ? localWorkspace : undefined, onAccepted);
     } catch (error) {
       finishPendingSend();

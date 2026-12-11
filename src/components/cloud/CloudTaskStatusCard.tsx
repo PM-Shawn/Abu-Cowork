@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import { format, useI18n } from '@/i18n';
-import type { TranslationDict } from '@/i18n/types';
 import { Button } from '@/components/ds/button';
 import { InlineMessage } from '@/components/ds/inline-message';
 import { Spinner } from '@/components/ds/spinner';
@@ -9,6 +8,7 @@ import { cloudConnection } from '@/core/cloud/connection';
 import {
   abandonCloudSend,
   cloudRunStatusLabel,
+  cloudSendFailureReason,
   formatCloudBytes,
   pickAndSaveResultFile,
   pickAndWriteBackMissingFolder,
@@ -20,23 +20,11 @@ import {
   useCloudTaskStore,
   useLinkedCloudConversation,
   type CloudConversationState,
-  type CloudSendState,
 } from '@/stores/cloudTaskStore';
 import { useRunLocationStore } from '@/stores/runLocationStore';
 import { useToastStore } from '@/stores/toastStore';
 
 const EMPTY_FILES: FileChange[] = [];
-
-function sendFailureReason(t: TranslationDict, send: CloudSendState): string {
-  switch (send.failure?.kind) {
-    case 'offline': return t.cloud.serverOffline;
-    case 'excluded': return t.cloud.cloudFileExcluded;
-    case 'nameConflict': return t.cloud.excludedNameConflict;
-    case 'nameTakenByFolder': return t.cloud.nameTakenByFolder;
-    case 'other': return send.failure.message;
-    case undefined: return '';
-  }
-}
 
 /** The state of a sent cloud task in the words of the sidebar, or the hand-off line once it runs. */
 function RunState({ conversation }: { conversation: CloudConversationState }) {
@@ -148,7 +136,7 @@ export default function CloudTaskStatus({ conversationId, onRunHere }: {
         >
           {send.phase === 'noSpace' && send.neededBytes !== undefined && send.freeBytes !== undefined
             ? format(t.cloud.notEnoughSpace, { needed: formatCloudBytes(send.neededBytes), free: formatCloudBytes(send.freeBytes) })
-            : format(t.cloud.uploadFailed, { reason: sendFailureReason(t, send) })}
+            : format(t.cloud.uploadFailed, { reason: cloudSendFailureReason(t, send.failure) })}
         </InlineMessage>
       )}
 

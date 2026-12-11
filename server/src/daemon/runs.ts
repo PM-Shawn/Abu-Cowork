@@ -1296,6 +1296,7 @@ export function registerRunMethods(router: MethodRouter, runs: () => RunService)
     if (row) finished(String(row.conversation_id));
   };
   router.guard('tasks.send', ({ conversationId }) => finished(conversationId));
+  router.guard('uploads.begin', ({ conversationId }) => { if (conversationId) finished(conversationId); });
   router.guard('tasks.stop', ({ conversationId }) => finished(conversationId));
   router.guard('goals.continue', ({ conversationId }) => finished(conversationId));
   router.guard('approvals.decide', ({ approvalId }) => finishedItem('approvals', approvalId));

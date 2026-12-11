@@ -81,10 +81,12 @@ export const fileMethods = {
   },
   /**
    * A folder that does not fit in the free space (`uploadSpaceNeeded`) is answered with
-   * `noSpace` and the space it needs; nothing of a new upload is kept then.
+   * `noSpace` and the space it needs; nothing of a new upload is kept then. With
+   * `conversationId`, the files are the attachments of a later message of that cloud task, all
+   * under one `.abu-attachments/<group>/`, and the commit puts them into the task's folder.
    */
   'uploads.begin': {
-    params: mutation({ files: z.array(uploadFile) }),
+    params: mutation({ files: z.array(uploadFile), conversationId: id.optional() }),
     result: z.union([
       z.strictObject({ uploadId: id, missing: z.array(sha256), freeBytes: uint, capacityKind: z.enum(['disk', 'plan']) }),
       z.strictObject({ noSpace: z.literal(true), neededBytes: uint, freeBytes: uint, capacityKind: z.enum(['disk', 'plan']) }),

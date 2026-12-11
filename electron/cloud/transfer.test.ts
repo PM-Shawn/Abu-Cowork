@@ -330,6 +330,38 @@ describe('cloud transfer host checks', () => {
       await expect(fs.access(stage(prepared.clientRequestId))).rejects.toMatchObject({ code: 'ENOENT' });
       expect(records.list('upload', server.serverId)).toEqual([]);
     });
+
+    it('stages follow-up attachments under .abu-attachments/<group>/ and keeps the target conversation id on the record', async () => {
+      const photo = path.join(dataDir, 'photo.png');
+      await fs.writeFile(photo, 'png');
+      const group = '00000000-0000-4000-8000-000000000401';
+      const prepared = await host.dispatch('upload.prepare', {
+        root: null,
+        task: TASK,
+        attachments: [{ source: photo, name: 'photo.png' }],
+        attachmentGroup: group,
+        attachmentConversationId: 'cloud-conv-1',
+      }, server);
+
+      expect(prepared.scan).toBeNull();
+      expect(prepared.attachmentConversationId).toBe('cloud-conv-1');
+      expect(prepared.attachments).toMatchObject({
+        root: stage(prepared.clientRequestId),
+        totalBytes: 3,
+        files: [{ path: `.abu-attachments/${group}/photo.png`, size: 3 }],
+      });
+      expect(await fs.readFile(path.join(stage(prepared.clientRequestId), '.abu-attachments', group, 'photo.png'), 'utf8')).toBe('png');
+      await host.dispatch('upload.forget', { clientRequestId: prepared.clientRequestId }, server);
+      await expect(fs.access(stage(prepared.clientRequestId))).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
+    it.each(['../escape', 'a/b', '', '.abu-cloud-save.tmp'])('refuses an invalid attachment group %j', async (attachmentGroup) => {
+      const photo = path.join(dataDir, 'photo.png');
+      await fs.writeFile(photo, 'png');
+      await expect(host.dispatch('upload.prepare', {
+        root: null, task: TASK, attachments: [{ source: photo, name: 'photo.png' }], attachmentGroup, attachmentConversationId: 'cloud-conv-1',
+      }, server)).rejects.toMatchObject({ code: 'invalid' });
+    });
   });
 
   it('names the cloud copies 「（云端）」, then 「（云端 2）」, 「（云端 3）」', () => {

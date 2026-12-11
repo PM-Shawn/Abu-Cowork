@@ -7,7 +7,8 @@
 import { RpcErrorCode, uploadChunkSizes, uploadSpaceNeeded, type BulkUploadAck } from '@abu/protocol';
 import { CloudRpcError, type CloudClient } from './client';
 import type { CloudAction } from './bridge';
-import type { CloudAttachment } from './attachments';
+import { attachmentFolder, messageWithAttachments, planCloudAttachments, type CloudAttachment } from './attachments';
+import { addAttachmentsToCloudFolder } from './cloudFolders';
 import { uploadBytes, uploadScans, type CloudTaskRequest, type FolderScan, type UploadPatch, type UploadRecord } from './uploadRecords';
 
 export { UPLOAD_EXCLUDED_NAMES } from './uploadExclusions';
@@ -30,6 +31,11 @@ export interface UploadProgress {
 export type SendResult =
   | { status: 'created'; conversationId: string; queuePosition: number }
   /** The folder is larger than the server's free space; both numbers are shown (S3). */
+  | { status: 'noSpace'; neededBytes: number; freeBytes: number };
+
+export type FollowUpSendResult =
+  | { status: 'sent' }
+  /** The attachments are larger than the server's free space; the message is not sent. */
   | { status: 'noSpace'; neededBytes: number; freeBytes: number };
 
 /** A chunk the server would not take: the folder changed, or the bytes arrived damaged. */
@@ -132,6 +138,7 @@ export async function uploadPreparedFolder(deps: CloudTaskDeps, prepared: Upload
   const sizes = uploadChunkSizes(files);
   const begun = await deps.call('uploads.begin', {
     files: files.map(({ localPath: _local, ...file }) => file) as never,
+    ...(record.attachmentConversationId ? { conversationId: record.attachmentConversationId } : {}),
     clientRequestId: record.clientRequestId,
   });
   // The server checks the space with the rule `checkSpace` uses, counting what it already holds.
@@ -202,10 +209,77 @@ export function unfinishedUploads(deps: CloudTaskDeps): Promise<UploadRecord[]> 
 export async function resumeCloudTasks(deps: CloudTaskDeps, onProgress: (record: UploadRecord, progress: UploadProgress) => void = () => {}) {
   const results: Array<{ record: UploadRecord; result: SendResult }> = [];
   for (const record of await unfinishedUploads(deps)) {
-    if (record.state !== 'uploading' || record.handoffConversationId) continue;
+    if (record.state !== 'uploading' || record.handoffConversationId || record.attachmentConversationId) continue;
     results.push({ record, result: await sendCloudTask(deps, record, (progress) => onProgress(record, progress)) });
   }
   return results;
+}
+
+/** Cloud conversations whose follow-up message this window is sending, with how many at once. */
+const followUpsSending = new Map<string, number>();
+
+/**
+ * Whether this window is sending a follow-up message of `conversationId`. The upload record of a
+ * follow-up's attachments lives only while its message is sent: one found while none is sent was
+ * left by a window that closed or reloaded, and its message is not sent again.
+ */
+export function sendingFollowUp(conversationId: string): boolean {
+  return followUpsSending.has(conversationId);
+}
+
+/**
+ * Sends a later message of a cloud conversation with the files of this computer it attaches. The
+ * attachments go first into `.abu-attachments/<messageId>/` of the conversation's folder, with
+ * the rules of a new task (`planCloudAttachments`): into its cloud folder for a task that works in
+ * one (`addAttachmentsToCloudFolder`), else as an upload into the conversation (`uploads.begin`
+ * with `conversationId`). Then `tasks.send` names them, and the server writes the message the task
+ * reads. Nothing is sent when they do not fit on the server (`noSpace`).
+ */
+export async function sendCloudFollowUpMessage(
+  deps: CloudTaskDeps,
+  input: {
+    conversationId: string;
+    message: string;
+    messageId: string;
+    attachments: readonly string[];
+    cloudFolderId?: string;
+    task: CloudTaskRequest;
+  },
+  onProgress: (progress: UploadProgress) => void = () => {},
+): Promise<FollowUpSendResult> {
+  const plan = planCloudAttachments(input.attachments, null, input.messageId);
+  if (plan.staged.length > 0 && input.cloudFolderId) {
+    await addAttachmentsToCloudFolder(deps, input.cloudFolderId, plan.staged, input.messageId);
+  } else if (plan.staged.length > 0) {
+    followUpsSending.set(input.conversationId, (followUpsSending.get(input.conversationId) ?? 0) + 1);
+    try {
+      const prepared = await deps.host<UploadRecord>('upload.prepare', {
+        serverId: deps.serverId,
+        root: null,
+        task: { ...input.task, message: messageWithAttachments(input.message, plan.paths) },
+        attachments: plan.staged,
+        attachmentGroup: input.messageId,
+        attachmentConversationId: input.conversationId,
+      });
+      try {
+        const uploaded = await uploadPreparedFolder(deps, prepared, onProgress);
+        if (uploaded.status === 'noSpace') return uploaded;
+      } finally {
+        await forgetUpload(deps, prepared);
+      }
+    } finally {
+      const sending = followUpsSending.get(input.conversationId)! - 1;
+      if (sending === 0) followUpsSending.delete(input.conversationId);
+      else followUpsSending.set(input.conversationId, sending);
+    }
+  }
+  await deps.call('tasks.send', {
+    conversationId: input.conversationId,
+    message: input.message,
+    ...(plan.staged.length > 0 ? { attachments: plan.staged.map((item) => `${attachmentFolder(input.messageId)}/${item.name}`) } : {}),
+    clientRequestId: input.messageId,
+  });
+  return { status: 'sent' };
 }
 
 export function forgetUpload(deps: CloudTaskDeps, record: UploadRecord): Promise<null> {

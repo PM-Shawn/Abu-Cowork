@@ -4748,7 +4748,6 @@ export interface TranslationDict {
     deleteCloudFileMessage: string;
     cloudFolderInUse: string;
     cloudFileExcluded: string;
-    attachmentsWithNewTaskOnly: string;
     savedFileNotice: string;
     scanningFolder: string;
     uploadSize: string;

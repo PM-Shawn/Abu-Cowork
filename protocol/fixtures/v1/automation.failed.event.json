@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"event","params":{"seq":21,"type":"automation.failed","payload":{"kind":"trigger","automationId":"trigger-1","name":"Health alerts","reason":"eventTooLarge"}}}

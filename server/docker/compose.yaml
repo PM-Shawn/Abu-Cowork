@@ -9,7 +9,7 @@ services:
     environment:
       ABU_TASK_RUNTIME: ${ABU_TASK_RUNTIME:-runsc}
       ABU_HOST_SUBNETS:
-      ABU_IMAGE_VERSION:
+      ABU_ENV_IMAGE_VERSION:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - abu-data:/var/lib/abu

@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { ack, empty, id, jsonObject, mutation, name, timestamp, uint } from './common.ts';
 import { filePath } from './files.ts';
-import { permissionMode } from './tasks.ts';
+import { permissionMode, runFailureReason } from './tasks.ts';
 
 const location = z.enum(['cloud', 'device']);
 const timezone = z.string().regex(/^[A-Za-z][A-Za-z0-9._+-]*(?:\/[A-Za-z0-9._+-]+)*$/u);
@@ -13,12 +13,13 @@ const automationFields = {
 const runFields = {
   id, conversationId: id, startedAt: timestamp, completedAt: timestamp.optional(), error: z.string().optional(),
 };
-const scheduledRun = z.strictObject({
-  ...runFields,
-  scheduledTaskId: id,
-  status: z.enum(['running', 'completed', 'error']),
-  catchup: z.boolean().optional(),
-});
+// An occurrence the server could not run: no conversation was made, and the reason is the error.
+const refusedRun = { conversationId: z.literal(''), status: z.literal('error'), completedAt: timestamp, error: runFailureReason };
+const scheduledRunFields = { ...runFields, scheduledTaskId: id, catchup: z.boolean().optional() };
+const scheduledRun = z.union([
+  z.strictObject({ ...scheduledRunFields, status: z.enum(['running', 'completed', 'error']) }),
+  z.strictObject({ ...scheduledRunFields, ...refusedRun }),
+]);
 const schedule = z.strictObject({
   ...automationFields,
   prompt: z.string(),
@@ -60,10 +61,9 @@ const triggerSource = z.discriminatedUnion('type', [
   }),
 ]);
 const quietTime = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/u);
-const triggerRun = z.strictObject({
+const triggerRunFields = {
   ...runFields,
   triggerId: id,
-  status: z.enum(['running', 'completed', 'error', 'filtered', 'debounced']),
   eventSummary: z.string().optional(),
   outputStatus: z.enum(['pending', 'sent', 'failed']).optional(),
   outputError: z.string().optional(),
@@ -76,7 +76,14 @@ const triggerRun = z.strictObject({
     sessionWebhook: z.string().optional(),
     extra: jsonObject.optional(),
   }).optional(),
-});
+};
+const triggerRun = z.union([
+  z.discriminatedUnion('status', [
+    z.strictObject({ ...triggerRunFields, status: z.enum(['running', 'completed', 'error']) }),
+    z.strictObject({ ...triggerRunFields, status: z.enum(['filtered', 'debounced']), conversationId: z.string() }),
+  ]),
+  z.strictObject({ ...triggerRunFields, ...refusedRun }),
+]);
 const trigger = z.strictObject({
   ...automationFields,
   source: triggerSource,
@@ -128,10 +135,17 @@ const cloudTrigger = trigger.extend({ location: z.literal('cloud') }).refine(
   { message: 'Cloud triggers require a supported source and cloud paths' },
 );
 
+export const schedulerEvents = {
+  /** A cloud automation could not start a run; its history holds the refused occurrence. */
+  'automation.failed': z.strictObject({
+    kind: z.enum(['schedule', 'trigger']), automationId: id, name: z.string(), reason: runFailureReason,
+  }),
+};
+
 export const schedulerMethods = {
   'schedules.list': { params: empty, result: z.strictObject({ items: z.array(schedule) }) },
   'schedules.upsert': { params: mutation({ schedule: cloudSchedule }), result: z.strictObject({ schedule: cloudSchedule }) },
-  'schedules.delete': { params: mutation({ scheduleId: id }), result: ack },
+  'schedules.delete': { params: mutation({ scheduleId: id, releasedOnly: z.literal(true).optional() }), result: ack },
   'schedules.pause': { params: mutation({ scheduleId: id, paused: z.boolean() }), result: ack },
   'schedules.adopt': { params: mutation({ schedule: cloudSchedule }), result: z.strictObject({ schedule: cloudSchedule }) },
   'schedules.release': {
@@ -140,7 +154,7 @@ export const schedulerMethods = {
   },
   'triggers.list': { params: empty, result: z.strictObject({ items: z.array(trigger) }) },
   'triggers.upsert': { params: mutation({ trigger: cloudTrigger }), result: z.strictObject({ trigger: cloudTrigger }) },
-  'triggers.delete': { params: mutation({ triggerId: id }), result: ack },
+  'triggers.delete': { params: mutation({ triggerId: id, releasedOnly: z.literal(true).optional() }), result: ack },
   'triggers.pause': { params: mutation({ triggerId: id, paused: z.boolean() }), result: ack },
   'triggers.adopt': { params: mutation({ trigger: cloudTrigger }), result: z.strictObject({ trigger: cloudTrigger }) },
   'triggers.release': {

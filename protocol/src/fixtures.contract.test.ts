@@ -7,6 +7,7 @@ import {
   decodePairFrames, encodeLine, encodePairFrame, events, futureHttp, futureMethods, methods,
 } from './index.ts';
 import type { PairFrame } from './index.ts';
+import completedWithoutConversation from '../fixtures/invalid/triggers.list.response.json' with { type: 'json' };
 
 // `worker/` holds the worker protocol, which `worker.contract.test.ts` checks.
 const fixtures = import.meta.glob<string>(['../fixtures/v1/**/*.json', '!../fixtures/v1/worker/**'], {
@@ -82,6 +83,15 @@ describe('protocol compatibility', () => {
 });
 
 describe('RPC validation', () => {
+  it('round trips the backup key challenge and its proof', () => {
+    const method = methods['backup.setKey'];
+    const params = { clientRequestId: '00000000-0000-4000-8000-000000000222', recipient: 'age1example', identityFile: 'YWdl' };
+    expect(method.params.parse({ ...params, stage: 'challenge' })).toEqual({ ...params, stage: 'challenge' });
+    const offer = { challenge: 'YWdl', identityFile: 'YWdl' };
+    expect(method.result.parse(offer)).toEqual(offer);
+    const proof = Buffer.alloc(32, 1).toString('base64');
+    expect(method.params.parse({ ...params, proof })).toEqual({ ...params, proof });
+  });
   it('accepts migration device tools without accepting connector credentials in those entries', () => {
     const entry = {
       connectorId: 'local', name: 'Local files', reason: 'userExcluded',
@@ -92,6 +102,34 @@ describe('RPC validation', () => {
     expect(methods['migration.apply'].params.safeParse({
       ...params, deviceTools: [{ ...entry, env: {} }],
     }).success).toBe(false);
+  });
+
+  it('requires a conversation for a completed trigger run', () => {
+    expect(methods['triggers.list'].result.safeParse(completedWithoutConversation.result).success).toBe(false);
+  });
+
+  it('accepts a run without a conversation only as a refused occurrence with its reason', () => {
+    const refused = { id: 'r', startedAt: 1, completedAt: 1, conversationId: '', status: 'error', error: 'eventTooLarge' };
+    const trigger = { ...refused, triggerId: 't' };
+    const schedule = { ...refused, scheduledTaskId: 's' };
+    const triggerRuns = (runs: unknown[]) => methods['triggers.list'].result.safeParse({
+      items: [{ ...completedWithoutConversation.result.items[0], runs }],
+    }).success;
+    const scheduleRuns = (runs: unknown[]) => methods['schedules.list'].result.safeParse({ items: [{
+      id: 's', name: 'Report', status: 'active', location: 'cloud', timezone: 'UTC', createdAt: 1, updatedAt: 1, totalRuns: 1,
+      prompt: 'Report', schedule: { frequency: 'manual' }, runs,
+    }] }).success;
+    expect([triggerRuns([trigger]), scheduleRuns([schedule])]).toEqual([true, true]);
+    for (const changed of [{ error: 'Model unavailable' }, { error: undefined }, { completedAt: undefined }]) {
+      expect([triggerRuns([{ ...trigger, ...changed }]), scheduleRuns([{ ...schedule, ...changed }])]).toEqual([false, false]);
+    }
+  });
+
+  it('accepts a failure reason on a failed run only', () => {
+    const failed = { conversationId: 'c1', state: 'failed', reason: 'settingsNotSynced' };
+    expect(events['run.state'].parse(failed)).toEqual(failed);
+    expect(events['run.state'].safeParse({ ...failed, state: 'finished' }).success).toBe(false);
+    expect(events['run.state'].safeParse({ ...failed, reason: 'somethingElse' }).success).toBe(false);
   });
 
   it.each([

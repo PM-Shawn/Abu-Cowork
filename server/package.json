@@ -15,6 +15,7 @@
   "dependencies": {
     "@abu/link-native": "file:../link-native",
     "@scure/base": "2.5.1",
+    "acme-client": "5.4.0",
     "qrcode": "1.5.4"
   }
 }

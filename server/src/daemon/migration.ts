@@ -1,10 +1,12 @@
-import { methods, RpcErrorCode, type RpcMethod } from '@abu/protocol';
+import { isDeepStrictEqual } from 'node:util';
+import { methods, RpcErrorCode, taskPreferences, type RpcMethod } from '@abu/protocol';
 import type { z } from 'zod';
 import { compareHlc, type Hlc } from '../../../src/core/cloud/hlc';
 import type { LinkServices } from '../link/services';
 import type { MethodContext } from '../link/session';
 import { RpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
+import { clockAheadReason } from './clockAhead';
 import { replaceDeviceTools, serverConnectorProbe, type Connector, type ConnectorProbe } from './connectors';
 import { createLibrary, libraryCategory, type Library } from './library';
 
@@ -66,9 +68,68 @@ export function readMigratedConnectors(store: Store): { id: string; connector: C
   }));
 }
 
+const preferencesPrefix = 'migration:preferences:';
+
+/** Each problem `taskPreferences` found, as `key: message`, a key the server does not take included. */
+function preferenceIssues(error: z.ZodError): string {
+  return error.issues.map((issue) => {
+    const keys = issue.code === 'unrecognized_keys' ? issue.keys : [issue.path.join('.')];
+    return `${keys.join(', ')}: ${issue.message}`;
+  }).join('; ');
+}
+/** The one item a desktop's preferences are acknowledged as in `migration.apply`. */
+const preferencesItem = { id: 'values' };
+
+/**
+ * One desktop's copy of its preferences: the time of the copy, and each item with the time
+ * this desktop last changed it. An item the desktop unset keeps its time and has no value.
+ */
+interface PreferencesCopy {
+  hlc: Hlc;
+  items: Record<string, { hlc: Hlc; value?: unknown }>;
+}
+
+/**
+ * The copy `values` makes of a desktop's preferences: an item that changed from `previous`,
+ * or was unset since, takes `hlc`; an item that did not change keeps its time. A desktop's
+ * first copy takes `hlc` for every item.
+ */
+function nextPreferencesCopy(previous: PreferencesCopy | undefined, hlc: Hlc, values: Record<string, unknown>): PreferencesCopy {
+  const items: PreferencesCopy['items'] = {};
+  for (const [key, value] of Object.entries(values)) {
+    const before = previous?.items[key];
+    items[key] = before && 'value' in before && isDeepStrictEqual(before.value, value) ? before : { hlc, value };
+  }
+  for (const [key, before] of Object.entries(previous?.items ?? {})) {
+    if (!(key in values)) items[key] = 'value' in before ? { hlc } : before;
+  }
+  return { hlc, items };
+}
+
+/**
+ * The preferences runs take: each item from the paired desktop that changed it last. Each
+ * desktop keeps its own copy, and a removed desktop's copy no longer counts. Undefined until
+ * a desktop sent one.
+ */
+export function readMigratedPreferences(store: Store): Record<string, unknown> | undefined {
+  const rows = store.db.prepare(`
+    SELECT settings.value FROM settings JOIN devices ON settings.key = ? || devices.id
+    WHERE devices.removed_at IS NULL
+  `).all(preferencesPrefix) as { value: string }[];
+  if (!rows.length) return undefined;
+  const latest = new Map<string, { hlc: Hlc; value?: unknown }>();
+  for (const row of rows) {
+    for (const [key, item] of Object.entries((JSON.parse(row.value) as PreferencesCopy).items)) {
+      const other = latest.get(key);
+      if (!other || compareHlc(item.hlc, other.hlc) > 0) latest.set(key, item);
+    }
+  }
+  return Object.fromEntries([...latest].flatMap(([key, item]) => ('value' in item ? [[key, item.value]] : [])));
+}
+
 const cursorKey = 'migration:settingsCursor';
 
-function settingsCursor(store: Store): number {
+export function settingsCursor(store: Store): number {
   return Number(store.db.prepare('SELECT value FROM settings WHERE key = ?').get(cursorKey)?.value ?? 0);
 }
 
@@ -244,6 +305,11 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
             items.push({ category, item, status: 'failed', reason: 'invalidClockOwner' });
             continue;
           }
+          const ahead = clockAheadReason(entry.hlc, store.now());
+          if (ahead) {
+            items.push({ category, item, status: 'failed', reason: ahead });
+            continue;
+          }
           const key = `migration:${category}:${entry.id}`;
           const row = getSetting.get(key) as { value: string } | undefined;
           const old = row ? JSON.parse(row.value) as SettingValue : undefined;
@@ -267,6 +333,11 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
         const item = { id: entry.id };
         if (entry.hlc.deviceId !== deviceId) {
           items.push({ category, item, status: 'failed', reason: 'invalidClockOwner' });
+          continue;
+        }
+        const ahead = clockAheadReason(entry.hlc, store.now());
+        if (ahead) {
+          items.push({ category, item, status: 'failed', reason: ahead });
           continue;
         }
         const old = getConnector.get(entry.id) as unknown as ConnectorRow | undefined;
@@ -299,6 +370,28 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
           store.secrets.delete(hosted.secret_ref);
         }
       }
+      if (params.preferences) {
+        // Each desktop's copy is its own; runs take each item from the desktop that changed it
+        // last, so nothing is pulled back.
+        const { hlc, values } = params.preferences;
+        const key = preferencesPrefix + deviceId;
+        const row = getSetting.get(key) as { value: string } | undefined;
+        const checked = taskPreferences.safeParse(values);
+        const ahead = clockAheadReason(hlc, store.now());
+        if (hlc.deviceId !== deviceId) {
+          items.push({ category: 'preferences', item: preferencesItem, status: 'failed', reason: 'invalidClockOwner' });
+        } else if (ahead) {
+          items.push({ category: 'preferences', item: preferencesItem, status: 'failed', reason: ahead });
+        } else if (!checked.success) {
+          items.push({ category: 'preferences', item: preferencesItem, status: 'failed', reason: `invalidPreferences: ${preferenceIssues(checked.error)}` });
+        } else if (row && compareHlc(hlc, (JSON.parse(row.value) as PreferencesCopy).hlc) <= 0) {
+          items.push({ category: 'preferences', item: preferencesItem, status: 'unchanged' });
+        } else {
+          const previous = row ? JSON.parse(row.value) as PreferencesCopy : undefined;
+          putSetting.run(key, JSON.stringify(nextPreferencesCopy(previous, hlc, checked.data)), store.now(), deviceId);
+          items.push({ category: 'preferences', item: preferencesItem, status: 'applied' });
+        }
+      }
       if (changed !== undefined) putSetting.run(cursorKey, String(changed), store.now(), deviceId);
     });
     if (changed !== undefined) publish?.(changed);
@@ -310,7 +403,11 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
   return Object.assign(migrate, { prepare, commit });
 }
 
-export function registerMigrationMethods(store: Store, link: LinkServices): () => void {
+/**
+ * `preferencesApplied` runs after the reply to a `migration.apply` that stored a desktop's
+ * preferences, so work held until a desktop synced its settings goes on.
+ */
+export function registerMigrationMethods(store: Store, link: LinkServices, preferencesApplied: () => void): () => void {
   const library = createLibrary(store, link.transfers, link.events.publishEvent);
   const probe = serverConnectorProbe(store);
   const migrate = createMigration(store, probe, library, cursor => link.events.publishEvent('settings.changed', null, { cursor }));
@@ -328,7 +425,9 @@ export function registerMigrationMethods(store: Store, link: LinkServices): () =
   }, (params, context, probed) => {
     const deviceId = desktop(context);
     if (params.memory?.length || params.skills?.length || params.agents?.length) library.scan();
-    return migrate.commit(deviceId, params, probed);
+    const result = migrate.commit(deviceId, params, probed);
+    if (result.items.some(({ category, status }) => category === 'preferences' && status === 'applied')) context.afterReply(preferencesApplied);
+    return result;
   });
   link.router.register('settings.pull', ({ since }, context) => {
     desktop(context);

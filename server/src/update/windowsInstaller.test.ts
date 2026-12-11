@@ -4,8 +4,10 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const installer = readFileSync('server/install/install.ps1', 'utf8').replace(/\nmain\s*$/, '');
+// Each case starts one real pwsh process: 0.4-0.8 s idle, measured up to 12 s at load average 38-46.
+const PWSH_TEST_TIMEOUT_MS = 30_000;
 
-describe('Windows 安装命令', () => {
+describe('Windows 安装命令', { timeout: PWSH_TEST_TIMEOUT_MS }, () => {
   it('limits service writes to designated directories and rejects other principals', () => {
     const script = `${installer}
 Test-AbuServiceAccess 'service' 'service' 'ReadAndExecute,Synchronize' $false

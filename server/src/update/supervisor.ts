@@ -1,8 +1,9 @@
 import { execFileSync, fork, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { connect } from 'node:net';
+import { restoreUpdateSnapshot, syncFile } from './install';
 
 const STARTUP_TIMEOUT_MS = 120_000;
 const RESTORE_EXIT = 75;
@@ -31,6 +32,12 @@ function pendingMarker(data: string): string {
   return join(data, 'update', 'pending');
 }
 
+function completeTrial(data: string): void {
+  const pending = pendingMarker(data);
+  unlinkSync(pending);
+  syncFile(dirname(pending));
+}
+
 function switchToPrevious(install: string, from = 'previous', to = 'current', parent = 'versions'): void {
   const previous = join(install, from);
   if (dirname(realpathSync(previous)) !== realpathSync(join(install, parent))) {
@@ -40,6 +47,7 @@ function switchToPrevious(install: string, from = 'previous', to = 'current', pa
   try {
     symlinkSync(readlinkSync(previous), join(stage, 'current'));
     renameSync(join(stage, 'current'), join(install, to));
+    syncFile(install);
   } finally {
     rmSync(stage, { recursive: true, force: true });
   }
@@ -57,10 +65,44 @@ export function restoreInstalledTools(install: string): boolean {
 }
 
 export function restoreCurrent(install: string, data: string): void {
-  // TODO(W15): Restore the data snapshot and change dataEpoch before starting the old version.
   switchToPrevious(install);
-  unlinkSync(pendingMarker(data));
-  // TODO(W15): Publish the rollback notification when the old version comes online.
+  restoreUpdateSnapshot(install, data);
+  completeTrial(data);
+}
+
+/** Returns true when the installer trial also restored the host tools. */
+export function restorePendingVersion(install: string, data: string, log = console.error): boolean {
+  const path = pendingMarker(data);
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) {
+    log('Skipping version recovery: no pending update file');
+    return false;
+  }
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    const buffer = Buffer.alloc(4097);
+    if (!stat.isFile() || stat.size >= buffer.length || readSync(fd, buffer, 0, buffer.length, 0) !== stat.size) {
+      log('Skipping version recovery: invalid pending update file');
+      return false;
+    }
+    const text = buffer.toString('utf8', 0, stat.size);
+    const current = realpathSync(join(install, 'current'));
+    const previous = realpathSync(join(install, 'previous'));
+    const versions = realpathSync(join(install, 'versions'));
+    if (text === '') {
+      const trial = join(install, 'install-trial');
+      if (existsSync(trial) && current === realpathSync(trial) && dirname(current) === versions) return restoreInstalledTools(install);
+    } else {
+      const marker = JSON.parse(text);
+      if (marker?.to === basename(current) && marker.from === basename(previous) && current !== previous &&
+        dirname(current) === versions && dirname(previous) === versions) {
+        switchToPrevious(install);
+        return false;
+      }
+    }
+    log('Skipping version recovery: pending update does not match the installed versions');
+    return false;
+  } finally { closeSync(fd); }
 }
 
 export async function supervise(install: string, data: string, systemd: boolean): Promise<number> {
@@ -68,10 +110,15 @@ export async function supervise(install: string, data: string, systemd: boolean)
   const current = join(install, 'current');
   const previous = join(install, 'previous');
   let checking = existsSync(pending);
-  if (checking && existsSync(previous) && realpathSync(current) === realpathSync(previous)) {
-    // The privileged systemd helper has already switched versions.
-    unlinkSync(pending);
-    checking = false;
+  if (checking) {
+    const marker = readFileSync(pending, 'utf8');
+    const oldVersion = marker ? JSON.parse(marker).from : undefined;
+    if ((oldVersion && basename(realpathSync(current)) === oldVersion)
+        || (existsSync(previous) && realpathSync(current) === realpathSync(previous))) {
+      restoreUpdateSnapshot(install, data);
+      completeTrial(data);
+      checking = false;
+    }
   }
   let stopping = false;
 
@@ -80,7 +127,7 @@ export async function supervise(install: string, data: string, systemd: boolean)
     const child = fork(join(version, 'bin', 'abu-server.mjs'), ['daemon'], {
       cwd: version,
       execPath: join(version, 'node', 'bin', 'node'),
-      env: { ...process.env, ABU_DATA_DIR: data },
+      env: { ...process.env, ABU_DATA_DIR: data, ABU_RESOURCE_DIR: process.env.ABU_RESOURCE_DIR ?? join(version, 'resources') },
     });
     const finished = new Promise<number>((done) => {
       child.once('exit', (code) => done(code ?? 1));
@@ -96,7 +143,7 @@ export async function supervise(install: string, data: string, systemd: boolean)
       if (trial) {
         const result = await Promise.race([waitForStartup(child), finished.then(() => 'exited' as const)]);
         if (result === 'healthy') {
-          unlinkSync(pending);
+          completeTrial(data);
         } else if (!stopping) {
           if (result === 'timeout') child.kill('SIGKILL');
           await finished;
@@ -132,8 +179,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   } else if (process.argv[2] === '--restore-current') {
     if (process.env.EXIT_CODE === 'exited' && process.env.EXIT_STATUS === String(RESTORE_EXIT)) {
       // systemd runs this command as root. Only edit root-controlled version links.
-      if (restoreInstalledTools(install)) restartRestoredServices();
-      else switchToPrevious(install);
+      if (restorePendingVersion(install, data)) restartRestoredServices();
     }
   } else {
     process.exitCode = await supervise(install, data, process.env.ABU_SUPERVISOR_SYSTEMD === '1');

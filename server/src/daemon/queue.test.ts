@@ -3,7 +3,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { setSetting } from '../store/settings';
 import { openStore, type Store } from '../store/store';
-import { defaultSlots, enqueue, queueHead, queuePositions, slotCount } from './queue';
+import { defaultSlots, enqueue, firstFreshInQueue, queueHead, queuePositions, slotCount } from './queue';
 
 const GIB = 2 ** 30;
 const scratch = path.join(process.cwd(), '.agent');
@@ -57,5 +57,18 @@ describe('queue', () => {
     expect(queuePositions(db).map(({ runId, position }) => [runId, position])).toEqual([['r1', 0], ['r2', 1], ['r3', 2]]);
     db.db.prepare("DELETE FROM run_queue WHERE run_id = 'r1'").run();
     expect(queuePositions(db).map(({ runId, position }) => [runId, position])).toEqual([['r2', 0], ['r3', 1]]);
+  });
+
+  it('finds the first queued run that saved no continuation state', () => {
+    const db = open();
+    db.db.prepare("INSERT INTO conversations (id, title, location, status, created_at, updated_at) VALUES ('c', 't', 'cloud', 'idle', 0, 0)").run();
+    for (const [id, revision] of [['r1', 3], ['r2', null], ['r3', null]] as const) {
+      db.db.prepare("INSERT INTO runs (id, conversation_id, source, state, state_revision) VALUES (?, 'c', 'user', 'queued', ?)").run(id, revision);
+      enqueue(db, id);
+    }
+    expect(queueHead(db)).toBe('r1');
+    expect(firstFreshInQueue(db)).toBe('r2');
+    db.db.prepare("DELETE FROM run_queue WHERE run_id IN ('r2', 'r3')").run();
+    expect(firstFreshInQueue(db)).toBeUndefined();
   });
 });

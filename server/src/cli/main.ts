@@ -1,6 +1,7 @@
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import QRCode from 'qrcode';
-import { DEFAULT_ADMIN_SOCKET, daemonOptionsFrom, programPaths, startDaemon } from '../daemon/main';
+import { DEFAULT_ADMIN_SOCKET, WORKER_FILENAME, daemonOptionsFrom, startDaemon } from '../daemon/main';
 import { adminCall, AdminUnavailableError } from './adminClient';
 
 declare const __ABU_SERVER_VERSION__: string;
@@ -44,6 +45,10 @@ async function waitForDaemon(socket: string): Promise<unknown> {
   }
 }
 
+export function resolveWorkerPath(baseUrl = import.meta.url): string {
+  return fileURLToPath(new URL(`./${WORKER_FILENAME}`, baseUrl));
+}
+
 export async function main(argv: string[]): Promise<number> {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -70,7 +75,7 @@ export async function main(argv: string[]): Promise<number> {
     case 'daemon': {
       const daemon = await startDaemon(daemonOptionsFrom(process.env, {
         dataDir: values['data-dir'], adminSocket: values['admin-socket'], adminGroup: values['admin-group'], port: values.port,
-      }, __ABU_SERVER_VERSION__, programPaths(import.meta.url)));
+      }, __ABU_SERVER_VERSION__, resolveWorkerPath()));
       const stop = () => { void daemon.stop().then(() => process.exit(0)); };
       process.once('SIGTERM', stop);
       process.once('SIGINT', stop);

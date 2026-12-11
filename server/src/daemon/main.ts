@@ -1,7 +1,7 @@
 import { mkdirSync, rmSync } from 'node:fs';
+import { once } from 'node:events';
 import { availableParallelism, totalmem } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { PAIR_TCP_PORT } from '@abu/protocol';
 import { listDevices } from '../store/devices';
 import { createServerIdentity, setPrimaryRelay, type ServerIdentity } from '../store/identity';
@@ -14,18 +14,31 @@ import { pruneRequestResults } from '../link/idempotency';
 import { PairingService, type PairEntry } from '../link/pairing';
 import { defaultVersions, startLinkServices, type LinkServices } from '../link/services';
 import type { ServerVersions } from '../link/session';
-import type { DeviceToolDefinition } from '@abu/protocol/worker';
 import type { EnvDriver } from '../env/driver';
 import { EgressProxy } from '../env/egressProxy';
 import { selectEnvDriver } from '../env/select';
 import { AdminError, prepareAdminDirectory, startAdminSocket, type AdminHandler, type AdminSocket } from './adminSocket';
-import { registerRunMethods, RunService, type WorkerSettings } from './runs';
+import { listDeviceTools } from './connectors';
+import { registerRunMethods, RunService } from './runs';
 import { registerMigrationMethods } from './migration';
 import { libraryStagingDirectory } from './library';
+import { readWorkerSettings } from './workerSettings';
+import { AutomationService } from '../scheduler/timer';
+import { registerAutomationMethods } from '../scheduler/schedules';
+import { WebhookTls } from '../scheduler/tls';
+import { createWebhookHandler, createWebhookServer } from '../scheduler/webhooks';
+import { RpcFailure } from '../link/rpcFailure';
+import { RpcErrorCode } from '@abu/protocol';
 
 export const DEFAULT_DATA_DIR = '/var/lib/abu';
 // `/run/abu` belongs to abu-envctl (root, mode 1770), so the daemon keeps its own directory.
 export const DEFAULT_ADMIN_SOCKET = '/run/abu-admin/admin.sock';
+export const WORKER_FILENAME = 'abu-worker.mjs';
+export const DAEMON_REQUIRED_ENV = {
+  envImageVersion: 'ABU_ENV_IMAGE_VERSION',
+  resourceDir: 'ABU_RESOURCE_DIR',
+} as const;
+export const REQUIRED_DAEMON_ENV_VARS = Object.values(DAEMON_REQUIRED_ENV);
 /** Expired pairing codes and old events are cleared this often. */
 const SWEEP_INTERVAL_MS = 30_000;
 
@@ -40,6 +53,8 @@ export interface DaemonOptions {
   extend?: (services: DaemonServices) => void | Promise<void>;
   /** Task runs: the queue, worker processes and their environments. */
   runs?: RunsConfig;
+  webhookOrigin?: string;
+  acmeDirectoryUrl?: string;
 }
 
 export interface RunsConfig {
@@ -47,8 +62,6 @@ export interface RunsConfig {
   imageVersion: string;
   workerPath: string;
   resourceDir: string;
-  settings: () => WorkerSettings;
-  deviceTools: () => DeviceToolDefinition[];
 }
 
 export interface DaemonServices {
@@ -84,21 +97,58 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     primaryRelay: () => gate?.config.relayUrl,
   });
   let runs: RunService | undefined;
+  let automation: AutomationService | undefined;
+  const address = () => gate && ({
+    host: identity.addressLabel + '.' + gate.config.zone, addressKey: identity.addressKey,
+    generation: Number(getSetting(store, 'addressGeneration')), gate,
+  });
+  const tls = new WebhookTls({ dataDir: options.dataDir, now: store.now, address, directoryUrl: options.acmeDirectoryUrl });
+  const origin = () => {
+    if (options.webhookOrigin) return options.webhookOrigin;
+    const registered = address();
+    if (!registered) throw new RpcFailure(RpcErrorCode.invalidParams, 'A registered server address is required for webhook callbacks');
+    return 'https://' + registered.host;
+  };
+  const webhooks = {
+    tokenHash: (id: string) => automation?.triggers.tokenHash(id),
+    dispatch: async (id: string, payload: unknown) => { automation!.dispatch(id, payload); },
+    now: store.now,
+  };
+  const browser = createWebhookHandler({ ...webhooks, context: () => tls.context() });
+  function registerAutomations(link: LinkServices, service: AutomationService) {
+    registerAutomationMethods(link.router, {
+      schedules: service.schedules, triggers: service.triggers, origin, sourcesChanged: () => service.sources.refresh(),
+      checkSource: source => service.sources.check(source),
+      ensureCertificate: async () => { if (!options.webhookOrigin) await tls.ensureCertificate(); },
+    });
+  }
   const startLink = async () => {
-    const started = await startLinkServices({ store, identity, versions: options.versions, bindPort: options.port, gate: () => gate });
+    const started = await startLinkServices({ store, identity, versions: options.versions, bindPort: options.port, gate: () => gate, browser: () => browser });
     if (options.runs) registerRunMethods(started.router, () => runs!);
+    if (automation) registerAutomations(started, automation);
     return started;
   };
   let link = await startLink();
+  const localWebhook = options.runs && options.webhookOrigin ? createWebhookServer(webhooks) : undefined;
   if (options.runs) {
     runs = await RunService.start({
       store, events: () => link.events, envDriver: options.runs.envDriver(options.dataDir), imageVersion: options.runs.imageVersion,
       cpus: availableParallelism(), totalMemoryBytes: totalmem(),
-      workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir, settings: options.runs.settings,
-      deviceTools: options.runs.deviceTools, egress: (envId) => new EgressProxy(envId),
+      workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir,
+      // What the paired desktops synced, read again for each run.
+      settings: () => readWorkerSettings(store), deviceTools: () => listDeviceTools(store),
+      egress: (envId) => new EgressProxy(envId),
     });
+    automation = new AutomationService(store, runs, () => link.events);
+    registerAutomations(link, automation);
+    automation.start();
+    if (localWebhook) {
+      localWebhook.listen(7811, '127.0.0.1');
+      await once(localWebhook, 'listening');
+    }
   }
-  let scanLibrary = registerMigrationMethods(store, link);
+  const settingsSynced = () => runs?.settingsSynced();
+  let scanLibrary = registerMigrationMethods(store, link, settingsSynced);
   const librarySweep = setInterval(() => scanLibrary(), 1_000);
   librarySweep.unref();
   const entry: PairEntry = await pairing.startEntry(options.port, undefined, store.now);
@@ -112,7 +162,16 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   let cleanupFailures = 0;
   let cleanupError: string | null = null;
   let cleaning: Promise<void> | undefined;
+  let renewal: Promise<void> | undefined;
+  let certificateRenewalError: string | null = null;
   const sweep = setInterval(() => {
+    if (!renewal && automation && !options.webhookOrigin &&
+        store.db.prepare("SELECT 1 FROM triggers WHERE location='cloud' AND webhook_secret_id IS NOT NULL LIMIT 1").get()) {
+      renewal = Promise.allSettled([tls.renewIfDue()]).then(([result]) => {
+        if (result.status === 'rejected') certificateRenewalError = String(result.reason);
+        else if (result.value) certificateRenewalError = null;
+      }).finally(() => { renewal = undefined; });
+    }
     if (cleaning) return;
     cleaning = Promise.allSettled([pairing.sweep(), flushGateOperations(store, gate)]).then(results => {
       const failure = results.find(result => result.status === 'rejected');
@@ -138,6 +197,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
           devices: listDevices(store).length,
           connectedDevices: link.registry.connectedDeviceIds().size,
           cleanupFailures, cleanupError,
+          certificateRenewalError,
         };
       case 'pair.new':
         return pairing.newCode();
@@ -180,7 +240,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
         // The endpoint is bound with its relay list, so it is bound again with the new one.
         await link.stop();
         link = await startLink();
-        scanLibrary = registerMigrationMethods(store, link);
+        scanLibrary = registerMigrationMethods(store, link, settingsSynced);
         await options.extend?.(services());
         return { relay: config.relayUrl };
       }
@@ -193,7 +253,10 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     async stop() {
       clearInterval(librarySweep);
       clearInterval(sweep);
+      automation?.stop();
+      if (localWebhook) await new Promise<void>((resolve, reject) => localWebhook.close(err => err ? reject(err) : resolve()));
       await cleaning;
+      await renewal;
       await admin.close();
       await runs?.halt();
       await entry.close();
@@ -204,13 +267,11 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   };
 }
 
-/** The worker bundle sits beside the server bundle, and the program directory above `bin/` is the workers' resource directory. */
-export function programPaths(entryUrl: string): { workerPath: string; resourceDir: string } {
-  const entry = fileURLToPath(entryUrl);
-  return { workerPath: join(dirname(entry), 'worker.mjs'), resourceDir: dirname(dirname(entry)) };
-}
-
-export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: string; adminSocket?: string; adminGroup?: string; port?: string }, serverVersion: string, program: { workerPath: string; resourceDir: string }): DaemonOptions {
+export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: string; adminSocket?: string; adminGroup?: string; port?: string }, serverVersion: string, workerPath: string): DaemonOptions {
+  if (env.ABU_WEBHOOK_ORIGIN) {
+    const url = new URL(env.ABU_WEBHOOK_ORIGIN);
+    if (url.protocol !== 'https:' || url.href !== url.origin + '/') throw new Error('ABU_WEBHOOK_ORIGIN must be an HTTPS origin');
+  }
   const port = Number(args.port ?? env.ABU_PORT ?? PAIR_TCP_PORT);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`Invalid port ${String(args.port ?? env.ABU_PORT)}`);
   const required = (name: string): string => {
@@ -220,22 +281,17 @@ export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: stri
   };
   return {
     dataDir: args.dataDir ?? env.ABU_DATA_DIR ?? DEFAULT_DATA_DIR,
+    webhookOrigin: env.ABU_WEBHOOK_ORIGIN,
+    acmeDirectoryUrl: env.ABU_ACME_DIRECTORY_URL,
     adminSocket: args.adminSocket ?? env.ABU_ADMIN_SOCKET ?? DEFAULT_ADMIN_SOCKET,
     adminGroup: args.adminGroup,
     port,
     versions: defaultVersions(serverVersion),
     runs: {
       envDriver: selectEnvDriver,
-      // The installer (systemd unit and image.env) and compose.yaml give the daemon this name.
-      imageVersion: required('ABU_IMAGE_VERSION'),
-      workerPath: program.workerPath,
-      resourceDir: program.resourceDir,
-      settings: () => {
-        // The model and tool settings a worker runs with come from the desktop's library sync (W9).
-        throw new Error('No desktop has synced its settings to this server yet');
-      },
-      // The computer-only tool definitions arrive with the desktop's migration (W9 `listDeviceTools`).
-      deviceTools: () => [],
+      imageVersion: required(DAEMON_REQUIRED_ENV.envImageVersion),
+      workerPath,
+      resourceDir: required(DAEMON_REQUIRED_ENV.resourceDir),
     },
   };
 }

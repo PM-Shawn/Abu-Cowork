@@ -175,7 +175,9 @@ async function prepareNative(program) {
   await copyFile(source, join(destination, addon));
 }
 
-async function bundlePrograms(program) {
+export async function bundlePrograms(program) {
+  await mkdir(join(program, 'bin'), { recursive: true });
+  await mkdir(join(program, 'supervisor'), { recursive: true });
   run(process.execPath, [join(root, 'scripts/build-server.mjs')]);
   await build({
     entryPoints: [join(server, 'dist/abu.mjs')],
@@ -197,12 +199,14 @@ async function bundlePrograms(program) {
     bundle: true,
   });
   await cp(join(server, 'migrations'), join(program, 'migrations'), { recursive: true });
+  await cp(join(root, 'builtin-skills'), join(program, 'resources/builtin-skills'), { recursive: true });
   await copyFile(join(server, 'envctl/abu-envctl.service'), join(program, 'supervisor/abu-envctl.service'));
   await writeFile(join(program, 'bin/abu'), [
     '#!/bin/sh',
     'set -eu',
     'export ABU_ADMIN_SOCKET="${ABU_ADMIN_SOCKET:-/run/abu-admin/admin.sock}"',
     'program=$(dirname "$(readlink -f "$0")")',
+    'export ABU_RESOURCE_DIR="${ABU_RESOURCE_DIR:-$(dirname "$program")/resources}"',
     'exec "$program/../node/bin/node" "$program/abu-server.mjs" "$@"',
     '',
   ].join('\n'), { mode: 0o755 });
@@ -348,9 +352,10 @@ async function buildRelease(stage, cn, global, key) {
   console.log(`Release: ${relative(root, target)}/${artifact}`);
 }
 
-function programEntries(cpu) {
+export function programEntries(cpu) {
   return [
-    'bin/abu', 'bin/abu-server.mjs', 'bin/abu-worker.mjs', 'node/bin/node', 'migrations/0001_init.sql',
+    'bin/abu', 'bin/abu-server.mjs', 'bin/abu-worker.mjs', 'node/bin/node', 'migrations/0001_init.sql', 'migrations/0002_automations.sql',
+    'migrations/0003_external_ops_reminded_at.sql', 'resources/builtin-skills/init/SKILL.md',
     'supervisor/abu-envctl', 'supervisor/abu-envctl.service', 'supervisor/runsc', 'supervisor/abu-supervisor.mjs',
     'supervisor/gvisor-bin/gvisor_sentry',
     'node_modules/@abu/link-native/index.cjs', 'node_modules/@abu/link-native/package.json',

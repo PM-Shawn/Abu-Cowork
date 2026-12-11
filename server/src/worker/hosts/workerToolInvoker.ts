@@ -4,6 +4,10 @@ import type { ToolInvoker } from '@/core/agent/ports/toolInvoker';
 import type { ToolFileAccess } from '@/core/tools/fileOperation';
 import { getPermissionStrategy, type PermissionMode } from '@/core/permissions/permissionMode';
 import { analyzeCommand } from '@/core/tools/commandSafety';
+import { decideCommandUnderRunPermissionCeiling, decideFileUnderRunPermissionCeiling, decideToolUnderRunPermissionCeiling,
+  getReadOnlyRunToolAllowlist, getSafeRunToolAllowlist } from '@/core/permissions/runPermissionCeiling';
+import { matchesToolName } from '@/core/skill/toolFilter';
+import type { WorkerStartParams } from '@abu/protocol/worker';
 import { reviewAction } from '@/core/safety/reviewer';
 import { delegateDefinition } from './workerDelegation';
 import { toolResultToString } from '@/core/tools/toolResultToString';
@@ -27,6 +31,7 @@ const FILE_TOOLS: readonly ToolDefinition[] = [readFileTool, writeFileTool, edit
 type Gate = { decision: 'allow' } | { decision: 'deny'; reason: string } | { decision: 'confirm'; detail: WaitDetail };
 
 export interface WorkerToolInvokerOptions {
+  ceiling?: WorkerStartParams['runPermissionCeiling'];
   daemon: Pick<DaemonChannel, 'request'>;
   env: EnvFiles;
   conversationId: string;
@@ -45,6 +50,10 @@ export interface WorkerToolInvokerOptions {
  */
 export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
   const strategy = getPermissionStrategy(options.permissionMode);
+  const ceiling = options.ceiling ?? null;
+  const roster = ceiling?.capability === 'read_tools' ? getReadOnlyRunToolAllowlist()
+    : ceiling?.capability === 'safe_tools' ? getSafeRunToolAllowlist()
+    : ceiling && 'allowedTools' in ceiling ? ceiling.allowedTools : undefined;
   const owned = new WeakSet<ToolFileAccess>();
   const catalog = new Map<string, ToolDefinition>();
   catalog.set(delegateDefinition.name, { ...delegateDefinition, execute: options.delegate });
@@ -82,11 +91,21 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
   }
 
   async function gate(name: string, input: Record<string, unknown>, toolUseId: string): Promise<Gate> {
+    const toolDecision = decideToolUnderRunPermissionCeiling(ceiling, name, input);
+    if (toolDecision.decision === 'deny') return { decision: 'deny', reason: toolDecision.reason! };
+    if (ceiling && FILE_TOOLS.some(tool => tool.name === name)) {
+      const target = path.posix.resolve(ENV_WORKSPACE, typeof input.path === 'string' ? input.path : '.');
+      const write = name === writeFileTool.name || name === editFileTool.name;
+      const decision = decideFileUnderRunPermissionCeiling(ceiling, write ? 'write' : 'read', target === ENV_WORKSPACE || target.startsWith(ENV_WORKSPACE + '/'));
+      if (decision.decision === 'deny') return { decision: 'deny', reason: decision.reason! };
+    }
     if (name !== runCommandTool.name) return { decision: 'allow' };
     const parsed = commandInput.safeParse(input);
     if (!parsed.success) return { decision: 'deny', reason: `Error: Invalid command arguments: ${parsed.error.issues[0].message}` };
     const { command } = parsed.data;
     const analysis = analyzeCommand(command);
+    const commandDecision = decideCommandUnderRunPermissionCeiling(ceiling, { command, level: analysis.level, reason: analysis.reason }, analysis.readOnly, 'inside');
+    if (commandDecision.decision === 'deny') return { decision: 'deny', reason: commandDecision.reason! };
     const t = getI18n();
     if (analysis.level === 'block') return { decision: 'deny', reason: `Error: ${t.commandConfirm.blocked}: ${analysis.reason}` };
     // The task environment is the isolation boundary: no command writes outside it.
@@ -124,7 +143,7 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
 
   const invoker: ToolInvoker = {
     failureMode: 'terminate',
-    getAllTools: () => [...catalog.values()].map(tool => ({
+    getAllTools: () => [...catalog.values()].filter(tool => !roster || roster.some(pattern => matchesToolName(tool.name, pattern))).map(tool => ({
       ...tool,
       execute: (input: Record<string, unknown>, context?: ToolExecutionContext) => invoker.executeAnyTool(tool.name, input, undefined, undefined, context),
     })),

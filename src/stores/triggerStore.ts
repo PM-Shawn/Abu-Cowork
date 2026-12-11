@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { immer } from 'zustand/middleware/immer';
+import type { AutomationHandover } from '@/types/schedule';
 import { generateId } from '@/lib/utils';
 import type {
   Trigger,
@@ -33,6 +34,10 @@ export interface EditorTemplateDefaults {
 
 interface TriggerState {
   triggers: Record<string, Trigger>;
+  cloudTriggers: Record<string, Trigger>;
+  desktopHistory: Record<string, Trigger>;
+  pendingAdoptions: Record<string, AutomationHandover<Trigger>>;
+  pendingReleases: Record<string, AutomationHandover<Trigger>>;
   // UI state (not persisted)
   selectedTriggerId: string | null;
   showEditor: boolean;
@@ -43,6 +48,12 @@ interface TriggerState {
 interface TriggerActions {
   // CRUD
   upsert: (trigger: Trigger) => void;
+  beginAdoption: (handover: AutomationHandover<Trigger>) => void;
+  finishAdoption: (id: string) => void;
+  receiveCloudTrigger: (trigger: Trigger) => void;
+  beginRelease: (handover: AutomationHandover<Trigger>) => void;
+  finishRelease: (id: string) => void;
+  receiveDeviceTrigger: (trigger: Trigger) => void;
   createTrigger: (data: {
     name: string;
     description?: string;
@@ -99,6 +110,10 @@ export const useTriggerStore = create<TriggerStore>()(
   persist(
     immer((set, get) => ({
       triggers: {},
+      cloudTriggers: {},
+      desktopHistory: {},
+      pendingAdoptions: {},
+      pendingReleases: {},
       selectedTriggerId: null,
       showEditor: false,
       editingTriggerId: null,
@@ -110,6 +125,29 @@ export const useTriggerStore = create<TriggerStore>()(
           state.triggers[trigger.id] = trigger;
         });
       },
+
+      beginAdoption: (handover) => set((state) => { state.pendingAdoptions[handover.definition.id] = handover; }),
+      finishAdoption: (id) => set((state) => { delete state.pendingAdoptions[id]; }),
+      receiveCloudTrigger: (trigger) => set((state) => {
+        const desktop = state.triggers[trigger.id];
+        if (desktop) state.desktopHistory[trigger.id] = desktop;
+        delete state.triggers[trigger.id];
+        delete state.pendingAdoptions[trigger.id];
+        state.cloudTriggers[trigger.id] = trigger;
+      }),
+      beginRelease: (handover) => set((state) => { state.pendingReleases[handover.definition.id] = handover; }),
+      finishRelease: (id) => set((state) => { delete state.pendingReleases[id]; }),
+      receiveDeviceTrigger: (trigger) => set((state) => {
+        const history = state.desktopHistory[trigger.id];
+        state.triggers[trigger.id] = {
+          ...trigger,
+          runs: history?.runs ?? [],
+          totalRuns: history?.totalRuns ?? 0,
+          lastTriggeredAt: history?.lastTriggeredAt,
+        };
+        delete state.desktopHistory[trigger.id];
+        delete state.cloudTriggers[trigger.id];
+      }),
 
       createTrigger: (data) => {
         const id = generateId();
@@ -175,7 +213,7 @@ export const useTriggerStore = create<TriggerStore>()(
       // Run tracking
       appendRun: (run) => {
         set((state) => {
-          const trigger = state.triggers[run.triggerId];
+          const trigger = state.triggers[run.triggerId] ?? state.desktopHistory[run.triggerId];
           if (!trigger) return;
           trigger.runs.unshift(run);
           if (trigger.runs.length > MAX_RUNS_PER_TRIGGER) {
@@ -188,7 +226,7 @@ export const useTriggerStore = create<TriggerStore>()(
 
       updateRun: (id, patch) => {
         set((state) => {
-          for (const trigger of Object.values(state.triggers)) {
+          for (const trigger of [...Object.values(state.triggers), ...Object.values(state.desktopHistory)]) {
             const run = trigger.runs.find((record) => record.id === id);
             if (!run) continue;
             Object.assign(run, patch);
@@ -310,11 +348,20 @@ export const useTriggerStore = create<TriggerStore>()(
     })),
     {
       name: 'abu-triggers',
-      version: 4,
+      version: 5,
       partialize: (state) => ({
         triggers: state.triggers,
+        desktopHistory: state.desktopHistory,
+        pendingAdoptions: state.pendingAdoptions,
+        pendingReleases: state.pendingReleases,
       }),
       migrate: (persisted, version) => {
+        if (version < 5) {
+          const state = persisted as Partial<TriggerState>;
+          state.desktopHistory ??= {};
+          state.pendingAdoptions ??= {};
+          state.pendingReleases ??= {};
+        }
         // v1 → v2: TriggerRun gains outputStatus/outputError/outputSentAt; Trigger gains output
         // No data transformation needed — new fields are optional
         if (version < 2) {

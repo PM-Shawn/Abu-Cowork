@@ -1,0 +1,95 @@
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useScheduleStore } from '@/stores/scheduleStore';
+import { useToastStore } from '@/stores/toastStore';
+import { useTriggerStore } from '@/stores/triggerStore';
+import type { ScheduledTask } from '@/types/schedule';
+import { CloudDisconnectedError, CloudRpcError, type CloudEvent, type PairedServer } from './client';
+import { cloudConnection, type CloudSnapshot } from './connection';
+
+vi.mock('./bridge', async (importOriginal) => ({ ...(await importOriginal<typeof import('./bridge')>()), isCloudAvailable: () => true }));
+
+const office: PairedServer = { deviceId: 'd1', serverId: 'office', serverName: 'Office', serverEndpointId: 'e1' };
+const report: ScheduledTask = {
+  id: 'report', name: 'Report', prompt: 'Summarize', status: 'active', location: 'cloud', timezone: 'Asia/Shanghai',
+  schedule: { frequency: 'daily', time: { hour: 9, minute: 0 } }, createdAt: 1, updatedAt: 2, totalRuns: 0, runs: [],
+};
+
+describe('startAutomationConnection', () => {
+  let snapshot: CloudSnapshot;
+  let changed: () => void;
+  let received: (event: CloudEvent) => void;
+  const call = vi.fn();
+
+  function publish(next: CloudSnapshot) {
+    snapshot = next;
+    changed();
+  }
+
+  beforeEach(async () => {
+    snapshot = { status: 'loading', server: null, revision: 0 };
+    vi.spyOn(cloudConnection, 'start').mockResolvedValue();
+    vi.spyOn(cloudConnection, 'getSnapshot').mockImplementation(() => snapshot);
+    vi.spyOn(cloudConnection, 'subscribe').mockImplementation((listener) => { changed = listener; return () => {}; });
+    vi.spyOn(cloudConnection, 'onEvent').mockImplementation((listener) => { received = listener; return () => {}; });
+    vi.spyOn(cloudConnection, 'automationSession').mockImplementation(() =>
+      snapshot.status === 'connected' ? { serverId: snapshot.server!.serverId, call, capabilities: ['schedules', 'triggers'] } : null);
+    call.mockImplementation(async (method: string) => {
+      if (method === 'schedules.list') return { items: [report] };
+      if (method === 'triggers.list') return { items: [] };
+      throw new Error(`Unexpected RPC: ${method}`);
+    });
+    useScheduleStore.setState({ tasks: {}, cloudTasks: {}, desktopHistory: {}, pendingAdoptions: {}, pendingReleases: {} });
+    useTriggerStore.setState({ triggers: {}, cloudTriggers: {}, desktopHistory: {}, pendingAdoptions: {}, pendingReleases: {} });
+    useToastStore.setState({ toasts: [] });
+    const { startAutomationConnection } = await import('./automationConnection');
+    startAutomationConnection();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    call.mockReset();
+  });
+
+  it('reads the cloud automations once per connection and again after a run notification', async () => {
+    publish({ status: 'connected', server: office, revision: 1 });
+    await vi.waitFor(() => expect(useScheduleStore.getState().cloudTasks).toEqual({ report }));
+    publish({ status: 'connected', server: office, revision: 1 });
+    expect(call).toHaveBeenCalledTimes(2);
+
+    received({ seq: 4, type: 'notification', payload: { kind: 'scheduleDone' } });
+    await vi.waitFor(() => expect(call).toHaveBeenCalledTimes(4));
+    expect(call.mock.calls.map(([method]) => method)).toEqual(['schedules.list', 'triggers.list', 'schedules.list', 'triggers.list']);
+  });
+
+  it('tells the person in the interface language why a cloud automation did not run, and reads the history again', async () => {
+    publish({ status: 'connected', server: office, revision: 1 });
+    await vi.waitFor(() => expect(call).toHaveBeenCalledTimes(2));
+    received({ seq: 5, type: 'automation.failed', payload: { kind: 'trigger', automationId: 'web', name: 'Alert', reason: 'eventTooLarge' } });
+    received({ seq: 6, type: 'automation.failed', payload: { kind: 'schedule', automationId: 'report', name: 'Report', reason: 'eventQueueFull' } });
+    await vi.waitFor(() => expect(call).toHaveBeenCalledTimes(6));
+    expect(useToastStore.getState().toasts.map(({ type, title, message }) => ({ type, title, message }))).toEqual([
+      { type: 'error', title: 'Trigger "Alert" failed', message: 'The event carried too much data and did not run. Have the sender send only what the task needs.' },
+      { type: 'error', title: 'Task "Report" failed', message: 'Too many events were waiting for the previous run to finish, so this one did not run.' },
+    ]);
+  });
+
+  it('forgets the previous server\'s automations when another server is paired', async () => {
+    publish({ status: 'connected', server: office, revision: 1 });
+    await vi.waitFor(() => expect(useScheduleStore.getState().cloudTasks).toEqual({ report }));
+    publish({ status: 'offline', server: { ...office, serverId: 'home' }, revision: 1 });
+    expect(useScheduleStore.getState().cloudTasks).toEqual({});
+  });
+
+  it('shows a refusal from the server and stays quiet about a lost connection', async () => {
+    call.mockRejectedValueOnce(new CloudRpcError(-32603, 'Server is busy'));
+    publish({ status: 'connected', server: office, revision: 1 });
+    await vi.waitFor(() => expect(useToastStore.getState().toasts).toHaveLength(1));
+    expect(useToastStore.getState().toasts[0]).toMatchObject({ type: 'error', message: 'Server is busy' });
+
+    call.mockRejectedValueOnce(new CloudDisconnectedError());
+    publish({ status: 'connected', server: office, revision: 2 });
+    await vi.waitFor(() => expect(call).toHaveBeenCalledTimes(2));
+    expect(useToastStore.getState().toasts).toHaveLength(1);
+  });
+});

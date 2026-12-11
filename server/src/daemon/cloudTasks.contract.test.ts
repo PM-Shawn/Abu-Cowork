@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import listRequest from '../../../protocol/fixtures/v1/conversations.list.request.json';
 import listed from '../../../protocol/fixtures/v1/conversations.list.response.json';
 import estimated from '../../../protocol/fixtures/v1/uploads.estimate.response.json';
 import { MethodRouter } from '../link/session';
@@ -38,10 +39,11 @@ it('lists cloud conversations with what a queued or waiting one waits for, as th
     insert.run(item.id, item.title, item.location, item.locationCurrent ? 1 : 0, item.deviceId ?? null, item.origin?.deviceId ?? null,
       item.origin?.path ?? null, item.workspaceKind ?? null, item.workspaceKind ? item.id : null, item.status, item.writeBackPending ? 1 : 0, item.updatedAt);
   }
-  for (const id of listed.result.deletedIds) {
-    fixture.store.db.prepare(`INSERT INTO conversations (id, title, location, workspace_kind, status, created_at, updated_at, deleted_at)
-      VALUES (?, 'Deleted', 'cloud', 'empty', 'idle', 1, 1, 1)`).run(id);
-  }
+  const deleted = fixture.store.db.prepare(`INSERT INTO conversations (id, title, location, workspace_kind, status, created_at, updated_at, deleted_at)
+    VALUES (?, 'Deleted', 'cloud', 'empty', 'idle', 1, 1, ?)`);
+  for (const id of listed.result.deletedIds) deleted.run(id, listed.result.deletedCursor);
+  // A deletion the computer read with its previous list.
+  deleted.run('conversation-6', listRequest.params.deletedSince);
   const run = fixture.store.db.prepare("INSERT INTO runs (id, conversation_id, source, state) VALUES (?, ?, 'user', ?)");
   run.run('run-3', 'conversation-3', 'queued');
   fixture.store.db.prepare('INSERT INTO run_queue (run_id, enqueued_at) VALUES (?, 1)').run('run-3');
@@ -50,7 +52,7 @@ it('lists cloud conversations with what a queued or waiting one waits for, as th
     VALUES ('approval-1', 'run-4', 'conversation-4', 'tool-1', 'Deletes files', ?, 0, 'pending', 1)`)
     .run(JSON.stringify({ kind: 'approval', toolName: 'run_command' }));
 
-  expect(await session.client.call('conversations.list', {})).toEqual(listed.result);
+  expect(await session.client.call('conversations.list', listRequest.params)).toEqual(listed.result);
 });
 
 it('answers the space before sending and offers the speed test as the shared response', async () => {

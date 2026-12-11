@@ -12,6 +12,9 @@ export type ServerSettingKey =
  */
 export const DATA_EPOCH_SQL = "(SELECT value FROM settings WHERE key='dataEpoch')";
 
+/** The `settings` key of a conversation's location revision, which each change of its location increases. */
+export const locationRevisionKey = (id: string) => 'handoff:revision:' + id;
+
 export function getSetting(store: Store, key: ServerSettingKey): string | undefined {
   const row = store.db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined;
   return row?.value;

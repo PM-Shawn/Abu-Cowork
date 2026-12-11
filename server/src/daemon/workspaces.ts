@@ -127,9 +127,15 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       }));
     },
 
-    /** Conversations deleted on the server: the cleanup removes their files and keeps their records. */
-    deletedIds(): string[] {
-      return (store.db.prepare('SELECT id FROM conversations WHERE deleted_at IS NOT NULL ORDER BY id').all() as Array<{ id: string }>).map(row => row.id);
+    /**
+     * Conversations deleted on the server after `since`: the cleanup removes their files and keeps
+     * their records. Each deletion has its own time (`conversations.delete`), so the cursor, the
+     * latest of those times, splits the deletions a computer read from the ones it has not.
+     */
+    deleted(since?: number): { deletedIds: string[]; deletedCursor: number } {
+      const rows = store.db.prepare('SELECT id FROM conversations WHERE deleted_at > ? ORDER BY id').all(since ?? -1) as Array<{ id: string }>;
+      const cursor = store.db.prepare('SELECT COALESCE(MAX(deleted_at),0) AS cursor FROM conversations').get() as { cursor: number };
+      return { deletedIds: rows.map(row => row.id), deletedCursor: Number(cursor.cursor) };
     },
   };
 }
@@ -139,5 +145,5 @@ export type Tasks = ReturnType<typeof createTasks>;
 export function registerTaskMethods(router: MethodRouter, tasks: Tasks): void {
   router.register('tasks.create', (params, context) => tasks.create(context.device.deviceId, params));
   router.register('tasks.send', (params, context) => tasks.send(context.device.deviceId, params.conversationId, params.message));
-  router.register('conversations.list', () => ({ items: tasks.list(), deletedIds: tasks.deletedIds() }));
+  router.register('conversations.list', ({ deletedSince }) => ({ items: tasks.list(), ...tasks.deleted(deletedSince) }));
 }

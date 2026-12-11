@@ -1,1 +1,1 @@
-{"jsonrpc":"2.0","id":1,"method":"conversations.list","params":{}}
+{"jsonrpc":"2.0","id":1,"method":"conversations.list","params":{"deletedSince":1796860700000}}

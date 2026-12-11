@@ -873,6 +873,12 @@ export class RunService {
       : attempt.killedAfterStop ? { stopReason: 'aborted', roundsUsed: 0 } : undefined;
     if (run.state !== 'running') {
       await this.pauseEnvironment(runId, conversationId);
+    } else if (run.error === 'restoredElsewhere' && this.leftCloud(conversationId)) {
+      // A computer took the conversation back: its run ends as stopped however the worker ended,
+      // and waits for nobody, since the cloud no longer holds the conversation.
+      await this.pauseEnvironment(runId, conversationId);
+      if (this.halted) return;
+      await this.end(runId, 'stopped');
     } else if (settled?.stopReason === 'suspended') {
       await this.pauseEnvironment(runId, conversationId);
       if (this.halted) return;
@@ -909,6 +915,10 @@ export class RunService {
   }
 
   /** The move back that stopped the run's worker at a step boundary was cancelled after the worker took the stop. */
+  private leftCloud(conversationId: string): boolean {
+    return this.store.db.prepare("SELECT 1 FROM conversations WHERE id=? AND location<>'cloud'").get(conversationId) !== undefined;
+  }
+
   private cancelledAtBoundary(run: RunRow): boolean {
     return !pendingHandoff(this.store, run.conversation_id) && existsSync(boundaryFilePath(this.store.dataDir, run.conversation_id, run.id));
   }
@@ -1368,6 +1378,18 @@ export class RunService {
     while (this.work.size) await Promise.allSettled([...this.work]);
     this.jobRecords.close();
   }
+}
+
+/**
+ * The run service once `RunService.start` returned. The link takes requests while it starts: a
+ * method that needs the service before then answers `requestConflict`, and the computer sends it again.
+ */
+export function startedRunService(get: () => RunService | undefined): () => RunService {
+  return () => {
+    const service = get();
+    if (!service) throw new RpcFailure(RpcErrorCode.requestConflict, 'The server is still starting; send the request again later');
+    return service;
+  };
 }
 
 /** The session methods that act on runs (tech plan §8.3). */

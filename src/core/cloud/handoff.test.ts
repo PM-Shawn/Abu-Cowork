@@ -19,7 +19,7 @@ const env = vi.hoisted(() => ({
   call: vi.fn(), request: vi.fn(), findRunSessionForConversation: vi.fn(), updateIndexEntry: vi.fn(), atomicWriteText: vi.fn(),
   dispatch: vi.fn(), status: 'connected', serverId: 'server', dataEpoch: 'epoch-1',
   readConversationFiles: vi.fn(),
-  mirrorReclaimedConversation: vi.fn(),
+  mirrorReclaimedConversation: vi.fn(async () => {}),
   loadIndex: vi.fn(),
   loadMessages: vi.fn(),
   installedFiles: new Map<string, string>(),
@@ -49,7 +49,7 @@ vi.mock('@/core/session/conversationStorage', async importOriginal => ({
   loadMessages: env.loadMessages,
 }));
 vi.mock('./conversationMirror', () => ({
-  allowConversationMirror: vi.fn(), readConversationFiles: env.readConversationFiles, mirrorReclaimedConversation: env.mirrorReclaimedConversation,
+  allowConversationMirror: vi.fn(), mirrorAllowed: () => false, readConversationFiles: env.readConversationFiles, mirrorReclaimedConversation: env.mirrorReclaimedConversation,
 }));
 vi.mock('./migrationManifest', () => ({
   deviceOnlyConnectors: () => [{ id: 'local', name: 'office' }, { id: 'other', name: 'unused' }],
@@ -106,7 +106,7 @@ it('takes back the conversations it can write whose places a restored server bro
     ['elsewhere', { location: 'cloud', locationCurrent: true }], ['local', { location: 'device', deviceId: 'office', locationCurrent: true }],
   ]);
   env.call.mockImplementation(async (method: string, params: { conversationId: string }) => {
-    if (method === 'conversations.list') return { items: [...places].map(([id, place]) => ({ id, ...place })), deletedIds: [] };
+    if (method === 'conversations.list') return { items: [...places].map(([id, place]) => ({ id, ...place })), deletedIds: [], deletedCursor: 0 };
     if (method === 'handoff.pending') return { items: [], nextAfter: null };
     if (method === 'handoff.reclaim') places.set(params.conversationId, { location: 'device', deviceId: 'office', locationCurrent: true });
     return { ok: true };
@@ -116,14 +116,14 @@ it('takes back the conversations it can write whose places a restored server bro
   await resumePendingHandoffs();
   expect(reclaimed()).toEqual([]);
   expect(env.updateIndexEntry).not.toHaveBeenCalled();
-  expect(useHandoffStore.getState().epochs).toEqual({ server: 'epoch-1' });
+  expect(useHandoffStore.getState().epochs).toEqual({ server: { dataEpoch: 'epoch-1', deletedCursor: 0 } });
   // The server restored a backup: each place it shows comes from before the restore.
   env.dataEpoch = 'epoch-2';
   for (const [id, place] of places) places.set(id, { ...place, locationCurrent: false });
   await resumePendingHandoffs();
   expect(reclaimed()).toEqual(['notes', 'local']);
   expect(env.mirrorReclaimedConversation.mock.calls.map(([, , meta]) => meta.id)).toEqual(['notes', 'local']);
-  expect(useHandoffStore.getState().epochs).toEqual({ server: 'epoch-2' });
+  expect(useHandoffStore.getState().epochs).toEqual({ server: { dataEpoch: 'epoch-2', deletedCursor: 0 } });
   expect(useHandoffStore.getState().conversations.notes).toBe('device');
   // Both places are now set under the current number on this computer.
   await resumePendingHandoffs();
@@ -194,7 +194,7 @@ it.each(['accepted', 'rejected', 'abandoned'])('settles the original outgoing re
   const place = outcome === 'accepted' ? { location: 'cloud' } : { location: 'device', deviceId: 'office' };
   env.call.mockImplementation(async method => {
     if (method === 'handoff.settle') return { state: outcome };
-    if (method === 'conversations.list') return { items: [{ id: 'notes', ...place, locationCurrent: true }], deletedIds: [] };
+    if (method === 'conversations.list') return { items: [{ id: 'notes', ...place, locationCurrent: true }], deletedIds: [], deletedCursor: 0 };
     return { items: [], nextAfter: null };
   });
   await resumePendingHandoffs();
@@ -417,7 +417,7 @@ it('continues the restored queue after exiting between two desktop dispatches', 
     ] } };
   await expect(receiveHandoffReady(ready)).rejects.toThrow('Renderer exited');
   const storage = localStorage.getItem('abu-cloud-handoff')!;
-  expect(JSON.parse(storage)).toMatchObject({ version: 5, state: { installed: { [id]: { completed: true } } } });
+  expect(JSON.parse(storage)).toMatchObject({ version: 6, state: { installed: { [id]: { completed: true } } } });
   useHandoffStore.setState({ installed: {}, incoming: {} });
   localStorage.setItem('abu-cloud-handoff', storage);
   await useHandoffStore.persist.rehydrate();

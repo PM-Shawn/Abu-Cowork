@@ -11,7 +11,7 @@ import type { RuntimeLoopState } from '@/core/agent/runtimeContinuation';
 import type { EventLog } from '../link/events';
 import { RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter, Session } from '../link/session';
-import { DATA_EPOCH_SQL } from '../store/settings';
+import { DATA_EPOCH_SQL, locationRevisionKey } from '../store/settings';
 import type { Store } from '../store/store';
 import type { RunService } from './runs';
 import { conversationDirectory, makeDirectory, RUN_STATE_FILENAME } from './runState';
@@ -27,7 +27,6 @@ const continuation = 'The conversation has moved. Continue from the last complet
 const key = (id: string) => 'handoff:pending:' + id;
 const readyKey = (id: string) => 'handoff:ready:' + id;
 const reservationKey = (id: string) => PENDING_MIRROR_PREFIX + id;
-const revisionKey = (id: string) => 'handoff:revision:' + id;
 const completedKey = (id: string) => 'handoff:completed:' + id;
 const PENDING_LIMIT = 20;
 const PENDING_PAGE_SIZE = 5;
@@ -90,13 +89,13 @@ function clearHandoff(store: Store, id: string): void {
 }
 
 export function locationRevision(store: Store, id: string): number {
-  return Number(store.db.prepare('SELECT value FROM settings WHERE key=?').get(revisionKey(id))?.value ?? 0);
+  return Number(store.db.prepare('SELECT value FROM settings WHERE key=?').get(locationRevisionKey(id))?.value ?? 0);
 }
 
 function increaseRevision(store: Store, id: string, deviceId: string) {
   store.db.prepare(`INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,?,?,?)
     ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at,updated_by_device_id=excluded.updated_by_device_id`)
-    .run(revisionKey(id), String(locationRevision(store, id) + 1), store.now(), deviceId);
+    .run(locationRevisionKey(id), String(locationRevision(store, id) + 1), store.now(), deviceId);
 }
 
 function read(directory: string, name: string): string | null {
@@ -145,7 +144,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
   changes: (id: string) => Promise<Changes>) {
   const finished = ({ conversationId }: { conversationId: string }) => requireFinishedFileOps(store, conversationId);
   for (const method of ['handoff.readCopy', 'handoff.toCloud', 'handoff.pending.read', 'handoff.toDevice.request', 'handoff.cancel',
-    'handoff.reclaim', 'handoff.toDevice.complete'] as const) router.guard(method, finished);
+    'handoff.reclaim', 'handoff.release', 'handoff.toDevice.complete'] as const) router.guard(method, finished);
   function bundle(id: string, preparing = false): Bundle {
     const dir = conversationDirectory(store.dataDir, id);
     const meta = service().goals.reader.getIndexEntry(id);
@@ -454,6 +453,19 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
     increaseRevision(store, id, device.deviceId);
     service().goals.activations.delete(id);
+    return { ok: true };
+  });
+  router.register('handoff.release', ({ conversationId: id }, { device }) => {
+    const row = store.db.prepare(`SELECT location,device_id,location_epoch IS ${DATA_EPOCH_SQL} AS current
+      FROM conversations WHERE id=? AND deleted_at IS NULL`).get(id);
+    if (!row) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown conversation');
+    if (device.type !== 'desktop') invalidSender();
+    // Only the computer the restored backup shows gives a conversation back; a place set since the restore stays.
+    if (row.current || row.location !== 'device' || row.device_id !== device.deviceId) return { state: 'elsewhere' };
+    store.db.prepare(`UPDATE conversations SET location='cloud',location_epoch=${DATA_EPOCH_SQL},device_id=NULL WHERE id=?`).run(id);
+    // The mirror cursor came with the backup; a computer that moves the conversation back starts a new one.
+    store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
+    increaseRevision(store, id, device.deviceId);
     return { ok: true };
   });
   router.onFailure('handoff.toDevice.complete', ({ conversationId: id, requestId }, device, error) => {

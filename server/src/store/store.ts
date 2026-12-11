@@ -5,10 +5,11 @@ import initSql from '../../migrations/0001_init.sql?raw';
 import automationsSql from '../../migrations/0002_automations.sql?raw';
 import externalOpsRemindedAtSql from '../../migrations/0003_external_ops_reminded_at.sql?raw';
 import handoffStorageSql from '../../migrations/0004_handoff_storage.sql?raw';
+import locationEpochSql from '../../migrations/0005_location_epoch.sql?raw';
 import { createSecretBox, type SecretBox } from './secrets';
 
-export const SCHEMA_VERSION = 4;
-const MIGRATIONS: readonly string[] = [initSql, automationsSql, externalOpsRemindedAtSql, handoffStorageSql];
+export const SCHEMA_VERSION = 5;
+const MIGRATIONS: readonly string[] = [initSql, automationsSql, externalOpsRemindedAtSql, handoffStorageSql, locationEpochSql];
 
 export type Clock = () => number;
 

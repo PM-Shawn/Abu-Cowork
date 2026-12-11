@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import initSql from '../../migrations/0001_init.sql?raw';
 import automationsSql from '../../migrations/0002_automations.sql?raw';
 import remindedAtSql from '../../migrations/0003_external_ops_reminded_at.sql?raw';
+import handoffStorageSql from '../../migrations/0004_handoff_storage.sql?raw';
 import { openStore, SCHEMA_VERSION } from './store';
 import { getSetting, setSetting } from './settings';
 import { enqueueRun } from './queue';
@@ -113,14 +114,14 @@ describe('store', () => {
       store.close();
     });
 
-    it('gives the conversations of a schema version 3 database the current data number as the number of their places, and none when there is no number', () => {
+    it('upgrades a schema version 4 database to 5, giving its conversations the current data number as the number of their places, and none when there is no number', () => {
       const open = (epoch: string | null) => {
         const dir = testDir();
         dirs.push(dir);
         const path = join(dir.path, 'abu.db');
         const old = new DatabaseSync(path);
-        for (const sql of [initSql, automationsSql, remindedAtSql]) old.exec(sql);
-        old.exec('PRAGMA user_version = 3');
+        for (const sql of [initSql, automationsSql, remindedAtSql, handoffStorageSql]) old.exec(sql);
+        old.exec('PRAGMA user_version = 4');
         if (epoch) old.prepare("INSERT INTO settings(key,value,updated_at) VALUES('dataEpoch',?,1)").run(epoch);
         old.prepare("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES('cloud','Cloud','cloud','finished',1,2)").run();
         old.prepare("INSERT INTO conversations(id,title,location,device_id,status,created_at,updated_at) VALUES('desk','Desk','device','d','finished',1,2)").run();
@@ -128,6 +129,7 @@ describe('store', () => {
         return openStore(path, manualClock());
       };
       const numbered = open('epoch-1');
+      expect(numbered.db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 5 });
       expect(numbered.db.prepare('SELECT id,location_epoch FROM conversations ORDER BY id').all())
         .toEqual([{ id: 'cloud', location_epoch: 'epoch-1' }, { id: 'desk', location_epoch: 'epoch-1' }]);
       numbered.close();

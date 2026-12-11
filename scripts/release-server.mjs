@@ -329,7 +329,8 @@ async function buildRelease(stage, cn, global, key) {
 export function programEntries(cpu) {
   return [
     'bin/abu', 'bin/abu-server.mjs', 'bin/abu-worker.mjs', 'node/bin/node', 'migrations/0001_init.sql', 'migrations/0002_automations.sql',
-    'migrations/0003_external_ops_reminded_at.sql', 'migrations/0004_handoff_storage.sql', 'resources/builtin-skills/init/SKILL.md',
+    'migrations/0003_external_ops_reminded_at.sql', 'migrations/0004_handoff_storage.sql', 'migrations/0005_location_epoch.sql',
+    'resources/builtin-skills/init/SKILL.md',
     'supervisor/abu-envctl', 'supervisor/abu-envctl.service', 'supervisor/runsc', 'supervisor/abu-supervisor.mjs',
     'node_modules/@abu/link-native/index.cjs', 'node_modules/@abu/link-native/package.json',
     `node_modules/@abu/link-native/abu-link-native.linux-${cpu}-gnu.node`,

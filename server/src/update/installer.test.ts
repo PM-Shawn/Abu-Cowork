@@ -182,6 +182,18 @@ describe('安装命令', () => {
     expect(unitSection).toEqual(expect.arrayContaining(['StartLimitIntervalSec=600', 'StartLimitBurst=5']));
   });
 
+  it('clears the start count of both services before an installation or an update starts them', () => {
+    const work = fixture();
+    const result = shell('calls="$1/calls"; systemctl() { printf "%s\\n" "$*" >> "$calls"; }; start_services', work);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(join(work, 'calls'), 'utf8').split('\n').filter(Boolean))
+      .toEqual(['reset-failed abu.service abu-envctl.service', 'restart abu-envctl.service abu.service']);
+    // The installation and the update of an installed server start the services this way.
+    const script = readFileSync(installer, 'utf8');
+    expect(script).toContain('if ! start_services; then');
+    expect(script.match(/systemctl (re)?start (abu-envctl|abu\.service)/gu)).toEqual(['systemctl restart abu-envctl']);
+  });
+
   it('接受最低配置及已经过宿主内存检查的 Linux', () => {
     expect(shell('check_hardware Linux 2 3584 37 15 5.6 yes no').status).toBe(0);
     expect(shell('check_hardware Linux 2 3000 37 15 6.1 yes yes').status).toBe(0);

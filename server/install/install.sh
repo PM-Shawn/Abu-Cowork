@@ -284,7 +284,7 @@ install_linux() {
   switch_link "$staged_tools" /opt/abu/installed-tools
   switch_link "$version_dir" /opt/abu/current
   switch_link /opt/abu/current/bin/abu /usr/local/bin/abu
-  if ! systemctl restart abu-envctl.service abu.service; then
+  if ! start_services; then
     systemctl start abu-install-recovery.service
     fail '服务器服务启动失败'
   fi
@@ -302,6 +302,13 @@ install_linux() {
 switch_link() {
   ln -sfn "$1" "$2.install"
   mv -Tf "$2.install" "$2"
+}
+
+# A service that reached its start limit (5 starts in 10 minutes) refuses to start until its
+# count is cleared: an installation or an update clears it first.
+start_services() {
+  systemctl reset-failed abu.service abu-envctl.service
+  systemctl restart abu-envctl.service abu.service
 }
 
 write_service() {

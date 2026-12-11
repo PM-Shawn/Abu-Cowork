@@ -9,6 +9,7 @@ import type { ConversationMeta } from '@/core/session/conversationWriter';
 import { CloudRpcError, type CloudClient, type PairedServer } from './client';
 import { uint8ArrayToBase64 } from '@/utils/base64';
 import { invokeCloud } from './bridge';
+import { listParams } from './handoffStore';
 
 type Mirror = z.output<typeof methods['conversations.mirror']['params']>;
 interface MirrorData {
@@ -20,6 +21,11 @@ interface MirrorData {
 
 export function allowConversationMirror(serverId: string, deviceId: string, id: string): void {
   localStorage.setItem(mirrorGrantKey(serverId, deviceId, id), '1');
+}
+
+/** This computer mirrors the conversation to the server it is paired with as `deviceId`. */
+export function mirrorAllowed(serverId: string, deviceId: string, id: string): boolean {
+  return localStorage.getItem(mirrorGrantKey(serverId, deviceId, id)) === '1';
 }
 
 function mirrorGrantKey(serverId: string, deviceId: string, id: string) {
@@ -116,12 +122,12 @@ export async function watchConversationMirrors(client: CloudClient, server: Pair
         const { entries } = await loadIndex();
         const candidates = Object.values(entries).filter(meta => !meta.readOnly);
         if (!candidates.length) continue;
-        const known = new Map((await client.call('conversations.list', {})).items.map(item => [item.id, item]));
+        const known = new Map((await client.call('conversations.list', listParams(server.serverId, client.hello?.dataEpoch))).items.map(item => [item.id, item]));
         for (const meta of candidates) {
           if (signal.aborted) return;
           const item = known.get(meta.id);
           if (item && (item.location !== 'device' || item.deviceId !== server.deviceId)) continue;
-          const granted = localStorage.getItem(mirrorGrantKey(server.serverId, server.deviceId, meta.id)) === '1';
+          const granted = mirrorAllowed(server.serverId, server.deviceId, meta.id);
           if (!granted && !(meta.createdAt > connectedAt)) continue;
           if (!granted) allowConversationMirror(server.serverId, server.deviceId, meta.id);
           await mirrorLocalConversation(client.call.bind(client), meta, { connectedAt, received: item?.receivedLines });

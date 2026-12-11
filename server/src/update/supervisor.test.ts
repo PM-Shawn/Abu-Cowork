@@ -3,7 +3,7 @@ import type { ChildProcess } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { restoreCurrent, restoreInstalledTools, restorePendingVersion, supervise, waitForStartup } from './supervisor';
+import { restartRestoredServices, restoreCurrent, restoreInstalledTools, restorePendingVersion, supervise, waitForStartup } from './supervisor';
 
 afterEach(() => vi.useRealTimers());
 
@@ -110,6 +110,15 @@ describe('supervisor startup', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('clears the start count of both services before it starts the version it went back to', () => {
+    const calls: string[][] = [];
+    restartRestoredServices((file, args) => { calls.push([file, ...args]); });
+    expect(calls).toEqual([
+      ['systemctl', 'reset-failed', 'abu.service', 'abu-envctl.service'],
+      ['systemctl', '--no-block', 'restart', 'abu-envctl.service', 'abu.service'],
+    ]);
   });
 
   it('restarts the previous version when the trial process exits', async () => {

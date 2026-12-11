@@ -170,10 +170,18 @@ export async function supervise(install: string, data: string, systemd: boolean)
   return code === RESTORE_EXIT ? 1 : code;
 }
 
+/**
+ * Starts the services again on the version the supervisor went back to. A service that reached
+ * its start limit (5 starts in 10 minutes) refuses to start until its count is cleared.
+ */
+export function restartRestoredServices(run: (file: string, args: string[]) => unknown = execFileSync): void {
+  run('systemctl', ['reset-failed', 'abu.service', 'abu-envctl.service']);
+  run('systemctl', ['--no-block', 'restart', 'abu-envctl.service', 'abu.service']);
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const install = process.env.ABU_INSTALL_DIR ?? '/opt/abu';
   const data = process.env.ABU_DATA_DIR ?? '/var/lib/abu';
-  const restartRestoredServices = () => execFileSync('systemctl', ['--no-block', 'restart', 'abu-envctl.service', 'abu.service']);
   if (process.argv[2] === '--probe-envctl') {
     const probe = connect('/run/abu/envctl.sock');
     probe.once('connect', () => probe.destroy())

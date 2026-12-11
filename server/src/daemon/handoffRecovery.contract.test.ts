@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import initSql from '../../migrations/0001_init.sql?raw';
 import automationsSql from '../../migrations/0002_automations.sql?raw';
 import remindedAtSql from '../../migrations/0003_external_ops_reminded_at.sql?raw';
+import handoffStorageSql from '../../migrations/0004_handoff_storage.sql?raw';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import toCloud from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import mirrorChunk from '../../../protocol/fixtures/v1/conversations.mirror.chunk.request.json';
@@ -21,7 +22,7 @@ import { registerHandoffMethods } from './handoff';
 import { applyFileOps, renameAfterCommit } from './fileOps';
 import { registerMirrorMethods } from './mirrors';
 import { registerStorageMethods } from './storage';
-import { registerRunMethods, RunService } from './runs';
+import { registerRunMethods, RunService, startedRunService } from './runs';
 import { createTasks, registerTaskMethods } from './workspaces';
 import { openFileSession } from './testing/fileServer';
 import { LocalEnvDriver } from './testing/localEnvDriver';
@@ -354,6 +355,102 @@ it('lists whether each place was set under the current data number, and the dele
   expect((await list()).deletedIds).toEqual(['gone']);
 });
 
+it('lists each deletion once to a computer that sends the cursor of the previous answer, and every deletion to one that sends none', async () => {
+  const insert = f.db.prepare("INSERT INTO conversations(id,title,location,location_epoch,status,permission_mode,created_at,updated_at) VALUES(?,'Gone','cloud',(SELECT value FROM settings WHERE key='dataEpoch'),'finished','standard',1,2)");
+  for (const id of ['gone-1', 'gone-2', 'gone-3']) insert.run(id);
+  const list = (params: { deletedSince?: number }) => f.desk.client.call('conversations.list', params);
+  const remove = (id: string) => f.desk.client.call('conversations.delete', { id, clientRequestId: newRequestId() });
+  const first = await list({});
+  expect(first).toMatchObject({ deletedIds: [], deletedCursor: 0 });
+  // Two deletions within the same millisecond.
+  await remove('gone-1');
+  await remove('gone-2');
+  const second = await list({ deletedSince: first.deletedCursor });
+  expect(second.deletedIds).toEqual(['gone-1', 'gone-2']);
+  await remove('gone-3');
+  const third = await list({ deletedSince: second.deletedCursor });
+  expect(third.deletedIds).toEqual(['gone-3']);
+  expect(third.deletedCursor).toBeGreaterThan(second.deletedCursor);
+  expect((await list({ deletedSince: third.deletedCursor })).deletedIds).toEqual([]);
+  // A second delete of the same conversation lists nothing new.
+  await remove('gone-3');
+  expect(await list({ deletedSince: third.deletedCursor })).toEqual(expect.objectContaining({ deletedIds: [], deletedCursor: third.deletedCursor }));
+  expect((await list({})).deletedIds).toEqual(['gone-1', 'gone-2', 'gone-3']);
+});
+
+it('answers a computer that sends its cursor with a list whose size does not grow with the deletions it already read', async () => {
+  const insert = f.db.prepare("INSERT INTO conversations(id,title,location,status,permission_mode,created_at,updated_at,deleted_at) VALUES(?,'Gone','cloud','finished','standard',1,2,?)");
+  const sizes: number[] = [];
+  let cursor = 0;
+  for (const count of [1_000, 5_000]) {
+    const have = Number(f.db.prepare('SELECT count(*) AS n FROM conversations WHERE deleted_at IS NOT NULL').get()!.n);
+    f.db.exec('BEGIN');
+    for (let index = have; index < count; index++) insert.run(`${String(index).padStart(8, '0')}-aaaa-4bbb-8ccc-dddddddddddd`, index + 1);
+    f.db.exec('COMMIT');
+    const read = await f.desk.client.call('conversations.list', { deletedSince: cursor });
+    expect(read.deletedIds).toHaveLength(count - have);
+    cursor = read.deletedCursor;
+    const again = await f.desk.client.call('conversations.list', { deletedSince: cursor });
+    expect(again.deletedIds).toEqual([]);
+    sizes.push(Buffer.byteLength(JSON.stringify(again)));
+  }
+  expect(sizes[1]).toBe(sizes[0]);
+});
+
+const release = (client: typeof f.desk.client, conversationId: string) => client.call('handoff.release', { conversationId, clientRequestId: newRequestId() });
+
+it('gives back to the cloud a conversation the restored backup shows on the calling computer, and answers elsewhere for any other place', async () => {
+  const other = await openFileSession(f.store, { router: f.router, events: f.events, name: 'Other' });
+  try {
+    const requestId = newRequestId();
+    await f.ready(() => f.desk.client.call('handoff.toDevice.request', { conversationId: 'notes', deviceId: f.deviceId, locationRevision: 0, clientRequestId: requestId }));
+    expect(await f.complete(requestId)).toEqual({ ok: true });
+    // A place set under the current number stays where it is.
+    expect(await release(f.desk.client, 'notes')).toEqual({ state: 'elsewhere' });
+    expect(place('notes')).toMatchObject({ location: 'device', device_id: f.deviceId });
+    f.backup()();
+    const revision = Number(f.db.prepare("SELECT value FROM settings WHERE key='handoff:revision:notes'").get()!.value);
+    expect(await release(other.client, 'notes')).toEqual({ state: 'elsewhere' });
+    expect(await release(f.desk.client, 'notes')).toEqual({ ok: true });
+    expect(place('notes')).toEqual({ location: 'cloud', device_id: null, location_epoch: getSetting(f.store, 'dataEpoch') });
+    expect(f.db.prepare("SELECT value FROM settings WHERE key='handoff:revision:notes'").get()).toMatchObject({ value: String(revision + 1) });
+    expect(await release(f.desk.client, 'notes')).toEqual({ state: 'elsewhere' });
+    await expect(release(f.desk.client, 'unknown')).rejects.toMatchObject({ code: RpcErrorCode.notFound });
+    // The other computer can move it back from the cloud.
+    const back = newRequestId();
+    await f.ready(() => other.client.call('handoff.toDevice.request', { conversationId: 'notes', deviceId: other.device.deviceId, locationRevision: revision + 1, clientRequestId: back }));
+    expect(await other.client.call('handoff.toDevice.complete', { conversationId: 'notes', requestId: back, clientRequestId: newRequestId() })).toEqual({ ok: true });
+    expect(place('notes')).toMatchObject({ location: 'device', device_id: other.device.deviceId });
+  } finally { await other.close(); }
+});
+
+it('gives back to the cloud the restored conversations shown on a computer that is unpaired, and keeps the places set since', async () => {
+  const requestId = newRequestId();
+  await f.ready(() => f.desk.client.call('handoff.toDevice.request', { conversationId: 'notes', deviceId: f.deviceId, locationRevision: 0, clientRequestId: requestId }));
+  expect(await f.complete(requestId)).toEqual({ ok: true });
+  f.backup()();
+  f.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at)
+    VALUES('placed-since','Placed since','device',${DATA_EPOCH_SQL},?,'finished',1,2)`).run(f.deviceId);
+  removeDevices(f.store, [f.deviceId]);
+  expect(place('notes')).toEqual({ location: 'cloud', device_id: null, location_epoch: getSetting(f.store, 'dataEpoch') });
+  expect(place('placed-since')).toMatchObject({ location: 'device', device_id: f.deviceId });
+});
+
+it('answers a take-back that arrives before the run service started with an error the computer sends again, and takes it back once started', async () => {
+  let started = false;
+  const router = new MethodRouter();
+  registerHandoffMethods(router, f.store, startedRunService(() => started ? f.service : undefined), f.events, async () => []);
+  const starting = await openFileSession(f.store, { router, name: 'Starting' });
+  try {
+    f.backup()();
+    await expect(reclaim(starting.client, 'notes')).rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
+    expect(place('notes')).toMatchObject({ location: 'cloud', device_id: null });
+    started = true;
+    expect(await reclaim(starting.client, 'notes')).toEqual({ ok: true });
+    expect(place('notes')).toMatchObject({ location: 'device', device_id: starting.device.deviceId });
+  } finally { await starting.close(); }
+});
+
 it('lets any computer take back a conversation a computer held before the restore, and answers by the place set since', async () => {
   const other = await openFileSession(f.store, { router: f.router, events: f.events, name: 'Other' });
   try {
@@ -393,13 +490,13 @@ it('gives the conversation back to the computer whose transfer a restored server
   } finally { await other.close(); }
 });
 
-it('refuses the mirrors of a conversation taken back while its cloud run has not stopped', async () => {
+it('asks the computer to send again later the mirrors of a conversation taken back while its cloud run has not stopped', async () => {
   f.db.exec("INSERT INTO runs(id,conversation_id,source,state,started_at) VALUES('run','notes','user','running',1)");
   f.backup()();
   expect(await reclaim(f.desk.client, 'notes')).toEqual({ ok: true });
   expect(f.db.prepare("SELECT state,stop_at_step_boundary,error FROM runs WHERE id='run'").get())
     .toEqual({ state: 'running', stop_at_step_boundary: 1, error: 'restoredElsewhere' });
-  const unfinished = { code: RpcErrorCode.internalError, message: expect.stringContaining('did not finish') };
+  const unfinished = { code: RpcErrorCode.requestConflict, message: expect.stringContaining('did not finish') };
   await expect(mirrorNotes(f.desk.client, 'desk')).rejects.toMatchObject(unfinished);
   await expect(f.desk.client.call('conversations.mirror.chunk', { ...mirrorChunk.params, conversationId: 'notes', clientRequestId: newRequestId() }))
     .rejects.toMatchObject(unfinished);
@@ -412,8 +509,8 @@ it('refuses, with no restore, to take back a cloud conversation the server held 
   try {
     const path = join(dir.path, 'abu.db');
     const old = new DatabaseSync(path);
-    for (const sql of [initSql, automationsSql, remindedAtSql]) old.exec(sql);
-    old.exec('PRAGMA user_version = 3');
+    for (const sql of [initSql, automationsSql, remindedAtSql, handoffStorageSql]) old.exec(sql);
+    old.exec('PRAGMA user_version = 4');
     old.prepare("INSERT INTO settings(key,value,updated_at) VALUES('dataEpoch','epoch-before-the-upgrade',1)").run();
     old.prepare("INSERT INTO conversations(id,title,location,status,permission_mode,created_at,updated_at) VALUES('older','Older','cloud','finished','standard',1,2)").run();
     old.close();

@@ -13,6 +13,11 @@ import { environmentId, type EnvDriver } from '../env/driver';
 import type { RunService } from './runs';
 import { slotCount } from './queue';
 
+/**
+ * The deletion time of a conversation, later than every earlier deletion even within one
+ * millisecond: `conversations.list` hands out the latest one as the cursor of the deletions read.
+ */
+const DELETED_AT_SQL = 'COALESCE(deleted_at,MAX(?,(SELECT COALESCE(MAX(deleted_at),0)+1 FROM conversations)))';
 const gib = 2 ** 30;
 const reserveBytes = 256 * 2 ** 20;
 const reserveName = 'disk-reserve';
@@ -172,7 +177,7 @@ export function deleteConversationFiles(store: Store, id: string): void {
     const root = lstatSync(join(dataDir, scope), { throwIfNoEntry: false });
     if (root && !root.isDirectory()) throw new Error('Invalid storage directory: ' + scope);
   }
-  db.prepare('UPDATE conversations SET deleted_at=COALESCE(deleted_at,?) WHERE id=?').run(store.now(), id);
+  db.prepare(`UPDATE conversations SET deleted_at=${DELETED_AT_SQL} WHERE id=?`).run(store.now(), id);
   // Keep the share paths in SQLite until all file removals have succeeded.
   for (const [scope, name] of paths) rmSync(join(dataDir, scope, name), { recursive: true, force: true });
   store.transaction(() => {
@@ -251,7 +256,7 @@ export function registerStorageMethods(router: MethodRouter, store: Store, runs:
   router.register('storage.usage', () => storageUsage(store));
   router.register('conversations.delete', ({ id }) => {
     environmentId(id);
-    const result = store.db.prepare('UPDATE conversations SET deleted_at=COALESCE(deleted_at,?) WHERE id=?').run(store.now(), id);
+    const result = store.db.prepare(`UPDATE conversations SET deleted_at=${DELETED_AT_SQL} WHERE id=?`).run(store.now(), id);
     if (!result.changes) throw new Error('Unknown conversation');
     runs.deleteConversation(id);
     return { ok: true };

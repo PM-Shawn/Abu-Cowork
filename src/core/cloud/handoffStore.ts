@@ -25,18 +25,25 @@ export interface SentMove extends IncomingMove {
   /** The conversation's message count when it left. */
   messageCount: number;
 }
+export interface CheckedServer {
+  dataEpoch: string;
+  deletedCursor: number;
+}
 interface HandoffStore {
   conversations: Record<string, HandoffState>;
   outgoing: Record<string, OutgoingMove>;
   incoming: Record<string, IncomingMove>;
   installed: Record<string, InstalledMove>;
-  /** Per server, the `dataEpoch` whose conversations this computer last checked for ones it took back. */
-  epochs: Record<string, string>;
+  /**
+   * Per server, the `dataEpoch` whose conversations this computer last checked for ones it took
+   * back, and the `deletedCursor` of the deletions it read under that number.
+   */
+  epochs: Record<string, CheckedServer>;
   sent: Record<string, SentMove>;
 }
 type PersistedHandoffs = Pick<HandoffStore, 'outgoing' | 'incoming' | 'installed' | 'epochs' | 'sent'>;
 export const useHandoffStore = create<HandoffStore>()(persist(() => ({ conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {} }), {
-  name: 'abu-cloud-handoff', version: 5,
+  name: 'abu-cloud-handoff', version: 6,
   partialize: ({ outgoing, incoming, installed, epochs, sent }): PersistedHandoffs => ({ outgoing, incoming, installed, epochs, sent }),
   migrate: (persisted, version) => {
     let state = persisted as PersistedHandoffs;
@@ -49,9 +56,20 @@ export const useHandoffStore = create<HandoffStore>()(persist(() => ({ conversat
       state = { ...state, sent: {},
         outgoing: Object.fromEntries(Object.entries(state.outgoing).map(([id, move]) => [id, { ...move, locationRevision: 0 }])) };
     }
+    // Versions before 6 kept no deletion cursor: the next connection checks each server again and reads all its deletions.
+    if (version < 6) state = { ...state, epochs: {} };
     return state;
   },
 }));
+
+/**
+ * The `conversations.list` params that ask a server only for the deletions after the ones this
+ * computer read under its current `dataEpoch`; a server it has not checked under that number lists them all.
+ */
+export function listParams(serverId: string, dataEpoch: string | undefined): { deletedSince?: number } {
+  const checked = useHandoffStore.getState().epochs[serverId];
+  return checked && dataEpoch !== undefined && checked.dataEpoch === dataEpoch ? { deletedSince: checked.deletedCursor } : {};
+}
 
 /** Forgets the accepted transfer of a conversation deleted on this computer. */
 export function forgetSent(id: string): void {

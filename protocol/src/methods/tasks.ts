@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ack, base64, empty, id, jsonObject, jsonValue, mutation, timestamp, transfer, uint } from './common.ts';
+import { ack, base64, id, jsonObject, jsonValue, mutation, timestamp, transfer, uint } from './common.ts';
 
 export const permissionMode = z.enum(['standard', 'smart', 'autonomous']);
 export const taskOrigin = z.strictObject({ deviceId: id, path: z.string().min(1).optional() });
@@ -69,9 +69,11 @@ const conversationMutation = mutation({ conversationId: id });
 
 export const taskMethods = {
   'conversations.list': {
-    params: empty,
-    // `deletedIds`: conversations deleted on the server whose records it still keeps.
-    result: z.strictObject({ items: z.array(conversationItem), deletedIds: z.array(id) }),
+    // `deletedSince`: the `deletedCursor` of an earlier answer under the same `dataEpoch`.
+    params: z.strictObject({ deletedSince: uint.optional() }),
+    // `deletedIds`: conversations deleted on the server whose records it still keeps, only those
+    // deleted after `deletedSince` when it is sent. `deletedCursor` marks the last deletion listed.
+    result: z.strictObject({ items: z.array(conversationItem), deletedIds: z.array(id), deletedCursor: uint }),
   },
   'conversations.read': {
     params: page,

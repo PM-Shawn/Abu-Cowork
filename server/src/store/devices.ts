@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { DATA_EPOCH_SQL, locationRevisionKey } from './settings';
 import type { Store } from './store';
 
 export type DeviceType = 'desktop' | 'mobile' | 'web';
@@ -91,7 +92,11 @@ export function renameDevice(store: Store, deviceId: string, name: string): void
   if (result.changes !== 1) throw new UnknownDeviceError(deviceId);
 }
 
-/** Marks devices removed and returns their public keys. */
+/**
+ * Marks devices removed and returns their public keys. The conversations a restored backup shows
+ * on a removed computer go to the cloud, where another computer can move them back, as
+ * `handoff.release` does; a place set since the restore stays.
+ */
 export function removeDevices(store: Store, deviceIds: string[]): Device[] {
   return store.transaction(() => {
     const removed: Device[] = [];
@@ -99,6 +104,15 @@ export function removeDevices(store: Store, deviceIds: string[]): Device[] {
       const device = getDevice(store, id);
       if (!device) throw new UnknownDeviceError(id);
       store.db.prepare('UPDATE devices SET removed_at = ? WHERE id = ?').run(store.now(), id);
+      const restored = store.db.prepare(`SELECT id FROM conversations WHERE location='device' AND device_id=? AND deleted_at IS NULL
+        AND location_epoch IS NOT ${DATA_EPOCH_SQL}`).all(id) as Array<{ id: string }>;
+      for (const { id: conversationId } of restored) {
+        store.db.prepare(`UPDATE conversations SET location='cloud',location_epoch=${DATA_EPOCH_SQL},device_id=NULL WHERE id=?`).run(conversationId);
+        store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(conversationId);
+        store.db.prepare(`INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,'1',?,?)
+          ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT),updated_at=excluded.updated_at,updated_by_device_id=excluded.updated_by_device_id`)
+          .run(locationRevisionKey(conversationId), store.now(), id);
+      }
       removed.push(device);
     }
     return removed;

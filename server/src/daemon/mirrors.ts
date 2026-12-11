@@ -118,11 +118,11 @@ export function writeConversationFile(directory: string, name: string, contents:
 
 /**
  * Refuses the mirror of a conversation whose cloud run a reclaim stopped and whose worker has not
- * stopped yet: the worker can still write the ledger. The computer mirrors it at its next connection.
+ * stopped yet: the worker can still write the ledger. The computer sends the mirror again later.
  */
 function requireStoppedRun(store: Store, conversationId: string): void {
   if (store.db.prepare("SELECT 1 FROM runs WHERE conversation_id=? AND state='running' LIMIT 1").get(conversationId)) {
-    throw new RpcFailure(RpcErrorCode.internalError, 'The cloud run of the conversation did not finish stopping; the computer mirrors it at its next connection');
+    throw new RpcFailure(RpcErrorCode.requestConflict, 'The cloud run of the conversation did not finish stopping; send the mirror again later');
   }
 }
 
@@ -134,6 +134,9 @@ export function registerMirrorMethods(router: MethodRouter, store: Store, events
     const current = store.db.prepare('SELECT id, location, device_id, deleted_at, updated_at FROM conversations WHERE id = ? COLLATE NOCASE').get(id);
     // A server restored after the computer paired cannot tell which of the computer's older
     // conversations it held before: the computer's mirror of one it takes back makes it again.
+    // So a computer paired before the restore can mirror any id the server does not hold, of any
+    // age, for as long as it stays paired: each such conversation is placed on that computer only,
+    // and all of them count against its 2 GiB mirror quota.
     const restoredSincePairing = Number(store.db.prepare("SELECT updated_at FROM settings WHERE key='dataEpoch'").get()?.updated_at ?? 0) > device.pairedAt;
     if (device.type !== 'desktop' || (!current && meta.createdAt <= device.pairedAt && !restoredSincePairing) ||
         (current && (current.id !== id || current.location !== 'device' || current.device_id !== device.deviceId || current.deleted_at !== null))) {

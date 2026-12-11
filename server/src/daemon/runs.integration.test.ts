@@ -849,7 +849,7 @@ describe('RunService', () => {
         const desk1 = { id: 'desk-1', role: 'user' as const, content: 'Written on the computer', timestamp: 9 };
         const mirror = () => desk.client.call('conversations.mirror', { id: 'a', index: { version: 1, entries: { a: { id: 'a', title: 'Report', createdAt: 1, updatedAt: Date.now() } } },
           ledgerFromLine: 0, lines: [desk1], checkpoint: null, clientRequestId: newRequestId() });
-        await expect(mirror()).rejects.toMatchObject({ code: RpcErrorCode.internalError, message: expect.stringContaining('did not finish') });
+        await expect(mirror()).rejects.toMatchObject({ code: RpcErrorCode.requestConflict, message: expect.stringContaining('did not finish') });
         // The worker finishes its step and writes it into the conversation after the reclaim.
         held.release({ calls: [WRITE('TWO')] });
         await until(fixture, stateIs(fixture, 'a', 'stopped', 'failed', 'finished', 'stoppedForHandoff'));
@@ -901,6 +901,46 @@ describe('RunService', () => {
         expect(runOf(fixture, 'a')).toMatchObject({ state: 'stopped', error: 'restoredElsewhere' });
       } finally {
         held.release('Too late.');
+        await desk.close();
+      }
+    }, 60_000);
+
+    it.each([
+      ['while the model answers', false],
+      ['with an external operation in flight', true],
+    ])('ends as stopped the run of a conversation a computer took back whose worker dies while it stops, %s', async (_, external) => {
+      const spawn = workerProcess.spawnWorker;
+      // The worker's process ends when the reclaim asks it to stop.
+      using workers = vi.spyOn(workerProcess, 'spawnWorker').mockImplementation(launch => {
+        const worker = spawn(launch);
+        return { ...worker,
+          request: ((method, params) => {
+            if (method !== 'worker.stopAtStepBoundary') return worker.request(method, params);
+            return worker.kill().then(() => ({ ok: true }));
+          }) as typeof worker.request };
+      });
+      const held = heldAnswer();
+      const pageBody = heldAnswer();
+      const fixture = await open(external
+        ? { answer: script({ TASK_A: [{ calls: [{ id: 'call-fetch', name: 'http_fetch', input: { url: `${PAGE_URL}/orders`, extract: 'raw' } }] }, 'Done.'] }),
+          page: () => pageBody.promise.then(String) }
+        : { answer: script({ TASK_A: [() => held.promise] }) });
+      const router = new MethodRouter();
+      registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+      const desk = await openFileSession(fixture.store, { router });
+      try {
+        fixture.createConversation('a');
+        fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+        await until(fixture, () => external ? fixture.model.pages.length === 1 : fixture.model.calls.length === 1);
+        expect(workers).toHaveBeenCalledTimes(1);
+        setSetting(fixture.store, 'dataEpoch', 'restored');
+        expect(await desk.client.call('handoff.reclaim', { conversationId: 'a', clientRequestId: newRequestId() })).toEqual({ ok: true });
+        await until(fixture, stateIs(fixture, 'a', 'stopped', 'failed', 'finished', 'waiting'));
+        expect(runOf(fixture, 'a')).toMatchObject({ state: 'stopped', error: 'restoredElsewhere' });
+        expect(pendingItems(fixture.store, runOf(fixture, 'a').id)).toEqual([]);
+      } finally {
+        held.release('Too late.');
+        pageBody.release('PAGE_BODY_MARKER');
         await desk.close();
       }
     }, 60_000);

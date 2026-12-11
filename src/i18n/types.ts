@@ -5432,6 +5432,18 @@ export interface TranslationDict {
        * read_file reports as `Error reading file: …`. {detail}
        */
       pictureEncoderFailed: string;
+      /*
+       * Fixed notes in the {detail} of the reader and encoder faults, for what happened to a bundled
+       * program. What the program printed itself stays as it printed it.
+       */
+      /** The run of the bundled program returned nothing. */
+      programGaveNoAnswer: string;
+      /** The bundled program printed something that is not JSON. */
+      programAnswerNotJson: string;
+      /** The bundled program printed JSON of a form it never answers with. */
+      programAnswerUnknown: string;
+      /** The bundled program ended with this exit code and printed no error. {code} */
+      programExitCode: string;
     };
     // read_file / write_file / edit_file
     file: {

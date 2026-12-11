@@ -94,10 +94,10 @@ function encoderError(detail: string, cause?: unknown): Error {
   return new Error(format(getI18n().toolResult.fileRead.pictureEncoderFailed, { detail }), cause === undefined ? undefined : { cause });
 }
 
-/** The last lines of what a failed run printed, without the folders it names. */
+/** The last lines of what a failed run printed, without the folders it names; its exit code when it printed nothing. */
 function failureDetail(output: CommandOutput): string {
   const stderr = String(output.stderr ?? '').trim().split('\n').slice(-3).join('\n').slice(0, 500);
-  return stderr ? cleanProbeDetail(stderr) : `exit code ${output.code}`;
+  return stderr ? cleanProbeDetail(stderr) : format(getI18n().toolResult.fileRead.programExitCode, { code: output.code });
 }
 
 /**
@@ -134,15 +134,16 @@ export async function fitPictureWithPython(
     if (missing) throw encoderError(missing, err);
     throw err;
   }
-  if (typeof output !== 'object' || output === null) throw encoderError('it gave no answer');
+  const notes = getI18n().toolResult.fileRead;
+  if (typeof output !== 'object' || output === null) throw encoderError(notes.programGaveNoAnswer);
   if (output.code !== 0) throw encoderError(failureDetail(output));
   let parsed: unknown;
   try {
     parsed = JSON.parse(String(output.stdout));
   } catch (err) {
-    throw encoderError('it printed an answer that is not JSON', err);
+    throw encoderError(notes.programAnswerNotJson, err);
   }
-  if (!isFitAnswer(parsed)) throw encoderError('it printed an answer of an unknown form');
+  if (!isFitAnswer(parsed)) throw encoderError(notes.programAnswerUnknown);
   if (!parsed.ok) return { status: 'failed' };
   return 'data' in parsed ? { status: 'ok', bytes: base64ToUint8Array(parsed.data) } : { status: 'over' };
 }

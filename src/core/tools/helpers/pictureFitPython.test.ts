@@ -1,5 +1,6 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
+import { getLanguageSetting, setLanguage } from '@/i18n';
 import { fitPictureWithPython } from './pictureFitPython';
 import { TaskCommandAbortedError } from './scopedCommand';
 
@@ -67,5 +68,27 @@ describe('fitPictureWithPython', () => {
   it('throws when the command gives no output record', async () => {
     vi.mocked(invoke).mockResolvedValueOnce(null);
     await expect(fit()).rejects.toThrow('gave no answer');
+  });
+});
+
+describe('fitPictureWithPython in the user\'s language', () => {
+  let previous: ReturnType<typeof getLanguageSetting>;
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset();
+    previous = getLanguageSetting();
+    setLanguage('zh-CN');
+  });
+  afterEach(() => setLanguage(previous));
+
+  it.each([
+    ['the program was killed, with nothing on stderr', answer('', -1, ''), '退出码 -1'],
+    ['text that is not JSON', answer('Fitted 1 picture'), '返回的内容不是 JSON'],
+    ['JSON of another form', answer('{"ok":true}'), '返回的内容格式无法识别'],
+    ['no output record', null, '没有返回结果'],
+    // What the program printed itself stays as it printed it.
+    ['the program raised', answer('', 1, 'OSError: encoder error -2 when writing image file'), 'OSError: encoder error -2 when writing image file'],
+  ])('says the fixed note of a fault in Chinese: %s', async (_label, output, detail) => {
+    vi.mocked(invoke).mockResolvedValueOnce(output);
+    await expect(fit()).rejects.toThrow(`图片编码器（内置 Python）出错了（${detail}）。这是编码器自身的故障，不代表图片已损坏。`);
   });
 });

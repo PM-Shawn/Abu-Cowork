@@ -22,6 +22,8 @@ export type DeviceConnectors = NonNullable<z.output<typeof methods['migration.ap
 
 /** How long a connector may take to start and list its tools, in a probe and at a run's start. */
 export const PROBE_TIMEOUT_MS = 60_000;
+/** Every connector environment's id starts with it, in a probe and in a run. */
+export const CONNECTOR_ENVIRONMENT_PREFIX = 'connector-';
 const STDIO_PROBE_BYTES = 8 * 1024 * 1024;
 
 export function replaceDeviceTools(store: Store, deviceId: string, entries: DeviceConnectors): void {
@@ -143,7 +145,7 @@ export function serverConnectorProbe(store: Pick<Store, 'dataDir'>, imageVersion
     resolve: host => lookup(host, { all: true }).then(records => records.map(record => record.address), () => []),
     async stdio(connector, signal, remaining) {
       if (imageVersion === undefined) return false;
-      const id = `connector-${randomUUID()}`;
+      const id = CONNECTOR_ENVIRONMENT_PREFIX + randomUUID();
       const driver = await select(signal, remaining, store.dataDir);
       if (!driver || signal.aborted || remaining() === 0) return false;
       return driver.withProbeDirectories(store.dataDir, id, async () => {

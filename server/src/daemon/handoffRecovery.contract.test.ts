@@ -17,7 +17,7 @@ import { registerStorageMethods } from './storage';
 import { registerRunMethods, RunService } from './runs';
 import { createTasks, registerTaskMethods } from './workspaces';
 import { openFileSession } from './testing/fileServer';
-import { LocalEnvDriver } from './testing/localEnvDriver';
+import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
 import { mirrorConversation } from '@/core/cloud/conversationMirror';
 import { answerQuestion } from './waits';
 
@@ -40,7 +40,7 @@ async function open() {
   const driver = new LocalEnvDriver(dir, 0, () => {});
   const service = await RunService.start({ store, events: () => events, cpus: 2, totalMemoryBytes: 4 * 1024 ** 3,
     settings: () => ({ revision: 1, settings: { language: 'en-US', activeModel: { providerId: 'p', modelId: 'm' } } }), deviceTools: () => [],
-    connectors: () => [], connectorDriver: () => { throw new Error('Unexpected connector environment'); },
+    connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(dir, 'connector-environments')),
     envDriver: driver, imageVersion: 'test', resourceDir: dir, workerPath: join(dir, 'worker.mjs'),
     egress: () => { throw new Error('Unexpected worker request'); } });
   const changes = vi.fn(async (): Promise<[]> => []);

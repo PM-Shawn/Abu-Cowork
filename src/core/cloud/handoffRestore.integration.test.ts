@@ -16,7 +16,7 @@ import { registerHandoffMethods } from '../../../server/src/daemon/handoff';
 import { registerMirrorMethods } from '../../../server/src/daemon/mirrors';
 import { createTasks, registerTaskMethods } from '../../../server/src/daemon/workspaces';
 import { RunService } from '../../../server/src/daemon/runs';
-import { LocalEnvDriver } from '../../../server/src/daemon/testing/localEnvDriver';
+import { LocalConnectorDriver, LocalEnvDriver } from '../../../server/src/daemon/testing/localEnvDriver';
 import { openFileSession } from '../../../server/src/daemon/testing/fileServer';
 import { createPayload } from '../../../server/src/backup/create';
 import { unpackPayload } from '../../../server/src/backup/verify';
@@ -60,7 +60,7 @@ async function connect(store: Store) {
   const events = createEventLog(store);
   const router = new MethodRouter();
   const service = await RunService.start({ store, events: () => events, deviceTools: () => [],
-    connectors: () => [], connectorDriver: () => { throw new Error('Unexpected connector environment'); },
+    connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(store.dataDir, 'connector-environments')),
     settings: () => ({ revision: 1, settings: { language: 'en-US', activeModel: { providerId: 'p', modelId: 'm' } } }),
     cpus: 2, totalMemoryBytes: 4 * 1024 ** 3, imageVersion: 'test', resourceDir: store.dataDir,
     envDriver: new LocalEnvDriver(join(store.dataDir, 'env')), workerPath: join(store.dataDir, 'worker.mjs'),

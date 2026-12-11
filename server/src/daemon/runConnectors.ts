@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
+import { readdir, rm } from 'node:fs/promises';
 import { isIP, type Socket } from 'node:net';
+import { join } from 'node:path';
 import { connect as connectTls } from 'node:tls';
 import { Agent, fetch as undiciFetch } from 'undici';
 import { Client } from '@modelcontextprotocol/sdk/client';
@@ -16,7 +19,7 @@ import type { EnvDriver, EnvHandle, ExecSession } from '../env/driver';
 import type { EgressProxy } from '../env/egressProxy';
 import { createNodeSecretRedactor } from '../worker/hosts/nodeSecretRedactor';
 import {
-  connectorEnvironment, PROBE_TIMEOUT_MS, startStdioConnector, stdioClient,
+  CONNECTOR_ENVIRONMENT_PREFIX, connectorEnvironment, PROBE_TIMEOUT_MS, startStdioConnector, stdioClient,
   type Connector, type HttpConnector, type StdioConnector,
 } from './connectors';
 
@@ -37,6 +40,12 @@ export interface MigratedConnector { id: string; connector: Connector }
 export interface ConnectorDriver {
   withProbeDirectories<T>(dataDir: string, envId: string, run: () => Promise<T>): Promise<T>;
   create(envId: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal): Promise<EnvHandle>;
+  /** The folders in the data directory where `withProbeDirectories` makes an environment's directories. */
+  probeDirectories(dataDir: string): string[];
+  /** The ids of the environments the driver holds that start with `prefix`, in any state. */
+  listEnvironments(dataDir: string, prefix: string): Promise<string[]>;
+  /** Deletes the environment `envId`, one that `listEnvironments` gave, in any state. */
+  remove(envId: string): Promise<void>;
 }
 export type SelectConnectorDriver = (signal: AbortSignal, remaining: () => number, dataDir?: string) => Promise<ConnectorDriver | null | undefined>;
 
@@ -125,6 +134,26 @@ function egressFetch(egress: EgressProxy, origin: URL): { fetch: FetchLike; agen
  * Connects the run's connectors, each on its own: one that fails leaves a log line and no
  * tools, and the others and the run go on.
  */
+/**
+ * Deletes what connector environments an earlier daemon left behind: the environments and their
+ * directories. Each belongs to one attempt or one probe, and a daemon that starts has neither.
+ */
+export async function removeLeftoverConnectors(dataDir: string, select: SelectConnectorDriver, log: (line: string) => void): Promise<void> {
+  const end = performance.now() + PROBE_TIMEOUT_MS;
+  const driver = await select(AbortSignal.timeout(PROBE_TIMEOUT_MS), () => Math.max(0, Math.ceil(end - performance.now())), dataDir);
+  if (!driver) throw new Error('The connector environment driver did not answer, so leftover connector environments remain');
+  for (const id of await driver.listEnvironments(dataDir, CONNECTOR_ENVIRONMENT_PREFIX)) {
+    await driver.remove(id);
+    log(`[connectors] removed connector environment ${id}, left by an earlier daemon`);
+  }
+  for (const base of driver.probeDirectories(dataDir)) {
+    if (!existsSync(base)) continue;
+    for (const name of await readdir(base)) {
+      if (name.startsWith(CONNECTOR_ENVIRONMENT_PREFIX)) await rm(join(base, name), { recursive: true });
+    }
+  }
+}
+
 export async function openRunConnectors(options: RunConnectorOptions): Promise<RunConnectors> {
   const redactor = createNodeSecretRedactor();
   const enabled = options.connectors.filter(entry => entry.connector.enabled !== false);
@@ -144,7 +173,7 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
   const connectorEnvironmentHandle = () => environment ??= (async () => {
     const driver = await options.select(opening, remaining, options.dataDir);
     if (!driver) throw new Error('This server runs no connector environments');
-    const id = `connector-${randomUUID()}`;
+    const id = CONNECTOR_ENVIRONMENT_PREFIX + randomUUID();
     const handle = Promise.withResolvers<EnvHandle>();
     lifetime = driver.withProbeDirectories(options.dataDir, id, async () => {
       const env = await driver.create(id, connectorEnvironment(id, options.imageVersion), opening);

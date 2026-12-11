@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { connect, createServer, type Server, type Socket } from 'node:net';
@@ -16,7 +16,7 @@ import { memoryCursor, pairTestDevice } from '../testing/linkFixture';
 import { startFakeModel } from '../worker/testing/fakeModelServer';
 import { mayAdminister, prepareAdminDirectory, startAdminSocket } from './adminSocket';
 import { daemonOptionsFrom, startDaemon, type Daemon } from './main';
-import { LocalEnvDriver } from './testing/localEnvDriver';
+import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
 import { heldAnswer, script } from './testing/runFixture';
 import { RunscDriver } from '../env/runscDriver';
 import { openStore, SCHEMA_VERSION } from '../store/store';
@@ -156,7 +156,10 @@ describe('daemon runs', () => {
     const daemon = await startDaemon({
       dataDir: join(dir.path, 'data'), adminSocket: socket, adminGroup: execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim(),
       port, versions: defaultVersions('0.63.0'),
-      runs: { envDriver: () => new LocalEnvDriver(join(dir.path, 'env')), imageVersion: 'test-image', workerPath, resourceDir },
+      runs: {
+        envDriver: () => new LocalEnvDriver(join(dir.path, 'env')), connectorDriver: async () => new LocalConnectorDriver(join(dir.path, 'connector-env')),
+        imageVersion: 'test-image', workerPath, resourceDir,
+      },
     });
     const { store, identity } = daemon.services();
     const desktop = pairTestDevice(store, identity, port);
@@ -224,10 +227,11 @@ describe('daemon runs', () => {
     const socket = join(dir.path, 'admin.sock');
     // The task environments outlive the daemon, as the containers of a real server do.
     const env = new LocalEnvDriver(join(dir.path, 'env'));
+    const connectorEnv = new LocalConnectorDriver(join(dir.path, 'connector-env'));
     const start = () => startDaemon({
       dataDir: join(dir.path, 'data'), adminSocket: socket, adminGroup: execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim(),
       port, versions: defaultVersions('0.63.0'),
-      runs: { envDriver: () => env, imageVersion: 'test-image', workerPath, resourceDir },
+      runs: { envDriver: () => env, connectorDriver: async () => connectorEnv, imageVersion: 'test-image', workerPath, resourceDir },
     });
     /**
      * A paired desktop, connected and subscribed, that syncs its settings with `migration.apply`,
@@ -282,9 +286,26 @@ describe('daemon runs', () => {
       await laptop.close();
       running = undefined;
       await first.stop();
+      // A daemon that ended without closing its attempt's connectors left their environment,
+      // with a connector still running in it, and its folder; a probe's folder was left alone.
+      const leftover = 'connector-' + crypto.randomUUID();
+      const leftoverFolder = join(dir.path, 'data', 'workspaces', leftover);
+      const probeFolder = join(dir.path, 'data', 'workspaces', 'connector-' + crypto.randomUUID());
+      for (const folder of [leftoverFolder, probeFolder]) mkdirSync(folder, { recursive: true });
+      const connector = (await connectorEnv.create(leftover)).exec(['sleep', '600'], { cwd: '/workspace', env: {}, stdin: true });
+      const warn = vi.spyOn(console, 'warn');
       const daemon = await start();
       running = daemon;
       const restarted = daemon.services();
+      // The started daemon has removed them before its first attempt, which waits for a desktop's settings.
+      expect(model.calls).toHaveLength(1);
+      expect(connectorEnv.environments.has(leftover)).toBe(false);
+      expect(existsSync(leftoverFolder) || existsSync(probeFolder)).toBe(false);
+      expect(connectorEnv.log).toContain(`remove:${leftover}`);
+      expect(warn.mock.calls.flat().filter(line => String(line).includes(leftover)))
+        .toEqual([`[connectors] removed connector environment ${leftover}, left by an earlier daemon`]);
+      warn.mockRestore();
+      expect(await connector.exit).toBe(128);
       expect(await adminCall(socket, 'status')).toMatchObject({ serverId: restarted.identity.serverId });
       const runRow = () => restarted.store.db.prepare("SELECT state FROM runs WHERE conversation_id = 'a'").get() as { state: string };
       // The restart decision is made without synced settings; the run waits in the queue for them.
@@ -303,6 +324,8 @@ describe('daemon runs', () => {
       await office?.close();
       await running?.stop();
       await model.close();
+      // A daemon that kept the leftover environment leaves its process to the test.
+      for (const id of await connectorEnv.listEnvironments('', 'connector-')) await connectorEnv.remove(id);
       dir.remove();
     }
   }, 180_000);
@@ -335,7 +358,10 @@ describe('update trial health', () => {
     return {
       dataDir: join(dir, 'data'), adminSocket: join(dir, 'admin.sock'), adminGroup: execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim(),
       port, versions: defaultVersions('0.63.0'),
-      runs: { envDriver: () => new LocalEnvDriver(join(dir, 'env')), imageVersion: 'test-image', workerPath, resourceDir },
+      runs: {
+        envDriver: () => new LocalEnvDriver(join(dir, 'env')), connectorDriver: async () => new LocalConnectorDriver(join(dir, 'connector-env')),
+        imageVersion: 'test-image', workerPath, resourceDir,
+      },
       updateTrial,
     };
   }

@@ -31,7 +31,7 @@ import { dequeue, enqueue, firstFreshInQueue, queueHead, queuePositions, slotCou
 import { reclaimForStart, type PausedEnvironment } from './reclaim';
 import { commandOutputDirectory, commandOutputPath, decideInterruptedTurn, type RecoveryTexts } from './recovery';
 import { Reminders } from './reminders';
-import { openRunConnectors, type MigratedConnector, type RunConnectors, type SelectConnectorDriver } from './runConnectors';
+import { openRunConnectors, removeLeftoverConnectors, type MigratedConnector, type RunConnectors, type SelectConnectorDriver } from './runConnectors';
 import { conversationDirectory, RUN_STATE_FILENAME, RunStateStore, syncDirectory } from './runState';
 import {
   answerQuestion, beginOperation, cancelPending, completeOperation, decideApproval, enterWait, lookupAnswers, lookupApproval,
@@ -232,6 +232,8 @@ export class RunService {
   static async start(options: RunServiceOptions): Promise<RunService> {
     // File changes of handoff steps that committed before the previous daemon stopped.
     applyFileOps(options.store);
+    // Connector environments belong to attempts and probes; none survives a daemon stop.
+    await removeLeftoverConnectors(options.store.dataDir, options.connectorDriver, line => console.warn(line));
     const service = new RunService(options);
     service.goals.install();
     await service.recover();

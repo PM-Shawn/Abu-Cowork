@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { totalmem } from 'node:os';
 import type { Duplex } from 'node:stream';
@@ -66,6 +68,17 @@ export class RunscDriver implements EnvDriver {
   constructor(proxy = (id: string) => new EgressProxy(id)) { this.proxy = proxy; }
   withProbeDirectories<T>(dataDir: string, envId: string, run: () => Promise<T>) {
     return withProbeDirectory(join(dataDir, 'workspaces'), envId, run);
+  }
+  probeDirectories(dataDir: string) {
+    return [join(dataDir, 'workspaces')];
+  }
+  /** envctl keeps a bundle in the data directory's `envs` for each environment it holds, from before creation until deletion. */
+  async listEnvironments(dataDir: string, prefix: string) {
+    const bundles = join(dataDir, 'envs');
+    return existsSync(bundles) ? (await readdir(bundles)).filter(name => name.startsWith(prefix)) : [];
+  }
+  async remove(envId: string) {
+    await action({ op: 'delete', envId: environmentId(envId) });
   }
   create(envId: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal) {
     return acquireEnvironment(envctlSocket + '/' + envId, () => this.createEnvironment(envId, opts, signal));

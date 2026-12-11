@@ -193,4 +193,17 @@ export class LocalConnectorDriver extends LocalEnvDriver {
   withProbeDirectories<T>(dataDir: string, envId: string, run: () => Promise<T>): Promise<T> {
     return withProbeDirectory(path.join(dataDir, 'workspaces'), envId, run);
   }
+
+  probeDirectories(dataDir: string): string[] {
+    return [path.join(dataDir, 'workspaces')];
+  }
+
+  async listEnvironments(_dataDir: string, prefix: string): Promise<string[]> {
+    return [...this.environments.keys()].filter(id => id.startsWith(prefix));
+  }
+
+  async remove(envId: string): Promise<void> {
+    await (await this.open(envId)).destroy();
+    this.log.push(`remove:${envId}`);
+  }
 }

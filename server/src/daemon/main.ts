@@ -20,6 +20,7 @@ import { selectEnvDriver, selectProbeDriver } from '../env/select';
 import { AdminError, prepareAdminDirectory, startAdminSocket, type AdminHandler, type AdminSocket } from './adminSocket';
 import { listDeviceTools } from './connectors';
 import { registerRunMethods, RunService } from './runs';
+import type { SelectConnectorDriver } from './runConnectors';
 import { readMigratedConnectors, registerMigrationMethods } from './migration';
 import { libraryStagingDirectory } from './library';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
@@ -75,6 +76,8 @@ export interface DaemonOptions {
 
 export interface RunsConfig {
   envDriver: (dataDir: string) => EnvDriver;
+  /** The driver of connector environments, chosen as the connector probe chooses it. */
+  connectorDriver: SelectConnectorDriver;
   imageVersion: string;
   workerPath: string;
   resourceDir: string;
@@ -186,7 +189,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir,
       // What the paired desktops synced, read again for each run.
       settings: () => readWorkerSettings(store), deviceTools: () => listDeviceTools(store),
-      connectors: () => readMigratedConnectors(store), connectorDriver: selectProbeDriver,
+      connectors: () => readMigratedConnectors(store), connectorDriver: options.runs.connectorDriver,
       deviceSessions: () => link.registry, egress: (envId) => new EgressProxy(envId),
       onRunEnded: (conversationId) => markWriteBackPending(store, conversationId),
     });
@@ -357,6 +360,7 @@ export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: stri
     versions: defaultVersions(serverVersion),
     runs: {
       envDriver: selectEnvDriver,
+      connectorDriver: selectProbeDriver,
       imageVersion: required(DAEMON_REQUIRED_ENV.envImageVersion),
       workerPath,
       resourceDir: required(DAEMON_REQUIRED_ENV.resourceDir),

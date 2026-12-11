@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createEventLog } from '../link/events';
 import { MethodRouter } from '../link/session';
-import { LocalEnvDriver } from './testing/localEnvDriver';
+import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
 import { RunService } from './runs';
 import { testStore } from '../testing/fixtures';
 import { registerDevice } from '../store/devices';
@@ -149,7 +149,7 @@ it('releases a completed environment before removing its conversation through th
   const runs = await RunService.start({
     store, events: () => createEventLog(store), envDriver: driver, imageVersion: 'test', workerPath: '', resourceDir: store.dataDir,
     settings: () => ({ revision: 1, settings: {} }), cpus: 2, totalMemoryBytes: 4 * gib, deviceTools: () => [],
-    connectors: () => [], connectorDriver: () => { throw new Error('Unexpected connector environment'); },
+    connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(store.dataDir, 'connector-environments')),
     egress: () => { throw new Error('Unexpected task execution'); },
   });
   try {

@@ -1,6 +1,8 @@
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { duplexPair } from 'node:stream';
 import { createConnection, type Socket } from 'node:net';
 import { totalmem } from 'node:os';
+import { join, resolve } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { cgroupState, envctlRequest, envctlSocket, RunscDriver } from './runscDriver';
 import { environmentLimits } from './driver';
@@ -78,4 +80,34 @@ it('creates through envctl with the requested quota and uses a separate connecti
   await env.reclaim();
   await env.destroy();
   expect(operations.map(request => request.op)).toEqual(['create', 'start', 'exec', 'pause', ...Array<string>(6).fill('memoryCurrent'), 'resume', 'stop', 'delete']);
+});
+
+it('lists environments by their bundles and deletes one through envctl', async () => {
+  mkdirSync(resolve('.agent'), { recursive: true });
+  const dataDir = mkdtempSync(resolve('.agent/runsc-driver-'));
+  try {
+    const driver = new RunscDriver();
+    expect(await driver.listEnvironments(dataDir, 'connector-')).toEqual([]);
+    for (const name of ['connector-a', 'task-b', '.removed']) mkdirSync(join(dataDir, 'envs', name), { recursive: true });
+    expect(await driver.listEnvironments(dataDir, 'connector-')).toEqual(['connector-a']);
+    expect(driver.probeDirectories(dataDir)).toEqual([join(dataDir, 'workspaces')]);
+
+    const requests: Record<string, unknown>[] = [];
+    vi.mocked(createConnection).mockImplementation(() => {
+      const [client, peer] = duplexPair();
+      peer.once('data', bytes => {
+        requests.push(JSON.parse(bytes.toString()));
+        const response = Buffer.from('{"ok":true}');
+        const size = Buffer.alloc(4);
+        size.writeUInt32BE(response.length);
+        peer.end(Buffer.concat([size, response]));
+      });
+      return client as Socket;
+    });
+    await driver.remove('connector-a');
+    expect(requests).toEqual([{ op: 'delete', envId: 'connector-a' }]);
+    await expect(driver.remove('../task')).rejects.toThrow('Invalid environment identifier');
+  } finally {
+    rmSync(dataDir, { recursive: true });
+  }
 });

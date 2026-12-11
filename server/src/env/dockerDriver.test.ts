@@ -302,3 +302,27 @@ it('removes a probe container when its attach handshake outlives the deadline', 
   await expect(acquiring).rejects.toMatchObject({ name: 'AbortError' });
   expect(f.commands.at(-1)).toBe('rm');
 });
+
+it('lists environments by their label and removes one by its container identifier', async () => {
+  const { driver, dataDir } = fixture();
+  const container = 'c'.repeat(64);
+  let label = 'connector-a';
+  const calls: string[][] = [];
+  boundary.cli.mockImplementation(async (_exe: string, argv: string[]) => {
+    const args = argv.slice(2);
+    calls.push(args);
+    if (args[0] === 'container' && args[1] === 'ls') return { stdout: 'connector-a\ntask-b\nconnector-c\n' };
+    if (args[0] === 'container' && args[1] === 'inspect') return { stdout: JSON.stringify([{ Id: container, Config: { Labels: { 'org.abu.environment': label } } }]) };
+    return { stdout: '' };
+  });
+  expect(await driver.listEnvironments(dataDir, 'connector-')).toEqual(['connector-a', 'connector-c']);
+  expect(calls[0]).toEqual(['container', 'ls', '--all', '--filter', 'label=org.abu.environment', '--format', '{{.Label "org.abu.environment"}}']);
+  expect(driver.probeDirectories(dataDir)).toEqual([join(dataDir, 'workspaces'), join(dataDir, 'envs')]);
+
+  await driver.remove('connector-a');
+  expect(calls.slice(1)).toEqual([['container', 'inspect', 'connector-a'], ['rm', '--force', container]]);
+  // A container of that name that is not the environment stays.
+  label = 'someone-else';
+  await expect(driver.remove('connector-a')).rejects.toThrow('Unexpected Docker container');
+  expect(calls.at(-1)).toEqual(['container', 'inspect', 'connector-a']);
+});

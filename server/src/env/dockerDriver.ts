@@ -163,6 +163,21 @@ export class DockerDriver implements EnvDriver {
         return await run();
       }));
   }
+  probeDirectories(dataDir: string) {
+    return [posix.join(dataDir, 'workspaces'), posix.join(dataDir, 'envs')];
+  }
+  /** Every environment is a container labelled with its id, from creation until deletion. */
+  async listEnvironments(_dataDir: string, prefix: string) {
+    const labels = await this.docker('container', 'ls', '--all', '--filter', 'label=' + taskLabel, '--format', `{{.Label "${taskLabel}"}}`);
+    return labels.split('\n').filter(id => id.startsWith(prefix));
+  }
+  async remove(envId: string) {
+    const [container]: Container[] = JSON.parse(await this.docker('container', 'inspect', environmentId(envId)));
+    if (!container || container.Config.Labels?.[taskLabel] !== envId || !/^[0-9a-f]{64}$/u.test(container.Id)) {
+      throw new Error('Unexpected Docker container');
+    }
+    await this.docker('rm', '--force', container.Id);
+  }
 
   // Every container starts the agent from a copy in the data directory, where no task mount
   // reaches it. The copy comes out of the task image the first time a version is used.

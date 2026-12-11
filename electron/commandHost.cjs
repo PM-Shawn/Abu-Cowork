@@ -70,6 +70,20 @@ const SENSITIVE_READ_PATHS = [
   'Library/Keychains',
 ];
 
+/**
+ * The macOS places a program starts from at sign-in (`autostartPlaces.json`,
+ * the list the tool checks and the command rule read): no write there is
+ * allowed, whatever the working folder or a write grant covers.
+ */
+const AUTOSTART_PLACES = require('../src/core/tools/autostartPlaces.json');
+
+/** The autostart places of `homeDir` and the system-wide macOS ones, as absolute paths. */
+function autostartWriteDenyPaths(homeDir) {
+  const home = String(homeDir || '').replace(/\/+$/, '');
+  const inHome = home ? [...AUTOSTART_PLACES.homeMac, ...AUTOSTART_PLACES.loginScripts].map((place) => `${home}/${place}`) : [];
+  return [...inHome, ...AUTOSTART_PLACES.system.filter((place) => place.startsWith('/'))];
+}
+
 /** Escape special characters in path strings for SBPL (matches sandbox.rs's escape_sbpl_path). */
 function escapeSbplPath(p) {
   return p.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
@@ -93,6 +107,39 @@ function resolveTemporaryDirectory() {
     throw new Error('Temporary directory overlaps a protected location');
   }
   return directory;
+}
+
+/** Whether `candidate` is `parent` or lies inside it, compared without case as the macOS disk does. */
+function pathContains(parent, candidate) {
+  const relative = path.relative(parent.toLowerCase(), candidate.toLowerCase());
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+/** The path with its links resolved, or null when it does not exist (it is then compared as written). */
+function realPathIfPresent(p) {
+  try {
+    return fs.realpathSync.native(p);
+  } catch (error) {
+    if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return null;
+    throw error;
+  }
+}
+
+/**
+ * The places besides the temporary folders a command may write: the working
+ * directory and the writable paths it was given, less any that is the home
+ * folder or a folder above it, as written or with links resolved. A grant of
+ * home keeps `read` only (`pathSafety.ts` `dropWriteFromHomeGrant`); the
+ * working directory and the workspace are home when the user picked `~` as the
+ * workspace, and a command must not write all of home where `write_file` asks
+ * folder by folder. The folders granted inside home stay writable.
+ */
+function writableRoots(cwd, extraWritablePaths, homeDir) {
+  const homes = [path.resolve(homeDir), realPathIfPresent(homeDir)].filter(Boolean);
+  return [cwd, ...(extraWritablePaths || [])].filter(Boolean).filter((root) => {
+    const forms = [path.resolve(root), realPathIfPresent(root)].filter(Boolean);
+    return !forms.some((form) => homes.some((home) => pathContains(form, home)));
+  });
 }
 
 /**
@@ -176,18 +223,22 @@ function generateSeatbeltProfile(cwd, extraWritablePaths, homeDir, networkProxyP
   profile += '(allow file-write* (subpath "/private/var"))\n';
   profile += `(allow file-write* (subpath "${escapeSbplPath(resolveTemporaryDirectory())}"))\n`;
 
-  // CWD — the working directory is writable
-  if (cwd) {
-    const escaped = escapeSbplPath(cwd);
-    profile += `(allow file-write* (subpath "${escaped}"))\n`;
+  // The working directory and the extra writable paths (the workspace, the
+  // folders granted for writing, a process_image output directory), never the
+  // home folder or a folder above it (`writableRoots`).
+  for (const root of writableRoots(cwd, extraWritablePaths, homeDir)) {
+    profile += `(allow file-write* (subpath "${escapeSbplPath(root)}"))\n`;
   }
 
-  // Extra writable paths (e.g. process_image output directory)
-  for (const p of extraWritablePaths || []) {
-    if (p) {
-      const escaped = escapeSbplPath(p);
-      profile += `(allow file-write* (subpath "${escaped}"))\n`;
-    }
+  // ── Autostart places: never writable ──
+  // After the allows above, because a later rule wins in SBPL: a working
+  // folder or a write grant that holds one (`~/Library`, `~/.config`) still
+  // leaves it closed. The tool checks and the command rule refuse the same
+  // places (`autostartPlaces.json`); this is what stands when a command's
+  // text hides the write.
+  profile += ';; Autostart places: never writable\n';
+  for (const place of autostartWriteDenyPaths(homeDir)) {
+    profile += `(deny file-write* (subpath "${escapeSbplPath(place)}"))\n`;
   }
 
   // ── File ioctl (some programs need this) ──
@@ -1308,6 +1359,7 @@ module.exports = {
   annotateSandboxViolations,
   isEnvVarAllowed,
   SENSITIVE_READ_PATHS,
+  autostartWriteDenyPaths,
   ENV_VAR_ALLOWED_PREFIXES,
   __resetCommandHostForTests,
   unixDescendantPids,

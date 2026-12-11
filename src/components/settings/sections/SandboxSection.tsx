@@ -1,7 +1,8 @@
-import { useState, useCallback, useSyncExternalStore } from 'react';
+import { useState, useCallback, useEffect, useSyncExternalStore } from 'react';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { usePermissionStore } from '@/stores/permissionStore';
 import type { PermissionMode } from '@/core/permissions/permissionMode';
-import { getAuthorizedWritablePaths, revokeWorkspace } from '@/core/tools/pathSafety';
+import { getAuthorizedWritablePaths } from '@/core/tools/pathSafety';
 import { useI18n } from '@/i18n';
 import { isWindows } from '@/utils/platform';
 import { IconButton } from '@/components/ds/button';
@@ -315,8 +316,8 @@ function ContentGuardToggle() {
   );
 }
 
-// Subscribe to authorized paths changes — uses a version counter
-// since getAuthorizedWritablePaths returns a new array each call
+// Subscribe to authorized paths changes — a version counter says when to
+// read getAuthorizedWritablePaths again
 let pathsVersion = 0;
 const pathsListeners = new Set<() => void>();
 
@@ -332,9 +333,17 @@ function notifyPathsChanged(): void {
 
 function AuthorizedPathsList() {
   const { t } = useI18n();
-  // Re-render when paths change
-  useSyncExternalStore(subscribeToAuthorizedPaths, () => pathsVersion);
-  const paths = getAuthorizedWritablePaths();
+  // Read again when paths change. The list arrives after each grant's home
+  // check (`getAuthorizedWritablePaths`), so it is state, not a render-time read.
+  const version = useSyncExternalStore(subscribeToAuthorizedPaths, () => pathsVersion);
+  const [paths, setPaths] = useState<string[]>([]);
+  useEffect(() => {
+    let current = true;
+    void getAuthorizedWritablePaths().then((next) => {
+      if (current) setPaths(next);
+    });
+    return () => { current = false; };
+  }, [version]);
 
   if (paths.length === 0) {
     return (
@@ -357,7 +366,8 @@ function AuthorizedPathsList() {
             icon={AppIcons.delete}
             label={t.sandbox.revoke}
             onClick={() => {
-              revokeWorkspace(path);
+              // The stored grant too, or it is authorized again at the next start.
+              usePermissionStore.getState().revokePermission(path);
               notifyPathsChanged();
             }}
           />

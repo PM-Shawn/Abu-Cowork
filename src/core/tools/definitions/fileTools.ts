@@ -4,7 +4,7 @@ import type { ToolDefinition, ToolResultContent } from '../../../types';
 import { isWindows } from '../../../utils/platform';
 import { ensureParentDir, normalizeSeparators } from '../../../utils/pathUtils';
 import { isSandboxEnabled, isNetworkIsolationEnabled } from '../../sandbox/config';
-import { isCatastrophicDeleteTarget } from '../pathSafety';
+import { isCatastrophicDeleteTarget, isReadClosed } from '../pathSafety';
 import {
   getFileExtension,
   IMAGE_EXTENSIONS,
@@ -619,6 +619,101 @@ export const listDirectoryTool: ToolDefinition = {
   isConcurrencySafe: true,
 };
 
+/**
+ * Drop the lines of a recursive search's output that name a file the hard
+ * blocks close to reads (see `isReadClosed`). `pathOf` pulls the file path out
+ * of one line; a line it cannot read a path from is kept.
+ */
+async function dropClosedPaths(lines: string[], pathOf: (line: string) => string | null): Promise<string[]> {
+  const closed = new Map<string, boolean>();
+  const kept: string[] = [];
+  for (const line of lines) {
+    const path = pathOf(line);
+    if (path !== null) {
+      let isClosed = closed.get(path);
+      if (isClosed === undefined) {
+        isClosed = await isReadClosed(path);
+        closed.set(path, isClosed);
+      }
+      if (isClosed) continue;
+    }
+    kept.push(line);
+  }
+  return kept;
+}
+
+/**
+ * Run a recursive shell search a page at a time until `maxResults` lines are
+ * left after the closed files are dropped (`dropClosedPaths`), or the output
+ * ends. The shell cuts its output to a page before the result comes back, and
+ * the closed files can only be told here: with a single page, a page that came
+ * wholly from closed files would read as "no matches", and a page that lost
+ * some lines as "nothing more". `commandFor(skip, take)` builds the command
+ * that prints `take` lines after the first `skip`; the page doubles each round.
+ *
+ * Returns the kept lines (possibly more than `maxResults`), the last command's
+ * output, whose exit code and stderr describe a search that printed nothing,
+ * and how the search ended (`commandHost.cjs`):
+ * - `finished`: it ran to the end of the output, or kept enough lines;
+ * - `stopped`: a page hit the host's time limit (exit code -1 and the time
+ *   limit line on stderr) or its output cap (the `[truncated: output too
+ *   large]` line the host appends, which is not a match). What it printed is
+ *   not the end of the output; `reason` is the host's line about it;
+ * - `failed`: a page could not run (exit code -1 for any other reason: the
+ *   working folder, the spawn, a signal); `output.stderr` says why.
+ */
+async function searchShellByPages(
+  commandFor: (skip: number, take: number) => string,
+  commandIdPrefix: string,
+  context: Parameters<ToolDefinition['execute']>[1],
+  pathOf: (line: string) => string | null,
+  maxResults: number,
+): Promise<{ lines: string[]; output: CommandOutput; end: 'finished' | 'stopped' | 'failed'; reason?: string }> {
+  const lines: string[] = [];
+  let skip = 0;
+  let take = maxResults;
+  for (;;) {
+    const output = await invokeTaskCommand<CommandOutput>('run_shell_command', {
+      command: commandFor(skip, take),
+      cwd: null,
+      background: false,
+      timeout: 15,
+      sandboxEnabled: isSandboxEnabled(),
+      networkIsolation: isNetworkIsolationEnabled(),
+      extraWritablePaths: [],
+    }, context, { commandIdPrefix });
+    let text = output.stdout.replace(/\r\n/g, '\n').trim();
+    const capped = text.endsWith(OUTPUT_CAP_LINE);
+    if (capped) text = text.slice(0, -OUTPUT_CAP_LINE.length).trim();
+    const page = text ? text.split('\n') : [];
+    lines.push(...await dropClosedPaths(page, pathOf));
+    if (capped) return { lines, output, end: 'stopped', reason: OUTPUT_CAP_LINE };
+    if (output.code === -1) {
+      const timedOut = TIME_LIMIT_LINE.exec(output.stderr);
+      return timedOut ? { lines, output, end: 'stopped', reason: timedOut[0] } : { lines, output, end: 'failed' };
+    }
+    // A page shorter than asked for is the end of the output.
+    if (lines.length >= maxResults || page.length < take) return { lines, output, end: 'finished' };
+    skip += page.length;
+    take *= 2;
+  }
+}
+
+/** The lines `commandHost.cjs` adds when it cuts a command's output at its cap or stops it at the time limit. */
+const OUTPUT_CAP_LINE = '[truncated: output too large]';
+const TIME_LIMIT_LINE = /\[Command timed out after \d+s and was killed\]/;
+
+/** What a search stopped at the time limit or the output cap adds to its result: that more may exist, and the host's line. */
+function searchStoppedNote(reason: string | undefined): string {
+  return `${getI18n().toolResult.file.searchStopped}${reason ? `\n${reason}` : ''}`;
+}
+
+/** `path:12:text` (grep -n, or the Windows command's explicit format); the path may hold a drive colon. */
+function grepLinePath(line: string): string | null {
+  const match = /^(.*?):\d+:/.exec(line);
+  return match ? match[1] : null;
+}
+
 export const searchFilesTool: ToolDefinition = {
   name: TOOL_NAMES.SEARCH_FILES,
   description: 'Search file contents in a directory (similar to grep). Use this to search file contents; use find_files to search by file name. Returns matching lines with their file paths and line numbers.',
@@ -648,6 +743,7 @@ export const searchFilesTool: ToolDefinition = {
         const lines: string[] = [];
         for await (const entry of entries) {
           if (includeMatcher && !includeMatcher.match(entry.name)) continue;
+          if (await isReadClosed(entry.path)) continue;
           const result = await context.files.searchLines(entry.path, pattern, safeMaxResults - lines.length);
           for (const match of result.matches) lines.push(`${entry.path}:${match.lineNumber}:${match.line}`);
           if (lines.length >= safeMaxResults) break;
@@ -664,7 +760,7 @@ export const searchFilesTool: ToolDefinition = {
     const safePattern = pattern.replace(/[\n\r]/g, ' ').replace(/'/g, "'\\''");
     const safePath = searchPath.replace(/[\n\r]/g, ' ').replace(/'/g, "'\\''");
 
-    let command: string;
+    let commandFor: (skip: number, take: number) => string;
     if (isWindows()) {
       // Windows: use PowerShell for recursive grep-like search
       const psPattern = pattern.replace(/[\n\r]/g, ' ').replace(/'/g, "''");
@@ -672,31 +768,33 @@ export const searchFilesTool: ToolDefinition = {
       const includeFilter = include
         ? ` -Include '${include.replace(/'/g, "''")}'`
         : '';
-      command = `Get-ChildItem -Path '${psPath}' -Recurse -File${includeFilter} | Select-String -Pattern '${psPattern}' | Select-Object -First ${safeMaxResults}`;
+      // Select-String's default text prints a path relative to the shell's
+      // current directory when the file lies under it. Build each line from the
+      // match object's own full Path so every hit names an absolute file.
+      commandFor = (skip, take) => `Get-ChildItem -Path '${psPath}' -Recurse -File${includeFilter} | Select-String -Pattern '${psPattern}' | Select-Object${skip > 0 ? ` -Skip ${skip}` : ''} -First ${take} | ForEach-Object { '{0}:{1}:{2}' -f $_.Path, $_.LineNumber, $_.Line }`;
     } else {
-      command = `grep -rn --color=never '${safePattern}' '${safePath}'`;
+      let grep = `grep -rn --color=never '${safePattern}' '${safePath}'`;
       if (include) {
         const safeInclude = include.replace(/[\n\r]/g, ' ').replace(/'/g, "'\\''");
-        command = `grep -rn --color=never --include='${safeInclude}' '${safePattern}' '${safePath}'`;
+        grep = `grep -rn --color=never --include='${safeInclude}' '${safePattern}' '${safePath}'`;
       }
-      command += ` | head -n ${safeMaxResults}`;
+      commandFor = (skip, take) => `${grep}${skip > 0 ? ` | tail -n +${skip + 1}` : ''} | head -n ${take}`;
     }
 
     try {
-      const output = await invokeTaskCommand<CommandOutput>('run_shell_command', {
-        command,
-        cwd: null,
-        background: false,
-        timeout: 15,
-        sandboxEnabled: isSandboxEnabled(),
-        networkIsolation: isNetworkIsolationEnabled(),
-        extraWritablePaths: [],
-      }, context, { commandIdPrefix: 'search-files' });
-
+      // The shell walks every file under the folder; what the hard blocks
+      // close to reads is dropped from what comes back.
+      const { lines, output, end, reason } = await searchShellByPages(commandFor, 'search-files', context, grepLinePath, safeMaxResults);
+      // A page that could not run is the host's error, whatever earlier pages found.
+      if (end === 'failed') return `Error: ${output.stderr.trim()}`;
+      if (lines.length > 0) {
+        const shown = lines.slice(0, safeMaxResults);
+        const more = lines.length >= safeMaxResults || end === 'stopped' ? '+' : '';
+        return `Found ${shown.length}${more} matches:\n${shown.join('\n')}${end === 'stopped' ? `\n\n${searchStoppedNote(reason)}` : ''}`;
+      }
+      if (end === 'stopped') return `Error: ${searchStoppedNote(reason)}`;
       if (output.stdout.trim()) {
-        const cleaned = output.stdout.replace(/\r\n/g, '\n').trim();
-        const lines = cleaned.split('\n');
-        return `Found ${lines.length}${lines.length >= safeMaxResults ? '+' : ''} matches:\n${cleaned}`;
+        return 'No matches found.';
       }
       if (output.code === 1) {
         return 'No matches found.';
@@ -737,6 +835,7 @@ export const findFilesTool: ToolDefinition = {
         const paths: string[] = [];
         for await (const entry of entries) {
           if (!matcher.match(entry.name)) continue;
+          if (await isReadClosed(entry.path)) continue;
           paths.push(entry.path);
           if (paths.length >= safeMaxResults) break;
         }
@@ -752,32 +851,30 @@ export const findFilesTool: ToolDefinition = {
     const safePattern = pattern.replace(/[\n\r]/g, ' ').replace(/'/g, "'\\''");
     const safePath = searchPath.replace(/[\n\r]/g, ' ').replace(/'/g, "'\\''");
 
-    let command: string;
+    let commandFor: (skip: number, take: number) => string;
     if (isWindows()) {
       // Windows: use PowerShell for recursive file find
       const psPattern = pattern.replace(/[\n\r]/g, ' ').replace(/'/g, "''");
       const psPath = searchPath.replace(/[\n\r]/g, ' ').replace(/'/g, "''");
-      command = `Get-ChildItem -Path '${psPath}' -Recurse -Name -Include '${psPattern}' | Where-Object { $_ -notlike '*\\node_modules\\*' -and $_ -notlike '*\\.git\\*' } | Select-Object -First ${safeMaxResults}`;
+      commandFor = (skip, take) => `Get-ChildItem -Path '${psPath}' -Recurse -Name -Include '${psPattern}' | Where-Object { $_ -notlike '*\\node_modules\\*' -and $_ -notlike '*\\.git\\*' } | Select-Object${skip > 0 ? ` -Skip ${skip}` : ''} -First ${take}`;
     } else {
-      command = `find '${safePath}' -name '${safePattern}' -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | head -n ${safeMaxResults}`;
+      commandFor = (skip, take) => `find '${safePath}' -name '${safePattern}' -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null${skip > 0 ? ` | tail -n +${skip + 1}` : ''} | head -n ${take}`;
     }
 
     try {
-      const output = await invokeTaskCommand<CommandOutput>('run_shell_command', {
-        command,
-        cwd: null,
-        background: false,
-        timeout: 15,
-        sandboxEnabled: isSandboxEnabled(),
-        networkIsolation: isNetworkIsolationEnabled(),
-        extraWritablePaths: [],
-      }, context, { commandIdPrefix: 'find-files' });
-
-      if (output.stdout.trim()) {
-        const cleaned = output.stdout.replace(/\r\n/g, '\n').trim();
-        const lines = cleaned.split('\n');
-        return `Found ${lines.length}${lines.length >= safeMaxResults ? '+' : ''} files:\n${cleaned}`;
+      const { lines, output, end, reason } = await searchShellByPages(commandFor, 'find-files', context, (line) => {
+        // Windows lists names relative to the folder searched.
+        const name = line.trim();
+        if (!name) return null;
+        return /^([a-zA-Z]:)?[\\/]/.test(name) ? name : `${searchPath.replace(/[\\/]+$/, '')}/${name}`;
+      }, safeMaxResults);
+      if (end === 'failed') return `Error: ${output.stderr.trim()}`;
+      if (lines.length > 0) {
+        const shown = lines.slice(0, safeMaxResults);
+        const more = lines.length >= safeMaxResults || end === 'stopped' ? '+' : '';
+        return `Found ${shown.length}${more} files:\n${shown.join('\n')}${end === 'stopped' ? `\n\n${searchStoppedNote(reason)}` : ''}`;
       }
+      if (end === 'stopped') return `Error: ${searchStoppedNote(reason)}`;
       return 'No files found matching the pattern.';
     } catch (err) {
       return `Error finding files: ${err instanceof Error ? err.message : String(err)}`;

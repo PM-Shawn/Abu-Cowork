@@ -47,6 +47,8 @@ const startParams = z.strictObject({
   mode: z.enum(['new', 'resume']),
   history: z.strictObject({ source: z.literal('ledger'), ledgerWatermark: uint }),
   message: z.string().min(1).optional(),
+  /** The id of the opening user message: a transferred queued input keeps the id the computer gave it. */
+  clientMessageId: id.optional(),
   hidden: z.boolean().default(false),
   permissionMode,
   runPermissionCeiling: z.union([

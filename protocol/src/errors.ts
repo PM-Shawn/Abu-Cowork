@@ -22,6 +22,8 @@ export const RpcErrorCode = {
   nameTakenByFolder: -32007,
   /** A file was sent into a folder whose name a file holds in the cloud folder (`a.txt/b.txt`). */
   nameTakenByFile: -32008,
+  /** The server has no model to run a task with; choose one on a paired computer first. */
+  noModelConfigured: -32009,
 } as const;
 export type RpcErrorCode = typeof RpcErrorCode[keyof typeof RpcErrorCode];
 

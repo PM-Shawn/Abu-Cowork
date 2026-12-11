@@ -309,7 +309,7 @@ install_linux() {
   switch_link "$staged_tools" /opt/abu/installed-tools
   switch_link "$version_dir" /opt/abu/current
   switch_link /opt/abu/current/bin/abu /usr/local/bin/abu
-  if ! systemctl restart abu-envctl.service abu.service; then
+  if ! start_services; then
     systemctl start abu-install-recovery.service
     fail '服务器服务启动失败'
   fi
@@ -329,6 +329,13 @@ switch_link() {
   mv -Tf "$2.install" "$2"
 }
 
+# A service that reached its start limit (5 starts in 10 minutes) refuses to start until its
+# count is cleared: an installation or an update clears it first.
+start_services() {
+  systemctl reset-failed abu.service abu-envctl.service
+  systemctl restart abu-envctl.service abu.service
+}
+
 write_service() {
   install -d -m 0755 /etc/systemd/system/abu-envctl.service.d
   printf '%s\n' '[Unit]' 'OnFailure=abu-install-recovery.service' > "$work/recovery.conf"
@@ -339,7 +346,8 @@ write_service() {
   printf '%s\n' \
     '[Unit]' 'Description=Abu server' 'After=network-online.target abu-envctl.service' \
     'Wants=network-online.target' 'Requires=abu-envctl.service' 'OnFailure=abu-install-recovery.service' \
-    '[Service]' 'User=abu' 'Group=abu' 'Type=exec' 'Restart=on-failure' 'OOMScoreAdjust=-900' 'KillMode=mixed' \
+    'StartLimitIntervalSec=600' 'StartLimitBurst=5' \
+    '[Service]' 'User=abu' 'Group=abu' 'Type=exec' 'Restart=on-failure' 'RestartSec=5s' 'OOMScoreAdjust=-900' 'KillMode=mixed' \
     'RuntimeDirectory=abu-admin' 'RuntimeDirectoryMode=0750' \
     "Environment=ABU_ADMIN_SOCKET=/run/abu-admin/admin.sock ABU_SUPERVISOR_SYSTEMD=1 HOME=/var/lib/abu/home ABU_ENV_IMAGE_VERSION=$image_version" \
     'EnvironmentFile=-/opt/abu/current/image.env' \

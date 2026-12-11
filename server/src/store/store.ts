@@ -6,10 +6,13 @@ import automationsSql from '../../migrations/0002_automations.sql?raw';
 import externalOpsRemindedAtSql from '../../migrations/0003_external_ops_reminded_at.sql?raw';
 import cloudTransfersSql from '../../migrations/0004_cloud_transfers.sql?raw';
 import handoffStorageSql from '../../migrations/0005_handoff_storage.sql?raw';
+import locationEpochSql from '../../migrations/0006_location_epoch.sql?raw';
 import { createSecretBox, type SecretBox } from './secrets';
 
-export const SCHEMA_VERSION = 5;
-const MIGRATIONS: readonly string[] = [initSql, automationsSql, externalOpsRemindedAtSql, cloudTransfersSql, handoffStorageSql];
+export const SCHEMA_VERSION = 6;
+const MIGRATIONS: readonly string[] = [initSql, automationsSql, externalOpsRemindedAtSql, cloudTransfersSql, handoffStorageSql, locationEpochSql];
+/** The version whose migration adds `conversations.location_epoch`. */
+const LOCATION_EPOCH_VERSION = MIGRATIONS.indexOf(locationEpochSql) + 1;
 
 export type Clock = () => number;
 
@@ -57,7 +60,11 @@ function migrate(db: DatabaseSync): void {
   for (let version = current + 1; version <= SCHEMA_VERSION; version++) {
     db.exec('BEGIN IMMEDIATE');
     try {
-      db.exec(MIGRATIONS[version - 1]);
+      // A database a test build migrated earlier holds `location_epoch` already, with the places it
+      // recorded under each number: the `location_epoch` migration leaves it as it is.
+      const migrated = version === LOCATION_EPOCH_VERSION &&
+        db.prepare("SELECT 1 FROM pragma_table_info('conversations') WHERE name='location_epoch'").get();
+      if (!migrated) db.exec(MIGRATIONS[version - 1]);
       db.exec(`PRAGMA user_version = ${version}`);
       db.exec('COMMIT');
     } catch (error) {

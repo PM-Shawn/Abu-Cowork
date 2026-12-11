@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { finished } from 'node:stream/promises';
 import { methods, RpcErrorCode, type runFailureReason } from '@abu/protocol';
-import type { DaemonMethod, DeviceToolDefinition } from '@abu/protocol/worker';
-import type { z } from 'zod';
+import { deviceTool, type DaemonMethod, type DeviceToolDefinition } from '@abu/protocol/worker';
+import { z } from 'zod';
 import { buildScheduledRunPermissionCeiling, isRunPermissionCeiling, type RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
 import { TOOL_NAMES as tools } from '@/core/tools/toolNames';
 import { format, getI18n, setLanguage } from '@/i18n';
@@ -31,7 +31,7 @@ import { dequeue, enqueue, firstFreshInQueue, queueHead, queuePositions, slotCou
 import { reclaimForStart, type PausedEnvironment } from './reclaim';
 import { commandOutputDirectory, commandOutputPath, decideInterruptedTurn, type RecoveryTexts } from './recovery';
 import { Reminders } from './reminders';
-import { conversationDirectory, RUN_STATE_FILENAME, RunStateStore, syncDirectory } from './runState';
+import { conversationDirectory, makeDirectory, RUN_STATE_FILENAME, RunStateStore, syncDirectory } from './runState';
 import {
   answerQuestion, beginOperation, cancelPending, completeOperation, decideApproval, enterWait, lookupAnswers, lookupApproval,
   markReminded, markUncertain, operationState, pendingItems, resolveOutcome, startedOperations, waitsForPerson, type PendingItem,
@@ -90,12 +90,34 @@ export interface EnqueueRequest {
 /** The texts of a schedule or trigger run's end notice, in the language of the settings its attempt started with. */
 interface EndTexts { notifyDone: string; notifyFailed: string; catchupTaskName: string }
 
-interface StartFile {
-  deviceTools?: DeviceToolDefinition[];
-  message: string;
-  hidden: boolean;
-  queuedInput?: Pick<HandoffInput, 'id' | 'timestamp'>;
-  goal?: { goalId: string; revision: number; round: number };
+/** `runs/<runId>.json`: what a run starts from, written before its record commits. */
+const startFile = z.strictObject({
+  deviceTools: z.array(deviceTool).optional(),
+  message: z.string(),
+  hidden: z.boolean(),
+  queuedInput: z.strictObject({ id: z.string().min(1), timestamp: z.number().int().nonnegative() }).optional(),
+  goal: z.strictObject({ goalId: z.string().min(1), revision: z.number().int().nonnegative(), round: z.number().int().nonnegative() }).optional(),
+});
+type StartFile = z.output<typeof startFile>;
+
+/** A read of a start file that failed in the storage itself: the daemon ends, and the next start reads it again. */
+class StorageFailure extends Error {}
+
+/**
+ * The run's start file. One a power cut cut off, one that is gone and one of another shape
+ * end the run; any other failure to read it is a `StorageFailure`.
+ */
+function readStartFile(dataDir: string, conversationId: string, runId: string): StartFile {
+  let text: string;
+  try {
+    text = readFileSync(startFilePath(dataDir, conversationId, runId), 'utf8');
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') throw new Error('The run has no start file', { cause: error });
+    throw new StorageFailure('The start file could not be read', { cause: error });
+  }
+  const parsed = startFile.safeParse(JSON.parse(text));
+  if (!parsed.success) throw new Error('The start file does not match its schema');
+  return parsed.data;
 }
 
 type HandoffInput = NonNullable<z.output<typeof methods['handoff.toCloud']['params']>['package']['queuedInputs']>[number];
@@ -128,6 +150,11 @@ interface Attempt {
   /** The worker answered `worker.start`; before that a stop waits for it. */
   started: boolean;
   stopRequested: boolean;
+  /** A reclaim's stop: the step boundary first, then the abort, then the end of the process. */
+  escalatingStop?: boolean;
+  stopTimer?: ReturnType<typeof setTimeout>;
+  /** The worker's process was ended after the escalating stop. */
+  killedAfterStop?: boolean;
   lateDeviceOutcome?: boolean;
   settled?: Settled;
   /** The tool result of an operation the person confirmed, in the language the attempt started with. */
@@ -154,6 +181,11 @@ class RunRefusal extends Error {
 }
 
 const ACTIVE_STATES = "('queued', 'running', 'waiting')";
+/** A reclaim's stop aborts a worker that did not stop at its step boundary after this long. */
+const STOP_ABORT_MS = 10_000;
+/** ...and ends the process of a worker that did not take the abort after this long. */
+const STOP_KILL_MS = 10_000;
+
 const TERMINAL_BY_REASON: Record<string, RunState> = {
   completed: 'finished', max_turns: 'finished', no_progress: 'finished', awaiting_user: 'finished',
   aborted: 'stopped', error: 'failed', stoppedForHandoff: 'stoppedForHandoff',
@@ -315,14 +347,34 @@ export class RunService {
 
   handoffModel(model: unknown) {
     this.texts();
-    return methods['tasks.create'].params.shape.model.parse(model ?? this.options.settings()!.settings.activeModel);
+    const parsed = methods['tasks.create'].params.shape.model.safeParse(model ?? this.options.settings()!.settings.activeModel);
+    if (!parsed.success) throw new RpcFailure(RpcErrorCode.noModelConfigured, 'No model is configured on the computer');
+    return parsed.data;
+  }
+
+  /**
+   * The permission mode and model a new task gets from the synced settings, for a conversation
+   * that has none of its own; none while no desktop has synced its settings.
+   */
+  defaultRunSettings(needs: { permissionMode: boolean; model: boolean } = { permissionMode: true, model: true }): { permissionMode?: string; model?: string } | undefined {
+    const settings = this.options.settings()?.settings;
+    if (!settings) return undefined;
+    const create = methods['tasks.create'].params.shape;
+    const permissionMode = needs.permissionMode ? create.permissionMode.parse(settings.permissionMode) : undefined;
+    let model: string | undefined;
+    if (needs.model) {
+      const parsed = create.model.safeParse(settings.activeModel);
+      if (!parsed.success) throw new RpcFailure(RpcErrorCode.noModelConfigured, 'No model is configured on the computer');
+      model = JSON.stringify(parsed.data);
+    }
+    return { permissionMode, model };
   }
 
   transferableInputs(id: string) {
     const remaining = this.pendingHandoffInputs(id);
     const run = this.activeRun(id);
     if (run?.state === 'queued' && run.started_at === null && (run.source === 'user' || run.source === 'handoff')) {
-      const start = JSON.parse(readFileSync(startFilePath(this.store.dataDir, id, run.id), 'utf8')) as StartFile;
+      const start = readStartFile(this.store.dataDir, id, run.id);
       if (start.queuedInput) return [{ ...start.queuedInput, text: start.message }, ...remaining];
       const timestamp = Number(this.store.db.prepare('SELECT enqueued_at FROM run_queue WHERE run_id=?').get(run.id)!.enqueued_at);
       if (!start.hidden) return [{ id: run.id, text: start.message, timestamp }, ...remaining];
@@ -515,7 +567,7 @@ export class RunService {
       const start: StartFile = { message: request.message, hidden: request.hidden, queuedInput: request.queuedInput, ...(request.goal ? { goal: request.goal } : {}),
         deviceTools: this.toolsForConversation(request.conversationId) };
       // The run's record names this file once the transaction commits: it is on disk before that.
-      mkdirSync(dirname(path), { recursive: true });
+      makeDirectory(dirname(path));
       writeFileSync(`${path}.tmp`, JSON.stringify(start), { mode: 0o600, flush: true });
       renameSync(`${path}.tmp`, path);
       syncDirectory(dirname(path));
@@ -578,12 +630,28 @@ export class RunService {
     while (!this.halted && this.attempts.size < this.slots()) {
       // Without synced settings a run that resumes from its saved state (one the person
       // answered meanwhile) stays queued for `settingsSynced`; a run that would start from
-      // its message is refused as before.
+      // its message is refused.
       const runId = this.options.settings() ? queueHead(this.store) : firstFreshInQueue(this.store);
       if (!runId) return;
+      if (!this.options.settings()) {
+        this.refuseUnsynced(runId);
+        continue;
+      }
       const attempt = this.takeSlot(runId);
-      this.track(this.startAttempt(attempt).catch((error: unknown) => this.abandonAttempt(attempt, error)));
+      // A start file the storage could not read ends the daemon: the run stays for the next start.
+      this.track(this.startAttempt(attempt).catch((error: unknown) => {
+        if (error instanceof StorageFailure) throw error.cause;
+        return this.abandonAttempt(attempt, error);
+      }));
     }
+  }
+
+  /** A run that would start from its message with no synced settings ends as failed and never runs. */
+  private refuseUnsynced(runId: string): void {
+    const run = this.recordEnd(runId, 'failed', SETTINGS_NOT_SYNCED);
+    this.track(this.afterEnd(run, 'failed', SETTINGS_NOT_SYNCED));
+    if (!this.startNextHandoffInput(run.conversation_id)) this.goals.onRunSettled(run.conversation_id, 'error');
+    this.changed();
   }
 
   // ── Environments ───────────────────────────────────────────────────────
@@ -699,7 +767,7 @@ export class RunService {
     // Each run starts with the settings synced at this moment.
     const settings = this.options.settings();
     if (!settings) throw new RunRefusal(SETTINGS_NOT_SYNCED);
-    const start = JSON.parse(readFileSync(startFilePath(this.store.dataDir, conversationId, runId), 'utf8')) as StartFile;
+    const start = readStartFile(this.store.dataDir, conversationId, runId);
     // The run's own paused environment resumes for it: it is counted as running, and its
     // processes (a background command among them) stay.
     const reclaimed = await reclaimForStart({
@@ -738,7 +806,7 @@ export class RunService {
       runId, conversationId,
       mode: resume ? 'resume' : 'new',
       history: { source: 'ledger', ledgerWatermark: this.ledgerBytes(conversationId) },
-      ...(resume ? {} : { message: start.message }),
+      ...(resume ? {} : { message: start.message, ...(start.queuedInput ? { clientMessageId: start.queuedInput.id } : {}) }),
       hidden: resume ? false : start.hidden,
       permissionMode: conversation.permission_mode,
       ...(ceiling === undefined ? {} : { runPermissionCeiling: ceiling }),
@@ -749,7 +817,27 @@ export class RunService {
     });
     attempt.started = true;
     // A stop that came while the worker was starting.
-    if (attempt.stopRequested) await this.abort(attempt);
+    if (attempt.stopRequested) await this.sendStop(attempt);
+  }
+
+  /**
+   * A stop aborts the worker. A reclaim's stop asks it to stop at its next step boundary, aborts
+   * it 10 seconds later and ends its process 10 seconds after that.
+   */
+  private async sendStop(attempt: Attempt): Promise<void> {
+    if (!attempt.escalatingStop) return this.abort(attempt);
+    if (attempt.stopTimer) return;
+    const worker = attempt.worker!;
+    attempt.stopTimer = setTimeout(() => {
+      this.track(this.abort(attempt));
+      attempt.stopTimer = setTimeout(() => {
+        attempt.killedAfterStop = true;
+        this.track(worker.kill().then(() => {}));
+      }, STOP_KILL_MS);
+    }, STOP_ABORT_MS);
+    await worker.request('worker.stopAtStepBoundary', { runId: attempt.runId }).then(undefined, (error: unknown) => {
+      if (worker.running()) throw error;
+    });
   }
 
   /** Asks the worker to stop at its next step boundary; a worker that exits meanwhile has stopped. */
@@ -776,6 +864,7 @@ export class RunService {
     if (this.halted || this.attempts.get(runId) !== attempt) return;
     const reason = error instanceof Error ? error.message : String(error);
     console.error(`[runs] run ${runId} could not start:`, error);
+    clearTimeout(attempt.stopTimer);
     this.attempts.delete(runId);
     await attempt.worker?.kill();
     if (this.halted) return;
@@ -790,16 +879,26 @@ export class RunService {
 
   private async finishAttempt(attempt: Attempt, code: number): Promise<void> {
     const { runId, conversationId } = attempt;
+    clearTimeout(attempt.stopTimer);
     if (this.halted || this.attempts.get(runId) !== attempt) return;
     this.attempts.delete(runId);
     const run = this.run(runId);
-    // A worker aborted before its agent loop began reports the abort as an error: the
-    // person stopped the run, so it ends as stopped.
+    // A worker aborted before its agent loop began reports the abort as an error, and one a
+    // reclaim stopped at its step boundary reports a stop for a handoff: the run was stopped,
+    // so it ends as stopped, as does one whose process the reclaim's stop ended.
+    const aborted = (attempt.stopRequested && attempt.settled?.stopReason === 'error') ||
+      (attempt.escalatingStop && attempt.settled?.stopReason === 'stoppedForHandoff');
     const settled = code === 0 && attempt.settled
-      ? (attempt.stopRequested && attempt.settled.stopReason === 'error' ? { stopReason: 'aborted', roundsUsed: attempt.settled.roundsUsed } : attempt.settled)
-      : undefined;
+      ? (aborted ? { stopReason: 'aborted', roundsUsed: attempt.settled.roundsUsed } : attempt.settled)
+      : attempt.killedAfterStop ? { stopReason: 'aborted', roundsUsed: 0 } : undefined;
     if (run.state !== 'running') {
       await this.pauseEnvironment(runId, conversationId);
+    } else if (run.error === 'restoredElsewhere' && this.leftCloud(conversationId)) {
+      // A computer took the conversation back: its run ends as stopped however the worker ended,
+      // and waits for nobody, since the cloud no longer holds the conversation.
+      await this.pauseEnvironment(runId, conversationId);
+      if (this.halted) return;
+      await this.end(runId, 'stopped');
     } else if (settled?.stopReason === 'suspended') {
       await this.pauseEnvironment(runId, conversationId);
       if (this.halted) return;
@@ -836,6 +935,10 @@ export class RunService {
   }
 
   /** The move back that stopped the run's worker at a step boundary was cancelled after the worker took the stop. */
+  private leftCloud(conversationId: string): boolean {
+    return this.store.db.prepare("SELECT 1 FROM conversations WHERE id=? AND location<>'cloud'").get(conversationId) !== undefined;
+  }
+
   private cancelledAtBoundary(run: RunRow): boolean {
     return !pendingHandoff(this.store, run.conversation_id) && existsSync(boundaryFilePath(this.store.dataDir, run.conversation_id, run.id));
   }
@@ -1152,7 +1255,7 @@ export class RunService {
       const run = this.activeRun(conversationId);
       // `recordEnd` keeps this reason for a run that ends as stopped.
       if (run && reason) this.store.db.prepare('UPDATE runs SET error = ? WHERE id = ?').run(reason, run.id);
-      if (run) this.stopRun(run.id);
+      if (run) this.stopRun(run.id, reason === 'restoredElsewhere');
       if (revoked) {
         this.options.events().publishEvent('handoff.pendingChanged', conversationId, revoked);
         this.changed();
@@ -1163,9 +1266,9 @@ export class RunService {
   /**
    * Writes the stop to SQLite before it returns: a running run is marked to stop at its
    * next step boundary (a restart then ends it as stopped), a queued or waiting run ends.
-   * The worker's abort and the cleanup go on afterwards.
+   * The worker's stop and the cleanup go on afterwards; `escalating` is the stop of a reclaim.
    */
-  private stopRun(runId: string): void {
+  private stopRun(runId: string, escalating = false): void {
     const run = this.run(runId);
     if (run.state === 'running') {
       this.store.db.prepare('UPDATE runs SET stop_at_step_boundary = 1 WHERE id = ?').run(runId);
@@ -1173,8 +1276,9 @@ export class RunService {
       // A run the restart has not recovered yet ends as stopped when it does.
       if (!attempt) return;
       attempt.stopRequested = true;
-      // Before `worker.start` is answered, `startAttempt` sends the abort once it is.
-      if (attempt.started) this.track(this.abort(attempt));
+      attempt.escalatingStop ||= escalating;
+      // Before `worker.start` is answered, `startAttempt` sends the stop once it is.
+      if (attempt.started) this.track(this.sendStop(attempt));
       return;
     }
     if (run.state !== 'queued' && run.state !== 'waiting') return;
@@ -1211,6 +1315,14 @@ export class RunService {
       await this.pauseEnvironment(run.id, run.conversation_id);
       await this.end(run.id, 'stopped');
       this.goals.onRunSettled(run.conversation_id, 'aborted');
+      return;
+    }
+    if (run.end_texts === null) {
+      // An attempt an earlier daemon started without synced settings recorded no texts: the
+      // run ends the way such a run is refused.
+      await this.pauseEnvironment(run.id, run.conversation_id);
+      await this.end(run.id, 'failed', SETTINGS_NOT_SYNCED);
+      this.goals.onRunSettled(run.conversation_id, 'error');
       return;
     }
     const saved = await this.runStates.load(run.conversation_id, run.id);
@@ -1281,10 +1393,23 @@ export class RunService {
     this.stopWatchingFileOps();
     this.reminders.stop();
     this.goals.stop();
+    for (const attempt of this.attempts.values()) clearTimeout(attempt.stopTimer);
     await Promise.all([...this.attempts.values()].map((attempt) => attempt.worker?.kill()));
     while (this.work.size) await Promise.allSettled([...this.work]);
     this.jobRecords.close();
   }
+}
+
+/**
+ * The run service once `RunService.start` returned. The link takes requests while it starts: a
+ * method that needs the service before then answers `requestConflict`, and the computer sends it again.
+ */
+export function startedRunService(get: () => RunService | undefined): () => RunService {
+  return () => {
+    const service = get();
+    if (!service) throw new RpcFailure(RpcErrorCode.requestConflict, 'The server is still starting; send the request again later');
+    return service;
+  };
 }
 
 /** The session methods that act on runs (tech plan §8.3). */

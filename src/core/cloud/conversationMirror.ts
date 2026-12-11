@@ -9,7 +9,7 @@ import type { ConversationMeta } from '@/core/session/conversationWriter';
 import { CloudRpcError, type CloudClient, type PairedServer } from './client';
 import { uint8ArrayToBase64 } from '@/utils/base64';
 import { invokeCloud } from './bridge';
-import { serverConversationId } from './handoffStore';
+import { holdsWritableCopy, listParams, serverConversationId } from './handoffStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 
 type Mirror = z.output<typeof methods['conversations.mirror']['params']>;
@@ -22,6 +22,11 @@ interface MirrorData {
 
 export function allowConversationMirror(serverId: string, deviceId: string, id: string): void {
   localStorage.setItem(mirrorGrantKey(serverId, deviceId, id), '1');
+}
+
+/** This computer mirrors the conversation to the server it is paired with as `deviceId`. */
+export function mirrorAllowed(serverId: string, deviceId: string, id: string): boolean {
+  return localStorage.getItem(mirrorGrantKey(serverId, deviceId, id)) === '1';
 }
 
 function mirrorGrantKey(serverId: string, deviceId: string, id: string) {
@@ -73,11 +78,8 @@ export async function readConversationFiles(meta: ConversationMeta, serverId = m
   };
 }
 
-/**
- * Sends the conversation's complete lines from `received` on, under the id the server knows it by;
- * a full server keeps its earlier copy.
- */
-async function mirrorLocalConversation(call: CloudClient['call'], meta: ConversationMeta, serverId: string,
+/** Sends the conversation's complete lines from `received` on, under the id the server knows it by. */
+async function sendLocalConversation(call: CloudClient['call'], meta: ConversationMeta, serverId: string,
   cursor: { connectedAt: number; received?: number }): Promise<void> {
   const id = serverConversationId(meta.id, serverId);
   const files = await readConversationFiles(meta, id);
@@ -86,18 +88,25 @@ async function mirrorLocalConversation(call: CloudClient['call'], meta: Conversa
   lines.pop();
   await mirrorConversation(call, { id, index: files['index.json'],
     lines: lines.filter(Boolean).map(line => JSON.parse(line)), checkpoint: files['checkpoint.json'] },
-  { ...cursor, locallyApproved: true }).then(undefined, (error: unknown) => {
+  { ...cursor, locallyApproved: true });
+}
+
+/** Sends the conversation's complete lines from `received` on; a full server keeps its earlier copy. */
+async function mirrorLocalConversation(call: CloudClient['call'], meta: ConversationMeta, serverId: string,
+  cursor: { connectedAt: number; received?: number }): Promise<void> {
+  await sendLocalConversation(call, meta, serverId, cursor).then(undefined, (error: unknown) => {
     if (!(error instanceof CloudRpcError && error.code === RpcErrorCode.diskFull)) throw error;
   });
 }
 
 /**
  * Mirrors a conversation the computer took back from a server restored from a backup: the
- * server holds no cursor for it, so the copy starts from the first line.
+ * server holds no cursor for it, so the copy starts from the first line. A full server answers
+ * `diskFull`, which the caller gets: the server did not take the copy.
  */
 export async function mirrorReclaimedConversation(call: CloudClient['call'], server: Pick<PairedServer, 'serverId' | 'deviceId'>, meta: ConversationMeta): Promise<void> {
   allowConversationMirror(server.serverId, server.deviceId, serverConversationId(meta.id, server.serverId));
-  await mirrorLocalConversation(call, meta, server.serverId, { connectedAt: 0, received: 0 });
+  await sendLocalConversation(call, meta, server.serverId, { connectedAt: 0, received: 0 });
 }
 
 /** A conversation that shows a cloud task, or one being sent: the task is the server's conversation. */
@@ -128,16 +137,16 @@ export async function watchConversationMirrors(client: CloudClient, server: Pair
       while (requested && !signal.aborted) {
         requested = false;
         const { entries } = await loadIndex();
-        const candidates = Object.values(entries).filter(meta => !meta.readOnly);
+        const candidates = Object.values(entries).filter(holdsWritableCopy);
         if (!candidates.length) continue;
-        const known = new Map((await client.call('conversations.list', {})).items.map(item => [item.id, item]));
+        const known = new Map((await client.call('conversations.list', listParams(server.serverId, client.hello?.dataEpoch))).items.map(item => [item.id, item]));
         for (const meta of candidates) {
           if (signal.aborted) return;
           if (showsCloudTask(meta.id)) continue;
           const id = serverConversationId(meta.id, server.serverId);
           const item = known.get(id);
           if (item && (item.location !== 'device' || item.deviceId !== server.deviceId)) continue;
-          const granted = localStorage.getItem(mirrorGrantKey(server.serverId, server.deviceId, id)) === '1';
+          const granted = mirrorAllowed(server.serverId, server.deviceId, id);
           if (!granted && !(meta.createdAt > connectedAt)) continue;
           if (!granted) allowConversationMirror(server.serverId, server.deviceId, id);
           await mirrorLocalConversation(client.call.bind(client), meta, server.serverId, { connectedAt, received: item?.receivedLines });

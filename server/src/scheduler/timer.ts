@@ -13,6 +13,7 @@ import type { Trigger, TriggerRun } from '@/types/trigger';
 import { SETTINGS_NOT_SYNCED, type RunFailureReason, type RunService } from '../daemon/runs';
 import { workspaceDirectory } from '../daemon/workspaces';
 import type { EventLog } from '../link/events';
+import { DATA_EPOCH_SQL } from '../store/settings';
 import type { Store } from '../store/store';
 import { SqliteSchedules, SqliteTriggers } from './stores';
 import { TriggerSources } from './triggers';
@@ -227,8 +228,8 @@ export class AutomationService {
     }, runId => {
       // Every driver mounts the task folder and none creates it: a cloud folder exists already, an empty one is made here.
       if (!input.cloudFolderId) mkdirSync(workspaceDirectory(this.store.dataDir, 'empty', input.conversationId), { recursive: true, mode: 0o770 });
-      this.store.db.prepare(`INSERT INTO conversations (id,title,location,workspace_kind,workspace_id,permission_mode,model,status,created_at,updated_at)
-        VALUES (?,?,'cloud',?,?,?,?,'queued',?,?)`).run(input.conversationId, input.name, input.cloudFolderId ? 'cloudFolder' : 'empty',
+      this.store.db.prepare(`INSERT INTO conversations (id,title,location,location_epoch,workspace_kind,workspace_id,permission_mode,model,status,created_at,updated_at)
+        VALUES (?,?,'cloud',${DATA_EPOCH_SQL},?,?,?,?,'queued',?,?)`).run(input.conversationId, input.name, input.cloudFolderId ? 'cloudFolder' : 'empty',
           input.cloudFolderId ?? null, mode, JSON.stringify(model), now, now);
       record(runId);
     });

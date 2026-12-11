@@ -3,6 +3,10 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import initSql from '../../migrations/0001_init.sql?raw';
+import automationsSql from '../../migrations/0002_automations.sql?raw';
+import remindedAtSql from '../../migrations/0003_external_ops_reminded_at.sql?raw';
+import cloudTransfersSql from '../../migrations/0004_cloud_transfers.sql?raw';
+import handoffStorageSql from '../../migrations/0005_handoff_storage.sql?raw';
 import { openStore, SCHEMA_VERSION } from './store';
 import { getSetting, setSetting } from './settings';
 import { enqueueRun } from './queue';
@@ -108,6 +112,51 @@ describe('store', () => {
       expect(store.db.prepare('SELECT id, reminded_at FROM external_ops').all()).toEqual([{ id: 'op', reminded_at: null }]);
       expect(store.db.prepare('SELECT run_permission_ceiling FROM runs').all()).toEqual([]);
       expect(store.db.prepare('SELECT COUNT(*) AS n FROM handoff_receipts').get()).toEqual({ n: 0 });
+      store.close();
+    });
+
+    it('upgrades a schema version 5 database to 6, giving its conversations the current data number as the number of their places, and none when there is no number', () => {
+      const open = (epoch: string | null) => {
+        const dir = testDir();
+        dirs.push(dir);
+        const path = join(dir.path, 'abu.db');
+        const old = new DatabaseSync(path);
+        for (const sql of [initSql, automationsSql, remindedAtSql, cloudTransfersSql, handoffStorageSql]) old.exec(sql);
+        old.exec('PRAGMA user_version = 5');
+        if (epoch) old.prepare("INSERT INTO settings(key,value,updated_at) VALUES('dataEpoch',?,1)").run(epoch);
+        old.prepare("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES('cloud','Cloud','cloud','finished',1,2)").run();
+        old.prepare("INSERT INTO conversations(id,title,location,device_id,status,created_at,updated_at) VALUES('desk','Desk','device','d','finished',1,2)").run();
+        old.close();
+        return openStore(path, manualClock());
+      };
+      const numbered = open('epoch-1');
+      expect(numbered.db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 6 });
+      expect(numbered.db.prepare('SELECT id,location_epoch FROM conversations ORDER BY id').all())
+        .toEqual([{ id: 'cloud', location_epoch: 'epoch-1' }, { id: 'desk', location_epoch: 'epoch-1' }]);
+      numbered.close();
+      const unnumbered = open(null);
+      expect(unnumbered.db.prepare('SELECT id,location_epoch FROM conversations ORDER BY id').all())
+        .toEqual([{ id: 'cloud', location_epoch: null }, { id: 'desk', location_epoch: null }]);
+      unnumbered.close();
+    });
+
+    it('upgrades a schema version 5 database that already has the numbers of the places, keeping each one', () => {
+      const dir = testDir();
+      dirs.push(dir);
+      const path = join(dir.path, 'abu.db');
+      const old = new DatabaseSync(path);
+      for (const sql of [initSql, automationsSql, remindedAtSql, cloudTransfersSql, handoffStorageSql]) old.exec(sql);
+      // A test build's earlier migration added the column.
+      old.exec('ALTER TABLE conversations ADD COLUMN location_epoch TEXT');
+      old.exec('PRAGMA user_version = 5');
+      old.prepare("INSERT INTO settings(key,value,updated_at) VALUES('dataEpoch','epoch-2',1)").run();
+      old.prepare("INSERT INTO conversations(id,title,location,location_epoch,status,created_at,updated_at) VALUES('cloud','Cloud','cloud','epoch-2','finished',1,2)").run();
+      old.prepare("INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at) VALUES('desk','Desk','device','epoch-1','d','finished',1,2)").run();
+      old.close();
+      const store = openStore(path, manualClock());
+      expect(store.db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 6 });
+      expect(store.db.prepare('SELECT id,location_epoch FROM conversations ORDER BY id').all())
+        .toEqual([{ id: 'cloud', location_epoch: 'epoch-2' }, { id: 'desk', location_epoch: 'epoch-1' }]);
       store.close();
     });
 

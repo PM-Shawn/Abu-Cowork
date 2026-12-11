@@ -8,7 +8,7 @@ import { expect, it } from 'vitest';
 import { setSetting } from '../store/settings';
 import { registerDevice, removeDevices } from '../store/devices';
 import { testStore } from '../testing/fixtures';
-import { activateUpdate, markPendingUpdate, pruneOldVersions, updateSnapshot, waitingForTasks } from './install';
+import { activateUpdate, markPendingUpdate, pruneOldVersions, restoreUpdateSnapshot, updateSnapshot, waitingForTasks } from './install';
 
 it('waits for running tasks and allows tasks waiting for the user to keep waiting', () => {
   const { store, dispose } = testStore();
@@ -111,3 +111,34 @@ it.each(['early exit', '120 seconds without a health report', 'power loss before
     dir.remove();
   }
 }, 30_000);
+
+it('releases conversations on a computer removed during an update trial when rolling back the snapshot', () => {
+  const { dir, store } = testStore();
+  const install = join(dir.path, 'opt');
+  let closed = false;
+  try {
+    mkdirSync(join(install, 'versions', '1.0.0'), { recursive: true });
+    symlinkSync('versions/1.0.0', join(install, 'current'));
+    setSetting(store, 'dataEpoch', 'before');
+    const old = registerDevice(store, { publicKey: 'old', name: 'PC', type: 'desktop', appVersion: '1', protocolVersion: 1 });
+    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at)
+      VALUES('on-old','Notes','device','before',?,'running',1,2)`).run(old.deviceId);
+    store.db.prepare("INSERT INTO conversation_mirrors(conversation_id,device_id,received_lines,updated_at,ledger_bytes) VALUES('on-old',?,1,1,10)").run(old.deviceId);
+    updateSnapshot(store, '1.0.0', '1.0.1');
+    removeDevices(store, [old.deviceId]);
+    markPendingUpdate(store.dataDir, '1.0.0', '1.0.1');
+    store.close();
+    closed = true;
+    restoreUpdateSnapshot(install, dir.path);
+    const db = new DatabaseSync(join(dir.path, 'abu.db'));
+    try {
+      expect(db.prepare('SELECT removed_at FROM devices WHERE id=?').get(old.deviceId)?.removed_at).toBe(store.now());
+      expect(db.prepare("SELECT location,device_id,location_epoch,status FROM conversations WHERE id='on-old'").get())
+        .toEqual({ location: 'cloud', device_id: null, location_epoch: 'before', status: 'finished' });
+      expect(db.prepare("SELECT count(*) AS count FROM conversation_mirrors WHERE conversation_id='on-old'").get()).toEqual({ count: 0 });
+    } finally { db.close(); }
+  } finally {
+    if (!closed) store.close();
+    dir.remove();
+  }
+});

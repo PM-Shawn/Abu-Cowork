@@ -5,6 +5,16 @@ export type ServerSettingKey =
   | 'dataEpoch' | 'addressGeneration' | 'gateEndpointId' | 'relayUrl' | 'concurrency'
   | 'autoUpdate' | 'autoBackup' | 'backupRecipient' | 'backupIdentityFile' | 'eventsPrunedThrough';
 
+/**
+ * The server's current `dataEpoch` as an SQL expression. Each change of a conversation's
+ * location writes it into `conversations.location_epoch`, so a restored server (a new epoch)
+ * tells the locations its backup held from the ones set since.
+ */
+export const DATA_EPOCH_SQL = "(SELECT value FROM settings WHERE key='dataEpoch')";
+
+/** The `settings` key of a conversation's location revision, which each change of its location increases. */
+export const locationRevisionKey = (id: string) => 'handoff:revision:' + id;
+
 export function getSetting(store: Store, key: ServerSettingKey): string | undefined {
   const row = store.db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined;
   return row?.value;

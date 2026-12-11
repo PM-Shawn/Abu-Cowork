@@ -12,15 +12,18 @@ import { localConversationId } from './handoffStore';
 import type { AutomationSession } from './scheduleLocation';
 import { APP_VERSION } from '@/utils/version';
 import { restoreDequeuedUserInput } from '@/core/agent/userInputQueue';
+import { forgetSentToServer } from './handoffStore';
 import { getPlatform } from '@/utils/platform';
 import {
   CloudHostError,
   forgetPairedServer,
   ipcTransport,
+  isConnectionLoss,
   loadPairedServer,
   localCursorStorage,
   registerServer,
   showCloudDiskFull,
+  showCloudNoModelConfigured,
 } from './bridge';
 import {
   CLOSE_NOT_PAIRED,
@@ -94,12 +97,6 @@ export interface CloudConnectionDeps {
 
 type Platform = ReturnType<CloudConnectionDeps['platform']>;
 
-/** The connection could not be made or ended (`electron/cloud/linkHost.cjs` codes). */
-function isConnectionLoss(error: unknown): boolean {
-  if (error instanceof CloudDisconnectedError) return true;
-  return error instanceof CloudHostError && (error.code === 'unreachable' || error.code === 'closed');
-}
-
 const compatibilityStatus: Record<Exclude<CompatibilityResult, 'ok'>, CloudStatus> = {
   serverTooOld: 'serverTooOld',
   clientTooOld: 'clientTooOld',
@@ -170,6 +167,7 @@ export class CloudConnection {
       cursor: this.deps.cursor(server.serverId),
       onReset: () => this.bumpRevision(),
       onDiskFull: showCloudDiskFull,
+      onNoModelConfigured: showCloudNoModelConfigured,
     });
     this.client = client;
     this.update({ status: 'connecting', reason: undefined });
@@ -246,9 +244,12 @@ export class CloudConnection {
   private async forgetLocally(): Promise<void> {
     this.clearRetry();
     const client = this.client;
+    const serverId = this.snapshot.server?.serverId;
     this.client = null;
     client?.close();
     await this.deps.forgetServer();
+    // An unpaired computer takes nothing back from that server.
+    if (serverId !== undefined) forgetSentToServer(serverId);
     this.attempts = 0;
     this.update({ status: 'unpaired', server: null });
   }

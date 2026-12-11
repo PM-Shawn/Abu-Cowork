@@ -35,6 +35,7 @@ import { makeBatchKey } from '@/types';
 import { createMaxTurnsNoticeMessage, MAX_TURNS_NOTICE_ID_PREFIX } from '../core/agent/maxTurnsNotice';
 import { useSettingsStore } from './settingsStore';
 import { useEnterpriseStore } from './enterpriseStore';
+import { useHandoffStore } from '@/core/cloud/handoffStore';
 import type { EnterpriseBinding } from '@/core/enterprise/types';
 
 // Stable workspace store mock — Task #34 regression tests need to assert
@@ -316,6 +317,14 @@ describe('chatStore', () => {
       const id = useChatStore.getState().createConversation();
       useChatStore.getState().deleteConversation(id);
       expect(useChatStore.getState().conversations[id]).toBeUndefined();
+    });
+
+    it('forgets the transfer to the cloud of the deleted conversation only', () => {
+      const id = useChatStore.getState().createConversation();
+      const move = { serverId: 's1', deviceId: 'd1', requestId: 'r1', queuedInputs: [], messageCount: 1 };
+      useHandoffStore.setState({ sent: { [id]: move, other: move } });
+      useChatStore.getState().deleteConversation(id);
+      expect(useHandoffStore.getState().sent).toEqual({ other: move });
     });
 
     it('clears the conversation\'s browser-automation observability trackers (fix-wave: prevents an unbounded leak in a long-lived session)', () => {

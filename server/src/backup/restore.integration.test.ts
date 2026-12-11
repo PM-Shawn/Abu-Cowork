@@ -7,7 +7,7 @@ import { expect, it } from 'vitest';
 import { createServerIdentity } from '../store/identity';
 import { RunStateStore } from '../daemon/runState';
 import { createPairingCode } from '../store/pairingCodes';
-import { deviceByPublicKey, registerDevice } from '../store/devices';
+import { deviceByPublicKey, registerDevice, removeDevices } from '../store/devices';
 import { getSetting } from '../store/settings';
 import { openStore } from '../store/store';
 import { testDir, testStore } from '../testing/fixtures';
@@ -112,6 +112,34 @@ it('captures start parameters and the matching SQLite continuation revision befo
   } finally { dispose(); }
 });
 
+it('captures the state a running run saved at the step boundary where a move back stopped it, and restores it', async () => {
+  const { store, dispose, clock } = testStore();
+  try {
+    createServerIdentity(store);
+    store.db.exec("INSERT INTO runs(id,conversation_id,source,state) VALUES('r','c','user','running')");
+    const runsDir = join(store.dataDir, 'conversations/c/runs');
+    mkdirSync(runsDir, { recursive: true });
+    writeFileSync(join(runsDir, 'r.json'), JSON.stringify({ message: 'original', hidden: false }));
+    const state = new RunStateStore(store);
+    await state.save('c', 'r', 0, { step: 1 });
+    writeFileSync(join(runsDir, 'r.boundary'), readFileSync(join(store.dataDir, 'conversations/c/run-state.json')));
+    const scratch = mkdtempSync(join(store.dataDir, 'snapshot-'));
+    const info = { originalSize: 0, manifestSha256: '' };
+    const stream = createPayload(store, scratch, true, '1', info);
+    // The run continues from its boundary after the backup was taken.
+    rmSync(join(runsDir, 'r.boundary'));
+    const file = join(scratch, 'payload.gz');
+    await pipeline(stream, createGzip(), createWriteStream(file));
+    const staging = mkdtempSync(join(store.dataDir, 'verified-'));
+    await unpackPayload(createReadStream(file), staging, info.originalSize);
+    expect(JSON.parse(readFileSync(join(staging, 'conversations/c/runs/r.boundary'), 'utf8'))).toMatchObject({ revision: 1, runId: 'r', state: { step: 1 } });
+    const copy = openStore(join(staging, 'abu.db'), clock);
+    try {
+      expect(await new RunStateStore(copy).load('c', 'r')).toEqual({ revision: 1, state: { step: 1 } });
+    } finally { copy.close(); }
+  } finally { dispose(); }
+});
+
 it('preserves the shared device connector while binding the verified database to the destination', async () => {
   const source = testStore(), target = testStore();
   try {
@@ -125,6 +153,11 @@ it('preserves the shared device connector while binding the verified database to
     source.store.db.prepare("INSERT INTO device_connectors VALUES(?,'printer','Printer','localOnly','[]')").run(shared.deviceId);
     const old = registerDevice(source.store, { ...device, name: 'Old name', publicKey: 'repaired' });
     const paired = registerDevice(target.store, { ...device, name: 'New name', publicKey: 'repaired' });
+    // The backup shows a conversation on each computer: one paired with the destination, one it no longer has.
+    const place = source.store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at)
+      VALUES(?,'Notes','device','source-epoch',?,'running',1,2)`);
+    place.run('on-shared', shared.deviceId);
+    place.run('on-old', old.deviceId);
     const scratch = mkdtempSync(join(source.dir.path, 'undo-'));
     const info = { originalSize: 0, manifestSha256: '' };
     const file = join(scratch, 'payload.gz');
@@ -139,6 +172,10 @@ it('preserves the shared device connector while binding the verified database to
       expect(copy.db.prepare('SELECT connector_id FROM device_connectors WHERE owner_device_id=?').get(shared.deviceId)?.connector_id).toBe('printer');
       expect(deviceByPublicKey(copy, 'repaired')?.deviceId).toBe(paired.deviceId);
       expect(copy.db.prepare('SELECT name FROM devices WHERE id=? AND removed_at IS NOT NULL').get(old.deviceId)?.name).toBe('Old name');
+      // The conversation on the computer the destination does not have goes to the cloud, as unpairing it does.
+      const placeOf = (id: string) => copy.db.prepare('SELECT location,device_id,location_epoch,status FROM conversations WHERE id=?').get(id);
+      expect(placeOf('on-old')).toEqual({ location: 'cloud', device_id: null, location_epoch: 'source-epoch', status: 'finished' });
+      expect(placeOf('on-shared')).toEqual({ location: 'device', device_id: shared.deviceId, location_epoch: 'source-epoch', status: 'running' });
       expect(createServerIdentity(copy).endpointId).toBe(identity.endpointId);
       expect(copy.db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
     } finally { copy.close(); }
@@ -193,4 +230,40 @@ it('measures retained files when deleting an old archive that has no storage_usa
     expect(existsSync(file)).toBe(false);
     expect(store.db.prepare("SELECT bytes FROM storage_usage WHERE scope='backup' AND scope_id='staging'").get()?.bytes).toBe(4);
   } finally { dispose(); }
+});
+
+it('releases conversations on a computer removed or re-paired after a restore when undoing the restore', async () => {
+  const { store, dir, clock } = testStore();
+  try {
+    createServerIdentity(store);
+    const removed = registerDevice(store, { publicKey: 'pk-removed', name: 'Removed', type: 'desktop', appVersion: '1', protocolVersion: 1 });
+    const repaired = registerDevice(store, { publicKey: 'pk-repaired', name: 'Repaired', type: 'desktop', appVersion: '1', protocolVersion: 1 });
+    const place = store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at)
+      VALUES(?,'Notes','device','before-restore',?,'running',1,2)`);
+    place.run('on-removed', removed.deviceId);
+    place.run('on-repaired', repaired.deviceId);
+    const mirror = store.db.prepare('INSERT INTO conversation_mirrors(conversation_id,device_id,received_lines,updated_at,ledger_bytes) VALUES(?,?,1,1,10)');
+    mirror.run('on-removed', removed.deviceId);
+    mirror.run('on-repaired', repaired.deviceId);
+    const scratch = mkdtempSync(join(dir.path, 'snapshot-'));
+    const undo = join(dir.path, 'backups/undo');
+    mkdirSync(undo, { recursive: true });
+    await pipeline(createPayload(store, scratch, false, '1', { originalSize: 0, manifestSha256: '' }),
+      createGzip(), createWriteStream(join(undo, 'current.tar.gz')));
+    // After the restore, one computer is removed and the other is removed and paired again under a new ID.
+    removeDevices(store, [removed.deviceId, repaired.deviceId]);
+    const replacement = registerDevice(store, { publicKey: 'pk-repaired', name: 'Repaired again', type: 'desktop', appVersion: '1', protocolVersion: 1 });
+    expect(replacement.deviceId).not.toBe(repaired.deviceId);
+    await undoRestore(store, { stopRuns: async () => {}, restart: () => {} });
+    const reopened = openStore(join(dir.path, 'abu.db'), clock);
+    try {
+      expect(reopened.db.prepare('SELECT removed_at FROM devices WHERE id=?').get(removed.deviceId)?.removed_at).not.toBeNull();
+      expect(reopened.db.prepare('SELECT removed_at FROM devices WHERE id=?').get(repaired.deviceId)?.removed_at).not.toBeNull();
+      expect(deviceByPublicKey(reopened, 'pk-repaired')?.deviceId).toBe(replacement.deviceId);
+      const placeOf = (id: string) => reopened.db.prepare('SELECT location,device_id,location_epoch,status FROM conversations WHERE id=?').get(id);
+      expect(placeOf('on-removed')).toEqual({ location: 'cloud', device_id: null, location_epoch: 'before-restore', status: 'finished' });
+      expect(placeOf('on-repaired')).toEqual({ location: 'cloud', device_id: null, location_epoch: 'before-restore', status: 'finished' });
+      expect(reopened.db.prepare('SELECT count(*) AS count FROM conversation_mirrors').get()).toEqual({ count: 0 });
+    } finally { reopened.close(); }
+  } finally { if (store.db.isOpen) store.close(); dir.remove(); }
 });

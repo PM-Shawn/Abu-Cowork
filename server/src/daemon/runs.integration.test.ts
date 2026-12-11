@@ -1,5 +1,5 @@
 import * as fs from 'node:fs/promises';
-import { createWriteStream, existsSync, statSync, writeFileSync } from 'node:fs';
+import { createWriteStream, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
@@ -7,6 +7,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { handoffPayload, methods, RpcErrorCode } from '@abu/protocol';
 import { getI18n } from '@/i18n';
 import { createConversationGoal } from '@/core/goal/goalService';
+import { projectLedger } from '@/core/session/ledgerReader';
 import { kickGoalDriver, resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import type { EnvDriver, EnvHandle } from '../env/driver';
@@ -16,11 +17,14 @@ import { createLocalStepExecutor } from '@/core/cloud/localStepExecutor';
 import { listDeviceTools, replaceDeviceTools } from './connectors';
 import { openFileSession } from './testing/fileServer';
 import { registerHandoffMethods } from './handoff';
+import { registerMirrorMethods } from './mirrors';
+import { setSetting } from '../store/settings';
 import { newRequestId } from '../testing/linkFixture';
 import cloudPackage from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import { RECOVERED_OUTPUT_BYTES } from './commandLog';
 import { REMINDER_DELAY_MS } from './reminders';
 import { registerRunMethods } from './runs';
+import { createTasks, registerTaskMethods } from './workspaces';
 import { AutomationService } from '../scheduler/timer';
 import { createPayload } from '../backup/create';
 import { undoRestore } from '../backup/restore';
@@ -36,14 +40,18 @@ import {
 // SQLite move only when a test advances it.
 
 // A daemon that stops between a committed handoff change and its file changes: the rename
-// onto `renameTarget` fails, the way it never happens when the process ends first.
-const storageFault = vi.hoisted(() => ({ renameTarget: '' }));
+// onto `renameTarget` fails, the way it never happens when the process ends first. A read of
+// `readTarget` fails the way a process out of file descriptors does.
+const storageFault = vi.hoisted(() => ({ renameTarget: '', readTarget: '' }));
 vi.mock('node:fs', async original => {
   const fs = await original<typeof import('node:fs')>();
   return { ...fs, renameSync: (...args: Parameters<typeof fs.renameSync>) => {
     if (args[1] === storageFault.renameTarget) throw Object.assign(new Error('The daemon stopped'), { code: 'EIO' });
     fs.renameSync(...args);
-  } };
+  }, readFileSync: ((...args: Parameters<typeof fs.readFileSync>) => {
+    if (args[0] === storageFault.readTarget) throw Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE' });
+    return fs.readFileSync(...args);
+  }) as typeof fs.readFileSync };
 });
 
 const scratch = path.join(process.cwd(), '.agent', 'daemon-run-tests');
@@ -65,6 +73,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   storageFault.renameTarget = '';
+  storageFault.readTarget = '';
   for (const fixture of fixtures.splice(0)) await fixture.close();
   vi.useRealTimers();
 });
@@ -73,6 +82,27 @@ async function open(options: Omit<Parameters<typeof startRunFixture>[0], 'worker
   const fixture = await startRunFixture({ workerPath, scratch, ...options });
   fixtures.push(fixture);
   return fixture;
+}
+
+/**
+ * The rejections nobody handled while `body` ran, which end the daemon's process. The test
+ * runner's own listeners step aside meanwhile, so the rejection is the test's to read.
+ */
+async function endedDuring(body: () => Promise<void>): Promise<string[]> {
+  const reasons: string[] = [];
+  const record = (reason: unknown) => { reasons.push(reason instanceof Error ? reason.message : String(reason)); };
+  const runner = process.listeners('unhandledRejection');
+  process.removeAllListeners('unhandledRejection');
+  process.on('unhandledRejection', record);
+  try {
+    await body();
+    // A rejection is reported once the turn that settled it ends.
+    for (let turn = 0; turn < 3 && !reasons.length; turn++) await new Promise(resolve => setImmediate(resolve));
+  } finally {
+    process.off('unhandledRejection', record);
+    for (const listener of runner) process.on('unhandledRejection', listener);
+  }
+  return reasons;
 }
 
 function notifications(fixture: RunFixture, conversationId?: string) {
@@ -193,6 +223,10 @@ describe('RunService', () => {
           typeof message.content === 'string' && !message.content.startsWith('<runtime-context>')).at(-1)?.content)).toEqual([
           'Check the numbers', 'Update the chart', 'The conversation has moved. Continue from the last completed step without repeating completed work.',
         ]);
+        // Each transferred input is written under its own id, so the computer knows which ones the cloud took.
+        const { messages } = projectLedger({ ledgerText: await fs.readFile(path.join(fixture.store.dataDir, 'conversations', conversationId, 'messages.jsonl'), 'utf8') });
+        expect(messages.filter(message => message.role === 'user' && queuedInputs.some(input => input.text === message.content)).map(message => [message.id, message.content]))
+          .toEqual([['first', 'Check the numbers'], ['second', 'Update the chart']]);
         return;
       }
       expect(fixture.service.activeRun(conversationId)?.state).toBe('queued');
@@ -796,6 +830,163 @@ describe('RunService', () => {
       expect(await fs.readFile(path.join(workspaceOf(fixture, 'a'), 'note.txt'), 'utf8')).toBe('STEP_ONE');
     }, 60_000);
 
+    it('stops the run of a conversation a computer takes back at its step boundary, and takes the mirror of the computer only after the worker stopped', async () => {
+      const held = heldAnswer();
+      const fixture = await open({ answer: script({ TASK_A: [{ calls: [WRITE('ONE')] }, () => held.promise, 'Not reached.'] }) });
+      const router = new MethodRouter();
+      registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+      registerMirrorMethods(router, fixture.store, fixture.events);
+      const desk = await openFileSession(fixture.store, { router });
+      try {
+        fixture.createConversation('a');
+        fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+        await until(fixture, () => fixture.model.calls.length === 2);
+        const ledger = path.join(fixture.store.dataDir, 'conversations', 'a', 'messages.jsonl');
+        const lines = () => readFileSync(ledger, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line) as { id: string; content?: unknown });
+        const written = lines().length;
+        // The server is restored from a backup; this computer continued the conversation after it.
+        setSetting(fixture.store, 'dataEpoch', 'restored');
+        expect(await desk.client.call('handoff.reclaim', { conversationId: 'a', clientRequestId: newRequestId() })).toEqual({ ok: true });
+        const desk1 = { id: 'desk-1', role: 'user' as const, content: 'Written on the computer', timestamp: 9 };
+        const mirror = () => desk.client.call('conversations.mirror', { id: 'a', index: { version: 1, entries: { a: { id: 'a', title: 'Report', createdAt: 1, updatedAt: Date.now() } } },
+          ledgerFromLine: 0, lines: [desk1], checkpoint: null, clientRequestId: newRequestId() });
+        await expect(mirror()).rejects.toMatchObject({ code: RpcErrorCode.requestConflict, message: expect.stringContaining('did not finish') });
+        // The worker finishes its step and writes it into the conversation after the reclaim.
+        held.release({ calls: [WRITE('TWO')] });
+        await until(fixture, stateIs(fixture, 'a', 'stopped', 'failed', 'finished', 'stoppedForHandoff'));
+        expect(runOf(fixture, 'a')).toMatchObject({ state: 'stopped', error: 'restoredElsewhere' });
+        expect(lines().length).toBeGreaterThan(written);
+        expect(await mirror()).toEqual({ ok: true });
+        expect(lines()).toEqual([desk1]);
+      } finally { await desk.close(); }
+    }, 60_000);
+
+    it('aborts the worker of a run a computer takes back 10 seconds after the stop, and ends its process 10 seconds later', async () => {
+      const requests: string[] = [];
+      let kills = 0;
+      const spawn = workerProcess.spawnWorker;
+      // A worker that takes neither the stop at its step boundary nor the abort.
+      using workers = vi.spyOn(workerProcess, 'spawnWorker').mockImplementation(launch => {
+        const worker = spawn(launch);
+        return { ...worker,
+          request: ((method, params) => {
+            requests.push(method);
+            return method === 'worker.stopAtStepBoundary' || method === 'worker.abort' ? Promise.resolve({ ok: true }) : worker.request(method, params);
+          }) as typeof worker.request,
+          kill: () => { kills++; return worker.kill(); } };
+      });
+      const held = heldAnswer();
+      const fixture = await open({ answer: script({ TASK_A: [() => held.promise] }) });
+      const router = new MethodRouter();
+      registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+      const desk = await openFileSession(fixture.store, { router });
+      try {
+        fixture.createConversation('a');
+        fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+        await until(fixture, () => fixture.model.calls.length === 1);
+        expect(workers).toHaveBeenCalledTimes(1);
+        setSetting(fixture.store, 'dataEpoch', 'restored');
+        expect(await desk.client.call('handoff.reclaim', { conversationId: 'a', clientRequestId: newRequestId() })).toEqual({ ok: true });
+        const stops = () => requests.filter(method => method === 'worker.stopAtStepBoundary' || method === 'worker.abort');
+        await vi.advanceTimersByTimeAsync(0);
+        expect(stops()).toEqual(['worker.stopAtStepBoundary']);
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect(stops()).toEqual(['worker.stopAtStepBoundary']);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(stops()).toEqual(['worker.stopAtStepBoundary', 'worker.abort']);
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect(kills).toBe(0);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(kills).toBe(1);
+        await until(fixture, stateIs(fixture, 'a', 'stopped', 'failed', 'finished'));
+        expect(runOf(fixture, 'a')).toMatchObject({ state: 'stopped', error: 'restoredElsewhere' });
+      } finally {
+        held.release('Too late.');
+        await desk.close();
+      }
+    }, 60_000);
+
+    it.each([
+      ['while the model answers', false],
+      ['with an external operation in flight', true],
+    ])('ends as stopped the run of a conversation a computer took back whose worker dies while it stops, %s', async (_, external) => {
+      const spawn = workerProcess.spawnWorker;
+      // The worker's process ends when the reclaim asks it to stop.
+      using workers = vi.spyOn(workerProcess, 'spawnWorker').mockImplementation(launch => {
+        const worker = spawn(launch);
+        return { ...worker,
+          request: ((method, params) => {
+            if (method !== 'worker.stopAtStepBoundary') return worker.request(method, params);
+            return worker.kill().then(() => ({ ok: true }));
+          }) as typeof worker.request };
+      });
+      const held = heldAnswer();
+      const pageBody = heldAnswer();
+      const fixture = await open(external
+        ? { answer: script({ TASK_A: [{ calls: [{ id: 'call-fetch', name: 'http_fetch', input: { url: `${PAGE_URL}/orders`, extract: 'raw' } }] }, 'Done.'] }),
+          page: () => pageBody.promise.then(String) }
+        : { answer: script({ TASK_A: [() => held.promise] }) });
+      const router = new MethodRouter();
+      registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+      const desk = await openFileSession(fixture.store, { router });
+      try {
+        fixture.createConversation('a');
+        fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+        await until(fixture, () => external ? fixture.model.pages.length === 1 : fixture.model.calls.length === 1);
+        expect(workers).toHaveBeenCalledTimes(1);
+        setSetting(fixture.store, 'dataEpoch', 'restored');
+        expect(await desk.client.call('handoff.reclaim', { conversationId: 'a', clientRequestId: newRequestId() })).toEqual({ ok: true });
+        await until(fixture, stateIs(fixture, 'a', 'stopped', 'failed', 'finished', 'waiting'));
+        expect(runOf(fixture, 'a')).toMatchObject({ state: 'stopped', error: 'restoredElsewhere' });
+        expect(pendingItems(fixture.store, runOf(fixture, 'a').id)).toEqual([]);
+      } finally {
+        held.release('Too late.');
+        pageBody.release('PAGE_BODY_MARKER');
+        await desk.close();
+      }
+    }, 60_000);
+
+    it('runs a conversation a computer gave back to the cloud after a restore with the synced permission mode and model', async () => {
+      const fixture = await open({ answer: script({ TASK_A: ['Done.'] }) });
+      const router = new MethodRouter();
+      registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+      registerTaskMethods(router, createTasks(fixture.store, () => fixture.service));
+      const desk = await openFileSession(fixture.store, { router });
+      try {
+        // The restored backup shows the conversation on the computer, where its mirror made it: it has no run settings.
+        fixture.store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at)
+          VALUES('a','Notes','device','epoch-of-the-backup',?,'finished',1,2)`).run(desk.device.deviceId);
+        expect(await desk.client.call('handoff.release', { conversationId: 'a', clientRequestId: newRequestId() })).toEqual({ ok: true });
+        await desk.client.call('tasks.send', { conversationId: 'a', message: 'TASK_A', clientRequestId: newRequestId() });
+        await until(fixture, stateIs(fixture, 'a', 'finished', 'failed', 'stopped'));
+        expect(runOf(fixture, 'a')).toMatchObject({ state: 'finished', error: null });
+        expect(fixture.model.calls).toHaveLength(1);
+        expect(fixture.store.db.prepare("SELECT permission_mode,model FROM conversations WHERE id='a'").get())
+          .toEqual({ permission_mode: 'standard', model: JSON.stringify({ providerId: 'test-provider', modelId: 'test-model' }) });
+      } finally { await desk.close(); }
+    }, 60_000);
+
+    it('refuses tasks.send with noModelConfigured when a released conversation and synced settings have no model', async () => {
+      const fixture = await open({
+        answer: script({ TASK_A: ['Done.'] }),
+        settings: synced => ({ ...synced, settings: { ...synced.settings, activeModel: { providerId: '', modelId: '' } } }),
+      });
+      const router = new MethodRouter();
+      registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+      registerTaskMethods(router, createTasks(fixture.store, () => fixture.service));
+      const desk = await openFileSession(fixture.store, { router });
+      try {
+        fixture.store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at)
+          VALUES('a','Notes','device','epoch-of-the-backup',?,'finished',1,2)`).run(desk.device.deviceId);
+        expect(await desk.client.call('handoff.release', { conversationId: 'a', clientRequestId: newRequestId() })).toEqual({ ok: true });
+        await expect(desk.client.call('tasks.send', { conversationId: 'a', message: 'TASK_A', clientRequestId: newRequestId() }))
+          .rejects.toMatchObject({ code: RpcErrorCode.noModelConfigured });
+        expect(fixture.store.db.prepare("SELECT location,location_epoch,model FROM conversations WHERE id='a'").get())
+          .toEqual({ location: 'cloud', location_epoch: 'epoch-of-the-backup', model: null });
+        expect(fixture.store.db.prepare("SELECT count(*) AS count FROM runs WHERE conversation_id='a'").get()).toEqual({ count: 0 });
+      } finally { await desk.close(); }
+    }, 60_000);
+
     it('notifies on entering the wait and again after two hours, never refuses by time, and keeps the reminder time across a restart at one hour', async () => {
       const fixture = await open({ answer: script({ TASK_A: [{ calls: [RM] }, 'Removed.'] }) });
       fixture.createConversation('a', 'Clean build');
@@ -912,22 +1103,80 @@ describe('RunService', () => {
       expect(runStates(fixture.published, 'b').at(-1)).toEqual({ conversationId: 'b', runId: runOf(fixture, 'b').id, state: 'failed' });
     }, 60_000);
 
-    it.each(['schedule', 'user'] as const)('starts and ends a %s run whose start file a restart cannot read as failed, with its end notice', async (source) => {
+    // What a power cut leaves of a start file that was being written, a file gone, and one of another shape.
+    const unreadable = [
+      ['cut off', (file: string) => fs.writeFile(file, ''), 'Unexpected end of JSON input'],
+      ['missing', (file: string) => fs.rm(file), 'The run has no start file'],
+      ['of another shape', (file: string) => fs.writeFile(file, JSON.stringify({ message: 5, hidden: false })), 'The start file does not match its schema'],
+    ] as const;
+    it.each((['schedule', 'user'] as const).flatMap(source => unreadable.map(([kind, change, error]) => [source, kind, change, error] as const)))(
+      'starts and ends a %s run whose start file a restart finds %s as failed, with its end notice', async (source, _kind, change, error) => {
+        const held = heldAnswer();
+        const fixture = await open({ answer: script({ TASK: [{ calls: [WRITE('B')] }, () => held.promise, 'Done.'] }) });
+        fixture.createConversation('weekly', 'Weekly report');
+        fixture.service.enqueue({ conversationId: 'weekly', source, message: 'TASK', hidden: false,
+          ...(source === 'schedule' ? { runPermissionCeiling: fixture.service.scheduledPermissionCeiling() } : {}) });
+        await until(fixture, () => fixture.model.calls.length === 2);
+        await fixture.service.halt();
+        held.release('Done.');
+        await change(path.join(fixture.store.dataDir, 'conversations', 'weekly', 'runs', `${runOf(fixture, 'weekly').id}.json`));
+        await fixture.restart();
+        const notices = () => fixture.published.filter(event => event.type === 'notification').map(event => event.payload);
+        await until(fixture, () => stateIs(fixture, 'weekly', 'failed')() && notices().length > 0);
+        expect(runOf(fixture, 'weekly').error).toContain(error);
+        expect(notices()).toEqual([expect.objectContaining({ kind: 'failed', text: expect.stringContaining('Weekly report') })]);
+      }, 60_000);
+
+    it('ends the daemon when reading a start file fails for another reason, and leaves the run to the next start', async () => {
       const held = heldAnswer();
       const fixture = await open({ answer: script({ TASK: [{ calls: [WRITE('B')] }, () => held.promise, 'Done.'] }) });
       fixture.createConversation('weekly', 'Weekly report');
-      fixture.service.enqueue({ conversationId: 'weekly', source, message: 'TASK', hidden: false,
-        ...(source === 'schedule' ? { runPermissionCeiling: fixture.service.scheduledPermissionCeiling() } : {}) });
+      fixture.service.enqueue({ conversationId: 'weekly', source: 'user', message: 'TASK', hidden: false });
       await until(fixture, () => fixture.model.calls.length === 2);
       await fixture.service.halt();
       held.release('Done.');
-      // What a power cut leaves of a start file that was being written.
-      await fs.writeFile(path.join(fixture.store.dataDir, 'conversations', 'weekly', 'runs', `${runOf(fixture, 'weekly').id}.json`), '');
-      await fixture.restart();
-      const notices = () => fixture.published.filter(event => event.type === 'notification').map(event => event.payload);
-      await until(fixture, () => stateIs(fixture, 'weekly', 'failed')() && notices().length > 0);
-      expect(runOf(fixture, 'weekly').error).toContain('Unexpected end of JSON input');
-      expect(notices()).toEqual([expect.objectContaining({ kind: 'failed', text: expect.stringContaining('Weekly report') })]);
+      storageFault.readTarget = path.join(fixture.store.dataDir, 'conversations', 'weekly', 'runs', `${runOf(fixture, 'weekly').id}.json`);
+      // The rejection nobody handles is what ends the daemon's process; systemd starts it again.
+      const ended = await endedDuring(async () => {
+        await fixture.restart();
+        await until(fixture, () => fixture.store.db.prepare('SELECT 1 FROM runs WHERE state = ? AND id = ?').get('running', runOf(fixture, 'weekly').id) !== undefined);
+      });
+      expect(ended).toEqual(['EMFILE: too many open files']);
+      expect(runOf(fixture, 'weekly')).toMatchObject({ state: 'running', error: null });
+      expect(fixture.published.filter(event => event.type === 'notification')).toEqual([]);
+    }, 60_000);
+
+    it('ends a schedule run that finds no synced settings when its turn comes, without ever running it', async () => {
+      const fixture = await open({ answer: script({}), settings: () => undefined });
+      fixture.createConversation('weekly', 'Weekly report');
+      const unhandled = await endedDuring(async () => {
+        fixture.service.enqueue({ conversationId: 'weekly', source: 'schedule', message: 'Send the weekly report', hidden: false,
+          runPermissionCeiling: fixture.service.scheduledPermissionCeiling() });
+        await until(fixture, stateIs(fixture, 'weekly', 'failed'));
+      });
+      expect(unhandled).toEqual([]);
+      expect(fixture.store.db.prepare('SELECT state,error,started_at,end_texts FROM runs WHERE id = ?').get(runOf(fixture, 'weekly').id))
+        .toEqual({ state: 'failed', error: 'settingsNotSynced', started_at: null, end_texts: null });
+      expect(runStates(fixture.published, 'weekly').map(state => state.state)).toEqual(['queued', 'failed']);
+      expect(fixture.published.filter(event => event.type === 'notification')).toEqual([]);
+      expect(fixture.model.calls).toEqual([]);
+    }, 60_000);
+
+    it('ends as failed, at the restart, a schedule run a previous daemon left running with no texts recorded', async () => {
+      const fixture = await open({ answer: script({}) });
+      fixture.createConversation('weekly', 'Weekly report');
+      await fixture.service.halt();
+      fixture.store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,started_at,state_revision) VALUES('left','weekly','schedule','running',1,3)").run();
+      const runs = path.join(fixture.store.dataDir, 'conversations', 'weekly', 'runs');
+      await fs.mkdir(runs, { recursive: true });
+      await fs.writeFile(path.join(runs, 'left.json'), JSON.stringify({ message: 'Send the weekly report', hidden: false }));
+      const unhandled = await endedDuring(async () => {
+        await fixture.restart();
+        await until(fixture, stateIs(fixture, 'weekly', 'failed'));
+      });
+      expect(unhandled).toEqual([]);
+      expect(fixture.store.db.prepare("SELECT state,error FROM runs WHERE id='left'").get()).toEqual({ state: 'failed', error: 'settingsNotSynced' });
+      expect(fixture.published.filter(event => event.type === 'notification')).toEqual([]);
     }, 60_000);
 
     it('writes "the server restarted, the command was interrupted" for a command that was running and goes on', async () => {

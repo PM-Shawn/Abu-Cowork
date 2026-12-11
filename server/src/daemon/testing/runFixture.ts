@@ -7,6 +7,7 @@ import { useSettingsStore } from '@/stores/settingsStore';
 import type { EnvDriver, EnvHandle } from '../../env/driver';
 import { EgressProxy } from '../../env/egressProxy';
 import { createEventLog, type EventLog, type EventRecord } from '../../link/events';
+import { DATA_EPOCH_SQL } from '../../store/settings';
 import { openStore, type Store } from '../../store/store';
 import { startFakeModel, type FakeModel, type ModelAnswer, type ModelCall } from '../../worker/testing/fakeModelServer';
 import { RunService, type WorkerSettings } from '../runs';
@@ -163,8 +164,8 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
       return () => listeners.delete(listener);
     },
     createConversation(id, title = 'Report') {
-      store.db.prepare(`INSERT INTO conversations (id, title, location, workspace_kind, permission_mode, model, status, created_at, updated_at)
-        VALUES (?, ?, 'cloud', 'empty', 'standard', ?, 'idle', ?, ?)`)
+      store.db.prepare(`INSERT INTO conversations (id, title, location, location_epoch, workspace_kind, permission_mode, model, status, created_at, updated_at)
+        VALUES (?, ?, 'cloud', ${DATA_EPOCH_SQL}, 'empty', 'standard', ?, 'idle', ?, ?)`)
         .run(id, title, JSON.stringify({ providerId: 'test-provider', modelId: 'test-model' }), store.now(), store.now());
     },
     async restart() {

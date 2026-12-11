@@ -5,6 +5,7 @@ import { methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
 import type { MethodRouter, SessionRegistry } from '../link/session';
 import { RpcFailure } from '../link/rpcFailure';
+import { DATA_EPOCH_SQL } from '../store/settings';
 import type { Store } from '../store/store';
 import { environmentId, type Workspace } from '../env/driver';
 import { queuePositions } from './queue';
@@ -93,8 +94,8 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       const conversationId = randomUUID();
       const workspace = workspaceFor(deviceId, conversationId, params.workspace);
       const now = store.now();
-      store.db.prepare(`INSERT INTO conversations (id, title, location, origin_device_id, origin_path, workspace_kind, workspace_id,
-        permission_mode, model, status, created_at, updated_at) VALUES (?, ?, 'cloud', ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`)
+      store.db.prepare(`INSERT INTO conversations (id, title, location, location_epoch, origin_device_id, origin_path, workspace_kind, workspace_id,
+        permission_mode, model, status, created_at, updated_at) VALUES (?, ?, 'cloud', ${DATA_EPOCH_SQL}, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`)
         .run(conversationId, titleOf(params.message), deviceId, params.origin.path ?? null, workspace.kind, workspace.id,
           params.permissionMode, JSON.stringify(params.model), now, now);
       const runId = runs().enqueue({ conversationId, source: 'user', message: params.message, hidden: false, createdByDeviceId: deviceId });
@@ -103,20 +104,29 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
     },
 
     send(deviceId: string, conversationId: string, message: string) {
-      const conversation = store.db.prepare("SELECT id FROM conversations WHERE id = ? AND location = 'cloud' AND deleted_at IS NULL").get(conversationId);
+      const conversation = store.db.prepare("SELECT permission_mode, model FROM conversations WHERE id = ? AND location = 'cloud' AND deleted_at IS NULL")
+        .get(conversationId) as { permission_mode: string | null; model: string | null } | undefined;
       if (!conversation) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
-      runs().enqueue({ conversationId, source: 'user', message, hidden: false, createdByDeviceId: deviceId });
+      // A conversation a computer gave back to the cloud has no run settings: it takes those a new task gets.
+      const needs = { permissionMode: !conversation.permission_mode, model: !conversation.model };
+      const defaults = needs.permissionMode || needs.model ? runs().defaultRunSettings(needs) : undefined;
+      runs().enqueue({ conversationId, source: 'user', message, hidden: false, createdByDeviceId: deviceId }, () => {
+        // The message is written under the current number: a place a restored backup brought back is no longer taken back.
+        store.db.prepare(`UPDATE conversations SET location_epoch=${DATA_EPOCH_SQL},permission_mode=COALESCE(permission_mode,?),model=COALESCE(model,?) WHERE id=?`)
+          .run(defaults?.permissionMode ?? null, defaults?.model ?? null, conversationId);
+      });
       return { ok: true as const };
     },
 
     list(): ConversationItem[] {
-      const rows = store.db.prepare(`SELECT c.*,revision.value AS location_revision,d.name AS device_name,m.received_lines
+      const rows = store.db.prepare(`SELECT c.*,revision.value AS location_revision,d.name AS device_name,m.received_lines,
+        c.location_epoch IS ${DATA_EPOCH_SQL} AS location_current
         FROM conversations c LEFT JOIN settings revision ON revision.key='handoff:revision:' || c.id
         LEFT JOIN devices d ON d.id=c.device_id LEFT JOIN conversation_mirrors m ON m.conversation_id=c.id AND m.device_id=c.device_id
         WHERE c.deleted_at IS NULL ORDER BY c.updated_at DESC,c.id`).all() as Array<{
         id: string; title: string; location: 'cloud' | 'device'; device_id: string | null; status: string; updated_at: number;
         workspace_kind: WorkspaceKind | null; origin_device_id: string | null; origin_path: string | null; write_back_pending: number;
-        location_revision: string | null; device_name: string | null; received_lines: number | null;
+        location_revision: string | null; device_name: string | null; received_lines: number | null; location_current: number;
       }>;
       const positions = new Map(queuePositions(store).map((entry) => [entry.conversationId, entry.position]));
       const waitingRun = store.db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND state = 'waiting'");
@@ -125,6 +135,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
         title: row.title,
         ...(row.location_revision !== null && { locationRevision: Number(row.location_revision) }),
         location: row.location,
+        locationCurrent: row.location_current === 1,
         ...(row.device_id && { deviceId: row.device_id, remoteControl: sessions?.controlState(row.device_id) ?? 'offline' }),
         ...(row.device_name && { deviceName: row.device_name }),
         ...(row.received_lines !== null && { receivedLines: row.received_lines }),
@@ -140,6 +151,17 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
         ...(row.location === 'cloud' ? { writeBackPending: row.write_back_pending === 1 } : {}),
       }));
     },
+
+    /**
+     * Conversations deleted on the server after `since`: the cleanup removes their files and keeps
+     * their records. Each deletion has its own time (`conversations.delete`), so the cursor, the
+     * latest of those times, splits the deletions a computer read from the ones it has not.
+     */
+    deleted(since?: number): { deletedIds: string[]; deletedCursor: number } {
+      const rows = store.db.prepare('SELECT id FROM conversations WHERE deleted_at > ? ORDER BY id').all(since ?? -1) as Array<{ id: string }>;
+      const cursor = store.db.prepare('SELECT COALESCE(MAX(deleted_at),0) AS cursor FROM conversations').get() as { cursor: number };
+      return { deletedIds: rows.map(row => row.id), deletedCursor: Number(cursor.cursor) };
+    },
   };
 }
 
@@ -148,5 +170,5 @@ export type Tasks = ReturnType<typeof createTasks>;
 export function registerTaskMethods(router: MethodRouter, tasks: Tasks): void {
   router.register('tasks.create', (params, context) => tasks.create(context.device.deviceId, params));
   router.register('tasks.send', (params, context) => tasks.send(context.device.deviceId, params.conversationId, params.message));
-  router.register('conversations.list', () => ({ items: tasks.list() }));
+  router.register('conversations.list', ({ deletedSince }) => ({ items: tasks.list(), ...tasks.deleted(deletedSince) }));
 }

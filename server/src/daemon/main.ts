@@ -19,7 +19,7 @@ import { EgressProxy } from '../env/egressProxy';
 import { selectEnvDriver } from '../env/select';
 import { AdminError, prepareAdminDirectory, startAdminSocket, type AdminHandler, type AdminSocket } from './adminSocket';
 import { listDeviceTools } from './connectors';
-import { registerRunMethods, RunService } from './runs';
+import { registerRunMethods, RunService, startedRunService } from './runs';
 import { registerMigrationMethods } from './migration';
 import { libraryStagingDirectory } from './library';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
@@ -170,9 +170,10 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     registerResultMethods(started.router, results);
     registerCloudFolderMethods(started.router, createCloudFolders(store, started.transfers));
     if (options.runs) {
-      registerHandoffMethods(started.router, store, () => runs!, started.events, async (id) => (await results.changes(id)).changes);
-      registerRunMethods(started.router, () => runs!);
-      registerTaskMethods(started.router, createTasks(store, () => runs!, started.registry));
+      const service = startedRunService(() => runs);
+      registerHandoffMethods(started.router, store, service, started.events, async (id) => (await results.changes(id)).changes);
+      registerRunMethods(started.router, service);
+      registerTaskMethods(started.router, createTasks(store, service, started.registry));
     }
     if (automation) registerAutomations(started, automation);
     return started;

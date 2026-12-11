@@ -1,9 +1,27 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WORKER_ERROR_CODES } from '@abu/protocol/worker';
 import { openStore, type Store } from '../store/store';
-import { conversationDirectory, RunStateStore } from './runState';
+import { conversationDirectory, makeDirectory, RunStateStore } from './runState';
+
+// The directories whose changes were synced to disk, by the path each was opened with.
+const synced = vi.hoisted(() => ({ paths: [] as string[] }));
+vi.mock('node:fs', async original => {
+  const fs = await original<typeof import('node:fs')>();
+  const opened = new Map<number, string>();
+  return { ...fs,
+    openSync: ((...args: Parameters<typeof fs.openSync>) => {
+      const fd = fs.openSync(...args);
+      opened.set(fd, String(args[0]));
+      return fd;
+    }) as typeof fs.openSync,
+    fsyncSync: (fd: number) => {
+      fs.fsyncSync(fd);
+      if (fs.fstatSync(fd).isDirectory()) synced.paths.push(opened.get(fd)!);
+    },
+  };
+});
 
 const scratch = path.join(process.cwd(), '.agent');
 let store: Store | undefined;
@@ -92,5 +110,27 @@ describe('RunStateStore', () => {
     await states.discardFile('c1', 'r1');
     expect(existsSync(file)).toBe(false);
     expect(revisionOf(db)).toBeNull();
+  });
+
+  it('syncs the parent of the conversation directory it creates for a first save', async () => {
+    const { states } = setup();
+    store!.db.prepare("INSERT INTO conversations (id, title, location, status, created_at, updated_at) VALUES ('c2', 't', 'cloud', 'running', 0, 0)").run();
+    store!.db.prepare("INSERT INTO runs (id, conversation_id, source, state) VALUES ('r2', 'c2', 'user', 'running')").run();
+    synced.paths.length = 0;
+    expect(await states.save('c2', 'r2', 0, { step: 1 })).toBe(1);
+    expect(synced.paths).toContain(path.join(directory!, 'conversations'));
+  });
+});
+
+describe('makeDirectory', () => {
+  it('creates the missing directories and syncs the parent of each one it created', () => {
+    directory = mkdtempSync(path.join(scratch, 'run-state-'));
+    synced.paths.length = 0;
+    makeDirectory(path.join(directory, 'conversations', 'c1', 'runs'));
+    expect(existsSync(path.join(directory, 'conversations', 'c1', 'runs'))).toBe(true);
+    expect(synced.paths).toEqual([path.join(directory, 'conversations', 'c1'), path.join(directory, 'conversations'), directory]);
+    synced.paths.length = 0;
+    makeDirectory(path.join(directory, 'conversations', 'c1', 'runs'));
+    expect(synced.paths).toEqual([]);
   });
 });

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { DATA_EPOCH_SQL, locationRevisionKey } from './settings';
 import type { Store } from './store';
 
 export type DeviceType = 'desktop' | 'mobile' | 'web';
@@ -70,7 +71,7 @@ export function registerDevice(store: Store, device: NewDevice): Device {
   });
 }
 
-export function getDevice(store: Store, deviceId: string): Device | undefined {
+export function getDevice(store: Pick<Store, 'db'>, deviceId: string): Device | undefined {
   const row = store.db.prepare('SELECT * FROM devices WHERE id = ? AND removed_at IS NULL').get(deviceId) as DeviceRow | undefined;
   return row && fromRow(row);
 }
@@ -91,14 +92,34 @@ export function renameDevice(store: Store, deviceId: string, name: string): void
   if (result.changes !== 1) throw new UnknownDeviceError(deviceId);
 }
 
-/** Marks devices removed and returns their public keys. */
-export function removeDevices(store: Store, deviceIds: string[]): Device[] {
+/**
+ * Gives a conversation that a restored backup shows on a computer back to the cloud, where it
+ * waits with no run. Its place keeps the backup's `location_epoch`: a computer that holds a copy
+ * to write takes it back with `handoff.reclaim`, until a message sent to it in the cloud sets the
+ * place under the current number. The mirror cursor came with the backup and goes.
+ */
+export function releaseToCloud(store: Pick<Store, 'db' | 'now'>, conversationId: string, deviceId: string): void {
+  store.db.prepare("UPDATE conversations SET location='cloud',device_id=NULL,status='finished' WHERE id=?").run(conversationId);
+  store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(conversationId);
+  store.db.prepare(`INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,'1',?,?)
+    ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT),updated_at=excluded.updated_at,updated_by_device_id=excluded.updated_by_device_id`)
+    .run(locationRevisionKey(conversationId), store.now(), deviceId);
+}
+
+/**
+ * Marks devices removed and returns their public keys. The conversations a restored backup shows
+ * on a removed computer go back to the cloud (`releaseToCloud`); a place set since the restore stays.
+ */
+export function removeDevices(store: Pick<Store, 'db' | 'now' | 'transaction'>, deviceIds: string[]): Device[] {
   return store.transaction(() => {
     const removed: Device[] = [];
     for (const id of deviceIds) {
       const device = getDevice(store, id);
       if (!device) throw new UnknownDeviceError(id);
       store.db.prepare('UPDATE devices SET removed_at = ? WHERE id = ?').run(store.now(), id);
+      const restored = store.db.prepare(`SELECT id FROM conversations WHERE location='device' AND device_id=? AND deleted_at IS NULL
+        AND location_epoch IS NOT ${DATA_EPOCH_SQL}`).all(id) as Array<{ id: string }>;
+      for (const { id: conversationId } of restored) releaseToCloud(store, conversationId, id);
       removed.push(device);
     }
     return removed;

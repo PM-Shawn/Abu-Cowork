@@ -22,7 +22,7 @@ const env = vi.hoisted(() => ({
   call: vi.fn(), request: vi.fn(), findRunSessionForConversation: vi.fn(), updateIndexEntry: vi.fn(), atomicWriteText: vi.fn(),
   dispatch: vi.fn(), status: 'connected', serverId: 'server', dataEpoch: 'epoch-1',
   readConversationFiles: vi.fn(),
-  mirrorReclaimedConversation: vi.fn(),
+  mirrorReclaimedConversation: vi.fn(async () => {}),
   loadIndex: vi.fn(),
   loadMessages: vi.fn(),
   installedFiles: new Map<string, string>(),
@@ -52,7 +52,7 @@ vi.mock('@/core/session/conversationStorage', async importOriginal => ({
   loadMessages: env.loadMessages,
 }));
 vi.mock('./conversationMirror', () => ({
-  allowConversationMirror: vi.fn(), readConversationFiles: env.readConversationFiles, mirrorReclaimedConversation: env.mirrorReclaimedConversation,
+  allowConversationMirror: vi.fn(), mirrorAllowed: () => false, readConversationFiles: env.readConversationFiles, mirrorReclaimedConversation: env.mirrorReclaimedConversation,
 }));
 vi.mock('./migrationManifest', () => ({
   deviceOnlyConnectors: () => [{ id: 'local', name: 'office' }, { id: 'other', name: 'unused' }],
@@ -88,7 +88,7 @@ beforeEach(() => {
   env.dispatch.mockResolvedValue({ reason: 'completed' });
   useChatStore.setState({ conversationIndex: { notes: env.meta } });
   env.call.mockImplementation(async (method: string) => {
-    if (method === 'conversations.list') return { items: [] };
+    if (method === 'conversations.list') return { items: [], deletedIds: [], deletedCursor: 0 };
     if (method === 'handoff.pending') return { items: [], nextAfter: null };
     if (method === 'handoff.readCopy') return { data: Buffer.from(JSON.stringify(packetFiles())).toString('base64'), nextOffset: null };
     return { ok: true };
@@ -141,7 +141,7 @@ function installWriteBackHost(folders: Set<string>, registered: { root: string |
 /** The server: a conversation in the cloud with `REPORT` changed, ready to move back. */
 function answerMoveBack(conversationId: string) {
   env.call.mockImplementation(async (method: string) => {
-    if (method === 'conversations.list') return { items: [{ id: conversationId, location: 'cloud' }] };
+    if (method === 'conversations.list') return { items: [{ id: conversationId, location: 'cloud' }], deletedIds: [], deletedCursor: 0 };
     if (method === 'handoff.pending') return { items: [], nextAfter: null };
     if (method === 'results.changes') return { revision: 1, changes: [REPORT], excluded: NOT_BROUGHT_BACK };
     return { ok: true };
@@ -169,7 +169,7 @@ it('keeps the folder it sent as the one the results come back to', async () => {
     'upload.created': () => null,
   });
   env.call.mockImplementation(async (method: string) => {
-    if (method === 'conversations.list') return { items: [] };
+    if (method === 'conversations.list') return { items: [], deletedIds: [], deletedCursor: 0 };
     if (method === 'uploads.begin') return { uploadId: 'upload-on-server', missing: [] };
     if (method === 'handoff.readCopy') return { data: Buffer.from(JSON.stringify(packetFiles())).toString('base64'), nextOffset: null };
     return { ok: true };
@@ -229,7 +229,7 @@ it('keeps a new cloud task as a conversation in the cloud and moves it back to t
   const host = installWriteBackHost(new Set([NOTES_FOLDER]), { root: NOTES_FOLDER });
   env.call.mockImplementation(async (method: string, params: { conversationId?: string }) => {
     if (method === 'tasks.create') return { conversationId: cloudId, queuePosition: 0 };
-    if (method === 'conversations.list') return { items: [{ id: cloudId, location: 'cloud', locationRevision: 1 }] };
+    if (method === 'conversations.list') return { items: [{ id: cloudId, location: 'cloud', locationRevision: 1 }], deletedIds: [], deletedCursor: 0 };
     if (method === 'handoff.readCopy' && params.conversationId === cloudId) {
       return { data: Buffer.from(JSON.stringify(cloudFiles())).toString('base64'), nextOffset: null };
     }
@@ -279,30 +279,38 @@ it('rejects a recovered move that this computer never requested', async () => {
   expect(env.call).toHaveBeenCalledWith('handoff.cancel', expect.objectContaining({ conversationId: 'notes', requestId: ready.requestId }));
 });
 
-it('takes back the conversations it continued once the server data epoch changes', async () => {
+it('takes back the conversations it can write whose places a restored server brought back from before the restore', async () => {
   env.loadIndex.mockResolvedValue({ version: 1, entries: {
     notes: env.meta, copy: { ...env.meta, id: 'copy', readOnly: true }, local: { ...env.meta, id: 'local' },
   } });
-  env.call.mockImplementation(async (method: string) => {
-    if (method === 'conversations.list') return { items: ['notes', 'copy', 'elsewhere'].map(id => ({ id, location: 'cloud' }))
-      .concat({ id: 'local', location: 'device' }) };
+  const places = new Map<string, { location: string; deviceId?: string; locationCurrent: boolean }>([
+    ['notes', { location: 'device', deviceId: 'office', locationCurrent: true }], ['copy', { location: 'cloud', locationCurrent: true }],
+    ['elsewhere', { location: 'cloud', locationCurrent: true }], ['local', { location: 'device', deviceId: 'office', locationCurrent: true }],
+  ]);
+  env.call.mockImplementation(async (method: string, params: { conversationId: string }) => {
+    if (method === 'conversations.list') return { items: [...places].map(([id, place]) => ({ id, ...place })), deletedIds: [], deletedCursor: 0 };
     if (method === 'handoff.pending') return { items: [], nextAfter: null };
+    if (method === 'handoff.reclaim') places.set(params.conversationId, { location: 'device', deviceId: 'office', locationCurrent: true });
     return { ok: true };
   });
   const reclaimed = () => env.call.mock.calls.filter(([method]) => method === 'handoff.reclaim').map(([, params]) => params.conversationId);
-  // The first connection to a server records its epoch: nothing was restored.
+  // Every place was set under the server's current number.
   await resumePendingHandoffs();
   expect(reclaimed()).toEqual([]);
-  expect(useHandoffStore.getState().epochs).toEqual({ server: 'epoch-1' });
+  expect(env.updateIndexEntry).not.toHaveBeenCalled();
+  expect(useHandoffStore.getState().epochs).toEqual({ server: { dataEpoch: 'epoch-1', deletedCursor: 0 } });
+  // The server restored a backup: each place it shows comes from before the restore.
   env.dataEpoch = 'epoch-2';
+  for (const [id, place] of places) places.set(id, { ...place, locationCurrent: false });
   await resumePendingHandoffs();
-  expect(reclaimed()).toEqual(['notes']);
-  expect(env.mirrorReclaimedConversation.mock.calls.map(([, , meta]) => meta.id)).toEqual(['notes']);
-  expect(useHandoffStore.getState().epochs).toEqual({ server: 'epoch-2' });
+  expect(reclaimed()).toEqual(['notes', 'local']);
+  expect(env.mirrorReclaimedConversation.mock.calls.map(([, , meta]) => meta.id)).toEqual(['notes', 'local']);
+  expect(useHandoffStore.getState().epochs).toEqual({ server: { dataEpoch: 'epoch-2', deletedCursor: 0 } });
   expect(useHandoffStore.getState().conversations.notes).toBe('device');
+  // Both places are now set under the current number on this computer.
   await resumePendingHandoffs();
-  expect(reclaimed()).toEqual(['notes']);
-  expect(env.mirrorReclaimedConversation).toHaveBeenCalledTimes(1);
+  expect(reclaimed()).toEqual(['notes', 'local']);
+  expect(env.mirrorReclaimedConversation).toHaveBeenCalledTimes(2);
 });
 
 it('leaves an oversized conversation writable without sending the request', async () => {
@@ -363,14 +371,18 @@ it.each(['accepted', 'rejected', 'abandoned'])('settles the original outgoing re
   localStorage.setItem('abu-cloud-handoff', saved);
   await useHandoffStore.persist.rehydrate();
   expect(useHandoffStore.getState().outgoing.notes).toMatchObject({ requestId, queuedInputs: sent });
+  env.loadIndex.mockImplementation(async () => ({ version: 1, entries: useChatStore.getState().conversationIndex }));
+  // The server shows an accepted transfer in the cloud, and any other on this computer.
+  const place = outcome === 'accepted' ? { location: 'cloud' } : { location: 'device', deviceId: 'office' };
   env.call.mockImplementation(async method => {
     if (method === 'handoff.settle') return { state: outcome };
-    if (method === 'conversations.list') return { items: [] };
+    if (method === 'conversations.list') return { items: [{ id: 'notes', ...place, locationCurrent: true }], deletedIds: [], deletedCursor: 0 };
     return { items: [], nextAfter: null };
   });
   await resumePendingHandoffs();
   expect(useHandoffStore.getState().outgoing.notes).toBeUndefined();
   expect(env.call).toHaveBeenCalledWith('handoff.settle', { conversationId: 'notes', locationRevision: 0, requestId });
+  expect(env.call).not.toHaveBeenCalledWith('handoff.reclaim', expect.anything());
   expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(outcome === 'accepted');
   expect(getQueuedInputs('notes')).toEqual(outcome === 'accepted' ? [] : sent);
 });
@@ -485,7 +497,7 @@ it('installs the next page while another local continuation is waiting', async (
         package: { ...readyFixture.params.payload.package, files: { ...packetFiles(), 'index.json': { version: 1, entries: { [id]: entries[id] } } } } };
       return { data: Buffer.from(JSON.stringify(value)).toString('base64'), nextOffset: null };
     }
-    return method === 'conversations.list' ? { items: [] } : { ok: true };
+    return method === 'conversations.list' ? { items: [], deletedIds: [], deletedCursor: 0 } : { ok: true };
   });
   const first = Promise.withResolvers<void>();
   const second = Promise.withResolvers<void>();
@@ -587,7 +599,7 @@ it('continues the restored queue after exiting between two desktop dispatches', 
     ] } };
   await expect(receiveHandoffReady(ready)).rejects.toThrow('Renderer exited');
   const storage = localStorage.getItem('abu-cloud-handoff')!;
-  expect(JSON.parse(storage)).toMatchObject({ version: 6, state: { installed: { [id]: { completed: true } } } });
+  expect(JSON.parse(storage)).toMatchObject({ version: 7, state: { installed: { [id]: { completed: true } } } });
   useHandoffStore.setState({ installed: {}, incoming: {} });
   localStorage.setItem('abu-cloud-handoff', storage);
   await useHandoffStore.persist.rehydrate();

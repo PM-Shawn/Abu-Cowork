@@ -27,13 +27,20 @@ export interface SentMove extends IncomingMove {
 }
 /** The id a server gave a conversation of this computer: a cloud task sent from it is named by the server. */
 export interface ServerConversation { serverId: string; conversationId: string }
+export interface CheckedServer {
+  dataEpoch: string;
+  deletedCursor: number;
+}
 interface HandoffStore {
   conversations: Record<string, HandoffState>;
   outgoing: Record<string, OutgoingMove>;
   incoming: Record<string, IncomingMove>;
   installed: Record<string, InstalledMove>;
-  /** Per server, the `dataEpoch` whose conversations this computer last checked for ones it took back. */
-  epochs: Record<string, string>;
+  /**
+   * Per server, the `dataEpoch` whose conversations this computer last checked for ones it took
+   * back, and the `deletedCursor` of the deletions it read under that number.
+   */
+  epochs: Record<string, CheckedServer>;
   sent: Record<string, SentMove>;
   /**
    * Local conversation id → the server's id of it, for a conversation the server named (a cloud
@@ -45,7 +52,7 @@ type PersistedHandoffs = Pick<HandoffStore, 'outgoing' | 'incoming' | 'installed
 export const useHandoffStore = create<HandoffStore>()(persist(() => ({
   conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, serverConversations: {},
 }), {
-  name: 'abu-cloud-handoff', version: 6,
+  name: 'abu-cloud-handoff', version: 7,
   partialize: ({ outgoing, incoming, installed, epochs, sent, serverConversations }): PersistedHandoffs =>
     ({ outgoing, incoming, installed, epochs, sent, serverConversations }),
   migrate: (persisted, version) => {
@@ -59,7 +66,11 @@ export const useHandoffStore = create<HandoffStore>()(persist(() => ({
       state = { ...state, sent: {},
         outgoing: Object.fromEntries(Object.entries(state.outgoing).map(([id, move]) => [id, { ...move, locationRevision: 0 }])) };
     }
-    if (version < 6) state = { ...state, serverConversations: {} };
+    // A version 6 store kept the server names or the deletion cursor, never both.
+    if (version < 7) {
+      // Versions before 7 kept no deletion cursor with a checked number: the next connection checks each server again and reads all its deletions.
+      state = { ...state, epochs: {}, serverConversations: version < 6 ? {} : state.serverConversations ?? {} };
+    }
     return state;
   },
 }));
@@ -76,6 +87,34 @@ export function localConversationId(conversationId: string, serverId: string): s
     if (named.serverId === serverId && named.conversationId === conversationId) return localId;
   }
   return conversationId;
+}
+
+/**
+ * The `conversations.list` params that ask a server only for the deletions after the ones this
+ * computer read under its current `dataEpoch`; a server it has not checked under that number lists them all.
+ */
+export function listParams(serverId: string, dataEpoch: string | undefined): { deletedSince?: number } {
+  const checked = useHandoffStore.getState().epochs[serverId];
+  return checked && dataEpoch !== undefined && checked.dataEpoch === dataEpoch ? { deletedSince: checked.deletedCursor } : {};
+}
+
+/**
+ * This computer holds a copy of the conversation it can write, imported conversations included:
+ * the mirror sends it to the paired server, and the computer keeps it when that server is restored.
+ */
+export function holdsWritableCopy(meta: { readOnly?: boolean }): boolean {
+  return !meta.readOnly;
+}
+
+/** Forgets the accepted transfer of a conversation deleted on this computer. */
+export function forgetSent(id: string): void {
+  if (!useHandoffStore.getState().sent[id]) return;
+  useHandoffStore.setState(({ sent }) => ({ sent: Object.fromEntries(Object.entries(sent).filter(([key]) => key !== id)) }));
+}
+
+/** Forgets the accepted transfers recorded with a server this computer is no longer paired with. */
+export function forgetSentToServer(serverId: string): void {
+  useHandoffStore.setState(({ sent }) => ({ sent: Object.fromEntries(Object.entries(sent).filter(([, move]) => move.serverId !== serverId)) }));
 }
 
 export function stopHandoffContinuation(id: string, remainingFrom?: number): void {

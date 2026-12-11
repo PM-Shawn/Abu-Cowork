@@ -3,7 +3,7 @@ import type { ChildProcess } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { restoreCurrent, restoreInstalledTools, restorePendingVersion, supervise, waitForStartup } from './supervisor';
+import { restartRestoredServices, restoreCurrent, restoreInstalledTools, restorePendingVersion, supervise, waitForStartup } from './supervisor';
 
 afterEach(() => vi.useRealTimers());
 
@@ -35,10 +35,31 @@ describe('supervisor startup', () => {
         current: 'versions/new', previous: 'versions/old', 'install-trial': 'versions/new',
         'previous-tools': 'host-tools/old', 'installed-tools': 'host-tools/new',
       })) symlinkSync(destination, join(root, name));
-      expect(restoreInstalledTools(root)).toBe(true);
+      mkdirSync(join(root, 'update'));
+      writeFileSync(join(root, 'update/pending'), '');
+      expect(restoreInstalledTools(root, root)).toBe(true);
       expect(readlinkSync(join(root, 'current'))).toBe('versions/old');
       expect(readlinkSync(join(root, 'installed-tools'))).toBe('host-tools/old');
-      expect(restoreInstalledTools(root)).toBe(false);
+      expect(restoreInstalledTools(root, root)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it('keeps the installed release when the server fails after the installer trial passed', () => {
+    const root = mkdtempSync(resolve('.agent/helper-trial-'));
+    try {
+      for (const directory of ['versions/new', 'versions/old', 'host-tools/new', 'host-tools/old', 'update']) {
+        mkdirSync(join(root, directory), { recursive: true });
+      }
+      // The installer stopped after the trial passed and before it removed its trial link.
+      for (const [name, destination] of Object.entries({
+        current: 'versions/new', previous: 'versions/old', 'install-trial': 'versions/new',
+        'previous-tools': 'host-tools/old', 'installed-tools': 'host-tools/new',
+      })) symlinkSync(destination, join(root, name));
+      expect(restoreInstalledTools(root, root)).toBe(false);
+      expect(readlinkSync(join(root, 'current'))).toBe('versions/new');
+      expect(readlinkSync(join(root, 'installed-tools'))).toBe('host-tools/new');
+      expect(existsSync(join(root, 'install-trial'))).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -89,6 +110,15 @@ describe('supervisor startup', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('clears the start count of both services before it starts the version it went back to', () => {
+    const calls: string[][] = [];
+    restartRestoredServices((file, args) => { calls.push([file, ...args]); });
+    expect(calls).toEqual([
+      ['systemctl', 'reset-failed', 'abu.service', 'abu-envctl.service'],
+      ['systemctl', '--no-block', 'restart', 'abu-envctl.service', 'abu.service'],
+    ]);
   });
 
   it('restarts the previous version when the trial process exits', async () => {

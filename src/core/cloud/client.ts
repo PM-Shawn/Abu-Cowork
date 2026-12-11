@@ -92,6 +92,7 @@ const FROM_NOW = Number.MAX_SAFE_INTEGER;
 
 export interface CloudClientOptions {
   onDiskFull?: () => string;
+  onNoModelConfigured?: () => string;
   transport: CloudTransport;
   server: PairedServer;
   appVersion: string;
@@ -373,7 +374,9 @@ export class CloudClient {
     const pending = this.pending.get(message.id);
     if (!pending) return;
     if ('error' in message) {
-      const detail = message.error.code === RpcErrorCode.diskFull ? this.options.onDiskFull?.() : undefined;
+      const detail = message.error.code === RpcErrorCode.diskFull ? this.options.onDiskFull?.()
+        : message.error.code === RpcErrorCode.noModelConfigured ? this.options.onNoModelConfigured?.()
+        : undefined;
       pending.reject(new CloudRpcError(message.error.code, detail ?? message.error.message));
     }
     else pending.resolve(message.result);

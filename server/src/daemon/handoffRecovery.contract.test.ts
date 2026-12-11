@@ -1,6 +1,13 @@
+import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import initSql from '../../migrations/0001_init.sql?raw';
+import automationsSql from '../../migrations/0002_automations.sql?raw';
+import remindedAtSql from '../../migrations/0003_external_ops_reminded_at.sql?raw';
+import cloudTransfersSql from '../../migrations/0004_cloud_transfers.sql?raw';
+import handoffStorageSql from '../../migrations/0005_handoff_storage.sql?raw';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import toCloud from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import mirrorChunk from '../../../protocol/fixtures/v1/conversations.mirror.chunk.request.json';
@@ -8,13 +15,15 @@ import { createEventLog } from '../link/events';
 import { MethodRouter, oversizedMirrorReply } from '../link/session';
 import { pruneRequestResults } from '../link/idempotency';
 import { registerDevice, removeDevices } from '../store/devices';
-import { testStore } from '../testing/fixtures';
+import { DATA_EPOCH_SQL, getSetting, setSetting } from '../store/settings';
+import { openStore } from '../store/store';
+import { manualClock, testDir, testStore } from '../testing/fixtures';
 import { newRequestId } from '../testing/linkFixture';
 import { registerHandoffMethods } from './handoff';
 import { applyFileOps, renameAfterCommit } from './fileOps';
 import { registerMirrorMethods } from './mirrors';
 import { registerStorageMethods } from './storage';
-import { registerRunMethods, RunService } from './runs';
+import { registerRunMethods, RunService, startedRunService } from './runs';
 import { createTasks, registerTaskMethods } from './workspaces';
 import { openFileSession } from './testing/fileServer';
 import { LocalEnvDriver } from './testing/localEnvDriver';
@@ -39,7 +48,7 @@ async function open() {
   const dir = store.dataDir;
   const driver = new LocalEnvDriver(dir, 0, () => {});
   const service = await RunService.start({ store, events: () => events, cpus: 2, totalMemoryBytes: 4 * 1024 ** 3,
-    settings: () => ({ revision: 1, settings: { language: 'en-US', activeModel: { providerId: 'p', modelId: 'm' } } }), deviceTools: () => [],
+    settings: () => ({ revision: 1, settings: { language: 'en-US', permissionMode: 'standard', activeModel: { providerId: 'p', modelId: 'm' } } }), deviceTools: () => [],
     envDriver: driver, imageVersion: 'test', resourceDir: dir, workerPath: join(dir, 'worker.mjs'),
     egress: () => { throw new Error('Unexpected worker request'); } });
   const changes = vi.fn(async (): Promise<[]> => []);
@@ -53,7 +62,8 @@ async function open() {
   const folder = join(dir, 'conversations', 'notes');
   mkdirSync(join(folder, 'runs'), { recursive: true });
   const db = store.db;
-  db.prepare("INSERT INTO conversations(id,title,location,status,permission_mode,origin_device_id,created_at,updated_at) VALUES('notes','Notes','cloud','finished','standard',?,1,2)").run(deviceId);
+  db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,status,permission_mode,origin_device_id,created_at,updated_at)
+    VALUES('notes','Notes','cloud',${DATA_EPOCH_SQL},'finished','standard',?,1,2)`).run(deviceId);
   const input = { id: 'second', text: 'Second note', timestamp: 2 };
   function queueQuestion() {
     db.exec("INSERT INTO runs(id,conversation_id,source,state,waiting_for,started_at) VALUES('run','notes','user','waiting','question',1)");
@@ -74,7 +84,21 @@ async function open() {
     queueQuestion();
     return requestReady(newRequestId());
   }
-  return { desk, db, deviceId, folder, service, store, clock, events, router, input, prepareQuestion, queueQuestion, requestReady, changes, sweep,
+  /** Runs `request` and waits for the move back it asks for to be ready. */
+  async function ready(request: () => Promise<unknown>) {
+    const event = Promise.withResolvers<void>();
+    const off = events.listen(e => { if (e.type === 'handoff.pendingChanged') event.resolve(); });
+    try { await request(); await event.promise; } finally { off(); }
+  }
+  /** A backup of where the conversations are now: restoring it puts them back under a new data number. */
+  function backup() {
+    const rows = db.prepare('SELECT id,location,device_id FROM conversations').all();
+    return () => {
+      for (const row of rows) db.prepare('UPDATE conversations SET location=?,device_id=? WHERE id=?').run(row.location, row.device_id, row.id);
+      setSetting(store, 'dataEpoch', randomUUID());
+    };
+  }
+  return { desk, db, deviceId, folder, service, store, clock, events, router, input, prepareQuestion, queueQuestion, requestReady, ready, backup, changes, sweep,
     cancel: (requestId: string) => desk.client.call('handoff.cancel', { conversationId: 'notes', requestId, clientRequestId: newRequestId() }),
     complete: (requestId: string) => desk.client.call('handoff.toDevice.complete', { conversationId: 'notes', requestId, clientRequestId: newRequestId() }),
     close: async () => { await desk.close(); await service.halt(); dispose(); } };
@@ -130,12 +154,48 @@ it('settles a transfer to the cloud whose receipt passed 7 days by where its con
   const unsent = newRequestId();
   expect(await client.call('handoff.settle', { conversationId: id, locationRevision: params.locationRevision + 1, requestId: unsent }))
     .toEqual({ state: 'abandoned' });
-  // Once the conversation is back on the computer, the same request settles as abandoned.
+  // Once the conversation is back on the computer (a restored server shows it in the cloud and
+  // the computer takes it back), the same request settles as abandoned.
+  f.backup()();
   expect(await client.call('handoff.reclaim', { conversationId: id, clientRequestId: newRequestId() })).toEqual({ ok: true });
   expect(await settle()).toEqual({ state: 'abandoned' });
   expect(f.db.prepare('SELECT request_id,state,conversation_id FROM handoff_receipts ORDER BY created_at, request_id').all())
     .toEqual(expect.arrayContaining([{ request_id: unsent, state: 'abandoned', conversation_id: id }, { request_id: requestId, state: 'abandoned', conversation_id: id }]));
   expect(f.db.prepare('SELECT count(*) AS n FROM handoff_receipts').get()).toEqual({ n: 2 });
+});
+
+it('settles an accepted transfer as accepted once another computer has moved the conversation back, with and without its receipt', async () => {
+  const other = await openFileSession(f.store, { router: f.router, events: f.events, name: 'Other' });
+  try {
+    const revision = async () => (await f.desk.client.call('conversations.list', {})).items.find(item => item.id === 'notes')!.locationRevision ?? 0;
+    const first = newRequestId();
+    await f.ready(() => f.desk.client.call('handoff.toDevice.request', { conversationId: 'notes', deviceId: f.deviceId, locationRevision: 0, clientRequestId: first }));
+    expect(await f.complete(first)).toEqual({ ok: true });
+    // This computer sends the conversation to the cloud and the answer never reaches it.
+    const params = methods['handoff.toCloud'].params.parse(toCloud.params);
+    const index = params.package.files['index.json'] as { entries: Record<string, Record<string, unknown>> };
+    const files = { ...params.package.files, 'index.json': { version: 1, entries: { notes: { ...index.entries[params.conversationId], id: 'notes' } } } };
+    const base = await revision();
+    const sent = newRequestId();
+    expect(await f.desk.client.call('handoff.toCloud', { ...params, conversationId: 'notes', locationRevision: base, uploadId: undefined, clientRequestId: sent,
+      origin: { deviceId: f.deviceId }, package: { ...params.package, files, goal: null, queuedInputs: undefined } })).toEqual({ ok: true });
+    await vi.waitFor(() => expect(f.service.activeRun('notes')).toBeUndefined());
+    // The other computer moves it back.
+    const second = newRequestId();
+    await f.ready(async () => other.client.call('handoff.toDevice.request', { conversationId: 'notes', deviceId: other.device.deviceId, locationRevision: await revision(), clientRequestId: second }));
+    expect(await other.client.call('handoff.toDevice.complete', { conversationId: 'notes', requestId: second, clientRequestId: newRequestId() })).toEqual({ ok: true });
+    const settle = () => f.desk.client.call('handoff.settle', { conversationId: 'notes', locationRevision: base, requestId: sent });
+    expect(await settle()).toEqual({ state: 'accepted' });
+    f.clock.advance(7 * DAY);
+    pruneRequestResults(f.store);
+    expect(f.db.prepare('SELECT count(*) AS n FROM handoff_receipts').get()).toEqual({ n: 0 });
+    expect(await settle()).toEqual({ state: 'accepted' });
+    expect(f.db.prepare('SELECT count(*) AS n FROM handoff_receipts').get()).toEqual({ n: 0 });
+    // The first computer has no writable copy: the server refuses its mirror.
+    await expect(f.desk.client.call('conversations.mirror', { id: 'notes', index: { version: 1, entries: { notes: { id: 'notes', title: 'Notes', createdAt: 1, updatedAt: 9 } } },
+      ledgerFromLine: 0, lines: [{ id: 'x', role: 'user', content: 'Written on the first computer', timestamp: 9 }], checkpoint: null, clientRequestId: newRequestId() }))
+      .rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+  } finally { await other.close(); }
 });
 
 it('cancels the ready move back of a conversation deleted in the cloud', async () => {
@@ -217,24 +277,302 @@ it('answers the completion of a move back whose refusal or completion record is 
   } finally { await other.close(); }
 });
 
-it('takes a conversation back only for the computer it came from', async () => {
+const reclaim = (client: typeof f.desk.client, conversationId: string) => client.call('handoff.reclaim', { conversationId, clientRequestId: newRequestId() });
+const place = (id: string) => f.db.prepare('SELECT location,device_id,location_epoch FROM conversations WHERE id=?').get(id);
+
+it('lets the computer that holds it take back, after a restore, a conversation a schedule created with no computer of origin', async () => {
+  f.db.prepare("INSERT INTO conversations(id,title,location,workspace_kind,workspace_id,status,permission_mode,created_at,updated_at) VALUES('daily','Daily','cloud','empty','daily','finished','standard',1,2)").run();
+  mkdirSync(join(f.store.dataDir, 'conversations', 'daily'), { recursive: true });
+  const restore = f.backup();
+  const requestId = newRequestId();
+  await f.ready(() => f.desk.client.call('handoff.toDevice.request', { conversationId: 'daily', deviceId: f.deviceId, locationRevision: 0, clientRequestId: requestId }));
+  expect(await f.desk.client.call('handoff.toDevice.complete', { conversationId: 'daily', requestId, clientRequestId: newRequestId() })).toEqual({ ok: true });
+  restore();
+  expect(place('daily')).toMatchObject({ location: 'cloud', device_id: null });
+  expect(await reclaim(f.desk.client, 'daily')).toEqual({ ok: true });
+  expect(place('daily')).toEqual({ location: 'device', device_id: f.deviceId, location_epoch: getSetting(f.store, 'dataEpoch') });
+});
+
+it('lets another computer that moved a conversation back take it back after a restore, and tells the computer it came from that it is elsewhere', async () => {
+  const other = await openFileSession(f.store, { router: f.router, events: f.events, name: 'Other' });
+  try {
+    const restore = f.backup();
+    const requestId = newRequestId();
+    await f.ready(() => other.client.call('handoff.toDevice.request', { conversationId: 'notes', deviceId: other.device.deviceId, locationRevision: 0, clientRequestId: requestId }));
+    expect(await other.client.call('handoff.toDevice.complete', { conversationId: 'notes', requestId, clientRequestId: newRequestId() })).toEqual({ ok: true });
+    // Before any restore the conversation is on the other computer.
+    expect(await reclaim(f.desk.client, 'notes')).toEqual({ state: 'elsewhere' });
+    restore();
+    expect(await reclaim(other.client, 'notes')).toEqual({ ok: true });
+    expect(place('notes')).toEqual({ location: 'device', device_id: other.device.deviceId, location_epoch: getSetting(f.store, 'dataEpoch') });
+    expect(await reclaim(f.desk.client, 'notes')).toEqual({ state: 'elsewhere' });
+    expect(place('notes')).toMatchObject({ location: 'device', device_id: other.device.deviceId });
+  } finally { await other.close(); }
+});
+
+it('gives a restored conversation to one of two computers that take it back at the same time', async () => {
   f.queueQuestion();
   const other = await openFileSession(f.store, { router: f.router, events: f.events, name: 'Other' });
-  const phone = registerDevice(f.store, { publicKey: 'phone', name: 'Phone', type: 'mobile', appVersion: '1', protocolVersion: 1 });
   try {
-    await expect(other.client.call('handoff.reclaim', { conversationId: 'notes', clientRequestId: newRequestId() }))
-      .rejects.toMatchObject({ code: RpcErrorCode.invalidParams, message: 'Invalid sending computer' });
-    expect(() => f.router.get('handoff.reclaim')!({ conversationId: 'notes' } as never,
-      { device: phone, session: {} as never, afterReply: (work: () => void) => work() } as never)).toThrow('Invalid sending computer');
-    expect(f.db.prepare("SELECT location,device_id FROM conversations WHERE id='notes'").get()).toEqual({ location: 'cloud', device_id: null });
-    expect(f.db.prepare("SELECT state,error FROM runs WHERE id='run'").get()).toEqual({ state: 'waiting', error: null });
+    f.backup()();
+    const answers = await Promise.all([reclaim(f.desk.client, 'notes'), reclaim(other.client, 'notes')]);
+    expect(answers).toEqual(expect.arrayContaining([{ ok: true }, { state: 'elsewhere' }]));
+    const winner = answers[0] && 'ok' in answers[0] ? f.deviceId : other.device.deviceId;
+    expect(place('notes')).toMatchObject({ location: 'device', device_id: winner });
+    expect(f.db.prepare("SELECT state,error FROM runs WHERE id='run'").get()).toEqual({ state: 'stopped', error: 'restoredElsewhere' });
   } finally { await other.close(); }
-  expect(await f.desk.client.call('handoff.reclaim', { conversationId: 'notes', clientRequestId: newRequestId() })).toEqual({ ok: true });
-  expect(f.db.prepare("SELECT location,device_id FROM conversations WHERE id='notes'").get()).toEqual({ location: 'device', device_id: f.deviceId });
+});
+
+it('refuses to take back a conversation whose place in the cloud was set after the restore, and refuses phones', async () => {
+  const params = methods['handoff.toCloud'].params.parse(toCloud.params);
+  const id = params.conversationId;
+  const phone = registerDevice(f.store, { publicKey: 'phone', name: 'Phone', type: 'mobile', appVersion: '1', protocolVersion: 1 });
+  f.backup()();
+  expect(() => f.router.get('handoff.reclaim')!({ conversationId: 'notes' } as never,
+    { device: phone, session: {} as never, afterReply: (work: () => void) => work() } as never)).toThrow('Invalid sending computer');
+  expect(await f.desk.client.call('handoff.toCloud', { ...params, uploadId: undefined, clientRequestId: newRequestId(), origin: { deviceId: f.deviceId } }))
+    .toEqual({ ok: true });
+  await expect(reclaim(f.desk.client, id)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams, message: 'Invalid sending computer' });
+  expect(place(id)).toMatchObject({ location: 'cloud', device_id: null });
+});
+
+const mirrorNotes = (client: typeof f.desk.client, id: string) => client.call('conversations.mirror', {
+  id: 'notes', index: { version: 1, entries: { notes: { id: 'notes', title: 'Notes', createdAt: 1, updatedAt: 9 } } },
+  ledgerFromLine: 0, lines: [{ id, role: 'user', content: 'Written on a computer', timestamp: 9 }], checkpoint: null, clientRequestId: newRequestId() });
+
+it('lists whether each place was set under the current data number, and the deleted conversations whose records remain', async () => {
+  f.db.prepare("INSERT INTO conversations(id,title,location,status,permission_mode,created_at,updated_at) VALUES('gone','Gone','cloud','finished','standard',1,2)").run();
+  const list = () => f.desk.client.call('conversations.list', {});
+  expect((await list()).items.find(item => item.id === 'notes')).toMatchObject({ locationCurrent: true });
+  await f.desk.client.call('conversations.delete', { id: 'gone', clientRequestId: newRequestId() });
+  f.backup()();
+  const restored = await list();
+  expect(restored.items.map(item => [item.id, item.locationCurrent])).toEqual([['notes', false]]);
+  expect(restored.deletedIds).toEqual(['gone']);
+  expect(await reclaim(f.desk.client, 'notes')).toEqual({ ok: true });
+  expect((await list()).items.find(item => item.id === 'notes')).toMatchObject({ location: 'device', deviceId: f.deviceId, locationCurrent: true });
+  // The cleanup removes the files of a deleted conversation and keeps its record.
+  await f.sweep();
+  expect((await list()).deletedIds).toEqual(['gone']);
+});
+
+it('lists each deletion once to a computer that sends the cursor of the previous answer, and every deletion to one that sends none', async () => {
+  const insert = f.db.prepare("INSERT INTO conversations(id,title,location,location_epoch,status,permission_mode,created_at,updated_at) VALUES(?,'Gone','cloud',(SELECT value FROM settings WHERE key='dataEpoch'),'finished','standard',1,2)");
+  for (const id of ['gone-1', 'gone-2', 'gone-3']) insert.run(id);
+  const list = (params: { deletedSince?: number }) => f.desk.client.call('conversations.list', params);
+  const remove = (id: string) => f.desk.client.call('conversations.delete', { id, clientRequestId: newRequestId() });
+  const first = await list({});
+  expect(first).toMatchObject({ deletedIds: [], deletedCursor: 0 });
+  // Two deletions within the same millisecond.
+  await remove('gone-1');
+  await remove('gone-2');
+  const second = await list({ deletedSince: first.deletedCursor });
+  expect(second.deletedIds).toEqual(['gone-1', 'gone-2']);
+  await remove('gone-3');
+  const third = await list({ deletedSince: second.deletedCursor });
+  expect(third.deletedIds).toEqual(['gone-3']);
+  expect(third.deletedCursor).toBeGreaterThan(second.deletedCursor);
+  expect((await list({ deletedSince: third.deletedCursor })).deletedIds).toEqual([]);
+  // A second delete of the same conversation lists nothing new.
+  await remove('gone-3');
+  expect(await list({ deletedSince: third.deletedCursor })).toEqual(expect.objectContaining({ deletedIds: [], deletedCursor: third.deletedCursor }));
+  expect((await list({})).deletedIds).toEqual(['gone-1', 'gone-2', 'gone-3']);
+});
+
+it('answers a computer that sends its cursor with a list whose size does not grow with the deletions it already read', async () => {
+  const insert = f.db.prepare("INSERT INTO conversations(id,title,location,status,permission_mode,created_at,updated_at,deleted_at) VALUES(?,'Gone','cloud','finished','standard',1,2,?)");
+  const sizes: number[] = [];
+  let cursor = 0;
+  for (const count of [1_000, 5_000]) {
+    const have = Number(f.db.prepare('SELECT count(*) AS n FROM conversations WHERE deleted_at IS NOT NULL').get()!.n);
+    f.db.exec('BEGIN');
+    for (let index = have; index < count; index++) insert.run(`${String(index).padStart(8, '0')}-aaaa-4bbb-8ccc-dddddddddddd`, index + 1);
+    f.db.exec('COMMIT');
+    const read = await f.desk.client.call('conversations.list', { deletedSince: cursor });
+    expect(read.deletedIds).toHaveLength(count - have);
+    cursor = read.deletedCursor;
+    const again = await f.desk.client.call('conversations.list', { deletedSince: cursor });
+    expect(again.deletedIds).toEqual([]);
+    sizes.push(Buffer.byteLength(JSON.stringify(again)));
+  }
+  expect(sizes[1]).toBe(sizes[0]);
+});
+
+const release = (client: typeof f.desk.client, conversationId: string) => client.call('handoff.release', { conversationId, clientRequestId: newRequestId() });
+
+it('gives back to the cloud a conversation the restored backup shows on the calling computer, and answers elsewhere for any other place', async () => {
+  const other = await openFileSession(f.store, { router: f.router, events: f.events, name: 'Other' });
+  try {
+    const requestId = newRequestId();
+    await f.ready(() => f.desk.client.call('handoff.toDevice.request', { conversationId: 'notes', deviceId: f.deviceId, locationRevision: 0, clientRequestId: requestId }));
+    expect(await f.complete(requestId)).toEqual({ ok: true });
+    // A place set under the current number stays where it is.
+    expect(await release(f.desk.client, 'notes')).toEqual({ state: 'elsewhere' });
+    expect(place('notes')).toMatchObject({ location: 'device', device_id: f.deviceId });
+    // The computer's last mirror before the backup showed a run of its own.
+    f.db.prepare("UPDATE conversations SET status='running' WHERE id='notes'").run();
+    f.backup()();
+    const restored = place('notes')!.location_epoch;
+    const revision = Number(f.db.prepare("SELECT value FROM settings WHERE key='handoff:revision:notes'").get()!.value);
+    expect(await release(other.client, 'notes')).toEqual({ state: 'elsewhere' });
+    expect(await release(f.desk.client, 'notes')).toEqual({ ok: true });
+    // The place in the cloud keeps the backup's number: a computer that holds a copy to write takes it back.
+    expect(place('notes')).toEqual({ location: 'cloud', device_id: null, location_epoch: restored });
+    expect(f.db.prepare("SELECT status FROM conversations WHERE id='notes'").get()).toEqual({ status: 'finished' });
+    expect(f.db.prepare("SELECT value FROM settings WHERE key='handoff:revision:notes'").get()).toMatchObject({ value: String(revision + 1) });
+    expect(await release(f.desk.client, 'notes')).toEqual({ state: 'elsewhere' });
+    await expect(release(f.desk.client, 'unknown')).rejects.toMatchObject({ code: RpcErrorCode.notFound });
+    expect(await reclaim(other.client, 'notes')).toEqual({ ok: true });
+    expect(place('notes')).toEqual({ location: 'device', device_id: other.device.deviceId, location_epoch: getSetting(f.store, 'dataEpoch') });
+  } finally { await other.close(); }
+});
+
+it('lets a computer move back from the cloud a conversation given back there after a restore', async () => {
+  const other = await openFileSession(f.store, { router: f.router, events: f.events, name: 'Other' });
+  try {
+    const requestId = newRequestId();
+    await f.ready(() => f.desk.client.call('handoff.toDevice.request', { conversationId: 'notes', deviceId: f.deviceId, locationRevision: 0, clientRequestId: requestId }));
+    expect(await f.complete(requestId)).toEqual({ ok: true });
+    f.backup()();
+    expect(await release(f.desk.client, 'notes')).toEqual({ ok: true });
+    const revision = Number(f.db.prepare("SELECT value FROM settings WHERE key='handoff:revision:notes'").get()!.value);
+    const back = newRequestId();
+    await f.ready(() => other.client.call('handoff.toDevice.request', { conversationId: 'notes', deviceId: other.device.deviceId, locationRevision: revision, clientRequestId: back }));
+    expect(await other.client.call('handoff.toDevice.complete', { conversationId: 'notes', requestId: back, clientRequestId: newRequestId() })).toEqual({ ok: true });
+    expect(place('notes')).toEqual({ location: 'device', device_id: other.device.deviceId, location_epoch: getSetting(f.store, 'dataEpoch') });
+  } finally { await other.close(); }
+});
+
+it('keeps in the cloud a conversation given back there once a message is sent to it, and refuses to take it back from then on', async () => {
+  const other = await openFileSession(f.store, { router: f.router, events: f.events, name: 'Other' });
+  try {
+    const requestId = newRequestId();
+    await f.ready(() => f.desk.client.call('handoff.toDevice.request', { conversationId: 'notes', deviceId: f.deviceId, locationRevision: 0, clientRequestId: requestId }));
+    expect(await f.complete(requestId)).toEqual({ ok: true });
+    f.backup()();
+    expect(await release(f.desk.client, 'notes')).toEqual({ ok: true });
+    await f.desk.client.call('tasks.send', { conversationId: 'notes', message: 'Go on', clientRequestId: newRequestId() });
+    expect(place('notes')).toEqual({ location: 'cloud', device_id: null, location_epoch: getSetting(f.store, 'dataEpoch') });
+    await expect(reclaim(other.client, 'notes')).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+  } finally { await other.close(); }
+});
+
+it('gives back to the cloud the restored conversations shown on a computer that is unpaired, and keeps the places set since', async () => {
+  const requestId = newRequestId();
+  await f.ready(() => f.desk.client.call('handoff.toDevice.request', { conversationId: 'notes', deviceId: f.deviceId, locationRevision: 0, clientRequestId: requestId }));
+  expect(await f.complete(requestId)).toEqual({ ok: true });
+  f.db.prepare("UPDATE conversations SET status='running' WHERE id='notes'").run();
+  f.backup()();
+  const restored = place('notes')!.location_epoch;
+  f.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at)
+    VALUES('placed-since','Placed since','device',${DATA_EPOCH_SQL},?,'finished',1,2)`).run(f.deviceId);
+  removeDevices(f.store, [f.deviceId]);
+  expect(place('notes')).toEqual({ location: 'cloud', device_id: null, location_epoch: restored });
+  expect(f.db.prepare("SELECT status FROM conversations WHERE id='notes'").get()).toEqual({ status: 'finished' });
+  expect(place('placed-since')).toMatchObject({ location: 'device', device_id: f.deviceId });
+  // A computer that holds a copy to write takes it back.
+  const other = await openFileSession(f.store, { router: f.router, events: f.events, name: 'Other' });
+  try {
+    expect(await reclaim(other.client, 'notes')).toEqual({ ok: true });
+    expect(place('notes')).toEqual({ location: 'device', device_id: other.device.deviceId, location_epoch: getSetting(f.store, 'dataEpoch') });
+  } finally { await other.close(); }
+});
+
+it('answers a take-back that arrives before the run service started with an error the computer sends again, and takes it back once started', async () => {
+  let started = false;
+  const router = new MethodRouter();
+  registerHandoffMethods(router, f.store, startedRunService(() => started ? f.service : undefined), f.events, async () => []);
+  const starting = await openFileSession(f.store, { router, name: 'Starting' });
+  try {
+    f.backup()();
+    await expect(reclaim(starting.client, 'notes')).rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
+    expect(place('notes')).toMatchObject({ location: 'cloud', device_id: null });
+    started = true;
+    expect(await reclaim(starting.client, 'notes')).toEqual({ ok: true });
+    expect(place('notes')).toMatchObject({ location: 'device', device_id: starting.device.deviceId });
+  } finally { await starting.close(); }
+});
+
+it('lets any computer take back a conversation a computer held before the restore, and answers by the place set since', async () => {
+  const other = await openFileSession(f.store, { router: f.router, events: f.events, name: 'Other' });
+  try {
+    const requestId = newRequestId();
+    await f.ready(() => other.client.call('handoff.toDevice.request', { conversationId: 'notes', deviceId: other.device.deviceId, locationRevision: 0, clientRequestId: requestId }));
+    expect(await other.client.call('handoff.toDevice.complete', { conversationId: 'notes', requestId, clientRequestId: newRequestId() })).toEqual({ ok: true });
+    // The backup shows the conversation on the other computer; this computer continued it after the backup.
+    f.backup()();
+    expect(await reclaim(f.desk.client, 'notes')).toEqual({ ok: true });
+    expect(place('notes')).toEqual({ location: 'device', device_id: f.deviceId, location_epoch: getSetting(f.store, 'dataEpoch') });
+    expect(await reclaim(other.client, 'notes')).toEqual({ state: 'elsewhere' });
+    expect(await reclaim(f.desk.client, 'notes')).toEqual({ ok: true });
+    await expect(mirrorNotes(other.client, 'other')).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    expect(await mirrorNotes(f.desk.client, 'desk')).toEqual({ ok: true });
+    // After another restore the computer the backup shows takes back its own conversation under the new number.
+    f.backup()();
+    expect(place('notes')).toMatchObject({ device_id: f.deviceId });
+    expect(place('notes')!.location_epoch).not.toBe(getSetting(f.store, 'dataEpoch'));
+    expect(await reclaim(f.desk.client, 'notes')).toEqual({ ok: true });
+    expect(place('notes')).toEqual({ location: 'device', device_id: f.deviceId, location_epoch: getSetting(f.store, 'dataEpoch') });
+  } finally { await other.close(); }
+});
+
+it('gives the conversation back to the computer whose transfer a restored server never received, from the computer the backup shows', async () => {
+  const other = await openFileSession(f.store, { router: f.router, events: f.events, name: 'Other' });
+  try {
+    const requestId = newRequestId();
+    await f.ready(() => other.client.call('handoff.toDevice.request', { conversationId: 'notes', deviceId: other.device.deviceId, locationRevision: 0, clientRequestId: requestId }));
+    expect(await other.client.call('handoff.toDevice.complete', { conversationId: 'notes', requestId, clientRequestId: newRequestId() })).toEqual({ ok: true });
+    f.backup()();
+    // This computer sent the conversation to the cloud at a later revision; the restored server holds no receipt.
+    expect(await f.desk.client.call('handoff.settle', { conversationId: 'notes', locationRevision: 3, requestId: newRequestId() })).toEqual({ state: 'abandoned' });
+    await expect(mirrorNotes(f.desk.client, 'desk')).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    expect(await reclaim(f.desk.client, 'notes')).toEqual({ ok: true });
+    expect(await mirrorNotes(f.desk.client, 'desk')).toEqual({ ok: true });
+    await expect(mirrorNotes(other.client, 'other')).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+  } finally { await other.close(); }
+});
+
+it('asks the computer to send again later the mirrors of a conversation taken back while its cloud run has not stopped', async () => {
+  f.db.exec("INSERT INTO runs(id,conversation_id,source,state,started_at) VALUES('run','notes','user','running',1)");
+  f.backup()();
+  expect(await reclaim(f.desk.client, 'notes')).toEqual({ ok: true });
+  expect(f.db.prepare("SELECT state,stop_at_step_boundary,error FROM runs WHERE id='run'").get())
+    .toEqual({ state: 'running', stop_at_step_boundary: 1, error: 'restoredElsewhere' });
+  const unfinished = { code: RpcErrorCode.requestConflict, message: expect.stringContaining('did not finish') };
+  await expect(mirrorNotes(f.desk.client, 'desk')).rejects.toMatchObject(unfinished);
+  await expect(f.desk.client.call('conversations.mirror.chunk', { ...mirrorChunk.params, conversationId: 'notes', clientRequestId: newRequestId() }))
+    .rejects.toMatchObject(unfinished);
+  f.db.exec("UPDATE runs SET state='stopped' WHERE id='run'");
+  expect(await mirrorNotes(f.desk.client, 'desk')).toEqual({ ok: true });
+});
+
+it('refuses, with no restore, to take back a cloud conversation the server held before it recorded where places were set', async () => {
+  const dir = testDir();
+  try {
+    const path = join(dir.path, 'abu.db');
+    const old = new DatabaseSync(path);
+    for (const sql of [initSql, automationsSql, remindedAtSql, cloudTransfersSql, handoffStorageSql]) old.exec(sql);
+    old.exec('PRAGMA user_version = 5');
+    old.prepare("INSERT INTO settings(key,value,updated_at) VALUES('dataEpoch','epoch-before-the-upgrade',1)").run();
+    old.prepare("INSERT INTO conversations(id,title,location,status,permission_mode,created_at,updated_at) VALUES('older','Older','cloud','finished','standard',1,2)").run();
+    old.close();
+    const store = openStore(path, manualClock());
+    try {
+      expect(store.db.prepare("SELECT location_epoch FROM conversations WHERE id='older'").get()).toEqual({ location_epoch: 'epoch-before-the-upgrade' });
+      const router = new MethodRouter();
+      registerHandoffMethods(router, store, () => { throw new Error('Unexpected run service'); }, createEventLog(store), async () => []);
+      const desk = await openFileSession(store, { router, name: 'Never held it' });
+      try {
+        await expect(reclaim(desk.client, 'older')).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+        expect(store.db.prepare("SELECT location,device_id FROM conversations WHERE id='older'").get()).toEqual({ location: 'cloud', device_id: null });
+      } finally { await desk.close(); }
+    } finally { store.close(); }
+  } finally { dir.remove(); }
 });
 
 it('keeps the time of a conversation a computer takes back when the reclaim stops its run', async () => {
   f.queueQuestion();
+  f.backup()();
   f.clock.advance(60 * 60_000);
   expect(await f.desk.client.call('handoff.reclaim', { conversationId: 'notes', clientRequestId: newRequestId() })).toEqual({ ok: true });
   expect(f.db.prepare("SELECT state,error FROM runs WHERE id='run'").get()).toEqual({ state: 'stopped', error: 'restoredElsewhere' });
@@ -244,6 +582,7 @@ it('keeps the time of a conversation a computer takes back when the reclaim stop
 it('takes the title, index and checkpoint of the first mirror after a reclaim, older ones included', async () => {
   f.queueQuestion();
   writeFileSync(join(f.folder, 'index.json'), JSON.stringify({ version: 1, entries: { notes: { id: 'notes', title: 'Notes', createdAt: 1, updatedAt: 2 } } }));
+  f.backup()();
   expect(await f.desk.client.call('handoff.reclaim', { conversationId: 'notes', clientRequestId: newRequestId() })).toEqual({ ok: true });
   const mirror = (title: string, updatedAt: number, checkpoint: { kept: boolean } | null) => f.desk.client.call('conversations.mirror', {
     id: 'notes', index: { version: 1, entries: { notes: { id: 'notes', title, createdAt: 1, updatedAt } } }, ledgerFromLine: 0,
@@ -330,6 +669,13 @@ it('returns the error of a completion whose file change fails after its commit a
   await expect(f.desk.client.call('handoff.toDevice.complete', completion)).rejects.toMatchObject(unfinished);
   await expect(f.cancel(requestId)).rejects.toMatchObject(unfinished);
   await expect(f.desk.client.call('handoff.reclaim', { conversationId: 'notes', clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
+  // The computer mirrors the conversation again at its next connection.
+  await expect(f.desk.client.call('conversations.mirror', { id: 'notes', index: { version: 1, entries: { notes: { id: 'notes', title: 'Notes', createdAt: 1, updatedAt: 9 } } },
+    ledgerFromLine: 0, lines: [{ id: 'original', role: 'user', timestamp: 1, content: 'Prepare a report' }], checkpoint: null, clientRequestId: newRequestId() }))
+    .rejects.toMatchObject(unfinished);
+  await expect(f.desk.client.call('conversations.mirror.chunk', { ...mirrorChunk.params, conversationId: 'notes', clientRequestId: newRequestId() }))
+    .rejects.toMatchObject(unfinished);
+  expect(f.db.prepare("SELECT count(*) AS n FROM mirror_chunks WHERE conversation_id='notes'").get()).toEqual({ n: 0 });
   // A later commit carries out its own file changes and leaves the unfinished ones for the next start.
   const other = join(f.store.dataDir, 'conversations', 'other');
   mkdirSync(other, { recursive: true });

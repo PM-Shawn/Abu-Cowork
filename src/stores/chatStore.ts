@@ -1,5 +1,5 @@
 import { useTeamConfirmationStore } from './teamConfirmationStore';
-import { stopHandoffContinuation } from '@/core/cloud/handoffStore';
+import { forgetSent, stopHandoffContinuation } from '@/core/cloud/handoffStore';
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { immer } from 'zustand/middleware/immer';
@@ -1310,6 +1310,8 @@ export const useChatStore = create<ChatStore>()(
         // forget, failure-swallowed, like the disk cleanups below.
         disposeOwnedBrowserViews(id);
         useBatchProgressStore.getState().clearConversation(id);
+        // A conversation deleted here is never taken back from a restored server.
+        forgetSent(id);
         clearConversationComposerDraft(
           id,
           getComposerDraftScopeForEnterpriseMode(useEnterpriseStore.getState().mode),

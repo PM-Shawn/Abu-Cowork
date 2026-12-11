@@ -5414,6 +5414,25 @@ export interface TranslationDict {
       /** Update failed. {error} */
       updateFailed: string;
     };
+    // read_file's document reading (core/tools/fileRead)
+    fileRead: {
+      /** The PDF needs a password to open. */
+      pdfPasswordProtected: string;
+      /** The PDF reader could not open the file. {detail} */
+      pdfDamaged: string;
+      /** The PDF reader itself raised an error that is not about the file. {detail} */
+      pdfReaderFailed: string;
+      /** The file is over the document reader's input limit. {name}, {size}, {limit} */
+      tooLarge: string;
+      /** A picture file the viewer could not open. {detail} */
+      pictureUnopenable: string;
+      /**
+       * The bundled Python that fits a picture to the size limits did not do its work: it could not start,
+       * Pillow is missing, it failed, or it printed no answer that can be used. The message of the error
+       * read_file reports as `Error reading file: …`. {detail}
+       */
+      pictureEncoderFailed: string;
+    };
     // read_file / write_file / edit_file
     file: {
       /** Non-vision model image skip note. {path}, {mediaType} */

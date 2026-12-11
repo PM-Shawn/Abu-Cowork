@@ -15,7 +15,7 @@ import { deviceByPublicKey, registerDevice, removeDevices } from '../store/devic
 import { MethodRouter, type MethodContext } from '../link/session';
 import { getSetting } from '../store/settings';
 import { openStore } from '../store/store';
-import { manualClock, testDir } from '../testing/fixtures';
+import { hasServiceCapabilities, manualClock, testDir } from '../testing/fixtures';
 import { createBackup, listBackups, removeManualBackup, setBackupKey } from './create';
 import { registerBackupSettings, runAutoBackup, setAutoBackup } from './auto';
 import { localSpaceMeter, storageUsage } from '../daemon/storage';
@@ -283,6 +283,39 @@ it.each([1, 2])('skips files a task removes after listing %i and restores the re
   expect(readFileSync(join(target.dir, 'workspaces/folder/kept'), 'utf8')).toBe('result');
 });
 
+// A task closes folders to everyone but its own account. Mode 000 lets no account in through
+// file permissions, the owner included, so only the service's capabilities can open them.
+function closeToAll(path: string) {
+  for (const child of readdirSync(path, { withFileTypes: true })) {
+    if (child.isDirectory()) closeToAll(join(path, child.name));
+    else chmodSync(join(path, child.name), 0o000);
+  }
+  chmodSync(path, 0o000);
+}
+
+it.runIf(hasServiceCapabilities())('backs up, restores over and undoes task folders closed to the server account', async () => {
+  const s = server();
+  const identity = await key(s.store);
+  const lifecycle = { stopRuns: async () => {}, restart: () => {} };
+  for (const [root, text] of [['workspaces/folder', 'result'], ['cloud-folders/shared', 'shared']]) {
+    mkdirSync(join(s.dir, root, 'private'), { recursive: true });
+    writeFileSync(join(s.dir, root, 'private/file'), text);
+    closeToAll(join(s.dir, root, 'private'));
+  }
+  const archive = await createBackup(s.store, 'manual');
+  writeFileSync(join(s.dir, 'workspaces/later'), 'after the backup');
+  await restoreBackup(s.store, archive.path, identity, lifecycle);
+  const restored = openStore(join(s.dir, 'abu.db'), s.clock);
+  cleanup.push(() => { if (restored.db.isOpen) restored.close(); });
+  expect(readFileSync(join(s.dir, 'workspaces/folder/private/file'), 'utf8')).toBe('result');
+  expect(readFileSync(join(s.dir, 'cloud-folders/shared/private/file'), 'utf8')).toBe('shared');
+  expect(existsSync(join(s.dir, 'workspaces/later'))).toBe(false);
+  closeToAll(join(s.dir, 'workspaces/folder/private'));
+  await undoRestore(restored, lifecycle);
+  expect(readFileSync(join(s.dir, 'workspaces/later'), 'utf8')).toBe('after the backup');
+  expect(readFileSync(join(s.dir, 'workspaces/folder/private/file'), 'utf8')).toBe('result');
+});
+
 it('requires a complete resolution of linked workspace files', async () => {
   const s = server();
   await key(s.store);
@@ -327,7 +360,10 @@ it('keeps seven automatic archives, retries space once and leaves unrelated file
   expect(existsSync(manual.path)).toBe(true);
 });
 
-it('retries a failed automatic backup an hour later and records the day only once a backup is written', async () => {
+// A file's mode refuses no reader holding the daemon's service capabilities, nor root.
+const modeRefusesReader = process.getuid?.() !== 0 && !hasServiceCapabilities();
+
+it.runIf(modeRefusesReader)('retries a failed automatic backup an hour later and records the day only once a backup is written', async () => {
   const s = server();
   await key(s.store);
   setAutoBackup(s.store, 'pc');
@@ -355,7 +391,7 @@ it('retries a failed automatic backup an hour later and records the day only onc
   expect(failed).not.toHaveBeenCalled();
 });
 
-it('stops after the third failed automatic backup of a day and tells the computer once', async () => {
+it.runIf(modeRefusesReader)('stops after the third failed automatic backup of a day and tells the computer once', async () => {
   const s = server();
   await key(s.store);
   setAutoBackup(s.store, 'pc');

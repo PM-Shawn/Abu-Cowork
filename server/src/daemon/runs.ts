@@ -177,7 +177,8 @@ export class RunService {
 
   /**
    * Ends a running run for a disk reason. Lack of space and a task over its writable limit stop
-   * the worker and the command it runs at once; unreadable task files wait for the step boundary.
+   * the worker, the command it runs and the conversation's background commands at once (those read
+   * as interrupted, with their output kept); unreadable task files wait for the step boundary.
    * Files already written stay in the environment either way.
    */
   async failForDisk(runId: string, reason: DiskFailureReason): Promise<void> {
@@ -188,7 +189,10 @@ export class RunService {
       attempt.diskFailure = reason;
       if (reason === 'workspaceUnreadable') return;
       // The worker goes first, so it takes no further step with the stopped command's result.
-      await Promise.all([attempt.worker?.kill(), ...[...attempt.commands].map(command => command.terminate())]);
+      await Promise.all([
+        attempt.worker?.kill(), ...[...attempt.commands].map(command => command.terminate()),
+        this.envJobs.get(attempt.conversationId)?.interruptAll(),
+      ]);
     } else if (this.heldRecoveries.delete(runId)) await this.recover(new Set([runId]));
   }
 

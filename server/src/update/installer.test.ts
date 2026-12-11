@@ -193,6 +193,34 @@ describe('安装命令', () => {
     expect(result.stdout).not.toContain('unexpected mount');
   });
 
+  it('服务器服务只带读写任务文件夹的两项能力，并记下启动 worker 用的 setpriv', () => {
+    const directory = fixture();
+    const result = shell(`work=$1 mirror=global image_version=image-1 setpriv=/usr/bin/setpriv
+    install() { [ "$1" = -d ] || : ; }
+    write_service
+    cat "$work/abu.service"`, directory);
+    expect(result.status, result.stderr).toBe(0);
+    const unit = result.stdout.split('\n');
+    expect(unit).toContain('AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE');
+    expect(unit).toContain('CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE');
+    expect(unit).toContain('Environment=ABU_WORKER_SETPRIV=/usr/bin/setpriv');
+    expect(unit.filter(line => line.startsWith('NoNewPrivileges'))).toEqual([]);
+    expect(unit.slice(unit.indexOf('[Service]'), unit.indexOf('[Install]'))).toEqual(expect.arrayContaining(['User=abu', 'AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE']));
+  });
+
+  it('没有 setpriv 时停止安装并说明原因', () => {
+    const directory = fixture();
+    mkdirSync(join(directory, 'bin'));
+    writeFileSync(join(directory, 'bin', 'setpriv'), '#!/bin/sh\n', { mode: 0o755 });
+    const found = shell('PATH="$1"; require_setpriv; printf %s "$setpriv"', join(directory, 'bin'));
+    expect(found.status, found.stderr).toBe(0);
+    expect(found.stdout).toBe(join(directory, 'bin', 'setpriv'));
+    const missing = shell('PATH="$1"; require_setpriv; echo continued', join(directory, 'empty'));
+    expect(missing.status).toBe(1);
+    expect(missing.stdout).not.toContain('continued');
+    expect(missing.stderr).toContain('服务器需要 setpriv（util-linux）');
+  });
+
   it('接受最低配置及已经过宿主内存检查的 Linux', () => {
     expect(shell('check_hardware Linux 2 3584 37 15 5.6 yes no').status).toBe(0);
     expect(shell('check_hardware Linux 2 3000 37 15 6.1 yes yes').status).toBe(0);

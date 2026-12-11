@@ -1,5 +1,5 @@
 import {
-  accessSync, closeSync, constants, existsSync, fsyncSync, lstatSync, openSync, readdirSync,
+  closeSync, constants, existsSync, fsyncSync, lstatSync, openSync, readdirSync,
   renameSync, rmSync, statfsSync, writeSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -81,7 +81,9 @@ export function fileBytes(path: string, options: {
   const seen = new Set<string>();
   function measure(current: string): number {
     const stat = lstatSync(current);
-    if (stat.isFile() && options.checkReadableFiles) accessSync(current, constants.R_OK);
+    // Opening honours the daemon's capabilities, which access(2) ignores for an account other than root.
+    // O_NONBLOCK keeps a file a task swaps for a FIFO meanwhile from holding the open.
+    if (stat.isFile() && options.checkReadableFiles) closeSync(openSync(current, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK));
     const inode = stat.dev + ':' + stat.ino;
     const own = options.content ? (stat.isFile() ? stat.size : 0) : seen.has(inode) ? 0 : stat.blocks * 512;
     seen.add(inode);

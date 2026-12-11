@@ -99,6 +99,27 @@ describe('RunService', () => {
     expect(execFileSync('ps', ['-axo', 'command'], { encoding: 'utf8' }).split('\n').map(line => line.trim())).not.toContain('sleep 6013');
   }, 60_000);
 
+  it.each(['lowSpace', 'writableLimit'] as const)('interrupts the background commands of a run that ends for %s and keeps what they printed', async reason => {
+    const held = heldAnswer();
+    const fixture = await open({ answer: script({ TASK_A: [
+      { calls: [{ id: 'call-bg', name: 'run_command', input: { command: 'echo BG_MARKER; touch started; sleep 6029', background: true } }] },
+      () => held.promise,
+    ] }) });
+    fixture.createConversation('a');
+    const id = fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+    const started = path.join(workspaceOf(fixture, 'a'), 'started');
+    while (!existsSync(started)) await new Promise(resolve => setImmediate(resolve));
+    await until(fixture, () => fixture.model.calls.length === 2);
+    await fixture.service.failForDisk(id, reason);
+    await until(fixture, stateIs(fixture, 'a', 'failed'));
+    expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: reason });
+    const records = (fixture.store.db.prepare("SELECT record FROM background_jobs WHERE conversation_id = 'a'").all() as Array<{ record: string }>)
+      .map(row => JSON.parse(row.record) as Record<string, unknown>);
+    expect(records).toEqual([expect.objectContaining({ toolUseId: 'call-bg', status: 'interrupted', interrupted: true, done: true, output: 'BG_MARKER\n' })]);
+    expect(fixture.env.environments.get('a')!.processes.size).toBe(0);
+    expect(execFileSync('ps', ['-axo', 'command'], { encoding: 'utf8' }).split('\n').map(line => line.trim())).not.toContain('sleep 6029');
+  }, 60_000);
+
   describe('queue', () => {
     it('resumes after an update from the completed step with its tool result', async () => {
       const held = heldAnswer();

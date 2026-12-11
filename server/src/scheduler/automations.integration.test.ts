@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { heldAnswer, startRunFixture, until, toolResults, type RunFixture } from '../daemon/testing/runFixture';
+import { hasServiceCapabilities } from '../testing/fixtures';
 import { AutomationService, MAX_EVENT_DATA_CHARS, MAX_WAITING_EVENTS } from './timer';
 import type { ScheduledTask } from '@/types/schedule';
 import type { Trigger } from '@/types/trigger';
@@ -138,8 +139,8 @@ it('runs one event of a trigger and five triggers at once, retrying a waiting ev
   held.release('Ready');
 }, 60_000);
 
-// A folder's mode refuses no reader on Windows, nor root anywhere.
-it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+// A folder's mode refuses no reader on Windows, nor root or the daemon's service capabilities anywhere.
+it.skipIf(process.platform === 'win32' || process.getuid?.() === 0 || hasServiceCapabilities())(
   'starts with a watched folder the server may not read, and records that trigger as failed and tells the desktop', async () => {
     fixture = await startRunFixture({ workerPath, scratch, answer: () => 'Ready' });
     const folder = join(fixture.store.dataDir, 'cloud-folders', 'private');

@@ -7,7 +7,6 @@
  */
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import { useShallow } from 'zustand/react/shallow';
 import type { FileChange, UploadRecord, CloudTaskRequest } from '@/core/cloud/uploadRecords';
 import type { WriteBackResult } from '@/core/cloud/writeBack';
 
@@ -269,28 +268,4 @@ export function showWriteBackInConversation(localId: string, result: WriteBackRe
   if (result.loopId !== null || keptFiles.length > 0 || Object.keys(result.asideNames).length > 0 || result.excluded.length > 0) {
     store.addWriteBackTurn(localId, { loopId: result.loopId, asideNames: result.asideNames, keptFiles, excluded: result.excluded });
   }
-}
-
-/** The server's state of the cloud task a local conversation shows. */
-export function useLinkedCloudConversation(localId: string | null | undefined): CloudConversationState | undefined {
-  return useCloudTaskStore((state) => {
-    const cloudId = localId ? state.links[localId] : undefined;
-    return cloudId ? state.conversations[cloudId] : undefined;
-  });
-}
-
-/** Conversations of this computer whose cloud task waits for the person, most recent first. */
-export function useCloudWaitingConversations(): string[] {
-  return useCloudTaskStore(useShallow((state) => Object.entries(state.links)
-    .flatMap(([localId, cloudId]) => {
-      const conversation = state.conversations[cloudId];
-      return conversation?.status === 'waiting' ? [{ localId, updatedAt: conversation.updatedAt }] : [];
-    })
-    .sort((a, b) => b.updatedAt - a.updatedAt)
-    .map((entry) => entry.localId)));
-}
-
-/** Whether a local conversation shows a cloud task (sent, or being sent). */
-export function useIsCloudConversation(localId: string | null | undefined): boolean {
-  return useCloudTaskStore((state) => Boolean(localId && (state.links[localId] || state.sends[localId] || state.uploadRequests[localId])));
 }

@@ -16,13 +16,9 @@ import {
   sendCloudTaskFromConversation,
 } from '@/core/cloud/cloudTaskRuntime';
 import type { FileChange } from '@/core/cloud/uploadRecords';
+import { useCloudConversationState } from '@/hooks/useConversationMove';
 import { useChatStore } from '@/stores/chatStore';
-import {
-  useCloudTaskStore,
-  useLinkedCloudConversation,
-  type CloudConversationState,
-  type CloudSendState,
-} from '@/stores/cloudTaskStore';
+import { useCloudTaskStore, type CloudConversationState, type CloudSendState } from '@/stores/cloudTaskStore';
 import { useRunLocationStore } from '@/stores/runLocationStore';
 import { useToastStore } from '@/stores/toastStore';
 
@@ -40,7 +36,10 @@ function sendFailureReason(t: TranslationDict, send: CloudSendState): string {
   }
 }
 
-/** The state of a sent cloud task in the words of the sidebar, or the hand-off line once it runs. */
+/**
+ * The state of the conversation's run in the cloud: the queue and a wait in the words of the
+ * sidebar, the hand-off line while it runs, and its end or failure.
+ */
 function RunState({ conversation }: { conversation: CloudConversationState }) {
   const { t } = useI18n();
   if (conversation.status === 'queued') {
@@ -61,12 +60,17 @@ function RunState({ conversation }: { conversation: CloudConversationState }) {
   if (conversation.status === 'running' || conversation.status === 'retrying') {
     return <InlineMessage tone="success">{t.cloud.handedOff}</InlineMessage>;
   }
+  if (conversation.status === 'failed') return <InlineMessage tone="danger">{t.cloud.runFailed}</InlineMessage>;
+  if (conversation.status === 'finished' || conversation.status === 'stopped') {
+    return <InlineMessage tone="info">{t.cloud.runEnded}</InlineMessage>;
+  }
   return null;
 }
 
 /**
- * What a cloud task's conversation shows above the composer (S3, S4, S6; flows 2.2, 2.4): the
- * upload and its failures, the queue, a wait for the person, the hand-off, and the results that
+ * What a conversation in the cloud shows above the composer (S3, S4, S6, S7; flows 2.2, 2.4): the
+ * upload and its failures, the queue, a wait for the person, the hand-off, the end or failure of
+ * its run, and the results that
  * came back — the write-back's changed files, the files kept or saved aside, the choice of a
  * folder when the original one is gone, and 「保存到电脑」 for a task without a folder.
  */
@@ -77,7 +81,7 @@ export default function CloudTaskStatus({ conversationId, onRunHere }: {
 }) {
   const { t } = useI18n();
   const send = useCloudTaskStore((state) => state.sends[conversationId]);
-  const conversation = useLinkedCloudConversation(conversationId);
+  const conversation = useCloudConversationState(conversationId);
   const needsFolder = useCloudTaskStore((state) => state.needsFolder[conversationId] === true);
   const turns = useCloudTaskStore((state) => state.writeBackTurns[conversationId]);
   const resultFiles = useCloudTaskStore((state) => state.resultFiles[conversationId] ?? EMPTY_FILES);
@@ -184,7 +188,7 @@ export default function CloudTaskStatus({ conversationId, onRunHere }: {
           ))}
           {latestTurn.excluded && latestTurn.excluded.length > 0 && (
             <div className="rounded-panel border border-separator bg-surface px-3 py-2">
-              <Disclosure title={format(t.cloud.excludedFilesCount, { count: latestTurn.excluded.length })}>
+              <Disclosure title={format(t.cloud.notWrittenBackCount, { count: latestTurn.excluded.length })}>
                 <ul className="space-y-1 text-ui-sm text-label-secondary">
                   {latestTurn.excluded.map((item) => (
                     <li key={item.name}>

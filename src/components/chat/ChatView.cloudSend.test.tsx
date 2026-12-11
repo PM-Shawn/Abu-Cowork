@@ -1,10 +1,13 @@
 // @vitest-environment happy-dom
+/// <reference types="@testing-library/jest-dom" />
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render as renderBare, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render as renderBare, screen, waitFor } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import ChatView from './ChatView';
+import { runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
+import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useEnterpriseStore } from '@/stores/enterpriseStore';
@@ -156,5 +159,94 @@ describe('ChatView cloud sends', () => {
     expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
     expect(useChatStore.getState().conversations[convId]!.messages).toEqual([first]);
     expect(screen.getByRole('textbox')).toHaveProperty('value', '再看这个');
+  });
+
+  describe('a conversation handed to the cloud with 交给云端继续', () => {
+    const FIRST = { id: 'm1', role: 'user' as const, content: '整理周报', timestamp: 1_796_860_800_000 };
+
+    /** The conversation as `handoffToCloud` leaves it: a read-only copy of the server's, sent there and in the cloud. */
+    function handedOffConversation(named?: string) {
+      const convId = useChatStore.getState().createConversation();
+      useChatStore.getState().addMessage(convId, FIRST);
+      useChatStore.setState((state) => {
+        state.conversationIndex[convId]!.readOnly = true;
+        state.conversations[convId]!.readOnly = true;
+      });
+      useHandoffStore.setState({
+        conversations: { [convId]: 'cloud' },
+        sent: { [convId]: { serverId: SERVER.serverId, deviceId: SERVER.deviceId, requestId: 'r1', queuedInputs: [], messageCount: 1 } },
+        serverConversations: named ? { [convId]: { serverId: SERVER.serverId, conversationId: named } } : {},
+      });
+      return convId;
+    }
+
+    /** What `completeInstalled` leaves once the conversation is back on this computer. */
+    function movedBack(convId: string) {
+      useHandoffStore.setState({ conversations: { [convId]: 'device' }, sent: {} });
+      useChatStore.setState((state) => {
+        state.conversationIndex[convId]!.readOnly = false;
+        state.conversations[convId]!.readOnly = false;
+      });
+    }
+
+    beforeEach(() => {
+      call.mockImplementation(async (method: string) => {
+        if (method === 'cloudFolders.list') return { items: [] };
+        if (method === 'tasks.send') return { ok: true };
+        throw new Error(`unexpected ${method}`);
+      });
+    });
+
+    afterEach(() => {
+      useHandoffStore.setState({ conversations: {}, sent: {}, serverConversations: {} });
+    });
+
+    it('sends a message typed into it to the server, under the id the server knows the conversation by', async () => {
+      const convId = handedOffConversation('cloud-7');
+      writeComposerDraft(getComposerDraftKey(convId), {
+        text: '接着整理', images: [], files: [], references: [], selectedSkill: null, selectedAgent: null,
+      });
+      render(<ChatView />);
+
+      fireEvent.click(screen.getByRole('button', { name: /发送/ }));
+
+      await waitFor(() => expect(call).toHaveBeenCalledWith('tasks.send', {
+        conversationId: 'cloud-7', message: '接着整理', clientRequestId: expect.any(String),
+      }));
+      await waitFor(() => expect(useChatStore.getState().conversations[convId]!.messages.map((message) => message.content))
+        .toEqual(['整理周报', '接着整理']));
+      expect(vi.mocked(runAgentLoopDispatched)).not.toHaveBeenCalled();
+    });
+
+    it('shows the cloud run state above the composer: running, waiting for the person, ended and failed', () => {
+      const convId = handedOffConversation();
+      render(<ChatView />);
+      const status = screen.getByTestId('cloud-task-status');
+
+      act(() => useCloudTaskStore.getState().applyRunState({ conversationId: convId, state: 'running' }));
+      expect(status).toHaveTextContent('已交给云端，可以合上电脑了');
+      act(() => useCloudTaskStore.getState().applyRunState({ conversationId: convId, state: 'waiting', waitingFor: 'approval' }));
+      expect(status).toHaveTextContent('等你确认');
+      act(() => useCloudTaskStore.getState().applyRunState({ conversationId: convId, state: 'finished' }));
+      expect(status).toHaveTextContent('已结束');
+      act(() => useCloudTaskStore.getState().applyRunState({ conversationId: convId, state: 'failed' }));
+      expect(status).toHaveTextContent('出错了');
+    });
+
+    it('runs a message on this computer again, with no cloud state, once 移回这台电脑 has finished', async () => {
+      vi.mocked(runAgentLoopDispatched).mockResolvedValue({ reason: 'completed', messageTaken: true } as never);
+      const convId = handedOffConversation();
+      useCloudTaskStore.getState().applyRunState({ conversationId: convId, state: 'finished' });
+      render(<ChatView />);
+      expect(screen.getByTestId('cloud-task-status')).toHaveTextContent('已结束');
+
+      act(() => movedBack(convId));
+      expect(screen.queryByTestId('cloud-task-status')).toBeNull();
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: '再改一下标题' } });
+      fireEvent.click(screen.getByRole('button', { name: /发送/ }));
+
+      await waitFor(() => expect(vi.mocked(runAgentLoopDispatched)).toHaveBeenCalledWith(convId, '再改一下标题', expect.anything()));
+      expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
+    });
   });
 });

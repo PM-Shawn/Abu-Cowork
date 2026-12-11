@@ -24,6 +24,10 @@ export const RpcErrorCode = {
   nameTakenByFile: -32008,
   /** The server has no model to run a task with; choose one on a paired computer first. */
   noModelConfigured: -32009,
+  /** The conversation's file changes of a move did not finish; the server finishes them when it starts again. */
+  fileChangesUnfinished: -32010,
+  /** A step of the conversation has an outcome no one has confirmed yet, so it does not move. */
+  outcomeUnknown: -32011,
 } as const;
 export type RpcErrorCode = typeof RpcErrorCode[keyof typeof RpcErrorCode];
 

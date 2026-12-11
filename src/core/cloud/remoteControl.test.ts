@@ -42,3 +42,27 @@ it('acts on the conversation of this computer that the server names by the id of
     stop();
   }
 });
+
+it('refuses every remote request while 允许远程控制这台电脑 is off, as it is until the person turns it on', async () => {
+  handoff.handoffToCloud.mockClear();
+  const requests = new Map<string, (params: Record<string, unknown>) => Promise<unknown>>();
+  const client = {
+    state: 'offline',
+    onDeviceRequest: (method: string, handler: (params: Record<string, unknown>) => Promise<unknown>) => {
+      requests.set(method, handler);
+      return () => {};
+    },
+    onDeviceRunFinished: () => () => {},
+    onDeviceStepDenied: () => () => {},
+    sendPresence: vi.fn(async () => {}),
+  } as unknown as CloudClient;
+  expect(useRemoteControlStore.getInitialState().allowRemoteControl).toBe(false);
+  const stop = watchRemoteControl(client, 'office', 'server');
+  try {
+    await expect(requests.get('remote.handoff')!({ conversationId: 'notes', clientRequestId: 'request' }))
+      .rejects.toThrow('Remote control is disabled on this computer');
+    expect(handoff.handoffToCloud).not.toHaveBeenCalled();
+  } finally {
+    stop();
+  }
+});

@@ -39,7 +39,7 @@ it('blocks move back when a delivered step becomes uncertain during preparation'
     expect(page.items).toMatchObject([{ state: 'failed', message: getI18n().cloudRun.deviceOutcomeUnknown }]);
     expect(fixture.service.activeRun('notes')?.waiting_for).toBe('outcome');
     await office.client.call('handoff.cancel', { conversationId: 'notes', requestId: page.items[0].requestId, clientRequestId: newRequestId() });
-    await expect(request()).rejects.toThrow(getI18n().cloudRun.deviceOutcomeUnknown);
+    await expect(request()).rejects.toMatchObject({ code: RpcErrorCode.outcomeUnknown, message: getI18n().cloudRun.deviceOutcomeUnknown });
   } finally { scan.resolve([]); off(); await office.close(); await fixture.close(); }
 });
 

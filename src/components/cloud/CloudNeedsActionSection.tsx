@@ -4,13 +4,13 @@ import { FOCUS_RING } from '@/components/ds/styles';
 import { Tag } from '@/components/ds/tag';
 import { opensOnKey } from '@/components/sidebar/rowKeys';
 import { cloudRunStatusLabel } from '@/core/cloud/cloudTaskRuntime';
+import { useCloudConversationState, useCloudWaitingConversations } from '@/hooks/useConversationMove';
 import { useChatStore } from '@/stores/chatStore';
-import { useCloudWaitingConversations, useLinkedCloudConversation } from '@/stores/cloudTaskStore';
 
 /** A sidebar row's state of its cloud task: the same words the conversation shows (S4), for a queued or waiting task. */
 export function CloudRunStatusText({ conversationId }: { conversationId: string }) {
   const { t } = useI18n();
-  const conversation = useLinkedCloudConversation(conversationId);
+  const conversation = useCloudConversationState(conversationId);
   if (!conversation) return null;
   const label = cloudRunStatusLabel(t.cloud, conversation.status, conversation.waitingFor, conversation.pendingDetail);
   if (!label) return null;
@@ -45,8 +45,8 @@ function WaitingRow({ conversationId, selected, onSelect }: { conversationId: st
 }
 
 /**
- * 「等你处理」 at the top of the conversation list (S4, flow 2.3): every conversation whose
- * cloud task waits for the person. The group is gone once none waits.
+ * 「等你处理」 at the top of the conversation list (S4, S7, flow 2.3): every conversation in the
+ * cloud whose run waits for the person. The group is gone once none waits.
  */
 export default function CloudNeedsActionSection({
   activeConversationId,

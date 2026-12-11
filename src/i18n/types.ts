@@ -4787,6 +4787,18 @@ export interface TranslationDict {
     uploading: string;
     uploadingProgress: string;
     handedOff: string;
+    /** A finished or stopped run of a conversation in the cloud. */
+    runEnded: string;
+    /** A failed run of a conversation in the cloud; the reason is in the conversation. */
+    runFailed: string;
+    /** Why a move of a conversation between this computer and the cloud did not happen (`moveFailureText`). */
+    moveNotEnoughSpace: string;
+    moveServerSpaceLow: string;
+    moveConversationGone: string;
+    moveInProgress: string;
+    moveFileChangesUnfinished: string;
+    moveUnavailable: string;
+    moveFailed: string;
     queuedAhead: string;
     queuedShort: string;
     uploadFailed: string;
@@ -4808,6 +4820,14 @@ export interface TranslationDict {
     missingFolderPrompt: string;
     chooseSaveLocation: string;
     saveToComputer: string;
+    /** The title of the files a write-back left in the cloud. */
+    notWrittenBackCount: string;
+    moveToCloud: string;
+    moveToDevice: string;
+    /** Shown while a move waits for the step in progress to finish; the move can be cancelled. */
+    waitingToMoveToCloud: string;
+    waitingToMoveToDevice: string;
+    allowRemoteControl: string;
   };
 
   // Written by the server: tool results it records for a run and the texts

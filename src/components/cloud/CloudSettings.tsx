@@ -4,6 +4,8 @@ import { Button } from '@/components/ds/button';
 import { InlineMessage } from '@/components/ds/inline-message';
 import { SettingGroup, SettingRow } from '@/components/ds/setting-row';
 import { Spinner } from '@/components/ds/spinner';
+import { Switch } from '@/components/ds/switch';
+import { useRemoteControlStore } from '@/core/cloud/remoteControl';
 import { Tag } from '@/components/ds/tag';
 import SettingsSectionHeader from '@/components/settings/SettingsSectionHeader';
 import { ErrorBoundary } from '@/components/common/ErrorBoundary';
@@ -20,6 +22,9 @@ export default function CloudSettings() {
   const { t } = useI18n();
   const { connection, snapshot } = useCloudConnection();
   const openSystemSettings = useSettingsStore((state) => state.openSystemSettings);
+  // Every remote request reads this choice; off, this computer refuses them all.
+  const allowRemoteControl = useRemoteControlStore((state) => state.allowRemoteControl);
+  const setAllowRemoteControl = useRemoteControlStore((state) => state.setAllowRemoteControl);
   const [connectOpen, setConnectOpen] = useState(false);
   const { status, server } = snapshot;
   const folderDeps = useMemo(
@@ -73,6 +78,15 @@ export default function CloudSettings() {
         >
           {t.cloud.clientTooOld}
         </InlineMessage>
+      )}
+
+      {/* Offered only for a paired server: a choice made before pairing would hold for whatever server is paired later. */}
+      {server && status !== 'loading' && status !== 'unpaired' && (
+        <SettingGroup>
+          <SettingRow title={t.cloud.allowRemoteControl} htmlFor="cloud-allow-remote-control">
+            <Switch id="cloud-allow-remote-control" checked={allowRemoteControl} onCheckedChange={setAllowRemoteControl} />
+          </SettingRow>
+        </SettingGroup>
       )}
 
       {status === 'connected' && server && (

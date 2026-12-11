@@ -84,7 +84,7 @@ describe('CloudTaskStatus', () => {
     expect(screen.getByText('正在上传（4.0 MB / 8.0 MB）')).toBeInTheDocument();
   });
 
-  it('follows the linked cloud task: queue place, hand-off, and a wait for the person', () => {
+  it('follows the linked cloud task: queue place, hand-off, a wait for the person, its end and a failure', () => {
     useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1');
     useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'queued', queuePosition: 3 });
     renderStatus();
@@ -97,7 +97,13 @@ describe('CloudTaskStatus', () => {
     expect(screen.getByText('等你确认')).toBeInTheDocument();
 
     act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'finished' }));
-    expect(screen.getByTestId('cloud-task-status')).toBeEmptyDOMElement();
+    expect(screen.getByTestId('cloud-task-status')).toHaveTextContent('已结束');
+
+    act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'stopped' }));
+    expect(screen.getByTestId('cloud-task-status')).toHaveTextContent('已结束');
+
+    act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'failed' }));
+    expect(screen.getByTestId('cloud-task-status')).toHaveTextContent('出错了');
   });
 
   it('shows why the upload stopped, offers 重新上传, and 改用这台电脑 runs the message on this computer instead', async () => {
@@ -167,7 +173,7 @@ describe('CloudTaskStatus', () => {
     expect(screen.getByText('云端删除了 notes.txt，它在电脑上改过，已保留')).toBeInTheDocument();
   });
 
-  it('lists the files a write-back left in the cloud, as the files not uploaded are listed', () => {
+  it('lists the files a write-back left in the cloud under 没有写回的文件', () => {
     useCloudTaskStore.getState().addWriteBackTurn(LOCAL_ID, {
       loopId: null,
       asideNames: {},
@@ -175,7 +181,8 @@ describe('CloudTaskStatus', () => {
       excluded: [{ name: 'Report.md', reason: 'nameConflict' }, { name: 'pipe', reason: 'special' }],
     });
     renderStatus();
-    fireEvent.click(screen.getByRole('button', { name: '不上传的文件（2）' }));
+    expect(screen.queryByRole('button', { name: '不上传的文件（2）' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '没有写回的文件（2）' }));
     expect(screen.getByText('Report.md')).toBeInTheDocument();
     expect(screen.getByText('pipe')).toBeInTheDocument();
     expect(screen.getAllByText('和另一个文件只差大小写或写法，在有些电脑上会被当成同一个文件')).toHaveLength(1);

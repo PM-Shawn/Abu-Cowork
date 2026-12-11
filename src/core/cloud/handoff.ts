@@ -18,15 +18,16 @@ import { findHandoffRunSessions, runAgentLoopDispatched } from '@/core/agent/age
 import { getQueuedInputs, removeQueuedInput, restoreDequeuedUserInput, setQueueReadOnly } from '@/core/agent/userInputQueue';
 import { createLogger } from '@/core/logging/logger';
 import { beginConversationHandoff, isConversationHandoffActive } from './localDispatchHandoff';
+import { logMoveFailure, MoveNoSpaceError, MoveRefusedError } from './moveFailure';
 import { parseNamespacedToolName } from '@/core/mcp/toolName';
 import { format, getI18n } from '@/i18n';
 import { cloudConnection } from './connection';
-import { CloudRpcError } from './client';
+import { CloudRpcError, type CloudEvent } from './client';
 import { base64ToUint8Array } from '@/utils/base64';
 import { invokeCloud, isConnectionLoss, showCloudDiskFull } from './bridge';
 import { redactFailureText } from '@/core/diagnostic/scrub';
 import { allowConversationMirror, mirrorAllowed, mirrorReclaimedConversation, readConversationFiles } from './conversationMirror';
-import { unfinishedUploads, uploadPreparedFolder, type CloudTaskDeps } from './uploadPlan';
+import { forgetUpload, unfinishedUploads, uploadPreparedFolder, type CloudTaskDeps } from './uploadPlan';
 import type { UploadRecord } from './uploadRecords';
 import {
   holdsWritableCopy, listParams, localConversationId, serverConversationId, stopHandoffContinuation, useHandoffStore,
@@ -86,7 +87,7 @@ function setIncoming(id: string, move?: IncomingMove) {
 function queuedMessages(id: string) {
   const messages = getQueuedInputs(id).filter(item => !item.isSystem).map(item => {
     if (item.imageEditRequest || item.continuesTeamTask || item.teamConfirmationRetryId) {
-      throw new Error(getI18n().cloudRun.handoffQueuedDeviceInput);
+      throw new MoveRefusedError('queuedDeviceInput', 'A queued message needs this computer');
     }
     return { id: item.id, text: item.text, timestamp: item.timestamp };
   });
@@ -95,7 +96,7 @@ function queuedMessages(id: string) {
 
 function checkedCloudRequest(params: z.input<typeof methods['handoff.toCloud']['params']>) {
   const request = cloudConnection.prepareCall('handoff.toCloud', params);
-  if (new TextEncoder().encode(request.line).byteLength > controlLineBytes) throw new Error(getI18n().cloudRun.handoffConversationTooLarge);
+  if (new TextEncoder().encode(request.line).byteLength > controlLineBytes) throw new MoveRefusedError('tooLarge', 'The conversation is too large to move');
   return request;
 }
 
@@ -157,7 +158,9 @@ function failureText(error: unknown): string {
 
 function claim(id: string): string {
   const { outgoing, incoming, installed } = useHandoffStore.getState();
-  if (requests.has(id) || isConversationHandoffActive(id) || outgoing[id] || incoming[id] || installed[id]) throw new Error('A location change is already in progress');
+  if (requests.has(id) || isConversationHandoffActive(id) || outgoing[id] || incoming[id] || installed[id]) {
+    throw new MoveRefusedError('moving', 'A location change is already in progress');
+  }
   const token = crypto.randomUUID();
   requests.set(id, token);
   return token;
@@ -205,6 +208,16 @@ export function refreshCloudCopy(id: string): Promise<void> {
   })().finally(() => refreshing.delete(id));
   refreshing.set(id, work);
   return work;
+}
+
+/**
+ * New lines of a conversation on the server `serverId` (`conversation.lines`, `conversation.mirrorChanged`)
+ * refresh this computer's copy of it, under the id this computer knows it by: the messages and
+ * steps of a cloud task or of a conversation moved to the cloud show in its conversation here.
+ */
+export function followConversationLines(serverId: string, event: CloudEvent): Promise<void> {
+  if (!event.conversationId) return Promise.resolve();
+  return refreshCloudCopy(localConversationId(event.conversationId, serverId));
 }
 
 async function readChunks(read: (offset: number) => Promise<{ data: string; nextOffset: number | null } | null>, limit = Infinity) {
@@ -256,11 +269,15 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
       return connection.host(action, params);
     },
   };
+  // A conversation in the cloud, moving or gone is refused before anything of the move is written.
+  const current = useChatStore.getState().conversationIndex[conversationId];
+  if (!current || current.readOnly) throw new MoveRefusedError('unavailable', 'This conversation is unavailable for handoff');
   const token = claim(conversationId);
   const cloudId = serverConversationId(conversationId, host.serverId);
   const dispatch = beginConversationHandoff(conversationId);
   let moved = false;
   let armed: string | undefined;
+  let upload: UploadRecord | undefined;
   const cancelled = new Promise<void>(resolve => cancellations.set(token, resolve));
   let boundaryAbort: Promise<void> | undefined;
   const abortBoundary = () => {
@@ -269,8 +286,6 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
   signal?.addEventListener('abort', abortBoundary, { once: true });
   try {
     state(conversationId, 'waitingForCloudBoundary');
-    const current = useChatStore.getState().conversationIndex[conversationId];
-    if (!current || current.readOnly) throw new Error('This conversation is unavailable for handoff');
     if (current.goal && isGoalArmed(conversationId, current.goal.id)) {
       armed = current.goal.id;
       clearGoalActivation(conversationId);
@@ -279,7 +294,7 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
     const permissions = await import('@/core/agent/permissionBridge');
     const item = (await listConversations(host)).items.find(item => item.id === cloudId);
     if (requests.get(conversationId) !== token) return;
-    if (item && (item.location !== 'device' || item.deviceId !== host.deviceId)) throw new Error('The conversation location has changed');
+    if (item && (item.location !== 'device' || item.deviceId !== host.deviceId)) throw new MoveRefusedError('moving', 'The conversation location has changed');
     await Promise.race([dispatch.prepared, cancelled]);
     if (requests.get(conversationId) !== token) return;
     const runs = findHandoffRunSessions(conversationId);
@@ -319,14 +334,13 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
       origin: { deviceId: host.deviceId, ...(meta.workspacePath && { path: meta.workspacePath }) },
       package: packConversation({ formatVersion: 1, files, goal: meta.goal ? { state: meta.goal, armed: Boolean(armed) } : null,
         todos: plan, plannedSteps: plan, permissionMode }) };
-    let upload: UploadRecord | undefined;
     let uploadId: string | undefined;
     if (meta.workspacePath) {
       upload = (await unfinishedUploads(host)).find(record => record.handoffConversationId === conversationId && record.scan?.root === meta.workspacePath)
         ?? await host.host<UploadRecord>('upload.prepare', { serverId: host.serverId, root: meta.workspacePath, handoffConversationId: conversationId,
           task: { model: meta.model ?? settings.activeModel, permissionMode, message: 'Continue the conversation.' } });
       const result = await uploadPreparedFolder(host, upload, () => {});
-      if (result.status === 'noSpace') throw new Error(`The server needs ${result.neededBytes} more bytes`);
+      if (result.status === 'noSpace') throw new MoveNoSpaceError(result.neededBytes, result.freeBytes);
       uploadId = result.uploadId;
     }
     signal?.throwIfAborted();
@@ -374,6 +388,8 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
       else if (!moved) {
         if (armed) armGoal(conversationId, armed, Date.now());
         state(conversationId, 'device');
+        // The move ended here: its folder upload is no task to go on with.
+        if (upload) await forgetUpload(connection, upload);
       }
     }
   }
@@ -391,7 +407,7 @@ export async function moveBackToThisComputer(conversationId: string): Promise<vo
     const item = (await listConversations(host)).items.find(item => item.id === cloudId);
     readingLocation.delete(requestId);
     if (requests.get(conversationId) !== requestId) return;
-    if (item?.location !== 'cloud') throw new Error('The conversation is no longer on the server');
+    if (item?.location !== 'cloud') throw new MoveRefusedError('gone', 'The conversation is no longer on the server');
     setIncoming(conversationId, { serverId: host.serverId, deviceId: host.deviceId, requestId });
     sent = true;
     await host.call('handoff.toDevice.request', {
@@ -959,7 +975,9 @@ async function recoverPending(host: CloudTaskDeps, checkingOutgoing: boolean): P
           showCloudDiskFull();
           await cancelHandoff(id);
         } else if (item.state === 'failed') {
-          useToastStore.getState().addToast({ type: 'error', title: item.message });
+          // The server's words stay in the console; the notice says what did not happen.
+          logMoveFailure(item.message);
+          useToastStore.getState().addToast({ type: 'error', title: getI18n().cloud.moveToDevice, message: getI18n().cloud.moveFailed });
           await cancelHandoff(id);
         }
       }

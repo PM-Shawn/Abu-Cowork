@@ -48,6 +48,14 @@ export interface EnvDriver {
 export interface RuntimeEnvDriver extends EnvDriver {
   readonly totalMemoryBytes: number;
 }
+/**
+ * The driver of a runtime. Its environments are sized against `totalMemoryBytes`, the memory
+ * that runtime has: Docker's `MemTotal`, which is a virtual machine's under Docker Desktop, or
+ * the host's for envctl.
+ */
+export interface RuntimeEnvDriver extends EnvDriver {
+  readonly totalMemoryBytes: number;
+}
 
 /**
  * A folder that lives as long as `run`. Like every task folder the daemon makes, it is setgid, so

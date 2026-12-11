@@ -7,7 +7,7 @@ import { tempDir } from '@tauri-apps/api/path';
 import { canonicalizeElectronPathForPolicy } from '../../utils/electronHost';
 import { setPlatformForTest } from '../../test/helpers';
 import { TOOL_NAMES } from './toolNames';
-import { getI18n } from '../../i18n';
+import { format, getI18n } from '../../i18n';
 import { useChatStore } from '../../stores/chatStore';
 import { useSettingsStore } from '../../stores/settingsStore';
 import { useTeamStore } from '../../stores/teamStore';
@@ -595,6 +595,47 @@ describe('command confirmation channel', () => {
     );
 
     expect(decision.decision).toBe('deny');
+  });
+});
+
+// ── The folder a command runs in (#855 re-check 8, item 2) ──
+// The safety check judges a command in the folder the spawn runs it in
+// (`commandWorkingFolder`): a relative cwd is taken from the workspace, and
+// refused when there is none.
+describe('command working folder', () => {
+  beforeEach(() => {
+    registerBuiltinTools();
+    useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null });
+    setMigratedBrowserSettings({ permissionMode: 'autonomous' });
+    setToolAuthorizationProvider(null);
+  });
+
+  it.each([
+    ['macos', 'Library/LaunchAgents', "echo '<plist/>' > a.plist", '/Users/alice'],
+    ['macos', 'Library/LaunchAgents', 'cp /tmp/a.plist .', '/Users/alice'],
+    ['windows', 'AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup', 'Copy-Item C:\\x.bat .', 'C:\\Users\\alice'],
+    // control: the same folder, given absolute
+    ['macos', '/Users/alice/Library/LaunchAgents', "echo '<plist/>' > a.plist", '/Users/alice'],
+  ] as const)('[%s] refuses a write into an autostart place named by the cwd %s: %s', async (os, cwd, command, workspacePath) => {
+    const cleanup = setPlatformForTest(os);
+    try {
+      const decision = await checkToolApproval('run_command', { command, cwd }, { conversationId: 'conv-cwd', workspacePath } as never);
+      const t = getI18n();
+      expect(decision).toMatchObject({ decision: 'deny', reason: `Error: ${t.commandConfirm.blocked}: ${t.toolResult.commandSafety.blockAutostart}` });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('refuses a relative cwd when there is no workspace, and runs nothing', async () => {
+    const execute = vi.spyOn(toolRegistry, 'execute');
+    try {
+      const result = await executeAnyTool('run_command', { command: 'ls', cwd: 'Library/LaunchAgents' }, undefined, undefined, { conversationId: 'conv-cwd' } as never);
+      expect(result).toBe(format(getI18n().toolErrors.relativeCwdWithoutWorkspace, { cwd: 'Library/LaunchAgents' }));
+      expect(execute).not.toHaveBeenCalled();
+    } finally {
+      execute.mockRestore();
+    }
   });
 });
 

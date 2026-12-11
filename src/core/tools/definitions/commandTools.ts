@@ -1,4 +1,4 @@
-import type { CommandOutcome, ToolDefinition } from '../../../types';
+import type { CommandOutcome, ToolDefinition, ToolExecutionContext } from '../../../types';
 import { getPlatform, getShell, isWindows } from '../../../utils/platform';
 import { resolveCommandPython } from '../../../utils/pythonRuntime';
 import { isSandboxEnabled, isNetworkIsolationEnabled } from '../../sandbox/config';
@@ -18,6 +18,7 @@ import { TOOL_NAMES } from '../toolNames';
 import { format, getI18n } from '../../../i18n';
 import { hasElectronCommandHost } from '../../../utils/electronHost';
 import { COMMAND_OUTPUT_RULE, truncateText, type TruncationRule } from '../../context/truncation';
+import { joinPath, normalizeLexicalPath } from '../../../utils/pathUtils';
 
 const PART_SEPARATOR = '\n\n';
 const STDOUT_HEADING = 'stdout:\n';
@@ -58,6 +59,36 @@ function safeGlobalWorkspacePath(): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * The workspace a command runs in when it gives no `cwd`. Scoped unattended
+ * runs fail closed when the trusted value is null/absent; only unscoped
+ * interactive/direct invocations may fall back to the global workspace reader.
+ */
+function commandWorkspace(context: ToolExecutionContext | undefined): string | null {
+  return context?.authorizationScopeId !== undefined
+    ? (context.workspacePath ?? null)
+    : (context?.workspacePath ?? safeGlobalWorkspacePath());
+}
+
+/**
+ * The folder a command runs in, as one absolute path, for the safety check
+ * (`registry.ts`) and the spawn alike: an absolute `cwd` as given, a relative
+ * one taken from the workspace, else the workspace; `null` with neither (the
+ * command host's own folder). A relative `cwd` with no workspace has no folder
+ * to start from: refused (the host would take it from its own folder).
+ */
+export function commandWorkingFolder(
+  input: Record<string, unknown>,
+  context: ToolExecutionContext | undefined,
+): { cwd: string | null } | { error: string } {
+  const workspacePath = commandWorkspace(context);
+  const cwd = typeof input.cwd === 'string' && input.cwd.trim() ? input.cwd : '';
+  if (!cwd) return { cwd: workspacePath || null };
+  if (isWindows() ? /^(?:[A-Za-z]:)?[\\/]/.test(cwd) : cwd.startsWith('/')) return { cwd };
+  if (!workspacePath) return { error: format(getI18n().toolErrors.relativeCwdWithoutWorkspace, { cwd }) };
+  return { cwd: normalizeLexicalPath(joinPath(workspacePath, cwd)) };
 }
 
 function formatAppAutomationRecovery(
@@ -108,7 +139,7 @@ Use it for: moving/copying/renaming files (mv/cp), package management (npm/pip/b
     type: 'object',
     properties: {
       command: { type: 'string', description: 'The shell command to execute' },
-      cwd: { type: 'string', description: 'Working directory for the command (optional, defaults to user home)' },
+      cwd: { type: 'string', description: 'Working directory for the command (optional): an absolute path, or a path relative to the workspace. Defaults to the workspace.' },
       background: { type: 'boolean', description: 'Set to true for long-running commands, including services and finite jobs such as rendering. Returns initial output after a few seconds; use background_command_output to check completion and the exit result. Unavailable in scoped unattended runs.' },
       timeout: { type: 'number', description: 'Timeout in seconds (default 30, max 300). Command will be killed if it exceeds this.' },
     },
@@ -116,7 +147,8 @@ Use it for: moving/copying/renaming files (mv/cp), package management (npm/pip/b
   },
   execute: async (input, context) => {
     const command = input.command as string;
-    const cwd = input.cwd as string | undefined;
+    const folder = commandWorkingFolder(input, context);
+    if ('error' in folder) return folder.error;
     const background = input.background as boolean | undefined;
     const timeout = input.timeout as number | undefined;
     const abortSignal = context?.abortSignal;
@@ -158,17 +190,7 @@ Use it for: moving/copying/renaming files (mv/cp), package management (npm/pip/b
         return formatAppAutomationRecovery(preflightAppAutomationRecovery);
       }
 
-      // Use the shell/session-owned workspace from context. Scoped unattended
-      // runs fail closed when that trusted value is null/absent; only
-      // unscoped interactive/direct invocations may fall back to the global
-      // workspace reader.
-      // The fallback must not fail the command: in the sidecar the bare getter
-      // resolves an ambient-run mirror and THROWS outside a registered run —
-      // treat that as "no workspace" (cwd-less spawn), matching the shell's
-      // no-workspace behavior instead of erroring before the spawn.
-      const workspacePath = context?.authorizationScopeId !== undefined
-        ? (context.workspacePath ?? null)
-        : (context?.workspacePath ?? safeGlobalWorkspacePath());
+      const workspacePath = commandWorkspace(context);
       const authorizedPaths = sandbox
         ? await getAuthorizedPathsReader().getAuthorizedWritablePaths(context?.authorizationScopeId)
         : [];
@@ -180,7 +202,7 @@ Use it for: moving/copying/renaming files (mv/cp), package management (npm/pip/b
       // Use custom Tauri command defined in Rust
       const output = await invokeTaskCommand<CommandOutput & { backgroundCommandId?: string; running?: boolean }>('run_shell_command', {
         command: resolvedCommand,
-        cwd: cwd || workspacePath || null,
+        cwd: folder.cwd,
         background: background || false,
         timeout: Math.min(Math.max(1, timeout ?? 30), 300),
         sandboxEnabled: sandbox,

@@ -50010,7 +50010,7 @@ var zhCN = {
     sandboxMacOSOnly: "当前平台不支持 OS 级沙箱。",
     sandboxAppLayerProtection: "应用层保护已启用：敏感文件路径拦截（凭证、密钥、浏览器数据）· 危险命令检测（格式化、注册表删除、编码执行等）· 命令注入防护。",
     sandboxProtectedPaths: "禁止读取：密钥（.ssh、.gnupg）、云凭证（.aws、.azure、.kube）、环境变量（.env*）、Token（.npmrc、.netrc、.docker）、Shell 配置（.zshrc、.bashrc 等）、Git 凭证",
-    sandboxWritablePaths: "允许写入：当前工作目录、/tmp",
+    sandboxWritablePaths: "允许写入：当前工作目录、/tmp（开机自启动位置和登录脚本除外，如 ~/Library/LaunchAgents、~/.zshrc）",
     sandboxDisableWarning: "关闭沙箱后，AI 执行的 Shell 命令将不受文件系统限制，可能读取敏感文件（如密钥、凭证）或写入任意目录。确定要关闭吗？",
     sandboxDescriptionWindows: "以受限权限运行 Shell 命令，降低恶意命令的破坏力；敏感文件访问由应用层防护拦截。",
     sandboxProtectionDescriptionWindows: "以受限身份运行命令：移除管理员权限、限制 PowerShell；不做文件路径级隔离",
@@ -52287,7 +52287,8 @@ var zhCN = {
     userDeniedAccess: "用户拒绝了访问",
     pathAccessDenied: "路径访问被拒绝",
     needsAuthorization: "需要用户授权才能访问",
-    scopedRunNoWorkspaceCommand: "Error: 当前无人值守任务没有可写授权工作目录，因此不能运行写入命令。请选择完全自主档、为此任务配置工作区路径，或传入已授权目录内的绝对 `cwd`。"
+    scopedRunNoWorkspaceCommand: "Error: 当前无人值守任务没有可写授权工作目录，因此不能运行写入命令。请选择完全自主档、为此任务配置工作区路径，或传入已授权目录内的绝对 `cwd`。",
+    relativeCwdWithoutWorkspace: "Error: 工作目录“{cwd}”是相对路径，当前没有工作区可以作为它的起点。请传入绝对路径的 `cwd`，或者不传。"
   },
   queueStrip: {
     queuedHint: "已排队 · 阿布会在下轮读取",
@@ -53342,6 +53343,12 @@ var zhCN = {
       injWinPsHidden: "检测到 PowerShell 隐藏窗口执行",
       injWinPsNoProfile: "检测到 PowerShell NoProfile 模式，可能绕过安全策略",
       injWinCmdDel: "检测到 cmd /c 中的删除命令",
+      blockAutostart: "禁止设置开机自启动",
+      warnRemoveAutostart: "这会移除一个开机自启动项",
+      warnAutostartUnclear: "这条命令提到了开机自启动位置，但从命令文字看不出它会写到哪里",
+      warnWritesInAutostartHolder: "这条命令在包含开机自启动位置的文件夹（例如主目录）里写入文件，从命令文字看不出会写哪些文件",
+      warnMayBeAutostart: "这条命令用到的路径可能是开机自启动位置：路径的一部分要到运行时才确定（由 shell、find 或 xargs 填入）",
+      warnScheduledTask: "这会安装或修改定时任务，请确认它运行什么、什么时候运行",
       levelBlock: "已阻止",
       levelDanger: "危险操作",
       levelWarn: "需要确认",
@@ -54588,7 +54595,7 @@ var enUS = {
     sandboxMacOSOnly: "OS-level sandbox is not available on this platform.",
     sandboxAppLayerProtection: "Application-layer protection is active: sensitive path blocking (credentials, keys, browser data) · dangerous command detection (format, registry delete, encoded execution, etc.) · command injection prevention.",
     sandboxProtectedPaths: "Read blocked: keys (.ssh, .gnupg), cloud credentials (.aws, .azure, .kube), env vars (.env*), tokens (.npmrc, .netrc, .docker), shell configs (.zshrc, .bashrc, etc.), git credentials",
-    sandboxWritablePaths: "Writable: current working directory, /tmp",
+    sandboxWritablePaths: "Writable: current working directory, /tmp (never the places programs start from at sign-in or the login scripts, such as ~/Library/LaunchAgents and ~/.zshrc)",
     sandboxDisableWarning: "Disabling the sandbox allows AI shell commands to access sensitive files (keys, credentials) and write to any directory without restriction. Are you sure?",
     sandboxDescriptionWindows: "Run shell commands with reduced privileges, limiting the damage malicious commands can do; sensitive file access is blocked by application-layer protection.",
     sandboxProtectionDescriptionWindows: "Run commands with reduced privileges: admin rights removed, PowerShell restricted; no file-path-level isolation",
@@ -56866,7 +56873,8 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     userDeniedAccess: "User denied access to",
     pathAccessDenied: "Path access denied",
     needsAuthorization: "User authorization required to access",
-    scopedRunNoWorkspaceCommand: "Error: this unattended run has no write-authorized working directory, so no writing command can run. Choose Full Autonomy, configure a workspace path for this task, or pass an absolute `cwd` inside an authorized directory."
+    scopedRunNoWorkspaceCommand: "Error: this unattended run has no write-authorized working directory, so no writing command can run. Choose Full Autonomy, configure a workspace path for this task, or pass an absolute `cwd` inside an authorized directory.",
+    relativeCwdWithoutWorkspace: 'Error: the working directory "{cwd}" is a relative path, and there is no workspace to take it from. Pass an absolute `cwd`, or leave it out.'
   },
   queueStrip: {
     queuedHint: "Queued · read next turn",
@@ -57921,6 +57929,12 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
       injWinPsHidden: "PowerShell hidden-window execution detected",
       injWinPsNoProfile: "PowerShell NoProfile mode detected — may bypass security policies",
       injWinCmdDel: "Delete command inside cmd /c detected",
+      blockAutostart: "Making a program start automatically when you sign in is not allowed",
+      warnRemoveAutostart: "This removes a program that starts when you sign in",
+      warnAutostartUnclear: "This command names a place a program starts from when you sign in, and what it writes cannot be told from its text",
+      warnWritesInAutostartHolder: "This command writes into a folder that holds places programs start from when you sign in (such as your home folder), and its text does not say which files it writes",
+      warnMayBeAutostart: "This command uses a path that may be a place programs start from when you sign in: part of the path is only known when the command runs (the shell, find or xargs fills it in)",
+      warnScheduledTask: "This installs or changes a scheduled task. Check what it runs and when",
       levelBlock: "Blocked",
       levelDanger: "Dangerous",
       levelWarn: "Needs Confirmation",

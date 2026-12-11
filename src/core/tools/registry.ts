@@ -142,6 +142,7 @@ import { FileOperationDenied, type ToolFileAccess } from '@/core/tools/fileOpera
 import { uint8ArrayToBase64 } from '@/core/tools/helpers/toolHelpers';
 import { hasToolFileTargets, planToolFiles } from '@/core/tools/fileToolTargets';
 import { parsePatchOperations, resolvePatchPath } from '@/core/tools/definitions/patchTools';
+import { commandWorkingFolder } from '@/core/tools/definitions/commandTools';
 import { rewriteShellApplyPatch } from '@/core/tools/applyPatchCommand';
 export { finalizeToolApproval } from './approvalFinalization';
 
@@ -1121,14 +1122,11 @@ function recordBrowserToolCallSignal(
 type ScopedCwdDecision = 'full-no-cwd' | 'no-cwd' | 'not-writable' | null;
 
 async function scopedCommandCwdDenial(
-  input: Record<string, unknown>,
+  effectiveCwd: string | null,
   toolContext?: ToolExecutionContext,
 ): Promise<ScopedCwdDecision> {
   const scopeId = toolContext?.authorizationScopeId;
   if (scopeId === undefined) return null;
-  const effectiveCwd = typeof input.cwd === 'string' && input.cwd.trim().length > 0
-    ? input.cwd
-    : toolContext?.workspacePath ?? undefined;
   if (!effectiveCwd) {
     return hasFullShellAuthorizationScope(scopeId) ? 'full-no-cwd' : 'no-cwd';
   }
@@ -1283,7 +1281,11 @@ export async function checkToolApproval(
   if (name === TOOL_NAMES.RUN_COMMAND) {
     const command = input.command as string;
     if (command) {
-      const analysis = analyzeCommand(command);
+      // Judged in the folder the spawn runs it in (`commandWorkingFolder`): relative paths in
+      // the command, and a relative cwd, start from there.
+      const folder = commandWorkingFolder(input, toolContext);
+      if ('error' in folder) return { decision: 'deny', reason: folder.error };
+      const analysis = analyzeCommand(command, { cwd: folder.cwd ?? undefined });
 
       // Block dangerous commands — always enforced regardless of permission mode
       if (analysis.level === 'block') {
@@ -1291,7 +1293,7 @@ export async function checkToolApproval(
       }
 
       if (!analysis.readOnly) {
-        const cwdDecision = await scopedCommandCwdDenial(input, toolContext);
+        const cwdDecision = await scopedCommandCwdDenial(folder.cwd, toolContext);
         if (cwdDecision === 'no-cwd') {
           return {
             decision: 'deny',
@@ -1325,8 +1327,7 @@ export async function checkToolApproval(
         analysis.level === 'safe' &&
         (permissionMode !== 'autonomous' || runPermissionCeiling !== null)
       ) {
-        const cwd = (input.cwd as string | undefined) || toolContext?.workspacePath || undefined;
-        boundary = analyzeCommandBoundary(command, cwd, await getCachedHomeDir(), toolContext?.authorizationScopeId);
+        boundary = analyzeCommandBoundary(command, folder.cwd ?? undefined, await getCachedHomeDir(), toolContext?.authorizationScopeId);
       }
 
       const commandCeilingDecision = decideCommandUnderRunPermissionCeiling(
@@ -1391,8 +1392,14 @@ export async function checkToolApproval(
     capability: target.purpose === 'write' || target.purpose === 'delete' ? 'write' as const : 'read' as const,
     listing: target.purpose === 'list' || target.purpose === 'traverse',
     followFinalSymlink: target.followFinalSymlink,
+    deletes: target.purpose === 'delete',
   })) : [pathExtractor?.(input) ?? null].flat().filter((target): target is FileToolPathTarget => target != null)
-    .map(target => ({ ...target, listing: name === TOOL_NAMES.LIST_DIRECTORY, followFinalSymlink: name !== TOOL_NAMES.DELETE_FILE }));
+    .map(target => ({
+      ...target,
+      listing: name === TOOL_NAMES.LIST_DIRECTORY,
+      followFinalSymlink: name !== TOOL_NAMES.DELETE_FILE,
+      deletes: name === TOOL_NAMES.DELETE_FILE,
+    }));
   for (const pathInfo of plannedPaths) {
     if (pathInfo) {
       // Use the appropriate check function based on capability
@@ -1400,7 +1407,7 @@ export async function checkToolApproval(
         ? (candidate: string, id?: AuthorizationScopeId) => checkWritePath(
           candidate,
           id,
-          { followFinalSymlink: pathInfo.followFinalSymlink },
+          { followFinalSymlink: pathInfo.followFinalSymlink, purpose: pathInfo.deletes ? 'delete' : 'write' },
         )
         : async (candidate: string, id?: AuthorizationScopeId) => (
           await checkConversationResultRead(candidate, conversation ? toolContext?.conversationId : undefined)

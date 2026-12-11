@@ -1,6 +1,6 @@
-import { closeSync, fsyncSync, openSync, readdirSync, renameSync, rmSync } from 'node:fs';
-import { mkdir, open, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { open, readFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import { WORKER_ERROR_CODES } from '@abu/protocol/worker';
 import type { Store } from '../store/store';
 import { WorkerRequestFailure } from './workerProcess';
@@ -33,6 +33,18 @@ export function syncDirectory(directory: string): void {
     fsyncSync(fd);
   } finally {
     closeSync(fd);
+  }
+}
+
+/** Creates `directory` and its missing parents, and syncs the parent of each directory it created. */
+export function makeDirectory(directory: string, mode?: number): void {
+  const target = resolve(directory);
+  const first = mkdirSync(target, { recursive: true, mode });
+  if (first === undefined) return;
+  for (let created = target; ; created = dirname(created)) {
+    if (!created.startsWith(first)) throw new Error(`Created ${first} outside ${target}`);
+    syncDirectory(dirname(created));
+    if (created === first) return;
   }
 }
 
@@ -104,7 +116,7 @@ export class RunStateStore {
       if (!running() || this.revision(runId) !== expectedRevision) throw conflict();
       const revision = expectedRevision + 1;
       const directory = conversationDirectory(this.store.dataDir, conversationId);
-      await mkdir(directory, { recursive: true });
+      makeDirectory(directory);
       const temporary = `${this.path(conversationId)}.${revision}.tmp`;
       const handle = await open(temporary, 'w', 0o600);
       try {

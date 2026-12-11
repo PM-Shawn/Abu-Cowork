@@ -1,4 +1,4 @@
-import { existsSync, linkSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, linkSync, readFileSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { getI18n } from '@/i18n';
 import { join } from 'node:path';
@@ -11,9 +11,10 @@ import type { RuntimeLoopState } from '@/core/agent/runtimeContinuation';
 import type { EventLog } from '../link/events';
 import { RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter, Session } from '../link/session';
+import { DATA_EPOCH_SQL } from '../store/settings';
 import type { Store } from '../store/store';
 import type { RunService } from './runs';
-import { conversationDirectory, RUN_STATE_FILENAME } from './runState';
+import { conversationDirectory, makeDirectory, RUN_STATE_FILENAME } from './runState';
 import { INCOMING, removeAfterCommit, renameAfterCommit, requireFinishedFileOps } from './fileOps';
 import { GOAL_FILENAME } from './goals';
 import { handoffCheckpoint, restoreHeldRun, stagedLedger } from './heldRuns';
@@ -174,17 +175,24 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
   }
 
   router.register('handoff.settle', ({ conversationId, locationRevision: base, requestId }, { device }) => store.transaction(() => {
-    const receipt = store.db.prepare(`SELECT r.state, c.location FROM handoff_receipts r
-      LEFT JOIN conversations c ON c.id=r.conversation_id AND c.deleted_at IS NULL WHERE r.device_id=? AND r.request_id=?`).get(device.deviceId, requestId);
-    // An accepted transfer whose conversation is no longer in the cloud (a restored backup, a
-    // completed move back, a deletion) leaves the conversation with the computer.
-    if (receipt) return methods['handoff.settle'].result.parse({ state: receipt.state === 'accepted' && receipt.location !== 'cloud' ? 'abandoned' : receipt.state });
-    // No receipt: the request never arrived, or its receipt expired. A conversation in the cloud
-    // past the transfer's location revision stays there; one the server holds from before the
-    // transfer (a restored backup) and one elsewhere stay with the computer, and the receipt
-    // refuses a late copy of the request.
-    const current = store.db.prepare("SELECT 1 FROM conversations WHERE id=? AND location='cloud' AND deleted_at IS NULL").get(conversationId);
-    if (current && locationRevision(store, conversationId) > base) return { state: 'accepted' as const };
+    // The computer writes the conversation again only where no other place can: when the server
+    // shows it on that computer, or when the transfer certainly did not happen.
+    const place = (id: string) => store.db.prepare('SELECT location,device_id FROM conversations WHERE id=? AND deleted_at IS NULL').get(id);
+    const onCaller = (row: ReturnType<typeof place>) => row?.location === 'device' && row.device_id === device.deviceId;
+    const receipt = store.db.prepare('SELECT state,conversation_id FROM handoff_receipts WHERE device_id=? AND request_id=?').get(device.deviceId, requestId);
+    if (receipt) {
+      const row = place(String(receipt.conversation_id));
+      // An accepted transfer whose conversation is gone, or back on this computer, leaves it with the computer.
+      const state = receipt.state === 'accepted' && (!row || onCaller(row)) ? 'abandoned' : receipt.state;
+      return methods['handoff.settle'].result.parse({ state });
+    }
+    // No receipt: the request never arrived, or its receipt expired. A deleted conversation, one
+    // on this computer, and one at no later location revision than the transfer's stay with the
+    // computer, and the receipt refuses a late copy of the request. Past that revision the
+    // conversation went on elsewhere (the cloud, or another computer), and the computer's copy
+    // stays read-only.
+    const row = place(conversationId);
+    if (row && !onCaller(row) && locationRevision(store, conversationId) > base) return { state: 'accepted' as const };
     store.db.prepare("INSERT INTO handoff_receipts(device_id,request_id,state,conversation_id,created_at) VALUES(?,?,'abandoned',?,?)")
       .run(device.deviceId, requestId, conversationId, store.now());
     return { state: 'abandoned' as const };
@@ -239,9 +247,9 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       const claim = store.db.prepare("UPDATE uploads SET target_id=? WHERE id=? AND device_id=? AND state='committed' AND target_id IS NULL")
         .run(id, uploadId, device.deviceId);
       if (!claim.changes) throw new RpcFailure(RpcErrorCode.invalidParams, 'Upload unavailable');
-    } else mkdirSync(workspaceDirectory(store.dataDir, 'empty', id), { recursive: true });
+    } else makeDirectory(workspaceDirectory(store.dataDir, 'empty', id));
     const dir = conversationDirectory(store.dataDir, id);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    makeDirectory(dir, 0o700);
     const locationNote = { id: randomUUID(), role: 'system', content: getI18n().cloudRun.movedToCloud, timestamp: store.now(), plannedSteps: packet.plannedSteps };
     const previous = ledger.trimEnd();
     const transferredLedger = (previous ? previous + '\n' : '') + JSON.stringify(locationNote) + '\n';
@@ -263,8 +271,9 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       writeConversationFile(dir, name + INCOMING, contents);
       renameAfterCommit(store, id, name + INCOMING, name);
     }
-    store.db.prepare(`INSERT INTO conversations (id,title,location,origin_device_id,origin_path,workspace_kind,workspace_id,permission_mode,model,status,created_at,updated_at)
-      VALUES (?,?,'cloud',?,?,?,?,?,?,'queued',?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,location='cloud',device_id=NULL,
+    store.db.prepare(`INSERT INTO conversations (id,title,location,location_epoch,origin_device_id,origin_path,workspace_kind,workspace_id,permission_mode,model,status,created_at,updated_at)
+      VALUES (?,?,'cloud',${DATA_EPOCH_SQL},?,?,?,?,?,?,'queued',?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,location='cloud',
+      location_epoch=excluded.location_epoch,device_id=NULL,
       origin_device_id=excluded.origin_device_id,origin_path=excluded.origin_path,workspace_kind=excluded.workspace_kind,workspace_id=excluded.workspace_id,
       permission_mode=excluded.permission_mode,model=excluded.model,updated_at=excluded.updated_at`)
       .run(id, meta.title, device.deviceId, origin.path ?? null, uploadId ? 'upload' : 'empty', uploadId ?? id, packet.permissionMode, JSON.stringify(model), meta.createdAt, store.now());
@@ -293,7 +302,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       throw new RpcFailure(RpcErrorCode.diskFull, 'The conversation package exceeds its storage limit');
     }
     const data = Buffer.from(payload);
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    makeDirectory(directory, 0o700);
     for (const name of stagedFiles(requestId)) rmSync(join(directory, name), { force: true });
     writeConversationFile(directory, stagedLedger(requestId), packet.files['messages.jsonl']);
     const staged = join(directory, stagedLedger(requestId));
@@ -425,17 +434,19 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     return { ok: true };
   });
   router.register('handoff.reclaim', ({ conversationId: id }, { device }) => {
-    const row = store.db.prepare('SELECT location,device_id,origin_device_id,updated_at FROM conversations WHERE id=? AND deleted_at IS NULL').get(id);
+    const row = store.db.prepare(`SELECT location,device_id,updated_at,location_epoch IS ${DATA_EPOCH_SQL} AS current
+      FROM conversations WHERE id=? AND deleted_at IS NULL`).get(id);
     if (!row) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown conversation');
-    if (row.location !== 'cloud') {
-      if (row.device_id === device.deviceId) return { ok: true };
-      alreadyHandled();
-    }
-    if (device.type !== 'desktop' || row.origin_device_id !== device.deviceId) invalidSender();
+    if (device.type !== 'desktop') invalidSender();
+    // The first computer that takes the conversation back holds it; any other one finds it elsewhere.
+    if (row.location !== 'cloud') return row.device_id === device.deviceId ? { ok: true } : { state: 'elsewhere' };
+    // A computer takes back only a place in the cloud that the restored backup holds.
+    if (row.current) invalidSender();
     service().reclaimConversation(id);
     // The conversation keeps its time through the run's stop: the computer's index replaces the
     // restored one with its next mirror, which starts from the first line without a cursor.
-    store.db.prepare("UPDATE conversations SET location='device',device_id=?,updated_at=? WHERE id=?").run(device.deviceId, row.updated_at, id);
+    store.db.prepare(`UPDATE conversations SET location='device',location_epoch=${DATA_EPOCH_SQL},device_id=?,updated_at=? WHERE id=?`)
+      .run(device.deviceId, row.updated_at, id);
     store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
     increaseRevision(store, id, device.deviceId);
     service().goals.activations.delete(id);
@@ -471,7 +482,8 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     checkMirrorQuota(store, device.deviceId, id, mirrorStorageSize(directory) + conversationFileSize(directory, name));
     service().completeHandoffRun(id, afterReply);
     service().clearHandoffInputs(id);
-    store.db.prepare("UPDATE conversations SET location='device',device_id=?,status='stopped',updated_at=? WHERE id=?").run(device.deviceId, store.now(), id);
+    store.db.prepare(`UPDATE conversations SET location='device',location_epoch=${DATA_EPOCH_SQL},device_id=?,status='stopped',updated_at=? WHERE id=?`)
+      .run(device.deviceId, store.now(), id);
     store.db.prepare(`INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,?,?,?)
       ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at,updated_by_device_id=excluded.updated_by_device_id`)
       .run(completedKey(id), requestId, store.now(), device.deviceId);

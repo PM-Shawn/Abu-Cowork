@@ -49,3 +49,7 @@ CREATE TABLE handoff_packages (
 -- the run ends or recovers without synced settings.
 ALTER TABLE runs ADD COLUMN end_texts TEXT;
 ALTER TABLE runs ADD COLUMN recovery_texts TEXT;
+
+-- The server's `dataEpoch` when the conversation's location last changed. A location whose
+-- number differs from the current one comes from the backup a restore installed.
+ALTER TABLE conversations ADD COLUMN location_epoch TEXT;

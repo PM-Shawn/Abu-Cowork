@@ -5,6 +5,7 @@ import { methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
 import type { MethodRouter, SessionRegistry } from '../link/session';
 import { RpcFailure } from '../link/rpcFailure';
+import { DATA_EPOCH_SQL } from '../store/settings';
 import type { Store } from '../store/store';
 import { environmentId, type Workspace } from '../env/driver';
 import { queuePositions } from './queue';
@@ -76,8 +77,8 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       const conversationId = randomUUID();
       const workspace = workspaceFor(deviceId, conversationId, params.workspace);
       const now = store.now();
-      store.db.prepare(`INSERT INTO conversations (id, title, location, origin_device_id, origin_path, workspace_kind, workspace_id,
-        permission_mode, model, status, created_at, updated_at) VALUES (?, ?, 'cloud', ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`)
+      store.db.prepare(`INSERT INTO conversations (id, title, location, location_epoch, origin_device_id, origin_path, workspace_kind, workspace_id,
+        permission_mode, model, status, created_at, updated_at) VALUES (?, ?, 'cloud', ${DATA_EPOCH_SQL}, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`)
         .run(conversationId, titleOf(params.message), deviceId, params.origin.path ?? null, workspace.kind, workspace.id,
           params.permissionMode, JSON.stringify(params.model), now, now);
       const runId = runs().enqueue({ conversationId, source: 'user', message: params.message, hidden: false, createdByDeviceId: deviceId });

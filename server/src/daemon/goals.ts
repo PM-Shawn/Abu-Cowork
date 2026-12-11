@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AgentLoopResult } from '@/core/agent/agentLoop';
 import { setConversationReader, type ConversationReader } from '@/core/agent/ports/conversationReader';
@@ -16,7 +16,7 @@ import type { Conversation } from '@/types';
 import { RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
-import { conversationDirectory } from './runState';
+import { conversationDirectory, makeDirectory } from './runState';
 
 // The goal driver of the desktop runs inside the daemon (tech plan §12). Its ports are
 // served from the server's records: the goal itself in `conversations/<id>/goal.json`,
@@ -59,7 +59,7 @@ function writeGoal(dataDir: string, conversationId: string, goal: GoalState | un
     rmSync(path, { force: true });
     return;
   }
-  mkdirSync(conversationDirectory(dataDir, conversationId), { recursive: true });
+  makeDirectory(conversationDirectory(dataDir, conversationId));
   writeFileSync(`${path}.tmp`, JSON.stringify(goal), { mode: 0o600 });
   renameSync(`${path}.tmp`, path);
 }

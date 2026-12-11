@@ -53,6 +53,17 @@ export const useHandoffStore = create<HandoffStore>()(persist(() => ({ conversat
   },
 }));
 
+/** Forgets the accepted transfer of a conversation deleted on this computer. */
+export function forgetSent(id: string): void {
+  if (!useHandoffStore.getState().sent[id]) return;
+  useHandoffStore.setState(({ sent }) => ({ sent: Object.fromEntries(Object.entries(sent).filter(([key]) => key !== id)) }));
+}
+
+/** Forgets the accepted transfers recorded with a server this computer is no longer paired with. */
+export function forgetSentToServer(serverId: string): void {
+  useHandoffStore.setState(({ sent }) => ({ sent: Object.fromEntries(Object.entries(sent).filter(([, move]) => move.serverId !== serverId)) }));
+}
+
 export function stopHandoffContinuation(id: string, remainingFrom?: number): void {
   const move = useHandoffStore.getState().installed[id];
   if (!move?.completed) return;

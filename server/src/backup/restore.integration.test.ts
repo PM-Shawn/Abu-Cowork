@@ -112,6 +112,34 @@ it('captures start parameters and the matching SQLite continuation revision befo
   } finally { dispose(); }
 });
 
+it('captures the state a running run saved at the step boundary where a move back stopped it, and restores it', async () => {
+  const { store, dispose, clock } = testStore();
+  try {
+    createServerIdentity(store);
+    store.db.exec("INSERT INTO runs(id,conversation_id,source,state) VALUES('r','c','user','running')");
+    const runsDir = join(store.dataDir, 'conversations/c/runs');
+    mkdirSync(runsDir, { recursive: true });
+    writeFileSync(join(runsDir, 'r.json'), JSON.stringify({ message: 'original', hidden: false }));
+    const state = new RunStateStore(store);
+    await state.save('c', 'r', 0, { step: 1 });
+    writeFileSync(join(runsDir, 'r.boundary'), readFileSync(join(store.dataDir, 'conversations/c/run-state.json')));
+    const scratch = mkdtempSync(join(store.dataDir, 'snapshot-'));
+    const info = { originalSize: 0, manifestSha256: '' };
+    const stream = createPayload(store, scratch, true, '1', info);
+    // The run continues from its boundary after the backup was taken.
+    rmSync(join(runsDir, 'r.boundary'));
+    const file = join(scratch, 'payload.gz');
+    await pipeline(stream, createGzip(), createWriteStream(file));
+    const staging = mkdtempSync(join(store.dataDir, 'verified-'));
+    await unpackPayload(createReadStream(file), staging, info.originalSize);
+    expect(JSON.parse(readFileSync(join(staging, 'conversations/c/runs/r.boundary'), 'utf8'))).toMatchObject({ revision: 1, runId: 'r', state: { step: 1 } });
+    const copy = openStore(join(staging, 'abu.db'), clock);
+    try {
+      expect(await new RunStateStore(copy).load('c', 'r')).toEqual({ revision: 1, state: { step: 1 } });
+    } finally { copy.close(); }
+  } finally { dispose(); }
+});
+
 it('preserves the shared device connector while binding the verified database to the destination', async () => {
   const source = testStore(), target = testStore();
   try {

@@ -88,6 +88,12 @@ function captureRunFiles(store: Store, db: DatabaseSync, directory: string): voi
     if (state.runId !== run || (state.revision !== expected && state.revision !== expected + 1)) throw new Error('Backup run revision mismatch: ' + run);
     copy(file);
   };
+  // The state a run saved at the step boundary where a move back stopped it: a run whose move
+  // the restore cancels continues from it.
+  const copyBoundary = (base: string, run: string) => {
+    const boundary = join(base, 'runs', run + '.boundary');
+    if (existsSync(join(store.dataDir, boundary))) copy(boundary);
+  };
   const active = db.prepare("SELECT id, conversation_id, state, state_revision FROM runs WHERE state IN ('queued','running','waiting','retrying','uploading')").all();
   for (const row of active) {
     const run = environmentId(String(row.id)), conversation = environmentId(String(row.conversation_id));
@@ -95,6 +101,7 @@ function captureRunFiles(store: Store, db: DatabaseSync, directory: string): voi
     const start = join(base, 'runs', run + '.json');
     if (row.state !== 'uploading' || existsSync(join(store.dataDir, start))) copy(start);
     copyState(base, run, row.state_revision);
+    copyBoundary(base, run);
   }
   // A run held for an unfinished move back: restoring the backup cancels the move, and the
   // run continues from these files.
@@ -109,6 +116,7 @@ function captureRunFiles(store: Store, db: DatabaseSync, directory: string): voi
     copy(join(base, 'runs', run + '.json'));
     if (state === 'running') copy(join(base, handoffCheckpoint(environmentId(requestId))));
     else copyState(base, run, row.state_revision);
+    copyBoundary(base, run);
     const staged = join(base, stagedLedger(environmentId(requestId)));
     if (existsSync(join(store.dataDir, staged))) copy(staged);
   }

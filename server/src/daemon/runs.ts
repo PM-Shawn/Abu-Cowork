@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { finished } from 'node:stream/promises';
 import { methods, RpcErrorCode, type runFailureReason } from '@abu/protocol';
-import type { DaemonMethod, DeviceToolDefinition } from '@abu/protocol/worker';
-import type { z } from 'zod';
+import { deviceTool, type DaemonMethod, type DeviceToolDefinition } from '@abu/protocol/worker';
+import { z } from 'zod';
 import { buildScheduledRunPermissionCeiling, isRunPermissionCeiling, type RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
 import { TOOL_NAMES as tools } from '@/core/tools/toolNames';
 import { format, getI18n, setLanguage } from '@/i18n';
@@ -31,7 +31,7 @@ import { dequeue, enqueue, firstFreshInQueue, queueHead, queuePositions, slotCou
 import { reclaimForStart, type PausedEnvironment } from './reclaim';
 import { commandOutputDirectory, commandOutputPath, decideInterruptedTurn, type RecoveryTexts } from './recovery';
 import { Reminders } from './reminders';
-import { conversationDirectory, RUN_STATE_FILENAME, RunStateStore, syncDirectory } from './runState';
+import { conversationDirectory, makeDirectory, RUN_STATE_FILENAME, RunStateStore, syncDirectory } from './runState';
 import {
   answerQuestion, beginOperation, cancelPending, completeOperation, decideApproval, enterWait, lookupAnswers, lookupApproval,
   markReminded, markUncertain, operationState, pendingItems, resolveOutcome, startedOperations, waitsForPerson, type PendingItem,
@@ -90,12 +90,34 @@ export interface EnqueueRequest {
 /** The texts of a schedule or trigger run's end notice, in the language of the settings its attempt started with. */
 interface EndTexts { notifyDone: string; notifyFailed: string; catchupTaskName: string }
 
-interface StartFile {
-  deviceTools?: DeviceToolDefinition[];
-  message: string;
-  hidden: boolean;
-  queuedInput?: Pick<HandoffInput, 'id' | 'timestamp'>;
-  goal?: { goalId: string; revision: number; round: number };
+/** `runs/<runId>.json`: what a run starts from, written before its record commits. */
+const startFile = z.strictObject({
+  deviceTools: z.array(deviceTool).optional(),
+  message: z.string(),
+  hidden: z.boolean(),
+  queuedInput: z.strictObject({ id: z.string().min(1), timestamp: z.number().int().nonnegative() }).optional(),
+  goal: z.strictObject({ goalId: z.string().min(1), revision: z.number().int().nonnegative(), round: z.number().int().nonnegative() }).optional(),
+});
+type StartFile = z.output<typeof startFile>;
+
+/** A read of a start file that failed in the storage itself: the daemon ends, and the next start reads it again. */
+class StorageFailure extends Error {}
+
+/**
+ * The run's start file. One a power cut cut off, one that is gone and one of another shape
+ * end the run; any other failure to read it is a `StorageFailure`.
+ */
+function readStartFile(dataDir: string, conversationId: string, runId: string): StartFile {
+  let text: string;
+  try {
+    text = readFileSync(startFilePath(dataDir, conversationId, runId), 'utf8');
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') throw new Error('The run has no start file', { cause: error });
+    throw new StorageFailure('The start file could not be read', { cause: error });
+  }
+  const parsed = startFile.safeParse(JSON.parse(text));
+  if (!parsed.success) throw new Error('The start file does not match its schema');
+  return parsed.data;
 }
 
 type HandoffInput = NonNullable<z.output<typeof methods['handoff.toCloud']['params']>['package']['queuedInputs']>[number];
@@ -322,7 +344,7 @@ export class RunService {
     const remaining = this.pendingHandoffInputs(id);
     const run = this.activeRun(id);
     if (run?.state === 'queued' && run.started_at === null && (run.source === 'user' || run.source === 'handoff')) {
-      const start = JSON.parse(readFileSync(startFilePath(this.store.dataDir, id, run.id), 'utf8')) as StartFile;
+      const start = readStartFile(this.store.dataDir, id, run.id);
       if (start.queuedInput) return [{ ...start.queuedInput, text: start.message }, ...remaining];
       const timestamp = Number(this.store.db.prepare('SELECT enqueued_at FROM run_queue WHERE run_id=?').get(run.id)!.enqueued_at);
       if (!start.hidden) return [{ id: run.id, text: start.message, timestamp }, ...remaining];
@@ -515,7 +537,7 @@ export class RunService {
       const start: StartFile = { message: request.message, hidden: request.hidden, queuedInput: request.queuedInput, ...(request.goal ? { goal: request.goal } : {}),
         deviceTools: this.toolsForConversation(request.conversationId) };
       // The run's record names this file once the transaction commits: it is on disk before that.
-      mkdirSync(dirname(path), { recursive: true });
+      makeDirectory(dirname(path));
       writeFileSync(`${path}.tmp`, JSON.stringify(start), { mode: 0o600, flush: true });
       renameSync(`${path}.tmp`, path);
       syncDirectory(dirname(path));
@@ -578,12 +600,28 @@ export class RunService {
     while (!this.halted && this.attempts.size < this.slots()) {
       // Without synced settings a run that resumes from its saved state (one the person
       // answered meanwhile) stays queued for `settingsSynced`; a run that would start from
-      // its message is refused as before.
+      // its message is refused.
       const runId = this.options.settings() ? queueHead(this.store) : firstFreshInQueue(this.store);
       if (!runId) return;
+      if (!this.options.settings()) {
+        this.refuseUnsynced(runId);
+        continue;
+      }
       const attempt = this.takeSlot(runId);
-      this.track(this.startAttempt(attempt).catch((error: unknown) => this.abandonAttempt(attempt, error)));
+      // A start file the storage could not read ends the daemon: the run stays for the next start.
+      this.track(this.startAttempt(attempt).catch((error: unknown) => {
+        if (error instanceof StorageFailure) throw error.cause;
+        return this.abandonAttempt(attempt, error);
+      }));
     }
+  }
+
+  /** A run that would start from its message with no synced settings ends as failed and never runs. */
+  private refuseUnsynced(runId: string): void {
+    const run = this.recordEnd(runId, 'failed', SETTINGS_NOT_SYNCED);
+    this.track(this.afterEnd(run, 'failed', SETTINGS_NOT_SYNCED));
+    if (!this.startNextHandoffInput(run.conversation_id)) this.goals.onRunSettled(run.conversation_id, 'error');
+    this.changed();
   }
 
   // ── Environments ───────────────────────────────────────────────────────
@@ -699,7 +737,7 @@ export class RunService {
     // Each run starts with the settings synced at this moment.
     const settings = this.options.settings();
     if (!settings) throw new RunRefusal(SETTINGS_NOT_SYNCED);
-    const start = JSON.parse(readFileSync(startFilePath(this.store.dataDir, conversationId, runId), 'utf8')) as StartFile;
+    const start = readStartFile(this.store.dataDir, conversationId, runId);
     // The run's own paused environment resumes for it: it is counted as running, and its
     // processes (a background command among them) stay.
     const reclaimed = await reclaimForStart({
@@ -738,7 +776,7 @@ export class RunService {
       runId, conversationId,
       mode: resume ? 'resume' : 'new',
       history: { source: 'ledger', ledgerWatermark: this.ledgerBytes(conversationId) },
-      ...(resume ? {} : { message: start.message }),
+      ...(resume ? {} : { message: start.message, ...(start.queuedInput ? { clientMessageId: start.queuedInput.id } : {}) }),
       hidden: resume ? false : start.hidden,
       permissionMode: conversation.permission_mode,
       ...(ceiling === undefined ? {} : { runPermissionCeiling: ceiling }),
@@ -1211,6 +1249,14 @@ export class RunService {
       await this.pauseEnvironment(run.id, run.conversation_id);
       await this.end(run.id, 'stopped');
       this.goals.onRunSettled(run.conversation_id, 'aborted');
+      return;
+    }
+    if (run.end_texts === null) {
+      // An attempt an earlier daemon started without synced settings recorded no texts: the
+      // run ends the way such a run is refused.
+      await this.pauseEnvironment(run.id, run.conversation_id);
+      await this.end(run.id, 'failed', SETTINGS_NOT_SYNCED);
+      this.goals.onRunSettled(run.conversation_id, 'error');
       return;
     }
     const saved = await this.runStates.load(run.conversation_id, run.id);

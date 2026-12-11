@@ -630,11 +630,19 @@ export function resumePendingHandoffs(): Promise<void> {
  * A read-only copy of a conversation this computer sent to the cloud, which the server shows on
  * this computer (it restored a backup taken before the transfer): the computer continues it,
  * with the queued inputs the cloud never received, and mirrors it again from its first line.
- * A copy the server shows on another computer stays read-only.
+ * A copy the server shows on another computer stays read-only. The record of a transfer whose
+ * conversation the server deleted, or shows on another computer, goes: no restore gives it back here.
  */
 async function takeBackShownHere(host: CloudTaskDeps): Promise<void> {
   const { entries } = await loadIndex();
   const { items } = await host.call('conversations.list', {});
+  requirePair(host.serverId, host.deviceId);
+  const listed = new Map(items.map(item => [item.id, item]));
+  for (const [id, move] of Object.entries(useHandoffStore.getState().sent)) {
+    if (move.serverId !== host.serverId || move.deviceId !== host.deviceId) continue;
+    const item = listed.get(id);
+    if (!item || (item.location === 'device' && item.deviceId !== host.deviceId)) setSent(id);
+  }
   for (const item of items) {
     const { outgoing, incoming, installed, sent } = useHandoffStore.getState();
     const meta = entries[item.id];
@@ -642,11 +650,11 @@ async function takeBackShownHere(host: CloudTaskDeps): Promise<void> {
         requests.has(item.id) || outgoing[item.id] || incoming[item.id] || installed[item.id]) continue;
     const move = sent[item.id]?.serverId === host.serverId && sent[item.id].deviceId === host.deviceId ? sent[item.id] : undefined;
     if (move) {
-      // An input the cloud received is a user message of the copy after the transfer.
+      // An input the cloud received is a user message of the copy after the transfer, under the input's own id.
       const messages = (await loadMessages(item.id, { strictRead: true })).slice(move.messageCount);
       requirePair(host.serverId, host.deviceId);
-      const received = new Set(messages.filter(message => message.role === 'user').map(message => message.content));
-      for (const input of move.queuedInputs.filter(input => !received.has(input.text)).reverse()) restoreDequeuedUserInput(item.id, input);
+      const received = new Set(messages.filter(message => message.role === 'user').map(message => message.id));
+      for (const input of move.queuedInputs.filter(input => !received.has(input.id)).reverse()) restoreDequeuedUserInput(item.id, input);
     }
     await setReadOnly(item.id, false);
     setSent(item.id);
@@ -658,7 +666,8 @@ async function takeBackShownHere(host: CloudTaskDeps): Promise<void> {
 /**
  * After the server restored a backup (its `dataEpoch` changed), a conversation it shows in the
  * cloud that this computer has taken back and can write stays with this computer: the newer work
- * here wins over the backup, and the server stops its run there.
+ * here wins over the backup, and the server stops its run there. When another computer took it
+ * back first, the copy here becomes read-only. The epoch is recorded once every conversation is handled.
  */
 async function reclaimAfterRestore(host: CloudTaskDeps): Promise<void> {
   const epoch = cloudConnection.connectionClock()?.hello.dataEpoch;
@@ -673,8 +682,14 @@ async function reclaimAfterRestore(host: CloudTaskDeps): Promise<void> {
       const { outgoing, incoming, installed } = useHandoffStore.getState();
       const meta = entries[item.id];
       if (item.location !== 'cloud' || !meta || meta.readOnly || requests.has(item.id) || outgoing[item.id] || incoming[item.id] || installed[item.id]) continue;
-      await host.call('handoff.reclaim', { conversationId: item.id, clientRequestId: host.newRequestId() });
+      const result = await host.call('handoff.reclaim', { conversationId: item.id, clientRequestId: host.newRequestId() });
       requirePair(host.serverId, host.deviceId);
+      if ('state' in result) {
+        // Another computer took it back first: this copy is read-only, as one another computer holds.
+        await setReadOnly(item.id, true);
+        state(item.id, 'cloud');
+        continue;
+      }
       state(item.id, 'device');
       await mirrorReclaimedConversation(host.call, host, meta);
     }

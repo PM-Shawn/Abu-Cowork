@@ -7,6 +7,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { handoffPayload, methods, RpcErrorCode } from '@abu/protocol';
 import { getI18n } from '@/i18n';
 import { createConversationGoal } from '@/core/goal/goalService';
+import { projectLedger } from '@/core/session/ledgerReader';
 import { kickGoalDriver, resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import type { EnvDriver, EnvHandle } from '../env/driver';
@@ -36,14 +37,18 @@ import {
 // SQLite move only when a test advances it.
 
 // A daemon that stops between a committed handoff change and its file changes: the rename
-// onto `renameTarget` fails, the way it never happens when the process ends first.
-const storageFault = vi.hoisted(() => ({ renameTarget: '' }));
+// onto `renameTarget` fails, the way it never happens when the process ends first. A read of
+// `readTarget` fails the way a process out of file descriptors does.
+const storageFault = vi.hoisted(() => ({ renameTarget: '', readTarget: '' }));
 vi.mock('node:fs', async original => {
   const fs = await original<typeof import('node:fs')>();
   return { ...fs, renameSync: (...args: Parameters<typeof fs.renameSync>) => {
     if (args[1] === storageFault.renameTarget) throw Object.assign(new Error('The daemon stopped'), { code: 'EIO' });
     fs.renameSync(...args);
-  } };
+  }, readFileSync: ((...args: Parameters<typeof fs.readFileSync>) => {
+    if (args[0] === storageFault.readTarget) throw Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE' });
+    return fs.readFileSync(...args);
+  }) as typeof fs.readFileSync };
 });
 
 const scratch = path.join(process.cwd(), '.agent', 'daemon-run-tests');
@@ -65,6 +70,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   storageFault.renameTarget = '';
+  storageFault.readTarget = '';
   for (const fixture of fixtures.splice(0)) await fixture.close();
   vi.useRealTimers();
 });
@@ -73,6 +79,27 @@ async function open(options: Omit<Parameters<typeof startRunFixture>[0], 'worker
   const fixture = await startRunFixture({ workerPath, scratch, ...options });
   fixtures.push(fixture);
   return fixture;
+}
+
+/**
+ * The rejections nobody handled while `body` ran, which end the daemon's process. The test
+ * runner's own listeners step aside meanwhile, so the rejection is the test's to read.
+ */
+async function endedDuring(body: () => Promise<void>): Promise<string[]> {
+  const reasons: string[] = [];
+  const record = (reason: unknown) => { reasons.push(reason instanceof Error ? reason.message : String(reason)); };
+  const runner = process.listeners('unhandledRejection');
+  process.removeAllListeners('unhandledRejection');
+  process.on('unhandledRejection', record);
+  try {
+    await body();
+    // A rejection is reported once the turn that settled it ends.
+    for (let turn = 0; turn < 3 && !reasons.length; turn++) await new Promise(resolve => setImmediate(resolve));
+  } finally {
+    process.off('unhandledRejection', record);
+    for (const listener of runner) process.on('unhandledRejection', listener);
+  }
+  return reasons;
 }
 
 function notifications(fixture: RunFixture, conversationId?: string) {
@@ -193,6 +220,10 @@ describe('RunService', () => {
           typeof message.content === 'string' && !message.content.startsWith('<runtime-context>')).at(-1)?.content)).toEqual([
           'Check the numbers', 'Update the chart', 'The conversation has moved. Continue from the last completed step without repeating completed work.',
         ]);
+        // Each transferred input is written under its own id, so the computer knows which ones the cloud took.
+        const { messages } = projectLedger({ ledgerText: await fs.readFile(path.join(fixture.store.dataDir, 'conversations', conversationId, 'messages.jsonl'), 'utf8') });
+        expect(messages.filter(message => message.role === 'user' && queuedInputs.some(input => input.text === message.content)).map(message => [message.id, message.content]))
+          .toEqual([['first', 'Check the numbers'], ['second', 'Update the chart']]);
         return;
       }
       expect(fixture.service.activeRun(conversationId)?.state).toBe('queued');
@@ -912,22 +943,80 @@ describe('RunService', () => {
       expect(runStates(fixture.published, 'b').at(-1)).toEqual({ conversationId: 'b', runId: runOf(fixture, 'b').id, state: 'failed' });
     }, 60_000);
 
-    it.each(['schedule', 'user'] as const)('starts and ends a %s run whose start file a restart cannot read as failed, with its end notice', async (source) => {
+    // What a power cut leaves of a start file that was being written, a file gone, and one of another shape.
+    const unreadable = [
+      ['cut off', (file: string) => fs.writeFile(file, ''), 'Unexpected end of JSON input'],
+      ['missing', (file: string) => fs.rm(file), 'The run has no start file'],
+      ['of another shape', (file: string) => fs.writeFile(file, JSON.stringify({ message: 5, hidden: false })), 'The start file does not match its schema'],
+    ] as const;
+    it.each((['schedule', 'user'] as const).flatMap(source => unreadable.map(([kind, change, error]) => [source, kind, change, error] as const)))(
+      'starts and ends a %s run whose start file a restart finds %s as failed, with its end notice', async (source, _kind, change, error) => {
+        const held = heldAnswer();
+        const fixture = await open({ answer: script({ TASK: [{ calls: [WRITE('B')] }, () => held.promise, 'Done.'] }) });
+        fixture.createConversation('weekly', 'Weekly report');
+        fixture.service.enqueue({ conversationId: 'weekly', source, message: 'TASK', hidden: false,
+          ...(source === 'schedule' ? { runPermissionCeiling: fixture.service.scheduledPermissionCeiling() } : {}) });
+        await until(fixture, () => fixture.model.calls.length === 2);
+        await fixture.service.halt();
+        held.release('Done.');
+        await change(path.join(fixture.store.dataDir, 'conversations', 'weekly', 'runs', `${runOf(fixture, 'weekly').id}.json`));
+        await fixture.restart();
+        const notices = () => fixture.published.filter(event => event.type === 'notification').map(event => event.payload);
+        await until(fixture, () => stateIs(fixture, 'weekly', 'failed')() && notices().length > 0);
+        expect(runOf(fixture, 'weekly').error).toContain(error);
+        expect(notices()).toEqual([expect.objectContaining({ kind: 'failed', text: expect.stringContaining('Weekly report') })]);
+      }, 60_000);
+
+    it('ends the daemon when reading a start file fails for another reason, and leaves the run to the next start', async () => {
       const held = heldAnswer();
       const fixture = await open({ answer: script({ TASK: [{ calls: [WRITE('B')] }, () => held.promise, 'Done.'] }) });
       fixture.createConversation('weekly', 'Weekly report');
-      fixture.service.enqueue({ conversationId: 'weekly', source, message: 'TASK', hidden: false,
-        ...(source === 'schedule' ? { runPermissionCeiling: fixture.service.scheduledPermissionCeiling() } : {}) });
+      fixture.service.enqueue({ conversationId: 'weekly', source: 'user', message: 'TASK', hidden: false });
       await until(fixture, () => fixture.model.calls.length === 2);
       await fixture.service.halt();
       held.release('Done.');
-      // What a power cut leaves of a start file that was being written.
-      await fs.writeFile(path.join(fixture.store.dataDir, 'conversations', 'weekly', 'runs', `${runOf(fixture, 'weekly').id}.json`), '');
-      await fixture.restart();
-      const notices = () => fixture.published.filter(event => event.type === 'notification').map(event => event.payload);
-      await until(fixture, () => stateIs(fixture, 'weekly', 'failed')() && notices().length > 0);
-      expect(runOf(fixture, 'weekly').error).toContain('Unexpected end of JSON input');
-      expect(notices()).toEqual([expect.objectContaining({ kind: 'failed', text: expect.stringContaining('Weekly report') })]);
+      storageFault.readTarget = path.join(fixture.store.dataDir, 'conversations', 'weekly', 'runs', `${runOf(fixture, 'weekly').id}.json`);
+      // The rejection nobody handles is what ends the daemon's process; systemd starts it again.
+      const ended = await endedDuring(async () => {
+        await fixture.restart();
+        await until(fixture, () => fixture.store.db.prepare('SELECT 1 FROM runs WHERE state = ? AND id = ?').get('running', runOf(fixture, 'weekly').id) !== undefined);
+      });
+      expect(ended).toEqual(['EMFILE: too many open files']);
+      expect(runOf(fixture, 'weekly')).toMatchObject({ state: 'running', error: null });
+      expect(fixture.published.filter(event => event.type === 'notification')).toEqual([]);
+    }, 60_000);
+
+    it('ends a schedule run that finds no synced settings when its turn comes, without ever running it', async () => {
+      const fixture = await open({ answer: script({}), settings: () => undefined });
+      fixture.createConversation('weekly', 'Weekly report');
+      const unhandled = await endedDuring(async () => {
+        fixture.service.enqueue({ conversationId: 'weekly', source: 'schedule', message: 'Send the weekly report', hidden: false,
+          runPermissionCeiling: fixture.service.scheduledPermissionCeiling() });
+        await until(fixture, stateIs(fixture, 'weekly', 'failed'));
+      });
+      expect(unhandled).toEqual([]);
+      expect(fixture.store.db.prepare('SELECT state,error,started_at,end_texts FROM runs WHERE id = ?').get(runOf(fixture, 'weekly').id))
+        .toEqual({ state: 'failed', error: 'settingsNotSynced', started_at: null, end_texts: null });
+      expect(runStates(fixture.published, 'weekly').map(state => state.state)).toEqual(['queued', 'failed']);
+      expect(fixture.published.filter(event => event.type === 'notification')).toEqual([]);
+      expect(fixture.model.calls).toEqual([]);
+    }, 60_000);
+
+    it('ends as failed, at the restart, a schedule run a previous daemon left running with no texts recorded', async () => {
+      const fixture = await open({ answer: script({}) });
+      fixture.createConversation('weekly', 'Weekly report');
+      await fixture.service.halt();
+      fixture.store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,started_at,state_revision) VALUES('left','weekly','schedule','running',1,3)").run();
+      const runs = path.join(fixture.store.dataDir, 'conversations', 'weekly', 'runs');
+      await fs.mkdir(runs, { recursive: true });
+      await fs.writeFile(path.join(runs, 'left.json'), JSON.stringify({ message: 'Send the weekly report', hidden: false }));
+      const unhandled = await endedDuring(async () => {
+        await fixture.restart();
+        await until(fixture, stateIs(fixture, 'weekly', 'failed'));
+      });
+      expect(unhandled).toEqual([]);
+      expect(fixture.store.db.prepare("SELECT state,error FROM runs WHERE id='left'").get()).toEqual({ state: 'failed', error: 'settingsNotSynced' });
+      expect(fixture.published.filter(event => event.type === 'notification')).toEqual([]);
     }, 60_000);
 
     it('writes "the server restarted, the command was interrupted" for a command that was running and goes on', async () => {

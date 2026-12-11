@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, openSync, readSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { methods, RpcErrorCode } from '@abu/protocol';
@@ -7,8 +7,10 @@ import { isConversationId } from '@/core/session/conversationPaths';
 import type { EventLog } from '../link/events';
 import { RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter, MethodContext } from '../link/session';
+import { DATA_EPOCH_SQL } from '../store/settings';
 import type { Store } from '../store/store';
-import { conversationDirectory } from './runState';
+import { requireFinishedFileOps } from './fileOps';
+import { conversationDirectory, makeDirectory } from './runState';
 
 const indexSchema = z.object({ version: z.literal(1), entries: z.record(z.string(), z.object({
   id: z.string(), title: z.string(), createdAt: z.int().nonnegative(), updatedAt: z.int().nonnegative(),
@@ -115,6 +117,8 @@ export function writeConversationFile(directory: string, name: string, contents:
 }
 
 export function registerMirrorMethods(router: MethodRouter, store: Store, events: EventLog): void {
+  router.guard('conversations.mirror', ({ id }) => requireFinishedFileOps(store, id));
+  router.guard('conversations.mirror.chunk', ({ conversationId }) => requireFinishedFileOps(store, conversationId));
   function append({ id, index, ledgerFromLine, lines, checkpoint }: z.output<typeof methods['conversations.mirror']['params']>, { device }: MethodContext) {
     const meta = conversationEntry(id, index);
     const current = store.db.prepare('SELECT id, location, device_id, deleted_at, updated_at FROM conversations WHERE id = ? COLLATE NOCASE').get(id);
@@ -153,15 +157,15 @@ export function registerMirrorMethods(router: MethodRouter, store: Store, events
       ? nextBytes + Buffer.byteLength(indexText) + Buffer.byteLength(checkpointText ?? '') + conversationFileSize(directory, 'stream-snapshot.json') + conversationFileSize(directory, 'handoff-plan.json')
       : mirrorStorageSize(directory) - fileBytes + nextBytes;
     checkMirrorQuota(store, device.deviceId, id, bytes);
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    makeDirectory(directory, 0o700);
     // A crash before the SQLite commit can leave an uncommitted suffix in the file.
     if (fileBytes > offset) truncateSync(ledger, offset);
     if (added) appendFileSync(ledger, added, { mode: 0o600, flush: true });
     if (updateMeta) {
       writeConversationFile(directory, 'index.json', indexText);
       writeConversationFile(directory, 'checkpoint.json', checkpointText);
-      store.db.prepare(`INSERT INTO conversations (id,title,location,device_id,status,created_at,updated_at)
-        VALUES (?,?,'device',?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,status=excluded.status,updated_at=excluded.updated_at`)
+      store.db.prepare(`INSERT INTO conversations (id,title,location,location_epoch,device_id,status,created_at,updated_at)
+        VALUES (?,?,'device',${DATA_EPOCH_SQL},?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,status=excluded.status,updated_at=excluded.updated_at`)
         .run(id, meta.title, device.deviceId, meta.status === 'running' ? 'running' : 'finished', meta.createdAt, meta.updatedAt);
     }
     const receivedLines = received + lines.length - overlap;

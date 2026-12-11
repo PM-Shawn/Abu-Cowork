@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CloudHostError } from './bridge';
-import { CloudClient, type CloudLink, type PairedServer } from './client';
+import { CLOSE_REMOVED, CloudClient, type CloudLink, type PairedServer } from './client';
+import { useHandoffStore } from './handoffStore';
 import hello from '../../../protocol/fixtures/v1/session.hello.response.json';
 import toCloud from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import { methods } from '@abu/protocol';
@@ -80,6 +81,29 @@ describe('CloudConnection', () => {
       expect(getQueuedInputs('notes')).toEqual(replies);
       expect(isUserInputQueuePaused('notes')).toBe(true);
     } finally { clearInputQueue('notes'); connected.stop(); }
+  });
+
+  it('forgets the transfers to the cloud recorded with a server once the server removed this computer', async () => {
+    const move = { deviceId: SERVER.deviceId, requestId: 'r1', queuedInputs: [], messageCount: 1 };
+    useHandoffStore.setState({ sent: { notes: { ...move, serverId: SERVER.serverId }, plans: { ...move, serverId: 'another-server' } } });
+    let greeted = false;
+    const removed = Promise.withResolvers<{ closeCode: number }>();
+    const helloReply = Promise.withResolvers<string[]>();
+    const transport = { open: async () => ({
+      read: () => { if (greeted) return removed.promise; greeted = true; return helloReply.promise; },
+      send: async (line: string) => {
+        const { id, method } = JSON.parse(line);
+        if (method === 'session.hello') helloReply.resolve([JSON.stringify({ ...hello, id })]);
+        else if (method === 'events.subscribe') removed.resolve({ closeCode: CLOSE_REMOVED });
+      },
+      close: () => {},
+    }) };
+    const connection = new CloudConnection(deps({ transport }));
+    try {
+      await connection.start();
+      await vi.waitFor(() => expect(connection.getSnapshot().status).toBe('unpaired'));
+      expect(useHandoffStore.getState().sent).toEqual({ plans: { ...move, serverId: 'another-server' } });
+    } finally { connection.stop(); useHandoffStore.setState({ sent: {} }); }
   });
 
   it('rejects the pending caller when its reply fails schema validation', async () => {

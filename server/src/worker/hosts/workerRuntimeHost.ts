@@ -330,7 +330,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     await writer.ensureReady();
     const restored = continuation.loop.restored;
     const entry = continuation.entry;
-    const userMessageId = entry?.clientMessageId ?? randomUUID();
+    const userMessageId = entry?.clientMessageId ?? start.clientMessageId ?? randomUUID();
     let conversation: Conversation;
     if (restored) conversation = structuredClone(restored.conversation);
     else if (entry) conversation = structuredClone(entry.conversationSnapshot) as unknown as Conversation;

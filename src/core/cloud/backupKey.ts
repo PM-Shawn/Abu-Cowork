@@ -2,11 +2,12 @@ import { Decrypter, Encrypter, generateX25519Identity, identityToRecipient } fro
 import { base64ToUint8Array, uint8ArrayToBase64 } from '@/utils/base64';
 import type { CloudClient } from './client';
 
-export async function createBackupKey(password: string) {
+export async function createBackupKey(password: string, scryptWorkFactor?: number) {
   if (Array.from(password).length < 12) throw new Error('A backup password requires at least 12 characters');
   const identity = await generateX25519Identity();
   const encrypter = new Encrypter();
   encrypter.setPassphrase(password);
+  if (scryptWorkFactor !== undefined) encrypter.setScryptWorkFactor(scryptWorkFactor);
   return {
     recipient: await identityToRecipient(identity),
     identityFile: uint8ArrayToBase64(await encrypter.encrypt(identity)),

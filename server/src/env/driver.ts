@@ -37,16 +37,24 @@ export interface EnvHandle {
 export interface EnvDriver {
   create(envId: string, opts: { workspace: Workspace; imageVersion: string; imageKind: ImageKind; limits: Limits }): Promise<EnvHandle>;
   open(envId: string): Promise<EnvHandle>;
+  /** Removes a running or reclaimed environment. A repeated deletion succeeds. */
+  destroy(envId: string): Promise<void>;
 }
 
-export async function withProbeDirectory<T>(base: string, id: string, run: (path: string) => Promise<T>) {
+/**
+ * A folder that lives as long as `run`. Like every task folder the daemon makes, it is setgid, so
+ * what a task creates in it keeps the daemon's group. `beforeRemove` runs before it is removed,
+ * whether `run` succeeded or not.
+ */
+export async function withProbeDirectory<T>(base: string, id: string, run: (path: string) => Promise<T>, beforeRemove?: () => Promise<void>) {
   const path = join(base, environmentId(id));
   await mkdir(base, { recursive: true, mode: 0o770 });
   await mkdir(path, { mode: 0o770 });
   try {
-    await chmod(path, 0o770);
+    await chmod(path, 0o2770);
     return await run(path);
   } finally {
+    await beforeRemove?.();
     await rm(path, { recursive: true });
   }
 }
@@ -65,6 +73,13 @@ async function serialize<T>(key: string, action: () => Promise<T>): Promise<T> {
     if (lifecycleQueue.get(key) === promise) lifecycleQueue.delete(key);
     resolve();
   }
+}
+
+export function destroyEnvironment(key: string, remove: () => Promise<void>): Promise<void> {
+  return serialize(key, async () => {
+    await remove();
+    currentOwner.delete(key);
+  });
 }
 
 // Recreating a reclaimed environment can reuse its runtime identifier.

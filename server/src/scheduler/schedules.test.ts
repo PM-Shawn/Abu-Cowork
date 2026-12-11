@@ -30,7 +30,7 @@ beforeEach(() => {
   orders = 0;
   registerAutomationMethods(router, {
     schedules: new SqliteSchedules(fixture.store), triggers: new SqliteTriggers(fixture.store), origin: () => 'https://example.test',
-    ensureCertificate: async () => { orders += 1; }, sourcesChanged: () => {}, checkSource: () => {},
+    ensureCertificate: async () => { orders += 1; }, sourcesChanged: () => {}, checkSource: async () => {},
   });
 });
 

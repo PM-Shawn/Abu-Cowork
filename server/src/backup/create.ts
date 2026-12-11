@@ -15,16 +15,23 @@ import { RpcErrorCode } from '@abu/protocol';
 import { create as createTar, Pack } from 'tar';
 import { RpcFailure } from '../link/rpcFailure';
 import { environmentId } from '../env/driver';
+import { grantTaskFolders } from '../env/taskFolders';
+import { isChangedEntry, isMissing } from '../daemon/storage';
 import { handoffCheckpoint, stagedLedger, type HeldRun } from '../daemon/heldRuns';
 import { getSetting, setSetting } from '../store/settings';
 import { SCHEMA_VERSION, type Store } from '../store/store';
 import {
-  allowedMember, backupReadFailure, checkLink, dataSize, diskAvailable, entryOverhead, hashFile, verifyResolvedLink,
-  measureBackupUsage, outerMembers, payloadRoots, requireSpace, sha256, stagingMarker, tarMember, withBackupOperation, type Member,
+  allowedMember, backupReadFailure, checkLink, dataSize, diskAvailable, entryOverhead, hashFile, inTaskFolder, verifyResolvedLink,
+  measureBackupUsage, outerMembers, payloadRoots, requireSpace, sha256, specialType, stagingMarker, tarMember, withBackupOperation,
+  type Member, type Skipped,
 } from './format';
 import { version } from '../../../package.json';
 
-export interface BackupOptions { productVersion?: string; availableBytes?: (dir: string) => number }
+export interface BackupOptions {
+  productVersion?: string;
+  availableBytes?: (dir: string) => number;
+  onRecorded?: (backup: BackupRecord) => void;
+}
 type BackupKind = 'auto' | 'manual';
 export interface BackupRecord { id: string; kind: BackupKind; path: string; size: number; sha256: string; createdAt: number }
 const fields = 'id, kind, path, bytes AS size, file_sha256 AS sha256, created_at AS createdAt';
@@ -140,7 +147,7 @@ function snapshotDatabase(store: Store, path: string, portable: boolean, runsDir
       DELETE FROM pairing_codes; DELETE FROM push_registrations; DELETE FROM events;
       DELETE FROM secrets WHERE id IN (SELECT id FROM excluded_secrets) OR kind IN ('endpointKey','pairPassword');
       DELETE FROM gate_operations; DELETE FROM request_results; DELETE FROM backups;
-      DELETE FROM settings WHERE key IN ('eventsPrunedThrough','autoBackup','backupAutoAttemptDay','storageLowNotifiedAt');
+      DELETE FROM settings WHERE key IN ('eventsPrunedThrough','autoBackup','backupAutoAttemptDay','storageLowNotifiedAt','addressRegistrationPending','restoreEnvironmentCleanup');
       COMMIT;
       VACUUM;
     `);
@@ -149,11 +156,12 @@ function snapshotDatabase(store: Store, path: string, portable: boolean, runsDir
 }
 
 // A private file gives the tar header a final length even when a task truncates its open file.
-async function snapshotFile(path: string, output: string, ledger: boolean): Promise<number> {
+// Undefined when a task replaced the file with another type of entry after it was listed.
+async function snapshotFile(path: string, output: string, ledger: boolean): Promise<number | undefined> {
   const source = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await source.stat();
-    if (!stat.isFile()) throw new Error('Backup source changed type');
+    if (!stat.isFile()) return undefined;
     const sink = await open(output, 'wx', 0o600);
     try {
       let size = 0, complete = 0;
@@ -180,6 +188,7 @@ export function createPayload(store: Store, scratch: string, portable: boolean, 
   const runsDir = join(scratch, 'run-files');
   snapshotDatabase(store, database, portable, runsDir);
   const members: Member[] = [];
+  const skipped: Skipped[] = [];
   async function* member(path: string, absolute: string, optional = false): AsyncGenerator<Buffer> {
     if (!allowedMember(path)) throw new Error('Unsupported backup path: ' + path);
     const pinned = join(runsDir, path);
@@ -188,9 +197,17 @@ export function createPayload(store: Store, scratch: string, portable: boolean, 
     const stat = optional || runFile ? lstatSync(absolute, { throwIfNoEntry: false }) : lstatSync(absolute);
     if (!stat) return;
     if (stat.isSymbolicLink()) {
-      const target = readlinkSync(absolute);
-      checkLink(path, target);
-      verifyResolvedLink(store.dataDir, path);
+      // A task's links are saved as written, wherever they point; the daemon never follows them.
+      let target: string;
+      try { target = readlinkSync(absolute); } catch (error) {
+        // EINVAL: a task replaced the link with another type of entry after lstat saw it.
+        if (inTaskFolder(path) && error instanceof Error && 'code' in error && error.code === 'EINVAL') return;
+        throw error;
+      }
+      if (!inTaskFolder(path)) {
+        checkLink(path, target);
+        verifyResolvedLink(store.dataDir, path);
+      }
       members.push({ path, type: 'SymbolicLink', size: 0, sha256: sha256(target), link: target });
       yield* tarMember({ path, type: 'SymbolicLink', size: 0, mode: 0o700, linkpath: target });
     } else if (stat.isDirectory()) {
@@ -205,7 +222,13 @@ export function createPayload(store: Store, scratch: string, portable: boolean, 
         for (const child of Array.from(names).sort()) {
           const childPath = path + '/' + child;
           try { yield* member(childPath, join(parent, child)); }
-          catch (error) { backupReadFailure(store, childPath, error); }
+          catch (error) {
+            // Inside a task folder, a task removed the entry or replaced it with another type after
+            // the directory was listed. Elsewhere only an entry that is gone is skipped, so a link
+            // that points nowhere fails the backup.
+            if (inTaskFolder(childPath) ? isChangedEntry(error) : isMissing(error) && !lstatSync(join(parent, child), { throwIfNoEntry: false })) continue;
+            backupReadFailure(store, childPath, error);
+          }
         }
       } finally { await dir.close(); }
     } else if (stat.isFile()) {
@@ -213,6 +236,7 @@ export function createPayload(store: Store, scratch: string, portable: boolean, 
       const copy = isCopy ? database : join(scratch, 'member');
       const ledger = portable && /^conversations\/[^/]+\/messages\.jsonl$/.test(path);
       const size = isCopy ? stat.size : await snapshotFile(absolute, copy, ledger);
+      if (size === undefined) return;
       try {
         const digest = createHash('sha256');
         async function* contents() {
@@ -225,12 +249,13 @@ export function createPayload(store: Store, scratch: string, portable: boolean, 
         members.push({ path, type: 'File', size, sha256: digest.digest('hex') });
         info.originalSize += size;
       } finally { rmSync(copy, { force: true }); }
-    } else throw new Error('Unsupported backup file: ' + path);
+    } else if (inTaskFolder(path)) skipped.push({ path, type: specialType(stat) });
+    else throw new Error('Unsupported backup file: ' + path);
   }
   async function* archive() {
     for (const root of payloadRoots) yield* member(root, root === 'abu.db' ? database : join(store.dataDir, root), true);
     // Resolve the exact captured topology even if the live workspace has since changed.
-    const links = members.filter(m => m.type === 'SymbolicLink');
+    const links = members.filter(m => m.type === 'SymbolicLink' && !inTaskFolder(m.path));
     if (links.length) {
       const tree = join(scratch, 'link-check');
       for (const m of members) {
@@ -245,7 +270,7 @@ export function createPayload(store: Store, scratch: string, portable: boolean, 
         catch (error) { backupReadFailure(store, m.path, error); }
       }
     }
-    const manifest = Buffer.from(JSON.stringify({ backupId, productVersion, schemaVersion: SCHEMA_VERSION, members }));
+    const manifest = Buffer.from(JSON.stringify({ backupId, productVersion, schemaVersion: SCHEMA_VERSION, members, skipped }));
     info.entryCount = members.length + 1;
     info.originalSize += info.entryCount * entryOverhead + manifest.length;
     info.manifestSha256 = sha256(manifest);
@@ -269,6 +294,7 @@ async function writeBackup(store: Store, kind: BackupKind, options: BackupOption
   if (!recipient || !identityFile) throw new RpcFailure(RpcErrorCode.invalidParams, '请先设置备份密码');
   const serverId = store.db.prepare('SELECT endpoint_id FROM server_identity WHERE id=1').get()?.endpoint_id;
   if (typeof serverId !== 'string' || !serverId) throw new Error('Missing server identity');
+  await grantTaskFolders(store.dataDir);
   requireSpace((options.availableBytes ?? diskAvailable)(store.dataDir), backupEstimate(store));
   const id = randomUUID(), createdAt = store.now();
   const path = backupPath(store, kind, id);
@@ -297,6 +323,7 @@ async function writeBackup(store: Store, kind: BackupKind, options: BackupOption
     await pipeline(Readable.from(createTar({ cwd: scratch, portable: true, noMtime: true, strict: true }, [...outerMembers])),
       createWriteStream(pending, { flags: 'wx', mode: 0o600, flush: true }));
     const size = statSync(pending).size, digest = await hashFile(pending);
+    const result = { id, kind, path, size, sha256: digest, createdAt };
     renameSync(pending, path);
     const dirFd = openSync(area, 'r');
     try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
@@ -306,9 +333,10 @@ async function writeBackup(store: Store, kind: BackupKind, options: BackupOption
         store.db.prepare('INSERT INTO backups(id,kind,path,bytes,file_sha256,manifest_sha256,created_at) VALUES(?,?,?,?,?,?,?)')
           .run(id, kind, path, size, digest, info.manifestSha256, createdAt);
         measureBackupUsage(store, kind === 'auto' ? 'auto' : 'staging');
+        options.onRecorded?.(result);
       });
       recorded = true;
     } finally { if (!recorded && existsSync(path)) rmSync(path); }
-    return { id, kind, path, size, sha256: digest, createdAt };
+    return result;
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }

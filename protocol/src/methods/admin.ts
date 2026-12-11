@@ -1,11 +1,19 @@
 import { z } from 'zod';
 import { ack, base64, empty, id, mutation, name, sha256, timestamp, transfer, uint } from './common.ts';
 
+/** Why the last update attempt did not finish; the server log holds the details. */
+const updateErrorCodes = [
+  'signatureInvalid', 'manifestOutdated', 'downloadFailed', 'artifactMismatch', 'notEnoughSpace', 'installFailed', 'healthCheckFailed',
+  // The release needs server components that only the install command updates.
+  'installCommandRequired',
+] as const;
 const updateStatus = z.strictObject({
   state: z.enum(['idle', 'available', 'waitingForTasks', 'downloading', 'installing', 'rolledBack']),
   fromVersion: name.optional(),
   toVersion: name.optional(),
-  error: z.string().optional(),
+  error: z.enum(updateErrorCodes).optional(),
+  // The newest release manifest the server accepted was issued more than 30 days ago.
+  stale: z.literal(true).optional(),
 });
 const backupItem = z.strictObject({ id, createdAt: timestamp, size: uint, sha256 });
 const backupDownload = transfer.extend({ kind: z.literal('backup'), ...backupItem.shape, fileName: name });
@@ -42,7 +50,7 @@ export const adminMethods = {
   'storage.usage': {
     params: empty,
     result: z.strictObject({
-      conversations: z.array(z.strictObject({ conversationId: id, bytes: uint })),
+      conversations: z.array(z.strictObject({ conversationId: id, title: z.string(), bytes: uint })),
       cloudFolders: uint,
       backups: uint,
       freeBytes: uint,
@@ -98,5 +106,7 @@ export const adminMethods = {
 
 export const adminEvents = {
   'storage.low': z.strictObject({ freeBytes: uint }),
+  // The day's last automatic backup attempt failed; the next attempt is on the following day.
+  'backup.autoFailed': z.strictObject({ failedAt: timestamp }),
   'update.status': updateStatus,
 };

@@ -1,4 +1,4 @@
-import { acquireEnvironment, environmentId, environmentLimits, proxyEnvironment, validateLimits, withProbeDirectory, type EnvDriver, type EnvHandle, type ImageKind, type Workspace } from './driver';
+import { acquireEnvironment, destroyEnvironment, environmentId, environmentLimits, proxyEnvironment, validateLimits, withProbeDirectory, type EnvDriver, type EnvHandle, type ImageKind, type Workspace } from './driver';
 import { chmod, lstat, mkdir, readdir, rename, rm } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
@@ -53,6 +53,53 @@ export function dockerCreateArgs(
   ];
 }
 
+// Same rule as `fileBytes`: allocated blocks, each inode once. Directories are opened with
+// O_NOFOLLOW and read through their descriptor; entries a task removed or replaced with another
+// type meanwhile are skipped. The container is Linux; the plain path serves development machines.
+export const layerUsageScript = `
+const { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync } = require('node:fs');
+const seen = new Set();
+const changed = error => ['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error.code);
+const child = (fd, path, name) => (process.platform === 'linux' ? '/proc/self/fd/' + fd : path) + '/' + name;
+function count(stat) {
+  if (seen.has(stat.ino)) return 0;
+  seen.add(stat.ino);
+  return stat.blocks * 512;
+}
+function walk(current, shown) {
+  const stat = lstatSync(current);
+  if (stat.dev !== top.dev) return 0;
+  if (!stat.isDirectory()) return count(stat);
+  const fd = openSync(current, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const opened = fstatSync(fd);
+    if (opened.dev !== top.dev) return 0;
+    let bytes = count(opened);
+    for (const name of readdirSync(child(fd, shown, ''))) {
+      try { bytes += walk(child(fd, shown, name), shown + '/' + name); } catch (error) { if (!changed(error)) throw error; }
+    }
+    return bytes;
+  } finally { closeSync(fd); }
+}
+const top = lstatSync(process.argv[1]);
+process.stdout.write(String(walk(process.argv[1], process.argv[1])));
+`;
+
+/**
+ * Measures an overlay2 writable layer from a throwaway container that sees it read-only. The
+ * container runs as root with only the capability to read every directory, and no network.
+ */
+export async function layerBytes(docker: (args: string[]) => Promise<string>, image: string, upper: string | undefined): Promise<number> {
+  if (!upper || !posix.isAbsolute(upper) || posix.normalize(upper) !== upper || /[,"\r\n\0]/u.test(upper)) {
+    throw new Error('Docker did not report a valid writable layer directory');
+  }
+  const output = await docker(['run', '--rm', '--network=none', '--runtime=runc', '--cap-drop=ALL', '--cap-add=DAC_READ_SEARCH',
+    '--security-opt=no-new-privileges', '--read-only', '--user=0:0', '--memory=512m', '--pids-limit=16',
+    '--mount', `type=bind,src=${upper},dst=/layer,readonly`, '--entrypoint', 'node', image, '-e', layerUsageScript, '/layer']);
+  if (!/^\d+$/u.test(output)) throw new Error('Invalid writable layer measurement');
+  return Number(output);
+}
+
 const dockerExec = promisify(execFile);
 const taskLabel = 'org.abu.environment';
 const bindingLabel = 'org.abu.binding';
@@ -64,7 +111,8 @@ interface ConfiguredMount {
 interface Container {
   Id: string;
   State: { Status: string };
-  Config: { Labels: Record<string, string> };
+  Config: { Labels: Record<string, string>; Image: string };
+  GraphDriver?: { Name: string; Data: Record<string, string> | null } | null;
   HostConfig: {
     Runtime: string; Privileged: boolean; CapDrop: string[] | null; CapAdd: string[] | null; SecurityOpt: string[] | null;
     NetworkMode: string; Memory: number; MemorySwap: number; NanoCpus: number; PidsLimit: number;
@@ -133,6 +181,20 @@ export class DockerDriver implements EnvDriver {
 
   private async docker(...args: string[]) {
     return this.command(args);
+  }
+
+  /**
+   * Allocated bytes of a task container's writable layer. Docker's overlay2 driver reports the
+   * layer at file length, so a sparse file counts at its full size; a throwaway container reads
+   * the layer instead. Snapshotter-backed storage reports allocated blocks per inode itself.
+   */
+  async writableBytes(id: string): Promise<number> {
+    const container = await this.inspect(id);
+    const value = container.GraphDriver?.Name === 'overlay2'
+      ? await layerBytes(args => this.command(args), container.Config.Image, container.GraphDriver.Data?.UpperDir)
+      : Number(await this.command(['container', 'inspect', '--size', '--format', '{{.SizeRw}}', container.Id]));
+    if (!Number.isSafeInteger(value) || value < 0) throw new Error('Invalid Docker writable layer size');
+    return value;
   }
 
   private async command(args: string[], signal?: AbortSignal) {
@@ -272,6 +334,20 @@ export class DockerDriver implements EnvDriver {
     const container = await this.inspect(id, containerIds.get(cached));
     if (!['running', 'paused'].includes(container.State.Status)) throw new Error('Environment is stopped');
     return handle;
+  }
+
+  destroy(id: string): Promise<void> {
+    environmentId(id);
+    const key = this.socket + '/' + id;
+    const owner = handles.get(key);
+    return destroyEnvironment(key, async () => {
+      const found = await this.docker('container', 'ls', '--all', '--quiet', '--filter', 'name=^/' + id + '$');
+      if (found) {
+        const container = await this.inspect(id);
+        await this.docker('rm', '--force', container.Id);
+      }
+      if (handles.get(key) === owner) handles.delete(key);
+    });
   }
 
   private async attach(id: string, expectedId?: string, signal?: AbortSignal) {

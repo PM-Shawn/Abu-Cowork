@@ -1,19 +1,25 @@
-import { useEffect, useState, useSyncExternalStore, useTransition } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, useTransition } from 'react';
 import { events, methods } from '@abu/protocol';
 import type { z } from 'zod';
 import { Button } from '@/components/ds/button';
+import { useConfirm } from '@/components/ds/confirm-context';
+import { Dialog } from '@/components/ds/dialog';
 import { InlineMessage } from '@/components/ds/inline-message';
 import { SettingGroup, SettingRow } from '@/components/ds/setting-row';
 import { Switch } from '@/components/ds/switch';
 import { TextField } from '@/components/ds/text-field';
 import type { CloudConnection } from '@/core/cloud/connection';
-import { backupCopyDate, configureAutomaticBackup, onBackupCopyChange, saveBackupToComputer } from '@/core/cloud/backupCopy';
+import { backupCopyDate, configureAutomaticBackup, onBackupCopyChange, restoreSelectedBackup, saveBackupToComputer } from '@/core/cloud/backupCopy';
 import type { PairedServer } from '@/core/cloud/client';
 import { format, useI18n } from '@/i18n';
 
 type Settings = z.output<typeof methods['settings.get']['result']>;
 type Usage = z.output<typeof methods['storage.usage']['result']>;
 type Update = z.output<typeof methods['update.status']['result']>;
+
+function shownUpdate(update: Update): update is Update & { state: 'available' | 'waitingForTasks' | 'rolledBack' } {
+  return update.state === 'available' || update.state === 'waitingForTasks' || update.state === 'rolledBack';
+}
 
 function displayBytes(bytes: number, locale: string) {
   const units = ['byte', 'kilobyte', 'megabyte', 'gigabyte', 'terabyte'];
@@ -28,18 +34,42 @@ export default function CloudManagement({ connection, server, revision }: {
 }) {
   const { t, locale } = useI18n();
   const m = t.cloud.management;
+  const confirm = useConfirm();
   const [settings, setSettings] = useState<Settings>();
   const [usage, setUsage] = useState<Usage>();
-  const [titles, setTitles] = useState(new Map<string, string>());
   const [update, setUpdate] = useState<Update>();
   const [capacity, setCapacity] = useState('');
   const [low, setLow] = useState(false);
   const [password, setPassword] = useState('');
+  const [prompt, setPrompt] = useState<'create' | 'current' | 'restore'>();
+  const [answer, setAnswer] = useState('');
+  const [failure, setFailure] = useState('');
+  const resolvePrompt = useRef<(value: string | null) => void>(undefined);
+  const [working, setWorking] = useState(false);
   const localBackup = useSyncExternalStore(onBackupCopyChange, () => backupCopyDate(server));
-  const [busy, startTransition] = useTransition();
-  const request = (action: () => Promise<void>) => {
+  const [loading, startTransition] = useTransition();
+  const busy = working || loading;
+  const request = async (action: () => Promise<void>) => {
     if (busy) return;
-    startTransition(action);
+    setWorking(true);
+    setFailure('');
+    try {
+      await action().then(undefined, (error: Error) => {
+        setFailure(error.message === "no identity matched any of the file's recipients" ? m.wrongPassword : error.message);
+      });
+    } finally { setWorking(false); }
+  };
+  useEffect(() => () => resolvePrompt.current?.(null), [connection, server.serverId]);
+  const askPassword = (kind: NonNullable<typeof prompt>) => new Promise<string | null>(resolve => {
+    resolvePrompt.current = resolve;
+    setAnswer('');
+    setPrompt(kind);
+  });
+  const finishPrompt = (value: string | null) => {
+    resolvePrompt.current?.(value);
+    resolvePrompt.current = undefined;
+    setPrompt(undefined);
+    setAnswer('');
   };
 
   useEffect(() => {
@@ -53,15 +83,14 @@ export default function CloudManagement({ connection, server, revision }: {
       if (event.type === 'storage.low') setLow(true);
     });
     startTransition(async () => {
-      const [serverSettings, disk, conversations, status] = await Promise.all([
+      const [serverSettings, disk, status] = await Promise.all([
         connection.call('settings.get', {}), connection.call('storage.usage', {}),
-        connection.call('conversations.list', {}), connection.call('update.status', {}),
+        connection.call('update.status', {}),
       ]);
       if (!active) return;
       setSettings(serverSettings);
       setCapacity(String(serverSettings.concurrency));
       setUsage(disk);
-      setTitles(new Map(conversations.items.map(item => [item.id, item.title])));
       if (!eventUpdate) setUpdate(status);
     });
     return () => { active = false; unsubscribe(); };
@@ -75,11 +104,19 @@ export default function CloudManagement({ connection, server, revision }: {
   const startUpdate = async (mode: 'now' | 'whenIdle') => {
     setUpdate(await connection.call('update.start', { mode, clientRequestId: crypto.randomUUID() }));
   };
-  const savePassword = async () => {
-    const { createBackupKey } = await import('@/core/cloud/backupKey');
-    const key = await createBackupKey(password);
-    await connection.call('backup.setKey', { ...key, clientRequestId: crypto.randomUUID() });
-    setPassword('');
+  const savePassword = async (value: string) => {
+    const { setComputerBackupPassword } = await import('@/core/cloud/backupKey');
+    const saved = await setComputerBackupPassword(connection, value, () => askPassword('current'));
+    if (saved) {
+      setPassword('');
+      setSettings(previous => previous && { ...previous, backupKeySet: true });
+    }
+    return saved;
+  };
+  const ensureKey = async () => {
+    if (settings?.backupKeySet) return true;
+    const value = await askPassword('create');
+    return value !== null && savePassword(value);
   };
   const validCount = Number.isSafeInteger(Number(capacity)) && Number(capacity) >= 1;
   return (
@@ -87,7 +124,7 @@ export default function CloudManagement({ connection, server, revision }: {
       {low && <InlineMessage tone="warning">{m.low}</InlineMessage>}
       {usage && <SettingGroup title={m.storage}>
         {usage.conversations.map(item => {
-          const title = titles.get(item.conversationId) ?? item.conversationId;
+          const title = item.title || item.conversationId;
           return <SettingRow key={item.conversationId} title={title}>{displayBytes(item.bytes, locale)}</SettingRow>;
         })}
         <SettingRow title={m.folders}>{displayBytes(usage.cloudFolders, locale)}</SettingRow>
@@ -106,7 +143,10 @@ export default function CloudManagement({ connection, server, revision }: {
         </SettingRow>
       </SettingGroup>}
       <SettingGroup>
-        {update && (update.state === 'available' || update.state === 'waitingForTasks' || update.state === 'rolledBack') && <SettingRow title={m.status[update.state]} description={update.error || update.toVersion}>
+        {update && (shownUpdate(update) || update.stale) && <SettingRow title={shownUpdate(update) ? m.status[update.state] : m.stale} description={[
+          update.state === 'rolledBack' ? update.toVersion : update.error ? m.updateErrors[update.error] : update.toVersion,
+          shownUpdate(update) && update.stale ? m.stale : undefined,
+        ].filter(Boolean).join(' ')}>
           {update.state === 'available' && <Button disabled={busy} onClick={() => void request(() => startUpdate('whenIdle'))}>{m.startUpdate}</Button>}
           {update.state === 'waitingForTasks' && <Button disabled={busy} onClick={() => void request(() => startUpdate('now'))}>{m.now}</Button>}
         </SettingRow>}
@@ -116,14 +156,18 @@ export default function CloudManagement({ connection, server, revision }: {
       </SettingGroup>
       <SettingGroup title={m.backups}>
         <SettingRow title={m.password} description={m.passwordHelp} htmlFor="cloud-backup-password">
-          <form className="flex items-center gap-2" onSubmit={event => { event.preventDefault(); if (password) void request(savePassword); }}>
+          <form className="flex items-center gap-2" onSubmit={event => { event.preventDefault(); void request(async () => { await savePassword(password); }); }}>
             <TextField id="cloud-backup-password" type="password" autoComplete="new-password" value={password} onChange={event => setPassword(event.target.value)} />
-            <Button type="submit" size="sm" disabled={busy || !password}>{t.common.save}</Button>
+            <Button type="submit" size="sm" disabled={busy || Array.from(password).length < 12}>{t.common.save}</Button>
           </form>
         </SettingRow>
-        <div className="py-3"><Button size="sm" disabled={busy} onClick={() => request(() => saveBackupToComputer(connection, server.serverId, m.createBackup))}>{m.createBackup}</Button></div>
+        {failure && <InlineMessage tone="danger">{failure}</InlineMessage>}
+        <div className="py-3"><Button size="sm" disabled={busy || !settings} onClick={() => request(async () => {
+          if (await ensureKey()) await saveBackupToComputer(connection, server.serverId, m.createBackup);
+        })}>{m.createBackup}</Button></div>
         {settings && <SettingRow title={m.autoBackup} htmlFor="cloud-auto-backup">
           <Switch id="cloud-auto-backup" checked={settings.autoBackup} disabled={busy} onCheckedChange={enabled => request(async () => {
+            if (enabled && !await ensureKey()) return;
             if (await configureAutomaticBackup(connection, server, enabled, m.autoBackup)) {
               setSettings(previous => previous && { ...previous, autoBackup: enabled });
             }
@@ -132,10 +176,22 @@ export default function CloudManagement({ connection, server, revision }: {
         {localBackup !== undefined && <p className="py-3 text-ui text-label">{format(m.localBackup, {
           date: new Intl.DateTimeFormat(locale, { month: 'long', day: 'numeric' }).format(localBackup),
         })}</p>}
-        <div className="py-3"><Button size="sm" disabled={busy} onClick={() => request(async () => {
+        <div className="flex gap-2 py-3"><Button size="sm" disabled={busy} onClick={() => request(async () => {
+          await restoreSelectedBackup(connection, server.serverId, () => askPassword('restore'));
+        })}>{m.restore}</Button>{settings?.undoRestoreAt !== undefined && <Button size="sm" disabled={busy} onClick={() => request(async () => {
+          const date = new Intl.DateTimeFormat(locale, { dateStyle: 'long', timeStyle: 'short' }).format(settings.undoRestoreAt);
+          if (!await confirm({ title: m.undoRestoreTitle, message: format(m.undoRestoreMessage, { date }), confirmLabel: m.undoRestore })) return;
           await connection.call('backup.undoRestore', { clientRequestId: crypto.randomUUID() });
-        })}>{m.undoRestore}</Button></div>
+        })}>{m.undoRestore}</Button>}</div>
       </SettingGroup>
+      <Dialog title={prompt === 'current' ? m.currentPassword : m.password} open={prompt !== undefined}
+        description={prompt === 'create' ? m.passwordHelp : undefined} onOpenChange={value => { if (!value) finishPrompt(null); }}>
+        <form className="flex items-center gap-2" onSubmit={event => { event.preventDefault(); finishPrompt(answer); }}>
+          <TextField type="password" aria-label={m.password} autoComplete={prompt === 'create' ? 'new-password' : 'current-password'}
+            value={answer} onChange={event => setAnswer(event.target.value)} />
+          <Button type="submit" disabled={Array.from(answer).length < (prompt === 'create' ? 12 : 1)}>{prompt === 'restore' ? m.restore : t.common.save}</Button>
+        </form>
+      </Dialog>
     </>
   );
 }

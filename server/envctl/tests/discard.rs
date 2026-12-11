@@ -1,4 +1,4 @@
-use abu_envctl::{delete_tree, set_aside};
+use abu_envctl::{remove_tree, set_aside};
 use std::{fs, path::{Path, PathBuf}};
 
 fn scratch() -> tempfile::TempDir {
@@ -47,11 +47,11 @@ fn a_prepared_tree_moves_aside_whole_and_is_deleted_within_the_descriptor_limit(
     assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut saved) }, 0);
     let lowered = libc::rlimit { rlim_cur: limit, rlim_max: saved.rlim_max };
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
-    let deleted = delete_tree(&aside);
+    let deleted = remove_tree(&aside);
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &saved) }, 0);
     deleted.unwrap();
     assert!(!aside.try_exists().unwrap());
-    delete_tree(&second).unwrap();
+    remove_tree(&second).unwrap();
     assert_eq!(fs::read_dir(&removed).unwrap().count(), 0);
     // The link inside the tree was removed as a name: its target keeps its entries.
     assert!(Path::new("/").read_dir().unwrap().next().is_some());

@@ -13,6 +13,7 @@ RuntimeDirectory=abu abu-envctl
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
 PrivateMounts=yes
+LimitNOFILE=65536
 Restart=on-failure
 
 [Install]

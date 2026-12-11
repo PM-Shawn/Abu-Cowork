@@ -249,4 +249,35 @@ describe('supervisor startup', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('starts the activated release in the same supervisor and reads its image version', async () => {
+    mkdirSync(resolve('.scratch'), { recursive: true });
+    const root = mkdtempSync(resolve('.scratch/supervisor-switch-'));
+    try {
+      mkdirSync(join(root, 'update'));
+      for (const version of ['1.0.0', '1.1.0']) {
+        const directory = join(root, 'versions', version);
+        mkdirSync(join(directory, 'bin'), { recursive: true });
+        mkdirSync(join(directory, 'node/bin'), { recursive: true });
+        symlinkSync(process.execPath, join(directory, 'node/bin/node'));
+        writeFileSync(join(directory, 'image.env'), 'ABU_ENV_IMAGE_VERSION=v' + version);
+        writeFileSync(join(directory, 'bin/abu-server.mjs'), version === '1.0.0' ? [
+          "import { symlinkSync, renameSync, writeFileSync } from 'node:fs';",
+          "const root = process.env.ABU_DATA_DIR;",
+          "symlinkSync('versions/1.0.0', root + '/previous');",
+          "writeFileSync(root + '/update/pending', JSON.stringify({ from: '1.0.0', to: '1.1.0' }));",
+          "symlinkSync('versions/1.1.0', root + '/next'); renameSync(root + '/next', root + '/current');",
+          "process.channel.ref(); process.send({type: 'abu:restart'});",
+        ].join('\n') : [
+          "import { writeFileSync } from 'node:fs';",
+          "writeFileSync(process.env.ABU_DATA_DIR + '/trial.json', JSON.stringify([process.ppid, process.env.ABU_UPDATE_TRIAL, process.env.ABU_ENV_IMAGE_VERSION]));",
+          "process.send({type: 'abu:healthy'});",
+        ].join('\n'));
+      }
+      symlinkSync('versions/1.0.0', join(root, 'current'));
+      expect(await supervise(root, root, false)).toBe(0);
+      expect(JSON.parse(readFileSync(join(root, 'trial.json'), 'utf8'))).toEqual([process.pid, '1', 'v1.1.0']);
+      expect(existsSync(join(root, 'update/pending'))).toBe(false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
 });

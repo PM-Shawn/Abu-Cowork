@@ -1,17 +1,20 @@
 import {
-  accessSync, closeSync, constants, existsSync, fsyncSync, lstatSync, openSync, readdirSync,
-  renameSync, rmSync, statfsSync, writeSync,
+  accessSync, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, openSync, readdirSync,
+  renameSync, rmSync, statfsSync, writeSync, type Stats,
 } from 'node:fs';
 import { join } from 'node:path';
 import type { EventLog } from '../link/events';
-import type { MethodContext, MethodRouter } from '../link/session';
+import { requireDesktop, type MethodContext, type MethodRouter } from '../link/session';
 import { RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
 import { getSetting, setSetting } from '../store/settings';
 import { environmentId, type EnvDriver } from '../env/driver';
+import { EnvctlFailure } from '../env/runscDriver';
+import { grantTaskFolder } from '../env/taskFolders';
 import type { RunService } from './runs';
 import { slotCount } from './queue';
+import { undoPoint } from '../backup/undo';
 
 /**
  * The deletion time of a conversation, later than every earlier deletion even within one
@@ -39,18 +42,21 @@ export function autoCopyDevice(store: Store): string | undefined {
 }
 
 export function registerManagementSettings(router: MethodRouter, store: Store, cpus: number, memory: number) {
-  const read = ({ device, session }: MethodContext) => {
+  const read = (context: MethodContext) => {
+    const device = requireDesktop(context);
     const local = store.db.prepare('SELECT value FROM settings WHERE key=? AND updated_by_device_id=?')
-      .get('allowRemoteControl:' + device.deviceId, device.deviceId);
+      .get('allowRemoteControl:' + device, device);
     return {
       concurrency: slotCount(store, cpus, memory), autoUpdate: getSetting(store, 'autoUpdate') === 'true',
       autoBackup: autoCopyDevice(store) !== undefined,
-      allowRemoteControl: local ? local.value === 'true' : session.presence.allowRemoteControl,
+      backupKeySet: getSetting(store, 'backupRecipient') !== undefined,
+      allowRemoteControl: local ? local.value === 'true' : context.session.presence.allowRemoteControl,
+      undoRestoreAt: undoPoint(store),
     };
   };
   router.register('settings.get', (_params, context) => read(context));
   router.register('settings.patch', (params, context) => {
-    const device = context.device.deviceId;
+    const device = requireDesktop(context);
     if (params.concurrency !== undefined) setSetting(store, 'concurrency', String(params.concurrency), device);
     if (params.autoUpdate !== undefined) setSetting(store, 'autoUpdate', String(params.autoUpdate), device);
     if (params.autoBackup !== undefined) setAutoBackup(store, params.autoBackup ? device : null);
@@ -68,19 +74,101 @@ export function isUnreadableEntry(error: unknown): error is NodeJS.ErrnoExceptio
     ['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR', 'ESTALE', 'ELOOP'].includes(String(error.code));
 }
 
-export function fileBytes(path: string, options: { entryOverhead?: number; required?: boolean; checkReadableFiles?: boolean } = {}): number {
+export const isMissing = (error: unknown) => error instanceof Error && 'code' in error && error.code === 'ENOENT';
+
+/**
+ * A task removed the entry, or replaced it with an entry of another type, while a walk read it.
+ * Opening a link with O_NOFOLLOW fails with ELOOP, and with O_DIRECTORY also with ENOTDIR.
+ */
+export function isChangedEntry(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && ['ENOENT', 'ENOTDIR', 'ELOOP'].includes(String(error.code));
+}
+
+/**
+ * Names an entry through the directory the walk holds open. On Linux the name resolves from that
+ * directory, so a task that swaps one of its directories for a link never moves the walk outside
+ * the tree. Other systems have no such path; there it is the plain path (development only).
+ */
+export function openedChild(fd: number, path: string, name: string): string {
+  return join(process.platform === 'linux' ? '/proc/self/fd/' + fd : path, name);
+}
+
+/**
+ * Allocated bytes under a path, counting each inode once. `content` counts the file contents a
+ * copy would read instead (each path at its full length), which is what a backup has to store.
+ * Directories are opened with O_NOFOLLOW and read through their descriptor; links are never
+ * followed and FIFOs, sockets and devices never opened. An entry a task removes or replaces with
+ * another type meanwhile is skipped.
+ */
+export function fileBytes(path: string, options: {
+  entryOverhead?: number; required?: boolean; checkReadableFiles?: boolean; content?: boolean;
+} = {}): number {
   const overhead = options.entryOverhead ?? 0;
-  function walk(current: string, required: boolean): number {
-    const stat = required ? lstatSync(current) : lstatSync(current, { throwIfNoEntry: false });
-    if (!stat) return 0;
-    if (stat.isFile()) {
-      if (options.checkReadableFiles) accessSync(current, constants.R_OK);
-      return overhead + stat.size;
-    }
-    if (!stat.isDirectory()) return overhead;
-    return readdirSync(current).reduce((bytes, name) => bytes + walk(join(current, name), true), overhead);
+  const seen = new Set<string>();
+  function count(stat: Stats): number {
+    const inode = stat.dev + ':' + stat.ino;
+    const own = options.content ? (stat.isFile() ? stat.size : 0) : seen.has(inode) ? 0 : stat.blocks * 512;
+    seen.add(inode);
+    return overhead + own;
   }
-  return walk(path, options.required ?? false);
+  function measure(current: string, shown: string): number {
+    try { return measureEntry(current, shown); } catch (error) {
+      // Callers name the entry that failed by its path in the tree, never by the descriptor the walk reached it through.
+      if (error instanceof Error && 'path' in error && String(error.path).startsWith('/proc/self/fd/')) error.path = shown;
+      throw error;
+    }
+  }
+  function measureEntry(current: string, shown: string): number {
+    const stat = lstatSync(current);
+    if (stat.isFile() && options.checkReadableFiles) {
+      // access(2) answers for the daemon's account without opening the file. It follows a link
+      // a task put in the file's place meanwhile, so a refusal counts only for a file still there.
+      try { accessSync(current, constants.R_OK); } catch (error) {
+        if (!lstatSync(current, { throwIfNoEntry: false })?.isFile()) return 0;
+        throw error;
+      }
+    }
+    if (!stat.isDirectory()) return count(stat);
+    const fd = openSync(current, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try {
+      let bytes = count(fstatSync(fd));
+      for (const name of readdirSync(openedChild(fd, shown, ''))) {
+        try { bytes += measure(openedChild(fd, shown, name), join(shown, name)); } catch (error) {
+          if (!isChangedEntry(error)) throw error;
+        }
+      }
+      return bytes;
+    } finally { closeSync(fd); }
+  }
+  try { return measure(path, path); } catch (error) {
+    if (options.required || !isMissing(error)) throw error;
+    return 0;
+  }
+}
+
+/**
+ * Allocated bytes of a conversation environment's writable layer. With project quotas these also
+ * cover the environment's task folder (`includesWorkspace`), which is then not measured again, and
+ * `initialWorkspaceBytes` is what that folder held when the environment was created. A project
+ * quota (`projectQuota`) also charges files a task deleted and keeps open; a walk of the folders
+ * cannot see them.
+ */
+export type EnvironmentUsage = { bytes: number; includesWorkspace: boolean; initialWorkspaceBytes: number; projectQuota: boolean };
+
+/** Measures the folders a task writes in. Drivers whose tasks write as another account measure as root. */
+export interface SpaceMeter {
+  environmentBytes(conversationId: string): Promise<EnvironmentUsage>;
+  workspaceBytes(root: 'workspaces' | 'cloud-folders', id: string): Promise<number>;
+}
+
+/** envctl found the tree changed by a task while it read it; the next measurement reads it again. */
+const changedWhileRead = (error: unknown) => error instanceof EnvctlFailure && error.retryable;
+
+export function localSpaceMeter(dataDir: string): SpaceMeter {
+  return {
+    environmentBytes: async id => ({ bytes: fileBytes(join(dataDir, 'envs', environmentId(id), 'upper')), includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: false }),
+    workspaceBytes: async (root, id) => fileBytes(join(dataDir, root, environmentId(id)), { required: true }),
+  };
 }
 
 function children(data: string, scope: string): string[] {
@@ -104,39 +192,42 @@ export function recordStorageChange(store: Store, scope: 'conversation' | 'cloud
   });
 }
 
-function conversationBytes(data: string, row: Conversation) {
+async function conversationBytes(data: string, row: Conversation, meter: SpaceMeter) {
   const id = environmentId(row.id);
   const workspaceId = environmentId(row.workspace_id ?? id);
-  const upper = join(data, 'envs', id);
-  const hasEnvironment = lstatSync(upper, { throwIfNoEntry: false })?.isDirectory();
+  const hasEnvironment = lstatSync(join(data, 'envs', id, 'upper'), { throwIfNoEntry: false })?.isDirectory();
+  const hasWorkspace = row.workspace_kind !== 'cloudFolder' && lstatSync(join(data, 'workspaces', workspaceId), { throwIfNoEntry: false });
+  const environment = hasEnvironment ? await meter.environmentBytes(id) : { bytes: 0, includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: false };
   return {
-    upperBytes: hasEnvironment ? fileBytes(join(upper, 'upper')) : 0,
-    workspaceBytes: row.workspace_kind === 'cloudFolder' ? 0 : fileBytes(join(data, 'workspaces', workspaceId), { checkReadableFiles: true }),
+    upperBytes: environment.bytes,
+    workspaceBytes: hasWorkspace && !environment.includesWorkspace ? await meter.workspaceBytes('workspaces', workspaceId) : 0,
     ledgerBytes: fileBytes(join(data, 'conversations', id)),
   };
 }
 
-export function storageUsage(store: Store) {
+export async function storageUsage(store: Store, meter: SpaceMeter) {
   const { dataDir, db } = store;
-  const rows = db.prepare('SELECT id, workspace_kind, workspace_id FROM conversations WHERE deleted_at IS NULL ORDER BY id').all() as Conversation[];
-  function measured(scope: string, id: string, read: () => number): number | undefined {
-    try { return read(); } catch (error) {
-      if (!isUnreadableEntry(error)) throw error;
+  const rows = db.prepare('SELECT id, title, workspace_kind, workspace_id FROM conversations WHERE deleted_at IS NULL ORDER BY id').all() as (Conversation & { title: string })[];
+  async function measured(scope: string, id: string, read: () => Promise<number>): Promise<number | undefined> {
+    try { return await read(); } catch (error) {
+      if (!isUnreadableEntry(error) && !changedWhileRead(error)) throw error;
       const last = db.prepare('SELECT bytes FROM storage_usage WHERE scope=? AND scope_id=?').get(scope, id);
       return last && Number(last.bytes);
     }
   }
-  const conversations = rows.flatMap(row => {
-    const bytes = measured('conversation', row.id, () => {
-      const size = conversationBytes(dataDir, row);
+  const conversations: { conversationId: string; title: string; bytes: number }[] = [];
+  for (const row of rows) {
+    const bytes = await measured('conversation', row.id, async () => {
+      const size = await conversationBytes(dataDir, row, meter);
       return size.ledgerBytes + size.upperBytes + size.workspaceBytes;
     });
-    return bytes === undefined ? [] : [{ conversationId: row.id, bytes }];
-  });
-  const folders = children(dataDir, 'cloud-folders').flatMap(id => {
-    const bytes = measured('cloudFolder', id, () => fileBytes(join(dataDir, 'cloud-folders', id), { required: true, checkReadableFiles: true }));
-    return bytes === undefined ? [] : [{ id, bytes }];
-  });
+    if (bytes !== undefined) conversations.push({ conversationId: row.id, title: row.title, bytes });
+  }
+  const folders: { id: string; bytes: number }[] = [];
+  for (const id of children(dataDir, 'cloud-folders')) {
+    const bytes = await measured('cloudFolder', id, () => meter.workspaceBytes('cloud-folders', id));
+    if (bytes !== undefined) folders.push({ id, bytes });
+  }
   const backups = children(dataDir, 'backups').map(id => ({ id, bytes: fileBytes(join(dataDir, 'backups', id)) }));
   store.transaction(() => {
     db.exec('DELETE FROM storage_usage');
@@ -181,6 +272,7 @@ export function deleteConversationFiles(store: Store, id: string): void {
   // Keep the share paths in SQLite until all file removals have succeeded.
   for (const [scope, name] of paths) rmSync(join(dataDir, scope, name), { recursive: true, force: true });
   store.transaction(() => {
+    db.prepare('UPDATE conversations SET files_deleted_at=? WHERE id=?').run(store.now(), id);
     db.prepare('DELETE FROM shares WHERE conversation_id=?').run(id);
     db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
     db.prepare('DELETE FROM mirror_chunks WHERE conversation_id=?').run(id);
@@ -216,8 +308,8 @@ export function checkDiskSpace(store: Store, events: EventLog, freeBytes: number
   notifyLowSpace(store, events, freeBytes, totalBytes);
 }
 
-export function notifyLowSpace(store: Store, events: EventLog, freeBytes: number, totalBytes: number): void {
-  if (freeBytes >= 10 * gib && freeBytes >= totalBytes * 0.1) return;
+export function notifyLowSpace(store: Store, events: EventLog, freeBytes: number, totalBytes?: number): void {
+  if (totalBytes !== undefined && freeBytes >= 10 * gib && freeBytes >= totalBytes * 0.1) return;
   store.transaction(() => {
     const now = store.now();
     const claim = store.db.prepare(`INSERT INTO settings(key,value,updated_at) VALUES('storageLowNotifiedAt',?,?)
@@ -227,16 +319,48 @@ export function notifyLowSpace(store: Store, events: EventLog, freeBytes: number
   });
 }
 
-type Sample = { runId: string; upperBytes: number; workspaceBytes: number };
-type DiskFailure = { runId: string; reason: 'writableLimit' | 'lowSpace' | '任务文件夹里有无法读取的内容' };
+/**
+ * `upperBytes` is the writable layer; with a project quota (`projectQuota`) it also holds the task
+ * folder, and `initialWorkspaceBytes` what that folder held when the environment was created.
+ * `startedAt` is when the run started.
+ */
+type Sample = { runId: string; upperBytes: number; workspaceBytes: number; initialWorkspaceBytes: number; startedAt: number; projectQuota: boolean };
+export type DiskFailureReason = 'writableLimit' | 'lowSpace' | 'workspaceUnreadable';
+/**
+ * `stopEnvironment`: the run's environment stops with it (envctl `stop`, writable layer kept), so
+ * the files its processes deleted and keep open give their space back at once.
+ */
+type DiskFailure = { runId: string; reason: DiskFailureReason; stopEnvironment: boolean };
 
-export function diskPressureFailures(current: Sample[], previous: ReadonlyMap<string, number>, freeBytes: number): DiskFailure[] {
+/** Below this much free space the storage check stops runs. */
+const lowSpaceBytes = 5 * gib;
+
+/** Measurements in a row that found a run's tree changed before the run stops (about five minutes). */
+const changedMeasurementLimit = 10;
+
+/** A deleted conversation that could not be cleaned is tried again after this, then twice as long each time. */
+const cleanupRetryMs = 30_000;
+const cleanupRetryLimitMs = 60 * 60_000;
+/** The same error of one deleted conversation is logged again after this. */
+const cleanupLogMs = 60 * 60_000;
+
+/**
+ * Runs to stop: those above their writable limit and, while less than 5 GiB remains, the one that
+ * grew most since the last check. When no run measured any growth, the most recently started run
+ * without a project quota stops, one per check while space stays low: without a quota a task can
+ * hide what it writes in files it deleted and keeps open, which no walk measures. Only a run that
+ * had started by `lowSince`, the check that found space low first, can be that run: one started
+ * later did not make space low. A run without a project quota stops with its environment.
+ */
+export function diskPressureFailures(current: Sample[], previous: ReadonlyMap<string, number>, freeBytes: number, lowSince: number | undefined): DiskFailure[] {
   const failures: DiskFailure[] = [];
   let largestGrowth = 0;
-  let growingRun: string | undefined;
+  let growingRun: Sample | undefined;
   for (const run of current) {
-    if (run.upperBytes > 20 * gib) {
-      failures.push({ runId: run.runId, reason: 'writableLimit' });
+    // The same room envctl gives the project quota: the writable layer's limit on top of what the
+    // task folder held when the environment was created.
+    if (run.upperBytes > 20 * gib + run.initialWorkspaceBytes) {
+      failures.push({ runId: run.runId, reason: 'writableLimit', stopEnvironment: false });
       continue;
     }
     const before = previous.get(run.runId);
@@ -244,16 +368,47 @@ export function diskPressureFailures(current: Sample[], previous: ReadonlyMap<st
     const growth = run.upperBytes + run.workspaceBytes - before;
     if (growth > largestGrowth) {
       largestGrowth = growth;
-      growingRun = run.runId;
+      growingRun = run;
     }
   }
-  if (freeBytes < 5 * gib && growingRun) failures.push({ runId: growingRun, reason: 'lowSpace' });
+  if (freeBytes >= lowSpaceBytes) return failures;
+  if (lowSince === undefined) throw new Error('Low disk space has no time it began');
+  const newest = current
+    .filter(run => !run.projectQuota && run.startedAt <= lowSince && !failures.some(failure => failure.runId === run.runId))
+    .reduce<Sample | undefined>((found, run) => !found || run.startedAt > found.startedAt ? run : found, undefined);
+  const stopped = growingRun ?? newest;
+  if (stopped) failures.push({ runId: stopped.runId, reason: 'lowSpace', stopEnvironment: !stopped.projectQuota });
   return failures;
 }
 
+/**
+ * The storage check's choice of runs to stop across checks. A low-space episode lasts from the
+ * check that finds less than 5 GiB free until one finds 5 GiB again; an episode in which no run is
+ * left to stop is logged once.
+ */
+export function lowSpaceWatch(now: () => number) {
+  let lowSince: number | undefined;
+  let reported = false;
+  return (current: Sample[], previous: ReadonlyMap<string, number>, freeBytes: number): DiskFailure[] => {
+    if (freeBytes >= lowSpaceBytes) {
+      lowSince = undefined;
+      reported = false;
+    } else lowSince ??= now();
+    const failures = diskPressureFailures(current, previous, freeBytes, lowSince);
+    if (lowSince !== undefined && !reported && !failures.some(failure => failure.reason === 'lowSpace')) {
+      reported = true;
+      console.warn(`Disk space is low (${freeBytes} bytes free) and no run that started before it ran low is left to stop`);
+    }
+    return failures;
+  };
+}
+
 /** A committed tombstone prevents new runs. Cleanup can resume on the next daemon sweep. */
-export function registerStorageMethods(router: MethodRouter, store: Store, runs: RunService, driver: EnvDriver) {
-  router.register('storage.usage', () => storageUsage(store));
+export function registerStorageMethods(router: MethodRouter, store: Store, runs: RunService, driver: EnvDriver, meter: SpaceMeter) {
+  router.register('storage.usage', (_params, context) => {
+    requireDesktop(context);
+    return storageUsage(store, meter);
+  });
   router.register('conversations.delete', ({ id }) => {
     environmentId(id);
     const result = store.db.prepare(`UPDATE conversations SET deleted_at=${DELETED_AT_SQL} WHERE id=?`).run(store.now(), id);
@@ -262,64 +417,116 @@ export function registerStorageMethods(router: MethodRouter, store: Store, runs:
     return { ok: true };
   });
   let cleaning: Promise<void> | undefined;
+  // Deleted conversations whose environment or files could not be removed: when to try again, and
+  // what was last logged when.
+  const failures = new Map<string, { attempts: number; next: number; logged: string; loggedAt: number }>();
+  const remove = async (id: string) => {
+    const environment = store.db.prepare("SELECT 1 FROM runs WHERE conversation_id=? AND env_state!='none' LIMIT 1").get(id);
+    if (environment) {
+      await driver.destroy(id);
+      store.db.prepare("UPDATE runs SET env_state='none' WHERE conversation_id=?").run(id);
+    }
+    const row = store.db.prepare('SELECT id, workspace_kind, workspace_id FROM conversations WHERE id=?').get(id) as Conversation;
+    if (row.workspace_kind !== 'cloudFolder') await grantTaskFolder(store.dataDir, 'workspaces', row.workspace_id ?? id);
+    deleteConversationFiles(store, id);
+  };
   const clean = async () => {
-    const deleted = store.db.prepare('SELECT id FROM conversations WHERE deleted_at IS NOT NULL').all() as { id: string }[];
+    const deleted = store.db.prepare('SELECT id FROM conversations WHERE deleted_at IS NOT NULL AND files_deleted_at IS NULL').all() as { id: string }[];
     for (const { id } of deleted) {
       if (runs.activeRun(id)) {
         runs.stopConversation(id);
         continue;
       }
-      const environment = store.db.prepare("SELECT 1 FROM runs WHERE conversation_id=? AND env_state!='none' LIMIT 1").get(id);
-      if (environment) {
-        await (await driver.open(id)).destroy();
-        store.db.prepare("UPDATE runs SET env_state='none' WHERE conversation_id=?").run(id);
+      const failed = failures.get(id);
+      const now = store.now();
+      if (failed && now < failed.next) continue;
+      // An environment or files that cannot be removed now hold up only their own conversation;
+      // it stays marked deleted and is tried again later and later.
+      try {
+        await remove(id);
+        failures.delete(id);
+      } catch (error) {
+        const attempts = (failed?.attempts ?? 0) + 1;
+        const text = String(error);
+        const log = !failed || failed.logged !== text || now - failed.loggedAt >= cleanupLogMs;
+        if (log) console.error('Removing deleted conversation failed', id, error);
+        failures.set(id, {
+          attempts, next: now + Math.min(cleanupRetryMs * 2 ** (attempts - 1), cleanupRetryLimitMs),
+          logged: text, loggedAt: log ? now : failed!.loggedAt,
+        });
       }
-      deleteConversationFiles(store, id);
     }
   };
   return () => cleaning ??= clean().finally(() => { cleaning = undefined; });
 }
 
 export function startStorageMonitor(store: Store, events: EventLog, options: {
-  upperBytes(conversationId: string): Promise<number>;
-  failRun(runId: string, reason: DiskFailure['reason']): Promise<void>;
+  meter: SpaceMeter;
+  failRun(runId: string, reason: DiskFailure['reason'], stopEnvironment: boolean): Promise<void>;
   cleanDeleted(): Promise<void>;
 }) {
   let previous = new Map<string, number>();
+  const pressureFailures = lowSpaceWatch(() => store.now());
+  // Runs whose last measurements in a row found their tree changed, with how many there were.
+  let changed = new Map<string, number>();
   let lastScan: number | undefined;
   let pending: Promise<void> | undefined;
   const tick = async () => {
     const disk = statfsSync(store.dataDir);
     const freeBytes = disk.bavail * disk.bsize;
     checkDiskSpace(store, events, freeBytes, disk.blocks * disk.bsize);
+    // Only runs with a running environment are measured. Every driver mounts the workspace
+    // folder and creates no environment without it, so a folder missing here was removed
+    // after the environment was created.
     const rows = store.db.prepare(`
-      SELECT r.id AS runId,c.id,c.workspace_kind,c.workspace_id FROM runs r
-      JOIN conversations c ON c.id=r.conversation_id WHERE r.state='running' ORDER BY r.id
-    `).all() as (Conversation & { runId: string })[];
+      SELECT r.id AS runId,r.started_at AS startedAt,c.id,c.workspace_kind,c.workspace_id FROM runs r
+      JOIN conversations c ON c.id=r.conversation_id WHERE r.state='running' AND r.env_state='running' ORDER BY r.id
+    `).all() as (Conversation & { runId: string; startedAt: number })[];
     const samples: Sample[] = [];
+    const kept = new Map<string, number>();
+    const changing = new Map<string, number>();
     for (const row of rows) {
       const root = row.workspace_kind === 'cloudFolder' ? 'cloud-folders' : 'workspaces';
-      const path = join(store.dataDir, root, environmentId(row.workspace_id ?? row.id));
+      let sample: Sample;
       try {
-        const workspaceBytes = fileBytes(path, { required: true, checkReadableFiles: true });
-        samples.push({ runId: row.runId, workspaceBytes, upperBytes: await options.upperBytes(row.id) });
+        const environment = await options.meter.environmentBytes(row.id);
+        const workspaceBytes = environment.includesWorkspace ? 0 : await options.meter.workspaceBytes(root, row.workspace_id ?? row.id);
+        sample = {
+          runId: row.runId, workspaceBytes, upperBytes: environment.bytes, initialWorkspaceBytes: environment.initialWorkspaceBytes,
+          startedAt: row.startedAt, projectQuota: environment.projectQuota,
+        };
       } catch (error) {
-        if (!isUnreadableEntry(error)) throw error;
-        if (store.db.prepare("SELECT 1 FROM runs WHERE id=? AND state='running'").get(row.runId)) {
-          await options.failRun(row.runId, '任务文件夹里有无法读取的内容');
+        // The next check measures again; until then the run keeps its last known size. A run whose
+        // tree keeps changing under every measurement leaves its disk use unknown, so it stops.
+        if (changedWhileRead(error)) {
+          const count = (changed.get(row.runId) ?? 0) + 1;
+          if (count < changedMeasurementLimit) {
+            changing.set(row.runId, count);
+            const before = previous.get(row.runId);
+            if (before !== undefined) kept.set(row.runId, before);
+            continue;
+          }
         }
+        // A failed measurement leaves the run's disk use unknown, so the run stops at its next step.
+        console.error('Storage measurement failed for run', row.runId, error);
+        if (store.db.prepare("SELECT 1 FROM runs WHERE id=? AND state='running'").get(row.runId)) {
+          await options.failRun(row.runId, 'workspaceUnreadable', false);
+        }
+        continue;
       }
+      samples.push(sample);
     }
-    for (const failure of diskPressureFailures(samples, previous, freeBytes)) {
+    for (const failure of pressureFailures(samples, previous, freeBytes)) {
       if (store.db.prepare("SELECT 1 FROM runs WHERE id=? AND state='running'").get(failure.runId)) {
-        await options.failRun(failure.runId, failure.reason);
+        await options.failRun(failure.runId, failure.reason, failure.stopEnvironment);
       }
     }
-    previous = new Map(samples.map(run => [run.runId, run.upperBytes + run.workspaceBytes]));
+    previous = new Map([...kept, ...samples.map(run => [run.runId, run.upperBytes + run.workspaceBytes] as const)]);
+    changed = changing;
     await options.cleanDeleted();
     const day = new Date(store.now()).setHours(0, 0, 0, 0);
     if (lastScan !== day) {
-      storageUsage(store);
+      await storageUsage(store, options.meter);
       lastScan = day;
     }
   };

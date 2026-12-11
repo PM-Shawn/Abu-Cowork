@@ -20,7 +20,7 @@ check_hardware() {
       if [ "$host_checked" = no ] && [ "$memory" -lt 3584 ]; then
         printf '内存需要至少 3.5 GiB，目前 %s MiB\n' "$memory" >&2; failed=1
       fi
-      if ! version_at_least "$version" 5.6; then printf 'Linux 内核需要至少 5.6，目前 %s\n' "$version" >&2; failed=1; fi
+      if ! version_at_least "$version" 5.14; then printf 'Linux 内核需要至少 5.14，目前 %s\n' "$version" >&2; failed=1; fi
       if [ "$cgroup" != yes ]; then printf '需要 cgroup v2，目前未启用\n' >&2; failed=1; fi
       ;;
     Darwin)
@@ -173,6 +173,10 @@ check_account() {
     fail 'abu 的 UID 需要由该账户单独使用'
 }
 
+project_quota_unavailable() {
+  printf '%s\n' '数据目录所在的文件系统没有启用项目配额（prjquota），无法给每个任务单独限制磁盘用量。安装照常继续。'
+}
+
 enable_project_quota() {
   filesystem=$(findmnt -n -o FSTYPE -T /var/lib/abu)
   options=$(findmnt -n -o OPTIONS -T /var/lib/abu)
@@ -182,12 +186,12 @@ enable_project_quota() {
     ext4)
       device=$(findmnt -n -o SOURCE -T /var/lib/abu)
       features=$(tune2fs -l "$device" | awk '/^Filesystem features:/ {print $0}')
-      case " $features " in *' project '*) ;; *) return ;; esac
-      case " $features " in *' quota '*) ;; *) return ;; esac
+      case " $features " in *' project '*) ;; *) project_quota_unavailable; return ;; esac
+      case " $features " in *' quota '*) ;; *) project_quota_unavailable; return ;; esac
       mount -o remount,prjquota "$target"
       ;;
     xfs) printf '%s\n' 'XFS 项目配额将在服务器重启后启用。' ;;
-    *) return ;;
+    *) project_quota_unavailable; return ;;
   esac
   mount_unit=$(systemd-escape --path --suffix=mount "$target")
   dropin="/etc/systemd/system/$mount_unit.d"
@@ -298,7 +302,7 @@ install_linux() {
   systemctl daemon-reload
   systemctl enable abu-envctl.service abu.service
   if [ -n "$old_dir" ] && [ "$old_dir" != "$version_dir" ]; then
-    [ ! -e /var/lib/abu/update/pending ] || fail '服务器已有更新正在试运行'
+    [ ! -e /var/lib/abu/update/pending ] && [ ! -e /var/lib/abu/update/activating ] || fail '服务器已有更新正在试运行'
     switch_link "$old_dir" /opt/abu/previous
     switch_link "$(readlink /opt/abu/installed-tools)" /opt/abu/previous-tools
     switch_link "$version_dir" /opt/abu/install-trial
@@ -308,6 +312,7 @@ install_linux() {
   if [ -L /opt/abu/install-trial ]; then trial=yes; fi
   switch_link "$staged_tools" /opt/abu/installed-tools
   switch_link "$version_dir" /opt/abu/current
+  systemctl enable --now abu-update.socket abu-update-prune.timer
   switch_link /opt/abu/current/bin/abu /usr/local/bin/abu
   if ! start_services; then
     systemctl start abu-install-recovery.service
@@ -337,6 +342,20 @@ start_services() {
 }
 
 write_service() {
+  printf '%s\n' '[Unit]' 'Description=Install a verified Abu server update' \
+    '[Socket]' 'ListenStream=/run/abu-update.sock' 'SocketGroup=abu' 'SocketMode=0660' 'Accept=yes' 'MaxConnections=1' \
+    '[Install]' 'WantedBy=sockets.target' > "$work/abu-update.socket"
+  printf '%s\n' '[Unit]' 'Description=Verify and activate the signed Abu release' \
+    '[Service]' 'StandardInput=socket' 'StandardOutput=socket' 'StandardError=journal' 'RuntimeMaxSec=30min' \
+    'RuntimeDirectory=abu-install' 'RuntimeDirectoryMode=0700' 'RuntimeDirectoryPreserve=yes' \
+    'ExecStart=/usr/bin/flock -n /run/abu-install/lock /usr/bin/flock /run/abu-recovery.lock /opt/abu/bin/node /opt/abu/installed-tools/abu-update.mjs' > "$work/abu-update@.service"
+  printf '%s\n' '[Unit]' 'Description=Remove older healthy Abu releases' \
+    '[Service]' 'Type=oneshot' 'RuntimeDirectory=abu-install' 'RuntimeDirectoryMode=0700' 'RuntimeDirectoryPreserve=yes' \
+    'ExecStart=/usr/bin/flock /run/abu-install/lock /usr/bin/flock /run/abu-recovery.lock /opt/abu/bin/node /opt/abu/installed-tools/abu-update.mjs --prune' > "$work/abu-update-prune.service"
+  printf '%s\n' '[Timer]' 'OnCalendar=daily' 'Persistent=true' '[Install]' 'WantedBy=timers.target' > "$work/abu-update-prune.timer"
+  for unit in abu-update.socket abu-update@.service abu-update-prune.service abu-update-prune.timer; do
+    install -m 0644 "$work/$unit" "/etc/systemd/system/$unit"
+  done
   install -d -m 0755 /etc/systemd/system/abu-envctl.service.d
   printf '%s\n' '[Unit]' 'OnFailure=abu-install-recovery.service' > "$work/recovery.conf"
   install -m 0644 "$work/recovery.conf" /etc/systemd/system/abu-envctl.service.d/recovery.conf
@@ -349,8 +368,10 @@ write_service() {
     'StartLimitIntervalSec=600' 'StartLimitBurst=5' \
     '[Service]' 'User=abu' 'Group=abu' 'Type=exec' 'Restart=on-failure' 'RestartSec=5s' 'OOMScoreAdjust=-900' 'KillMode=mixed' \
     'RuntimeDirectory=abu-admin' 'RuntimeDirectoryMode=0750' \
-    "Environment=ABU_ADMIN_SOCKET=/run/abu-admin/admin.sock ABU_SUPERVISOR_SYSTEMD=1 HOME=/var/lib/abu/home ABU_ENV_IMAGE_VERSION=$image_version" \
+    'ProtectSystem=strict' 'ReadWritePaths=/var/lib/abu /run/abu-admin' 'ProtectHome=true' 'PrivateTmp=true' \
+    "Environment=ABU_ADMIN_SOCKET=/run/abu-admin/admin.sock ABU_SUPERVISOR_SYSTEMD=1 ABU_MIRROR=${mirror:-global} HOME=/var/lib/abu/home ABU_ENV_IMAGE_VERSION=$image_version" \
     'EnvironmentFile=-/opt/abu/current/image.env' \
+    'ExecStartPre=+/usr/bin/flock /run/abu-recovery.lock /usr/sbin/runuser -u abu -- /opt/abu/bin/node /opt/abu/bin/abu-supervisor.mjs --recover-data' \
     'ExecStartPre=/usr/bin/timeout 30 /bin/sh -c "until /opt/abu/bin/node /opt/abu/bin/abu-supervisor.mjs --probe-envctl; do sleep 1; done"' \
     'ExecStart=/opt/abu/bin/node /opt/abu/bin/abu-supervisor.mjs' \
     'ExecStopPost=+/usr/bin/flock /run/abu-recovery.lock /opt/abu/bin/node /opt/abu/bin/abu-supervisor.mjs --restore-current' \

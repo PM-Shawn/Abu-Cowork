@@ -1,8 +1,9 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { testDir } from '../testing/fixtures';
 import { DockerDriver } from './dockerDriver';
 import { RunscDriver } from './runscDriver';
+import { setTaskFolderGrant } from './taskFolders';
 import { describe, expect, it } from 'vitest';
 import { environmentId, environmentLimits, proxyEnvironment, validateLimits } from './driver';
 import { dockerCreateArgs, taskRuntime } from './dockerDriver';
@@ -28,6 +29,28 @@ describe('environment limits and launch arguments', () => {
       expect(existsSync(workspace)).toBe(false);
       expect(existsSync(bundle)).toBe(false);
     } finally {
+      chmodSync(join(dir.path, 'envs'), 0o700);
+      dir.remove();
+    }
+  });
+  it('gives a runsc probe folder the abu group with setgid and gets access to it from envctl before removing it', async () => {
+    const dir = testDir();
+    const granted: { path: string; present: boolean }[] = [];
+    setTaskFolderGrant(async (dataDir, root, id) => {
+      granted.push({ path: root + '/' + id, present: existsSync(join(dataDir, root, id)) });
+    });
+    try {
+      mkdirSync(join(dir.path, 'envs'), { mode: 0 });
+      await new RunscDriver().withProbeDirectories(dir.path, 'probe', async () => {
+        const folder = statSync(join(dir.path, 'workspaces', 'probe'));
+        expect(folder.mode & 0o7777).toBe(0o2770);
+        if (process.platform === 'linux') expect(folder.gid).toBe(process.getegid!());
+        expect(granted).toEqual([]);
+      });
+      expect(granted).toEqual([{ path: 'workspaces/probe', present: true }]);
+      expect(existsSync(join(dir.path, 'workspaces', 'probe'))).toBe(false);
+    } finally {
+      setTaskFolderGrant(undefined);
       chmodSync(join(dir.path, 'envs'), 0o700);
       dir.remove();
     }

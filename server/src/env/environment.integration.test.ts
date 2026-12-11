@@ -1,6 +1,9 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { Script } from 'node:vm';
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, rm, truncate, writeFile } from 'node:fs/promises';
 import { hostname, totalmem } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { text } from 'node:stream/consumers';
@@ -9,9 +12,10 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { environmentLimits, type EnvHandle } from './driver';
+import { layerBytes, layerUsageScript } from './dockerDriver';
 import { takeEgressDomains } from './egressProxy';
 import { debPaths, packageFixture, wheelName } from './packageFixture';
-import { cgroupState, envctlSocket, RunscDriver } from './runscDriver';
+import { cgroupState, envctlSocket, envctlUsage, RunscDriver } from './runscDriver';
 import { selectEnvDriver, selectProbeDriver } from './select';
 import { serverConnectorProbe } from '../daemon/connectors';
 
@@ -70,6 +74,76 @@ it.skipIf(process.platform === 'win32')('detects the test marker in readable fil
   await writeFile(file, 'public');
   await writeFile(environ, 'CONTROL=public\0');
   expect(JSON.parse((await scan()).stdout)).toMatchObject({ files: [], environments: [], filesRead: 1, environmentsRead: 1 });
+});
+
+it.skipIf(process.platform === 'win32')('measures a writable layer by allocated blocks once per inode with the throwaway container script', async () => {
+  await mkdir('.agent', { recursive: true });
+  const root = await mkdtemp(resolve('.agent/w15-layer-'));
+  onTestFinished(async () => { await rm(root, { recursive: true }); });
+  const sparse = join(root, 'sparse');
+  await writeFile(sparse, '');
+  await truncate(sparse, 7 * 2 ** 30);
+  await link(sparse, join(root, 'link'));
+  await writeFile(join(root, 'data'), Buffer.alloc(2 ** 20, 1));
+  const expected = (await Promise.all([root, sparse, join(root, 'data')].map(path => lstat(path)))).reduce((sum, stat) => sum + stat.blocks * 512, 0);
+  const { stdout } = await execFileAsync(process.execPath, ['-e', layerUsageScript, root]);
+  expect(Number(stdout)).toBe(expected);
+  expect(Number(stdout)).toBeLessThan(2 * 2 ** 20 + 64 * 1024);
+});
+
+// The throwaway container is Linux, where the script reads a directory only through its descriptor.
+it.runIf(process.platform === 'linux')('measures a writable layer while a task swaps a directory for a link or a file, and counts nothing outside it', async () => {
+  await mkdir('.agent', { recursive: true });
+  const root = await mkdtemp(resolve('.agent/w15-layer-'));
+  onTestFinished(async () => { await rm(root, { recursive: true }); });
+  const layer = join(root, 'layer'), outside = join(root, 'outside');
+  await mkdir(join(layer, 'node_modules'), { recursive: true });
+  await mkdir(outside);
+  await writeFile(join(outside, 'large'), Buffer.alloc(16 * 2 ** 20, 1));
+  const churn = spawn(process.execPath, ['-e', `
+    const { mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } = require('node:fs');
+    const [modules, outside] = process.argv.slice(1);
+    const real = modules + '/pkg', parked = modules + '/pkg.real', link = modules + '/pkg.link';
+    mkdirSync(real);
+    writeFileSync(real + '/index.js', 'task file');
+    process.send('ready');
+    for (;;) {
+      symlinkSync(outside, link);
+      renameSync(real, parked);
+      renameSync(link, real);
+      rmSync(real);
+      writeFileSync(real, 'file');
+      rmSync(real);
+      renameSync(parked, real);
+    }`, join(layer, 'node_modules'), outside], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  onTestFinished(() => { churn.kill(); });
+  await once(churn, 'message');
+  // The script as the throwaway container runs it, many times within one process.
+  const script = new Script(layerUsageScript);
+  const require = createRequire(import.meta.url);
+  for (let run = 0; run < 5000; run++) {
+    let output = '';
+    script.runInNewContext({ require, process: { platform: process.platform, argv: ['node', layer], stdout: { write: (text: string) => { output = text; } } } });
+    expect(output).toMatch(/^\d+$/u);
+    expect(Number(output)).toBeLessThan(16 * 2 ** 20);
+  }
+}, 120_000);
+
+// ABU_DOCKER_TEST_IMAGE names a local image that contains node, for example node:22.18.0-bookworm.
+it.runIf(Boolean(process.env.ABU_DOCKER_TEST_IMAGE))('reads an overlay2 writable layer from a throwaway container, private folders included', { timeout: 120_000 }, async () => {
+  const image = process.env.ABU_DOCKER_TEST_IMAGE!;
+  const name = 'abu-w15-layer-' + process.pid;
+  const docker = async (args: string[]) => (await execFileAsync('docker', args)).stdout.trim();
+  await docker(['run', '-d', '--name', name, '--user', '1000:1000', image, 'sleep', '600']);
+  onTestFinished(async () => { await docker(['rm', '-f', name]); });
+  await docker(['exec', name, 'sh', '-c', 'mkdir -m 700 /tmp/private && truncate -s 1G /tmp/private/sparse && ln /tmp/private/sparse /tmp/private/link && head -c 8388608 /dev/zero > /tmp/private/data && sync']);
+  const [container] = JSON.parse(await docker(['container', 'inspect', name]));
+  expect(container.GraphDriver.Name).toBe('overlay2');
+  const apparent = Number(await docker(['container', 'inspect', '--size', '--format', '{{.SizeRw}}', name]));
+  expect(apparent).toBeGreaterThan(2 ** 30);
+  const measured = await layerBytes(docker, image, container.GraphDriver.Data.UpperDir);
+  expect(measured).toBeGreaterThanOrEqual(8 * 2 ** 20);
+  expect(measured).toBeLessThan(9 * 2 ** 20);
 });
 
 async function run(env: EnvHandle, cmd: string[], vars: Record<string, string> = {}) {
@@ -143,7 +217,8 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
       await rm(dir, { recursive: true });
       takeEgressDomains(id);
     });
-    await chmod(dir, 0o770);
+    // As the daemon makes every task folder: setgid, so what a task creates keeps the abu group.
+    await chmod(dir, 0o2770);
     env = await driver.create(id, opts);
     return { dir, id, env, opts, recreate: async () => env = await driver.create(id, opts) };
   }
@@ -299,7 +374,7 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
   it('opens a paused environment after the controlling process exits', async () => {
     const dir = await mkdtemp(join(workspaceBase, 'w6-restart-'));
     const id = basename(dir);
-    await chmod(dir, 0o770);
+    await chmod(dir, 0o2770);
     onTestFinished(async () => { await rm(dir, { recursive: true }); });
     const module = join(scratch, 'pause.mjs');
     await build({ stdin: { contents: `
@@ -433,6 +508,26 @@ describe.runIf(installed)('Linux W6 isolation', { timeout: 120_000 }, () => {
     const result = await run(env, ['dd', 'if=/dev/zero', 'of=/home/abu/quota', 'bs=1M', 'count=65', 'conv=fsync']);
     expect(result.code).toBeGreaterThan(0);
     expect(result.stderr).toMatch(/quota exceeded|No space left/iu);
+  });
+
+  it('measures the writable layer and the task folder by their project quota usage, removed files a task still holds open included', async context => {
+    const mount = await execFileAsync('findmnt', ['-no', 'OPTIONS', '-T', '/var/lib/abu/envs']);
+    context.skip(!/(?:^|,)(?:pquota|prjquota)(?:,|$)/u.test(mount.stdout.trim()), 'Filesystem has no project quotas');
+    const ended: Promise<string>[] = [];
+    // Hooks run last registered first: this one runs once the fixture's environment is deleted,
+    // which ends the holder.
+    onTestFinished(async () => { expect(await Promise.all(ended)).toEqual(['Environment disconnected']); });
+    const { env, id } = await fixture();
+    const before = await envctlUsage({ envId: id });
+    expect(before.includesWorkspace).toBe(true);
+    const holder = env.exec(['sh', '-c', [
+      'exec 3>/home/abu/held 4>/workspace/held',
+      'dd if=/dev/zero bs=1M count=8 conv=fsync >&3 2>/dev/null', 'dd if=/dev/zero bs=1M count=8 conv=fsync >&4 2>/dev/null',
+      'rm /home/abu/held /workspace/held', 'echo ready', 'exec sleep 600',
+    ].join('; ')], { cwd: '/workspace', env: {} });
+    ended.push(holder.exit.then(code => `exit ${code}`, (error: Error) => error.message));
+    await new Promise<void>(resolve => holder.stdout.on('data', (chunk: Buffer) => { if (chunk.toString().includes('ready')) resolve(); }));
+    expect((await envctlUsage({ envId: id })).bytes - before.bytes).toBeGreaterThanOrEqual(16 * 2 ** 20);
   });
 
   it('installs apt, pip and npm packages and runs HTTPS Git, curl and Node fetch through the proxy', async () => {

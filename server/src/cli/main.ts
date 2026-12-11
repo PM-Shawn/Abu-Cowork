@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { resolve } from 'node:path';
 import QRCode from 'qrcode';
 import { DEFAULT_ADMIN_SOCKET, WORKER_FILENAME, daemonOptionsFrom, startDaemon } from '../daemon/main';
 import { adminCall, AdminUnavailableError } from './adminClient';
@@ -14,6 +15,11 @@ const USAGE = [
   '  abu devices remove <编号>   移除设备',
   '  abu status [--wait]         查看服务器状态；--wait 等待服务器就绪',
   '  abu config set relay <地址> 使用自己部署的连接服务',
+  '  abu storage usage           查看占用空间',
+  '  abu update status|start|now|cancel   查看或管理云端更新',
+  '  abu backup create|list      创建备份或查看自动备份',
+  '  abu backup restore <文件>   从标准输入读取 age 身份并恢复备份',
+  '  abu backup undo             撤销恢复',
   '  abu daemon                  运行服务器（由系统服务启动）',
   '  abu daemon --admin-group <组名>  指定管理套接字的用户组，默认使用 abu',
   '',
@@ -111,6 +117,29 @@ export async function main(argv: string[]): Promise<number> {
     case 'status': {
       const status = values.wait ? await waitForDaemon(socket) : await adminCall(socket, 'status');
       process.stdout.write(`${JSON.stringify(status, null, 2)}\n`);
+      return 0;
+    }
+    case 'storage':
+    case 'backup':
+    case 'update': {
+      let result: unknown;
+      if (command === 'storage' && sub === 'usage') result = await adminCall(socket, 'storage.usage');
+      else if (command === 'update' && sub === 'status') result = await adminCall(socket, 'update.status');
+      else if (command === 'update' && sub === 'cancel') result = await adminCall(socket, 'update.cancel');
+      else if (command === 'update' && (sub === 'start' || sub === 'now')) result = await adminCall(socket, 'update.start', { mode: sub === 'now' ? 'now' : 'whenIdle' });
+      else if (command === 'backup' && sub === 'create') result = await adminCall(socket, 'backup.create');
+      else if (command === 'backup' && sub === 'list') result = await adminCall(socket, 'backup.list');
+      else if (command === 'backup' && sub === 'undo') result = await adminCall(socket, 'backup.undoRestore');
+      else if (command === 'backup' && sub === 'restore' && argument) {
+        if (process.stdin.isTTY) throw new Error('请通过标准输入提供 age 身份');
+        let input = '';
+        for await (const chunk of process.stdin) {
+          input += chunk.toString();
+          if (input.length > 256) throw new Error('age 身份格式错误');
+        }
+        result = await adminCall(socket, 'backup.restore', { file: resolve(argument), identity: input.trim() });
+      } else break;
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       return 0;
     }
     case 'config': {

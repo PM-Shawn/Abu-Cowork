@@ -34,6 +34,7 @@ export async function startLinkServices(input: {
   versions: ServerVersions;
   bindPort: number;
   gate: () => GateClient | undefined;
+  trialPending?: () => boolean;
   browser?: () => BrowserConnectionHandler | undefined;
 }): Promise<LinkServices> {
   const gate = input.gate();
@@ -48,7 +49,7 @@ export async function startLinkServices(input: {
   if (endpoint.endpointId !== input.identity.endpointId) throw new Error('iroh derived a different EndpointId from the server key');
 
   const router = new MethodRouter();
-  const registry = new SessionRegistry();
+  const registry = new SessionRegistry(input.trialPending);
   const events = createEventLog(input.store);
   const transfers = new TransferRegistry(input.store.now);
   registerCoreMethods(router, { store: input.store, registry, transfers, gate: input.gate });

@@ -97,7 +97,7 @@ describe('store', () => {
       store.close();
     });
 
-    it('migrates a schema version 1 database through each version, giving each operation an empty reminded_at', () => {
+    it('migrates a schema version 1 database through each version, giving each operation an empty reminded_at and each conversation an empty files_deleted_at', () => {
       const dir = testDir();
       dirs.push(dir);
       const path = join(dir.path, 'abu.db');
@@ -106,16 +106,18 @@ describe('store', () => {
       old.exec('PRAGMA user_version = 1');
       old.prepare(`INSERT INTO external_ops (id, run_id, conversation_id, tool_use_id, tool_name, input_digest, state, revision, started_at)
         VALUES ('op', 'r', 'c', 't', 'http_fetch', 'd', 'uncertain', 0, 0)`).run();
+      old.prepare("INSERT INTO conversations (id, title, location, status, created_at, updated_at, deleted_at) VALUES ('c', '', 'cloud', 'finished', 0, 0, 1)").run();
       old.close();
       const store = openStore(path, manualClock());
       expect(store.db.prepare('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
       expect(store.db.prepare('SELECT id, reminded_at FROM external_ops').all()).toEqual([{ id: 'op', reminded_at: null }]);
+      expect(store.db.prepare('SELECT id, files_deleted_at FROM conversations').all()).toEqual([{ id: 'c', files_deleted_at: null }]);
       expect(store.db.prepare('SELECT run_permission_ceiling FROM runs').all()).toEqual([]);
       expect(store.db.prepare('SELECT COUNT(*) AS n FROM handoff_receipts').get()).toEqual({ n: 0 });
       store.close();
     });
 
-    it('upgrades a schema version 5 database to 6, giving its conversations the current data number as the number of their places, and none when there is no number', () => {
+    it('upgrades a schema version 5 database to the current version, giving its conversations the current data number as the number of their places, and none when there is no number', () => {
       const open = (epoch: string | null) => {
         const dir = testDir();
         dirs.push(dir);
@@ -130,7 +132,7 @@ describe('store', () => {
         return openStore(path, manualClock());
       };
       const numbered = open('epoch-1');
-      expect(numbered.db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 6 });
+      expect(numbered.db.prepare('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
       expect(numbered.db.prepare('SELECT id,location_epoch FROM conversations ORDER BY id').all())
         .toEqual([{ id: 'cloud', location_epoch: 'epoch-1' }, { id: 'desk', location_epoch: 'epoch-1' }]);
       numbered.close();
@@ -154,7 +156,7 @@ describe('store', () => {
       old.prepare("INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at) VALUES('desk','Desk','device','epoch-1','d','finished',1,2)").run();
       old.close();
       const store = openStore(path, manualClock());
-      expect(store.db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 6 });
+      expect(store.db.prepare('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
       expect(store.db.prepare('SELECT id,location_epoch FROM conversations ORDER BY id').all())
         .toEqual([{ id: 'cloud', location_epoch: 'epoch-2' }, { id: 'desk', location_epoch: 'epoch-1' }]);
       store.close();

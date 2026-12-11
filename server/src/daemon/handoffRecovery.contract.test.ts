@@ -22,7 +22,7 @@ import { newRequestId } from '../testing/linkFixture';
 import { registerHandoffMethods } from './handoff';
 import { applyFileOps, renameAfterCommit } from './fileOps';
 import { registerMirrorMethods } from './mirrors';
-import { registerStorageMethods } from './storage';
+import { localSpaceMeter, registerStorageMethods } from './storage';
 import { registerRunMethods, RunService, startedRunService } from './runs';
 import { createTasks, registerTaskMethods } from './workspaces';
 import { openFileSession } from './testing/fileServer';
@@ -46,7 +46,7 @@ async function open() {
   const events = createEventLog(store);
   const router = new MethodRouter();
   const dir = store.dataDir;
-  const driver = new LocalEnvDriver(dir, 0, () => {});
+  const driver = new LocalEnvDriver(dir);
   const service = await RunService.start({ store, events: () => events, cpus: 2, totalMemoryBytes: 4 * 1024 ** 3,
     settings: () => ({ revision: 1, settings: { language: 'en-US', permissionMode: 'standard', activeModel: { providerId: 'p', modelId: 'm' } } }), deviceTools: () => [],
     envDriver: driver, imageVersion: 'test', resourceDir: dir, workerPath: join(dir, 'worker.mjs'),
@@ -56,7 +56,7 @@ async function open() {
   registerRunMethods(router, () => service);
   registerMirrorMethods(router, store, events);
   registerTaskMethods(router, createTasks(store, () => service));
-  const sweep = registerStorageMethods(router, store, service, driver);
+  const sweep = registerStorageMethods(router, store, service, driver, localSpaceMeter(dir));
   const desk = await openFileSession(store, { router, events });
   const deviceId = desk.device.deviceId;
   const folder = join(dir, 'conversations', 'notes');

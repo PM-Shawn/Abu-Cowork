@@ -1,10 +1,12 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, chownSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { RpcErrorCode } from '@abu/protocol';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { FileSource, Trigger } from '@/types/trigger';
+import { RpcFailure } from '../link/rpcFailure';
 import { openStore, type Store } from '../store/store';
+import { grantTaskFolders, setTaskFolderGrant, taskFolderConflict } from '../env/taskFolders';
 import { SqliteTriggers } from './stores';
 import { MAX_WATCHED_DIRECTORIES, MAX_WATCHED_ENTRIES, TriggerSources } from './triggers';
 
@@ -45,13 +47,8 @@ beforeEach(() => {
     (id, reason) => { failed.push({ id, reason }); });
 });
 
-function refusal(work: () => void): unknown {
-  try {
-    work();
-  } catch (error) {
-    return error;
-  }
-  return undefined;
+function refusal(check: Promise<void>): Promise<unknown> {
+  return check.then(() => undefined, (error: unknown) => error);
 }
 
 afterEach(() => {
@@ -187,7 +184,149 @@ it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
   },
 );
 
-it('stops a saved trigger that watches more folders than allowed and refuses to save one over either limit', () => {
+it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+  'gets access to a cloud folder from envctl before watching it, and once more when a task closes a folder in it meanwhile',
+  async () => {
+    const folder = addCloudFolder('shared');
+    const inner = join(folder, 'inner');
+    mkdirSync(inner);
+    const granted: string[] = [];
+    let opens = true;
+    // envctl gives the abu group what the task account has; the stand-in opens the folder a task closed.
+    setTaskFolderGrant(async (dir, root, id) => {
+      granted.push(root + '/' + id);
+      expect(dir).toBe(dataDir);
+      if (opens) chmodSync(inner, 0o755);
+    });
+    try {
+      chmodSync(inner, 0o000);
+      triggers.upsert(file);
+      sources.refresh();
+      await vi.waitFor(() => expect(granted).toEqual(['cloud-folders/shared']));
+      // The first scan runs once the grant has resolved.
+      await new Promise(resolve => setImmediate(resolve));
+      writeFileSync(join(folder, 'new.txt'), 'created');
+      sources.refresh();
+      await vi.waitFor(() => expect(published).toEqual([{ id: 'file', payload: { event: 'create', paths: ['new.txt'], watchPath: '.' } }]));
+      chmodSync(inner, 0o000);
+      sources.refresh();
+      await vi.waitFor(() => expect(granted).toHaveLength(2));
+      await vi.waitFor(() => expect(lstatSync(inner).mode & 0o777).toBe(0o755));
+      await new Promise(resolve => setImmediate(resolve));
+      writeFileSync(join(folder, 'later.txt'), 'created');
+      sources.refresh();
+      await vi.waitFor(() => expect(published.at(-1)).toEqual({ id: 'file', payload: { event: 'create', paths: ['later.txt'], watchPath: '.' } }));
+      expect(failed).toEqual([]);
+      // envctl cannot open it: one more attempt, then the trigger stops as before.
+      opens = false;
+      chmodSync(inner, 0o000);
+      sources.refresh();
+      await vi.waitFor(() => expect(failed).toEqual([{ id: 'file', reason: 'watchPermissionDenied' }]));
+      expect(granted).toHaveLength(3);
+    } finally {
+      setTaskFolderGrant(undefined);
+      chmodSync(inner, 0o755);
+    }
+  },
+);
+
+const settle = async () => {
+  for (let turn = 0; turn < 20; turn += 1) await new Promise(resolve => setImmediate(resolve));
+};
+
+// Review W15e finding 2: a grant may change the group and mode of files nobody wrote, which moves
+// their change time. That is no change to a file: modify follows size, modification time and inode.
+it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+  'reports no modify for files a grant gave group access and one for a file whose content changed',
+  async () => {
+    const folder = addCloudFolder('shared');
+    const inner = join(folder, 'inner');
+    mkdirSync(inner);
+    writeFileSync(join(folder, 'a.txt'), 'a', { mode: 0o640 });
+    writeFileSync(join(folder, 'b.txt'), 'b', { mode: 0o660 });
+    chmodSync(join(folder, 'a.txt'), 0o640);
+    let grants = 0;
+    // As envctl does for entries of the task account: the abu group, group read and write.
+    setTaskFolderGrant(async () => {
+      grants += 1;
+      for (const name of ['a.txt', 'b.txt']) {
+        const path = join(folder, name);
+        const stat = lstatSync(path);
+        chownSync(path, -1, stat.gid);
+        chmodSync(path, (stat.mode & 0o777) | 0o060);
+      }
+      chmodSync(inner, 0o755);
+    });
+    try {
+      triggers.upsert(file);
+      sources.refresh();
+      await vi.waitFor(() => expect(grants).toBe(1));
+      await settle();
+      // modify-after-grant: a task closes only the inner folder, so the watcher asks for access again.
+      chmodSync(join(folder, 'a.txt'), 0o640);
+      chmodSync(inner, 0o000);
+      sources.refresh();
+      await vi.waitFor(() => expect(grants).toBe(2));
+      await settle();
+      // modify-after-backup-grant: a backup asks for access to every task and cloud folder.
+      chmodSync(join(folder, 'a.txt'), 0o640);
+      await grantTaskFolders(dataDir);
+      sources.refresh();
+      await settle();
+      expect(grants).toBe(3);
+      // A change of permissions alone is no change to the file either.
+      chmodSync(join(folder, 'b.txt'), 0o600);
+      sources.refresh();
+      await settle();
+      expect(published).toEqual([]);
+      writeFileSync(join(folder, 'b.txt'), 'b and more');
+      sources.refresh();
+      await vi.waitFor(() => expect(published).toEqual([{ id: 'file', payload: { event: 'modify', paths: ['b.txt'], watchPath: '.' } }]));
+      // Content of the same size with another modification time.
+      writeFileSync(join(folder, 'a.txt'), 'z');
+      utimesSync(join(folder, 'a.txt'), new Date(start), new Date(start + 60_000));
+      sources.refresh();
+      await vi.waitFor(() => expect(published.at(-1)).toEqual({ id: 'file', payload: { event: 'modify', paths: ['a.txt'], watchPath: '.' } }));
+      expect(failed).toEqual([]);
+    } finally {
+      setTaskFolderGrant(undefined);
+      chmodSync(inner, 0o755);
+    }
+  },
+);
+
+// Review W15e, to be confirmed 3: saving a trigger reads its folder as watching it does, so the
+// server asks envctl for access first.
+it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+  'gets access to a cloud folder from envctl before checking the file source of a trigger being saved',
+  async () => {
+    const folder = addCloudFolder('shared');
+    const inner = join(folder, 'inner');
+    mkdirSync(inner);
+    const granted: string[] = [];
+    setTaskFolderGrant(async (_dir, root, id) => {
+      granted.push(root + '/' + id);
+      chmodSync(inner, 0o755);
+    });
+    try {
+      chmodSync(inner, 0o000);
+      await sources.check(file.source as FileSource);
+      expect(granted).toEqual(['cloud-folders/shared']);
+      // A grant that fails refuses the save with the grant's own error.
+      setTaskFolderGrant(async () => { throw new RpcFailure(RpcErrorCode.requestConflict, taskFolderConflict); });
+      await expect(sources.check(file.source as FileSource)).rejects.toMatchObject({ code: RpcErrorCode.requestConflict, message: taskFolderConflict });
+      // Without a grant the closed folder refuses the save as before.
+      setTaskFolderGrant(undefined);
+      chmodSync(inner, 0o000);
+      await expect(sources.check(file.source as FileSource)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    } finally {
+      setTaskFolderGrant(undefined);
+      chmodSync(inner, 0o755);
+    }
+  },
+);
+
+it('stops a saved trigger that watches more folders than allowed and refuses to save one over either limit', async () => {
   const wide = addCloudFolder('shared');
   for (let index = 0; index < MAX_WATCHED_DIRECTORIES; index += 1) mkdirSync(join(wide, `folder-${index}`));
   // The watched folder itself is one of the entries.
@@ -199,12 +338,12 @@ it('stops a saved trigger that watches more folders than allowed and refuses to 
   expect(failed).toEqual([{ id: 'file', reason: 'watchTooLarge' }]);
 
   // The watched folder itself is one of the folders.
-  expect(refusal(() => sources.check(file.source as FileSource))).toMatchObject({
+  expect(await refusal(sources.check(file.source as FileSource))).toMatchObject({
     code: RpcErrorCode.invalidParams, message: expect.stringContaining(String(MAX_WATCHED_DIRECTORIES)),
   });
-  expect(refusal(() => sources.check(crowdedSource))).toBeUndefined();
+  expect(await refusal(sources.check(crowdedSource))).toBeUndefined();
   writeFileSync(join(crowded, 'one-more.txt'), '');
-  expect(refusal(() => sources.check(crowdedSource))).toMatchObject({
+  expect(await refusal(sources.check(crowdedSource))).toMatchObject({
     code: RpcErrorCode.invalidParams, message: expect.stringContaining(String(MAX_WATCHED_ENTRIES)),
   });
 }, 60_000);

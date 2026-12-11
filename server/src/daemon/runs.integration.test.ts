@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import { createWriteStream, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -118,6 +119,87 @@ const RM = { id: 'call-rm', name: 'run_command', input: { command: 'rm -f note.t
 const WRITE = (content: string, file = 'note.txt') => ({ id: `call-write-${content}`, name: 'write_file', input: { path: file, content } });
 
 describe('RunService', () => {
+  it('ends a run with unreadable task files at its step boundary and allows queued work to proceed', async () => {
+    const held = heldAnswer();
+    const fixture = await open({ answer: script({ TASK_A: [() => held.promise], TASK_B: ['Finished.'] }) });
+    fixture.createConversation('a');
+    fixture.createConversation('b');
+    const id = fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+    await until(fixture, () => fixture.model.calls.length === 1);
+    fixture.service.enqueue({ conversationId: 'b', source: 'user', message: 'TASK_B', hidden: false });
+    await fixture.service.failForDisk(id, 'workspaceUnreadable', false);
+    held.release({ calls: [WRITE('CURRENT_STEP')] });
+    await until(fixture, stateIs(fixture, 'b', 'finished'));
+    expect(await fs.readFile(path.join(workspaceOf(fixture, 'a'), 'note.txt'), 'utf8')).toBe('CURRENT_STEP');
+    expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: 'workspaceUnreadable' });
+    expect(runStates(fixture.published, 'a').at(-1)).toMatchObject({ state: 'failed', reason: 'workspaceUnreadable' });
+  }, 60_000);
+
+  it.each(['lowSpace', 'writableLimit'] as const)('ends a run for %s at once, stopping its command and keeping the files it wrote', async reason => {
+    const fixture = await open({ answer: script({
+      TASK_A: [{ calls: [{ id: 'call-long', name: 'run_command', input: { command: 'echo partial > partial.txt; sleep 6013' } }] }, 'Not reached.'],
+      TASK_B: ['Finished.'],
+    }) });
+    fixture.createConversation('a');
+    fixture.createConversation('b');
+    const id = fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+    const partial = path.join(workspaceOf(fixture, 'a'), 'partial.txt');
+    while (!existsSync(partial)) await new Promise(resolve => setImmediate(resolve));
+    fixture.service.enqueue({ conversationId: 'b', source: 'user', message: 'TASK_B', hidden: false });
+    await fixture.service.failForDisk(id, reason, false);
+    await until(fixture, stateIs(fixture, 'b', 'finished'));
+    expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: reason });
+    expect(runStates(fixture.published, 'a').at(-1)).toMatchObject({ state: 'failed', reason });
+    expect(await fs.readFile(partial, 'utf8')).toBe('partial\n');
+    expect(fixture.model.calls.filter(call => JSON.stringify(call).includes('TASK_A'))).toHaveLength(1);
+    expect(execFileSync('ps', ['-axo', 'command'], { encoding: 'utf8' }).split('\n').map(line => line.trim())).not.toContain('sleep 6013');
+  }, 60_000);
+
+  it.each(['lowSpace', 'writableLimit'] as const)('interrupts the background commands of a run that ends for %s and keeps what they printed', async reason => {
+    const held = heldAnswer();
+    const fixture = await open({ answer: script({ TASK_A: [
+      { calls: [{ id: 'call-bg', name: 'run_command', input: { command: 'echo BG_MARKER; touch started; sleep 6029', background: true } }] },
+      () => held.promise,
+    ] }) });
+    fixture.createConversation('a');
+    const id = fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+    const started = path.join(workspaceOf(fixture, 'a'), 'started');
+    while (!existsSync(started)) await new Promise(resolve => setImmediate(resolve));
+    await until(fixture, () => fixture.model.calls.length === 2);
+    await fixture.service.failForDisk(id, reason, false);
+    await until(fixture, stateIs(fixture, 'a', 'failed'));
+    expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: reason });
+    const records = (fixture.store.db.prepare("SELECT record FROM background_jobs WHERE conversation_id = 'a'").all() as Array<{ record: string }>)
+      .map(row => JSON.parse(row.record) as Record<string, unknown>);
+    expect(records).toEqual([expect.objectContaining({ toolUseId: 'call-bg', status: 'interrupted', interrupted: true, done: true, output: 'BG_MARKER\n' })]);
+    expect(fixture.env.environments.get('a')!.processes.size).toBe(0);
+    expect(execFileSync('ps', ['-axo', 'command'], { encoding: 'utf8' }).split('\n').map(line => line.trim())).not.toContain('sleep 6029');
+  }, 60_000);
+
+  it('stops the environment of a run that ends for lowSpace without a project quota, keeps its files, and creates it again for the next run', async () => {
+    const fixture = await open({ answer: script({
+      TASK_A: [{ calls: [{ id: 'call-long', name: 'run_command', input: { command: 'echo partial > partial.txt; sleep 6047' } }] }, 'Not reached.'],
+      TASK_NEXT: ['Finished.'],
+    }) });
+    fixture.createConversation('a');
+    const id = fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+    const partial = path.join(workspaceOf(fixture, 'a'), 'partial.txt');
+    while (!existsSync(partial)) await new Promise(resolve => setImmediate(resolve));
+    await fixture.service.failForDisk(id, 'lowSpace', true);
+    await until(fixture, stateIs(fixture, 'a', 'failed'));
+    // The stop ends every process of the environment, so files they deleted and kept open give their space back.
+    expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: 'lowSpace', env_state: 'reclaimed' });
+    expect(fixture.env.environments.get('a')!.state).toBe('reclaimed');
+    expect(fixture.env.log.filter(entry => entry.endsWith(':a'))).toEqual(['create:a', 'reclaim:a']);
+    expect(await fs.readFile(partial, 'utf8')).toBe('partial\n');
+
+    fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_NEXT', hidden: false });
+    await until(fixture, stateIs(fixture, 'a', 'finished'));
+    expect(runsOf(fixture.store, 'a').map(run => run.state)).toEqual(['failed', 'finished']);
+    expect(fixture.env.log.filter(entry => entry.endsWith(':a'))).toEqual(['create:a', 'reclaim:a', 'create:a', 'pause:a']);
+    expect(await fs.readFile(partial, 'utf8')).toBe('partial\n');
+  }, 60_000);
+
   it.each([false, true])('reserves the package at a running step boundary before stopping (disk full: %s)', async full => {
     const first = heldAnswer();
     const fixture = await open({ answer: (_call, index) => index === 0 ? first.promise : 'Finished after writing' });
@@ -541,10 +623,15 @@ describe('RunService', () => {
       const undo = path.join(fixture.store.dataDir, 'backups', 'undo');
       await fs.mkdir(work);
       await fs.mkdir(undo, { recursive: true });
+      // The undo point is named by the time it was taken.
       await pipeline(createPayload(fixture.store, work, false, '1', { originalSize: 0, manifestSha256: '' }), createGzip(),
-        createWriteStream(path.join(undo, 'current.tar.gz')));
+        createWriteStream(path.join(undo, `${fixture.store.now()}.tar.gz`)));
       await desk.close();
-      await undoRestore(fixture.store, { stopRuns: () => fixture.service.halt(), restart: async () => { await fixture.reopen(); } });
+      // As the daemon does before a restore, the workers stop and their environments go.
+      await undoRestore(fixture.store, {
+        stopRuns: async () => { await fixture.service.halt(); await fixture.service.disposeRestoreEnvironments(); },
+        restart: async () => { await fixture.reopen(); },
+      });
       desk = await serve();
       // The restore cancelled the move back: the computer that asked gets `cancelled`.
       expect(await desk.client.call('handoff.pending', {})).toEqual({ items: [], nextAfter: null });
@@ -585,9 +672,12 @@ describe('RunService', () => {
       await fs.mkdir(work);
       await fs.mkdir(undo, { recursive: true });
       await pipeline(createPayload(fixture.store, work, false, '1', { originalSize: 0, manifestSha256: '' }), createGzip(),
-        createWriteStream(path.join(undo, 'current.tar.gz')));
+        createWriteStream(path.join(undo, `${fixture.store.now()}.tar.gz`)));
       await desk.close();
-      await undoRestore(fixture.store, { stopRuns: () => fixture.service.halt(), restart: async () => { await fixture.reopen(); } });
+      await undoRestore(fixture.store, {
+        stopRuns: async () => { await fixture.service.halt(); await fixture.service.disposeRestoreEnvironments(); },
+        restart: async () => { await fixture.reopen(); },
+      });
       desk = await serve();
       expect(await desk.client.call('handoff.toDevice.complete', { conversationId: 'writing', requestId, clientRequestId: newRequestId() }))
         .toEqual({ state: 'cancelled' });
@@ -703,6 +793,21 @@ describe('RunService', () => {
     } finally { await desk.close(); }
   }, 60_000);
   describe('queue', () => {
+    it('resumes after an update from the completed step with its tool result', async () => {
+      const held = heldAnswer();
+      const fixture = await open({ answer: script({ TASK_A: [() => held.promise, 'Finished.'] }) });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 1);
+      fixture.service.setUpdatePause(true, true);
+      held.release({ calls: [WRITE('REPORT')] });
+      await until(fixture, stateIs(fixture, 'a', 'queued'));
+      expect(fixture.model.calls).toHaveLength(1);
+      await fixture.restart();
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      expect(fixture.model.calls).toHaveLength(2);
+      expect(toolResults(fixture.model.calls[1]).write_file).toBeDefined();
+    }, 60_000);
     it('runs one task at a time on 2 cores 4 GB, pushes queue positions as they change, and starts the next run while one waits', async () => {
       const first = heldAnswer();
       const fixture = await open({ answer: script({
@@ -1378,6 +1483,7 @@ describe('RunService', () => {
       return {
         create: async (envId) => wrap(change.create ? await change.create(envId, await local.create(envId)) : await local.create(envId)),
         open: async (envId) => wrap(await local.open(envId)),
+        destroy: envId => local.destroy(envId),
       };
     }
 
@@ -1419,7 +1525,7 @@ describe('RunService', () => {
         answer: script({ TASK_A: ['A done.'] }),
         driver: {
           imageVersion: 'test-image',
-          envDriver: { create: (envId, opts) => created.create(envId, opts), open: (envId) => created.open(envId) },
+          envDriver: { create: (envId, opts) => created.create(envId, opts), open: envId => created.open(envId), destroy: envId => created.destroy(envId) },
         },
       });
       // The worker is spawned right after the environment exists; the stop comes before it answers.
@@ -1445,7 +1551,9 @@ describe('RunService', () => {
       const opened: { driver?: EnvDriver } = {};
       const fixture = await open({
         answer: script({ TASK_B: ['B done.'] }),
-        driver: { imageVersion: 'test-image', envDriver: { create: (envId, opts) => opened.driver!.create(envId, opts), open: (envId) => opened.driver!.open(envId) } },
+        driver: { imageVersion: 'test-image', envDriver: {
+          create: (envId, opts) => opened.driver!.create(envId, opts), open: envId => opened.driver!.open(envId), destroy: envId => opened.driver!.destroy(envId),
+        } },
       });
       opened.driver = localDriver(fixture, {
         create: (envId, handle) => {
@@ -1571,7 +1679,9 @@ describe('RunService', () => {
       const pausing: { started: boolean; driver?: EnvDriver } = { started: false };
       const fixture = await open({
         answer: script({ TASK_A: ['A done.'] }),
-        driver: { imageVersion: 'test-image', envDriver: { create: (envId, opts) => pausing.driver!.create(envId, opts), open: (envId) => pausing.driver!.open(envId) } },
+        driver: { imageVersion: 'test-image', envDriver: {
+          create: (envId, opts) => pausing.driver!.create(envId, opts), open: envId => pausing.driver!.open(envId), destroy: envId => pausing.driver!.destroy(envId),
+        } },
       });
       pausing.driver = localDriver(fixture, {
         pause: async (handle) => {

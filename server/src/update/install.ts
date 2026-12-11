@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   closeSync, copyFileSync, existsSync, fsyncSync, linkSync, mkdirSync, mkdtempSync, openSync,
-  readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
+  readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,7 +9,7 @@ import gt from 'semver/functions/gt.js';
 import type { Store } from '../store/store';
 import { mergeSnapshotDevices } from '../backup/devices';
 
-function versionId(id: string): string {
+export function versionId(id: string): string {
   if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:[.-][a-zA-Z0-9.-]+)?$/u.test(id)) throw new Error('Invalid update version');
   return id;
 }
@@ -44,7 +44,7 @@ export function updateSnapshot(store: Store, from: string, to: string): string {
   if (from === to || waitingForTasks(store)) throw new Error('Cannot snapshot this update while tasks are running or versions match');
   const update = join(store.dataDir, 'update');
   mkdirSync(update, { recursive: true, mode: 0o700 });
-  if (existsSync(join(update, 'pending'))) throw new Error('An update is already pending');
+  if (existsSync(join(update, 'pending')) || existsSync(join(update, 'activating'))) throw new Error('An update is already pending');
   const stage = mkdtempSync(join(update, '.snapshot-'));
   const snapshot = join(update, 'snapshot-' + from);
   try {
@@ -72,7 +72,7 @@ function replaceLink(root: string, stage: string, name: string, version: string)
 }
 
 /** The daemon owns this marker and its snapshot across systemd restarts. */
-export function markPendingUpdate(data: string, from: string, to: string): void {
+export function markPendingUpdate(data: string, from: string, to: string, marker: 'pending' | 'activating' = 'pending'): void {
   versionId(from);
   versionId(to);
   const update = join(data, 'update');
@@ -81,9 +81,24 @@ export function markPendingUpdate(data: string, from: string, to: string): void 
   const stage = mkdtempSync(join(update, '.pending-'));
   try {
     writeFileSync(join(stage, 'marker'), JSON.stringify({ from, to }), { mode: 0o600, flush: true });
-    linkSync(join(stage, 'marker'), join(update, 'pending'));
+    linkSync(join(stage, 'marker'), join(update, marker));
     syncFile(update);
   } finally { rmSync(stage, { recursive: true, force: true }); }
+}
+
+/** The update helper refused the update before it changed anything, so no supervisor recovery is due. */
+export function clearRefusedUpdate(data: string, from: string, to: string): void {
+  const activating = join(data, 'update', 'activating');
+  const marker = JSON.parse(readFileSync(activating, 'utf8'));
+  if (marker.from !== from || marker.to !== to) throw new Error('Update marker belongs to a different update');
+  unlinkSync(activating);
+  syncFile(dirname(activating));
+}
+
+export function markActivated(data: string) {
+  const update = join(data, 'update');
+  renameSync(join(update, 'activating'), join(update, 'pending'));
+  syncFile(update);
 }
 
 /** The privileged helper only changes names inside the root-owned installation directory. */
@@ -111,6 +126,14 @@ export function restoreUpdateSnapshot(install: string, data: string): void {
   versionId(to);
   const current = realpathSync(join(install, 'current'));
   if (basename(current) !== from || dirname(current) !== realpathSync(join(install, 'versions'))) throw new Error('Update snapshot version mismatch');
+  restoreSnapshotData(data, from, to);
+}
+
+export function restoreSnapshotData(data: string, from: string, to: string) {
+  versionId(from);
+  versionId(to);
+  const marker = JSON.parse(readFileSync(join(data, 'update/pending'), 'utf8'));
+  if (marker.from !== from || marker.to !== to) throw new Error('Update snapshot version mismatch');
   const snapshot = join(data, 'update', 'snapshot-' + from);
   const stage = mkdtempSync(join(data, '.restore-update-'));
   try {
@@ -121,7 +144,7 @@ export function restoreUpdateSnapshot(install: string, data: string): void {
       db.exec('PRAGMA journal_mode=DELETE');
       db.exec('PRAGMA synchronous=FULL');
       const now = Date.now();
-      const error = '新版本启动失败，已恢复上一个版本';
+      const error = 'healthCheckFailed';
       const status = { state: 'rolledBack', fromVersion: from, toVersion: to, error };
       db.exec('BEGIN IMMEDIATE');
       // The new number comes first, so `mergeSnapshotDevices` sees snapshot places as preceding the rollback.

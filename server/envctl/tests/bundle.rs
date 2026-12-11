@@ -15,10 +15,13 @@ fn bundle_limits_mounts_and_service_cgroup_are_independent_of_the_daemon() {
     assert_eq!(config["linux"]["resources"]["pids"]["limit"], 1024);
     assert_eq!(config["linux"]["cgroupsPath"], "/system.slice/abu-envctl.service/task-7");
     assert_eq!(config["process"]["user"]["uid"], 1000);
+    // Linux check W15 item 11: a task opens at most 8192 files at once.
+    assert_eq!(config["process"]["rlimits"], serde_json::json!([{"type":"RLIMIT_NOFILE","hard":8192,"soft":8192}]));
     let skills = config["mounts"].as_array().unwrap().iter().find(|m| m["destination"] == "/opt/abu-skills").unwrap();
     assert!(skills["options"].as_array().unwrap().contains(&"ro".into()));
     let service = include_str!("../abu-envctl.service");
-    for directive in ["User=root", "Group=abu", "Delegate=yes", "ExecStart=/opt/abu/bin/abu-envctl"] {
+    // Walks keep a fixed number of descriptors open; the limit leaves room for many environments at once.
+    for directive in ["User=root", "Group=abu", "Delegate=yes", "ExecStart=/opt/abu/bin/abu-envctl", "LimitNOFILE=65536"] {
         assert!(service.lines().any(|line| line == directive));
     }
 }

@@ -598,6 +598,7 @@ const CLOUD_ACTIONS = new Set([
   'localStep.lookup', 'localStep.begin', 'localStep.complete',
   'device.describe', 'server.get', 'server.forget', 'pair.register',
   'link.open', 'link.send', 'link.read', 'link.close', 'bulk.download', 'bulk.upload',
+  'backup.choose', 'backup.receive', 'backup.remove', 'backup.open', 'backup.upload', 'backup.close',
   'library.snapshot', 'library.apply', 'migration.read', 'migration.save',
   'upload.scan', 'upload.speed', 'upload.speedTest', 'upload.prepare', 'upload.list', 'upload.update', 'upload.chunk', 'upload.forget',
   'upload.created', 'writeBack.folder', 'writeBack.list', 'writeBack.save', 'writeBack.forget', 'writeBack.chooseFolder', 'writeBack.inspect', 'writeBack.download',

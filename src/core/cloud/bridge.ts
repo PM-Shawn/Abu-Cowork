@@ -14,6 +14,7 @@ export type CloudAction =
   | 'interruptions.list' | 'interruptions.dismiss' | 'mirror.watch'
   | 'device.describe' | 'server.get' | 'server.forget' | 'pair.register'
   | 'link.open' | 'link.send' | 'link.read' | 'link.close' | 'bulk.download' | 'bulk.upload'
+  | 'backup.choose' | 'backup.receive' | 'backup.remove' | 'backup.open' | 'backup.upload' | 'backup.close'
   | 'library.snapshot' | 'library.apply' | 'migration.read' | 'migration.save'
   | 'upload.scan' | 'upload.speed' | 'upload.speedTest'
   | 'upload.prepare' | 'upload.list' | 'upload.update' | 'upload.chunk' | 'upload.forget' | 'upload.created'

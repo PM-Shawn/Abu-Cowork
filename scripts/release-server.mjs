@@ -13,6 +13,9 @@ const root = resolve(import.meta.dirname, '..');
 const server = join(root, 'server');
 const nodeVersion = '24.14.0';
 const runscVersion = '20261207.1';
+const envctlProtocolFile = join(server, 'envctl/protocol.json');
+const envctlProtocol = JSON.parse(await readFile(envctlProtocolFile, 'utf8')).version;
+if (!Number.isSafeInteger(envctlProtocol) || envctlProtocol < 1) throw new Error('Invalid envctl protocol version');
 const main = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 const opts = parseArgs({ args: main ? process.argv.slice(2) : [], options: {
   arch: { type: 'string' },
@@ -175,10 +178,15 @@ async function prepareNative(program) {
   await copyFile(source, join(destination, addon));
 }
 
-export async function bundlePrograms(program) {
+export async function bundlePrograms(program, release) {
   await mkdir(join(program, 'bin'), { recursive: true });
   await mkdir(join(program, 'supervisor'), { recursive: true });
   run(process.execPath, [join(root, 'scripts/build-server.mjs')]);
+  const define = release ? {
+    __ABU_RELEASE_PUBLIC_KEY__: JSON.stringify(release.key),
+    __ABU_RELEASE_CN__: JSON.stringify(release.cn),
+    __ABU_RELEASE_GLOBAL__: JSON.stringify(release.global),
+  } : {};
   await build({
     entryPoints: [join(server, 'dist/abu.mjs')],
     outfile: join(program, 'bin/abu-server.mjs'),
@@ -187,11 +195,25 @@ export async function bundlePrograms(program) {
     platform: 'node',
     target: 'node24',
     external: ['@abu/link-native'],
+    define,
     // The package's `main` is a UMD build whose `require` calls the bundler cannot follow.
     alias: { 'jsonc-parser': 'jsonc-parser/lib/esm/main.js' },
     banner: { js: "import { createRequire as __releaseRequire } from 'node:module';\nconst require = __releaseRequire(import.meta.url);" },
   });
   await buildWorker({ outfile: join(program, 'bin/abu-worker.mjs') });
+  await build({
+    entryPoints: [join(server, 'src/update/dockerMain.ts')], outfile: join(program, 'bin/abu-docker-update.mjs'),
+    format: 'esm', platform: 'node', target: 'node24', bundle: true,
+  });
+  await build({
+    entryPoints: [join(server, 'src/update/host.ts')],
+    outfile: join(program, 'supervisor/abu-update.mjs'),
+    format: 'esm', platform: 'node', target: 'node24', bundle: true, define,
+    loader: { '.sql': 'text' },
+    // The release check reaches the link session, which parses JSONC: the same ESM build as the server's.
+    alias: { 'jsonc-parser': 'jsonc-parser/lib/esm/main.js' },
+    banner: { js: "import { createRequire as __hostRequire } from 'node:module'; const require = __hostRequire(import.meta.url);" },
+  });
   await build({
     entryPoints: [join(server, 'src/update/supervisor.ts')],
     outfile: join(program, 'supervisor/abu-supervisor.mjs'),
@@ -203,6 +225,8 @@ export async function bundlePrograms(program) {
   await cp(join(server, 'migrations'), join(program, 'migrations'), { recursive: true });
   await cp(join(root, 'builtin-skills'), join(program, 'resources/builtin-skills'), { recursive: true });
   await copyFile(join(server, 'envctl/abu-envctl.service'), join(program, 'supervisor/abu-envctl.service'));
+  // The install command copies supervisor/ to installed-tools; the update helper reads the protocol there.
+  await copyFile(envctlProtocolFile, join(program, 'supervisor/envctl-protocol.json'));
   await writeFile(join(program, 'bin/abu'), [
     '#!/bin/sh',
     'set -eu',
@@ -296,7 +320,7 @@ async function buildRelease(stage, cn, global, key) {
   await mkdir(join(program, 'supervisor'), { recursive: true });
   await mkdir(join(program, 'node/bin'), { recursive: true });
   await prepareNative(program);
-  await bundlePrograms(program);
+  await bundlePrograms(program, { cn, global, key: publicKey.export({ type: 'spki', format: 'der' }).toString('base64') });
 
   const nodeName = `node-v${nodeVersion}-linux-${arch}`;
   const node = await verifiedDownload(`https://nodejs.org/dist/v${nodeVersion}`, `${nodeName}.tar.xz`, 'SHASUMS256.txt', 'sha256', stage);
@@ -346,7 +370,19 @@ async function buildRelease(stage, cn, global, key) {
     const path = join(output, name);
     files[name] = { sha256: await digest(path, 'sha256'), size: (await stat(path)).size, version };
   }
-  const manifest = Buffer.from(`${JSON.stringify({ version, imageVersion, files }, null, 2)}\n`);
+  let containers;
+  if (inputs.has('containers.json')) {
+    containers = JSON.parse(await readFile(join(opts.assets, 'containers.json'), 'utf8'));
+    for (const cpu of architectures) {
+      for (const kind of ['server', 'task', 'connector']) {
+        if (!/^[a-z0-9][a-z0-9.:-]*(?:\/[a-z0-9][a-z0-9._-]*)+@sha256:[0-9a-f]{64}$/.test(containers[cpu]?.[kind])) {
+          throw new Error(`Expected the published OCI digest for ${cpu}/${kind}`);
+        }
+      }
+    }
+    if (Object.keys(containers).some(cpu => !architectures.includes(cpu))) throw new Error('Unexpected OCI architecture');
+  }
+  const manifest = releaseManifest({ version, imageVersion, files, containers }, new Date());
   await writeFile(join(output, 'latest.json'), manifest);
   await writeFile(join(output, 'latest.json.sig'), sign(null, manifest, key));
   await writeFile(join(output, 'latest.json.sshsig'), sshManifest(manifest, key, publicKey));
@@ -354,13 +390,21 @@ async function buildRelease(stage, cn, global, key) {
   console.log(`Release: ${relative(root, target)}/${artifact}`);
 }
 
+/**
+ * The signed manifest; `issuedAt` lets a server refuse a manifest older than one it accepted, and
+ * `envctlProtocol` lets its update helper refuse a release the installed abu-envctl cannot serve.
+ */
+export function releaseManifest({ version, imageVersion, files, containers }, issuedAt) {
+  return Buffer.from(`${JSON.stringify({ version, imageVersion, issuedAt: issuedAt.toISOString(), envctlProtocol, files, containers }, null, 2)}\n`);
+}
+
 export function programEntries(cpu) {
   return [
-    'bin/abu', 'bin/abu-server.mjs', 'bin/abu-worker.mjs', 'node/bin/node', 'migrations/0001_init.sql', 'migrations/0002_automations.sql',
+    'bin/abu', 'bin/abu-server.mjs', 'bin/abu-worker.mjs', 'bin/abu-docker-update.mjs', 'node/bin/node', 'migrations/0001_init.sql', 'migrations/0002_automations.sql',
     'migrations/0003_external_ops_reminded_at.sql', 'migrations/0004_cloud_transfers.sql', 'migrations/0005_handoff_storage.sql',
-    'migrations/0006_location_epoch.sql',
+    'migrations/0006_location_epoch.sql', 'migrations/0007_conversation_files_deleted.sql',
     'resources/builtin-skills/init/SKILL.md',
-    'supervisor/abu-envctl', 'supervisor/abu-envctl.service', 'supervisor/runsc', 'supervisor/abu-supervisor.mjs',
+    'supervisor/abu-envctl', 'supervisor/abu-envctl.service', 'supervisor/envctl-protocol.json', 'supervisor/runsc', 'supervisor/abu-supervisor.mjs', 'supervisor/abu-update.mjs',
     'supervisor/gvisor-bin/gvisor_sentry',
     'node_modules/@abu/link-native/index.cjs', 'node_modules/@abu/link-native/package.json',
     `node_modules/@abu/link-native/abu-link-native.linux-${cpu}-gnu.node`,

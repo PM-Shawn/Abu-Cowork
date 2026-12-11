@@ -1,13 +1,24 @@
-import { existsSync, mkdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import {
+  chmodSync, closeSync, constants, existsSync, ftruncateSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync,
+  statSync, symlinkSync, writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
+import { environmentLimits } from '../env/driver';
+import { EnvctlFailure } from '../env/runscDriver';
+import { setTaskFolderGrant } from '../env/taskFolders';
 import { createEventLog } from '../link/events';
 import { MethodRouter } from '../link/session';
 import { LocalEnvDriver } from './testing/localEnvDriver';
 import { RunService } from './runs';
 import { testStore } from '../testing/fixtures';
+import {
+  checkDiskSpace, deleteConversationFiles, diskPressureFailures, fileBytes, localSpaceMeter, lowSpaceWatch, notifyLowSpace, recordStorageChange,
+  registerManagementSettings, registerStorageMethods, reserveSpace, startStorageMonitor, storageUsage, type EnvironmentUsage,
+} from './storage';
 import { registerDevice } from '../store/devices';
-import { checkDiskSpace, deleteConversationFiles, diskPressureFailures, notifyLowSpace, recordStorageChange, registerManagementSettings, registerStorageMethods, reserveSpace, startStorageMonitor, storageUsage } from './storage';
 
 const gib = 2 ** 30;
 const fixtures: ReturnType<typeof testStore>[] = [];
@@ -18,56 +29,294 @@ function setup() {
 }
 afterEach(() => { for (const fixture of fixtures.splice(0)) fixture.dispose(); });
 
-const scanFault = vi.hoisted(() => ({ directory: '' }));
+const scanFault = vi.hoisted(() => ({ directory: '', swap: '', swapTo: '' }));
 vi.mock('node:fs', async original => {
   const fs = await original<typeof import('node:fs')>();
   return { ...fs, readdirSync(...args: Parameters<typeof fs.readdirSync>) {
     const entries = fs.readdirSync(...args);
-    if (args[0] === scanFault.directory) {
+    if (scanFault.directory && fs.realpathSync.native(String(args[0])) === scanFault.directory) {
       scanFault.directory = '';
       fs.unlinkSync(join(String(args[0]), 'removed'));
     }
     return entries;
+  }, openSync(...args: Parameters<typeof fs.openSync>) {
+    // A task replaces the directory with a link after the walk saw a directory there.
+    if (scanFault.swap && String(args[0]).endsWith('/' + scanFault.swap)) {
+      scanFault.swap = '';
+      fs.renameSync(String(args[0]), String(args[0]) + '.moved');
+      fs.symlinkSync(scanFault.swapTo, String(args[0]));
+    }
+    return fs.openSync(...args);
   } };
 });
 
-it('continues measuring other runs when a listed workspace entry disappears', async () => {
+const allocated = (...paths: string[]) => paths.reduce((sum, path) => sum + lstatSync(path).blocks * 512, 0);
+
+/** A writable layer measured without the task folder. */
+const separate = (bytes: number) => ({ bytes, includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: false });
+
+function runningConversation(store: ReturnType<typeof testStore>['store'], id: string) {
+  store.db.prepare("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES(?,'','cloud','running',0,0)").run(id);
+  store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,env_state) VALUES(?,?,'user','running','running')").run(id, id);
+  mkdirSync(join(store.dataDir, 'workspaces', id), { recursive: true });
+}
+
+it('skips a workspace entry that a task removes after it was listed and fails no run', async () => {
   const { store } = setup();
-  for (const id of ['one', 'two']) {
-    store.db.prepare("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES(?,'','cloud','running',0,0)").run(id);
-    store.db.prepare("INSERT INTO runs(id,conversation_id,source,state) VALUES(?,?,'user','running')").run(id, id);
-    mkdirSync(join(store.dataDir, 'workspaces', id), { recursive: true });
-  }
+  for (const id of ['one', 'two']) runningConversation(store, id);
   const workspace = join(store.dataDir, 'workspaces/one');
   writeFileSync(join(workspace, 'removed'), 'content');
+  writeFileSync(join(workspace, 'kept'), 'content');
   scanFault.directory = workspace;
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   try {
     const failRun = vi.fn(async () => {});
-    const upperBytes = vi.fn(async () => 0);
-    const stop = startStorageMonitor(store, createEventLog(store), { failRun, upperBytes, cleanDeleted: async () => {} });
+    const local = localSpaceMeter(store.dataDir);
+    const workspaceBytes = vi.fn(local.workspaceBytes);
+    const environmentBytes = vi.fn(async () => separate(0));
+    const stop = startStorageMonitor(store, createEventLog(store), {
+      failRun, meter: { workspaceBytes, environmentBytes }, cleanDeleted: async () => {},
+    });
     await stop();
-    expect(failRun.mock.calls).toEqual([['one', '任务文件夹里有无法读取的内容']]);
-    expect(upperBytes).toHaveBeenCalledWith('two');
+    expect(failRun).not.toHaveBeenCalled();
+    expect(await workspaceBytes.mock.results[0].value).toBe(allocated(workspace, join(workspace, 'kept')));
+    expect(environmentBytes.mock.calls).toEqual([['one'], ['two']]);
   } finally {
     scanFault.directory = '';
     vi.useRealTimers();
   }
+}, 30_000);
+
+it('skips a directory a task replaces with a link to another folder after the walk saw it', () => {
+  const { store } = setup();
+  const workspace = join(store.dataDir, 'workspaces/one');
+  const outside = join(store.dataDir, 'outside');
+  mkdirSync(join(workspace, 'swapped'), { recursive: true });
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'large'), Buffer.alloc(2 ** 20, 1));
+  writeFileSync(join(workspace, 'kept'), 'kept');
+  for (const content of [false, true]) {
+    scanFault.swap = 'swapped';
+    scanFault.swapTo = outside;
+    try {
+      const measured = fileBytes(workspace, { content, checkReadableFiles: true, entryOverhead: 1 });
+      // The workspace and `kept` are counted; the link that took the directory's place is gone from the walk.
+      expect(measured).toBe(content ? 2 + 4 : 2 + allocated(workspace, join(workspace, 'kept')));
+    } finally {
+      scanFault.swap = '';
+      if (existsSync(join(workspace, 'swapped.moved'))) {
+        rmSync(join(workspace, 'swapped'));
+        renameSync(join(workspace, 'swapped.moved'), join(workspace, 'swapped'));
+      }
+    }
+  }
 });
 
-it('counts conversations, shared cloud folders and backups separately and keeps symlinks inside the accounting boundary', () => {
+// The walk reaches entries through the directory it holds open (/proc/self/fd), which only Linux offers.
+it.runIf(process.platform === 'linux')('never counts or opens what a link swapped in for a task directory points at', async () => {
+  const { store } = setup();
+  const workspace = join(store.dataDir, 'workspaces/task');
+  const outside = join(store.dataDir, 'outside');
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(outside);
+  const big = openSync(join(outside, 'big'), 'w');
+  ftruncateSync(big, 1_000_000_007);
+  closeSync(big);
+  expect(spawnSync('mkfifo', [join(outside, 'f')]).status).toBe(0);
+  // Another process blocks in opening the FIFO for writing until something opens it for reading.
+  const writer = spawn(process.execPath, ['-e', 'require("node:fs").openSync(process.argv[1], "w")', join(outside, 'f')], { stdio: 'ignore' });
+  const churn = spawn(process.execPath, ['-e', `
+    const { mkdirSync, renameSync, symlinkSync, writeFileSync } = require('node:fs');
+    const [workspace, outside] = process.argv.slice(1);
+    const real = workspace + '/d', parked = workspace + '/d.real', link = workspace + '/d.link';
+    mkdirSync(real);
+    writeFileSync(real + '/f', 'task file');
+    process.send('ready');
+    for (;;) {
+      symlinkSync(outside, link);
+      renameSync(real, parked);
+      renameSync(link, real);
+      renameSync(real, link);
+      renameSync(parked, real);
+      renameSync(link, workspace + '/d.old');
+    }`, workspace, outside], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  try {
+    await once(churn, 'message');
+    for (let run = 0; run < 3000; run++) {
+      expect(fileBytes(workspace, { entryOverhead: 4096, content: true, checkReadableFiles: true })).toBeLessThan(1_000_000_007);
+      expect(fileBytes(workspace)).toBeLessThan(1_000_000_007);
+    }
+    expect(writer.exitCode).toBeNull();
+  } finally {
+    churn.kill();
+    // Release the writer by opening the FIFO for reading ourselves.
+    closeSync(openSync(join(outside, 'f'), constants.O_RDONLY | constants.O_NONBLOCK));
+    writer.kill();
+  }
+}, 120_000);
+
+it('measures allocated blocks and counts a hard-linked file once', () => {
+  const { store } = setup();
+  const upper = join(store.dataDir, 'envs/one/upper');
+  mkdirSync(upper, { recursive: true });
+  const sparse = join(upper, 'sparse');
+  const fd = openSync(sparse, 'w');
+  ftruncateSync(fd, 7 * gib);
+  closeSync(fd);
+  linkSync(sparse, join(upper, 'link-1'));
+  linkSync(sparse, join(upper, 'link-2'));
+  writeFileSync(join(upper, 'data'), Buffer.alloc(2 ** 20, 1));
+  linkSync(join(upper, 'data'), join(upper, 'data-link'));
+  const measured = fileBytes(upper);
+  expect(measured).toBe(allocated(upper, sparse, join(upper, 'data')));
+  expect(measured).toBeLessThan(2 * 2 ** 20 + 64 * 1024);
+  expect(diskPressureFailures([{ runId: 'one', upperBytes: measured, workspaceBytes: 0, initialWorkspaceBytes: 0, startedAt: 0, projectQuota: false }], new Map(), 100 * gib, undefined)).toEqual([]);
+});
+
+it('fails a run whose measurement fails and keeps measuring the others', async () => {
+  const { store } = setup();
+  for (const id of ['one', 'two']) runningConversation(store, id);
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const failRun = vi.fn(async () => {});
+    const environmentBytes = vi.fn(async (id: string) => {
+      if (id === 'one') throw new Error('Cannot measure the environment');
+      return separate(0);
+    });
+    const stop = startStorageMonitor(store, createEventLog(store), {
+      failRun, meter: { workspaceBytes: async () => 0, environmentBytes }, cleanDeleted: async () => {},
+    });
+    await stop();
+    expect(failRun.mock.calls).toEqual([['one', 'workspaceUnreadable', false]]);
+    expect(environmentBytes.mock.calls).toEqual([['one'], ['two']]);
+    expect(String(logged.mock.calls[0])).toContain('Cannot measure the environment');
+  } finally {
+    logged.mockRestore();
+    vi.useRealTimers();
+  }
+}, 30_000);
+
+it('measures the workspace a local test environment writes in, where the real drivers mount it, and fails no run', async () => {
+  const { store } = setup();
+  const driver = new LocalEnvDriver(join(store.dataDir, 'testing-environments'), { dataDir: store.dataDir });
+  const conversation = store.db.prepare("INSERT INTO conversations(id,title,location,workspace_kind,workspace_id,status,created_at,updated_at) VALUES(?,'','cloud',?,?,'running',0,0)");
+  conversation.run('one', 'empty', null);
+  conversation.run('two', 'cloudFolder', 'shared');
+  const run = store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,env_state) VALUES(?,?,'user','running','running')");
+  run.run('one', 'one');
+  run.run('two', 'two');
+  const options = (workspace: { kind: 'empty' | 'cloudFolder'; id: string }) => ({ workspace, imageVersion: '1', imageKind: 'task' as const, limits: environmentLimits(4 * gib) });
+  // As with the real drivers, an environment needs its folder to exist.
+  await expect(driver.create('one', options({ kind: 'empty', id: 'one' }))).rejects.toThrow('ENOENT');
+  mkdirSync(join(store.dataDir, 'workspaces', 'one'), { recursive: true });
+  mkdirSync(join(store.dataDir, 'cloud-folders', 'shared'), { recursive: true });
+  await (await driver.create('one', options({ kind: 'empty', id: 'one' }))).file.write({ root: 'workspace', path: 'note.txt' }, Buffer.from('report'));
+  await (await driver.create('two', options({ kind: 'cloudFolder', id: 'shared' }))).file.write({ root: 'workspace', path: 'data.csv' }, Buffer.from('a,b'));
+  expect(readFileSync(join(store.dataDir, 'workspaces', 'one', 'note.txt'), 'utf8')).toBe('report');
+  expect(readFileSync(join(store.dataDir, 'cloud-folders', 'shared', 'data.csv'), 'utf8')).toBe('a,b');
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  try {
+    const failRun = vi.fn(async () => {});
+    const local = localSpaceMeter(store.dataDir);
+    const workspaceBytes = vi.fn(local.workspaceBytes);
+    const environmentBytes = vi.fn(async () => separate(0));
+    const stop = startStorageMonitor(store, createEventLog(store), {
+      failRun, meter: { workspaceBytes, environmentBytes }, cleanDeleted: async () => {},
+    });
+    await stop();
+    expect(failRun).not.toHaveBeenCalled();
+    expect(environmentBytes.mock.calls).toEqual([['one'], ['two']]);
+    // The running runs first, then the first daily usage scan.
+    expect(workspaceBytes.mock.calls).toEqual([['workspaces', 'one'], ['cloud-folders', 'shared'], ['workspaces', 'one'], ['cloud-folders', 'shared']]);
+  } finally {
+    vi.useRealTimers();
+    for (const id of ['one', 'two']) await driver.destroy(id);
+  }
+}, 30_000);
+
+it('counts conversations, shared cloud folders and backups separately and keeps symlinks inside the accounting boundary', async () => {
   const { store } = setup();
   store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('one','','cloud','finished',0,0)");
+  const tree = (dir: string) => [join(store.dataDir, dir), join(store.dataDir, dir, 'file')];
   for (const dir of ['workspaces/one', 'conversations/one', 'cloud-folders/shared', 'backups/auto', 'envs/one/upper']) {
     mkdirSync(join(store.dataDir, dir), { recursive: true });
     writeFileSync(join(store.dataDir, dir, 'file'), 'abc');
   }
   symlinkSync(join(store.dataDir, 'backups'), join(store.dataDir, 'workspaces/one/ref'));
-  const usage = storageUsage(store);
-  expect(usage).toMatchObject({ conversations: [{ conversationId: 'one', bytes: 9 }], cloudFolders: 3, backups: 3, capacityKind: 'disk' });
+  const conversation = allocated(...tree('workspaces/one'), join(store.dataDir, 'workspaces/one/ref'), ...tree('conversations/one'), ...tree('envs/one/upper'));
+  const folders = allocated(...tree('cloud-folders/shared')), backups = allocated(...tree('backups/auto'));
+  const usage = await storageUsage(store, localSpaceMeter(store.dataDir));
+  expect(usage).toMatchObject({ conversations: [{ conversationId: 'one', bytes: conversation }], cloudFolders: folders, backups, capacityKind: 'disk' });
   expect(usage.totalBytes).toBeGreaterThan(0);
-  expect(store.db.prepare('SELECT sum(bytes) AS n FROM storage_usage').get()).toEqual({ n: 15 });
+  expect(store.db.prepare('SELECT sum(bytes) AS n FROM storage_usage').get()).toEqual({ n: conversation + folders + backups });
 });
+
+it('measures task folders through the environment meter, which reads folders the server account cannot', async () => {
+  const { store } = setup();
+  store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('one','','cloud','finished',0,0)");
+  for (const dir of ['workspaces/one', 'conversations/one', 'cloud-folders/shared', 'envs/one/upper']) mkdirSync(join(store.dataDir, dir), { recursive: true });
+  const locked = join(store.dataDir, 'workspaces/one/tmp.private');
+  mkdirSync(locked, { mode: 0o000 });
+  try {
+    const meter = { workspaceBytes: vi.fn(async () => 7 * 4096), environmentBytes: vi.fn(async () => separate(5 * 4096)) };
+    const usage = await storageUsage(store, meter);
+    expect(meter.workspaceBytes.mock.calls).toEqual([['workspaces', 'one'], ['cloud-folders', 'shared']]);
+    expect(meter.environmentBytes.mock.calls).toEqual([['one']]);
+    expect(usage).toMatchObject({ conversations: [{ conversationId: 'one', bytes: 12 * 4096 + allocated(join(store.dataDir, 'conversations/one')) }], cloudFolders: 7 * 4096 });
+  } finally { chmodSync(locked, 0o700); }
+});
+
+it('counts a task folder once when the environment project quota already covers it', async () => {
+  const { store } = setup();
+  store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('one','','cloud','finished',0,0)");
+  for (const dir of ['workspaces/one', 'conversations/one', 'cloud-folders/shared', 'envs/one/upper']) mkdirSync(join(store.dataDir, dir), { recursive: true });
+  const meter = { workspaceBytes: vi.fn(async () => 7 * 4096), environmentBytes: vi.fn(async () => ({ bytes: 9 * 4096, includesWorkspace: true, initialWorkspaceBytes: 4096, projectQuota: true })) };
+  const usage = await storageUsage(store, meter);
+  expect(meter.workspaceBytes.mock.calls).toEqual([['cloud-folders', 'shared']]);
+  expect(usage.conversations).toEqual([{ conversationId: 'one', title: '', bytes: 9 * 4096 + allocated(join(store.dataDir, 'conversations/one')) }]);
+});
+
+it('keeps the last size of a conversation whose tree a task changed while envctl read it, and fails on other envctl errors', async () => {
+  const { store } = setup();
+  store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('one','','cloud','finished',0,0)");
+  for (const dir of ['workspaces/one', 'conversations/one', 'envs/one/upper']) mkdirSync(join(store.dataDir, dir), { recursive: true });
+  recordStorageChange(store, 'conversation', 'one', 777);
+  const failing = (retryable: boolean) => ({
+    workspaceBytes: async () => 0,
+    environmentBytes: async (): Promise<EnvironmentUsage> => { throw new EnvctlFailure('Not a directory (os error 20)', retryable); },
+  });
+  expect((await storageUsage(store, failing(true))).conversations).toEqual([{ conversationId: 'one', title: '', bytes: 777 }]);
+  await expect(storageUsage(store, failing(false))).rejects.toThrow('Not a directory');
+});
+
+it('charges a run its project quota once and keeps a run whose tree a task changed during the measurement', async () => {
+  const { store } = setup();
+  for (const id of ['one', 'two', 'three']) {
+    runningConversation(store, id);
+    mkdirSync(join(store.dataDir, 'envs', id, 'upper'), { recursive: true });
+  }
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const failRun = vi.fn(async () => {});
+    const workspaceBytes = vi.fn(async () => 0);
+    const environmentBytes = vi.fn(async (id: string) => {
+      if (id === 'two') throw new EnvctlFailure('No such file or directory (os error 2)', true);
+      return { bytes: id === 'one' ? 21 * gib : 0, includesWorkspace: id === 'one', initialWorkspaceBytes: 0, projectQuota: id === 'one' };
+    });
+    const stop = startStorageMonitor(store, createEventLog(store), {
+      failRun, meter: { workspaceBytes, environmentBytes }, cleanDeleted: async () => {},
+    });
+    await stop();
+    expect(failRun.mock.calls).toEqual([['one', 'writableLimit', false]]);
+    // The running runs, then the daily scan; the project quota of `one` covers its task folder.
+    expect(workspaceBytes.mock.calls).toEqual([['workspaces', 'three'], ['workspaces', 'three']]);
+  } finally {
+    logged.mockRestore();
+    vi.useRealTimers();
+  }
+}, 30_000);
 
 it('accounts for file growth and replacement in the same SQLite transaction as the writer', () => {
   const { store } = setup();
@@ -132,18 +381,138 @@ it('publishes storage.low below either threshold at most once in 24 hours across
 it('selects runs above their writable limit and the largest measured growth when less than 5 GiB remains', () => {
   const old = new Map([['one', 18 * gib], ['two', gib], ['three', 6 * gib]]);
   const current = [
-    { runId: 'one', upperBytes: 21 * gib, workspaceBytes: 0 },
-    { runId: 'two', upperBytes: gib, workspaceBytes: 3 * gib },
-    { runId: 'three', upperBytes: 6 * gib, workspaceBytes: gib },
+    { runId: 'one', upperBytes: 21 * gib, workspaceBytes: 0, initialWorkspaceBytes: 0, startedAt: 3, projectQuota: false },
+    { runId: 'two', upperBytes: gib, workspaceBytes: 3 * gib, initialWorkspaceBytes: 0, startedAt: 1, projectQuota: false },
+    { runId: 'three', upperBytes: 6 * gib, workspaceBytes: gib, initialWorkspaceBytes: 0, startedAt: 2, projectQuota: false },
   ];
-  expect(diskPressureFailures(current, old, 4 * gib)).toEqual([
-    { runId: 'one', reason: 'writableLimit' }, { runId: 'two', reason: 'lowSpace' },
+  expect(diskPressureFailures(current, old, 4 * gib, 10)).toEqual([
+    { runId: 'one', reason: 'writableLimit', stopEnvironment: false }, { runId: 'two', reason: 'lowSpace', stopEnvironment: true },
   ]);
-  expect(diskPressureFailures(current.slice(1), old, 5 * gib)).toEqual([]);
-  expect(diskPressureFailures(current.slice(1), new Map(), 4 * gib)).toEqual([]);
+  expect(diskPressureFailures(current.slice(1), old, 5 * gib, undefined)).toEqual([]);
+  // A run with a project quota that grew most stops with its environment kept.
+  const quota = current.map(run => ({ ...run, projectQuota: true }));
+  expect(diskPressureFailures(quota.slice(1), old, 4 * gib, 10)).toEqual([{ runId: 'two', reason: 'lowSpace', stopEnvironment: false }]);
 });
 
-it('releases a completed environment before removing its conversation through the registered method', async () => {
+it('stops the most recently started run at each check while less than 5 GiB remains and no run measures any growth', () => {
+  const run = (runId: string, startedAt: number, projectQuota = false) =>
+    ({ runId, upperBytes: gib, workspaceBytes: gib, initialWorkspaceBytes: 0, startedAt, projectQuota });
+  // Without project quotas a task can hide what it writes in files it deleted and keeps open.
+  let running = [run('first', 1_000), run('third', 3_000), run('second', 2_000)];
+  const previous = new Map(running.map(({ runId }) => [runId, 2 * gib]));
+  const stopped: string[] = [];
+  for (let check = 0; check < 4; check++) {
+    const failures = diskPressureFailures(running, previous, 4 * gib, 3_000);
+    expect(failures.length).toBeLessThanOrEqual(1);
+    for (const failure of failures) expect(failure).toMatchObject({ reason: 'lowSpace', stopEnvironment: true });
+    stopped.push(...failures.map(({ runId }) => runId));
+    running = running.filter(({ runId }) => !stopped.includes(runId));
+  }
+  expect(stopped).toEqual(['third', 'second', 'first']);
+  // A run measured for the first time has no growth either.
+  expect(diskPressureFailures([run('a', 1), run('b', 2)], new Map(), 4 * gib, 2)).toEqual([{ runId: 'b', reason: 'lowSpace', stopEnvironment: true }]);
+  // A run that started after space ran low did not hide what made it low, so it is not stopped without growth.
+  expect(diskPressureFailures([run('a', 1), run('b', 2)], new Map(), 4 * gib, 1)).toEqual([{ runId: 'a', reason: 'lowSpace', stopEnvironment: true }]);
+  expect(diskPressureFailures([run('b', 2)], new Map(), 4 * gib, 1)).toEqual([]);
+  // A run stopped for its writable limit is not stopped twice.
+  expect(diskPressureFailures([run('a', 1), { ...run('b', 2), upperBytes: 21 * gib }], new Map(), 4 * gib, 2))
+    .toEqual([{ runId: 'b', reason: 'writableLimit', stopEnvironment: false }, { runId: 'a', reason: 'lowSpace', stopEnvironment: true }]);
+  expect(diskPressureFailures([run('a', 1), run('b', 2)], previous, 5 * gib, undefined)).toEqual([]);
+  // A project quota charges every file a task keeps, so runs with one stop only for their growth.
+  expect(diskPressureFailures([run('a', 1, true), run('b', 2, true)], previous, 4 * gib, 2)).toEqual([]);
+});
+
+it('stops no run without growth that started after space ran low, and logs once per low-space episode that none was stopped', () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    let now = 1_000;
+    const check = lowSpaceWatch(() => now);
+    const run = (runId: string, startedAt: number) =>
+      ({ runId, upperBytes: gib, workspaceBytes: gib, initialWorkspaceBytes: 0, startedAt, projectQuota: false });
+    // Space runs low: the newest run that had started stops, and its environment stops with it.
+    expect(check([run('old', 500), run('older', 400)], new Map(), 4 * gib)).toEqual([{ runId: 'old', reason: 'lowSpace', stopEnvironment: true }]);
+    now = 31_000;
+    expect(check([run('older', 400)], new Map(), 4 * gib)).toEqual([{ runId: 'older', reason: 'lowSpace', stopEnvironment: true }]);
+    // Runs that started after space ran low are not stopped in turn, and that is logged once.
+    now = 61_000;
+    expect(check([run('fresh', 40_000)], new Map(), 4 * gib)).toEqual([]);
+    now = 91_000;
+    expect(check([run('fresh', 40_000), run('fresher', 70_000)], new Map(), 4 * gib)).toEqual([]);
+    expect(warn.mock.calls).toEqual([[`Disk space is low (${4 * gib} bytes free) and no run that started before it ran low is left to stop`]]);
+    // A run that grows is still stopped.
+    now = 121_000;
+    expect(check([run('fresh', 40_000), run('fresher', 70_000)], new Map([['fresh', 2 * gib], ['fresher', gib]]), 4 * gib))
+      .toEqual([{ runId: 'fresher', reason: 'lowSpace', stopEnvironment: true }]);
+    // Space recovers, which ends the episode; the next one stops the runs that had started by then.
+    now = 151_000;
+    expect(check([run('fresh', 40_000)], new Map(), 6 * gib)).toEqual([]);
+    now = 181_000;
+    expect(check([run('fresh', 40_000), run('late', 170_000)], new Map(), 4 * gib)).toEqual([{ runId: 'late', reason: 'lowSpace', stopEnvironment: true }]);
+    now = 211_000;
+    expect(check([run('fresh', 40_000)], new Map(), 4 * gib)).toEqual([{ runId: 'fresh', reason: 'lowSpace', stopEnvironment: true }]);
+    now = 241_000;
+    expect(check([run('new', 220_000)], new Map(), 3 * gib)).toEqual([]);
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(warn.mock.calls[1]).toEqual([`Disk space is low (${3 * gib} bytes free) and no run that started before it ran low is left to stop`]);
+  } finally { warn.mockRestore(); }
+});
+
+it('leaves a run with a project quota its writable limit on top of what its task folder held when the environment was created', async () => {
+  // The project quota covers the writable layer and the task folder together.
+  expect(diskPressureFailures([
+    { runId: 'uploaded', upperBytes: 23 * gib, workspaceBytes: 0, initialWorkspaceBytes: 4 * gib, startedAt: 0, projectQuota: true },
+    { runId: 'grown', upperBytes: 25 * gib, workspaceBytes: 0, initialWorkspaceBytes: 4 * gib, startedAt: 0, projectQuota: true },
+    { runId: 'plain', upperBytes: 21 * gib, workspaceBytes: 0, initialWorkspaceBytes: 0, startedAt: 0, projectQuota: false },
+  ], new Map(), 100 * gib, undefined)).toEqual([
+    { runId: 'grown', reason: 'writableLimit', stopEnvironment: false }, { runId: 'plain', reason: 'writableLimit', stopEnvironment: false },
+  ]);
+  const { store } = setup();
+  for (const id of ['uploaded', 'grown']) runningConversation(store, id);
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  try {
+    const failRun = vi.fn(async () => {});
+    const stop = startStorageMonitor(store, createEventLog(store), {
+      failRun, cleanDeleted: async () => {}, meter: {
+        workspaceBytes: async () => 0,
+        environmentBytes: async id => ({ bytes: (id === 'grown' ? 25 : 23) * gib, includesWorkspace: true, initialWorkspaceBytes: 4 * gib, projectQuota: true }),
+      },
+    });
+    await stop();
+    expect(failRun.mock.calls).toEqual([['grown', 'writableLimit', false]]);
+  } finally { vi.useRealTimers(); }
+});
+
+it('stops a run after ten measurements in a row found its tree changed, and at once when its folder is gone', async () => {
+  const { store } = setup();
+  for (const id of ['changing', 'settling', 'removed']) runningConversation(store, id);
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const failRun = vi.fn(async (id: string) => { store.db.prepare("UPDATE runs SET state='failed' WHERE id=?").run(id); });
+    const cleanDeleted = vi.fn(async () => {});
+    // The check under way: each one ends by cleaning deleted conversations.
+    const check = () => cleanDeleted.mock.calls.length + 1;
+    const environmentBytes = vi.fn(async (id: string) => {
+      if (id === 'removed') throw new EnvctlFailure('No such file or directory (os error 2)', false);
+      if (id === 'changing' || check() !== 5) throw new EnvctlFailure('No such file or directory (os error 2)', true);
+      return separate(0);
+    });
+    const stop = startStorageMonitor(store, createEventLog(store), { failRun, cleanDeleted, meter: { workspaceBytes: async () => 0, environmentBytes } });
+    for (let tick = 1; tick <= 10; tick++) {
+      if (tick > 1) await vi.advanceTimersByTimeAsync(30_000);
+      await vi.waitFor(() => expect(cleanDeleted).toHaveBeenCalledTimes(tick));
+      if (tick === 9) expect(failRun.mock.calls).toEqual([['removed', 'workspaceUnreadable', false]]);
+    }
+    await stop();
+    // `settling` measured once in between, so it never failed ten times in a row.
+    expect(failRun.mock.calls).toEqual([['removed', 'workspaceUnreadable', false], ['changing', 'workspaceUnreadable', false]]);
+  } finally {
+    logged.mockRestore();
+    vi.useRealTimers();
+  }
+}, 30_000);
+
+it.each(['paused', 'reclaimed'] as const)('releases a %s environment before removing its conversation through the registered method', async state => {
   const { store } = setup();
   const driver = new LocalEnvDriver(join(store.dataDir, 'testing-environments'));
   const runs = await RunService.start({
@@ -153,11 +522,12 @@ it('releases a completed environment before removing its conversation through th
   });
   try {
     store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('one','','cloud','finished',0,0)");
-    store.db.exec("INSERT INTO runs(id,conversation_id,source,state,env_state) VALUES ('r','one','user','finished','paused')");
+    store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,env_state) VALUES ('r','one','user','finished',?)").run(state);
     const handle = await driver.create('one');
     await handle.pause();
+    if (state === 'reclaimed') await handle.reclaim();
     const router = new MethodRouter();
-    const cleanDeleted = registerStorageMethods(router, store, runs, driver);
+    const cleanDeleted = registerStorageMethods(router, store, runs, driver, localSpaceMeter(store.dataDir));
     const params = { id: 'one', clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' };
     const context = { prepared: undefined } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
     await router.get('conversations.delete')!(params, context);
@@ -167,16 +537,228 @@ it('releases a completed environment before removing its conversation through th
   } finally { await runs.halt(); }
 });
 
+it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('gets access to a task folder from envctl before it deletes the folder', async () => {
+  const { store } = setup();
+  const driver = new LocalEnvDriver(join(store.dataDir, 'testing-environments'));
+  const runs = await RunService.start({
+    store, events: () => createEventLog(store), envDriver: driver, imageVersion: 'test', workerPath: '', resourceDir: store.dataDir,
+    settings: () => ({ revision: 1, settings: {} }), cpus: 2, totalMemoryBytes: 4 * gib, deviceTools: () => [],
+    egress: () => { throw new Error('Unexpected task execution'); },
+  });
+  const granted: string[] = [];
+  setTaskFolderGrant(async (dataDir, root, id) => {
+    granted.push(root + '/' + id);
+    chmodSync(join(dataDir, root, id, 'private'), 0o700);
+  });
+  try {
+    store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('one','','cloud','finished',0,0)");
+    // A folder the task closed even to the daemon's account; the stand-in for envctl opens it.
+    mkdirSync(join(store.dataDir, 'workspaces/one/private'), { recursive: true });
+    writeFileSync(join(store.dataDir, 'workspaces/one/private/result'), 'result');
+    chmodSync(join(store.dataDir, 'workspaces/one/private'), 0o000);
+    const router = new MethodRouter();
+    const cleanDeleted = registerStorageMethods(router, store, runs, driver, localSpaceMeter(store.dataDir));
+    const context = { prepared: undefined } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
+    await router.get('conversations.delete')!({ id: 'one', clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' }, context);
+    await cleanDeleted();
+    expect(granted).toEqual(['workspaces/one']);
+    expect(existsSync(join(store.dataDir, 'workspaces/one'))).toBe(false);
+  } finally {
+    setTaskFolderGrant(undefined);
+    if (existsSync(join(store.dataDir, 'workspaces/one/private'))) chmodSync(join(store.dataDir, 'workspaces/one/private'), 0o700);
+    await runs.halt();
+  }
+});
+
+it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('skips a deleted conversation whose files cannot be removed, removes the others, measures the day and tries it again later', async () => {
+  const { store, clock } = setup();
+  const driver = new LocalEnvDriver(join(store.dataDir, 'testing-environments'));
+  const runs = await RunService.start({
+    store, events: () => createEventLog(store), envDriver: driver, imageVersion: 'test', workerPath: '', resourceDir: store.dataDir,
+    settings: () => ({ revision: 1, settings: {} }), cpus: 2, totalMemoryBytes: 4 * gib, deviceTools: () => [],
+    egress: () => { throw new Error('Unexpected task execution'); },
+  });
+  const locked = join(store.dataDir, 'workspaces/one/locked');
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    for (const id of ['one', 'two', 'kept']) {
+      store.db.prepare("INSERT INTO conversations(id,title,location,status,created_at,updated_at,deleted_at) VALUES(?,'','cloud','finished',0,0,?)")
+        .run(id, id === 'kept' ? null : 1);
+      mkdirSync(join(store.dataDir, 'workspaces', id), { recursive: true });
+    }
+    mkdirSync(join(store.dataDir, 'envs/kept/upper'), { recursive: true });
+    // An entry the server account cannot remove.
+    mkdirSync(locked);
+    writeFileSync(join(locked, 'file'), 'kept');
+    chmodSync(locked, 0o500);
+    const cleanDeleted = registerStorageMethods(new MethodRouter(), store, runs, driver, localSpaceMeter(store.dataDir));
+    const environmentBytes = vi.fn(async () => separate(0));
+    const stop = startStorageMonitor(store, createEventLog(store), {
+      cleanDeleted, failRun: async () => {}, meter: { workspaceBytes: localSpaceMeter(store.dataDir).workspaceBytes, environmentBytes },
+    });
+    await stop();
+    expect(existsSync(join(store.dataDir, 'workspaces/two'))).toBe(false);
+    expect(existsSync(join(locked, 'file'))).toBe(true);
+    // The log names the conversation and the error (EACCES on Linux, ENOTEMPTY on macOS).
+    expect(logged.mock.calls.find(args => args.includes('one'))?.at(-1)).toMatchObject({ code: expect.stringMatching(/^(?:EACCES|ENOTEMPTY)$/) });
+    // The day's measurement still ran.
+    expect(environmentBytes.mock.calls).toEqual([['kept']]);
+    chmodSync(locked, 0o700);
+    clock.advance(30_000);
+    await cleanDeleted();
+    expect(existsSync(join(store.dataDir, 'workspaces/one'))).toBe(false);
+  } finally {
+    if (existsSync(locked)) chmodSync(locked, 0o700);
+    logged.mockRestore();
+    vi.useRealTimers();
+    await runs.halt();
+  }
+});
+
+// Review W15e finding 3: a deleted conversation whose files or environment cannot be removed is tried
+// again after 30 seconds, then after twice as long each time up to an hour, and an error that stays
+// the same is logged once an hour. A conversation whose files are gone is not taken up again.
+it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('tries a deleted conversation again later and later, logs the same error once an hour and leaves a cleaned one alone', async () => {
+  const { store, clock } = setup();
+  const driver = new LocalEnvDriver(join(store.dataDir, 'testing-environments'));
+  const runs = await RunService.start({
+    store, events: () => createEventLog(store), envDriver: driver, imageVersion: 'test', workerPath: '', resourceDir: store.dataDir,
+    settings: () => ({ revision: 1, settings: {} }), cpus: 2, totalMemoryBytes: 4 * gib, deviceTools: () => [],
+    egress: () => { throw new Error('Unexpected task execution'); },
+  });
+  const locked = join(store.dataDir, 'workspaces/one/locked');
+  const start = clock();
+  const attempts: Record<string, number[]> = { one: [], two: [], three: [] };
+  const seconds = () => (clock() - start) / 1000;
+  // The grant runs once per attempt at a conversation's files; with the local driver it changes nothing.
+  setTaskFolderGrant(async (_dataDir, _root, id) => { attempts[id].push(seconds()); });
+  const destroy = driver.destroy.bind(driver);
+  driver.destroy = async id => {
+    if (id !== 'three') return destroy(id);
+    attempts.three.push(seconds());
+    throw new Error('Environment did not stop');
+  };
+  const logs: Record<string, number[]> = { one: [], two: [], three: [] };
+  const logged = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+    for (const id of Object.keys(logs)) if (args.includes(id)) logs[id].push(seconds());
+  });
+  try {
+    for (const id of ['one', 'two', 'three']) {
+      store.db.prepare("INSERT INTO conversations(id,title,location,status,created_at,updated_at,deleted_at) VALUES(?,'','cloud','finished',0,0,1)").run(id);
+      mkdirSync(join(store.dataDir, 'workspaces', id), { recursive: true });
+    }
+    store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,env_state) VALUES('run-three','three','user','finished','paused')").run();
+    mkdirSync(locked);
+    writeFileSync(join(locked, 'file'), 'kept');
+    chmodSync(locked, 0o500);
+    const cleanDeleted = registerStorageMethods(new MethodRouter(), store, runs, driver, localSpaceMeter(store.dataDir));
+    // Three hours of the monitor's checks, one every ten seconds.
+    for (let tick = 0; tick <= 1080; tick += 1) {
+      await cleanDeleted();
+      clock.advance(10_000);
+    }
+    const tries = [0, 30, 90, 210, 450, 930, 1890, 3810, 7410];
+    expect(attempts.one).toEqual(tries);
+    expect(attempts.three).toEqual(tries);
+    expect(attempts.two).toEqual([0]);
+    expect(existsSync(join(store.dataDir, 'workspaces/two'))).toBe(false);
+    expect(logs.one).toEqual([0, 3810, 7410]);
+    expect(logs.three).toEqual([0, 3810, 7410]);
+    expect(logs.two).toEqual([]);
+    // Once its files can go, the conversation is cleaned at its next try and then left alone.
+    chmodSync(locked, 0o700);
+    driver.destroy = destroy;
+    for (let tick = 0; tick <= 400; tick += 1) {
+      await cleanDeleted();
+      clock.advance(10_000);
+    }
+    expect(attempts.one).toEqual([...tries, 11010]);
+    expect(existsSync(join(store.dataDir, 'workspaces/one'))).toBe(false);
+    // The environment stops this time, so the grant before the files go is the attempt's second step.
+    expect(attempts.three).toEqual([...tries, 11010]);
+    expect(existsSync(join(store.dataDir, 'workspaces/three'))).toBe(false);
+    expect(attempts.two).toEqual([0]);
+  } finally {
+    if (existsSync(locked)) chmodSync(locked, 0o700);
+    setTaskFolderGrant(undefined);
+    logged.mockRestore();
+    await runs.halt();
+  }
+}, 60_000);
+
+it('finishes interrupted environment disposal before restarting tasks and keeps workspace files', async () => {
+  const { store } = setup();
+  const root = join(store.dataDir, 'environments');
+  const driver = new LocalEnvDriver(root);
+  const options = { store, envDriver: driver, imageVersion: '1', cpus: 2, totalMemoryBytes: 4 * gib,
+    workerPath: '', resourceDir: root, events: () => createEventLog(store), settings: () => undefined, deviceTools: () => [],
+    egress: () => { throw new Error('Unexpected task'); } };
+  const runs = await RunService.start(options);
+  const insert = store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,env_state) VALUES(?,?,'user','finished',?)");
+  for (const state of ['paused', 'reclaimed', 'running']) insert.run(state, state, state);
+  await (await driver.create('paused')).pause();
+  await (await driver.create('reclaimed')).reclaim();
+  await driver.create('running');
+  mkdirSync(join(store.dataDir, 'workspaces'));
+  writeFileSync(join(store.dataDir, 'workspaces', 'result'), 'saved file');
+  await runs.halt();
+  const destroy = driver.destroy.bind(driver);
+  driver.destroy = async id => {
+    await destroy(id);
+    if (id === 'reclaimed') throw new Error('Receipt lost');
+  };
+  await expect(runs.disposeRestoreEnvironments()).rejects.toThrow('Receipt lost');
+  expect(store.db.prepare("SELECT env_state FROM runs WHERE id='paused'").get()?.env_state).toBe('none');
+  expect(store.db.prepare("SELECT env_state FROM runs WHERE id='running'").get()?.env_state).toBe('running');
+  driver.destroy = destroy;
+  const reopened = await RunService.start(options);
+  try {
+    expect(store.db.prepare("SELECT env_state FROM runs WHERE id='reclaimed'").get()?.env_state).toBe('none');
+  } finally { await reopened.halt(); }
+  await reopened.disposeRestoreEnvironments();
+  expect(driver.environments.size).toBe(0);
+  expect(store.db.prepare("SELECT id FROM runs WHERE env_state!='none'").all()).toEqual([]);
+  expect(readFileSync(join(store.dataDir, 'workspaces', 'result'), 'utf8')).toBe('saved file');
+});
+
 it('reports the hardware concurrency default and persists changes to concurrency and automatic updates', async () => {
   const { store } = setup();
   const router = new MethodRouter();
   registerManagementSettings(router, store, 6, 12 * gib);
-  const context = { device: { deviceId: 'desktop' }, session: { presence: { allowRemoteControl: false } } } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
-  expect(await router.get('settings.get')!({}, context)).toEqual({ concurrency: 3, autoUpdate: false, autoBackup: false, allowRemoteControl: false });
+  const context = { device: { deviceId: 'desktop', type: 'desktop' }, session: { presence: { allowRemoteControl: false } } } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
+  expect(await router.get('settings.get')!({}, context)).toEqual({ concurrency: 3, autoUpdate: false, autoBackup: false, backupKeySet: false, allowRemoteControl: false });
   await router.get('settings.patch')!({ concurrency: 2, autoUpdate: true, clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' }, context);
   const again = new MethodRouter();
   registerManagementSettings(again, store, 6, 12 * gib);
   expect(await again.get('settings.get')!({}, context)).toMatchObject({ concurrency: 2, autoUpdate: true });
+  mkdirSync(join(store.dataDir, 'backups/undo'), { recursive: true });
+  writeFileSync(join(store.dataDir, 'backups/undo', store.now() + '.tar.gz'), '');
+  expect(await again.get('settings.get')!({}, context)).toMatchObject({ undoRestoreAt: store.now() });
+});
+
+it.each(['mobile', 'web'] as const)('refuses server storage and settings methods from a paired %s device', async type => {
+  const { store } = setup();
+  const router = new MethodRouter();
+  registerManagementSettings(router, store, 6, 12 * gib);
+  const driver = new LocalEnvDriver(join(store.dataDir, 'testing-environments'));
+  const runs = await RunService.start({
+    store, events: () => createEventLog(store), envDriver: driver, imageVersion: 'test', workerPath: '', resourceDir: store.dataDir,
+    settings: () => ({ revision: 1, settings: {} }), cpus: 2, totalMemoryBytes: 4 * gib, deviceTools: () => [],
+    egress: () => { throw new Error('Unexpected task execution'); },
+  });
+  try {
+    registerStorageMethods(router, store, runs, driver, localSpaceMeter(store.dataDir));
+    const context = { device: { deviceId: 'phone', type }, session: { presence: { allowRemoteControl: true } } } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
+    const calls = [
+      ['storage.usage', {}], ['settings.get', {}],
+      ['settings.patch', { concurrency: 1, clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' }],
+    ] as const;
+    for (const [method, params] of calls) {
+      await expect(async () => router.get(method)!(params as never, context)).rejects.toMatchObject({ code: -32600, message: 'Server management requires a paired desktop' });
+    }
+    expect(store.db.prepare("SELECT value FROM settings WHERE key='concurrency'").get()).toBeUndefined();
+  } finally { await runs.halt(); }
 });
 
 it('allocates a 256 MiB reserve and releases it before writing the low-space event', () => {

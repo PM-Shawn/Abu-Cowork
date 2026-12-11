@@ -30,6 +30,9 @@ interface JobInput {
 /** One instance per execution environment. The daemon owns the durable record store. */
 export class EnvBackgroundJobs {
   private readonly sessions = new Map<string, ExecSession>();
+  // Settles once the command's record is final.
+  private readonly settled = new Map<string, Promise<void>>();
+  private readonly interrupting = new Set<string>();
   private readonly env: Pick<EnvHandle, 'exec'>;
   private readonly store: JobStore;
   private readonly scope: string;
@@ -106,15 +109,17 @@ export class EnvBackgroundJobs {
     });
     const finish = (exitCode: number | null) => {
       this.sessions.delete(jobId);
+      this.settled.delete(jobId);
+      const interrupted = exitCode === null || this.interrupting.delete(jobId);
       const current = this.store.get(jobId);
       if (!current || current.done) return;
       for (const output of outputs) append(output.end());
-      const status = exitCode === null ? 'interrupted' : current.status === 'stopping' ? 'stopped' : exitCode === 0 ? 'completed' : 'failed';
-      Object.assign(row, { exitCode, done: true, interrupted: exitCode === null, status, settleOrder: this.nextOrder() });
+      const status = interrupted ? 'interrupted' : current.status === 'stopping' ? 'stopped' : exitCode === 0 ? 'completed' : 'failed';
+      Object.assign(row, { exitCode, done: true, interrupted, status, settleOrder: this.nextOrder() });
       this.store.set(jobId, { ...row });
       this.prune();
     };
-    void session.exit.then(finish, () => finish(null));
+    this.settled.set(jobId, session.exit.then(finish, () => finish(null)));
     if (input.stdin !== undefined) session.stdin!.end(Buffer.from(input.stdin, 'base64'));
     return { jobId };
   }
@@ -125,6 +130,18 @@ export class EnvBackgroundJobs {
     const first = row.nextOffset - row.output.length;
     return { output: row.output.slice(Math.max(0, offset - first)), nextOffset: row.nextOffset,
       done: row.done, exitCode: row.exitCode, interrupted: row.interrupted, truncated: offset < first, status: row.status };
+  }
+
+  /**
+   * Ends every running command as interrupted and waits until their records are final; the
+   * output they printed stays readable.
+   */
+  async interruptAll(): Promise<void> {
+    await Promise.all([...this.sessions].map(async ([jobId, session]) => {
+      this.interrupting.add(jobId);
+      await session.terminate();
+      await this.settled.get(jobId);
+    }));
   }
 
   async stop({ jobId }: { jobId: string }) {

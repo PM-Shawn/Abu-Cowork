@@ -156,7 +156,7 @@ describe('daemon runs', () => {
     const daemon = await startDaemon({
       dataDir: join(dir.path, 'data'), adminSocket: socket, adminGroup: execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim(),
       port, versions: defaultVersions('0.63.0'),
-      runs: { envDriver: () => new LocalEnvDriver(join(dir.path, 'env')), imageVersion: 'test-image', workerPath, resourceDir },
+      runs: { envDriver: () => new LocalEnvDriver(join(dir.path, 'env'), { dataDir: join(dir.path, 'data') }), imageVersion: 'test-image', workerPath, resourceDir },
     });
     const { store, identity } = daemon.services();
     const desktop = pairTestDevice(store, identity, port);
@@ -169,8 +169,9 @@ describe('daemon runs', () => {
       await session.subscribe(null, (event) => events.push(event));
       const deviceId = desktop.device.deviceId;
       const hlc = (counter: number) => ({ time: 1_796_803_200_000, counter, deviceId });
-      // A cloud conversation and its first run, as the task methods will create them.
+      // A cloud conversation with its empty workspace folder and its first run, as the task methods will create them.
       const task = (conversationId: string, message: string) => {
+        mkdirSync(join(store.dataDir, 'workspaces', conversationId), { recursive: true });
         store.db.prepare(`INSERT INTO conversations (id, title, location, workspace_kind, permission_mode, model, status, created_at, updated_at)
           VALUES (?, 'Report', 'cloud', 'empty', 'standard', ?, 'idle', ?, ?)`)
           .run(conversationId, JSON.stringify({ providerId: 'test-provider', modelId: 'test-model' }), store.now(), store.now());
@@ -223,7 +224,7 @@ describe('daemon runs', () => {
     const model = await startFakeModel(script({ TASK_A: [() => cut.promise, 'A done.'] }));
     const socket = join(dir.path, 'admin.sock');
     // The task environments outlive the daemon, as the containers of a real server do.
-    const env = new LocalEnvDriver(join(dir.path, 'env'));
+    const env = new LocalEnvDriver(join(dir.path, 'env'), { dataDir: join(dir.path, 'data') });
     const start = () => startDaemon({
       dataDir: join(dir.path, 'data'), adminSocket: socket, adminGroup: execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim(),
       port, versions: defaultVersions('0.63.0'),
@@ -271,6 +272,7 @@ describe('daemon runs', () => {
     try {
       await laptop.sync('laptop-key');
       const { store } = first.services();
+      mkdirSync(join(store.dataDir, 'workspaces', 'a'), { recursive: true });
       store.db.prepare(`INSERT INTO conversations (id, title, location, workspace_kind, permission_mode, model, status, created_at, updated_at)
         VALUES ('a', 'Report', 'cloud', 'empty', 'standard', ?, 'idle', ?, ?)`)
         .run(JSON.stringify({ providerId: 'test-provider', modelId: 'test-model' }), store.now(), store.now());
@@ -356,15 +358,25 @@ describe('update trial health', () => {
     const { select } = probe(dir.path);
     let services: ReturnType<Daemon['services']> | undefined;
     const send = vi.fn(async (message: { type: 'abu:healthy' }) => {
-      // The supervisor keeps the release from this message on, so everything serves already.
+      // The supervisor keeps the release from this message on, so everything listens already. Until
+      // it commits the trial, the admin socket answers with a refusal and sessions wait.
       expect(message).toEqual({ type: 'abu:healthy' });
-      expect(await adminCall(socket, 'status')).toMatchObject({ port, devices: 0 });
+      await expect(adminCall(socket, 'status')).rejects.toThrow('服务器正在处理其他管理操作');
       await new Promise<void>((done, fail) => {
         const probeSocket = connect(port, '127.0.0.1');
         probeSocket.once('connect', () => { probeSocket.destroy(); done(); }).once('error', fail);
       });
-      const { store, identity } = services!;
+      const { store } = services!;
       expect(store.db.prepare("SELECT state FROM runs WHERE id = 'left'").get()).toEqual({ state: 'stopped' });
+    });
+    let daemon: Daemon | undefined;
+    try {
+      daemon = await startDaemon({ ...trialOptions(dir.path, port, { select, send }), extend: (started) => { services = started; } });
+      expect(send).toHaveBeenCalledOnce();
+      expect(select).toHaveBeenCalledOnce();
+      // No update marker is left, so the trial is committed and everything serves.
+      expect(await adminCall(socket, 'status')).toMatchObject({ port, devices: 0 });
+      const { store, identity } = services!;
       const desktop = pairTestDevice(store, identity, port);
       const session = new CloudClient({
         transport: desktop.transport, server: desktop.server, appVersion: '0.63.0', platform: 'darwin', cursor: memoryCursor(), onReset: () => {},
@@ -375,12 +387,6 @@ describe('update trial health', () => {
         session.close();
         await desktop.host.closeAll();
       }
-    });
-    let daemon: Daemon | undefined;
-    try {
-      daemon = await startDaemon({ ...trialOptions(dir.path, port, { select, send }), extend: (started) => { services = started; } });
-      expect(send).toHaveBeenCalledOnce();
-      expect(select).toHaveBeenCalledOnce();
     } finally {
       await daemon?.stop();
       dir.remove();

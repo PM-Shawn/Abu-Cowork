@@ -35,6 +35,11 @@ function digestOf(method: string, params: Record<string, unknown>): string {
 }
 
 type Outcome = { result: unknown } | { error: { code: RpcErrorCode; message: string } };
+export type RecordResult = (target: Store, result: unknown) => void;
+
+function conflict(): never {
+  throw new RpcFailure(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request');
+}
 
 /**
  * Requests whose answer is the current state of something that keeps changing after the first
@@ -50,10 +55,52 @@ const ASKED_AGAIN = new Set(['library.files.put', 'uploads.begin', 'uploads.put'
  */
 export class IdempotencyCache {
   private readonly store: Store;
+  private readonly pending = new Map<string, { digest: string; reply: Promise<unknown> }>();
   private readonly forwarding = new Map<string, { digest: string; reply: Promise<unknown> }>();
 
   constructor(store: Store) {
     this.store = store;
+  }
+
+  /** The operation records its reply in the transaction that installs its data, including a replacement database. */
+  async runDurable(deviceId: string, method: string, params: Record<string, unknown>,
+    work: (record: RecordResult) => Promise<void>, onDuplicate: () => void): Promise<unknown> {
+    const requestId = String(params.clientRequestId);
+    const key = JSON.stringify([deviceId, requestId]);
+    const digest = digestOf(method, params);
+    const pending = this.pending.get(key);
+    if (pending) {
+      if (pending.digest !== digest) conflict();
+      onDuplicate();
+      return pending.reply;
+    }
+    pruneRequestResults(this.store);
+    const existing = this.store.db.prepare('SELECT digest,result FROM request_results WHERE device_id=? AND request_id=?').get(deviceId, requestId);
+    if (existing) {
+      if (existing.digest !== digest) conflict();
+      const outcome: Outcome = JSON.parse(String(existing.result));
+      if ('error' in outcome) throw new RpcFailure(outcome.error.code, outcome.error.message);
+      return outcome.result;
+    }
+    const save = (target: Store, outcome: Outcome) => {
+      target.db.prepare('INSERT INTO request_results VALUES (?,?,?,?,?)').run(deviceId, requestId, digest, JSON.stringify(outcome), target.now());
+    };
+    const reply = Promise.resolve().then(async () => {
+      let response: { result: unknown } | undefined;
+      await work((target, result) => {
+        response = { result };
+        save(target, response);
+      }).catch((error: unknown) => {
+        if (error instanceof RpcFailure && this.store.db.isOpen) {
+          save(this.store, { error: { code: error.code, message: error.message } });
+        }
+        throw error;
+      });
+      if (!response) throw new Error('The operation completed without recording a reply');
+      return response.result;
+    });
+    this.pending.set(key, { digest, reply });
+    try { return await reply; } finally { this.pending.delete(key); }
   }
 
   async forward(deviceId: string, method: string, params: Record<string, unknown>, send: () => Promise<unknown>): Promise<unknown> {
@@ -89,6 +136,7 @@ export class IdempotencyCache {
   }
 
   async runPrepared(deviceId: string, method: string, params: Record<string, unknown>, prepare: () => Promise<void>, work: () => unknown) {
+    if (this.pending.has(JSON.stringify([deviceId, params.clientRequestId]))) conflict();
     const cached = this.store.db.prepare('SELECT digest FROM request_results WHERE device_id=? AND request_id=? AND created_at>?')
       .get(deviceId, String(params.clientRequestId), this.store.now() - IDEMPOTENCY_TTL_MS);
     if (!cached || (ASKED_AGAIN.has(method) && cached.digest === digestOf(method, params))) {
@@ -102,13 +150,14 @@ export class IdempotencyCache {
   run(deviceId: string, method: string, params: Record<string, unknown>, work: () => unknown): unknown {
     const clientRequestId = params.clientRequestId;
     if (typeof clientRequestId !== 'string') return work();
+    if (this.pending.has(JSON.stringify([deviceId, clientRequestId]))) conflict();
     const digest = digestOf(method, params);
     const { db, now } = this.store;
     const outcome: Outcome = this.store.transaction(() => {
       pruneRequestResults(this.store);
       const existing = db.prepare('SELECT digest,result FROM request_results WHERE device_id=? AND request_id=?').get(deviceId, clientRequestId);
       if (existing) {
-        if (existing.digest !== digest) throw new RpcFailure(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request');
+        if (existing.digest !== digest) conflict();
         if (!ASKED_AGAIN.has(method)) return JSON.parse(String(existing.result)) as Outcome;
       }
       const reply = this.store.transaction<Outcome>(() => {

@@ -4,6 +4,7 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { PassThrough, type Duplex } from 'node:stream';
 import type { DirEntry, EnvDriver, EnvHandle, EnvPath, ExecSession, Workspace } from '../../env/driver';
+import { environmentId } from '../../env/driver';
 
 // A task environment for daemon tests on a machine without envctl or Docker: three
 // directories stand in for `/workspace`, `/home/abu` and the read-only
@@ -39,27 +40,24 @@ export class LocalEnvDriver implements EnvDriver {
   private readonly dataDir: string | undefined;
 
   /**
-   * `onExec` runs after each command starts. With `dataDir`, `/workspace` is the task's folder
-   * in the daemon's data directory, the one the real drivers mount.
+   * `onExec` runs after each command starts. With `dataDir`, `/workspace` is the folder the
+   * real drivers mount there (`workspaces/<id>` or `cloud-folders/<id>` of the data
+   * directory), so the daemon's storage checks read the files the task writes; as with the
+   * real drivers, the folder must exist before the environment is created.
    */
-  constructor(root: string, memoryBytes = 0, onExec: () => void = () => {}, dataDir?: string) {
+  constructor(root: string, options: { memoryBytes?: number; onExec?: () => void; dataDir?: string } = {}) {
     this.root = root;
-    this.memoryBytes = memoryBytes;
-    this.onExec = onExec;
-    this.dataDir = dataDir;
+    this.memoryBytes = options.memoryBytes ?? 0;
+    this.onExec = options.onExec ?? (() => {});
+    this.dataDir = options.dataDir;
   }
 
-  async create(envId: string, opts?: { workspace: Workspace }): Promise<EnvHandle> {
+  async create(envId: string, opts?: Parameters<EnvDriver['create']>[1]): Promise<EnvHandle> {
     const existing = this.environments.get(envId);
     if (existing && existing.state !== 'reclaimed') throw new Error('Environment already exists');
-    const workspace = this.dataDir && opts
-      ? path.join(this.dataDir, opts.workspace.kind === 'cloudFolder' ? 'cloud-folders' : 'workspaces', opts.workspace.id)
-      : path.join(this.root, envId, 'workspace');
-    // The real drivers mount a folder that already exists.
-    if (this.dataDir && !(await fs.stat(workspace)).isDirectory()) throw new Error('The task folder is missing');
+    const workspace = await this.workspacePath(envId, opts?.workspace);
     const home = path.join(this.root, envId, 'home');
     const skills = path.join(this.root, envId, 'skills');
-    await fs.mkdir(workspace, { recursive: true });
     await fs.mkdir(home, { recursive: true });
     await fs.mkdir(skills, { recursive: true });
     const environment: LocalEnvironment = existing ?? { workspace, home, skills, state: 'running', memoryBytes: this.memoryBytes, creations: 0, processes: new Set() };
@@ -74,6 +72,26 @@ export class LocalEnvDriver implements EnvDriver {
     const environment = this.environments.get(envId);
     if (!environment || environment.state === 'reclaimed') throw new Error('Environment is stopped');
     return this.handle(envId, environment);
+  }
+
+  private async workspacePath(envId: string, workspace: Workspace | undefined): Promise<string> {
+    if (this.dataDir === undefined) {
+      const own = path.join(this.root, envId, 'workspace');
+      await fs.mkdir(own, { recursive: true });
+      return own;
+    }
+    if (!workspace) throw new Error('An environment over the data directory needs its workspace');
+    const mounted = path.join(this.dataDir, workspace.kind === 'cloudFolder' ? 'cloud-folders' : 'workspaces', environmentId(workspace.id));
+    // Docker refuses a missing bind source and envctl opens the folder without creating it.
+    if (!(await fs.lstat(mounted)).isDirectory()) throw new Error(`The workspace is no directory: ${mounted}`);
+    return mounted;
+  }
+
+  async destroy(envId: string): Promise<void> {
+    environmentId(envId);
+    for (const child of this.environments.get(envId)?.processes ?? []) child.kill('SIGKILL');
+    await fs.rm(path.join(this.root, envId), { recursive: true, force: true });
+    this.environments.delete(envId);
   }
 
   private hostPath(environment: LocalEnvironment, value: string): string {
@@ -106,6 +124,8 @@ export class LocalEnvDriver implements EnvDriver {
           cwd: this.hostPath(environment, opts.cwd),
           env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: environment.home, ...opts.env },
           stdio: [opts.stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+          // A process group of its own, as envd gives each command, so a stop reaches what it started.
+          detached: true,
         });
         environment.processes.add(child);
         queueMicrotask(this.onExec);
@@ -119,7 +139,10 @@ export class LocalEnvDriver implements EnvDriver {
           stdout: child.stdout!.pipe(new PassThrough()),
           stderr: child.stderr!.pipe(new PassThrough()),
           exit,
-          terminate: async () => { child.kill('SIGTERM'); },
+          terminate: async () => {
+            // ESRCH: every process of the group has already exited.
+            try { process.kill(-child.pid!, 'SIGTERM'); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+          },
         };
       },
       file: {
@@ -162,10 +185,7 @@ export class LocalEnvDriver implements EnvDriver {
         this.log.push(`reclaim:${envId}`);
       },
       memoryCurrent: async () => environment.memoryBytes,
-      destroy: async () => {
-        await fs.rm(path.join(this.root, envId), { recursive: true, force: true });
-        this.environments.delete(envId);
-      },
+      destroy: () => this.destroy(envId),
     };
   }
 }

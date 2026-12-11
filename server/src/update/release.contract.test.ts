@@ -3,11 +3,16 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { basename, join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { bundlePrograms, programEntries } from '../../../scripts/release-server.mjs';
+import { bundlePrograms, programEntries, releaseManifest } from '../../../scripts/release-server.mjs';
+import { release } from './check';
 import { resolveWorkerPath } from '../cli/main';
 import { DAEMON_REQUIRED_ENV, REQUIRED_DAEMON_ENV_VARS, WORKER_FILENAME, daemonOptionsFrom } from '../daemon/main';
 
 const root = resolve('.');
+const testRelease = {
+  cn: 'https://cn.example.invalid/abu', global: 'https://global.example.invalid/abu',
+  key: 'MCowBQYDK2VwAyEA11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=',
+};
 const scratchBase = resolve('.agent');
 const cleanupPaths: string[] = [];
 
@@ -21,6 +26,21 @@ function createScratchDir(prefix: string): string {
 // Synchronous child-process spawns of the bundled server measured 5205 ms under concurrent Vitest runs.
 const SPAWN_TIMEOUT_MS = 15_000;
 
+it('writes a release manifest the server accepts, carrying the time it was issued and the envctl protocol it needs', () => {
+  const sha256 = 'a'.repeat(64);
+  const written = releaseManifest({
+    version: '1.2.3', imageVersion: 'v1-d1-d0', files: { 'install.sh': { sha256, size: 1, version: '1.2.3' } }, containers: undefined,
+  }, new Date(Date.UTC(2026, 11, 10, 3)));
+  const { version: envctlProtocol } = JSON.parse(readFileSync(resolve('server/envctl/protocol.json'), 'utf8')) as { version: number };
+  expect(release.parse(JSON.parse(written.toString('utf8')))).toEqual({
+    version: '1.2.3', imageVersion: 'v1-d1-d0', issuedAt: '2026-12-10T03:00:00.000Z', envctlProtocol,
+    files: { 'install.sh': { sha256, size: 1, version: '1.2.3' } },
+  });
+  // A manifest from before the protocol number tells nothing about envctl, so the server refuses it.
+  const { envctlProtocol: _omitted, ...older } = JSON.parse(written.toString('utf8')) as Record<string, unknown>;
+  expect(release.safeParse(older).success).toBe(false);
+});
+
 describe('server release and installer contract', () => {
   let stage: string;
   let program: string;
@@ -31,7 +51,7 @@ describe('server release and installer contract', () => {
   beforeAll(async () => {
     stage = createScratchDir('release-contract-');
     program = join(stage, 'program');
-    await bundlePrograms(program);
+    await bundlePrograms(program, testRelease);
 
     mkdirSync(join(program, 'node', 'bin'), { recursive: true });
     symlinkSync(process.execPath, join(program, 'node', 'bin', 'node'));
@@ -86,6 +106,54 @@ describe('server release and installer contract', () => {
     }
     const buildWorkerSource = readFileSync(resolve('scripts/build-worker.mjs'), 'utf8');
     expect(buildWorkerSource).toContain(`'server/dist/${workerName}'`);
+  });
+
+  it('pins the release public key in both the daemon and the host verifier', () => {
+    for (const name of ['bin/abu-server.mjs', 'supervisor/abu-update.mjs']) {
+      const bundled = readFileSync(join(program, name), 'utf8');
+      expect(bundled).toContain(testRelease.key);
+      expect(bundled).toContain(testRelease.cn);
+      expect(bundled).toContain(testRelease.global);
+      expect(bundled).not.toContain('__ABU_RELEASE_PUBLIC_KEY__');
+    }
+    expect(programEntries('arm64')).toContain('supervisor/abu-update.mjs');
+  });
+
+  it('ships the protocol of its abu-envctl beside it, where the install command puts the installed tools', () => {
+    const declared = readFileSync(resolve('server/envctl/protocol.json'), 'utf8');
+    const { version } = JSON.parse(declared) as { version: number };
+    expect(Number.isSafeInteger(version) && version > 0).toBe(true);
+    expect(readFileSync(join(program, 'supervisor/envctl-protocol.json'), 'utf8')).toBe(declared);
+    for (const cpu of ['x64', 'arm64'] as const) expect(programEntries(cpu)).toContain('supervisor/envctl-protocol.json');
+  });
+
+  it('enters each packaged helper through the installed directory symlink', { timeout: SPAWN_TIMEOUT_MS }, () => {
+    const tools = join(stage, 'installed-tools');
+    symlinkSync(join(program, 'supervisor'), tools);
+    const update = spawnSync(process.execPath, [join(tools, 'abu-update.mjs')], {
+      input: Buffer.alloc(1025), encoding: 'utf8',
+    });
+    expect(update.status, update.stderr).toBe(1);
+    expect(update.stderr).toContain('Update request exceeds 1024 bytes');
+
+    const empty = join(stage, 'uninstalled');
+    mkdirSync(empty);
+    const supervisor = spawnSync(process.execPath, [join(tools, 'abu-supervisor.mjs')], {
+      encoding: 'utf8', env: { ...process.env, ABU_INSTALL_DIR: empty, ABU_DATA_DIR: empty },
+    });
+    expect(supervisor.status, supervisor.stderr).toBe(1);
+    expect(supervisor.stderr).toContain(join(empty, 'current'));
+
+    const current = join(stage, 'current');
+    symlinkSync(program, current);
+    const docker = spawnSync(process.execPath, [join(current, 'bin/abu-docker-update.mjs'), 'unknown'], { encoding: 'utf8' });
+    expect(docker.status, docker.stderr).toBe(1);
+    expect(docker.stderr).toContain('Unknown Docker update operation');
+    const imported = spawnSync(process.execPath, ['--input-type=module', '--eval', 'for (const file of process.argv.slice(1)) await import(file)',
+      join(tools, 'abu-update.mjs'), join(tools, 'abu-supervisor.mjs'), join(current, 'bin/abu-docker-update.mjs')], {
+      input: Buffer.alloc(1025), encoding: 'utf8',
+    });
+    expect(imported.status, imported.stderr).toBe(0);
   });
 
   it('builds the offline release layout and launches bin/abu with ABU_RESOURCE_DIR', { timeout: SPAWN_TIMEOUT_MS }, () => {

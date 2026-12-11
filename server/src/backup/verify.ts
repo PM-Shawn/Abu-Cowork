@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { closeSync, constants, createReadStream, existsSync, fsyncSync, mkdirSync, openSync, rmSync, symlinkSync, writeSync } from 'node:fs';
+import {
+  chmodSync, closeSync, constants, createReadStream, existsSync, fchmodSync, fsyncSync, mkdirSync, openSync, rmSync, symlinkSync, writeSync,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { addAbortSignal, Readable } from 'node:stream';
@@ -12,7 +14,8 @@ import { addressLabelOf, unpackKey } from '../link/keys';
 import { createSecretBox } from '../store/secrets';
 import { migratedSchemaObjects, SCHEMA_VERSION, schemaObjects } from '../store/store';
 import {
-  allowedMember, backupFormat, backupManifest, checkLink, entryOverhead, entryType, outerMembers, payloadRoots, sha256, verifyResolvedLink,
+  allowedMember, backupFormat, backupManifest, checkLink, entryOverhead, entryType, inTaskFolder, outerMembers, payloadRoots, sha256,
+  taskFolderMode, verifyResolvedLink,
   type Format, type Manifest, type Member,
 } from './format';
 
@@ -101,17 +104,22 @@ export async function unpackPayload(input: Readable, staging: string, maxSize: n
       found.set(path, m);
       if (type !== 'File' && entry.size !== 0) throw new Error('Invalid member size');
       const target = join(staging, path);
+      const taskFolder = inTaskFolder(path, true);
       mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-      if (type === 'Directory') mkdirSync(target, { mode: 0o700 });
-      else if (type === 'SymbolicLink') {
-        checkLink(path, entry.linkpath ?? '');
-        m.link = entry.linkpath!;
+      if (type === 'Directory') {
+        mkdirSync(target, { mode: 0o700 });
+        if (taskFolder) chmodSync(target, taskFolderMode('Directory', false));
+      } else if (type === 'SymbolicLink') {
+        if (!entry.linkpath) throw new Error('Unsupported backup symbolic link: ' + path);
+        if (!taskFolder) checkLink(path, entry.linkpath);
+        m.link = entry.linkpath;
         m.sha256 = sha256(m.link);
         links.push(m);
       } else {
         const digest = createHash('sha256');
-        fd = openSync(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
-          path !== 'secrets/master.key' && ((entry.mode ?? 0) & 0o100) ? 0o700 : 0o600);
+        const executable = path !== 'secrets/master.key' && ((entry.mode ?? 0) & 0o100) !== 0;
+        fd = openSync(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, executable ? 0o700 : 0o600);
+        if (taskFolder) fchmodSync(fd, taskFolderMode('File', executable));
         entry.on('data', (chunk: Buffer) => {
           let offset = 0;
           while (offset < chunk.length) offset += writeSync(fd!, chunk, offset);
@@ -132,7 +140,7 @@ export async function unpackPayload(input: Readable, staging: string, maxSize: n
     if (found.get('abu.db')?.type !== 'File' || found.get('secrets/master.key')?.size !== 32) throw new Error('Missing backup database or master key');
     checkDatabase(staging, manifest.schemaVersion, portable);
     for (const link of links) symlinkSync(link.link!, join(staging, link.path));
-    for (const link of links) verifyResolvedLink(staging, link.path);
+    for (const link of links) if (!inTaskFolder(link.path)) verifyResolvedLink(staging, link.path);
     return manifest;
   } finally { if (fd !== undefined) closeSync(fd); }
 }

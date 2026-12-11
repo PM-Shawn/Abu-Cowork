@@ -9,7 +9,8 @@ import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { LocalEnvDriver } from '../daemon/testing/localEnvDriver';
 import { RunscDriver } from '../env/runscDriver';
 import { createServerIdentity } from '../store/identity';
-import { fetchUpdate, installVerifiedRelease, reportUpdateHealth, stageArtifact, UpdateService } from './check';
+import { MethodRouter, type MethodContext } from '../link/session';
+import { fetchUpdate, installVerifiedRelease, reportUpdateHealth, stageArtifact, updateFailureCode, UpdateService } from './check';
 
 describe('update startup health', () => {
   let bundle: ReturnType<typeof testDir>;
@@ -105,7 +106,7 @@ it('accepts the signed release manifest and stages only a matching package', asy
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
   const bytes = Buffer.from('signed release');
   const name = 'abu-server-1.2.3-linux-x64.tar.zst';
-  const manifest = { version: '1.2.3', imageVersion: '2026-12-01', files: {
+  const manifest = { version: '1.2.3', imageVersion: '2026-12-01', issuedAt: '2026-12-01T00:00:00.000Z', envctlProtocol: 1, files: {
     [name]: { version: '1.2.3', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') },
     'wsl/abu-command.ps1': { version: '1.2.3', size: 0, sha256: createHash('sha256').digest('hex') },
   } };
@@ -126,7 +127,79 @@ it('rejects tampering before accepting release metadata', async () => {
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
   const signature = sign(null, Buffer.from('original'), privateKey);
   await expect(fetchUpdate(new URL('https://release.example/'), publicKey, async url =>
-    new Response(url.pathname.endsWith('.sig') ? signature : 'changed'))).rejects.toThrow(/signature/);
+    new Response(url.pathname.endsWith('.sig') ? signature : 'changed'))).rejects.toMatchObject({ code: 'signatureInvalid' });
+});
+
+it('names each kind of update failure by code', async () => {
+  const { publicKey } = generateKeyPairSync('ed25519');
+  const base = new URL('https://release.example/');
+  await expect(fetchUpdate(base, publicKey, async () => { throw new TypeError('fetch failed'); })).rejects.toMatchObject({ code: 'downloadFailed' });
+  await expect(fetchUpdate(base, publicKey, async () => new Response('', { status: 503 }))).rejects.toMatchObject({ code: 'downloadFailed' });
+  const bytes = Buffer.from('signed release');
+  const name = 'abu-server-1.2.3-linux-x64.tar.zst';
+  const manifest = { version: '1.2.3', imageVersion: 'v1', issuedAt: '2026-12-01T00:00:00.000Z', envctlProtocol: 1, files: {
+    [name]: { version: '1.2.3', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') },
+  } };
+  const dir = testDir();
+  try {
+    const stage = (body: ConstructorParameters<typeof Response>[0]) => stageArtifact(dir.path, base, manifest, name, async () => new Response(body));
+    await expect(stage(Buffer.alloc(bytes.length))).rejects.toMatchObject({ code: 'artifactMismatch' });
+    await expect(stage(Buffer.alloc(bytes.length + 1))).rejects.toMatchObject({ code: 'artifactMismatch' });
+    await expect(stage(new ReadableStream({ start(controller) {
+      controller.enqueue(bytes.subarray(0, 4));
+      controller.error(new Error('Connection reset'));
+    } }))).rejects.toMatchObject({ code: 'downloadFailed' });
+  } finally { dir.remove(); }
+  expect(updateFailureCode(Object.assign(new Error('No space left on device'), { code: 'ENOSPC' }))).toBe('notEnoughSpace');
+  expect(updateFailureCode(new Error('Release activation failed'))).toBe('installFailed');
+});
+
+it('refuses a signed manifest older than the latest accepted one and reports stale 30 days after the latest was issued', async () => {
+  const { store, clock, dispose } = testStore();
+  try {
+    const service = new UpdateService(store, createEventLog(store), '1.0.0');
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    let issuedAt = clock();
+    let version = '1.0.0';
+    const get = async (url: URL) => {
+      const raw = Buffer.from(JSON.stringify({ version, imageVersion: 'v1', issuedAt: new Date(issuedAt).toISOString(), envctlProtocol: 1, files: {} }));
+      return new Response(url.pathname.endsWith('.sig') ? sign(null, raw, privateKey) : raw);
+    };
+    const poll = () => service.poll(new URL('https://release.example/'), publicKey, get);
+    expect(await poll()).toEqual({ state: 'idle' });
+    clock.advance(30 * 86_400_000);
+    expect(service.status()).toEqual({ state: 'idle' });
+    clock.advance(1);
+    expect(service.status()).toEqual({ state: 'idle', stale: true });
+    issuedAt -= 1;
+    version = '1.1.0';
+    await expect(poll()).rejects.toMatchObject({ code: 'manifestOutdated' });
+    expect(service.status()).toEqual({ state: 'idle', stale: true });
+    issuedAt = clock();
+    expect(await poll()).toEqual({ state: 'available', fromVersion: '1.0.0', toVersion: '1.1.0' });
+    clock.advance(30 * 86_400_000 + 1);
+    expect(service.status()).toEqual({ state: 'available', fromVersion: '1.0.0', toVersion: '1.1.0', stale: true });
+    expect(store.db.prepare("SELECT payload FROM events WHERE type='update.status'").all().map(row => JSON.parse(String(row.payload))))
+      .toEqual([{ state: 'available', fromVersion: '1.0.0', toVersion: '1.1.0' }]);
+  } finally { dispose(); }
+});
+
+it.each(['mobile', 'web'] as const)('refuses update methods from a paired %s device', async type => {
+  const { store, dispose } = testStore();
+  try {
+    const router = new MethodRouter();
+    const service = new UpdateService(store, createEventLog(store), '1.0.0');
+    service.offer('1.1.0');
+    const start = vi.fn();
+    service.register(router, start);
+    const context = { device: { deviceId: 'phone', type }, afterReply: () => {} } as unknown as MethodContext;
+    for (const [method, params] of [['update.status', {}], ['update.start', { mode: 'now' }], ['update.cancel', {}]] as const) {
+      await expect(async () => router.get(method)!({ ...params, clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' } as never, context))
+        .rejects.toMatchObject({ code: -32600, message: 'Server management requires a paired desktop' });
+    }
+    expect(start).not.toHaveBeenCalled();
+    expect(service.status().state).toBe('available');
+  } finally { dispose(); }
 });
 
 it('installs the signed program and both images without changing the installed supervisor or root helpers', async () => {
@@ -145,7 +218,7 @@ it('installs the signed program and both images without changing the installed s
       `abu-${kind}-1.3.0-linux-x64${kind === 'server' ? '' : '-rootfs'}.tar.zst`,
       { version: '1.3.0', size: contents.length, sha256: createHash('sha256').update(contents).digest('hex') },
     ]));
-    const manifest = Buffer.from(JSON.stringify({ version: '1.3.0', imageVersion: 'v1-d3-d0', files }));
+    const manifest = Buffer.from(JSON.stringify({ version: '1.3.0', imageVersion: 'v1-d3-d0', issuedAt: '2026-12-01T00:00:00.000Z', envctlProtocol: 1, files }));
     const { publicKey, privateKey } = generateKeyPairSync('ed25519');
     const signature = sign(null, manifest, privateKey);
     const installRelease = () => installVerifiedRelease({
@@ -186,7 +259,7 @@ it('checks the signed manifest every six hours and starts automatic updates only
   try {
     const service = new UpdateService(store, createEventLog(store), '1.0.0');
     const { publicKey, privateKey } = generateKeyPairSync('ed25519');
-    const raw = Buffer.from(JSON.stringify({ version: '1.1.0', imageVersion: 'v1-d1-d0', files: {} }));
+    const raw = Buffer.from(JSON.stringify({ version: '1.1.0', imageVersion: 'v1-d1-d0', issuedAt: new Date(clock()).toISOString(), envctlProtocol: 1, files: {} }));
     const signature = sign(null, raw, privateKey);
     let requests = 0;
     const get = async (url: URL) => { requests++; return new Response(url.pathname.endsWith('.sig') ? signature : raw); };

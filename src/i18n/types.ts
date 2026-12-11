@@ -4707,6 +4707,8 @@ export interface TranslationDict {
     removeOthersConfirmMessage: string;
     devicesUnavailable: string;
     runFailedSettingsNotSynced: string;
+    writableLimit: string;
+    workspaceUnreadable: string;
     runFailedNoModelConfigured: string;
     noModelConfiguredToSend: string;
     runFailedEventTooLarge: string;
@@ -4726,13 +4728,26 @@ export interface TranslationDict {
       startUpdate: string;
       now: string;
       status: Record<'available' | 'waitingForTasks' | 'rolledBack', string>;
+      // Shown when the newest release information the server confirmed is more than 30 days old.
+      stale: string;
+      updateErrors: Record<
+        'signatureInvalid' | 'manifestOutdated' | 'downloadFailed' | 'artifactMismatch' | 'notEnoughSpace' | 'installFailed' | 'healthCheckFailed'
+        | 'installCommandRequired',
+        string
+      >;
+      autoBackupFailed: string;
       password: string;
       passwordHelp: string;
+      wrongPassword: string;
+      currentPassword: string;
       createBackup: string;
       autoBackup: string;
       localBackup: string;
       restore: string;
       undoRestore: string;
+      undoRestoreTitle: string;
+      // {date}: when the data the undo returns to was taken.
+      undoRestoreMessage: string;
     };
     cloudFolders: string;
     newCloudFolder: string;

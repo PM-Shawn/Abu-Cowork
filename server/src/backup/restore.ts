@@ -11,15 +11,25 @@ import { revokeAllHandoffs } from '../daemon/handoff';
 import { packKey } from '../link/keys';
 import { listDevices, removeDevices } from '../store/devices';
 import { createServerIdentity } from '../store/identity';
-import { getSetting, setSetting } from '../store/settings';
+import { deleteSetting, getSetting, setSetting } from '../store/settings';
 import { openStore, type Store } from '../store/store';
 import { createPayload } from './create';
 import { mergeSnapshotDevices } from './devices';
-import { dataSize, diskAvailable, measureBackupUsage, payloadRoots, requireSpace, stagingMarker, withBackupOperation } from './format';
+import { RpcErrorCode } from '@abu/protocol';
+import { RpcFailure } from '../link/rpcFailure';
+import { adoptRestoredFolders, grantTaskFolders } from '../env/taskFolders';
+import {
+  backupBusy, dataSize, diskAvailable, measureBackupUsage, payloadRoots, requireSpace, stagingMarker, withBackupOperation,
+} from './format';
+import { latestUndo, undoDirectory, undoPoint } from './undo';
 import { unpackPayload, verifyBackup } from './verify';
 import { version } from '../../../package.json';
 
-export interface RestoreLifecycle { stopRuns(): Promise<void>; restart(): void | Promise<void> }
+export interface RestoreLifecycle {
+  stopRuns(): Promise<void>;
+  restart(): void | Promise<void>;
+  onPrepared?(target: Store, dataEpoch: string): void;
+}
 
 export function checkRestoreSpace(store: Store, size: number, originalSize: number, availableBytes = diskAvailable): void {
   if (!Number.isSafeInteger(size) || !Number.isSafeInteger(originalSize) || size <= 0 || originalSize < 0) throw new Error('Invalid restore size');
@@ -143,7 +153,7 @@ function preserveServer(store: Store, staged: Store): void {
   }
 }
 
-export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: boolean): string {
+export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: boolean, onPrepared?: RestoreLifecycle['onPrepared']): string {
   const staged = openStore(join(stagedDir, 'abu.db'), store.now);
   try {
     staged.db.exec('PRAGMA trusted_schema=OFF');
@@ -153,29 +163,54 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
       setSetting(staged, 'dataEpoch', epoch);
       if (undo) mergeSnapshotDevices(store.db, staged.db);
       else preserveServer(store, staged);
+      staged.db.exec("UPDATE runs SET env_state='none' WHERE env_state!='none'");
+      deleteSetting(staged, 'restoreEnvironmentCleanup');
       const generation = Math.max(Number(getSetting(store, 'addressGeneration')), Number(getSetting(staged, 'addressGeneration'))) + 1;
       if (!Number.isSafeInteger(generation)) throw new Error('Invalid server address generation');
       setSetting(staged, 'addressGeneration', String(generation));
+      // The live value only grows, so older release manifests stay refused after the data changes.
+      const issuedAt = getSetting(store, 'updateIssuedAt');
+      if (issuedAt !== undefined) setSetting(staged, 'updateIssuedAt', issuedAt);
+      if (getSetting(staged, 'relayUrl')) setSetting(staged, 'addressRegistrationPending', 'true');
+      else deleteSetting(staged, 'addressRegistrationPending');
       revokeAllHandoffs(staged);
       staged.db.prepare("DELETE FROM storage_usage WHERE scope='backup'").run();
       for (const bucket of ['auto', 'undo', 'staging'] as const) measureBackupUsage(staged, bucket, store.dataDir);
+      staged.db.exec('DELETE FROM request_results');
+      const saveReceipt = staged.db.prepare('INSERT INTO request_results(device_id,request_id,digest,result,created_at) VALUES(?,?,?,?,?)');
+      for (const row of store.db.prepare('SELECT device_id,request_id,digest,result,created_at FROM request_results').iterate()) {
+        saveReceipt.run(row.device_id, row.request_id, row.digest, row.result, row.created_at);
+      }
       if (staged.db.prepare('PRAGMA main.foreign_key_check').get()) throw new Error('Broken database reference in backup');
       createServerIdentity(staged);
+      onPrepared?.(staged, epoch);
     });
     return epoch;
   } finally { staged.close(); }
 }
 
-function undoFile(store: Store): string { return join(store.dataDir, 'backups/undo/current.tar.gz'); }
+function removeUndo(store: Store, keep?: string): void {
+  const dir = undoDirectory(store);
+  for (const name of readdirSync(dir)) {
+    if (name !== keep) rmSync(join(dir, name), { recursive: true, force: true });
+  }
+  measureBackupUsage(store, 'undo');
+}
+
+/** Deletes an undo point 30 days after it was taken. */
+export function expireUndoPoint(store: Store): void {
+  if (backupBusy(store) || latestUndo(store) === undefined || undoPoint(store) !== undefined) return;
+  removeUndo(store);
+}
 
 async function saveUndo(store: Store, work: string): Promise<void> {
-  const path = undoFile(store);
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const createdAt = store.now();
+  mkdirSync(undoDirectory(store), { recursive: true, mode: 0o700 });
   const pending = join(work, 'undo.tar.gz');
   const info = { originalSize: 0, manifestSha256: '' };
   await pipeline(createPayload(store, work, false, version, info), createGzip(), createWriteStream(pending, { flags: 'wx', mode: 0o600, flush: true }));
-  move(pending, path);
-  measureBackupUsage(store, 'undo');
+  move(pending, join(undoDirectory(store), createdAt + '.tar.gz'));
+  removeUndo(store, createdAt + '.tar.gz');
 }
 
 async function restore(store: Store, lifecycle: RestoreLifecycle, archive?: { file: string; identity: string }): Promise<string> {
@@ -187,6 +222,7 @@ async function restore(store: Store, lifecycle: RestoreLifecycle, archive?: { fi
     try {
       writeFileSync(join(work, stagingMarker), '', { mode: 0o600 });
       const staged = join(work, 'data');
+      await grantTaskFolders(dir);
       if (archive) {
         const verified = await verifyBackup(archive.file, archive.identity, staged, format => {
           requireSpace(diskAvailable(dir), Math.max(statSync(archive.file).size * 3, format.originalSize) + dataSize(store));
@@ -194,17 +230,28 @@ async function restore(store: Store, lifecycle: RestoreLifecycle, archive?: { fi
         const records = store.db.prepare('SELECT file_sha256 FROM backups WHERE id=? OR path=?').all(verified.format.backupId, archive.file);
         if (records.some(record => record.file_sha256 !== verified.sha256)) throw new Error('Backup archive SHA-256 mismatch');
       } else {
+        const createdAt = undoPoint(store);
+        if (createdAt === undefined) throw new RpcFailure(RpcErrorCode.notFound, 'No restore to undo');
         mkdirSync(staged, { mode: 0o700 });
-        await unpackPayload(createReadStream(undoFile(store)), staged, diskAvailable(dir), false);
+        await unpackPayload(createReadStream(join(undoDirectory(store), createdAt + '.tar.gz')), staged, diskAvailable(dir), false);
       }
       await lifecycle.stopRuns();
+      // Tasks may have closed folders until they stopped; the current data is packed and replaced next.
+      await grantTaskFolders(dir);
       let epoch: string;
       let recover: (() => void) | undefined;
       try {
         if (archive) await saveUndo(store, work);
-        epoch = prepareRestoreDatabase(store, staged, !archive);
+        epoch = prepareRestoreDatabase(store, staged, !archive, lifecycle.onPrepared);
         store.close();
         recover = switchData(dir, staged);
+        // The restored task and cloud folders were written as the server account; tasks get them
+        // back as their own. If that fails, the data from before the restore returns.
+        try { await adoptRestoredFolders(dir); } catch (error) {
+          recover();
+          recover = undefined;
+          throw error;
+        }
       } finally {
         let restarted = false;
         try { await lifecycle.restart(); restarted = true; }

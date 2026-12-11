@@ -21,13 +21,18 @@ function shell(code: string, ...args: string[]) {
 }
 
 // Runs the start checks of the server container against a Docker CLI that answers with `info` and one data mount.
-function containerEntry(runtime: string, info: unknown, expectedVolume: string, type: string, source: string, explicit: boolean) {
+/** `custom`: a data directory below a mount other than `/var/lib/abu`, given with `--mount` and a volume subpath. */
+function containerEntry(runtime: string, info: unknown, expectedVolume: string, type: string, source: string, explicit: boolean,
+  custom?: { mount: string; data: string; subpath: string }) {
   const file = readFileSync('server/docker/server.Dockerfile', 'utf8');
   const entry = file.split("COPY <<'ENTRYPOINT' /usr/local/bin/abu-container\n")[1].split('mkdir -p "$HOME"')[0];
-  const target = '/var/lib/abu';
+  const target = custom?.mount ?? '/var/lib/abu';
   const inspect = {
     Mounts: [{ Type: type, Source: source, Name: type === 'volume' ? source : '', Destination: target, RW: true }],
-    HostConfig: { Mounts: null, Binds: explicit ? [source + ':' + target] : null },
+    HostConfig: {
+      Mounts: custom ? [{ Type: type, Source: source, Target: target, VolumeOptions: { Subpath: custom.subpath } }] : null,
+      Binds: explicit && !custom ? [source + ':' + target] : null,
+    },
   };
   const script = `docker() {
     case "$1" in
@@ -38,7 +43,8 @@ function containerEntry(runtime: string, info: unknown, expectedVolume: string, 
   }
   ${entry}`;
   return spawnSync('sh', ['-c', script], { encoding: 'utf8', env: {
-    ...process.env, ABU_TASK_RUNTIME: runtime, ABU_DATA_VOLUME: expectedVolume, ABU_HOST_DATA_DIR: '', TEST_INSPECT: JSON.stringify(inspect),
+    ...process.env, ABU_TASK_RUNTIME: runtime, ABU_DATA_VOLUME: expectedVolume, ABU_DATA_DIR: custom?.data ?? target,
+    ABU_HOST_DATA_DIR: '', TEST_INSPECT: JSON.stringify(inspect),
     TEST_INFO: JSON.stringify(info),
   } });
 }
@@ -128,14 +134,15 @@ describe('安装命令', () => {
     expect(existsSync(path) ? readFileSync(path) : null).toEqual(before);
   });
   it.each([
-    ['25.0.5', 'volume', 'abu-data', true, '', false, '25.0.5'],
-    ['26.0.0', 'volume', 'anonymous-id', false, '', false, '命名卷'],
-    ['26.0.0', 'volume', 'abu-data', true, 'different-volume', false, '命名卷'],
-    ['26.0.0', 'volume', 'abu-data', true, 'abu-data', true, ''],
-    ['28.5.2', 'bind', '/srv/abu', true, '', true, ''],
-  ] as const)('validates Docker %s and %s %s', (version, type, source, explicit, expectedVolume, accepted, message) => {
+    ['25.0.5', 'volume', 'abu-data', true, '', false, '25.0.5', undefined],
+    ['26.0.0', 'volume', 'anonymous-id', false, '', false, '命名卷', undefined],
+    ['26.0.0', 'volume', 'abu-data', true, 'different-volume', false, '命名卷', undefined],
+    ['26.0.0', 'volume', 'abu-data', true, 'abu-data', true, '', undefined],
+    ['28.5.2', 'bind', '/srv/abu', true, '', true, '', undefined],
+    ['28.5.2', 'volume', 'tenant-data', true, 'tenant-data', true, '', { mount: '/srv/sites', data: '/srv/sites/one', subpath: 'tenants' }],
+  ] as const)('validates Docker %s and %s %s', (version, type, source, explicit, expectedVolume, accepted, message, custom) => {
     const result = containerEntry('runsc', { ServerVersion: version, CgroupVersion: '2', Runtimes: { runsc: { runtimeArgs: ['--overlay2=none'] } } },
-      expectedVolume, type, source, explicit);
+      expectedVolume, type, source, explicit, custom);
     expect(result.status === 0).toBe(accepted);
     expect(result.stderr).toContain(message);
   });
@@ -238,12 +245,13 @@ describe('安装命令', () => {
   });
 
   it.each([
-    ['Linux 处理器', 'Linux 1 3584 37 15 5.6 yes no', '处理器需要至少 2 核，目前 1 核'],
-    ['Linux 内存', 'Linux 2 3583 37 15 5.6 yes no', '内存需要至少 3.5 GiB，目前 3583 MiB'],
-    ['磁盘总容量', 'Linux 2 3584 36 15 5.6 yes no', '磁盘总容量需要至少 37 GiB，目前 36 GiB'],
-    ['磁盘剩余空间', 'Linux 2 3584 37 14 5.6 yes no', '磁盘剩余空间需要至少 15 GiB，目前 14 GiB'],
-    ['Linux 内核', 'Linux 2 3584 37 15 5.5.9 yes no', 'Linux 内核需要至少 5.6，目前 5.5.9'],
-    ['cgroup v2', 'Linux 2 3584 37 15 5.6 no no', '需要 cgroup v2，目前未启用'],
+    ['Linux 处理器', 'Linux 1 3584 37 15 5.14 yes no', '处理器需要至少 2 核，目前 1 核'],
+    ['Linux 内存', 'Linux 2 3583 37 15 5.14 yes no', '内存需要至少 3.5 GiB，目前 3583 MiB'],
+    ['磁盘总容量', 'Linux 2 3584 36 15 5.14 yes no', '磁盘总容量需要至少 37 GiB，目前 36 GiB'],
+    ['磁盘剩余空间', 'Linux 2 3584 37 14 5.14 yes no', '磁盘剩余空间需要至少 15 GiB，目前 14 GiB'],
+    ['Linux 内核', 'Linux 2 3584 37 15 5.13.19 yes no', 'Linux 内核需要至少 5.14，目前 5.13.19'],
+    ['Linux 内核（发行版后缀）', 'Linux 2 3584 37 15 5.10.0-28-amd64 yes no', 'Linux 内核需要至少 5.14，目前 5.10.0-28-amd64'],
+    ['cgroup v2', 'Linux 2 3584 37 15 5.14 no no', '需要 cgroup v2，目前未启用'],
     ['macOS 版本', 'Darwin 2 5632 37 15 13.4 no no', 'macOS 需要至少 13.5，目前 13.4'],
     ['macOS 宿主内存', 'Darwin 2 5631 37 15 13.5 no no', '内存需要至少 5.5 GiB，目前 5631 MiB'],
   ])('拒绝不满足要求的%s', (_name, args, message) => {
@@ -276,8 +284,47 @@ describe('安装命令', () => {
     expect(script.match(/systemctl (re)?start (abu-envctl|abu\.service)/gu)).toEqual(['systemctl restart abu-envctl']);
   });
 
+  it.each([
+    ['ext4', 'rw,relatime', 'has_journal extent', true],
+    ['btrfs', 'rw,relatime', '', true],
+    ['ext4', 'rw,relatime,prjquota', '', false],
+    ['xfs', 'rw,pquota', '', false],
+  ])('说明 %s（%s）的数据目录能否给每个任务单独限制磁盘用量', (filesystem, options, features, unavailable) => {
+    const result = shell(`fs_type=$1 mount_options=$2 fs_features=$3
+    findmnt() {
+      case "$*" in *FSTYPE*) echo "$fs_type" ;; *OPTIONS*) echo "$mount_options" ;; *TARGET*) echo /var/lib/abu ;; *SOURCE*) echo /dev/vda1 ;; esac
+    }
+    tune2fs() { printf 'Filesystem features:      %s\\n' "$fs_features"; }
+    mount() { echo unexpected mount; }
+    enable_project_quota`, filesystem, options, features);
+    expect(result.status).toBe(0);
+    expect(result.stdout.includes('无法给每个任务单独限制磁盘用量')).toBe(unavailable);
+    expect(result.stdout).not.toContain('unexpected mount');
+  });
+
+  it('服务器服务不带任何能力，只能写数据目录和管理连接目录', () => {
+    const directory = fixture();
+    const result = shell(`work=$1 mirror=global image_version=image-1
+    install() { [ "$1" = -d ] || : ; }
+    write_service
+    cat "$work/abu.service"`, directory);
+    expect(result.status, result.stderr).toBe(0);
+    const unit = result.stdout.split('\n');
+    const service = unit.slice(unit.indexOf('[Service]'), unit.indexOf('[Install]'));
+    expect(service.filter(line => /Capabilit|SETPRIV/u.test(line))).toEqual([]);
+    expect(service).toEqual(expect.arrayContaining([
+      'User=abu', 'ProtectSystem=strict', 'ReadWritePaths=/var/lib/abu /run/abu-admin', 'ProtectHome=true', 'PrivateTmp=true',
+    ]));
+    // The admin socket's directory is the one the daemon creates its socket in.
+    expect(service).toContain('RuntimeDirectory=abu-admin');
+    expect(service.join('\n')).toContain('ABU_ADMIN_SOCKET=/run/abu-admin/admin.sock');
+    expect(service.join('\n')).toContain('HOME=/var/lib/abu/home');
+    expect(readFileSync(installer, 'utf8')).not.toMatch(/setpriv/u);
+  });
+
   it('接受最低配置及已经过宿主内存检查的 Linux', () => {
-    expect(shell('check_hardware Linux 2 3584 37 15 5.6 yes no').status).toBe(0);
+    expect(shell('check_hardware Linux 2 3584 37 15 5.14 yes no').status).toBe(0);
+    expect(shell('check_hardware Linux 2 3584 37 15 5.14.0-427.el9.x86_64 yes no').status).toBe(0);
     expect(shell('check_hardware Linux 2 3000 37 15 6.1 yes yes').status).toBe(0);
     expect(shell('check_hardware Darwin 2 5632 37 15 13.5 no no').status).toBe(0);
   });

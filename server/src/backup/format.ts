@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
-import { createReadStream, realpathSync, statfsSync } from 'node:fs';
+import { createReadStream, realpathSync, statfsSync, type Stats } from 'node:fs';
 import { join, posix, relative, sep } from 'node:path';
 import { Header, ReadEntry, WriteEntryTar } from 'tar';
 import { RpcErrorCode } from '@abu/protocol';
 import { z } from 'zod';
 import { RpcFailure } from '../link/rpcFailure';
 import { fileBytes, isUnreadableEntry } from '../daemon/storage';
+import { taskFolderConflict } from '../env/taskFolders';
 import type { Store } from '../store/store';
 
 export const payloadRoots = ['abu.db', 'secrets/master.key', 'home/.abu', 'conversations', 'workspaces', 'cloud-folders', 'shares'] as const;
@@ -21,8 +22,15 @@ export const memberSchema = z.strictObject({
   path: z.string().min(1), type: z.enum(['File', 'Directory', 'SymbolicLink']), size: uint,
   sha256: z.string().regex(/^[a-f0-9]{64}$/), link: z.string().optional(),
 });
-export const backupManifest = z.strictObject({ backupId: z.uuid().optional(), productVersion: z.string().min(1), schemaVersion: uint, members: z.array(memberSchema) });
+// FIFOs, sockets and devices inside task folders are listed, never opened or saved.
+export const skippedSchema = z.strictObject({
+  path: z.string().min(1), type: z.enum(['FIFO', 'Socket', 'CharacterDevice', 'BlockDevice']),
+});
+export const backupManifest = z.strictObject({
+  backupId: z.uuid().optional(), productVersion: z.string().min(1), schemaVersion: uint, members: z.array(memberSchema), skipped: z.array(skippedSchema),
+});
 export type Member = z.infer<typeof memberSchema>;
+export type Skipped = z.infer<typeof skippedSchema>;
 export type Format = z.infer<typeof backupFormat>;
 export type Manifest = z.infer<typeof backupManifest>;
 
@@ -49,12 +57,13 @@ export function diskAvailable(dir: string): number {
   return bavail * bsize;
 }
 
+/** Bytes a backup copies: each path at its full length, since the archive stores sparse files whole. */
 export function dataSize(store: Store): number {
   try {
     return payloadRoots.reduce((sum, root) => sum + fileBytes(join(store.dataDir, root), {
-      entryOverhead, checkReadableFiles: root === 'workspaces' || root === 'cloud-folders',
+      entryOverhead, content: true, checkReadableFiles: root === 'workspaces' || root === 'cloud-folders',
     }), entryOverhead)
-      + fileBytes(join(store.dataDir, 'abu.db-wal'));
+      + fileBytes(join(store.dataDir, 'abu.db-wal'), { content: true });
   } catch (error) {
     if (isUnreadableEntry(error) && error.path) backupReadFailure(store, relative(store.dataDir, error.path), error);
     throw error;
@@ -62,6 +71,11 @@ export function dataSize(store: Store): number {
 }
 
 export function backupReadFailure(store: Store, path: string, error: unknown): never {
+  // envctl opened every task folder to the server account before the backup; a task that closes
+  // one again meanwhile refuses this backup alone, like a task changing a folder while it is opened.
+  if (inTaskFolder(path, true) && error instanceof Error && 'code' in error && error.code === 'EACCES') {
+    throw new RpcFailure(RpcErrorCode.requestConflict, taskFolderConflict);
+  }
   const [root, id] = path.split('/');
   if (id && ['workspaces', 'cloud-folders', 'conversations'].includes(root) && isUnreadableEntry(error)) {
     const owners = root === 'conversations' ? [id] : store.db.prepare(
@@ -86,6 +100,30 @@ export function requireSpace(available: number, required: number): void {
 export function allowedMember(path: string): boolean {
   return !path.includes('\\') && !path.includes('\0') && path.split('/').every(p => p && p !== '.' && p !== '..')
     && payloadRoots.some(root => path === root || (root !== 'abu.db' && root !== 'secrets/master.key' && path.startsWith(root + '/')));
+}
+
+const taskFolder = /^(?:workspaces|cloud-folders)\/[^/]+/u;
+
+/** True for an entry inside a task or cloud folder, and with `self` for the folder itself. */
+export function inTaskFolder(path: string, self = false): boolean {
+  const match = taskFolder.exec(path);
+  return match !== null && (self || path.length > match[0].length);
+}
+
+/**
+ * Tasks write as their own account with the abu group as a supplementary group, so restored
+ * task folders give that group what the owner has: directories 02770, files 0660 or 0770.
+ */
+export function taskFolderMode(type: 'Directory' | 'File', executable: boolean): number {
+  return type === 'Directory' ? 0o2770 : executable ? 0o770 : 0o660;
+}
+
+export function specialType(stat: Stats): Skipped['type'] {
+  if (stat.isFIFO()) return 'FIFO';
+  if (stat.isSocket()) return 'Socket';
+  if (stat.isCharacterDevice()) return 'CharacterDevice';
+  if (stat.isBlockDevice()) return 'BlockDevice';
+  throw new Error('Unexpected file type');
 }
 
 export function checkLink(path: string, target: string): void {

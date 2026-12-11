@@ -70,6 +70,7 @@ export function observed(driver: EnvDriver, onExec: () => void): EnvDriver {
   return {
     create: async (envId, opts) => watch(await driver.create(envId, opts)),
     open: async (envId) => watch(await driver.open(envId)),
+    destroy: envId => driver.destroy(envId),
   };
 }
 
@@ -114,8 +115,9 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
   // A published event is activity too: `until` checks again after it.
   const record = (event: EventRecord) => { published.push(event); poke(); };
   events.listen(record);
-  const env = new LocalEnvDriver(path.join(root, 'env'), options.environmentMemory ?? 0, poke,
-    options.mountWorkspaces ? dataDir : undefined);
+  const env = new LocalEnvDriver(path.join(root, 'env'), {
+    memoryBytes: options.environmentMemory ?? 0, onExec: poke, dataDir: options.mountWorkspaces ? dataDir : undefined,
+  });
 
   const settings = JSON.parse(JSON.stringify(useSettingsStore.getState())) as Record<string, unknown>;
   settings.language = 'en-US';

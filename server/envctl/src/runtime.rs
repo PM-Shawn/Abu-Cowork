@@ -1,7 +1,7 @@
-use abu_envctl::{CgroupState, Id, ImageKind, Request, TASK_GID, TASK_UID, Workspace, cgroup_state, checked_directory, delete_tree, oci_config, set_aside};
+use abu_envctl::{CgroupState, Id, ImageKind, Kind, Request, TASK_GID, TASK_UID, Workspace, cgroup_state, checked_directory, oci_config, persist, set_aside};
 use crate::relay::Relay;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs::{self, File, Permissions}, io, os::{fd::{AsRawFd, OwnedFd}, unix::{fs::{MetadataExt, PermissionsExt}, net::UnixStream}}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::Arc, thread};
+use std::{collections::HashMap, fmt, fs::{self, File, Permissions}, io::{self, Read, Write}, os::{fd::{AsRawFd, OwnedFd}, unix::{fs::{MetadataExt, PermissionsExt}, net::UnixStream}}, path::{Path, PathBuf}, process::{Child, Command, ExitStatus, Stdio}, sync::{Arc, Mutex}, thread, time::{Duration, Instant}};
 
 const DATA: &str = "/var/lib/abu";
 // Only the root installer can replace the executable used by this service.
@@ -12,22 +12,169 @@ const STATE: &str = "/run/abu-envctl/runsc";
 const REMOVED: &str = "/var/lib/abu/envs/.removed";
 const CGROUP: &str = "/sys/fs/cgroup/system.slice/abu-envctl.service";
 
-fn command(exe: &str) -> Command {
+/// How long a runsc call may take. `runsc create` boots the sandbox and its gofer in a few seconds,
+/// and `list`, `start`, `pause`, `resume` and `delete` finish within about a second while the
+/// sandbox answers. A minute leaves a host under heavy load many times that, and a sandbox that
+/// stops answering holds up its own environment no longer than that.
+const RUNSC_LIMIT: Duration = Duration::from_secs(60);
+/// How long `mount`, `umount`, `mountpoint`, `findmnt`, `chattr` and `setquota` may take: they
+/// finish in milliseconds on local filesystems.
+const TOOL_LIMIT: Duration = Duration::from_secs(60);
+/// How long the kernel may take to end an environment's processes after `cgroup.kill`: it sends
+/// SIGKILL to each at once, and they end when next scheduled.
+const KILL_LIMIT: Duration = Duration::from_secs(10);
+/// How much a call may write to stdout and to stderr each. `runsc list` of a host full of
+/// environments and the error text of any tool stay far below it; more means the call misbehaves.
+const OUTPUT_LIMIT: usize = 16 << 20;
+const POLL: Duration = Duration::from_millis(10);
+/// How much of one line of a sandbox's errors the log takes; the rest of the line is read and passed over.
+const ERROR_LINE_LIMIT: usize = 8 << 10;
+/// How much of one sandbox's errors the log takes in all, the environment's prefix of each line
+/// included. gVisor reports a failure in a few lines, far below it.
+const ERROR_TOTAL_LIMIT: usize = 1 << 20;
+
+/// Where envctl writes what it did and what sandboxes report: the service's journal.
+pub type Log = Arc<Mutex<dyn Write + Send>>;
+
+/// The runsc executable, the cgroup that holds the environments' cgroups, how long a runsc call
+/// may take, and the log.
+pub struct Host { pub runsc: PathBuf, pub cgroup: PathBuf, pub limit: Duration, pub log: Log }
+
+impl Host {
+    pub fn installed() -> Self {
+        Self { runsc: RUNSC.into(), cgroup: CGROUP.into(), limit: RUNSC_LIMIT, log: Arc::new(Mutex::new(io::stderr())) }
+    }
+
+    /// With directfs, the sentry holds a host descriptor for every file it has looked up and every
+    /// directory above one in use, so a task that goes deep enough uses up the sandbox's descriptors
+    /// and the sandbox stops answering runsc. Without it the gofer holds them, and a task that uses
+    /// them up gets errors from its own file operations only.
+    pub fn runsc(&self) -> Command {
+        let mut cmd = command(&self.runsc);
+        cmd.args(["--root", STATE, "--platform=systrap", "--network=none", "--overlay2=none", "--directfs=false"]);
+        cmd
+    }
+}
+
+fn command(exe: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(exe);
     command.env_clear().env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin").env("LC_ALL", "C");
     command
 }
 
-fn run(cmd: &mut Command) -> io::Result<Vec<u8>> {
-    let result = cmd.output()?;
-    if !result.status.success() { return Err(io::Error::other(format!("{}: {}", result.status, String::from_utf8_lossy(&result.stderr)))); }
-    Ok(result.stdout)
+/// A process that did not finish within its time limit and was ended.
+#[derive(Debug)]
+struct TimedOut(String);
+
+impl fmt::Display for TimedOut {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.write_str(&self.0) }
 }
 
-fn runsc() -> Command {
-    let mut cmd = command(RUNSC);
-    cmd.args(["--root", STATE, "--platform=systrap", "--network=none", "--overlay2=none"]);
-    cmd
+impl std::error::Error for TimedOut {}
+
+#[cfg(test)]
+pub fn timed_out(error: &io::Error) -> bool { error.get_ref().is_some_and(|inner| inner.is::<TimedOut>()) }
+
+/// The program and the last arguments of a call, for its errors.
+fn describe(program: &Command) -> String {
+    let name = Path::new(program.get_program()).file_name().unwrap_or_default().to_string_lossy();
+    let args: Vec<_> = program.get_args().map(|arg| arg.to_string_lossy()).collect();
+    let call = args.iter().rev().take(3).rev().map(|arg| arg.as_ref()).collect::<Vec<_>>().join(" ");
+    format!("{name} {call}")
+}
+
+fn past_limit(program: &Command, limit: Duration) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, TimedOut(format!("{} did not finish within {} s and was ended", describe(program), limit.as_secs())))
+}
+
+/// Starts `cmd` in a process group of its own, so that what it starts can be ended with it.
+fn spawn(cmd: &mut Command) -> io::Result<Child> {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0).spawn()
+}
+
+/// Whether `child` has exited. It stays unreaped, so its process ID, which names its group, is not
+/// given to another process before `end` or `wait`.
+fn exited(child: &Child) -> io::Result<bool> {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    Ok(waitid(WaitId::Pid(Pid::from_child(child)), WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT)?.is_some())
+}
+
+/// Ends `child` with every process left in its group, and reaps it.
+fn end(child: &mut Child) -> io::Result<()> {
+    use rustix::{io::Errno, process::{Pid, Signal, kill_process_group}};
+    match kill_process_group(Pid::from_child(child), Signal::KILL) {
+        // Only an exited `child` is left of the group; macOS answers EPERM for a group whose
+        // processes have all exited and wait to be reaped.
+        Ok(()) | Err(Errno::SRCH) => {}
+        Err(Errno::PERM) if exited(child)? => {}
+        Err(error) => return Err(error.into()),
+    }
+    child.wait()?;
+    Ok(())
+}
+
+/// Waits for `child`, started by `spawn`, for at most `limit`; past it, ends its process group.
+fn finish(mut child: Child, limit: Duration, program: &Command) -> io::Result<ExitStatus> {
+    let started = Instant::now();
+    while !exited(&child)? {
+        if started.elapsed() >= limit {
+            end(&mut child)?;
+            return Err(past_limit(program, limit));
+        }
+        thread::sleep(POLL);
+    }
+    child.wait()
+}
+
+/// What a call writes to one of its pipes, read up to one byte past `OUTPUT_LIMIT`.
+struct Output { reader: Option<thread::JoinHandle<io::Result<Vec<u8>>>>, bytes: Option<Vec<u8>> }
+
+impl Output {
+    fn read(pipe: impl Read + Send + 'static) -> Self {
+        let reader = thread::spawn(move || -> io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            pipe.take(OUTPUT_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        });
+        Self { reader: Some(reader), bytes: None }
+    }
+
+    /// Whether the pipe was read to its end or past the limit.
+    fn done(&mut self) -> io::Result<bool> {
+        if self.reader.as_ref().is_some_and(thread::JoinHandle::is_finished) {
+            self.bytes = Some(self.reader.take().unwrap().join().unwrap()?);
+        }
+        Ok(self.bytes.is_some())
+    }
+
+    fn too_long(&self) -> bool { self.bytes.as_ref().is_some_and(|bytes| bytes.len() > OUTPUT_LIMIT) }
+}
+
+/// Runs `cmd` and returns its output. The limit counts from its start until it has exited and
+/// both its pipes are closed, so a process it left holding them is ended with it at the limit, as
+/// is a call that writes more than `OUTPUT_LIMIT`.
+fn run(cmd: &mut Command, limit: Duration) -> io::Result<Vec<u8>> {
+    let started = Instant::now();
+    let mut child = spawn(cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
+    let (mut stdout, mut stderr) = (Output::read(child.stdout.take().unwrap()), Output::read(child.stderr.take().unwrap()));
+    let waited = (|| -> io::Result<bool> {
+        loop {
+            let read = stdout.done()? & stderr.done()?;
+            if stdout.too_long() || stderr.too_long() { return Ok(false); }
+            if read && exited(&child)? { return Ok(true); }
+            if started.elapsed() >= limit { return Err(past_limit(cmd, limit)); }
+            thread::sleep(POLL);
+        }
+    })();
+    if !matches!(waited, Ok(true)) {
+        end(&mut child)?;
+        waited?;
+        return Err(io::Error::other(format!("{} wrote more than {} MiB of output and was ended", describe(cmd), OUTPUT_LIMIT >> 20)));
+    }
+    let status = child.wait()?;
+    if !status.success() { return Err(io::Error::other(format!("{status}: {}", String::from_utf8_lossy(&stderr.bytes.unwrap())))); }
+    Ok(stdout.bytes.unwrap())
 }
 
 fn protected(dir: &Path) -> io::Result<()> {
@@ -113,7 +260,9 @@ fn is_task_root(root: &fs::Metadata, uid: u32, gid: u32) -> bool {
 }
 
 fn mounted(path: &Path) -> io::Result<bool> {
-    match command("/usr/bin/mountpoint").arg("--quiet").arg(path).status()?.code() {
+    let mut cmd = command("/usr/bin/mountpoint");
+    cmd.arg("--quiet").arg(path).stdin(Stdio::null());
+    match finish(spawn(&mut cmd)?, TOOL_LIMIT, &cmd)?.code() {
         Some(0) => Ok(true), Some(32) => Ok(false), _ => Err(io::Error::other("Cannot inspect mountpoint")),
     }
 }
@@ -123,53 +272,197 @@ struct FindMount { filesystems: Vec<Filesystem> }
 #[derive(Deserialize)]
 struct Filesystem { target: PathBuf, options: String, fstype: String }
 
-fn configure_quota(bundle: &Path, upper_bytes: u64) -> io::Result<()> {
-    let bytes = run(command("/usr/bin/findmnt").args(["--json", "--output", "TARGET,OPTIONS,FSTYPE", "--target"]).arg(bundle))?;
-    let info: FindMount = serde_json::from_slice(&bytes)?;
-    let [fs] = info.filesystems.as_slice() else { return Err(io::Error::other("Ambiguous filesystem")); };
-    if !fs.options.split(',').any(|option| matches!(option, "prjquota" | "pquota")) { return Ok(()); }
-    if !matches!(fs.fstype.as_str(), "ext4" | "xfs") { return Err(io::Error::other("Unsupported project quota filesystem")); }
+/// With project quotas, the writable layer and the task folder (`workspace`; a shared cloud folder
+/// is counted on its own) share one project, so the quota limits and measures both together.
+/// This part allocates the project, holding `projects` only while it reads and writes the counter
+/// all environments share; `Quota::apply` walks the task folder.
+fn prepare_quota(projects: &Mutex<()>, bundle: &Path, upper_bytes: u64, workspace: Option<&File>) -> io::Result<Option<Quota>> {
+    let Some(target) = project_filesystem(bundle)? else { return Ok(None) };
     let marker = bundle.join("project-id");
+    // A new project is recorded in the bundle by `Quota::apply`, after the task folder's size.
     let project: u32 = if marker.try_exists()? {
         serde_json::from_slice(&std::fs::read(&marker)?)?
     } else {
-        // Allocate from the service's reserved project range under the lifecycle mutex.
+        // Allocate from the service's reserved project range.
+        let _counter = projects.lock().unwrap();
         let counter = Path::new(DATA).join("envs/.next-project");
         let id: u32 = if counter.try_exists()? { serde_json::from_slice(&std::fs::read(&counter)?)? } else { 0x4000_0000 };
         let next = id.checked_add(1).ok_or_else(|| io::Error::other("Project IDs exhausted"))?;
         persist(&counter, &serde_json::to_vec(&next)?)?;
-        persist(&marker, &serde_json::to_vec(&id)?)?;
         id
     };
-    let id = project.to_string();
-    run(command("/usr/sbin/setquota").args(["-P", &id, "0", &upper_bytes.div_ceil(1024).to_string(), "0", "0"]).arg(&fs.target))?;
     for subdir in ["upper", "work"] {
-        run(command("/usr/bin/chattr").args(["-p", &id, "+P"]).arg(bundle.join(subdir)))?;
+        run(command("/usr/bin/chattr").args(["-p", &project.to_string(), "+P"]).arg(bundle.join(subdir)), TOOL_LIMIT)?;
     }
+    Ok(Some(Quota {
+        bundle: bundle.to_path_buf(), target, project, upper_bytes,
+        workspace: workspace.map(File::try_clone).transpose()?,
+    }))
+}
+
+/// The mount point of the filesystem that holds `bundle`, when it keeps project quotas.
+fn project_filesystem(bundle: &Path) -> io::Result<Option<PathBuf>> {
+    let bytes = run(command("/usr/bin/findmnt").args(["--json", "--output", "TARGET,OPTIONS,FSTYPE", "--target"]).arg(bundle), TOOL_LIMIT)?;
+    let info: FindMount = serde_json::from_slice(&bytes)?;
+    let [fs] = info.filesystems.as_slice() else { return Err(io::Error::other("Ambiguous filesystem")); };
+    if !fs.options.split(',').any(|option| matches!(option, "prjquota" | "pquota")) { return Ok(None); }
+    if !matches!(fs.fstype.as_str(), "ext4" | "xfs") { return Err(io::Error::other("Unsupported project quota filesystem")); }
+    Ok(Some(fs.target.clone()))
+}
+
+fn set_project_limit(target: &Path, project: u32, upper_bytes: u64, workspace_bytes: u64) -> io::Result<()> {
+    let limit = abu_envctl::project_limit_kib(upper_bytes, workspace_bytes).to_string();
+    run(command("/usr/sbin/setquota").args(["-P", &project.to_string(), "0", &limit, "0", "0"]).arg(target), TOOL_LIMIT)?;
     Ok(())
 }
 
-fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    let staging = path.with_extension("pending");
-    let mut file = File::create(&staging)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(staging, path)?;
-    File::open(path.parent().unwrap())?.sync_all()
+/// The project quota of an environment that `Runtime::create` set up and that still waits for its
+/// limit and its task folder.
+pub struct Quota { bundle: PathBuf, target: PathBuf, project: u32, upper_bytes: u64, workspace: Option<File> }
+
+impl Quota {
+    /// The task folder's contents when the environment was created are charged to the project as
+    /// well, so the limit adds them to the writable layer's room: see `record_project`.
+    fn apply(self) -> io::Result<()> {
+        let initial = abu_envctl::record_project(&self.bundle, self.project, self.upper_bytes, || match &self.workspace {
+            None => Ok(0),
+            Some(workspace) => abu_envctl::allocated_bytes(workspace.try_clone()?),
+        })?;
+        set_project_limit(&self.target, self.project, self.upper_bytes, initial)?;
+        if let Some(workspace) = self.workspace { assign_project(workspace, self.project)?; }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+use abu_envctl::assign_project;
+#[cfg(not(target_os = "linux"))]
+fn assign_project(_: File, _: u32) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "Project quotas require Linux"))
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 struct Binding { workspace: Workspace, image: Id, image_kind: ImageKind }
 struct Live { relay: Arc<Relay> }
-#[derive(Default)]
-pub struct Runtime { live: HashMap<Id, Live> }
-pub enum Reply { Done, Attach(Arc<Relay>), Memory(CgroupState) }
+
+/// The environments. A request for an environment holds that environment's lock (`EnvLocks`) for
+/// all its steps, runsc calls and walks included, so requests for other environments go on
+/// meanwhile. The mutexes here guard only what all environments share, and no external process
+/// runs while one is held: `live`, the streams of the running environments, and `projects`, the
+/// counter of quota projects.
+pub struct Runtime { host: Host, live: Mutex<HashMap<Id, Live>>, projects: Mutex<()> }
+pub enum Reply { Done, Attach(Arc<Relay>), Memory(CgroupState), Usage { bytes: u64, includes_workspace: bool, initial_workspace_bytes: u64, project_quota: bool } }
+
+/// The tree a usage or grant request names: an environment's writable layer or a task folder.
+enum Target { Environment(Id), Workspace(Workspace) }
+
+fn target(env_id: Option<Id>, workspace: Option<Workspace>) -> io::Result<Target> {
+    match (env_id, workspace) {
+        (Some(id), None) => Ok(Target::Environment(id)),
+        (None, Some(workspace)) => Ok(Target::Workspace(workspace)),
+        _ => Err(io::Error::other("The request needs either an environment or a workspace")),
+    }
+}
+
+fn upper(id: &Id) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let bundle = checked_directory(&Path::new(DATA).join("envs"), id.get())?;
+    Ok(File::from(openat(&bundle, "upper", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?))
+}
+
+fn task_folder(workspace: &Workspace) -> io::Result<File> {
+    let base = Path::new(DATA).join(workspace.kind.directory());
+    if base.canonicalize()? != base { return Err(io::Error::other("Invalid workspace base")); }
+    checked_directory(&base, workspace.id.get())
+}
+
+fn open_target(target: &Target) -> io::Result<File> {
+    match target { Target::Environment(id) => upper(id), Target::Workspace(workspace) => task_folder(workspace) }
+}
+
+/// Measures disk use as root, so folders a task made private to its own account are included.
+/// For an environment it holds that environment's lock only: reading a large tree holds up no other.
+pub fn usage(env_id: Option<Id>, workspace: Option<Workspace>) -> io::Result<Reply> {
+    let target = target(env_id, workspace)?;
+    if let Target::Environment(id) = &target {
+        let bundle = bundle_path(id);
+        checked_directory(&Path::new(DATA).join("envs"), id.get())?;
+        if bundle.join("project-id").try_exists()? {
+            // The project quota also charges files that were deleted while a task keeps them open,
+            // and covers the environment's task folder, which got the project when it was created.
+            let binding: Binding = serde_json::from_slice(&fs::read(bundle.join("binding.json"))?)?;
+            let includes_workspace = binding.workspace.kind != Kind::CloudFolder;
+            return Ok(Reply::Usage {
+                bytes: project_usage(&bundle, serde_json::from_slice(&fs::read(bundle.join("project-id"))?)?)?,
+                includes_workspace,
+                initial_workspace_bytes: if includes_workspace { serde_json::from_slice(&fs::read(bundle.join("workspace-bytes"))?)? } else { 0 },
+                project_quota: true,
+            });
+        }
+    }
+    Ok(Reply::Usage { bytes: abu_envctl::allocated_bytes(open_target(&target)?)?, includes_workspace: false, initial_workspace_bytes: 0, project_quota: false })
+}
+
+/// Lets the daemon, which runs as abu without capabilities, read and write what the task account
+/// made private: see `grant_access`. Like `usage`, it holds only the lock of the environment it names.
+pub fn grant(env_id: Option<Id>, workspace: Option<Workspace>, abu_gid: u32) -> io::Result<Reply> {
+    abu_envctl::grant_access(open_target(&target(env_id, workspace)?)?, TASK_UID, abu_gid)?;
+    Ok(Reply::Done)
+}
+
+/// Hands what a restore wrote in a task or cloud folder from the daemon's account, the peer that
+/// asks, to the task account: see `adopt_restored`.
+pub fn adopt(workspace: Workspace, peer_uid: u32, abu_gid: u32) -> io::Result<Reply> {
+    abu_envctl::server_peer(peer_uid)?;
+    abu_envctl::adopt_restored(task_folder(&workspace)?, peer_uid, TASK_UID, abu_gid)?;
+    Ok(Reply::Done)
+}
+
+/// The daemon put the user's files in an environment's task folder: the project's limit grows by
+/// their size, so they take none of the task's room. The caller holds the environment's lock, so
+/// no creation of the environment runs meanwhile.
+pub fn add_workspace_bytes(env_id: Id, bytes: u64, peer_uid: u32) -> io::Result<Reply> {
+    abu_envctl::server_peer(peer_uid)?;
+    checked_directory(&Path::new(DATA).join("envs"), env_id.get())?;
+    let bundle = bundle_path(&env_id);
+    let (upper, workspace) = abu_envctl::add_workspace_bytes(&bundle, bytes)?;
+    let project: u32 = serde_json::from_slice(&fs::read(bundle.join("project-id"))?)?;
+    let target = project_filesystem(&bundle)?.ok_or_else(|| io::Error::other("Environment filesystem keeps no project quotas"))?;
+    set_project_limit(&target, project, upper, workspace)?;
+    Ok(Reply::Done)
+}
+
+fn bundle_path(id: &Id) -> PathBuf { Path::new(DATA).join("envs").join(id.get()) }
+
+#[cfg(target_os = "linux")]
+fn project_usage(bundle: &Path, project: u32) -> io::Result<u64> {
+    #[derive(Deserialize)]
+    struct Sources { filesystems: Vec<Source> }
+    #[derive(Deserialize)]
+    struct Source { source: PathBuf }
+    let bytes = run(command("/usr/bin/findmnt").args(["--json", "--output", "SOURCE", "--target"]).arg(bundle), TOOL_LIMIT)?;
+    let info: Sources = serde_json::from_slice(&bytes)?;
+    let [fs] = info.filesystems.as_slice() else { return Err(io::Error::other("Ambiguous filesystem")); };
+    abu_envctl::project_space(&fs.source, project)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn project_usage(_: &Path, _: u32) -> io::Result<u64> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "Project quotas require Linux"))
+}
 
 // Deleting a bundle takes as long as the task's files are many, so it runs on its own thread,
-// apart from the requests of other environments. What a stopped service leaves is deleted at its next start.
-fn discard(removed: PathBuf) {
-    thread::spawn(move || delete_tree(&removed).expect("Deleting a removed environment directory"));
+// apart from the requests of every environment, and walks the tree as `remove_tree` does. What a
+// stopped service leaves is deleted at its next start. The log tells how long it took, after
+// `label`, which names the environment.
+fn discard(log: Log, label: String, removed: PathBuf) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let started = Instant::now();
+        abu_envctl::remove_tree(&removed).expect("Deleting a removed environment directory");
+        let mut log = log.lock().unwrap();
+        writeln!(log, "{label}: bundle removed after {} ms", started.elapsed().as_millis())
+            .and_then(|()| log.flush()).expect("Writing a bundle removal to the log");
+    })
 }
 
 pub fn prepare_service() -> io::Result<()> {
@@ -182,59 +475,86 @@ pub fn prepare_service() -> io::Result<()> {
     for dir in ["/var/lib/abu/envs", "/var/lib/abu/images", "/run/abu-envctl"] { protected(Path::new(dir))?; }
     ensure_directory(Path::new(STATE))?;
     ensure_directory(Path::new(REMOVED))?;
-    for entry in fs::read_dir(REMOVED)? { discard(entry?.path()); }
-    let cgroup = Path::new(CGROUP);
+    let log: Log = Arc::new(Mutex::new(io::stderr()));
+    for entry in fs::read_dir(REMOVED)? {
+        let removed = entry?.path();
+        discard(log.clone(), format!("Removed environment directory {}", removed.display()), removed);
+    }
+    prepare_cgroup(Path::new(CGROUP))
+}
+
+/// Moves envctl into the `.manager` child of `cgroup` and gives the environments' cgroups the
+/// controllers they are limited by. Ending an environment writes its cgroup's `cgroup.kill`, which
+/// the kernel has from Linux 5.14 on; envctl does not start on an older one.
+fn prepare_cgroup(cgroup: &Path) -> io::Result<()> {
     let manager = cgroup.join(".manager");
     if !manager.try_exists()? { fs::create_dir(&manager)?; }
+    if !manager.join("cgroup.kill").try_exists()? {
+        return Err(io::Error::other("The kernel has no cgroup.kill: abu-envctl needs Linux 5.14 or later"));
+    }
     fs::write(manager.join("cgroup.procs"), std::process::id().to_string())?;
     fs::write(cgroup.join("cgroup.subtree_control"), "+cpu +memory +pids")
 }
 
 impl Runtime {
-    pub fn dispatch(&mut self, request: Request) -> io::Result<Reply> {
+    pub fn new(host: Host) -> Self { Self { host, live: Mutex::default(), projects: Mutex::default() } }
+
+    /// Lifecycle requests of one environment; the caller holds its lock. `usage`, `grant`, `adopt`
+    /// and `add_workspace_bytes` are served by their own functions.
+    pub fn dispatch(&self, request: Request) -> io::Result<Reply> {
         match request {
-            Request::Create { env_id, workspace, image_version, image_kind, memory_bytes, upper_bytes } => {
-                let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
-                let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-                if pages <= 0 || page_size <= 0 { return Err(io::Error::other("Cannot determine host memory")); }
-                let total = pages as u64 * page_size as u64;
-                abu_envctl::validate_limits(total, memory_bytes, upper_bytes)?;
-                self.create(env_id, Binding { workspace, image: image_version, image_kind }, total, upper_bytes)?;
+            Request::Usage { .. } | Request::GrantAccess { .. } | Request::AdoptRestored { .. } | Request::AddWorkspaceBytes { .. } => {
+                return Err(io::Error::other("Request is served outside the environment lifecycle"));
             }
-            Request::Exec { env_id } => return Ok(Reply::Attach(self.live.get(&env_id).ok_or_else(|| io::Error::other("Environment has no live streams"))?.relay.clone())),
+            Request::Create { env_id, workspace, image_version, image_kind, upper_bytes, memory_bytes } =>
+                self.create(env_id, Binding { workspace, image: image_version, image_kind }, upper_bytes, memory_bytes)?,
+            Request::Exec { env_id } => {
+                let live = self.live.lock().unwrap();
+                return Ok(Reply::Attach(live.get(&env_id).ok_or_else(|| io::Error::other("Environment has no live streams"))?.relay.clone()));
+            }
             Request::MemoryCurrent { env_id } => {
-                if !self.live.contains_key(&env_id) { return Err(io::Error::other("Unknown live environment")); }
-                return Ok(Reply::Memory(cgroup_state(&Path::new(CGROUP).join(env_id.get()))?));
+                if !self.live.lock().unwrap().contains_key(&env_id) { return Err(io::Error::other("Unknown live environment")); }
+                return Ok(Reply::Memory(cgroup_state(&self.host.cgroup.join(env_id.get()))?));
             }
-            Request::Start { env_id } => { run(runsc().args(["start", env_id.get()]))?; }
-            Request::Pause { env_id } => { run(runsc().args(["pause", env_id.get()]))?; }
-            Request::Resume { env_id } => { run(runsc().args(["resume", env_id.get()]))?; }
+            Request::Start { env_id } => { run(self.host.runsc().args(["start", env_id.get()]), self.host.limit)?; }
+            Request::Pause { env_id } => { run(self.host.runsc().args(["pause", env_id.get()]), self.host.limit)?; }
+            Request::Resume { env_id } => { run(self.host.runsc().args(["resume", env_id.get()]), self.host.limit)?; }
             Request::Stop { env_id } => self.remove(&env_id, false)?,
             Request::Delete { env_id } => self.remove(&env_id, true)?,
         }
         Ok(Reply::Done)
     }
 
-    fn exists(id: &Id) -> io::Result<bool> {
+    fn exists(&self, id: &Id) -> io::Result<bool> {
         #[derive(Deserialize)]
         struct Container { id: String }
-        let list = run(runsc().args(["list", "--format=json"]))?;
+        let list = run(self.host.runsc().args(["list", "--format=json"]), self.host.limit)?;
         let containers: Option<Vec<Container>> = serde_json::from_slice(&list)?;
         Ok(containers.into_iter().flatten().any(|entry| entry.id == id.get()))
     }
 
-    fn create(&mut self, id: Id, binding: Binding, total: u64, upper_bytes: u64) -> io::Result<()> {
-        let data = Path::new(DATA);
-        let bundle = data.join("envs").join(id.get());
-        if self.live.contains_key(&id) || Self::exists(&id)? { return Err(io::Error::other("Environment already exists")); }
+    /// Creates an environment and walks its task folder, which can be large, for its quota.
+    fn create(&self, id: Id, binding: Binding, upper_bytes: u64, memory_bytes: u64) -> io::Result<()> {
+        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if pages <= 0 || page_size <= 0 { return Err(io::Error::other("Cannot determine host memory")); }
+        let total = pages as u64 * page_size as u64;
+        abu_envctl::validate_limits(total, memory_bytes, upper_bytes)?;
+        let bundle = Path::new(DATA).join("envs").join(id.get());
+        if self.live.lock().unwrap().contains_key(&id) || self.exists(&id)? { return Err(io::Error::other("Environment already exists")); }
         let fresh = !bundle.try_exists()?;
         ensure_directory(&bundle)?;
         let result = self.create_in_bundle(&id, binding, total, upper_bytes, &bundle, fresh);
         if result.is_err() && fresh { self.remove(&id, true)?; }
-        result
+        let Some(quota) = result? else { return Ok(()) };
+        if let Err(error) = quota.apply() {
+            self.remove(&id, fresh).map_err(|cleanup| io::Error::other(format!("{error}; environment cleanup: {cleanup}")))?;
+            return Err(error);
+        }
+        Ok(())
     }
 
-    fn create_in_bundle(&mut self, id: &Id, binding: Binding, total: u64, upper_bytes: u64, bundle: &Path, fresh: bool) -> io::Result<()> {
+    fn create_in_bundle(&self, id: &Id, binding: Binding, total: u64, upper_bytes: u64, bundle: &Path, fresh: bool) -> io::Result<Option<Quota>> {
         let data = Path::new(DATA);
         let saved = bundle.join("binding.json");
         let restoring = saved.try_exists()?;
@@ -262,7 +582,7 @@ impl Runtime {
         protected(&lower)?;
         let envd = image.join("envd");
         installed_program(&envd, 0)?;
-        configure_quota(bundle, upper_bytes)?;
+        let quota = prepare_quota(&self.projects, bundle, upper_bytes, (binding.workspace.kind != Kind::CloudFolder).then_some(&workspace))?;
         let fd_path = |file: &File| format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
         let workspace_mount = bundle.join("workspace-mount");
         let skills_mount = bundle.join("skills-mount");
@@ -270,53 +590,480 @@ impl Runtime {
         persist(&bundle.join("config.json"), &serde_json::to_vec(&config)?)?;
         let options = overlay_options(&lower, bundle);
         let (host, guest) = UnixStream::pair()?;
-        let relay = Arc::new(Relay::new(host)?);
-        let mut cmd = runsc();
-        cmd.arg("create").arg("--bundle").arg(bundle).arg(id.get())
-            .stdin(Stdio::from(OwnedFd::from(guest.try_clone()?))).stdout(Stdio::from(OwnedFd::from(guest))).stderr(Stdio::inherit());
+        let relay = Arc::new(Relay::new(host, self.host.log.clone(), format!("Environment {} output", id.get()))?);
         let created = (|| -> io::Result<()> {
             for (source, dest) in [(&workspace, &workspace_mount), (&skills, &skills_mount)] {
-                run(command("/usr/bin/mount").args(["--no-canonicalize", "--bind"]).arg(fd_path(source)).arg(dest))?;
+                run(command("/usr/bin/mount").args(["--no-canonicalize", "--bind"]).arg(fd_path(source)).arg(dest), TOOL_LIMIT)?;
             }
-            run(command("/usr/bin/mount").args(["-t","overlay","-o",&options,"overlay"]).arg(&merged))?;
+            run(command("/usr/bin/mount").args(["-t","overlay","-o",&options,"overlay"]).arg(&merged), TOOL_LIMIT)?;
             if !is_task_root(&fs::metadata(&merged)?, TASK_UID, TASK_GID) {
                 return Err(io::Error::other("Invalid overlay root ownership or permissions"));
             }
             for (relative, file) in MOUNT_POINTS { restore_mount_point(&merged, relative, file, TASK_UID, TASK_GID)?; }
-            if !cmd.status()?.success() { return Err(io::Error::other("runsc create failed")); }
+            self.create_sandbox(id, bundle, guest)?;
             if !restoring { persist(&saved, &serde_json::to_vec(&binding)?)?; }
             Ok(())
         })();
         if let Err(error) = created {
+            // Its reader ends once the socket is shut.
+            relay.close()?;
             if !fresh { self.remove(id, false).map_err(|cleanup| io::Error::other(format!("{error}; environment cleanup: {cleanup}")))?; }
             return Err(error);
         }
-        self.live.insert(id.clone(), Live { relay });
+        self.live.lock().unwrap().insert(id.clone(), Live { relay });
+        Ok(quota)
+    }
+
+    /// Starts the sandbox, its stdin and stdout on `guest`. A creation that fails or does not finish
+    /// can leave the sandbox and its gofer running: they are ended as `end_sandbox` ends them.
+    fn create_sandbox(&self, id: &Id, bundle: &Path, guest: UnixStream) -> io::Result<()> {
+        let mut cmd = self.host.runsc();
+        cmd.arg("create").arg("--bundle").arg(bundle).arg(id.get())
+            .stdin(Stdio::from(OwnedFd::from(guest.try_clone()?))).stdout(Stdio::from(OwnedFd::from(guest))).stderr(self.sandbox_errors(id)?);
+        let started = Instant::now();
+        let created = match finish(spawn(&mut cmd)?, self.host.limit, &cmd) {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(status) => io::Error::other(format!("runsc create failed: {status}")),
+            Err(error) => error,
+        };
+        drop(cmd);
+        self.note(id, format_args!("runsc create failed after {} ms: {created}", started.elapsed().as_millis()))?;
+        self.end_sandbox(id).map_err(|cleanup| io::Error::other(format!("{created}; ending the environment: {cleanup}")))?;
+        Err(created)
+    }
+
+    /// Writes a line about the environment to the log.
+    fn note(&self, id: &Id, line: fmt::Arguments<'_>) -> io::Result<()> {
+        let mut log = self.host.log.lock().unwrap();
+        writeln!(log, "Environment {}: {line}", id.get())?;
+        log.flush()
+    }
+
+    /// The sandbox's stderr: a pipe whose lines a thread copies into the log until the sandbox and
+    /// its gofer have closed it. gVisor makes the descriptors it takes as stdio non-blocking in the
+    /// file description it shares with every process that holds them (`pkg/sentry/fsimpl/host`
+    /// `newInode`), so the sandbox gets a description of its own and the log's stays blocking.
+    /// The log takes at most `ERROR_LINE_LIMIT` of a line and `ERROR_TOTAL_LIMIT` in all, so the
+    /// thread holds the log's lock for no more than that much writing; what comes after the total
+    /// is still read, so the sandbox never waits on a full pipe.
+    fn sandbox_errors(&self, id: &Id) -> io::Result<Stdio> {
+        use std::io::BufRead;
+        let (errors, written) = io::pipe()?;
+        let (log, prefix) = (self.host.log.clone(), format!("Environment {}: ", id.get()));
+        thread::spawn(move || {
+            let mut errors = io::BufReader::new(errors);
+            let mut line = Vec::with_capacity(ERROR_LINE_LIMIT + 32);
+            let mut logged = 0;
+            let copied = (|| -> io::Result<()> {
+                loop {
+                    line.clear();
+                    // One byte past the limit tells a line of exactly the limit from a longer one.
+                    if (&mut errors).take(ERROR_LINE_LIMIT as u64 + 1).read_until(b'\n', &mut line)? == 0 { return Ok(()); }
+                    if line.len() > ERROR_LINE_LIMIT && !line.ends_with(b"\n") {
+                        line.truncate(ERROR_LINE_LIMIT);
+                        line.extend_from_slice(b" [line cut at 8 KiB]");
+                        errors.skip_until(b'\n')?;
+                    }
+                    if !line.ends_with(b"\n") { line.push(b'\n'); }
+                    logged += prefix.len() + line.len();
+                    let mut log = log.lock().unwrap();
+                    if logged > ERROR_TOTAL_LIMIT {
+                        writeln!(log, "{prefix}sandbox errors past 1 MiB are not logged")?;
+                        log.flush()?;
+                        drop(log);
+                        io::copy(&mut errors, &mut io::sink())?;
+                        return Ok(());
+                    }
+                    log.write_all(prefix.as_bytes())?;
+                    log.write_all(&line)?;
+                    log.flush()?;
+                }
+            })();
+            if let Err(error) = copied { panic!("Copying {prefix}sandbox errors into the log: {error}"); }
+        });
+        Ok(Stdio::from(written))
+    }
+
+    /// Ends the environment. Every process in its cgroup, where runsc puts the sandbox and its
+    /// gofer, is ended first, so a sandbox that stopped answering holds up nothing; then runsc's
+    /// record of the sandbox is deleted. `runsc list` only tells whether runsc keeps such a record:
+    /// when it fails or does not return, the record is deleted all the same (`delete --force`
+    /// passes over an unknown sandbox). `runsc delete` removes the cgroup; with no record runsc
+    /// removes nothing, and the empty cgroup is removed here.
+    /// Each step goes to the log with its time, and nothing of the task's. A log that cannot be
+    /// written ends these steps with its error: the environment is then not known to have ended.
+    pub(crate) fn end_sandbox(&self, id: &Id) -> io::Result<()> {
+        let cgroup = self.host.cgroup.join(id.get());
+        if cgroup.try_exists()? && populated(&cgroup)? { self.kill_processes(id, &cgroup)?; }
+        let started = Instant::now();
+        let listed = self.exists(id);
+        if let Err(error) = &listed { self.note(id, format_args!("runsc list failed after {} ms: {error}", started.elapsed().as_millis()))?; }
+        if matches!(listed, Ok(false)) {
+            if cgroup.try_exists()? {
+                fs::remove_dir(&cgroup)?;
+                self.note(id, format_args!("cgroup removed; runsc kept no record of the sandbox"))?;
+            }
+            return Ok(());
+        }
+        let started = Instant::now();
+        let deleted = run(self.host.runsc().args(["delete", "--force", id.get()]), self.host.limit);
+        let took = started.elapsed().as_millis();
+        match &deleted {
+            Ok(_) => self.note(id, format_args!("runsc delete --force finished after {took} ms"))?,
+            Err(error) => self.note(id, format_args!("runsc delete --force failed after {took} ms: {error}"))?,
+        }
+        deleted.map_err(|error| match &listed {
+            Err(list) => io::Error::other(format!("{error}; runsc list: {list}")),
+            Ok(_) => error,
+        })?;
         Ok(())
     }
 
-    fn remove(&mut self, id: &Id, destroy: bool) -> io::Result<()> {
+    /// Ends every process in the environment's cgroup and waits until it is empty.
+    fn kill_processes(&self, id: &Id, cgroup: &Path) -> io::Result<()> {
+        fs::write(cgroup.join("cgroup.kill"), "1")?;
+        self.note(id, format_args!("cgroup.kill written"))?;
+        let started = Instant::now();
+        while populated(cgroup)? {
+            if started.elapsed() >= KILL_LIMIT {
+                self.note(id, format_args!("processes still ran {} ms after cgroup.kill", started.elapsed().as_millis()))?;
+                return Err(io::Error::other(format!("Environment processes still ran {} s after cgroup.kill", KILL_LIMIT.as_secs())));
+            }
+            thread::sleep(POLL);
+        }
+        self.note(id, format_args!("processes ended {} ms after cgroup.kill", started.elapsed().as_millis()))
+    }
+
+    /// Stops the environment and, with `destroy`, removes its bundle: the writable layer with
+    /// everything the task left in it moves aside whole, and `discard` deletes it.
+    fn remove(&self, id: &Id, destroy: bool) -> io::Result<()> {
         let bundle = Path::new(DATA).join("envs").join(id.get());
         protected(&bundle)?;
-        if Self::exists(id)? { run(runsc().args(["delete", "--force", id.get()]))?; }
-        self.live.remove(id);
+        self.end_sandbox(id)?;
+        // Its reader ends, and so does a connection attached to it.
+        if let Some(live) = self.live.lock().unwrap().remove(id) { live.relay.close()?; }
         for leaf in ["merged", "skills-mount", "workspace-mount"] {
             let path = bundle.join(leaf);
-            if path.try_exists()? && mounted(&path)? { run(command("/usr/bin/umount").arg(&path))?; }
+            if path.try_exists()? && mounted(&path)? { run(command("/usr/bin/umount").arg(&path), TOOL_LIMIT)?; }
         }
-        if destroy { discard(set_aside(&bundle, Path::new(REMOVED), &format!("{}.", id.get()))?); }
+        if destroy {
+            let removed = set_aside(&bundle, Path::new(REMOVED), &format!("{}.", id.get()))?;
+            discard(self.host.log.clone(), format!("Environment {}", id.get()), removed);
+        }
         Ok(())
+    }
+}
+
+/// Whether the cgroup holds a process, as the kernel reports it in `cgroup.events`.
+fn populated(cgroup: &Path) -> io::Result<bool> {
+    let events = fs::read_to_string(cgroup.join("cgroup.events"))?;
+    match events.lines().find_map(|line| line.strip_prefix("populated ")) {
+        Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        _ => Err(io::Error::other(format!("Unexpected cgroup.events: {events}"))),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
     #[test]
     fn memory_read_requires_a_live_environment() {
         let request = serde_json::from_str(r#"{"op":"memoryCurrent","envId":"missing"}"#).unwrap();
-        assert!(Runtime::default().dispatch(request).is_err());
+        assert!(Runtime::new(Host::installed()).dispatch(request).is_err());
     }
+
+    // Linux check W15 item 10: the sentry keeps no host descriptor per file it walks.
+    #[test]
+    fn runs_the_sandbox_without_direct_filesystem_access() {
+        let host = Host::installed();
+        let command = host.runsc();
+        let args: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert!(args.contains(&"--directfs=false"), "{args:?}");
+    }
+
+    use std::{os::unix::process::ExitStatusExt, process::Child};
+
+    fn scratch() -> tempfile::TempDir {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent");
+        fs::create_dir_all(&scratch).unwrap();
+        tempfile::tempdir_in(scratch).unwrap()
+    }
+
+    /// A stand-in for runsc that records each call in `calls`, then runs `body` with the call's
+    /// arguments; `$dir` is the test's directory. The runtime's log is kept for the test to read.
+    fn logged(dir: &Path, body: &str, limit: Duration) -> (Runtime, Arc<Mutex<Vec<u8>>>) {
+        use std::os::unix::fs::PermissionsExt;
+        let runsc = dir.join("runsc");
+        fs::write(&runsc, format!("#!/bin/sh\ndir={}\necho \"$*\" >> \"$dir/calls\"\ncase \" $* \" in\n{body}\nesac\nexit 0\n", dir.display())).unwrap();
+        fs::set_permissions(&runsc, fs::Permissions::from_mode(0o755)).unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        (Runtime::new(Host { runsc, cgroup: dir.join("cgroup"), limit, log: log.clone() }), log)
+    }
+
+    fn runtime(dir: &Path, body: &str, limit: Duration) -> Runtime { logged(dir, body, limit).0 }
+
+    #[test]
+    fn refuses_a_kernel_without_cgroup_kill_and_takes_the_manager_cgroup_on_one_with_it() {
+        let dir = scratch();
+        let cgroup = dir.path().join("cgroup");
+        fs::create_dir(&cgroup).unwrap();
+        let error = prepare_cgroup(&cgroup).unwrap_err();
+        assert_eq!(error.to_string(), "The kernel has no cgroup.kill: abu-envctl needs Linux 5.14 or later");
+        assert!(!cgroup.join(".manager/cgroup.procs").exists() && !cgroup.join("cgroup.subtree_control").exists());
+
+        // A kernel from 5.14 on gives every cgroup its `cgroup.kill`.
+        fs::write(cgroup.join(".manager/cgroup.kill"), "").unwrap();
+        prepare_cgroup(&cgroup).unwrap();
+        assert_eq!(fs::read_to_string(cgroup.join(".manager/cgroup.procs")).unwrap(), std::process::id().to_string());
+        assert_eq!(fs::read_to_string(cgroup.join("cgroup.subtree_control")).unwrap(), "+cpu +memory +pids");
+    }
+
+    fn lines(log: &Mutex<Vec<u8>>) -> Vec<String> { String::from_utf8(log.lock().unwrap().clone()).unwrap().lines().map(str::to_owned).collect() }
+
+    /// Whether the log holds a line that starts with `start` and holds `part`.
+    fn noted(log: &Mutex<Vec<u8>>, start: &str, part: &str) -> bool {
+        lines(log).iter().any(|line| line.starts_with(start) && line.contains(part))
+    }
+
+    fn calls(dir: &Path) -> Vec<String> { fs::read_to_string(dir.join("calls")).unwrap().lines().map(str::to_owned).collect() }
+
+    fn id(text: &str) -> Id { serde_json::from_str(&format!("\"{text}\"")).unwrap() }
+
+    /// An environment whose cgroup holds a process that stands for its sandbox, and the kernel's
+    /// part of `cgroup.kill`: once it is written, the process ends and the cgroup reports itself
+    /// empty.
+    struct Environment { cgroup: PathBuf, sandbox: Child, kernel: Option<thread::JoinHandle<()>> }
+
+    // A test that fails leaves no stand-in running.
+    impl Drop for Environment {
+        fn drop(&mut self) {
+            if self.sandbox.try_wait().unwrap().is_none() {
+                self.sandbox.kill().unwrap();
+                self.sandbox.wait().unwrap();
+            }
+        }
+    }
+
+    fn environment(dir: &Path, id: &str) -> Environment {
+        let cgroup = dir.join("cgroup").join(id);
+        fs::create_dir_all(&cgroup).unwrap();
+        fs::write(cgroup.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        let sandbox = Command::new("/bin/sleep").arg("600").spawn().unwrap();
+        let kernel = {
+            let (cgroup, pid) = (cgroup.clone(), sandbox.id() as i32);
+            thread::spawn(move || {
+                let began = Instant::now();
+                while !cgroup.join("cgroup.kill").exists() {
+                    if began.elapsed() > Duration::from_secs(30) { return; }
+                    thread::sleep(POLL);
+                }
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+                // The kernel's file changes at once, as one rename does.
+                fs::write(cgroup.join("events.next"), "populated 0\nfrozen 0\n").unwrap();
+                fs::rename(cgroup.join("events.next"), cgroup.join("cgroup.events")).unwrap();
+            })
+        };
+        Environment { cgroup, sandbox, kernel: Some(kernel) }
+    }
+
+    impl Environment {
+        /// Whether `cgroup.kill` ended the sandbox.
+        fn ended(&mut self) -> bool {
+            self.kernel.take().unwrap().join().unwrap();
+            if !self.cgroup.join("cgroup.kill").exists() { return false; }
+            fs::read_to_string(self.cgroup.join("cgroup.kill")).unwrap() == "1" && self.sandbox.wait().unwrap().signal() == Some(libc::SIGKILL)
+        }
+    }
+
+    /// Whether the process `pid` has gone, waiting a moment for its new parent to reap it.
+    fn gone(pid: i32) -> bool {
+        let began = Instant::now();
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            if began.elapsed() > Duration::from_secs(5) { return false; }
+            thread::sleep(POLL);
+        }
+        true
+    }
+
+    // Linux check W15 round 8 item 1: a sandbox that stopped answering keeps `runsc delete` waiting.
+    // Its processes are ended through the cgroup first, and the delete then finds them gone.
+    #[test]
+    fn ends_the_processes_of_an_environment_through_its_cgroup_before_deleting_it() {
+        let dir = scratch();
+        let (runtime, log) = logged(dir.path(), r#"*" list "*) echo '[{"id":"stuck"}]';;
+*" delete "*) [ -e "$dir/cgroup/stuck/cgroup.kill" ] || exec sleep 600;;"#, Duration::from_secs(5));
+        let mut environment = environment(dir.path(), "stuck");
+        runtime.end_sandbox(&id("stuck")).unwrap();
+        assert!(environment.ended());
+        assert_eq!(calls(dir.path()).iter().filter(|call| call.ends_with("delete --force stuck")).count(), 1);
+        // Linux check W15 round 9 item 2: each step of ending an environment is in the service log.
+        let lines = lines(&log);
+        assert!(lines.len() == 3
+            && lines[0] == "Environment stuck: cgroup.kill written"
+            && lines[1].starts_with("Environment stuck: processes ended ") && lines[1].ends_with(" ms after cgroup.kill")
+            && lines[2].starts_with("Environment stuck: runsc delete --force finished after "), "{lines:?}");
+    }
+
+    // Linux check W15 round 11 item 8: the bundle is deleted on a thread of its own after the
+    // environment ended; the log tells how long it took, and for which environment.
+    #[test]
+    fn logs_how_long_deleting_a_removed_bundle_took() {
+        let dir = scratch();
+        let removed = dir.path().join("gone.0");
+        fs::create_dir_all(removed.join("upper/deep")).unwrap();
+        fs::write(removed.join("upper/deep/file"), "left by the task").unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        discard(log.clone(), "Environment gone".to_owned(), removed.clone()).join().unwrap();
+        assert!(!removed.exists());
+        let lines = lines(&log);
+        assert!(lines.len() == 1 && lines[0].starts_with("Environment gone: bundle removed after ") && lines[0].ends_with(" ms"), "{lines:?}");
+    }
+
+    // Linux check W15 round 8 item 1: runsc lists nothing for the environment while its cgroup still
+    // holds processes, for one when `runsc create` failed before runsc recorded its sandbox.
+    // Linux check W15 round 11 item 5: without a record of the sandbox runsc removes none of its
+    // cgroups, so ending the environment removes the empty cgroup.
+    #[test]
+    fn ends_the_processes_of_an_environment_runsc_does_not_list_and_removes_its_cgroup() {
+        let dir = scratch();
+        // cgroupfs shows its interface files in every cgroup and rmdir passes over them; the
+        // stand-in takes them away by the time the cgroup is empty and runsc is asked.
+        let (runtime, log) = logged(dir.path(), r#"*" list "*) rm "$dir/cgroup/orphan/"cgroup.*; echo '[]';;"#, Duration::from_secs(5));
+        let mut environment = environment(dir.path(), "orphan");
+        runtime.end_sandbox(&id("orphan")).unwrap();
+        environment.kernel.take().unwrap().join().unwrap();
+        assert_eq!(environment.sandbox.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert!(!calls(dir.path()).iter().any(|call| call.contains(" delete ")));
+        assert!(!environment.cgroup.exists());
+        let lines = lines(&log);
+        assert!(lines.len() == 3 && lines[2] == "Environment orphan: cgroup removed; runsc kept no record of the sandbox", "{lines:?}");
+        // An environment with neither a cgroup nor a record has nothing to remove.
+        runtime.end_sandbox(&id("orphan")).unwrap();
+        assert_eq!(self::lines(&log).len(), 3);
+    }
+
+    // Linux check W15 round 8 item 1: `runsc list` that does not return (it waits for another
+    // sandbox's state, for one) neither keeps the environment running nor its runsc state.
+    #[test]
+    fn ends_and_deletes_an_environment_while_runsc_list_does_not_return() {
+        let dir = scratch();
+        let (runtime, log) = logged(dir.path(), r#"*" list "*) exec sleep 600;;"#, Duration::from_secs(3));
+        let mut environment = environment(dir.path(), "other");
+        runtime.end_sandbox(&id("other")).unwrap();
+        assert!(environment.ended());
+        assert_eq!(calls(dir.path()).iter().filter(|call| call.ends_with("delete --force other")).count(), 1);
+        assert!(noted(&log, "Environment other: runsc list failed after ", "did not finish within 3 s"), "{:?}", lines(&log));
+        assert!(noted(&log, "Environment other: runsc delete --force finished after ", ""), "{:?}", lines(&log));
+    }
+
+    // Linux check W15 round 8 item 1: `runsc create` past its limit leaves the sandbox it started,
+    // which runs outside its process group; the failed creation ends it through the cgroup.
+    #[test]
+    fn a_creation_past_its_limit_leaves_no_process_of_the_environment() {
+        let dir = scratch();
+        let (runtime, log) = logged(dir.path(), r#"*" list "*) echo '[{"id":"late"}]';;
+*" create "*) exec sleep 600;;"#, Duration::from_secs(3));
+        let mut environment = environment(dir.path(), "late");
+        let (_host, guest) = UnixStream::pair().unwrap();
+        let error = runtime.create_sandbox(&id("late"), dir.path(), guest).unwrap_err();
+        assert!(timed_out(&error), "{error}");
+        assert!(environment.ended());
+        assert!(calls(dir.path()).iter().any(|call| call.ends_with("delete --force late")));
+        assert!(noted(&log, "Environment late: runsc create failed after ", "did not finish within 3 s"), "{:?}", lines(&log));
+    }
+
+    // Linux check W15 round 9 item 1: gVisor makes the descriptors it takes as the sandbox's stdio
+    // non-blocking, in the host's file description. The sandbox's errors therefore go to a pipe of
+    // its own, which envctl copies into its log, and envctl's own stderr stays blocking.
+    #[test]
+    fn copies_what_the_sandbox_writes_to_its_errors_into_the_service_log() {
+        let dir = scratch();
+        let (runtime, log) = logged(dir.path(), r#"*" create "*) echo "sandbox says" >&2; (sleep 1; echo "and later" >&2) &;;"#, Duration::from_secs(5));
+        let (_host, guest) = UnixStream::pair().unwrap();
+        runtime.create_sandbox(&id("chatty"), dir.path(), guest).unwrap();
+        let began = Instant::now();
+        while !noted(&log, "Environment chatty: and later", "") {
+            assert!(began.elapsed() < Duration::from_secs(10), "{:?}", lines(&log));
+            thread::sleep(POLL);
+        }
+        assert_eq!(lines(&log), ["Environment chatty: sandbox says", "Environment chatty: and later"]);
+    }
+
+    /// Waits until the log holds a line that starts with `start`.
+    fn wait_for(log: &Mutex<Vec<u8>>, start: &str) {
+        let began = Instant::now();
+        while !noted(log, start, "") {
+            assert!(began.elapsed() < Duration::from_secs(10), "{:?}", lines(log).iter().map(|line| &line[..line.len().min(80)]).collect::<Vec<_>>());
+            thread::sleep(POLL);
+        }
+    }
+
+    // Linux check W15 round 11 item 3: a sandbox that writes errors with no line end holds no more
+    // than one line's limit in memory, and the log takes no more of a line than that.
+    #[test]
+    fn cuts_a_sandbox_error_line_at_8_kib_and_passes_over_the_rest_of_it() {
+        let dir = scratch();
+        let (runtime, log) = logged(dir.path(), r#"*" create "*) head -c 20000 /dev/zero | tr '\0' x >&2; echo >&2; echo next >&2
+  head -c 8192 /dev/zero | tr '\0' w >&2; echo >&2; head -c 9000 /dev/zero | tr '\0' y >&2;;"#, Duration::from_secs(5));
+        let (_host, guest) = UnixStream::pair().unwrap();
+        runtime.create_sandbox(&id("long"), dir.path(), guest).unwrap();
+        wait_for(&log, "Environment long: y");
+        assert_eq!(lines(&log), [
+            format!("Environment long: {} [line cut at 8 KiB]", "x".repeat(8192)),
+            "Environment long: next".to_owned(),
+            format!("Environment long: {}", "w".repeat(8192)),
+            format!("Environment long: {} [line cut at 8 KiB]", "y".repeat(8192)),
+        ]);
+    }
+
+    // Linux check W15 round 11 item 3: the log takes about 1 MiB of one sandbox's errors; the rest is
+    // still read, so the sandbox never waits on a full pipe.
+    #[test]
+    fn logs_about_1_mib_of_a_sandbox_errors_and_reads_the_rest() {
+        let dir = scratch();
+        // `runsc create` returns only once the whole 2 MiB was read.
+        let (runtime, log) = logged(dir.path(), r#"*" create "*) yes "$(head -c 999 /dev/zero | tr '\0' z)" | head -n 2048 >&2;;"#, Duration::from_secs(10));
+        let (_host, guest) = UnixStream::pair().unwrap();
+        runtime.create_sandbox(&id("loud"), dir.path(), guest).unwrap();
+        wait_for(&log, "Environment loud: sandbox errors past 1 MiB");
+        let lines = lines(&log);
+        let (last, logged) = lines.split_last().unwrap();
+        assert_eq!(last, "Environment loud: sandbox errors past 1 MiB are not logged");
+        let line = format!("Environment loud: {}", "z".repeat(999));
+        assert!(logged.iter().all(|logged| *logged == line), "{}", logged.len());
+        let bytes: usize = logged.iter().map(|line| line.len() + 1).sum();
+        assert!(bytes <= 1 << 20 && bytes > (1 << 20) - 1024, "{bytes}");
+    }
+
+    // Linux check W15 round 8 item 4: runsc exits but a process it left holds its output pipe. The
+    // call ends at its limit with every process of its group.
+    #[test]
+    fn a_call_ends_at_its_limit_while_a_process_it_left_holds_its_output() {
+        let dir = scratch();
+        let runtime = runtime(dir.path(), r#"*" start "*) sleep 600 & echo $! > "$dir/left";;"#, Duration::from_secs(3));
+        let began = Instant::now();
+        let error = runtime.dispatch(start("held")).map(|_| ()).unwrap_err();
+        assert!(timed_out(&error), "{error}");
+        assert!(began.elapsed() < Duration::from_secs(10));
+        assert!(gone(fs::read_to_string(dir.path().join("left")).unwrap().trim().parse().unwrap()));
+    }
+
+    // Linux check W15 round 8 item 4: a call that writes more than `OUTPUT_LIMIT` is ended.
+    #[test]
+    fn a_call_whose_output_exceeds_its_limit_is_ended() {
+        let dir = scratch();
+        let runtime = runtime(dir.path(), r#"*" start "*) echo $$ > "$dir/loud"; exec head -c 67108864 /dev/zero;;"#, Duration::from_secs(30));
+        let began = Instant::now();
+        let error = runtime.dispatch(start("loud")).map(|_| ()).unwrap_err();
+        assert!(!timed_out(&error) && error.to_string().contains("output"), "{error}");
+        assert!(began.elapsed() < Duration::from_secs(10));
+        assert!(gone(fs::read_to_string(dir.path().join("loud")).unwrap().trim().parse().unwrap()));
+    }
+
+    fn start(id: &str) -> Request { serde_json::from_str(&format!(r#"{{"op":"start","envId":"{id}"}}"#)).unwrap() }
 
     #[test]
     fn the_agent_program_is_a_single_file_only_its_owner_can_change() {

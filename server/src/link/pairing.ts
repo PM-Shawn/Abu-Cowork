@@ -50,6 +50,7 @@ export interface PairingDeps {
   /** The configured connection service, or undefined when the server generates channels itself. */
   gate: () => GateClient | undefined;
   primaryRelay: () => string | undefined;
+  trialReady?: Promise<void>;
 }
 
 export type HandshakeOutcome = 'paired' | 'wrongPassword' | 'abandoned';
@@ -67,6 +68,7 @@ function expectFrame<T extends PairFrame['t']>(frame: PairFrame | null, type: T)
 export async function runServerHandshake(deps: PairingDeps, code: ActiveCode, frames: FrameSocket, firstTimeout = FRAME_TIMEOUT_MS): Promise<HandshakeOutcome> {
   const first = await frames.readPair(firstTimeout);
   if (first === null) return 'abandoned';
+  if (deps.trialReady) await deps.trialReady;
   let outcome: HandshakeOutcome = 'wrongPassword';
   try {
     const clientMessage = Buffer.from(expectFrame(first, 'spake2').message, 'base64');

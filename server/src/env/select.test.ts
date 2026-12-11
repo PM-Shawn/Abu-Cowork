@@ -73,4 +73,10 @@ it('discovers the server data volume mounted by the documented Docker command', 
     mounts: [...mounts, { Type: 'bind', Destination: '/var/lib/abu/workspaces', Source: '/srv/files', RW: true }],
   }));
   expect(() => selectEnvDriver()).toThrow('Nested Docker data mount');
+  vi.stubEnv('ABU_DATA_DIR', '/srv/instances/one');
+  vi.mocked(execFileSync).mockReturnValueOnce(info).mockReturnValueOnce(JSON.stringify({
+    mounts: [{ Type: 'volume', Name: 'instance-data', Destination: '/srv/instances', RW: true }],
+    configured: [{ Target: '/srv/instances', VolumeOptions: { Subpath: 'production' } }],
+  }));
+  expect(selectEnvDriver()).toMatchObject({ mount: { volume: 'instance-data', subpath: 'production/one' } });
 });

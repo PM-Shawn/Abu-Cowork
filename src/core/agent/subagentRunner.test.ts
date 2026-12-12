@@ -9,9 +9,11 @@
  * need that isolation.
  */
 import { describe, it, expect, expectTypeOf, vi, beforeAll, beforeEach } from 'vitest';
-import type { SubagentDefinition } from '../../types';
+import type { SubagentDefinition, ToolExecutionContext } from '../../types';
 import type { SubagentLoopOptions } from './subagentLoop';
 import type { SubagentRunParams } from './subagentRunner';
+import { buildTriggerRunPermissionCeiling, isRunPermissionCeiling } from '../permissions/runPermissionCeiling';
+import { mayOpenPastConversations } from '../permissions/imSenderTrust';
 
 // ── Mocked dependencies (thin forwarding factories over stable outer
 // vi.fn() proxies — survives vi.resetModules() per-test re-import, same
@@ -1093,6 +1095,63 @@ describe('subagentRunner', () => {
       expect(params.workspacePathSnapshot).toBeNull();
     });
 
+    it.each([
+      ['in the allowlist', true, true],
+      ['not in the allowlist', false, false],
+      ['without the mark', undefined, false],
+    ])('a delegated IM run inherits the allowlist mark of its parent run: sender %s', async (_name, senderInAllowlist, expected) => {
+      const { getSubagentRunInheritance } = await importFresh();
+
+      const inherited = getSubagentRunInheritance({
+        loopId: 'loop-im-parent',
+        conversationId: 'conv-im-parent',
+        runPermissionCeiling: { version: 1, source: 'im', capability: 'safe_tools' },
+        imReplyTarget: { platform: 'feishu', chatId: 'chat-trusted' },
+        imContext: {
+          platform: 'feishu',
+          workspacePath: '/srv/im-workspace',
+          replyChatId: 'chat-trusted',
+          ...(senderInAllowlist === undefined ? {} : { senderInAllowlist }),
+        },
+      } as never, 'scope-im', '/srv/im-workspace');
+
+      expect(inherited.imContext?.senderInAllowlist).toBe(expected);
+    });
+
+    // The run of a trigger whose source is an IM channel has no IM context; the
+    // mark that keeps recall closed is on its ceiling, and a delegated run must
+    // keep it, in process and on the wire to the sidecar.
+    it('a delegated run of a trigger with an IM source keeps the IM mark of its ceiling', async () => {
+      getSidecarStatus.mockReturnValue('running');
+      sidecarRequestMock.mockResolvedValue({
+        text: 'sidecar result',
+        toolCallCount: 0,
+        turnCount: 1,
+        tokenUsage: { input: 1, output: 1 },
+        duration: 1,
+      });
+      const { getSubagentRunInheritance, runSubagent } = await importFresh();
+
+      const inherited = getSubagentRunInheritance({
+        loopId: 'loop-trigger-parent',
+        conversationId: 'conv-trigger-parent',
+        triggerId: 'trigger-im',
+        runPermissionCeiling: buildTriggerRunPermissionCeiling({ prompt: 'x', capability: 'read_tools' }, 'im'),
+      } as never, 'scope-trigger', '/srv/trigger-workspace');
+
+      expect(inherited.imContext).toBeUndefined();
+      expect(inherited.runPermissionCeiling?.eventSource).toBe('im');
+      expect(mayOpenPastConversations({ runPermissionCeiling: inherited.runPermissionCeiling } as ToolExecutionContext)).toBe(false);
+
+      await runSubagent({ agent, task: 'bounded work', runPermissionCeiling: inherited.runPermissionCeiling });
+
+      const sent = (sidecarRequestMock.mock.calls[0][1] as { runPermissionCeiling?: unknown }).runPermissionCeiling;
+      const wire: unknown = JSON.parse(JSON.stringify(sent));
+      expect(isRunPermissionCeiling(wire)).toBe(true);
+      expect(wire).toMatchObject({ source: 'trigger', eventSource: 'im' });
+      expect(mayOpenPastConversations({ runPermissionCeiling: wire } as ToolExecutionContext)).toBe(false);
+    });
+
     it('uses the parent run settings snapshot for both subagent credentials and sidecar model selection', async () => {
       getSidecarStatus.mockReturnValue('running');
       sidecarRequestMock.mockResolvedValue({
@@ -1188,6 +1247,8 @@ describe('subagentRunner', () => {
           replyChatId: 'chat-trusted',
           workspacePath: '/srv/im-workspace',
           capability: 'safe_tools',
+          // The parent loop context carried no IM context: not in the allowlist.
+          senderInAllowlist: false,
         },
         parentLoopId: 'loop-im-parent',
       }));
@@ -1526,6 +1587,65 @@ describe('subagentRunner', () => {
       expect(executeAnyToolMock.mock.calls.at(-1)?.[4]).toEqual(expect.objectContaining({
         imReplyTarget: { platform: 'feishu', chatId: 'trusted-chat' },
       }));
+      d.resolve({ text: 'done', toolCallCount: 1, turnCount: 1, tokenUsage: { input: 0, output: 0 }, duration: 1 });
+      await runPromise;
+    });
+
+    it.each([
+      ['a sender in the allowlist', true, true],
+      ['a sender outside it', false, false],
+      ['an IM context without the field', undefined, false],
+    ])('stamps the allowlist mark of %s from the parent-owned IM context, not from the sidecar copy', async (_name, senderInAllowlist, expected) => {
+      getSidecarStatus.mockReturnValue('running');
+      getAllToolsMock.mockReturnValue([
+        { name: 'recall', description: 'recall', inputSchema: { type: 'object', properties: {} }, execute: async () => '' },
+      ]);
+      const d = deferred<unknown>();
+      sidecarRequestMock.mockReturnValue(d.promise);
+      const { runSubagent } = await importFresh();
+
+      const runPromise = runSubagent({
+        agent,
+        task: 'look up what was agreed',
+        imContext: {
+          platform: 'feishu',
+          workspacePath: '/tmp/workspace',
+          replyChatId: 'trusted-chat',
+          ...(senderInAllowlist === undefined ? {} : { senderInAllowlist }),
+        },
+      });
+      const toolInvokeHandler = onSidecarRequest.mock.calls.find((c) => c[0] === 'tool.invoke')![1] as (p: unknown) => Promise<unknown>;
+      const runId = (sidecarRequestMock.mock.calls[0][1] as { runId: string }).runId;
+
+      await toolInvokeHandler({
+        runId,
+        toolName: 'recall',
+        input: { query: 'quote' },
+        // The sidecar's copy claims the opposite of what the shell holds.
+        context: { imSenderInAllowlist: !expected },
+      });
+
+      expect((executeAnyToolMock.mock.calls.at(-1)?.[4] as { imSenderInAllowlist?: boolean }).imSenderInAllowlist).toBe(expected);
+      d.resolve({ text: 'done', toolCallCount: 1, turnCount: 1, tokenUsage: { input: 0, output: 0 }, duration: 1 });
+      await runPromise;
+    });
+
+    it('leaves the allowlist mark off a delegated run that has no IM context, whatever the sidecar copy says', async () => {
+      getSidecarStatus.mockReturnValue('running');
+      getAllToolsMock.mockReturnValue([
+        { name: 'recall', description: 'recall', inputSchema: { type: 'object', properties: {} }, execute: async () => '' },
+      ]);
+      const d = deferred<unknown>();
+      sidecarRequestMock.mockReturnValue(d.promise);
+      const { runSubagent } = await importFresh();
+
+      const runPromise = runSubagent({ agent, task: 'look up what was agreed' });
+      const toolInvokeHandler = onSidecarRequest.mock.calls.find((c) => c[0] === 'tool.invoke')![1] as (p: unknown) => Promise<unknown>;
+      const runId = (sidecarRequestMock.mock.calls[0][1] as { runId: string }).runId;
+
+      await toolInvokeHandler({ runId, toolName: 'recall', input: { query: 'quote' }, context: { imSenderInAllowlist: false } });
+
+      expect((executeAnyToolMock.mock.calls.at(-1)?.[4] as { imSenderInAllowlist?: boolean }).imSenderInAllowlist).toBeUndefined();
       d.resolve({ text: 'done', toolCallCount: 1, turnCount: 1, tokenUsage: { input: 0, output: 0 }, duration: 1 });
       await runPromise;
     });

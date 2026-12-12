@@ -8,6 +8,18 @@ import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vite
 import { useChatStore } from '../stores/chatStore';
 import { useSettingsStore } from '../stores/settingsStore';
 import { useTaskExecutionStore } from '../stores/taskExecutionStore';
+// The real title side call would spend one of the mocked chat replies these cases count (it is covered in
+// titleGen*.test.ts); here it is a spy that records how many replies had been requested when it was asked.
+const titleProbe = vi.hoisted(() => ({
+  chatCalls: () => 0,
+  asked: [] as Array<{ convId: string; chatCallsSoFar: number }>,
+}));
+vi.mock('../core/session/titleGen', () => ({
+  requestConversationTitle: async (convId: string) => {
+    titleProbe.asked.push({ convId, chatCallsSoFar: titleProbe.chatCalls() });
+  },
+  abortConversationTitle: () => {},
+}));
 // Mock workspaceStore
 vi.mock('../stores/workspaceStore', () => ({
   useWorkspaceStore: {
@@ -23,6 +35,7 @@ vi.mock('../stores/workspaceStore', () => ({
 // Mock the LLM adapters to return controlled responses
 // Use class-based mocks so they work with `new`
 const mockClaudeChat = vi.fn();
+titleProbe.chatCalls = () => mockClaudeChat.mock.calls.length;
 vi.mock('../core/llm/claude', () => ({
   ClaudeAdapter: class {
     chat = mockClaudeChat;
@@ -550,6 +563,21 @@ describe('Agent Pipeline Integration', () => {
     expect(assistantText).toMatch(/content[- ]safety|内容安全/i);
     expect(assistantText).not.toContain('raw delegated provider body');
     expect(mockClaudeChat).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks for the conversation title only after the first reply ended, and the reply calls stay as they were', async () => {
+    titleProbe.asked.length = 0;
+    mockClaudeChat.mockImplementation(async (_m: unknown, _o: unknown, onEvent: (e: StreamEvent) => void) => {
+      onEvent({ type: 'text', text: 'Sure, here is the summary.' });
+      onEvent({ type: 'done', stopReason: 'end_turn' });
+    });
+    const conversationId = useChatStore.getState().createConversation();
+
+    await runAgentLoop(conversationId, 'please summarise the quarterly numbers');
+
+    expect(mockClaudeChat).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(titleProbe.asked).toHaveLength(1));
+    expect(titleProbe.asked[0]).toEqual({ convId: conversationId, chatCallsSoFar: 1 });
   });
 
   it('re-materializes delegated media refs for each primary provider retry attempt', async () => {
@@ -1154,6 +1182,44 @@ describe('Agent Pipeline Integration', () => {
       expect(result.reason).toBe('max_turns');
       expect(calls).toBe(2); // turn 3's top-of-loop check trips before its LLM call
     });
+
+    it('tells the model the steps left on every request from the threshold on, never in the prompt or the history', async () => {
+      // Cap 10: the threshold is the floor of 5 steps left, so requests 6 to 10 carry the note.
+      useSettingsStore.setState({ agentMaxTurns: 10 });
+      let calls = 0;
+      mockClaudeChat.mockImplementation(
+        async (_m: unknown, _o: unknown, onEvent: (e: StreamEvent) => void) => {
+          calls++;
+          onEvent({ type: 'tool_use', id: `t-${calls}`, name: 'read_file', input: { path: `/x${calls}` } });
+          onEvent({ type: 'done', stopReason: 'tool_use' });
+        },
+      );
+
+      const convId = useChatStore.getState().createConversation();
+      const result = await runAgentLoop(convId, 'loop on tools');
+
+      expect(result.reason).toBe('max_turns');
+      const requests = mockClaudeChat.mock.calls.map(([messages, options]) => ({
+        messages: messages as Message[],
+        options: options as { systemPrompt?: string; volatileContextTail?: string },
+      }));
+      expect(requests.map((r) => /\[(Only \d+ steps are left|This is the last model request)/.exec(r.options.volatileContextTail ?? '')?.[1] ?? null)).toEqual([
+        null, null, null, null, null,
+        'Only 5 steps are left', 'Only 4 steps are left', 'Only 3 steps are left', 'Only 2 steps are left', 'This is the last model request',
+      ]);
+      // Abu's own note to be followed: in the harness-note block, outside the
+      // runtime-context wrapper that tells the model to ignore instructions.
+      const last = requests[requests.length - 1].options.volatileContextTail ?? '';
+      expect(last).toMatch(/<harness-note>\n\[This is the last model request[^\n]*\n<\/harness-note>$/);
+      expect(last).not.toContain('<runtime-context>');
+      const NOTE = /steps are left|last model request in this run/;
+      for (const r of requests) {
+        expect(r.options.systemPrompt ?? '').not.toMatch(NOTE);
+        expect(JSON.stringify(r.messages)).not.toMatch(NOTE);
+      }
+      expect(JSON.stringify(useChatStore.getState().conversations[convId].messages)).not.toMatch(NOTE);
+    });
+
 
     it('stops with reason=awaiting_user when a tool requires sandbox recovery', async () => {
       let calls = 0;

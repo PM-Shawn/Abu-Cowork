@@ -145,8 +145,15 @@ export function answerTitleRequest(body: unknown, res: ServerResponse, override?
   return true;
 }
 
+/**
+ * A scripted reply, or a function of the request that gives one. The function may be async:
+ * the mock answers when its promise settles, so a journey can hold a model step open until
+ * the page is in the state it wants to act in.
+ */
+export type MockReplySource = MockReplyPlan | ((request: MockRequest) => MockReplyPlan | Promise<MockReplyPlan>);
+
 export async function startOpenAiMock(
-  replyPlans: readonly (MockReplyPlan | ((request: MockRequest) => MockReplyPlan))[],
+  replyPlans: readonly MockReplySource[],
   options: OpenAiMockOptions = {},
 ): Promise<OpenAiMock> {
   const requests: MockRequest[] = [];
@@ -202,7 +209,7 @@ export async function startOpenAiMock(
               responseText: options.compressionResponseText ?? 'Abu E2E compacted conversation summary.',
             }
         : replyPlans[taskRequestCount++];
-    const replyPlan = typeof replySource === 'function' ? replySource(mockRequest) : replySource;
+    const replyPlan = typeof replySource === 'function' ? await replySource(mockRequest) : replySource;
     if (!replyPlan) {
       res.writeHead(500, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: 'unexpected extra local E2E mock request' }));

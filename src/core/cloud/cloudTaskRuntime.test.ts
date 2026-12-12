@@ -398,6 +398,30 @@ describe('cloud task runtime', () => {
   });
 
   describe('startCloudTaskWatch', () => {
+    it('updates the computer and its remote control permission when rechecking a mirror', async () => {
+      vi.useFakeTimers({ now: 1000 });
+      installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
+      const device = { id: 'c', title: 'Report', location: 'device', locationCurrent: true, status: 'stopped', updatedAt: 1 };
+      let owner = { deviceId: 'd2', deviceName: 'Office', remoteControl: 'allowed' };
+      const { connection, emit } = fakeConnection(async (method) => {
+        if (method === 'cloudFolders.list') return { items: [] };
+        if (method !== 'conversations.list') throw new Error(method);
+        return { items: [{ ...device, ...owner }], deletedIds: [], deletedCursor: 0 };
+      });
+      const stop = startCloudTaskWatch(connection);
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(useCloudTaskStore.getState().conversations.c).toMatchObject(owner);
+        owner = { deviceId: 'd3', deviceName: 'Home', remoteControl: 'disabled' };
+        emit({ type: 'run.state', seq: 1, conversationId: 'c', payload: { conversationId: 'c', state: 'stopped' } });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(useCloudTaskStore.getState().conversations.c).toMatchObject(owner);
+      } finally {
+        stop();
+        vi.useRealTimers();
+      }
+    });
+
     it('updates a mirrored conversation after handoff without replacing the latest busy wait', async () => {
       vi.useFakeTimers();
       installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });

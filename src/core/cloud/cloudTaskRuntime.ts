@@ -356,6 +356,7 @@ export function startCloudTaskWatch(
     useCloudTaskStore.setState({ conversations: {
       ...conversations, [id]: {
         ...entry, title: item.title, updatedAt: item.updatedAt, location: item.location, deviceId: item.deviceId,
+        deviceName: item.deviceName, remoteControl: item.remoteControl,
         listRevision: snapshot.revision,
         pendingResponse: entry.listRevision === undefined || entry.listRevision === snapshot.revision ? entry.pendingResponse : undefined,
       },

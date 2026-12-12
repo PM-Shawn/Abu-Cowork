@@ -211,26 +211,128 @@ describe('ChatView cloud sends', () => {
 
     const remote = { id: 'remote', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1, status: 'running' } as const;
 
-    async function openRemote() {
-      vi.useFakeTimers();
-      useCloudTaskStore.getState().setConversations([remote], cloudConnection.getSnapshot());
+    type Listed = Parameters<ReturnType<typeof useCloudTaskStore.getState>['setConversations']>[0];
+    const approval = { ...remote, status: 'waiting', waitingFor: 'approval',
+      pending: { id: 'a', revision: 1, detail: { command: 'ls' } } } as const;
+
+    async function openRemote(item: Listed[number] = remote) {
+      vi.useFakeTimers({ now: 1000 });
+      useCloudTaskStore.getState().setConversations([item], cloudConnection.getSnapshot());
       await useChatStore.getState().switchConversation(remote.id);
       await act(async () => { render(<ChatView />); });
     }
 
-    it.each([true, false])('checks the new list before reading after reconnect (deleted: %s)', async (deleted) => {
+    function watchConnection() {
       const listeners = new Set<() => void>();
       vi.mocked(cloudConnection.subscribe).mockImplementation((listener) => {
         listeners.add(listener);
         return () => { listeners.delete(listener); };
       });
+      return async (status: 'offline' | 'connected', revision: number) => {
+        vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ status, server: SERVER, revision });
+        await act(async () => { listeners.forEach((listener) => listener()); });
+      };
+    }
+
+    async function openOfflineWait(kind: 'approval' | 'question') {
+      const change = watchConnection();
+      await openRemote(kind === 'approval' ? approval : {
+        ...remote, status: 'waiting', waitingFor: 'question',
+        pending: { id: 'q', revision: 1, detail: { payload: { questions: [question] } } },
+      });
+      if (kind === 'approval') expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+      else expect(screen.getByText(question.question)).toBeInTheDocument();
+      await change('offline', 1);
+      await act(() => vi.advanceTimersByTimeAsync(150));
+      const composer = document.querySelector<HTMLElement>('[data-chat-composer]')!;
+      composer.focus();
+      expect(composer).toHaveFocus();
+      return async (revision: number, items: Listed) => {
+        if (revision > 2) await change('offline', revision - 1);
+        await change('connected', revision);
+        await act(async () => { useCloudTaskStore.getState().setConversations(items, cloudConnection.getSnapshot()); });
+        await act(() => vi.advanceTimersByTimeAsync(150));
+      };
+    }
+
+    it.each(['approval', 'question'] as const)('focuses the new composer and notifies once when a pending %s is deleted offline', async (kind) => {
+      const reconnect = await openOfflineWait(kind);
+      const notices: string[] = [];
+      const unsubscribe = useToastStore.subscribe(({ toasts }, previous) => {
+        if (toasts !== previous.toasts) notices.push(...toasts.map(toast => toast.title));
+      });
+      try {
+        for (const revision of [2, 3]) {
+          await reconnect(revision, []);
+          expect(useChatStore.getState().activeConversationId).toBeNull();
+          expect(notices).toEqual([getI18n().cloud.conversationDeletedElsewhere]);
+          expect(document.querySelector('[data-chat-composer]')).toHaveFocus();
+        }
+      } finally {
+        unsubscribe();
+      }
+    });
+
+    it.each(['offline', 'disabled', 'allowed'] as const)('shows the mirror after an offline handoff with remote control %s', async (remoteControl) => {
+      const reconnect = await openOfflineWait('approval');
+      const device = { ...remote, location: 'device', status: 'stopped', deviceId: 'd2', deviceName: 'Office', remoteControl } as const;
+      call.mockImplementation(async (method: string) => {
+        if (method === 'conversations.read') return { lines: [], firstLine: 0, lastLine: -1, totalLines: 0 };
+        if (method === 'remote.task.send') return { ok: true };
+        return serveConversation(method);
+      });
+      for (const revision of [2, 3]) {
+        await reconnect(revision, [device]);
+        expect(useChatStore.getState().activeConversationId).toBe(remote.id);
+        expect(screen.queryByText(getI18n().common.loading)).toBeNull();
+        expect(screen.getByTestId('conversation-location-badge')).toHaveTextContent(device.deviceName);
+        fireEvent.doubleClick(screen.getByTitle(remote.title));
+        expect(screen.queryByDisplayValue(remote.title)).toBeNull();
+        expect(screen.queryByRole('alertdialog')).toBeNull();
+        expect(useToastStore.getState().toasts).toHaveLength(0);
+        expect(call.mock.calls.filter(([method]) => method === 'conversations.read')).toHaveLength(revision);
+        const composer = screen.getByRole('textbox');
+        if (remoteControl === 'allowed') {
+          expect(composer).toBeEnabled();
+        } else {
+          expect(composer).toBeDisabled();
+          expect(composer.getAttribute('placeholder')).toContain(device.deviceName);
+          expect(composer.getAttribute('placeholder')).toContain(remoteControl === 'offline'
+            ? getI18n().settings.managedStatusOffline : getI18n().cloud.allowRemoteControl);
+        }
+      }
+      if (remoteControl === 'allowed') {
+        fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Continue' } });
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
+        expect(call).toHaveBeenCalledWith('remote.task.send', {
+          conversationId: remote.id, message: 'Continue', clientRequestId: expect.any(String),
+        });
+      }
+      expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
+      expect(runAgentLoopDispatched).not.toHaveBeenCalled();
+    });
+
+    it('shows the remote control reason over a draft and restores the draft when allowed', async () => {
+      const reconnect = await openOfflineWait('approval');
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Continue' } });
+      const device = { ...remote, location: 'device', status: 'stopped', deviceId: 'd2', deviceName: 'Office' } as const;
+      await reconnect(2, [{ ...device, remoteControl: 'disabled' }]);
+      const composer = screen.getByRole('textbox');
+      expect(composer).toBeDisabled();
+      expect(composer).toHaveValue('');
+      expect(composer.getAttribute('placeholder')).toContain(getI18n().settings.capabilityStatusOff);
+      await reconnect(3, [{ ...device, remoteControl: 'allowed' }]);
+      expect(screen.getByRole('textbox')).toBeEnabled();
+      expect(screen.getByRole('textbox')).toHaveValue('Continue');
+    });
+
+    it.each([true, false])('checks the new list before reading after reconnect (deleted: %s)', async (deleted) => {
+      const change = watchConnection();
       await openRemote();
       const reads = () => call.mock.calls.filter(([method]) => method === 'conversations.read');
       expect(reads()).toHaveLength(1);
-      for (const status of ['offline', 'connected'] as const) {
-        vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ status, server: SERVER, revision: status === 'offline' ? 1 : 2 });
-        await act(async () => { listeners.forEach((listener) => listener()); });
-      }
+      await change('offline', 1);
+      await change('connected', 2);
       expect(reads()).toHaveLength(1);
       await act(async () => { useCloudTaskStore.getState().setConversations(deleted ? [] : [remote], cloudConnection.getSnapshot()); });
       expect(reads()).toHaveLength(deleted ? 1 : 2);

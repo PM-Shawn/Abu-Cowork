@@ -42,6 +42,8 @@ export interface CloudConversationState {
   title: string;
   location: 'cloud' | 'device';
   deviceId?: string;
+  deviceName?: string;
+  remoteControl?: ListedConversations[number]['remoteControl'];
   status: CloudRunState;
   updatedAt: number;
   workspaceKind?: 'upload' | 'cloudFolder' | 'empty';

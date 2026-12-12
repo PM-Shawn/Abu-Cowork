@@ -3,10 +3,11 @@ import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { Client } from '@modelcontextprotocol/sdk/client';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { methods } from '@abu/protocol';
 import type { DeviceToolDefinition } from '@abu/protocol/worker';
 import type { z } from 'zod';
-import { CONNECTOR_ENVIRONMENT_PREFIX, connectorEnvironmentLimits, proxyEnvironment, withCleanup, type EnvHandle, type ExecSession } from '../env/driver';
+import { CONNECTOR_ENVIRONMENT_PREFIX, connectorEnvironmentLimits, proxyEnvironment, throwFailures, withCleanup, type EnvHandle, type ExecSession } from '../env/driver';
 import { permittedAddresses } from '../env/egressProxy';
 import { selectProbeDriver } from '../env/select';
 import type { Store } from '../store/store';
@@ -112,24 +113,26 @@ export function connectorEnvironmentCount(dataDir: string): number {
   return environments.get(dataDir)?.size ?? 0;
 }
 
+export function releaseConnectorEnvironment(dataDir: string, id: string): void {
+  const ids = environments.get(dataDir);
+  if (ids?.delete(id) && ids.size === 0) environments.delete(dataDir);
+}
+
 export function reserveConnectorEnvironment(dataDir: string) {
   const ids = environments.get(dataDir) ?? new Set<string>();
   environments.set(dataDir, ids);
   const id = CONNECTOR_ENVIRONMENT_PREFIX + randomUUID();
   ids.add(id);
   let created = false;
-  function release() {
-    if (ids.delete(id) && ids.size === 0) environments.delete(dataDir);
-  }
   return {
     id,
     get held() { return ids.has(id); },
-    releaseUnused() { if (!created) release(); },
+    releaseUnused() { if (!created) releaseConnectorEnvironment(dataDir, id); },
     async use<T>(env: EnvHandle, run: () => Promise<T>) {
       created = true;
       return withCleanup(run, async () => {
         await env.destroy();
-        release();
+        releaseConnectorEnvironment(dataDir, id);
       });
     },
   };
@@ -142,26 +145,64 @@ export function startStdioConnector(env: EnvHandle, connector: StdioConnector): 
   });
 }
 
+export function cancelledBy(signal: AbortSignal, error: unknown): boolean {
+  return signal.aborted && (error === signal.reason || (error instanceof Error && error.cause === signal.reason));
+}
+
+/** The SDK can initiate close itself without awaiting it. Keep its result for the session owner. */
+export function connectorSession(transport: Transport, signal: AbortSignal, remaining: () => number) {
+  const client = new Client({ name: 'Abu', version: '1.0.0' });
+  const closeTransport = transport.close.bind(transport);
+  let closing: Promise<PromiseSettledResult<void>[]> | undefined;
+  const disconnect = () => closing ??= Promise.allSettled([Promise.try(closeTransport)]);
+  transport.close = async () => { await disconnect(); };
+
+  // The SDK's request signal covers neither the SSE endpoint nor the initialized notification.
+  async function duringStartup<T>(start: () => Promise<T>): Promise<T> {
+    signal.throwIfAborted();
+    const cancelled = Promise.withResolvers<never>();
+    const abort = () => {
+      cancelled.reject(signal.reason);
+      void disconnect();
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    try {
+      return await Promise.race([start(), cancelled.promise]);
+    } finally {
+      signal.removeEventListener('abort', abort);
+      if (signal.aborted) await disconnect();
+    }
+  }
+
+  return {
+    client,
+    connect: () => duringStartup(() => client.connect(transport, { timeout: remaining() })),
+    listTools: () => duringStartup(() => client.listTools({}, { timeout: remaining() })),
+    disconnect,
+    async close() { throwFailures(await disconnect()); },
+  };
+}
+
 /** An MCP client and its transport over the streams of a connector process in its environment. */
-export function stdioClient(process: ExecSession): { client: Client; transport: StdioServerTransport } {
+export function stdioClient(process: ExecSession, signal: AbortSignal, remaining: () => number) {
   const stdin = process.stdin;
   if (!stdin) throw new Error('Connector environment did not open stdin');
   // The SDK's stream-backed stdio transport also works on the client side of existing streams.
   const transport = new StdioServerTransport(process.stdout, stdin, { maxBufferSize: STDIO_PROBE_BYTES });
   process.stderr.resume();
-  const close = () => transport.close();
-  void process.exit.then(close, close);
-  return { client: new Client({ name: 'Abu', version: '1.0.0' }), transport };
+  const session = connectorSession(transport, signal, remaining);
+  void process.exit.then(session.disconnect, session.disconnect);
+  return session;
 }
 
 export async function probeStdioSession(process: ExecSession, signal: AbortSignal, remaining = () => PROBE_TIMEOUT_MS): Promise<boolean> {
-  const { client, transport } = stdioClient(process);
+  const session = stdioClient(process, signal, remaining);
   try {
-    return await client.connect(transport, { signal, timeout: remaining() })
-      .then(() => client.listTools({}, { signal, timeout: remaining() }))
+    return await session.connect()
+      .then(session.listTools)
       .then(() => true, () => false);
   } finally {
-    await client.close();
+    await session.close();
   }
 }
 
@@ -174,7 +215,10 @@ export function serverConnectorProbe(store: Pick<Store, 'dataDir'>, imageVersion
     resolve: host => lookup(host, { all: true }).then(records => records.map(record => record.address), () => []),
     async stdio(connector, signal, remaining) {
       if (imageVersion === undefined) return false;
-      const driver = await select(signal, remaining, store.dataDir);
+      const driver = await select(signal, remaining, store.dataDir).then(value => value, (failure: unknown) => {
+        if (cancelledBy(signal, failure)) return null;
+        throw failure;
+      });
       if (!driver || signal.aborted || remaining() === 0) return false;
       const reservation = reserveConnectorEnvironment(store.dataDir);
       const { id } = reservation;
@@ -182,9 +226,7 @@ export function serverConnectorProbe(store: Pick<Store, 'dataDir'>, imageVersion
         if (signal.aborted || remaining() === 0) return false;
         const env = await driver.create(id, connectorEnvironment(id, imageVersion), signal).then(handle => handle, (failure: unknown) => {
           reservation.releaseUnused();
-          if (signal.aborted && (failure === signal.reason || (failure instanceof Error && failure.cause === signal.reason))) {
-            return null;
-          }
+          if (cancelledBy(signal, failure)) return null;
           throw failure;
         });
         if (!env) return false;

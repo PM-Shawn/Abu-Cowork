@@ -56,7 +56,7 @@ export function describeMcpTool(serverName: string, tool: McpTool): McpToolDescr
     name: `${serverName}__${tool.name}`,
     description: tool.description ?? '',
     externalEffect: tool.annotations?.readOnlyHint === true ? 'none' : 'always',
-    inputSchema: { type: 'object', properties, required: tool.inputSchema.required },
+    inputSchema: { ...tool.inputSchema, properties },
     ...(ui ? { ui } : {}),
   };
 }

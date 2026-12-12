@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { build } from 'esbuild';
 import * as undici from 'undici';
-import { SseError } from '@modelcontextprotocol/sdk/client/sse.js';
+import { SSEClientTransport, SseError } from '@modelcontextprotocol/sdk/client/sse.js';
 import { StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
@@ -535,7 +535,7 @@ describe('openRunConnectors real stdio server regressions', () => {
     });
   }
 
-  it('preserves property references throughout nested schemas while redacting example values', async () => {
+  it('preserves root constraints and both forms of dependencies in MCP schemas', async () => {
     const { dir, dataDir, driver } = setupLocal();
     const required = ['github_org'];
     const ref = { required };
@@ -545,8 +545,14 @@ describe('openRunConnectors real stdio server regressions', () => {
       items: ref, prefixItems: [ref], additionalProperties: ref, patternProperties: { '^x': ref },
       $defs: { shared: ref }, definitions: { legacy: ref },
       dependentSchemas: { user: ref }, dependentRequired: { user: required },
+      dependencies: { user: required, owner: { ...ref, dependencies: { repo: required } } },
     };
-    const schema = { type: 'object', properties: { options: { ...options, examples: [ref] } } };
+    const root = {
+      type: 'object', dependentRequired: { owner: required }, allOf: [ref], additionalProperties: false,
+      dependencies: { repo: required, user: { ...ref, dependentRequired: { org: required } } },
+      $defs: { shared: ref }, minProperties: 1,
+    };
+    const schema = { ...root, properties: { options: { ...options, examples: [ref] } } };
     const path = join(dir.path, 'schema.cjs');
     await bundleServer(path, `${serverHeader}
       const server = new Server({ name: 'repos', version: '1' }, { capabilities: { tools: {} } });
@@ -559,8 +565,8 @@ describe('openRunConnectors real stdio server regressions', () => {
       repos: { transport: 'stdio', name: 'repos', command: 'node', args: [path], env: { AUTH_PROVIDER: 'github' } },
     });
     try {
-      expect(connectors.tools[0].inputSchema.properties).toMatchObject({
-        options: { ...options, examples: [{ required: ['[REDACTED]_org'] }] },
+      expect(connectors.tools[0].inputSchema).toMatchObject({
+        ...root, properties: { options: { ...options, examples: [{ required: ['[REDACTED]_org'] }] } },
       });
     } finally {
       await connectors.close();
@@ -593,7 +599,7 @@ describe('openRunConnectors real stdio server regressions', () => {
     }
   });
 
-  it.each(['grant', 'remove'])('propagates %s failure after allocation fails', async mode => {
+  it.each(['grant', 'remove'])('reports allocation and %s failures together', async mode => {
     const { dataDir, driver } = setupLocal();
     writeFileSync(driver.root, 'occupied');
     const runsc = new RunscDriver();
@@ -604,14 +610,78 @@ describe('openRunConnectors real stdio server regressions', () => {
     });
     try {
       const opening = openWith(dataDir, driver, { docs: { transport: 'stdio', name: 'docs', command: 'node' } });
-      if (mode === 'grant') await expect(opening).rejects.toThrow('failed grant');
-      else await expect(opening).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(opening).rejects.toMatchObject({
+        name: 'AggregateError',
+        errors: [{ code: 'ENOTDIR' }, mode === 'grant' ? { message: 'failed grant' } : { code: 'ENOENT' }],
+      });
       expect(driver.created).toHaveLength(1);
       expect(driver.environments.size).toBe(0);
       expect(connectorEnvironmentCount(dataDir)).toBe(0);
     } finally {
       setTaskFolderGrant(undefined);
     }
+  });
+
+  it.each(['timeout', 'stop', 'selection'])('retains an earlier driver failure on %s', async mode => {
+    vi.useFakeTimers();
+    const { dataDir, driver } = setupLocal();
+    const runsc = new RunscDriver();
+    driver.withProbeDirectories = runsc.withProbeDirectories.bind(runsc);
+    writeFileSync(driver.root, 'occupied');
+    const failed = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const timer = new AbortController();
+    const stop = new AbortController();
+    vi.spyOn(AbortSignal, 'timeout').mockReturnValue(timer.signal);
+    vi.mocked(undici.fetch).mockResolvedValueOnce(new undici.Response(null, { status: 405 }))
+      .mockImplementationOnce(async () => {
+        entered.resolve();
+        return new undici.Response(new ReadableStream(), { headers: { 'content-type': 'text/event-stream' } });
+      });
+    setTaskFolderGrant(async () => { failed.resolve(); });
+    try {
+      const opening = openRunConnectors({
+        connectors: [
+          { id: 'local', connector: { name: 'local', transport: 'stdio', command: 'node' } },
+          { id: 'docs', connector: { name: 'docs', transport: 'http', url: 'https://docs.example/mcp' } },
+        ],
+        taken: new Set(), egress: () => new EgressProxy('t1'), dataDir, imageVersion: 'v1',
+        select: async () => {
+          if (mode !== 'selection') return driver;
+          failed.resolve();
+          throw new Error('driver selection failed');
+        },
+        signal: stop.signal, log: () => {},
+      });
+      await Promise.all([entered.promise, failed.promise]);
+      await vi.advanceTimersByTimeAsync(0);
+      if (mode === 'stop') stop.abort();
+      else timer.abort();
+      await expect(opening).rejects.toMatchObject(mode === 'selection' ? { message: 'driver selection failed' } : { code: 'ENOTDIR' });
+      expect(connectorEnvironmentCount(dataDir)).toBe(0);
+    } finally {
+      setTaskFolderGrant(undefined);
+    }
+  });
+
+  it('releases a failed destroy reservation only after successful leftover removal', async () => {
+    const { dataDir, driver } = setupLocal();
+    const connectors = await openWith(dataDir, driver, {
+      docs: { transport: 'stdio', name: 'docs', command: 'node', args: [workspaceServer] },
+    });
+    const remove = () => removeLeftoverConnectors(dataDir, async () => driver, () => {});
+    await fs.rename(driver.root, driver.root + '-moved');
+    writeFileSync(driver.root, 'occupied');
+    await expect(connectors.close()).rejects.toMatchObject({ code: 'ENOTDIR' });
+    await expect(remove()).rejects.toMatchObject({ code: 'ENOTDIR' });
+    expect(connectorEnvironmentCount(dataDir)).toBe(1);
+    await fs.unlink(driver.root);
+    await fs.rename(driver.root + '-moved', driver.root);
+    await remove();
+    await remove();
+    expect(driver.environments.size).toBe(0);
+    expect(connectorEnvironmentCount(dataDir)).toBe(0);
+    expect(connectors.environmentCount).toBe(0);
   });
 
   it('reports every failed cleanup across connector environments', async () => {
@@ -673,6 +743,39 @@ describe('openRunConnectors real stdio server regressions', () => {
     expect(connectors.tools).toEqual([]);
     expect(logs).toHaveLength(1);
     if (mode === 'limit') expect(logs[0]).toContain('exceeded');
+  });
+
+  it('waits for transport shutdown and reports its failure once on cancellation', async () => {
+    vi.useFakeTimers();
+    const { dataDir, driver } = setupLocal();
+    const timer = new AbortController();
+    vi.spyOn(AbortSignal, 'timeout').mockReturnValue(timer.signal);
+    const entered = Promise.withResolvers<void>();
+    const closing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const close = SSEClientTransport.prototype.close;
+    const shutdown = vi.spyOn(SSEClientTransport.prototype, 'close').mockImplementation(async function (this: SSEClientTransport) {
+      await close.call(this);
+      closing.resolve();
+      await release.promise;
+      throw new Error('transport shutdown failed');
+    });
+    vi.mocked(undici.fetch).mockResolvedValueOnce(new undici.Response(null, { status: 405 }))
+      .mockImplementationOnce(async () => {
+        entered.resolve();
+        return new undici.Response(new ReadableStream(), { headers: { 'content-type': 'text/event-stream' } });
+      });
+    let ended = false;
+    const opening = openWith(dataDir, driver, { docs: { transport: 'http', name: 'docs', url: 'https://docs.example/mcp' } });
+    const result = Promise.allSettled([opening]).then(results => { ended = true; return results; });
+    await entered.promise;
+    timer.abort();
+    await closing.promise;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ended).toBe(false);
+    release.resolve();
+    expect(await result).toMatchObject([{ status: 'rejected', reason: { message: 'transport shutdown failed' } }]);
+    expect(shutdown).toHaveBeenCalledOnce();
   });
 
   it('distinguishes a remote error from a concurrent local disconnect on the same stdio client', async () => {
@@ -883,6 +986,27 @@ describe('openRunConnectors real stdio server regressions', () => {
 });
 
 describe('limitResponseSize', () => {
+  it.each([
+    ['text/plain', ''],
+    ['application/json', ''],
+    ['text/event-stream', ''],
+    ['text/event-stream', '\n\n'],
+  ])('closes %s on overflow with a concurrent stream error, suffix %j', async (type, suffix) => {
+    const lost = new Error('connection lost');
+    const body = new ReadableStream({
+      pull(controller) {
+        controller.enqueue(Buffer.from('data: 12345678901' + suffix));
+        controller.error(lost);
+      },
+    }, { highWaterMark: 0 });
+    const closed: Error[] = [];
+    const wrapped = limitResponseSize(new Response(body, { headers: { 'content-type': type } }), 16, error => closed.push(error));
+    await expect(wrapped.text()).rejects.toMatchObject({
+      name: 'AggregateError', errors: [{ message: expect.stringContaining('exceeded 16 bytes') }, lost],
+    });
+    expect(closed).toEqual([expect.objectContaining({ message: expect.stringContaining('exceeded 16 bytes') })]);
+  });
+
   it.each(['\n', '\r\n', '\r'])('counts the incomplete event after a complete event for every split with %j', async newline => {
     const first = Buffer.from('data: 1' + newline + newline);
     const prefix = Buffer.from('data: more');

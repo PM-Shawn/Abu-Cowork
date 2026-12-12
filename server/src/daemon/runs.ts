@@ -590,7 +590,15 @@ export class RunService {
    */
   private track(promise: Promise<void>): void {
     this.work.add(promise);
-    void promise.finally(() => this.work.delete(promise));
+    void promise.then(
+      () => this.work.delete(promise),
+      (error: unknown) => {
+        // During shutdown halt owns every failure, including work that finishes while workers exit.
+        if (this.halted) return;
+        this.work.delete(promise);
+        queueMicrotask(() => { throw error; });
+      },
+    );
   }
 
   /**
@@ -784,7 +792,10 @@ export class RunService {
     });
     attempt.connectors = await attempt.connecting;
     if (this.halted) return;
-    if (attempt.stopRequested) return this.finishAttempt(attempt);
+    if (attempt.stopRequested) {
+      this.track(this.finishAttempt(attempt));
+      return;
+    }
     const serverTools = attempt.connectors.tools;
     // A scheduled run may use every tool its host offers (`buildScheduledRunPermissionCeiling`);
     // the run's connector tools are known once its connectors answered.
@@ -802,7 +813,11 @@ export class RunService {
       },
     });
     attempt.worker = worker;
-    void worker.exited.then((code) => this.track(this.finishAttempt(attempt, code)));
+    // halt() waits on kill() for active workers. Only an exit that arrived can start cleanup.
+    void worker.exited.then(
+      code => this.track(this.finishAttempt(attempt, code)),
+      (error: unknown) => this.track(this.abandonAttempt(attempt, error)),
+    );
     await worker.request('worker.settings', { revision: settings.revision, settings: settings.settings });
     await worker.request('worker.start', {
       runId, conversationId,
@@ -848,8 +863,9 @@ export class RunService {
     const reason = error instanceof Error ? error.message : String(error);
     console.error(`[runs] run ${runId} could not start:`, error);
     this.attempts.delete(runId);
-    await attempt.worker?.kill();
-    await attempt.connectors?.close();
+    const worker = await Promise.allSettled([attempt.worker?.kill()]);
+    const connectors = await Promise.allSettled([attempt.connectors?.close()]);
+    throwFailures([...worker, ...connectors]);
     if (this.halted) return;
     await this.pauseEnvironment(runId, conversationId);
     if (this.halted) return;
@@ -1150,11 +1166,15 @@ export class RunService {
     session.stdout.on('data', collect(output.stdout));
     session.stderr.on('data', collect(output.stderr));
     let timedOut = false;
+    const termination = Promise.withResolvers<void>();
     const timer = setTimeout(() => {
       timedOut = true;
-      void session.terminate();
+      termination.resolve(session.terminate());
     }, params.timeoutMs as number);
-    const exitCode = await session.exit.finally(() => clearTimeout(timer));
+    const [exitCode] = await Promise.all([session.exit.finally(() => {
+      clearTimeout(timer);
+      if (!timedOut) termination.resolve();
+    }), termination.promise]);
     await Promise.all([finished(session.stdout), finished(session.stderr)]);
     log.flush();
     return {
@@ -1367,10 +1387,15 @@ export class RunService {
     const workers = await Promise.allSettled(attempts.map(attempt => attempt.worker?.kill()));
     // Await the opening promise itself so a cleanup failure during startup reaches halt().
     const connections = await Promise.allSettled(attempts.map(async attempt => (await attempt.connecting)?.close()));
-    while (this.work.size) await Promise.allSettled([...this.work]);
+    const work: PromiseSettledResult<void>[] = [];
+    while (this.work.size) {
+      const pending = [...this.work];
+      work.push(...await Promise.allSettled(pending));
+      for (const task of pending) this.work.delete(task);
+    }
     this.attempts.clear();
     this.jobRecords.close();
-    throwFailures([...workers, ...connections]);
+    throwFailures([...workers, ...connections, ...work]);
   }
 }
 

@@ -6,7 +6,7 @@ import { connect as connectTls } from 'node:tls';
 import { createParser } from 'eventsource-parser';
 import { fileTypeFromBuffer } from 'file-type';
 import { Agent, fetch as undiciFetch } from 'undici';
-import { Client } from '@modelcontextprotocol/sdk/client';
+import type { Client } from '@modelcontextprotocol/sdk/client';
 import { SSEClientTransport, SseError } from '@modelcontextprotocol/sdk/client/sse.js';
 import { StreamableHTTPClientTransport, StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
@@ -19,7 +19,8 @@ import { throwFailures, withCleanup, type EnvDriver, type EnvHandle, type ExecSe
 import type { EgressProxy } from '../env/egressProxy';
 import { createNodeSecretRedactor } from '../worker/hosts/nodeSecretRedactor';
 import {
-  CONNECTOR_ENVIRONMENT_PREFIX, connectorEnvironment, PROBE_TIMEOUT_MS, reserveConnectorEnvironment, startStdioConnector, stdioClient,
+  cancelledBy, CONNECTOR_ENVIRONMENT_PREFIX, connectorEnvironment, connectorSession, PROBE_TIMEOUT_MS,
+  releaseConnectorEnvironment, reserveConnectorEnvironment, startStdioConnector, stdioClient,
   type Connector, type HttpConnector, type StdioConnector,
 } from './connectors';
 
@@ -156,10 +157,7 @@ function trackResponses(client: Client) {
   };
 }
 
-interface StdioSandbox {
-  client: Client;
-  close(): Promise<void>;
-}
+type ConnectorSession = ReturnType<typeof connectorSession>;
 
 function nameWords(name: string): string[] {
   return name
@@ -245,16 +243,16 @@ type SchemaPosition = 'schema' | 'map' | 'dependencies' | 'names';
 const schemaMaps = new Set(['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas']);
 const subschemas = new Set([
   'allOf', 'anyOf', 'oneOf', 'not', 'if', 'then', 'else', 'items', 'prefixItems', 'additionalItems',
-  'additionalProperties', 'contains', 'propertyNames', 'unevaluatedItems', 'unevaluatedProperties',
+  'additionalProperties', 'contains', 'propertyNames', 'unevaluatedItems', 'unevaluatedProperties', 'contentSchema',
 ]);
 
 /** Only schema keywords introduce property references. Examples and defaults are ordinary values. */
-function childPosition(parent: SchemaPosition | undefined, key: string): SchemaPosition | undefined {
+function childPosition(parent: SchemaPosition | undefined, key: string, value: unknown): SchemaPosition | undefined {
   if (parent === 'map') return 'schema';
-  if (parent === 'dependencies') return 'names';
+  if (parent === 'dependencies') return Array.isArray(value) ? 'names' : 'schema';
   if (parent !== 'schema') return;
   if (key === 'required') return 'names';
-  if (key === 'dependentRequired') return 'dependencies';
+  if (key === 'dependentRequired' || key === 'dependencies') return 'dependencies';
   if (schemaMaps.has(key)) return 'map';
   if (subschemas.has(key)) return 'schema';
 }
@@ -266,7 +264,7 @@ function redactStringValues(value: unknown, redact: (text: string) => string, po
   );
   if (value === null || typeof value !== 'object') return value;
   return Object.fromEntries(Object.entries(value).map(([key, item]) =>
-    [key, redactStringValues(item, redact, childPosition(position, key))],
+    [key, redactStringValues(item, redact, childPosition(position, key, item))],
   ));
 }
 
@@ -342,6 +340,17 @@ function isEventStream(response: Response): boolean {
   return header.split(';', 1)[0].trim().toLowerCase() === 'text/event-stream';
 }
 
+async function rejectOverflow(reader: ReadableStreamDefaultReader<Uint8Array>, error: Error, onLimit?: (error: Error) => void) {
+  const cleanup: Promise<void>[] = [];
+  try {
+    cleanup.push(Promise.try(() => reader.cancel(error)));
+  } finally {
+    // Disconnect before waiting for a remote cancellation that can itself fail or stall.
+    cleanup.push(Promise.try(() => onLimit?.(error)));
+  }
+  throwFailures([{ status: 'rejected', reason: error }, ...await Promise.allSettled(cleanup)]);
+}
+
 function limitEventStream(
   body: ReadableStream<Uint8Array>,
   maxBytes: number,
@@ -355,14 +364,16 @@ function limitEventStream(
   let consumed = false;
   let queuedFragments: Uint8Array[] = [];
   let queuedBytes = 0;
-  let limitError: Error | undefined;
-  const exceed = () => {
-    limitError ??= new Error(`The connector response exceeded ${maxBytes} bytes`);
+  let exceeded = false;
+  const rejectEvent = () => {
+    queuedFragments = [];
+    queuedBytes = 0;
+    return rejectOverflow(reader, new Error(`The connector response exceeded ${maxBytes} bytes`), onLimit);
   };
   const consumeLine = () => { consumed = true; };
   const parser = createParser({
     onEvent(event) {
-      if (Buffer.byteLength(event.data, 'utf8') > maxBytes) exceed();
+      if (Buffer.byteLength(event.data, 'utf8') > maxBytes) exceeded = true;
       pendingBytes = 0;
     },
     onComment: consumeLine,
@@ -393,7 +404,7 @@ function limitEventStream(
       parser.feed(afterCR ? line.slice(0, -1) + '\n' : line);
       if (lineBytes === 0) pendingBytes = 0;
       if (!consumed) pendingBytes += lineBytes + 1;
-      if (limitError || pendingBytes > maxBytes) return false;
+      if (exceeded || pendingBytes > maxBytes) return false;
       lineBytes = 0;
       offset = i + 1;
     }
@@ -412,21 +423,11 @@ function limitEventStream(
             flushed = queuedFragments.length === 1 ? queuedFragments[0] : Buffer.concat(queuedFragments, queuedBytes);
             queuedFragments = [];
             queuedBytes = 0;
-            if (!feedChecked(flushed)) {
-              exceed();
-              onLimit?.(limitError!);
-              controller.error(limitError);
-              return;
-            }
+            if (!feedChecked(flushed)) return rejectEvent();
           }
           const tail = decoder.decode();
           if (tail) parser.feed(tail);
-          if (limitError || pendingBytes > maxBytes) {
-            exceed();
-            onLimit?.(limitError!);
-            controller.error(limitError);
-            return;
-          }
+          if (exceeded || pendingBytes > maxBytes) return rejectEvent();
           if (flushed) controller.enqueue(flushed);
           controller.close();
           return;
@@ -434,15 +435,7 @@ function limitEventStream(
         // Hold chunks that contain no line break until a break arrives so the parser does not
         // re-scan a multi-megabyte incomplete line on every TCP read.
         if (!value.includes(0x0a) && !value.includes(0x0d)) {
-          if (pendingBytes + lineBytes + queuedBytes + value.byteLength > maxBytes) {
-            exceed();
-            queuedFragments = [];
-            queuedBytes = 0;
-            await reader.cancel(limitError);
-            onLimit?.(limitError!);
-            controller.error(limitError);
-            return;
-          }
+          if (pendingBytes + lineBytes + queuedBytes + value.byteLength > maxBytes) return rejectEvent();
           queuedFragments.push(value);
           queuedBytes += value.byteLength;
           continue;
@@ -452,13 +445,7 @@ function limitEventStream(
           : Buffer.concat([...queuedFragments, value], queuedBytes + value.byteLength);
         queuedFragments = [];
         queuedBytes = 0;
-        if (!feedChecked(combined)) {
-          exceed();
-          await reader.cancel(limitError);
-          onLimit?.(limitError!);
-          controller.error(limitError);
-          return;
-        }
+        if (!feedChecked(combined)) return rejectEvent();
         controller.enqueue(combined);
         return;
       }
@@ -493,7 +480,6 @@ export function limitResponseSize(
   if (lengthHeader !== null) {
     const declared = Number(lengthHeader);
     if (Number.isFinite(declared) && declared > maxBytes) {
-      void response.body?.cancel();
       const error = new Error(`The connector response exceeded ${maxBytes} bytes`);
       onLimit?.(error);
       throw error;
@@ -512,10 +498,7 @@ export function limitResponseSize(
       received += value.byteLength;
       if (received > maxBytes) {
         const error = new Error(`The connector response exceeded ${maxBytes} bytes`);
-        await reader.cancel(error);
-        onLimit?.(error);
-        controller.error(error);
-        return;
+        return rejectOverflow(reader, error, onLimit);
       }
       controller.enqueue(value);
     },
@@ -558,7 +541,15 @@ function egressFetch(
   });
   const fetch = (async (input: string | URL, init?: RequestInit) => {
     const response = await undiciFetch(input, { ...(init as Parameters<typeof undiciFetch>[1]), dispatcher: agent });
-    return limitResponseSize(response as unknown as Response, MAX_HTTP_RESPONSE_BYTES, onLimit);
+    // A rejected content-length leaves the original body with the fetch owner.
+    let accepted = false;
+    return withCleanup(async () => {
+      const limited = limitResponseSize(response as unknown as Response, MAX_HTTP_RESPONSE_BYTES, onLimit);
+      accepted = true;
+      return limited;
+    }, async () => {
+      if (!accepted) await response.body?.cancel();
+    });
   }) as unknown as FetchLike;
   return { fetch, agent };
 }
@@ -573,6 +564,7 @@ export async function removeLeftoverConnectors(dataDir: string, select: SelectCo
   if (!driver) throw new Error('The connector environment driver did not answer, so leftover connector environments remain');
   for (const id of await driver.listEnvironments(dataDir, CONNECTOR_ENVIRONMENT_PREFIX)) {
     await driver.remove(id);
+    releaseConnectorEnvironment(dataDir, id);
     log(`[connectors] removed connector environment ${id}, left by an earlier daemon`);
   }
   for (const base of driver.probeDirectories(dataDir)) {
@@ -614,11 +606,14 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
   let selectedDriver: Promise<ConnectorDriver> | undefined;
   const getDriver = () => selectedDriver ??= (async () => {
     const driver = await options.select(opening, remaining, options.dataDir);
-    if (!driver) throw new Error('This server runs no connector environments');
+    if (!driver) {
+      opening.throwIfAborted();
+      throw new Error('This server runs no connector environments');
+    }
     return driver;
   })();
 
-  async function openStdioSandbox(index: number, connector: StdioConnector): Promise<StdioSandbox> {
+  async function openStdioSandbox(index: number, connector: StdioConnector): Promise<ConnectorSession> {
     const reservation = options.reservations?.get(enabled[index].id) ?? reserveConnectorEnvironment(options.dataDir);
     reservations.push(reservation);
     const [selected] = await Promise.allSettled([getDriver()]);
@@ -629,13 +624,12 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
     const { id } = reservation;
     const released = Promise.withResolvers<void>();
     const handle = Promise.withResolvers<EnvHandle>();
-    let allocationFailure: PromiseRejectedResult | undefined;
     const lifetime = driver.withProbeDirectories(options.dataDir, id, async () => {
       const [allocation] = await Promise.allSettled([driver.create(id, connectorEnvironment(id, options.imageVersion), opening)]);
       if (allocation.status === 'rejected') {
-        allocationFailure = allocation;
         reservation.releaseUnused();
         handle.reject(allocation.reason);
+        if (!cancelledBy(opening, allocation.reason)) throw allocation.reason;
         return;
       }
       return reservation.use(allocation.value, () => {
@@ -645,10 +639,9 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
     }).finally(reservation.releaseUnused);
     lifetime.then(undefined, handle.reject);
 
-    const state: { client?: Client; proc?: ExecSession; exited: boolean } = { exited: false };
+    const state: { session?: ConnectorSession; proc?: ExecSession; exited: boolean } = { exited: false };
     let closing: Promise<void> | undefined;
-    const close = () => closing ??= withCleanup(async () => {
-      if (state.client) await state.client.close();
+    const terminate = async () => {
       if (state.proc && !state.exited) {
         const runningProc = state.proc;
         await runningProc.terminate().then(undefined, async (error: unknown) => {
@@ -661,10 +654,12 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
           throw error;
         });
       }
+    };
+    const close = () => closing ??= withCleanup(async () => {
+      await settleClosures([...(state.session ? [state.session.close()] : []), terminate()]);
     }, async () => {
       released.resolve();
       await lifetime;
-      if (allocationFailure && !opening.aborted) throw allocationFailure.reason;
     });
     connections.set(index, close);
 
@@ -674,57 +669,39 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
     state.proc = proc;
     const markExited = () => { state.exited = true; };
     void proc.exit.then(markExited, markExited);
-    const stdio = stdioClient(proc);
-    state.client = stdio.client;
-    await stdio.client.connect(stdio.transport, { signal: opening, timeout: remaining() });
-    return { client: stdio.client, close };
+    state.session = stdioClient(proc, opening, remaining);
+    await state.session.connect();
+    return state.session;
   }
 
-  async function connectHttp(index: number, connector: HttpConnector, redactor: SecretRedactor): Promise<Client> {
+  async function connectHttp(index: number, connector: HttpConnector, redactor: SecretRedactor): Promise<ConnectorSession> {
     const { id } = enabled[index];
     const url = new URL(connector.url);
     const limit = new AbortController();
     const signal = AbortSignal.any([opening, limit.signal]);
-    let activeClient = new Client({ name: 'Abu', version: '1.0.0' });
-    let closing: Promise<void> | undefined;
     const onLimit = (error: Error) => {
       if (limit.signal.aborted) return;
       exceeded.add(index);
-      options.log(`[connectors] ${redactor.text(connector.name)} (${id}) closed: ${redactor.text(error.message)}`);
       limit.abort(error);
-      closing = activeClient.close();
+      void session.disconnect();
+      options.log(`[connectors] ${redactor.text(connector.name)} (${id}) closed: ${redactor.text(error.message)}`);
     };
     const { fetch, agent } = egressFetch(options.egress(), url, onLimit);
-    connections.set(index, () => settleClosures([closing ?? activeClient.close(), agent.destroy()]));
     const transportOptions = { fetch, requestInit: connector.headers ? { headers: connector.headers } : undefined };
     // As on the desktop: Streamable HTTP, then the older SSE transport.
-    const streamableError = await activeClient.connect(new StreamableHTTPClientTransport(url, transportOptions), { signal, timeout: remaining() })
-      .then(() => undefined, (error: unknown) => error);
-    if (streamableError === undefined) return activeClient;
+    let session = connectorSession(new StreamableHTTPClientTransport(url, transportOptions), signal, remaining);
+    connections.set(index, () => settleClosures([session.close(), agent.destroy()]));
+    const [streamable] = await Promise.allSettled([session.connect()]);
+    if (streamable.status === 'fulfilled') return session;
     signal.throwIfAborted();
-    await activeClient.close();
+    await session.close();
     signal.throwIfAborted();
-    activeClient = new Client({ name: 'Abu', version: '1.0.0' });
-    const transport = new SSEClientTransport(url, transportOptions);
-    // The SDK only applies request timeouts after start() receives the endpoint.
-    // Closing EventSource alone leaves that first wait pending.
-    const start = transport.start.bind(transport);
-    transport.start = async () => {
-      signal.throwIfAborted();
-      const cancelled = Promise.withResolvers<never>();
-      const abort = () => cancelled.reject(signal.reason);
-      signal.addEventListener('abort', abort, { once: true });
-      try {
-        await Promise.race([start(), cancelled.promise]);
-      } finally {
-        signal.removeEventListener('abort', abort);
-      }
-    };
-    await activeClient.connect(transport, { signal, timeout: remaining() }).then(undefined, (error: unknown) => {
+    session = connectorSession(new SSEClientTransport(url, transportOptions), signal, remaining);
+    await session.connect().then(undefined, (error: unknown) => {
       const text = (value: unknown) => value instanceof Error ? value.message : String(value);
-      throw new Error(`StreamableHTTP: ${text(streamableError)}; SSE: ${text(error)}`, { cause: error });
+      throw new Error(`StreamableHTTP: ${text(streamable.reason)}; SSE: ${text(error)}`, { cause: error });
     });
-    return activeClient;
+    return session;
   }
 
   async function connect(entry: MigratedConnector, index: number): Promise<{
@@ -734,12 +711,11 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
     tools: Awaited<ReturnType<Client['listTools']>>['tools'];
   }> {
     opening.throwIfAborted();
-    const client = entry.connector.transport === 'stdio'
-      ? (await openStdioSandbox(index, entry.connector)).client
+    const session = entry.connector.transport === 'stdio'
+      ? await openStdioSandbox(index, entry.connector)
       : await connectHttp(index, entry.connector, redactors[index]);
-    const responses = trackResponses(client);
-    const listed = await client.listTools(undefined, { signal: opening, timeout: remaining() });
-    return { entry, client, responses, tools: listed.tools };
+    const listed = await session.listTools();
+    return { entry, client: session.client, responses: trackResponses(session.client), tools: listed.tools };
   }
 
   let closing: Promise<void> | undefined;
@@ -796,10 +772,11 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
   });
 
   // All stdio connectors share the driver selection. Report its failure once.
-  const resources = await Promise.allSettled([
-    ...failedConnections,
-    ...(selectedDriver && !opening.aborted ? [selectedDriver] : []),
-  ]);
+  const resources: PromiseSettledResult<unknown>[] = await Promise.allSettled(failedConnections);
+  if (selectedDriver) {
+    const [selection] = await Promise.allSettled([selectedDriver]);
+    if (selection.status === 'rejected' && !cancelledBy(opening, selection.reason)) resources.push(selection);
+  }
   if (options.signal?.aborted || resources.some(result => result.status === 'rejected')) {
     throwFailures([...resources, ...await Promise.allSettled([closeAll()])]);
   }

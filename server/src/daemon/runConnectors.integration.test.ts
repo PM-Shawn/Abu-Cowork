@@ -255,6 +255,94 @@ function toolNames(fixture: RunFixture, index = 0): string[] {
 }
 
 describe('connectors in cloud runs', () => {
+  it.each([
+    ['SSE', 'initialize', 'stop'],
+    ['SSE', 'notifications/initialized', 'stop'],
+    ['SSE', 'notifications/initialized', 'timeout'],
+    ['SSE', 'notifications/initialized', 'halt'],
+    ['SSE', 'tools/list', 'halt'],
+    ['HTTP', 'initialize', 'halt'],
+    ['HTTP', 'notifications/initialized', 'halt'],
+    ['HTTP', 'notifications/initialized', 'stop'],
+    ['HTTP', 'tools/list', 'stop'],
+  ])('interrupts %s %s on %s before the remote reply', async (transport, stage, action) => {
+    const fixture = await open(() => 'Done');
+    await bring(fixture, { issues: issuesConnector() });
+    const deadline = new AbortController();
+    vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+    const entered = Promise.withResolvers<AbortSignal>();
+    const delayed = Promise.withResolvers<undici.Response>();
+    let events: ReadableStreamDefaultController<Uint8Array>;
+    vi.mocked(undici.fetch).mockImplementation(async (input, init) => {
+      const unsupported = () => new undici.Response(null, { status: 405 });
+      if (!init?.body) {
+        if (transport === 'HTTP') return unsupported();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            events = controller;
+            events.enqueue(Buffer.from('event: endpoint\ndata: /messages\n\n'));
+          },
+        });
+        return new undici.Response(stream, { headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (transport === 'SSE' && new URL(String(input)).pathname === '/mcp') return unsupported();
+      const { method, id } = JSON.parse(String(init.body));
+      if (method === stage) {
+        const signal = init.signal!;
+        signal.addEventListener('abort', () => delayed.reject(signal.reason), { once: true });
+        entered.resolve(signal);
+        return delayed.promise;
+      }
+      if (method === 'initialize') {
+        const result = { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'issues', version: '1' } };
+        const message = { jsonrpc: '2.0', id, result };
+        if (transport === 'HTTP') return undici.Response.json(message);
+        events.enqueue(Buffer.from('data: ' + JSON.stringify(message) + '\n\n'));
+      }
+      return new undici.Response(null, { status: 202 });
+    });
+    fixture.createConversation('blocked');
+    fixture.service.enqueue({ conversationId: 'blocked', source: 'user', message: 'Start', hidden: false });
+    const signal = await entered.promise;
+    const halted = action === 'halt' ? fixture.service.halt() : undefined;
+    if (action === 'stop') fixture.service.stopConversation('blocked');
+    if (action === 'timeout') deadline.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    const aborted = signal.aborted;
+    delayed.resolve(new undici.Response(null, { status: 400 }));
+    if (halted) await halted;
+    else await until(fixture, stateIs(fixture, 'blocked', action === 'stop' ? 'stopped' : 'finished'));
+    expect(aborted).toBe(true);
+    expect(fixture.model.calls).toHaveLength(action === 'timeout' ? 1 : 0);
+  });
+
+  it('reports cleanup already in progress when halt begins', async () => {
+    const fixture = await open(() => 'Done');
+    const { connectorEnv, store, service } = fixture;
+    await bring(fixture, { notes: notesConnector() });
+    const destroying = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const create = connectorEnv.create.bind(connectorEnv);
+    connectorEnv.create = async (...args) => {
+      const handle = await create(...args);
+      const destroy = handle.destroy;
+      handle.destroy = async () => {
+        destroying.resolve();
+        await release.promise;
+        await destroy();
+      };
+      return handle;
+    };
+    fixture.createConversation('ending');
+    service.enqueue({ conversationId: 'ending', source: 'user', message: 'Start', hidden: false });
+    await destroying.promise;
+    await fs.rmdir(path.join(store.dataDir, 'workspaces', connectorEnv.created[0]));
+    const halted = service.halt();
+    release.resolve();
+    await expect(halted).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(connectorEnv.environments.size).toBe(0);
+  });
+
   it.each(['stopConversation', 'halt', 'halt with removal failure'])('cancels startup before endpoint on %s and releases the stdio environment', async mode => {
     const fixture = await open(script({}));
     await bring(fixture, { notes: notesConnector(), issues: issuesConnector() });

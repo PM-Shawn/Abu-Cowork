@@ -86,6 +86,26 @@ describe('connector placement', () => {
     }
   });
 
+  it.each(['cancelled', 'failed'])('distinguishes %s driver selection at the probe deadline', async mode => {
+    vi.useFakeTimers();
+    const dir = testDir();
+    try {
+      const probe = serverConnectorProbe({ dataDir: dir.path }, 'v1', signal => new Promise((_, reject) => {
+        signal.addEventListener('abort', () => {
+          reject(mode === 'cancelled' ? new Error('aborted', { cause: signal.reason }) : new Error('selection failed'));
+        }, { once: true });
+      }));
+      const pending = probe({ transport: 'stdio', name: 'Pending selection', command: 'node' });
+      const result = Promise.allSettled([pending]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await result).toMatchObject([mode === 'cancelled'
+        ? { status: 'fulfilled', value: { status: 'localOnly', reason: 'timeout' } }
+        : { status: 'rejected', reason: { message: 'selection failed' } }]);
+    } finally {
+      dir.remove();
+    }
+  });
+
   it('runs no stdio connector on a daemon started without task environments', async () => {
     const select = vi.fn();
     const probe = serverConnectorProbe({ dataDir: '/var/lib/abu' }, undefined, select);
@@ -116,6 +136,34 @@ describe('connector placement', () => {
       }));
     } finally {
       processExit.resolve(0);
+      await server.close();
+    }
+  });
+
+  it('cancels a stdio probe blocked writing notifications/initialized', async () => {
+    vi.useFakeTimers();
+    const stdin = new PassThrough({ highWaterMark: 1 });
+    const stdout = new PassThrough();
+    const exit = Promise.withResolvers<number>();
+    const abort = new AbortController();
+    const server = new McpServer({ name: 'Example', version: '1.0.0' });
+    await server.connect(new StdioServerTransport(stdin, stdout));
+    stdout.once('data', () => stdin.cork());
+    try {
+      let result: boolean | undefined;
+      const probe = probeStdioSession({
+        stdin, stdout, stderr: new PassThrough(), exit: exit.promise, terminate: async () => exit.resolve(0),
+      }, abort.signal).then(value => { result = value; });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(stdin.writableNeedDrain).toBe(true);
+      abort.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      const beforeDrain = result;
+      stdin.uncork();
+      await probe;
+      expect(beforeDrain).toBe(false);
+    } finally {
+      exit.resolve(0);
       await server.close();
     }
   });

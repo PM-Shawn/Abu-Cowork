@@ -1,14 +1,22 @@
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
+import { DockerDriver } from '../env/dockerDriver';
 import type { EnvDriver } from '../env/driver';
 import { selectEnvDriver } from '../env/select';
+import { MethodRouter } from '../link/session';
+import { newRequestId } from '../testing/linkFixture';
 import type { ModelCall } from '../worker/testing/fakeModelServer';
+import { registerRunMethods } from './runs';
+import { registerStorageMethods } from './storage';
+import { openFileSession } from './testing/fileServer';
 import { pendingItems } from './waits';
+import { createTasks, registerTaskMethods } from './workspaces';
 import {
-  GIB, heldAnswer, observed, runOf, runsOf, script, startRunFixture, stateIs, toolResults, until, type RunFixture,
+  GIB, heldAnswer, observed, runOf, runsOf, runStates, script, startRunFixture, stateIs, toolResults, until, type RunFixture,
 } from './testing/runFixture';
 
 // The run service on a Linux server with the real task environments (envctl, or Docker
@@ -32,6 +40,94 @@ function resultOf(calls: ModelCall[], task: string, name: string): string {
   if (!call) throw new Error(`No ${name} result in ${task}`);
   return toolResults(call)[name];
 }
+
+const dockerServer = process.env.ABU_TEST_DOCKER_SERVER === '1' && imageVersion === 'e2e';
+describe.runIf(dockerServer && (process.platform === 'linux' || process.platform === 'darwin'))('RunService with Docker', () => {
+  beforeAll(async () => {
+    await mkdir(scratch, { recursive: true });
+    await buildWorker({ outfile: workerPath });
+  }, 60_000);
+
+  it('finishes after the task container exits, starts the next run and reuses the stopped container', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    vi.setSystemTime(new Date('2026-12-10T08:00:00Z'));
+    onTestFinished(() => { vi.useRealTimers(); });
+    const socket = '/var/run/docker.sock';
+    const docker = (...args: string[]) => execFileSync('docker', ['--host', 'unix://' + socket, ...args], { encoding: 'utf8' }).trim();
+    const local = process.platform === 'darwin';
+    const data = local ? await mkdtemp(path.join(scratch, 'docker-')) : path.dirname(workspaceBase);
+    const driver = local ? new DockerDriver('runc', 4 * GIB, false, { hostDirectory: data }, socket, data) : selectEnvDriver();
+    const held = heldAnswer();
+    const interrupted = heldAnswer();
+    const fixture = await startRunFixture({
+      scratch, workerPath, driver: { envDriver: driver, imageVersion: 'e2e' },
+      answer: (_, index) => index === 0 ? held.promise : index === 2 ? interrupted.promise : 'Done.',
+    });
+    const router = new MethodRouter();
+    registerRunMethods(router, () => fixture.service);
+    registerTaskMethods(router, createTasks(fixture.store, () => fixture.service));
+    const clean = registerStorageMethods(router, fixture.store, fixture.service, driver);
+    const desk = await openFileSession(fixture.store, { router, events: fixture.events });
+    const send = (conversationId: string) => desk.client.call('tasks.send', {
+      conversationId, clientRequestId: newRequestId(), message: 'Prepare notes',
+    });
+    const a = 'w8-' + newRequestId(), b = 'w8-' + newRequestId();
+    const container = (id: string) => docker('ps', '-aq', '--filter', 'name=^/' + id + '$');
+    try {
+      for (const id of [a, b]) {
+        await mkdir(path.join(data, 'workspaces', id), { recursive: true });
+        await mkdir(path.join(data, 'envs', id, 'skills'), { recursive: true });
+        fixture.createConversation(id);
+      }
+      await send(a);
+      await until(fixture, () => fixture.model.calls.length > 0 || stateIs(fixture, a, 'failed')());
+      expect(fixture.model.calls).toHaveLength(1);
+      const worker = fixture.service['attempts'].get(runOf(fixture, a).id)!.worker!;
+      await send(b);
+      expect(runOf(fixture, b).state).toBe('queued');
+      const original = container(a);
+      docker('stop', '--time', '0', a);
+      expect(docker('inspect', '--format', '{{.State.Status}}', a)).toBe('exited');
+      held.release('Done.');
+      expect(await worker.exited).toBe(0);
+      await Promise.all(fixture.service['work']);
+      expect(runOf(fixture, a)).toMatchObject({ state: 'finished', env_state: 'reclaimed' });
+      expect(fixture.service['handles'].has(a)).toBe(false);
+      await until(fixture, () => runStates(fixture.published, b).length === 3);
+      expect(runStates(fixture.published, b).map(event => event.state)).toEqual(['queued', 'running', 'finished']);
+      expect(fixture.store.db.prepare('SELECT * FROM run_queue').all()).toEqual([]);
+      expect(await desk.client.call('tasks.stop', { conversationId: a, clientRequestId: newRequestId() })).toEqual({ ok: true });
+      await send(a);
+      await until(fixture, () => fixture.model.calls.length === 3 || stateIs(fixture, a, 'failed')());
+      expect(fixture.model.calls).toHaveLength(3);
+      expect(container(a)).toBe(original);
+      docker('kill', b);
+      docker('wait', b);
+      await desk.client.call('conversations.delete', { id: b, clientRequestId: newRequestId() });
+      await clean();
+      expect(container(b)).toBe('');
+      expect(fixture.service['handles'].has(b)).toBe(false);
+      docker('stop', '--time', '0', a);
+      await fixture.restart();
+      interrupted.release('Done.');
+      await until(fixture, stateIs(fixture, a, 'finished', 'failed'));
+      expect(runsOf(fixture.store, a).map(run => run.state)).toEqual(['finished', 'finished']);
+      expect(container(a)).toBe(original);
+      expect(runOf(fixture, a).env_state).toBe('paused');
+    } finally {
+      held.release('Done.');
+      interrupted.release('Done.');
+      await desk.close();
+      await fixture.close();
+      for (const id of [a, b]) {
+        if (container(id)) docker('rm', '--force', id);
+        await rm(path.join(data, 'workspaces', id), { recursive: true, force: true });
+        await rm(path.join(data, 'envs', id), { recursive: true, force: true });
+      }
+      if (local) await rm(data, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
 
 describe.runIf(process.platform === 'linux' && imageVersion !== undefined)('RunService in real task environments', () => {
   let driver: EnvDriver;

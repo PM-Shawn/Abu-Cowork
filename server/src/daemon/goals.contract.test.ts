@@ -22,6 +22,7 @@ import { MethodRouter, SessionRegistry, type MethodContext } from '../link/sessi
 import { AutomationService } from '../scheduler/timer';
 import { createWebhookServer } from '../scheduler/webhooks';
 import { openStore, StorageFailure } from '../store/store';
+import * as storeProcess from '../store/store';
 import { registerDevice } from '../store/devices';
 import { testStore } from '../testing/fixtures';
 import { newRequestId } from '../testing/linkFixture';
@@ -497,6 +498,98 @@ it('starts a recovered attempt when running delivery fails during settings sync'
     expect(service.activeRun(conversationId)?.state).toBe('running');
     expect(workers).toHaveLength(2);
   });
+});
+
+it('ends a running record without an attempt before acknowledging stop', async () => {
+  f.store.db.prepare("UPDATE runs SET state='running', waiting_for=NULL WHERE id='run'").run();
+  expect(await stopTask(ID)).toEqual({ ok: true });
+  expect(f.service.run('run').state).toBe('stopped');
+  expect(f.service.activeRun(ID)).toBeUndefined();
+  expect(runEvents(ID)).toEqual(['stopped']);
+});
+
+it('reports a failed pause of a live environment to the fatal error handler', async () => {
+  const workers = observeWorkers();
+  const { conversationId } = await createGoalTask(f);
+  await advance();
+  const failure = new Error('Pause refused');
+  const fatal = vi.spyOn(storeProcess, 'fatal').mockImplementation(() => {});
+  vi.spyOn(f.service['handles'].get(conversationId)!, 'pause').mockRejectedValueOnce(failure);
+  await settle(workers[0], 'completed');
+  await Promise.allSettled(f.service['work']);
+  expect(fatal).toHaveBeenCalledWith(failure);
+  expect(f.service.activeRun(conversationId)).toMatchObject({ state: 'running', env_state: 'running' });
+});
+
+it('finishes once when the environment exits between inspection and pause', async () => {
+  const workers = observeWorkers();
+  const { conversationId } = await createGoalTask(f);
+  await advance();
+  const handle = f.service['handles'].get(conversationId)!;
+  const pause = handle.pause;
+  vi.spyOn(handle, 'pause').mockImplementationOnce(async () => {
+    await handle.reclaim();
+    await pause();
+  });
+  const run = f.service.activeRun(conversationId)!;
+  await settle(workers[0], 'max_turns');
+  await advance();
+  expect(f.service.run(run.id)).toMatchObject({ state: 'finished', env_state: 'reclaimed' });
+  expect(runEvents(conversationId).filter(state => state === 'finished')).toHaveLength(1);
+});
+
+it('recovers a saved result and a stop after both environments exited', async () => {
+  f.store.db.prepare("INSERT INTO settings(key,value,updated_at) VALUES('concurrency','2',1)").run();
+  const workers = observeWorkers();
+  const first = await createGoalTask(f);
+  await advance();
+  const second = await createGoalTask(f);
+  await advance();
+  const result = f.service.activeRun(first.conversationId)!;
+  const stopped = f.service.activeRun(second.conversationId)!;
+  await workers[0].handler.request('state.save', { expectedRevision: 0, state: {
+    status: 'terminal', result: { reason: 'max_turns' },
+  } });
+  await stopTask(second.conversationId);
+  for (const id of [first.conversationId, second.conversationId]) await f.service['handles'].get(id)!.reclaim();
+  await restart(async service => {
+    expect(service.run(result.id)).toMatchObject({ state: 'finished', env_state: 'reclaimed' });
+    expect(service.run(stopped.id)).toMatchObject({ state: 'stopped', env_state: 'reclaimed' });
+    expect(workers).toHaveLength(2);
+  });
+});
+
+it('records an exited environment while a recovered run waits for settings', async () => {
+  const workers = observeWorkers();
+  const { conversationId } = await createGoalTask(f);
+  await advance();
+  await workers[0].handler.request('state.save', { expectedRevision: 0, state: { status: 'running' } });
+  await f.service['handles'].get(conversationId)!.reclaim();
+  f.sync.ready = false;
+  await restart(async service => {
+    expect(service.activeRun(conversationId)).toMatchObject({ state: 'queued', env_state: 'reclaimed' });
+    f.sync.ready = true;
+    service.settingsSynced();
+    await advance(0, service);
+    expect(workers).toHaveLength(2);
+    expect(service.activeRun(conversationId)).toMatchObject({ state: 'running', env_state: 'running' });
+  });
+});
+
+it('reports a failed pause when a stop overtakes environment creation', async () => {
+  const failure = new Error('Pause refused');
+  const fatal = vi.spyOn(storeProcess, 'fatal').mockImplementation(() => {});
+  const create = LocalEnvDriver.prototype.create;
+  vi.spyOn(LocalEnvDriver.prototype, 'create').mockImplementationOnce(async function (this: LocalEnvDriver, ...args) {
+    const handle = await create.apply(this, args);
+    vi.spyOn(handle, 'pause').mockRejectedValueOnce(failure);
+    await stopTask(args[0]);
+    return handle;
+  });
+  const { conversationId } = await createGoalTask(f);
+  await Promise.allSettled(f.service['work']);
+  expect(fatal).toHaveBeenCalledWith(failure);
+  expect(runEvents(conversationId)).toEqual(['queued', 'running', 'stopped']);
 });
 
 it('releases the slot on stop while environment creation is pending', async () => {

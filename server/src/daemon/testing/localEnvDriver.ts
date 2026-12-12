@@ -70,6 +70,17 @@ export class LocalEnvDriver implements EnvDriver {
     return this.handle(envId, environment);
   }
 
+  async status(envId: string) {
+    const environment = this.environments.get(envId);
+    if (!environment) throw new Error('Unknown environment');
+    return environment.state;
+  }
+
+  async remove(envId: string) {
+    await fs.rm(path.join(this.root, envId), { recursive: true, force: true });
+    this.environments.delete(envId);
+  }
+
   async open(envId: string): Promise<EnvHandle> {
     const environment = this.environments.get(envId);
     if (!environment || environment.state === 'reclaimed') throw new Error('Environment is stopped');
@@ -162,10 +173,7 @@ export class LocalEnvDriver implements EnvDriver {
         this.log.push(`reclaim:${envId}`);
       },
       memoryCurrent: async () => environment.memoryBytes,
-      destroy: async () => {
-        await fs.rm(path.join(this.root, envId), { recursive: true, force: true });
-        this.environments.delete(envId);
-      },
+      destroy: () => this.remove(envId),
     };
   }
 }

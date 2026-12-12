@@ -181,6 +181,8 @@ interface Attempt {
   /** The worker answered `worker.start`; before that a stop waits for it. */
   started: boolean;
   stopRequested: boolean;
+  /** The worker has left. Its finalizer still owns the slot and reads any stop after pause. */
+  exiting?: boolean;
   lateDeviceOutcome?: boolean;
   settled?: Settled;
   retryableLLMError?: boolean;
@@ -745,12 +747,13 @@ export class RunService {
     return position;
   }
 
-  /** Keep work until halt. A request owns the errors of the cleanup it started. */
-  private track(promise: Promise<void>): void {
+  /** Lifecycle failures must reach the process. Event deliveries have their own observer policy. */
+  private track(promise: Promise<void>, onFailure?: typeof fatal): void {
     this.work.add(promise);
     promise.then(() => this.work.delete(promise), error => {
       this.work.delete(promise);
-      if (error instanceof StorageFailure) fatal(error);
+      if (onFailure) onFailure(error);
+      else if (error instanceof StorageFailure) fatal(error);
       else console.error('[runs] Detached run work failed:', error);
     });
   }
@@ -760,7 +763,7 @@ export class RunService {
     this.preparing.set(id, work);
     this.track(work.finally(() => {
       if (this.preparing.get(id) === work) this.preparing.delete(id);
-    }));
+    }), fatal);
   }
 
   /**
@@ -784,20 +787,57 @@ export class RunService {
 
   // ── Environments ───────────────────────────────────────────────────────
 
+  private forgetEnvironment(conversationId: string): void {
+    this.handles.delete(conversationId);
+    this.envJobs.delete(conversationId);
+  }
+
+  /** A deleted conversation may still have a create or pause in progress after the stop. */
+  async detachEnvironment(conversationId: string): Promise<void> {
+    await this.preparing.get(conversationId);
+    this.forgetEnvironment(conversationId);
+  }
+
+  private reclaimed(conversationId: string): void {
+    // The next instance marks the commands the previous instance lost as interrupted.
+    this.forgetEnvironment(conversationId);
+    this.store.transaction(() => {
+      this.store.db.prepare("UPDATE runs SET env_state='reclaimed' WHERE conversation_id=? AND env_state IN ('running','paused')").run(conversationId);
+    });
+  }
+
+  /** Only a confirmed exit can supersede a failed operation between inspection and use. */
+  private async withLiveEnvironment<T>(
+    id: string, recorded: 'running' | 'paused',
+    use: (handle: EnvHandle, state: 'running' | 'paused') => Promise<T>,
+  ): Promise<T | undefined> {
+    const driver = this.options.envDriver;
+    const state = driver.status ? await driver.status(id) : recorded;
+    if (state !== 'reclaimed') {
+      const [result] = await Promise.allSettled([this.handle(id).then(handle => use(handle, state))]);
+      if (result.status === 'fulfilled') return result.value;
+      if (result.reason instanceof StorageFailure || !driver.status || await driver.status(id) !== 'reclaimed') throw result.reason;
+    }
+    this.reclaimed(id);
+    return undefined;
+  }
+
   private pausedEnvironments(): PausedEnvironment[] {
     const rows = this.store.db.prepare("SELECT conversation_id, ended_at FROM runs WHERE env_state = 'paused'").all() as Array<{ conversation_id: string; ended_at: number }>;
-    return rows.map((row) => ({
+    return rows.filter(row => !this.preparing.has(row.conversation_id)).map((row) => ({
       conversationId: row.conversation_id,
       pausedAt: row.ended_at,
-      memoryCurrent: async () => (await this.handle(row.conversation_id)).memoryCurrent(),
+      memoryCurrent: async () => (await this.withLiveEnvironment(row.conversation_id, 'paused', handle => handle.memoryCurrent())) ?? 0,
       reclaim: async () => {
-        await (await this.handle(row.conversation_id)).reclaim();
-        this.handles.delete(row.conversation_id);
-        this.store.transaction(() => {
-          this.store.db.prepare("UPDATE runs SET env_state = 'reclaimed' WHERE conversation_id = ? AND env_state = 'paused'").run(row.conversation_id);
+        const id = row.conversation_id;
+        const stillPaused = () => !this.preparing.has(id) && this.store.db.prepare("SELECT 1 FROM runs WHERE conversation_id=? AND env_state='paused'").get(id);
+        if (!stillPaused()) return;
+        const stopped = await this.withLiveEnvironment(id, 'paused', async handle => {
+          if (!stillPaused()) return false;
+          await handle.reclaim();
+          return true;
         });
-        // The next instance marks the commands the reclaim ended as interrupted.
-        this.envJobs.delete(row.conversation_id);
+        if (stopped) this.reclaimed(id);
       },
     }));
   }
@@ -818,24 +858,21 @@ export class RunService {
   /** The conversation's environment, running, and recorded on this run. */
   private async environment(conversationId: string, runId: string): Promise<EnvHandle> {
     const row = this.store.db.prepare("SELECT env_state FROM runs WHERE conversation_id = ? AND env_state != 'none'").get(conversationId) as { env_state: RunRow['env_state'] } | undefined;
-    let handle: EnvHandle;
-    switch (row?.env_state) {
-      case undefined:
-      case 'reclaimed':
-        // A reclaimed environment is created again over the writable layer it kept.
-        handle = await this.options.envDriver.create(conversationId, {
-          workspace: this.workspace(conversationId), imageVersion: this.options.imageVersion, imageKind: 'task',
-          limits: environmentLimits(this.options.totalMemoryBytes),
-        });
-        this.handles.set(conversationId, handle);
-        this.envJobs.delete(conversationId);
-        break;
-      case 'paused':
-        handle = await this.handle(conversationId);
-        await handle.resume();
-        break;
-      default:
-        handle = await this.handle(conversationId);
+    let handle: EnvHandle | undefined;
+    if (row?.env_state === 'running' || row?.env_state === 'paused') {
+      handle = await this.withLiveEnvironment(conversationId, row.env_state, async (current, state) => {
+        if (state === 'paused') await current.resume();
+        return current;
+      });
+    }
+    if (!handle) {
+      // A reclaimed environment is created again over the writable layer it kept.
+      handle = await this.options.envDriver.create(conversationId, {
+        workspace: this.workspace(conversationId), imageVersion: this.options.imageVersion, imageKind: 'task',
+        limits: environmentLimits(this.options.totalMemoryBytes),
+      });
+      this.handles.set(conversationId, handle);
+      this.envJobs.delete(conversationId);
     }
     this.store.transaction(() => {
       this.store.db.prepare("UPDATE runs SET env_state = 'none' WHERE conversation_id = ? AND id != ?").run(conversationId, runId);
@@ -845,8 +882,14 @@ export class RunService {
   }
 
   private async pauseEnvironment(runId: string, conversationId: string): Promise<void> {
-    if (this.run(runId).env_state !== 'running') return;
-    await (await this.handle(conversationId)).pause();
+    const recorded = this.run(runId).env_state;
+    if (recorded !== 'running' && recorded !== 'paused') return;
+    if (recorded === 'paused' && !this.options.envDriver.status) return;
+    const paused = await this.withLiveEnvironment(conversationId, recorded, async (handle, state) => {
+      if (state === 'running') await handle.pause();
+      return true;
+    });
+    if (!paused) return;
     this.store.transaction(() => {
       this.store.db.prepare("UPDATE runs SET env_state = 'paused' WHERE id = ?").run(runId);
     });
@@ -892,7 +935,11 @@ export class RunService {
     this.setConversationStatus(conversationId, 'running');
     this.store.afterCommit(() => {
       this.attempts.set(runId, attempt);
-      this.trackPreparation(conversationId, this.startAttempt(attempt, start).catch((error: unknown) => {
+      // A startup refusal ends the run. Cleanup failures must not enter the startup refusal path.
+      this.trackPreparation(conversationId, this.startAttempt(attempt, start).then(stopped => {
+        if (stopped === 'pause') return this.pauseEnvironment(runId, conversationId);
+        if (stopped === 'abort') return this.endUnstartedAttempt(attempt);
+      }, (error: unknown) => {
         if (error instanceof StorageFailure) throw error;
         return this.endUnstartedAttempt(attempt, { error });
       }));
@@ -904,7 +951,7 @@ export class RunService {
     return [...this.options.deviceTools(), ...builtinDeviceTools(this.store, id, this.options.deviceSessions?.())];
   }
 
-  private async startAttempt(attempt: Attempt, start: StartFile): Promise<void> {
+  private async startAttempt(attempt: Attempt, start: StartFile): Promise<'pause' | 'abort' | void> {
     const { runId, conversationId } = attempt;
     const previous = this.preparing.get(conversationId);
     if (previous) await previous;
@@ -923,8 +970,8 @@ export class RunService {
     if (reclaimed.length) this.store.detached(() => this.changed());
     attempt.handle = await this.environment(conversationId, runId);
     if (this.halted) return;
-    if (this.attempts.get(runId) !== attempt) return this.pauseEnvironment(runId, conversationId);
-    if (this.store.transaction(() => this.shouldStop(this.run(runId)))) return this.endUnstartedAttempt(attempt);
+    if (this.attempts.get(runId) !== attempt) return 'pause';
+    if (this.store.transaction(() => this.shouldStop(this.run(runId)))) return 'abort';
 
     const conversation = this.store.db.prepare('SELECT permission_mode, model FROM conversations WHERE id = ?').get(conversationId) as { permission_mode: string | null; model: string | null };
     if (!conversation.permission_mode || !conversation.model) throw new Error(`Conversation ${conversationId} has no permission mode or model`);
@@ -947,7 +994,7 @@ export class RunService {
       },
     });
     attempt.worker = worker;
-    worker.exited.then(code => this.track(this.finishAttempt(attempt, code)), fatal);
+    worker.exited.then(code => this.track(this.finishAttempt(attempt, code), fatal), fatal);
     await worker.request('worker.settings', { revision: settings.revision, settings: settings.settings });
     if (this.halted || this.attempts.get(runId) !== attempt) return;
     const ready = this.store.detached(() => this.store.transaction(() => {
@@ -956,7 +1003,7 @@ export class RunService {
       return true;
     }));
     if (this.attempts.get(runId) !== attempt) return;
-    if (!ready) return this.endUnstartedAttempt(attempt);
+    if (!ready) return 'abort';
     const goal = readConversationGoal(this.store, conversationId)?.state;
     attempt.startSent = true;
     await worker.request('worker.start', {
@@ -1000,25 +1047,26 @@ export class RunService {
   private async endUnstartedAttempt(attempt: Attempt, failure?: { error: unknown }): Promise<void> {
     const { runId, conversationId } = attempt;
     // The worker's exit, or the halt, already ended this attempt.
-    if (this.halted || this.attempts.get(runId) !== attempt) return;
-    this.attempts.delete(runId);
+    if (this.halted || attempt.exiting || this.attempts.get(runId) !== attempt) return;
+    attempt.exiting = true;
     await attempt.worker?.kill();
     this.goals.workerExited(conversationId, this.store.now());
     if (this.halted) return;
     await this.pauseEnvironment(runId, conversationId);
     if (this.halted) return;
-    if (!failure) return this.end(runId, 'aborted');
+    this.attempts.delete(runId);
+    if (!failure) return this.store.detached(() => this.end(runId, 'aborted'));
     const { error } = failure;
     const reason = error instanceof Error ? error.message : String(error);
     console.error(`[runs] run ${runId} could not start:`, error);
     const message = error instanceof RunRefusal ? error.reason : `The run could not start: ${reason}${this.stderrTail(attempt)}`;
-    this.end(runId, 'error', { error: message, endTexts: attempt.endTexts });
+    this.store.detached(() => this.end(runId, 'error', { error: message, endTexts: attempt.endTexts }));
   }
 
   private async finishAttempt(attempt: Attempt, code: number): Promise<void> {
     const { runId, conversationId } = attempt;
-    if (this.halted || this.attempts.get(runId) !== attempt) return;
-    this.attempts.delete(runId);
+    if (this.halted || attempt.exiting || this.attempts.get(runId) !== attempt) return;
+    attempt.exiting = true;
     this.goals.workerExited(conversationId, this.store.now());
     const settled = code === 0 ? attempt.settled : undefined;
     const exiting = this.run(runId);
@@ -1029,11 +1077,14 @@ export class RunService {
     }
     await this.pauseEnvironment(runId, conversationId);
     if (this.halted) return;
-    // The attempt is no longer in memory when a stop arrives during pause.
+    // A stop that arrived during pause takes precedence over the worker's result.
     const run = this.run(runId);
+    if (run.state === 'running' && !run.stop_at_step_boundary && settled?.stopReason === 'stoppedForHandoff' && this.cancelledAtBoundary(run)) {
+      return this.continueFromBoundary(run);
+    }
+    this.attempts.delete(runId);
     if (run.state !== 'running') {
-      this.pump();
-      this.changed();
+      this.store.detached(() => { this.pump(); this.changed(); });
       return;
     }
     if (!run.stop_at_step_boundary && (settled?.stopReason === 'suspended' || uncertain)) {
@@ -1045,18 +1096,11 @@ export class RunService {
         this.changed();
       }));
       return;
-    } else if (!run.stop_at_step_boundary && settled?.stopReason === 'stoppedForHandoff' && this.cancelledAtBoundary(run)) {
-      await this.continueFromBoundary(run);
-    } else {
-      this.end(runId, settled?.stopReason ?? 'error', {
-        error: settled ? settled.error : `The worker exited with code ${code}${this.stderrTail(attempt)}`,
-        endTexts: attempt.endTexts, retryableLLMError: settled?.stopReason === 'error' && attempt.retryableLLMError === true,
-      });
-      return;
     }
-    if (this.halted) return;
-    this.pump();
-    this.changed();
+    this.store.detached(() => this.end(runId, settled?.stopReason ?? 'error', {
+      error: settled ? settled.error : `The worker exited with code ${code}${this.stderrTail(attempt)}`,
+      endTexts: attempt.endTexts, retryableLLMError: settled?.stopReason === 'error' && attempt.retryableLLMError === true,
+    }));
   }
 
   /** The move back that stopped the run's worker at a step boundary was cancelled after the worker took the stop. */
@@ -1069,16 +1113,16 @@ export class RunService {
     const { id: runId, conversation_id: conversationId } = run;
     const copy = boundaryFilePath(this.store.dataDir, conversationId, runId);
     const file = parseRunState(storageOperation('Read boundary state', () => readFileSync(copy, 'utf8')));
-    if (file instanceof InvalidRunState || file.runId !== runId || file.state.status !== 'running') {
-      return this.end(runId, 'error', { error: 'The run could not recover from its saved step boundary' });
-    }
-    await this.runStates.replace(conversationId, runId, this.runStates.revision(runId), file.state);
+    const valid = !(file instanceof InvalidRunState) && file.runId === runId && file.state.status === 'running';
+    if (valid) await this.runStates.replace(conversationId, runId, this.runStates.revision(runId), file.state);
     if (this.halted) return;
-    this.store.transaction(() => {
+    this.attempts.delete(runId);
+    this.store.detached(() => this.store.transaction(() => {
+      if (!valid) return this.end(runId, 'error', { error: 'The run could not recover from its saved step boundary' });
       this.goals.workerEnded(conversationId);
       this.store.afterCommit(() => storageOperation('Remove boundary state', () => rmSync(copy, { force: true })), 'storage');
       this.queueContinuation(this.run(runId));
-    });
+    }));
   }
 
   /** The run waits for the person; each new wait is announced once and reminded later. */
@@ -1567,7 +1611,15 @@ export class RunService {
     if (run.state === 'running') {
       this.store.db.prepare('UPDATE runs SET stop_at_step_boundary = 1 WHERE id = ?').run(runId);
       const attempt = this.attempts.get(runId);
-      if (attempt && !attempt.startSent) {
+      if (attempt?.exiting) return;
+      if (!attempt) {
+        if (run.env_state === 'running') this.store.afterCommit(() => {
+          this.trackPreparation(run.conversation_id, this.pauseEnvironment(runId, run.conversation_id));
+        });
+        this.end(runId, 'aborted', { relinquishing });
+        return;
+      }
+      if (!attempt.startSent) {
         this.store.afterCommit(() => {
           attempt.stopRequested = true;
           this.attempts.delete(runId);
@@ -1578,7 +1630,6 @@ export class RunService {
         return;
       }
       this.store.afterCommit(() => {
-        if (!attempt) return;
         attempt.stopRequested = true;
         if (attempt.started) this.track(this.abort(attempt));
       });
@@ -1633,6 +1684,11 @@ export class RunService {
       await this.pauseEnvironment(run.id, run.conversation_id);
       this.suspend(run.id);
       return;
+    }
+    // A resumed run may wait for settings or a slot before it acquires the environment again.
+    if (run.env_state === 'running' || run.env_state === 'paused') {
+      const state = await this.options.envDriver.status?.(run.conversation_id);
+      if (state === 'reclaimed') this.reclaimed(run.conversation_id);
     }
     this.store.transaction(() => this.queueContinuation(this.run(run.id)));
   }

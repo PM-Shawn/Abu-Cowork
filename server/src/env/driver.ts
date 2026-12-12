@@ -37,6 +37,10 @@ export interface EnvHandle {
 export interface EnvDriver {
   create(envId: string, opts: { workspace: Workspace; imageVersion: string; imageKind: ImageKind; limits: Limits }): Promise<EnvHandle>;
   open(envId: string): Promise<EnvHandle>;
+  /** Inspect an externally managed environment without opening its agent connection. */
+  status?(envId: string): Promise<'running' | 'paused' | 'reclaimed'>;
+  /** Remove the writable layer even when there is no running agent. */
+  remove?(envId: string): Promise<void>;
 }
 
 export async function withProbeDirectory<T>(base: string, id: string, run: (path: string) => Promise<T>) {
@@ -65,6 +69,11 @@ async function serialize<T>(key: string, action: () => Promise<T>): Promise<T> {
     if (lifecycleQueue.get(key) === promise) lifecycleQueue.delete(key);
     resolve();
   }
+}
+
+/** An external stop or removal invalidates the old handle under the same lock as its operations. */
+export function inspectEnvironment<T>(key: string, inspect: (expire: () => void) => Promise<T>): Promise<T> {
+  return serialize(key, () => inspect(() => { currentOwner.delete(key); }));
 }
 
 // Recreating a reclaimed environment can reuse its runtime identifier.

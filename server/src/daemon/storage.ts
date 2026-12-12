@@ -264,9 +264,11 @@ export function registerStorageMethods(router: MethodRouter, store: Store, runs:
         runs.stopConversation(id);
         continue;
       }
+      await runs.detachEnvironment(id);
       const environment = store.db.prepare("SELECT 1 FROM runs WHERE conversation_id=? AND env_state!='none' LIMIT 1").get(id);
       if (environment) {
-        await (await driver.open(id)).destroy();
+        if (driver.remove) await driver.remove(id);
+        else await (await driver.open(id)).destroy();
         store.db.prepare("UPDATE runs SET env_state='none' WHERE conversation_id=?").run(id);
       }
       deleteConversationFiles(store, id);

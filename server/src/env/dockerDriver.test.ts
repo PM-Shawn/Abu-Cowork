@@ -273,6 +273,36 @@ it('attaches, pauses and reuses the same writable container after reclaim', asyn
   await restored.destroy();
 });
 
+it('restarts an externally stopped container and deletes it without attaching', async () => {
+  const f = fixture();
+  const first = await f.driver.create('external', f.opts);
+  await first.pause();
+  f.setStatus('exited');
+  const next = await f.driver.create('external', f.opts);
+  expect(next).not.toBe(first);
+  await expect(first.destroy()).rejects.toThrow('expired');
+  startsOwnRootFirst(f.events);
+  expect(f.commands.filter(command => command === 'start')).toHaveLength(2);
+  f.setStatus('exited');
+  expect(await f.driver.status('external')).toBe('reclaimed');
+  await f.driver.remove('external');
+  expect(f.events.filter(event => event === 'attach')).toHaveLength(2);
+  expect(f.commands.at(-1)).toBe('rm');
+});
+
+it('refuses unknown states and checks ownership before deleting a stopped container', async () => {
+  const f = fixture();
+  const env = await f.driver.create('unknown', f.opts);
+  f.setStatus('restarting');
+  await expect(f.driver.status('unknown')).rejects.toThrow('restarting');
+  f.setStatus('exited');
+  f.labels['org.abu.environment'] = 'other';
+  await expect(f.driver.remove('unknown')).rejects.toThrow('Unexpected Docker container');
+  expect(f.commands).not.toContain('rm');
+  f.labels['org.abu.environment'] = 'unknown';
+  await env.destroy();
+});
+
 it('rejects live duplicates, changed bindings and containers owned by another application', async () => {
   const { driver, opts, labels } = fixture();
   const env = await driver.create('task', opts);

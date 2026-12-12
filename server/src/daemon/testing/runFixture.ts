@@ -69,6 +69,8 @@ export function observed(driver: EnvDriver, onExec: () => void): EnvDriver {
   return {
     create: async (envId, opts) => watch(await driver.create(envId, opts)),
     open: async (envId) => watch(await driver.open(envId)),
+    status: driver.status?.bind(driver),
+    remove: driver.remove?.bind(driver),
   };
 }
 

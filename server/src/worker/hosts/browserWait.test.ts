@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { isVerificationUrl } from '../../../../abu-browser-shared/verificationSites.mjs';
-import { browserWaitReason, inspectBrowserWait, signalElements } from './browserWait';
+import { browserWaitChecks, browserWaitReason, inspectBrowserWait, signalElements } from './browserWait';
 import type { NodeBrowserPage } from './nodeBrowserPage';
 import { PageChangedDuringObservation, type DescribedNode } from './nodeBrowserWorld';
 
@@ -27,11 +27,34 @@ it('gives verification priority on pages with several signals', () => {
   expect(browserWaitReason({ ...signals, password: false, oneTimeCode: false })).toBeNull();
 });
 
+it.each([
+  ['download', 'click', true, true],
+  ['download', 'wait', false, false],
+  ['click', undefined, true, true],
+  ['navigate', 'goto', false, true],
+  ['fill', undefined, true, false],
+] as const)('checks sign-in around %s (%s)', (action, mode, before, after) => {
+  expect(browserWaitChecks(action, { action: mode }, 'abu-browser__' + action)).toEqual({ before, after });
+});
+
+it('checks before a read in a batch', () => {
+  expect(browserWaitChecks('extract_text', {}, 'abu-browser__batch')).toEqual({ before: true, after: false });
+});
+
 describe('finding the elements of a document that can show a sign-in', () => {
   const element = (backendNodeId: number, localName: string, attributes: string[] = [], more: Partial<DescribedNode> = {}): DescribedNode =>
     ({ backendNodeId, nodeName: localName.toUpperCase(), localName, attributes, ...more });
   const shadow = (shadowRootType: string, children: DescribedNode[]): DescribedNode =>
     ({ backendNodeId: 0, nodeName: '#document-fragment', localName: '', shadowRootType, children });
+
+  it('reads all 130,000 siblings under one parent', () => {
+    const children = Array.from({ length: 130_000 }, (_, index) => element(index + 2, 'li'));
+    const list = element(1, 'ul', [], { children });
+    expect(signalElements(list)).toEqual({ fields: [], resources: [] });
+    children[0].children = [element(130_002, 'input', ['type', 'password'])];
+    children.at(-1)!.children = [element(130_003, 'input', ['autocomplete', 'one-time-code'])];
+    expect(signalElements(list).fields.sort()).toEqual([130_002, 130_003]);
+  });
 
   it('finds password and one-time code fields in open and closed shadow roots, and no other field', () => {
     const document: DescribedNode = { backendNodeId: 1, nodeName: '#document', localName: '', baseURL: 'https://shop.test/', children: [

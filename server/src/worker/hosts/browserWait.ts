@@ -6,6 +6,14 @@ import { PageChangedDuringObservation, type createNodeBrowserWorld, type Describ
 /** How many times the page is read again while its top document keeps leaving. */
 const INSPECTION_ATTEMPTS = 20;
 
+export function browserWaitChecks(action: string, payload: Record<string, unknown>, toolName: string) {
+  const click = action === 'click' || (action === 'download' && payload.action === 'click');
+  return {
+    before: click || ['fill', 'select', 'keyboard', 'upload_file'].includes(action) || toolName === 'abu-browser__batch',
+    after: click || action === 'navigate' || action === 'keyboard',
+  };
+}
+
 interface PageSignals { password: boolean; oneTimeCode: boolean; resources: string[] }
 
 export function browserWaitReason(signals: PageSignals) {
@@ -33,7 +41,10 @@ export function signalElements(document: DescribedNode): { fields: number[]; res
     if (html && (node.localName === 'iframe' || node.localName === 'script') && source !== undefined) {
       resources.push(document.baseURL && URL.canParse(source, document.baseURL) ? new URL(source, document.baseURL).href : source);
     }
-    pending.push(...node.children ?? [], ...(node.shadowRoots ?? []).filter(root => root.shadowRootType !== 'user-agent'));
+    for (const child of node.children ?? []) pending.push(child);
+    for (const root of node.shadowRoots ?? []) {
+      if (root.shadowRootType !== 'user-agent') pending.push(root);
+    }
   }
   return { fields, resources };
 }
@@ -64,7 +75,16 @@ export async function inspectBrowserWait(page: NodeBrowserPage, observed?: reado
   for (let attempt = 1; ; attempt++) {
     const matches = [];
     let topChanged = false;
-    const frames = (observed && attempt === 1 ? observed : await page.frames()).filter(frame => frame.origin);
+    let listed = attempt === 1 ? observed : undefined;
+    if (!listed) {
+      const [scan] = await Promise.allSettled([page.frames('inspection')]);
+      if (scan.status === 'rejected') {
+        if (scan.reason instanceof PageChangedDuringObservation && attempt < INSPECTION_ATTEMPTS && !page.dialogOpen()) continue;
+        throw scan.reason;
+      }
+      listed = scan.value;
+    }
+    const frames = listed.filter(frame => frame.origin);
     const targets = frames.map(frame => page.resolve(frame.frameId));
     const results = await Promise.allSettled(targets.map(target => documentSignals(target.world)));
     for (const [index, inspected] of results.entries()) {

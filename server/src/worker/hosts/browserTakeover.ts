@@ -57,7 +57,7 @@ interface Handoff {
 }
 
 export class BrowserHandoffRequired extends Error {
-  readonly complete: () => Promise<{ message: string; success: boolean }>;
+  readonly complete: () => Promise<{ message: string; success: boolean; stepCompleted?: boolean }>;
 
   constructor(complete: BrowserHandoffRequired['complete']) {
     super('The browser action needs the person to continue');

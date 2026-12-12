@@ -2098,14 +2098,23 @@ describe('worker', () => {
     ['leaves the page before the sign-in check reads it', 'world'],
   ] as const)('completes a create_tab whose embedded document %s', async (_label, stage) => {
     // The server holds the request that replaces or removes the embedded document until the worker is about to read it.
+    const loaded = Promise.withResolvers<void>();
     const gate = Promise.withResolvers<void>();
     const changed = Promise.withResolvers<void>();
     let gateRequests = 0;
     let partLoads = 0;
     const site = await twoSiteServer(async (url, response) => {
       if (url === '/next') {
-        response.end('<title>Next</title><p>Arrived</p><iframe id="part" src="/part" width=50 height=20></iframe>'
+        // The deferred script keeps DOMContentLoaded waiting for the first embedded document.
+        response.end('<title>Next</title><p>Arrived</p><iframe id="part" src="/part" width=50 height=20 onload="fetch(\'/part-loaded\')"></iframe>'
+          + '<script defer src="/ready.js"></script>'
           + '<script>fetch("/remove-gate").then(() => { document.getElementById("part").remove(); new Image().src = "/removed"; });</script>');
+      } else if (url === '/ready.js') {
+        await loaded.promise;
+        response.writeHead(200, { 'content-type': 'text/javascript' }).end();
+      } else if (url === '/part-loaded') {
+        loaded.resolve();
+        response.writeHead(204).end();
       } else if (url === '/part') {
         partLoads++;
         response.end('<p>part</p><script>new Image().src = "/part-ran"; fetch("/reload-gate").then(() => location.reload());</script>');
@@ -2130,6 +2139,7 @@ describe('worker', () => {
       : 'Finished.', () => {}, undefined, [], createBrowserPermissionConfig(), observer);
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
     expect(observer.held).toBe(true);
+    expect(partLoads).toBe(stage === 'read' ? 2 : 1);
     expect(JSON.parse(toolResults(run.model.calls[1])['abu-browser__create_tab'])).toMatchObject({ url: site.page + '/next', title: 'Next' });
   }, 60_000);
 
@@ -2562,17 +2572,71 @@ customElements.define('x-password', class extends HTMLElement {
     for (const call of run.model.calls.slice(2)) expect(toolResults(call)['abu-browser__keyboard']).toContain('The person declined the browser step.');
   }, 60_000);
 
-  it('hands a batch to the person before its next step once the page shows a password field, and the password is never filled', async () => {
+  it.each(['before', 'after'])('hands off a sign-in shown %s a download click', async stage => {
+    const authorized = Promise.withResolvers<void>();
+    const shown = Promise.withResolvers<void>();
+    const requested: string[] = [];
+    const site = await twoSiteServer(async (url, response) => {
+      requested.push(url);
+      if (url === '/') {
+        response.end(`<button id="export">Export</button><script>
+          function signIn() {
+            document.body.insertAdjacentHTML('beforeend', '<input type="password">');
+            fetch('/shown');
+          }
+          document.getElementById('export').onclick = () => {
+            navigator.sendBeacon('/clicked');
+            ${stage === 'after' ? 'signIn();' : ''}
+          };
+          ${stage === 'before' ? "fetch('/authorized').then(signIn);" : ''}
+        </script>`);
+      } else {
+        if (url === '/authorized') await authorized.promise;
+        if (url === '/shown') shown.resolve();
+        response.writeHead(204).end();
+      }
+    });
+    const waits: Record<string, unknown>[] = [];
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 1) return { calls: [{ id: 'export', name: 'abu-browser__download',
+        input: { tabId: openedTab(call), action: 'click', locator: '{"css":"#export"}', timeoutMs: 1000 } }] };
+      return 'Finished.';
+    }, params => waits.push(params), async request => {
+      if (stage === 'before' && request.method === 'ops.begin' && request.params.toolUseId === 'export') {
+        authorized.resolve();
+        await shown.promise;
+      }
+      return undefined;
+    });
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(waits).toEqual([expect.objectContaining({ kind: 'login', toolUseId: 'export' })]);
+    expect(requested.filter(url => url === '/clicked')).toHaveLength(stage === 'after' ? 1 : 0);
+    expect(toolResults(run.model.calls[2])['abu-browser__download']).toContain('The person declined the browser step.');
+  }, 60_000);
+
+  it.each([
+    ['password', 'login', 'declined'],
+    ['one-time code', 'verification', 'completed'],
+  ] as const)('hands a batch to the person before its next step once the page shows a %s field, with no input or submit', async (field, kind, decision) => {
     const requested: string[] = [];
     const site = await twoSiteServer((url, response) => {
       requested.push(url);
-      // A one-page sign-in: the password field appears once a user name is typed.
       if (url === '/login') {
         response.end(`<title>Sign in</title><form action="/submit">
 <label>User <input id="user" name="user" autocomplete="username"></label>
-<label id="secret" hidden>Password <input id="password" name="password" type="password"></label>
+<label id="secret" hidden>${field} ${kind === 'login' ? '<input id="second" type="password">' : ''}</label>
 <button id="go">Continue</button></form>
-<script>document.getElementById('user').addEventListener('input', () => { document.getElementById('secret').hidden = false; });</script>`);
+<script>
+document.getElementById('user').addEventListener('input', () => {
+  const secret = document.getElementById('secret');
+  if (!secret.querySelector('input')) secret.insertAdjacentHTML('beforeend', '<input id="second" autocomplete="one-time-code">');
+  secret.hidden = false;
+  for (const type of ['beforeinput', 'input', 'change']) {
+    secret.addEventListener(type, () => navigator.sendBeacon('/typed/' + type));
+  }
+}, { once: true });
+</script>`);
       } else response.writeHead(204).end();
     });
     const waits: Record<string, unknown>[] = [];
@@ -2581,18 +2645,26 @@ customElements.define('x-password', class extends HTMLElement {
       if (index === 1) {
         return { calls: [{ id: 'form', name: 'abu-browser__batch', input: { tabId: openedTab(call), steps: JSON.stringify([
           { action: 'fill', locator: { css: '#user' }, value: 'alice' },
-          { action: 'wait_for', condition: { type: 'appear', locator: { css: '#password' } }, timeout: 5000 },
-          { action: 'fill', locator: { css: '#password' }, value: 'hunter2-secret' },
+          { action: 'wait_for', condition: { type: 'appear', locator: { css: '#second' } }, timeout: 5000 },
+          { action: 'fill', locator: { css: '#second' }, value: 'example' },
           { action: 'click', locator: { css: '#go' } },
         ]) } }] };
       }
       return 'Finished.';
-    }, params => waits.push(params));
+    }, params => waits.push(params), request => {
+      if (decision === 'completed' && waits.length && request.method === 'approvals.lookup' && request.params.toolUseId === 'form') {
+        return { result: { decision: 'allow' } };
+      }
+    });
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
-    expect(waits).toEqual([expect.objectContaining({ kind: 'login',
+    expect(waits).toEqual([expect.objectContaining({ kind, toolUseId: 'form',
       detail: { site: '127.0.0.1', origin: site.page, targetId: expect.any(String) } })]);
+    expect(requested.filter(url => url.startsWith('/typed/'))).toEqual([]);
     expect(requested.filter(url => url.startsWith('/submit'))).toEqual([]);
-    expect(toolResults(run.model.calls[2])['abu-browser__batch']).toContain('The person declined the browser step.');
+    const reply = toolResults(run.model.calls[2])['abu-browser__batch'];
+    expect(JSON.parse(reply)).toMatchObject({ completedSteps: [{ index: 0, action: 'fill', ok: true }],
+      remainingSteps: 3, message: `The person ${decision} the browser step.` });
+    expect(requestsOf(attempt, 'ops.complete')).toContainEqual(expect.objectContaining({ result: reply }));
   }, 60_000);
 
   it.each(['alreadyCompleted', 'retry'] as const)('resumes an undecided device operation only after %s', async decision => {

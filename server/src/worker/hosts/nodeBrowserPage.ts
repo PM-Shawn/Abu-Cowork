@@ -17,7 +17,7 @@ interface FrameRelation {
 }
 
 /** Native events invalidate observations before a pending query can publish them. */
-export function createNodeBrowserFrameObservations() {
+export function createNodeBrowserFrameObservations(onInvalidate?: (id: string) => void) {
   const sessions = new Map<object, { revision: number; frames: Map<string, FrameObservation> }>();
   let generation = 0;
   function next() {
@@ -38,6 +38,7 @@ export function createNodeBrowserFrameObservations() {
         if (frame.parentId && affected.has(frame.parentId) && !affected.has(id)) { affected.add(id); expanded = true; }
       }
     }
+    for (const id of affected) onInvalidate?.(id);
     for (const entry of sessions.values()) {
       let changed = false;
       for (const id of affected) {
@@ -56,6 +57,10 @@ export function createNodeBrowserFrameObservations() {
       sessions.set(session, { revision: next(), frames: new Map() });
     },
     begin(session: object) { return state(session).revision; },
+    hasLoader(session: object, frameId: string, loaderId: string) {
+      const frame = state(session).frames.get(frameId);
+      return frame && !frame.detached && frame.loaderId === loaderId;
+    },
     touch(session: object) { state(session).revision++; },
     invalidateFrame(frameId: string) { invalidate(frameId, false); },
     observe(session: object, revision: number, frameId: string, loaderId: string, parentId?: string) {
@@ -211,6 +216,24 @@ export interface FrameRow {
 }
 export interface NodeBrowserDialogClosed { frameId: string; result: boolean; session: CDPSession; dialogSequence?: number }
 
+/** A first scan can lose a whole branch before its parent relationships have been published. */
+function inspectionChanges() {
+  const parents = new Map<string, string>();
+  const departed = new Set<string>();
+  const urls = new Map<string, string>();
+  function left(id: string): boolean {
+    for (let depth = 0; depth <= 8; depth++) {
+      if (departed.has(id)) return true;
+      const parent = parents.get(id);
+      if (!parent) return false;
+      id = parent;
+    }
+    throw new RuntimeCapabilityFailure('Browser parent relationship is invalid');
+  }
+  return { parents, departed, urls, left };
+}
+type InspectionChanges = ReturnType<typeof inspectionChanges>;
+
 /** Native frame identities and isolated worlds belong to one original Page. */
 export async function createNodeBrowserPage(options: {
   page: Page;
@@ -224,7 +247,11 @@ export async function createNodeBrowserPage(options: {
   const openingListeners = new Set<(event: NodeBrowserDialogOpening) => void>();
   const closedListeners = new Set<(event: NodeBrowserDialogClosed) => void>();
   const unobserve = new Map<CDPSession, () => void>();
-  const observations = createNodeBrowserFrameObservations();
+  let scanning: { inspection?: InspectionChanges; result: Promise<FrameRow[]>; finished: Promise<void> } | undefined;
+  const observations = createNodeBrowserFrameObservations(id => {
+    scanning?.inspection?.departed.add(id);
+    scanning?.inspection?.urls.delete(id);
+  });
   let dialogSequence = 0;
   const sessions = new Map<Frame, CDPSession>();
   const enablingSessions = new WeakMap<CDPSession, Promise<unknown>>();
@@ -257,6 +284,7 @@ export async function createNodeBrowserPage(options: {
     });
     const navigatedWithinDocument = observeEvent((event: { frameId: string; url: string }) => {
       observations.touch(owned);
+      scanning?.inspection?.urls.set(event.frameId, event.url);
       const record = records.get(event.frameId);
       if (!record || record.session !== owned) return;
       record.url = event.url;
@@ -340,7 +368,9 @@ export async function createNodeBrowserPage(options: {
     options.assertActive();
     if (released || page.isClosed()) throw new RuntimeCapabilityFailure('Browser page is closed');
   }
-  let scanning: ReturnType<typeof scanFrames> | undefined;
+  function remoteSessionClosed(owned: CDPSession): boolean {
+    return owned !== session && !unobserve.has(owned);
+  }
   /** The frames of the last completed scan. */
   let observed: readonly FrameRow[] = [];
   /** Queues Page.enable without a command timeout so a dialog-paused renderer completes it once the dialog closes. */
@@ -398,7 +428,7 @@ export async function createNodeBrowserPage(options: {
       dialogOpeningWaiters.delete(onDialog);
     });
   }
-  /** A scan that a frame event interrupted is taken again; a page whose embedded documents keep reloading still settles. */
+  /** Actions and dialogs require one uninterrupted observation of the whole page. */
   async function stableScan() {
     for (let attempt = 1; ; attempt++) {
       const [scanned] = await Promise.allSettled([scanFrames()]);
@@ -406,13 +436,20 @@ export async function createNodeBrowserPage(options: {
       if (!(scanned.reason instanceof PageChangedDuringObservation) || topRendererDialogPaused || attempt >= SCAN_ATTEMPTS) throw scanned.reason;
     }
   }
-  function frames() {
-    if (scanning) return scanning;
-    const original = stableScan();
-    scanning = original;
-    void original.then(() => { if (scanning === original) scanning = undefined; },
-      () => { if (scanning === original) scanning = undefined; });
-    return original;
+  function frames(purpose: 'action' | 'inspection' = 'action'): Promise<FrameRow[]> {
+    if (scanning) {
+      if (Boolean(scanning.inspection) === (purpose === 'inspection')) return scanning.result;
+      // Different purposes share only the wait. Each scan owns its result and retries.
+      return scanning.finished.then(() => frames(purpose));
+    }
+    const inspection = purpose === 'inspection' ? inspectionChanges() : undefined;
+    const finished = Promise.withResolvers<void>();
+    const result = (inspection ? scanFrames(inspection) : stableScan()).finally(() => {
+      scanning = undefined;
+      finished.resolve();
+    });
+    scanning = { inspection, result, finished: finished.promise };
+    return result;
   }
   /** The document's actual security origin from the browser process; opaque origins report 'null'. */
   async function frameSecurityOrigin(targetSession: CDPSession, nativeFrameId: string): Promise<string> {
@@ -427,18 +464,29 @@ export async function createNodeBrowserPage(options: {
     return normalizeBrowserOrigin(originPart) ?? 'null';
   }
   /** Verifies every claimed web origin in `tree` against Chromium's actual storage key, catching sandboxed opaque documents. */
-  async function verifyTreeOrigins(currentSession: CDPSession, tree: FrameTree): Promise<void> {
+  async function verifyTreeOrigins(currentSession: CDPSession, tree: FrameTree, inspection?: InspectionChanges): Promise<void> {
     const nodes: FrameTree[] = [];
     const collect = (node: FrameTree) => {
+      // An early navigation can already be reflected in this renderer's first reply.
+      if (inspection?.departed.has(node.frame.id) && observations.hasLoader(currentSession, node.frame.id, node.frame.loaderId)) {
+        inspection.departed.delete(node.frame.id);
+      }
       if (normalizeBrowserOrigin(node.frame.securityOrigin) !== null) nodes.push(node);
-      for (const child of node.childFrames ?? []) collect(child);
+      for (const child of node.childFrames ?? []) {
+        inspection?.parents.set(child.frame.id, node.frame.id);
+        collect(child);
+      }
     };
     collect(tree);
-    await Promise.all(nodes.map(async node => {
-      node.frame.securityOrigin = await frameSecurityOrigin(currentSession, node.frame.id);
-    }));
+    const results = await Promise.allSettled(nodes.map(node => frameSecurityOrigin(currentSession, node.frame.id)));
+    for (const [index, result] of results.entries()) {
+      const { frame } = nodes[index];
+      if (inspection?.left(frame.id)) continue;
+      if (result.status === 'rejected') throw result.reason;
+      frame.securityOrigin = result.value;
+    }
   }
-  async function scanFrames() {
+  async function scanFrames(inspection?: InspectionChanges) {
     check();
     topRendererDialogPaused = false;
     const revisions = new Map<CDPSession, number>([[session, observations.begin(session)]]);
@@ -446,8 +494,8 @@ export async function createNodeBrowserPage(options: {
     const roots = new Map<CDPSession, string>();
     const actualFrames = page.frames();
     if (actualFrames.length > 64) throw new RuntimeCapabilityFailure('Browser page contains too many frames');
-    for (const frame of actualFrames) {
-      if (frame === page.mainFrame()) continue;
+    const remoteIds = new Map<Frame, string>();
+    async function readEmbedded(frame: Frame) {
       let targetSession = sessions.get(frame);
       if (!targetSession) {
         let rawSession: CDPSession;
@@ -455,7 +503,7 @@ export async function createNodeBrowserPage(options: {
         catch (error) {
           check();
           if (!(error instanceof Error) || ![SHARED_SESSION, `browserContext.newCDPSession: ${SHARED_SESSION}`].includes(error.message)) throw error;
-          continue;
+          return;
         }
         const rawSend = rawSession.send.bind(rawSession);
         targetSession = limitCommands(rawSession);
@@ -469,12 +517,14 @@ export async function createNodeBrowserPage(options: {
         });
       }
       revisions.set(targetSession, observations.begin(targetSession));
+      const enabling = ensurePageEnabled(targetSession);
       const target = (await targetSession.send('Target.getTargetInfo')).targetInfo;
       check();
       if (frame.isDetached() || !page.frames().includes(frame) || target.type !== 'iframe' || !target.parentFrameId) {
         throw new RuntimeCapabilityFailure('Browser embedded document identity changed');
       }
-      const enabling = ensurePageEnabled(targetSession);
+      remoteIds.set(frame, target.targetId);
+      inspection?.parents.set(target.targetId, target.parentFrameId);
       let tree: FrameTree | undefined;
       const enabled = await awaitUntilDialog(targetSession, enabling, 'Browser command Page.enable', id => id === target.targetId);
       if (!enabled.paused) {
@@ -496,36 +546,69 @@ export async function createNodeBrowserPage(options: {
         const pausedTree: FrameTree = {
           frame: { id: pausedTarget.targetId, loaderId: `dialog:${dialogSequence}`, securityOrigin, url: pausedTarget.url },
         };
-        remote.set(pausedTree.frame.id, { tree: pausedTree, session: targetSession, parentId: pausedTarget.parentFrameId });
-        roots.set(targetSession, pausedTree.frame.id);
-        continue;
+        return { tree: pausedTree, session: targetSession, parentId: pausedTarget.parentFrameId };
       }
-      await verifyTreeOrigins(targetSession, tree);
+      await verifyTreeOrigins(targetSession, tree, inspection);
       check();
       if (frame.isDetached() || !page.frames().includes(frame) || target.targetId !== tree.frame.id) {
         throw new RuntimeCapabilityFailure('Browser embedded document identity changed');
       }
-      remote.set(tree.frame.id, { tree, session: targetSession, parentId: target.parentFrameId });
-      roots.set(targetSession, tree.frame.id);
+      return { tree, session: targetSession, parentId: target.parentFrameId };
     }
-    // When a dialog belongs to a frame in the top renderer process, the top renderer is paused
-    // and Page.getFrameTree cannot answer until the dialog closes.
-    if (openDialogFrameId !== undefined && !remote.has(openDialogFrameId)) {
-      topRendererDialogPaused = observations.begin(session) === revisions.get(session);
+    async function readTop() {
+      const fetchTree = () => awaitUntilDialog<{ frameTree: FrameTree }>(
+        session,
+        rawSends.get(session)!('Page.getFrameTree') as Promise<{ frameTree: FrameTree }>,
+        'Browser command Page.getFrameTree',
+        id => ![...remoteIds.values()].includes(id),
+      );
+      const first = await fetchTree();
+      if (first.paused) return;
+      const tree = first.value.frameTree;
+      await verifyTreeOrigins(session, tree, inspection);
+      const last = await fetchTree();
+      if (last.paused) return;
+      const current = last.value.frameTree.frame;
+      if (current.id !== tree.frame.id || current.loaderId !== tree.frame.loaderId) {
+        throw new PageChangedDuringObservation('Browser document changed during observation');
+      }
+      return tree;
+    }
+    // Each renderer reads concurrently. Publish in frame order and drain every session before a scan can retry.
+    const deferTop = openDialogFrameId !== undefined;
+    const children = actualFrames.filter(frame => frame !== page.mainFrame());
+    const [top, ...embedded] = await Promise.allSettled([
+      deferTop ? undefined : readTop(),
+      ...children.map(readEmbedded),
+    ] as const);
+    for (const [index, result] of embedded.entries()) {
+      if (inspection) {
+        const id = remoteIds.get(children[index]);
+        if (children[index].isDetached() || (id && inspection.left(id))) continue;
+      }
+      if (result.status === 'rejected') throw result.reason;
+      if (!result.value) continue;
+      const child = result.value;
+      remote.set(child.tree.frame.id, child);
+      roots.set(child.session, child.tree.frame.id);
+    }
+    if (top.status === 'rejected') throw top.reason;
+    // A dialog can arrive before its remote session identifies itself. Only a paused top renderer blocks retries.
+    const paused = () => openDialogFrameId !== undefined && !remote.has(openDialogFrameId);
+    const original = deferTop && !paused() ? await readTop() : top.value;
+    if (!original || paused()) {
+      topRendererDialogPaused = paused() && observations.begin(session) === revisions.get(session);
       throw new PageChangedDuringObservation('Browser page holds a dialog while its frames are read');
     }
-    const fetchedOriginal = await awaitUntilDialog<{ frameTree: FrameTree }>(
-      session,
-      rawSends.get(session)!('Page.getFrameTree') as Promise<{ frameTree: FrameTree }>,
-      'Browser command Page.getFrameTree',
-      id => !remote.has(id),
-    );
-    if (fetchedOriginal.paused) {
-      topRendererDialogPaused = observations.begin(session) === revisions.get(session);
-      throw new PageChangedDuringObservation('Browser page holds a dialog while its frames are read');
+    check();
+    // From here to publication there is no await. Keep the unaffected siblings even if they share a renderer.
+    if (inspection) {
+      if (inspection.departed.has(original.frame.id)) throw new PageChangedDuringObservation('Browser document changed during observation');
+      for (const owned of revisions.keys()) {
+        if (!unobserve.has(owned)) revisions.delete(owned);
+        else revisions.set(owned, observations.begin(owned));
+      }
     }
-    const original = fetchedOriginal.value.frameTree;
-    await verifyTreeOrigins(session, original);
     // The top frame of each session: a navigation it requests holds back the commands of the whole session.
     roots.set(session, original.frame.id);
     const rows: FrameRow[] = [];
@@ -534,6 +617,7 @@ export async function createNodeBrowserPage(options: {
     const topOrigin = webOrigin(original.frame.securityOrigin);
     const visit = (tree: FrameTree, currentSession: CDPSession, parentFrameId?: string, depth = 0, parentNativeId?: string, parentOrigin: string | null = topOrigin): void => {
       check();
+      if (inspection?.left(tree.frame.id)) return;
       if (depth > 8 || rows.length >= 64) throw new RuntimeCapabilityFailure('Browser frame tree exceeds its limit');
       if (live.has(tree.frame.id)) throw new RuntimeCapabilityFailure('Browser frame identity is duplicated');
       const alternate = remote.get(tree.frame.id);
@@ -550,11 +634,11 @@ export async function createNodeBrowserPage(options: {
         record = { nativeId: native.id, loaderId: native.loaderId, frameId, referenceBase, generation,
           session: currentSession, origin: null, url: native.url,
           world: createNodeBrowserWorld({ session: currentSession, frameId: native.id, rootFrameId: roots.get(currentSession)!,
-            loaderId: native.loaderId, frameHandle: frameId, referenceBase, source: options.source, assertActive: check }) };
+            loaderId: native.loaderId, frameHandle: frameId, referenceBase, source: options.source, assertActive: check, remoteSessionClosed }) };
         records.set(native.id, record);
       }
       record.origin = parentFrameId && parentOrigin === null ? null : webOrigin(native.securityOrigin);
-      record.url = native.url;
+      record.url = inspection?.urls.get(native.id) ?? native.url;
       rows.push({ frameId: record.frameId, ...(parentFrameId ? { parentFrameId } : {}),
         origin: record.origin, url: record.url, accessible: record.origin !== null,
         sameOriginAsTop: record.origin !== null && record.origin === topOrigin,
@@ -566,21 +650,6 @@ export async function createNodeBrowserPage(options: {
     };
     visit(original, session);
     if ([...remote.keys()].some(id => !live.has(id))) throw new RuntimeCapabilityFailure('An embedded document has no confirmed parent');
-    const fetchedCurrent = await awaitUntilDialog<{ frameTree: FrameTree }>(
-      session,
-      rawSends.get(session)!('Page.getFrameTree') as Promise<{ frameTree: FrameTree }>,
-      'Browser command Page.getFrameTree',
-      id => !remote.has(id),
-    );
-    if (fetchedCurrent.paused) {
-      topRendererDialogPaused = observations.begin(session) === revisions.get(session);
-      throw new PageChangedDuringObservation('Browser page holds a dialog while its frames are read');
-    }
-    const current = fetchedCurrent.value.frameTree.frame;
-    check();
-    if (current.id !== original.frame.id || current.loaderId !== original.frame.loaderId) {
-      throw new PageChangedDuringObservation('Browser document changed during observation');
-    }
     for (const [owned, revision] of revisions) {
       if (observations.begin(owned) !== revision) throw new PageChangedDuringObservation('Browser events changed during observation');
     }
@@ -659,6 +728,8 @@ export async function createNodeBrowserPage(options: {
     lookupDialogSource, dialogSource, shown,
     /** The address the top document is still opening, as `opening` above. */
     opening: () => opening,
+    // Before commit the old loader is still visible. After commit the navigation event carries the new loader.
+    hasTopDocument: (loaderId: string) => opening === undefined && observations.hasLoader(session, mainFrameId, loaderId) === true,
     /** The top document is navigating or loading. */
     navigating: () => opening !== undefined || loading,
     dialogOpen: () => dialogShown,

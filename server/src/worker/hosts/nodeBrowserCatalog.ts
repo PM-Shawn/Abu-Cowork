@@ -8,7 +8,7 @@ import { freezeToolInput } from '@/core/tools/operationAuthorization';
 import { RuntimeCapabilityFailure } from '@/core/tools/runtimeCapabilityFailure';
 import { RuntimeSuspended } from '@/core/agent/runtimeContinuation';
 import { captureRuntimeBrowserOperation, type RuntimeBrowserDialogReceipt, type RuntimeBrowserOperationContext } from '@/core/browser/runtimeBrowserOperation';
-import { createNodeBrowserOperation, type NodeBrowserOperation } from './nodeBrowserOperation';
+import { batchHandoffResult, createNodeBrowserOperation, type NodeBrowserOperation } from './nodeBrowserOperation';
 import type { BrowserOperationMetadata } from './nodeBrowserOperation';
 import { registerToolsForTransport, type BrowserTransportResponse } from '../../../../abu-browser-bridge/src/tools';
 import { evaluateQueryJsOnHtml } from '../../../../abu-browser-bridge/src/queryJs';
@@ -103,7 +103,10 @@ export async function createNodeBrowserCatalog(options: {
     },
   }, {
     backend: 'node',
-    reportOutcome: outcome => { current().operation.recordAction(outcome.action, outcome.success); },
+    reportOutcome: outcome => {
+      const invocation = current();
+      if (!(invocation.failure instanceof BrowserHandoffRequired)) invocation.operation.recordAction(outcome.action, outcome.success);
+    },
     evaluateQueryJs: (html, code) => evaluateQueryJsOnHtml(html, code, {
       workerSource: options.queryWorkerSource, signal: current().scoped?.signal ?? current().signal,
     }),
@@ -159,6 +162,18 @@ export async function createNodeBrowserCatalog(options: {
     });
     const completion = original.then(async result => {
       await Promise.all(invocation.observations);
+      if (shortName === 'batch' && invocation.failure instanceof BrowserHandoffRequired) {
+        const content = result.content as Array<Record<string, unknown>>;
+        if (content.length !== 1 || typeof content[0].text !== 'string') {
+          throw new RuntimeCapabilityFailure('Browser batch handoff has no step report');
+        }
+        const batch = JSON.parse(content[0].text);
+        const handoff = await invocation.failure.complete();
+        const value = JSON.stringify(batchHandoffResult(batch, handoff.message, handoff.stepCompleted === true));
+        operation.recordAction('batch', handoff.success);
+        await operation.finish(value, handoff.success);
+        return value;
+      }
       if (invocation.failed) throw invocation.failure;
       const content = result.content as Array<Record<string, unknown>>;
       const converted: ToolResultContent[] = content.map(block => {

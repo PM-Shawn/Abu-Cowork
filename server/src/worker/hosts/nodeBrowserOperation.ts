@@ -1,6 +1,7 @@
 import type { RuntimeBrowserDialogInfo, RuntimeBrowserDialogReceipt, RuntimeBrowserOperationContext,
   RuntimeBrowserOperationState, RuntimeBrowserOperationTarget } from '@/core/browser/runtimeBrowserOperation';
 import { RuntimeCapabilityFailure } from '@/core/tools/runtimeCapabilityFailure';
+import type { BatchResult } from '../../../../abu-browser-bridge/src/types';
 
 type Waiting = Extract<RuntimeBrowserOperationState, { state: 'waiting' }>;
 type Reason = Extract<RuntimeBrowserOperationState, { state: 'terminal' }>['reason'];
@@ -9,6 +10,18 @@ export interface BrowserOperationMetadata {
   browserOperation?: RuntimeBrowserOperationState;
   browserDialog?: RuntimeBrowserDialogReceipt;
   browserOutcome?: { success: boolean; actions: { action: string; success: boolean; error?: string }[] };
+}
+
+/** The bridge marks the interrupted dispatch as failed even when the page asked for sign-in after it ran. */
+export function batchHandoffResult(batch: BatchResult, message: string, stepCompleted: boolean) {
+  const { failedStep, completedSteps, remainingSteps, ...report } = batch;
+  if (!failedStep) throw new RuntimeCapabilityFailure('Browser batch handoff has no interrupted step');
+  const { index, action, durationMs } = failedStep;
+  return {
+    ...report, stopped: 'handoff', message,
+    completedSteps: stepCompleted ? [...completedSteps, { index, action, durationMs, ok: true }] : completedSteps,
+    remainingSteps: stepCompleted ? remainingSteps : remainingSteps + 1,
+  };
 }
 
 /** One admitted dispatch publishes ordered intermediate and terminal facts. */
@@ -48,6 +61,7 @@ export function createNodeBrowserOperation(options: {
   }
   return Object.freeze({ waiting, identity: options.identity,
     get terminal() { return terminal; },
+    get hasTarget() { return target !== undefined; },
     setTarget(value: RuntimeBrowserOperationTarget) { target = captureTarget(value); },
     markUnknown(value: NonNullable<Reason>) { reason ??= value; },
     recordAction(action: string, success: boolean, error?: string) {

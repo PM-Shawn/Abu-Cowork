@@ -95,6 +95,7 @@ export function createNodeBrowserWorld(options: {
   referenceBase: number;
   source: string;
   assertActive(): void;
+  remoteSessionClosed?(session: CDPSession): boolean;
 }) {
   options = Object.freeze({ ...options });
   if (!Number.isSafeInteger(options.referenceBase) || options.referenceBase < 0 || !options.rootFrameId
@@ -373,8 +374,16 @@ export function createNodeBrowserWorld(options: {
    * observes again.
    */
   async function inspectTree<T>(pick: (document: DescribedNode) => number[], read: (element: Node) => T): Promise<{ document: DescribedNode; read: T[] }> {
-    const before = await currentFrame();
+    function checkSession() {
+      if (options.remoteSessionClosed?.(options.session)) {
+        options.assertActive();
+        throw new PageChangedDuringObservation('Browser frame left the page during inspection');
+      }
+    }
+    checkSession();
+    const before = await currentFrame().finally(checkSession);
     const [created] = await Promise.allSettled([inspectionWorld()]);
+    checkSession();
     if (created.status === 'rejected' && frameMissing(created.reason)) {
       throw new PageChangedDuringObservation('Browser frame left the page during inspection');
     }
@@ -403,21 +412,34 @@ export function createNodeBrowserWorld(options: {
         if (result.exceptionDetails) throw new PageChangedDuringObservation('Browser document changed during inspection');
         values.push(result.result.value as T);
       }
-      if ((await currentFrame()).url !== before.url) throw new PageChangedDuringObservation('Browser document changed during inspection');
       return { document: node, read: values };
     };
-    const [walked] = await Promise.allSettled([walk()]);
-    const released = await Promise.allSettled(held.map(objectId => options.session.send('Runtime.releaseObject', { objectId })));
+    const [tree] = await Promise.allSettled([walk()]);
+    // Closing a remote session releases its objects and removes the frame tree used to verify the read.
+    checkSession();
+    // The final frame check uses no remote objects. Release them in the same round, including on a failed read.
+    const verify = async () => {
+      if (tree.status === 'rejected') throw tree.reason;
+      if ((await currentFrame()).url !== before.url) throw new PageChangedDuringObservation('Browser document changed during inspection');
+      return tree.value;
+    };
+    const [walked, ...released] = await Promise.allSettled([
+      verify(), ...held.map(objectId => options.session.send('Runtime.releaseObject', { objectId })),
+    ] as const);
+    checkSession();
     if (walked.status === 'rejected') {
       // A command refused because the document left, with its world and objects, is that change of the page.
-      if (!(walked.reason instanceof PageChangedDuringObservation) && (contextMissing(walked.reason) || !await liveFrame())) {
+      if (!(walked.reason instanceof PageChangedDuringObservation) && (contextMissing(walked.reason) || !await liveFrame().finally(checkSession))) {
         throw new PageChangedDuringObservation('Browser document changed during inspection');
       }
       throw walked.reason;
     }
     const refused = released.find(result => result.status === 'rejected');
-    // Objects of a document that left the page left with it.
-    if (refused && await liveFrame()) throw refused.reason;
+    // Objects of a document that left the page left with it, and what was read there is of that change.
+    if (refused) {
+      if (await liveFrame().finally(checkSession)) throw refused.reason;
+      throw new PageChangedDuringObservation('Browser document changed during inspection');
+    }
     return walked.value;
   }
   /**

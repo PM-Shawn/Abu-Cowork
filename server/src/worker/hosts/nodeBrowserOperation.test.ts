@@ -1,12 +1,40 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import type { BrowserOperationMetadata as ToolExecutionMetadata } from './nodeBrowserOperation';
-import { createNodeBrowserOperation } from './nodeBrowserOperation';
+import { batchHandoffResult, createNodeBrowserOperation } from './nodeBrowserOperation';
+import { runBatch } from '../../../../abu-browser-bridge/src/batch';
+import { BrowserHandoffRequired } from './browserTakeover';
 
 const identity = { actionId: 'original-action', environmentId: 'environment-one' };
 const target = { tabId: 1, frameId: 'f0', nativeFrameId: 'native-frame', loaderId: 'original-loader' };
 const receipt = { ...identity, dialogId: 'original-dialog', target, sourceOrigin: 'https://approved.test' };
 const dialog = { type: 'confirm', message: 'Page-authored question', defaultPrompt: '', openedAt: 100 };
+
+it.each(['completed', 'declined'])('keeps the completed batch steps when the person %s the handoff', async outcome => {
+  const message = `The person ${outcome} the browser step.`;
+  const handoff = new BrowserHandoffRequired(async () => ({ success: outcome === 'completed', message }));
+  const batch = await runBatch({
+    now: () => 0,
+    async send(action) {
+      if (action === 'get_tabs') return { success: true, data: { windows: [{ tabs: [{ tabId: 1, url: 'https://shop.test' }] }] } };
+      if (action === 'fill') return { success: true, data: { success: true } };
+      throw handoff;
+    },
+  }, 1, [
+    { action: 'fill', locator: { css: '#name' }, value: 'alice' },
+    { action: 'click', locator: { css: '#next' } },
+    { action: 'click', locator: { css: '#submit' } },
+  ]);
+  const result = await handoff.complete();
+  const before = batchHandoffResult(batch, result.message, false);
+  expect(before).toMatchObject({ message, remainingSteps: 2,
+    completedSteps: [{ index: 0, action: 'fill', ok: true, result: { success: true } }] });
+  expect(before).not.toHaveProperty('failedStep');
+  const after = batchHandoffResult(batch, result.message, true);
+  expect(after).toMatchObject({ message, remainingSteps: 1,
+    completedSteps: [{ index: 0, action: 'fill', ok: true }, { index: 1, action: 'click', ok: true }] });
+  expect(after.completedSteps[1]).not.toHaveProperty('error');
+});
 
 describe('ordered original browser operation states', () => {
   it('preserves both observer failures while attempting the original unknown terminal', async () => {

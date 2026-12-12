@@ -14,7 +14,7 @@ import { ENV_WORKSPACE, type EnvFiles } from './envFiles';
 import type { DaemonChannel } from '../daemonChannel';
 import { externalInputDigest } from '../externalOps';
 import { decideApproval, type BrowserHandoffKind } from '../waits';
-import { inspectBrowserWait, screenContext } from './browserWait';
+import { browserWaitChecks, inspectBrowserWait, screenContext } from './browserWait';
 import { createBrowserLoginHistory, createBrowserLoginState } from './browserLoginState';
 import { BrowserHandoffRequired, closingTakeoverWindows, type BrowserTakeover } from './browserTakeover';
 import { actsOnPage, evaluateCloudBrowserAction } from './browserPolicy';
@@ -66,8 +66,6 @@ function stillOpening(url: string): string {
 const DIALOG_TOOLS = ['abu-browser__get_dialog', 'abu-browser__handle_dialog'];
 /** Tools that replace or close the page without reading it. */
 const LEAVING_TOOLS = ['abu-browser__navigate', 'abu-browser__close_tab'];
-/** Actions that put input into the page; the sign-in check runs again just before each of them and before every batch step. */
-const INPUT_ACTIONS = ['fill', 'select', 'keyboard', 'click', 'upload_file'];
 const KEY_FOCUS_MOVED = 'The keyboard focus is in another frame than the one the key was checked for; the key was not pressed. '
   + 'Take a fresh snapshot before acting.';
 const PAYMENT_DIALOG_CLOSED = 'Error: The payment page opened a dialog, which was closed. The person handles the payment themselves.';
@@ -563,6 +561,8 @@ export async function createNodeBrowserHost(options: {
     const readPage = !!tab && !unanswering(tab);
     const topUrl = navigation ? String(input.url) : tab?.resource.page.url() ?? '';
     const frames = navigation || !tab ? [] : readPage ? await tab.resource.frames() : tab.resource.observed();
+    const topLoaderId = tab && readPage && !LEAVING_TOOLS.includes(name) && !DIALOG_TOOLS.includes(name)
+      ? tab.resource.resolve('f0', false).loaderId : undefined;
     const explicit = typeof input.frameId === 'string' ? input.frameId : undefined;
     if (explicit && !frames.some(frame => frame.frameId === explicit)) return 'Error: Unknown browser frame';
     if (name === 'abu-browser__handle_dialog' && tab && !tab.dialog && tab.lastDialog?.disposition === 'unconfirmed-dismissed') {
@@ -604,7 +604,7 @@ export async function createNodeBrowserHost(options: {
       const wait = await inspectBrowserWait(tab.resource, frames);
       if (wait) return (await handoff(tab, wait.kind, toolUseId, wait.target, name, input)).message;
     }
-    const expectedTopLoaderId = tab && name === 'abu-browser__execute_js' ? tab.resource.resolve('f0').loaderId : undefined;
+    const expectedTopLoaderId = gate?.ask || name === 'abu-browser__execute_js' ? topLoaderId : undefined;
     const files = name === 'abu-browser__upload_file' ? await prepareBrowserUpload(options.env, input.files, toolUseId) : [];
     const origin = normalizeBrowserOrigin(topUrl);
     const targetOrigin = name === 'abu-browser__execute_js' && explicit
@@ -819,6 +819,11 @@ export async function createNodeBrowserHost(options: {
           }
           return { success: true, data: await answerDialog(tab, payload.action === 'accept', typeof payload.promptText === 'string' ? payload.promptText : undefined, false, invocation) };
         }
+        // A later batch step can follow a navigation started by an earlier step.
+        const laterStep = invocation.toolName === 'abu-browser__batch' && invocation.operation.hasTarget;
+        const { expectedTopLoaderId } = invocation;
+        const documentChanged = () => !laterStep && expectedTopLoaderId !== undefined && !tab.resource.hasTopDocument(expectedTopLoaderId);
+        if (documentChanged()) return { success: false, error: NOT_SENT };
         if (tab.dialog) return { success: false, error: `${DIALOG_OPEN}\n${JS_DIALOG_UNTRUSTED_NOTICE}\n${tab.dialog.info.message}` };
         if (dialogOpen(tab)) return { success: false, error: DIALOG_OPEN };
         const openingAddress = tab.resource.opening();
@@ -853,6 +858,7 @@ export async function createNodeBrowserHost(options: {
             noteUnconfirmedDialog: () => { unconfirmedDialogClosed = true; } };
           const readPage = !unanswering(tab);
           const frames = readPage ? await tab.resource.frames() : tab.resource.observed();
+          if (documentChanged()) return { success: false, error: NOT_SENT };
           const main = tab.resource.resolve('f0', action !== 'navigate');
           const target = typeof payload.frameId === 'string' ? tab.resource.resolve(payload.frameId) : main;
           const navigating = action === 'navigate' && typeof payload.url === 'string';
@@ -879,13 +885,15 @@ export async function createNodeBrowserHost(options: {
               paymentTarget(tab, paymentFrames), invocation.toolName, invocation.input));
           }
           // A sign-in the page shows by now, as one a step before revealed, is the person's before any input reaches it.
-          if (readPage && (INPUT_ACTIONS.includes(action) || invocation.toolName === 'abu-browser__batch')) {
+          const checks = browserWaitChecks(action, payload, invocation.toolName);
+          if (readPage && checks.before) {
             const wait = await inspectBrowserWait(tab.resource, frames);
             if (wait) {
               throw new BrowserHandoffRequired(() => handoff(tab, wait.kind, invocation.toolUseId, wait.target,
                 invocation.toolName, invocation.input));
             }
           }
+          if (documentChanged()) return { success: false, error: NOT_SENT };
           invocation.operation.setTarget({ tabId: tab.id, frameId: target.frameId, nativeFrameId: target.nativeId, loaderId: target.loaderId });
           invocation.signal.throwIfAborted();
           if (!readOnly) lease = tab.network.begin(main.loaderId, invocation, ['click', 'keyboard'].includes(action) && !payload.frameId);
@@ -959,9 +967,6 @@ export async function createNodeBrowserHost(options: {
             if (invocation.authorization.expectedOrigin !== main.origin || !expected || target.origin !== expected) {
               throw new RuntimeCapabilityFailure('Script origin changed after approval');
             }
-            if (invocation.expectedTopLoaderId && main.loaderId !== invocation.expectedTopLoaderId) {
-              throw new NodeBrowserActionError(NOT_SENT);
-            }
             invocation.signal.throwIfAborted();
             data = outcomeData(await untilStopped(target.world.evaluateMain(String(payload.code)), invocation));
           } else if (action === 'keyboard') data = outcomeData(await keyboard(tab, payload, invocation, actedFrame));
@@ -981,7 +986,9 @@ export async function createNodeBrowserHost(options: {
               });
               try {
                 // Follow the navigation only when it stays on expectedOrigin and avoids payment pages.
-                const reached = (await dom(tab, 'click', payload, invocation, limitMs)).document;
+                const outcome = await dom(tab, 'click', payload, invocation, limitMs);
+                opening = outcome.opening === true;
+                const reached = outcome.document;
                 const followable = reached && (reached.frameId === frame.nativeId || reached.frameId === tab.network.nativeId);
                 const reachedOrigin = followable
                   ? (reached.securityOrigin !== undefined ? normalizeBrowserOrigin(reached.securityOrigin) : normalizeBrowserOrigin(reached.url))
@@ -1042,12 +1049,13 @@ export async function createNodeBrowserHost(options: {
           if (action !== 'execute_js' && data && typeof data === 'object' && 'success' in data && data.success === false) {
             return { success: false, data, error: 'message' in data ? String(data.message) : 'The browser action did not complete' };
           }
-          if (['navigate', 'click', 'keyboard'].includes(action) && !opening && !tab.resource.page.isClosed() && !unanswering(tab)) {
+          if (checks.after && !opening && !tab.resource.page.isClosed() && !unanswering(tab)) {
             const wait = await inspectBrowserWait(tab.resource);
             if (wait) {
               invocation.operation.recordAction(action, true);
               throw new BrowserHandoffRequired(async () => {
                 const result = await handoff(tab, wait.kind, invocation.toolUseId, wait.target, invocation.toolName, invocation.input);
+                if (invocation.toolName === 'abu-browser__batch') return { ...result, stepCompleted: true };
                 return { success: result.success, message: JSON.stringify({ tabId: tab.id, message: result.message }) };
               });
             }

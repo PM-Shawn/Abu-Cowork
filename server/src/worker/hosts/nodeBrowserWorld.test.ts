@@ -328,6 +328,8 @@ describe('native browser main world identity', () => {
     ['the document left before it was read', 'Runtime.callFunctionOn', 'Cannot find context with specified id', false, true],
     ['the document left while its tree was described', 'DOM.describeNode', 'Could not find object with given id', true, true],
     ['the document left while an element was resolved', 'DOM.resolveNode', 'No node with given id found', true, true],
+    ['the document left while the objects of a finished read were released', 'Runtime.releaseObject', 'Could not find object with given id', true, true],
+    ['the browser refused to release an object of a document that is still there', 'Runtime.releaseObject', 'Internal error', false, false],
     ['the browser refused to make the reading world for another reason', 'Page.createIsolatedWorld', 'Could not create isolated world', false, false],
     ['the browser refused the read for another reason', 'Runtime.callFunctionOn', 'Internal error', false, false],
     ['the browser refused to describe a document that is still there', 'DOM.describeNode', 'Internal error', false, false],

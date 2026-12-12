@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { connect } from 'node:net';
 import path from 'node:path';
 import { build } from 'esbuild';
+import * as undici from 'undici';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -15,7 +16,7 @@ import { EgressProxy } from '../env/egressProxy';
 import { MethodRouter } from '../link/session';
 import { registerDevice } from '../store/devices';
 import { newRequestId } from '../testing/linkFixture';
-import type { Connector, ConnectorProbe } from './connectors';
+import { serverConnectorProbe, type Connector, type ConnectorProbe } from './connectors';
 import { registerHandoffMethods } from './handoff';
 import { createMigration } from './migration';
 import { registerMirrorMethods } from './mirrors';
@@ -45,6 +46,10 @@ const PRIVATE_ADDRESS = '10.20.30.40';
 const clientRequestId = '00000000-0000-4000-8000-000000000001';
 
 const fixtures: RunFixture[] = [];
+vi.mock('undici', async importOriginal => {
+  const actual = await importOriginal<typeof import('undici')>();
+  return { ...actual, fetch: vi.fn(actual.fetch) };
+});
 let issues: Server;
 let issuesPort: number;
 let created: string[];
@@ -186,6 +191,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   for (const fixture of fixtures.splice(0)) await fixture.close();
+  vi.mocked(undici.fetch).mockReset();
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -249,6 +255,106 @@ function toolNames(fixture: RunFixture, index = 0): string[] {
 }
 
 describe('connectors in cloud runs', () => {
+  it.each(['stopConversation', 'halt', 'halt with removal failure'])('cancels startup before endpoint on %s and releases the stdio environment', async mode => {
+    const fixture = await open(script({}));
+    await bring(fixture, { notes: notesConnector(), issues: issuesConnector() });
+    const entered = Promise.withResolvers<void>();
+    let signal: AbortSignal | undefined;
+    let stream: ReadableStreamDefaultController<Uint8Array>;
+    vi.mocked(undici.fetch).mockResolvedValueOnce(new undici.Response(null, { status: 405 }))
+      .mockImplementationOnce(async (_, init) => {
+        signal = init?.signal ?? undefined;
+        entered.resolve();
+        return new undici.Response(new ReadableStream<Uint8Array>({
+          start(controller) { stream = controller; },
+        }), { headers: { 'content-type': 'text/event-stream' } });
+      });
+    fixture.createConversation('starting');
+    fixture.service.enqueue({ conversationId: 'starting', source: 'user', message: 'Start', hidden: false });
+    await entered.promise;
+    await until(fixture, () => fixture.connectorEnv.environments.size === 1);
+    if (mode === 'halt with removal failure') {
+      await fs.rmdir(path.join(fixture.store.dataDir, 'workspaces', fixture.connectorEnv.created[0]));
+    }
+    const stopping = mode === 'stopConversation' ? fixture.service.stopConversation('starting') : fixture.service.halt();
+    const stopped = mode === 'halt with removal failure' ? expect(stopping).rejects.toMatchObject({ code: 'ENOENT' }) : stopping;
+    await vi.advanceTimersByTimeAsync(0);
+    const aborted = signal?.aborted;
+    if (!aborted) stream!.error(new Error('endpoint never received'));
+    await stopped;
+    if (mode === 'stopConversation') await until(fixture, stateIs(fixture, 'starting', 'stopped'));
+    expect(aborted).toBe(true);
+    expect(fixture.connectorEnv.environments.size).toBe(0);
+    expect(fixture.model.calls).toHaveLength(0);
+  }, 20_000);
+
+  it.each(['probe', 'closing', 'planned'])('accounts for %s connector environments before starting another task', async kind => {
+    const gib = 2 ** 30;
+    const fixture = await open(() => 'Done', { totalMemoryBytes: 6 * gib, environmentMemory: gib });
+    const { connectorEnv, env, store, service } = fixture;
+    const destroying = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const create = connectorEnv.create.bind(connectorEnv);
+    connectorEnv.create = async (...args) => {
+      const handle = await create(...args);
+      const destroy = handle.destroy;
+      handle.destroy = async () => {
+        destroying.resolve();
+        await release.promise;
+        await destroy();
+      };
+      return handle;
+    };
+    const enqueue = (conversationId: string) => {
+      fixture.createConversation(conversationId);
+      service.enqueue({ conversationId, source: 'user', message: 'Start', hidden: false });
+    };
+    if (kind !== 'probe') await bring(fixture, { notes: notesConnector() });
+    if (kind === 'closing') enqueue('current');
+    const probe = kind === 'probe' ? serverConnectorProbe(store, 'test-image', async () => connectorEnv)(notesConnector()) : undefined;
+    if (kind !== 'planned') await destroying.promise;
+    if (kind === 'closing') store.db.prepare('UPDATE connectors SET deleted=1').run();
+    fixture.createConversation('older');
+    await (await env.create('older')).pause();
+    store.db.prepare("INSERT INTO runs (id,conversation_id,source,state,env_state,ended_at) VALUES ('prior','older','user','finished','paused',?)").run(store.now());
+    const entering = Promise.withResolvers<void>();
+    const createTask = env.create.bind(env);
+    env.create = async (...args) => {
+      entering.resolve();
+      return createTask(...args);
+    };
+    enqueue('next');
+    await entering.promise;
+    const state = env.environments.get('older')?.state;
+    release.resolve();
+    await probe;
+    await until(fixture, stateIs(fixture, 'next', 'finished'));
+    expect(state).toBe('reclaimed');
+    expect(connectorEnv.environments.size).toBe(0);
+  }, 20_000);
+
+  it.each([-32000, -32001, -32602])('treats remote JSON-RPC error %i as a denied write', async code => {
+    const fixture = await open(script({
+      Write: [{ calls: [{ id: 'write', name: 'issues__create_issue', input: { title: 'New' } }] }, 'Done'],
+    }));
+    await bring(fixture, { issues: issuesConnector() });
+    const fetch = vi.mocked(undici.fetch).getMockImplementation()!;
+    vi.mocked(undici.fetch).mockImplementation(async (input, init) => {
+      if (typeof init?.body === 'string') {
+        const request = JSON.parse(init.body);
+        if (request.method === 'tools/call') {
+          return undici.Response.json({ jsonrpc: '2.0', id: request.id, error: { code, message: 'refused by connector' } });
+        }
+      }
+      return fetch(input, init);
+    });
+    fixture.createConversation('write');
+    fixture.service.enqueue({ conversationId: 'write', source: 'user', message: 'Write', hidden: false });
+    await until(fixture, stateIs(fixture, 'write', 'finished', 'waiting', 'failed'));
+    expect(runOf(fixture, 'write').state).toBe('finished');
+    expect(toolResults(fixture.model.calls[1])['issues__create_issue']).toContain('refused by connector');
+  }, 20_000);
+
   it('lists and calls an HTTP and a stdio connector, and their credentials stay out of the run', async () => {
     const warn = vi.spyOn(console, 'warn');
     const error = vi.spyOn(console, 'error');

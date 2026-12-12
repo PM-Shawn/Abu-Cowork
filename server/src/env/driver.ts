@@ -45,6 +45,25 @@ export async function removeProbeDirectory(base: string, id: string, beforeRemov
   await rm(path, { recursive: true });
 }
 
+/** Keep failures from nested directories and independently owned environments. */
+export function throwFailures(results: readonly PromiseSettledResult<unknown>[]): void {
+  const errors = results.flatMap(result => result.status === 'fulfilled' ? []
+    : result.reason instanceof AggregateError ? result.reason.errors : [result.reason]);
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, 'Multiple connector operations failed');
+}
+
+export async function withCleanup<T>(run: () => Promise<T>, cleanup: () => Promise<void>): Promise<T> {
+  const [work] = await Promise.allSettled([Promise.resolve().then(run)]);
+  const [removed] = await Promise.allSettled([Promise.resolve().then(cleanup)]);
+  if (work.status === 'rejected') {
+    if (removed.status === 'rejected') throwFailures([work, removed]);
+    throw work.reason;
+  }
+  if (removed.status === 'rejected') throw removed.reason;
+  return work.value;
+}
+
 /**
  * A folder that lives as long as `run`. Like every task folder the daemon makes, it is setgid so
  * entries created inside keep the daemon's group. `beforeRemove` runs before removal whether `run`
@@ -54,12 +73,10 @@ export async function withProbeDirectory<T>(base: string, id: string, run: (path
   const path = join(base, environmentId(id));
   await mkdir(base, { recursive: true, mode: 0o770 });
   await mkdir(path, { mode: 0o770 });
-  try {
+  return withCleanup(async () => {
     await chmod(path, 0o2770);
     return await run(path);
-  } finally {
-    await removeProbeDirectory(base, id, beforeRemove);
-  }
+  }, () => removeProbeDirectory(base, id, beforeRemove));
 }
 
 const lifecycleQueue = new Map<string, Promise<void>>();

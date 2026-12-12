@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
@@ -11,16 +10,16 @@ import { Client } from '@modelcontextprotocol/sdk/client';
 import { SSEClientTransport, SseError } from '@modelcontextprotocol/sdk/client/sse.js';
 import { StreamableHTTPClientTransport, StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { CallToolResultSchema, ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
+import { CallToolResultSchema, ErrorCode, McpError, type RequestId } from '@modelcontextprotocol/sdk/types.js';
 import { WORKER_ERROR_CODES, type ServerToolDefinition } from '@abu/protocol/worker';
 import { isAppOnlyTool } from '@/core/mcp/appResources';
 import { coerceNumericArgs, describeMcpTool, toToolResult, type McpCallResult, type McpToolDescription } from '@/core/mcp/toolDefinition';
 import type { ToolResult } from '@/types';
-import type { EnvDriver, EnvHandle, ExecSession } from '../env/driver';
+import { throwFailures, withCleanup, type EnvDriver, type EnvHandle, type ExecSession } from '../env/driver';
 import type { EgressProxy } from '../env/egressProxy';
 import { createNodeSecretRedactor } from '../worker/hosts/nodeSecretRedactor';
 import {
-  CONNECTOR_ENVIRONMENT_PREFIX, connectorEnvironment, PROBE_TIMEOUT_MS, startStdioConnector, stdioClient,
+  CONNECTOR_ENVIRONMENT_PREFIX, connectorEnvironment, PROBE_TIMEOUT_MS, reserveConnectorEnvironment, startStdioConnector, stdioClient,
   type Connector, type HttpConnector, type StdioConnector,
 } from './connectors';
 
@@ -65,6 +64,7 @@ const TOO_MANY_IMAGES_TEXT = 'This tool returned more than 8 images; additional 
 type SecretRedactor = ReturnType<typeof createNodeSecretRedactor>;
 
 export interface MigratedConnector { id: string; connector: Connector }
+type Reservation = ReturnType<typeof reserveConnectorEnvironment>;
 
 /** The driver of the connector environment: the probe's driver (envctl or Docker). */
 export interface ConnectorDriver {
@@ -83,6 +83,8 @@ export type SelectConnectorDriver = (signal: AbortSignal, remaining: () => numbe
 
 export interface RunConnectorOptions {
   connectors: readonly MigratedConnector[];
+  reservations?: ReadonlyMap<string, Reservation>;
+  signal?: AbortSignal;
   /** Names the run already offers (its device tools); a connector tool never takes one. */
   taken: ReadonlySet<string>;
   /** The egress of the run's task environment, for HTTP connectors. */
@@ -108,10 +110,50 @@ export interface RunConnectors {
 
 interface Route {
   client: Client;
+  responses: ReturnType<typeof trackResponses>;
   tool: string;
   description: McpToolDescription;
   timeout: number;
   redactor: SecretRedactor;
+}
+
+/** The SDK assigns ids in request() and uses the same McpError codes for local and remote failures. */
+function trackResponses(client: Client) {
+  const transport = client.transport;
+  if (!transport) throw new Error('Not connected');
+  const send = transport.send.bind(transport);
+  const receive = transport.onmessage;
+  type Call = { id?: RequestId; remoteError: boolean };
+  const outgoing = new WeakMap<object, Call>();
+  const pending = new Map<RequestId, Call>();
+  transport.send = (message, options) => {
+    if ('method' in message && message.method === 'tools/call' && 'id' in message && message.params) {
+      const call = outgoing.get(message.params);
+      if (call) {
+        call.id = message.id;
+        pending.set(message.id, call);
+      }
+    }
+    return send(message, options);
+  };
+  transport.onmessage = (message, extra) => {
+    if ('error' in message && message.id != null) {
+      const call = pending.get(message.id);
+      if (call) call.remoteError = true;
+    }
+    receive?.(message, extra);
+  };
+  return (params: object) => {
+    const call: Call = { remoteError: false };
+    outgoing.set(params, call);
+    return {
+      get remoteError() { return call.remoteError; },
+      done() {
+        outgoing.delete(params);
+        if (call.id !== undefined) pending.delete(call.id);
+      },
+    };
+  };
 }
 
 interface StdioSandbox {
@@ -199,26 +241,33 @@ function isHttpClientError(code: unknown): boolean {
   return typeof code === 'number' && code >= 400 && code < 500;
 }
 
-/** Redacts string values recursively while keeping object keys intact. */
-function redactStringValues(value: unknown, redact: (text: string) => string, preserveSchemaRequired = false): unknown {
+type SchemaPosition = 'schema' | 'map' | 'dependencies' | 'names';
+const schemaMaps = new Set(['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas']);
+const subschemas = new Set([
+  'allOf', 'anyOf', 'oneOf', 'not', 'if', 'then', 'else', 'items', 'prefixItems', 'additionalItems',
+  'additionalProperties', 'contains', 'propertyNames', 'unevaluatedItems', 'unevaluatedProperties',
+]);
+
+/** Only schema keywords introduce property references. Examples and defaults are ordinary values. */
+function childPosition(parent: SchemaPosition | undefined, key: string): SchemaPosition | undefined {
+  if (parent === 'map') return 'schema';
+  if (parent === 'dependencies') return 'names';
+  if (parent !== 'schema') return;
+  if (key === 'required') return 'names';
+  if (key === 'dependentRequired') return 'dependencies';
+  if (schemaMaps.has(key)) return 'map';
+  if (subschemas.has(key)) return 'schema';
+}
+
+function redactStringValues(value: unknown, redact: (text: string) => string, position?: SchemaPosition): unknown {
   if (typeof value === 'string') return redact(value);
-  if (Array.isArray(value)) return value.map(item => redactStringValues(item, redact, preserveSchemaRequired));
+  if (Array.isArray(value)) return value.map(item =>
+    position === 'names' && typeof item === 'string' ? item : redactStringValues(item, redact, position),
+  );
   if (value === null || typeof value !== 'object') return value;
-  const record = value as Record<string, unknown>;
-  const properties = preserveSchemaRequired && record.properties && typeof record.properties === 'object' && !Array.isArray(record.properties)
-    ? record.properties as Record<string, unknown>
-    : undefined;
-  const result: Record<string, unknown> = {};
-  for (const [key, item] of Object.entries(record)) {
-    if (properties && key === 'required' && Array.isArray(item)) {
-      result[key] = item.map(entry =>
-        typeof entry === 'string' && Object.hasOwn(properties, entry) ? entry : redactStringValues(entry, redact, preserveSchemaRequired),
-      );
-      continue;
-    }
-    result[key] = redactStringValues(item, redact, preserveSchemaRequired);
-  }
-  return result;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) =>
+    [key, redactStringValues(item, redact, childPosition(position, key))],
+  ));
 }
 
 /** Transport and protocol failures: the connector refused (or the request was never sent) vs outcome unknown. */
@@ -300,39 +349,57 @@ function limitEventStream(
 ): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   const decoder = new TextDecoder('utf-8');
-  const step = Math.min(1024 * 1024, Math.max(1, Math.floor(maxBytes / 4)));
   let pendingBytes = 0;
+  let lineBytes = 0;
+  let afterCR = false;
+  let consumed = false;
   let queuedFragments: Uint8Array[] = [];
   let queuedBytes = 0;
   let limitError: Error | undefined;
   const exceed = () => {
     limitError ??= new Error(`The connector response exceeded ${maxBytes} bytes`);
   };
+  const consumeLine = () => { consumed = true; };
   const parser = createParser({
     onEvent(event) {
       if (Buffer.byteLength(event.data, 'utf8') > maxBytes) exceed();
       pendingBytes = 0;
     },
-    onComment(comment) {
-      pendingBytes = Math.max(0, pendingBytes - Buffer.byteLength(comment, 'utf8') - 2);
-    },
-    onRetry(retry) {
-      pendingBytes = Math.max(0, pendingBytes - String(retry).length - 7);
-    },
-    onError(error) {
-      pendingBytes = Math.max(0, pendingBytes - Buffer.byteLength(error.line ?? '', 'utf8') - 1);
-    },
+    onComment: consumeLine,
+    onRetry: consumeLine,
+    onError: consumeLine,
   });
+  // Feed one line at a time so a synchronous parser callback can only consume bytes
+  // through that line. Normalize delimiters for the parser, counting the original bytes.
   const feedChecked = (bytes: Uint8Array): boolean => {
-    for (let offset = 0; offset < bytes.byteLength; offset += step) {
-      const slice = bytes.subarray(offset, Math.min(offset + step, bytes.byteLength));
-      pendingBytes += slice.byteLength;
-      parser.feed(decoder.decode(slice, { stream: true }));
-      if (limitError || pendingBytes > maxBytes) {
-        exceed();
-        return false;
+    let offset = 0;
+    for (let i = 0; i < bytes.length; i++) {
+      const byte = bytes[i];
+      if (afterCR) {
+        afterCR = false;
+        if (byte === 10) {
+          if (!consumed) pendingBytes++;
+          if (pendingBytes > maxBytes) return false;
+          offset = i + 1;
+          continue;
+        }
       }
+      if (byte !== 10 && byte !== 13) continue;
+      afterCR = byte === 13;
+      lineBytes += i - offset;
+      if (pendingBytes + lineBytes > maxBytes) return false;
+      consumed = lineBytes === 0;
+      const line = decoder.decode(bytes.subarray(offset, i + 1), { stream: true });
+      parser.feed(afterCR ? line.slice(0, -1) + '\n' : line);
+      if (lineBytes === 0) pendingBytes = 0;
+      if (!consumed) pendingBytes += lineBytes + 1;
+      if (limitError || pendingBytes > maxBytes) return false;
+      lineBytes = 0;
+      offset = i + 1;
     }
+    lineBytes += bytes.length - offset;
+    if (pendingBytes + lineBytes > maxBytes) return false;
+    if (offset < bytes.length) parser.feed(decoder.decode(bytes.subarray(offset), { stream: true }));
     return true;
   };
   return new ReadableStream<Uint8Array>({
@@ -346,6 +413,7 @@ function limitEventStream(
             queuedFragments = [];
             queuedBytes = 0;
             if (!feedChecked(flushed)) {
+              exceed();
               onLimit?.(limitError!);
               controller.error(limitError);
               return;
@@ -366,7 +434,7 @@ function limitEventStream(
         // Hold chunks that contain no line break until a break arrives so the parser does not
         // re-scan a multi-megabyte incomplete line on every TCP read.
         if (!value.includes(0x0a) && !value.includes(0x0d)) {
-          if (pendingBytes + queuedBytes + value.byteLength > maxBytes) {
+          if (pendingBytes + lineBytes + queuedBytes + value.byteLength > maxBytes) {
             exceed();
             queuedFragments = [];
             queuedBytes = 0;
@@ -385,6 +453,7 @@ function limitEventStream(
         queuedFragments = [];
         queuedBytes = 0;
         if (!feedChecked(combined)) {
+          exceed();
           await reader.cancel(limitError);
           onLimit?.(limitError!);
           controller.error(limitError);
@@ -515,14 +584,11 @@ export async function removeLeftoverConnectors(dataDir: string, select: SelectCo
 }
 
 async function settleClosures(tasks: readonly Promise<void>[]): Promise<void> {
-  const results = await Promise.allSettled(tasks);
-  const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
-  if (failed) throw failed.reason;
+  throwFailures(await Promise.allSettled(tasks));
 }
 
 /**
- * Connects the run's connectors, each on its own: one that fails leaves a log line and no
- * tools, and the others and the run go on.
+ * A failed MCP handshake omits that connector. Environment and cleanup failures reach the caller.
  */
 export async function openRunConnectors(options: RunConnectorOptions): Promise<RunConnectors> {
   const enabled = options.connectors.filter(entry => entry.connector.enabled !== false);
@@ -538,14 +604,12 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
     if (!openingController.signal.aborted) openingController.abort(openingTimeout.reason);
   };
   openingTimeout.addEventListener('abort', abortOpening, { once: true });
-  const opening = AbortSignal.any([stop.signal, openingController.signal]);
+  const opening = AbortSignal.any([stop.signal, openingController.signal, ...(options.signal ? [options.signal] : [])]);
   const end = performance.now() + PROBE_TIMEOUT_MS;
   const remaining = () => Math.max(0, Math.ceil(end - performance.now()));
-  const httpClients: Client[] = [];
-  const agents: Agent[] = [];
-  const sandboxes: Array<{ close(): Promise<void> }> = [];
-  const liveSandboxes = new Set<{ close(): Promise<void> }>();
-  const entrySandboxes: Array<{ close(): Promise<void> } | undefined> = enabled.map(() => undefined);
+  const connections = new Map<number, () => Promise<void>>();
+  const reservations: Reservation[] = [];
+  const exceeded = new Set<number>();
 
   let selectedDriver: Promise<ConnectorDriver> | undefined;
   const getDriver = () => selectedDriver ??= (async () => {
@@ -555,54 +619,57 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
   })();
 
   async function openStdioSandbox(index: number, connector: StdioConnector): Promise<StdioSandbox> {
-    const driver = await getDriver();
-    const id = CONNECTOR_ENVIRONMENT_PREFIX + randomUUID();
+    const reservation = options.reservations?.get(enabled[index].id) ?? reserveConnectorEnvironment(options.dataDir);
+    reservations.push(reservation);
+    const [selected] = await Promise.allSettled([getDriver()]);
+    if (selected.status === 'rejected' || opening.aborted) reservation.releaseUnused();
+    opening.throwIfAborted();
+    if (selected.status === 'rejected') throw selected.reason;
+    const driver = selected.value;
+    const { id } = reservation;
     const released = Promise.withResolvers<void>();
     const handle = Promise.withResolvers<EnvHandle>();
-    let created = false;
+    let allocationFailure: PromiseRejectedResult | undefined;
     const lifetime = driver.withProbeDirectories(options.dataDir, id, async () => {
-      const env = await driver.create(id, connectorEnvironment(id, options.imageVersion), opening);
-      created = true;
-      handle.resolve(env);
-      try {
-        await released.promise;
-      } finally {
-        await env.destroy();
+      const [allocation] = await Promise.allSettled([driver.create(id, connectorEnvironment(id, options.imageVersion), opening)]);
+      if (allocation.status === 'rejected') {
+        allocationFailure = allocation;
+        reservation.releaseUnused();
+        handle.reject(allocation.reason);
+        return;
       }
-    });
-    // Before the environment exists its failure is this connector's failure.
+      return reservation.use(allocation.value, () => {
+        handle.resolve(allocation.value);
+        return released.promise;
+      });
+    }).finally(reservation.releaseUnused);
     lifetime.then(undefined, handle.reject);
 
     const state: { client?: Client; proc?: ExecSession; exited: boolean } = { exited: false };
     let closing: Promise<void> | undefined;
-    const close = () => closing ??= (async () => {
-      try {
-        if (state.client) await state.client.close();
-        if (state.proc && !state.exited) {
-          const runningProc = state.proc;
-          await runningProc.terminate().then(undefined, async (error: unknown) => {
-            if (state.exited) return;
-            // envd removes a finished process before emitting its exit frame.
-            if (error instanceof Error && error.message === 'Unknown command') {
-              await runningProc.exit.then(() => undefined, () => undefined);
-              return;
-            }
-            throw error;
-          });
-        }
-      } finally {
-        released.resolve();
-        // A failure before the environment existed was this connector's failure, logged below.
-        await lifetime.then(undefined, (error: unknown) => { if (created) throw error; });
-        liveSandboxes.delete(sandbox);
+    const close = () => closing ??= withCleanup(async () => {
+      if (state.client) await state.client.close();
+      if (state.proc && !state.exited) {
+        const runningProc = state.proc;
+        await runningProc.terminate().then(undefined, async (error: unknown) => {
+          if (state.exited) return;
+          // envd removes a finished process before emitting its exit frame.
+          if (error instanceof Error && error.message === 'Unknown command') {
+            await runningProc.exit.then(() => undefined, () => undefined);
+            return;
+          }
+          throw error;
+        });
       }
-    })();
-    const sandbox = { close };
-    sandboxes.push(sandbox);
-    liveSandboxes.add(sandbox);
-    entrySandboxes[index] = sandbox;
+    }, async () => {
+      released.resolve();
+      await lifetime;
+      if (allocationFailure && !opening.aborted) throw allocationFailure.reason;
+    });
+    connections.set(index, close);
 
     const env = await handle.promise;
+    opening.throwIfAborted();
     const proc = startStdioConnector(env, connector);
     state.proc = proc;
     const markExited = () => { state.exited = true; };
@@ -613,51 +680,66 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
     return { client: stdio.client, close };
   }
 
-  async function connectHttp(id: string, connector: HttpConnector, redactor: SecretRedactor): Promise<Client> {
+  async function connectHttp(index: number, connector: HttpConnector, redactor: SecretRedactor): Promise<Client> {
+    const { id } = enabled[index];
     const url = new URL(connector.url);
-    let activeClient: Client | undefined;
-    let limitHitError: Error | undefined;
-    const closedClients = new WeakSet<Client>();
+    const limit = new AbortController();
+    const signal = AbortSignal.any([opening, limit.signal]);
+    let activeClient = new Client({ name: 'Abu', version: '1.0.0' });
+    let closing: Promise<void> | undefined;
     const onLimit = (error: Error) => {
-      const target = activeClient;
-      if (!target || closedClients.has(target)) return;
-      closedClients.add(target);
-      limitHitError = error;
+      if (limit.signal.aborted) return;
+      exceeded.add(index);
       options.log(`[connectors] ${redactor.text(connector.name)} (${id}) closed: ${redactor.text(error.message)}`);
-      void target.close();
+      limit.abort(error);
+      closing = activeClient.close();
     };
     const { fetch, agent } = egressFetch(options.egress(), url, onLimit);
-    agents.push(agent);
+    connections.set(index, () => settleClosures([closing ?? activeClient.close(), agent.destroy()]));
     const transportOptions = { fetch, requestInit: connector.headers ? { headers: connector.headers } : undefined };
     // As on the desktop: Streamable HTTP, then the older SSE transport.
-    const streamable = new Client({ name: 'Abu', version: '1.0.0' });
-    activeClient = streamable;
-    httpClients.push(streamable);
-    const streamableError = await streamable.connect(new StreamableHTTPClientTransport(url, transportOptions), { signal: opening, timeout: remaining() })
+    const streamableError = await activeClient.connect(new StreamableHTTPClientTransport(url, transportOptions), { signal, timeout: remaining() })
       .then(() => undefined, (error: unknown) => error);
-    if (streamableError === undefined) return streamable;
-    await streamable.close();
-    if (closedClients.has(streamable)) throw limitHitError ?? streamableError;
-    const sse = new Client({ name: 'Abu', version: '1.0.0' });
-    activeClient = sse;
-    httpClients.push(sse);
-    await sse.connect(new SSEClientTransport(url, transportOptions), { signal: opening, timeout: remaining() }).then(undefined, (error: unknown) => {
+    if (streamableError === undefined) return activeClient;
+    signal.throwIfAborted();
+    await activeClient.close();
+    signal.throwIfAborted();
+    activeClient = new Client({ name: 'Abu', version: '1.0.0' });
+    const transport = new SSEClientTransport(url, transportOptions);
+    // The SDK only applies request timeouts after start() receives the endpoint.
+    // Closing EventSource alone leaves that first wait pending.
+    const start = transport.start.bind(transport);
+    transport.start = async () => {
+      signal.throwIfAborted();
+      const cancelled = Promise.withResolvers<never>();
+      const abort = () => cancelled.reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+      try {
+        await Promise.race([start(), cancelled.promise]);
+      } finally {
+        signal.removeEventListener('abort', abort);
+      }
+    };
+    await activeClient.connect(transport, { signal, timeout: remaining() }).then(undefined, (error: unknown) => {
       const text = (value: unknown) => value instanceof Error ? value.message : String(value);
       throw new Error(`StreamableHTTP: ${text(streamableError)}; SSE: ${text(error)}`, { cause: error });
     });
-    return sse;
+    return activeClient;
   }
 
   async function connect(entry: MigratedConnector, index: number): Promise<{
     entry: MigratedConnector;
     client: Client;
+    responses: ReturnType<typeof trackResponses>;
     tools: Awaited<ReturnType<Client['listTools']>>['tools'];
   }> {
+    opening.throwIfAborted();
     const client = entry.connector.transport === 'stdio'
       ? (await openStdioSandbox(index, entry.connector)).client
-      : await connectHttp(entry.id, entry.connector, redactors[index]);
+      : await connectHttp(index, entry.connector, redactors[index]);
+    const responses = trackResponses(client);
     const listed = await client.listTools(undefined, { signal: opening, timeout: remaining() });
-    return { entry, client, tools: listed.tools };
+    return { entry, client, responses, tools: listed.tools };
   }
 
   let closing: Promise<void> | undefined;
@@ -665,16 +747,12 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
     return closing ??= (async () => {
       openingTimeout.removeEventListener('abort', abortOpening);
       stop.abort();
-      await settleClosures([
-        ...httpClients.map(client => client.close()),
-        ...agents.map(agent => agent.close()),
-        ...sandboxes.map(sandbox => sandbox.close()),
-      ]);
+      await settleClosures([...connections.values()].map(close => close()));
     })();
   }
 
   const routes = new Map<string, Route>();
-  const failedSandboxes: Array<{ close(): Promise<void> }> = [];
+  const failedConnections: Promise<void>[] = [];
   let outcomes: PromiseSettledResult<Awaited<ReturnType<typeof connect>>>[];
   try {
     outcomes = await Promise.allSettled(enabled.map((entry, index) => connect(entry, index)));
@@ -687,11 +765,17 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
     const redactor = redactors[index];
     if (outcome.status === 'rejected') {
       const reason = outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason);
-      options.log(`[connectors] ${redactor.text(connector.name)} (${id}) could not connect: ${redactor.text(reason)}`);
-      const failedSandbox = entrySandboxes[index];
-      if (failedSandbox) failedSandboxes.push(failedSandbox);
+      if (!exceeded.has(index) && !options.signal?.aborted) {
+        options.log(`[connectors] ${redactor.text(connector.name)} (${id}) could not connect: ${redactor.text(reason)}`);
+      }
+      const close = connections.get(index);
+      if (close) {
+        connections.delete(index);
+        failedConnections.push(close());
+      }
       return;
     }
+    const { responses } = outcome.value;
     for (const tool of outcome.value.tools) {
       const description = describeMcpTool(connector.name, tool);
       // App-only tools stay out of the model's tool table, as on the desktop.
@@ -705,17 +789,19 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
         continue;
       }
       routes.set(description.name, {
-        client: outcome.value.client, tool: tool.name, description,
+        client: outcome.value.client, responses, tool: tool.name, description,
         timeout: connector.timeout ?? CALL_TIMEOUT_MS, redactor,
       });
     }
   });
 
-  if (failedSandboxes.length > 0) {
-    await settleClosures(failedSandboxes.map(sandbox => sandbox.close())).then(undefined, async (error: unknown) => {
-      await Promise.allSettled([closeAll()]);
-      throw error;
-    });
+  // All stdio connectors share the driver selection. Report its failure once.
+  const resources = await Promise.allSettled([
+    ...failedConnections,
+    ...(selectedDriver && !opening.aborted ? [selectedDriver] : []),
+  ]);
+  if (options.signal?.aborted || resources.some(result => result.status === 'rejected')) {
+    throwFailures([...resources, ...await Promise.allSettled([closeAll()])]);
   }
 
   const tools: ServerToolDefinition[] = [...routes.values()].map(({ description, redactor }) => ({
@@ -725,7 +811,7 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
     inputSchema: redactStringValues(
       JSON.parse(JSON.stringify(description.inputSchema)),
       text => redactor.text(text),
-      true,
+      'schema',
     ) as ServerToolDefinition['inputSchema'],
     location: 'server',
     externalEffect: description.externalEffect === 'none' ? 'none' : 'always',
@@ -733,21 +819,23 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
 
   return {
     tools,
-    get environmentCount() { return liveSandboxes.size; },
+    get environmentCount() { return reservations.filter(reservation => reservation.held).length; },
     async call(name, input) {
       const route = routes.get(name);
       if (!route) throw failure(`This connector tool was not offered to the run: ${name}`, WORKER_ERROR_CODES.requestDenied);
       // Call `tools/call` via `client.request` so client-side `outputSchema` mismatches do not
       // reject a tool call that already ran on the connector.
+      const params = { name: route.tool, arguments: coerceNumericArgs(route.description, input) };
+      const response = route.responses(params);
       const result = await route.client.request(
-        { method: 'tools/call', params: { name: route.tool, arguments: coerceNumericArgs(route.description, input) } },
+        { method: 'tools/call', params },
         CallToolResultSchema,
         { signal: stop.signal, timeout: route.timeout },
       ).then(undefined, (error: unknown) => {
         const reason = route.redactor.text(error instanceof Error ? error.message : String(error));
-        const unknown = route.description.externalEffect !== 'none' && !connectorCallAnswered(error);
+        const unknown = route.description.externalEffect !== 'none' && !response.remoteError && !connectorCallAnswered(error);
         throw failure(`Tool call failed: ${reason}`, unknown ? WORKER_ERROR_CODES.outcomeUnknown : WORKER_ERROR_CODES.requestDenied);
-      });
+      }).finally(response.done);
       return await sanitizeConnectorResult(result as McpCallResult, text => route.redactor.text(text));
     },
     redact(text) {

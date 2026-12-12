@@ -10,7 +10,7 @@ import { TOOL_NAMES as tools } from '@/core/tools/toolNames';
 import { format, getI18n, setLanguage } from '@/i18n';
 import type { LanguageSetting } from '@/i18n/types';
 import { EnvBackgroundJobs } from '../env/backgroundJobs';
-import { environmentLimits, type EnvDriver, type EnvHandle, type Workspace } from '../env/driver';
+import { environmentLimits, throwFailures, type EnvDriver, type EnvHandle, type Workspace } from '../env/driver';
 import type { EnvFetchRequest } from '../env/egressFetch';
 import type { EgressProxy } from '../env/egressProxy';
 import type { EventLog } from '../link/events';
@@ -19,6 +19,7 @@ import type { MethodRouter } from '../link/session';
 import { NotifyRouter, type NotifyKind } from '../notify/router';
 import type { Store } from '../store/store';
 import { CommandLog, readCommandLog } from './commandLog';
+import { connectorEnvironmentCount, reserveConnectorEnvironment } from './connectors';
 import { answerFileRequest } from './envFiles';
 import { ServerGoals, LEDGER_FILENAME } from './goals';
 import { JobRecords } from './jobRecords';
@@ -133,8 +134,8 @@ interface Attempt {
   deviceTools?: DeviceToolDefinition[];
   /** The attempt's connector connections and environment; closed when the attempt ends. */
   connectors?: RunConnectors;
-  /** Stdio connector environments this attempt plans to start before `connectors` is opened. */
-  plannedConnectorEnvironments: number;
+  opening: AbortController;
+  connecting?: Promise<RunConnectors>;
   runId: string;
   conversationId: string;
   source: RunSource;
@@ -689,7 +690,7 @@ export class RunService {
   private takeSlot(runId: string): Attempt {
     const run = this.run(runId);
     const conversationId = run.conversation_id;
-    const attempt: Attempt = { runId, conversationId, source: run.source, started: false, stopRequested: false, plannedConnectorEnvironments: 0 };
+    const attempt: Attempt = { runId, conversationId, source: run.source, started: false, stopRequested: false, opening: new AbortController() };
     let recoveryTexts: RecoveryTexts | undefined;
     if (this.options.settings()) {
       const texts = this.texts();
@@ -732,18 +733,29 @@ export class RunService {
     }
     const ids = start.connectors;
     const selectedConnectors = current.filter(entry => ids.includes(entry.id));
-    attempt.plannedConnectorEnvironments = selectedConnectors.filter(
-      entry => entry.connector.enabled !== false && entry.connector.transport === 'stdio',
-    ).length;
-    const activeConnectorEnvironments = [...this.attempts.values()].reduce(
-      (sum, entry) => sum + (entry.connectors ? entry.connectors.environmentCount : entry.plannedConnectorEnvironments),
-      0,
-    );
+    const reservations = new Map<string, ReturnType<typeof reserveConnectorEnvironment>>();
+    for (const { id, connector } of selectedConnectors) {
+      if (connector.enabled !== false && connector.transport === 'stdio') {
+        reservations.set(id, reserveConnectorEnvironment(this.store.dataDir));
+      }
+    }
+    try {
+      await this.launchAttempt(attempt, start, settings, selectedConnectors, reservations);
+    } finally {
+      for (const reservation of reservations.values()) reservation.releaseUnused();
+    }
+  }
+
+  private async launchAttempt(
+    attempt: Attempt, start: StartFile, settings: WorkerSettings, selectedConnectors: MigratedConnector[],
+    reservations: ReadonlyMap<string, ReturnType<typeof reserveConnectorEnvironment>>,
+  ): Promise<void> {
+    const { runId, conversationId } = attempt;
     // The run's own paused environment resumes for it: it is counted as running, and its
     // processes (a background command among them) stay.
     const reclaimed = await reclaimForStart({
       running: this.attempts.size - 1,
-      connectors: activeConnectorEnvironments,
+      connectors: connectorEnvironmentCount(this.store.dataDir),
       totalMemoryBytes: this.options.totalMemoryBytes,
       paused: this.pausedEnvironments().filter((environment) => environment.conversationId !== conversationId),
     });
@@ -763,16 +775,16 @@ export class RunService {
         throw new Error('The stored automation permission ceiling is missing or invalid');
       }
     }
-    attempt.connectors = await openRunConnectors({
+    attempt.connecting = openRunConnectors({
       connectors: selectedConnectors,
+      reservations, signal: attempt.opening.signal,
       taken: new Set(attempt.deviceTools.map(tool => tool.name)),
       egress: () => this.options.egress(conversationId), dataDir: this.store.dataDir, imageVersion: this.options.imageVersion,
       select: this.options.connectorDriver, log: line => console.warn(line),
     });
-    if (this.halted) {
-      await attempt.connectors.close();
-      return;
-    }
+    attempt.connectors = await attempt.connecting;
+    if (this.halted) return;
+    if (attempt.stopRequested) return this.finishAttempt(attempt);
     const serverTools = attempt.connectors.tools;
     // A scheduled run may use every tool its host offers (`buildScheduledRunPermissionCeiling`);
     // the run's connector tools are known once its connectors answered.
@@ -848,7 +860,7 @@ export class RunService {
     this.pump();
   }
 
-  private async finishAttempt(attempt: Attempt, code: number): Promise<void> {
+  private async finishAttempt(attempt: Attempt, code?: number): Promise<void> {
     const { runId, conversationId } = attempt;
     if (this.halted || this.attempts.get(runId) !== attempt) return;
     this.attempts.delete(runId);
@@ -859,7 +871,8 @@ export class RunService {
     const run = this.run(runId);
     // A worker aborted before its agent loop began reports the abort as an error: the
     // person stopped the run, so it ends as stopped.
-    const settled = code === 0 && attempt.settled
+    const settled = code === undefined && attempt.stopRequested ? { stopReason: 'aborted', roundsUsed: 0 }
+      : code === 0 && attempt.settled
       ? (attempt.stopRequested && attempt.settled.stopReason === 'error' ? { stopReason: 'aborted', roundsUsed: attempt.settled.roundsUsed } : attempt.settled)
       : undefined;
     if (run.state !== 'running') {
@@ -1240,6 +1253,7 @@ export class RunService {
       // A run the restart has not recovered yet ends as stopped when it does.
       if (!attempt) return;
       attempt.stopRequested = true;
+      if (!attempt.worker) attempt.opening.abort();
       // Before `worker.start` is answered, `startAttempt` sends the abort once it is.
       if (attempt.started) this.track(this.abort(attempt));
       return;
@@ -1348,10 +1362,15 @@ export class RunService {
     this.stopWatchingFileOps();
     this.reminders.stop();
     this.goals.stop();
-    await Promise.all([...this.attempts.values()].map((attempt) => attempt.worker?.kill()));
-    await Promise.all([...this.attempts.values()].map((attempt) => attempt.connectors?.close()));
+    const attempts = [...this.attempts.values()];
+    for (const attempt of attempts) attempt.opening.abort();
+    const workers = await Promise.allSettled(attempts.map(attempt => attempt.worker?.kill()));
+    // Await the opening promise itself so a cleanup failure during startup reaches halt().
+    const connections = await Promise.allSettled(attempts.map(async attempt => (await attempt.connecting)?.close()));
     while (this.work.size) await Promise.allSettled([...this.work]);
+    this.attempts.clear();
     this.jobRecords.close();
+    throwFailures([...workers, ...connections]);
   }
 }
 

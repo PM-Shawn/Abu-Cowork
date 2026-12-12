@@ -6,10 +6,11 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { methods } from '@abu/protocol';
 import type { DeviceToolDefinition } from '@abu/protocol/worker';
 import type { z } from 'zod';
-import { CONNECTOR_ENVIRONMENT_PREFIX, connectorEnvironmentLimits, proxyEnvironment, type EnvHandle, type ExecSession } from '../env/driver';
+import { CONNECTOR_ENVIRONMENT_PREFIX, connectorEnvironmentLimits, proxyEnvironment, withCleanup, type EnvHandle, type ExecSession } from '../env/driver';
 import { permittedAddresses } from '../env/egressProxy';
 import { selectProbeDriver } from '../env/select';
 import type { Store } from '../store/store';
+import type { SelectConnectorDriver } from './runConnectors';
 
 type ProbeMethod = typeof methods['connectors.probe'];
 export type Connector = z.output<ProbeMethod['params']>['connector'];
@@ -104,6 +105,36 @@ export function connectorEnvironment(id: string, imageVersion: string) {
   return { workspace: { kind: 'empty' as const, id }, imageVersion, imageKind: 'connector' as const, limits: connectorEnvironmentLimits() };
 }
 
+// A daemon's probes and runs share one budget, even after a run releases its worker slot.
+const environments = new Map<string, Set<string>>();
+
+export function connectorEnvironmentCount(dataDir: string): number {
+  return environments.get(dataDir)?.size ?? 0;
+}
+
+export function reserveConnectorEnvironment(dataDir: string) {
+  const ids = environments.get(dataDir) ?? new Set<string>();
+  environments.set(dataDir, ids);
+  const id = CONNECTOR_ENVIRONMENT_PREFIX + randomUUID();
+  ids.add(id);
+  let created = false;
+  function release() {
+    if (ids.delete(id) && ids.size === 0) environments.delete(dataDir);
+  }
+  return {
+    id,
+    get held() { return ids.has(id); },
+    releaseUnused() { if (!created) release(); },
+    async use<T>(env: EnvHandle, run: () => Promise<T>) {
+      created = true;
+      return withCleanup(run, async () => {
+        await env.destroy();
+        release();
+      });
+    },
+  };
+}
+
 /** Starts a stdio connector in its environment; its credentials reach that process alone. */
 export function startStdioConnector(env: EnvHandle, connector: StdioConnector): ExecSession {
   return env.exec([connector.command, ...connector.args ?? []], {
@@ -138,30 +169,30 @@ export async function probeStdioSession(process: ExecSession, signal: AbortSigna
  * Stdio connectors start in the connector image of `imageVersion`, the version of the task image.
  * A daemon started without task environments (`imageVersion` undefined) runs no connector, as a host with no driver.
  */
-export function serverConnectorProbe(store: Pick<Store, 'dataDir'>, imageVersion: string | undefined, select = selectProbeDriver): ConnectorProbe {
+export function serverConnectorProbe(store: Pick<Store, 'dataDir'>, imageVersion: string | undefined, select: SelectConnectorDriver = selectProbeDriver): ConnectorProbe {
   return createConnectorProbe({
     resolve: host => lookup(host, { all: true }).then(records => records.map(record => record.address), () => []),
     async stdio(connector, signal, remaining) {
       if (imageVersion === undefined) return false;
-      const id = CONNECTOR_ENVIRONMENT_PREFIX + randomUUID();
       const driver = await select(signal, remaining, store.dataDir);
       if (!driver || signal.aborted || remaining() === 0) return false;
+      const reservation = reserveConnectorEnvironment(store.dataDir);
+      const { id } = reservation;
       return driver.withProbeDirectories(store.dataDir, id, async () => {
         if (signal.aborted || remaining() === 0) return false;
         const env = await driver.create(id, connectorEnvironment(id, imageVersion), signal).then(handle => handle, (failure: unknown) => {
+          reservation.releaseUnused();
           if (signal.aborted && (failure === signal.reason || (failure instanceof Error && failure.cause === signal.reason))) {
             return null;
           }
           throw failure;
         });
         if (!env) return false;
-        try {
+        return reservation.use(env, async () => {
           if (signal.aborted || remaining() === 0) return false;
           return await probeStdioSession(startStdioConnector(env, connector), signal, remaining);
-        } finally {
-          await env.destroy();
-        }
-      });
+        });
+      }).finally(reservation.releaseUnused);
     },
   });
 }

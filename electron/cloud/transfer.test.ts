@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isExcludedFromUpload } from '@/core/cloud/uploadExclusions';
 import { SENSITIVE_HOME_PATHS, WINDOWS_SENSITIVE_HOME_PATHS } from '@/core/tools/sensitivePaths';
+import { CHUNK_BYTES } from './scanWorker.cjs';
 import { createTemporaryNames } from './temporaryNames.cjs';
 import { asideName, createTransferHost } from './transfer.cjs';
 import { createUploadRecords } from './uploadRecords.cjs';
@@ -530,6 +531,229 @@ describe('cloud transfer host checks', () => {
         header: { transferId: 't-key-chunk-2', kind: 'upload', offset: 0 },
       }, server)).rejects.toMatchObject({ code: 'excluded' });
       expect(openedStreams).toBe(0);
+    } finally {
+      await bulkHost.dispose();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses upload.chunk for all files and chunks when scan.root is renamed to a sensitive directory and symlinked back', async () => {
+    let openedStreams = 0;
+    const bulkHost = createTransferHost({
+      dataDir: path.join(dataDir, 'bulk-root-ssh'),
+      records,
+      publisher: noWrites,
+      openBulk: async () => ({
+        async openStream() {
+          openedStreams += 1;
+          let answered = false;
+          return {
+            write: async () => {},
+            finish: async () => {},
+            read: async () => {
+              if (answered) return null;
+              answered = true;
+              return Buffer.from('{"ok":true}\n');
+            },
+          };
+        },
+        closed: async () => null,
+        close: async () => {},
+      }),
+      pairedServerId: () => server.serverId,
+      chooseFolder: async () => { throw new Error('No dialog expected'); },
+      copies: copiesOf(path.join(dataDir, 'bulk-root-ssh'), records),
+    });
+
+    try {
+      const task = { message: 'm', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } };
+      const folder = path.join(dataDir, 'proj');
+      await fs.mkdir(folder);
+      await fs.writeFile(path.join(folder, 'notes.txt'), 'hello-notes');
+      await fs.writeFile(path.join(folder, 'deck.key'), Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x41, 0x42]));
+      const bigKey = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.alloc(CHUNK_BYTES + 12, 0x43)]);
+      await fs.writeFile(path.join(folder, 'big.key'), bigKey);
+
+      const prepared = await bulkHost.dispatch('upload.prepare', { root: folder, task }, server);
+      const notesEntry = prepared.scan.files.find((file: { path: string }) => file.path === 'notes.txt');
+      const deckEntry = prepared.scan.files.find((file: { path: string }) => file.path === 'deck.key');
+      const bigKeyEntry = prepared.scan.files.find((file: { path: string }) => file.path === 'big.key');
+
+      const sshDir = path.join(dataDir, '.ssh');
+      await fs.rename(folder, sshDir);
+      await fs.symlink(sshDir, folder);
+
+      await expect(bulkHost.dispatch('upload.chunk', {
+        clientRequestId: prepared.clientRequestId,
+        chunkSha256: deckEntry.chunks[0],
+        header: { transferId: 't-root-key', kind: 'upload', offset: 0 },
+      }, server)).rejects.toMatchObject({ code: 'excluded' });
+      await expect(bulkHost.dispatch('upload.chunk', {
+        clientRequestId: prepared.clientRequestId,
+        chunkSha256: notesEntry.chunks[0],
+        header: { transferId: 't-root-notes', kind: 'upload', offset: 0 },
+      }, server)).rejects.toMatchObject({ code: 'excluded' });
+      await expect(bulkHost.dispatch('upload.chunk', {
+        clientRequestId: prepared.clientRequestId,
+        chunkSha256: bigKeyEntry.chunks[1],
+        header: { transferId: 't-root-bigkey-1', kind: 'upload', offset: 0 },
+      }, server)).rejects.toMatchObject({ code: 'excluded' });
+      expect(openedStreams).toBe(0);
+    } finally {
+      await bulkHost.dispose();
+    }
+  });
+
+  it('verifies chunk 0 before opening the stream and refuses modified later chunks when a .key file is overwritten during file.send', async () => {
+    const writtenBodies: Buffer[][] = [];
+    let onStreamOpen: (() => Promise<void>) | null = null;
+    const bulkHost = createTransferHost({
+      dataDir: path.join(dataDir, 'bulk-key-race'),
+      records,
+      publisher: noWrites,
+      openBulk: async () => ({
+        async openStream() {
+          if (onStreamOpen) await onStreamOpen();
+          let first = true;
+          let answered = false;
+          const parts: Buffer[] = [];
+          writtenBodies.push(parts);
+          return {
+            write: async (bytes: Uint8Array) => {
+              if (first) { first = false; return; }
+              parts.push(Buffer.from(bytes));
+            },
+            finish: async () => {},
+            read: async () => {
+              if (answered) return null;
+              answered = true;
+              return Buffer.from('{"ok":true}\n');
+            },
+          };
+        },
+        closed: async () => null,
+        close: async () => {},
+      }),
+      pairedServerId: () => server.serverId,
+      chooseFolder: async () => { throw new Error('No dialog expected'); },
+      copies: copiesOf(path.join(dataDir, 'bulk-key-race'), records),
+    });
+
+    try {
+      // Single-chunk .key overwritten during await stream(server): chunk 0 was already read and verified before stream open.
+      const keyFile = path.join(dataDir, 'stream-race.key');
+      const privateKey = Buffer.from('-----BEGIN PRIVATE KEY-----\nLEAKED_BODY_DURING_STREAM_OPEN_9999!\n');
+      const keynote = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.alloc(privateKey.length - 4, 0x41)]);
+      await fs.writeFile(keyFile, keynote);
+
+      const described = await bulkHost.dispatch('file.describe', { path: keyFile }, server);
+      onStreamOpen = async () => {
+        await fs.writeFile(keyFile, privateKey);
+      };
+      const ack = await bulkHost.dispatch('file.send', {
+        token: described.token,
+        header: { transferId: 't-race-key', kind: 'upload', offset: 0 },
+      }, server);
+      expect(ack).toEqual({ ok: true });
+      expect(Buffer.concat(writtenBodies[0]).equals(keynote)).toBe(true);
+
+      // Multi-chunk .key whose chunk 1 is overwritten during await stream(server) fails with sourceChanged without writing chunk 1.
+      const multiKey = path.join(dataDir, 'multi-race.key');
+      const chunk0 = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.alloc(CHUNK_BYTES - 4, 0x42)]);
+      const chunk1 = Buffer.alloc(64, 0x43);
+      await fs.writeFile(multiKey, Buffer.concat([chunk0, chunk1]));
+      const describedMulti = await bulkHost.dispatch('file.describe', { path: multiKey }, server);
+      onStreamOpen = async () => {
+        const fh = await fs.open(multiKey, 'r+');
+        try {
+          await fh.write(Buffer.alloc(64, 0x58), 0, 64, CHUNK_BYTES);
+        } finally {
+          await fh.close();
+        }
+      };
+      await expect(bulkHost.dispatch('file.send', {
+        token: describedMulti.token,
+        header: { transferId: 't-race-multi', kind: 'upload', offset: 0 },
+      }, server)).rejects.toMatchObject({ code: 'sourceChanged' });
+      expect(Buffer.concat(writtenBodies[1]).equals(chunk0)).toBe(true);
+    } finally {
+      await bulkHost.dispose();
+    }
+  });
+
+  it('refuses file.send with sourceChanged before opening a stream when a non-.key file is overwritten in-place, including unaligned resume offsets', async () => {
+    const sentPayloads: Buffer[] = [];
+    let openedStreams = 0;
+    const bulkHost = createTransferHost({
+      dataDir: path.join(dataDir, 'bulk-plain-digest'),
+      records,
+      publisher: noWrites,
+      openBulk: async () => ({
+        async openStream() {
+          openedStreams += 1;
+          let first = true;
+          let answered = false;
+          const parts: Buffer[] = [];
+          return {
+            write: async (bytes: Uint8Array) => {
+              if (first) { first = false; return; }
+              parts.push(Buffer.from(bytes));
+            },
+            finish: async () => { sentPayloads.push(Buffer.concat(parts)); },
+            read: async () => {
+              if (answered) return null;
+              answered = true;
+              return Buffer.from('{"ok":true}\n');
+            },
+          };
+        },
+        closed: async () => null,
+        close: async () => {},
+      }),
+      pairedServerId: () => server.serverId,
+      chooseFolder: async () => { throw new Error('No dialog expected'); },
+      copies: copiesOf(path.join(dataDir, 'bulk-plain-digest'), records),
+    });
+
+    try {
+      const plain = path.join(dataDir, 'report.txt');
+      const before = Buffer.from('PUBLIC_REPORT_DATA_0000000000000');
+      const after = Buffer.from('PRIVATE_SECRET_KEY_1111111111111');
+      await fs.writeFile(plain, before);
+
+      const described = await bulkHost.dispatch('file.describe', { path: plain }, server);
+      await fs.writeFile(plain, after);
+      await expect(bulkHost.dispatch('file.send', {
+        token: described.token,
+        header: { transferId: 't-plain-rewrite', kind: 'upload', offset: 0 },
+      }, server)).rejects.toMatchObject({ code: 'sourceChanged' });
+      expect(openedStreams).toBe(0);
+
+      // Multi-chunk file resumed from a non-block-boundary offset verifies the whole enclosing chunk first.
+      const multi = path.join(dataDir, 'large.bin');
+      const original = Buffer.concat([Buffer.alloc(CHUNK_BYTES, 0x31), Buffer.alloc(128, 0x32)]);
+      await fs.writeFile(multi, original);
+      const describedMulti = await bulkHost.dispatch('file.describe', { path: multi }, server);
+      const resumeOffset = CHUNK_BYTES + 17;
+
+      expect(await bulkHost.dispatch('file.send', {
+        token: describedMulti.token,
+        header: { transferId: 't-resume-ok', kind: 'upload', offset: resumeOffset },
+      }, server)).toEqual({ ok: true });
+      expect(sentPayloads.at(-1)!.equals(original.subarray(resumeOffset))).toBe(true);
+
+      const streamsBefore = openedStreams;
+      // Modifying bytes before header.offset inside the enclosing chunk is caught by the whole-chunk digest check.
+      const fh = await fs.open(multi, 'r+');
+      try {
+        await fh.write(Buffer.from('MODIFIED'), 0, 8, CHUNK_BYTES);
+      } finally {
+        await fh.close();
+      }
+      await expect(bulkHost.dispatch('file.send', {
+        token: describedMulti.token,
+        header: { transferId: 't-resume-bad', kind: 'upload', offset: resumeOffset },
+      }, server)).rejects.toMatchObject({ code: 'sourceChanged' });
+      expect(openedStreams).toBe(streamsBefore);
     } finally {
       await bulkHost.dispose();
     }

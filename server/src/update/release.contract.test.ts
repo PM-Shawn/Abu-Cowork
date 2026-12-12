@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { basename, join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { bundlePrograms, bundleSharp, checkSharp, programEntries, sharpLockedPackages } from '../../../scripts/release-server.mjs';
+import { assertConfinedFile, bundlePrograms, bundleSharp, checkSharp, programEntries, sharpLockedPackages } from '../../../scripts/release-server.mjs';
 import { resolveWorkerPath } from '../cli/main';
 import { DAEMON_REQUIRED_ENV, REQUIRED_DAEMON_ENV_VARS, WORKER_FILENAME, daemonOptionsFrom } from '../daemon/main';
 
@@ -284,6 +284,63 @@ describe('server release and installer contract', () => {
     for (const invalidBinary of [insideLibvipsSo, 'lib/libvips.so', `../sharp-linux-${cpu}/lib/sharp-linux-${cpu}-${sharpVersion}.node`]) {
       writeFileSync(join(libvipsDir, 'package.json'), JSON.stringify({ exports: { './binary': invalidBinary } }));
       await expect(checkSharp(progAbs, cpu)).rejects.toThrow(/Invalid exports/);
+    }
+  });
+
+  it('checkSharp refuses exports["./binary"] containing ".." segments or backslashes on POSIX', async () => {
+    const cpu = 'x64' as const;
+    const sharpVersion = (JSON.parse(readFileSync(resolve('package-lock.json'), 'utf8')) as {
+      packages: Record<string, { version: string }>;
+    }).packages['node_modules/sharp'].version;
+    const elf = Buffer.alloc(64);
+    elf[0] = 0x7f; elf[1] = 0x45; elf[2] = 0x4c; elf[3] = 0x46;
+    elf[4] = 2; elf[5] = 1; elf[6] = 1;
+    elf.writeUInt16LE(3, 16);
+    elf.writeUInt16LE(0x3e, 18);
+    elf.writeUInt32LE(1, 20);
+
+    // 1. Any ".." segment inside exports['./binary'] is refused even when lexical normalization stays inside libvips.
+    const dotdotRoot = createScratchDir('sharp-dotdot-');
+    const progDotdot = join(dotdotRoot, 'program');
+    const libvipsDotdot = join(progDotdot, `node_modules/@img/sharp-libvips-linux-${cpu}`);
+    const outsideDotdot = join(dotdotRoot, 'outside-dir');
+    mkdirSync(join(progDotdot, 'node_modules/sharp'), { recursive: true });
+    mkdirSync(join(progDotdot, `node_modules/@img/sharp-linux-${cpu}/lib`), { recursive: true });
+    mkdirSync(join(libvipsDotdot, 'lib'), { recursive: true });
+    mkdirSync(outsideDotdot, { recursive: true });
+    writeFileSync(join(progDotdot, 'node_modules/sharp/package.json'), '{"name":"sharp"}');
+    writeFileSync(join(progDotdot, `node_modules/@img/sharp-linux-${cpu}/lib/sharp-linux-${cpu}-${sharpVersion}.node`), elf);
+    writeFileSync(join(libvipsDotdot, 'lib/libvips.so'), elf);
+    if (process.platform !== 'win32') symlinkSync(outsideDotdot, join(libvipsDotdot, 'escape'));
+
+    for (const badBinary of [
+      './lib/../lib/libvips.so',
+      './escape/../lib/libvips.so',
+      `./lib/../../sharp-libvips-linux-${cpu}/lib/libvips.so`,
+    ]) {
+      writeFileSync(join(libvipsDotdot, 'package.json'), JSON.stringify({ exports: { './binary': badBinary } }));
+      await expect(checkSharp(progDotdot, cpu), badBinary).rejects.toThrow(/Invalid exports/);
+    }
+
+    // 2. On POSIX, a literal backslash in a symlink directory name cannot bypass path confinement.
+    if (process.platform !== 'win32') {
+      const bsRoot = createScratchDir('sharp-backslash-');
+      const progBs = join(bsRoot, 'program');
+      const libvipsBs = join(progBs, `node_modules/@img/sharp-libvips-linux-${cpu}`);
+      const outsideElf = join(bsRoot, 'outside-elf');
+      mkdirSync(join(progBs, 'node_modules/sharp'), { recursive: true });
+      mkdirSync(join(progBs, `node_modules/@img/sharp-linux-${cpu}/lib`), { recursive: true });
+      mkdirSync(join(libvipsBs, 'lib/evil'), { recursive: true });
+      mkdirSync(outsideElf, { recursive: true });
+      writeFileSync(join(progBs, 'node_modules/sharp/package.json'), '{"name":"sharp"}');
+      writeFileSync(join(progBs, `node_modules/@img/sharp-linux-${cpu}/lib/sharp-linux-${cpu}-${sharpVersion}.node`), elf);
+      writeFileSync(join(libvipsBs, 'lib/evil/libvips.so'), 'not-even-elf');
+      writeFileSync(join(outsideElf, 'libvips.so'), elf);
+      symlinkSync(outsideElf, join(libvipsBs, 'lib\\evil'));
+      writeFileSync(join(libvipsBs, 'package.json'), JSON.stringify({ exports: { './binary': './lib\\evil/libvips.so' } }));
+      await expect(checkSharp(progBs, cpu)).rejects.toThrow(/Invalid exports/);
+      expect(() => assertConfinedFile(progBs, `node_modules/@img/sharp-libvips-linux-${cpu}/lib\\evil/libvips.so`, 'libvips'))
+        .toThrow(/Invalid relative path/);
     }
   });
 

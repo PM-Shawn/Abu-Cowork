@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
+import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { CHUNK_BYTES, linkStaysInFolder, scanFolder, uploadExclusion } from './scanWorker.cjs';
+import { CHUNK_BYTES, linkStaysInFolder, scan, scanFolder, uploadExclusion } from './scanWorker.cjs';
 
 const sha = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
 const scratch = path.join(process.cwd(), '.agent', 'cloud-scan-tests');
@@ -245,5 +246,57 @@ describe('folder scan before a cloud task', () => {
     } finally {
       for (const handle of handles) await handle.close();
     }
+  });
+
+  it.skipIf(process.platform === 'win32')('rejects the scan with sourceChanged when a subdirectory is replaced with a symlink during traversal', async () => {
+    // 1. Subdirectory swapped before a regular file and nested subdirectory are read.
+    const workspace = path.join(root, 'workspace');
+    const sub = path.join(workspace, 'sub');
+    const sshOutside = path.join(root, 'home', '.ssh');
+    await fs.mkdir(path.join(sub, 'z-dir'), { recursive: true });
+    await fs.mkdir(path.join(sshOutside, 'z-dir'), { recursive: true });
+
+    await fs.writeFile(path.join(sshOutside, 'z-config'), 'Host prod\n  IdentityFile /Users/victim/.ssh/prod_pem\n');
+    await fs.writeFile(path.join(sshOutside, 'z-dir', 'arbitrary-secret.txt'), 'CUSTOM_UNLISTED_SSH_FILE_CONTENT\n');
+    await fs.writeFile(path.join(sub, 'a-trigger.txt'), 'trigger');
+    await fs.writeFile(path.join(sub, 'z-config'), 'innocent');
+
+    let swapped = false;
+    const swapDir = path.join(root, 'sub-moved');
+    await expect(scan(workspace, process.platform, () => {
+      if (swapped) return;
+      swapped = true;
+      fsSync.renameSync(sub, swapDir);
+      fsSync.symlinkSync(sshOutside, sub);
+    })).rejects.toMatchObject({ code: 'sourceChanged' });
+    expect(swapped).toBe(true);
+
+    // 2. Subdirectory swapped right before entering a nested directory (no regular file between).
+    const workspaceDir = path.join(root, 'workspace-dir');
+    const subDir = path.join(workspaceDir, 'sub');
+    await fs.mkdir(path.join(subDir, 'z-dir'), { recursive: true });
+    await fs.writeFile(path.join(subDir, 'a-trigger.txt'), 'trigger');
+    let swappedDir = false;
+    await expect(scan(workspaceDir, process.platform, () => {
+      if (swappedDir) return;
+      swappedDir = true;
+      fsSync.renameSync(subDir, path.join(root, 'sub-dir-moved'));
+      fsSync.symlinkSync(sshOutside, subDir);
+    })).rejects.toMatchObject({ code: 'sourceChanged' });
+    expect(swappedDir).toBe(true);
+
+    // 3. Subdirectory swapped after its last entry is read: post-walk directory identity check catches it.
+    const workspaceTail = path.join(root, 'workspace-tail');
+    const subTail = path.join(workspaceTail, 'sub');
+    await fs.mkdir(subTail, { recursive: true });
+    await fs.writeFile(path.join(subTail, 'only.txt'), 'only');
+    let swappedTail = false;
+    await expect(scan(workspaceTail, process.platform, () => {
+      if (swappedTail) return;
+      swappedTail = true;
+      fsSync.renameSync(subTail, path.join(root, 'sub-tail-moved'));
+      fsSync.symlinkSync(sshOutside, subTail);
+    })).rejects.toMatchObject({ code: 'sourceChanged' });
+    expect(swappedTail).toBe(true);
   });
 });

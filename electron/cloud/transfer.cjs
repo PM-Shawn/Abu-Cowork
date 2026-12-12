@@ -92,23 +92,46 @@ function assertSourceAllowed(relative, sentAs, stat, head) {
   }
 }
 
-/** The sha256, byte count and leading key-check bytes of an open file, read in one pass. */
+/** The sha256, byte count, 4 MiB chunk sha256 digests and leading key-check bytes of an open file, read in one pass. */
 async function digestHandle(handle) {
   const { KEY_HEAD_BYTES } = exclusions();
   const hash = createHash('sha256');
+  const chunks = [];
+  let chunkHash = null;
+  let chunkBytes = 0;
   const buffer = Buffer.alloc(READ_CHUNK);
   const head = Buffer.alloc(KEY_HEAD_BYTES);
   let headLength = 0;
   let size = 0;
   for (;;) {
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, size);
-    if (bytesRead === 0) return { sha256: hash.digest('hex'), size, head: head.subarray(0, headLength) };
+    if (bytesRead === 0) {
+      if (chunkHash !== null) chunks.push(chunkHash.digest('hex'));
+      return { sha256: hash.digest('hex'), size, head: head.subarray(0, headLength), chunks };
+    }
     if (headLength < KEY_HEAD_BYTES) {
       const take = Math.min(KEY_HEAD_BYTES - headLength, bytesRead);
       buffer.copy(head, headLength, 0, take);
       headLength += take;
     }
-    hash.update(buffer.subarray(0, bytesRead));
+    const slice = buffer.subarray(0, bytesRead);
+    hash.update(slice);
+    let pos = 0;
+    while (pos < bytesRead) {
+      if (chunkHash === null) {
+        chunkHash = createHash('sha256');
+        chunkBytes = 0;
+      }
+      const take = Math.min(CHUNK_BYTES - chunkBytes, bytesRead - pos);
+      chunkHash.update(slice.subarray(pos, pos + take));
+      chunkBytes += take;
+      pos += take;
+      if (chunkBytes === CHUNK_BYTES) {
+        chunks.push(chunkHash.digest('hex'));
+        chunkHash = null;
+        chunkBytes = 0;
+      }
+    }
     size += bytesRead;
   }
 }
@@ -357,6 +380,8 @@ function createTransferHost(options) {
         throw hostError('sourceChanged', `${file.path} changed after it was read`);
       }
       const target = path.join(realRoot, file.localPath);
+      const relative = target.split(path.sep).filter(Boolean).join('/');
+      const keyFile = needsKeyHead(relative) || needsKeyHead(file.path);
       const offset = index * CHUNK_BYTES;
       const length = Math.min(CHUNK_BYTES, file.size - offset);
       const bytes = Buffer.alloc(length);
@@ -371,6 +396,20 @@ function createTransferHost(options) {
           throw hostError('sourceChanged', `${file.path} changed after it was read`);
         }
         assertUploadLinkCount(stat);
+        if (!keyFile) {
+          assertSourceAllowed(relative, file.path, stat);
+        } else if (index > 0) {
+          const headNeed = Math.min(KEY_HEAD_BYTES, file.size);
+          const keyHead = Buffer.alloc(headNeed);
+          let headFilled = 0;
+          while (headFilled < headNeed) {
+            const { bytesRead } = await handle.read(keyHead, headFilled, headNeed - headFilled, headFilled);
+            if (bytesRead === 0) break;
+            headFilled += bytesRead;
+          }
+          if (headFilled !== headNeed) throw hostError('sourceChanged', `${file.path} changed after it was read`);
+          assertSourceAllowed(relative, file.path, stat, keyHead);
+        }
         let filled = 0;
         while (filled < length) {
           const { bytesRead } = await handle.read(bytes, filled, length - filled, offset + filled);
@@ -381,8 +420,7 @@ function createTransferHost(options) {
       } finally {
         await handle.close();
       }
-      if (index === 0 && needsKeyHead(file.path)) {
-        const relative = target.split(path.sep).filter(Boolean).join('/');
+      if (keyFile && index === 0) {
         assertSourceAllowed(relative, file.path, stat, bytes.subarray(0, Math.min(KEY_HEAD_BYTES, bytes.length)));
       }
       if (createHash('sha256').update(bytes).digest('hex') !== digest) throw hostError('sourceChanged', `${file.path} changed after it was read`);
@@ -519,7 +557,7 @@ function createTransferHost(options) {
     const name = path.basename(absoluteFolder(request.path)).normalize('NFC');
     const { handle, stat, real, relative } = await openSource(request.path, name);
     try {
-      const { sha256, size, head } = await digestHandle(handle);
+      const { sha256, size, head, chunks } = await digestHandle(handle);
       assertSourceAllowed(relative, name, stat, head);
       if (size !== stat.size) throw hostError('sourceChanged', `${name} changed while it was read`);
       const file = {
@@ -527,7 +565,7 @@ function createTransferHost(options) {
         mtime: Math.floor(stat.mtimeMs), executable: platform !== 'win32' && (stat.mode & 0o111) !== 0,
       };
       const token = randomUUID();
-      pickedFiles.set(token, { ...file, real, dev: stat.dev, ino: stat.ino });
+      pickedFiles.set(token, { ...file, chunks, real, dev: stat.dev, ino: stat.ino });
       return { token, ...file };
     } finally {
       await handle.close();
@@ -554,34 +592,53 @@ function createTransferHost(options) {
       const relative = picked.real.split(path.sep).filter(Boolean).join('/');
       const { KEY_HEAD_BYTES, needsKeyHead } = exclusions();
       const keyFile = needsKeyHead(relative) || needsKeyHead(picked.name);
-      let prefix = null;
-      if (keyFile) {
-        const need = Math.min(KEY_HEAD_BYTES, picked.size);
-        const head = Buffer.alloc(need);
-        let headFilled = 0;
-        while (headFilled < need) {
-          const { bytesRead } = await handle.read(head, headFilled, need - headFilled, headFilled);
-          if (bytesRead === 0) throw hostError('sourceChanged', `${picked.name} changed after it was read`);
-          headFilled += bytesRead;
-        }
-        assertSourceAllowed(relative, picked.name, stat, head);
-        if (header.offset < headFilled) prefix = head.subarray(header.offset, headFilled);
-      } else {
+      if (!keyFile) {
         assertSourceAllowed(relative, picked.name, stat);
+      } else if (picked.size === 0) {
+        assertSourceAllowed(relative, picked.name, stat, Buffer.alloc(0));
+      }
+
+      async function readVerifiedChunk(chunkIndex) {
+        const chunkStart = chunkIndex * CHUNK_BYTES;
+        const length = Math.min(CHUNK_BYTES, picked.size - chunkStart);
+        const bytes = Buffer.alloc(length);
+        let filled = 0;
+        while (filled < length) {
+          const { bytesRead } = await handle.read(bytes, filled, length - filled, chunkStart + filled);
+          if (bytesRead === 0) throw hostError('sourceChanged', `${picked.name} changed after it was read`);
+          filled += bytesRead;
+        }
+        if (chunkIndex === 0 && keyFile) {
+          assertSourceAllowed(relative, picked.name, stat, bytes.subarray(0, Math.min(KEY_HEAD_BYTES, bytes.length)));
+        }
+        if (createHash('sha256').update(bytes).digest('hex') !== picked.chunks[chunkIndex]) {
+          throw hostError('sourceChanged', `${picked.name} changed after it was read`);
+        }
+        return bytes;
+      }
+
+      let startChunk = 0;
+      let firstToSend = null;
+      if (picked.size > 0) {
+        const chunk0 = await readVerifiedChunk(0);
+        if (header.offset < picked.size) {
+          startChunk = Math.floor(header.offset / CHUNK_BYTES);
+          firstToSend = startChunk === 0 ? chunk0 : await readVerifiedChunk(startChunk);
+        }
       }
       const channel = await stream(server);
       await channel.write(Buffer.from(JSON.stringify({ transferId: header.transferId, kind: 'upload', offset: header.offset }) + '\n'));
-      let position = header.offset;
-      if (prefix && prefix.length > 0) {
-        await channel.write(prefix);
-        position += prefix.length;
+      async function writeSlice(bytes, start) {
+        for (let pos = start; pos < bytes.length; pos += READ_CHUNK) {
+          await channel.write(bytes.subarray(pos, Math.min(pos + READ_CHUNK, bytes.length)));
+        }
       }
-      const buffer = Buffer.alloc(READ_CHUNK);
-      while (position < picked.size) {
-        const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, picked.size - position), position);
-        if (bytesRead === 0) throw hostError('sourceChanged', `${picked.name} changed after it was read`);
-        await channel.write(buffer.subarray(0, bytesRead));
-        position += bytesRead;
+      if (firstToSend !== null) {
+        await writeSlice(firstToSend, header.offset - startChunk * CHUNK_BYTES);
+        for (let chunkIndex = startChunk + 1; chunkIndex < picked.chunks.length; chunkIndex++) {
+          const bytes = await readVerifiedChunk(chunkIndex);
+          await writeSlice(bytes, 0);
+        }
       }
       await channel.finish();
       return readAck(channel);

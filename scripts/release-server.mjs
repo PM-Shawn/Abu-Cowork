@@ -227,15 +227,18 @@ function validateLibrary(path, cpu, name) {
 }
 
 /** Ensures `relativePath` resolves inside `rootDir` with no symbolic link on any component from `rootDir` to the file. */
-function assertConfinedFile(rootDir, relativePath, label) {
+export function assertConfinedFile(rootDir, relativePath, label) {
+  if (typeof relativePath !== 'string' || relativePath.includes('\\') || relativePath.includes('\u0000')) {
+    throw new Error(`Invalid relative path for ${label}`);
+  }
   const resolvedRoot = resolve(rootDir);
   const resolvedTarget = resolve(resolvedRoot, relativePath);
   const rel = relative(resolvedRoot, resolvedTarget);
-  if (rel === '' || rel.startsWith('..') || rel.startsWith('/') || /^[A-Za-z]:/u.test(rel)) {
+  if (rel === '' || rel.startsWith('..') || rel.startsWith('/') || rel.includes('\\') || /^[A-Za-z]:/u.test(rel)) {
     throw new Error(`${label} escapes the release directory`);
   }
   let cursor = resolvedRoot;
-  const parts = rel.split(/[\\/]/u).filter(Boolean);
+  const parts = rel.split('/').filter(Boolean);
   for (let index = 0; index < parts.length; index++) {
     cursor = join(cursor, parts[index]);
     const info = lstatSync(cursor, { throwIfNoEntry: false });
@@ -260,7 +263,8 @@ export async function checkSharp(program, cpu) {
   const libvipsPkg = assertConfinedFile(program, `${libvips}/package.json`, `${libvips}/package.json`);
   const binary = JSON.parse(await readFile(libvipsPkg, 'utf8')).exports?.['./binary'];
   if (typeof binary !== 'string' || binary.length === 0) throw new Error(`Missing exports['./binary'] in ${libvips}/package.json`);
-  if (!binary.startsWith('./') || isAbsolute(binary)) {
+  if (!binary.startsWith('./') || isAbsolute(binary) || binary.includes('\\') || binary.includes('\u0000')
+    || binary.slice(2).split('/').some((part) => part === '' || part === '.' || part === '..')) {
     throw new Error(`Invalid exports['./binary'] path in ${libvips}/package.json: ${binary}`);
   }
   const resolvedProgram = resolve(program);

@@ -24,6 +24,12 @@ const OPEN_SOURCE = process.platform === 'win32'
   ? fs.constants.O_RDONLY
   : fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
 
+function sourceChangedError(message) {
+  const error = new Error(message);
+  error.code = 'sourceChanged';
+  return error;
+}
+
 /** Following the link from `linkPath` never climbs above the folder. */
 function linkStaysInFolder(linkPath, target) {
   if (target.startsWith('/') || /^[a-z]:/iu.test(target) || target.includes('\u0000')) return false;
@@ -51,7 +57,10 @@ async function scanRegularFile(absolute, stat, relative, localPath, platform) {
   try {
     const openedStat = await handle.stat({ bigint: true });
     if (!openedStat.isFile() || openedStat.dev !== stat.dev || openedStat.ino !== stat.ino || openedStat.size !== stat.size) {
-      throw new Error('The file changed while it was read');
+      throw sourceChangedError('The file changed while it was read');
+    }
+    if (await fs.realpath(path.dirname(absolute)) !== path.dirname(absolute)) {
+      throw sourceChangedError('The file changed while it was read');
     }
     if (!keyFile && openedStat.nlink > 1n) return { excluded: 'hardLink' };
 
@@ -68,7 +77,7 @@ async function scanRegularFile(absolute, stat, relative, localPath, platform) {
       let filled = 0;
       while (filled < length) {
         const { bytesRead } = await handle.read(buffer, filled, length - filled, offset + filled);
-        if (bytesRead === 0) throw new Error('The file changed while it was read');
+        if (bytesRead === 0) throw sourceChangedError('The file changed while it was read');
         filled += bytesRead;
       }
       const chunk = buffer.subarray(0, length);
@@ -97,7 +106,7 @@ async function scanRegularFile(absolute, stat, relative, localPath, platform) {
     const afterStat = await handle.stat({ bigint: true });
     if (!afterStat.isFile() || afterStat.dev !== openedStat.dev || afterStat.ino !== openedStat.ino
       || afterStat.size !== openedStat.size || afterStat.nlink > 1n) {
-      throw new Error('The file changed while it was read');
+      throw sourceChangedError('The file changed while it was read');
     }
     return {
       file: {
@@ -133,7 +142,7 @@ async function uploadEntry(absolute, stat, relative, opened) {
     const bigint = typeof stat.dev === 'bigint';
     const openedStat = await handle.stat({ bigint });
     if (!openedStat.isFile() || openedStat.dev !== stat.dev || openedStat.ino !== stat.ino || openedStat.size !== stat.size) {
-      throw new Error('The file changed while it was read');
+      throw sourceChangedError('The file changed while it was read');
     }
     const head = Buffer.alloc(KEY_HEAD_BYTES);
     let headLength = 0;
@@ -178,9 +187,27 @@ async function scan(root, platform, onProgress) {
   let totalBytes = 0;
   let lastProgress = 0;
 
-  async function walk(directory, localPrefix) {
+  async function assertDirectoryUnchanged(directory, expectedPath, expectedStat) {
+    const current = await fs.lstat(directory, { bigint: true });
+    if (!current.isDirectory() || current.dev !== expectedStat.dev || current.ino !== expectedStat.ino) {
+      throw sourceChangedError('The selected folder changed during the scan');
+    }
+    if (await fs.realpath(directory) !== expectedPath) {
+      throw sourceChangedError('The selected folder changed during the scan');
+    }
+  }
+
+  async function walk(directory, localPrefix, expectedStat) {
+    const expectedPath = localPrefix ? path.join(realRoot, localPrefix) : realRoot;
+    const beforeStat = await fs.lstat(directory, { bigint: true });
+    if (!beforeStat.isDirectory()
+      || (expectedStat && (beforeStat.dev !== expectedStat.dev || beforeStat.ino !== expectedStat.ino))
+      || await fs.realpath(directory) !== expectedPath) {
+      throw sourceChangedError('The selected folder changed during the scan');
+    }
     // The names the app writes for a moment are its own, never the person's: neither sent nor listed.
     const entries = (await fs.readdir(directory)).filter((name) => !isTemporaryName(name)).sort();
+    await assertDirectoryUnchanged(directory, expectedPath, beforeStat);
     // Names some computer holds as one file (`portablePathKey`, as the results compare them) are
     // all left out, with what is inside them: the task could change them and none would come back.
     const spellings = new Map();
@@ -202,7 +229,7 @@ async function scan(root, platform, onProgress) {
           excluded.push({ path: relative, reason: 'sensitive' });
           continue;
         }
-        await walk(absolute, localPath);
+        await walk(absolute, localPath, stat);
       } else if (stat.isSymbolicLink()) {
         if (isExcludedFromUpload(relative, { kind: 'other' })) {
           excluded.push({ path: relative, reason: 'sensitive' });
@@ -239,10 +266,11 @@ async function scan(root, platform, onProgress) {
         onProgress({ files: files.length, bytes: totalBytes });
       }
     }
+    await assertDirectoryUnchanged(directory, expectedPath, beforeStat);
   }
 
-  await walk(realRoot, '');
-  if (!sameFolderIdentity(folderIdentity(realRoot), identity)) throw new Error('The selected folder changed during the scan');
+  await walk(realRoot, '', { dev: BigInt(identity.device), ino: BigInt(identity.inode) });
+  if (!sameFolderIdentity(folderIdentity(realRoot), identity)) throw sourceChangedError('The selected folder changed during the scan');
   return { root, identity, files, excluded, totalBytes };
 }
 
@@ -274,4 +302,4 @@ if (!isMainThread && workerData?.root) {
     .then((result) => parentPort.postMessage({ type: 'done', scan: result }));
 }
 
-module.exports = { scanFolder, linkStaysInFolder, uploadExclusion, CHUNK_BYTES, OPEN_SOURCE };
+module.exports = { scan, scanFolder, linkStaysInFolder, uploadExclusion, CHUNK_BYTES, OPEN_SOURCE };

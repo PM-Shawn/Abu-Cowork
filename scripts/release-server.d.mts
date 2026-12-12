@@ -12,6 +12,7 @@ export function bundleSharp(
     download?: (url: string, destination: string) => void;
   },
 ): Promise<void>;
+export function assertConfinedFile(rootDir: string, relativePath: string, label: string): string;
 export function checkSharp(program: string, cpu: 'x64' | 'arm64'): Promise<void>;
 export function checkReleaseText(text: string, name: string): void;
 export function validateEnvctl(path: string, cpu: 'x64' | 'arm64'): void;

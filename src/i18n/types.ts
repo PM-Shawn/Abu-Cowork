@@ -1022,8 +1022,8 @@ export interface TranslationDict {
     running: string;
     /** Shown in tool-call detail when the task was aborted mid-execution */
     cancelled: string;
-    /** Tool-row labels of background commands; {command} is the model's plain-language purpose for
-     *  runInBackground, the command text (or its id) for the other two */
+    /** Tool-row labels of background commands. {command} in runInBackground is the model's
+     *  plain-language purpose; the other two are fixed sentences with no placeholder */
     runInBackground: string;
     readBackgroundCommandOutput: string;
     stopBackgroundCommand: string;
@@ -5390,6 +5390,13 @@ export interface TranslationDict {
       /** Generic hint appended to 404/401 errors: check baseUrl, image model
        *  (doubao-seedream series for Volcengine), and API key. */
       hintCheckImageBackend: string;
+      hintVolcLimit: string;
+      hintVolcLimitModel: string;
+      hintVolcLimitEndpoint: string;
+      hintVolcModelNotOpen: string;
+      hintVolcOverdue: string;
+      hintVolcSensitive: string;
+      hintVolcBadKey: string;
     };
     // create_todo
     todo: {

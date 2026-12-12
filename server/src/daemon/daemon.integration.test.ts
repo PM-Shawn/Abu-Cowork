@@ -20,7 +20,7 @@ import { mayAdminister, prepareAdminDirectory, startAdminSocket } from './adminS
 import { daemonOptionsFrom, startDaemon, type Daemon } from './main';
 import { RunService } from './runs';
 import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
-import { heldAnswer, script } from './testing/runFixture';
+import { heldAnswer, script, waitForEnvironmentCleanup } from './testing/runFixture';
 import { RunscDriver } from '../env/runscDriver';
 import { openStore, SCHEMA_VERSION } from '../store/store';
 
@@ -147,7 +147,7 @@ describe('admin socket', () => {
 });
 
 describe('daemon runs', () => {
-  it('cancels a pending connector handshake and reclaims the task environment on low space', async () => {
+  it('cancels a pending connector handshake and removes the task environment on low space', async () => {
     const { store, dispose } = testStore();
     const events = createEventLog(store);
     const started = Promise.withResolvers<void>();
@@ -176,7 +176,8 @@ describe('daemon runs', () => {
       expect(opening?.aborted).toBe(true);
       await ended.promise;
       off();
-      expect(read()).toEqual({ state: 'failed', error: 'lowSpace', env_state: 'reclaimed' });
+      await waitForEnvironmentCleanup(service, 'notes');
+      expect(read()).toEqual({ state: 'failed', error: 'lowSpace', env_state: 'none' });
       expect(driver.environments.size).toBe(0);
       expect(existsSync(join(store.dataDir, 'workspaces', driver.created[0]))).toBe(false);
     } finally {

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   accessSync, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, openSync, readdirSync,
   renameSync, rmSync, statfsSync, writeSync, type Stats,
@@ -7,13 +8,13 @@ import type { EventLog } from '../link/events';
 import { requireDesktop, type MethodContext, type MethodRouter } from '../link/session';
 import { RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
-import type { Store } from '../store/store';
+import { finishWork, type Store } from '../store/store';
 import { getSetting, setSetting } from '../store/settings';
 import { environmentId, type EnvDriver } from '../env/driver';
 import { EnvctlFailure } from '../env/runscDriver';
 import { grantTaskFolder } from '../env/taskFolders';
 import type { RunService } from './runs';
-import { slotCount } from './queue';
+import { environmentCleanupPrefix, needsEnvironmentCleanup, slotCount } from './queue';
 import { undoPoint } from '../backup/undo';
 import { rejectReservedConversationId } from './workspaces';
 
@@ -252,7 +253,8 @@ export function deleteConversationFiles(store: Store, id: string): void {
   const { db, dataDir } = store;
   const row = db.prepare('SELECT id, workspace_kind, workspace_id FROM conversations WHERE id=?').get(id) as Conversation | undefined;
   if (!row) throw new Error('Unknown conversation');
-  if (db.prepare("SELECT 1 FROM runs WHERE conversation_id=? AND (state IN ('running','queued','waiting','retrying','uploading') OR env_state != 'none')").get(id)) {
+  if (needsEnvironmentCleanup(store, id) || db.prepare(`SELECT 1 FROM runs WHERE conversation_id=?
+    AND (state IN ('running','queued','waiting','retrying','uploading') OR env_state != 'none')`).get(id)) {
     throw new Error('Release the conversation environment before deleting its files');
   }
   const workspace = environmentId(row.workspace_id ?? id);
@@ -342,8 +344,9 @@ const changedMeasurementLimit = 10;
 /** A deleted conversation that could not be cleaned is tried again after this, then twice as long each time. */
 const cleanupRetryMs = 30_000;
 const cleanupRetryLimitMs = 60 * 60_000;
-/** The same error of one deleted conversation is logged again after this. */
+/** Both cleanup paths share the last log time, including after a daemon restart. */
 const cleanupLogMs = 60 * 60_000;
+const cleanupLogPrefix = 'cleanup:logged:';
 
 /**
  * Runs to stop: those above their writable limit and, while less than 5 GiB remains, the one that
@@ -404,8 +407,59 @@ export function lowSpaceWatch(now: () => number) {
   };
 }
 
+export function finishEnvironmentCleanup(store: Store, id: string): void {
+  store.transaction(() => {
+    store.db.prepare("UPDATE runs SET env_state='none' WHERE conversation_id=?").run(id);
+    finishWork(store, environmentCleanupPrefix + id);
+  });
+}
+
+function shouldLogCleanupError(store: Store, id: string, error: unknown, now: number): boolean {
+  const key = cleanupLogPrefix + createHash('sha256').update(JSON.stringify([id, String(error)])).digest('hex');
+  return store.transaction(() => {
+    store.db.prepare('DELETE FROM settings WHERE key GLOB ? AND updated_at<=?').run(cleanupLogPrefix + '*', now - cleanupLogMs);
+    return !!store.db.prepare("INSERT INTO settings(key,value,updated_at) VALUES(?,'true',?) ON CONFLICT(key) DO NOTHING").run(key, now).changes;
+  });
+}
+
+/** The storage sweep retries deleted conversations. Idle environments schedule their own checks. */
+export function cleanupWithRetry(store: Store, message: string, retry?: (id: string) => void) {
+  const failures = new Map<string, {
+    attempts: number; next: number; timer?: ReturnType<typeof setTimeout>;
+  }>();
+  function forget(id: string) {
+    clearTimeout(failures.get(id)?.timer);
+    failures.delete(id);
+  }
+  async function run(id: string, remove: (id: string) => Promise<void>, beforeStart = false): Promise<boolean> {
+    const failed = failures.get(id);
+    if (failed && !beforeStart && (retry ? failed.timer !== undefined : store.now() < failed.next)) return false;
+    clearTimeout(failed?.timer);
+    try {
+      await remove(id);
+      forget(id);
+      return true;
+    } catch (error) {
+      const now = store.now();
+      const attempts = (failed?.attempts ?? 0) + 1;
+      if (shouldLogCleanupError(store, id, error, now)) console.error(message, id, error);
+      const delay = Math.min(cleanupRetryMs * 2 ** (attempts - 1), cleanupRetryLimitMs);
+      failures.set(id, {
+        attempts, next: now + delay,
+        timer: retry && setTimeout(() => {
+          failures.get(id)!.timer = undefined;
+          retry(id);
+        }, delay),
+      });
+      return false;
+    }
+  }
+  return { run, forget, stop: () => { for (const id of failures.keys()) forget(id); } };
+}
+
 /** A committed tombstone prevents new runs. Cleanup can resume on the next daemon sweep. */
-export function registerStorageMethods(router: MethodRouter, store: Store, runs: RunService, driver: EnvDriver, meter: SpaceMeter) {
+export function registerStorageMethods(router: MethodRouter, store: Store, service: RunService | (() => RunService), driver: EnvDriver, meter: SpaceMeter) {
+  const currentService = typeof service === 'function' ? service : () => service;
   router.register('storage.usage', (_params, context) => {
     requireDesktop(context);
     return storageUsage(store, meter);
@@ -415,49 +469,31 @@ export function registerStorageMethods(router: MethodRouter, store: Store, runs:
     environmentId(id);
     const result = store.db.prepare(`UPDATE conversations SET deleted_at=${DELETED_AT_SQL} WHERE id=?`).run(store.now(), id);
     if (!result.changes) throw new Error('Unknown conversation');
-    runs.deleteConversation(id);
+    currentService().deleteConversation(id);
     return { ok: true };
   });
   let cleaning: Promise<void> | undefined;
-  // Deleted conversations whose environment or files could not be removed: when to try again, and
-  // what was last logged when.
-  const failures = new Map<string, { attempts: number; next: number; logged: string; loggedAt: number }>();
   const remove = async (id: string) => {
+    const runs = currentService();
     await runs.detachEnvironment(id);
-    const environment = store.db.prepare("SELECT 1 FROM runs WHERE conversation_id=? AND env_state!='none' LIMIT 1").get(id);
-    if (environment) {
-      await driver.destroy(id, runs.environmentOptions(id));
-      store.db.prepare("UPDATE runs SET env_state='none' WHERE conversation_id=?").run(id);
+    if (runs.hasRecordedEnvironment(id) || needsEnvironmentCleanup(store, id)) {
+      await driver.destroy(id, runs.registerEnvironmentCleanup(id));
+      finishEnvironmentCleanup(store, id);
     }
     const row = store.db.prepare('SELECT id, workspace_kind, workspace_id FROM conversations WHERE id=?').get(id) as Conversation;
     if (row.workspace_kind !== 'cloudFolder') await grantTaskFolder(store.dataDir, 'workspaces', row.workspace_id ?? id);
     deleteConversationFiles(store, id);
   };
+  const cleanup = cleanupWithRetry(store, 'Removing deleted conversation failed');
   const clean = async () => {
     const deleted = store.db.prepare('SELECT id FROM conversations WHERE deleted_at IS NOT NULL AND files_deleted_at IS NULL ORDER BY rowid').all() as { id: string }[];
     for (const { id } of deleted) {
+      const runs = currentService();
       if (runs.activeRun(id)) {
         runs.stopConversation(id);
         continue;
       }
-      const failed = failures.get(id);
-      const now = store.now();
-      if (failed && now < failed.next) continue;
-      // An environment or files that cannot be removed now hold up only their own conversation;
-      // it stays marked deleted and is tried again later and later.
-      try {
-        await remove(id);
-        failures.delete(id);
-      } catch (error) {
-        const attempts = (failed?.attempts ?? 0) + 1;
-        const text = String(error);
-        const log = !failed || failed.logged !== text || now - failed.loggedAt >= cleanupLogMs;
-        if (log) console.error('Removing deleted conversation failed', id, error);
-        failures.set(id, {
-          attempts, next: now + Math.min(cleanupRetryMs * 2 ** (attempts - 1), cleanupRetryLimitMs),
-          logged: text, loggedAt: log ? now : failed!.loggedAt,
-        });
-      }
+      await cleanup.run(id, remove);
     }
   };
   return () => cleaning ??= clean().finally(() => { cleaning = undefined; });

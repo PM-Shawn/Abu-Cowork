@@ -1,7 +1,9 @@
+import { execFileSync } from 'node:child_process';
 import fs, { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { open as openFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import { resetGoalDriverForTest } from '@/core/goal/goalDriver';
@@ -17,6 +19,8 @@ import resumeResponse from '../../../protocol/fixtures/v1/goals.resume.response.
 import clearRequest from '../../../protocol/fixtures/v1/goals.clear.request.json';
 import clearResponse from '../../../protocol/fixtures/v1/goals.clear.response.json';
 import handoffToCloudFixture from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
+import { DockerDriver, dockerCreateArgs } from '../env/dockerDriver';
+import type { EnvDriver } from '../env/driver';
 import { createEventLog, type EventRecord } from '../link/events';
 import { MethodRouter, SessionRegistry, type MethodContext } from '../link/session';
 import { AutomationService } from '../scheduler/timer';
@@ -28,12 +32,16 @@ import { setSetting } from '../store/settings';
 import { testStore } from '../testing/fixtures';
 import { newRequestId } from '../testing/linkFixture';
 import { readConversationGoal } from './goals';
-import { registerHandoffMethods } from './handoff';
+import { locationRevision, registerHandoffMethods } from './handoff';
 import { PENDING_MIRROR_PREFIX } from './mirrors';
+import { environmentCleanupPrefix, needsEnvironmentCleanup } from './queue';
+import { commandOutputDirectory, commandOutputPath } from './recovery';
 import { registerRunMethods, RunService } from './runs';
+import { localSpaceMeter, registerStorageMethods } from './storage';
 import * as workerProcess from './workerProcess';
 import { openFileSession } from './testing/fileServer';
 import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
+import { waitForEnvironmentCleanup, waitForWorkerEnd } from './testing/runFixture';
 import { createTasks, registerTaskMethods } from './workspaces';
 
 // The five `/goal` methods of a cloud conversation against the shared fixtures. The
@@ -60,16 +68,17 @@ async function open(opts: { cpus?: number; blockStart?: boolean } = {}) {
         destroy: (id: string) => local.destroy(id),
       }
     : local;
-  const start = (database = store, log = events) => RunService.start({ store: database, events: () => log, cpus: opts.cpus ?? 2, totalMemoryBytes: 4 * 1024 ** 3,
+  const start = (database = store, log = events, imageVersion = 'test') => RunService.start({ store: database, events: () => log, cpus: opts.cpus ?? 2, totalMemoryBytes: 4 * 1024 ** 3,
     settings: () => sync.ready ? { revision: 1, settings: { language: 'en-US', permissionMode: 'smart', activeModel: { providerId: 'p', modelId: 'm' } } } : undefined,
     deviceTools: () => [],
     connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(dir, 'connector-environments')),
-    envDriver, imageVersion: 'test', resourceDir: dir, workerPath: join(dir, 'worker.mjs'),
+    envDriver, imageVersion, resourceDir: dir, workerPath: join(dir, 'worker.mjs'),
     egress: () => { throw new Error('Unexpected worker request'); } });
   const service = await start();
   registerRunMethods(router, () => service);
   registerTaskMethods(router, createTasks(store, () => service));
-  registerHandoffMethods(router, store, () => service, events, async () => []);
+  const changes = vi.fn(async (): Promise<[]> => []);
+  registerHandoffMethods(router, store, () => service, events, changes);
   const registry = new SessionRegistry();
   const desk = await openFileSession(store, { router, events, registry });
   const dispatch = (line: string) => {
@@ -83,7 +92,7 @@ async function open(opts: { cpus?: number; blockStart?: boolean } = {}) {
     .filter((event) => event.type === 'goal.changed' && event.conversationId === conversationId)
     .map((event) => event.payload);
   return {
-    store, desk, router, service, published, goalEvents, clock, start, registry, sync, dispatch,
+    store, desk, router, service, published, goalEvents, clock, start, registry, sync, dispatch, local, changes, events,
     call: <M extends 'goals.set' | 'goals.edit' | 'goals.pause' | 'goals.resume' | 'goals.clear' | 'goals.continue'>(method: M, params: Record<string, unknown>) =>
       desk.client.call(method, { ...params, clientRequestId: newRequestId() } as never),
     close: async () => {
@@ -369,6 +378,639 @@ function delayCleanup() {
   return { entered: entered.promise, release: release.resolve };
 }
 
+async function ordinaryTask() {
+  const { conversationId } = await f.desk.client.call('tasks.create', { ...goalParams(f), goal: undefined });
+  await advance();
+  return { id: conversationId, runId: f.service.activeRun(conversationId)!.id };
+}
+
+it.each([['completed', 'finished'], ['error', 'failed'], ['aborted', 'stopped']])(
+  'removes the environment after the worker reports %s and keeps its workspace and result', async (reason, state) => {
+    const workers = observeWorkers();
+    const { id, runId } = await ordinaryTask();
+    const { home, workspace } = f.local.environments.get(id)!;
+    writeFileSync(join(home, 'installed'), 'temporary');
+    writeFileSync(join(workspace, 'report'), 'saved');
+    if (reason === 'aborted') await stopTask(id);
+    await settle(workers[0], reason);
+    await advance();
+    expect(f.service.run(runId)).toMatchObject({ state, env_state: 'none' });
+    expect(runEvents(id).at(-1)).toBe(state);
+    expect(f.local.environments.has(id)).toBe(false);
+    expect(existsSync(home)).toBe(false);
+    expect(readFileSync(join(workspace, 'report'), 'utf8')).toBe('saved');
+  },
+);
+
+it('keeps the environment for a run queued while its predecessor is ending', async () => {
+  const workers = observeWorkers();
+  const { id } = await ordinaryTask();
+  const env = f.local.environments.get(id);
+  const cleanup = delayCleanup();
+  await settle(workers[0], 'completed');
+  await cleanup.entered;
+  const next = f.service.enqueue({ conversationId: id, source: 'user', message: 'Continue', hidden: false });
+  cleanup.release();
+  await advance();
+  expect(f.service.run(next).state).toBe('running');
+  expect(f.local.environments.get(id)).toBe(env);
+  await settle(workers[1], 'completed');
+  await advance();
+  expect(f.local.environments.has(id)).toBe(false);
+});
+
+it('stops the background command process group when a task releases its environment', async () => {
+  const workers = observeWorkers();
+  const { id } = await ordinaryTask();
+  const kill = vi.spyOn(process, 'kill');
+  await workers[0].handler.request('env.job.start', {
+    toolUseId: 'background', cmd: ['tail', '-f', '/dev/null'], cwd: '/workspace', env: {},
+    maxOutputBytes: 512, timeoutMs: 60_000, background: true,
+  });
+  const { processes } = f.local.environments.get(id)!;
+  const [child] = processes;
+  await settle(workers[0], 'completed');
+  await advance();
+  expect(kill).toHaveBeenCalledWith(-child.pid!, 'SIGKILL');
+  expect(processes.size).toBe(0);
+  expect(f.local.environments.has(id)).toBe(false);
+});
+
+it('stops a background process after its shell and output streams close', async () => {
+  const workers = observeWorkers();
+  const { id } = await ordinaryTask();
+  const { workspace } = f.local.environments.get(id)!;
+  const gate = join(workspace, 'gate');
+  const receipt = join(workspace, 'receipt');
+  execFileSync('mkfifo', [gate, receipt]);
+  const input = await openFile(gate, 'r+');
+  const handle = await f.local.open(id);
+  const session = handle.exec(['/bin/sh', '-c', 'cat <gate >receipt 2>/dev/null &'], { cwd: '/workspace', env: {}, stdin: false });
+  const output = await openFile(receipt, 'r');
+  expect(await session.exit).toBe(0);
+  await settle(workers[0], 'completed');
+  await advance();
+  await input.writeFile('survived');
+  await input.close();
+  const received = await output.readFile('utf8');
+  await output.close();
+  expect(received).toBe('');
+});
+
+it('runs the installed executable in the next goal round and removes it on completion', async () => {
+  const workers = observeWorkers();
+  const { conversationId: id } = await createGoalTask(f);
+  await advance();
+  const executable = join(f.local.environments.get(id)!.home, 'my-node');
+  symlinkSync(process.execPath, executable);
+  await settle(workers[0], 'completed');
+  await advance();
+  await advance();
+  const next = workers[1].handler;
+  expect(await next.request('env.exec', { toolUseId: 'version', cmd: ['/home/abu/my-node', '--version'],
+    cwd: '/workspace', env: {}, maxOutputBytes: 512, timeoutMs: 5000 })).toMatchObject({ exitCode: 0, stdout: process.version + '\n' });
+  await next.request('goal.manage', { input: { action: 'complete', summary: 'Done', evidence: ['Report'] } });
+  await settle(workers[1], 'completed');
+  await advance();
+  expect(getGoal(id)?.phase).toBe('complete');
+  expect(existsSync(executable)).toBe(false);
+  expect(f.local.environments.has(id)).toBe(false);
+});
+
+it('keeps the environment during a goal retry delay until the person pauses the goal', async () => {
+  const workers = observeWorkers();
+  const { conversationId: id, goal } = await createGoalTask(f);
+  await advance();
+  await saveRetryableError(workers[0].handler);
+  await settle(workers[0], 'error');
+  await advance();
+  expect(activation(id)).toEqual({ armed: 1, next_retry_at: NOW + 60_000 });
+  expect(await f.local.status(id)).toBe('paused');
+  await f.call('goals.pause', { conversationId: id, goalId: goal!.state.id });
+  await advance();
+  expect(f.local.environments.has(id)).toBe(false);
+});
+
+it.each(['retry', 'restart', 'next run', 'lost acknowledgement'])('recovers a failed environment removal on %s', async action => {
+  const workers = observeWorkers();
+  const { id, runId } = await ordinaryTask();
+  const remove = f.local.destroy.bind(f.local);
+  const destroy = vi.spyOn(f.local, 'destroy').mockImplementationOnce(async target => {
+    if (action === 'lost acknowledgement') await remove(target);
+    throw new Error('Busy');
+  });
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  await settle(workers[0], 'completed');
+  await advance();
+  expect(runEvents(id).at(-1)).toBe('finished');
+  expect(log).toHaveBeenCalledWith(expect.any(String), id, expect.objectContaining({ message: 'Busy' }));
+  expect(f.service.run(runId).env_state).toBe('paused');
+  if (action === 'restart') {
+    await restart(async service => {
+      await waitForEnvironmentCleanup(service, id);
+      expect(service.run(runId).env_state).toBe('none');
+      expect(f.local.environments.has(id)).toBe(false);
+    });
+  } else if (action === 'next run' || action === 'lost acknowledgement') {
+    const next = f.service.enqueue({ conversationId: id, source: 'user', message: 'Continue', hidden: false });
+    await advance();
+    await advance(30_000);
+    expect(f.service.run(next)).toMatchObject({ state: 'running', env_state: 'running' });
+    expect(await f.local.status(id)).toBe('running');
+    expect(f.local.log.filter(entry => entry === 'create:' + id)).toHaveLength(2);
+    await settle(workers[1], 'completed');
+    await advance();
+    expect(f.local.environments.has(id)).toBe(false);
+  } else {
+    await advance(29_999);
+    expect(destroy).toHaveBeenCalledTimes(1);
+    await advance(1);
+    expect(f.local.environments.has(id)).toBe(false);
+    expect(f.service.run(runId).env_state).toBe('none');
+  }
+});
+
+it('backs off a repeated removal failure and logs the same error only once', async () => {
+  const workers = observeWorkers();
+  const { id } = await ordinaryTask();
+  const failure = new Error('Busy');
+  const destroy = vi.spyOn(f.local, 'destroy').mockRejectedValueOnce(failure).mockRejectedValueOnce(failure);
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  await settle(workers[0], 'completed');
+  await advance();
+  await advance(30_000);
+  await advance(59_999);
+  expect(destroy).toHaveBeenCalledTimes(2);
+  expect(log).toHaveBeenCalledTimes(1);
+  await advance(1);
+  expect(f.local.environments.has(id)).toBe(false);
+});
+
+it.each(['retry', 'restart'])('keeps a queued run away from a pending deletion across %s', async mode => {
+  const workers = observeWorkers();
+  const { id, runId } = await ordinaryTask();
+  const { home, workspace } = f.local.environments.get(id)!;
+  writeFileSync(join(home, 'installed'), 'old');
+  writeFileSync(join(workspace, 'report'), 'saved');
+  const destroy = vi.spyOn(f.local, 'destroy').mockRejectedValueOnce(new Error('Busy')).mockRejectedValueOnce(new Error('Busy'));
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  await settle(workers[0], 'completed');
+  await advance();
+  if (mode === 'restart') f.service.setUpdatePause(true);
+  const next = f.service.enqueue({ conversationId: id, source: 'user', message: 'Continue', hidden: false });
+  const check = async (service: RunService) => {
+    await advance(0, service);
+    expect(service.run(next).state).toBe('queued');
+    expect(service.run(runId).env_state).toBe('paused');
+    expect(destroy).toHaveBeenCalledTimes(2);
+    expect(workers).toHaveLength(1);
+    if (mode === 'retry') {
+      const other = await ordinaryTask();
+      expect(service.run(other.runId).state).toBe('running');
+      await settle(workers[1], 'completed');
+      await advance();
+    }
+    await advance(mode === 'restart' ? 29_999 : 59_999, service);
+    expect(service.run(next).state).toBe('queued');
+    await advance(1, service);
+    expect(service.run(next).state).toBe('running');
+    expect(service.run(runId).env_state).toBe('none');
+    expect(f.local.log.filter(entry => entry === 'create:' + id)).toHaveLength(2);
+    expect(existsSync(join(home, 'installed'))).toBe(false);
+    expect(readFileSync(join(workspace, 'report'), 'utf8')).toBe('saved');
+  };
+  if (mode === 'restart') await restart(check);
+  else await check(f.service);
+});
+
+function holdRemoval(failure?: Error) {
+  const entered = Promise.withResolvers<string>();
+  const release = Promise.withResolvers<void>();
+  const destroy = vi.spyOn(f.local, 'destroy').mockImplementationOnce(async id => {
+    entered.resolve(id);
+    await release.promise;
+    if (failure) throw failure;
+    await LocalEnvDriver.prototype.destroy.call(f.local, id);
+  });
+  return { entered: entered.promise, release: release.resolve, destroy };
+}
+
+it('deletes a waiting conversation through the connected desktop after an image upgrade', async () => {
+  const workers = observeWorkers();
+  let current = f.service;
+  const clean = registerStorageMethods(f.router, f.store, () => current, f.local, localSpaceMeter(f.store.dataDir));
+  const { id, runId } = await ordinaryTask();
+  await workers[0].handler.request('wait.enter', { kind: 'approval', toolUseId: 'call', detail: { summary: 'check' } });
+  await settle(workers[0], 'suspended');
+  await advance();
+  expect(current.run(runId)).toMatchObject({ state: 'waiting', env_state: 'paused' });
+  await current.halt();
+  resetGoalDriverForTest();
+  current = await f.start(f.store, f.events, 'upgrade');
+  try {
+    expect(await f.desk.client.call('conversations.delete', { id, clientRequestId: newRequestId() })).toEqual({ ok: true });
+    await clean();
+    expect(current.run(runId)).toMatchObject({ state: 'stopped', env_state: 'none' });
+    expect(workers).toHaveLength(1);
+    expect(f.local.environments.has(id)).toBe(false);
+    expect(f.store.db.prepare('SELECT files_deleted_at FROM conversations WHERE id=?').get(id)?.files_deleted_at).toBe(f.store.now());
+  } finally {
+    await current.halt();
+  }
+});
+
+it('retries a deletion that comes due while another startup deletion is pending', async () => {
+  const workers = observeWorkers();
+  const destroy = vi.spyOn(f.local, 'destroy');
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const ids: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    ids.push((await ordinaryTask()).id);
+    destroy.mockRejectedValueOnce(new Error('Busy'));
+    await settle(workers[i], 'completed');
+    await advance();
+  }
+  const [first, second] = ids.sort();
+  f.service.setUpdatePause(true);
+  const next = f.service.enqueue({ conversationId: first, source: 'user', message: 'Continue', hidden: false });
+  destroy.mockRejectedValueOnce(new Error('Busy'));
+  const gate = holdRemoval();
+  const restarted = restart(async service => {
+    await advance(0, service);
+    expect(service.run(next).state).toBe('running');
+    expect(needsEnvironmentCleanup(f.store, first)).toBe(false);
+    expect(destroy.mock.calls.slice(2).map(([id]) => id)).toEqual([first, second, first]);
+  });
+  const target = await gate.entered;
+  f.clock.advance(30_000);
+  await vi.advanceTimersByTimeAsync(30_000);
+  gate.release();
+  await restarted;
+  expect(target).toBe(second);
+});
+
+it('publishes the terminal event and starts an already queued sibling while removal is pending', async () => {
+  const workers = observeWorkers();
+  const { id, runId } = await ordinaryTask();
+  const other = await ordinaryTask();
+  expect(f.service.run(other.runId).state).toBe('queued');
+  const gate = holdRemoval();
+  await settle(workers[0], 'completed');
+  await gate.entered;
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.service.run(runId)).toMatchObject({ state: 'finished', env_state: 'paused' });
+    expect(needsEnvironmentCleanup(f.store, id)).toBe(true);
+    expect(runEvents(id).at(-1)).toBe('finished');
+    expect(f.published.filter(event => event.type === 'notification' && event.conversationId === id))
+      .toMatchObject([{ payload: { kind: 'done', runId } }]);
+    expect(f.service.run(other.runId).state).toBe('running');
+    expect(f.service['freeSlots']()).toBe(0);
+    const next = f.service.enqueue({ conversationId: id, source: 'user', message: 'Continue', hidden: false });
+    expect(f.service.run(next).state).toBe('queued');
+  } finally {
+    gate.release();
+    await advance();
+  }
+  expect(gate.destroy).toHaveBeenCalledOnce();
+  expect(f.service.run(runId).env_state).toBe('none');
+});
+
+it('keeps the error log time across a restart and logs again after one hour', async () => {
+  const workers = observeWorkers();
+  const { id } = await ordinaryTask();
+  vi.spyOn(f.local, 'destroy').mockRejectedValue(new Error('Busy'));
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  await settle(workers[0], 'completed');
+  await advance();
+  await restart(async service => {
+    await advance(3_599_999, service);
+    expect(log).toHaveBeenCalledTimes(1);
+    await advance(1, service);
+    service.enqueue({ conversationId: id, source: 'user', message: 'Continue', hidden: false });
+    await advance(0, service);
+    expect(log).toHaveBeenCalledTimes(2);
+    expect(log).toHaveBeenLastCalledWith(expect.any(String), id, expect.objectContaining({ message: 'Busy' }));
+  });
+});
+
+it('shares the error log time when file cleanup takes over an unfinished environment deletion', async () => {
+  const workers = observeWorkers();
+  const { id } = await ordinaryTask();
+  const clean = registerStorageMethods(f.router, f.store, f.service, f.local, localSpaceMeter(f.store.dataDir));
+  const gate = holdRemoval(new Error('Busy'));
+  gate.destroy.mockRejectedValueOnce(new Error('Busy'));
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  await settle(workers[0], 'completed');
+  await gate.entered;
+  let cleaning: Promise<void>;
+  try {
+    await f.desk.client.call('conversations.delete', { id, clientRequestId: newRequestId() });
+    cleaning = clean();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(gate.destroy).toHaveBeenCalledOnce();
+  } finally { gate.release(); }
+  await cleaning;
+  await advance(30_000);
+  await clean();
+  expect(gate.destroy).toHaveBeenCalledTimes(3);
+  expect(needsEnvironmentCleanup(f.store, id)).toBe(false);
+  expect(f.store.db.prepare('SELECT files_deleted_at FROM conversations WHERE id=?').get(id)?.files_deleted_at).toBe(f.store.now());
+  expect(log).toHaveBeenCalledTimes(1);
+});
+
+it('logs alternating removal errors once per message per hour', async () => {
+  const workers = observeWorkers();
+  await ordinaryTask();
+  const destroy = vi.spyOn(f.local, 'destroy');
+  for (const message of ['busy', 'locked', 'busy']) destroy.mockRejectedValueOnce(new Error(message));
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  await settle(workers[0], 'completed');
+  await advance();
+  await advance(30_000);
+  await advance(60_000);
+  expect(log.mock.calls.map(call => call[2].message)).toEqual(['busy', 'locked']);
+});
+
+async function uploadedTask() {
+  const id = handoffToCloudFixture.params.conversationId;
+  f.store.db.prepare(`INSERT INTO conversations(id,title,location,workspace_kind,workspace_id,permission_mode,model,status,created_at,updated_at)
+    VALUES(?, 'Notes', 'cloud', 'upload', 'upload-1', 'standard', ?, 'idle', 1, 1)`).run(id, JSON.stringify({ providerId: 'p', modelId: 'm' }));
+  f.service.enqueue({ conversationId: id, source: 'user', message: 'Notes', hidden: false });
+  await advance();
+  return id;
+}
+
+async function returnWithEmptyWorkspace() {
+  const { conversationId: id, package: packet } = methods['handoff.toCloud'].params.parse(handoffToCloudFixture.params);
+  const deviceId = f.desk.device.deviceId;
+  const requestId = newRequestId();
+  const ready = Promise.withResolvers<void>();
+  const off = f.events.listen(event => { if (event.type === 'handoff.pendingChanged') ready.resolve(); });
+  try {
+    await f.desk.client.call('handoff.toDevice.request', { conversationId: id, locationRevision: 0, deviceId, clientRequestId: requestId });
+    await ready.promise;
+  } finally { off(); }
+  expect(await f.desk.client.call('handoff.toDevice.complete', { conversationId: id, requestId, clientRequestId: newRequestId() })).toEqual({ ok: true });
+  expect(await f.desk.client.call('handoff.toCloud', {
+    conversationId: id, locationRevision: locationRevision(f.store, id), clientRequestId: newRequestId(), origin: { deviceId },
+    package: { ...packet, goal: null, queuedInputs: undefined },
+  })).toEqual({ ok: true });
+}
+
+it('retains the old binding when a round trip completes before the terminal file cleanup', async () => {
+  const workers = observeWorkers();
+  const id = await uploadedTask();
+  const original = f.service.environmentOptions(id);
+  const destroy = vi.spyOn(f.local, 'destroy');
+  const create = vi.spyOn(f.local, 'create');
+  const gate = delayCleanup();
+  await settle(workers[0], 'completed');
+  await gate.entered;
+  try {
+    await returnWithEmptyWorkspace();
+  } finally { gate.release(); }
+  await advance();
+  expect(destroy.mock.calls).toEqual([[id, original]]);
+  expect(create).toHaveBeenCalledWith(id, expect.objectContaining({ workspace: { kind: 'empty', id } }));
+  expect(f.service.activeRun(id)?.state).toBe('running');
+});
+
+it.each(['retry', 'restart', 'conversation deletion'])('checks the original Docker mounts after a round trip through the desktop on %s', async mode => {
+  const workers = observeWorkers();
+  const id = await uploadedTask();
+  const original = f.service.environmentOptions(id);
+  const total = 4 * 1024 ** 3;
+  const mount = { volume: 'data' };
+  const docker = new DockerDriver('runsc', total, true, mount, 'unused', f.store.dataDir);
+  const args = dockerCreateArgs(id, 'runsc', original.imageVersion, 'task', original.workspace, total, true, mount);
+  const mounts = [
+    { Type: 'volume' as const, Source: 'data', Target: '/workspace', VolumeOptions: { Subpath: 'workspaces/upload-1' } },
+    { Type: 'volume' as const, Source: 'data', Target: '/opt/abu-skills', ReadOnly: true, VolumeOptions: { Subpath: `envs/${id}/skills` } },
+    { Type: 'volume' as const, Source: 'data', Target: '/usr/local/bin/envd', ReadOnly: true, VolumeOptions: { Subpath: 'images/test/envd' } },
+  ];
+  const engine = docker as unknown as { readContainer: DockerDriver['readContainer']; command: DockerDriver['command'] };
+  vi.spyOn(engine, 'readContainer').mockResolvedValue({
+    Id: 'a'.repeat(64), State: { Status: 'paused' },
+    Config: { Image: 'abu-task:test', Labels: { 'org.abu.environment': id, 'org.abu.binding': JSON.stringify(args) } },
+    HostConfig: {
+      Runtime: 'runsc', Privileged: false, CapDrop: ['CAP_ALL'], CapAdd: null, SecurityOpt: ['no-new-privileges'],
+      NetworkMode: 'none', NanoCpus: 2e9, Memory: original.limits.memoryBytes, MemorySwap: original.limits.memoryBytes,
+      PidsLimit: 1024, StorageOpt: { size: '20g' }, Mounts: mounts,
+    },
+    NetworkSettings: { Networks: { none: {} } },
+    Mounts: mounts.map(m => ({ Type: 'volume', Name: 'data', Source: 'data', Destination: m.Target, RW: !m.ReadOnly })),
+  });
+  const command = vi.spyOn(engine, 'command').mockRejectedValue(new Error('Busy'));
+  expect(await docker.status(id, original)).toBe('paused');
+  const local: EnvDriver = f.local;
+  const remove = local.destroy.bind(local);
+  const destroy = vi.spyOn(local, 'destroy').mockImplementation(async (target, options) => {
+    await docker.destroy(target, options);
+    await remove(target);
+  });
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  await settle(workers[0], 'completed');
+  await advance();
+  expect(needsEnvironmentCleanup(f.store, id)).toBe(true);
+  expect(command).toHaveBeenCalledOnce();
+
+  await returnWithEmptyWorkspace();
+  await advance();
+  const current = f.service.environmentOptions(id);
+  expect(current.workspace).toEqual({ kind: 'empty', id });
+  expect(await docker.status(id, current)).toBe('foreign');
+  expect(f.service.activeRun(id)?.state).toBe('queued');
+  command.mockResolvedValue('');
+  if (mode === 'conversation deletion') {
+    const clean = registerStorageMethods(f.router, f.store, f.service, f.local, localSpaceMeter(f.store.dataDir));
+    await f.desk.client.call('conversations.delete', { id, clientRequestId: newRequestId() });
+    await clean();
+    expect(f.store.db.prepare('SELECT files_deleted_at FROM conversations WHERE id=?').get(id)?.files_deleted_at).toBe(f.store.now());
+  } else {
+    const create = vi.spyOn(f.local, 'create');
+    const check = async (service: RunService) => {
+      await advance(mode === 'retry' ? 60_000 : 0, service);
+      expect(service.activeRun(id)?.state).toBe('running');
+      expect(create).toHaveBeenCalledWith(id, current);
+    };
+    if (mode === 'restart') await restart(check);
+    else await check(f.service);
+  }
+  expect(needsEnvironmentCleanup(f.store, id)).toBe(false);
+  for (const call of destroy.mock.calls) expect(call).toEqual([id, original]);
+  expect(command).toHaveBeenLastCalledWith(['rm', '--force', 'a'.repeat(64)]);
+});
+
+it('commits the cleanup marker before destroy and clears it atomically with the environment state', async () => {
+  const workers = observeWorkers();
+  const { id, runId } = await ordinaryTask();
+  const remove = f.local.destroy.bind(f.local);
+  const pending: boolean[] = [];
+  vi.spyOn(f.local, 'destroy').mockImplementation(async target => {
+    pending.push(needsEnvironmentCleanup(f.store, target));
+    await remove(target);
+  });
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  f.store.db.exec(`CREATE TEMP TRIGGER hold_cleanup BEFORE DELETE ON settings
+    WHEN OLD.key LIKE '${environmentCleanupPrefix}%' BEGIN SELECT RAISE(ABORT,'interrupted'); END`);
+  await settle(workers[0], 'completed');
+  await advance();
+  expect(pending).toEqual([true]);
+  expect(needsEnvironmentCleanup(f.store, id)).toBe(true);
+  expect(f.service.run(runId).env_state).toBe('paused');
+  f.store.db.exec('DROP TRIGGER hold_cleanup');
+  await advance(30_000);
+  expect(pending).toEqual([true, true]);
+  expect(needsEnvironmentCleanup(f.store, id)).toBe(false);
+  expect(f.service.run(runId).env_state).toBe('none');
+});
+
+it.each(['failed', 'diskFull'])('rechecks the environment after handoff preparation reports %s', async state => {
+  const workers = observeWorkers();
+  const { id } = await ordinaryTask();
+  const gate = Promise.withResolvers<never>();
+  f.changes.mockReturnValueOnce(gate.promise);
+  await moveBack(id);
+  await settle(workers[0], 'completed');
+  await advance();
+  expect(f.changes).toHaveBeenCalledOnce();
+  expect(f.local.environments.has(id)).toBe(true);
+  gate.reject(Object.assign(new Error('File list unavailable'), { code: state === 'diskFull' ? 'ENOSPC' : 'EIO' }));
+  await advance();
+  const { items } = await f.desk.client.call('handoff.pending', {});
+  expect(items[0].state).toBe(state);
+  expect(f.local.environments.has(id)).toBe(false);
+});
+
+it('removes a new layer after the startup handshake fails and retries on restart', async () => {
+  const create = f.local.create.bind(f.local);
+  let registered: unknown;
+  vi.spyOn(f.local, 'create').mockImplementationOnce(async (...args) => {
+    registered = JSON.parse(String(f.store.db.prepare('SELECT value FROM settings WHERE key=?').get(environmentCleanupPrefix + args[0])!.value));
+    const handle = await create(...args);
+    await handle.reclaim();
+    throw new Error('Task handshake failed');
+  });
+  const destroy = vi.spyOn(f.local, 'destroy').mockRejectedValueOnce(new Error('Busy'));
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const { conversationId: id } = await f.desk.client.call('tasks.create', { ...goalParams(f), goal: undefined });
+  await advance();
+  expect(runEvents(id).at(-1)).toBe('failed');
+  expect(destroy).toHaveBeenCalledOnce();
+  expect(registered).toEqual(f.service.environmentOptions(id));
+  expect(f.local.environments.has(id)).toBe(true);
+  await restart(async service => {
+    await waitForEnvironmentCleanup(service, id);
+    expect(destroy).toHaveBeenCalledTimes(2);
+    expect(f.local.environments.has(id)).toBe(false);
+  });
+});
+
+it('waits for the matching terminal event before reading the Docker cleanup result', async () => {
+  const workers = observeWorkers();
+  const { id, runId } = await ordinaryTask();
+  const gate = holdRemoval();
+  const result = waitForWorkerEnd(f, runId, workers[0].exit.promise);
+  await settle(workers[0], 'completed');
+  await gate.entered;
+  const before = f.service.run(runId).env_state;
+  gate.release();
+  await advance();
+  expect(before).toBe('paused');
+  expect(await result).toMatchObject({ code: 0, run: { id: runId, conversation_id: id, state: 'finished', env_state: 'none' } });
+});
+
+it('releases an environment that finishes opening after the stop was published', async () => {
+  const create = f.local.create.bind(f.local);
+  vi.spyOn(f.local, 'create').mockImplementationOnce(async (...args) => {
+    const handle = await create(...args);
+    await stopTask(args[0]);
+    return handle;
+  });
+  const { conversationId: id } = await createGoalTask(f);
+  await advance();
+  expect(runEvents(id)).toEqual(['queued', 'running', 'stopped']);
+  expect(f.local.environments.has(id)).toBe(false);
+});
+
+it.each(['removed', 'reused'])('ignores late command output after writableLimit when the log directory is %s', async mode => {
+  const workers = observeWorkers();
+  const { id, runId } = await ordinaryTask();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const exit = Promise.withResolvers<number>();
+  vi.spyOn(f.service['handles'].get(id)!, 'exec').mockReturnValueOnce({
+    stdout, stderr, exit: exit.promise, terminate: async () => {},
+  });
+  const command = {
+    toolUseId: 'delayed', cmd: ['echo'], cwd: '/workspace', env: {}, maxOutputBytes: 512, timeoutMs: 5000,
+  };
+  const pending = workers[0].handler.request('env.exec', command);
+  stdout.write('before');
+  await advance(1000);
+  const path = commandOutputPath(f.store.dataDir, id, 'delayed');
+  expect(readFileSync(path, 'utf8')).toBe('before');
+  await f.service.failForDisk(runId, 'writableLimit', false);
+  await advance();
+  expect(runEvents(id).at(-1)).toBe('failed');
+  const directory = commandOutputDirectory(f.store.dataDir, id);
+  expect(existsSync(directory)).toBe(false);
+  if (mode === 'reused') {
+    f.service.enqueue({ conversationId: id, source: 'user', message: 'Continue', hidden: false });
+    await advance();
+    await workers[1].handler.request('env.exec', { ...command, cmd: ['echo', 'new'] });
+    stdout.write('late');
+    await advance(1000);
+    expect(readFileSync(path, 'utf8')).toBe('new\n');
+  }
+  stdout.end('after');
+  stderr.end();
+  exit.resolve(0);
+  await expect(pending).resolves.toMatchObject({ exitCode: 0 });
+  if (mode === 'reused') expect(readFileSync(path, 'utf8')).toBe('new\n');
+  else expect(existsSync(directory)).toBe(false);
+});
+
+it('skips the handoff boundary copy if the run ended while the package was being prepared', async () => {
+  const workers = observeWorkers();
+  const { id, runId } = await ordinaryTask();
+  const reserved = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const stop = f.service.stopForHandoff.bind(f.service);
+  vi.spyOn(f.service, 'stopForHandoff').mockImplementationOnce((conversation, reserve) => stop(conversation, async () => {
+    const result = await reserve();
+    reserved.resolve();
+    await release.promise;
+    return result;
+  }));
+  const cancel = await moveBack(id);
+  const saving = workers[0].handler.request('state.save', {
+    expectedRevision: 0, state: { status: 'running', loop: { execution: { plannedSteps: [] } } },
+  });
+  await reserved.promise;
+  const states = f.service['runStates'];
+  const discard = states.discardFile.bind(states);
+  const removed = Promise.withResolvers<void>();
+  const publish = Promise.withResolvers<void>();
+  vi.spyOn(states, 'discardFile').mockImplementationOnce(async (...args) => {
+    await discard(...args);
+    removed.resolve();
+    await publish.promise;
+  });
+  await f.service.failForDisk(runId, 'writableLimit', false);
+  await removed.promise;
+  release.resolve();
+  const [result] = await Promise.allSettled([saving]);
+  publish.resolve();
+  await advance();
+  expect(result).toMatchObject({ status: 'fulfilled', value: { revision: 1 } });
+  expect(await f.local.status(id)).toBe('paused');
+  await cancel();
+  await advance();
+  expect(f.local.environments.has(id)).toBe(false);
+});
+
 async function queuedGoal() {
   const workers = observeWorkers();
   await createGoalTask(f);
@@ -603,8 +1245,9 @@ it('recovers a saved result and a stop after both environments exited', async ()
   await stopTask(second.conversationId);
   for (const id of [first.conversationId, second.conversationId]) await f.service['handles'].get(id)!.reclaim();
   await restart(async service => {
+    await waitForEnvironmentCleanup(service, second.conversationId);
     expect(service.run(result.id)).toMatchObject({ state: 'finished', env_state: 'reclaimed' });
-    expect(service.run(stopped.id)).toMatchObject({ state: 'stopped', env_state: 'reclaimed' });
+    expect(service.run(stopped.id)).toMatchObject({ state: 'stopped', env_state: 'none' });
     expect(workers).toHaveLength(2);
   });
 });

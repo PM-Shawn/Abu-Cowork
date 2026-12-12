@@ -3,7 +3,7 @@ import { existsSync, linkSync, readFileSync, renameSync, rmSync, statSync, write
 import { dirname, join } from 'node:path';
 import { finished } from 'node:stream/promises';
 import { methods, RpcErrorCode, runFailureReason } from '@abu/protocol';
-import type { DiskFailureReason } from './storage';
+import { cleanupWithRetry, finishEnvironmentCleanup, type DiskFailureReason } from './storage';
 import { workerMethods, WORKER_ERROR_CODES, type DaemonMethod, type DeviceToolDefinition } from '@abu/protocol/worker';
 import { z } from 'zod';
 import type { GoalRoundBaseline } from '@/core/goal/goalDriver';
@@ -33,7 +33,10 @@ import { activeHandoff as pendingHandoff, cancelStoppedHandoff, revokeHandoff } 
 import { applyFileOps, onFileOpsFinished, requireFinishedFileOps } from './fileOps';
 import { heldRunKey, holdRun, restoreHeldRun, type HeldRun } from './heldRuns';
 import type { SessionRegistry } from '../link/session';
-import { dequeue, ending, endPrefix, enqueue, firstFreshInQueue, nextRuns, publishPrefix, queueHead, queuePositions, slotCount } from './queue';
+import {
+  dequeue, ending, endPrefix, enqueue, environmentCleanupPending, environmentCleanupPrefix, firstFreshInQueue,
+  needsEnvironmentCleanup, nextRuns, publishPrefix, queueHead, queuePositions, slotCount,
+} from './queue';
 import { reclaimForStart, type PausedEnvironment } from './reclaim';
 import { commandOutputDirectory, commandOutputPath, decideInterruptedTurn, type RecoveryTexts } from './recovery';
 import { Reminders } from './reminders';
@@ -118,6 +121,13 @@ const startFile = z.strictObject({
   goal: startFields.goal,
 });
 type StartFile = z.output<typeof startFile>;
+
+const cleanupOptions = z.strictObject({
+  workspace: z.strictObject({ kind: z.enum(['empty', 'upload', 'cloudFolder']), id: z.string().min(1) }),
+  imageKind: z.literal('task'),
+  imageVersion: z.string().min(1),
+  limits: z.strictObject({ cpus: z.literal([1, 2]), pids: z.literal(1024), memoryBytes: z.int().positive(), upperBytes: z.int().positive() }),
+});
 
 function readStartFile(path: string): StartFile | Error {
   try {
@@ -281,6 +291,7 @@ export class RunService {
   private readonly attempts = new Map<string, Attempt>();
   private readonly preparing = new Map<string, Promise<void>>();
   private readonly pausedOperations = new Map<string, Promise<void>>();
+  private readonly environmentCleanup: ReturnType<typeof cleanupWithRetry>;
   private readonly handoffBoundaries = new Map<string, () => Promise<boolean>>();
   private readonly handles = new Map<string, EnvHandle>();
   private readonly queuedPositions = new Map<string, number>();
@@ -305,9 +316,8 @@ export class RunService {
    * Ends a running run for a disk reason. Lack of space and a task over its writable limit stop
    * the worker, the command it runs and the conversation's background commands at once (those read
    * as interrupted, with their output kept); unreadable task files wait for the step boundary.
-   * Files already written stay in the environment either way. With `stopEnvironment` the
-   * environment stops when the attempt ends (envctl `stop`, its writable layer kept), which ends
-   * every process in it; the next run creates it again.
+   * With `stopEnvironment` the attempt also stops every process holding disk space.
+   * The workspace survives the environment's removal.
    */
   async failForDisk(runId: string, reason: DiskFailureReason, stopEnvironment: boolean): Promise<void> {
     const attempt = this.attempts.get(runId);
@@ -328,6 +338,7 @@ export class RunService {
     this.options = options;
     this.store = options.store;
     this.runStates = new RunStateStore(options.store);
+    this.environmentCleanup = cleanupWithRetry(this.store, 'Removing idle environment failed', id => this.checkIdleEnvironment(id));
     this.notifications = new NotifyRouter(options.store, options.events);
     this.jobRecords = new JobRecords(options.store);
     this.reminders = new Reminders(options.store, (item) => this.remindWait(item));
@@ -353,6 +364,7 @@ export class RunService {
       goalChanged: (conversationId, goal) => {
         this.options.events().publishEvent('goal.changed', conversationId, { conversationId, goal });
         this.store.afterCommit(() => {
+          if (!goal?.activation?.armed) this.checkIdleEnvironment(conversationId);
           for (const attempt of this.attempts.values()) {
             if (attempt.conversationId === conversationId && attempt.started && attempt.worker?.running()) {
               attempt.worker.notify('worker.goal', { runId: attempt.runId, goalState: goal?.state ?? null });
@@ -385,7 +397,7 @@ export class RunService {
     const service = new RunService(options);
     service.dispatchPaused = pauseDispatch;
     const pending = getSetting(options.store, 'restoreEnvironmentCleanup');
-    if (pending !== undefined) await service.finishRestoreEnvironment(pending);
+    if (pending !== undefined) await service.destroyEnvironment(pending, service.registerEnvironmentCleanup(pending), 'restore');
     service.goals.install();
     service.goals.recoverFiles();
     for (const id of pendingWork(options.store, noticePrefix)) options.store.afterCommit(() => service.deliverNotice(noticePrefix + id));
@@ -394,6 +406,9 @@ export class RunService {
     await service.recover();
     await service.finishPendingEnds();
     service.recovering = false;
+    // Each check registers its own deletion before the queue opens. Slow drivers and
+    // retries on one conversation must not hold up the rest of the startup scan.
+    for (const id of service.environmentIds()) service.checkIdleEnvironment(id);
     for (const runId of pendingWork(options.store, pumpPrefix)) options.store.afterCommit(() => service.resumeAfterEnd(runId));
     const pendingTransfers = service.store.db.prepare('SELECT key FROM settings WHERE substr(key,1,?)=?')
       .all(handoffQueuePrefix.length, handoffQueuePrefix);
@@ -628,6 +643,9 @@ export class RunService {
   }
 
   completeHandoffRun(id: string, afterReply: (work: () => void) => void): void {
+    // Once the desktop takes ownership, it can send a different workspace back
+    // before the previous run has finished removing its state file.
+    if (this.hasRecordedEnvironment(id)) this.registerEnvironmentCleanup(id);
     const held = this.takeHeldRun(id);
     if (!held) return;
     this.end(held.runId, 'stoppedForHandoff', { afterReply });
@@ -642,6 +660,7 @@ export class RunService {
         this.track(attempt.worker.request('worker.cancelStopAtStepBoundary', { runId: attempt.runId }).then(() => {}));
       }
       this.goals.resumeArmedGoal(id);
+      this.checkIdleEnvironment(id);
       this.pump();
       this.changed();
     });
@@ -664,7 +683,10 @@ export class RunService {
   }
 
   clearHandoffInputs(id: string): void {
-    this.store.transaction(() => this.setHandoffQueue(id, []));
+    this.store.transaction(() => {
+      this.setHandoffQueue(id, []);
+      this.store.afterCommit(() => this.checkIdleEnvironment(id));
+    });
   }
 
   queueHandoffInputs(id: string, inputs: HandoffInput[], continuation: string): void {
@@ -797,7 +819,12 @@ export class RunService {
         writeStartFile(path, start);
       }, 'storage');
       this.stageState(runId);
-      this.store.afterCommit(failed => { if (!failed) this.pump(); });
+      this.store.afterCommit(failed => {
+        if (failed) return;
+        const id = request.conversationId;
+        if (!this.dispatchPaused && needsEnvironmentCleanup(this.store, id)) this.checkIdleEnvironment(id, true);
+        this.pump();
+      });
     });
     return runId;
   }
@@ -874,7 +901,13 @@ export class RunService {
   private trackPreparation(id: string, work: Promise<void>): void {
     this.preparing.set(id, work);
     this.track(work.finally(() => {
-      if (this.preparing.get(id) === work) this.preparing.delete(id);
+      if (this.preparing.get(id) !== work) return;
+      this.preparing.delete(id);
+      // A stop can finish before creation or pause returns.
+      if (this.halted) return;
+      const active = this.activeRun(id);
+      if (!active || needsEnvironmentCleanup(this.store, id)) this.checkIdleEnvironment(id);
+      else if (active.state === 'queued') this.pump();
     }), fatal);
   }
 
@@ -915,6 +948,7 @@ export class RunService {
   async detachEnvironment(conversationId: string): Promise<void> {
     await this.preparing.get(conversationId);
     await this.pausedOperations.get(conversationId);
+    this.environmentCleanup.forget(conversationId);
     this.forgetEnvironment(conversationId);
   }
 
@@ -974,7 +1008,7 @@ export class RunService {
 
   private pausedEnvironments(): PausedEnvironment[] {
     const paused = `FROM runs r JOIN conversations c ON c.id=r.conversation_id
-      WHERE r.env_state='paused' AND c.deleted_at IS NULL`;
+      WHERE r.env_state='paused' AND c.deleted_at IS NULL AND NOT ${environmentCleanupPending}`;
     const rows = this.store.db.prepare(`SELECT r.id, r.conversation_id, r.ended_at ${paused}`).all() as
       Array<{ id: string; conversation_id: string; ended_at: number }>;
     const current = this.store.db.prepare(`SELECT 1 ${paused} AND r.id=?`);
@@ -1010,22 +1044,64 @@ export class RunService {
     return handle;
   }
 
-  private async finishRestoreEnvironment(conversationId: string): Promise<void> {
-    await this.options.envDriver.destroy(environmentId(conversationId), this.environmentOptions(conversationId));
+  /** A goal may stop between rounds, or a handoff may release the last queued input. */
+  checkIdleEnvironment(id: string, beforeStart = false): void {
+    if (this.halted || this.recovering || ending(this.store, id)) return;
+    this.track(this.removeIdleEnvironment(id, beforeStart), fatal);
+  }
+
+  private environmentIds(): string[] {
+    const rows = this.store.db.prepare("SELECT DISTINCT conversation_id FROM runs WHERE env_state!='none' ORDER BY conversation_id").all();
+    return [...new Set([...rows.map(row => String(row.conversation_id)), ...pendingWork(this.store, environmentCleanupPrefix)])];
+  }
+
+  hasRecordedEnvironment(id: string): boolean {
+    return !!this.store.db.prepare("SELECT 1 FROM runs WHERE conversation_id=? AND env_state!='none' LIMIT 1").get(id);
+  }
+
+  private async removeIdleEnvironment(id: string, beforeStart = false): Promise<void> {
+    const idle = () => {
+      if (this.halted || this.preparing.has(id) || !this.store.db.prepare('SELECT 1 FROM conversations WHERE id=? AND deleted_at IS NULL').get(id)) return false;
+      // Once deletion starts, a later queue entry cannot make this layer reusable.
+      if (needsEnvironmentCleanup(this.store, id)) return true;
+      return !this.activeRun(id) && !pendingHandoff(this.store, id)
+        && !this.store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(heldRunKey(id))
+        && !this.handoffQueue(id).length && !this.goals.activations.get(id)?.armed
+        && this.hasRecordedEnvironment(id);
+    };
+    // Serialize with memory measurements, reclaim, and the next environment acquisition.
+    const removed = await this.whilePaused(id, idle, () => {
+      const options = this.registerEnvironmentCleanup(id);
+      return this.environmentCleanup.run(id, target => this.destroyEnvironment(target, options, 'idle'), beforeStart);
+    });
+    if (removed && this.activeRun(id)?.state === 'queued') this.pump();
+  }
+
+  /** A handoff can replace the workspace while the previous environment still needs removal. */
+  registerEnvironmentCleanup(conversationId: string): EnvironmentOptions {
+    const key = environmentCleanupPrefix + conversationId;
+    const pending = this.store.db.prepare('SELECT value FROM settings WHERE key=?').get(key);
+    if (pending) return cleanupOptions.parse(JSON.parse(String(pending.value)));
+    const options = this.environmentOptions(conversationId);
+    recordWork(this.store, key, options);
+    return options;
+  }
+
+  private async destroyEnvironment(conversationId: string, options: EnvironmentOptions, reason: 'restore' | 'idle'): Promise<void> {
+    await this.options.envDriver.destroy(environmentId(conversationId), options);
     this.forgetEnvironment(conversationId);
     this.store.transaction(() => {
-      this.store.db.prepare("UPDATE runs SET env_state='none' WHERE conversation_id=?").run(conversationId);
-      deleteSetting(this.store, 'restoreEnvironmentCleanup');
+      finishEnvironmentCleanup(this.store, conversationId);
+      if (reason === 'restore') deleteSetting(this.store, 'restoreEnvironmentCleanup');
     });
   }
 
   async disposeRestoreEnvironments(): Promise<void> {
     if (!this.halted || this.work.size) throw new Error('Stop workers before disposing their environments');
-    const rows = this.store.db.prepare("SELECT DISTINCT conversation_id FROM runs WHERE env_state!='none' ORDER BY conversation_id").all();
-    for (const row of rows) {
-      const id = environmentId(String(row.conversation_id));
+    for (const conversationId of this.environmentIds()) {
+      const id = environmentId(conversationId);
       setSetting(this.store, 'restoreEnvironmentCleanup', id);
-      await this.finishRestoreEnvironment(id);
+      await this.destroyEnvironment(id, this.registerEnvironmentCleanup(id), 'restore');
     }
   }
 
@@ -1051,13 +1127,17 @@ export class RunService {
     }
     if (!handle) {
       // A reclaimed environment is created again over the writable layer it kept.
-      handle = await this.options.envDriver.create(conversationId, this.environmentOptions(conversationId));
+      // A fresh allocation can outlive a failed handshake or a daemon restart.
+      const options = this.environmentOptions(conversationId);
+      if (!row) recordWork(this.store, environmentCleanupPrefix + conversationId, options);
+      handle = await this.options.envDriver.create(conversationId, options);
       this.handles.set(conversationId, handle);
       this.envJobs.delete(conversationId);
     }
     this.store.transaction(() => {
       this.store.db.prepare("UPDATE runs SET env_state = 'none' WHERE conversation_id = ? AND id != ?").run(conversationId, runId);
       this.store.db.prepare("UPDATE runs SET env_state = 'running' WHERE id = ?").run(runId);
+      if (!row) finishWork(this.store, environmentCleanupPrefix + conversationId);
     });
     return handle;
   }
@@ -1153,7 +1233,7 @@ export class RunService {
     if (previous) await previous;
     const checking = this.pausedOperations.get(conversationId);
     if (checking) await checking;
-    if (this.halted || this.attempts.get(runId) !== attempt) return;
+    if (!this.currentAttempt(attempt)) return;
     // Each run starts with the settings synced at this moment.
     const settings = this.options.settings();
     if (!settings) throw new RunRefusal(SETTINGS_NOT_SYNCED);
@@ -1567,6 +1647,9 @@ export class RunService {
     const key = endPrefix + conversationId;
     await this.runStates.discardFile(conversationId, runId);
     if (this.halted) return;
+    // The registration blocks this conversation alone. Publish the end and dispatch
+    // other runs without waiting for the driver. Recovery and preparation check on release.
+    if (!this.recovering && !this.preparing.has(conversationId)) this.track(this.removeIdleEnvironment(conversationId), fatal);
     const path = startFilePath(this.store.dataDir, conversationId, runId);
     storageOperation('Remove run files', () => {
       rmSync(path, { force: true });
@@ -1620,10 +1703,13 @@ export class RunService {
 
   // ── Worker requests ────────────────────────────────────────────────────
 
+  private currentAttempt(attempt: Attempt): boolean {
+    return !this.halted && this.attempts.get(attempt.runId) === attempt;
+  }
+
   private async answer(attempt: Attempt, method: DaemonMethod | string, params: Record<string, unknown>): Promise<unknown> {
     const { runId, conversationId } = attempt;
-    // A halted service answers nothing more, as a stopped daemon would not; its workers are being killed.
-    if (this.halted) throw new WorkerRequestFailure(-32603, 'The server is stopping');
+    if (!this.currentAttempt(attempt)) throw new WorkerRequestFailure(-32603, 'The worker is no longer active');
     switch (method) {
       case 'state.load':
         return this.runStates.load(conversationId, runId);
@@ -1634,8 +1720,9 @@ export class RunService {
         attempt.retryableLLMError = snapshot.status === 'terminal' && snapshot.result?.reason === 'error' && snapshot.result.retryableLLMError === true;
         const boundary = this.handoffBoundaries.get(conversationId);
         let handedOff = false;
-        if (boundary && atBoundary) {
-          if (await boundary() && this.handoffBoundaries.get(conversationId) === boundary && pendingHandoff(this.store, conversationId)) {
+        if (boundary && atBoundary && this.currentAttempt(attempt)) {
+          if (await boundary() && this.currentAttempt(attempt)
+            && this.handoffBoundaries.get(conversationId) === boundary && pendingHandoff(this.store, conversationId)) {
             const copy = boundaryFilePath(this.store.dataDir, conversationId, runId);
             storageOperation('Save boundary state', () => {
               rmSync(copy, { force: true });
@@ -1647,7 +1734,7 @@ export class RunService {
           }
           this.changed();
         }
-        if (!handedOff && (this.pauseAtBoundary || attempt.diskFailure) && !attempt.stopRequested && atBoundary) {
+        if (!handedOff && (this.pauseAtBoundary || attempt.diskFailure) && !attempt.stopRequested && atBoundary && this.currentAttempt(attempt)) {
           attempt.pausedForUpdate = !attempt.diskFailure;
           await attempt.worker!.kill();
         }
@@ -1734,7 +1821,8 @@ export class RunService {
     if (session.stdin) session.stdin.end(Buffer.from(params.stdin as string, 'base64'));
     // What the command printed is kept per tool use, so a restart can show it.
     const limit = params.maxOutputBytes as number;
-    const log = new CommandLog(commandOutputPath(this.store.dataDir, attempt.conversationId, params.toolUseId as string), limit, () => !this.halted);
+    const log = new CommandLog(commandOutputPath(this.store.dataDir, attempt.conversationId, params.toolUseId as string),
+      limit, () => this.currentAttempt(attempt));
     const output = { stdout: [] as Buffer[], stderr: [] as Buffer[] };
     let bytes = 0;
     let truncated = false;
@@ -2086,6 +2174,7 @@ export class RunService {
       for (const task of pending) this.work.delete(task);
     }
     this.attempts.clear();
+    this.environmentCleanup.stop();
     this.jobRecords.close();
     throwFailures([...workers, ...connections, ...work]);
   }

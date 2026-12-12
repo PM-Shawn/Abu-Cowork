@@ -5,11 +5,13 @@ import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { expect, it } from 'vitest';
 import { createServerIdentity } from '../store/identity';
+import { environmentCleanupPrefix } from '../daemon/queue';
 import { RunStateStore } from '../daemon/runState';
+import { environmentLimits } from '../env/driver';
 import { createPairingCode } from '../store/pairingCodes';
 import { deviceByPublicKey, registerDevice, removeDevices } from '../store/devices';
 import { getSetting, setSetting } from '../store/settings';
-import { openStore } from '../store/store';
+import { openStore, pendingWork, recordWork } from '../store/store';
 import { testDir, testStore } from '../testing/fixtures';
 import { parseNodeContinuationSnapshot } from '../worker/hosts/nodeContinuation';
 import { createPayload, removeManualBackup } from './create';
@@ -21,6 +23,11 @@ function savedEnvironments(store: ReturnType<typeof testStore>['store']) {
   const insert = store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,env_state) VALUES(?,?,'user','finished',?)");
   for (const state of ['paused', 'reclaimed', 'running']) insert.run(state, state, state);
   setSetting(store, 'restoreEnvironmentCleanup', 'reclaimed');
+  for (const id of ['paused', 'reclaimed']) {
+    recordWork(store, environmentCleanupPrefix + id, {
+      workspace: { kind: 'empty', id }, imageKind: 'task', imageVersion: 'test', limits: environmentLimits(4 * 2 ** 30),
+    });
+  }
 }
 
 it('verifies the portable database and the final complete ledger line in the streamed payload', async () => {
@@ -84,6 +91,7 @@ it('installs a verified undo payload, removes newer workspace files, and retains
       expect(getSetting(reopened, 'dataEpoch')).toBe(next);
       expect(reopened.db.prepare("SELECT env_state, COUNT(*) AS n FROM runs GROUP BY env_state").all()).toEqual([{ env_state: 'none', n: 3 }]);
       expect(getSetting(reopened, 'restoreEnvironmentCleanup')).toBeUndefined();
+      expect(pendingWork(reopened, environmentCleanupPrefix)).toEqual([]);
     } finally { reopened.close(); }
   } finally { if (store.db.isOpen) store.close(); dir.remove(); }
 });
@@ -206,6 +214,8 @@ it('preserves the shared device connector while binding the verified database to
       expect(copy.db.prepare("SELECT updated_at FROM settings WHERE key='storageLowNotifiedAt'").get()?.updated_at).toBe(20);
       expect(copy.db.prepare("SELECT env_state, COUNT(*) AS n FROM runs GROUP BY env_state").all()).toEqual([{ env_state: 'none', n: 3 }]);
       expect(getSetting(copy, 'restoreEnvironmentCleanup')).toBeUndefined();
+      expect(pendingWork(copy, environmentCleanupPrefix)).toEqual([]);
+      expect(pendingWork(source.store, environmentCleanupPrefix)).toEqual(['paused', 'reclaimed']);
       expect(deviceByPublicKey(copy, 'same')?.deviceId).toBe(shared.deviceId);
       expect(copy.db.prepare('SELECT connector_id FROM device_connectors WHERE owner_device_id=?').get(shared.deviceId)?.connector_id).toBe('printer');
       expect(deviceByPublicKey(copy, 'repaired')?.deviceId).toBe(paired.deviceId);

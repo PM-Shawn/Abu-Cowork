@@ -21,7 +21,7 @@ function fromCharacterStart(bytes: Buffer): Buffer {
 export class CommandLog {
   private readonly path: string;
   private readonly limit: number;
-  /** False once the run service halted: a halted service writes nothing more. */
+  /** Checked synchronously with each write while this attempt owns the output directory. */
   private readonly writable: () => boolean;
   private readonly chunks: Buffer[] = [];
   private bytes = 0;

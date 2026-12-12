@@ -2,10 +2,12 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import * as fs from 'node:fs/promises';
+import type { Socket } from 'node:net';
 import path from 'node:path';
 import { PassThrough, type Duplex } from 'node:stream';
+import { text } from 'node:stream/consumers';
 import type { DirEntry, EnvDriver, EnvHandle, EnvPath, ExecSession, Limits, RuntimeEnvDriver, Workspace } from '../../env/driver';
-import { environmentId, removeProbeDirectory, withProbeDirectory } from '../../env/driver';
+import { environmentId, isConnectorEnvironmentId, removeProbeDirectory, withProbeDirectory } from '../../env/driver';
 
 // A task environment for daemon tests on a machine without envctl or Docker: three
 // directories stand in for `/workspace`, `/home/abu` and the read-only
@@ -29,6 +31,34 @@ function notFound(error: NodeJS.ErrnoException): never {
   // envd reports a missing path with the Rust `io::Error` text.
   if (error.code === 'ENOENT') throw new Error('No such file or directory (os error 2)');
   throw error;
+}
+
+function signalGroup(child: ChildProcess, signal: NodeJS.Signals) {
+  if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
+  // ESRCH: every process of the group has already exited.
+  try { process.kill(-child.pid, signal); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+}
+
+// Keep the detached group leader alive until disposal, even when the command left
+// descendants without open streams. Only the leader owns the status and control pipes.
+const taskLeader = `
+  trap ':' TERM
+  exec 5>&2 2>/dev/null
+  "$@" 2>&5 3>&- 4<&- 5>&-
+  result=$?
+  exec 0<&- 1>&- 5>&-
+  printf '%s' "$result" >&3
+  exec 3>&-
+  read -r control <&4
+  kill -KILL 0
+`;
+
+async function taskExit(child: ChildProcess): Promise<number | undefined> {
+  const [status] = await Promise.all([text(child.stdio[3] as Socket), once(child.stdout!, 'end'), once(child.stderr!, 'end')]);
+  if (!status) return;
+  child.unref();
+  (child.stdio[4] as Socket).unref();
+  return Number(status);
 }
 
 export class LocalEnvDriver implements RuntimeEnvDriver {
@@ -106,12 +136,21 @@ export class LocalEnvDriver implements RuntimeEnvDriver {
 
   async destroy(envId: string): Promise<void> {
     environmentId(envId);
+    const connector = isConnectorEnvironmentId(envId);
     await Promise.all([...(this.environments.get(envId)?.processes ?? [])].map((child) => {
       const closed = once(child, 'close');
-      child.kill('SIGKILL');
+      // Connector shutdown already signals its group. Task shells can still have live descendants.
+      if (connector) child.kill('SIGKILL');
+      else signalGroup(child, 'SIGKILL');
       return closed;
     }));
-    await fs.rm(path.join(this.root, envId), { recursive: true, force: true });
+    const root = path.join(this.root, envId);
+    if (connector || this.dataDir !== undefined) await fs.rm(root, { recursive: true, force: true });
+    else {
+      // The unmounted test workspace lives beside the writable layer and outlives it.
+      await fs.rm(path.join(root, 'home'), { recursive: true, force: true });
+      await fs.rm(path.join(root, 'skills'), { recursive: true, force: true });
+    }
     this.environments.delete(envId);
   }
 
@@ -141,22 +180,31 @@ export class LocalEnvDriver implements RuntimeEnvDriver {
       exec: (cmd, opts): ExecSession => {
         usable();
         const [program, ...args] = cmd.map((value) => this.hostPath(environment, value));
-        const child = spawn(program, args, {
+        const connector = isConnectorEnvironmentId(envId);
+        const child = spawn(connector ? program : '/bin/sh', connector ? args : ['-c', taskLeader, 'abu-task', program, ...args], {
           cwd: this.hostPath(environment, opts.cwd),
           env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: environment.home, ...opts.env },
-          stdio: [opts.stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+          stdio: [opts.stdin ? 'pipe' : 'ignore', 'pipe', 'pipe', ...(connector ? [] : ['pipe', 'pipe'] as const)],
           // A process group of its own, as envd gives each command, so a stop reaches what it started.
           detached: true,
         });
         environment.processes.add(child);
         queueMicrotask(this.onExec);
         let exited = false;
-        const exit = new Promise<number>((resolve, reject) => child.once('close', (code, signal) => {
-          exited = true;
-          environment.processes.delete(child);
-          if (signal === 'SIGKILL' && environment.state === 'reclaimed') reject(new Error('Environment disconnected'));
-          else resolve(code ?? 128);
-        }));
+        const exit = new Promise<number>((resolve, reject) => {
+          child.once('close', (code, signal) => {
+            environment.processes.delete(child);
+            if (exited) return;
+            exited = true;
+            if (signal === 'SIGKILL' && environment.state === 'reclaimed') reject(new Error('Environment disconnected'));
+            else resolve(code ?? 128);
+          });
+          if (!connector) void taskExit(child).then(code => {
+            if (code === undefined) return;
+            exited = true;
+            resolve(code);
+          }, reject);
+        });
         return {
           ...(child.stdin ? { stdin: child.stdin } : {}),
           stdout: child.stdout!.pipe(new PassThrough()),
@@ -165,8 +213,7 @@ export class LocalEnvDriver implements RuntimeEnvDriver {
           terminate: async () => {
             if (exited || child.exitCode !== null || child.signalCode !== null) throw new Error('Unknown command');
             usable();
-            // ESRCH: every process of the group has already exited.
-            try { process.kill(-child.pid!, 'SIGTERM'); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+            signalGroup(child, 'SIGTERM');
           },
         };
       },
@@ -206,7 +253,10 @@ export class LocalEnvDriver implements RuntimeEnvDriver {
       },
       reclaim: async () => {
         environment.state = 'reclaimed';
-        for (const child of environment.processes) child.kill('SIGKILL');
+        for (const child of environment.processes) {
+          if (isConnectorEnvironmentId(envId)) child.kill('SIGKILL');
+          else signalGroup(child, 'SIGKILL');
+        }
         this.log.push(`reclaim:${envId}`);
       },
       memoryCurrent: async () => environment.memoryBytes,

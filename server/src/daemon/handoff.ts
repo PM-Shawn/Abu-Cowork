@@ -365,6 +365,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
             removeAfterCommit(store, id, stagedFiles(requestId));
             store.db.prepare('DELETE FROM handoff_packages WHERE conversation_id=?').run(id);
             store.db.prepare('DELETE FROM settings WHERE key=?').run(reservationKey(id));
+            store.afterCommit(() => service().checkIdleEnvironment(id));
           }
           store.db.prepare('UPDATE settings SET value=? WHERE key=?').run(state === 'failed' ? JSON.stringify({ message }) : state, readyKey(id));
           events.publishEvent('handoff.pendingChanged', id, { conversationId: id, deviceId: pending.deviceId, requestId });

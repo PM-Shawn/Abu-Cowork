@@ -8,6 +8,7 @@ import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { z } from 'zod';
 import { revokeAllHandoffs } from '../daemon/handoff';
+import { environmentCleanupPrefix } from '../daemon/queue';
 import { packKey } from '../link/keys';
 import { listDevices, removeDevices } from '../store/devices';
 import { createServerIdentity } from '../store/identity';
@@ -164,6 +165,8 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
       if (undo) mergeSnapshotDevices(store.db, staged.db);
       else preserveServer(store, staged);
       staged.db.exec("UPDATE runs SET env_state='none' WHERE env_state!='none'");
+      // Cleanup registrations belong to the writable layers excluded from the backup.
+      staged.db.prepare('DELETE FROM settings WHERE key GLOB ?').run(environmentCleanupPrefix + '*');
       deleteSetting(staged, 'restoreEnvironmentCleanup');
       const generation = Math.max(Number(getSetting(store, 'addressGeneration')), Number(getSetting(staged, 'addressGeneration'))) + 1;
       if (!Number.isSafeInteger(generation)) throw new Error('Invalid server address generation');

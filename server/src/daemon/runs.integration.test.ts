@@ -35,7 +35,7 @@ import * as workerProcess from './workerProcess';
 import { LocalEnvDriver } from './testing/localEnvDriver';
 import { completeOperation, pendingItems } from './waits';
 import {
-  GIB, heldAnswer, PAGE_URL, runOf, runsOf, runStates, script, startRunFixture, stateIs, toolResults, until, type RunFixture,
+  GIB, heldAnswer, PAGE_URL, runOf, runsOf, runStates, script, startRunFixture, stateIs, toolResults, until, waitForEnvironmentCleanup, type RunFixture,
 } from './testing/runFixture';
 
 // The daemon's run service with real worker processes, a local task environment and a
@@ -117,6 +117,13 @@ function workspaceOf(fixture: RunFixture, conversationId: string): string {
   return path.join(fixture.root, 'env', conversationId, 'workspace');
 }
 
+async function expectEnvironmentRemoved(fixture: RunFixture, id: string) {
+  await until(fixture, () => runStates(fixture.published, id).at(-1)?.runId === runOf(fixture, id).id);
+  await waitForEnvironmentCleanup(fixture.service, id);
+  expect(runOf(fixture, id).env_state).toBe('none');
+  expect(fixture.env.environments.has(id)).toBe(false);
+}
+
 const RM = { id: 'call-rm', name: 'run_command', input: { command: 'rm -f note.txt' } };
 const WRITE = (content: string, file = 'note.txt') => ({ id: `call-write-${content}`, name: 'write_file', input: { path: file, content } });
 
@@ -175,7 +182,7 @@ describe('RunService', () => {
     const records = (fixture.store.db.prepare("SELECT record FROM background_jobs WHERE conversation_id = 'a'").all() as Array<{ record: string }>)
       .map(row => JSON.parse(row.record) as Record<string, unknown>);
     expect(records).toEqual([expect.objectContaining({ toolUseId: 'call-bg', status: 'interrupted', interrupted: true, done: true, output: 'BG_MARKER\n' })]);
-    expect(fixture.env.environments.get('a')!.processes.size).toBe(0);
+    await expectEnvironmentRemoved(fixture, 'a');
     expect(execFileSync('ps', ['-axo', 'command'], { encoding: 'utf8' }).split('\n').map(line => line.trim())).not.toContain('sleep 6029');
   }, 60_000);
 
@@ -192,8 +199,8 @@ describe('RunService', () => {
     await fixture.service.failForDisk(id, 'lowSpace', true);
     await until(fixture, stateIs(fixture, 'a', 'failed'));
     // The stop ends every process of the environment, so files they deleted and kept open give their space back.
-    expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: 'lowSpace', env_state: 'reclaimed' });
-    expect(fixture.env.environments.get('a')!.state).toBe('reclaimed');
+    expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: 'lowSpace' });
+    await expectEnvironmentRemoved(fixture, 'a');
     expect(fixture.env.log.filter(entry => entry.endsWith(':a'))).toEqual(['create:a', 'reclaim:a']);
     expect(await fs.readFile(partial, 'utf8')).toBe('partial\n');
 
@@ -1154,7 +1161,8 @@ describe('RunService', () => {
       const [item] = pendingItems(fixture.store, runOf(fixture, 'a').id);
       fixture.service.decideApproval({ approvalId: item.id, revision: 0, allow: false, deviceId: 'laptop' });
       await until(fixture, stateIs(fixture, 'a', 'finished'));
-      expect(fixture.env.environments.get('a')?.creations).toBe(2);
+      await expectEnvironmentRemoved(fixture, 'a');
+      expect(fixture.env.log.filter(entry => entry === 'create:a')).toHaveLength(2);
       expect(await fs.readFile(path.join(workspaceOf(fixture, 'a'), 'note.txt'), 'utf8')).toBe('LAYER_MARKER');
     }, 60_000);
 
@@ -1303,7 +1311,7 @@ describe('RunService', () => {
       await fixture.restart();
       await until(fixture, stateIs(fixture, 'a', 'finished'));
       expect(toolResults(fixture.model.calls[1]).run_command).toContain('The server restarted and this command was interrupted.');
-      for (const child of fixture.env.environments.get('a')!.processes) child.kill('SIGKILL');
+      await expectEnvironmentRemoved(fixture, 'a');
     }, 60_000);
 
     it('makes the restart decision with no synced settings in the language its attempt started with', async () => {
@@ -1323,7 +1331,7 @@ describe('RunService', () => {
       fixture.service.settingsSynced();
       await until(fixture, stateIs(fixture, 'a', 'finished'));
       expect(toolResults(fixture.model.calls[1]).run_command).toContain('The server restarted and this command was interrupted.');
-      for (const child of fixture.env.environments.get('a')!.processes) child.kill('SIGKILL');
+      await expectEnvironmentRemoved(fixture, 'a');
     }, 60_000);
 
     it('reads a background command that a restart cut off as interrupted', async () => {
@@ -1343,7 +1351,7 @@ describe('RunService', () => {
       await fixture.restart();
       await until(fixture, stateIs(fixture, 'a', 'finished'));
       expect(toolResults(fixture.model.calls[3]).background_command_output).toContain('The server interrupted this command.');
-      for (const child of fixture.env.environments.get('a')!.processes) child.kill('SIGKILL');
+      await expectEnvironmentRemoved(fixture, 'a');
     }, 60_000);
 
     describe('an external operation that started before the restart', () => {
@@ -1924,7 +1932,7 @@ describe('RunService', () => {
       const output = toolResults(fixture.model.calls[3]).background_command_output;
       expect(output).toContain('BG_MARKER');
       expect(output).not.toContain('The server interrupted this command.');
-      for (const child of fixture.env.environments.get('a')!.processes) child.kill('SIGKILL');
+      await expectEnvironmentRemoved(fixture, 'a');
     }, 60_000);
 
     it('keeps only the last maxOutputBytes of what a command printed in its log', async () => {
@@ -1959,7 +1967,7 @@ describe('RunService', () => {
       expect(result).toContain('The server restarted and this command was interrupted.');
       expect(result).toContain('TAIL_MARKER');
       expect(result).not.toContain('START_MARKER');
-      for (const child of fixture.env.environments.get('a')!.processes) child.kill('SIGKILL');
+      await expectEnvironmentRemoved(fixture, 'a');
     }, 60_000);
 
     it('writes nothing about a run that settles while the service halts; the next service ends it', async () => {

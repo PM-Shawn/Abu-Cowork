@@ -257,6 +257,28 @@ export function runStates(published: EventRecord[], conversationId: string): Arr
   return published.filter((event) => event.type === 'run.state' && event.conversationId === conversationId).map((event) => event.payload as Record<string, unknown>);
 }
 
+/** A terminal event can precede the end of the current creation or deletion attempt. */
+export async function waitForEnvironmentCleanup(service: RunService, id: string) {
+  await service['preparing'].get(id);
+  await service['pausedOperations'].get(id);
+}
+
+/** Subscribe before releasing the worker. Only terminal events carry the run ID. */
+export async function waitForWorkerEnd({ service, events }: Pick<RunFixture, 'service' | 'events'>, runId: string, exited: Promise<number>) {
+  const id = service.run(runId).conversation_id;
+  const end = Promise.withResolvers<void>();
+  const off = events.listen(event => {
+    if (runStates([event], id)[0]?.runId === runId) end.resolve();
+  });
+  try {
+    const [code] = await Promise.all([exited, end.promise]);
+    await waitForEnvironmentCleanup(service, id);
+    return { code, run: service.run(runId) };
+  } finally {
+    off();
+  }
+}
+
 /** Tool results the model received in one request, by tool name. */
 export function toolResults(call: ModelCall): Record<string, string> {
   const names = new Map<string, string>();

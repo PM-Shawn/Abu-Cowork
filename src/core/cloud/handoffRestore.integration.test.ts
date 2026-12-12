@@ -18,6 +18,7 @@ import { getLanguageSetting, setLanguage } from '@/i18n';
 import { loadMessages } from '@/core/session/conversationStorage';
 import { registerHandoffMethods } from '../../../server/src/daemon/handoff';
 import { registerMirrorMethods } from '../../../server/src/daemon/mirrors';
+import { needsEnvironmentCleanup } from '../../../server/src/daemon/queue';
 import { createTasks, registerTaskMethods } from '../../../server/src/daemon/workspaces';
 import { RunService, startedRunService } from '../../../server/src/daemon/runs';
 import { LocalConnectorDriver, LocalEnvDriver } from '../../../server/src/daemon/testing/localEnvDriver';
@@ -72,15 +73,26 @@ vi.mock('@/core/session/conversationFsRenderer', async original => {
 
 const id = 'conversation-2';
 
+class OpeningDriver extends LocalEnvDriver {
+  readonly started = Promise.withResolvers<void>();
+  readonly release = Promise.withResolvers<void>();
+
+  override async create(...args: Parameters<LocalEnvDriver['create']>) {
+    this.started.resolve();
+    await this.release.promise;
+    return super.create(...args);
+  }
+}
+
 /** Serves `store`; the run service counts as started once `started` says so, as `startDaemon` serves it. */
-async function connect(store: Store, started = () => true) {
+async function connect(store: Store, started = () => true, envDriver = new LocalEnvDriver(join(store.dataDir, 'env'))) {
   const events = createEventLog(store);
   const router = new MethodRouter();
   const service = await RunService.start({ store, events: () => events, deviceTools: () => [],
     settings: () => ({ revision: 1, settings: { language: 'en-US', permissionMode: 'standard', activeModel: { providerId: 'p', modelId: 'm' } } }),
     connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(store.dataDir, 'connector-environments')),
     cpus: 2, totalMemoryBytes: 4 * 1024 ** 3, imageVersion: 'test', resourceDir: store.dataDir,
-    envDriver: new LocalEnvDriver(join(store.dataDir, 'env')), workerPath: join(store.dataDir, 'worker.mjs'),
+    envDriver, workerPath: join(store.dataDir, 'worker.mjs'),
     egress: () => { throw new Error('Unexpected worker'); } });
   const runs = startedRunService(() => started() ? service : undefined);
   registerCoreMethods(router, { store, registry: new SessionRegistry(), transfers: new TransferRegistry(store.now, () => 0), gate: () => undefined });
@@ -114,10 +126,10 @@ async function snapshot(store: Store) {
 }
 
 /** Restores the portable backup in `staged` and serves it. */
-async function restore(store: Store, staged: string, clock: () => number) {
+async function restore(store: Store, staged: string, clock: () => number, envDriver?: LocalEnvDriver) {
   prepareRestoreDatabase(store, staged, false);
   const copy = openStore(join(staged, 'abu.db'), clock);
-  const restored = await connect(copy);
+  const restored = await connect(copy, undefined, envDriver);
   restored.use();
   return { ...restored, store: copy, close: async () => { await restored.close(); copy.close(); } };
 }
@@ -188,7 +200,8 @@ it('stops the cloud run of a conversation the computer took back after the backu
 
 it('settles a transfer to the cloud against backups taken before and after it, leaving one place in charge', async () => {
   const { store, dispose, clock } = testStore();
-  const live = await connect(store);
+  const original = new OpeningDriver(join(store.dataDir, 'env'));
+  const live = await connect(store, undefined, original);
   try {
     live.use();
     const deviceId = host.deviceId;
@@ -204,7 +217,11 @@ it('settles a transfer to the cloud against backups taken before and after it, l
     const base = methods['handoff.toCloud'].params.parse(packet.params);
     const params = { ...base, locationRevision: 1, clientRequestId: requestId, origin: { deviceId }, uploadId: undefined, package: { ...base.package, goal: null } };
     await live.desk.client.call('handoff.toCloud', params);
+    // Take the backup while the source server is allocating the environment.
+    await original.started.promise;
+    expect(needsEnvironmentCleanup(store, id)).toBe(true);
     const later = await snapshot(store);
+    original.release.resolve();
     await live.close();
     const outgoing = { [id]: { serverId: host.serverId, deviceId, requestId, locationRevision: 1, queuedInputs: params.package.queuedInputs! } };
 
@@ -226,8 +243,14 @@ it('settles a transfer to the cloud against backups taken before and after it, l
     host.call.mockClear();
     host.entry = { ...host.entry, readOnly: true };
     useHandoffStore.setState({ outgoing });
-    const after = await restore(store, later, clock);
+    const resumed = new OpeningDriver(join(later, 'env'));
+    const after = await restore(store, later, clock, resumed);
+    const deleting = Promise.withResolvers<void>();
+    const finishDeletion = Promise.withResolvers<void>();
     try {
+      const run = after.service.activeRun(id)!;
+      expect(run.state).toBe('running');
+      await resumed.started.promise;
       expect(await location(host.call)).toMatchObject({ location: 'cloud', locationCurrent: false });
       writeComputerLines();
       await resumePendingHandoffs();
@@ -235,11 +258,23 @@ it('settles a transfer to the cloud against backups taken before and after it, l
       expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, locationCurrent: true });
       // The server takes the computer's copy only once the cloud run of the transfer has stopped:
       // until then the copy stays read-only, and the computer sends it again 30 seconds later.
+      expect(after.service.run(run.id)).toMatchObject({ state: 'running', stop_at_step_boundary: 1, error: 'restoredElsewhere' });
+      expect(after.store.db.prepare('SELECT 1 FROM conversation_mirrors WHERE conversation_id=?').get(id)).toBeUndefined();
       expect(host.entry.readOnly).toBe(true);
-      const runState = () => after.store.db.prepare("SELECT state FROM runs WHERE conversation_id=? AND state='running'").get(id);
-      await vi.waitFor(() => expect(runState()).toBeUndefined());
+      // The mirror can proceed while the stopped run's writable layer is still being removed.
+      const destroy = resumed.destroy.bind(resumed);
+      vi.spyOn(resumed, 'destroy').mockImplementationOnce(async envId => {
+        deleting.resolve();
+        await finishDeletion.promise;
+        await destroy(envId);
+      });
+      resumed.release.resolve();
+      await deleting.promise;
+      expect(after.service.run(run.id)).toMatchObject({ state: 'stopped', error: 'restoredElsewhere' });
       await vi.advanceTimersByTimeAsync(30_000);
       await vi.waitFor(() => expect(host.entry.readOnly).toBe(false));
+      expect(needsEnvironmentCleanup(after.store, id)).toBe(true);
+      finishDeletion.resolve();
       expect(getQueuedInputs(id).map(input => input.text)).toContain('Check the numbers.');
       expect(useHandoffStore.getState().sent).toEqual({});
       expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, receivedLines: computerLines.length });
@@ -259,8 +294,12 @@ it('settles a transfer to the cloud against backups taken before and after it, l
       expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, receivedLines: computerLines.length });
       // The conversation left the cloud after its receipt was accepted: the request is answered as abandoned.
       expect(await host.call('handoff.settle', { conversationId: id, locationRevision: 1, requestId })).toEqual({ state: 'abandoned' });
-    } finally { await after.close(); }
-  } finally { await live.close(); dispose(); }
+    } finally {
+      resumed.release.resolve();
+      finishDeletion.resolve();
+      await after.close();
+    }
+  } finally { original.release.resolve(); await live.close(); dispose(); }
 });
 
 it('takes back a read-only conversation that a server restored from before its transfer shows on this computer', async () => {

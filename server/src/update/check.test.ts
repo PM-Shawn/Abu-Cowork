@@ -26,9 +26,9 @@ describe('update startup health', () => {
     const { store, dispose } = testStore();
     onTestFinished(dispose);
     const { endpointId } = createServerIdentity(store);
-    const local = new LocalEnvDriver(join(store.dataDir, 'envs'));
+    const local = new LocalEnvDriver(join(store.dataDir, 'envs'), { dataDir: store.dataDir });
     const driver = new RunscDriver();
-    vi.spyOn(driver, 'create').mockImplementation(id => local.create(id));
+    vi.spyOn(driver, 'create').mockImplementation((id, options) => local.create(id, options));
     const select = vi.fn(async () => driver);
     const send = vi.fn(async () => {
       expect(local.environments.size).toBe(0);
@@ -81,10 +81,10 @@ describe('update startup health', () => {
     const { input, driver, local, select, send } = fixture();
     const allocating = Promise.withResolvers<string>();
     const finish = Promise.withResolvers<void>();
-    vi.mocked(driver.create).mockImplementation(async id => {
+    vi.mocked(driver.create).mockImplementation(async (id, options) => {
       allocating.resolve(id);
       await finish.promise;
-      return local.create(id);
+      return local.create(id, options);
     });
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
@@ -94,6 +94,7 @@ describe('update startup health', () => {
       finish.resolve();
       await expect(check).rejects.toThrow(/timed out/);
       expect(local.environments.size).toBe(0);
+      expect(existsSync(join(local.root, id))).toBe(false);
       expect(existsSync(join(input.store.dataDir, 'workspaces', id))).toBe(false);
       expect(send).not.toHaveBeenCalled();
     } finally {

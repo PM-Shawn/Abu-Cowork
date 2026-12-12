@@ -12,7 +12,9 @@ import { setTaskFolderGrant } from '../env/taskFolders';
 import { createEventLog } from '../link/events';
 import { MethodRouter } from '../link/session';
 import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
+import { environmentCleanupPrefix } from './queue';
 import { RunService } from './runs';
+import { recordWork } from '../store/store';
 import { testStore } from '../testing/fixtures';
 import {
   checkDiskSpace, deleteConversationFiles, diskPressureFailures, fileBytes, localSpaceMeter, lowSpaceWatch, notifyLowSpace, recordStorageChange,
@@ -363,6 +365,17 @@ it('refuses to remove conversation files through a linked workspace root', () =>
   expect(existsSync(join(store.dataDir, 'other/one/document'))).toBe(true);
 });
 
+it('keeps the workspace while a failed allocation still needs cleanup', () => {
+  const { store } = setup();
+  runningConversation(store, 'one');
+  store.db.exec("UPDATE runs SET state='failed', env_state='none' WHERE id='one'");
+  recordWork(store, environmentCleanupPrefix + 'one', {
+    workspace: { kind: 'empty', id: 'one' }, imageVersion: 'test', imageKind: 'task', limits: environmentLimits(4 * gib),
+  });
+  expect(() => deleteConversationFiles(store, 'one')).toThrow('Release the conversation environment');
+  expect(existsSync(join(store.dataDir, 'workspaces/one'))).toBe(true);
+});
+
 it('publishes storage.low below either threshold at most once in 24 hours across restarts', () => {
   const { store, clock } = setup();
   notifyLowSpace(store, createEventLog(store), 10 * gib, 100 * gib);
@@ -641,6 +654,7 @@ it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('tries a del
   driver.destroy = async id => {
     if (id !== 'three') return destroy(id);
     attempts.three.push(seconds());
+    if (seconds() === 30) throw new Error('Environment busy');
     throw new Error('Environment did not stop');
   };
   const logs: Record<string, number[]> = { one: [], two: [], three: [] };
@@ -668,7 +682,7 @@ it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('tries a del
     expect(attempts.two).toEqual([0]);
     expect(existsSync(join(store.dataDir, 'workspaces/two'))).toBe(false);
     expect(logs.one).toEqual([0, 3810, 7410]);
-    expect(logs.three).toEqual([0, 3810, 7410]);
+    expect(logs.three).toEqual([0, 30, 3810, 7410]);
     expect(logs.two).toEqual([]);
     // Once its files can go, the conversation is cleaned at its next try and then left alone.
     chmodSync(locked, 0o700);

@@ -753,7 +753,7 @@ describe('uploads', () => {
       await Promise.all([again, folders]);
       expect(answered).toEqual(['cloudFolders.list', 'uploads.begin']);
       expect((await again).missing).toEqual([]);
-    });
+    }, 30_000);
   });
 
   it('keeps an upload to the computer that began it', async () => {

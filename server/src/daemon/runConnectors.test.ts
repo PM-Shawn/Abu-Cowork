@@ -632,9 +632,12 @@ describe('openRunConnectors real stdio server regressions', () => {
     driver.withProbeDirectories = runsc.withProbeDirectories.bind(runsc);
     let held: number | undefined;
     setTaskFolderGrant(async () => { held = connectorEnvironmentCount(dataDir); });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       const probe = serverConnectorProbe({ dataDir }, 'v1', async () => driver);
-      await expect(probe({ transport: 'stdio', name: 'docs', command: 'node' })).rejects.toThrow();
+      await expect(probe({ transport: 'stdio', name: 'docs', command: 'node' })).resolves.toEqual({
+        status: 'localOnly', reason: 'startupFailed',
+      });
       expect(held).toBe(0);
     } finally {
       setTaskFolderGrant(undefined);

@@ -109,6 +109,8 @@ export class CloudConnection {
   private client: CloudClient | null = null;
   private automations: (AutomationSession & { capabilities: readonly string[] }) | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The latest call of `open`, from its start until the connection is subscribed. */
+  private attempt: Promise<void> = Promise.resolve();
   private attempts = 0;
   private started = false;
 
@@ -153,10 +155,35 @@ export class CloudConnection {
   }
 
   /** Connects now; while offline this also cuts the wait before the next attempt. */
-  async connect(): Promise<void> {
+  connect(): Promise<void> {
+    if (this.client && (this.client.state === 'connecting' || this.client.state === 'connected')) return Promise.resolve();
+    this.attempt = this.open();
+    return this.attempt;
+  }
+
+  /**
+   * For an action the user started: resolves once the attempt to connect that is under way has
+   * connected or failed, at once when none is. The server counts this computer as online before the
+   * attempt has finished greeting it, so an action started then waits for the greeting. A fault of
+   * the attempt rejects.
+   */
+  async whenAttemptEnds(): Promise<void> {
+    let stop = (): void => {};
+    const ended = new Promise<void>(resolve => {
+      const check = () => { if (this.snapshot.status !== 'connecting') resolve(); };
+      stop = this.subscribe(check);
+      check();
+    });
+    try {
+      await Promise.race([ended, this.attempt.then(() => ended)]);
+    } finally {
+      stop();
+    }
+  }
+
+  private async open(): Promise<void> {
     const server = this.snapshot.server;
     if (!server) throw new Error('No paired cloud server');
-    if (this.client && (this.client.state === 'connecting' || this.client.state === 'connected')) return;
     this.clearRetry();
     const client = new CloudClient({
       transport: this.deps.transport,

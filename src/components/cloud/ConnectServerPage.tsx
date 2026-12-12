@@ -222,6 +222,8 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
     setBusy(true);
     setMigrationFailed(false);
     try {
+      // 「重新上传」 can be pressed while the connection is coming back.
+      await connection.whenAttemptEnds();
       setLocalOnly(await confirmMigration(connection, manifest, exclusions));
     } finally {
       setBusy(false);

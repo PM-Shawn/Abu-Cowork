@@ -139,13 +139,16 @@ export class CloudServer {
       daemon.kill('SIGTERM');
       await exited;
     }
-    const ids = execFileSync('docker', ['container', 'ls', '-aq', '--filter', 'label=org.abu.environment'], { encoding: 'utf8' })
-      .split('\n').filter(Boolean);
-    for (const id of ids) {
-      const [container] = JSON.parse(execFileSync('docker', ['container', 'inspect', id], { encoding: 'utf8' })) as
-        { Mounts: { Source: string }[] }[];
-      if (container.Mounts.some(mount => mount.Source.startsWith(this.dataDir + path.sep))) {
-        execFileSync('docker', ['container', 'rm', '--force', id], { stdio: 'ignore' });
+    // One listing, with the create arguments the daemon labels each environment with: other servers'
+    // environments, which their own daemons or tests may remove meanwhile, are never looked up again.
+    const listing = execFileSync('docker', [
+      'container', 'ls', '-a', '--no-trunc', '--filter', 'label=org.abu.environment', '--format', '{{.ID}} {{.Label "org.abu.binding"}}',
+    ], { encoding: 'utf8' });
+    for (const line of listing.split('\n').filter(Boolean)) {
+      const separator = line.indexOf(' ');
+      const binding = JSON.parse(line.slice(separator + 1)) as string[];
+      if (binding.some(arg => arg.includes(`src=${this.dataDir}${path.sep}`))) {
+        execFileSync('docker', ['container', 'rm', '--force', line.slice(0, separator)], { stdio: 'ignore' });
       }
     }
   }

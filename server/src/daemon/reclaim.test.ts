@@ -30,6 +30,20 @@ describe('reclaimForStart', () => {
     expect(reclaimed).toEqual([]);
   });
 
+  it('excludes a conversation deleted after its measurement while other measurements finish', async () => {
+    const reclaimed: string[] = [];
+    let deleted = false;
+    const recent = { ...paused('recent', 200, GIB, reclaimed), isPaused: () => !deleted };
+    const older = { ...paused('older', 100, 0, reclaimed), memoryCurrent: async () => {
+      await Promise.resolve();
+      deleted = true;
+      return GIB / 4;
+    } };
+    const result = await reclaimForStart({ running: 0, totalMemoryBytes: 4 * GIB, paused: [older, recent] });
+    expect(result).toEqual([]);
+    expect(reclaimed).toEqual([]);
+  });
+
   it('stops every paused environment and lets the run start when even that does not fit', async () => {
     const reclaimed: string[] = [];
     // A second running run on 4 GB: 2 × 3 GiB already exceeds 3.5 GiB.

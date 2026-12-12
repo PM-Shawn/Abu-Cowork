@@ -34,13 +34,15 @@ export interface EnvHandle {
   memoryCurrent(): Promise<number>;
   destroy(): Promise<void>;
 }
+export interface EnvironmentOptions { workspace: Workspace; imageVersion: string; imageKind: ImageKind; limits: Limits }
+export type EnvironmentStatus = 'running' | 'paused' | 'reclaimed' | 'missing' | 'foreign';
 export interface EnvDriver {
-  create(envId: string, opts: { workspace: Workspace; imageVersion: string; imageKind: ImageKind; limits: Limits }): Promise<EnvHandle>;
+  create(envId: string, opts: EnvironmentOptions): Promise<EnvHandle>;
   open(envId: string): Promise<EnvHandle>;
   /** Inspect an externally managed environment without opening its agent connection. */
-  status?(envId: string): Promise<'running' | 'paused' | 'reclaimed'>;
+  status?(envId: string, expected?: EnvironmentOptions): Promise<EnvironmentStatus>;
   /** Remove the writable layer even when there is no running agent. */
-  remove?(envId: string): Promise<void>;
+  remove?(envId: string, expected?: EnvironmentOptions): Promise<void>;
 }
 
 export async function withProbeDirectory<T>(base: string, id: string, run: (path: string) => Promise<T>) {

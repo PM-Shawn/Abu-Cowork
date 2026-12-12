@@ -13,7 +13,7 @@ import { TOOL_NAMES as tools } from '@/core/tools/toolNames';
 import { format, getI18n, setLanguage } from '@/i18n';
 import type { LanguageSetting } from '@/i18n/types';
 import { EnvBackgroundJobs } from '../env/backgroundJobs';
-import { environmentLimits, type EnvDriver, type EnvHandle, type Workspace } from '../env/driver';
+import { environmentLimits, type EnvDriver, type EnvHandle, type EnvironmentOptions, type Workspace } from '../env/driver';
 import type { EnvFetchRequest } from '../env/egressFetch';
 import type { EgressProxy } from '../env/egressProxy';
 import type { EventLog } from '../link/events';
@@ -241,6 +241,7 @@ export class RunService {
   private readonly envJobs = new Map<string, EnvBackgroundJobs>();
   private readonly attempts = new Map<string, Attempt>();
   private readonly preparing = new Map<string, Promise<void>>();
+  private readonly pausedOperations = new Map<string, Promise<void>>();
   private readonly handoffBoundaries = new Map<string, () => Promise<boolean>>();
   private readonly handles = new Map<string, EnvHandle>();
   private readonly queuedPositions = new Map<string, number>();
@@ -795,6 +796,7 @@ export class RunService {
   /** A deleted conversation may still have a create or pause in progress after the stop. */
   async detachEnvironment(conversationId: string): Promise<void> {
     await this.preparing.get(conversationId);
+    await this.pausedOperations.get(conversationId);
     this.forgetEnvironment(conversationId);
   }
 
@@ -806,53 +808,95 @@ export class RunService {
     });
   }
 
-  /** Only a confirmed exit can supersede a failed operation between inspection and use. */
+  /** A failed transition can still have reached its target. A failed measurement has no target. */
   private async withLiveEnvironment<T>(
     id: string, recorded: 'running' | 'paused',
-    use: (handle: EnvHandle, state: 'running' | 'paused') => Promise<T>,
+    operate: (handle: EnvHandle, state: 'running' | 'paused') => Promise<T>,
+    target?: 'running' | 'paused',
   ): Promise<T | undefined> {
     const driver = this.options.envDriver;
-    const state = driver.status ? await driver.status(id) : recorded;
-    if (state !== 'reclaimed') {
-      const [result] = await Promise.allSettled([this.handle(id).then(handle => use(handle, state))]);
+    const expected = this.environmentOptions(id);
+    let state = driver.status ? await driver.status(id, expected) : recorded;
+    if (state === 'running' || state === 'paused') {
+      const before = state;
+      const apply = async (actual: 'running' | 'paused') => {
+        // A handle opened while paused may still need its first agent connection.
+        const reconnect = target === 'running' && actual === 'running' && (recorded === 'paused' || before === 'paused');
+        return operate(await this.handle(id, reconnect), actual);
+      };
+      const [result] = await Promise.allSettled([apply(before)]);
       if (result.status === 'fulfilled') return result.value;
-      if (result.reason instanceof StorageFailure || !driver.status || await driver.status(id) !== 'reclaimed') throw result.reason;
+      if (result.reason instanceof StorageFailure || !driver.status) throw result.reason;
+      state = await driver.status(id, expected);
+      if (state === 'running' || state === 'paused') {
+        if (state === target && state !== before) return apply(state);
+        throw result.reason;
+      }
     }
     this.reclaimed(id);
+    if (state === 'foreign' && target === 'running') throw new Error('Environment binding changed');
     return undefined;
   }
 
-  private pausedEnvironments(): PausedEnvironment[] {
-    const rows = this.store.db.prepare("SELECT conversation_id, ended_at FROM runs WHERE env_state = 'paused'").all() as Array<{ conversation_id: string; ended_at: number }>;
-    return rows.filter(row => !this.preparing.has(row.conversation_id)).map((row) => ({
-      conversationId: row.conversation_id,
-      pausedAt: row.ended_at,
-      memoryCurrent: async () => (await this.withLiveEnvironment(row.conversation_id, 'paused', handle => handle.memoryCurrent())) ?? 0,
-      reclaim: async () => {
-        const id = row.conversation_id;
-        const stillPaused = () => !this.preparing.has(id) && this.store.db.prepare("SELECT 1 FROM runs WHERE conversation_id=? AND env_state='paused'").get(id);
-        if (!stillPaused()) return;
-        const stopped = await this.withLiveEnvironment(id, 'paused', async handle => {
-          if (!stillPaused()) return false;
-          await handle.reclaim();
-          return true;
-        });
-        if (stopped) this.reclaimed(id);
-      },
-    }));
+  /** A delete or a new run waits for the last reader before taking over this environment. */
+  private async whilePaused<T>(id: string, isPaused: () => boolean, operation: () => Promise<T>): Promise<T | undefined> {
+    if (!isPaused()) return;
+    const previous = this.pausedOperations.get(id);
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.pausedOperations.set(id, promise);
+    try {
+      if (previous) await previous;
+      if (isPaused()) return await operation();
+    } finally {
+      if (this.pausedOperations.get(id) === promise) this.pausedOperations.delete(id);
+      resolve();
+    }
   }
 
-  private async handle(conversationId: string): Promise<EnvHandle> {
+  private pausedEnvironments(): PausedEnvironment[] {
+    const paused = `FROM runs r JOIN conversations c ON c.id=r.conversation_id
+      WHERE r.env_state='paused' AND c.deleted_at IS NULL`;
+    const rows = this.store.db.prepare(`SELECT r.id, r.conversation_id, r.ended_at ${paused}`).all() as
+      Array<{ id: string; conversation_id: string; ended_at: number }>;
+    const current = this.store.db.prepare(`SELECT 1 ${paused} AND r.id=?`);
+    return rows.filter(row => !this.preparing.has(row.conversation_id)).map(row => {
+      const id = row.conversation_id;
+      const isPaused = () => !this.preparing.has(id) && !!current.get(row.id);
+      return {
+        conversationId: id, pausedAt: row.ended_at, isPaused,
+        memoryCurrent: async () => {
+          const bytes = await this.whilePaused(id, isPaused, () =>
+            this.withLiveEnvironment(id, 'paused', async handle => isPaused() ? handle.memoryCurrent() : 0));
+          return isPaused() ? bytes ?? 0 : 0;
+        },
+        reclaim: async () => {
+          await this.whilePaused(id, isPaused, async () => {
+            const stopped = await this.withLiveEnvironment(id, 'paused', async handle => {
+              if (!isPaused()) return false;
+              await handle.reclaim();
+              return true;
+            });
+            if (stopped) this.reclaimed(id);
+          });
+        },
+      };
+    });
+  }
+
+  private async handle(conversationId: string, reconnect: boolean): Promise<EnvHandle> {
     const cached = this.handles.get(conversationId);
-    if (cached) return cached;
+    if (cached && !reconnect) return cached;
     const handle = await this.options.envDriver.open(conversationId);
     this.handles.set(conversationId, handle);
     return handle;
   }
 
-  private workspace(conversationId: string): Workspace {
+  environmentOptions(conversationId: string): EnvironmentOptions {
     const row = this.store.db.prepare('SELECT workspace_kind, workspace_id FROM conversations WHERE id = ?').get(conversationId) as { workspace_kind: Workspace['kind'] | null; workspace_id: string | null };
-    return { kind: row.workspace_kind ?? 'empty', id: row.workspace_id ?? conversationId };
+    return {
+      workspace: { kind: row.workspace_kind ?? 'empty', id: row.workspace_id ?? conversationId },
+      imageVersion: this.options.imageVersion, imageKind: 'task', limits: environmentLimits(this.options.totalMemoryBytes),
+    };
   }
 
   /** The conversation's environment, running, and recorded on this run. */
@@ -863,14 +907,11 @@ export class RunService {
       handle = await this.withLiveEnvironment(conversationId, row.env_state, async (current, state) => {
         if (state === 'paused') await current.resume();
         return current;
-      });
+      }, 'running');
     }
     if (!handle) {
       // A reclaimed environment is created again over the writable layer it kept.
-      handle = await this.options.envDriver.create(conversationId, {
-        workspace: this.workspace(conversationId), imageVersion: this.options.imageVersion, imageKind: 'task',
-        limits: environmentLimits(this.options.totalMemoryBytes),
-      });
+      handle = await this.options.envDriver.create(conversationId, this.environmentOptions(conversationId));
       this.handles.set(conversationId, handle);
       this.envJobs.delete(conversationId);
     }
@@ -888,7 +929,7 @@ export class RunService {
     const paused = await this.withLiveEnvironment(conversationId, recorded, async (handle, state) => {
       if (state === 'running') await handle.pause();
       return true;
-    });
+    }, 'paused');
     if (!paused) return;
     this.store.transaction(() => {
       this.store.db.prepare("UPDATE runs SET env_state = 'paused' WHERE id = ?").run(runId);
@@ -955,6 +996,8 @@ export class RunService {
     const { runId, conversationId } = attempt;
     const previous = this.preparing.get(conversationId);
     if (previous) await previous;
+    const checking = this.pausedOperations.get(conversationId);
+    if (checking) await checking;
     if (this.halted || this.attempts.get(runId) !== attempt) return;
     // Each run starts with the settings synced at this moment.
     const settings = this.options.settings();
@@ -1687,8 +1730,11 @@ export class RunService {
     }
     // A resumed run may wait for settings or a slot before it acquires the environment again.
     if (run.env_state === 'running' || run.env_state === 'paused') {
-      const state = await this.options.envDriver.status?.(run.conversation_id);
-      if (state === 'reclaimed') this.reclaimed(run.conversation_id);
+      const state = await this.options.envDriver.status?.(run.conversation_id, this.environmentOptions(run.conversation_id));
+      if (state === 'reclaimed' || state === 'missing' || state === 'foreign') this.reclaimed(run.conversation_id);
+      if (state === 'missing' || state === 'foreign') {
+        return invalid(new Error(state === 'missing' ? 'Environment is missing' : 'Environment binding changed'));
+      }
     }
     this.store.transaction(() => this.queueContinuation(this.run(run.id)));
   }

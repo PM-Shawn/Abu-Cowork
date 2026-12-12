@@ -508,6 +508,49 @@ it('ends a running record without an attempt before acknowledging stop', async (
   expect(runEvents(ID)).toEqual(['stopped']);
 });
 
+it('waits for an in-flight measurement and discards it when the conversation is deleted', async () => {
+  const workers = observeWorkers();
+  const driver = f.service['options'].envDriver as LocalEnvDriver;
+  driver.memoryBytes = 1024;
+  const { conversationId } = await createGoalTask(f);
+  await advance();
+  await settle(workers[0], 'max_turns');
+  await advance();
+  const [paused] = f.service['pausedEnvironments']();
+  const handle = f.service['handles'].get(conversationId)!;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const measure = handle.memoryCurrent;
+  const measurements = vi.spyOn(handle, 'memoryCurrent').mockImplementationOnce(async () => {
+    entered.resolve();
+    await release.promise;
+    return measure();
+  });
+  const usage = paused.memoryCurrent();
+  await entered.promise;
+  f.store.db.prepare('UPDATE conversations SET deleted_at=? WHERE id=?').run(NOW, conversationId);
+  const detach = f.service.detachEnvironment(conversationId);
+  await vi.advanceTimersByTimeAsync(0);
+  expect.soft(f.service['handles'].has(conversationId)).toBe(true);
+  release.resolve();
+  await detach;
+  expect(await usage).toBe(0);
+  expect(await paused.memoryCurrent()).toBe(0);
+  await paused.reclaim();
+  expect(measurements).toHaveBeenCalledTimes(1);
+  expect(await driver.status(conversationId)).toBe('paused');
+  expect(f.service['handles'].has(conversationId)).toBe(false);
+});
+
+it('propagates an environment service outage during restart', async () => {
+  observeWorkers();
+  await createGoalTask(f);
+  await advance();
+  const failure = new Error('Environment service unavailable');
+  vi.spyOn(LocalEnvDriver.prototype, 'status').mockRejectedValueOnce(failure);
+  await expect(restart(async () => {})).rejects.toBe(failure);
+});
+
 it('reports a failed pause of a live environment to the fatal error handler', async () => {
   const workers = observeWorkers();
   const { conversationId } = await createGoalTask(f);

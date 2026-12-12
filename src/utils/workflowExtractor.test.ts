@@ -8,6 +8,7 @@ import {
   parsePlanSteps,
 } from './workflowExtractor';
 import type { ToolCall } from '@/types';
+import { getToolLabel } from './toolLabels';
 
 describe('workflowExtractor', () => {
   // ── extractWorkflowSteps ──
@@ -17,7 +18,7 @@ describe('workflowExtractor', () => {
       expect(steps).toHaveLength(0);
     });
 
-    it('labels a background command by its purpose, the others by the recorded command', () => {
+    it('labels a background command by its purpose, the others by a plain sentence', () => {
       const steps = extractWorkflowSteps([
         { id: 'tc1', name: 'run_command', input: { command: 'npm run dev', background: true, purpose: '启动预览' }, result: 'exit code: 0' },
         { id: 'tc2', name: 'background_command_output', input: { id: 'bg-0a1b2c3d' }, result: 'status: running', backgroundCommand: { command: 'npm run dev' } },
@@ -25,9 +26,31 @@ describe('workflowExtractor', () => {
       ]);
       expect(steps.map((step) => step.label)).toEqual([
         '启动预览（在后台）',
-        '查看后台命令的输出 npm run dev',
-        '停止后台命令 bg-0a1b2c3d',
+        '查看后台任务的输出',
+        '停止后台任务',
       ]);
+    });
+
+    it('titles every tool call the way the live step title does (one label source)', () => {
+      const inputs: Array<[string, Record<string, unknown>]> = [
+        ['read_file', { path: '/a/b.txt' }],
+        ['delete_file', { path: '/a/old.txt' }],
+        ['list_directory', { path: '/a/docs' }],
+        ['web_search', { query: 'quarterly results' }],
+        ['http_fetch', { url: 'https://example.com/a' }],
+        ['apply_patch', {}],
+        ['delegate_to_agent', { agent_name: 'Reviewer' }],
+        ['custom_tool', {}],
+      ];
+      const steps = extractWorkflowSteps(inputs.map(([name, input], i) => ({ id: `tc${i}`, name, input, result: 'ok' })));
+      expect(steps.map((step) => step.label)).toEqual(
+        inputs.map(([name, input]) => getToolLabel(name, input, 'zh-CN').label),
+      );
+    });
+
+    it('never shows a tool id as a step title', () => {
+      const steps = extractWorkflowSteps([{ id: 'tc1', name: 'custom_tool', input: {}, result: 'ok' }]);
+      expect(steps[0].label).not.toContain('custom_tool');
     });
 
     it('thinking content without duration → running (still in flight)', () => {
@@ -188,7 +211,6 @@ describe('workflowExtractor', () => {
       }];
       const steps = extractWorkflowSteps(toolCalls);
       expect(steps[0].type).toBe('tool');
-      expect(steps[0].label).toContain('custom_tool');
     });
 
     it('maps search tools correctly', () => {

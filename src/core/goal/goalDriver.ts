@@ -181,6 +181,8 @@ export interface DispatchSettleContext {
   retryPolicy?: GoalRetryPolicy;
   /** The host starts saved retries itself, from the stored activation. */
   hostManagesRetryTimer?: boolean;
+  /** A transactional host schedules the next round once its current changes commit. */
+  scheduleRound?: (conversationId: string) => void;
 }
 
 /**
@@ -285,7 +287,7 @@ export async function startNextRound(conversationId: string, handoff?: HandoffRo
 /** Handle one settled run. Hosts can manage retry timers using the stored activation. */
 export function handleDispatchSettled(conversationId: string, result: GoalRunResult, context: DispatchSettleContext): void {
   if (result.reason === 'enqueued' || result.reason === 'suspended' || result.reason === 'stoppedForHandoff') return;
-  const { startedUnder, retryPolicy = 'stopAfter3', hostManagesRetryTimer = false } = context;
+  const { startedUnder, retryPolicy = 'stopAfter3', hostManagesRetryTimer = false, scheduleRound = kickGoalDriver } = context;
   const conversation = getConversationReader().getConversation(conversationId);
   const inFlight = inFlightRounds.get(conversationId);
   let goal = conversation?.goal;
@@ -293,7 +295,7 @@ export function handleDispatchSettled(conversationId: string, result: GoalRunRes
     // Only the round this run was keeps no place; one the new arming started stays.
     if (inFlight && inFlight.goalId === startedUnder?.id && inFlight.revision === startedUnder.revision) inFlightRounds.delete(conversationId);
     // The kick of the resume or of the new goal found this run still going: the goal starts now.
-    if (!getGoalActivation(conversationId, goal.id)?.retry) kickGoalDriver(conversationId);
+    if (!getGoalActivation(conversationId, goal.id)?.retry) scheduleRound(conversationId);
     return;
   }
   inFlightRounds.delete(conversationId);
@@ -369,7 +371,7 @@ export function handleDispatchSettled(conversationId: string, result: GoalRunRes
     }
     case 'continue':
       // Next macrotask: let the settling dispatch finish unwinding first.
-      setTimeout(() => { void startNextRound(conversationId); }, 0);
+      scheduleRound(conversationId);
       return;
   }
 }

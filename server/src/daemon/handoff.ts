@@ -11,7 +11,7 @@ import type { RuntimeLoopState } from '@/core/agent/runtimeContinuation';
 import type { EventLog } from '../link/events';
 import { RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter, Session } from '../link/session';
-import type { Store } from '../store/store';
+import { StorageFailure, type Store } from '../store/store';
 import type { RunService } from './runs';
 import { conversationDirectory, RUN_STATE_FILENAME } from './runState';
 import { INCOMING, removeAfterCommit, renameAfterCommit, requireFinishedFileOps } from './fileOps';
@@ -331,6 +331,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       };
       let staged: Promise<boolean> | undefined;
       const reserve = () => staged ??= stage(id, requestId).then(undefined, (error: unknown) => {
+        if (error instanceof StorageFailure) throw error;
         if (storageFull(error)) publish('diskFull');
         else publish('failed', error instanceof Error ? error.message : String(error));
         return false;

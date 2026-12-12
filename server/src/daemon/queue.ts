@@ -44,7 +44,7 @@ const FILES_UNFINISHED = 'EXISTS (SELECT 1 FROM handoff_file_ops o WHERE o.conve
 
 export function nextRuns(store: Store, slots: number, freshOnly: boolean): string[] {
   return store.db.prepare(`SELECT q.run_id FROM run_queue q JOIN runs r ON r.id = q.run_id
-    WHERE ${freshOnly ? 'r.state_revision IS NULL AND' : ''} NOT (${MOVING_BACK}) AND NOT ${FILES_UNFINISHED}
+    WHERE r.state = 'queued' AND ${freshOnly ? 'r.state_revision IS NULL AND' : ''} NOT (${MOVING_BACK}) AND NOT ${FILES_UNFINISHED}
     ORDER BY q.enqueued_seq LIMIT ?`).all(slots).map(row => String(row.run_id));
 }
 
@@ -61,6 +61,7 @@ export function firstFreshInQueue(store: Store): string | undefined {
 export function queuePositions(store: Store): Array<{ runId: string; conversationId: string; position: number }> {
   const rows = store.db.prepare(`
     SELECT q.run_id AS runId, r.conversation_id AS conversationId FROM run_queue q JOIN runs r ON r.id = q.run_id
+    WHERE r.state = 'queued'
     ORDER BY q.enqueued_seq
   `).all() as Array<{ runId: string; conversationId: string }>;
   return rows.map((row, position) => ({ ...row, position }));

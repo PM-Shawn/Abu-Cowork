@@ -4,6 +4,7 @@ import type { Socket } from 'node:net';
 import { Duplex } from 'node:stream';
 import { TLSSocket, type SecureContext } from 'node:tls';
 import type { BrowserConnectionHandler } from '../link/https';
+import { StorageFailure } from '../store/store';
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const CONNECTION_TIMEOUT_MS = 30_000;
@@ -92,7 +93,8 @@ export function createWebhookServer(options: WebhookOptions) {
   const admit = callCounter(options.now);
   const server = createServer({ requestTimeout: CONNECTION_TIMEOUT_MS, headersTimeout: CONNECTION_TIMEOUT_MS }, (request, response) => {
     const remoteAddr = forwardedAddresses.get(request.socket) ?? request.socket.remoteAddress ?? '';
-    void serveWebhook(request, response, options, admit, remoteAddr).catch(() => {
+    return serveWebhook(request, response, options, admit, remoteAddr).catch((error: unknown) => {
+      if (error instanceof StorageFailure) throw error;
       if (!response.destroyed) reply(response, 500);
     });
   });

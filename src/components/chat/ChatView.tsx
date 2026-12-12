@@ -1,13 +1,13 @@
 import { useState, useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore, useMemo } from 'react';
 import { getConversationAgentState, useChatStore, useActiveConversation } from '@/stores/chatStore';
-import type { Message, ImageAttachment } from '@/types';
+import type { Conversation, Message, MessageContent, ImageAttachment } from '@/types';
+import type { CloudTaskRequest } from '@/core/cloud/uploadRecords';
 import {
   runAgentLoopDispatched,
   type AgentLoopDispatchResult,
 } from '@/core/agent/agentLoopRunner';
 import { AgentLoopDispatchError } from '@/core/agent/agentLoopDispatchError';
 import { buildUserMessageContent } from '@/core/agent/agentLoop';
-import { extractFileReferences } from '@/utils/fileReference';
 import { failureIsOwnedByTranscript, shouldRestoreComposerAfterDispatch } from './composerSendResult';
 import { getPendingCommandConfirmation, resolveCommandConfirmation, subscribeToCommandConfirmation, getPendingFilePermission, resolveFilePermission, subscribeToFilePermission, getPendingWorkspaceRequest, resolveWorkspaceRequest, resolveWorkspaceRequestById, subscribeToWorkspaceRequest, getPendingUserQuestions, subscribeUserQuestion, findQuestionOwningMessage } from '@/core/agent/permissionBridge';
 import { getDefaultImageBackend, useSettingsStore } from '@/stores/settingsStore';
@@ -98,7 +98,12 @@ import HandoffWaitingBar from '@/components/cloud/HandoffWaitingBar';
 import CloudTaskStatus from '@/components/cloud/CloudTaskStatusCard';
 import { cloudConnection } from '@/core/cloud/connection';
 import { CloudDisconnectedError } from '@/core/cloud/client';
-import { sendCloudTaskFromConversation } from '@/core/cloud/cloudTaskRuntime';
+import {
+  cloudSendFailureReason,
+  formatCloudBytes,
+  sendCloudFollowUpFromConversation,
+  sendCloudTaskFromConversation,
+} from '@/core/cloud/cloudTaskRuntime';
 import { cloudConversationOf } from '@/core/cloud/conversationPlace';
 import { useIsCloudConversation } from '@/hooks/useConversationMove';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
@@ -235,6 +240,29 @@ function ConversationLoadError({ convId }: { convId: string }) {
       </div>
     </div>
   );
+}
+
+/**
+ * The files the images of a message sent to the cloud were saved to (`buildUserMessageContent`):
+ * they go to the server with the attached files.
+ */
+function savedImagePaths(content: string | MessageContent[], saveFailed: string): string[] {
+  return typeof content === 'string' ? [] : content.flatMap((block) => {
+    if (block.type !== 'image') return [];
+    if (!block.filePath) throw new Error(saveFailed);
+    return [block.filePath];
+  });
+}
+
+/** What a cloud task runs with: the message it reads, and the model and permission mode of its conversation. */
+function cloudTaskRequest(message: string, conversation: Conversation | undefined): CloudTaskRequest {
+  const settings = useSettingsStore.getState();
+  const model = conversation?.model ?? settings.activeModel;
+  return {
+    message,
+    permissionMode: conversation?.permissionMode ?? settings.permissionMode,
+    model: { providerId: model.providerId, modelId: model.modelId },
+  };
 }
 
 interface ChatViewProps {
@@ -892,26 +920,58 @@ export default function ChatView({
     cloudOptions: CloudSendOptions | undefined,
     onAccepted?: () => void,
   ): Promise<boolean | void> => {
-    if (!cloudOptions) {
+    if (!cloudOptions || cloudOptions.followUp) {
       if (!activeConv) throw new Error('A cloud message needs its conversation');
-      // `tasks.send` carries words only: files go to the server when the task starts.
-      if ((images?.length ?? 0) > 0 || extractFileReferences(text).length > 0) {
-        useToastStore.getState().addToast({ type: 'info', title: t.cloud.attachmentsWithNewTaskOnly });
-        return false;
-      }
       const cloudId = cloudConversationOf(activeConv.id, {
         snapshot: cloudConnection.getSnapshot(), handoff: useHandoffStore.getState(), cloudTasks: useCloudTaskStore.getState(),
       });
       // The task is still being sent: the message stays in the composer until the task exists.
       if (!cloudId) return false;
-      try {
-        await cloudConnection.call('tasks.send', { conversationId: cloudId, message: text, clientRequestId: crypto.randomUUID() });
-      } catch (error) {
-        if (!(error instanceof CloudDisconnectedError)) throw error;
-        useToastStore.getState().addToast({ type: 'error', title: t.cloud.serverOffline, message: t.cloud.serverOfflineHint });
+      const messageId = crypto.randomUUID();
+      const attachedFiles = cloudOptions?.files ?? [];
+      const taskMessage = cloudOptions ? cloudOptions.taskMessage : text;
+      const hasAttachments = (images?.length ?? 0) > 0 || attachedFiles.length > 0;
+      if (!hasAttachments) {
+        try {
+          await cloudConnection.call('tasks.send', { conversationId: cloudId, message: taskMessage, clientRequestId: messageId });
+        } catch (error) {
+          if (!(error instanceof CloudDisconnectedError)) throw error;
+          useToastStore.getState().addToast({ type: 'error', title: t.cloud.serverOffline, message: t.cloud.serverOfflineHint });
+          return false;
+        }
+        useChatStore.getState().addMessage(activeConv.id, { id: messageId, role: 'user', content: text, timestamp: Date.now() });
+        onAccepted?.();
+        return;
+      }
+      const content = await buildUserMessageContent(activeConv.id, text, images);
+      const outcome = await sendCloudFollowUpFromConversation(cloudConnection, activeConv.id, cloudId, {
+        message: taskMessage,
+        messageId,
+        attachments: [...attachedFiles, ...savedImagePaths(content, t.chat.messageSaveFailed)],
+        task: cloudTaskRequest(taskMessage, activeConv),
+      });
+      if (outcome.status === 'noSpace') {
+        useToastStore.getState().addToast({
+          type: 'error',
+          title: format(t.cloud.notEnoughSpace, {
+            needed: formatCloudBytes(outcome.neededBytes),
+            free: formatCloudBytes(outcome.freeBytes),
+          }),
+        });
         return false;
       }
-      useChatStore.getState().addMessage(activeConv.id, { id: crypto.randomUUID(), role: 'user', content: text, timestamp: Date.now() });
+      if (outcome.status === 'failed') {
+        if (outcome.failure.kind === 'offline') {
+          useToastStore.getState().addToast({ type: 'error', title: t.cloud.serverOffline, message: t.cloud.serverOfflineHint });
+        } else {
+          useToastStore.getState().addToast({
+            type: 'error',
+            title: format(t.cloud.uploadFailed, { reason: cloudSendFailureReason(t, outcome.failure) }),
+          });
+        }
+        return false;
+      }
+      useChatStore.getState().addMessage(activeConv.id, { id: messageId, role: 'user', content, timestamp: Date.now() });
       onAccepted?.();
       return;
     }
@@ -919,14 +979,9 @@ export default function ChatView({
     const convId = createConversation(localFolderPath);
     const conversation = useChatStore.getState().conversations[convId];
     const settings = useSettingsStore.getState();
-    const model = conversation?.model ?? settings.activeModel;
     const messageId = crypto.randomUUID();
     const request = {
-      task: {
-        message: cloudOptions.taskMessage,
-        permissionMode: conversation?.permissionMode ?? settings.permissionMode,
-        model: { providerId: model.providerId, modelId: model.modelId },
-      },
+      task: cloudTaskRequest(cloudOptions.taskMessage, conversation),
       localFolderPath,
       ...(cloudOptions.cloudFolderId ? { cloudFolderId: cloudOptions.cloudFolderId } : {}),
       attachments: cloudOptions.files,
@@ -938,11 +993,7 @@ export default function ChatView({
     // The images show in the message as in any conversation, from the files they are saved to;
     // those files go to the server with the attached ones.
     const content = await buildUserMessageContent(convId, text, images);
-    const imagePaths = typeof content === 'string' ? [] : content.flatMap((block) => {
-      if (block.type !== 'image') return [];
-      if (!block.filePath) throw new Error(t.chat.messageSaveFailed);
-      return [block.filePath];
-    });
+    const imagePaths = savedImagePaths(content, t.chat.messageSaveFailed);
     useChatStore.getState().addMessage(convId, { id: messageId, role: 'user', content, timestamp: Date.now() });
     onAccepted?.();
     if (!settings.sidebarCollapsed) settings.toggleSidebar();

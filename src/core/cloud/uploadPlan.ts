@@ -7,7 +7,8 @@
 import { RpcErrorCode, uploadChunkSizes, uploadSpaceNeeded, type BulkUploadAck } from '@abu/protocol';
 import { CloudRpcError, type CloudClient } from './client';
 import type { CloudAction } from './bridge';
-import type { CloudAttachment } from './attachments';
+import { attachmentFolder, messageWithAttachments, planCloudAttachments, type CloudAttachment } from './attachments';
+import { addAttachmentsToCloudFolder, type PickedFile } from './cloudFolders';
 import { uploadBytes, uploadScans, type CloudTaskRequest, type FolderScan, type UploadPatch, type UploadRecord } from './uploadRecords';
 
 export { UPLOAD_EXCLUDED_NAMES } from './uploadExclusions';
@@ -30,6 +31,11 @@ export interface UploadProgress {
 export type SendResult =
   | { status: 'created'; conversationId: string; queuePosition?: number }
   /** The folder is larger than the server's free space; both numbers are shown (S3). */
+  | { status: 'noSpace'; neededBytes: number; freeBytes: number };
+
+export type FollowUpSendResult =
+  | { status: 'sent' }
+  /** The attachments are larger than the server's free space; the message is not sent. */
   | { status: 'noSpace'; neededBytes: number; freeBytes: number };
 
 /** A chunk the server would not take: the folder changed, or the bytes arrived damaged. */
@@ -131,7 +137,8 @@ export async function uploadPreparedFolder(deps: CloudTaskDeps, prepared: Upload
   const totalBytes = uploadBytes(record);
   const sizes = uploadChunkSizes(files);
   const begun = await deps.call('uploads.begin', {
-    files: files.map(({ localPath: _local, ...file }) => file) as never,
+    files: files.map(({ localPath: _local, dev: _dev, ino: _ino, ...file }) => file) as never,
+    ...(record.attachmentConversationId ? { conversationId: record.attachmentConversationId } : {}),
     clientRequestId: record.clientRequestId,
   });
   // The server checks the space with the rule `checkSpace` uses, counting what it already holds.
@@ -202,14 +209,174 @@ export function unfinishedUploads(deps: CloudTaskDeps): Promise<UploadRecord[]> 
 export async function resumeCloudTasks(deps: CloudTaskDeps, onProgress: (record: UploadRecord, progress: UploadProgress) => void = () => {}) {
   const results: Array<{ record: UploadRecord; result: SendResult }> = [];
   for (const record of await unfinishedUploads(deps)) {
-    if (record.state !== 'uploading' || record.handoffConversationId) continue;
+    if (record.state !== 'uploading' || record.handoffConversationId || record.attachmentConversationId) continue;
     results.push({ record, result: await sendCloudTask(deps, record, (progress) => onProgress(record, progress)) });
   }
   return results;
 }
 
+/** Cloud conversations whose follow-up message this window is sending, with how many at once. */
+const followUpsSending = new Map<string, number>();
+
+/**
+ * Whether this window is sending a follow-up message of `conversationId`. The upload record of a
+ * follow-up's attachments lives only while its message is sent: one found while none is sent was
+ * left by a window that closed or reloaded, and its message is not sent again.
+ */
+export function sendingFollowUp(conversationId: string): boolean {
+  return followUpsSending.has(conversationId);
+}
+
+/** A follow-up message whose attachments are on the server and whose `tasks.send` got no answer. */
+interface CommittedFollowUp {
+  messageId: string;
+  message: string;
+  /** Where `tasks.send` names the attachments, under `.abu-attachments/<messageId>/`. */
+  paths: string[];
+  /** The digests of the attachments, sorted. */
+  sha256: string[];
+}
+
+/**
+ * Follow-up messages of this window whose attachments the server holds and whose `tasks.send` got
+ * no answer, by server and conversation. The same words sent again with files of the same bytes
+ * go under the first message id and name the files already there: the server answers a
+ * `tasks.send` it took before with its first answer, and keeps one copy of the files. A message
+ * folder no `tasks.send` ever names is removed by the server after `UPLOAD_IDLE_MS`.
+ */
+const committedFollowUps = new Map<string, CommittedFollowUp>();
+
+const sortedDigests = (digests: readonly string[]) => [...digests].sort();
+
+/** The digests of the files a message attaches, sorted, as the main process reads them. */
+async function attachmentDigests(deps: CloudTaskDeps, attachments: readonly CloudAttachment[]): Promise<string[]> {
+  const digests: string[] = [];
+  for (const attachment of attachments) digests.push((await deps.host<PickedFile>('file.describe', { serverId: deps.serverId, path: attachment.source })).sha256);
+  return sortedDigests(digests);
+}
+
+/** Whether a message sends again the words and the files of `kept`. */
+async function sendsAgain(deps: CloudTaskDeps, kept: CommittedFollowUp | undefined, message: string, attachments: readonly CloudAttachment[]) {
+  if (!kept || kept.message !== message || kept.sha256.length !== attachments.length) return false;
+  const digests = await attachmentDigests(deps, attachments);
+  return digests.every((digest, index) => digest === kept.sha256[index]);
+}
+
+/**
+ * Puts the attachments of a follow-up message into `.abu-attachments/<messageId>/` of the
+ * conversation's folder: into its cloud folder for a task that works in one
+ * (`addAttachmentsToCloudFolder`), else as an upload into the conversation (`uploads.begin` with
+ * `conversationId`). An upload that does not finish is given up on the server (`abortUpload`).
+ * Returns the digests of the files, or `noSpace`.
+ */
+async function putFollowUpAttachments(
+  deps: CloudTaskDeps,
+  input: { conversationId: string; message: string; messageId: string; cloudFolderId?: string; task: CloudTaskRequest },
+  plan: ReturnType<typeof planCloudAttachments>,
+  onProgress: (progress: UploadProgress) => void,
+): Promise<{ status: 'committed'; sha256: string[] } | Extract<FollowUpSendResult, { status: 'noSpace' }>> {
+  if (input.cloudFolderId) {
+    const put = await addAttachmentsToCloudFolder(deps, input.cloudFolderId, plan.staged, input.messageId);
+    return { status: 'committed', sha256: sortedDigests(put.map((file) => file.sha256)) };
+  }
+  followUpsSending.set(input.conversationId, (followUpsSending.get(input.conversationId) ?? 0) + 1);
+  try {
+    const prepared = await deps.host<UploadRecord>('upload.prepare', {
+      serverId: deps.serverId,
+      root: null,
+      task: { ...input.task, message: messageWithAttachments(input.message, plan.paths) },
+      attachments: plan.staged,
+      attachmentGroup: input.messageId,
+      attachmentConversationId: input.conversationId,
+    });
+    let settled = false;
+    try {
+      const uploaded = await uploadPreparedFolder(deps, prepared, onProgress);
+      settled = true;
+      if (uploaded.status === 'noSpace') return uploaded;
+      return { status: 'committed', sha256: sortedDigests(uploadScans(prepared).flatMap((part) => part.files.map((file) => file.sha256))) };
+    } finally {
+      // The committed files belong to the conversation now, and the server answered `noSpace`
+      // keeping nothing; an upload that stopped short is given up.
+      if (settled) await forgetUpload(deps, prepared);
+      else await abortUpload(deps, prepared);
+    }
+  } finally {
+    const sending = followUpsSending.get(input.conversationId)! - 1;
+    if (sending === 0) followUpsSending.delete(input.conversationId);
+    else followUpsSending.set(input.conversationId, sending);
+  }
+}
+
+/**
+ * Sends a later message of a cloud conversation with the files of this computer it attaches. The
+ * attachments go first into `.abu-attachments/<messageId>/` of the conversation's folder, with
+ * the rules of a new task (`planCloudAttachments`, `putFollowUpAttachments`). Then `tasks.send`
+ * names them, and the server writes the message the task reads. Nothing is sent when they do not
+ * fit on the server (`noSpace`). A message sent again after its `tasks.send` got no answer goes
+ * under its first id with the files already there (`committedFollowUps`).
+ */
+export async function sendCloudFollowUpMessage(
+  deps: CloudTaskDeps,
+  input: {
+    conversationId: string;
+    message: string;
+    messageId: string;
+    attachments: readonly string[];
+    cloudFolderId?: string;
+    task: CloudTaskRequest;
+  },
+  onProgress: (progress: UploadProgress) => void = () => {},
+): Promise<FollowUpSendResult> {
+  const key = `${deps.serverId}:${input.conversationId}`;
+  const kept = committedFollowUps.get(key);
+  committedFollowUps.delete(key);
+  const plan = planCloudAttachments(input.attachments, null, input.messageId);
+  let sending: CommittedFollowUp | null = null;
+  if (plan.staged.length > 0 && await sendsAgain(deps, kept, input.message, plan.staged)) {
+    sending = kept!;
+  } else if (plan.staged.length > 0) {
+    const put = await putFollowUpAttachments(deps, input, plan, onProgress);
+    if (put.status === 'noSpace') return put;
+    sending = {
+      messageId: input.messageId, message: input.message, sha256: put.sha256,
+      paths: plan.staged.map((item) => `${attachmentFolder(input.messageId)}/${item.name}`),
+    };
+  }
+  try {
+    await deps.call('tasks.send', {
+      conversationId: input.conversationId,
+      message: input.message,
+      ...(sending ? { attachments: sending.paths } : {}),
+      clientRequestId: sending?.messageId ?? input.messageId,
+    });
+  } catch (error) {
+    // The server's answer stands for its message id; without one the message goes again under it.
+    if (sending && !(error instanceof CloudRpcError)) committedFollowUps.set(key, sending);
+    throw error;
+  }
+  return { status: 'sent' };
+}
+
+/** Forgets an upload on this computer; what the server kept of it stays there. */
 export function forgetUpload(deps: CloudTaskDeps, record: UploadRecord): Promise<null> {
   return deps.host<null>('upload.forget', { serverId: deps.serverId, clientRequestId: record.clientRequestId });
+}
+
+/**
+ * Gives up an upload this computer began: the server removes what it kept and frees its place
+ * among this computer's unfinished uploads (`uploads.abort`), then the record here is forgotten.
+ * The upload is named by the `uploadId` the record of the main process notes, else by the
+ * request that began it, whose answer may have been lost (`beginRequestId`, the record's
+ * `clientRequestId`). A record whose upload the server did not take back stays for the next attempt.
+ * After an answer of `noSpace` the server kept nothing, and is not asked.
+ */
+export async function abortUpload(deps: CloudTaskDeps, record: UploadRecord): Promise<null> {
+  const current = (await unfinishedUploads(deps)).find((entry) => entry.clientRequestId === record.clientRequestId);
+  if (current?.state !== 'noSpace') await deps.call('uploads.abort', current?.uploadId
+    ? { uploadId: current.uploadId, clientRequestId: deps.newRequestId() }
+    : { beginRequestId: record.clientRequestId, clientRequestId: deps.newRequestId() });
+  return forgetUpload(deps, record);
 }
 
 /** A task without a folder from this computer: a new empty folder, or a cloud folder. */

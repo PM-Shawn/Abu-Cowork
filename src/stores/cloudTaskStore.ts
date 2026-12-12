@@ -40,6 +40,7 @@ export interface CloudConversationState {
   status: CloudRunState;
   updatedAt: number;
   workspaceKind?: 'upload' | 'cloudFolder' | 'empty';
+  cloudFolderId?: string;
   origin?: { deviceId: string; path?: string };
   writeBackPending?: boolean;
   queuePosition?: number;
@@ -204,6 +205,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
               deviceId: existing?.deviceId,
               updatedAt: existing?.updatedAt ?? 0,
               workspaceKind: existing?.workspaceKind,
+              cloudFolderId: existing?.cloudFolderId,
               origin: existing?.origin,
               writeBackPending: existing?.writeBackPending,
               status: runState,

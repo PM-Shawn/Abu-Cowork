@@ -8,11 +8,13 @@ import cloudTransfersSql from '../../migrations/0004_cloud_transfers.sql?raw';
 import handoffStorageSql from '../../migrations/0005_handoff_storage.sql?raw';
 import locationEpochSql from '../../migrations/0006_location_epoch.sql?raw';
 import conversationFilesDeletedSql from '../../migrations/0007_conversation_files_deleted.sql?raw';
+import attachmentMessagesSql from '../../migrations/0008_attachment_messages.sql?raw';
 import { createSecretBox, type SecretBox } from './secrets';
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 const MIGRATIONS: readonly string[] = [
-  initSql, automationsSql, externalOpsRemindedAtSql, cloudTransfersSql, handoffStorageSql, locationEpochSql, conversationFilesDeletedSql,
+  initSql, automationsSql, externalOpsRemindedAtSql, cloudTransfersSql, handoffStorageSql,
+  locationEpochSql, conversationFilesDeletedSql, attachmentMessagesSql,
 ];
 /** The version whose migration adds `conversations.location_epoch`. */
 const LOCATION_EPOCH_VERSION = MIGRATIONS.indexOf(locationEpochSql) + 1;

@@ -4,6 +4,7 @@ import type { FsDirEntry, FsStat } from '@/core/tools/fsBridge';
 import { FileOperationDenied, type ToolFileAccess } from '@/core/tools/fileOperation';
 import { EnvPathNotFound, toEnvPath, type EnvFiles } from './envFiles';
 import { extractEnvDocument } from './envFileDocument';
+import { fitImageToWidth } from './envImage';
 
 const MAX_READ_BYTES = 64 * 1024 * 1024;
 const MAX_WALK_ENTRIES = 10_000;
@@ -121,7 +122,14 @@ export function createEnvFileAccess(env: EnvFiles, input: Readonly<Record<string
       return { searchable: true, matches, bytesRead: bytes.byteLength };
     },
     runProcessor: async target => ({ stdout: await extractEnvDocument(target, await readFile(target)), stderr: '', code: 0 }),
-    processImage: async () => unavailable('image processing'),
+    // Only `fit-width` into memory, the one operation `read_file` asks for; the bytes come
+    // through the environment like any read.
+    processImage: async (target, outputPath, operation, params) => {
+      if (operation !== 'fit-width' || outputPath !== null) unavailable(`image processing (${operation})`);
+      const scaled = await fitImageToWidth(await readFile(target), params);
+      assertActive();
+      return scaled;
+    },
     openDocument: async () => unavailable('open-document detection'),
     prepareDelete: async () => unavailable('deletion to the trash'),
     moveToTrash: async () => unavailable('deletion to the trash'),

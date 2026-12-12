@@ -27,14 +27,17 @@ import { deviceOnlyConnectors } from './migrationManifest';
 import { finishMoveBack, keepCloudTaskConversation } from './handoff';
 import { serverConversationId, useHandoffStore } from './handoffStore';
 import {
+  abortUpload,
   forgetUpload,
   prepareCloudTask,
+  sendCloudFollowUpMessage,
   sendCloudTask,
+  sendingFollowUp,
   startCloudTask,
   unfinishedUploads,
   type CloudTaskDeps,
 } from './uploadPlan';
-import { uploadBytes, type FileChange, type UploadRecord } from './uploadRecords';
+import { uploadBytes, type CloudTaskRequest, type FileChange, type UploadRecord } from './uploadRecords';
 import {
   chooseSaveFolder,
   chooseWriteBackFolder,
@@ -154,6 +157,19 @@ function showWriteBackResult(result: WriteBackResult): void {
   if (localId) showWriteBackInConversation(localId, result);
 }
 
+/** Why a send failed, in the words the conversation shows. */
+export function cloudSendFailureReason(t: TranslationDict, failure: CloudSendFailure | undefined): string {
+  switch (failure?.kind) {
+    case 'offline': return t.cloud.serverOffline;
+    case 'excluded': return t.cloud.cloudFileExcluded;
+    case 'nameConflict': return t.cloud.excludedNameConflict;
+    case 'nameTakenByFolder': return t.cloud.nameTakenByFolder;
+    case 'nameTakenByFile': return t.cloud.nameTakenByFile;
+    case 'other': return failure.message;
+    case undefined: return '';
+  }
+}
+
 function sendFailure(error: unknown): CloudSendFailure {
   if (error instanceof CloudDisconnectedError) return { kind: 'offline' };
   if (error instanceof CloudHostError && error.code === 'excluded') return { kind: 'excluded' };
@@ -164,6 +180,62 @@ function sendFailure(error: unknown): CloudSendFailure {
   // A file in the cloud folder holds the name of a folder on the attachment's way.
   if (error instanceof CloudRpcError && error.code === RpcErrorCode.nameTakenByFile) return { kind: 'nameTakenByFile' };
   return { kind: 'other', message: error instanceof Error ? error.message : String(error) };
+}
+
+export type CloudFollowUpOutcome =
+  | { status: 'sent' }
+  | { status: 'noSpace'; neededBytes: number; freeBytes: number }
+  | { status: 'failed'; failure: CloudSendFailure };
+
+/** The cloud folder a cloud conversation works in, read from the server when this computer has not listed it yet. */
+async function conversationCloudFolder(deps: CloudTaskDeps, cloudId: string): Promise<string | undefined> {
+  const known = useCloudTaskStore.getState().conversations[cloudId];
+  const item = known?.workspaceKind !== undefined
+    ? known
+    : (await deps.call('conversations.list', {})).items.find((entry) => entry.id === cloudId);
+  return item?.cloudFolderId;
+}
+
+/**
+ * Sends a later message of the cloud conversation `cloudId` with the files it attaches
+ * (`sendCloudFollowUpMessage`); the conversation `localId` shows the upload while it lasts. A
+ * failure is answered with what the person is told, as a failed new task is (`sendFailure`).
+ */
+export async function sendCloudFollowUpFromConversation(
+  connection: CloudConnection,
+  localId: string,
+  cloudId: string,
+  input: {
+    message: string;
+    messageId: string;
+    attachments: string[];
+    task: CloudTaskRequest;
+  },
+): Promise<CloudFollowUpOutcome> {
+  const deps = createCloudTaskDeps(connection);
+  if (!deps) throw new Error('No cloud server is paired');
+  const request: CloudSendRequest = { task: input.task, localFolderPath: null, attachments: input.attachments, messageId: input.messageId };
+  const store = useCloudTaskStore.getState();
+  store.setSend(localId, { phase: 'preparing', sentBytes: 0, totalBytes: 0, request });
+  try {
+    const cloudFolderId = await conversationCloudFolder(deps, cloudId);
+    return await sendCloudFollowUpMessage(deps, {
+      conversationId: cloudId,
+      message: input.message,
+      messageId: input.messageId,
+      attachments: input.attachments,
+      ...(cloudFolderId ? { cloudFolderId } : {}),
+      task: input.task,
+    }, (progress) => {
+      store.setSend(localId, { phase: 'uploading', sentBytes: progress.sentBytes, totalBytes: progress.totalBytes, request });
+    });
+  } catch (error) {
+    const failure = sendFailure(error);
+    if (failure.kind === 'other') console.error('[cloud] sending a message with attachments failed', error);
+    return { status: 'failed', failure };
+  } finally {
+    store.setSend(localId, null);
+  }
 }
 
 /**
@@ -238,12 +310,20 @@ function joinConversation(localId: string, cloudId: string, queuePosition: numbe
   store.setUploadRequest(localId, null);
 }
 
-/** Gives up a cloud send that did not go through, so the task can run on this computer (「改用这台电脑」). */
+/**
+ * Gives up a cloud send that did not go through, so the task can run on this computer
+ * (「改用这台电脑」). While connected the server gives up what it kept of the upload
+ * (`abortUpload`); without a connection the record here is forgotten, and the server removes the
+ * upload once no one has touched it for `UPLOAD_IDLE_MS`.
+ */
 export async function abandonCloudSend(connection: CloudConnection, localId: string): Promise<void> {
   const store = useCloudTaskStore.getState();
   const record = store.sends[localId]?.record;
   const deps = createCloudTaskDeps(connection);
-  if (record && deps) await forgetUpload(deps, record);
+  if (record && deps) {
+    if (connection.getSnapshot().status === 'connected') await abortUpload(deps, record);
+    else await forgetUpload(deps, record);
+  }
   store.setSend(localId, null);
   store.setUploadRequest(localId, null);
 }
@@ -342,6 +422,12 @@ export function startCloudTaskWatch(
     for (const record of await unfinishedUploads(deps)) {
       // The folder of a conversation moving to the cloud belongs to that move (`handoffToCloud`).
       if (record.handoffConversationId) continue;
+      if (record.attachmentConversationId !== undefined) {
+        // The attachments of a message are sent with it; a window that stopped sending them left
+        // this record, and the server gives up what it kept of them.
+        if (!sendingFollowUp(record.attachmentConversationId)) await abortUpload(deps, record);
+        continue;
+      }
       const [localId, upload] = uploadRequests.find(([, entry]) => entry.clientRequestId === record.clientRequestId) ?? [];
       // The record already holds the attachments and the message that names them.
       const request = upload ? { task: record.task, localFolderPath: record.scan?.root ?? null, attachments: [], messageId: upload.messageId } : undefined;

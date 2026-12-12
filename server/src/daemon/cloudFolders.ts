@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, copyFileSync, fchmodSync, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, unlinkSync, type Stats } from 'node:fs';
 import { join } from 'node:path';
-import { methods, portablePathKey, RpcErrorCode } from '@abu/protocol';
+import { methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
 import { environmentId } from '../env/driver';
 import type { MethodRouter } from '../link/session';
@@ -10,7 +10,7 @@ import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
 import { inFolder } from './heldFolder';
 import { heldEntries, offerFolderFile, readInFolder } from './results';
-import { nameKey, namesInside, workspaceDirectory } from './workspaces';
+import { nameKey, namesInside, spelledAsIs, workspaceDirectory } from './workspaces';
 
 type PutParams = z.output<(typeof methods)['cloudFolders.files.put']['params']>;
 type FolderFile = z.input<(typeof methods)['cloudFolders.files.list']['result']>['items'][number];
@@ -29,13 +29,6 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
     const row = store.db.prepare('SELECT id FROM cloud_folders WHERE id = ? AND deleted_at IS NULL').get(folderId);
     if (!row) throw new RpcFailure(RpcErrorCode.notFound, 'Cloud folder not found');
     return workspaceDirectory(store.dataDir, 'cloudFolder', folderId);
-  }
-
-  /** Refuses `name` when `names` hold another spelling of it that some computer takes for the same file. */
-  function spelledAsIs(names: string[], name: string, path: string): void {
-    const key = portablePathKey(name);
-    const other = names.find((entry) => entry !== name && portablePathKey(entry) === key);
-    if (other !== undefined) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} and ${other} are one name on some computers`);
   }
 
   /** Refuses a put onto `existing` unless it is a file; a folder there has an answer of its own. */

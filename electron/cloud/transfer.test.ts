@@ -1,13 +1,20 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { isExcludedFromUpload } from '@/core/cloud/uploadExclusions';
+import { SENSITIVE_HOME_PATHS, WINDOWS_SENSITIVE_HOME_PATHS } from '@/core/tools/sensitivePaths';
+import { CHUNK_BYTES, scan } from './scanWorker.cjs';
 import { createTemporaryNames } from './temporaryNames.cjs';
 import { asideName, createTransferHost } from './transfer.cjs';
 import { createUploadRecords } from './uploadRecords.cjs';
 import { createWriteBackCopies } from './writeBackCopies.cjs';
 
 const scratch = path.join(process.cwd(), '.agent', 'cloud-transfer-tests');
+/** The module object the main process calls, so a test can act between its steps. */
+const fsModule = createRequire(import.meta.url)('node:fs/promises') as typeof fs;
 const SHA = 'b'.repeat(64);
 const server = { serverId: 'server-1' };
 const noWrites = { select: async () => { throw new Error('No write expected'); } };
@@ -21,15 +28,17 @@ describe('cloud transfer host checks', () => {
   let dataDir: string;
   let records: ReturnType<typeof createUploadRecords>;
   let host: ReturnType<typeof createTransferHost>;
+  const openBulk = vi.fn(async () => { throw new Error('No connection expected'); });
 
   beforeEach(async () => {
+    openBulk.mockClear();
     await fs.mkdir(scratch, { recursive: true });
     dataDir = await fs.realpath(await fs.mkdtemp(path.join(scratch, 'host-')));
     records = createUploadRecords(path.join(dataDir, 'app'));
     host = createTransferHost({
       dataDir: path.join(dataDir, 'app'), records,
       publisher: noWrites,
-      openBulk: async () => { throw new Error('No connection expected'); },
+      openBulk,
       pairedServerId: () => server.serverId,
       chooseFolder: async () => { throw new Error('No dialog expected'); },
       copies: copiesOf(path.join(dataDir, 'app'), records),
@@ -203,6 +212,32 @@ describe('cloud transfer host checks', () => {
     await expect(host.dispatch('file.describe', { path: key }, server)).rejects.toMatchObject({ code: 'excluded' });
   });
 
+  it.skipIf(process.platform === 'win32')('judges a file added to a cloud folder by where a link among its folders leads, and refuses a link as the file', async () => {
+    const ssh = path.join(dataDir, 'home', '.ssh');
+    await fs.mkdir(ssh, { recursive: true });
+    await fs.writeFile(path.join(ssh, 'config'), 'secret');
+    await fs.symlink(ssh, path.join(dataDir, 'shortcut'));
+    await expect(host.dispatch('file.describe', { path: path.join(dataDir, 'shortcut', 'config') }, server)).rejects.toMatchObject({ code: 'excluded' });
+    await fs.writeFile(path.join(dataDir, 'notes.txt'), 'notes');
+    await fs.symlink(path.join(dataDir, 'notes.txt'), path.join(dataDir, 'link.txt'));
+    await expect(host.dispatch('file.describe', { path: path.join(dataDir, 'link.txt') }, server)).rejects.toMatchObject({ code: 'invalid' });
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses to send a picked file put in place of another after it was picked', async () => {
+    const notes = path.join(dataDir, 'notes.txt');
+    await fs.writeFile(notes, 'notes');
+    const picked = await host.dispatch('file.describe', { path: notes }, server);
+    await fs.rm(notes);
+    await fs.writeFile(path.join(dataDir, 'secret.txt'), 'other');
+    await fs.symlink(path.join(dataDir, 'secret.txt'), notes);
+    await expect(host.dispatch('file.send', { token: picked.token, header: { transferId: 't', kind: 'upload', offset: 0 } }, server))
+      .rejects.toMatchObject({ code: 'sourceChanged' });
+    await fs.rm(notes);
+    await fs.writeFile(notes, 'fresh');
+    await expect(host.dispatch('file.send', { token: picked.token, header: { transferId: 't', kind: 'upload', offset: 0 } }, server))
+      .rejects.toMatchObject({ code: 'sourceChanged' });
+  });
+
   it.skipIf(process.platform === 'win32')('refuses to add a file that has another hard link, as a folder scan leaves it out', async () => {
     const notes = path.join(dataDir, 'notes.txt');
     await fs.writeFile(notes, 'notes');
@@ -231,6 +266,587 @@ describe('cloud transfer host checks', () => {
     await expect(host.dispatch('upload.chunk', { clientRequestId: prepared.clientRequestId, chunkSha256: prepared.scan.files[0].chunks[0],
       header: { transferId: 't', kind: 'upload', offset: 0 } }, server))
       .rejects.toMatchObject({ code: 'hardLink', message: expect.stringContaining('hard link') });
+  });
+
+  describe.each(['upload.scan', 'upload.chunk', 'file.describe', 'file.send', 'attachment staging'])('%s source identity', (action) => {
+    const task = { message: 'm', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } };
+    const header = { transferId: 't', kind: 'upload', offset: 0 };
+    let file: string;
+    let run: () => Promise<unknown>;
+
+    beforeEach(async () => {
+      const root = path.join(dataDir, 'project');
+      file = path.join(root, 'sub', 'report');
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      await fs.writeFile(file, 'outside');
+      if (action === 'upload.scan') {
+        run = () => scan(root, process.platform, () => {});
+      } else if (action === 'upload.chunk') {
+        const prepared = await host.dispatch('upload.prepare', { root, task }, server);
+        run = () => host.dispatch(action, {
+          clientRequestId: prepared.clientRequestId, chunkSha256: prepared.scan.files[0].chunks[0], header,
+        }, server);
+      } else if (action === 'file.send') {
+        const { token } = await host.dispatch('file.describe', { path: file }, server);
+        run = () => host.dispatch(action, { token, header }, server);
+      } else if (action === 'file.describe') {
+        run = () => host.dispatch(action, { path: file }, server);
+      } else {
+        run = () => host.dispatch('upload.prepare', { root: null, task, attachments: [{ source: file, name: 'report' }] }, server);
+      }
+    });
+
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    async function expectRefusal() {
+      await expect(run()).rejects.toMatchObject({ code: 'sourceChanged' });
+      expect(openBulk).not.toHaveBeenCalled();
+      if (action === 'attachment staging') {
+        expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+        expect(records.list('upload', server.serverId)).toEqual([]);
+      }
+    }
+
+    it('rejects a temporary parent link removed immediately after open without reading', async () => {
+      const sub = path.dirname(file);
+      const saved = path.join(dataDir, 'saved');
+      const outside = path.join(dataDir, '.ssh');
+      await fs.mkdir(outside);
+      const open = fsModule.open;
+      const redirected: fs.FileHandle[] = [];
+      vi.spyOn(fsModule, 'open').mockImplementation(async (...args) => {
+        if (args[0] !== file) return open(...args);
+        // Keep the recorded inode and digest at the other end of the temporary link.
+        await fs.rename(file, path.join(outside, 'report'));
+        await fs.writeFile(file, 'inside!');
+        await fs.rename(sub, saved);
+        await fs.symlink(outside, sub, 'junction');
+        const handle = await open(...args);
+        await fs.unlink(sub);
+        await fs.rename(saved, sub);
+        redirected.push(handle);
+        vi.spyOn(handle, 'read');
+        return handle;
+      });
+      await expectRefusal();
+      expect(redirected).toHaveLength(1);
+      expect(redirected[0].read).not.toHaveBeenCalled();
+    });
+
+    it('rejects a path replaced during the read', async () => {
+      const open = fsModule.open;
+      let replaced = false;
+      vi.spyOn(fsModule, 'open').mockImplementation(async (...args) => {
+        const handle = await open(...args);
+        if (args[0] === file) {
+          const read = handle.read.bind(handle);
+          vi.spyOn(handle, 'read').mockImplementationOnce(async (...params) => {
+            const result = await read(...params);
+            await fs.rename(file, path.join(dataDir, 'moved'));
+            await fs.writeFile(file, 'inside!');
+            replaced = true;
+            return result;
+          });
+        }
+        return handle;
+      });
+      await expectRefusal();
+      expect(replaced).toBe(true);
+    });
+  });
+
+  it('refuses file.send before writing any bytes when a .key file is rewritten in-place with private key bytes after file.describe', async () => {
+    const sentPayloads: Buffer[] = [];
+    let openedStreams = 0;
+    const bulkHost = createTransferHost({
+      dataDir: path.join(dataDir, 'bulk-key'),
+      records,
+      publisher: noWrites,
+      openBulk: async () => ({
+        async openStream() {
+          openedStreams += 1;
+          let first = true;
+          let answered = false;
+          const chunks: Buffer[] = [];
+          return {
+            write: async (bytes: Uint8Array) => {
+              if (first) { first = false; return; }
+              chunks.push(Buffer.from(bytes));
+            },
+            finish: async () => { sentPayloads.push(Buffer.concat(chunks)); },
+            read: async () => {
+              if (answered) return null;
+              answered = true;
+              return Buffer.from('{"ok":true}\n');
+            },
+          };
+        },
+        closed: async () => null,
+        close: async () => {},
+      }),
+      pairedServerId: () => server.serverId,
+      chooseFolder: async () => { throw new Error('No dialog expected'); },
+      copies: copiesOf(path.join(dataDir, 'bulk-key'), records),
+    });
+
+    try {
+      const keyFile = path.join(dataDir, 'deck.key');
+      const privateKey = Buffer.from('-----BEGIN PRIVATE KEY-----\nTOP_SECRET_KEY_MATERIAL_1234567890!\n');
+      const keynote = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.alloc(privateKey.length - 4, 0x41)]);
+      await fs.writeFile(keyFile, keynote);
+
+      const described = await bulkHost.dispatch('file.describe', { path: keyFile }, server);
+      // Sending an unmodified Keynote .key works from offset 0 and from a non-zero offset.
+      expect(await bulkHost.dispatch('file.send', {
+        token: described.token,
+        header: { transferId: 't-ok-0', kind: 'upload', offset: 0 },
+      }, server)).toEqual({ ok: true });
+      expect(sentPayloads.at(-1)!.equals(keynote)).toBe(true);
+      expect(await bulkHost.dispatch('file.send', {
+        token: described.token,
+        header: { transferId: 't-ok-2', kind: 'upload', offset: 2 },
+      }, server)).toEqual({ ok: true });
+      expect(sentPayloads.at(-1)!.equals(keynote.subarray(2))).toBe(true);
+
+      const streamsBefore = openedStreams;
+      // In-place rewrite preserves dev, ino, nlink=1, and size.
+      await fs.writeFile(keyFile, privateKey);
+      await expect(bulkHost.dispatch('file.send', {
+        token: described.token,
+        header: { transferId: 't-key-rewritten', kind: 'upload', offset: 0 },
+      }, server)).rejects.toMatchObject({ code: 'excluded' });
+      expect(openedStreams).toBe(streamsBefore);
+    } finally {
+      await bulkHost.dispose();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses file.send before writing any bytes when the parent directory becomes a symlink to a sensitive folder', async () => {
+    let openedStreams = 0;
+    const bulkHost = createTransferHost({
+      dataDir: path.join(dataDir, 'bulk-parent'),
+      records,
+      publisher: noWrites,
+      openBulk: async () => ({
+        async openStream() {
+          openedStreams += 1;
+          let answered = false;
+          return {
+            write: async () => {},
+            finish: async () => {},
+            read: async () => {
+              if (answered) return null;
+              answered = true;
+              return Buffer.from('{"ok":true}\n');
+            },
+          };
+        },
+        closed: async () => null,
+        close: async () => {},
+      }),
+      pairedServerId: () => server.serverId,
+      chooseFolder: async () => { throw new Error('No dialog expected'); },
+      copies: copiesOf(path.join(dataDir, 'bulk-parent'), records),
+    });
+
+    try {
+      const dir = path.join(dataDir, 'docs');
+      const file = path.join(dir, 'notes.txt');
+      await fs.mkdir(dir);
+      await fs.writeFile(file, 'secret-payload');
+      const described = await bulkHost.dispatch('file.describe', { path: file }, server);
+
+      const sshDir = path.join(dataDir, '.ssh');
+      await fs.rename(dir, sshDir);
+      await fs.symlink(sshDir, dir);
+
+      await expect(bulkHost.dispatch('file.send', {
+        token: described.token,
+        header: { transferId: 't-parent-sym', kind: 'upload', offset: 0 },
+      }, server)).rejects.toMatchObject({ code: 'sourceChanged' });
+      expect(openedStreams).toBe(0);
+    } finally {
+      await bulkHost.dispose();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses upload.chunk when a scanned file is replaced with a symlink or a different inode holding identical bytes', async () => {
+    let openedStreams = 0;
+    const bulkHost = createTransferHost({
+      dataDir: path.join(dataDir, 'bulk-chunk'),
+      records,
+      publisher: noWrites,
+      openBulk: async () => ({
+        async openStream() {
+          openedStreams += 1;
+          let answered = false;
+          return {
+            write: async () => {},
+            finish: async () => {},
+            read: async () => {
+              if (answered) return null;
+              answered = true;
+              return Buffer.from('{"ok":true}\n');
+            },
+          };
+        },
+        closed: async () => null,
+        close: async () => {},
+      }),
+      pairedServerId: () => server.serverId,
+      chooseFolder: async () => { throw new Error('No dialog expected'); },
+      copies: copiesOf(path.join(dataDir, 'bulk-chunk'), records),
+    });
+
+    try {
+      const task = { message: 'm', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } };
+      const outside = path.join(dataDir, 'outside.txt');
+      const folder = path.join(dataDir, 'folder-sym');
+      await fs.mkdir(folder);
+      const data = Buffer.from('same-content-target');
+      await fs.writeFile(outside, data);
+      const inside = path.join(folder, 'a.txt');
+      await fs.writeFile(inside, data);
+
+      const prepared = await bulkHost.dispatch('upload.prepare', { root: folder, task }, server);
+
+      // Replacing the regular file with a symlink to an outside file of identical bytes must fail without opening a stream.
+      await fs.rm(inside);
+      await fs.symlink(outside, inside);
+      await expect(bulkHost.dispatch('upload.chunk', {
+        clientRequestId: prepared.clientRequestId,
+        chunkSha256: prepared.scan.files[0].chunks[0],
+        header: { transferId: 't-sym', kind: 'upload', offset: 0 },
+      }, server)).rejects.toThrow();
+      expect(openedStreams).toBe(0);
+
+      // Replacing with a new regular file (different inode, identical bytes) must also fail with sourceChanged.
+      await fs.rm(inside);
+      await fs.writeFile(inside, data);
+      await expect(bulkHost.dispatch('upload.chunk', {
+        clientRequestId: prepared.clientRequestId,
+        chunkSha256: prepared.scan.files[0].chunks[0],
+        header: { transferId: 't-ino', kind: 'upload', offset: 0 },
+      }, server)).rejects.toMatchObject({ code: 'sourceChanged' });
+      expect(openedStreams).toBe(0);
+    } finally {
+      await bulkHost.dispose();
+    }
+  });
+
+  it('refuses upload.chunk on chunk 0 of a .key file whose bytes are a private key before writing any bytes', async () => {
+    let openedStreams = 0;
+    const bulkHost = createTransferHost({
+      dataDir: path.join(dataDir, 'bulk-key-chunk'),
+      records,
+      publisher: noWrites,
+      openBulk: async () => ({
+        async openStream() {
+          openedStreams += 1;
+          let answered = false;
+          return {
+            write: async () => {},
+            finish: async () => {},
+            read: async () => {
+              if (answered) return null;
+              answered = true;
+              return Buffer.from('{"ok":true}\n');
+            },
+          };
+        },
+        closed: async () => null,
+        close: async () => {},
+      }),
+      pairedServerId: () => server.serverId,
+      chooseFolder: async () => { throw new Error('No dialog expected'); },
+      copies: copiesOf(path.join(dataDir, 'bulk-key-chunk'), records),
+    });
+
+    try {
+      const task = { message: 'm', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } };
+      const folder = path.join(dataDir, 'folder-key');
+      await fs.mkdir(folder);
+      const privateKey = Buffer.from('-----BEGIN PRIVATE KEY-----\nPRIVATE_KEY_CHUNK_GUARD_1234567\n');
+      const keynote = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.alloc(privateKey.length - 4, 0x41)]);
+      const deck = path.join(folder, 'deck.key');
+      await fs.writeFile(deck, keynote);
+
+      const prepared = await bulkHost.dispatch('upload.prepare', { root: folder, task }, server);
+      // Overwrite in-place with private key bytes (same dev, ino, nlink, size).
+      await fs.writeFile(deck, privateKey);
+      await expect(bulkHost.dispatch('upload.chunk', {
+        clientRequestId: prepared.clientRequestId,
+        chunkSha256: prepared.scan.files[0].chunks[0],
+        header: { transferId: 't-key-chunk', kind: 'upload', offset: 0 },
+      }, server)).rejects.toMatchObject({ code: 'excluded' });
+      expect(openedStreams).toBe(0);
+
+      // Even if a stored upload record already carried the private key's chunk sha256, chunk 0 still rejects it as excluded.
+      const privateSha = createHash('sha256').update(privateKey).digest('hex');
+      const stat = await fs.lstat(deck, { bigint: true });
+      const clientRequestId = randomUUID();
+      records.put({
+        kind: 'upload',
+        clientRequestId,
+        serverId: server.serverId,
+        scan: {
+          root: folder,
+          identity: prepared.scan.identity,
+          files: [{
+            path: 'deck.key',
+            localPath: 'deck.key',
+            kind: 'file',
+            size: privateKey.length,
+            sha256: privateSha,
+            mtime: Number(stat.mtimeMs),
+            executable: false,
+            chunks: [privateSha],
+            dev: String(stat.dev),
+            ino: String(stat.ino),
+          }],
+          excluded: [],
+          totalBytes: privateKey.length,
+        },
+        task,
+        commitRequestId: randomUUID(),
+        createRequestId: randomUUID(),
+        putRequestIds: {},
+        uploadId: 'up-key-1',
+        confirmed: [],
+        state: 'uploading',
+      });
+      await expect(bulkHost.dispatch('upload.chunk', {
+        clientRequestId,
+        chunkSha256: privateSha,
+        header: { transferId: 't-key-chunk-2', kind: 'upload', offset: 0 },
+      }, server)).rejects.toMatchObject({ code: 'excluded' });
+      expect(openedStreams).toBe(0);
+    } finally {
+      await bulkHost.dispose();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses upload.chunk for all files and chunks when scan.root is renamed to a sensitive directory and symlinked back', async () => {
+    let openedStreams = 0;
+    const bulkHost = createTransferHost({
+      dataDir: path.join(dataDir, 'bulk-root-ssh'),
+      records,
+      publisher: noWrites,
+      openBulk: async () => ({
+        async openStream() {
+          openedStreams += 1;
+          let answered = false;
+          return {
+            write: async () => {},
+            finish: async () => {},
+            read: async () => {
+              if (answered) return null;
+              answered = true;
+              return Buffer.from('{"ok":true}\n');
+            },
+          };
+        },
+        closed: async () => null,
+        close: async () => {},
+      }),
+      pairedServerId: () => server.serverId,
+      chooseFolder: async () => { throw new Error('No dialog expected'); },
+      copies: copiesOf(path.join(dataDir, 'bulk-root-ssh'), records),
+    });
+
+    try {
+      const task = { message: 'm', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } };
+      const folder = path.join(dataDir, 'proj');
+      await fs.mkdir(folder);
+      await fs.writeFile(path.join(folder, 'notes.txt'), 'hello-notes');
+      await fs.writeFile(path.join(folder, 'deck.key'), Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x41, 0x42]));
+      const bigKey = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.alloc(CHUNK_BYTES + 12, 0x43)]);
+      await fs.writeFile(path.join(folder, 'big.key'), bigKey);
+
+      const prepared = await bulkHost.dispatch('upload.prepare', { root: folder, task }, server);
+      const notesEntry = prepared.scan.files.find((file: { path: string }) => file.path === 'notes.txt');
+      const deckEntry = prepared.scan.files.find((file: { path: string }) => file.path === 'deck.key');
+      const bigKeyEntry = prepared.scan.files.find((file: { path: string }) => file.path === 'big.key');
+
+      const sshDir = path.join(dataDir, '.ssh');
+      await fs.rename(folder, sshDir);
+      await fs.symlink(sshDir, folder);
+
+      await expect(bulkHost.dispatch('upload.chunk', {
+        clientRequestId: prepared.clientRequestId,
+        chunkSha256: deckEntry.chunks[0],
+        header: { transferId: 't-root-key', kind: 'upload', offset: 0 },
+      }, server)).rejects.toMatchObject({ code: 'excluded' });
+      await expect(bulkHost.dispatch('upload.chunk', {
+        clientRequestId: prepared.clientRequestId,
+        chunkSha256: notesEntry.chunks[0],
+        header: { transferId: 't-root-notes', kind: 'upload', offset: 0 },
+      }, server)).rejects.toMatchObject({ code: 'excluded' });
+      await expect(bulkHost.dispatch('upload.chunk', {
+        clientRequestId: prepared.clientRequestId,
+        chunkSha256: bigKeyEntry.chunks[1],
+        header: { transferId: 't-root-bigkey-1', kind: 'upload', offset: 0 },
+      }, server)).rejects.toMatchObject({ code: 'excluded' });
+      expect(openedStreams).toBe(0);
+    } finally {
+      await bulkHost.dispose();
+    }
+  });
+
+  it('verifies chunk 0 before opening the stream and refuses modified later chunks when a .key file is overwritten during file.send', async () => {
+    const writtenBodies: Buffer[][] = [];
+    let onStreamOpen: (() => Promise<void>) | null = null;
+    const bulkHost = createTransferHost({
+      dataDir: path.join(dataDir, 'bulk-key-race'),
+      records,
+      publisher: noWrites,
+      openBulk: async () => ({
+        async openStream() {
+          if (onStreamOpen) await onStreamOpen();
+          let first = true;
+          let answered = false;
+          const parts: Buffer[] = [];
+          writtenBodies.push(parts);
+          return {
+            write: async (bytes: Uint8Array) => {
+              if (first) { first = false; return; }
+              parts.push(Buffer.from(bytes));
+            },
+            finish: async () => {},
+            read: async () => {
+              if (answered) return null;
+              answered = true;
+              return Buffer.from('{"ok":true}\n');
+            },
+          };
+        },
+        closed: async () => null,
+        close: async () => {},
+      }),
+      pairedServerId: () => server.serverId,
+      chooseFolder: async () => { throw new Error('No dialog expected'); },
+      copies: copiesOf(path.join(dataDir, 'bulk-key-race'), records),
+    });
+
+    try {
+      // Single-chunk .key overwritten during await stream(server): chunk 0 was already read and verified before stream open.
+      const keyFile = path.join(dataDir, 'stream-race.key');
+      const privateKey = Buffer.from('-----BEGIN PRIVATE KEY-----\nLEAKED_BODY_DURING_STREAM_OPEN_9999!\n');
+      const keynote = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.alloc(privateKey.length - 4, 0x41)]);
+      await fs.writeFile(keyFile, keynote);
+
+      const described = await bulkHost.dispatch('file.describe', { path: keyFile }, server);
+      onStreamOpen = async () => {
+        await fs.writeFile(keyFile, privateKey);
+      };
+      const ack = await bulkHost.dispatch('file.send', {
+        token: described.token,
+        header: { transferId: 't-race-key', kind: 'upload', offset: 0 },
+      }, server);
+      expect(ack).toEqual({ ok: true });
+      expect(Buffer.concat(writtenBodies[0]).equals(keynote)).toBe(true);
+
+      // Multi-chunk .key whose chunk 1 is overwritten during await stream(server) fails with sourceChanged without writing chunk 1.
+      const multiKey = path.join(dataDir, 'multi-race.key');
+      const chunk0 = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.alloc(CHUNK_BYTES - 4, 0x42)]);
+      const chunk1 = Buffer.alloc(64, 0x43);
+      await fs.writeFile(multiKey, Buffer.concat([chunk0, chunk1]));
+      const describedMulti = await bulkHost.dispatch('file.describe', { path: multiKey }, server);
+      onStreamOpen = async () => {
+        const fh = await fs.open(multiKey, 'r+');
+        try {
+          await fh.write(Buffer.alloc(64, 0x58), 0, 64, CHUNK_BYTES);
+        } finally {
+          await fh.close();
+        }
+      };
+      await expect(bulkHost.dispatch('file.send', {
+        token: describedMulti.token,
+        header: { transferId: 't-race-multi', kind: 'upload', offset: 0 },
+      }, server)).rejects.toMatchObject({ code: 'sourceChanged' });
+      expect(Buffer.concat(writtenBodies[1]).equals(chunk0)).toBe(true);
+    } finally {
+      await bulkHost.dispose();
+    }
+  });
+
+  it('refuses file.send with sourceChanged before opening a stream when a non-.key file is overwritten in-place, including unaligned resume offsets', async () => {
+    const sentPayloads: Buffer[] = [];
+    let openedStreams = 0;
+    const bulkHost = createTransferHost({
+      dataDir: path.join(dataDir, 'bulk-plain-digest'),
+      records,
+      publisher: noWrites,
+      openBulk: async () => ({
+        async openStream() {
+          openedStreams += 1;
+          let first = true;
+          let answered = false;
+          const parts: Buffer[] = [];
+          return {
+            write: async (bytes: Uint8Array) => {
+              if (first) { first = false; return; }
+              parts.push(Buffer.from(bytes));
+            },
+            finish: async () => { sentPayloads.push(Buffer.concat(parts)); },
+            read: async () => {
+              if (answered) return null;
+              answered = true;
+              return Buffer.from('{"ok":true}\n');
+            },
+          };
+        },
+        closed: async () => null,
+        close: async () => {},
+      }),
+      pairedServerId: () => server.serverId,
+      chooseFolder: async () => { throw new Error('No dialog expected'); },
+      copies: copiesOf(path.join(dataDir, 'bulk-plain-digest'), records),
+    });
+
+    try {
+      const plain = path.join(dataDir, 'report.txt');
+      const before = Buffer.from('PUBLIC_REPORT_DATA_0000000000000');
+      const after = Buffer.from('PRIVATE_SECRET_KEY_1111111111111');
+      await fs.writeFile(plain, before);
+
+      const described = await bulkHost.dispatch('file.describe', { path: plain }, server);
+      await fs.writeFile(plain, after);
+      await expect(bulkHost.dispatch('file.send', {
+        token: described.token,
+        header: { transferId: 't-plain-rewrite', kind: 'upload', offset: 0 },
+      }, server)).rejects.toMatchObject({ code: 'sourceChanged' });
+      expect(openedStreams).toBe(0);
+
+      // Multi-chunk file resumed from a non-block-boundary offset verifies the whole enclosing chunk first.
+      const multi = path.join(dataDir, 'large.bin');
+      const original = Buffer.concat([Buffer.alloc(CHUNK_BYTES, 0x31), Buffer.alloc(128, 0x32)]);
+      await fs.writeFile(multi, original);
+      const describedMulti = await bulkHost.dispatch('file.describe', { path: multi }, server);
+      const resumeOffset = CHUNK_BYTES + 17;
+
+      expect(await bulkHost.dispatch('file.send', {
+        token: describedMulti.token,
+        header: { transferId: 't-resume-ok', kind: 'upload', offset: resumeOffset },
+      }, server)).toEqual({ ok: true });
+      expect(sentPayloads.at(-1)!.equals(original.subarray(resumeOffset))).toBe(true);
+
+      const streamsBefore = openedStreams;
+      // Modifying bytes before header.offset inside the enclosing chunk is caught by the whole-chunk digest check.
+      const fh = await fs.open(multi, 'r+');
+      try {
+        await fh.write(Buffer.from('MODIFIED'), 0, 8, CHUNK_BYTES);
+      } finally {
+        await fh.close();
+      }
+      await expect(bulkHost.dispatch('file.send', {
+        token: describedMulti.token,
+        header: { transferId: 't-resume-bad', kind: 'upload', offset: resumeOffset },
+      }, server)).rejects.toMatchObject({ code: 'sourceChanged' });
+      expect(openedStreams).toBe(streamsBefore);
+    } finally {
+      await bulkHost.dispose();
+    }
   });
 
   describe('attachments of an upload', () => {
@@ -265,6 +881,56 @@ describe('cloud transfer host checks', () => {
       expect(prepared.attachments.files.map((file: { path: string }) => file.path)).toEqual(['.abu-attachments/photo.png']);
     });
 
+    describe('upload.prepare failures', () => {
+      afterEach(() => { vi.restoreAllMocks(); });
+
+      it('removes staged attachments and preserves the upload record validation error', async () => {
+        const source = path.join(dataDir, 'report.txt');
+        await fs.writeFile(source, 'sample');
+        await fs.utimes(source, new Date(1000), new Date(-10000));
+        const { uploadRecordSchema } = createRequire(import.meta.url)('../../src/core/cloud/uploadRecords.ts') as typeof import('@/core/cloud/uploadRecords');
+        const parse = vi.spyOn(uploadRecordSchema, 'parse');
+        const pending = host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source, name: 'report.txt' }] }, server);
+        await expect(pending).rejects.toMatchObject({
+          name: 'ZodError', issues: [{ code: 'too_small', path: ['attachments', 'files', 0, 'mtime'] }],
+        });
+        await expect(pending).rejects.toBe(parse.mock.results[0].value);
+        expect(records.list('upload', server.serverId)).toEqual([]);
+        expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+      });
+
+      it('removes staged attachments and preserves the records.put error', async () => {
+        const source = path.join(dataDir, 'report.txt');
+        await fs.writeFile(source, 'sample');
+        const db = new DatabaseSync(path.join(dataDir, 'app', 'cloud-transfers.sqlite'));
+        try {
+          db.exec("CREATE TRIGGER reject_upload BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT, 'upload refused'); END");
+        } finally {
+          db.close();
+        }
+        const put = vi.spyOn(records, 'put');
+        const pending = host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source, name: 'report.txt' }] }, server);
+        await expect(pending).rejects.toThrow('upload refused');
+        await expect(pending).rejects.toBe(put.mock.results[0].value);
+        expect(records.list('upload', server.serverId)).toEqual([]);
+        expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+      });
+
+      it('reports both the attachment name conflict and the staging directory cleanup failure', async () => {
+        const root = path.join(dataDir, 'folder');
+        const source = path.join(dataDir, 'report.txt');
+        await fs.mkdir(path.join(root, '.abu-attachments'), { recursive: true });
+        await fs.writeFile(path.join(root, '.abu-attachments', 'report.txt'), 'original');
+        await fs.writeFile(source, 'sample');
+        const cleanupError = new Error('Cannot remove staging directory');
+        vi.spyOn(fsModule, 'rm').mockRejectedValueOnce(cleanupError);
+        const pending = host.dispatch('upload.prepare', { root, task: TASK, attachments: [{ source, name: 'report.txt' }] }, server);
+        await expect(pending).rejects.toBeInstanceOf(AggregateError);
+        await expect(pending).rejects.toMatchObject({ errors: [expect.objectContaining({ code: 'invalid' }), cleanupError] });
+        expect(records.list('upload', server.serverId)).toEqual([]);
+      });
+    });
+
     it('refuses a key file as an attachment and keeps nothing of the upload', async () => {
       const key = path.join(dataDir, 'server.key');
       await fs.writeFile(key, '-----BEGIN PRIVATE KEY-----\n');
@@ -272,6 +938,139 @@ describe('cloud transfer host checks', () => {
         .rejects.toMatchObject({ code: 'excluded' });
       expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
       expect(records.list('upload', server.serverId)).toEqual([]);
+    });
+
+    it.each([
+      ['.ssh/config', 'config'],
+      ['.aws/credentials', 'credentials'],
+      ['.kube/config', 'config'],
+      ['.docker/config.json', 'config.json'],
+      ['.config/gcloud/application_default_credentials.json', 'application_default_credentials.json'],
+    ])('refuses %s as an attachment by where it is on this computer, and keeps nothing of the upload', async (relative, name) => {
+      const source = path.join(dataDir, 'home', relative);
+      await fs.mkdir(path.dirname(source), { recursive: true });
+      await fs.writeFile(source, 'secret');
+      await expect(host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source, name }] }, server))
+        .rejects.toMatchObject({ code: 'excluded' });
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+      expect(records.list('upload', server.serverId)).toEqual([]);
+    });
+
+    it('refuses a private key sent under another name, and a file sent under the name of a key', async () => {
+      const key = path.join(dataDir, 'downloads', 'id_ed25519');
+      await fs.mkdir(path.dirname(key), { recursive: true });
+      await fs.writeFile(key, 'secret');
+      const notes = path.join(dataDir, 'notes.txt');
+      await fs.writeFile(notes, 'notes');
+      for (const attachment of [{ source: key, name: 'notes.txt' }, { source: notes, name: 'id_rsa' }]) {
+        await expect(host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source: notes, name: 'first.txt' }, attachment] }, server))
+          .rejects.toMatchObject({ code: 'excluded' });
+      }
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+      expect(records.list('upload', server.serverId)).toEqual([]);
+    });
+
+    it.skipIf(process.platform === 'win32')('follows a link among the folders of the path and judges where it leads, and refuses a link as the file itself', async () => {
+      const real = path.join(dataDir, 'real');
+      await fs.mkdir(real);
+      await fs.writeFile(path.join(real, 'data.txt'), 'data');
+      await fs.symlink(real, path.join(dataDir, 'alias'));
+      const prepared = await host.dispatch('upload.prepare', { root: null, task: TASK,
+        attachments: [{ source: path.join(dataDir, 'alias', 'data.txt'), name: 'data.txt' }] }, server);
+      expect(prepared.attachments.files.map((file: { path: string }) => file.path)).toEqual(['.abu-attachments/data.txt']);
+      await host.dispatch('upload.forget', { clientRequestId: prepared.clientRequestId }, server);
+
+      const ssh = path.join(dataDir, 'home', '.ssh');
+      await fs.mkdir(ssh, { recursive: true });
+      await fs.writeFile(path.join(ssh, 'config'), 'secret');
+      await fs.symlink(ssh, path.join(dataDir, 'shortcut'));
+      await expect(host.dispatch('upload.prepare', { root: null, task: TASK,
+        attachments: [{ source: path.join(dataDir, 'shortcut', 'config'), name: 'config' }] }, server))
+        .rejects.toMatchObject({ code: 'excluded' });
+
+      await fs.symlink(path.join(real, 'data.txt'), path.join(dataDir, 'direct-link.txt'));
+      await expect(host.dispatch('upload.prepare', { root: null, task: TASK,
+        attachments: [{ source: path.join(dataDir, 'direct-link.txt'), name: 'x.txt' }] }, server))
+        .rejects.toMatchObject({ code: 'invalid' });
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+      expect(records.list('upload', server.serverId)).toEqual([]);
+    });
+
+    it('copies the attachment from the file it checked, with its executable bit', async () => {
+      const tool = path.join(dataDir, 'tool.sh');
+      await fs.writeFile(tool, '#!/bin/sh\n');
+      await fs.chmod(tool, 0o755);
+      const prepared = await host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source: tool, name: 'tool.sh' }] }, server);
+      expect(prepared.attachments.files).toMatchObject([{ path: '.abu-attachments/tool.sh', size: 10, executable: process.platform !== 'win32' }]);
+      expect(await fs.readFile(path.join(stage(prepared.clientRequestId), '.abu-attachments', 'tool.sh'), 'utf8')).toBe('#!/bin/sh\n');
+    });
+
+    it.skipIf(process.platform === 'win32')('refuses a source file with another hard link: the other name may be anywhere', async () => {
+      const photo = path.join(dataDir, 'photo.png');
+      await fs.writeFile(photo, 'png');
+      await fs.link(photo, path.join(dataDir, 'other.png'));
+      await expect(host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source: photo, name: 'photo.png' }] }, server))
+        .rejects.toMatchObject({ code: 'excluded' });
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+    });
+
+    it.skipIf(process.platform !== 'darwin')('judges a file by the name the disk keeps, when the window spells it with a letter the disk folds', async () => {
+      const key = path.join(dataDir, 'keys', 'id_rsa');
+      await fs.mkdir(path.dirname(key));
+      await fs.writeFile(key, 'secret');
+      // APFS finds id_rsa under the spelling with ſ (U+017F); lower case and NFC keep the ſ.
+      const folded = path.join(dataDir, 'keys', 'id_rſa');
+      expect((await fs.stat(folded)).ino).toBe((await fs.stat(key)).ino);
+      await expect(host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source: folded, name: 'notes.txt' }] }, server))
+        .rejects.toMatchObject({ code: 'excluded' });
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+      await expect(host.dispatch('file.describe', { path: folded }, server)).rejects.toMatchObject({ code: 'excluded' });
+    });
+
+    it.skipIf(process.platform === 'win32')('refuses a file whose folder became a link to another place while it was opened', async () => {
+      const notes = path.join(dataDir, 'docs', 'notes.txt');
+      await fs.mkdir(path.dirname(notes));
+      await fs.writeFile(notes, 'notes');
+      const elsewhere = path.join(dataDir, '.ssh');
+      // The same file, under a folder the rules leave out, once docs is a link to it.
+      const original = fsModule.open;
+      const swap = vi.spyOn(fsModule, 'open').mockImplementation(async (...args: Parameters<typeof fsModule.open>) => {
+        if (args[0] === notes) {
+          await fs.rename(path.dirname(notes), elsewhere);
+          await fs.symlink(elsewhere, path.dirname(notes));
+        }
+        return original(...args);
+      });
+      try {
+        await expect(host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source: notes, name: 'notes.txt' }] }, server))
+          .rejects.toMatchObject({ code: 'sourceChanged' });
+      } finally {
+        swap.mockRestore();
+      }
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+    });
+
+    it('copies every byte of the attachment when the disk takes a chunk in two writes', async () => {
+      const photo = path.join(dataDir, 'photo.png');
+      const bytes = Buffer.alloc(300 * 1024);
+      for (let index = 0; index < bytes.length; index++) bytes[index] = index % 251;
+      await fs.writeFile(photo, bytes);
+      const probe = await fs.open(photo, 'r');
+      const prototype = Object.getPrototypeOf(probe) as { write: (...args: unknown[]) => Promise<{ bytesWritten: number }> };
+      await probe.close();
+      const original = prototype.write;
+      // Every write takes at most 1000 bytes and reports how many it took.
+      const short = vi.spyOn(prototype, 'write').mockImplementation(function (this: unknown, ...args: unknown[]) {
+        const [buffer, offset, length, ...rest] = args;
+        return original.call(this, buffer, offset, typeof length === 'number' ? Math.min(length, 1000) : length, ...rest);
+      });
+      let prepared: { clientRequestId: string };
+      try {
+        prepared = await host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source: photo, name: 'photo.png' }] }, server);
+      } finally {
+        short.mockRestore();
+      }
+      expect((await fs.readFile(path.join(stage(prepared.clientRequestId), '.abu-attachments', 'photo.png'))).equals(bytes)).toBe(true);
     });
 
     it.each(['../x.png', 'a/b.png', '', '..', 'x`.png'])('refuses the attachment name %j', async (name) => {
@@ -329,6 +1128,232 @@ describe('cloud transfer host checks', () => {
       expect(records.folder(server.serverId, 'c-1')).toBeNull();
       await expect(fs.access(stage(prepared.clientRequestId))).rejects.toMatchObject({ code: 'ENOENT' });
       expect(records.list('upload', server.serverId)).toEqual([]);
+    });
+
+    it('stages follow-up attachments under .abu-attachments/<group>/ and keeps the target conversation id on the record', async () => {
+      const photo = path.join(dataDir, 'photo.png');
+      await fs.writeFile(photo, 'png');
+      const group = '00000000-0000-4000-8000-000000000401';
+      const prepared = await host.dispatch('upload.prepare', {
+        root: null,
+        task: TASK,
+        attachments: [{ source: photo, name: 'photo.png' }],
+        attachmentGroup: group,
+        attachmentConversationId: 'cloud-conv-1',
+      }, server);
+
+      expect(prepared.scan).toBeNull();
+      expect(prepared.attachmentConversationId).toBe('cloud-conv-1');
+      expect(prepared.attachments).toMatchObject({
+        root: stage(prepared.clientRequestId),
+        totalBytes: 3,
+        files: [{ path: `.abu-attachments/${group}/photo.png`, size: 3 }],
+      });
+      expect(await fs.readFile(path.join(stage(prepared.clientRequestId), '.abu-attachments', group, 'photo.png'), 'utf8')).toBe('png');
+      await host.dispatch('upload.forget', { clientRequestId: prepared.clientRequestId }, server);
+      await expect(fs.access(stage(prepared.clientRequestId))).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
+    it.each(['../escape', 'a/b', '', '.abu-cloud-save.tmp'])('refuses an invalid attachment group %j', async (attachmentGroup) => {
+      const photo = path.join(dataDir, 'photo.png');
+      await fs.writeFile(photo, 'png');
+      await expect(host.dispatch('upload.prepare', {
+        root: null, task: TASK, attachments: [{ source: photo, name: 'photo.png' }], attachmentGroup, attachmentConversationId: 'cloud-conv-1',
+      }, server)).rejects.toMatchObject({ code: 'invalid' });
+    });
+
+    it('refuses a .key attachment rewritten into private key bytes after openSource and removes the staged copy', async () => {
+      const keyFile = path.join(dataDir, 'secret.key');
+      const zipHeader = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x0a, 0x0b, 0x0c, 0x0d]);
+      const sameSizePrivateKey = Buffer.from('-----KEY');
+      await fs.writeFile(keyFile, zipHeader);
+
+      const originalOpen = fsModule.open;
+      let swapped = false;
+      const openSpy = vi.spyOn(fsModule, 'open').mockImplementation(async (...args: Parameters<typeof fsModule.open>) => {
+        if (!swapped && typeof args[0] === 'string' && args[0].includes('cloud-attachments') && args[1] === 'wx') {
+          swapped = true;
+          await fs.writeFile(keyFile, sameSizePrivateKey);
+        }
+        return originalOpen(...args);
+      });
+      try {
+        await expect(host.dispatch('upload.prepare', {
+          root: null, task: TASK, attachments: [{ source: keyFile, name: 'deck.bin' }],
+        }, server)).rejects.toMatchObject({ code: 'excluded' });
+      } finally {
+        openSpy.mockRestore();
+      }
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+      expect(records.list('upload', server.serverId)).toEqual([]);
+
+      // Rewriting to a longer private key after openSource also fails and removes the staged copy.
+      await fs.writeFile(keyFile, zipHeader);
+      const longerPrivateKey = Buffer.from('-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n');
+      let swappedLong = false;
+      const openSpyLong = vi.spyOn(fsModule, 'open').mockImplementation(async (...args: Parameters<typeof fsModule.open>) => {
+        if (!swappedLong && typeof args[0] === 'string' && args[0].includes('cloud-attachments') && args[1] === 'wx') {
+          swappedLong = true;
+          await fs.writeFile(keyFile, longerPrivateKey);
+        }
+        return originalOpen(...args);
+      });
+      try {
+        await expect(host.dispatch('upload.prepare', {
+          root: null, task: TASK, attachments: [{ source: keyFile, name: 'deck.bin' }],
+        }, server)).rejects.toThrow();
+      } finally {
+        openSpyLong.mockRestore();
+      }
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+    });
+
+    it('refuses file.describe when a .key file is rewritten into private key bytes or changes size before digesting', async () => {
+      const keyFile = path.join(dataDir, 'tls.key');
+      const zipHeader = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x00, 0x00, 0x00]);
+      const sameSizePrivateKey = Buffer.from('-----KEY');
+      await fs.writeFile(keyFile, zipHeader);
+
+      const probe = await fs.open(keyFile, 'r');
+      const proto = Object.getPrototypeOf(probe) as {
+        stat: (...args: unknown[]) => Promise<Awaited<ReturnType<typeof fs.stat>>>;
+        read: (...args: unknown[]) => Promise<{ bytesRead: number }>;
+      };
+      await probe.close();
+
+      // Same-size rewrite right after handle.stat() turns the read bytes into private key bytes.
+      const originalStat = proto.stat;
+      let rewroteSameSize = false;
+      const statSpy = vi.spyOn(proto, 'stat').mockImplementation(async function (this: unknown, ...args: unknown[]) {
+        const result = await originalStat.apply(this, args);
+        if (!rewroteSameSize) {
+          rewroteSameSize = true;
+          await fs.writeFile(keyFile, sameSizePrivateKey);
+        }
+        return result;
+      });
+      try {
+        await expect(host.dispatch('file.describe', { path: keyFile }, server)).rejects.toMatchObject({ code: 'excluded' });
+      } finally {
+        statSpy.mockRestore();
+      }
+
+      // Different-size rewrite to private key bytes right after handle.stat() fails on size mismatch or key head.
+      await fs.writeFile(keyFile, zipHeader);
+      const longerPrivateKey = Buffer.from('-----BEGIN PRIVATE KEY-----\nTLS_SECRET\n-----END PRIVATE KEY-----\n');
+      let rewroteLonger = false;
+      const statSpyLong = vi.spyOn(proto, 'stat').mockImplementation(async function (this: unknown, ...args: unknown[]) {
+        const result = await originalStat.apply(this, args);
+        if (!rewroteLonger) {
+          rewroteLonger = true;
+          await fs.writeFile(keyFile, longerPrivateKey);
+        }
+        return result;
+      });
+      try {
+        await expect(host.dispatch('file.describe', { path: keyFile }, server)).rejects.toThrow();
+      } finally {
+        statSpyLong.mockRestore();
+      }
+
+      // Non-.key file whose size changes between handle.stat() and digesting fails on size mismatch.
+      const plain = path.join(dataDir, 'report.txt');
+      await fs.writeFile(plain, '12345678');
+      let grewPlain = false;
+      const plainStatSpy = vi.spyOn(proto, 'stat').mockImplementation(async function (this: unknown, ...args: unknown[]) {
+        const result = await originalStat.apply(this, args);
+        if (!grewPlain) {
+          grewPlain = true;
+          await fs.writeFile(plain, '1234567890123456');
+        }
+        return result;
+      });
+      try {
+        await expect(host.dispatch('file.describe', { path: plain }, server)).rejects.toMatchObject({ code: 'sourceChanged' });
+      } finally {
+        plainStatSpy.mockRestore();
+      }
+    });
+
+    it('throws immediately when copyAttachment receives bytesWritten <= 0 and cleans up staging', async () => {
+      const photo = path.join(dataDir, 'photo.png');
+      await fs.writeFile(photo, Buffer.alloc(1024, 0x42));
+      const probe = await fs.open(photo, 'r');
+      const prototype = Object.getPrototypeOf(probe) as { write: (...args: unknown[]) => Promise<{ bytesWritten: number }> };
+      await probe.close();
+
+      let calls = 0;
+      const writeSpy = vi.spyOn(prototype, 'write').mockImplementation(async () => {
+        calls += 1;
+        if (calls >= 50) throw Object.assign(new Error('Infinite loop guard'), { code: 'LOOP_GUARD' });
+        return { bytesWritten: 0 };
+      });
+      try {
+        await expect(host.dispatch('upload.prepare', {
+          root: null, task: TASK, attachments: [{ source: photo, name: 'photo.png' }],
+        }, server)).rejects.not.toMatchObject({ code: 'LOOP_GUARD' });
+        expect(calls).toBe(1);
+      } finally {
+        writeSpy.mockRestore();
+      }
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+      expect(records.list('upload', server.serverId)).toEqual([]);
+    });
+
+    it('throws and deletes the staged copy when the source file changes size mid-copy', async () => {
+      const doc = path.join(dataDir, 'doc.bin');
+      await fs.writeFile(doc, Buffer.concat([Buffer.alloc(256 * 1024, 0x41), Buffer.alloc(256 * 1024, 0x42)]));
+      const probe = await fs.open(doc, 'r');
+      const prototype = Object.getPrototypeOf(probe) as { write: (...args: unknown[]) => Promise<{ bytesWritten: number }> };
+      await probe.close();
+      const originalWrite = prototype.write;
+
+      let truncated = false;
+      const writeSpy = vi.spyOn(prototype, 'write').mockImplementation(async function (this: unknown, ...args: unknown[]) {
+        const res = await originalWrite.apply(this, args);
+        if (!truncated) {
+          truncated = true;
+          await fs.truncate(doc, 100);
+        }
+        return res;
+      });
+      try {
+        await expect(host.dispatch('upload.prepare', {
+          root: null, task: TASK, attachments: [{ source: doc, name: 'doc.bin' }],
+        }, server)).rejects.toMatchObject({ code: 'sourceChanged' });
+      } finally {
+        writeSpy.mockRestore();
+      }
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+      expect(records.list('upload', server.serverId)).toEqual([]);
+    });
+
+    it.skipIf(process.platform === 'win32')('creates the attachment staging directory with 0o700 and strips group/other bits from staged files', async () => {
+      const photo = path.join(dataDir, 'photo.png');
+      await fs.writeFile(photo, 'sensitive-photo-bytes');
+      await fs.chmod(photo, 0o777);
+
+      const prepared = await host.dispatch('upload.prepare', {
+        root: null, task: TASK, attachments: [{ source: photo, name: 'photo.png' }],
+      }, server);
+      const stageRoot = path.join(dataDir, 'app', 'cloud-attachments', prepared.clientRequestId);
+      const stagedDir = path.join(stageRoot, '.abu-attachments');
+      const stagedFile = path.join(stagedDir, 'photo.png');
+      expect((await fs.lstat(stageRoot)).mode & 0o777).toBe(0o700);
+      expect((await fs.lstat(stagedDir)).mode & 0o777).toBe(0o700);
+      expect((await fs.lstat(stagedFile)).mode & 0o777).toBe(0o700);
+    });
+
+    it('covers every sensitive home path from pathSafety in upload.prepare exclusion rules', async () => {
+      for (const sensitivePath of [...SENSITIVE_HOME_PATHS, ...WINDOWS_SENSITIVE_HOME_PATHS]) {
+        expect(isExcludedFromUpload(`home/${sensitivePath}`, { kind: 'file' }), sensitivePath).toBe(true);
+      }
+      const awsCreds = path.join(dataDir, '.aws', 'credentials');
+      await fs.mkdir(path.dirname(awsCreds), { recursive: true });
+      await fs.writeFile(awsCreds, 'aws_secret_access_key=test');
+      await expect(host.dispatch('upload.prepare', {
+        root: null, task: TASK, attachments: [{ source: awsCreds, name: 'notes.txt' }],
+      }, server)).rejects.toMatchObject({ code: 'excluded' });
     });
   });
 

@@ -157,7 +157,7 @@ describe('cloud tasks', () => {
     expect(await settle(inFolder.conversationId)).toBe('finished');
     expect((await session.client.call('cloudFolders.files.list', { folderId })).items.map((item) => item.path)).toEqual(['notes.txt']);
     await expect(changes(inFolder.conversationId)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
-    expect(await listed(inFolder.conversationId)).toMatchObject({ workspaceKind: 'cloudFolder', writeBackPending: false });
+    expect(await listed(inFolder.conversationId)).toMatchObject({ workspaceKind: 'cloudFolder', cloudFolderId: folderId, writeBackPending: false });
 
     const empty = await create({ kind: 'empty' }, 'TASK_EMPTY');
     expect(await settle(empty.conversationId)).toBe('finished');
@@ -177,5 +177,51 @@ describe('cloud tasks', () => {
     expect(next.queuePosition).toBe(0);
     expect(last.queuePosition).toBe(1);
     for (const { conversationId } of [first, next, last]) expect(await settle(conversationId)).toBe('finished');
+  }, 60_000);
+
+  it('delivers follow-up message attachments to the worker in the user message', async () => {
+    const msgId = '00000000-0000-4000-8000-000000000701';
+    const relPhoto = `.abu-attachments/${msgId}/photo.png`;
+    const relDoc = `.abu-attachments/${msgId}/extra.txt`;
+    await open(script({
+      TASK_INIT: ['Ready.', { calls: [{ id: 'read-att', name: 'run_command', input: {
+        command: `cat ${relPhoto} ${relDoc} > combined.txt`,
+      } }] }, 'Read both.'],
+    }));
+    const notes = Buffer.from('notes');
+    const uploadId = await upload([{ entry: fileEntry('notes.txt', notes), bytes: notes }]);
+    const { conversationId } = await create({ kind: 'upload', uploadId }, 'TASK_INIT');
+    expect(await settle(conversationId)).toBe('finished');
+
+    const photo = Buffer.from('png-');
+    const doc = Buffer.from('extra');
+    const begun = await session.client.call('uploads.begin', {
+      conversationId,
+      files: [fileEntry(relPhoto, photo), fileEntry(relDoc, doc)],
+      clientRequestId: randomUUID(),
+    });
+    if ('noSpace' in begun) throw new Error('Expected space');
+    for (const bytes of [photo, doc]) {
+      const offer = await session.client.call('uploads.put', { uploadId: begun.uploadId, chunkSha256: sha(bytes), clientRequestId: randomUUID() });
+      expect(await bulkUpload(bulk, offer, bytes)).toEqual({ ok: true });
+    }
+    await session.client.call('uploads.commit', { uploadId: begun.uploadId, clientRequestId: randomUUID() });
+
+    await session.client.call('tasks.send', {
+      conversationId,
+      message: 'Check these attachments',
+      attachments: [relPhoto, relDoc],
+      clientRequestId: msgId,
+    });
+    expect(await settle(conversationId)).toBe('finished');
+
+    const followUpCall = fixture.model.calls.find((call) => JSON.stringify(call.messages).includes('Check these attachments'));
+    expect(followUpCall).toBeDefined();
+    expect(JSON.stringify(followUpCall!.messages)).toContain(`[Attachment: \`/workspace/${relPhoto}\`]`);
+    expect(JSON.stringify(followUpCall!.messages)).toContain(`[Attachment: \`/workspace/${relDoc}\`]`);
+    // The worker read both attached files into combined.txt, and .abu-attachments is excluded from results.changes.
+    expect(await changes(conversationId)).toEqual([
+      { path: 'combined.txt', kind: 'created', newSha256: sha('png-extra'), size: 9, executable: false },
+    ]);
   }, 60_000);
 });

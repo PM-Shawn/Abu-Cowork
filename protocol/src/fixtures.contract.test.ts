@@ -208,6 +208,38 @@ describe('RPC validation', () => {
     expect(methods['approvals.decide'].params.safeParse({ ...params, clientRequestId, revision: -1 }).success).toBe(false);
     expect(methods['approvals.decide'].params.safeParse({ ...params, clientRequestId }).success).toBe(true);
   });
+
+  it('validates tasks.send attachments and rejects traversal or empty messages without attachments', () => {
+    const clientRequestId = '00000000-0000-4000-8000-000000000105';
+    const attachment = `.abu-attachments/${clientRequestId}/photo.png`;
+    expect(methods['tasks.send'].params.parse({
+      conversationId: 'conversation-1', message: 'Check this image.', attachments: [attachment], clientRequestId,
+    })).toEqual({
+      conversationId: 'conversation-1', message: 'Check this image.', attachments: [attachment], clientRequestId,
+    });
+    expect(methods['tasks.send'].params.safeParse({
+      conversationId: 'conversation-1', message: '', attachments: [attachment], clientRequestId,
+    }).success).toBe(true);
+    expect(methods['tasks.send'].params.safeParse({
+      conversationId: 'conversation-1', message: '', clientRequestId,
+    }).success).toBe(false);
+    expect(methods['tasks.send'].params.safeParse({
+      conversationId: 'conversation-1', message: '', attachments: [], clientRequestId,
+    }).success).toBe(false);
+    for (const badPath of ['../secret.txt', `.abu-attachments/${clientRequestId}/../other.png`, '/etc/passwd', '.abu-attachments\\photo.png']) {
+      expect(methods['tasks.send'].params.safeParse({
+        conversationId: 'conversation-1', message: 'Look', attachments: [badPath], clientRequestId,
+      }).success).toBe(false);
+    }
+  });
+
+  it('names the cloud folder of a listed task that works in one, and of no other', () => {
+    const task = { id: 'conversation-5', title: 'Shared', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1_796_860_800_000, writeBackPending: false };
+    const list = (item: Record<string, unknown>) => methods['conversations.list'].result.safeParse({ items: [{ ...task, ...item }], deletedIds: [], deletedCursor: 0 }).success;
+    expect(list({ workspaceKind: 'cloudFolder', cloudFolderId: 'folder-1' })).toBe(true);
+    expect(list({ workspaceKind: 'cloudFolder' })).toBe(false);
+    expect(list({ workspaceKind: 'upload', cloudFolderId: 'folder-1' })).toBe(false);
+  });
 });
 
 describe('pairing frames', () => {

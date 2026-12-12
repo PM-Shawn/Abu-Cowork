@@ -288,7 +288,7 @@ export class CloudConnection {
 
   call: CloudClient['call'] = async (method, params) => {
     const result = await this.connected().call(method, params);
-    if (method === 'tasks.stop' && 'queuedInputs' in result && Array.isArray(result.queuedInputs) && params && 'conversationId' in params) {
+    if (method === 'tasks.stop' && 'queuedInputs' in result && Array.isArray(result.queuedInputs) && params && 'conversationId' in params && typeof params.conversationId === 'string') {
       for (const input of [...result.queuedInputs].reverse()) restoreDequeuedUserInput(params.conversationId, input);
     }
     return result;

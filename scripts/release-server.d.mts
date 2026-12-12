@@ -8,6 +8,20 @@ export function releaseManifest(
   },
   issuedAt: Date,
 ): Buffer;
+export function sharpLockedPackages(
+  packages?: Record<string, { version?: string; resolved?: string; integrity?: string; dependencies?: Record<string, string> }>,
+): string[];
+export function bundleSharp(
+  program: string,
+  cpu: 'x64' | 'arm64',
+  directory: string,
+  options?: {
+    packages?: Record<string, { version?: string; resolved?: string; integrity?: string; dependencies?: Record<string, string> }>;
+    download?: (url: string, destination: string) => void;
+  },
+): Promise<void>;
+export function assertConfinedFile(rootDir: string, relativePath: string, label: string): string;
+export function checkSharp(program: string, cpu: 'x64' | 'arm64'): Promise<void>;
 export function checkReleaseText(text: string, name: string): void;
 export function validateEnvctl(path: string, cpu: 'x64' | 'arm64'): void;
 export function validateLima(path: string, cpu: 'x64' | 'arm64'): void;

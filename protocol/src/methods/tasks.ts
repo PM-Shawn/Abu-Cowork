@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { ack, base64, id, jsonObject, jsonValue, mutation, timestamp, transfer, uint } from './common.ts';
+import { filePath } from './files.ts';
 
 export const permissionMode = z.enum(['standard', 'smart', 'autonomous']);
 export const taskOrigin = z.strictObject({ deviceId: id, path: z.string().min(1).optional() });
@@ -35,12 +36,16 @@ const conversationItem = z.strictObject({
   // A cloud task: the folder it works in, the computer and folder it came from, and whether
   // that computer still has results to write back (tech plan §11.2).
   workspaceKind: z.enum(['upload', 'cloudFolder', 'empty']).optional(),
+  // The cloud folder a task of kind `cloudFolder` works in: a later message puts its attachments there.
+  cloudFolderId: id.optional(),
   origin: taskOrigin.optional(),
   writeBackPending: z.boolean().optional(),
 }).refine(({ location, status, queuePosition, waitingFor }) => location === 'cloud'
   ? (status === 'queued') === (queuePosition !== undefined) && (status === 'waiting') === (waitingFor !== undefined)
   : queuePosition === undefined && waitingFor === undefined, {
   message: 'A queued cloud task carries its queue position and a waiting one what it waits for',
+}).refine(({ workspaceKind, cloudFolderId }) => (workspaceKind === 'cloudFolder') === (cloudFolderId !== undefined), {
+  message: 'A task in a cloud folder names that folder, and no other task does',
 });
 
 const toolCall = z.object({
@@ -106,7 +111,15 @@ export const taskMethods = {
     result: z.strictObject({ conversationId: id, queuePosition: uint.optional() }),
   },
   'tasks.send': {
-    params: mutation({ conversationId: id, message: z.string().min(1) }),
+    // `attachments`: files already in the task's folder under `.abu-attachments/<clientRequestId>/`
+    // (`uploads.begin` with `conversationId`, or `cloudFolders.files.put`). A message carries words, attachments or both.
+    params: mutation({
+      conversationId: id,
+      message: z.string(),
+      attachments: z.array(filePath).optional(),
+    }).refine(({ message, attachments }) => message.length > 0 || (attachments !== undefined && attachments.length > 0), {
+      message: 'A message requires text or at least one attachment',
+    }),
     result: ack,
   },
   'tasks.stop': { params: conversationMutation, result: ack.extend({ queuedInputs: z.array(handoffQueuedInput).optional() }) },

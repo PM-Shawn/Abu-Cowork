@@ -14,11 +14,13 @@ const REFUSAL_PREFIX = 'handoff:refusal:';
 
 export function pruneRequestResults(store: Store): void {
   const expired = store.now() - HANDOFF_RECORD_TTL_MS;
+  const requestExpired = store.now() - IDEMPOTENCY_TTL_MS;
   store.db.prepare('DELETE FROM handoff_receipts WHERE created_at <= ?').run(expired);
   store.db.prepare('DELETE FROM settings WHERE substr(key,1,?)=? AND updated_at <= ?').run(REFUSAL_PREFIX.length, REFUSAL_PREFIX, expired);
+  store.db.prepare('DELETE FROM aborted_uploads WHERE aborted_at <= ?').run(requestExpired);
   store.db.prepare(`DELETE FROM request_results WHERE created_at <= ? AND NOT EXISTS (
     SELECT 1 FROM handoff_receipts h WHERE h.device_id=request_results.device_id AND h.request_id=request_results.request_id
-  )`).run(store.now() - IDEMPOTENCY_TTL_MS);
+  )`).run(requestExpired);
 }
 
 function canonical(value: unknown): unknown {

@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { duplexPair, PassThrough } from 'node:stream';
 import { EnvBackgroundJobs } from '../env/backgroundJobs';
 import path from 'node:path';
+import sharp from 'sharp';
 import { useSettingsStore } from '@/stores/settingsStore';
 import type { WorkerStartParams } from '@abu/protocol/worker';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
@@ -121,6 +122,17 @@ function lastIndex(list: string[], value: string): number {
 function fileReads(attempt: WorkerAttempt): string[] {
   return requestsOf(attempt, 'env.file').filter(params => params.op === 'read')
     .map(params => { const target = params.path as { root: string; path: string }; return `${target.root}:${target.path}`; });
+}
+
+/** A JPEG of fixed noise, which compresses as little as a photo's detail does. */
+function noisePhoto(width: number, height: number): Promise<Buffer> {
+  const pixels = Buffer.alloc(width * height * 3);
+  let state = 0x9e3779b9;
+  for (let index = 0; index < pixels.length; index++) {
+    state ^= state << 13; state ^= state >>> 17; state ^= state << 5;
+    pixels[index] = state & 0xff;
+  }
+  return sharp(pixels, { raw: { width, height, channels: 3 } }).jpeg({ quality: 95 }).toBuffer();
 }
 
 const question = {
@@ -304,6 +316,56 @@ describe('worker', () => {
     expect(toolResults(run.model.calls[1]).read_file).toMatch(/Ocean Depths/i);
     expect(requestsOf(attempt, 'env.exec')).toEqual([]);
   }, 20_000);
+
+  /**
+   * Runs a message that attaches `bytes` at `attachment` with a vision model whose first answer
+   * reads the file, and returns the run and the images the model received in its next call.
+   */
+  async function readAttachedImage(attachment: string, bytes: Uint8Array) {
+    const run = await fixture((_call, index) => index ? 'Seen.' : {
+      calls: [{ id: 'read-image', name: 'read_file', input: { path: attachment } }],
+    });
+    const target = path.join(run.root, 'env', attachment.slice(1));
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, bytes);
+    const options = run.options({ start: { message: `Look at this.\n\n[Attachment: \`${attachment}\`]` } });
+    const settings = options.settings as { providers: Array<Record<string, unknown>> };
+    settings.providers = settings.providers.map((provider) => ({
+      ...provider,
+      models: [{ id: 'test-model', name: 'Test model', capabilities: ['tool_use', 'vision'], contextWindow: 64000 }],
+      declaredCapabilities: { supportsTools: true, supportsImages: true },
+    }));
+    const attempt = await launch(options);
+    expect((await settle(attempt)).settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
+    // An OpenAI-compatible model takes images in a user message only: the adapter puts the image the tool read there.
+    const images = run.model.calls[1].messages
+      .flatMap((message) => (message.role === 'user' && Array.isArray(message.content) ? message.content as Array<Record<string, unknown>> : []))
+      .filter((part) => part.type === 'image_url');
+    return { run, images };
+  }
+
+  it('gives the model an image attached to a message as image content when it reads the file', async () => {
+    const attachment = '/workspace/.abu-attachments/00000000-0000-4000-8000-000000000601/photo.png';
+    // A 1×1 PNG.
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+    const { run, images } = await readAttachedImage(attachment, png);
+    expect(images).toEqual([{ type: 'image_url', image_url: { url: `data:image/png;base64,${png.toString('base64')}` } }]);
+    expect(toolResults(run.model.calls[1]).read_file).toContain(`Image: ${attachment}`);
+  }, 20_000);
+
+  it('scales a phone photo over 2 MB attached to a later message to 1280 wide before the model sees it', async () => {
+    const attachment = '/workspace/.abu-attachments/00000000-0000-4000-8000-000000000602/IMG_0001.jpg';
+    const jpeg = await noisePhoto(2400, 1800);
+    expect(jpeg.byteLength).toBeGreaterThan(3 * 1024 * 1024);
+    const { run, images } = await readAttachedImage(attachment, jpeg);
+    expect(images).toHaveLength(1);
+    const url = (images[0].image_url as { url: string }).url;
+    expect(url.startsWith('data:image/png;base64,')).toBe(true);
+    const scaled = await sharp(Buffer.from(url.slice('data:image/png;base64,'.length), 'base64')).metadata();
+    expect({ format: scaled.format, width: scaled.width, height: scaled.height }).toEqual({ format: 'png', width: 1280, height: 960 });
+    expect(toolResults(run.model.calls[1]).read_file).toContain(`Image: ${attachment}`);
+    expect(toolResults(run.model.calls[1]).read_file).toContain('auto-resized to 1280px width');
+  }, 30_000);
 
   it('builds routing and the system prompt in the worker from the server skills and experts', async () => {
     const run = await fixture(() => 'Routed.');

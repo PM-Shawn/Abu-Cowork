@@ -8,6 +8,7 @@
  */
 
 const { createHash } = require('node:crypto');
+const { lstatSync } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { isMainThread, parentPort, Worker, workerData } = require('node:worker_threads');
@@ -16,6 +17,39 @@ const { isTemporaryName } = require('./temporaryNames.cjs');
 
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const PROGRESS_EVERY_MS = 200;
+/**
+ * How a source file is opened for content checks: never through a final symbolic link and
+ * without blocking on a FIFO. Windows provides neither flag.
+ */
+const OPEN_SOURCE = process.platform === 'win32'
+  ? fs.constants.O_RDONLY
+  : fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+
+function sourceChangedError(message) {
+  const error = new Error(message);
+  error.code = 'sourceChanged';
+  return error;
+}
+
+/** A parent link may have disappeared by the time realpath runs. Check the name against the open file. */
+function assertSourcePath(absolute, opened) {
+  const current = lstatSync(absolute, { bigint: true, throwIfNoEntry: false });
+  if (!current?.isFile() || current.dev !== opened.dev || current.ino !== opened.ino || current.nlink !== 1n) {
+    throw sourceChangedError('The file changed while it was read');
+  }
+}
+
+async function verifyOpenedSource(absolute, handle, expected) {
+  const opened = await handle.stat({ bigint: true });
+  if (!opened.isFile() || opened.nlink !== 1n) throw sourceChangedError('The file changed while it was read');
+  const parent = path.dirname(absolute);
+  if (await fs.realpath(parent) !== parent) throw sourceChangedError('The file changed while it was read');
+  assertSourcePath(absolute, opened);
+  if (opened.dev !== BigInt(expected.dev) || opened.ino !== BigInt(expected.ino) || opened.size !== BigInt(expected.size)) {
+    throw sourceChangedError('The file changed while it was read');
+  }
+  return opened;
+}
 
 /** Following the link from `linkPath` never climbs above the folder. */
 function linkStaysInFolder(linkPath, target) {
@@ -29,11 +63,27 @@ function linkStaysInFolder(linkPath, target) {
   return true;
 }
 
-async function hashFile(absolute, size) {
-  const whole = createHash('sha256');
-  const chunks = [];
-  const handle = await fs.open(absolute, 'r');
+/**
+ * Opens a regular file once with `OPEN_SOURCE`, verifies its identity and reads every byte once
+ * to decide exclusions (including `.key` header checks and hard links) and compute whole-file
+ * and 4 MiB chunk digests from the same read bytes.
+ */
+async function scanRegularFile(absolute, stat, relative, localPath, platform) {
+  const { KEY_HEAD_BYTES, isExcludedFromUpload, needsKeyHead } = require('../../src/core/cloud/uploadExclusions.ts');
+  const keyFile = needsKeyHead(relative);
+  if (!keyFile && isExcludedFromUpload(relative, { kind: 'file' })) return { excluded: 'sensitive' };
+  if (stat.nlink > 1n) return { excluded: 'hardLink' };
+
+  const handle = await fs.open(absolute, OPEN_SOURCE);
   try {
+    const openedStat = await verifyOpenedSource(absolute, handle, stat);
+
+    const size = Number(openedStat.size);
+    const whole = createHash('sha256');
+    const chunks = [];
+    const head = Buffer.alloc(KEY_HEAD_BYTES);
+    let headLength = 0;
+    let headChecked = !keyFile;
     const buffer = Buffer.alloc(Math.min(CHUNK_BYTES, Math.max(size, 1)));
     let offset = 0;
     while (offset < size) {
@@ -41,48 +91,94 @@ async function hashFile(absolute, size) {
       let filled = 0;
       while (filled < length) {
         const { bytesRead } = await handle.read(buffer, filled, length - filled, offset + filled);
-        if (bytesRead === 0) throw new Error('The file changed while it was read');
+        if (bytesRead === 0) throw sourceChangedError('The file changed while it was read');
         filled += bytesRead;
       }
       const chunk = buffer.subarray(0, length);
+      if (!headChecked) {
+        const take = Math.min(KEY_HEAD_BYTES - headLength, length);
+        chunk.copy(head, headLength, 0, take);
+        headLength += take;
+        if (headLength === KEY_HEAD_BYTES || offset + length === size) {
+          if (isExcludedFromUpload(relative, { kind: 'file', head: head.subarray(0, headLength) })) {
+            assertSourcePath(absolute, openedStat);
+            return { excluded: 'sensitive' };
+          }
+          headChecked = true;
+        }
+      }
       whole.update(chunk);
       chunks.push(createHash('sha256').update(chunk).digest('hex'));
       offset += length;
     }
-    if ((await handle.stat()).size !== size) throw new Error('The file changed while it was read');
+    const sha256 = whole.digest('hex');
+    const afterStat = await handle.stat({ bigint: true });
+    if (!afterStat.isFile() || afterStat.dev !== openedStat.dev || afterStat.ino !== openedStat.ino
+      || afterStat.size !== openedStat.size || afterStat.nlink !== 1n) {
+      throw sourceChangedError('The file changed while it was read');
+    }
+    assertSourcePath(absolute, openedStat);
+    if (!headChecked && isExcludedFromUpload(relative, { kind: 'file', head: head.subarray(0, headLength) })) {
+      return { excluded: 'sensitive' };
+    }
+    return {
+      file: {
+        path: relative,
+        localPath,
+        kind: 'file',
+        size,
+        sha256,
+        mtime: Number(openedStat.mtimeMs),
+        executable: platform !== 'win32' && (openedStat.mode & 0o111n) !== 0n,
+        chunks,
+        dev: String(openedStat.dev),
+        ino: String(openedStat.ino),
+      },
+    };
   } finally {
     await handle.close();
   }
-  return { sha256: whole.digest('hex'), chunks };
 }
 
 /**
  * What `isExcludedFromUpload` needs to know of the entry at `absolute`: its kind and, for a
- * `.key` file, its first bytes (a Keynote deck is a zip file).
+ * `.key` file, its first bytes (a Keynote deck is a zip file), read from `opened` when the
+ * caller holds the file open, else from the file at `absolute`.
  */
-async function uploadEntry(absolute, stat, relative) {
+async function uploadEntry(absolute, stat, relative, opened) {
   const { KEY_HEAD_BYTES, needsKeyHead } = require('../../src/core/cloud/uploadExclusions.ts');
   if (stat.isDirectory()) return { kind: 'directory' };
   if (!stat.isFile()) return { kind: 'other' };
   if (!needsKeyHead(relative)) return { kind: 'file' };
-  const handle = await fs.open(absolute, 'r');
+  const handle = opened ?? await fs.open(absolute, OPEN_SOURCE);
   try {
+    const bigint = typeof stat.dev === 'bigint';
+    const openedStat = await handle.stat({ bigint });
+    if (!openedStat.isFile() || openedStat.dev !== stat.dev || openedStat.ino !== stat.ino || openedStat.size !== stat.size) {
+      throw sourceChangedError('The file changed while it was read');
+    }
     const head = Buffer.alloc(KEY_HEAD_BYTES);
-    const { bytesRead } = await handle.read(head, 0, KEY_HEAD_BYTES, 0);
-    return { kind: 'file', head: head.subarray(0, bytesRead) };
+    let headLength = 0;
+    while (headLength < KEY_HEAD_BYTES) {
+      const { bytesRead } = await handle.read(head, headLength, KEY_HEAD_BYTES - headLength, headLength);
+      if (bytesRead === 0) break;
+      headLength += bytesRead;
+    }
+    return { kind: 'file', head: head.subarray(0, headLength) };
   } finally {
-    await handle.close();
+    if (!opened) await handle.close();
   }
 }
 
 /**
  * Why the entry at `absolute` is never sent (§11.1), for a folder scan and a single picked file
  * alike: `sensitive` (its name or content), `hardLink` (another name of the same file may sit
- * anywhere); null when nothing keeps it back.
+ * anywhere); null when nothing keeps it back. A picked file is judged by the content of the
+ * handle its caller holds (`opened`).
  */
-async function uploadExclusion(absolute, stat, relative) {
+async function uploadExclusion(absolute, stat, relative, opened) {
   const { isExcludedFromUpload } = require('../../src/core/cloud/uploadExclusions.ts');
-  if (isExcludedFromUpload(relative, await uploadEntry(absolute, stat, relative))) return 'sensitive';
+  if (isExcludedFromUpload(relative, await uploadEntry(absolute, stat, relative, opened))) return 'sensitive';
   if (stat.isFile() && stat.nlink > 1) return 'hardLink';
   return null;
 }
@@ -104,9 +200,27 @@ async function scan(root, platform, onProgress) {
   let totalBytes = 0;
   let lastProgress = 0;
 
-  async function walk(directory, localPrefix) {
+  async function assertDirectoryUnchanged(directory, expectedPath, expectedStat) {
+    const current = await fs.lstat(directory, { bigint: true });
+    if (!current.isDirectory() || current.dev !== expectedStat.dev || current.ino !== expectedStat.ino) {
+      throw sourceChangedError('The selected folder changed during the scan');
+    }
+    if (await fs.realpath(directory) !== expectedPath) {
+      throw sourceChangedError('The selected folder changed during the scan');
+    }
+  }
+
+  async function walk(directory, localPrefix, expectedStat) {
+    const expectedPath = localPrefix ? path.join(realRoot, localPrefix) : realRoot;
+    const beforeStat = await fs.lstat(directory, { bigint: true });
+    if (!beforeStat.isDirectory()
+      || (expectedStat && (beforeStat.dev !== expectedStat.dev || beforeStat.ino !== expectedStat.ino))
+      || await fs.realpath(directory) !== expectedPath) {
+      throw sourceChangedError('The selected folder changed during the scan');
+    }
     // The names the app writes for a moment are its own, never the person's: neither sent nor listed.
     const entries = (await fs.readdir(directory)).filter((name) => !isTemporaryName(name)).sort();
+    await assertDirectoryUnchanged(directory, expectedPath, beforeStat);
     // Names some computer holds as one file (`portablePathKey`, as the results compare them) are
     // all left out, with what is inside them: the task could change them and none would come back.
     const spellings = new Map();
@@ -122,15 +236,18 @@ async function scan(root, platform, onProgress) {
         continue;
       }
       const absolute = path.join(directory, name);
-      const stat = await fs.lstat(absolute);
-      const exclusion = await uploadExclusion(absolute, stat, relative);
-      if (exclusion !== null) {
-        excluded.push({ path: relative, reason: exclusion });
-        continue;
-      }
+      const stat = await fs.lstat(absolute, { bigint: true });
       if (stat.isDirectory()) {
-        await walk(absolute, localPath);
+        if (isExcludedFromUpload(relative, { kind: 'directory' })) {
+          excluded.push({ path: relative, reason: 'sensitive' });
+          continue;
+        }
+        await walk(absolute, localPath, stat);
       } else if (stat.isSymbolicLink()) {
+        if (isExcludedFromUpload(relative, { kind: 'other' })) {
+          excluded.push({ path: relative, reason: 'sensitive' });
+          continue;
+        }
         const target = (await fs.readlink(absolute)).split(path.sep).join('/').normalize('NFC');
         const real = await fs.realpath(absolute).catch((error) => {
           if (error.code === 'ENOENT') return null;
@@ -143,15 +260,18 @@ async function scan(root, platform, onProgress) {
           continue;
         }
         files.push({ path: relative, localPath, kind: 'symlink', size: Buffer.byteLength(target),
-          sha256: createHash('sha256').update(target).digest('hex'), mtime: Math.floor(stat.mtimeMs),
+          sha256: createHash('sha256').update(target).digest('hex'), mtime: Number(stat.mtimeMs),
           executable: false, chunks: [], linkTarget: target });
       } else if (stat.isFile()) {
-        const digest = await hashFile(absolute, stat.size);
-        files.push({ path: relative, localPath, kind: 'file', size: stat.size, sha256: digest.sha256,
-          mtime: Math.floor(stat.mtimeMs), executable: platform !== 'win32' && (stat.mode & 0o111) !== 0, chunks: digest.chunks });
-        totalBytes += stat.size;
+        const outcome = await scanRegularFile(absolute, stat, relative, localPath, platform);
+        if (outcome.excluded) {
+          excluded.push({ path: relative, reason: outcome.excluded });
+          continue;
+        }
+        files.push(outcome.file);
+        totalBytes += outcome.file.size;
       } else {
-        excluded.push({ path: relative, reason: 'special' });
+        excluded.push({ path: relative, reason: isExcludedFromUpload(relative, { kind: 'other' }) ? 'sensitive' : 'special' });
       }
       const now = performance.now();
       if (now - lastProgress >= PROGRESS_EVERY_MS) {
@@ -159,10 +279,11 @@ async function scan(root, platform, onProgress) {
         onProgress({ files: files.length, bytes: totalBytes });
       }
     }
+    await assertDirectoryUnchanged(directory, expectedPath, beforeStat);
   }
 
-  await walk(realRoot, '');
-  if (!sameFolderIdentity(folderIdentity(realRoot), identity)) throw new Error('The selected folder changed during the scan');
+  await walk(realRoot, '', { dev: BigInt(identity.device), ino: BigInt(identity.inode) });
+  if (!sameFolderIdentity(folderIdentity(realRoot), identity)) throw sourceChangedError('The selected folder changed during the scan');
   return { root, identity, files, excluded, totalBytes };
 }
 
@@ -194,4 +315,4 @@ if (!isMainThread && workerData?.root) {
     .then((result) => parentPort.postMessage({ type: 'done', scan: result }));
 }
 
-module.exports = { scanFolder, linkStaysInFolder, uploadExclusion, CHUNK_BYTES };
+module.exports = { scan, scanFolder, linkStaysInFolder, uploadExclusion, verifyOpenedSource, assertSourcePath, CHUNK_BYTES, OPEN_SOURCE };

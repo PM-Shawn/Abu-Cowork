@@ -1,19 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { methods, RpcErrorCode } from '@abu/protocol';
+import { methods, portablePathKey, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
+import { CLOUD_ATTACHMENT_DIR, CLOUD_WORKSPACE, isAttachmentName, messageWithAttachments } from '@/core/cloud/attachments';
 import type { MethodRouter, SessionRegistry } from '../link/session';
-import { RpcFailure } from '../link/rpcFailure';
+import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import { DATA_EPOCH_SQL } from '../store/settings';
 import type { Store } from '../store/store';
 import { environmentId, type Workspace } from '../env/driver';
+import { inFolder } from './heldFolder';
 import { queuePositions } from './queue';
 import { pendingItems } from './waits';
 import type { RunService } from './runs';
 
 type WorkspaceKind = Workspace['kind'];
 type CreateParams = z.output<(typeof methods)['tasks.create']['params']>;
+type SendParams = z.output<(typeof methods)['tasks.send']['params']>;
 type ConversationItem = z.input<(typeof methods)['conversations.list']['result']>['items'][number];
 
 /** The folder a task works in: what the task environment mounts at `/workspace`. */
@@ -51,6 +54,34 @@ export function namesInside(root: string, path: string): string[] {
     }
     return names[0];
   });
+}
+
+/** Refuses `name` when `names` hold another spelling of it that some computer takes for the same file. */
+export function spelledAsIs(names: string[], name: string, path: string): void {
+  const key = portablePathKey(name);
+  const other = names.find((entry) => entry !== name && portablePathKey(entry) === key);
+  if (other !== undefined) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} and ${other} are one name on some computers`);
+}
+
+/** The message folder of an attachment sent after the first message: `.abu-attachments/<group>/<name>`, else -32602. */
+export function attachmentGroup(path: string): string {
+  const parts = path.split('/');
+  if (parts.length !== 3 || parts[0] !== CLOUD_ATTACHMENT_DIR || !isAttachmentName(parts[1]) || !isAttachmentName(parts[2])) {
+    throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not an attachment path`);
+  }
+  return parts[1];
+}
+
+export interface ConversationWorkspace { kind: WorkspaceKind; id: string; root: string }
+
+/** The folder a cloud conversation that is not deleted works in; `undefined` for any other id. */
+export function cloudConversationWorkspace(store: Store, conversationId: string): ConversationWorkspace | undefined {
+  const row = store.db.prepare("SELECT workspace_kind, workspace_id FROM conversations WHERE id = ? AND location = 'cloud' AND deleted_at IS NULL")
+    .get(conversationId) as { workspace_kind: WorkspaceKind | null; workspace_id: string | null } | undefined;
+  if (!row) return undefined;
+  const kind = row.workspace_kind ?? 'empty';
+  const id = row.workspace_id ?? conversationId;
+  return { kind, id, root: workspaceDirectory(store.dataDir, kind, id) };
 }
 
 /**
@@ -103,18 +134,35 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       return queued ? { conversationId, queuePosition: queued.position } : { conversationId };
     },
 
-    send(deviceId: string, conversationId: string, message: string) {
-      const conversation = store.db.prepare("SELECT permission_mode, model FROM conversations WHERE id = ? AND location = 'cloud' AND deleted_at IS NULL")
-        .get(conversationId) as { permission_mode: string | null; model: string | null } | undefined;
+    send(deviceId: string, params: SendParams) {
+      const conversation = store.db.prepare(
+        "SELECT permission_mode, model, workspace_kind, workspace_id FROM conversations WHERE id = ? AND location = 'cloud' AND deleted_at IS NULL",
+      ).get(params.conversationId) as {
+        permission_mode: string | null;
+        model: string | null;
+        workspace_kind: WorkspaceKind | null;
+        workspace_id: string | null;
+      } | undefined;
       if (!conversation) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
+      const kind = conversation.workspace_kind ?? 'empty';
+      const id = conversation.workspace_id ?? params.conversationId;
+      const workspace: ConversationWorkspace = { kind, id, root: workspaceDirectory(store.dataDir, kind, id) };
+      // The task reads the message as it reads the first one: the words, then where each attachment is.
+      const attachments = sendAttachments(store, workspace, params.clientRequestId, params.attachments ?? []);
       // A conversation a computer gave back to the cloud has no run settings: it takes those a new task gets.
       const needs = { permissionMode: !conversation.permission_mode, model: !conversation.model };
       const defaults = needs.permissionMode || needs.model ? runs().defaultRunSettings(needs) : undefined;
-      runs().enqueue({ conversationId, source: 'user', message, hidden: false, createdByDeviceId: deviceId }, () => {
+      const message = messageWithAttachments(params.message, attachments.map((path) => `${CLOUD_WORKSPACE}/${path}`));
+      runs().enqueue({ conversationId: params.conversationId, source: 'user', message, hidden: false, createdByDeviceId: deviceId }, () => {
         // The message is written under the current number: a place a restored backup brought back is no longer taken back.
         store.db.prepare(`UPDATE conversations SET location_epoch=${DATA_EPOCH_SQL},permission_mode=COALESCE(permission_mode,?),model=COALESCE(model,?) WHERE id=?`)
-          .run(defaults?.permissionMode ?? null, defaults?.model ?? null, conversationId);
+          .run(defaults?.permissionMode ?? null, defaults?.model ?? null, params.conversationId);
       });
+      // The message folder is named by a message now, and stays with the conversation.
+      if (attachments.length > 0) {
+        store.db.prepare('UPDATE attachment_messages SET sent_at = ? WHERE conversation_id = ? AND message_id = ?')
+          .run(store.now(), params.conversationId, params.clientRequestId);
+      }
       return { ok: true as const };
     },
 
@@ -125,7 +173,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
         LEFT JOIN devices d ON d.id=c.device_id LEFT JOIN conversation_mirrors m ON m.conversation_id=c.id AND m.device_id=c.device_id
         WHERE c.deleted_at IS NULL ORDER BY c.updated_at DESC,c.id`).all() as Array<{
         id: string; title: string; location: 'cloud' | 'device'; device_id: string | null; status: string; updated_at: number;
-        workspace_kind: WorkspaceKind | null; origin_device_id: string | null; origin_path: string | null; write_back_pending: number;
+        workspace_kind: WorkspaceKind | null; workspace_id: string | null; origin_device_id: string | null; origin_path: string | null; write_back_pending: number;
         location_revision: string | null; device_name: string | null; received_lines: number | null; location_current: number;
       }>;
       const positions = new Map(queuePositions(store).map((entry) => [entry.conversationId, entry.position]));
@@ -146,6 +194,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
         ...(row.location === 'cloud' && row.status === 'waiting'
           ? { waitingFor: pendingItems(store, (waitingRun.get(row.id) as { id: string }).id)[0].kind } : {}),
         ...(row.workspace_kind ? { workspaceKind: row.workspace_kind } : {}),
+        ...(row.workspace_kind === 'cloudFolder' && row.workspace_id ? { cloudFolderId: row.workspace_id } : {}),
         ...(row.origin_device_id
           ? { origin: { deviceId: row.origin_device_id, ...(row.origin_path ? { path: row.origin_path } : {}) } } : {}),
         ...(row.location === 'cloud' ? { writeBackPending: row.write_back_pending === 1 } : {}),
@@ -169,6 +218,69 @@ export type Tasks = ReturnType<typeof createTasks>;
 
 export function registerTaskMethods(router: MethodRouter, tasks: Tasks): void {
   router.register('tasks.create', (params, context) => tasks.create(context.device.deviceId, params));
-  router.register('tasks.send', (params, context) => tasks.send(context.device.deviceId, params.conversationId, params.message));
+  router.register('tasks.send', (params, context) => tasks.send(context.device.deviceId, params));
   router.register('conversations.list', ({ deletedSince }) => ({ items: tasks.list(), ...tasks.deleted(deletedSince) }));
+}
+
+/**
+ * The attachments of a follow-up message: each one a file of the conversation's
+ * `.abu-attachments/<messageId>/`, uploaded to the end (a committed upload or a published cloud
+ * folder file), and on disk a file with no other link. Refused with -32602 otherwise; an
+ * attachment that has not finished uploading is refused without keeping the answer for the
+ * message id, so the same request succeeds once the upload is done.
+ */
+function sendAttachments(store: Store, workspace: ConversationWorkspace, messageId: string, paths: readonly string[]): string[] {
+  if (paths.length === 0) return [];
+  const normalized: string[] = [];
+  const names: string[] = [];
+  const seen = new Set<string>();
+
+  for (const raw of paths) {
+    const path = raw.normalize('NFC');
+    if (attachmentGroup(path) !== messageId) {
+      throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not an attachment of this message`);
+    }
+    const key = portablePathKey(path);
+    if (seen.has(key)) throw new RpcFailure(RpcErrorCode.invalidParams, `Duplicate attachment path: ${path}`);
+    seen.add(key);
+    normalized.push(path);
+    names.push(path.split('/')[2]);
+  }
+
+  if (workspace.kind === 'cloudFolder') {
+    const publishing = store.db.prepare("SELECT 1 FROM cloud_folder_puts WHERE folder_id = ? AND path = ? AND state = 'publishing'");
+    const published = store.db.prepare("SELECT 1 FROM cloud_folder_puts WHERE folder_id = ? AND path = ? AND state = 'published'");
+    for (const path of normalized) {
+      if (publishing.get(workspace.id, path) || !published.get(workspace.id, path)) {
+        throw new RetryableRpcFailure(RpcErrorCode.invalidParams, `Attachment has not finished uploading: ${path}`);
+      }
+    }
+  } else {
+    const committed = store.db.prepare("SELECT 1 FROM file_manifests WHERE workspace_id = ? AND path = ? AND kind = 'file'");
+    for (const path of normalized) {
+      if (!committed.get(workspace.id, path)) {
+        throw new RetryableRpcFailure(RpcErrorCode.invalidParams, `Attachment has not finished uploading: ${path}`);
+      }
+    }
+  }
+
+  inFolder(workspace.root, [CLOUD_ATTACHMENT_DIR, messageId], () => {
+    const entries = readdirSync('.');
+    for (let index = 0; index < names.length; index++) {
+      const name = names[index];
+      const path = normalized[index];
+      const matched = entries.filter((entry) => nameKey(entry) === name);
+      if (matched.length !== 1) throw new RpcFailure(RpcErrorCode.invalidParams, `Attachment not found: ${path}`);
+      const stat = lstatSync(matched[0], { throwIfNoEntry: false });
+      if (!stat || !stat.isFile() || stat.nlink !== 1) {
+        throw new RpcFailure(RpcErrorCode.invalidParams, `Attachment is not a regular file: ${path}`);
+      }
+    }
+  }, {
+    unavailable: () => {
+      throw new RpcFailure(RpcErrorCode.invalidParams, 'Attachment folder not found');
+    },
+  });
+
+  return normalized;
 }

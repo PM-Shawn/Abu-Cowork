@@ -60,10 +60,12 @@ async function putFile(deps: CloudTaskDeps, folderId: string, source: string, ta
 }
 
 /** The attachments of a task that works in a cloud folder, into the task's own `.abu-attachments/<group>/`. */
-export async function addAttachmentsToCloudFolder(deps: CloudTaskDeps, folderId: string, attachments: CloudAttachment[], group: string): Promise<void> {
+export async function addAttachmentsToCloudFolder(deps: CloudTaskDeps, folderId: string, attachments: CloudAttachment[], group: string): Promise<PickedFile[]> {
+  const put: PickedFile[] = [];
   for (const attachment of attachments) {
-    await putFile(deps, folderId, attachment.source, () => `${attachmentFolder(group)}/${attachment.name}`);
+    put.push(await putFile(deps, folderId, attachment.source, () => `${attachmentFolder(group)}/${attachment.name}`));
   }
+  return put;
 }
 
 /** Saves a file of a cloud folder into a folder the person picked (`chooseSaveFolder`); returns the name it got. */

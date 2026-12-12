@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
+import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { CHUNK_BYTES, linkStaysInFolder, scanFolder } from './scanWorker.cjs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CHUNK_BYTES, linkStaysInFolder, scan, scanFolder, uploadExclusion } from './scanWorker.cjs';
 
 const sha = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
 const scratch = path.join(process.cwd(), '.agent', 'cloud-scan-tests');
@@ -154,5 +155,152 @@ describe('folder scan before a cloud task', () => {
     ['a/b', '../c', true], ['a/b', '../../c', false], ['b', '/etc/passwd', false], ['b', 'C:/x', false], ['a/b', './c/../../d', true], ['a/b', './c/../../../d', false],
   ])('a link at %s to %s stays in the folder: %s', (at, target, inside) => {
     expect(linkStaysInFolder(at, target)).toBe(inside);
+  });
+
+  it('reads the first bytes of a .key file from the open file it is given, whatever its name holds by then', async () => {
+    const deck = path.join(root, 'deck.key');
+    await fs.writeFile(deck, '-----BEGIN PRIVATE KEY-----\n');
+    const handle = await fs.open(deck, 'r');
+    try {
+      const stat = await handle.stat();
+      // A Keynote deck (a zip file) put in its place after it was opened decides nothing.
+      await fs.rm(deck);
+      await fs.writeFile(deck, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x0a]));
+      expect(await uploadExclusion(deck, stat, 'deck.key', handle)).toBe('sensitive');
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a .key file replaced with a symlink or a different inode after lstat', async () => {
+    const outsideZip = path.join(root, 'outside-zip.bin');
+    await fs.writeFile(outsideZip, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x01, 0x02]));
+    const original = path.join(root, 'original.key');
+    await fs.writeFile(original, '-----BEGIN PRIVATE KEY-----\n');
+    const originalStat = await fs.lstat(original);
+
+    // Replacing the regular file with a symlink to a zip file is refused via O_NOFOLLOW (ELOOP).
+    const symlinkKey = path.join(root, 'swapped-link.key');
+    await fs.symlink(outsideZip, symlinkKey);
+    await expect(uploadExclusion(symlinkKey, originalStat, 'swapped-link.key')).rejects.toThrow();
+
+    // Replacing the regular file with another regular file (different inode) is refused on dev/ino mismatch.
+    const replacedKey = path.join(root, 'swapped-file.key');
+    await fs.writeFile(replacedKey, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x01, 0x02]));
+    await expect(uploadExclusion(replacedKey, originalStat, 'swapped-file.key')).rejects.toThrow();
+  });
+
+  it('records dev and ino for each scanned regular file', async () => {
+    const file = path.join(root, 'notes.txt');
+    await fs.writeFile(file, 'hello');
+    const info = await fs.lstat(file, { bigint: true });
+    const scan = await scanFolder(root);
+    expect(scan.files).toEqual([
+      expect.objectContaining({
+        path: 'notes.txt',
+        kind: 'file',
+        dev: String(info.dev),
+        ino: String(info.ino),
+      }),
+    ]);
+  });
+
+  it('never includes private key bytes when .key files are overwritten in-place during scanFolder', async () => {
+    const privateKey = Buffer.from('-----BEGIN PRIVATE KEY-----\nSCAN_TOCTOU_GUARD_PAYLOAD_123456\n');
+    const keynote = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.alloc(privateKey.length - 4, 0x41)]);
+    const privateSha = sha(privateKey);
+    const keynoteSha = sha(keynote);
+    const handles: fs.FileHandle[] = [];
+    for (let index = 0; index < 60; index++) {
+      const target = path.join(root, `deck-${String(index).padStart(2, '0')}.key`);
+      await fs.writeFile(target, keynote);
+      handles.push(await fs.open(target, 'r+'));
+    }
+
+    try {
+      for (let attempt = 0; attempt < 10; attempt++) {
+        for (const handle of handles) await handle.write(keynote, 0, keynote.length, 0);
+        let stop = false;
+        const flipper = (async () => {
+          let toggle = true;
+          while (!stop) {
+            const payload = toggle ? privateKey : keynote;
+            toggle = !toggle;
+            for (const handle of handles) {
+              if (stop) break;
+              await handle.write(payload, 0, payload.length, 0);
+            }
+          }
+        })();
+        try {
+          const scan = await scanFolder(root);
+          for (const file of scan.files as Array<{ path: string; sha256: string }>) {
+            expect(file.sha256, `private key leaked via ${file.path}`).not.toBe(privateSha);
+            expect(file.sha256).toBe(keynoteSha);
+          }
+        } finally {
+          stop = true;
+          await flipper;
+        }
+      }
+    } finally {
+      for (const handle of handles) await handle.close();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('rejects the scan with sourceChanged when a subdirectory is replaced with a symlink during traversal', async ({ onTestFinished }) => {
+    // Each scan reports progress after its first entry once the 200 ms interval has elapsed.
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(200);
+    onTestFinished(() => clock.mockRestore());
+
+    // 1. Subdirectory swapped before a regular file and nested subdirectory are read.
+    const workspace = path.join(root, 'workspace');
+    const sub = path.join(workspace, 'sub');
+    const sshOutside = path.join(root, 'home', '.ssh');
+    await fs.mkdir(path.join(sub, 'z-dir'), { recursive: true });
+    await fs.mkdir(path.join(sshOutside, 'z-dir'), { recursive: true });
+
+    await fs.writeFile(path.join(sshOutside, 'z-config'), 'Host prod\n  IdentityFile /Users/victim/.ssh/prod_pem\n');
+    await fs.writeFile(path.join(sshOutside, 'z-dir', 'arbitrary-secret.txt'), 'CUSTOM_UNLISTED_SSH_FILE_CONTENT\n');
+    await fs.writeFile(path.join(sub, 'a-trigger.txt'), 'trigger');
+    await fs.writeFile(path.join(sub, 'z-config'), 'innocent');
+
+    let swapped = false;
+    const swapDir = path.join(root, 'sub-moved');
+    await expect(scan(workspace, process.platform, () => {
+      if (swapped) return;
+      swapped = true;
+      fsSync.renameSync(sub, swapDir);
+      fsSync.symlinkSync(sshOutside, sub);
+    })).rejects.toMatchObject({ code: 'sourceChanged' });
+    expect(swapped).toBe(true);
+
+    // 2. Subdirectory swapped right before entering a nested directory (no regular file between).
+    const workspaceDir = path.join(root, 'workspace-dir');
+    const subDir = path.join(workspaceDir, 'sub');
+    await fs.mkdir(path.join(subDir, 'z-dir'), { recursive: true });
+    await fs.writeFile(path.join(subDir, 'a-trigger.txt'), 'trigger');
+    let swappedDir = false;
+    await expect(scan(workspaceDir, process.platform, () => {
+      if (swappedDir) return;
+      swappedDir = true;
+      fsSync.renameSync(subDir, path.join(root, 'sub-dir-moved'));
+      fsSync.symlinkSync(sshOutside, subDir);
+    })).rejects.toMatchObject({ code: 'sourceChanged' });
+    expect(swappedDir).toBe(true);
+
+    // 3. Subdirectory swapped after its last entry is read: post-walk directory identity check catches it.
+    const workspaceTail = path.join(root, 'workspace-tail');
+    const subTail = path.join(workspaceTail, 'sub');
+    await fs.mkdir(subTail, { recursive: true });
+    await fs.writeFile(path.join(subTail, 'only.txt'), 'only');
+    let swappedTail = false;
+    await expect(scan(workspaceTail, process.platform, () => {
+      if (swappedTail) return;
+      swappedTail = true;
+      fsSync.renameSync(subTail, path.join(root, 'sub-tail-moved'));
+      fsSync.symlinkSync(sshOutside, subTail);
+    })).rejects.toMatchObject({ code: 'sourceChanged' });
+    expect(swappedTail).toBe(true);
   });
 });

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { statSync } from 'node:fs';
-import { execFile, execFileSync } from 'node:child_process';
+import { ChildProcess, execFile, execFileSync } from 'node:child_process';
 import { selectEnvDriver, selectProbeDriver } from './select';
 import { DockerDriver } from './dockerDriver';
 import { RunscDriver } from './runscDriver';
@@ -37,6 +37,28 @@ it('uses the remaining probe time on both Docker selection commands', async () =
   expect(options.map(item => item.timeout)).toEqual([60_000, 45_000]);
   expect(options.every(item => item.signal === abort.signal)).toBe(true);
 });
+
+it.each(['abort', 'deadline', 'other signal', 'command timeout', 'own signal'])(
+  'classifies Docker selection failures by source at %s', async mode => {
+    vi.mocked(statSync).mockReturnValue(undefined as unknown as ReturnType<typeof statSync>);
+    const stop = new AbortController();
+    let remaining = 60_000;
+    const cause = mode === 'other signal' ? AbortSignal.abort().reason : undefined;
+    const failure = mode === 'command timeout'
+      ? Object.assign(new Error('Docker was killed'), { killed: true, signal: 'SIGKILL' as const, code: null })
+      : Object.assign(new Error('Docker query failed', { cause }), { code: 'EIO' });
+    vi.mocked(execFile).mockImplementationOnce((_cmd, _args, _opts, done) => {
+      if (mode === 'deadline' || mode === 'command timeout') remaining = 0;
+      else stop.abort();
+      done!(mode === 'own signal' ? new Error('aborted', { cause: stop.signal.reason }) : failure, '', '');
+      return new ChildProcess();
+    });
+    const selection = selectProbeDriver(stop.signal, () => remaining);
+    if (mode === 'own signal') await expect(selection).resolves.toBeNull();
+    else if (mode === 'command timeout') await expect(selection).rejects.toMatchObject({ name: 'TimeoutError', cause: failure });
+    else await expect(selection).rejects.toBe(failure);
+  },
+);
 
 it('rejects a non-socket envctl entry', () => {
   vi.mocked(statSync).mockReturnValue({ isSocket: () => false } as ReturnType<typeof statSync>);

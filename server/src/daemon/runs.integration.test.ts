@@ -144,7 +144,8 @@ describe('RunService', () => {
     fixture.createConversation('b');
     const id = fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
     const partial = path.join(workspaceOf(fixture, 'a'), 'partial.txt');
-    while (!existsSync(partial)) await new Promise(resolve => setImmediate(resolve));
+    // The redirect creates the file before echo writes to it.
+    while (!existsSync(partial) || readFileSync(partial, 'utf8') !== 'partial\n') await new Promise(resolve => setImmediate(resolve));
     fixture.service.enqueue({ conversationId: 'b', source: 'user', message: 'TASK_B', hidden: false });
     await fixture.service.failForDisk(id, reason, false);
     await until(fixture, stateIs(fixture, 'b', 'finished'));
@@ -184,7 +185,8 @@ describe('RunService', () => {
     fixture.createConversation('a');
     const id = fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
     const partial = path.join(workspaceOf(fixture, 'a'), 'partial.txt');
-    while (!existsSync(partial)) await new Promise(resolve => setImmediate(resolve));
+    // The redirect creates the file before echo writes to it.
+    while (!existsSync(partial) || readFileSync(partial, 'utf8') !== 'partial\n') await new Promise(resolve => setImmediate(resolve));
     await fixture.service.failForDisk(id, 'lowSpace', true);
     await until(fixture, stateIs(fixture, 'a', 'failed'));
     // The stop ends every process of the environment, so files they deleted and kept open give their space back.

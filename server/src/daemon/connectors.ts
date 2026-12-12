@@ -7,7 +7,7 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { methods } from '@abu/protocol';
 import type { DeviceToolDefinition } from '@abu/protocol/worker';
 import type { z } from 'zod';
-import { CONNECTOR_ENVIRONMENT_PREFIX, connectorEnvironmentLimits, proxyEnvironment, throwFailures, withCleanup, type EnvHandle, type ExecSession } from '../env/driver';
+import { cancelledBy, CONNECTOR_ENVIRONMENT_PREFIX, connectorEnvironmentLimits, proxyEnvironment, throwFailures, withCleanup, type EnvHandle, type ExecSession } from '../env/driver';
 import { permittedAddresses } from '../env/egressProxy';
 import { selectProbeDriver } from '../env/select';
 import type { Store } from '../store/store';
@@ -23,7 +23,7 @@ export type DeviceConnectors = NonNullable<z.output<typeof methods['migration.ap
 
 /** How long a connector may take to start and list its tools, in a probe and at a run's start. */
 export const PROBE_TIMEOUT_MS = 60_000;
-export { CONNECTOR_ENVIRONMENT_PREFIX };
+export { cancelledBy, CONNECTOR_ENVIRONMENT_PREFIX };
 const STDIO_PROBE_BYTES = 8 * 1024 * 1024;
 
 export function replaceDeviceTools(store: Store, deviceId: string, entries: DeviceConnectors): void {
@@ -111,32 +111,40 @@ export function connectorEnvironment(id: string, imageVersion: string) {
 }
 
 // A daemon's probes and runs share one budget, even after a run releases its worker slot.
-const environments = new Map<string, Set<string>>();
+const environments = new Map<string, Map<string, symbol>>();
 
 export function connectorEnvironmentCount(dataDir: string): number {
   return environments.get(dataDir)?.size ?? 0;
 }
 
-export function releaseConnectorEnvironment(dataDir: string, id: string): void {
+export function connectorEnvironmentOwner(dataDir: string, id: string): symbol | undefined {
+  return environments.get(dataDir)?.get(id);
+}
+
+export function releaseConnectorEnvironment(dataDir: string, id: string, owner: symbol | undefined): void {
   const ids = environments.get(dataDir);
-  if (ids?.delete(id) && ids.size === 0) environments.delete(dataDir);
+  if (!owner || ids?.get(id) !== owner) return;
+  ids.delete(id);
+  if (!ids.size) environments.delete(dataDir);
 }
 
 export function reserveConnectorEnvironment(dataDir: string) {
-  const ids = environments.get(dataDir) ?? new Set<string>();
-  environments.set(dataDir, ids);
+  const ids = environments.get(dataDir) ?? new Map<string, symbol>();
   const id = CONNECTOR_ENVIRONMENT_PREFIX + randomUUID();
-  ids.add(id);
+  if (ids.has(id)) throw new Error('Connector environment already reserved');
+  const owner = Symbol(id);
+  ids.set(id, owner);
+  environments.set(dataDir, ids);
   let created = false;
   return {
     id,
-    get held() { return ids.has(id); },
-    releaseUnused() { if (!created) releaseConnectorEnvironment(dataDir, id); },
+    get held() { return connectorEnvironmentOwner(dataDir, id) === owner; },
+    releaseUnused() { if (!created) releaseConnectorEnvironment(dataDir, id, owner); },
     async use<T>(env: EnvHandle, run: () => Promise<T>) {
       created = true;
       return withCleanup(run, async () => {
         await env.destroy();
-        releaseConnectorEnvironment(dataDir, id);
+        releaseConnectorEnvironment(dataDir, id, owner);
       });
     },
   };
@@ -147,10 +155,6 @@ export function startStdioConnector(env: EnvHandle, connector: StdioConnector): 
   return env.exec([connector.command, ...connector.args ?? []], {
     cwd: '/workspace', env: { ...connector.env, ...proxyEnvironment }, stdin: true,
   });
-}
-
-export function cancelledBy(signal: AbortSignal, error: unknown): boolean {
-  return signal.aborted && (error === signal.reason || (error instanceof Error && error.cause === signal.reason));
 }
 
 /** The SDK can initiate close itself without awaiting it. Keep its result for the session owner. */

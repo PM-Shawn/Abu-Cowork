@@ -222,6 +222,20 @@ function replyWith(requests: Record<string, unknown>[], replies: Record<string, 
   });
 }
 
+it.each(['delete', 'stop'])('preserves start and %s failures together', async cleanup => {
+  const requests: Record<string, unknown>[] = [];
+  replyWith(requests, [{ ok: true }, { error: 'start failed' }, { error: cleanup + ' failed' }]);
+  const driver = new RunscDriver();
+  const signal = cleanup === 'delete' ? new AbortController().signal : undefined;
+  await expect(driver.create('example', {
+    workspace: { kind: 'empty', id: 'files' }, imageVersion: 'v1',
+    imageKind: 'connector', limits: connectorEnvironmentLimits(),
+  }, signal)).rejects.toMatchObject({
+    name: 'AggregateError', errors: [{ message: 'start failed' }, { message: cleanup + ' failed' }],
+  });
+  expect(requests.map(request => request.op)).toEqual(['create', 'start', cleanup]);
+});
+
 it('measures writable layers and task folders through envctl and rejects a failed or malformed measurement', async () => {
   const requests: Record<string, unknown>[] = [];
   const replies = [

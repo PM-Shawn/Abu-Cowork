@@ -3,7 +3,7 @@ import { readdir } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { totalmem } from 'node:os';
 import type { Duplex } from 'node:stream';
-import { acquireEnvironment, destroyEnvironment, environmentId, removeProbeDirectory, validateLimits, withProbeDirectory, type EnvDriver, type RuntimeEnvDriver } from './driver';
+import { acquireEnvironment, destroyEnvironment, environmentId, removeProbeDirectory, validateLimits, withCleanup, withProbeDirectory, type EnvDriver, type RuntimeEnvDriver } from './driver';
 import { dirname, join } from 'node:path';
 import { EgressProxy } from './egressProxy';
 import { attachEnvironment } from './frames';
@@ -182,15 +182,15 @@ export class RunscDriver implements RuntimeEnvDriver {
     // Wait for ownership of an in-flight allocation so the probe can always delete it.
     await action({ op: 'create', envId, workspace, imageVersion, imageKind, upperBytes, memoryBytes });
     let ready = false;
-    try {
+    return withCleanup(async () => {
       await action({ op: 'start', envId }, signal);
       const connection = await this.connect(envId, signal);
       await connection.ready;
       ready = true;
       return connection.handle;
-    } finally {
+    }, async () => {
       if (!ready) await action({ op: signal ? 'delete' : 'stop', envId });
-    }
+    });
   }
 
   open(envId: string) {

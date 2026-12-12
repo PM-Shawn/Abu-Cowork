@@ -251,6 +251,7 @@ export class RunService {
   private readonly work = new Set<Promise<void>>();
   private readonly stopWatchingFileOps: () => void;
   private halted = false;
+  private halting?: Promise<void>;
   private dispatchPaused = false;
   private pauseAtBoundary = false;
 
@@ -890,12 +891,12 @@ export class RunService {
     const ids = start.connectors;
     const selectedConnectors = current.filter(entry => ids.includes(entry.id));
     const reservations = new Map<string, ReturnType<typeof reserveConnectorEnvironment>>();
-    for (const { id, connector } of selectedConnectors) {
-      if (connector.enabled !== false && connector.transport === 'stdio') {
-        reservations.set(id, reserveConnectorEnvironment(this.store.dataDir));
-      }
-    }
     try {
+      for (const { id, connector } of selectedConnectors) {
+        if (connector.enabled !== false && connector.transport === 'stdio') {
+          reservations.set(id, reserveConnectorEnvironment(this.store.dataDir));
+        }
+      }
       await this.launchAttempt(attempt, start, settings, selectedConnectors, reservations);
     } finally {
       for (const reservation of reservations.values()) reservation.releaseUnused();
@@ -1598,7 +1599,16 @@ export class RunService {
    * runs, after the work already under way reaches a point it can stop at. Tests use it
    * to restart the service over the same records.
    */
-  async halt(): Promise<void> {
+  halt(): Promise<void> {
+    if (this.halting) return this.halting;
+    // Publish the shared result before abort listeners can call halt again.
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.halting = promise.finally(() => { this.halting = undefined; });
+    resolve(this.stopWorkers());
+    return this.halting;
+  }
+
+  private async stopWorkers(): Promise<void> {
     this.halted = true;
     this.stopWatchingFileOps();
     this.reminders.stop();

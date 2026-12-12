@@ -1,6 +1,6 @@
 import {
   acquireEnvironment, connectorEnvironmentLimits, CONNECTOR_MEMORY_BYTES, destroyEnvironment, environmentId, environmentLimits,
-  proxyEnvironment, removeProbeDirectory, validateLimits, withProbeDirectory,
+  proxyEnvironment, removeProbeDirectory, throwFailures, validateLimits, withCleanup, withProbeDirectory,
   type EnvDriver, type EnvHandle, type ImageKind, type RuntimeEnvDriver, type Workspace,
 } from './driver';
 import { chmod, lstat, mkdir, readdir, rename, rm } from 'node:fs/promises';
@@ -282,15 +282,17 @@ export class DockerDriver implements RuntimeEnvDriver {
     const source = await this.docker('create', '--pull=never', '--network=none', image);
     if (!/^[0-9a-f]{64}$/u.test(source)) throw new Error('Unexpected Docker container identifier');
     const staged = posix.join(directory, '.envd-' + source.slice(0, 12));
-    try {
+    return withCleanup(async () => {
       await this.docker('cp', source + ':/usr/local/bin/envd', staged);
       await check(staged);
       await chmod(staged, 0o555);
       await rename(staged, target);
-    } finally {
-      await rm(staged, { recursive: true, force: true });
-      await this.docker('rm', '--force', source);
-    }
+    }, async () => {
+      throwFailures(await Promise.allSettled([
+        rm(staged, { recursive: true, force: true }),
+        this.docker('rm', '--force', source),
+      ]));
+    });
   }
 
   private remember(id: string, acquire: () => Promise<EnvHandle>) {
@@ -325,7 +327,7 @@ export class DockerDriver implements RuntimeEnvDriver {
       containerId = await this.docker(...args);
     }
     let ready = false, rootUnowned = false;
-    try {
+    return withCleanup(async () => {
       if (!existing) await this.inspect(id, containerId, binding, signal);
       await this.command(['start', containerId], signal);
       rootUnowned = true;
@@ -334,12 +336,12 @@ export class DockerDriver implements RuntimeEnvDriver {
       const handle = await this.attach(id, containerId, signal);
       ready = true;
       return handle;
-    } finally {
+    }, async () => {
       if (!ready) {
         if (existing && !rootUnowned) await this.docker('stop', '-t', '0', containerId);
         else await this.docker('rm', '--force', containerId);
       }
-    }
+    });
   }
 
   // Docker gives each container a root directory of its own, owned by root. After every start and

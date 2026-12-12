@@ -63,6 +63,10 @@ export async function removeProbeDirectory(base: string, id: string, beforeRemov
   await rm(path, { recursive: true });
 }
 
+export function cancelledBy(signal: AbortSignal, error: unknown): boolean {
+  return signal.aborted && (error === signal.reason || (error instanceof Error && error.cause === signal.reason));
+}
+
 /** Keep failures from nested directories and independently owned environments. */
 export function throwFailures(results: readonly PromiseSettledResult<unknown>[]): void {
   const errors = results.flatMap(result => result.status === 'fulfilled' ? []

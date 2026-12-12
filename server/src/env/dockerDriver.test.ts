@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { rm } from 'node:fs/promises';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
@@ -8,6 +9,10 @@ import { connectorEnvironmentLimits, environmentLimits } from './driver';
 import { decodeFrames, encodeFrame } from './frames';
 
 const boundary = vi.hoisted(() => ({ cli: vi.fn(), attach: vi.fn(), stats: vi.fn() }));
+vi.mock('node:fs/promises', async original => {
+  const fs = await original<typeof import('node:fs/promises')>();
+  return { ...fs, rm: vi.fn(fs.rm) };
+});
 vi.mock('node:http', async original => ({ ...await original<typeof import('node:http')>(), get: boundary.stats }));
 vi.mock('node:child_process', async original => ({
   ...await original<typeof import('node:child_process')>(),
@@ -16,7 +21,10 @@ vi.mock('node:child_process', async original => ({
 }));
 
 const dataDirs: string[] = [];
-afterEach(() => { for (const path of dataDirs.splice(0)) rmSync(path, { recursive: true }); });
+afterEach(() => {
+  boundary.cli.mockReset();
+  for (const path of dataDirs.splice(0)) rmSync(path, { recursive: true });
+});
 
 function fixture(rejectAttach = false, agentPlaced = true) {
   mkdirSync(resolve('.agent'), { recursive: true });
@@ -142,6 +150,22 @@ it.each([
   await expect(f.driver.create('task', f.opts)).rejects.toThrow('Invalid envd in abu-task:v1');
   expect(f.commands).toEqual(['container', 'create', 'cp', 'rm']);
   expect(readdirSync(join(f.dataDir, 'images/v1'))).not.toContain('envd');
+});
+
+it('preserves agent copy and both cleanup failures', async () => {
+  const f = fixture(false, false);
+  const copy = new Error('copy failed');
+  const staged = new Error('staged removal failed');
+  const source = new Error('source removal failed');
+  f.setCopy(() => {
+    vi.mocked(rm).mockRejectedValueOnce(staged);
+    boundary.cli.mockRejectedValueOnce(source);
+    throw copy;
+  });
+  await expect(f.driver.create('task', f.opts)).rejects.toMatchObject({
+    name: 'AggregateError', errors: [copy, staged, source],
+  });
+  expect(boundary.cli.mock.calls.at(-1)?.[1].slice(2)).toEqual(['rm', '--force', 'b'.repeat(64)]);
 });
 
 it('refuses a container identifier of another form before it names a file after it', async () => {
@@ -296,6 +320,18 @@ it('rejects live duplicates, changed bindings and containers owned by another ap
   await expect(driver.create('task', { ...opts, imageKind: 'connector', limits: connectorEnvironmentLimits() })).rejects.toThrow('binding');
   labels['org.abu.environment'] = 'someone-else';
   await expect(driver.open('task')).rejects.toThrow('Unexpected Docker container');
+});
+
+it('preserves inspection and container removal failures together', async () => {
+  const f = fixture();
+  const inspect = new Error('inspect failed');
+  const remove = new Error('rm failed');
+  boundary.cli.mockResolvedValueOnce({ stdout: '' }).mockResolvedValueOnce({ stdout: 'a'.repeat(64) })
+    .mockRejectedValueOnce(inspect).mockRejectedValueOnce(remove);
+  await expect(f.driver.create('task', f.opts)).rejects.toMatchObject({
+    name: 'AggregateError', errors: [inspect, remove],
+  });
+  expect(boundary.cli.mock.calls.at(-1)?.[1].slice(2)).toEqual(['rm', '--force', 'a'.repeat(64)]);
 });
 
 it('removes a newly created container when envd refuses the attach handshake', async () => {

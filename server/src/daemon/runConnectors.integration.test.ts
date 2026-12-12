@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
@@ -16,10 +17,12 @@ import { EgressProxy } from '../env/egressProxy';
 import { MethodRouter } from '../link/session';
 import { registerDevice } from '../store/devices';
 import { newRequestId } from '../testing/linkFixture';
-import { serverConnectorProbe, type Connector, type ConnectorProbe } from './connectors';
+import { connectorEnvironmentCount, serverConnectorProbe, type Connector, type ConnectorProbe } from './connectors';
 import { registerHandoffMethods } from './handoff';
 import { createMigration } from './migration';
 import { registerMirrorMethods } from './mirrors';
+import * as runConnectors from './runConnectors';
+import * as workerProcess from './workerProcess';
 import { createTasks, registerTaskMethods } from './workspaces';
 import { openFileSession } from './testing/fileServer';
 import { pendingItems } from './waits';
@@ -46,6 +49,10 @@ const PRIVATE_ADDRESS = '10.20.30.40';
 const clientRequestId = '00000000-0000-4000-8000-000000000001';
 
 const fixtures: RunFixture[] = [];
+vi.mock('node:crypto', async original => {
+  const crypto = await original<typeof import('node:crypto')>();
+  return { ...crypto, randomUUID: vi.fn(crypto.randomUUID) };
+});
 vi.mock('undici', async importOriginal => {
   const actual = await importOriginal<typeof import('undici')>();
   return { ...actual, fetch: vi.fn(actual.fetch) };
@@ -316,8 +323,42 @@ describe('connectors in cloud runs', () => {
     expect(fixture.model.calls).toHaveLength(action === 'timeout' ? 1 : 0);
   });
 
-  it('reports cleanup already in progress when halt begins', async () => {
+  it('releases earlier reservations when two connectors receive the same environment id', async () => {
     const fixture = await open(() => 'Done');
+    await bring(fixture, { notes: notesConnector(), mail: { ...notesConnector(), name: 'mail' } });
+    fixture.createConversation('duplicate');
+    vi.mocked(randomUUID).mockReturnValue(clientRequestId);
+    try {
+      fixture.service.enqueue({ conversationId: 'duplicate', source: 'user', message: 'Start', hidden: false });
+      await until(fixture, stateIs(fixture, 'duplicate', 'failed', 'finished'));
+    } finally { vi.mocked(randomUUID).mockReset(); }
+    expect(runOf(fixture, 'duplicate').error).toContain('Connector environment already reserved');
+    expect(connectorEnvironmentCount(fixture.store.dataDir)).toBe(0);
+  });
+
+  it('shares one worker termination across concurrent halt calls', async () => {
+    using workers = vi.spyOn(workerProcess, 'spawnWorker');
+    const held = heldAnswer();
+    const fixture = await open(() => held.promise);
+    await bring(fixture, { notes: notesConnector() });
+    fixture.createConversation('active');
+    fixture.service.enqueue({ conversationId: 'active', source: 'user', message: 'Start', hidden: false });
+    try {
+      await until(fixture, () => fixture.model.calls.length === 1);
+      const kill = vi.spyOn(workers.mock.results[0].value, 'kill');
+      const first = fixture.service.halt();
+      const second = fixture.service.halt();
+      await Promise.all([first, second]);
+      expect(kill).toHaveBeenCalledOnce();
+      expect(second).toBe(first);
+      expect(fixture.connectorEnv.environments.size).toBe(0);
+    } finally { held.release('Done'); }
+  });
+
+  it('reports cleanup already in progress to staggered halt calls', async () => {
+    using opening = vi.spyOn(runConnectors, 'openRunConnectors');
+    const held = heldAnswer();
+    const fixture = await open(() => held.promise);
     const { connectorEnv, store, service } = fixture;
     await bring(fixture, { notes: notesConnector() });
     const destroying = Promise.withResolvers<void>();
@@ -335,11 +376,19 @@ describe('connectors in cloud runs', () => {
     };
     fixture.createConversation('ending');
     service.enqueue({ conversationId: 'ending', source: 'user', message: 'Start', hidden: false });
+    await until(fixture, () => fixture.model.calls.length === 1);
+    const close = vi.spyOn(await opening.mock.results[0].value, 'close');
+    held.release('Done');
     await destroying.promise;
     await fs.rmdir(path.join(store.dataDir, 'workspaces', connectorEnv.created[0]));
     const halted = service.halt();
+    const staggered = close.mock.results[0].value.then(undefined, () => service.halt());
     release.resolve();
-    await expect(halted).rejects.toMatchObject({ code: 'ENOENT' });
+    const results = await Promise.allSettled([halted, staggered]);
+    expect(results).toMatchObject([
+      { status: 'rejected', reason: { code: 'ENOENT' } },
+      { status: 'rejected', reason: { code: 'ENOENT' } },
+    ]);
     expect(connectorEnv.environments.size).toBe(0);
   });
 

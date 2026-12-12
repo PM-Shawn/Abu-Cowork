@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -21,13 +22,18 @@ import { EgressProxy } from '../env/egressProxy';
 import { RunscDriver } from '../env/runscDriver';
 import { setTaskFolderGrant } from '../env/taskFolders';
 import { testDir, type TestDir } from '../testing/fixtures';
-import { connectorEnvironmentCount, PROBE_TIMEOUT_MS, serverConnectorProbe, type Connector } from './connectors';
+import { connectorEnvironmentCount, PROBE_TIMEOUT_MS, reserveConnectorEnvironment, serverConnectorProbe, type Connector } from './connectors';
 import {
   connectorCallAnswered, connectorSecrets, limitResponseSize, MAX_HTTP_RESPONSE_BYTES,
   openRunConnectors, removeLeftoverConnectors, sanitizeConnectorResult,
   type ConnectorDriver,
 } from './runConnectors';
 import { LocalConnectorDriver } from './testing/localEnvDriver';
+
+vi.mock('node:crypto', async original => {
+  const crypto = await original<typeof import('node:crypto')>();
+  return { ...crypto, randomUUID: vi.fn(crypto.randomUUID) };
+});
 
 vi.mock('undici', async importOriginal => {
   const actual = await importOriginal<typeof import('undici')>();
@@ -76,6 +82,42 @@ describe('removeLeftoverConnectors', () => {
       '[connectors] removed connector environment connector-two, left by an earlier daemon',
     ]);
     await task.destroy();
+  });
+
+  it.each(['unused', 'pending removal'])('keeps a reused id reserved after a stale release from %s', async mode => {
+    const { dataDir, driver } = setup();
+    const reserve = () => {
+      vi.mocked(randomUUID).mockReturnValueOnce('00000000-0000-4000-8000-000000000001');
+      return reserveConnectorEnvironment(dataDir);
+    };
+    const old = reserve();
+    const removed = Promise.withResolvers<void>();
+    const confirm = Promise.withResolvers<void>();
+    let cleanup: Promise<void> | undefined;
+    if (mode === 'pending removal') {
+      await driver.create(old.id);
+      const remove = driver.remove.bind(driver);
+      driver.remove = async id => {
+        await remove(id);
+        removed.resolve();
+        await confirm.promise;
+      };
+      cleanup = removeLeftoverConnectors(dataDir, async () => driver, () => {});
+      await removed.promise;
+    }
+    old.releaseUnused();
+    const fresh = reserve();
+    expect(fresh.id).toBe(old.id);
+    await fresh.use(await driver.create(fresh.id), async () => {
+      if (mode === 'unused') old.releaseUnused();
+      confirm.resolve();
+      await cleanup;
+      expect(connectorEnvironmentCount(dataDir)).toBe(1);
+      expect(fresh.held).toBe(true);
+      expect(old.held).toBe(false);
+      expect(driver.environments.has(fresh.id)).toBe(true);
+    });
+    expect(connectorEnvironmentCount(dataDir)).toBe(0);
   });
 
   it('starts over a data directory without connector folders', async () => {

@@ -19,7 +19,7 @@ import { throwFailures, withCleanup, type EnvDriver, type EnvHandle, type ExecSe
 import type { EgressProxy } from '../env/egressProxy';
 import { createNodeSecretRedactor } from '../worker/hosts/nodeSecretRedactor';
 import {
-  cancelledBy, CONNECTOR_ENVIRONMENT_PREFIX, connectorEnvironment, connectorSession, PROBE_TIMEOUT_MS,
+  cancelledBy, CONNECTOR_ENVIRONMENT_PREFIX, connectorEnvironment, connectorEnvironmentOwner, connectorSession, PROBE_TIMEOUT_MS,
   releaseConnectorEnvironment, reserveConnectorEnvironment, startStdioConnector, stdioClient,
   type Connector, type HttpConnector, type StdioConnector,
 } from './connectors';
@@ -563,8 +563,9 @@ export async function removeLeftoverConnectors(dataDir: string, select: SelectCo
   const driver = await select(AbortSignal.timeout(PROBE_TIMEOUT_MS), () => Math.max(0, Math.ceil(end - performance.now())), dataDir);
   if (!driver) throw new Error('The connector environment driver did not answer, so leftover connector environments remain');
   for (const id of await driver.listEnvironments(dataDir, CONNECTOR_ENVIRONMENT_PREFIX)) {
+    const owner = connectorEnvironmentOwner(dataDir, id);
     await driver.remove(id);
-    releaseConnectorEnvironment(dataDir, id);
+    releaseConnectorEnvironment(dataDir, id, owner);
     log(`[connectors] removed connector environment ${id}, left by an earlier daemon`);
   }
   for (const base of driver.probeDirectories(dataDir)) {

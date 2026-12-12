@@ -3,6 +3,7 @@ import { statSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { posix } from 'node:path';
 import { DockerDriver, taskRuntime, type DataMount } from './dockerDriver';
+import { cancelledBy } from './driver';
 import { envctlSocket, RunscDriver } from './runscDriver';
 import { permittedAddresses } from './egressProxy';
 
@@ -59,9 +60,14 @@ export async function selectProbeDriver(signal: AbortSignal, remaining: () => nu
     const timeout = remaining();
     if (signal.aborted || timeout <= 0) { resolve(null); return; }
     execFile('docker', args, { signal, timeout, killSignal: 'SIGKILL', encoding: 'utf8' }, (error, stdout) => {
-      if (signal.aborted || remaining() <= 0) resolve(null);
-      else if (error) reject(error);
-      else resolve(stdout);
+      if (error) {
+        if (cancelledBy(signal, error)) resolve(null);
+        else if (error.killed && error.signal === 'SIGKILL' && error.code == null) {
+          reject(Object.assign(new Error('Docker driver selection timed out', { cause: error }), { name: 'TimeoutError' }));
+        } else reject(error);
+        return;
+      }
+      resolve(signal.aborted || remaining() <= 0 ? null : stdout);
     });
   });
   const info = await query(infoArgs);

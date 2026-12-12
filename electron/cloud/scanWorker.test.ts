@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CHUNK_BYTES, linkStaysInFolder, scan, scanFolder, uploadExclusion } from './scanWorker.cjs';
 
 const sha = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
@@ -248,7 +248,11 @@ describe('folder scan before a cloud task', () => {
     }
   });
 
-  it.skipIf(process.platform === 'win32')('rejects the scan with sourceChanged when a subdirectory is replaced with a symlink during traversal', async () => {
+  it.skipIf(process.platform === 'win32')('rejects the scan with sourceChanged when a subdirectory is replaced with a symlink during traversal', async ({ onTestFinished }) => {
+    // Each scan reports progress after its first entry once the 200 ms interval has elapsed.
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(200);
+    onTestFinished(() => clock.mockRestore());
+
     // 1. Subdirectory swapped before a regular file and nested subdirectory are read.
     const workspace = path.join(root, 'workspace');
     const sub = path.join(workspace, 'sub');

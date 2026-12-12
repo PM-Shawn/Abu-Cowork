@@ -951,7 +951,6 @@ function createTransferHost(options) {
   async function copyAttachment({ handle, stat, real, relative, sentAs }, target) {
     const { KEY_HEAD_BYTES } = exclusions();
     const copy = await fs.open(target, 'wx', 0o600);
-    let keep = false;
     try {
       // Other attachments may have been opened or copied since this one was selected.
       await verifyOpenedSource(real, handle, stat);
@@ -985,10 +984,8 @@ function createTransferHost(options) {
       if (BigInt(position) !== stat.size) throw hostError('sourceChanged', `${sentAs} changed while it was read`);
       await copy.chmod(Number(stat.mode & 0o700n));
       await copy.utimes(stat.atime, stat.mtime);
-      keep = true;
     } finally {
       await copy.close();
-      if (!keep) await fs.rm(target, { force: true });
     }
   }
 
@@ -1021,9 +1018,6 @@ function createTransferHost(options) {
       if (scanned.excluded.length > 0) throw hostError('excluded', 'This file is never sent to the cloud');
       if (scanned.files.length !== attachments.length) throw hostError('invalid', 'Invalid attachment name');
       return scanned;
-    } catch (error) {
-      await fs.rm(root, { recursive: true, force: true });
-      throw error;
     } finally {
       for (const { file } of opened) await file.handle.close();
     }
@@ -1053,22 +1047,31 @@ function createTransferHost(options) {
         if (attachmentConversationId !== undefined) conversationFolder(attachmentConversationId);
         const scanned = root === null ? null : await scanRoot(root);
         const clientRequestId = randomUUID();
-        const staged = attachments.length > 0 ? await stageAttachments(clientRequestId, attachments, attachmentGroup) : undefined;
-        if (scanned && staged) {
-          // Another spelling of an attachment's place counts as taken: some computer holds the two as one file.
-          const { portablePathKey } = protocol();
-          const taken = new Set(scanned.files.map((file) => portablePathKey(file.path)));
-          if (staged.files.some((file) => taken.has(portablePathKey(file.path)))) {
-            await fs.rm(attachmentRoot(clientRequestId), { recursive: true, force: true });
-            throw hostError('invalid', 'The folder already holds a file where an attachment goes');
+        const hasAttachments = attachments.length > 0;
+        try {
+          const staged = hasAttachments ? await stageAttachments(clientRequestId, attachments, attachmentGroup) : undefined;
+          if (scanned && staged) {
+            // Another spelling of an attachment's place counts as taken: some computer holds the two as one file.
+            const { portablePathKey } = protocol();
+            const taken = new Set(scanned.files.map((file) => portablePathKey(file.path)));
+            if (staged.files.some((file) => taken.has(portablePathKey(file.path)))) {
+              throw hostError('invalid', 'The folder already holds a file where an attachment goes');
+            }
           }
+          return records.put(uploadRecordSchema.parse({
+            kind: 'upload', clientRequestId, serverId: server.serverId, scan: scanned, ...(staged ? { attachments: staged } : {}), task,
+            ...(request.handoffConversationId !== undefined && { handoffConversationId: request.handoffConversationId }),
+            ...(attachmentConversationId !== undefined && { attachmentConversationId }),
+            commitRequestId: randomUUID(), createRequestId: randomUUID(), putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
+          }));
+        } catch (error) {
+          if (!hasAttachments) throw error;
+          const [cleanup] = await Promise.allSettled([fs.rm(attachmentRoot(clientRequestId), { recursive: true, force: true })]);
+          if (cleanup.status === 'rejected') {
+            throw new AggregateError([error, cleanup.reason], 'Upload preparation and attachment cleanup failed');
+          }
+          throw error;
         }
-        return records.put(uploadRecordSchema.parse({
-          kind: 'upload', clientRequestId, serverId: server.serverId, scan: scanned, ...(staged ? { attachments: staged } : {}), task,
-          ...(request.handoffConversationId !== undefined && { handoffConversationId: request.handoffConversationId }),
-          ...(attachmentConversationId !== undefined && { attachmentConversationId }),
-          commitRequestId: randomUUID(), createRequestId: randomUUID(), putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
-        }));
       }
       case 'upload.list': return records.list('upload', server.serverId);
       case 'upload.update': {

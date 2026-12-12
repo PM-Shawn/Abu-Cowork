@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isExcludedFromUpload } from '@/core/cloud/uploadExclusions';
 import { SENSITIVE_HOME_PATHS, WINDOWS_SENSITIVE_HOME_PATHS } from '@/core/tools/sensitivePaths';
@@ -878,6 +879,56 @@ describe('cloud transfer host checks', () => {
       const prepared = await host.dispatch('upload.prepare', { root, task: TASK, attachments: [{ source: photo, name: 'photo.png' }] }, server);
       expect(prepared.scan).toMatchObject({ root, files: [{ path: 'a.txt' }] });
       expect(prepared.attachments.files.map((file: { path: string }) => file.path)).toEqual(['.abu-attachments/photo.png']);
+    });
+
+    describe('upload.prepare failures', () => {
+      afterEach(() => { vi.restoreAllMocks(); });
+
+      it('removes staged attachments and preserves the upload record validation error', async () => {
+        const source = path.join(dataDir, 'report.txt');
+        await fs.writeFile(source, 'sample');
+        await fs.utimes(source, new Date(1000), new Date(-10000));
+        const { uploadRecordSchema } = createRequire(import.meta.url)('../../src/core/cloud/uploadRecords.ts') as typeof import('@/core/cloud/uploadRecords');
+        const parse = vi.spyOn(uploadRecordSchema, 'parse');
+        const pending = host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source, name: 'report.txt' }] }, server);
+        await expect(pending).rejects.toMatchObject({
+          name: 'ZodError', issues: [{ code: 'too_small', path: ['attachments', 'files', 0, 'mtime'] }],
+        });
+        await expect(pending).rejects.toBe(parse.mock.results[0].value);
+        expect(records.list('upload', server.serverId)).toEqual([]);
+        expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+      });
+
+      it('removes staged attachments and preserves the records.put error', async () => {
+        const source = path.join(dataDir, 'report.txt');
+        await fs.writeFile(source, 'sample');
+        const db = new DatabaseSync(path.join(dataDir, 'app', 'cloud-transfers.sqlite'));
+        try {
+          db.exec("CREATE TRIGGER reject_upload BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT, 'upload refused'); END");
+        } finally {
+          db.close();
+        }
+        const put = vi.spyOn(records, 'put');
+        const pending = host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source, name: 'report.txt' }] }, server);
+        await expect(pending).rejects.toThrow('upload refused');
+        await expect(pending).rejects.toBe(put.mock.results[0].value);
+        expect(records.list('upload', server.serverId)).toEqual([]);
+        expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+      });
+
+      it('reports both the attachment name conflict and the staging directory cleanup failure', async () => {
+        const root = path.join(dataDir, 'folder');
+        const source = path.join(dataDir, 'report.txt');
+        await fs.mkdir(path.join(root, '.abu-attachments'), { recursive: true });
+        await fs.writeFile(path.join(root, '.abu-attachments', 'report.txt'), 'original');
+        await fs.writeFile(source, 'sample');
+        const cleanupError = new Error('Cannot remove staging directory');
+        vi.spyOn(fsModule, 'rm').mockRejectedValueOnce(cleanupError);
+        const pending = host.dispatch('upload.prepare', { root, task: TASK, attachments: [{ source, name: 'report.txt' }] }, server);
+        await expect(pending).rejects.toBeInstanceOf(AggregateError);
+        await expect(pending).rejects.toMatchObject({ errors: [expect.objectContaining({ code: 'invalid' }), cleanupError] });
+        expect(records.list('upload', server.serverId)).toEqual([]);
+      });
     });
 
     it('refuses a key file as an attachment and keeps nothing of the upload', async () => {

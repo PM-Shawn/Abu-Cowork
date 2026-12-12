@@ -215,6 +215,22 @@ describe('ConnectServerPage', () => {
       expect(screen.getByRole('checkbox', { name: '天气服务' })).not.toBeChecked();
     });
 
+    it('waits for the connection that is coming back before carrying, so 「重新上传」 pressed meanwhile is not lost', async () => {
+      const { connection, cloud } = connectedWaitingForMigration(action => ({ ok: true, value: action === 'library.snapshot' ? [] : null }));
+      let connectionBack = () => {};
+      const back = new Promise<void>(resolve => { connectionBack = resolve; });
+      const whenAttemptEnds = vi.fn(() => back);
+      Object.assign(connection, { whenAttemptEnds });
+      renderPage(connection);
+      await screen.findByRole('button', { name: /^连接器/ });
+      fireEvent.click(screen.getByRole('button', { name: '带到云端' }));
+      expect(whenAttemptEnds).toHaveBeenCalledOnce();
+      await act(async () => {});
+      expect(cloud.mock.calls.filter(([action]) => action === 'migration.read')).toHaveLength(1);
+      await act(async () => connectionBack());
+      await waitFor(() => expect(cloud.mock.calls.filter(([action]) => action === 'migration.read')).toHaveLength(2));
+    });
+
     it.each([
       ['the library folder cannot be read', { code: 'libraryFileError', message: 'EACCES' }, '无法读取或更新本机的库文件。'],
       ['anything else fails', { code: 'ECONNRESET', message: 'socket hang up' }, '读取失败，请重试。'],

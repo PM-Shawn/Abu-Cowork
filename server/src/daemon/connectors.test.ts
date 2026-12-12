@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { connectorEnvironment, createConnectorProbe, probeStdioSession, serverConnectorProbe } from './connectors';
+import { connectorEnvironment, connectorEnvironmentCount, createConnectorProbe, probeStdioSession, serverConnectorProbe } from './connectors';
 import { DockerDriver } from '../env/dockerDriver';
 import { connectorEnvironmentLimits, validateLimits, type EnvHandle, type Limits } from '../env/driver';
 import { RunscDriver } from '../env/runscDriver';
@@ -66,7 +66,28 @@ describe('connector placement', () => {
     expect(error).toHaveBeenCalledTimes(1);
   });
 
+  it('marks a program connector local when the server cannot create its environment, so the rest of a migration goes on', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const dir = testDir();
+    mkdirSync(join(dir.path, 'envs'));
+    mkdirSync(join(dir.path, 'workspaces'));
+    const driver = new DockerDriver('runc', 4 * 2 ** 30, false, { volume: 'data' }, 'test-socket');
+    vi.spyOn(driver, 'create').mockRejectedValue(new Error('Error response from daemon: No such image: abu-connector:v1'));
+    try {
+      const probe = serverConnectorProbe({ dataDir: dir.path }, 'v1', async () => driver);
+      await expect(probe({ transport: 'stdio', name: 'Notes', command: '/Users/example/bin/notes-mcp' })).resolves.toEqual({
+        status: 'localOnly', reason: 'startupFailed',
+      });
+      expect(error).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('No such image: abu-connector:v1'));
+      expect(connectorEnvironmentCount(dir.path)).toBe(0);
+      expect(readdirSync(join(dir.path, 'workspaces'))).toEqual([]);
+    } finally {
+      dir.remove();
+    }
+  });
+
   it('uses the fixed connector limits even on a Docker runtime with less memory than the host', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
     const dir = testDir();
     // Docker Desktop runs containers in a virtual machine with less memory than the computer.
     const runtimeMemory = 3 * 2 ** 30 + 12_345;
@@ -78,7 +99,9 @@ describe('connector placement', () => {
     });
     try {
       const probe = serverConnectorProbe({ dataDir: dir.path }, 'test-image', async () => driver);
-      await expect(probe({ transport: 'stdio', name: 'Bridge', command: 'npx' })).rejects.toThrow('Stop after sizing');
+      await expect(probe({ transport: 'stdio', name: 'Bridge', command: 'npx' })).resolves.toEqual({
+        status: 'localOnly', reason: 'startupFailed',
+      });
       const limits = await sized.promise;
       expect(limits).toEqual(connectorEnvironmentLimits());
       expect(() => validateLimits(limits, driver.totalMemoryBytes, 'connector')).not.toThrow();

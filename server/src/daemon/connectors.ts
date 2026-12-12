@@ -235,7 +235,10 @@ export function serverConnectorProbe(store: Pick<Store, 'dataDir'>, imageVersion
         const env = await driver.create(id, connectorEnvironment(id, imageVersion), signal).then(handle => handle, (failure: unknown) => {
           reservation.releaseUnused();
           if (cancelledBy(signal, failure)) return null;
-          throw failure;
+          // Without its environment the server cannot start the connector, so it stays on the desktop
+          // that has it and the rest of the migration goes on (S2 「只能在这台电脑上用」).
+          console.error(`[connectors] connector environment ${id} could not be created: ${failure instanceof Error ? failure.message : String(failure)}`);
+          return null;
         });
         if (!env) return false;
         return reservation.use(env, async () => {

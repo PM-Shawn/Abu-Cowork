@@ -193,6 +193,88 @@ describe('CloudConnection', () => {
     });
   });
 
+  describe('whenAttemptEnds, for an action the user started', () => {
+    /** A link whose `session.hello` reply waits for `answer`, and that answers every other call. */
+    function linkAwaitingHello(answer: Promise<void>): CloudLink {
+      let next = Promise.withResolvers<string[]>();
+      return {
+        read: () => next.promise,
+        send: async (line: string) => {
+          const { id, method } = JSON.parse(line);
+          const result = method === 'session.hello' ? hello.result : { currentSeq: 0 };
+          if (method === 'session.hello') await answer;
+          const waiting = next;
+          queueMicrotask(() => { next = Promise.withResolvers<string[]>(); waiting.resolve([JSON.stringify({ jsonrpc: '2.0', id, result })]); });
+        },
+        close: () => {},
+      };
+    }
+
+    it('waits for the attempt under way and ends once the server answers', async () => {
+      const greet = Promise.withResolvers<void>();
+      const open = vi.fn(async (): Promise<CloudLink> => linkAwaitingHello(greet.promise));
+      const connection = new CloudConnection(deps({ transport: { open } }));
+      try {
+        void connection.start();
+        await vi.waitFor(() => expect(open).toHaveBeenCalledOnce());
+        expect(connection.getSnapshot().status).toBe('connecting');
+        let ended = false;
+        const now = connection.whenAttemptEnds().then(() => { ended = true; });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(ended).toBe(false);
+        greet.resolve();
+        await now;
+        expect(connection.getSnapshot().status).toBe('connected');
+        expect(connection.connectionClock()).not.toBeNull();
+        expect(open).toHaveBeenCalledOnce();
+      } finally { connection.stop(); }
+    });
+
+    it('ends offline when the attempt under way does not reach the server', async () => {
+      const refuse = Promise.withResolvers<void>();
+      const open = vi.fn(async (): Promise<CloudLink> => {
+        await refuse.promise;
+        throw new CloudHostError('unreachable', 'no route');
+      });
+      const connection = new CloudConnection(deps({ transport: { open } }));
+      try {
+        void connection.start();
+        await vi.waitFor(() => expect(open).toHaveBeenCalledOnce());
+        const now = connection.whenAttemptEnds();
+        refuse.resolve();
+        await now;
+        expect(connection.getSnapshot().status).toBe('offline');
+        expect(open).toHaveBeenCalledOnce();
+      } finally { connection.stop(); }
+    });
+
+    it('ends at once while offline between attempts, without starting one', async () => {
+      const open = vi.fn(async (): Promise<CloudLink> => { throw new CloudHostError('unreachable', 'no route'); });
+      const connection = new CloudConnection(deps({ transport: { open } }));
+      try {
+        await connection.start();
+        expect(connection.getSnapshot().status).toBe('offline');
+        await connection.whenAttemptEnds();
+        expect(open).toHaveBeenCalledOnce();
+      } finally { connection.stop(); }
+    });
+
+    it('lets a fault of the attempt it waits for propagate', async () => {
+      const fail = Promise.withResolvers<void>();
+      const open = vi.fn(async (): Promise<CloudLink> => {
+        await fail.promise;
+        throw new CloudHostError('invalid', 'Server record lacks deviceId');
+      });
+      const connection = new CloudConnection(deps({ transport: { open } }));
+      const started = connection.start();
+      await vi.waitFor(() => expect(open).toHaveBeenCalledOnce());
+      const now = connection.whenAttemptEnds();
+      fail.resolve();
+      await expect(now).rejects.toThrow('Server record lacks deviceId');
+      await expect(started).rejects.toThrow('Server record lacks deviceId');
+    });
+  });
+
   it('lets a fault other than a lost connection propagate', async () => {
     const connection = new CloudConnection(deps({ transport: { open: async () => { throw new CloudHostError('invalid', 'Server record lacks deviceId'); } } }));
     await expect(connection.start()).rejects.toThrow('Server record lacks deviceId');

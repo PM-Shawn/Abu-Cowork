@@ -7,10 +7,13 @@ import externalOpsRemindedAtSql from '../../migrations/0003_external_ops_reminde
 import cloudTransfersSql from '../../migrations/0004_cloud_transfers.sql?raw';
 import handoffStorageSql from '../../migrations/0005_handoff_storage.sql?raw';
 import goalArmingSql from '../../migrations/0006_goal_arming.sql?raw';
+import dockerOwnershipSql from '../../migrations/0007_docker_ownership.sql?raw';
 import { createSecretBox, type SecretBox } from './secrets';
 
-export const SCHEMA_VERSION = 6;
-const MIGRATIONS: readonly string[] = [initSql, automationsSql, externalOpsRemindedAtSql, cloudTransfersSql, handoffStorageSql, goalArmingSql];
+export const SCHEMA_VERSION = 7;
+const MIGRATIONS: readonly string[] = [
+  initSql, automationsSql, externalOpsRemindedAtSql, cloudTransfersSql, handoffStorageSql, goalArmingSql, dockerOwnershipSql,
+];
 
 export type Clock = () => number;
 

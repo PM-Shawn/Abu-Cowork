@@ -180,6 +180,31 @@ describe('store', () => {
       store.close();
     });
 
+    it('keeps one data directory identity and marks only pre-upgrade environments for their original names', () => {
+      const dir = testDir();
+      dirs.push(dir);
+      const path = join(dir.path, 'abu.db');
+      const old = new DatabaseSync(path);
+      old.exec(initSql);
+      old.exec(`
+        PRAGMA user_version = 1;
+        INSERT INTO conversations(id,title,location,status,created_at,updated_at)
+          VALUES ('kept','Report','cloud','idle',0,0), ('empty','Notes','cloud','idle',0,0);
+        INSERT INTO runs(id,conversation_id,source,state,env_state)
+          VALUES ('r','kept','user','finished','reclaimed'), ('s','empty','user','finished','none');
+      `);
+      old.close();
+      const first = openStore(path, manualClock());
+      const directory = getSetting(first, 'dataDirectoryId');
+      first.close();
+      expect(directory).toMatch(/^[a-f0-9]{32}$/u);
+      const second = openStore(path, manualClock());
+      try {
+        expect(getSetting(second, 'dataDirectoryId')).toBe(directory);
+        expect(second.db.prepare('SELECT id FROM conversations WHERE docker_legacy_name=1').all()).toEqual([{ id: 'kept' }]);
+      } finally { second.close(); }
+    });
+
     it('uses WAL with full synchronous writes and reopens without migrating again', () => {
       const dir = testDir();
       dirs.push(dir);
@@ -225,7 +250,7 @@ describe('store', () => {
           return refused;
         });
         expect(value).toBe('refused');
-        expect(keys()).toEqual(['cleanup']);
+        expect(keys()).toEqual(['cleanup', 'dataDirectoryId']);
         expect(ran).toEqual(['cleanup after commit']);
         expect(() => store.transaction(() => {
           store.afterRollback(() => ran.push('top-level rollback'));

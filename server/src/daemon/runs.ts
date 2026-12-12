@@ -13,13 +13,14 @@ import { TOOL_NAMES as tools } from '@/core/tools/toolNames';
 import { format, getI18n, setLanguage } from '@/i18n';
 import type { LanguageSetting } from '@/i18n/types';
 import { EnvBackgroundJobs } from '../env/backgroundJobs';
-import { environmentLimits, type EnvDriver, type EnvHandle, type EnvironmentOptions, type Workspace } from '../env/driver';
+import { environmentLimits, occupiedContainerName, type EnvDriver, type EnvHandle, type EnvironmentOptions, type Workspace } from '../env/driver';
 import type { EnvFetchRequest } from '../env/egressFetch';
 import type { EgressProxy } from '../env/egressProxy';
 import type { EventLog } from '../link/events';
 import { RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter } from '../link/session';
 import { NotifyRouter, type NotificationRequest, type NotifyKind } from '../notify/router';
+import { getSetting } from '../store/settings';
 import { fatal, finishWork, pendingWork, recordWork, StorageFailure, storageOperation, type Store } from '../store/store';
 import { CommandLog, readCommandLog } from './commandLog';
 import { answerFileRequest } from './envFiles';
@@ -296,6 +297,17 @@ export class RunService {
 
   /** Recovers what the previous daemon left, then starts queued runs. */
   static async start(options: RunServiceOptions): Promise<RunService> {
+    if (options.envDriver.bindDataDirectory) {
+      const id = getSetting(options.store, 'dataDirectoryId');
+      if (!id || !/^[0-9a-f]{32}$/u.test(id)) throw new Error('Invalid data directory identity');
+      const legacy = options.store.db.prepare('SELECT 1 FROM conversations WHERE id=? AND docker_legacy_name=1');
+      const release = options.store.db.prepare('UPDATE conversations SET docker_legacy_name=0 WHERE id=? AND docker_legacy_name=1');
+      options.envDriver.bindDataDirectory({
+        id,
+        usesLegacyName: conversation => !!legacy.get(conversation),
+        releaseLegacyName: conversation => { release.run(conversation); },
+      });
+    }
     // File changes of handoff steps that committed before the previous daemon stopped.
     applyFileOps(options.store);
     const service = new RunService(options);
@@ -812,7 +824,7 @@ export class RunService {
   private async withLiveEnvironment<T>(
     id: string, recorded: 'running' | 'paused',
     operate: (handle: EnvHandle, state: 'running' | 'paused') => Promise<T>,
-    target?: 'running' | 'paused',
+    target?: 'running' | 'paused', continuingRun = false,
   ): Promise<T | undefined> {
     const driver = this.options.envDriver;
     const expected = this.environmentOptions(id);
@@ -834,7 +846,8 @@ export class RunService {
       }
     }
     this.reclaimed(id);
-    if (state === 'foreign' && target === 'running') throw new Error('Environment binding changed');
+    if (state === 'foreign' && target === 'running') throw new Error(occupiedContainerName);
+    if (state === 'missing' && continuingRun) throw new Error('Environment is missing');
     return undefined;
   }
 
@@ -901,13 +914,14 @@ export class RunService {
 
   /** The conversation's environment, running, and recorded on this run. */
   private async environment(conversationId: string, runId: string): Promise<EnvHandle> {
-    const row = this.store.db.prepare("SELECT env_state FROM runs WHERE conversation_id = ? AND env_state != 'none'").get(conversationId) as { env_state: RunRow['env_state'] } | undefined;
+    const row = this.store.db.prepare("SELECT id, env_state FROM runs WHERE conversation_id = ? AND env_state != 'none'")
+      .get(conversationId) as Pick<RunRow, 'id' | 'env_state'> | undefined;
     let handle: EnvHandle | undefined;
     if (row?.env_state === 'running' || row?.env_state === 'paused') {
       handle = await this.withLiveEnvironment(conversationId, row.env_state, async (current, state) => {
         if (state === 'paused') await current.resume();
         return current;
-      }, 'running');
+      }, 'running', row.id === runId);
     }
     if (!handle) {
       // A reclaimed environment is created again over the writable layer it kept.
@@ -1733,7 +1747,7 @@ export class RunService {
       const state = await this.options.envDriver.status?.(run.conversation_id, this.environmentOptions(run.conversation_id));
       if (state === 'reclaimed' || state === 'missing' || state === 'foreign') this.reclaimed(run.conversation_id);
       if (state === 'missing' || state === 'foreign') {
-        return invalid(new Error(state === 'missing' ? 'Environment is missing' : 'Environment binding changed'));
+        return invalid(new Error(state === 'missing' ? 'Environment is missing' : occupiedContainerName));
       }
     }
     this.store.transaction(() => this.queueContinuation(this.run(run.id)));

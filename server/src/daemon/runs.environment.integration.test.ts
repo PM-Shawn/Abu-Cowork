@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
@@ -8,6 +9,7 @@ import { DockerDriver } from '../env/dockerDriver';
 import { environmentLimits, type EnvDriver } from '../env/driver';
 import { selectEnvDriver } from '../env/select';
 import { MethodRouter } from '../link/session';
+import { getSetting } from '../store/settings';
 import { newRequestId } from '../testing/linkFixture';
 import type { ModelCall } from '../worker/testing/fakeModelServer';
 import { registerRunMethods } from './runs';
@@ -49,8 +51,11 @@ describe.runIf(dockerServer && (process.platform === 'linux' || process.platform
   }, 60_000);
 
   const socket = '/var/run/docker.sock';
-  const docker = (...args: string[]) => execFileSync('docker', ['--host', 'unix://' + socket, ...args], { encoding: 'utf8' }).trim();
-  const container = (id: string) => docker('ps', '--no-trunc', '-aq', '--filter', 'name=^/' + id + '$');
+  const cli = (...args: string[]) => execFileSync('docker', ['--host', 'unix://' + socket, ...args], { encoding: 'utf8' }).trim();
+  const names = new Map<string, string>();
+  const name = (id: string) => names.get(id) ?? id;
+  const docker = (...args: string[]) => cli(...args.map(name));
+  const container = (id: string) => cli('ps', '--no-trunc', '-aq', '--filter', 'name=^/' + name(id) + '$');
   const status = (id: string) => docker('inspect', '--format', '{{.State.Status}}', id);
 
   async function openDockerRun() {
@@ -63,14 +68,26 @@ describe.runIf(dockerServer && (process.platform === 'linux' || process.platform
     if (!(driver instanceof DockerDriver)) throw new Error('Expected a Docker server');
     const held = heldAnswer();
     const interrupted = heldAnswer();
-    const fixture = await startRunFixture({
+    const options = {
       scratch, workerPath, totalMemoryBytes: driver['total'], driver: { envDriver: driver, imageVersion: 'e2e' },
+    };
+    const fixture = await startRunFixture({
+      ...options,
       answer: (_, index) => index === 0 ? held.promise : index === 2 ? interrupted.promise : 'Done.',
     });
     const router = new MethodRouter();
     registerRunMethods(router, () => fixture.service);
     registerTaskMethods(router, createTasks(fixture.store, () => fixture.service));
-    const clean = registerStorageMethods(router, fixture.store, fixture.service, driver);
+    let sweep = registerStorageMethods(router, fixture.store, fixture.service, driver);
+    const clean = () => sweep();
+    const upgrade = async () => {
+      const version = 'upgrade-' + newRequestId();
+      cli('image', 'tag', 'abu-task:e2e', 'abu-task:' + version);
+      onTestFinished(() => { cli('image', 'rm', 'abu-task:' + version); });
+      options.driver.imageVersion = version;
+      await fixture.restart();
+      sweep = registerStorageMethods(new MethodRouter(), fixture.store, fixture.service, driver);
+    };
     const desk = await openFileSession(fixture.store, { router, events: fixture.events });
     const send = (conversationId: string) => desk.client.call('tasks.send', {
       conversationId, clientRequestId: newRequestId(), message: 'Prepare notes',
@@ -83,12 +100,16 @@ describe.runIf(dockerServer && (process.platform === 'linux' || process.platform
       await fixture.close();
       for (const id of [a, b]) {
         if (container(id)) docker('rm', '--force', id);
+        names.delete(id);
         await rm(path.join(data, 'workspaces', id), { recursive: true, force: true });
         await rm(path.join(data, 'envs', id), { recursive: true, force: true });
       }
       if (local) await rm(data, { recursive: true, force: true });
     });
+    const directory = getSetting(fixture.store, 'dataDirectoryId');
+    expect(directory).toMatch(/^[0-9a-f]{32}$/u);
     for (const id of [a, b]) {
+      names.set(id, 'abu-' + directory + '-' + id);
       await mkdir(path.join(data, 'workspaces', id), { recursive: true });
       await mkdir(path.join(data, 'envs', id, 'skills'), { recursive: true });
       fixture.createConversation(id);
@@ -107,8 +128,85 @@ describe.runIf(dockerServer && (process.platform === 'linux' || process.platform
       await until(fixture, stateIs(fixture, id, 'finished', 'failed'));
       expect(runOf(fixture, id).state).toBe('finished');
     };
-    return { a, b, fixture, driver, data, desk, send, clean, remove, held, interrupted, finish, expectFinished };
+    return { a, b, fixture, driver, data, desk, send, clean, remove, held, interrupted, finish, expectFinished, upgrade };
   }
+
+  it('recovers an interrupted run on the same writable layer after an image upgrade', async () => {
+    const { a, fixture, upgrade, held, expectFinished } = await openDockerRun();
+    const original = container(a);
+    docker('exec', a, 'touch', '/home/abu/installed');
+    await fixture.service.halt();
+    held.release('Done.');
+    await upgrade();
+    await expectFinished(a);
+    expect(container(a)).toBe(original);
+    expect(docker('diff', a)).toContain('/home/abu/installed');
+  }, 60_000);
+
+  it('resumes a paused conversation after an image upgrade and deletes its original container', async () => {
+    const { a, fixture, upgrade, finish, send, expectFinished, remove, clean } = await openDockerRun();
+    const original = container(a);
+    await finish();
+    await upgrade();
+    await send(a);
+    await expectFinished(a);
+    expect(runsOf(fixture.store, a)).toHaveLength(2);
+    expect(container(a)).toBe(original);
+    await remove(a);
+    await clean();
+    expect(container(a)).toBe('');
+  }, 60_000);
+
+  it('deletes an old image container without resuming the conversation', async () => {
+    const { a, upgrade, finish, remove, clean } = await openDockerRun();
+    await finish();
+    await upgrade();
+    await remove(a);
+    await clean();
+    expect(container(a)).toBe('');
+  }, 60_000);
+
+  it('records cleanup per conversation when a foreign container blocks the first deletion', async () => {
+    const { a: blocked, b: free, fixture, finish, send, expectFinished, remove, clean } = await openDockerRun();
+    await finish();
+    await send(free);
+    await expectFinished(free);
+    docker('rm', '--force', blocked);
+    const other = docker('create', '--network=none', '--name', blocked, 'abu-task:e2e');
+    await remove(blocked);
+    await remove(free);
+    await expect(clean()).rejects.toMatchObject({ errors: [expect.objectContaining({ message: 'Cleanup failed for ' + blocked })] });
+    expect(container(blocked)).toBe(other);
+    expect(container(free)).toBe('');
+    const deletedAt = (id: string) => fixture.store.db.prepare('SELECT files_deleted_at FROM conversations WHERE id=?').get(id)?.files_deleted_at;
+    expect(deletedAt(blocked)).toBeNull();
+    expect(deletedAt(free)).toBe(fixture.store.now());
+    expect(existsSync(path.join(fixture.store.dataDir, 'conversations', blocked))).toBe(true);
+    expect(existsSync(path.join(fixture.store.dataDir, 'conversations', free))).toBe(false);
+    docker('rm', blocked);
+    await clean();
+    expect(deletedAt(blocked)).toBe(fixture.store.now());
+  }, 60_000);
+
+  it('keeps the directory identity on restart and reports an occupied name until it is released', async () => {
+    const { a, fixture, finish, send, expectFinished } = await openDockerRun();
+    await finish();
+    const original = name(a);
+    expect(original).toMatch(/^abu-[0-9a-f]{32}-w8-/u);
+    docker('rm', '--force', a);
+    const other = docker('create', '--network=none', '--name', a, 'abu-task:e2e');
+    await fixture.restart();
+    expect('abu-' + getSetting(fixture.store, 'dataDirectoryId') + '-' + a).toBe(original);
+    await send(a);
+    await until(fixture, stateIs(fixture, a, 'failed', 'finished'));
+    expect(runOf(fixture, a)).toMatchObject({ state: 'failed', error: expect.stringContaining('container name is in use') });
+    expect(container(a)).toBe(other);
+    expect(status(a)).toBe('created');
+    docker('rm', a);
+    await send(a);
+    await expectFinished(a);
+    expect(status(a)).toBe('paused');
+  }, 60_000);
 
   it('finishes after the task container exits, starts the next run and reuses the stopped container', async () => {
     const { a, b, fixture, desk, send, clean, remove, interrupted, finish } = await openDockerRun();
@@ -166,6 +264,23 @@ describe.runIf(dockerServer && (process.platform === 'linux' || process.platform
     }
   }, 60_000);
 
+  it('fails only the interrupted run when Docker finishes removal while it waits for a slot', async () => {
+    const { a, b, fixture, send, held, interrupted, expectFinished } = await openDockerRun();
+    await send(b);
+    await fixture.service.halt();
+    held.release('Done.');
+    await fixture.restart();
+    expect(runOf(fixture, a).state).toBe('queued');
+    docker('rm', '--force', a);
+    interrupted.release('Done.');
+    await expectFinished(b);
+    await until(fixture, stateIs(fixture, a, 'failed', 'finished'));
+    expect(runOf(fixture, a)).toMatchObject({ state: 'failed', env_state: 'reclaimed', error: expect.stringContaining('Environment is missing') });
+    expect(container(a)).toBe('');
+    await send(a);
+    await expectFinished(a);
+  }, 60_000);
+
   it('keeps the worker result and drains the queue after external removal', async () => {
     const { a, b, fixture, send, finish, expectFinished, remove, clean } = await openDockerRun();
     await send(b);
@@ -177,6 +292,41 @@ describe.runIf(dockerServer && (process.platform === 'linux' || process.platform
     await remove(a);
     await clean();
     expect(runOf(fixture, a).env_state).toBe('none');
+  }, 60_000);
+
+  it('runs the same conversation number in two data directories on one Docker engine', async () => {
+    const { a, fixture, driver, data, finish, remove, clean } = await openDockerRun();
+    await finish();
+    const other = await mkdtemp(path.join(data, 'other-'));
+    const mount = driver['mount'];
+    const child = path.basename(other);
+    const otherMount = 'volume' in mount
+      ? { volume: mount.volume, subpath: path.posix.join(mount.subpath ?? '', child) }
+      : { hostDirectory: path.posix.join(mount.hostDirectory, child) };
+    const second = new DockerDriver(driver['runtime'], driver['total'], driver['quota'], otherMount, socket, other);
+    const next = await startRunFixture({
+      scratch, workerPath, totalMemoryBytes: driver['total'], driver: { envDriver: second, imageVersion: 'e2e' },
+      answer: () => 'Done.',
+    });
+    const otherName = 'abu-' + getSetting(next.store, 'dataDirectoryId') + '-' + a;
+    onTestFinished(async () => {
+      await next.close();
+      if (container(otherName)) cli('rm', '--force', otherName);
+      await rm(other, { recursive: true });
+    });
+    await mkdir(path.join(other, 'workspaces', a), { recursive: true });
+    await mkdir(path.join(other, 'envs', a, 'skills'), { recursive: true });
+    next.createConversation(a);
+    next.service.enqueue({ conversationId: a, source: 'user', message: 'Second directory', hidden: false });
+    await until(next, stateIs(next, a, 'finished', 'failed'));
+    expect(runOf(next, a).state).toBe('finished');
+    expect(getSetting(next.store, 'dataDirectoryId')).not.toBe(getSetting(fixture.store, 'dataDirectoryId'));
+    expect(status(otherName)).toBe('paused');
+    expect(container(otherName)).not.toBe(container(a));
+    await remove(a);
+    await clean();
+    expect(container(a)).toBe('');
+    expect(status(otherName)).toBe('paused');
   }, 60_000);
 
   it('refuses to clean a namesake from another data directory', async () => {
@@ -198,6 +348,7 @@ describe.runIf(dockerServer && (process.platform === 'linux' || process.platform
       workspace: { kind: 'empty', id: a }, imageVersion: 'e2e', imageKind: 'task', limits: environmentLimits(driver['total']),
     });
     await handle.reclaim();
+    cli('rename', a, name(a));
     const before = container(a);
     await send(a);
     await until(fixture, stateIs(fixture, a, 'failed'));

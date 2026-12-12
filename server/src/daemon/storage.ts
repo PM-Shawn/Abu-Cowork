@@ -181,6 +181,7 @@ export function deleteConversationFiles(store: Store, id: string): void {
     db.prepare('DELETE FROM mirror_chunks WHERE conversation_id=?').run(id);
     db.prepare("DELETE FROM storage_usage WHERE scope='conversation' AND scope_id=?").run(id);
     if (removeWorkspace) db.prepare('DELETE FROM file_manifests WHERE workspace_id=?').run(workspace);
+    db.prepare('UPDATE conversations SET files_deleted_at=? WHERE id=?').run(store.now(), id);
   });
 }
 
@@ -257,21 +258,32 @@ export function registerStorageMethods(router: MethodRouter, store: Store, runs:
     return { ok: true };
   });
   let cleaning: Promise<void> | undefined;
+  const cleanOne = async (id: string) => {
+    if (runs.activeRun(id)) {
+      runs.stopConversation(id);
+      return;
+    }
+    await runs.detachEnvironment(id);
+    const environment = store.db.prepare("SELECT 1 FROM runs WHERE conversation_id=? AND env_state!='none' LIMIT 1").get(id);
+    if (environment) {
+      if (driver.remove) await driver.remove(id, runs.environmentOptions(id));
+      else await (await driver.open(id)).destroy();
+      store.db.prepare("UPDATE runs SET env_state='none' WHERE conversation_id=?").run(id);
+    }
+    deleteConversationFiles(store, id);
+  };
   const clean = async () => {
-    const deleted = store.db.prepare('SELECT id FROM conversations WHERE deleted_at IS NOT NULL').all() as { id: string }[];
+    const deleted = store.db.prepare(`
+      SELECT id FROM conversations WHERE deleted_at IS NOT NULL AND files_deleted_at IS NULL ORDER BY rowid
+    `).all() as { id: string }[];
+    const failures: Error[] = [];
     for (const { id } of deleted) {
-      if (runs.activeRun(id)) {
-        runs.stopConversation(id);
-        continue;
-      }
-      await runs.detachEnvironment(id);
-      const environment = store.db.prepare("SELECT 1 FROM runs WHERE conversation_id=? AND env_state!='none' LIMIT 1").get(id);
-      if (environment) {
-        if (driver.remove) await driver.remove(id, runs.environmentOptions(id));
-        else await (await driver.open(id)).destroy();
-        store.db.prepare("UPDATE runs SET env_state='none' WHERE conversation_id=?").run(id);
-      }
-      deleteConversationFiles(store, id);
+      const [result] = await Promise.allSettled([cleanOne(id)]);
+      if (result.status === 'rejected') failures.push(new Error('Cleanup failed for ' + id, { cause: result.reason }));
+    }
+    if (failures.length) {
+      const single = failures.length === 1 && failures[0].cause;
+      throw new AggregateError(failures, single instanceof Error ? single.message : 'Conversation cleanup failed');
     }
   };
   return () => cleaning ??= clean().finally(() => { cleaning = undefined; });

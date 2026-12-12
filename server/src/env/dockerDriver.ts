@@ -1,4 +1,4 @@
-import { acquireEnvironment, environmentId, environmentLimits, inspectEnvironment, proxyEnvironment, validateLimits, withProbeDirectory, type EnvDriver, type EnvHandle, type EnvironmentOptions, type EnvironmentStatus, type ImageKind, type Workspace } from './driver';
+import { acquireEnvironment, environmentId, environmentLimits, inspectEnvironment, occupiedContainerName, proxyEnvironment, validateLimits, withProbeDirectory, type EnvDriver, type EnvHandle, type EnvironmentDirectory, type EnvironmentOptions, type EnvironmentStatus, type ImageKind, type Workspace } from './driver';
 import { chmod, lstat, mkdir, readdir, rename, rm } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
@@ -31,20 +31,25 @@ function mountSource(data: DataMount, subpath: string): string {
   return `type=bind,src=${posix.join(dir, subpath)}`;
 }
 
+function workspaceMount(data: DataMount, workspace: Workspace) {
+  if (!['upload', 'empty', 'cloudFolder'].includes(workspace.kind)) throw new Error('Invalid workspace kind');
+  const folder = workspace.kind === 'cloudFolder' ? 'cloud-folders' : 'workspaces';
+  return mountSource(data, folder + '/' + environmentId(workspace.id)) + ',dst=/workspace';
+}
+
 export function dockerCreateArgs(
   id: string, runtime: 'runsc' | 'runc', version: string, imageKind: ImageKind, workspace: Workspace,
   totalBytes: number, supportsQuota: boolean, data: DataMount = { hostDirectory: '/var/lib/abu' }, upperBytes = 20 * 2 ** 30,
+  directoryId?: string,
 ): string[] {
   const { memoryBytes, cpus, pids } = environmentLimits(totalBytes);
   if (runtime !== 'runsc' && runtime !== 'runc') throw new Error('Invalid task runtime');
   if (imageKind !== 'task' && imageKind !== 'connector') throw new Error('Invalid image kind');
-  if (!['upload', 'empty', 'cloudFolder'].includes(workspace.kind)) throw new Error('Invalid workspace kind');
-  const folder = workspace.kind === 'cloudFolder' ? 'cloud-folders' : 'workspaces';
   return [
-    'create', '--interactive', '--name', environmentId(id), `--runtime=${runtime}`, '--network=none',
+    'create', '--interactive', '--name', containerName(id, directoryId), `--runtime=${runtime}`, '--network=none',
     `--cpus=${cpus}`, `--pids-limit=${pids}`, `--memory=${memoryBytes}`, `--memory-swap=${memoryBytes}`,
     '--cap-drop=ALL', '--security-opt=no-new-privileges', ...(supportsQuota ? ['--storage-opt=size=' + (upperBytes === 20 * 2 ** 30 ? '20g' : upperBytes)] : []),
-    '--mount', `${mountSource(data, `${folder}/${environmentId(workspace.id)}`)},dst=/workspace`,
+    '--mount', workspaceMount(data, workspace),
     '--mount', `${mountSource(data, `envs/${id}/skills`)},dst=/opt/abu-skills,readonly`,
     // The agent is the copy the driver keeps beside the image, over whatever the task left at that path.
     '--mount', `${mountSource(data, `images/${environmentId(version)}/envd`)},dst=/usr/local/bin/envd,readonly`,
@@ -55,7 +60,15 @@ export function dockerCreateArgs(
 
 const dockerExec = promisify(execFile);
 const taskLabel = 'org.abu.environment';
+const directoryLabel = 'org.abu.dataDirectoryId';
 const bindingLabel = 'org.abu.binding';
+// Local removals normally finish in under a second. Allow ten seconds for a busy engine
+// or a large writable layer, polling at most ten times a second during recovery.
+const removalTimeoutMs = 10_000;
+const removalPollMs = 100;
+function containerName(id: string, directoryId?: string) {
+  return directoryId ? 'abu-' + directoryId + '-' + environmentId(id) : environmentId(id);
+}
 const handles = new Map<string, Promise<EnvHandle>>();
 const attachments = new WeakMap<Promise<EnvHandle>, { containerId: string; connect(): Promise<void>; close(): void }>();
 interface ConfiguredMount {
@@ -77,7 +90,7 @@ interface Container {
 class ForeignContainer extends Error {}
 class MissingContainer extends Error {}
 
-function verifyConfig(container: Container, runtime: string, data: DataMount, id: string) {
+function verifyConfig(container: Container, runtime: string, data: DataMount, id: string, name: string, options?: EnvironmentOptions) {
   const args = JSON.parse(container.Config.Labels[bindingLabel]);
   if (!Array.isArray(args) || !args.every(arg => typeof arg === 'string')) throw new ForeignContainer('Invalid Docker binding');
   const { values } = parseArgs({ args, strict: false, allowPositionals: true, options: {
@@ -87,7 +100,10 @@ function verifyConfig(container: Container, runtime: string, data: DataMount, id
     if (!matches) throw new ForeignContainer('Docker configuration mismatch: ' + field);
   }
   const expected = new Set(values.mount);
-  if (values.name !== id || !expected.has(mountSource(data, `envs/${id}/skills`) + ',dst=/opt/abu-skills,readonly')) {
+  const image = /^abu-(task|connector):([a-zA-Z0-9][a-zA-Z0-9-]{0,127})$/u.exec(args[args.length - 1]);
+  if (!image || values.name !== name || (options && (image[1] !== options.imageKind || !expected.has(workspaceMount(data, options.workspace)))) ||
+      !expected.has(mountSource(data, `images/${image[2]}/envd`) + ',dst=/usr/local/bin/envd,readonly') ||
+      !expected.has(mountSource(data, `envs/${id}/skills`) + ',dst=/opt/abu-skills,readonly')) {
     throw new ForeignContainer('Environment binding changed');
   }
   const host = container.HostConfig;
@@ -103,8 +119,8 @@ function verifyConfig(container: Container, runtime: string, data: DataMount, id
     (!['running', 'paused'].includes(container.State.Status) || networks.length === 1));
   check('Memory', host.Memory > 0 && String(host.Memory) === values.memory);
   check('MemorySwap', host.MemorySwap === host.Memory && String(host.MemorySwap) === values['memory-swap']);
-  check('NanoCpus', host.NanoCpus === 2e9 && values.cpus === '2');
-  check('PidsLimit', host.PidsLimit === 1024 && values['pids-limit'] === '1024');
+  check('NanoCpus', host.NanoCpus > 0 && host.NanoCpus === Number(values.cpus) * 1e9);
+  check('PidsLimit', host.PidsLimit > 0 && String(host.PidsLimit) === values['pids-limit']);
   const storage = Object.entries(host.StorageOpt ?? {});
   check('StorageOpt', values['storage-opt'] === undefined ? !storage.length :
     storage.length === 1 && storage[0].join('=') === values['storage-opt']);
@@ -116,6 +132,7 @@ function verifyConfig(container: Container, runtime: string, data: DataMount, id
     const serialized = 'type=' + spec.Type + ',src=' + spec.Source + subpath + ',dst=' + spec.Target + (spec.ReadOnly ? ',readonly' : '');
     check('Mounts', effective?.Type === spec.Type && effective.RW === !spec.ReadOnly && source === spec.Source && expected.delete(serialized));
   }
+  return image[2];
 }
 
 export class DockerDriver implements EnvDriver {
@@ -126,6 +143,7 @@ export class DockerDriver implements EnvDriver {
   private readonly socket: string;
   private readonly dataDir: string;
   private readonly agents = new Map<string, Promise<void>>();
+  private directory?: EnvironmentDirectory;
 
   /** `dataDir` is the server's own path of the data directory that `mount` names for Docker. */
   constructor(runtime: 'runsc' | 'runc', total: number, quota: boolean, mount: DataMount, socket: string, dataDir = '/var/lib/abu') {
@@ -146,12 +164,17 @@ export class DockerDriver implements EnvDriver {
     return (await dockerExec('docker', ['--host', 'unix://' + this.socket, ...args], { signal })).stdout.trim();
   }
 
-  private key(id: string) {
-    return this.socket + '/' + mountSource(this.mount, `envs/${environmentId(id)}/skills`);
+  bindDataDirectory(directory: EnvironmentDirectory) {
+    if (this.directory && this.directory.id !== directory.id) throw new Error('Docker data directory changed');
+    this.directory = directory;
   }
 
-  private createArgs(id: string, opts: EnvironmentOptions) {
-    return dockerCreateArgs(id, this.runtime, opts.imageVersion, opts.imageKind, opts.workspace, this.total, this.quota, this.mount, opts.limits.upperBytes);
+  private name(id: string) {
+    return containerName(id, this.directory?.usesLegacyName(id) ? undefined : this.directory?.id);
+  }
+
+  private key(id: string) {
+    return this.socket + '/' + (this.directory?.id ?? '') + '/' + mountSource(this.mount, `envs/${environmentId(id)}/skills`);
   }
 
   private request(path: string, signal?: AbortSignal) {
@@ -160,22 +183,52 @@ export class DockerDriver implements EnvDriver {
     });
   }
 
-  private async inspect(id: string, expectedId?: string, expectedBinding?: string, signal?: AbortSignal): Promise<Container> {
-    const response = await this.request('/containers/' + environmentId(id) + '/json', signal);
+  private async readContainer(name: string, signal?: AbortSignal) {
+    const response = await this.request('/containers/' + name + '/json', signal);
     if (response.statusCode !== 200) {
       response.destroy();
       if (response.statusCode === 404) throw new MissingContainer('Docker container is missing');
       throw new Error('Docker inspection failed: ' + response.statusCode);
     }
-    const container = await json(response) as Container;
+    return await json(response) as Container;
+  }
+
+  private async waitForRemoval(name: string, removingId: string, signal?: AbortSignal) {
+    const deadline = new AbortController();
+    const pending = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+    const timeout = setTimeout(() => deadline.abort(new Error('Docker container removal timed out')), removalTimeoutMs);
+    try {
+      for (;;) {
+        await new Promise(resolve => setTimeout(resolve, removalPollMs));
+        pending.throwIfAborted();
+        const current = await this.readContainer(name, pending);
+        if (current.Id !== removingId) throw new ForeignContainer('Docker container ID changed');
+        if (current.State.Status !== 'removing') return current;
+      }
+    } finally { clearTimeout(timeout); }
+  }
+
+  private async inspect(id: string, expectedId?: string, options?: EnvironmentOptions, signal?: AbortSignal) {
+    const name = this.name(id);
+    const initial = await this.readContainer(name, signal);
+    const container = initial.State.Status === 'removing' ? await this.waitForRemoval(name, initial.Id, signal) : initial;
     if (container.Config.Labels?.[taskLabel] !== id || !/^[0-9a-f]{64}$/u.test(container.Id)) {
       throw new ForeignContainer('Unexpected Docker container');
     }
     if (expectedId && container.Id !== expectedId) throw new ForeignContainer('Docker container ID changed');
-    const binding = container.Config.Labels[bindingLabel];
-    if (!binding || (expectedBinding && binding !== expectedBinding)) throw new ForeignContainer('Environment binding changed');
-    verifyConfig(container, this.runtime, this.mount, id);
-    return container;
+    const labels = container.Config.Labels;
+    if (!labels[bindingLabel] || labels[directoryLabel] !== (name === id ? undefined : this.directory?.id)) {
+      throw new ForeignContainer('Environment binding changed');
+    }
+    const imageVersion = verifyConfig(container, this.runtime, this.mount, id, name, options);
+    return { ...container, imageVersion };
+  }
+
+  private async lookup(id: string, expectedId?: string, options?: EnvironmentOptions, signal?: AbortSignal) {
+    const [result] = await Promise.allSettled([this.inspect(id, expectedId, options, signal)]);
+    if (result.status === 'fulfilled') return result.value;
+    if (result.reason instanceof MissingContainer || result.reason instanceof ForeignContainer) return result.reason;
+    throw result.reason;
   }
 
   private inspectOwner<T>(id: string, expected: EnvironmentOptions | undefined,
@@ -184,12 +237,7 @@ export class DockerDriver implements EnvDriver {
     return inspectEnvironment(key, async expire => {
       const cached = handles.get(key);
       const attachment = cached && attachments.get(cached);
-      const binding = expected && JSON.stringify(this.createArgs(id, expected));
-      const [result] = await Promise.allSettled([this.inspect(id, attachment?.containerId, binding)]);
-      if (result.status === 'rejected' && !(result.reason instanceof MissingContainer || result.reason instanceof ForeignContainer)) {
-        throw result.reason;
-      }
-      return action(result.status === 'fulfilled' ? result.value : result.reason, () => {
+      return action(await this.lookup(id, attachment?.containerId, expected), () => {
         expire();
         attachment?.close();
       });
@@ -200,6 +248,7 @@ export class DockerDriver implements EnvDriver {
     return this.inspectOwner(id, expected, async (container, expire) => {
       if (container instanceof Error) {
         expire();
+        if (this.directory?.usesLegacyName(id)) this.directory.releaseLegacyName(id);
         return container instanceof MissingContainer ? 'missing' : 'foreign';
       }
       const { State } = container;
@@ -225,13 +274,15 @@ export class DockerDriver implements EnvDriver {
         }
       }
       expire();
+      if (this.directory?.usesLegacyName(id)) this.directory.releaseLegacyName(id);
     });
   }
 
   async create(id: string, opts: EnvironmentOptions, signal?: AbortSignal) {
     const key = this.key(id);
     if (handles.has(key)) {
-      const state = await this.status(id);
+      const state = await this.status(id, opts);
+      if (state === 'foreign') throw new Error(occupiedContainerName);
       if ((state !== 'reclaimed' && state !== 'missing') || handles.has(key)) throw new Error('Environment already exists');
     }
     return this.remember(id, () => this.createContainer(id, opts, signal));
@@ -291,19 +342,26 @@ export class DockerDriver implements EnvDriver {
 
   private async createContainer(id: string, opts: EnvironmentOptions, signal?: AbortSignal) {
     validateLimits(opts.limits, this.total);
-    const args = this.createArgs(id, opts);
-    const binding = JSON.stringify(args);
-    args.splice(-1, 0, '--label', taskLabel + '=' + id, '--label', bindingLabel + '=' + binding);
-    const existing = await this.command(['container', 'ls', '--all', '--quiet', '--filter', 'name=^/' + id + '$'], signal);
+    let container = await this.lookup(id, undefined, opts, signal);
+    if (container instanceof MissingContainer && this.directory?.usesLegacyName(id)) {
+      this.directory.releaseLegacyName(id);
+      container = await this.lookup(id, undefined, opts, signal);
+    }
+    if (container instanceof ForeignContainer) throw new Error(occupiedContainerName + ': ' + container.message, { cause: container });
+    const existing = container instanceof MissingContainer ? undefined : container;
     let containerId: string;
     if (existing) {
-      const container = await this.inspect(id, undefined, binding, signal);
-      if (!['created', 'exited'].includes(container.State.Status)) {
+      if (!['created', 'exited'].includes(existing.State.Status)) {
         throw new Error('Environment already exists or binding changed');
       }
-      await this.agent(opts.imageVersion);
-      containerId = container.Id;
+      await this.agent(existing.imageVersion);
+      containerId = existing.Id;
     } else {
+      const args = dockerCreateArgs(id, this.runtime, opts.imageVersion, opts.imageKind, opts.workspace,
+        this.total, this.quota, this.mount, opts.limits.upperBytes, this.directory?.id);
+      const binding = JSON.stringify(args);
+      args.splice(-1, 0, '--label', taskLabel + '=' + id, '--label', bindingLabel + '=' + binding);
+      if (this.directory) args.splice(-1, 0, '--label', directoryLabel + '=' + this.directory.id);
       await this.agent(opts.imageVersion);
       signal?.throwIfAborted();
       // Keep the create receipt even after cancellation so cleanup addresses the allocated container.
@@ -311,11 +369,11 @@ export class DockerDriver implements EnvDriver {
     }
     let ready = false, rootUnowned = false;
     try {
-      if (!existing) await this.inspect(id, containerId, binding, signal);
+      if (!existing) await this.inspect(id, containerId, opts, signal);
       const [start] = await Promise.allSettled([this.command(['start', containerId], signal)]);
       if (start.status === 'rejected') {
         signal?.throwIfAborted();
-        if ((await this.inspect(id, containerId, binding, signal)).State.Status !== 'running') throw start.reason;
+        if ((await this.inspect(id, containerId, opts, signal)).State.Status !== 'running') throw start.reason;
       }
       rootUnowned = true;
       await this.ownRoot(containerId, signal);
@@ -326,7 +384,7 @@ export class DockerDriver implements EnvDriver {
     } finally {
       if (!ready) {
         if (existing && !rootUnowned) {
-          const { State } = await this.inspect(id, containerId, binding);
+          const { State } = await this.inspect(id, containerId, opts);
           if (State.Status === 'running' || State.Status === 'paused') await this.docker('stop', '-t', '0', containerId);
         } else await this.docker('rm', '--force', containerId);
       }

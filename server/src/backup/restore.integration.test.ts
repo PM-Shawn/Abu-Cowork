@@ -132,6 +132,9 @@ it('preserves the shared device connector while binding the verified database to
   try {
     createServerIdentity(source.store);
     const identity = createServerIdentity(target.store);
+    const directory = getSetting(source.store, 'dataDirectoryId');
+    expect(directory).toMatch(/^[0-9a-f]{32}$/u);
+    expect(directory).not.toBe(getSetting(target.store, 'dataDirectoryId'));
     target.store.db.exec("INSERT INTO settings(key,value,updated_at) VALUES('storageLowNotifiedAt','20',20)");
     const device = { name: 'Desktop', publicKey: 'same', type: 'desktop' as const, appVersion: '1', protocolVersion: 1 };
     const shared = registerDevice(target.store, device);
@@ -149,6 +152,8 @@ it('preserves the shared device connector while binding the verified database to
     prepareRestoreDatabase(target.store, verified, false);
     const copy = openStore(join(verified, 'abu.db'), target.clock);
     try {
+      expect(getSetting(copy, 'dataDirectoryId')).toBe(directory);
+      expect(getSetting(copy, 'dataEpoch')).not.toBe(getSetting(source.store, 'dataEpoch'));
       expect(copy.db.prepare("SELECT updated_at FROM settings WHERE key='storageLowNotifiedAt'").get()?.updated_at).toBe(20);
       expect(deviceByPublicKey(copy, 'same')?.deviceId).toBe(shared.deviceId);
       expect(copy.db.prepare('SELECT connector_id FROM device_connectors WHERE owner_device_id=?').get(shared.deviceId)?.connector_id).toBe('printer');

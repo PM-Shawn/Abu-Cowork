@@ -36,7 +36,14 @@ export interface EnvHandle {
 }
 export interface EnvironmentOptions { workspace: Workspace; imageVersion: string; imageKind: ImageKind; limits: Limits }
 export type EnvironmentStatus = 'running' | 'paused' | 'reclaimed' | 'missing' | 'foreign';
+export interface EnvironmentDirectory {
+  id: string;
+  usesLegacyName(id: string): boolean;
+  releaseLegacyName(id: string): void;
+}
+export const occupiedContainerName = 'Docker container name is in use by another environment';
 export interface EnvDriver {
+  bindDataDirectory?(directory: EnvironmentDirectory): void;
   create(envId: string, opts: EnvironmentOptions): Promise<EnvHandle>;
   open(envId: string): Promise<EnvHandle>;
   /** Inspect an externally managed environment without opening its agent connection. */

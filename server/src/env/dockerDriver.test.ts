@@ -71,7 +71,6 @@ function fixture(rejectAttach = false, agentPlaced = true) {
       ownRoot();
       return { stdout: '' };
     }
-    if (args[0] === 'container' && args[1] === 'ls') return { stdout: status ? container : '' };
     // The container the driver copies the agent from carries no name and never starts.
     if (args[0] === 'create' && !args.includes('--name')) {
       expect(args).toEqual(['create', '--network=none', 'abu-task:v1']);
@@ -157,9 +156,9 @@ it.each([
 
 it('refuses a container identifier of another form before it names a file after it', async () => {
   const f = fixture(false, false);
-  boundary.cli.mockImplementationOnce(async () => ({ stdout: '' })).mockImplementationOnce(async () => ({ stdout: '../../outside' }));
+  boundary.cli.mockImplementationOnce(async () => ({ stdout: '../../outside' }));
   await expect(f.driver.create('task', f.opts)).rejects.toThrow('Unexpected Docker container identifier');
-  expect(f.commands).toEqual([]);
+  expect(f.commands).toEqual(['container']);
   expect(readdirSync(join(f.dataDir, 'images/v1'))).toEqual([]);
 });
 
@@ -388,12 +387,79 @@ it('refuses unknown states and checks ownership before deleting a stopped contai
   await env.destroy();
 });
 
+it('starts a reclaimed container with its original agent and limits after an upgrade', async () => {
+  const f = fixture();
+  await (await f.driver.create('upgrade', f.opts)).reclaim();
+  const upgraded = new DockerDriver('runsc', 3 * 2 ** 30, false, { volume: 'data' }, '/var/run/docker.sock', f.dataDir);
+  const next = { ...f.opts, imageVersion: 'v2', limits: environmentLimits(3 * 2 ** 30) };
+  expect(await upgraded.status('upgrade', next)).toBe('reclaimed');
+  const handle = await upgraded.create('upgrade', next);
+  expect(f.commands.filter(command => command === 'create')).toHaveLength(1);
+  expect(f.commands).not.toContain('cp');
+  await handle.reclaim();
+  await upgraded.remove('upgrade', next);
+  expect(f.commands.at(-1)).toBe('rm');
+});
+
+it('waits for Docker to confirm removal before expiring the handle', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture();
+    const handle = await f.driver.create('removing', f.opts);
+    f.setStatus('removing');
+    const queries = f.commands.length;
+    const result = Promise.allSettled([f.driver.status('removing', f.opts)]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.commands.length).toBe(queries + 1);
+    f.setStatus('');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await result).toEqual([{ status: 'fulfilled', value: 'missing' }]);
+    expect(f.commands.length).toBe(queries + 2);
+    await expect(handle.pause()).rejects.toThrow('expired');
+  } finally { vi.useRealTimers(); }
+});
+
+it('reports a Docker service failure when removal outlives its deadline', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture();
+    await (await f.driver.create('stuck', f.opts)).reclaim();
+    f.setStatus('removing');
+    const result = Promise.allSettled([f.driver.status('stuck', f.opts)]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await result).toMatchObject([{ status: 'rejected', reason: { message: 'Docker container removal timed out' } }]);
+    expect(f.commands).not.toContain('rm');
+  } finally { vi.useRealTimers(); }
+});
+
+it('bounds the Docker inspection request itself while waiting for removal', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture();
+    f.setStatus('removing');
+    const result = Promise.allSettled([f.driver.status('blocked', f.opts)]);
+    await vi.advanceTimersByTimeAsync(0);
+    const request = new EventEmitter();
+    let aborted = false;
+    boundary.get.mockImplementationOnce(({ signal }) => {
+      signal?.addEventListener('abort', () => {
+        aborted = true;
+        request.emit('error', signal.reason);
+      });
+      return request;
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(aborted).toBe(true);
+    expect(await result).toMatchObject([{ status: 'rejected', reason: { message: 'Docker container removal timed out' } }]);
+  } finally { vi.useRealTimers(); }
+});
+
 it('rejects live duplicates, changed bindings and containers owned by another application', async () => {
   const { driver, opts, labels } = fixture();
   const env = await driver.create('task', opts);
   await expect(driver.create('task', opts)).rejects.toThrow('already exists');
   await env.reclaim();
-  await expect(driver.create('task', { ...opts, imageVersion: 'v2' })).rejects.toThrow('binding');
+  await expect(driver.create('task', { ...opts, workspace: { kind: 'cloudFolder', id: 'files' } })).rejects.toThrow('binding');
   await expect(driver.create('task', { ...opts, imageKind: 'connector' })).rejects.toThrow('binding');
   labels['org.abu.environment'] = 'someone-else';
   await expect(driver.open('task')).rejects.toThrow('Unexpected Docker container');

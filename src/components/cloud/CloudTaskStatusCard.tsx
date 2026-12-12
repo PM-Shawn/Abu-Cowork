@@ -70,8 +70,8 @@ function RunState({ conversation }: { conversation: CloudConversationState }) {
  */
 export default function CloudTaskStatus({ conversationId, onRunHere }: {
   conversationId: string;
-  /** Runs the message on this computer instead (「改用这台电脑」). */
-  onRunHere: (text: string) => void;
+  /** Runs the message on this computer (「改用这台电脑」), carrying any `/goal` objective. */
+  onRunHere: (text: string, goalObjective?: string) => void;
 }) {
   const { t } = useI18n();
   const send = useCloudTaskStore((state) => state.sends[conversationId]);
@@ -85,11 +85,13 @@ export default function CloudTaskStatus({ conversationId, onRunHere }: {
 
   const runHere = async () => {
     if (!send) return;
-    const { messageId, task } = send.request;
+    const { messageId, task, goalObjective } = send.request;
+    const objective = task.goal?.objective ?? goalObjective;
     await abandonCloudSend(cloudConnection, conversationId);
     useChatStore.getState().deleteMessagesFrom(conversationId, messageId);
     useRunLocationStore.getState().setLastRunLocation('local');
-    onRunHere(task.message);
+    if (objective) onRunHere(task.message, objective);
+    else onRunHere(task.message);
   };
 
   const chooseFolder = async () => {

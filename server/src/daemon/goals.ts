@@ -5,7 +5,15 @@ import { setConversationReader, type ConversationReader } from '@/core/agent/por
 import type { GoalActivation } from '@/core/goal/goalActivation';
 import { installGoalActivationStore, type GoalActivationStore } from '@/core/goal/goalActivationStore';
 import { installGoalConversationPort } from '@/core/goal/goalConversationPort';
-import { handleDispatchSettled, kickGoalDriver, startPendingGoalRetry } from '@/core/goal/goalDriver';
+import {
+  countGoalToolCalls,
+  handleDispatchSettled,
+  kickGoalDriver,
+  startedBeforeArming,
+  startPendingGoalRetry,
+  type GoalRoundBaseline,
+} from '@/core/goal/goalDriver';
+import { isGoalEligibleConversation } from '@/core/goal/goalAuthority';
 import {
   clearConversationGoal,
   createConversationGoal,
@@ -20,6 +28,7 @@ import { installRunLauncher, type RunLauncher } from '@/core/ports/runLauncher';
 import { projectLedger, STREAM_SNAPSHOT_FILENAME } from '@/core/session/ledgerReader';
 import type { ConversationMeta } from '@/core/session/conversationStorage';
 import { executeManageGoal } from '@/core/goal/manageGoal';
+import { getI18n } from '@/i18n';
 import type { Conversation, ToolExecutionContext } from '@/types';
 import { RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
@@ -61,7 +70,7 @@ function readActivation(store: Store, conversationId: string): GoalActivation | 
 
 /** The conversation's goal with its activation; an activation of another goal is none. */
 export function readConversationGoal(store: Store, conversationId: string): ConversationGoal | null {
-  const state = readGoal(store.dataDir, conversationId);
+  const state = readGoal(store, conversationId);
   if (!state) return null;
   const activation = readActivation(store, conversationId);
   return { state, activation: activation?.goalId === state.id ? activation : null };
@@ -70,7 +79,14 @@ export function readConversationGoal(store: Store, conversationId: string): Conv
 export interface GoalHost {
   store: Store;
   /** Queues one goal round; the goal reference comes from the conversation's goal. */
-  enqueueRound(request: { conversationId: string; message: string; hidden: boolean; source: 'goal' | 'schedule' | 'trigger'; goal?: { goalId: string; revision: number; round: number } }): void;
+  enqueueRound(request: {
+    conversationId: string;
+    message: string;
+    hidden: boolean;
+    source: 'goal' | 'schedule' | 'trigger';
+    goal?: { goalId: string; revision: number; round: number };
+    goalRoundBaseline?: { startedAt: number; toolCalls: number };
+  }): void;
   /** Whether the conversation has a run that is queued, running or waiting. */
   hasActiveRun(conversationId: string): boolean;
   stopRun(conversationId: string): void;
@@ -81,16 +97,27 @@ export interface GoalHost {
   goalChanged(conversationId: string, goal: ConversationGoal | null): void;
 }
 
+interface PendingGoalEntry {
+  goal: GoalState | null;
+  writeToDisk: boolean;
+}
+
+// Uncommitted goal file writes per store, flushed to `goal.json` only after SQLite commits
+// and undone when a transaction or savepoint rolls back.
+const pendingGoals = new WeakMap<Store, Map<string, PendingGoalEntry[]>>();
+
 function goalPath(dataDir: string, conversationId: string): string {
   return join(conversationDirectory(dataDir, conversationId), GOAL_FILENAME);
 }
 
-function readGoal(dataDir: string, conversationId: string): GoalState | undefined {
-  const path = goalPath(dataDir, conversationId);
+function readGoal(store: Store, conversationId: string): GoalState | undefined {
+  const stack = pendingGoals.get(store)?.get(conversationId);
+  if (stack && stack.length > 0) return stack[stack.length - 1].goal ?? undefined;
+  const path = goalPath(store.dataDir, conversationId);
   return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as GoalState : undefined;
 }
 
-function writeGoal(dataDir: string, conversationId: string, goal: GoalState | undefined): void {
+function writeGoalFile(dataDir: string, conversationId: string, goal: GoalState | undefined): void {
   const path = goalPath(dataDir, conversationId);
   if (!goal) {
     rmSync(path, { force: true });
@@ -101,9 +128,43 @@ function writeGoal(dataDir: string, conversationId: string, goal: GoalState | un
   renameSync(`${path}.tmp`, path);
 }
 
+function stageGoal(store: Store, conversationId: string, goal: GoalState | undefined, writeToDisk: boolean): void {
+  if (!store.db.isTransaction) {
+    pendingGoals.get(store)?.delete(conversationId);
+    if (writeToDisk) writeGoalFile(store.dataDir, conversationId, goal);
+    return;
+  }
+  let byConversation = pendingGoals.get(store);
+  if (!byConversation) {
+    byConversation = new Map();
+    pendingGoals.set(store, byConversation);
+  }
+  let stack = byConversation.get(conversationId);
+  if (!stack) {
+    stack = [];
+    byConversation.set(conversationId, stack);
+  }
+  stack.push({ goal: goal ?? null, writeToDisk });
+  store.afterRollback(() => {
+    const current = pendingGoals.get(store)?.get(conversationId);
+    if (!current) return;
+    current.pop();
+    if (current.length === 0) pendingGoals.get(store)?.delete(conversationId);
+  });
+  store.afterCommit(() => {
+    const current = pendingGoals.get(store)?.get(conversationId);
+    if (!current || current.length === 0) return;
+    const final = current[current.length - 1];
+    pendingGoals.get(store)?.delete(conversationId);
+    if (final.writeToDisk) writeGoalFile(store.dataDir, conversationId, final.goal ?? undefined);
+  });
+}
+
 export class ServerGoals {
   private readonly host: GoalHost;
   private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private changeSeq = 0;
+  private readonly pendingChanged = new Map<string, number>();
   /**
    * Goal driver work that waits for a desktop to sync its settings: the last piece per
    * conversation that had a goal when it came, in the order the conversations came.
@@ -126,7 +187,7 @@ export class ServerGoals {
       work();
       return;
     }
-    if (!readGoal(this.store.dataDir, conversationId)) return;
+    if (!readGoal(this.store, conversationId)) return;
     this.held.delete(conversationId);
     this.held.set(conversationId, work);
   }
@@ -165,6 +226,8 @@ export class ServerGoals {
         ...(meta.permissionMode ? { permissionMode: meta.permissionMode } : {}),
         ...(meta.model ? { model: meta.model } : {}),
         ...(meta.goal ? { goal: meta.goal } : {}),
+        ...(meta.scheduledTaskId ? { scheduledTaskId: meta.scheduledTaskId } : {}),
+        ...(meta.triggerId ? { triggerId: meta.triggerId } : {}),
       };
       return conversation;
     },
@@ -179,7 +242,19 @@ export class ServerGoals {
       id: string; title: string; permission_mode: string | null; model: string | null; created_at: number; updated_at: number;
     } | undefined;
     if (!row) return undefined;
-    const goal = readGoal(this.store.dataDir, conversationId);
+    const goal = readGoal(this.store, conversationId);
+    const schedule = this.store.db.prepare(`
+      SELECT sr.schedule_id FROM schedule_runs sr
+      JOIN runs r ON r.id = sr.run_id
+      WHERE r.conversation_id = ?
+      LIMIT 1
+    `).get(conversationId) as { schedule_id: string } | undefined;
+    const trigger = this.store.db.prepare(`
+      SELECT tr.trigger_id FROM trigger_runs tr
+      JOIN runs r ON r.id = tr.run_id
+      WHERE r.conversation_id = ?
+      LIMIT 1
+    `).get(conversationId) as { trigger_id: string } | undefined;
     return {
       id: row.id,
       title: row.title,
@@ -189,13 +264,15 @@ export class ServerGoals {
       ...(row.permission_mode ? { permissionMode: row.permission_mode as ConversationMeta['permissionMode'] } : {}),
       ...(row.model ? { model: JSON.parse(row.model) as ConversationMeta['model'] } : {}),
       ...(goal ? { goal } : {}),
+      ...(schedule ? { scheduledTaskId: schedule.schedule_id } : {}),
+      ...(trigger ? { triggerId: trigger.trigger_id } : {}),
     };
   }
 
   readonly activations: GoalActivationStore = {
     get: (conversationId) => readActivation(this.store, conversationId),
     set: (conversationId, activation) => {
-      const goal = readGoal(this.store.dataDir, conversationId);
+      const goal = readGoal(this.store, conversationId);
       this.store.db.prepare(`
         INSERT INTO goal_state (conversation_id, goal_id, armed, disarm_reason, armed_at, elapsed_ms, rounds_used, retries_used,
           next_retry_at, retry_policy, retry_notified_at, armed_revision)
@@ -207,18 +284,35 @@ export class ServerGoals {
       `).run(conversationId, activation.goalId, activation.armed ? 1 : 0, activation.disarmReason ?? null, activation.armedAt ?? null,
         goal?.elapsedMs ?? 0, goal?.roundsStarted ?? 0, activation.retriesUsed ?? 0, activation.retry?.at ?? null,
         activation.retryNotifiedAt ?? null, activation.armedRevision ?? null);
-      this.scheduleRetry(conversationId, activation);
+      this.store.afterCommit(() => this.scheduleRetry(conversationId, readActivation(this.store, conversationId)));
       this.changed(conversationId);
     },
     delete: (conversationId) => {
       this.store.db.prepare('DELETE FROM goal_state WHERE conversation_id = ?').run(conversationId);
-      this.scheduleRetry(conversationId, undefined);
+      this.store.afterCommit(() => this.scheduleRetry(conversationId, readActivation(this.store, conversationId)));
       this.changed(conversationId);
     },
   };
 
   private changed(conversationId: string): void {
-    this.host.goalChanged(conversationId, readConversationGoal(this.store, conversationId));
+    if (!this.store.db.isTransaction) {
+      this.pendingChanged.delete(conversationId);
+      this.host.goalChanged(conversationId, readConversationGoal(this.store, conversationId));
+      return;
+    }
+    const previous = this.pendingChanged.get(conversationId);
+    const seq = ++this.changeSeq;
+    this.pendingChanged.set(conversationId, seq);
+    this.store.afterRollback(() => {
+      if (this.pendingChanged.get(conversationId) !== seq) return;
+      if (previous === undefined) this.pendingChanged.delete(conversationId);
+      else this.pendingChanged.set(conversationId, previous);
+    });
+    this.store.afterCommit(() => {
+      if (this.pendingChanged.get(conversationId) !== seq) return;
+      this.pendingChanged.delete(conversationId);
+      this.host.goalChanged(conversationId, readConversationGoal(this.store, conversationId));
+    });
   }
 
   private scheduleRetry(conversationId: string, activation: GoalActivation | undefined): void {
@@ -236,27 +330,37 @@ export class ServerGoals {
 
   readonly launcher: RunLauncher = {
     startRun: (request) => {
-      const goal = request.source === 'goal' ? readGoal(this.store.dataDir, request.conversationId) : undefined;
+      const goal = request.source === 'goal' ? readGoal(this.store, request.conversationId) : undefined;
+      const goalRoundBaseline = goal
+        ? { startedAt: this.store.now(), toolCalls: countGoalToolCalls(this.reader.getConversation(request.conversationId)?.messages ?? []) }
+        : undefined;
       this.host.enqueueRound({
         conversationId: request.conversationId,
         message: request.message,
         hidden: request.hidden,
         source: request.source,
         ...(goal ? { goal: { goalId: goal.id, revision: goal.revision, round: goal.roundsStarted } } : {}),
+        ...(goalRoundBaseline ? { goalRoundBaseline } : {}),
       });
       return Promise.resolve({ reason: 'queued' });
     },
   };
 
   /**
-   * The goal of a conversation that moves to the cloud. Its file is installed after the
-   * transfer commits, so its counters come from `goal`.
+   * The goal of a conversation that moves to the cloud. Its file is installed by `handoff_file_ops`
+   * once the transfer commits; staging it in the transaction overlay lets the first handoff run
+   * record its `goal_id` and `goal_revision`, and defers `goal.changed` until after commit.
    */
-  receive(conversationId: string, goal: GoalState, armed: boolean): void {
+  receive(conversationId: string, goal: GoalState | null, armed: boolean): void {
+    const hadGoal = readGoal(this.store, conversationId) !== undefined || readActivation(this.store, conversationId) !== undefined;
+    stageGoal(this.store, conversationId, goal ?? undefined, false);
+    if (!goal) {
+      if (hadGoal) this.activations.delete(conversationId);
+      return;
+    }
     this.activations.set(conversationId, { goalId: goal.id, armed });
     this.store.db.prepare('UPDATE goal_state SET rounds_used = ?, elapsed_ms = ? WHERE conversation_id = ?')
       .run(goal.roundsStarted, goal.elapsedMs, conversationId);
-    this.host.goalChanged(conversationId, { state: goal, activation: this.activations.get(conversationId) ?? null });
   }
 
   /** Puts the server's implementations behind the goal driver's ports. */
@@ -267,7 +371,7 @@ export class ServerGoals {
     installNotifier(this.host.notifier);
     installGoalConversationPort({
       setGoal: (conversationId, goal) => {
-        writeGoal(this.store.dataDir, conversationId, goal);
+        stageGoal(this.store, conversationId, goal, true);
         if (goal) {
           this.store.db.prepare('UPDATE goal_state SET rounds_used = ?, elapsed_ms = ? WHERE conversation_id = ?')
             .run(goal.roundsStarted, goal.elapsedMs, conversationId);
@@ -303,16 +407,21 @@ export class ServerGoals {
    * A run of the conversation ended or stopped to wait. `startedUnder` is the conversation's goal
    * when the run was queued; null when it had none.
    */
-  onRunSettled(conversationId: string, stopReason: string, startedUnder: GoalRef | null): void {
+  onRunSettled(
+    conversationId: string,
+    stopReason: string,
+    startedUnder: GoalRef | null,
+    roundBaseline: GoalRoundBaseline | null = null,
+  ): void {
     const result = (stopReason === 'error' ? { reason: 'error', messageTaken: true } : { reason: stopReason }) as AgentLoopResult;
     this.withSyncedLanguage(conversationId, () => handleDispatchSettled(conversationId, result, {
-      startedUnder, retryPolicy: 'every15Min', hostManagesRetryTimer: true,
+      startedUnder, roundBaseline, retryPolicy: 'every15Min', hostManagesRetryTimer: true,
     }));
   }
 
   /** `goals.continue`: the goal gets more rounds and starts again. */
   continueGoal(conversationId: string): void {
-    const goal = readGoal(this.store.dataDir, conversationId);
+    const goal = readGoal(this.store, conversationId);
     if (!goal) throw new RpcFailure(RpcErrorCode.notFound, 'This conversation has no goal');
     const result = resumeConversationGoal(conversationId, goalRef(goal), { by: 'person', extraRounds: GOAL_RESUME_EXTRA_ROUNDS });
     if (!result.ok) throw new RpcFailure(RpcErrorCode.invalidParams, `The goal cannot continue: ${result.error}`);
@@ -321,7 +430,7 @@ export class ServerGoals {
 
   /** The goal the person acted on, when it is still the conversation's goal. */
   private named(conversationId: string, goalId: string): GoalState | Extract<GoalTransitionResult, { ok: false }> {
-    const goal = readGoal(this.store.dataDir, conversationId);
+    const goal = readGoal(this.store, conversationId);
     if (!goal) return { ok: false, error: 'no-goal' };
     if (goal.id !== goalId) return { ok: false, error: 'stale-revision' };
     return goal;
@@ -333,8 +442,12 @@ export class ServerGoals {
    * the caller sends the objective as the first message.
    */
   setGoal(conversationId: string, input: { objective: string; maxRounds?: number; replacesGoalId?: string }): GoalTransitionResult {
+    const conversation = this.reader.getConversation(conversationId);
+    if (conversation && !isGoalEligibleConversation(conversation)) {
+      throw new RpcFailure(RpcErrorCode.invalidParams, 'Goal mode is not available in automated conversations');
+    }
     if (!normalizeObjective(input.objective)) return { ok: false, error: 'empty-objective' };
-    const current = readGoal(this.store.dataDir, conversationId);
+    const current = readGoal(this.store, conversationId);
     if (current && current.phase !== 'complete') {
       if (input.replacesGoalId === undefined) return { ok: false, error: 'invalid-transition', phase: current.phase };
       if (current.id !== input.replacesGoalId) return { ok: false, error: 'stale-revision' };
@@ -372,14 +485,47 @@ export class ServerGoals {
   /**
    * A `manage_goal` call of a run's model, with the authority of that run (`context`): the
    * tool result in the synced language, and the conversation's goal after the call.
+   * Refuses calls from a run whose `startedUnder` (`runs.goal_id` / `goal_revision`) belongs
+   * to a replaced, cleared or pre-arming goal state.
    */
   async manageGoal(
     conversationId: string,
     input: Record<string, unknown>,
     context: Pick<ToolExecutionContext, 'conversationId' | 'loopId' | 'initiatedBy' | 'interactionMode'>,
   ): Promise<{ result: string; goal: GoalState | null }> {
+    const action = typeof input.action === 'string' ? input.action : '';
+    const runRow = context.loopId
+      ? this.store.db.prepare('SELECT goal_id, goal_revision FROM runs WHERE id = ? AND conversation_id = ?')
+        .get(context.loopId, conversationId) as { goal_id: string | null; goal_revision: number | null } | undefined
+      : undefined;
+    const runStartedUnder: GoalRef | null = runRow && runRow.goal_id !== null
+      ? { id: runRow.goal_id, revision: runRow.goal_revision! }
+      : null;
+    const current = readGoal(this.store, conversationId);
+    const activation = readActivation(this.store, conversationId);
+    const stale = (() => {
+      if (action === 'get') return false;
+      if (action === 'create') {
+        if (!current) return runStartedUnder !== null;
+        if (current.phase === 'complete') return runStartedUnder !== null && runStartedUnder.id !== current.id;
+        return !runStartedUnder || runStartedUnder.id !== current.id || startedBeforeArming(current, activation, runStartedUnder);
+      }
+      if (action === 'edit' || action === 'pause' || action === 'resume' || action === 'complete' || action === 'block') {
+        if (!current) return runStartedUnder !== null;
+        return !runStartedUnder || runStartedUnder.id !== current.id || startedBeforeArming(current, activation, runStartedUnder);
+      }
+      return false;
+    })();
+    if (stale) {
+      return { result: getI18n().toolResult.goal.replacedByPerson, goal: current ?? null };
+    }
     const result = await executeManageGoal(input, context);
-    return { result, goal: readGoal(this.store.dataDir, conversationId) ?? null };
+    const after = readGoal(this.store, conversationId) ?? null;
+    if (action === 'create' && runRow && context.loopId && after && (!current || after.id !== current.id)) {
+      this.store.db.prepare('UPDATE runs SET goal_id = ?, goal_revision = ? WHERE id = ?')
+        .run(after.id, after.revision, context.loopId);
+    }
+    return { result, goal: after };
   }
 
   /** `goals.clear`, as `/goal clear`: the goal ends; the round in progress finishes. */

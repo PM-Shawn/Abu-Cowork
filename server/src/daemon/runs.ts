@@ -5,6 +5,7 @@ import { finished } from 'node:stream/promises';
 import { methods, RpcErrorCode, type runFailureReason } from '@abu/protocol';
 import type { DaemonMethod, DeviceToolDefinition } from '@abu/protocol/worker';
 import type { z } from 'zod';
+import type { GoalRoundBaseline } from '@/core/goal/goalDriver';
 import type { GoalTransitionResult } from '@/core/goal/goalTransitions';
 import type { GoalRef } from '@/core/goal/goalTypes';
 import { buildScheduledRunPermissionCeiling, isRunPermissionCeiling, type RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
@@ -85,6 +86,7 @@ export interface EnqueueRequest {
   message: string;
   hidden: boolean;
   goal?: { goalId: string; revision: number; round: number };
+  goalRoundBaseline?: { startedAt: number; toolCalls: number };
   queuedInput?: Pick<HandoffInput, 'id' | 'timestamp'>;
   createdByDeviceId?: string | null;
   runPermissionCeiling?: RunPermissionCeiling;
@@ -116,11 +118,28 @@ interface RunRow {
   end_texts: string | null; recovery_texts: string | null;
   /** The conversation's goal when the run was queued; null when it had none. */
   goal_id: string | null; goal_revision: number | null;
+  /** Automatic goal round baseline recorded at enqueue time; null for non-goal runs. */
+  goal_round_started_at: number | null; goal_round_tool_calls: number | null;
 }
 
 /** The goal a run started under, for the goal driver when the run settles. */
 function startedUnder(run: Pick<RunRow, 'goal_id' | 'goal_revision'>): GoalRef | null {
   return run.goal_id === null ? null : { id: run.goal_id, revision: run.goal_revision! };
+}
+
+/** Persisted baseline of an automatic goal round, for round accounting after a restart. */
+function roundBaseline(
+  run: Pick<RunRow, 'goal_id' | 'goal_revision' | 'goal_round_started_at' | 'goal_round_tool_calls'>,
+): GoalRoundBaseline | null {
+  if (run.goal_id === null || run.goal_revision === null || run.goal_round_started_at === null || run.goal_round_tool_calls === null) {
+    return null;
+  }
+  return {
+    goalId: run.goal_id,
+    revision: run.goal_revision,
+    startedAt: run.goal_round_started_at,
+    toolCalls: run.goal_round_tool_calls,
+  };
 }
 
 interface Settled {
@@ -220,6 +239,11 @@ export class RunService {
       notifier: this.notifications.notifier((conversationId) => this.activeRun(conversationId)?.id),
       goalChanged: (conversationId, goal) => {
         this.options.events().publishEvent('goal.changed', conversationId, { conversationId, goal });
+        for (const attempt of this.attempts.values()) {
+          if (attempt.conversationId === conversationId && attempt.started && attempt.worker?.running()) {
+            attempt.worker.notify('worker.goal', { runId: attempt.runId, goalState: goal?.state ?? null });
+          }
+        }
       },
     });
     // A conversation's queued run waits until its handoff file changes are made.
@@ -537,9 +561,11 @@ export class RunService {
       syncDirectory(dirname(path));
       const goal = readConversationGoal(this.store, request.conversationId)?.state;
       this.store.db.prepare(`INSERT INTO runs (id, conversation_id, source, state, env_state, created_by_device_id, run_permission_ceiling, catchup,
-        goal_id, goal_revision) VALUES (?, ?, ?, 'queued', 'none', ?, ?, ?, ?, ?)`).run(runId, request.conversationId, request.source,
+        goal_id, goal_revision, goal_round_started_at, goal_round_tool_calls) VALUES (?, ?, ?, 'queued', 'none', ?, ?, ?, ?, ?, ?, ?)`).run(
+          runId, request.conversationId, request.source,
           request.createdByDeviceId ?? null, request.runPermissionCeiling ? JSON.stringify(request.runPermissionCeiling) : null,
-          Number(request.catchup === true), goal?.id ?? null, goal?.revision ?? null);
+          Number(request.catchup === true), goal?.id ?? null, goal?.revision ?? null,
+          request.goalRoundBaseline?.startedAt ?? null, request.goalRoundBaseline?.toolCalls ?? null);
       enqueue(this.store, runId);
       this.setConversationStatus(request.conversationId, 'queued');
     });
@@ -769,6 +795,10 @@ export class RunService {
       deviceTools: attempt.deviceTools,
     });
     attempt.started = true;
+    const latestGoal = readConversationGoal(this.store, conversationId)?.state ?? null;
+    if ((latestGoal?.id ?? null) !== (goal?.id ?? null) || (latestGoal?.revision ?? null) !== (goal?.revision ?? null)) {
+      worker.notify('worker.goal', { runId, goalState: latestGoal });
+    }
     // A stop that came while the worker was starting.
     if (attempt.stopRequested) await this.abort(attempt);
   }
@@ -804,7 +834,10 @@ export class RunService {
     if (this.halted) return;
     await this.end(runId, 'failed', error instanceof RunRefusal ? error.reason : `The run could not start: ${reason}${this.stderrTail(attempt)}`, attempt.endTexts);
     if (this.halted) return;
-    if (!this.startNextHandoffInput(conversationId)) this.goals.onRunSettled(conversationId, 'error', startedUnder(this.run(runId)));
+    if (!this.startNextHandoffInput(conversationId)) {
+      const settledRun = this.run(runId);
+      this.goals.onRunSettled(conversationId, 'error', startedUnder(settledRun), roundBaseline(settledRun));
+    }
     this.changed();
     this.pump();
   }
@@ -848,7 +881,7 @@ export class RunService {
       else await this.end(runId, 'failed', `The worker exited with code ${code}${this.stderrTail(attempt)}`, attempt.endTexts);
       if (this.halted) return;
       if (!pendingHandoff(this.store, conversationId) && !this.startNextHandoffInput(conversationId)) {
-        this.goals.onRunSettled(conversationId, settled ? settled.stopReason : 'error', startedUnder(run));
+        this.goals.onRunSettled(conversationId, settled ? settled.stopReason : 'error', startedUnder(run), roundBaseline(run));
       }
     }
     if (this.halted) return;
@@ -1174,33 +1207,50 @@ export class RunService {
    * person's message when nothing runs; while a run is in progress the goal goes on after it.
    */
   setGoal(params: { conversationId: string; objective: string; maxRounds?: number; replacesGoalId?: string }, deviceId: string): GoalSet {
-    const { conversationId } = params;
-    this.requireCloudConversation(conversationId);
-    const result = this.goals.setGoal(conversationId, params);
-    if (!result.ok) return { ok: false, error: result.error, ...(result.phase ? { phase: result.phase } : {}) };
-    const objectiveSent = !this.activeRun(conversationId) && this.handoffQueue(conversationId).length === 0;
-    if (objectiveSent) this.enqueue({ conversationId, source: 'user', message: result.goal.objective, hidden: false, createdByDeviceId: deviceId });
-    return { ok: true, goal: readConversationGoal(this.store, conversationId)!, objectiveSent };
+    return this.store.transaction(() => {
+      const { conversationId } = params;
+      this.requireCloudConversation(conversationId);
+      const result = this.goals.setGoal(conversationId, params);
+      if (!result.ok) return { ok: false, error: result.error, ...(result.phase ? { phase: result.phase } : {}) };
+      const objectiveSent = !this.activeRun(conversationId) && this.handoffQueue(conversationId).length === 0;
+      if (objectiveSent) this.enqueue({ conversationId, source: 'user', message: result.goal.objective, hidden: false, createdByDeviceId: deviceId });
+      return { ok: true, goal: readConversationGoal(this.store, conversationId)!, objectiveSent };
+    });
+  }
+
+  continueGoal(conversationId: string): void {
+    this.store.transaction(() => {
+      this.requireCloudConversation(conversationId);
+      this.goals.continueGoal(conversationId);
+    });
   }
 
   editGoal(conversationId: string, goalId: string, objective: string): GoalChange {
-    this.requireCloudConversation(conversationId);
-    return this.goalAnswer(conversationId, this.goals.editGoal(conversationId, goalId, objective));
+    return this.store.transaction(() => {
+      this.requireCloudConversation(conversationId);
+      return this.goalAnswer(conversationId, this.goals.editGoal(conversationId, goalId, objective));
+    });
   }
 
   pauseGoal(conversationId: string, goalId: string): GoalChange {
-    this.requireCloudConversation(conversationId);
-    return this.goalAnswer(conversationId, this.goals.pauseGoal(conversationId, goalId));
+    return this.store.transaction(() => {
+      this.requireCloudConversation(conversationId);
+      return this.goalAnswer(conversationId, this.goals.pauseGoal(conversationId, goalId));
+    });
   }
 
   resumeGoal(conversationId: string, goalId: string, extraRounds?: number): GoalChange {
-    this.requireCloudConversation(conversationId);
-    return this.goalAnswer(conversationId, this.goals.resumeGoal(conversationId, goalId, extraRounds));
+    return this.store.transaction(() => {
+      this.requireCloudConversation(conversationId);
+      return this.goalAnswer(conversationId, this.goals.resumeGoal(conversationId, goalId, extraRounds));
+    });
   }
 
   clearGoal(conversationId: string, goalId: string): GoalChange {
-    this.requireCloudConversation(conversationId);
-    return this.goalAnswer(conversationId, this.goals.clearGoal(conversationId, goalId));
+    return this.store.transaction(() => {
+      this.requireCloudConversation(conversationId);
+      return this.goalAnswer(conversationId, this.goals.clearGoal(conversationId, goalId));
+    });
   }
 
   /**
@@ -1253,9 +1303,14 @@ export class RunService {
     }
     if (run.state !== 'queued' && run.state !== 'waiting') return;
     this.recordEnd(runId, 'stopped');
+    this.store.afterCommit(() => {
+      if (this.halted) return;
+      if (!pendingHandoff(this.store, run.conversation_id)) {
+        this.goals.onRunSettled(run.conversation_id, 'aborted', startedUnder(run), roundBaseline(run));
+      }
+    });
     this.track(this.afterEnd(run, 'stopped').then(() => {
       if (this.halted) return;
-      if (run.source === 'goal') this.goals.onRunSettled(run.conversation_id, 'aborted', startedUnder(run));
       this.pump();
     }));
   }
@@ -1274,7 +1329,7 @@ export class RunService {
       await this.recoverRun(run).catch(async (error: unknown) => {
         console.error(`[runs] run ${run.id} could not recover:`, error);
         await this.end(run.id, 'failed', `The run could not recover after the restart: ${error instanceof Error ? error.message : String(error)}`);
-        this.goals.onRunSettled(run.conversation_id, 'error', startedUnder(run));
+        this.goals.onRunSettled(run.conversation_id, 'error', startedUnder(run), roundBaseline(run));
       });
     }
   }
@@ -1284,7 +1339,7 @@ export class RunService {
       // The person stopped the run before the restart.
       await this.pauseEnvironment(run.id, run.conversation_id);
       await this.end(run.id, 'stopped');
-      this.goals.onRunSettled(run.conversation_id, 'aborted', startedUnder(run));
+      this.goals.onRunSettled(run.conversation_id, 'aborted', startedUnder(run), roundBaseline(run));
       return;
     }
     const saved = await this.runStates.load(run.conversation_id, run.id);
@@ -1298,7 +1353,7 @@ export class RunService {
       }
       await this.pauseEnvironment(run.id, run.conversation_id);
       await this.end(run.id, TERMINAL_BY_REASON[reason] ?? 'finished');
-      this.goals.onRunSettled(run.conversation_id, reason, startedUnder(run));
+      this.goals.onRunSettled(run.conversation_id, reason, startedUnder(run), roundBaseline(run));
       return;
     }
     if (status === 'suspended' && pendingItems(this.store, run.id).length > 0) {
@@ -1388,7 +1443,7 @@ export function registerRunMethods(router: MethodRouter, runs: () => RunService)
     return { ok: true, ...(queuedInputs.length && { queuedInputs }) };
   });
   router.register('goals.continue', ({ conversationId }) => {
-    runs().goals.continueGoal(conversationId);
+    runs().continueGoal(conversationId);
     return { ok: true };
   });
   router.register('goals.set', (params, context) => runs().setGoal(params, context.device.deviceId));

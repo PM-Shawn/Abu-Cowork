@@ -138,7 +138,7 @@ describe('ChatView cloud sends', () => {
     ].join('\n'));
   });
 
-  it('starts a cloud task from /goal <objective> on the new-task page with the objective as its message, then sets the goal on it', async () => {
+  it('starts a cloud task from /goal <objective> on the new-task page in one tasks.create call with goal', async () => {
     installHost();
     writeComposerDraft(WELCOME_COMPOSER_DRAFT_KEY, {
       text: '/goal 把合同整理成汇总表', images: [], files: [], references: [], selectedSkill: null, selectedAgent: null,
@@ -154,9 +154,7 @@ describe('ChatView cloud sends', () => {
     call.mockImplementation(async (method: string) => {
       order.push(method);
       if (method === 'cloudFolders.list') return { items: [] };
-      if (method === 'tasks.create') return { conversationId: 'cloud-9', queuePosition: 0 };
-      // The task's run is in progress: its message already carries the objective.
-      if (method === 'goals.set') return { ok: true, goal, objectiveSent: false };
+      if (method === 'tasks.create') return { conversationId: 'cloud-9', queuePosition: 0, goal };
       throw new Error(`unexpected ${method}`);
     });
     render(<ChatView />);
@@ -164,11 +162,11 @@ describe('ChatView cloud sends', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /发送/ }));
 
-    await waitFor(() => expect(call).toHaveBeenCalledWith('goals.set', {
-      conversationId: 'cloud-9', objective: '把合同整理成汇总表', clientRequestId: expect.any(String),
-    }));
-    expect(call).toHaveBeenCalledWith('tasks.create', expect.objectContaining({ message: '把合同整理成汇总表' }));
-    expect(order.filter((method) => method !== 'cloudFolders.list')).toEqual(['tasks.create', 'goals.set']);
+    await waitFor(() => expect(call).toHaveBeenCalledWith('tasks.create', expect.objectContaining({
+      message: '把合同整理成汇总表',
+      goal: { objective: '把合同整理成汇总表' },
+    })));
+    expect(order.filter((method) => method !== 'cloudFolders.list')).toEqual(['tasks.create']);
     const convId = useChatStore.getState().activeConversationId!;
     expect(useCloudTaskStore.getState().links[convId]).toBe('cloud-9');
     expect(useChatStore.getState().conversations[convId]!.messages.map((message) => message.content)).toEqual(['把合同整理成汇总表']);
@@ -176,6 +174,40 @@ describe('ChatView cloud sends', () => {
     expect(useToastStore.getState().toasts).toEqual([expect.objectContaining({ type: 'success', title: format(g.created, { objective: '把合同整理成汇总表' }) })]);
     // The goal is the cloud's: this computer keeps none and drives none.
     expect(useChatStore.getState().conversations[convId]!.goal).toBeUndefined();
+  });
+
+  it('sets a desktop goal and starts the local run when switching a failed /goal cloud upload to this computer', async () => {
+    const { runAgentLoopDispatched } = await import('@/core/agent/agentLoopRunner');
+    installHost();
+    const convId = useChatStore.getState().createConversation('/Users/demo/reports');
+    useChatStore.getState().addMessage(convId, { id: 'm1', role: 'user', content: '整理报表', timestamp: 1_796_860_800_000 });
+    useCloudTaskStore.getState().setSend(convId, {
+      phase: 'failed',
+      sentBytes: 0,
+      totalBytes: 10,
+      request: {
+        task: {
+          message: '整理报表',
+          permissionMode: 'smart',
+          model: { providerId: 'anthropic', modelId: 'claude-sonnet-4' },
+          goal: { objective: '整理报表' },
+        } as never,
+        localFolderPath: '/Users/demo/reports',
+        attachments: [],
+        messageId: 'm1',
+      },
+      failure: { kind: 'offline' },
+    });
+    render(<ChatView />);
+
+    fireEvent.click(screen.getByRole('button', { name: '改用这台电脑' }));
+
+    await waitFor(() => expect(runAgentLoopDispatched).toHaveBeenCalledWith(convId, '整理报表', { initiatedBy: 'user' }));
+    expect(useChatStore.getState().conversations[convId]!.goal).toMatchObject({
+      objective: '整理报表',
+      phase: 'active',
+    });
+    expect(screen.getByTestId('goal-bar').textContent).toContain('整理报表');
   });
 
   it('keeps a follow-up with an image or a file in the composer and says they go only with a new cloud task', async () => {

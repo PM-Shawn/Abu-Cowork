@@ -7,6 +7,7 @@ import { Button, IconButton } from '@/components/ds/button';
 import { useConfirm } from '@/components/ds/confirm-context';
 import { Icon } from '@/components/ds/icon';
 import { AppIcons } from '@/components/ds/icons';
+import { InlineMessage } from '@/components/ds/inline-message';
 import { Spinner } from '@/components/ds/spinner';
 import { TextField } from '@/components/ds/text-field';
 import { getGoalActivation, subscribeGoalActivation, type GoalDisarmReason } from '@/core/goal/goalActivation';
@@ -121,6 +122,9 @@ function GoalBar({ conversationId }: { conversationId: string }) {
   }, [ticking]);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
+  const [editError, setEditError] = useState<string | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const savingEditRef = useRef(false);
   // False once this bar has unmounted. ChatView mounts one bar per conversation (keyed by its
   // id), so that happens when the conversation leaves the view or its goal goes away; a yes to
   // the clearing question that arrives afterwards clears nothing.
@@ -160,14 +164,35 @@ function GoalBar({ conversationId }: { conversationId: string }) {
 
   const startEdit = () => {
     setDraft(goal.objective);
+    setEditError(null);
     setEditing(true);
   };
   const closeEdit = () => {
+    setEditError(null);
     returnFocusToEditRef.current = true;
     setEditing(false);
   };
-  const saveEdit = () => {
-    if (run({ kind: 'edit', objective: draft })) closeEdit();
+  const saveEdit = async () => {
+    if (!cloudId) {
+      if (run({ kind: 'edit', objective: draft })) closeEdit();
+      return;
+    }
+    if (savingEditRef.current) return;
+    savingEditRef.current = true;
+    setSavingEdit(true);
+    setEditError(null);
+    try {
+      const outcome = await applyCloudGoalCommand(cloudId, { kind: 'edit', objective: draft });
+      if (!mountedRef.current) return;
+      if (outcome.ok) {
+        closeEdit();
+        return;
+      }
+      setEditError(format(g.editSaveFailed, { reason: outcome.message }));
+    } finally {
+      savingEditRef.current = false;
+      if (mountedRef.current) setSavingEdit(false);
+    }
   };
   const askClear = async () => {
     const askedGoalId = goal.id;
@@ -202,7 +227,10 @@ function GoalBar({ conversationId }: { conversationId: string }) {
             autoFocus
             aria-label={g.actionEdit}
             placeholder={g.editPlaceholder}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              if (editError) setEditError(null);
+            }}
             onKeyDown={(e) => {
               const save = e.key === 'Enter' && !e.nativeEvent.isComposing;
               const cancel = e.key === 'Escape';
@@ -210,7 +238,7 @@ function GoalBar({ conversationId }: { conversationId: string }) {
               // The focus moves to the edit button while this key is still down: without this,
               // the rest of the same Enter press would land on that button and open the edit again.
               e.preventDefault();
-              if (save) saveEdit();
+              if (save) void saveEdit();
               else closeEdit();
             }}
             // As tall as the bar's buttons, so the bar keeps its height when the edit opens.
@@ -232,7 +260,7 @@ function GoalBar({ conversationId }: { conversationId: string }) {
         {editing ? (
           <>
             <Button size="sm" variant="plain" onClick={closeEdit}>{g.actionCancel}</Button>
-            <Button size="sm" variant="secondary" onClick={saveEdit}>{g.actionSave}</Button>
+            <Button size="sm" variant="secondary" busy={savingEdit} onClick={() => void saveEdit()}>{g.actionSave}</Button>
           </>
         ) : (
           <>
@@ -250,6 +278,11 @@ function GoalBar({ conversationId }: { conversationId: string }) {
           </>
         )}
       </div>
+      {editing && editError && (
+        <div className="mt-1.5">
+          <InlineMessage tone="danger">{editError}</InlineMessage>
+        </div>
+      )}
     </div>
   );
 }

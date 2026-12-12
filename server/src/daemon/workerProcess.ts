@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import {
-  parseWorkerNotification, parseWorkerParams, parseWorkerResult, type DaemonMethod, type WorkerMethod,
+  parseDaemonNotification, parseWorkerNotification, parseWorkerParams, parseWorkerResult,
+  type DaemonMethod, type DaemonNotification, type WorkerMethod,
 } from '@abu/protocol/worker';
 
 // The daemon's end of one worker process (task brief §6.4): NDJSON JSON-RPC 2.0
@@ -34,6 +35,7 @@ export interface WorkerProcess {
   /** Exit code of the process; a signal counts as -1. */
   readonly exited: Promise<number>;
   request(method: WorkerMethod, params: Record<string, unknown>): Promise<unknown>;
+  notify(method: DaemonNotification, params: Record<string, unknown>): void;
   /** The last lines the worker wrote to stderr. */
   stderr(): string;
   /** False once the process exited; its unanswered requests are then refused. */
@@ -115,6 +117,10 @@ export function spawnWorker(launch: WorkerLaunch): WorkerProcess {
         replies.set(id, { method, resolve, reject });
         send({ jsonrpc: '2.0', id, method, params });
       });
+    },
+    notify(method, params) {
+      if (!running) return;
+      send({ jsonrpc: '2.0', method, params: parseDaemonNotification(method, params) });
     },
     kill() {
       if (running) child.kill('SIGKILL');

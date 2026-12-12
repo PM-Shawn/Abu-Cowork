@@ -39,6 +39,7 @@ import { isBrowserRunReportMessage } from '@/core/observability/browserRunReport
 import { isMaxTurnsNoticeMessage } from '@/core/agent/maxTurnsNotice';
 import { compactConversationManually } from '@/core/context/compactionService';
 import { applyGoalCommand, checkGoalCreatable, clearGoalForReplacement, createGoalFromCommand, parseGoalCommand, type GoalCommand } from '@/core/goal/goalCommand';
+import { normalizeObjective } from '@/core/goal/goalTransitions';
 import { applyCloudGoalCommand, useCloudGoalConversation } from '@/core/cloud/cloudGoals';
 import { useConfirm } from '@/components/ds/confirm-context';
 import { useToastStore } from '@/stores/toastStore';
@@ -936,6 +937,7 @@ export default function ChatView({
         message: cloudOptions.taskMessage,
         permissionMode: conversation?.permissionMode ?? settings.permissionMode,
         model: { providerId: model.providerId, modelId: model.modelId },
+        ...(goalObjective ? { goal: { objective: goalObjective } } : {}),
       },
       localFolderPath,
       ...(cloudOptions.cloudFolderId ? { cloudFolderId: cloudOptions.cloudFolderId } : {}),
@@ -996,10 +998,9 @@ export default function ChatView({
     // default). Returning false hands the text back to the composer — opening
     // settings used to swallow whatever the user had typed.
     if (!ensureConversationModelUsable(activeConv ?? undefined, t.chat)) return false;
-    // `/goal <objective>` for a new cloud task: the objective is the task's message, and the
-    // goal is set on the task once it exists.
+    // `/goal <objective>` for a new cloud task: the objective is both the task's message and its goal.
     if (cloudOptions && goalCommand?.kind === 'create') {
-      const objective = goalCommand.objective.trim();
+      const objective = normalizeObjective(goalCommand.objective);
       if (!objective) {
         useToastStore.getState().addToast({ type: 'error', title: t.chat.goal.emptyObjective });
         return false;
@@ -1569,7 +1570,7 @@ export default function ChatView({
   // want it to feel the same as top-level "+" by showing welcome until the
   // user actually types. Downstream handleSend already reuses the existing
   // activeConv.id when present, so no createConversation churn happens.
-  if (!activeConv || activeConv.messages.length === 0) {
+  if (!activeConv || (activeConv.messages.length === 0 && !activeConv.goal)) {
     return (
       <div className="flex flex-col h-full">
         {/* The welcome screen has no header row, so it gets the same 44px drag
@@ -2032,7 +2033,17 @@ export default function ChatView({
             <CloudTaskStatus
               key={activeConv.id}
               conversationId={activeConv.id}
-              onRunHere={(text) => { void runAgentLoopDispatched(activeConv.id, text, { initiatedBy: 'user' }); }}
+              onRunHere={(text, goalObjective) => {
+                if (goalObjective) {
+                  const created = createGoalFromCommand(activeConv.id, goalObjective);
+                  if (!created.ok) {
+                    useToastStore.getState().addToast({ type: 'error', title: created.message });
+                    return;
+                  }
+                  useToastStore.getState().addToast({ type: 'success', title: created.message });
+                }
+                void runAgentLoopDispatched(activeConv.id, text, { initiatedBy: 'user' });
+              }}
             />
           )}
           {(sendingToCloud || (activeConv.readOnly && !activeConv.importedFrom))

@@ -2,6 +2,7 @@ import { getI18n, format } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { describeTransitionFailure, goalStatusMessage, type GoalCommand, type GoalCommandOutcome } from '@/core/goal/goalCommand';
+import { normalizeObjective } from '@/core/goal/goalTransitions';
 import { CloudDisconnectedError, type CloudClient } from './client';
 import { cloudConnection } from './connection';
 
@@ -54,20 +55,21 @@ export async function applyCloudGoalCommand(
       case 'status':
         return { ok: true, message: goal ? goalStatusMessage(goal.state) : t.noGoal };
       case 'create': {
-        if (!command.objective.trim()) return { ok: false, message: t.emptyObjective };
+        const objective = normalizeObjective(command.objective);
+        if (!objective) return { ok: false, message: t.emptyObjective };
         const answer = await call('goals.set', {
-          conversationId: cloudId, objective: command.objective.trim(), ...(replacesGoalId ? { replacesGoalId } : {}), clientRequestId: crypto.randomUUID(),
+          conversationId: cloudId, objective, ...(replacesGoalId ? { replacesGoalId } : {}), clientRequestId: crypto.randomUUID(),
         });
         if (!answer.ok) return { ok: false, message: describeTransitionFailure(answer) };
         useCloudTaskStore.getState().applyGoal(cloudId, answer.goal);
-        const objective = answer.goal.state.objective;
-        return { ok: true, message: format(t.created, { objective }), ...(answer.objectiveSent ? { sentObjective: objective } : {}) };
+        const createdObjective = answer.goal.state.objective;
+        return { ok: true, message: format(t.created, { objective: createdObjective }), ...(answer.objectiveSent ? { sentObjective: createdObjective } : {}) };
       }
     }
     if (!goal) return { ok: false, message: t.noGoal };
     const target = { conversationId: cloudId, goalId: goal.state.id, clientRequestId: crypto.randomUUID() };
     if (command.kind === 'edit') {
-      const objective = command.objective.trim();
+      const objective = normalizeObjective(command.objective);
       if (!objective) return { ok: false, message: t.emptyObjective };
       const edited = await call('goals.edit', { ...target, objective });
       if (!edited.ok) return { ok: false, message: describeTransitionFailure(edited) };

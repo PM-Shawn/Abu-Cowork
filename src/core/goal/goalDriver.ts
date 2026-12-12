@@ -126,6 +126,20 @@ export function decideAfterSettle(input: GoalSettleInput): GoalSettleDecision {
   return { kind: 'continue' };
 }
 
+/** Non-`manage_goal` tool calls made in `messages`. */
+export function countGoalToolCalls(messages: readonly Message[]): number {
+  let toolCalls = 0;
+  for (const message of messages) {
+    if (message.role !== 'assistant' || !message.toolCalls) continue;
+    for (const call of message.toolCalls) {
+      // manage_goal itself is bookkeeping, not progress on the objective.
+      if (call.name === TOOL_NAMES.MANAGE_GOAL) continue;
+      toolCalls += 1;
+    }
+  }
+  return toolCalls;
+}
+
 /** Tool calls and team member hand-offs made in `messages`. */
 export function summarizeRoundMessages(messages: readonly Message[]): { hadToolCalls: boolean; teamDispatches: number } {
   let toolCalls = 0;
@@ -151,10 +165,20 @@ export function summarizeRoundMessages(messages: readonly Message[]): { hadToolC
 /** The automatic round in flight per conversation: the goal revision it started under and where its messages start. */
 const inFlightRounds = new Map<string, { goalId: string; revision: number; startIndex: number }>();
 
+/** Persisted baseline of an automatic goal round so a host restart keeps round accounting intact. */
+export interface GoalRoundBaseline {
+  goalId: string;
+  revision: number;
+  startedAt: number;
+  toolCalls: number;
+}
+
 /** How the host saw the run that settled, and how it handles retries. */
 export interface DispatchSettleContext {
   /** The conversation's goal when the run that settled started; null when it had none. */
   startedUnder: GoalRef | null;
+  /** Persisted baseline of the automatic round that settled, when the host stores it durably. */
+  roundBaseline?: GoalRoundBaseline | null;
   retryPolicy?: GoalRetryPolicy;
   /** The host starts saved retries itself, from the stored activation. */
   hostManagesRetryTimer?: boolean;
@@ -276,17 +300,29 @@ export function handleDispatchSettled(conversationId: string, result: GoalRunRes
   if (!conversation || !goal) return;
 
   // Record what the finished goal round did before deciding on the next one.
-  if (inFlight && inFlight.goalId === goal.id && goal.phase === 'active') {
-    const summary = summarizeRoundMessages(conversation.messages.slice(inFlight.startIndex));
-    const recorded = recordConversationGoalRound(conversationId, goalRef(goal), {
-      // The loop's own no-progress guard means the round was spinning, even
-      // if it called tools; a round cut by the turn cap was clearly working.
-      hadToolCalls: result.reason === 'no_progress'
-        ? false
-        : summary.hadToolCalls || result.reason === 'max_turns',
-      teamDispatches: summary.teamDispatches,
-    });
-    if (recorded.ok) goal = recorded.goal;
+  const baseline = context.roundBaseline;
+  if (goal.phase === 'active') {
+    if (inFlight && inFlight.goalId === goal.id) {
+      const summary = summarizeRoundMessages(conversation.messages.slice(inFlight.startIndex));
+      const recorded = recordConversationGoalRound(conversationId, goalRef(goal), {
+        // The loop's own no-progress guard means the round was spinning, even
+        // if it called tools; a round cut by the turn cap was clearly working.
+        hadToolCalls: result.reason === 'no_progress'
+          ? false
+          : summary.hadToolCalls || result.reason === 'max_turns',
+        teamDispatches: summary.teamDispatches,
+      });
+      if (recorded.ok) goal = recorded.goal;
+    } else if (baseline && baseline.goalId === goal.id) {
+      const hadNewToolCalls = countGoalToolCalls(conversation.messages) > baseline.toolCalls;
+      const recorded = recordConversationGoalRound(conversationId, goalRef(goal), {
+        hadToolCalls: result.reason === 'no_progress'
+          ? false
+          : hadNewToolCalls || result.reason === 'max_turns',
+        teamDispatches: 0,
+      });
+      if (recorded.ok) goal = recorded.goal;
+    }
   }
 
   // Whatever settles here supersedes a retry that was still waiting, and any

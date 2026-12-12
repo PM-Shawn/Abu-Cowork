@@ -5,10 +5,9 @@
  * comes up (`watchCloudTasks`).
  */
 import { listen } from '@tauri-apps/api/event';
-import { format, type TranslationDict } from '@/i18n';
+import { format, getI18n, type TranslationDict } from '@/i18n';
 import { joinPath } from '@/utils/pathUtils';
 import { useMCPStore } from '@/stores/mcpStore';
-import { useChatStore } from '@/stores/chatStore';
 import { useToastStore } from '@/stores/toastStore';
 import {
   localIdForCloud,
@@ -25,7 +24,6 @@ import { RpcErrorCode } from '@abu/protocol';
 import { CloudDisconnectedError, CloudRpcError, type CloudEvent, type PairedServer } from './client';
 import { isCloudAttachmentPath, messageWithAttachments, planCloudAttachments } from './attachments';
 import { addAttachmentsToCloudFolder, listCloudFolders } from './cloudFolders';
-import { applyCloudGoalCommand } from './cloudGoals';
 import { localOnlyConnectorIds } from './migrationManifest';
 import {
   forgetUpload,
@@ -186,22 +184,7 @@ function sendFailure(error: unknown): CloudSendFailure {
 export async function sendCloudTaskFromConversation(connection: CloudConnection, localId: string, request: CloudSendRequest): Promise<void> {
   const deps = createCloudTaskDeps(connection);
   if (!deps) throw new Error('No cloud server is paired');
-  const cloudId = await runSend(deps, localId, request, useCloudTaskStore.getState().sends[localId]?.record);
-  if (cloudId && request.goalObjective) await setGoalOfNewTask(deps, localId, cloudId, request.goalObjective);
-}
-
-/**
- * `/goal <objective>` started the task: the goal is set on it as `/goal <objective>` sets it in
- * a cloud conversation. The task's message is the objective, so the goal goes on after its run.
- */
-async function setGoalOfNewTask(deps: CloudTaskDeps, localId: string, cloudId: string, objective: string): Promise<void> {
-  const outcome = await applyCloudGoalCommand(cloudId, { kind: 'create', objective }, { call: deps.call });
-  useToastStore.getState().addToast({
-    type: outcome.ok ? 'success' : 'error', title: outcome.message, ...(outcome.detail ? { message: outcome.detail } : {}),
-  });
-  if (outcome.sentObjective) {
-    useChatStore.getState().addMessage(localId, { id: crypto.randomUUID(), role: 'user', content: outcome.sentObjective, timestamp: Date.now() });
-  }
+  await runSend(deps, localId, request, useCloudTaskStore.getState().sends[localId]?.record);
 }
 
 /** Sends the task; the server's id of its conversation once the task exists. */
@@ -212,18 +195,23 @@ async function runSend(deps: CloudTaskDeps, localId: string, request: CloudSendR
   try {
     // In a cloud folder the attachments of this send keep a folder of their own, named by its message.
     const plan = planCloudAttachments(request.attachments, request.localFolderPath, request.cloudFolderId ? request.messageId : undefined);
-    const task = { ...request.task, message: messageWithAttachments(request.task.message, plan.paths) };
+    const goalObjective = request.task.goal?.objective ?? request.goalObjective;
+    const task = {
+      ...request.task,
+      message: messageWithAttachments(request.task.message, plan.paths),
+      ...(goalObjective ? { goal: { objective: goalObjective } } : {}),
+    };
     // Without an upload: a cloud folder (the attachments go into it), or a new empty folder.
     if (!record && !request.localFolderPath && (request.cloudFolderId || plan.staged.length === 0)) {
       if (request.cloudFolderId) await addAttachmentsToCloudFolder(deps, request.cloudFolderId, plan.staged, request.messageId);
       const created = await startCloudTask(deps, { task, cloudFolderId: request.cloudFolderId });
-      joinConversation(localId, created.conversationId, created.queuePosition);
+      joinConversation(localId, created.conversationId, created.queuePosition, created.goal);
       return created.conversationId;
     }
     const sending = record ?? await prepareCloudTask(deps, { root: request.localFolderPath, task, attachments: plan.staged });
     record = sending;
     useCloudTaskStore.getState().setUploadRequest(localId, {
-      clientRequestId: sending.clientRequestId, messageId: request.messageId, ...(request.goalObjective ? { goalObjective: request.goalObjective } : {}),
+      clientRequestId: sending.clientRequestId, messageId: request.messageId, ...(goalObjective ? { goalObjective } : {}),
     });
     const result = await sendCloudTask(deps, sending, (progress) => {
       useCloudTaskStore.getState().setSend(localId, {
@@ -237,7 +225,7 @@ async function runSend(deps: CloudTaskDeps, localId: string, request: CloudSendR
       });
       return undefined;
     }
-    joinConversation(localId, result.conversationId, result.queuePosition);
+    joinConversation(localId, result.conversationId, result.queuePosition, result.goal);
     return result.conversationId;
   } catch (error) {
     // The send stops here and its conversation says why, with 「重新上传」 and 「改用这台电脑」 (S3).
@@ -251,12 +239,19 @@ async function runSend(deps: CloudTaskDeps, localId: string, request: CloudSendR
   }
 }
 
-function joinConversation(localId: string, cloudId: string, queuePosition: number): void {
+function joinConversation(localId: string, cloudId: string, queuePosition: number, goal?: CloudGoal): void {
   const store = useCloudTaskStore.getState();
   store.link(localId, cloudId);
   store.applyRunState(queuePosition > 0
     ? { conversationId: cloudId, state: 'queued', queuePosition }
     : { conversationId: cloudId, state: 'running' });
+  if (goal) {
+    store.applyGoal(cloudId, goal);
+    useToastStore.getState().addToast({
+      type: 'success',
+      title: format(getI18n().chat.goal.created, { objective: goal.state.objective }),
+    });
+  }
   store.setSend(localId, null);
   store.setUploadRequest(localId, null);
 }
@@ -357,16 +352,21 @@ export function startCloudTaskWatch(
     const uploadRequests = Object.entries(useCloudTaskStore.getState().uploadRequests);
     for (const record of await unfinishedUploads(deps)) {
       const [localId, upload] = uploadRequests.find(([, entry]) => entry.clientRequestId === record.clientRequestId) ?? [];
+      const goalObjective = record.task.goal?.objective ?? upload?.goalObjective;
+      const task = goalObjective && !record.task.goal
+        ? { ...record.task, goal: { objective: goalObjective } }
+        : record.task;
+      const recordWithGoal = task === record.task ? record : { ...record, task };
       // The record already holds the attachments and the message that names them.
       const request = upload ? {
-        task: record.task, localFolderPath: record.scan?.root ?? null, attachments: [], messageId: upload.messageId,
-        ...(upload.goalObjective ? { goalObjective: upload.goalObjective } : {}),
+        task, localFolderPath: record.scan?.root ?? null, attachments: [], messageId: upload.messageId,
+        ...(goalObjective ? { goalObjective } : {}),
       } : undefined;
       if (record.state === 'noSpace') {
         // A folder that did not fit waits for the person in its conversation (「改用这台电脑」).
         if (localId && request && record.space && !useCloudTaskStore.getState().sends[localId]) {
           useCloudTaskStore.getState().setSend(localId, {
-            phase: 'noSpace', sentBytes: 0, totalBytes: uploadBytes(record), request, record, ...record.space,
+            phase: 'noSpace', sentBytes: 0, totalBytes: uploadBytes(record), request, record: recordWithGoal, ...record.space,
           });
         }
         continue;
@@ -374,13 +374,14 @@ export function startCloudTaskWatch(
       if (record.state !== 'uploading') continue;
       if (!localId || !request) {
         // Its conversation was deleted on this computer: the task is still sent, as started.
-        await sendCloudTask(deps, record);
+        await sendCloudTask(deps, recordWithGoal);
         continue;
       }
-      const phase = useCloudTaskStore.getState().sends[localId]?.phase;
+      const current = useCloudTaskStore.getState();
+      if (current.links[localId]) continue;
+      const phase = current.sends[localId]?.phase;
       if (phase === 'preparing' || phase === 'uploading') continue;
-      const cloudId = await runSend(deps, localId, request, record);
-      if (cloudId && request.goalObjective) await setGoalOfNewTask(deps, localId, cloudId, request.goalObjective);
+      await runSend(deps, localId, request, recordWithGoal);
     }
     for (const result of await writeBackPending(writeDeps)) showWriteBackResult(result);
   };

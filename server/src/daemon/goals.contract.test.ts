@@ -1,7 +1,9 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { methods, RpcErrorCode } from '@abu/protocol';
+import { resetGoalDriverForTest } from '@/core/goal/goalDriver';
+import { getGoal } from '@/core/goal/goalService';
 import setRequest from '../../../protocol/fixtures/v1/goals.set.request.json';
 import pauseRequest from '../../../protocol/fixtures/v1/goals.pause.request.json';
 import editRequest from '../../../protocol/fixtures/v1/goals.edit.request.json';
@@ -10,15 +12,20 @@ import resumeRequest from '../../../protocol/fixtures/v1/goals.resume.request.js
 import resumeResponse from '../../../protocol/fixtures/v1/goals.resume.response.json';
 import clearRequest from '../../../protocol/fixtures/v1/goals.clear.request.json';
 import clearResponse from '../../../protocol/fixtures/v1/goals.clear.response.json';
+import handoffToCloudFixture from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import { createEventLog, type EventRecord } from '../link/events';
 import { MethodRouter, type MethodContext } from '../link/session';
 import { registerDevice } from '../store/devices';
 import { testStore } from '../testing/fixtures';
 import { newRequestId } from '../testing/linkFixture';
+import { readConversationGoal } from './goals';
+import { registerHandoffMethods } from './handoff';
 import { PENDING_MIRROR_PREFIX } from './mirrors';
 import { registerRunMethods, RunService } from './runs';
+import * as workerProcess from './workerProcess';
 import { openFileSession } from './testing/fileServer';
 import { LocalEnvDriver } from './testing/localEnvDriver';
+import { createTasks, registerTaskMethods } from './workspaces';
 
 // The five `/goal` methods of a cloud conversation against the shared fixtures. The
 // conversation has a run waiting for an answer, so no request here starts a worker.
@@ -26,35 +33,53 @@ import { LocalEnvDriver } from './testing/localEnvDriver';
 const NOW = 1_796_860_800_000;
 const ID = setRequest.params.conversationId;
 
-async function open() {
+async function open(opts: { cpus?: number; blockStart?: boolean } = {}) {
   const { store, dispose } = testStore();
   const events = createEventLog(store);
   const published: EventRecord[] = [];
   const stopListening = events.listen((event) => { published.push(event); });
   const router = new MethodRouter();
   const dir = store.dataDir;
-  const service = await RunService.start({ store, events: () => events, cpus: 2, totalMemoryBytes: 4 * 1024 ** 3,
+  const pendingEnvs: Array<(err: Error) => void> = [];
+  const envDriver = opts.blockStart
+    ? {
+        create: () => new Promise<never>((_resolve, reject) => { pendingEnvs.push(reject); }),
+        open: () => new Promise<never>((_resolve, reject) => { pendingEnvs.push(reject); }),
+      }
+    : new LocalEnvDriver(dir, 0, () => {});
+  const service = await RunService.start({ store, events: () => events, cpus: opts.cpus ?? 2, totalMemoryBytes: 4 * 1024 ** 3,
     settings: () => ({ revision: 1, settings: { language: 'en-US', activeModel: { providerId: 'p', modelId: 'm' } } }), deviceTools: () => [],
-    envDriver: new LocalEnvDriver(dir, 0, () => {}), imageVersion: 'test', resourceDir: dir, workerPath: join(dir, 'worker.mjs'),
+    envDriver, imageVersion: 'test', resourceDir: dir, workerPath: join(dir, 'worker.mjs'),
     egress: () => { throw new Error('Unexpected worker request'); } });
   registerRunMethods(router, () => service);
+  registerTaskMethods(router, createTasks(store, () => service));
+  registerHandoffMethods(router, store, () => service, events, async () => []);
   const desk = await openFileSession(store, { router, events });
   mkdirSync(join(dir, 'conversations', ID, 'runs'), { recursive: true });
   store.db.prepare("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES(?,'Contracts','cloud','waiting',1,2)").run(ID);
   store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,waiting_for,started_at) VALUES('run',?,'user','waiting','question',1)").run(ID);
-  const goalEvents = () => published.filter((event) => event.type === 'goal.changed' && event.conversationId === ID).map((event) => event.payload);
+  const goalEvents = (conversationId = ID) => published
+    .filter((event) => event.type === 'goal.changed' && event.conversationId === conversationId)
+    .map((event) => event.payload);
   return {
-    store, desk, router, service, goalEvents,
-    call: <M extends 'goals.set' | 'goals.edit' | 'goals.pause' | 'goals.resume' | 'goals.clear'>(method: M, params: Record<string, unknown>) =>
+    store, desk, router, service, published, goalEvents,
+    call: <M extends 'goals.set' | 'goals.edit' | 'goals.pause' | 'goals.resume' | 'goals.clear' | 'goals.continue'>(method: M, params: Record<string, unknown>) =>
       desk.client.call(method, { ...params, clientRequestId: newRequestId() } as never),
-    close: async () => { stopListening(); await desk.close(); await service.halt(); dispose(); },
+    close: async () => {
+      stopListening();
+      for (const reject of pendingEnvs.splice(0)) reject(new Error('harness closing'));
+      await desk.close();
+      await service.halt();
+      dispose();
+    },
   };
 }
 
 let f: Awaited<ReturnType<typeof open>>;
 beforeEach(async () => {
-  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
   vi.setSystemTime(NOW);
+  resetGoalDriverForTest();
   f = await open();
 });
 afterEach(async () => { await f.close(); vi.useRealTimers(); });
@@ -168,4 +193,404 @@ it('refuses the goal requests of a conversation on a computer, deleted or moving
   }
   expect(existsSync(join(f.store.dataDir, 'conversations', ID, 'goal.json'))).toBe(false);
   expect(f.goalEvents()).toEqual([]);
+});
+
+it('creates a cloud task with a goal in one transaction so Round 0 carries goal_id and pauses on Stop', async () => {
+  const h = await open({ blockStart: true });
+  try {
+    const created = await h.desk.client.call('tasks.create', {
+      message: 'FIX_ALL_BUGS',
+      permissionMode: 'smart',
+      model: { providerId: 'p', modelId: 'm' },
+      workspace: { kind: 'empty' },
+      origin: { deviceId: h.desk.device.deviceId },
+      goal: { objective: 'FIX_ALL_BUGS' },
+      clientRequestId: newRequestId(),
+    } as never) as { conversationId: string; queuePosition: number; goal?: { state: { id: string; revision: number; objective: string }; activation: { armed: boolean; armedRevision?: number } } };
+    const convId = created.conversationId;
+    expect(created.goal).toMatchObject({
+      state: { objective: 'FIX_ALL_BUGS', phase: 'active', revision: 1, roundsStarted: 0 },
+      activation: { armed: true, armedRevision: 1 },
+    });
+    const goalId = created.goal!.state.id;
+    const run0 = h.store.db.prepare('SELECT id, source, state, goal_id, goal_revision FROM runs WHERE conversation_id = ?').get(convId) as {
+      id: string; source: string; state: string; goal_id: string | null; goal_revision: number | null;
+    };
+    expect(run0).toMatchObject({ source: 'user', goal_id: goalId, goal_revision: 1 });
+    expect(h.goalEvents(convId).at(-1)).toEqual({ conversationId: convId, goal: created.goal });
+
+    // Subcase A: stopping Round 0 pauses and disarms the goal instead of starting Round 1.
+    h.store.db.prepare("UPDATE runs SET state = 'stopped' WHERE id = ?").run(run0.id);
+    h.service.goals.onRunSettled(convId, 'aborted', { id: goalId, revision: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const goalAfterStop = readConversationGoal(h.store, convId);
+    expect(goalAfterStop?.state.phase).toBe('paused');
+    expect(goalAfterStop?.activation?.armed).toBe(false);
+    expect(goalAfterStop?.state.roundsStarted).toBe(0);
+    const runs = h.store.db.prepare('SELECT source, state FROM runs WHERE conversation_id = ? ORDER BY rowid').all(convId);
+    expect(runs).toEqual([{ source: 'user', state: 'stopped' }]);
+
+    // Subcase B: Round 0 error schedules a retry via decideAfterSettle instead of immediately starting Round 1.
+    const createdErr = await h.desk.client.call('tasks.create', {
+      message: 'HANDLE_ERROR',
+      permissionMode: 'smart',
+      model: { providerId: 'p', modelId: 'm' },
+      workspace: { kind: 'empty' },
+      origin: { deviceId: h.desk.device.deviceId },
+      goal: { objective: 'HANDLE_ERROR' },
+      clientRequestId: newRequestId(),
+    }) as { conversationId: string; goal?: { state: { id: string } } };
+    const errRun0 = h.store.db.prepare('SELECT id, goal_id, goal_revision FROM runs WHERE conversation_id = ?').get(createdErr.conversationId) as {
+      id: string; goal_id: string; goal_revision: number;
+    };
+    h.store.db.prepare("UPDATE runs SET state = 'failed' WHERE id = ?").run(errRun0.id);
+    h.service.goals.onRunSettled(createdErr.conversationId, 'error', { id: errRun0.goal_id, revision: errRun0.goal_revision });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(readConversationGoal(h.store, createdErr.conversationId)?.activation?.retry).toMatchObject({ attempt: 1 });
+    expect(h.store.db.prepare('SELECT count(*) AS n FROM runs WHERE conversation_id = ?').get(createdErr.conversationId)).toEqual({ n: 1 });
+
+    // Subcase C: fast Round 0 completion queues Round 1 (source='goal') with no duplicate user run.
+    const createdFast = await h.desk.client.call('tasks.create', {
+      message: 'FAST_ROUND_0',
+      permissionMode: 'smart',
+      model: { providerId: 'p', modelId: 'm' },
+      workspace: { kind: 'empty' },
+      origin: { deviceId: h.desk.device.deviceId },
+      goal: { objective: 'FAST_ROUND_0' },
+      clientRequestId: newRequestId(),
+    }) as { conversationId: string; goal?: { state: { id: string } } };
+    const fastRun0 = h.store.db.prepare('SELECT id, goal_id, goal_revision FROM runs WHERE conversation_id = ?').get(createdFast.conversationId) as {
+      id: string; goal_id: string; goal_revision: number;
+    };
+    h.store.db.prepare("UPDATE runs SET state = 'finished' WHERE id = ?").run(fastRun0.id);
+    h.service.goals.onRunSettled(createdFast.conversationId, 'completed', { id: fastRun0.goal_id, revision: fastRun0.goal_revision });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.store.db.prepare('SELECT source, state FROM runs WHERE conversation_id = ? ORDER BY rowid').all(createdFast.conversationId)).toEqual([
+      { source: 'user', state: 'finished' },
+      { source: 'goal', state: 'queued' },
+    ]);
+  } finally {
+    await h.close();
+  }
+});
+
+it('notifies goals.onRunSettled when stopRun stops a queued or waiting user run', async () => {
+  const h = await open({ cpus: 1, blockStart: true });
+  try {
+    // Occupy the single worker slot so subsequent runs stay queued.
+    await h.desk.client.call('tasks.create', {
+      message: 'BUSY',
+      permissionMode: 'smart',
+      model: { providerId: 'p', modelId: 'm' },
+      workspace: { kind: 'empty' },
+      origin: { deviceId: h.desk.device.deviceId },
+      clientRequestId: newRequestId(),
+    });
+
+    // Subcase A: queued Round 0 (source='user', goal_id set) stopped via tasks.stop pauses and disarms the goal.
+    h.store.db.prepare("INSERT INTO conversations(id,title,location,status,permission_mode,model,created_at,updated_at) VALUES('c-wait','T','cloud','idle','smart','{\"providerId\":\"p\",\"modelId\":\"m\"}',1,1)").run();
+    const set = await h.desk.client.call('goals.set', {
+      conversationId: 'c-wait', objective: 'OBJ_A', clientRequestId: newRequestId(),
+    });
+    expect(set).toMatchObject({ ok: true, objectiveSent: true });
+    await h.desk.client.call('tasks.stop', { conversationId: 'c-wait', clientRequestId: newRequestId() });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(h.store.db.prepare("SELECT state FROM runs WHERE conversation_id = 'c-wait'").get()).toEqual({ state: 'stopped' });
+    const goal = readConversationGoal(h.store, 'c-wait');
+    expect(goal?.state.phase).toBe('paused');
+    expect(goal?.activation?.armed).toBe(false);
+
+    // Subcase B: pre-arming waiting run (goal_id = NULL) stopped via tasks.stop kicks off the armed goal's first round.
+    h.store.db.prepare("INSERT INTO conversations(id,title,location,status,permission_mode,model,created_at,updated_at) VALUES('c-pre','T','cloud','waiting','smart','{\"providerId\":\"p\",\"modelId\":\"m\"}',1,1)").run();
+    h.store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,waiting_for,started_at) VALUES('r-pre','c-pre','user','waiting','approval',1)").run();
+    const setPre = await h.desk.client.call('goals.set', {
+      conversationId: 'c-pre', objective: 'OBJ_B', clientRequestId: newRequestId(),
+    });
+    expect(setPre).toMatchObject({ ok: true, objectiveSent: false });
+
+    await h.desk.client.call('tasks.stop', { conversationId: 'c-pre', clientRequestId: newRequestId() });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(readConversationGoal(h.store, 'c-pre')).toMatchObject({ state: { phase: 'active', roundsStarted: 1 }, activation: { armed: true } });
+    expect(h.service.activeRun('c-pre')).toMatchObject({ source: 'goal', state: 'queued' });
+  } finally {
+    await h.close();
+  }
+});
+
+it('fences manage_goal from stale runs and pre-arming runs after the person replaces or sets a goal', async () => {
+  const h = await open({ blockStart: true });
+  try {
+    // Subcase A: run started under g1 cannot complete replacement goal g2.
+    h.store.db.prepare("INSERT INTO conversations(id,title,location,status,permission_mode,model,created_at,updated_at) VALUES('c-stale','T','cloud','running','smart','{\"providerId\":\"p\",\"modelId\":\"m\"}',1,1)").run();
+    h.store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,started_at) VALUES('run-old','c-stale','goal','running',1)").run();
+    const g1 = await h.desk.client.call('goals.set', { conversationId: 'c-stale', objective: 'Write file A', clientRequestId: newRequestId() });
+    if (!g1.ok) throw new Error('expected ok');
+    h.store.db.prepare("UPDATE runs SET goal_id = ?, goal_revision = ? WHERE id = 'run-old'").run(g1.goal.state.id, g1.goal.state.revision);
+
+    await h.desk.client.call('goals.clear', { conversationId: 'c-stale', goalId: g1.goal.state.id, clientRequestId: newRequestId() });
+    const g2 = await h.desk.client.call('goals.set', { conversationId: 'c-stale', objective: 'Write file B', clientRequestId: newRequestId() });
+    if (!g2.ok) throw new Error('expected ok');
+
+    const managed = await h.service.goals.manageGoal(
+      'c-stale',
+      { action: 'complete', summary: 'Wrote file A', evidence: ['a.txt exists'] },
+      { conversationId: 'c-stale', loopId: 'run-old', interactionMode: 'background' },
+    );
+    expect(managed.result).toMatch(/Error:/);
+    expect(managed.goal).toMatchObject({ id: g2.goal.state.id, objective: 'Write file B', phase: 'active' });
+    expect(readConversationGoal(h.store, 'c-stale')?.state.phase).toBe('active');
+
+    // Subcase B: pre-arming run (goal_id = NULL) cannot edit or complete a goal set after it started.
+    h.store.db.prepare("INSERT INTO conversations(id,title,location,status,permission_mode,model,created_at,updated_at) VALUES('c-pre-mg','T','cloud','running','smart','{\"providerId\":\"p\",\"modelId\":\"m\"}',1,1)").run();
+    h.store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,started_at) VALUES('run-pre','c-pre-mg','user','running',1)").run();
+    const convDir = join(h.store.dataDir, 'conversations', 'c-pre-mg');
+    mkdirSync(convDir, { recursive: true });
+    writeFileSync(join(convDir, 'messages.jsonl'), JSON.stringify({ id: 'u1', role: 'user', content: 'Hi', timestamp: NOW, loopId: 'run-pre' }) + '\n');
+    const gPre = await h.desk.client.call('goals.set', { conversationId: 'c-pre-mg', objective: 'Keep working', clientRequestId: newRequestId() });
+    if (!gPre.ok) throw new Error('expected ok');
+
+    const preEdit = await h.service.goals.manageGoal(
+      'c-pre-mg',
+      { action: 'edit', objective: 'Hijacked' },
+      { conversationId: 'c-pre-mg', loopId: 'run-pre', initiatedBy: 'user', interactionMode: 'foreground' },
+    );
+    expect(preEdit.result).toMatch(/Error:/);
+    expect(readConversationGoal(h.store, 'c-pre-mg')?.state.objective).toBe('Keep working');
+  } finally {
+    await h.close();
+  }
+});
+
+it('refuses goals.set and manage_goal on scheduled-task and trigger conversations', async () => {
+  const h = await open({ blockStart: true });
+  try {
+    h.store.db.prepare("INSERT INTO schedules(id,definition,timezone,location,paused,updated_at) VALUES('sched-1','{}','UTC','cloud',0,1)").run();
+    h.store.db.prepare("INSERT INTO conversations(id,title,location,workspace_kind,permission_mode,model,status,created_at,updated_at) VALUES('conv-sched','Daily','cloud','empty','smart','{\"providerId\":\"p\",\"modelId\":\"m\"}','finished',1,1)").run();
+    h.store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,started_at) VALUES('run-sched','conv-sched','schedule','finished',1)").run();
+    h.store.db.prepare("INSERT INTO schedule_runs(id,schedule_id,run_id,scheduled_for,started_at,outcome,record) VALUES('sr-1','sched-1','run-sched',1,1,'completed','{\"conversationId\":\"conv-sched\"}')").run();
+
+    h.store.db.prepare("INSERT INTO triggers(id,definition,location,updated_at) VALUES('trig-1','{}','cloud',1)").run();
+    h.store.db.prepare("INSERT INTO conversations(id,title,location,workspace_kind,permission_mode,model,status,created_at,updated_at) VALUES('conv-trig','Webhook','cloud','empty','smart','{\"providerId\":\"p\",\"modelId\":\"m\"}','finished',1,1)").run();
+    h.store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,started_at) VALUES('run-trig','conv-trig','trigger','finished',1)").run();
+    h.store.db.prepare("INSERT INTO trigger_runs(id,trigger_id,run_id,started_at,outcome,record) VALUES('tr-1','trig-1','run-trig',1,'completed','{\"conversationId\":\"conv-trig\"}')").run();
+
+    expect(h.service.goals.reader.getConversation('conv-sched')?.scheduledTaskId).toBe('sched-1');
+    expect(h.service.goals.reader.getConversation('conv-trig')?.triggerId).toBe('trig-1');
+
+    await expect(h.desk.client.call('goals.set', {
+      conversationId: 'conv-sched', objective: 'Never allowed', clientRequestId: newRequestId(),
+    })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    await expect(h.desk.client.call('goals.set', {
+      conversationId: 'conv-trig', objective: 'Never allowed', clientRequestId: newRequestId(),
+    })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+
+    for (const convId of ['conv-sched', 'conv-trig']) {
+      const convDir = join(h.store.dataDir, 'conversations', convId);
+      mkdirSync(convDir, { recursive: true });
+      writeFileSync(join(convDir, 'messages.jsonl'), JSON.stringify({ id: 'u1', role: 'user', content: 'Keep going', timestamp: NOW, loopId: 'run-followup' }) + '\n');
+      const res = await h.service.goals.manageGoal(
+        convId,
+        { action: 'create', objective: 'Loop forever' },
+        { conversationId: convId, loopId: 'run-followup', initiatedBy: 'user', interactionMode: 'foreground' },
+      );
+      expect(res.goal).toBeNull();
+      expect(res.result).toMatch(/Error:/);
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+it('persists goal round baselines in runs so idle rounds are still counted after a daemon restart', async () => {
+  const h = await open({ blockStart: true });
+  try {
+    h.store.db.prepare("INSERT INTO conversations(id,title,location,status,permission_mode,model,created_at,updated_at) VALUES('c-rst','T','cloud','idle','smart','{\"providerId\":\"p\",\"modelId\":\"m\"}',1,1)").run();
+    const set = await h.desk.client.call('goals.set', { conversationId: 'c-rst', objective: 'OBJ', clientRequestId: newRequestId() });
+    if (!set.ok) throw new Error('expected ok');
+    const run0 = h.store.db.prepare("SELECT id, goal_id, goal_revision FROM runs WHERE conversation_id = 'c-rst'").get() as { id: string; goal_id: string; goal_revision: number };
+    h.store.db.prepare("UPDATE runs SET state = 'finished' WHERE id = ?").run(run0.id);
+    h.service.goals.onRunSettled('c-rst', 'completed', { id: run0.goal_id, revision: run0.goal_revision });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(readConversationGoal(h.store, 'c-rst')?.state.roundsStarted).toBe(1);
+
+    const run1 = h.store.db.prepare("SELECT id, goal_id, goal_revision, goal_round_started_at, goal_round_tool_calls FROM runs WHERE conversation_id = 'c-rst' AND source = 'goal'").get() as {
+      id: string; goal_id: string; goal_revision: number; goal_round_started_at: number | null; goal_round_tool_calls: number | null;
+    };
+    expect(run1.goal_round_started_at).toBe(NOW);
+    expect(run1.goal_round_tool_calls).toBe(0);
+
+    // Simulate daemon restart mid-Round 1: process-local inFlightRounds is cleared.
+    resetGoalDriverForTest();
+    vi.advanceTimersByTime(5_000);
+
+    h.store.db.prepare("UPDATE runs SET state = 'finished' WHERE id = ?").run(run1.id);
+    h.service.goals.onRunSettled('c-rst', 'no_progress', { id: run1.goal_id, revision: run1.goal_revision }, {
+      goalId: run1.goal_id, revision: run1.goal_revision, startedAt: run1.goal_round_started_at!, toolCalls: run1.goal_round_tool_calls!,
+    });
+
+    const afterIdle = readConversationGoal(h.store, 'c-rst')?.state;
+    expect(afterIdle?.consecutiveIdleRounds).toBe(1);
+    expect(afterIdle?.elapsedMs).toBeGreaterThanOrEqual(5_000);
+
+    // Round 2 starts, daemon restarts again, and Round 2 finishes with a new tool call in the ledger:
+    // consecutiveIdleRounds resets back to 0 using the persisted baseline.
+    await vi.advanceTimersByTimeAsync(0);
+    const run2 = h.store.db.prepare("SELECT id, goal_id, goal_revision, goal_round_started_at, goal_round_tool_calls FROM runs WHERE conversation_id = 'c-rst' AND source = 'goal' AND state = 'queued'").get() as {
+      id: string; goal_id: string; goal_revision: number; goal_round_started_at: number | null; goal_round_tool_calls: number | null;
+    };
+    expect(run2.goal_round_tool_calls).toBe(0);
+    resetGoalDriverForTest();
+    const convDir = join(h.store.dataDir, 'conversations', 'c-rst');
+    mkdirSync(convDir, { recursive: true });
+    writeFileSync(join(convDir, 'messages.jsonl'), JSON.stringify({
+      id: 'a1', role: 'assistant', content: 'Working', timestamp: NOW + 6_000,
+      toolCalls: [{ id: 'tc1', name: 'read_file', input: { path: 'a.txt' }, result: 'ok' }],
+    }) + '\n');
+    h.store.db.prepare("UPDATE runs SET state = 'finished' WHERE id = ?").run(run2.id);
+    h.service.goals.onRunSettled('c-rst', 'completed', { id: run2.goal_id, revision: run2.goal_revision }, {
+      goalId: run2.goal_id, revision: run2.goal_revision, startedAt: run2.goal_round_started_at!, toolCalls: run2.goal_round_tool_calls!,
+    });
+    expect(readConversationGoal(h.store, 'c-rst')?.state.consecutiveIdleRounds).toBe(0);
+  } finally {
+    await h.close();
+  }
+});
+
+it('writes goal.json and emits goal.changed only after the SQLite transaction commits', async () => {
+  const h = await open({ blockStart: true });
+  try {
+    h.store.db.prepare("INSERT INTO conversations(id,title,location,status,permission_mode,model,created_at,updated_at) VALUES('c-rb','T','cloud','idle','smart','{\"providerId\":\"p\",\"modelId\":\"m\"}',1,1)").run();
+    h.store.db.exec("CREATE TEMP TRIGGER fail_runs_insert BEFORE INSERT ON runs BEGIN SELECT RAISE(ABORT, 'simulated run insert failure'); END");
+
+    await expect(h.desk.client.call('goals.set', {
+      conversationId: 'c-rb', objective: 'SHOULD_ROLL_BACK', clientRequestId: newRequestId(),
+    })).rejects.toMatchObject({ code: RpcErrorCode.internalError });
+
+    expect(h.store.db.prepare("SELECT count(*) AS n FROM goal_state WHERE conversation_id = 'c-rb'").get()).toEqual({ n: 0 });
+    expect(existsSync(join(h.store.dataDir, 'conversations', 'c-rb', 'goal.json'))).toBe(false);
+    expect(h.goalEvents('c-rb')).toEqual([]);
+  } finally {
+    await h.close();
+  }
+});
+
+it('records goal_id and goal_revision on the first handoff run when transferring a conversation with a goal', async () => {
+  const h = await open({ blockStart: true });
+  try {
+    const { conversationId, package: packet } = handoffToCloudFixture.params;
+    expect(packet.goal).toMatchObject({ state: { id: 'goal-1', revision: 1 }, armed: true });
+    await h.desk.client.call('handoff.toCloud', {
+      conversationId,
+      locationRevision: 0,
+      clientRequestId: newRequestId(),
+      origin: { deviceId: h.desk.device.deviceId },
+      package: { ...packet, queuedInputs: [] },
+    } as never);
+
+    expect(getGoal(conversationId)?.id).toBe('goal-1');
+    expect(JSON.parse(readFileSync(join(h.store.dataDir, 'conversations', conversationId, 'goal.json'), 'utf8')).id).toBe('goal-1');
+    const run = h.store.db.prepare('SELECT source, goal_id, goal_revision FROM runs WHERE conversation_id = ?').get(conversationId);
+    expect(run).toEqual({ source: 'handoff', goal_id: 'goal-1', goal_revision: 1 });
+  } finally {
+    await h.close();
+  }
+});
+
+it('refuses goals.continue for conversations on a device, deleted, or moving', async () => {
+  const h = await open({ blockStart: true });
+  try {
+    const id = 'c-moved';
+    h.store.db.prepare("INSERT INTO conversations(id,title,location,device_id,status,created_at,updated_at) VALUES(?,'Moved','device','dev-1','stopped',1,1)").run(id);
+    const dir = join(h.store.dataDir, 'conversations', id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'goal.json'), JSON.stringify({
+      id: 'goal-1', revision: 4, objective: 'Old goal', phase: 'blocked',
+      blockedReason: { code: 'round-limit', message: 'limit' },
+      maxRounds: 5, roundsStarted: 5, consecutiveIdleRounds: 0, elapsedMs: 0, createdAt: 1, updatedAt: 2,
+    }));
+
+    await expect(h.call('goals.continue', { conversationId: id }))
+      .rejects.toMatchObject({ code: RpcErrorCode.notFound, message: 'Conversation not found' });
+    expect(h.store.db.prepare('SELECT count(*) AS n FROM goal_state WHERE conversation_id = ?').get(id)).toEqual({ n: 0 });
+
+    h.store.db.prepare("UPDATE conversations SET location='cloud', device_id=NULL, deleted_at=3 WHERE id=?").run(id);
+    await expect(h.call('goals.continue', { conversationId: id }))
+      .rejects.toMatchObject({ code: RpcErrorCode.notFound, message: 'Conversation not found' });
+
+    h.store.db.prepare('UPDATE conversations SET deleted_at=NULL WHERE id=?').run(id);
+    const setting = h.store.db.prepare("INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,'request-1',1,?)");
+    setting.run(`handoff:pending:${id}`, h.desk.device.deviceId);
+    setting.run(PENDING_MIRROR_PREFIX + id, h.desk.device.deviceId);
+    await expect(h.call('goals.continue', { conversationId: id }))
+      .rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled, message: 'This conversation is moving' });
+  } finally {
+    await h.close();
+  }
+});
+
+it('pushes worker.goal notifications to a running worker on goal changes and passes goalState to Round 0 worker.start', async () => {
+  const notifications: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const startCalls: Array<Record<string, unknown>> = [];
+  const exits: Array<() => void> = [];
+  const spawnSpy = vi.spyOn(workerProcess, 'spawnWorker').mockImplementation(() => {
+    let running = true;
+    const exit = Promise.withResolvers<number>();
+    exits.push(() => {
+      if (!running) return;
+      running = false;
+      exit.resolve(0);
+    });
+    return {
+      exited: exit.promise,
+      stderr: () => '',
+      running: () => running,
+      request: async (method, params) => {
+        if (method === 'worker.start') startCalls.push(params);
+        return { ok: true };
+      },
+      notify: (method, params) => { notifications.push({ method, params }); },
+      kill: async () => {
+        if (running) { running = false; exit.resolve(-1); }
+        return exit.promise;
+      },
+    };
+  });
+
+  const h = await open();
+  try {
+    const created = await h.desk.client.call('tasks.create', {
+      message: 'INITIAL_GOAL',
+      permissionMode: 'smart',
+      model: { providerId: 'p', modelId: 'm' },
+      workspace: { kind: 'empty' },
+      origin: { deviceId: h.desk.device.deviceId },
+      goal: { objective: 'INITIAL_GOAL' },
+      clientRequestId: newRequestId(),
+    }) as { conversationId: string; queuePosition: number; goal?: { state: { id: string } } };
+    const convId = created.conversationId;
+    const goalId = created.goal!.state.id;
+
+    await vi.waitFor(() => expect(startCalls).toHaveLength(1));
+    expect(startCalls[0]).toMatchObject({
+      conversationId: convId,
+      goalState: expect.objectContaining({ id: goalId, objective: 'INITIAL_GOAL', phase: 'active', revision: 1 }),
+    });
+
+    await h.call('goals.edit', { conversationId: convId, goalId, objective: 'UPDATED_GOAL' });
+    await h.call('goals.clear', { conversationId: convId, goalId });
+    await h.call('goals.set', { conversationId: convId, objective: 'REPLACED_GOAL' });
+
+    expect(notifications).toEqual([
+      { method: 'worker.goal', params: { runId: startCalls[0].runId, goalState: expect.objectContaining({ id: goalId, objective: 'UPDATED_GOAL', revision: 2 }) } },
+      { method: 'worker.goal', params: { runId: startCalls[0].runId, goalState: null } },
+      { method: 'worker.goal', params: { runId: startCalls[0].runId, goalState: expect.objectContaining({ objective: 'REPLACED_GOAL', phase: 'active', revision: 1 }) } },
+    ]);
+  } finally {
+    spawnSpy.mockRestore();
+    for (const end of exits) end();
+    await h.close();
+  }
 });

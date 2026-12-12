@@ -138,8 +138,9 @@ export const taskMethods = {
       model: z.strictObject({ providerId: id, modelId: id }),
       workspace,
       origin: taskOrigin,
+      goal: z.strictObject({ objective: z.string().min(1).max(2000) }).optional(),
     }),
-    result: z.strictObject({ conversationId: id, queuePosition: uint }),
+    result: z.strictObject({ conversationId: id, queuePosition: uint, goal: conversationGoal.optional() }),
   },
   'tasks.send': {
     params: mutation({ conversationId: id, message: z.string().min(1) }),

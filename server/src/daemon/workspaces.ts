@@ -6,6 +6,7 @@ import type { z } from 'zod';
 import type { MethodRouter, SessionRegistry } from '../link/session';
 import { RpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
+import { normalizeObjective } from '@/core/goal/goalTransitions';
 import { environmentId, type Workspace } from '../env/driver';
 import { readConversationGoal } from './goals';
 import { queuePositions } from './queue';
@@ -91,16 +92,26 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
   return {
     create(deviceId: string, params: CreateParams) {
       if (params.origin.deviceId !== deviceId) throw new RpcFailure(RpcErrorCode.invalidParams, 'A task starts from the computer that sends it');
-      const conversationId = randomUUID();
-      const workspace = workspaceFor(deviceId, conversationId, params.workspace);
-      const now = store.now();
-      store.db.prepare(`INSERT INTO conversations (id, title, location, origin_device_id, origin_path, workspace_kind, workspace_id,
-        permission_mode, model, status, created_at, updated_at) VALUES (?, ?, 'cloud', ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`)
-        .run(conversationId, titleOf(params.message), deviceId, params.origin.path ?? null, workspace.kind, workspace.id,
-          params.permissionMode, JSON.stringify(params.model), now, now);
-      const runId = runs().enqueue({ conversationId, source: 'user', message: params.message, hidden: false, createdByDeviceId: deviceId });
-      const queuePosition = queuePositions(store).find((entry) => entry.runId === runId)?.position ?? 0;
-      return { conversationId, queuePosition };
+      if (params.goal && !normalizeObjective(params.goal.objective)) {
+        throw new RpcFailure(RpcErrorCode.invalidParams, 'The goal objective cannot be empty');
+      }
+      return store.transaction(() => {
+        const conversationId = randomUUID();
+        const workspace = workspaceFor(deviceId, conversationId, params.workspace);
+        const now = store.now();
+        store.db.prepare(`INSERT INTO conversations (id, title, location, origin_device_id, origin_path, workspace_kind, workspace_id,
+          permission_mode, model, status, created_at, updated_at) VALUES (?, ?, 'cloud', ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`)
+          .run(conversationId, titleOf(params.message), deviceId, params.origin.path ?? null, workspace.kind, workspace.id,
+            params.permissionMode, JSON.stringify(params.model), now, now);
+        if (params.goal) {
+          const set = runs().goals.setGoal(conversationId, { objective: params.goal.objective });
+          if (!set.ok) throw new RpcFailure(RpcErrorCode.invalidParams, `The goal could not be set: ${set.error}`);
+        }
+        const runId = runs().enqueue({ conversationId, source: 'user', message: params.message, hidden: false, createdByDeviceId: deviceId });
+        const queuePosition = queuePositions(store).find((entry) => entry.runId === runId)?.position ?? 0;
+        const goal = params.goal ? readConversationGoal(store, conversationId) ?? undefined : undefined;
+        return { conversationId, queuePosition, ...(goal ? { goal } : {}) };
+      });
     },
 
     send(deviceId: string, conversationId: string, message: string) {

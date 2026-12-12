@@ -5,7 +5,7 @@ import { ProtocolError } from './errors.ts';
 import { localStepFields, localStepResult } from './methods/handoff.ts';
 
 // The daemon and one worker talk over the worker's stdio with NDJSON JSON-RPC 2.0.
-// Requests flow both ways; `run.lines` is the only notification.
+// Requests flow both ways; `run.lines` and `worker.goal` are notifications.
 
 const waitKind = z.enum(['approval', 'question', 'localStep', 'login', 'verification', 'payment', 'outcome']);
 const stopReason = z.enum([
@@ -169,15 +169,23 @@ export const workerNotifications = {
   'run.lines': taskEvents['conversation.lines'].extend({ lines: taskEvents['conversation.lines'].shape.lines.min(1) }),
 };
 
+/** Notifications the daemon sends to a worker. */
+export const daemonNotifications = {
+  // The conversation's current goal after a goal change on the server, or null once cleared.
+  'worker.goal': z.strictObject({ runId: id, goalState: goalState.nullable() }),
+};
+
 const jsonrpc = z.literal('2.0');
 export const workerInboundMessage = z.union([
   z.strictObject({ jsonrpc, id: z.union([id, z.int()]), method: z.enum(Object.keys(workerMethods) as [WorkerMethod, ...WorkerMethod[]]), params: jsonObject }),
+  z.strictObject({ jsonrpc, method: z.literal('worker.goal'), params: daemonNotifications['worker.goal'] }),
   z.strictObject({ jsonrpc, id, result: jsonValue }),
   z.strictObject({ jsonrpc, id, error: z.strictObject({ code: z.int(), message: z.string(), data: jsonValue.optional() }) }),
 ]);
 
 export type WorkerMethod = keyof typeof workerMethods;
 export type DaemonMethod = keyof typeof daemonMethods;
+export type DaemonNotification = keyof typeof daemonNotifications;
 export type WorkerStartParams = z.output<typeof startParams>;
 export type DeviceToolDefinition = z.output<typeof deviceTool>;
 export type EnvFileParams = z.output<typeof fileParams>;
@@ -228,6 +236,14 @@ export function parseWorkerResult(method: string, result: unknown, params?: unkn
 export function parseWorkerNotification(method: string, params: unknown): unknown {
   const schema = (workerNotifications as Record<string, z.ZodType>)[method];
   if (!schema) throw new ProtocolError(`Unknown worker notification: ${method}`);
+  const parsed = schema.safeParse(params);
+  if (!parsed.success) throw new ProtocolError(`Invalid params for ${method}`, { cause: parsed.error });
+  return parsed.data;
+}
+
+export function parseDaemonNotification(method: string, params: unknown): unknown {
+  const schema = (daemonNotifications as Record<string, z.ZodType>)[method];
+  if (!schema) throw new ProtocolError(`Unknown daemon notification: ${method}`);
   const parsed = schema.safeParse(params);
   if (!parsed.success) throw new ProtocolError(`Invalid params for ${method}`, { cause: parsed.error });
   return parsed.data;

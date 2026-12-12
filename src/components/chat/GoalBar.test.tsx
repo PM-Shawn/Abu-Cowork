@@ -324,6 +324,30 @@ describe('GoalBar', () => {
       await waitFor(() => expect(screen.getByTestId('goal-bar-status')).toHaveTextContent('Paused goal'));
       expect(getGoal('c1')).toEqual(left);
     });
+
+    it('keeps the editor open with the typed draft and shows an InlineMessage when saving a cloud goal edit fails', async () => {
+      const left = createGoal('Goal on cloud');
+      seed({ readOnly: true, goal: left });
+      const cloud = {
+        state: { ...left, objective: 'Goal on cloud' },
+        activation: { goalId: left.id, armed: true, armedAt: 1 },
+      };
+      useCloudTaskStore.setState({ goals: { c1: cloud } });
+      vi.spyOn(cloudConnection, 'call').mockImplementation((async (method: string) => {
+        if (method === 'goals.edit') return { ok: false, error: 'stale-revision' };
+        throw new Error(`unexpected ${method}`);
+      }) as never);
+      render(<GoalBar conversationId="c1" />);
+
+      await userEvent.click(screen.getByRole('button', { name: 'Edit goal' }));
+      const input = screen.getByRole('textbox', { name: 'Edit goal' });
+      await userEvent.clear(input);
+      await userEvent.type(input, 'Unsaved edited objective');
+      await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+      await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument());
+      expect(screen.getByRole('textbox', { name: 'Edit goal' })).toHaveValue('Unsaved edited objective');
+    });
   });
 });
 

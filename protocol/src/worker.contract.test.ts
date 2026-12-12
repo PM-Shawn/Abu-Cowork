@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  parseWorkerNotification, parseWorkerParams, parseWorkerResult, workerInboundMessage,
+  daemonNotifications, parseDaemonNotification, parseWorkerNotification, parseWorkerParams, parseWorkerResult, workerInboundMessage,
 } from './worker.ts';
 import { ProtocolError } from './errors.ts';
 
@@ -26,7 +26,10 @@ describe('worker protocol fixtures', () => {
       expect(parseWorkerResult(name, message.result, request.params)).toEqual(message.result);
     } else if (direction === 'notification') {
       expect(message.method).toBe(name);
-      expect(parseWorkerNotification(name, message.params)).toEqual(message.params);
+      const parsed = name in daemonNotifications
+        ? parseDaemonNotification(name, message.params)
+        : parseWorkerNotification(name, message.params);
+      expect(parsed).toEqual(message.params);
     } else {
       throw new Error(`Unexpected fixture: ${file}`);
     }
@@ -43,6 +46,7 @@ describe('worker protocol fixtures', () => {
         'env.job.read', 'env.job.stop', 'ops.begin', 'ops.complete', 'wait.enter', 'localStep.invoke', 'run.settled']
         .flatMap(name => [`${name}.request`, `${name}.response`]),
       'run.lines.notification',
+      'worker.goal.notification',
     ];
     expect(names).toEqual(new Set(expected));
   });
@@ -119,5 +123,15 @@ describe('worker protocol rules', () => {
     const params = { op, path, ...(op === 'write' ? { data: '' } : {}), ...(op === 'rename' ? { to: { ...path, path: 'b' } } : {}) };
     expect(() => parseWorkerResult('env.file', { data: '' }, params)).toThrow();
     expect(parseWorkerResult('env.file', { ok: true }, params)).toEqual({ ok: true });
+  });
+
+  it('accepts daemon-to-worker worker.goal notifications in workerInboundMessage', () => {
+    const goalState = {
+      id: 'goal-1', revision: 2, objective: 'Updated objective', phase: 'active',
+      maxRounds: 256, roundsStarted: 1, consecutiveIdleRounds: 0, elapsedMs: 0,
+      createdAt: 1765324800000, updatedAt: 1765324801000,
+    };
+    expect(workerInboundMessage.safeParse({ jsonrpc: '2.0', method: 'worker.goal', params: { runId: 'run-1', goalState } }).success).toBe(true);
+    expect(workerInboundMessage.safeParse({ jsonrpc: '2.0', method: 'worker.goal', params: { runId: 'run-1', goalState: null } }).success).toBe(true);
   });
 });

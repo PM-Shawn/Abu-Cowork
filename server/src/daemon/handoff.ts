@@ -270,7 +270,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       .run(id, meta.title, device.deviceId, origin.path ?? null, uploadId ? 'upload' : 'empty', uploadId ?? id, packet.permissionMode, JSON.stringify(model), meta.createdAt, store.now());
     store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
     increaseRevision(store, id, device.deviceId);
-    if (goal) service().goals.receive(id, goal, packet.goal!.armed);
+    service().goals.receive(id, goal ?? null, packet.goal?.armed === true);
     service().queueHandoffInputs(id, packet.queuedInputs ?? [], continuation);
     return { ok: true };
   });

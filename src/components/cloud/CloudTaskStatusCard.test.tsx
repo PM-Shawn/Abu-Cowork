@@ -118,6 +118,29 @@ describe('CloudTaskStatus', () => {
     deleteMessagesFrom.mockRestore();
   });
 
+  it('passes the goal objective to onRunHere when switching a failed /goal cloud upload to this computer', async () => {
+    useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null });
+    const deleteMessagesFrom = vi.spyOn(useChatStore.getState(), 'deleteMessagesFrom').mockImplementation(() => {});
+    useRunLocationStore.setState({ lastRunLocation: 'cloud' });
+    useCloudTaskStore.getState().setSend(LOCAL_ID, send({
+      phase: 'failed',
+      failure: { kind: 'offline' },
+      request: {
+        task: { ...TASK, message: '整理报表', goal: { objective: '整理报表' } } as never,
+        localFolderPath: '/Users/demo/reports',
+        attachments: [],
+        messageId: 'm1',
+      },
+    }));
+    const onRunHere = renderStatus();
+
+    fireEvent.click(screen.getByRole('button', { name: '改用这台电脑' }));
+    await waitFor(() => expect(onRunHere).toHaveBeenCalledWith('整理报表', '整理报表'));
+    expect(deleteMessagesFrom).toHaveBeenCalledWith(LOCAL_ID, 'm1');
+    expect(useRunLocationStore.getState().lastRunLocation).toBe('local');
+    deleteMessagesFrom.mockRestore();
+  });
+
   it('says why a cloud folder refused an attachment held there in another spelling', () => {
     useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'nameConflict' } }));
     renderStatus();

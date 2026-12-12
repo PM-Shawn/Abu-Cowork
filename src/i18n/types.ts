@@ -4742,6 +4742,15 @@ export interface TranslationDict {
       password: string;
       passwordHelp: string;
       wrongPassword: string;
+      invalidBackup: string;
+      backupChecksumFailed: string;
+      backupDatabaseTooNew: string;
+      backupDatabaseInvalid: string;
+      backupDecryptionFailed: string;
+      backupSpaceInsufficient: string;
+      backupBusy: string;
+      restoreUnconfirmed: string;
+      restoreReconnect: string;
       currentPassword: string;
       createBackup: string;
       autoBackup: string;

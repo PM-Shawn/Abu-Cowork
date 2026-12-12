@@ -42,7 +42,7 @@ import { RpcFailure } from '../link/rpcFailure';
 import { RpcErrorCode } from '@abu/protocol';
 import { DockerDriver } from '../env/dockerDriver';
 import { envctlAdoptRestored, envctlGrantAccess, RunscDriver } from '../env/runscDriver';
-import { handRestoredFolder, setRestoredFolderOwner, setTaskFolderGrant } from '../env/taskFolders';
+import { dockerRestoredFolderOwner, setRestoredFolderOwner, setTaskFolderGrant } from '../env/taskFolders';
 import {
   localSpaceMeter, notifyLowSpace, registerManagementSettings, registerStorageMethods, startStorageMonitor, storageUsage, type SpaceMeter,
 } from './storage';
@@ -264,9 +264,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   // A restore writes task folders as the daemon's account; tasks of both drivers run as 1000:1000.
   setRestoredFolderOwner(driver instanceof RunscDriver
     ? (_dataDir, root, id) => envctlAdoptRestored({ kind: root === 'cloud-folders' ? 'cloudFolder' : 'upload', id })
-    : driver instanceof DockerDriver
-      ? async (dataDir, root, id) => handRestoredFolder(join(dataDir, root, id), process.getuid!(), 1000, 1000)
-      : undefined);
+    : driver instanceof DockerDriver ? dockerRestoredFolderOwner(process.getuid?.()) : undefined);
   const meter: SpaceMeter = driver instanceof DockerDriver
     ? { environmentBytes: async id => ({ bytes: await driver.writableBytes(id), includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: false }), workspaceBytes: localSpaceMeter(store.dataDir).workspaceBytes }
     : driver instanceof RunscDriver ? driver.meter : localSpaceMeter(store.dataDir);
@@ -337,6 +335,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     clearInterval(sweep);
     clearInterval(updateTimer);
     automation?.stop();
+    uploads?.stop();
     await link.registry.quiesce(context);
     await stopStorage?.();
     await cleaning;
@@ -483,7 +482,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       await pairing.close();
       await link.stop();
       uploads?.stop();
-      store.close();
+      if (store.db.isOpen) store.close();
       holdWorkingFolder(startedIn);
     },
   };

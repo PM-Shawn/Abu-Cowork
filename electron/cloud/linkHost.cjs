@@ -38,6 +38,23 @@ function hostError(code, message) {
   return error;
 }
 
+async function readUploadAck(stream) {
+  let reply = Buffer.alloc(0);
+  for (let chunk = await stream.read(4096); chunk !== null; chunk = await stream.read(4096)) {
+    reply = Buffer.concat([reply, chunk]);
+    if (reply.length > 4096) throw hostError('invalid', 'Invalid upload acknowledgement');
+  }
+  const line = reply.toString('utf8');
+  if (!line.endsWith('\n') || line.indexOf('\n') !== line.length - 1) {
+    throw hostError('invalid', 'Invalid upload acknowledgement');
+  }
+  const result = JSON.parse(line);
+  if (result?.ok !== true && (result?.ok !== false || typeof result.reason !== 'string')) {
+    throw hostError('invalid', 'Invalid upload acknowledgement');
+  }
+  return result;
+}
+
 /** `host`, `host:port`, `[v6]` or `[v6]:port`, as `src/core/cloud/pairing.ts` reads it. */
 function splitAddress(input) {
   const text = String(input).trim();
@@ -78,7 +95,7 @@ function validateServer(server) {
  * @param {{ deviceSeed(): Uint8Array }} options
  */
 function createLinkHost(native, options) {
-  /** @type {Map<number, { endpoint: import('@abu/link-native').LinkEndpoint, connection: import('@abu/link-native').LinkConnection, stream: import('@abu/link-native').LinkStream | null, buffer: Buffer, closed: boolean }>} */
+  /** @type {Map<number, { server: { serverId: string, deviceId: string }, endpoint: import('@abu/link-native').LinkEndpoint, connection: import('@abu/link-native').LinkConnection, stream: import('@abu/link-native').LinkStream | null, buffer: Buffer, closed: boolean }>} */
   const links = new Map();
   let nextId = 1;
 
@@ -121,16 +138,17 @@ function createLinkHost(native, options) {
       // its first read reports the code the server closed with.
       const stream = await connection.openBi().then((opened) => opened, () => null);
       const id = nextId++;
-      links.set(id, { endpoint, connection, stream, buffer: Buffer.alloc(0), closed: false });
+      links.set(id, { server, endpoint, connection, stream, buffer: Buffer.alloc(0), closed: false });
       return id;
     },
 
-    async send(linkId, line) {
+    async send(linkId, line, beforeWrite) {
       const entry = links.get(linkId);
       if (!entry || entry.closed || !entry.stream) throw hostError('closed', 'Cloud connection is closed');
       if (typeof line !== 'string' || !line.endsWith('\n') || line.indexOf('\n') !== line.length - 1) {
         throw hostError('invalid', 'Expected one NDJSON line');
       }
+      beforeWrite?.(entry.server);
       try {
         await entry.stream.write(Buffer.from(line, 'utf8'));
       } catch (error) {
@@ -234,6 +252,26 @@ function createLinkHost(native, options) {
       try {
         const stat = await source.stat();
         if (!stat.isFile() || header.offset > stat.size) throw hostError('invalid', 'Invalid library upload offset');
+        const buffer = Buffer.alloc(READ_CHUNK);
+        const hash = header.kind === 'restore' ? require('node:crypto').createHash('sha256') : undefined;
+        let position = hash ? 0 : header.offset;
+        const read = async length => {
+          const { bytesRead } = await source.read(buffer, 0, length, position);
+          const chunk = buffer.subarray(0, bytesRead);
+          hash?.update(chunk);
+          position += bytesRead;
+          return chunk;
+        };
+        const verify = () => {
+          if (hash.digest('hex') !== expectedDigest) throw hostError('invalid', 'Backup archive SHA-256 mismatch');
+        };
+        // Hash the saved prefix before opening a stream. A confirmed upload expects just the header and EOF.
+        while (position < header.offset) {
+          const chunk = await read(Math.min(READ_CHUNK, header.offset - position));
+          if (!chunk.length) throw hostError('invalid', 'Backup archive SHA-256 mismatch');
+        }
+        const confirmed = hash && header.offset === stat.size;
+        if (confirmed) verify();
         const { endpoint, connection } = await dial(server, BULK_ALPN);
         const entry = { endpoint, connection, closed: false };
         try {
@@ -241,33 +279,24 @@ function createLinkHost(native, options) {
           await stream.write(Buffer.from(JSON.stringify({
             transferId: header.transferId, kind: header.kind, offset: header.offset,
           }) + '\n'));
-          const buffer = Buffer.alloc(READ_CHUNK);
-          const hash = header.kind === 'restore' ? require('node:crypto').createHash('sha256') : undefined;
-          let position = hash ? 0 : header.offset;
-          for (;;) {
-            const { bytesRead } = await source.read(buffer, 0, buffer.length, position);
-            if (bytesRead === 0) break;
-            const chunk = buffer.subarray(0, bytesRead);
-            hash?.update(chunk);
-            if (position + bytesRead > header.offset) await stream.write(chunk.subarray(Math.max(0, header.offset - position)));
-            position += bytesRead;
+          let refused = false;
+          const send = async () => {
+            while (!confirmed && !refused) {
+              const chunk = await read(READ_CHUNK);
+              if (refused || !chunk.length) break;
+              await stream.write(chunk);
+            }
+            if (hash && !confirmed && !refused) verify();
+            await stream.finish();
+          };
+          // Stop a multi-chunk restore as soon as the server reports a refusal.
+          if (hash && stat.size - position > READ_CHUNK) {
+            const receive = readUploadAck(stream).then(result => { refused = !result.ok; return result; });
+            const [result] = await Promise.all([receive, send()]);
+            return result;
           }
-          if (hash && hash.digest('hex') !== expectedDigest) throw hostError('invalid', 'Backup archive SHA-256 mismatch');
-          await stream.finish();
-          let reply = Buffer.alloc(0);
-          for (let chunk = await stream.read(4096); chunk !== null; chunk = await stream.read(4096)) {
-            reply = Buffer.concat([reply, chunk]);
-            if (reply.length > 4096) throw hostError('invalid', 'Invalid upload acknowledgement');
-          }
-          const line = reply.toString('utf8');
-          if (!line.endsWith('\n') || line.indexOf('\n') !== line.length - 1) {
-            throw hostError('invalid', 'Invalid upload acknowledgement');
-          }
-          const result = JSON.parse(line);
-          if (result?.ok !== true && (result?.ok !== false || typeof result.reason !== 'string')) {
-            throw hostError('invalid', 'Invalid upload acknowledgement');
-          }
-          return result;
+          await send();
+          return await readUploadAck(stream);
         } finally {
           await finish(entry);
         }
@@ -441,7 +470,7 @@ function createCloudHost(options) {
         if (registering) throw hostError('invalid', 'Pairing in progress');
         await transfers?.closeBulk();
         await linkHost?.closeAll();
-        await backups.close();
+        await backups.forget();
         fs.rmSync(serverFile, { force: true });
         fs.rmSync(migrationFile, { force: true });
         return null;
@@ -464,7 +493,9 @@ function createCloudHost(options) {
         if (!allowed) {
           throw hostError('invalid', 'Expected a desktop control request');
         }
-        return links().send(request.linkId, request.line);
+        const beforeWrite = message.method === 'backup.restore' && message.params.stage === 'prepare'
+          ? server => backups.markRestoreSent(server, message.params.clientRequestId) : undefined;
+        return links().send(request.linkId, request.line, beforeWrite);
       }
       case 'link.read': return links().read(request.linkId);
       case 'link.close': return linkHost?.close(request.linkId);
@@ -547,6 +578,9 @@ async function cloudReply(cloudHost, payload) {
   try {
     return { ok: true, value: await cloudHost.dispatch(payload.action, payload.request || {}) };
   } catch (error) {
+    if (payload.action === 'backup.open' && (error instanceof SyntaxError || error?.code?.startsWith('TAR_'))) {
+      return { ok: false, error: { code: 'invalid', message: 'Invalid backup archive' } };
+    }
     if (['library.snapshot', 'library.apply', 'bulk.upload'].includes(payload.action)) {
       const { redactFailureText } = require('../generated/mediaRuntime.cjs');
       const message = error instanceof Error ? error.message : String(error);

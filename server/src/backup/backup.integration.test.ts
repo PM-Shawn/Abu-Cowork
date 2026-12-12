@@ -786,8 +786,14 @@ it.each(['hash', 'schema version', 'schema object', 'integrity_check', 'link res
   const oldEpoch = getSetting(s.store, 'dataEpoch');
   const stopRuns = vi.fn(async () => {});
   const restart = vi.fn();
-  await expect(restoreBackup(s.store, modified, identity, { stopRuns, restart }))
+  const result = restoreBackup(s.store, modified, identity, { stopRuns, restart });
+  await expect(result)
     .rejects.toThrow(fault === 'hash' ? /SHA-256/ : fault === 'link resolution' ? /ENOENT/ : new RegExp(fault));
+  if (fault !== 'link resolution') {
+    const reason = fault === 'hash' ? 'Backup archive SHA-256 mismatch'
+      : fault === 'schema version' ? 'Unsupported database schema version' : 'Database integrity_check failed';
+    await expect(result).rejects.toMatchObject({ reason });
+  }
   expect(stopRuns).not.toHaveBeenCalled();
   expect(restart).not.toHaveBeenCalled();
   expect(getSetting(s.store, 'dataEpoch')).toBe(oldEpoch);

@@ -28,15 +28,17 @@ describe('backup passwords', () => {
   it('rejects the wrong password before sending any restore request or file data', async () => {
     const key = await createBackupKey('original backup password', 10);
     const file = {
+      clientRequestId: '00000000-0000-4000-8000-000000000002',
+      commitRequestId: '00000000-0000-4000-8000-000000000003',
       path: '/selected.abubackup', sha256: '0'.repeat(64), size: 4096, format: {
         version: 2, backupId: '00000000-0000-4000-8000-000000000001', createdAt: 12, serverId: 'source', originalSize: 4500, entryCount: 1,
       },
       encryptedIdentity: base64ToUint8Array(key.identityFile), upload: vi.fn(), close: vi.fn(),
     };
     const call = vi.fn();
-    await expect(restoreBackupFromComputer({ call }, async () => file, async () => 'wrong password')).rejects.toThrow();
+    await expect(restoreBackupFromComputer({ call, hello: null }, async () => file, async () => 'wrong password')).rejects.toThrow();
     expect(call).not.toHaveBeenCalled();
     expect(file.upload).not.toHaveBeenCalled();
-    expect(file.close).toHaveBeenCalledOnce();
+    expect(file.close).toHaveBeenCalledWith(null);
   }, 60000);
 });

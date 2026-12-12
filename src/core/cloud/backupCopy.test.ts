@@ -66,30 +66,33 @@ describe('desktop backup copies', () => {
 const restoreFormat = { version: 2, backupId: '00000000-0000-4000-8000-000000000001', createdAt: 12, serverId: 'source', originalSize: 4500, entryCount: 1 };
 const restored = { stage: 'commit', restored: true, verified: true, dataEpoch: 'next' };
 const offer = { stage: 'prepare', kind: 'restore', transferId: 'upload-1', offset: 0 };
+const clientRequestId = '00000000-0000-4000-8000-000000000002';
+const commitRequestId = '00000000-0000-4000-8000-000000000003';
+const requests = { clientRequestId, commitRequestId };
 
 describe('restoring a selected backup', () => {
   it('checks the saved digest for this path before prompting for the password', async () => {
     const path = '/selected.abubackup';
     localStorage.setItem('abu-backup-sha256:' + path, '0'.repeat(64));
     try {
-      const file = { path, sha256, size: bytes.length, format: restoreFormat, encryptedIdentity: bytes, upload: vi.fn(), close: vi.fn() };
+      const file = { ...requests, path, sha256, size: bytes.length, format: restoreFormat, encryptedIdentity: bytes, upload: vi.fn(), close: vi.fn() };
       const password = vi.fn(async () => null);
-      await expect(restoreBackupFromComputer({ call: vi.fn() }, async () => file, password)).rejects.toThrow(/SHA-256/);
+      await expect(restoreBackupFromComputer({ call: vi.fn(), hello: null }, async () => file, password)).rejects.toThrow(/SHA-256/);
       expect(password).not.toHaveBeenCalled();
       expect(file.upload).not.toHaveBeenCalled();
     } finally { localStorage.removeItem('abu-backup-sha256:' + path); }
   });
   it('returns when file selection is cancelled without opening an archive or contacting the server', async () => {
     const password = vi.fn(), call = vi.fn();
-    await expect(restoreBackupFromComputer({ call }, async () => null, password)).resolves.toBeNull();
+    await expect(restoreBackupFromComputer({ call, hello: null }, async () => null, password)).resolves.toBeNull();
     expect(password).not.toHaveBeenCalled();
     expect(call).not.toHaveBeenCalled();
   });
 
   it('rejects a newer file format on the computer before requesting a password or starting an upload', async () => {
-    const file = { path: '/selected.abubackup', sha256, size: 512, format: { ...restoreFormat, version: 3 }, encryptedIdentity: bytes, upload: vi.fn(), close: vi.fn() };
+    const file = { ...requests, path: '/selected.abubackup', sha256, size: 512, format: { ...restoreFormat, version: 3 }, encryptedIdentity: bytes, upload: vi.fn(), close: vi.fn() };
     const call = vi.fn(), password = vi.fn();
-    await expect(restoreBackupFromComputer({ call }, async () => file, password)).rejects.toThrow();
+    await expect(restoreBackupFromComputer({ call, hello: null }, async () => file, password)).rejects.toThrow();
     expect(password).not.toHaveBeenCalled();
     expect(call).not.toHaveBeenCalled();
     expect(file.upload).not.toHaveBeenCalled();
@@ -97,29 +100,53 @@ describe('restoring a selected backup', () => {
   });
 
   it('closes the selected file when the password dialog is cancelled', async () => {
-    const file = { path: '/selected.abubackup', sha256, size: 512, format: restoreFormat, encryptedIdentity: bytes, upload: vi.fn(), close: vi.fn() };
+    const file = { ...requests, path: '/selected.abubackup', sha256, size: 512, format: restoreFormat, encryptedIdentity: bytes, upload: vi.fn(), close: vi.fn() };
     const call = vi.fn();
-    await expect(restoreBackupFromComputer({ call }, async () => file, async () => null)).resolves.toBeNull();
+    await expect(restoreBackupFromComputer({ call, hello: null }, async () => file, async () => null)).resolves.toBeNull();
     expect(call).not.toHaveBeenCalled();
-    expect(file.close).toHaveBeenCalledOnce();
+    expect(file.close).toHaveBeenCalledWith(null);
   });
 
   it('requests space before uploading and sends the identity only after upload completion', async () => {
     const call = vi.fn().mockResolvedValueOnce(offer).mockResolvedValueOnce(restored);
     const upload = vi.fn().mockResolvedValue(undefined);
-    await expect(uploadUnlockedBackup({ call }, { size: 512, originalSize: 250, upload }, 'identity')).resolves.toEqual(restored);
-    expect(call.mock.calls[0]).toEqual(['backup.restore', { stage: 'prepare', size: 512, originalSize: 250, clientRequestId: expect.any(String) }]);
+    const client = { call, hello: { dataEpoch: 'before' } };
+    await expect(uploadUnlockedBackup(client, { ...requests, size: 512, originalSize: 250, upload }, 'identity')).resolves.toEqual(restored);
+    expect(call.mock.calls[0]).toEqual(['backup.restore', { stage: 'prepare', size: 512, originalSize: 250, clientRequestId }]);
     expect(upload).toHaveBeenCalledWith({ kind: 'restore', transferId: 'upload-1', offset: 0 });
     expect(upload.mock.invocationCallOrder[0]).toBeLessThan(call.mock.invocationCallOrder[1]);
-    expect(call.mock.calls[1]).toEqual(['backup.restore', { stage: 'commit', transferId: 'upload-1', identity: 'identity', clientRequestId: expect.any(String) }]);
+    expect(call.mock.calls[1]).toEqual(['backup.restore', { stage: 'commit', transferId: 'upload-1', identity: 'identity', clientRequestId: commitRequestId }]);
+  });
+
+  it('accepts the original receipt on retry without uploading or committing twice', async () => {
+    const call = vi.fn().mockResolvedValueOnce(restored);
+    const upload = vi.fn();
+    const client = { call, hello: { dataEpoch: restored.dataEpoch } };
+    await expect(uploadUnlockedBackup(client, { ...requests, size: 512, originalSize: 250, upload }, 'identity')).resolves.toEqual(restored);
+    expect(call).toHaveBeenCalledOnce();
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ state: 'connected', hello: { dataEpoch: 'after-undo' } }, 'The cloud data has changed.'],
+    [{ state: 'disconnected', hello: null }, 'Reconnect and try again.'],
+    [{ state: 'disconnected', hello: { dataEpoch: restored.dataEpoch } }, 'Reconnect and try again.'],
+  ] as const)('rejects a replayed receipt without a matching live session (%j)', async (session, message) => {
+    const call = vi.fn().mockResolvedValueOnce(restored);
+    const upload = vi.fn();
+    await expect(uploadUnlockedBackup({ call, ...session }, { ...requests, size: 512, originalSize: 250, upload }, 'identity'))
+      .rejects.toThrow(message);
+    expect(call).toHaveBeenCalledOnce();
+    expect(upload).not.toHaveBeenCalled();
   });
 
   it('does not upload a rejected reservation or commit an interrupted upload', async () => {
     const call = vi.fn().mockRejectedValueOnce(new Error('insufficient space')).mockResolvedValueOnce(offer);
+    const client = { call, hello: { dataEpoch: 'before' } };
     const upload = vi.fn().mockRejectedValue(new Error('transfer interrupted'));
-    await expect(uploadUnlockedBackup({ call }, { size: 512, originalSize: 250, upload }, 'identity')).rejects.toThrow('insufficient space');
+    await expect(uploadUnlockedBackup(client, { ...requests, size: 512, originalSize: 250, upload }, 'identity')).rejects.toThrow('insufficient space');
     expect(upload).not.toHaveBeenCalled();
-    await expect(uploadUnlockedBackup({ call }, { size: 512, originalSize: 250, upload }, 'identity')).rejects.toThrow('transfer interrupted');
+    await expect(uploadUnlockedBackup(client, { ...requests, size: 512, originalSize: 250, upload }, 'identity')).rejects.toThrow('transfer interrupted');
     expect(call).toHaveBeenCalledTimes(2);
     expect(call.mock.calls.map(([, params]) => params.stage)).toEqual(['prepare', 'prepare']);
   });

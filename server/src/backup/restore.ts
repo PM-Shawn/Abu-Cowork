@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { FileHandle } from 'node:fs/promises';
 import {
   closeSync, createReadStream, createWriteStream, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync,
   openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
@@ -22,7 +23,7 @@ import {
   backupBusy, dataSize, diskAvailable, measureBackupUsage, payloadRoots, requireSpace, stagingMarker, withBackupOperation,
 } from './format';
 import { latestUndo, undoDirectory, undoPoint } from './undo';
-import { unpackPayload, verifyBackup } from './verify';
+import { BackupVerificationError, unpackPayload, verifyBackup } from './verify';
 import { version } from '../../../package.json';
 
 export interface RestoreLifecycle {
@@ -213,7 +214,7 @@ async function saveUndo(store: Store, work: string): Promise<void> {
   removeUndo(store, createdAt + '.tar.gz');
 }
 
-async function restore(store: Store, lifecycle: RestoreLifecycle, archive?: { file: string; identity: string }): Promise<string> {
+async function restore(store: Store, lifecycle: RestoreLifecycle, archive?: { file: string; identity: string; handle?: FileHandle }): Promise<string> {
   const dir = store.dataDir;
   const base = join(dir, 'restore-staging');
   return withBackupOperation(store, async () => {
@@ -224,11 +225,14 @@ async function restore(store: Store, lifecycle: RestoreLifecycle, archive?: { fi
       const staged = join(work, 'data');
       await grantTaskFolders(dir);
       if (archive) {
-        const verified = await verifyBackup(archive.file, archive.identity, staged, format => {
-          requireSpace(diskAvailable(dir), Math.max(statSync(archive.file).size * 3, format.originalSize) + dataSize(store));
+        const size = archive.handle ? (await archive.handle.stat()).size : statSync(archive.file).size;
+        const verified = await verifyBackup(archive.handle ?? archive.file, archive.identity, staged, format => {
+          requireSpace(diskAvailable(dir), Math.max(size * 3, format.originalSize) + dataSize(store));
         });
         const records = store.db.prepare('SELECT file_sha256 FROM backups WHERE id=? OR path=?').all(verified.format.backupId, archive.file);
-        if (records.some(record => record.file_sha256 !== verified.sha256)) throw new Error('Backup archive SHA-256 mismatch');
+        if (records.some(record => record.file_sha256 !== verified.sha256)) {
+          throw new BackupVerificationError('Backup archive SHA-256 mismatch', 'Backup archive SHA-256 mismatch');
+        }
       } else {
         const createdAt = undoPoint(store);
         if (createdAt === undefined) throw new RpcFailure(RpcErrorCode.notFound, 'No restore to undo');
@@ -236,11 +240,11 @@ async function restore(store: Store, lifecycle: RestoreLifecycle, archive?: { fi
         await unpackPayload(createReadStream(join(undoDirectory(store), createdAt + '.tar.gz')), staged, diskAvailable(dir), false);
       }
       await lifecycle.stopRuns();
-      // Tasks may have closed folders until they stopped; the current data is packed and replaced next.
-      await grantTaskFolders(dir);
       let epoch: string;
       let recover: (() => void) | undefined;
       try {
+        // Tasks may have closed folders until they stopped; the current data is packed and replaced next.
+        await grantTaskFolders(dir);
         if (archive) await saveUndo(store, work);
         epoch = prepareRestoreDatabase(store, staged, !archive, lifecycle.onPrepared);
         store.close();
@@ -265,7 +269,7 @@ async function restore(store: Store, lifecycle: RestoreLifecycle, archive?: { fi
   });
 }
 
-export function restoreBackup(store: Store, file: string, identity: string, lifecycle: RestoreLifecycle): Promise<string> {
-  return restore(store, lifecycle, { file, identity });
+export function restoreBackup(store: Store, file: string, identity: string, lifecycle: RestoreLifecycle, handle?: FileHandle): Promise<string> {
+  return restore(store, lifecycle, { file, identity, handle });
 }
 export function undoRestore(store: Store, lifecycle: RestoreLifecycle): Promise<string> { return restore(store, lifecycle); }

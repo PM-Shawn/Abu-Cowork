@@ -437,7 +437,8 @@ export class Session {
       const result = await this.dispatch(method, message.params ?? {}, deferred, finishActivity);
       await this.write(encodeLine({ jsonrpc: '2.0', id, result: result as never }));
     } catch (cause) {
-      deferred.length = 0;
+      // A restore that stopped writers must restart after either reply, even after recovery.
+      if (method !== 'backup.restore' && method !== 'backup.undoRestore') deferred.length = 0;
       const error = this.deps.router.failure(method, message.params, this.device, cause);
       if (error instanceof RpcFailure) {
         await this.write(errorReply(id, error.code, error.message));
@@ -669,6 +670,7 @@ export class LinkServer {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.deps.transfers.stopRestoreUploads();
     for (const session of this.deps.registry.sessions()) session.close(CloseCode.shutdown, 'server stopping');
     await this.deps.endpoint.close();
     await this.loop;

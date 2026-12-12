@@ -49,13 +49,28 @@ export default function CloudManagement({ connection, server, revision }: {
   const localBackup = useSyncExternalStore(onBackupCopyChange, () => backupCopyDate(server));
   const [loading, startTransition] = useTransition();
   const busy = working || loading;
-  const request = async (action: () => Promise<void>) => {
+  const request = async (action: (onIdentityCheck: (active: boolean) => void) => Promise<void>) => {
     if (busy) return;
     setWorking(true);
     setFailure('');
+    let checkingIdentity = false;
     try {
-      await action().then(undefined, (error: Error) => {
-        setFailure(error.message === "no identity matched any of the file's recipients" ? m.wrongPassword : error.message);
+      await action(active => { checkingIdentity = active; }).then(undefined, (error: Error) => {
+        // age and its stream reader can include fragments of identity.age in their diagnostics.
+        const wrongPassword = "no identity matched any of the file's recipients";
+        const reason = checkingIdentity && error.message !== wrongPassword ? 'Backup decryption failed' : error.message;
+        const reasons = new Map([
+          [wrongPassword, m.wrongPassword],
+          ['Invalid backup archive', m.invalidBackup],
+          ['Backup archive SHA-256 mismatch', m.backupChecksumFailed],
+          ['digestMismatch', m.backupChecksumFailed],
+          ['Unsupported database schema version', m.backupDatabaseTooNew],
+          ['Database integrity_check failed', m.backupDatabaseInvalid],
+          ['Backup decryption failed', m.backupDecryptionFailed],
+          ['服务器剩余空间不足', m.backupSpaceInsufficient],
+          ['备份或恢复正在进行', m.backupBusy],
+        ]);
+        setFailure(reasons.get(reason) ?? reason);
       });
     } finally { setWorking(false); }
   };
@@ -176,8 +191,8 @@ export default function CloudManagement({ connection, server, revision }: {
         {localBackup !== undefined && <p className="py-3 text-ui text-label">{format(m.localBackup, {
           date: new Intl.DateTimeFormat(locale, { month: 'long', day: 'numeric' }).format(localBackup),
         })}</p>}
-        <div className="flex gap-2 py-3"><Button size="sm" disabled={busy} onClick={() => request(async () => {
-          await restoreSelectedBackup(connection, server.serverId, () => askPassword('restore'));
+        <div className="flex gap-2 py-3"><Button size="sm" disabled={busy} onClick={() => request(async onIdentityCheck => {
+          await restoreSelectedBackup(connection, server.serverId, () => askPassword('restore'), onIdentityCheck);
         })}>{m.restore}</Button>{settings?.undoRestoreAt !== undefined && <Button size="sm" disabled={busy} onClick={() => request(async () => {
           const date = new Intl.DateTimeFormat(locale, { dateStyle: 'long', timeStyle: 'short' }).format(settings.undoRestoreAt);
           if (!await confirm({ title: m.undoRestoreTitle, message: format(m.undoRestoreMessage, { date }), confirmLabel: m.undoRestore })) return;

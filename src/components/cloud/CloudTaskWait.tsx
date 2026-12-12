@@ -32,8 +32,9 @@ function approvalDescription(detail: Record<string, unknown>) {
   return [...new Set(lines)].join('\n');
 }
 
-export default function CloudTaskWait({ conversation, kind, id, revision, detail, onArrivedWithoutFocus, composerAnswerRef, active = true }: {
+export default function CloudTaskWait({ conversation, kind, id, revision, detail, onArrivedWithoutFocus, composerAnswerRef, active = true, cancelRef }: {
   active?: boolean;
+  cancelRef?: Ref<HTMLButtonElement>;
   composerAnswerRef?: Ref<ComposerAnswer>;
   conversation: CloudConversationState;
   kind: 'approval' | 'question' | 'outcome';
@@ -49,33 +50,52 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
   useEffect(() => {
     if (kind !== 'approval' && !handled) return () => { focusComposerFromWindow(); };
   }, [kind, handled]);
+  useEffect(() => {
+    if (!active || snapshot.status !== 'connected') return;
+    // Observe each transition, including a stop followed immediately by a new run in the same render.
+    return useCloudTaskStore.subscribe((state, previous) => {
+      const before = previous.conversations[conversation.id];
+      const after = state.conversations[conversation.id];
+      if (before?.status !== 'waiting' || before.waitingFor !== kind || before.pendingId !== id
+        || before.pendingRevision !== revision || before.pendingResponse || before.location !== 'cloud'
+        || (before.listRevision !== undefined && before.listRevision !== snapshot.revision)
+        || !after || after.location !== 'cloud' || after.serverId !== before.serverId || after.pendingId
+        || (after.status !== 'queued' && after.status !== 'running')
+        || (before.runId && after.runId && before.runId !== after.runId)
+        || cloudConnection.getSnapshot() !== snapshot) return;
+      useToastStore.getState().addToast({ type: 'info', title: t.cloud.alreadyHandled });
+    });
+  }, [active, conversation.id, id, kind, revision, snapshot, t.cloud.alreadyHandled]);
   const respond = async (send: (clientRequestId: string) => Promise<unknown>) => {
+    const sent = cloudConnection.getSnapshot();
+    const isCurrent = () => {
+      const now = cloudConnection.getSnapshot();
+      return now.revision === sent.revision && now.server?.serverId === sent.server?.serverId;
+    };
     const { setPendingResponse } = useCloudTaskStore.getState();
     if (!setPendingResponse(conversation, 'busy')) return;
     try {
       await send(crypto.randomUUID());
     } catch (error) {
+      const disconnected = isConnectionLoss(error);
+      if (!disconnected && !(error instanceof CloudRpcError)) throw error;
+      if (!isCurrent()) return;
       if (error instanceof CloudRpcError && error.code === RpcErrorCode.alreadyHandled) {
         if (!setPendingResponse(conversation, 'handled')) {
           useToastStore.getState().addToast({ type: 'info', title: t.cloud.alreadyHandled });
         }
         return;
       }
-      const disconnected = isConnectionLoss(error);
       setPendingResponse(conversation, kind === 'approval' && disconnected ? 'offline' : undefined);
       const { addToast } = useToastStore.getState();
       if (disconnected) {
         addToast({ type: 'error', title: t.cloud.serverOffline, message: t.cloud.serverOfflineHint });
-      } else if (error instanceof CloudRpcError) {
-        if (error.code !== RpcErrorCode.diskFull && error.code !== RpcErrorCode.noModelConfigured) {
-          addToast({ type: 'error', title: t.cloud.moveFailed });
-        }
-      } else {
-        throw error;
+      } else if (error instanceof CloudRpcError && error.code !== RpcErrorCode.diskFull && error.code !== RpcErrorCode.noModelConfigured) {
+        addToast({ type: 'error', title: t.cloud.moveFailed });
       }
       return;
     }
-    setPendingResponse(conversation, 'handled');
+    if (isCurrent()) setPendingResponse(conversation, 'handled');
   };
 
   const notice = handled && <InlineMessage tone="info">{t.cloud.alreadyHandled}</InlineMessage>;
@@ -102,7 +122,7 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
         onFocusUnplaced={focusComposerFromWindow}
         footer={(
           <>
-            <Button variant="secondary" data-approval-cancel="" busy={busy} onClick={() => decide(false)}>{t.cloud.deny}</Button>
+            <Button ref={cancelRef} variant="secondary" data-approval-cancel="" busy={busy} onClick={() => decide(false)}>{t.cloud.deny}</Button>
             <Button variant="primary" busy={busy} onClick={() => decide(true)}>{t.cloud.approve}</Button>
           </>
         )}

@@ -4815,6 +4815,8 @@ export interface TranslationDict {
     approve: string;
     deny: string;
     alreadyHandled: string;
+    taskListFailed: string;
+    conversationDeletedElsewhere: string;
     confirmCompleted: string;
     retryStep: string;
     stopTask: string;

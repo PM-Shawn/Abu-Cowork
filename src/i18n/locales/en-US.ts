@@ -3976,6 +3976,8 @@ const enUS: TranslationDict = {
     approve: 'Approve',
     deny: 'Deny',
     alreadyHandled: 'Already handled',
+    taskListFailed: "Couldn't load the cloud task list.",
+    conversationDeletedElsewhere: 'This conversation was deleted on another device.',
     confirmCompleted: 'Already completed, continue',
     retryStep: 'Try again',
     stopTask: 'Stop task',

@@ -192,13 +192,15 @@ describe('ChatView cloud sends', () => {
       });
     }
 
+    async function serveConversation(method: string) {
+      if (method === 'cloudFolders.list') return { items: [] };
+      if (method === 'conversations.read') return { lines: [FIRST], firstLine: 0, lastLine: 0, totalLines: 1 };
+      if (method === 'tasks.send' || method === 'questions.answer') return { ok: true };
+      throw new Error(`unexpected ${method}`);
+    }
+
     beforeEach(() => {
-      call.mockImplementation(async (method: string) => {
-        if (method === 'cloudFolders.list') return { items: [] };
-        if (method === 'conversations.read') return { lines: [FIRST], firstLine: 0, lastLine: 0, totalLines: 1 };
-        if (method === 'tasks.send' || method === 'questions.answer') return { ok: true };
-        throw new Error(`unexpected ${method}`);
-      });
+      call.mockImplementation(serveConversation);
     });
 
     afterEach(() => {
@@ -206,6 +208,62 @@ describe('ChatView cloud sends', () => {
     });
 
     const question = { header: 'Format', question: 'Format?', multiSelect: false, options: [{ label: 'PDF' }, { label: 'Word' }] };
+
+    const remote = { id: 'remote', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1, status: 'running' } as const;
+
+    async function openRemote() {
+      vi.useFakeTimers();
+      useCloudTaskStore.getState().setConversations([remote], cloudConnection.getSnapshot());
+      await useChatStore.getState().switchConversation(remote.id);
+      await act(async () => { render(<ChatView />); });
+    }
+
+    it.each([true, false])('checks the new list before reading after reconnect (deleted: %s)', async (deleted) => {
+      const listeners = new Set<() => void>();
+      vi.mocked(cloudConnection.subscribe).mockImplementation((listener) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      });
+      await openRemote();
+      const reads = () => call.mock.calls.filter(([method]) => method === 'conversations.read');
+      expect(reads()).toHaveLength(1);
+      for (const status of ['offline', 'connected'] as const) {
+        vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ status, server: SERVER, revision: status === 'offline' ? 1 : 2 });
+        await act(async () => { listeners.forEach((listener) => listener()); });
+      }
+      expect(reads()).toHaveLength(1);
+      await act(async () => { useCloudTaskStore.getState().setConversations(deleted ? [] : [remote], cloudConnection.getSnapshot()); });
+      expect(reads()).toHaveLength(deleted ? 1 : 2);
+      expect(useChatStore.getState().activeConversationId).toBe(deleted ? null : remote.id);
+      if (deleted) {
+        expect(useToastStore.getState().toasts.at(-1)?.title).toBe('这个对话已在另一台设备上删除。');
+        expect(document.querySelector('[data-chat-composer]')).toBeInTheDocument();
+      }
+    });
+
+    it('shows a retryable load error when the server transcript cannot be read', async () => {
+      let failed = false;
+      call.mockImplementation(async (method: string) => {
+        if (method === 'conversations.read' && !failed) {
+          failed = true;
+          throw new Error('Unreadable transcript');
+        }
+        return serveConversation(method);
+      });
+      await openRemote();
+      expect(screen.getByRole('alert')).toHaveTextContent(getI18n().chat.recordUnreadable);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: getI18n().common.retry })); });
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(screen.getByTitle('Report')).toBeInTheDocument();
+      expect(call.mock.calls.filter(([method]) => method === 'conversations.read')).toHaveLength(2);
+    });
+
+    it('keeps the title of a server-only conversation read-only', async () => {
+      await openRemote();
+      fireEvent.doubleClick(screen.getByTitle('Report'));
+      expect(screen.queryByDisplayValue('Report')).toBeNull();
+      expect(screen.getByTitle('Report')).toBeInTheDocument();
+    });
 
     it('opens a server-only wait from the sidebar and follows its next wait', async () => {
       vi.useFakeTimers();

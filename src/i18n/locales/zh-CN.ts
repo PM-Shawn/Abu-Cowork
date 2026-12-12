@@ -3978,6 +3978,8 @@ const zhCN: TranslationDict = {
     approve: '批准',
     deny: '拒绝',
     alreadyHandled: '已处理',
+    taskListFailed: '这次没能读取云端任务列表。',
+    conversationDeletedElsewhere: '这个对话已在另一台设备上删除。',
     confirmCompleted: '已经完成，继续',
     retryStep: '再做一次',
     stopTask: '停止任务',

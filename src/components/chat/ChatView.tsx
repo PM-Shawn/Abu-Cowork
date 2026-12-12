@@ -20,7 +20,7 @@ import { useEnterpriseStore } from '@/stores/enterpriseStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
 import type { PermissionDuration } from '@/stores/permissionStore';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
-import { useI18n } from '@/i18n';
+import { getI18n, useI18n } from '@/i18n';
 import MessageGroup from './MessageGroup';
 import MessageBubble from './MessageBubble';
 import { expertIdentity, teamIdentity, isIntroductionMessage } from '@/core/team/expertContact';
@@ -97,7 +97,8 @@ import ConversationLocationMenu from '@/components/cloud/ConversationLocationMen
 import HandoffWaitingBar from '@/components/cloud/HandoffWaitingBar';
 import CloudTaskStatus from '@/components/cloud/CloudTaskStatusCard';
 import { cloudConnection } from '@/core/cloud/connection';
-import { CloudDisconnectedError } from '@/core/cloud/client';
+import { RpcErrorCode } from '@abu/protocol';
+import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
 import { sendCloudTaskFromConversation } from '@/core/cloud/cloudTaskRuntime';
 import { useCloudConversationId, useIsCloudConversation } from '@/hooks/useConversationMove';
 import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
@@ -205,7 +206,7 @@ function syncElementToBottom(element: HTMLElement): number {
 // button and the message field takes the focus. The same holds when another caller's read
 // succeeds while a control of this page has the focus: the page leaves under it, so the message
 // field takes it, and only when it would otherwise be on the window.
-function ConversationLoadError({ convId }: { convId: string }) {
+function ConversationLoadError({ convId, retryServer }: { convId: string; retryServer?: () => Promise<boolean> }) {
   const { t } = useI18n();
   const [retrying, setRetrying] = useState(false);
   const pageRef = useRef<HTMLDivElement>(null);
@@ -220,11 +221,18 @@ function ConversationLoadError({ convId }: { convId: string }) {
   }, [convId]);
   const retry = useCallback(() => {
     setRetrying(true);
+    if (retryServer) {
+      void retryServer().then((loaded) => {
+        setRetrying(false);
+        if (loaded && useChatStore.getState().activeConversationId === convId) focusComposerAfterPageChange();
+      });
+      return;
+    }
     void useChatStore.getState().retryLoadConversation(convId).finally(() => {
       setRetrying(false);
       if (useChatStore.getState().conversations[convId]) focusComposerAfterPageChange();
     });
-  }, [convId]);
+  }, [convId, retryServer]);
   return (
     <div ref={pageRef} className="flex h-full flex-col">
       {/* No header row here either: the same 44px drag band as the welcome page. */}
@@ -236,40 +244,72 @@ function ConversationLoadError({ convId }: { convId: string }) {
   );
 }
 
+function leaveDeletedConversation(id: string) {
+  const chat = useChatStore.getState();
+  if (chat.activeConversationId !== id || chat.conversationIndex[id] || chat.conversations[id]) return;
+  chat.startNewConversation();
+  useToastStore.getState().addToast({ type: 'info', title: getI18n().cloud.conversationDeletedElsewhere });
+}
+
 /** The selected conversation may have no file or index entry on this computer. */
-function useServerConversation(item: CloudConversationState | undefined): Conversation | null {
+function useServerConversation(item: CloudConversationState | undefined) {
   const id = item?.id;
   const serverId = item?.serverId;
+  const listRevision = item?.listRevision;
   const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
   const [transcript, setTranscript] = useState<{ id: string; serverId: string; messages: Message[] }>();
+  const [failure, setFailure] = useState<{ id: string; revision: number }>();
+  const readRef = useRef<() => Promise<boolean>>(null);
+  const retry = useCallback(async () => readRef.current ? readRef.current() : false, []);
+  useEffect(() => {
+    if (!id || !serverId) return;
+    return useCloudTaskStore.subscribe((state, previous) => {
+      const now = cloudConnection.getSnapshot();
+      if (now.status === 'connected' && now.server?.serverId === serverId
+        && previous.conversations[id] && !state.conversations[id]) leaveDeletedConversation(id);
+    });
+  }, [id, serverId]);
   useEffect(() => {
     const server = snapshot.server;
-    if (!id || !server || snapshot.status !== 'connected' || (serverId && serverId !== server.serverId)) return;
+    if (!id || !server || snapshot.status !== 'connected'
+      || (serverId && (serverId !== server.serverId || listRevision !== snapshot.revision))) return;
     let generation = 0;
-    const read = async () => {
+    const read = async (): Promise<boolean> => {
       const request = ++generation;
+      const current = () => request === generation && cloudConnection.getSnapshot() === snapshot;
       const messages: Message[] = [];
       let fromLine = 0;
       for (;;) {
-        const page = await cloudConnection.call('conversations.read', { id, fromLine, limit: 1000 });
-        if (request !== generation) return;
+        const page = await cloudConnection.call('conversations.read', { id, fromLine, limit: 1000 }).catch((error: unknown) => {
+          if (!current()) return;
+          if (error instanceof CloudRpcError && error.code === RpcErrorCode.notFound) {
+            leaveDeletedConversation(id);
+          } else {
+            setFailure({ id, revision: snapshot.revision });
+          }
+        });
+        if (!page || !current()) return false;
         messages.push(...page.lines as Message[]);
         if (!page.lines.length || page.lastLine + 1 >= page.totalLines) break;
         fromLine = page.lastLine + 1;
       }
       setTranscript({ id, serverId: server.serverId, messages });
+      setFailure(undefined);
+      return true;
     };
     const stop = cloudConnection.onEvent((event) => {
       if (event.conversationId === id && (event.type === 'conversation.lines' || event.type === 'conversation.mirrorChanged')) void read();
     });
+    readRef.current = read;
     void read();
-    return () => { generation++; stop(); };
-  }, [id, serverId, snapshot]);
-  return useMemo(() => item ? {
+    return () => { generation++; readRef.current = null; stop(); };
+  }, [id, serverId, listRevision, snapshot]);
+  const conversation = useMemo<Conversation | null>(() => item ? {
     id: item.id, title: item.title, readOnly: true, status: 'idle',
     createdAt: item.updatedAt, updatedAt: item.updatedAt,
     messages: transcript?.id === item.id && transcript.serverId === snapshot.server?.serverId ? transcript.messages : [],
   } : null, [item, transcript, snapshot.server]);
+  return { conversation, retry: failure && failure.id === id && failure.revision === snapshot.revision ? retry : undefined };
 }
 
 interface ChatViewProps {
@@ -286,7 +326,7 @@ export default function ChatView({
   const cloudId = useCloudConversationId(activeConvId);
   const cloudState = useCloudTaskStore((s) => cloudId ? s.conversations[cloudId] : undefined);
   const indexed = useChatStore((s) => !!activeConvId && !!s.conversationIndex[activeConvId]);
-  const remoteConv = useServerConversation(!indexed && !localConv ? cloudState : undefined);
+  const { conversation: remoteConv, retry: retryServer } = useServerConversation(!indexed && !localConv ? cloudState : undefined);
   const activeConv = localConv ?? remoteConv;
   const composerAnswerRef = useRef<ComposerAnswer>(null);
   const activeConvIsCloud = useIsCloudConversation(activeConvId);
@@ -1562,8 +1602,8 @@ export default function ChatView({
 
   // The record could not be read: say so, with a retry. Keyed, so a retry in flight for one
   // conversation shows no busy button on another.
-  if (activeConvId && !activeConv && loadFailed) {
-    return <ConversationLoadError key={activeConvId} convId={activeConvId} />;
+  if (activeConvId && (retryServer || (!activeConv && loadFailed))) {
+    return <ConversationLoadError key={activeConvId} convId={activeConvId} retryServer={retryServer} />;
   }
 
   // Conversation loading from disk (LRU cache miss) — show a loading line instead of the welcome page
@@ -1735,7 +1775,8 @@ export default function ChatView({
         ) : (
           <span
             className="cursor-default truncate text-ui font-medium text-label"
-            onDoubleClick={() => { setTitleDraft(activeConv.title); setIsRenamingTitle(true); }}
+            onDoubleClick={activeConvIsCloud && (!localConv || localConv.readOnly) ? undefined
+              : () => { setTitleDraft(activeConv.title); setIsRenamingTitle(true); }}
             title={activeConv.title}
           >
             {activeConv.title}

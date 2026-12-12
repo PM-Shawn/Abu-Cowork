@@ -1,4 +1,4 @@
-import { useState, type Ref } from 'react';
+import { useCallback, useState, type Ref } from 'react';
 import { format, useI18n } from '@/i18n';
 import type { TranslationDict } from '@/i18n/types';
 import { Button } from '@/components/ds/button';
@@ -110,8 +110,12 @@ export default function CloudTaskStatus({ conversationId, onRunHere, onArrivedWi
   const approval = conversation?.status === 'waiting' && conversation.waitingFor === 'approval'
     && conversation.pendingId && conversation.pendingRevision !== undefined && conversation.pendingDetail
     ? conversation : null;
+  const [painted, setPainted] = useState(false);
+  const trackApproval = useCallback((button: HTMLButtonElement | null) => setPainted(button !== null), []);
   const [held, setHeld] = useState(approval);
-  if (approval && held !== approval) setHeld(approval);
+  const sameApproval = approval && held && approval.serverId === held.serverId && approval.id === held.id
+    && approval.pendingId === held.pendingId && approval.pendingRevision === held.pendingRevision;
+  if (held !== approval && (!painted || sameApproval)) setHeld(approval);
   const needsFolder = useCloudTaskStore((state) => state.needsFolder[conversationId] === true);
   const turns = useCloudTaskStore((state) => state.writeBackTurns[conversationId]);
   const resultFiles = useCloudTaskStore((state) => state.resultFiles[conversationId] ?? EMPTY_FILES);
@@ -189,7 +193,8 @@ export default function CloudTaskStatus({ conversationId, onRunHere, onArrivedWi
       )}
 
       {held && <CloudTaskWait
-        key={JSON.stringify([held.id, held.pendingId, held.pendingRevision])}
+        key={JSON.stringify([held.serverId, held.id, held.pendingId, held.pendingRevision])}
+        cancelRef={trackApproval}
         active={approval === held}
         conversation={held}
         kind="approval"

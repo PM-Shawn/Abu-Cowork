@@ -38,6 +38,7 @@ export type CloudWaitingFor =
 /** A conversation of the server, keyed by the server's conversation id. */
 export interface CloudConversationState {
   id: string;
+  runId?: string;
   title: string;
   location: 'cloud' | 'device';
   deviceId?: string;
@@ -140,6 +141,7 @@ interface CloudTaskState {
 
 export interface CloudRunEvent {
   conversationId: string;
+  runId?: string;
   state: CloudRunState;
   queuePosition?: number;
   waitingFor?: CloudWaitingFor;
@@ -159,7 +161,7 @@ function applyEvent(previous: CloudConversationState | undefined, event: CloudRu
   const item: CloudConversationState = {
     id: event.conversationId, title: '', location: 'cloud', updatedAt: 0,
     ...(previous?.serverId === serverId ? previous : undefined),
-    serverId, status: event.state,
+    serverId, status: event.state, runId: event.runId,
     queuePosition: event.state === 'queued' ? event.queuePosition : undefined,
     waitingFor: waiting ? event.waitingFor : undefined,
     pendingId: waiting ? event.pendingId : undefined,
@@ -219,7 +221,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         const serverId = snapshot?.server?.serverId;
         for (const { pending, ...item } of items) {
           next[item.id] = {
-            ...item, serverId,
+            ...item, serverId, listRevision: snapshot?.revision,
             pendingId: pending?.id,
             pendingRevision: pending?.revision,
             pendingDetail: pending?.detail,
@@ -230,9 +232,11 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
           next[event.conversationId] = applyEvent(next[event.conversationId], event, serverId);
         }
         for (const item of Object.values(next)) {
-          item.listRevision = snapshot?.revision;
           const previous = state.conversations[item.id];
-          if (sameWait(previous, item) && previous.pendingResponse !== 'offline') item.pendingResponse = previous.pendingResponse;
+          if (sameWait(previous, item) && (previous.listRevision === undefined || previous.listRevision === item.listRevision)
+            && previous.pendingResponse !== 'offline') {
+            item.pendingResponse = previous.pendingResponse;
+          }
         }
         return { conversations: next };
       }),
@@ -248,7 +252,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       setPendingResponse: (item, response) => {
         const { conversations } = get();
         const current = conversations[item.id];
-        if (!sameWait(current, item)
+        if (!sameWait(current, item) || (item.listRevision !== undefined && current.listRevision !== item.listRevision)
           || (response === 'busy' ? current.pendingResponse !== undefined : current.pendingResponse !== 'busy')) return false;
         set({ conversations: { ...conversations, [item.id]: { ...current, pendingResponse: response } } });
         return true;

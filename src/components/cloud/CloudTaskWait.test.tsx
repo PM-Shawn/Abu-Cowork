@@ -118,6 +118,92 @@ describe('cloud conversation waits', () => {
     expect(useToastStore.getState().toasts.at(-1)?.title).toBe(getI18n().cloud.serverOffline);
   });
 
+  it('finishes the first approval fade before settling the next approval', async () => {
+    keepClosingLayersOnScreen();
+    waitForItem('approval', { command: 'ls' });
+    show();
+    const old = screen.getByRole('alertdialog');
+    const approve = button('批准');
+    act(() => useCloudTaskStore.getState().applyRunState({
+      conversationId: 'cloud', state: 'waiting', waitingFor: 'approval',
+      pendingId: 'next', pendingRevision: 0, pendingDetail: { command: 'pwd' },
+    }));
+    expect(old).toBeInTheDocument();
+    expect(old).toHaveAttribute('data-state', 'closed');
+    expect(old).toHaveTextContent('ls');
+    expect(screen.queryByText('pwd')).toBeNull();
+    fireEvent.click(approve);
+    expect(cloudConnection.call).not.toHaveBeenCalled();
+    const ended = new Event('animationend', { bubbles: true });
+    Object.defineProperty(ended, 'animationName', { value: 'exit' });
+    act(() => { old.dispatchEvent(ended); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(old).not.toBeInTheDocument();
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('pwd');
+    expect(screen.getByRole('alertdialog')).toHaveAttribute('data-ds-settling');
+    expect(button('拒绝')).toHaveFocus();
+    await press('批准');
+    expect(cloudConnection.call).not.toHaveBeenCalled();
+    passSettleInterval();
+    await press('批准');
+    expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('approvals.decide', expect.objectContaining({ approvalId: 'next' }));
+  });
+
+  it.each(['queued', 'running'] as const)('reports a viewed question answered elsewhere on %s', (state) => {
+    waitForItem('question', { payload: { questions: [question] } });
+    show();
+    act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud', state }));
+    expect(useToastStore.getState().toasts.map((toast) => toast.title)).toEqual(['已处理']);
+    expect(cloudConnection.call).not.toHaveBeenCalled();
+  });
+
+  it.each(['stop', 'delete', 'handoff', 'another run'])('does not report an answer on %s', (action) => {
+    const store = useCloudTaskStore.getState();
+    const wait = { conversationId: 'cloud', runId: 'first', state: 'waiting', waitingFor: 'outcome',
+      pendingId: 'item', pendingRevision: 0, pendingDetail: outcome } as const;
+    store.applyRunState(wait);
+    show();
+    act(() => {
+      if (action === 'delete') store.setConversations([]);
+      else if (action === 'handoff') store.setConversations([{
+        id: 'cloud', title: 'Report', location: 'device', locationCurrent: true, status: 'running', updatedAt: 2,
+      }]);
+      else {
+        const change = { conversationId: 'cloud', runId: 'second', state: action === 'stop' ? 'stopped' as const : 'running' as const };
+        store.applyRunState(change);
+      }
+    });
+    expect(useToastStore.getState().toasts).toHaveLength(0);
+  });
+
+  it.each(['offline', 'success', 'handled'])('ignores a late %s reply from a previous connection', async (reply) => {
+    const items = [{
+      id: 'cloud', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1,
+      status: 'waiting', waitingFor: 'approval', pending: { id: 'a', revision: 1, detail: { command: 'ls' } },
+    } as const];
+    const state = useCloudTaskStore.getState;
+    state().setConversations(items, connected);
+    const old = pendingReply();
+    show();
+    await press('拒绝');
+    const reconnect = { ...connected, revision: 2 };
+    vi.mocked(cloudConnection.getSnapshot).mockReturnValue(reconnect);
+    act(() => state().setConversations(items, reconnect));
+    expect(state().conversations.cloud.pendingResponse).toBeUndefined();
+    const current = pendingReply();
+    passSettleInterval();
+    await press('批准');
+    await act(async () => {
+      if (reply === 'success') old.resolve({ ok: true });
+      else old.reject(reply === 'handled' ? handled : new CloudDisconnectedError());
+    });
+    expect(state().conversations.cloud.pendingResponse).toBe('busy');
+    expect(screen.getByRole('alertdialog')).toHaveAttribute('data-state', 'open');
+    expect(useToastStore.getState().toasts).toHaveLength(0);
+    await act(async () => current.resolve({ ok: true }));
+    expect(state().conversations.cloud.pendingResponse).toBe('handled');
+  });
+
   it.each(['reply', 'event'])('keeps the busy close control and fades the approval on %s', async (completion) => {
     keepClosingLayersOnScreen();
     const response = pendingReply();

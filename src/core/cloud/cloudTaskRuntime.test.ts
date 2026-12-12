@@ -5,6 +5,7 @@ import { RpcErrorCode } from '@abu/protocol';
 import type { CloudConnection, CloudSnapshot } from './connection';
 import { CloudDisconnectedError, type CloudEvent } from './client';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { useToastStore } from '@/stores/toastStore';
 import type { UploadRecord } from './uploadRecords';
 import type { WriteBackRecorder } from './writeBack';
 import { useMCPStore, type MCPServerEntry } from '@/stores/mcpStore';
@@ -397,6 +398,72 @@ describe('cloud task runtime', () => {
   });
 
   describe('startCloudTaskWatch', () => {
+    it('updates a mirrored conversation after handoff without replacing the latest busy wait', async () => {
+      vi.useFakeTimers();
+      installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
+      const moved = Promise.withResolvers<void>();
+      let moving = false;
+      const { connection, emit } = fakeConnection(async (method) => {
+        if (method === 'cloudFolders.list') return { items: [] };
+        if (method !== 'conversations.list') throw new Error(method);
+        if (!moving) return { items: [{ id: 'c', title: 'Local notes', location: 'device', status: 'finished', updatedAt: 1 }] };
+        await moved.promise;
+        return { items: [{ id: 'c', title: 'Project notes', location: 'cloud', status: 'queued', queuePosition: 0, updatedAt: 2 }] };
+      });
+      const stop = startCloudTaskWatch(connection);
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        const state = useCloudTaskStore.getState;
+        expect(state().conversations.c.location).toBe('device');
+        moving = true;
+        emit({ type: 'run.state', seq: 1, conversationId: 'c', payload: { conversationId: 'c', state: 'queued', queuePosition: 0 } });
+        emit({ type: 'run.state', seq: 2, conversationId: 'c', payload: {
+          conversationId: 'c', state: 'waiting', waitingFor: 'question', pending: { id: 'q', revision: 2, detail: {} },
+        } });
+        expect(state().setPendingResponse(state().conversations.c, 'busy')).toBe(true);
+        moved.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(state().conversations.c).toMatchObject({
+          location: 'cloud', title: 'Project notes', status: 'waiting', waitingFor: 'question',
+          pendingId: 'q', pendingRevision: 2, pendingResponse: 'busy', listRevision: 1,
+        });
+      } finally {
+        stop();
+        vi.useRealTimers();
+      }
+    });
+
+    it('recovers wait titles after a failed list and refreshes on the next event', async () => {
+      vi.useFakeTimers();
+      installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
+      const first = Promise.withResolvers<void>();
+      let reads = 0;
+      const { connection, emit } = fakeConnection(async (method) => {
+        if (method === 'cloudFolders.list') return { items: [] };
+        if (method !== 'conversations.list') throw new Error(method);
+        if (++reads === 1) await first.promise;
+        return { items: [{ id: 'c', title: reads === 2 ? 'Report' : 'Updated', location: 'cloud',
+          status: 'waiting', waitingFor: 'approval', pending: { id: 'b', revision: 1, detail: {} }, updatedAt: 2 }] };
+      });
+      const stop = startCloudTaskWatch(connection);
+      try {
+        const state = useCloudTaskStore.getState;
+        const payload = { conversationId: 'c', state: 'waiting', waitingFor: 'approval', pending: { id: 'b', revision: 1, detail: {} } };
+        emit({ type: 'run.state', seq: 1, conversationId: 'c', payload });
+        first.reject(new Error('List unavailable'));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(state().conversations.c).toMatchObject({ pendingId: 'b', title: 'Report', listRevision: 1 });
+        expect(useToastStore.getState().toasts.map((toast) => toast.title)).toEqual(["Couldn't load the cloud task list."]);
+        emit({ type: 'run.state', seq: 2, conversationId: 'c', payload });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(state().conversations.c).toMatchObject({ pendingId: 'b', title: 'Updated' });
+      } finally {
+        stop();
+        useToastStore.setState({ toasts: [] });
+        vi.useRealTimers();
+      }
+    });
+
     it('reads the server title for a wait created elsewhere after the initial list', async () => {
       vi.useFakeTimers();
       installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });

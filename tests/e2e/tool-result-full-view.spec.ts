@@ -50,8 +50,28 @@ test.afterEach(async () => {
   dataRoot = undefined;
 });
 
+/**
+ * Long output from `node -e` instead of seq / head / tr / /dev/zero, which PowerShell does not have.
+ * Double quotes outside and single quotes inside read the same in zsh, bash and PowerShell.
+ */
+const COUNT_TO_60 = countTo(60);
+const COUNT_TO_30000 = countTo(30000);
+const ONE_LONG_LINE = 'node -e "process.stdout.write(\'a\'.repeat(3000))"';
+
+function countTo(n: number): string {
+  return `node -e "for(let i=1;i<=${n};i++)console.log(i)"`;
+}
+
+/** The plain-language purpose each command carries; a step is titled by it, not by the command. */
+const PURPOSES: Record<string, string> = {
+  [COUNT_TO_60]: '数到六十',
+  'echo hi': '打一声招呼',
+  [ONE_LONG_LINE]: '写出一整行字母',
+  [COUNT_TO_30000]: '数到三万',
+};
+
 function commandCall(id: string, command: string): MockReplyPlan {
-  return { kind: 'tool-call', toolCallId: id, toolName: 'run_command', arguments: { command } };
+  return { kind: 'tool-call', toolCallId: id, toolName: 'run_command', arguments: { command, purpose: PURPOSES[command] } };
 }
 
 function finalReply(): MockReplyPlan {
@@ -197,14 +217,14 @@ async function reopenConversation(): Promise<Page> {
 test('a long result folds to its first and last lines and shows all of it, a short one shows whole, also after a restart', async () => {
   test.setTimeout(240_000);
   const page = await launchInProject(() => [
-    commandCall('call-sixty', 'seq 1 60'),
+    commandCall('call-sixty', COUNT_TO_60),
     commandCall('call-short', 'echo hi'),
     finalReply(),
   ]);
   await runTurn(page);
   await showSteps(page);
 
-  const long = await openBlock(stepRow(page, '执行 seq 1 60'), '结果');
+  const long = await openBlock(stepRow(page, PURPOSES[COUNT_TO_60]), '结果');
   const showAll = long.getByRole('button', { name: '显示全部 60 行', exact: true });
   await expect(showAll).toBeVisible();
   expect(await shownLines(long)).not.toContain('30');
@@ -214,13 +234,13 @@ test('a long result folds to its first and last lines and shows all of it, a sho
   await expect(showAll).toHaveCount(0);
   await shot(page, '02-all');
 
-  const short = await openBlock(stepRow(page, '执行 echo hi'), '结果');
+  const short = await openBlock(stepRow(page, PURPOSES['echo hi']), '结果');
   await expect(short).toContainText('hi');
   await expect(short.getByRole('button', { name: /^显示全部/ })).toHaveCount(0);
 
   const reopened = await reopenConversation();
   await showSteps(reopened);
-  const afterRestart = await openBlock(stepRow(reopened, '执行 seq 1 60'), '结果');
+  const afterRestart = await openBlock(stepRow(reopened, PURPOSES[COUNT_TO_60]), '结果');
   await afterRestart.getByRole('button', { name: '显示全部 60 行', exact: true }).click();
   expect(await shownLines(afterRestart)).toContain('30');
   await shot(reopened, '03-all-after-restart');
@@ -229,13 +249,13 @@ test('a long result folds to its first and last lines and shows all of it, a sho
 test('one long line folds by characters and shows all of it', async () => {
   test.setTimeout(180_000);
   const page = await launchInProject(() => [
-    commandCall('call-line', "head -c 3000 /dev/zero | tr '\\0' a"),
+    commandCall('call-line', ONE_LONG_LINE),
     finalReply(),
   ]);
   await runTurn(page);
   await showSteps(page);
 
-  const area = await openBlock(stepRow(page, "执行 head -c 3000 /dev/ze..."), '结果');
+  const area = await openBlock(stepRow(page, PURPOSES[ONE_LONG_LINE]), '结果');
   const showAll = area.getByRole('button', { name: /^显示全部 \d+ 个字符$/ });
   await expect(showAll).toBeVisible();
   await shot(page, '04-chars-folded');
@@ -243,20 +263,20 @@ test('one long line folds by characters and shows all of it', async () => {
   await expect(area).toContainText('a'.repeat(3000));
 });
 
-test('where Abu read only the start and end of a long output, the result says how many lines it left out', async () => {
+test('where Abu read only the start and end of a long output, the result says how much it left out', async () => {
   test.setTimeout(180_000);
+  // About 170 000 characters: past the one bound a result gets (12 500 tokens), so the middle is cut.
   const page = await launchInProject(() => [
-    commandCall('call-many', 'seq 1 5000'),
+    commandCall('call-many', COUNT_TO_30000),
     finalReply(),
   ]);
   await runTurn(page);
   await showSteps(page);
 
-  const area = await openBlock(stepRow(page, '执行 seq 1 5000'), '结果');
-  await area.getByRole('button', { name: '显示全部 180 行', exact: true }).click();
-  // The output section holds the 5000 numbers; Abu kept 150 + 30.
-  await expect(area.getByText('内容过长，阿布没有读取中间的 4820 行', { exact: true })).toBeVisible();
-  expect(await shownLines(area)).toContain('4999');
+  const area = await openBlock(stepRow(page, PURPOSES[COUNT_TO_30000]), '结果');
+  await area.getByRole('button', { name: /^显示全部 \d+ 行$/ }).click();
+  await expect(area.getByText(/^内容过长，阿布没有读取中间的 \d+ 个字符$/)).toBeVisible();
+  expect(await shownLines(area)).toContain('30000');
   await expect(area).not.toContainText('omitted');
   await shot(page, '05-lines-not-read');
 });
@@ -285,14 +305,14 @@ test('a long error folds and shows all of it', async () => {
 test('a finished step shows all of its result while the turn is still running', async () => {
   test.setTimeout(180_000);
   const page = await launchInProject(() => [
-    commandCall('call-sixty', 'seq 1 60'),
+    commandCall('call-sixty', COUNT_TO_60),
     { kind: 'hold-open', partialText: '正在整理结果' },
   ]);
   await send(page);
   await expect(page.getByText('正在整理结果')).toBeVisible({ timeout: REPLY_TIMEOUT });
   await openGroup(page);
 
-  const area = await openBlock(stepRow(page, '执行 seq 1 60'), '结果');
+  const area = await openBlock(stepRow(page, PURPOSES[COUNT_TO_60]), '结果');
   await area.getByRole('button', { name: '显示全部 60 行', exact: true }).click();
   expect(await shownLines(area)).toContain('30');
   await shot(page, '07-all-while-running');

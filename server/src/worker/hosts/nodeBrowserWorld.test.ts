@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import type { CDPSession } from 'playwright-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createNodeBrowserWorld, NodeBrowserActionError, NOT_SENT_UNANSWERED, SENT_UNANSWERED } from './nodeBrowserWorld';
+import { createNodeBrowserWorld, NodeBrowserActionError, NOT_SENT_UNANSWERED, PageChangedDuringObservation, SENT_UNANSWERED } from './nodeBrowserWorld';
 import { BrowserCommandTimeout, CDP_COMMAND_TIMEOUT_MS } from './cdpLimit';
 
 const NAVIGATED = 'The action was sent and the page navigated to https://approved.test/next. '
@@ -180,7 +180,7 @@ describe('native browser main world identity', () => {
       const result = world.start('click', {}, 1_000).result;
       await vi.advanceTimersByTimeAsync(1_000);
       await expect(result).resolves.toEqual({
-        value: true, navigated: NAVIGATED, document: { frameId: 'native-frame', loaderId: 'another-loader' },
+        value: true, navigated: NAVIGATED, document: { frameId: 'native-frame', loaderId: 'another-loader', url: 'https://approved.test/next?token=secret#part' },
       });
     } finally { world.dispose(); }
   });
@@ -258,8 +258,58 @@ describe('native browser main world identity', () => {
       navigate();
       await expect(operation.cancel(new Error('stopped'))).resolves.toBeUndefined();
       await expect(operation.result).resolves.toEqual({
-        value: true, navigated: NAVIGATED, document: { frameId: 'native-frame', loaderId: 'another-loader' },
+        value: true, navigated: NAVIGATED, document: { frameId: 'native-frame', loaderId: 'another-loader', url: 'https://approved.test/next?token=secret#part' },
       });
+    } finally { world.dispose(); }
+  });
+  it.each(['OBJECT', 'EMBED'] as const)('follows keyboard focus into an %s element that owns a nested document', async nodeName => {
+    const session = Object.assign(new EventEmitter(), {
+      send: vi.fn(async (method: string) => {
+        if (method === 'Page.getFrameTree') {
+          return { frameTree: { frame: { id: 'main', loaderId: 'L1', securityOrigin: 'https://approved.test', url: 'https://approved.test/' } } };
+        }
+        if (method === 'Page.createIsolatedWorld') return { executionContextId: 1 };
+        if (method === 'Runtime.callFunctionOn') return { result: { objectId: 'obj-1' } };
+        if (method === 'DOM.describeNode') {
+          return { node: { nodeName, frameId: 'nested-frame', backendNodeId: 42 } };
+        }
+        if (method === 'Runtime.releaseObject') return {};
+        throw new Error('Unexpected CDP method: ' + method);
+      }),
+    }) as unknown as CDPSession;
+    const world = createNodeBrowserWorld({
+      session, frameId: 'main', rootFrameId: 'main', loaderId: 'L1', frameHandle: 'f0', referenceBase: 0, source: '', assertActive() {},
+    });
+    try {
+      await expect(world.focusTarget()).resolves.toEqual({ frame: 'nested-frame' });
+      await expect(world.focusedNode()).resolves.toBeNull();
+    } finally { world.dispose(); }
+  });
+  it.each([
+    ['the frame left the page before its reading world was made', 'Page.createIsolatedWorld', 'No frame for given id found', true],
+    ['the document left before it was read', 'Runtime.callFunctionOn', 'Cannot find context with specified id', true],
+    ['the browser refused to make the reading world for another reason', 'Page.createIsolatedWorld', 'Could not create isolated world', false],
+    ['the browser refused the read for another reason', 'Runtime.callFunctionOn', 'Internal error', false],
+  ] as const)('reads a document whose read failed because %s', async (_label, failing, message, changed) => {
+    const refusal = new Error(`Protocol error (${failing}): ${message}`);
+    const session = Object.assign(new EventEmitter(), {
+      send: vi.fn(async (method: string) => {
+        if (method === failing) throw refusal;
+        if (method === 'Page.getFrameTree') {
+          return { frameTree: { frame: { id: 'main', loaderId: 'L1', securityOrigin: 'https://approved.test', url: 'https://approved.test/' } } };
+        }
+        if (method === 'Page.createIsolatedWorld') return { executionContextId: 1 };
+        if (method === 'Runtime.callFunctionOn') return { result: { value: 'read' } };
+        throw new Error('Unexpected CDP method: ' + method);
+      }),
+    }) as unknown as CDPSession;
+    const world = createNodeBrowserWorld({
+      session, frameId: 'main', rootFrameId: 'main', loaderId: 'L1', frameHandle: 'f0', referenceBase: 0, source: '', assertActive() {},
+    });
+    try {
+      const failure = await world.inspect(() => document.title).then(() => undefined, (error: unknown) => error);
+      // A change of the page is observed again; any other refusal is the read's failure as the browser gave it.
+      expect([failure instanceof PageChangedDuringObservation, failure === refusal]).toEqual([changed, !changed]);
     } finally { world.dispose(); }
   });
 });

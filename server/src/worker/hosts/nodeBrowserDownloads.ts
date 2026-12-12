@@ -37,8 +37,8 @@ interface Lease {
 export const DOWNLOAD_CLAIM_MS = 3_000;
 
 /** The website a download came from; a `blob:` address names the site that made the file. */
-function downloadOrigin(url: string): string {
-  return new URL(url).origin;
+function downloadOrigin(url: string): string | null {
+  return URL.canParse(url) ? new URL(url).origin : null;
 }
 
 /**
@@ -140,9 +140,10 @@ export async function createNodeBrowserDownloads(options: {
     const abort = () => { observe(record.cancel()); };
     const completion = (async () => {
       try {
-        if (!await verified) {
-          // Another document of the frame began it: it is no result of the action.
-          console.error('[browser] Cancelled a download another document began', downloadOrigin(record.url));
+        const origin = downloadOrigin(record.url);
+        if (!origin || !await verified) {
+          // Another document of the frame or an unparseable address began it: it is no result of the action.
+          console.error('[browser] Cancelled a download another document began', origin ?? 'unknown origin');
           return await discard();
         }
         if (lease) {

@@ -21,6 +21,8 @@ import { BrowserHandoffRequired } from './browserTakeover';
 
 export interface NodeBrowserInvocation {
   readonly approvedConfig: unknown;
+  readonly approved: boolean;
+  readonly expectedTopLoaderId?: string;
   readonly authorization: RuntimeBrowserAuthorization;
   readonly input: Readonly<Record<string, unknown>>;
   readonly signal: AbortSignal;
@@ -31,6 +33,8 @@ export interface NodeBrowserInvocation {
 }
 export interface AuthorizedBrowserCall {
   approvedConfig: unknown;
+  approved: boolean;
+  expectedTopLoaderId?: string;
   browserAuthorization: RuntimeBrowserAuthorization;
   browserOperation: RuntimeBrowserOperationContext;
   uploadBytes: ReadonlyMap<string, Uint8Array>;
@@ -66,6 +70,7 @@ export async function createNodeBrowserCatalog(options: {
 }) {
   const invocations = new AsyncLocalStorage<Invocation>();
   const pending = new Set<Promise<unknown>>();
+  const activeCancellations = new Set<AbortController>();
   const admitted = new Set<string>();
   let closing = false;
   const current = () => {
@@ -126,13 +131,16 @@ export async function createNodeBrowserCatalog(options: {
       assertNodeBrowserUploadArguments(captured.files, authorization.approvedUploadFiles);
     }
     const cancellation = new AbortController();
+    activeCancellations.add(cancellation);
     const signal = AbortSignal.any([options.signal, cancellation.signal,
       ...(context?.abortSignal ? [context.abortSignal] : [])]);
     signal.throwIfAborted();
     if (admitted.has(identity.actionId)) throw new RuntimeCapabilityFailure('This browser action was already admitted');
     admitted.add(identity.actionId);
     const operation = createNodeBrowserOperation({ identity, toolName: name, reportMetadata: call.report });
-    const invocation: Invocation = { authorization, approvedConfig: call.approvedConfig, input: captured, signal, operation, observations: [], failed: false,
+    const invocation: Invocation = { authorization, approvedConfig: call.approvedConfig, approved: call.approved,
+      ...(call.expectedTopLoaderId ? { expectedTopLoaderId: call.expectedTopLoaderId } : {}),
+      input: captured, signal, operation, observations: [], failed: false,
       toolName: name, toolUseId: context.toolCallId!, uploadBytes: call.uploadBytes };
     const meta: Record<string, unknown> = {
       'abu/conversationId': options.conversationId, 'abu/runKey': options.runId,
@@ -182,7 +190,7 @@ export async function createNodeBrowserCatalog(options: {
       options.notifyFailure(failure instanceof RuntimeCapabilityFailure ? failure
         : new RuntimeCapabilityFailure('Browser operation failed', { cause: failure }));
       throw failure;
-    }).finally(() => { pending.delete(completion); });
+    }).finally(() => { activeCancellations.delete(cancellation); pending.delete(completion); });
     pending.add(completion);
     const decisionPromise = Promise.race([
       completion.then(value => ({ state: 'terminal' as const, value }), error => ({ state: 'failed' as const, error })),
@@ -210,7 +218,9 @@ export async function createNodeBrowserCatalog(options: {
       return (await invocation.reply).result;
     };
     if (classifyBrowserTool(name, input) === 'read-only') return invoke();
-    const site = call.browserAuthorization.expectedOrigin ?? '';
+    const frameId = name === 'abu-browser__execute_js' && typeof input.frameId === 'string' ? input.frameId : undefined;
+    const site = (frameId ? call.browserAuthorization.expectedFrameOrigins?.[frameId] : undefined)
+      ?? call.browserAuthorization.expectedOrigin ?? '';
     let suspended: RuntimeSuspended | undefined;
     const result = await runExternalOperation(options.daemon, { toolName: name, toolUseId: context.toolCallId,
       input: { site, argumentsDigest: externalInputDigest(input) } }, () => invoke().then(undefined, error => {
@@ -229,6 +239,7 @@ export async function createNodeBrowserCatalog(options: {
   }));
   return Object.freeze({ tools, owns: (name: string) => names.has(name), execute, startInvocation, async close(): Promise<void> {
     closing = true;
+    for (const cancellation of activeCancellations) cancellation.abort(new Error('Browser is closed.'));
     await Promise.allSettled([...pending]);
     await client.close();
     await server.close();

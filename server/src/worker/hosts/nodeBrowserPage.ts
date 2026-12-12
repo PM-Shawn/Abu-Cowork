@@ -2,7 +2,7 @@ import type { BrowserContext, CDPSession, Frame, Page } from 'playwright-core';
 import { RuntimeCapabilityFailure } from '@/core/tools/runtimeCapabilityFailure';
 import { normalizeBrowserOrigin } from '@/core/permissions/browserToolPolicy';
 import { createNodeBrowserWorld, PageChangedDuringObservation } from './nodeBrowserWorld';
-import { limitCommands } from './cdpLimit';
+import { BrowserCommandTimeout, CDP_COMMAND_TIMEOUT_MS, limitCommands } from './cdpLimit';
 
 interface FrameTree {
   frame: { id: string; loaderId: string; securityOrigin: string; url: string };
@@ -56,6 +56,8 @@ export function createNodeBrowserFrameObservations() {
       sessions.set(session, { revision: next(), frames: new Map() });
     },
     begin(session: object) { return state(session).revision; },
+    touch(session: object) { state(session).revision++; },
+    invalidateFrame(frameId: string) { invalidate(frameId, false); },
     observe(session: object, revision: number, frameId: string, loaderId: string, parentId?: string) {
       const current = state(session);
       const previous = current.frames.get(frameId);
@@ -153,6 +155,10 @@ function frameElementShown(element: Node): boolean {
 /** How many times a frame scan is taken before a page that never holds still fails it. */
 const SCAN_ATTEMPTS = 20;
 const SHARED_SESSION ='This frame does not have a separate CDP session, it is a part of the parent frame\'s session';
+/** True when the page or frame a command was sent to closed before it answered. */
+function targetClosed(error: unknown): boolean {
+  return error instanceof Error && error.message.includes('Target page, context or browser has been closed');
+}
 export interface NodeBrowserDialogOpening {
   frameId: string;
   type: string;
@@ -221,7 +227,8 @@ export async function createNodeBrowserPage(options: {
   const observations = createNodeBrowserFrameObservations();
   let dialogSequence = 0;
   const sessions = new Map<Frame, CDPSession>();
-  const enabledSessions = new WeakSet<CDPSession>();
+  const enablingSessions = new WeakMap<CDPSession, Promise<unknown>>();
+  const rawSends = new WeakMap<CDPSession, CDPSession['send']>();
   let relations = new Map<string, FrameRelation>();
   const records = new Map<string, { nativeId: string; loaderId: string; frameId: string; referenceBase: number;
     session: CDPSession; generation: number; world: ReturnType<typeof createNodeBrowserWorld>; origin: string | null; url: string }>();
@@ -229,6 +236,8 @@ export async function createNodeBrowserPage(options: {
   /** A dialog of the page is open; the browser answers no command that reaches the paused renderer until it closes. */
   let dialogShown = false;
   let openDialogFrameId: string | undefined;
+  let topRendererDialogPaused = false;
+  const dialogOpeningWaiters = new Set<(frameId: string) => void>();
   function observeEvent<Event>(observe: (event: Event) => void): (event: Event) => void {
     return event => {
       if (observationFailure) return;
@@ -246,12 +255,20 @@ export async function createNodeBrowserPage(options: {
     const navigated = observeEvent((event: { frame: FrameTree['frame'] & { parentId?: string } }) => {
       observations.navigate(owned, event.frame.id, event.frame.loaderId, event.frame.parentId);
     });
+    const navigatedWithinDocument = observeEvent((event: { frameId: string; url: string }) => {
+      observations.touch(owned);
+      const record = records.get(event.frameId);
+      if (!record || record.session !== owned) return;
+      record.url = event.url;
+      observed = observed.map(row => row.frameId === record.frameId ? { ...row, url: event.url } : row);
+    });
     const attached = observeEvent((event: { frameId: string; parentFrameId: string }) => { observations.attach(owned, event.frameId, event.parentFrameId); });
     const detached = observeEvent((event: { frameId: string }) => { observations.detach(owned, event.frameId); });
     const opening = observeEvent((event: { frameId: string; type: string; message: string; defaultPrompt?: string }) => {
       if (owned !== session) return;
       dialogShown = true;
       openDialogFrameId = event.frameId;
+      for (const notify of dialogOpeningWaiters) notify(event.frameId);
       if (!Number.isSafeInteger(++dialogSequence)) throw new RuntimeCapabilityFailure('Browser dialog identities exhausted');
       const captured: NodeBrowserDialogOpening = { ...event, session: owned, dialogSequence };
       if (!dialogs.has(event.frameId)) dialogs.set(event.frameId, captured);
@@ -261,11 +278,15 @@ export async function createNodeBrowserPage(options: {
       if (owned !== session) return;
       dialogShown = false;
       openDialogFrameId = undefined;
+      if (records.get(event.frameId)?.loaderId.startsWith('dialog:')) {
+        observations.invalidateFrame(event.frameId);
+      }
       const original = dialogs.get(event.frameId);
       dialogs.delete(event.frameId);
       for (const listener of closedListeners) listener({ ...event, session: owned, dialogSequence: original?.dialogSequence });
     });
     owned.on('Page.frameNavigated', navigated);
+    owned.on('Page.navigatedWithinDocument', navigatedWithinDocument);
     owned.on('Page.frameAttached', attached);
     owned.on('Page.frameDetached', detached);
     owned.on('Page.javascriptDialogOpening', opening);
@@ -273,12 +294,17 @@ export async function createNodeBrowserPage(options: {
     unobserve.set(owned, () => {
       owned.off('Page.javascriptDialogOpening', opening);
       owned.off('Page.javascriptDialogClosed', closed);
-      owned.off('Page.frameNavigated', navigated); owned.off('Page.frameDetached', detached); owned.off('Page.frameAttached', attached);
+      owned.off('Page.frameNavigated', navigated);
+      owned.off('Page.navigatedWithinDocument', navigatedWithinDocument);
+      owned.off('Page.frameDetached', detached); owned.off('Page.frameAttached', attached);
       observations.close(owned); dialogs.clear();
     });
     owned.once('close', () => { unobserve.get(owned)?.(); unobserve.delete(owned); });
   }
-  const session = limitCommands(await context.newCDPSession(page));
+  const rawMainSession = await context.newCDPSession(page);
+  const rawMainSend = rawMainSession.send.bind(rawMainSession);
+  const session = limitCommands(rawMainSession);
+  rawSends.set(session, rawMainSend);
   observeSession(session);
   // The browser answers this while the page holds a dialog or a navigation of its top document is pending.
   const mainFrameId = (await session.send('Target.getTargetInfo')).targetInfo.targetId;
@@ -317,12 +343,67 @@ export async function createNodeBrowserPage(options: {
   let scanning: ReturnType<typeof scanFrames> | undefined;
   /** The frames of the last completed scan. */
   let observed: readonly FrameRow[] = [];
+  /** Queues Page.enable without a command timeout so a dialog-paused renderer completes it once the dialog closes. */
+  function ensurePageEnabled(ownedSession: CDPSession): Promise<unknown> {
+    let enabling = enablingSessions.get(ownedSession);
+    if (!enabling) {
+      enabling = rawSends.get(ownedSession)!('Page.enable');
+      enablingSessions.set(ownedSession, enabling);
+      void enabling.then(undefined, cause => {
+        if (released || page.isClosed() || !unobserve.has(ownedSession)) return;
+        observationFailure ??= cause instanceof RuntimeCapabilityFailure ? cause
+          : new RuntimeCapabilityFailure('Browser observation failed', { cause });
+        options.notifyFailure(observationFailure);
+      });
+    }
+    return enabling;
+  }
+  /** Waits for a renderer-thread CDP command until it answers, times out, or a matching dialog pauses that renderer. */
+  function awaitUntilDialog<T>(
+    ownedSession: CDPSession,
+    work: Promise<T>,
+    limitWhat: string,
+    pausedBy: (frameId: string) => boolean,
+  ): Promise<{ paused: true } | { paused: false; value: T }> {
+    let detached = false;
+    void work.then(undefined, cause => {
+      if (!detached || released || page.isClosed() || !unobserve.has(ownedSession)) return;
+      observationFailure ??= cause instanceof RuntimeCapabilityFailure ? cause
+        : new RuntimeCapabilityFailure('Browser observation failed', { cause });
+      options.notifyFailure(observationFailure);
+    });
+    if (openDialogFrameId !== undefined && pausedBy(openDialogFrameId)) {
+      detached = true;
+      return Promise.resolve({ paused: true });
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onDialog!: (frameId: string) => void;
+    const dialogPaused = new Promise<{ paused: true }>(resolve => {
+      onDialog = frameId => {
+        if (!pausedBy(frameId)) return;
+        detached = true;
+        resolve({ paused: true });
+      };
+      dialogOpeningWaiters.add(onDialog);
+    });
+    const expired = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        detached = true;
+        reject(new BrowserCommandTimeout(`${limitWhat} was not answered within ${CDP_COMMAND_TIMEOUT_MS} ms`));
+      }, CDP_COMMAND_TIMEOUT_MS);
+    });
+    const done = work.then((value): { paused: false; value: T } => ({ paused: false, value }));
+    return Promise.race([done, dialogPaused, expired]).finally(() => {
+      clearTimeout(timer);
+      dialogOpeningWaiters.delete(onDialog);
+    });
+  }
   /** A scan that a frame event interrupted is taken again; a page whose embedded documents keep reloading still settles. */
   async function stableScan() {
     for (let attempt = 1; ; attempt++) {
       const [scanned] = await Promise.allSettled([scanFrames()]);
       if (scanned.status === 'fulfilled') return scanned.value;
-      if (!(scanned.reason instanceof PageChangedDuringObservation) || dialogShown || attempt >= SCAN_ATTEMPTS) throw scanned.reason;
+      if (!(scanned.reason instanceof PageChangedDuringObservation) || topRendererDialogPaused || attempt >= SCAN_ATTEMPTS) throw scanned.reason;
     }
   }
   function frames() {
@@ -333,25 +414,35 @@ export async function createNodeBrowserPage(options: {
       () => { if (scanning === original) scanning = undefined; });
     return original;
   }
-  async function isSandboxedFrameOwner(ownerSession: CDPSession, nativeFrameId: string): Promise<boolean> {
-    const { backendNodeId } = await ownerSession.send('DOM.getFrameOwner', { frameId: nativeFrameId });
-    const { node } = await ownerSession.send('DOM.describeNode', { backendNodeId, depth: 0 });
-    const attributes = node.attributes ?? [];
-    for (let index = 0; index < attributes.length; index += 2) {
-      if (attributes[index].toLowerCase() === 'sandbox') {
-        return !attributes[index + 1].toLowerCase().split(/\s+/).includes('allow-same-origin');
-      }
+  /** The document's actual security origin from the browser process; opaque origins report 'null'. */
+  async function frameSecurityOrigin(targetSession: CDPSession, nativeFrameId: string): Promise<string> {
+    const [result] = await Promise.allSettled([
+      targetSession.send('Storage.getStorageKey', { frameId: nativeFrameId }),
+    ]);
+    if (result.status === 'rejected') {
+      if (result.reason instanceof Error && result.reason.message.includes('opaque origin')) return 'null';
+      throw result.reason;
     }
-    return false;
+    const originPart = result.value.storageKey.split('^')[0];
+    return normalizeBrowserOrigin(originPart) ?? 'null';
   }
-  function treeContains(tree: FrameTree, nativeFrameId: string): boolean {
-    if (tree.frame.id === nativeFrameId) return true;
-    return (tree.childFrames ?? []).some(child => treeContains(child, nativeFrameId));
+  /** Verifies every claimed web origin in `tree` against Chromium's actual storage key, catching sandboxed opaque documents. */
+  async function verifyTreeOrigins(currentSession: CDPSession, tree: FrameTree): Promise<void> {
+    const nodes: FrameTree[] = [];
+    const collect = (node: FrameTree) => {
+      if (normalizeBrowserOrigin(node.frame.securityOrigin) !== null) nodes.push(node);
+      for (const child of node.childFrames ?? []) collect(child);
+    };
+    collect(tree);
+    await Promise.all(nodes.map(async node => {
+      node.frame.securityOrigin = await frameSecurityOrigin(currentSession, node.frame.id);
+    }));
   }
   async function scanFrames() {
     check();
+    topRendererDialogPaused = false;
     const revisions = new Map<CDPSession, number>([[session, observations.begin(session)]]);
-    const remote = new Map<string, { tree: FrameTree; session: CDPSession; parentId: string; dialogPaused?: boolean }>();
+    const remote = new Map<string, { tree: FrameTree; session: CDPSession; parentId: string }>();
     const roots = new Map<CDPSession, string>();
     const actualFrames = page.frames();
     if (actualFrames.length > 64) throw new RuntimeCapabilityFailure('Browser page contains too many frames');
@@ -359,12 +450,16 @@ export async function createNodeBrowserPage(options: {
       if (frame === page.mainFrame()) continue;
       let targetSession = sessions.get(frame);
       if (!targetSession) {
-        try { targetSession = limitCommands(await context.newCDPSession(frame)); }
+        let rawSession: CDPSession;
+        try { rawSession = await context.newCDPSession(frame); }
         catch (error) {
           check();
           if (!(error instanceof Error) || ![SHARED_SESSION, `browserContext.newCDPSession: ${SHARED_SESSION}`].includes(error.message)) throw error;
           continue;
         }
+        const rawSend = rawSession.send.bind(rawSession);
+        targetSession = limitCommands(rawSession);
+        rawSends.set(targetSession, rawSend);
         sessions.set(frame, targetSession);
         observeSession(targetSession);
         const ownedSession = targetSession;
@@ -379,21 +474,33 @@ export async function createNodeBrowserPage(options: {
       if (frame.isDetached() || !page.frames().includes(frame) || target.type !== 'iframe' || !target.parentFrameId) {
         throw new RuntimeCapabilityFailure('Browser embedded document identity changed');
       }
-      if (openDialogFrameId === target.targetId) {
-        // The OOPIF renderer is paused in a JS dialog, so Page.enable and Page.getFrameTree cannot answer until it
-        // closes; Target.getTargetInfo comes from the browser process with the committed URL and parent frame.
-        const tree: FrameTree = {
-          frame: { id: target.targetId, loaderId: `dialog:${dialogSequence}`, securityOrigin: normalizeBrowserOrigin(target.url) ?? 'null', url: target.url },
+      const enabling = ensurePageEnabled(targetSession);
+      let tree: FrameTree | undefined;
+      const enabled = await awaitUntilDialog(targetSession, enabling, 'Browser command Page.enable', id => id === target.targetId);
+      if (!enabled.paused) {
+        const fetched = await awaitUntilDialog<{ frameTree: FrameTree }>(
+          targetSession,
+          rawSends.get(targetSession)!('Page.getFrameTree') as Promise<{ frameTree: FrameTree }>,
+          'Browser command Page.getFrameTree',
+          id => id === target.targetId,
+        );
+        if (!fetched.paused) tree = fetched.value.frameTree;
+      }
+      if (!tree) {
+        const pausedTarget = (await targetSession.send('Target.getTargetInfo')).targetInfo;
+        const securityOrigin = await frameSecurityOrigin(targetSession, pausedTarget.targetId);
+        check();
+        if (frame.isDetached() || !page.frames().includes(frame) || pausedTarget.type !== 'iframe' || !pausedTarget.parentFrameId) {
+          throw new RuntimeCapabilityFailure('Browser embedded document identity changed');
+        }
+        const pausedTree: FrameTree = {
+          frame: { id: pausedTarget.targetId, loaderId: `dialog:${dialogSequence}`, securityOrigin, url: pausedTarget.url },
         };
-        remote.set(tree.frame.id, { tree, session: targetSession, parentId: target.parentFrameId, dialogPaused: true });
-        roots.set(targetSession, tree.frame.id);
+        remote.set(pausedTree.frame.id, { tree: pausedTree, session: targetSession, parentId: pausedTarget.parentFrameId });
+        roots.set(targetSession, pausedTree.frame.id);
         continue;
       }
-      if (!enabledSessions.has(targetSession)) {
-        await targetSession.send('Page.enable');
-        enabledSessions.add(targetSession);
-      }
-      const tree = (await targetSession.send('Page.getFrameTree')).frameTree;
+      await verifyTreeOrigins(targetSession, tree);
       check();
       if (frame.isDetached() || !page.frames().includes(frame) || target.targetId !== tree.frame.id) {
         throw new RuntimeCapabilityFailure('Browser embedded document identity changed');
@@ -404,19 +511,23 @@ export async function createNodeBrowserPage(options: {
     // When a dialog belongs to a frame in the top renderer process, the top renderer is paused
     // and Page.getFrameTree cannot answer until the dialog closes.
     if (openDialogFrameId !== undefined && !remote.has(openDialogFrameId)) {
+      topRendererDialogPaused = observations.begin(session) === revisions.get(session);
       throw new PageChangedDuringObservation('Browser page holds a dialog while its frames are read');
     }
-    const original = (await session.send('Page.getFrameTree')).frameTree;
+    const fetchedOriginal = await awaitUntilDialog<{ frameTree: FrameTree }>(
+      session,
+      rawSends.get(session)!('Page.getFrameTree') as Promise<{ frameTree: FrameTree }>,
+      'Browser command Page.getFrameTree',
+      id => !remote.has(id),
+    );
+    if (fetchedOriginal.paused) {
+      topRendererDialogPaused = observations.begin(session) === revisions.get(session);
+      throw new PageChangedDuringObservation('Browser page holds a dialog while its frames are read');
+    }
+    const original = fetchedOriginal.value.frameTree;
+    await verifyTreeOrigins(session, original);
     // The top frame of each session: a navigation it requests holds back the commands of the whole session.
     roots.set(session, original.frame.id);
-    for (const entry of remote.values()) {
-      if (!entry.dialogPaused) continue;
-      const ownerSession = remote.get(entry.parentId)?.session ?? (treeContains(original, entry.parentId) ? session : undefined);
-      if (!ownerSession) throw new PageChangedDuringObservation('Browser embedded document parent is unavailable');
-      if (await isSandboxedFrameOwner(ownerSession, entry.tree.frame.id)) {
-        entry.tree.frame.securityOrigin = 'null';
-      }
-    }
     const rows: FrameRow[] = [];
     const live = new Set<string>();
     const webOrigin = normalizeBrowserOrigin;
@@ -455,7 +566,17 @@ export async function createNodeBrowserPage(options: {
     };
     visit(original, session);
     if ([...remote.keys()].some(id => !live.has(id))) throw new RuntimeCapabilityFailure('An embedded document has no confirmed parent');
-    const current = (await session.send('Page.getFrameTree')).frameTree.frame;
+    const fetchedCurrent = await awaitUntilDialog<{ frameTree: FrameTree }>(
+      session,
+      rawSends.get(session)!('Page.getFrameTree') as Promise<{ frameTree: FrameTree }>,
+      'Browser command Page.getFrameTree',
+      id => !remote.has(id),
+    );
+    if (fetchedCurrent.paused) {
+      topRendererDialogPaused = observations.begin(session) === revisions.get(session);
+      throw new PageChangedDuringObservation('Browser page holds a dialog while its frames are read');
+    }
+    const current = fetchedCurrent.value.frameTree.frame;
     check();
     if (current.id !== original.frame.id || current.loaderId !== original.frame.loaderId) {
       throw new PageChangedDuringObservation('Browser document changed during observation');
@@ -495,7 +616,9 @@ export async function createNodeBrowserPage(options: {
     if (!observed || observed.loaderId !== record.loaderId || observed.generation !== record.generation) {
       return { status: 'stale' };
     }
-    if (!record.origin) return { status: 'unconfirmed' };
+    if (!record.origin) {
+      return record.url === '' || record.url === 'about:blank' ? { status: 'stale' } : { status: 'unconfirmed' };
+    }
     const confirmed: ConfirmedDialogSource = {
       frameId: opening.frameId, session: opening.session, frameSession: record.session, relation,
       loaderId: observed.loaderId, generation: observed.generation,
@@ -548,6 +671,18 @@ export async function createNodeBrowserPage(options: {
       openingListeners.add(opening); closedListeners.add(closed);
       return () => { openingListeners.delete(opening); closedListeners.delete(closed); };
     },
+    /**
+     * Stops new scripts in every document of the page; each command has the browser command limit. A document whose
+     * page or frame closed before the command answered runs no script.
+     */
+    async disableScripts(): Promise<void> {
+      if (released || page.isClosed()) return;
+      const settled = await Promise.allSettled([session, ...sessions.values()]
+        .map(target => target.send('Emulation.setScriptExecutionDisabled', { value: true })));
+      const errors = settled.flatMap(result => result.status === 'rejected' && !targetClosed(result.reason) ? [result.reason] : []);
+      if (errors.length === 1) throw errors[0];
+      if (errors.length > 1) throw new AggregateError(errors, 'Browser scripts could not be disabled');
+    },
     dispose(): void {
     released = true;
     session.off('Page.frameStartedNavigating', startedNavigating);
@@ -558,7 +693,7 @@ export async function createNodeBrowserPage(options: {
     for (const record of records.values()) record.world.dispose();
     records.clear();
     for (const release of unobserve.values()) release();
-    unobserve.clear(); openingListeners.clear(); closedListeners.clear();
+    unobserve.clear(); openingListeners.clear(); closedListeners.clear(); dialogOpeningWaiters.clear();
   } });
 }
 

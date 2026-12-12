@@ -26,10 +26,10 @@ export interface NodeBrowserActionOutcome {
   navigated?: string;
   opening?: boolean;
   stopped?: boolean;
-  document?: { frameId: string; loaderId: string };
+  document?: { frameId: string; loaderId: string; url: string; securityOrigin?: string };
 }
 
-const NOT_SENT = 'The page changed before the action was sent; the action did not run. Take a fresh snapshot before acting.';
+export const NOT_SENT = 'The page changed before the action was sent; the action did not run. Take a fresh snapshot before acting.';
 /** The browser left a command unanswered before the action reached the page. */
 export const NOT_SENT_UNANSWERED = 'The browser did not answer before the action was sent; the action did not run. Observe the page again later.';
 /** The browser left a command unanswered after the action reached the page. */
@@ -50,6 +50,10 @@ const PAGE_CODE_TIMEOUT_MS = 60_000;
 /** True when the browser refused an evaluation because its context was gone before it ran. */
 function contextMissing(error: unknown): boolean {
   return error instanceof Error && error.message.includes('Cannot find context with specified id');
+}
+/** True when the browser refused a command because the frame it names had left the page. */
+function frameMissing(error: unknown): boolean {
+  return error instanceof Error && error.message.includes('No frame for given id found');
 }
 
 /** Origin and path of an address; query and fragment can carry the page's secrets. */
@@ -190,7 +194,7 @@ export function createNodeBrowserWorld(options: {
     let navigating: string | undefined;
     let committed: string | undefined;
     // The document the requested navigation committed.
-    let reached: { frameId: string; loaderId: string } | undefined;
+    let reached: { frameId: string; loaderId: string; url: string; securityOrigin?: string } | undefined;
     let left = false;
     const seen = Promise.withResolvers<void>();
     const settled = Promise.withResolvers<'settled'>();
@@ -202,13 +206,20 @@ export function createNodeBrowserWorld(options: {
         seen.resolve();
       }
     };
-    const onNavigated = (event: { frame: { id: string; loaderId: string; url: string } }) => {
+    const onNavigated = (event: { frame: { id: string; loaderId: string; url: string; securityOrigin?: string } }) => {
       if (mine(event.frame.id)) {
         if (event.frame.loaderId !== options.loaderId) committed = event.frame.url;
       } else if (navigating !== undefined && event.frame.id === navigating) {
         committed = event.frame.url;
       } else return;
-      if (committed !== undefined && navigating === event.frame.id) reached = { frameId: event.frame.id, loaderId: event.frame.loaderId };
+      if (committed !== undefined && navigating === event.frame.id) {
+        reached = {
+          frameId: event.frame.id,
+          loaderId: event.frame.loaderId,
+          url: event.frame.url,
+          ...(event.frame.securityOrigin !== undefined ? { securityOrigin: event.frame.securityOrigin } : {}),
+        };
+      }
       settled.resolve('settled');
     };
     const onDetached = (event: { frameId: string }) => { if (mine(event.frameId)) { left = true; settled.resolve('settled'); } };
@@ -341,11 +352,25 @@ export function createNodeBrowserWorld(options: {
     return (await options.session.send('Page.createIsolatedWorld', { frameId: options.frameId, worldName: 'abu-browser-inspection' }))
       .executionContextId;
   }
+  /**
+   * Reads this world's document in a world of its own. The frame leaving the page before that world is made, or the
+   * document leaving before it is read, is a change of the page the caller observes again.
+   */
   async function inspect<T>(read: () => T): Promise<T> {
     const before = await currentFrame();
-    const result = await options.session.send('Runtime.callFunctionOn', {
-      executionContextId: await inspectionWorld(), functionDeclaration: read.toString(), returnByValue: true,
-    });
+    const [created] = await Promise.allSettled([inspectionWorld()]);
+    if (created.status === 'rejected' && frameMissing(created.reason)) {
+      throw new PageChangedDuringObservation('Browser frame left the page during inspection');
+    }
+    if (created.status === 'rejected') throw created.reason;
+    const [called] = await Promise.allSettled([options.session.send('Runtime.callFunctionOn', {
+      executionContextId: created.value, functionDeclaration: read.toString(), returnByValue: true,
+    })]);
+    if (called.status === 'rejected' && contextMissing(called.reason)) {
+      throw new PageChangedDuringObservation('Browser document changed during inspection');
+    }
+    if (called.status === 'rejected') throw called.reason;
+    const result = called.value;
     if (result.exceptionDetails || (await currentFrame()).url !== before.url) {
       throw new PageChangedDuringObservation('Browser document changed during inspection');
     }
@@ -380,7 +405,9 @@ export function createNodeBrowserWorld(options: {
       for (let depth = 0; objectId; depth++) {
         if (depth > 32) throw new RuntimeCapabilityFailure('Focused element exceeds the shadow root limit');
         const { node } = await options.session.send('DOM.describeNode', { objectId, depth: 1, pierce: true });
-        if (node.nodeName === 'IFRAME' || node.nodeName === 'FRAME') return { frame: node.frameId };
+        if (node.nodeName === 'IFRAME' || node.nodeName === 'FRAME' || node.frameId !== undefined || node.contentDocument !== undefined) {
+          return { frame: node.frameId };
+        }
         // The browser's own shadow root of a control (the parts of a date field) belongs to that control.
         const shadow = node.shadowRoots?.find(root => root.shadowRootType !== 'user-agent');
         // A shadow host whose own tree holds the focus passes it on to the element focused there.

@@ -31,17 +31,19 @@ function documentSignals(): PageSignals {
 }
 
 /**
- * The sign-in or verification the page shows. An embedded document that leaves while it is read is passed over: the
- * one that replaces it has not loaded yet. A top document that leaves makes the whole page read again.
+ * The sign-in or verification the page shows. Every document of the page is read at once, so a browser that answers
+ * slowly reads the page in the time one document takes. An embedded document that leaves while it is read is passed
+ * over: the one that replaces it has not loaded yet. A top document that leaves makes the whole page read again.
  */
 export async function inspectBrowserWait(page: NodeBrowserPage, observed?: readonly { url: string; frameId: string; origin: string | null }[]) {
   for (let attempt = 1; ; attempt++) {
     const matches = [];
     let topChanged = false;
-    for (const frame of observed && attempt === 1 ? observed : await page.frames()) {
-      if (!frame.origin) continue;
-      const target = page.resolve(frame.frameId);
-      const [inspected] = await Promise.allSettled([target.world.inspect(documentSignals)]);
+    const frames = (observed && attempt === 1 ? observed : await page.frames()).filter(frame => frame.origin);
+    const targets = frames.map(frame => page.resolve(frame.frameId));
+    const results = await Promise.allSettled(targets.map(target => target.world.inspect(documentSignals)));
+    for (const [index, inspected] of results.entries()) {
+      const frame = frames[index];
       if (inspected.status === 'rejected') {
         if (!(inspected.reason instanceof PageChangedDuringObservation)) throw inspected.reason;
         if (frame.frameId !== 'f0') continue;
@@ -52,7 +54,7 @@ export async function inspectBrowserWait(page: NodeBrowserPage, observed?: reado
       const signals = inspected.value;
       signals.resources.push(frame.url);
       const kind = browserWaitReason(signals);
-      if (kind) matches.push({ kind, target } as const);
+      if (kind) matches.push({ kind, target: targets[index] } as const);
     }
     if (!topChanged) return matches.find(match => match.kind === 'verification') ?? matches[0] ?? null;
   }

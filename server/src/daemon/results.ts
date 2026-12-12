@@ -9,7 +9,7 @@ import { RpcFailure } from '../link/rpcFailure';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
 import { inFolder } from './heldFolder';
-import { nameKey, namesInside, resolveInside, workspaceDirectory } from './workspaces';
+import { nameKey, namesInside, rejectReservedConversationId, resolveInside, workspaceDirectory } from './workspaces';
 
 type ChangesResult = z.input<(typeof methods)['results.changes']['result']>;
 type Change = ChangesResult['changes'][number];
@@ -199,6 +199,7 @@ interface ManifestRow { path: string; kind: 'file' | 'symlink'; size: number; sh
 
 export function createResults(store: Store, transfers: TransferRegistry) {
   function conversation(conversationId: string) {
+    rejectReservedConversationId(conversationId);
     const row = store.db.prepare(`SELECT workspace_kind, workspace_id, origin_device_id, result_revision FROM conversations
       WHERE id = ? AND deleted_at IS NULL`).get(conversationId) as {
         workspace_kind: 'upload' | 'cloudFolder' | 'empty' | null; workspace_id: string | null; origin_device_id: string | null; result_revision: number;

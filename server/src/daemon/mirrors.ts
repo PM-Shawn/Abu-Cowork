@@ -9,6 +9,7 @@ import { RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter, MethodContext } from '../link/session';
 import type { Store } from '../store/store';
 import { conversationDirectory } from './runState';
+import { rejectReservedConversationId } from './workspaces';
 
 const indexSchema = z.object({ version: z.literal(1), entries: z.record(z.string(), z.object({
   id: z.string(), title: z.string(), createdAt: z.int().nonnegative(), updatedAt: z.int().nonnegative(),
@@ -96,6 +97,7 @@ function saveCursor(store: Store, id: string, deviceId: string, lines: number, b
 }
 
 export function conversationEntry(id: string, index: unknown) {
+  rejectReservedConversationId(id);
   const parsed = indexSchema.safeParse(index);
   if (!isConversationId(id) || !parsed.success || Object.keys(parsed.data.entries).length !== 1 ||
       !Object.hasOwn(parsed.data.entries, id) || parsed.data.entries[id].id !== id) {
@@ -170,10 +172,12 @@ export function registerMirrorMethods(router: MethodRouter, store: Store, events
     return { ok: true as const };
   }
   router.register('conversations.mirror', (params, context) => {
+    rejectReservedConversationId(params.id);
     store.db.prepare('DELETE FROM mirror_chunks WHERE device_id=? AND conversation_id=?').run(context.device.deviceId, params.id);
     return append(params, context);
   });
   router.register('conversations.mirror.chunk', ({ conversationId, offset, transferId, last, data }, context) => {
+    rejectReservedConversationId(conversationId);
     const { deviceId } = context.device;
     const clear = store.db.prepare('DELETE FROM mirror_chunks WHERE device_id=? AND conversation_id=?');
     if (!offset) clear.run(deviceId, conversationId);

@@ -110,7 +110,9 @@ export class LocalEnvDriver implements EnvDriver {
         });
         environment.processes.add(child);
         queueMicrotask(this.onExec);
+        let exited = false;
         const exit = new Promise<number>((resolve, reject) => child.once('close', (code, signal) => {
+          exited = true;
           environment.processes.delete(child);
           if (signal === 'SIGKILL' && environment.state === 'reclaimed') reject(new Error('Environment disconnected'));
           else resolve(code ?? 128);
@@ -120,7 +122,11 @@ export class LocalEnvDriver implements EnvDriver {
           stdout: child.stdout!.pipe(new PassThrough()),
           stderr: child.stderr!.pipe(new PassThrough()),
           exit,
-          terminate: async () => { child.kill('SIGTERM'); },
+          terminate: async () => {
+            if (exited || child.exitCode !== null || child.signalCode !== null) throw new Error('Unknown command');
+            if (environment.state !== 'running') throw new Error(`Environment is ${environment.state}`);
+            child.kill('SIGTERM');
+          },
         };
       },
       file: {

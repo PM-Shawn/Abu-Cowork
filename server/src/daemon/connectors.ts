@@ -7,7 +7,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { methods } from '@abu/protocol';
 import type { DeviceToolDefinition } from '@abu/protocol/worker';
 import type { z } from 'zod';
-import { environmentLimits, proxyEnvironment, type EnvHandle, type ExecSession } from '../env/driver';
+import { CONNECTOR_ENVIRONMENT_PREFIX, environmentLimits, proxyEnvironment, type EnvHandle, type ExecSession } from '../env/driver';
 import { permittedAddresses } from '../env/egressProxy';
 import { selectProbeDriver } from '../env/select';
 import type { Store } from '../store/store';
@@ -22,8 +22,7 @@ export type DeviceConnectors = NonNullable<z.output<typeof methods['migration.ap
 
 /** How long a connector may take to start and list its tools, in a probe and at a run's start. */
 export const PROBE_TIMEOUT_MS = 60_000;
-/** Every connector environment's id starts with it, in a probe and in a run. */
-export const CONNECTOR_ENVIRONMENT_PREFIX = 'connector-';
+export { CONNECTOR_ENVIRONMENT_PREFIX };
 const STDIO_PROBE_BYTES = 8 * 1024 * 1024;
 
 export function replaceDeviceTools(store: Store, deviceId: string, entries: DeviceConnectors): void {

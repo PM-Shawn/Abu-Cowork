@@ -6,7 +6,7 @@ import type { z } from 'zod';
 import type { MethodRouter, SessionRegistry } from '../link/session';
 import { RpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
-import { environmentId, type Workspace } from '../env/driver';
+import { environmentId, isConnectorEnvironmentId, type Workspace } from '../env/driver';
 import { queuePositions } from './queue';
 import { pendingItems } from './waits';
 import type { RunService } from './runs';
@@ -15,8 +15,16 @@ type WorkspaceKind = Workspace['kind'];
 type CreateParams = z.output<(typeof methods)['tasks.create']['params']>;
 type ConversationItem = z.input<(typeof methods)['conversations.list']['result']>['items'][number];
 
+/** Rejects a conversation or workspace id that collides with the connector environment prefix. */
+export function rejectReservedConversationId(id: string): void {
+  if (isConnectorEnvironmentId(id)) {
+    throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid conversation id');
+  }
+}
+
 /** The folder a task works in: what the task environment mounts at `/workspace`. */
 export function workspaceDirectory(dataDir: string, kind: WorkspaceKind, id: string): string {
+  if (kind !== 'cloudFolder') rejectReservedConversationId(id);
   return join(dataDir, kind === 'cloudFolder' ? 'cloud-folders' : 'workspaces', environmentId(id));
 }
 
@@ -70,6 +78,7 @@ function titleOf(message: string): string {
 export function createTasks(store: Store, runs: () => RunService, sessions?: SessionRegistry) {
   function workspaceFor(deviceId: string, conversationId: string, workspace: CreateParams['workspace']): { kind: WorkspaceKind; id: string } {
     if (workspace.kind === 'upload') {
+      rejectReservedConversationId(workspace.uploadId);
       const upload = store.db.prepare('SELECT device_id, state, target_id FROM uploads WHERE id = ?').get(workspace.uploadId) as
         { device_id: string; state: string; target_id: string | null } | undefined;
       if (!upload || upload.device_id !== deviceId) throw new RpcFailure(RpcErrorCode.notFound, 'Upload not found');
@@ -91,6 +100,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
     create(deviceId: string, params: CreateParams) {
       if (params.origin.deviceId !== deviceId) throw new RpcFailure(RpcErrorCode.invalidParams, 'A task starts from the computer that sends it');
       const conversationId = randomUUID();
+      rejectReservedConversationId(conversationId);
       const workspace = workspaceFor(deviceId, conversationId, params.workspace);
       const now = store.now();
       store.db.prepare(`INSERT INTO conversations (id, title, location, origin_device_id, origin_path, workspace_kind, workspace_id,
@@ -103,6 +113,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
     },
 
     send(deviceId: string, conversationId: string, message: string) {
+      rejectReservedConversationId(conversationId);
       const conversation = store.db.prepare("SELECT id FROM conversations WHERE id = ? AND location = 'cloud' AND deleted_at IS NULL").get(conversationId);
       if (!conversation) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
       runs().enqueue({ conversationId, source: 'user', message, hidden: false, createdByDeviceId: deviceId });

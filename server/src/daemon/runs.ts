@@ -33,6 +33,7 @@ import { commandOutputDirectory, commandOutputPath, decideInterruptedTurn, type 
 import { Reminders } from './reminders';
 import { openRunConnectors, removeLeftoverConnectors, type MigratedConnector, type RunConnectors, type SelectConnectorDriver } from './runConnectors';
 import { conversationDirectory, RUN_STATE_FILENAME, RunStateStore, syncDirectory } from './runState';
+import { rejectReservedConversationId } from './workspaces';
 import {
   answerQuestion, beginOperation, cancelPending, completeOperation, decideApproval, enterWait, lookupAnswers, lookupApproval,
   markReminded, markUncertain, operationState, pendingItems, resolveOutcome, startedOperations, waitsForPerson, type PendingItem,
@@ -516,6 +517,7 @@ export class RunService {
 
   /** Queues a new run of the conversation; it starts when a slot is free. */
   enqueue(request: EnqueueRequest, prepare?: (runId: string) => void): string {
+    rejectReservedConversationId(request.conversationId);
     if (request.source === 'schedule' || request.source === 'trigger') {
       const source = request.source === 'schedule' ? 'scheduler' : 'trigger';
       if (!isRunPermissionCeiling(request.runPermissionCeiling) || request.runPermissionCeiling.source !== source) {
@@ -637,6 +639,7 @@ export class RunService {
 
   /** The conversation's environment, running, and recorded on this run. */
   private async environment(conversationId: string, runId: string): Promise<EnvHandle> {
+    rejectReservedConversationId(conversationId);
     const row = this.store.db.prepare("SELECT env_state FROM runs WHERE conversation_id = ? AND env_state != 'none'").get(conversationId) as { env_state: RunRow['env_state'] } | undefined;
     let handle: EnvHandle;
     switch (row?.env_state) {
@@ -766,6 +769,7 @@ export class RunService {
       : stored;
     const worker = spawnWorker({
       workerPath: this.options.workerPath, dataDir: this.store.dataDir, resourceDir: this.options.resourceDir,
+      redact: text => attempt.connectors ? attempt.connectors.redact(text) : text,
       handler: {
         request: (method, params) => this.answer(attempt, method, params),
         notify: (_method, params) => {
@@ -1342,7 +1346,10 @@ export class RunService {
 /** The session methods that act on runs (tech plan §8.3). */
 export function registerRunMethods(router: MethodRouter, runs: () => RunService): void {
   // A conversation whose handoff file changes wait for the next start takes no run request.
-  const finished = (conversationId: string) => requireFinishedFileOps(runs().store, conversationId);
+  const finished = (conversationId: string) => {
+    rejectReservedConversationId(conversationId);
+    requireFinishedFileOps(runs().store, conversationId);
+  };
   const finishedItem = (table: 'approvals' | 'questions' | 'external_ops', itemId: string) => {
     const row = runs().store.db.prepare(`SELECT conversation_id FROM ${table} WHERE id = ?`).get(itemId);
     if (row) finished(String(row.conversation_id));

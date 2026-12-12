@@ -12,6 +12,7 @@ import { getSetting, setSetting } from '../store/settings';
 import { environmentId, type EnvDriver } from '../env/driver';
 import type { RunService } from './runs';
 import { slotCount } from './queue';
+import { rejectReservedConversationId } from './workspaces';
 
 const gib = 2 ** 30;
 const reserveBytes = 256 * 2 ** 20;
@@ -250,6 +251,7 @@ export function diskPressureFailures(current: Sample[], previous: ReadonlyMap<st
 export function registerStorageMethods(router: MethodRouter, store: Store, runs: RunService, driver: EnvDriver) {
   router.register('storage.usage', () => storageUsage(store));
   router.register('conversations.delete', ({ id }) => {
+    rejectReservedConversationId(id);
     environmentId(id);
     const result = store.db.prepare('UPDATE conversations SET deleted_at=COALESCE(deleted_at,?) WHERE id=?').run(store.now(), id);
     if (!result.changes) throw new Error('Unknown conversation');

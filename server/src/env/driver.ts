@@ -98,6 +98,14 @@ export function environmentLimits(totalBytes: number): Limits {
   return { cpus: 2, pids: 1024, memoryBytes: Math.min(4 * gib, totalBytes - gib), upperBytes: 20 * gib };
 }
 
+/** Every connector environment's id starts with it, in a probe and in a run. */
+export const CONNECTOR_ENVIRONMENT_PREFIX = 'connector-';
+
+/** True when an id collides with the connector environment namespace. */
+export function isConnectorEnvironmentId(id: string): boolean {
+  return id.toLowerCase().startsWith(CONNECTOR_ENVIRONMENT_PREFIX);
+}
+
 export function environmentId(value: string): string {
   if (!value.length || value.length > 128 || value.startsWith('-') || /[^a-zA-Z0-9-]/u.test(value)) throw new Error('Invalid environment identifier');
   return value;

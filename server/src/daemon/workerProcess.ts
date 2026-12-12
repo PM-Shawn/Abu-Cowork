@@ -28,6 +28,8 @@ export interface WorkerLaunch {
   dataDir: string;
   resourceDir: string;
   handler: WorkerHandler;
+  /** Redacts secrets from daemon-side worker diagnostics before they are logged. */
+  redact?: (text: string) => string;
 }
 
 export interface WorkerProcess {
@@ -76,7 +78,19 @@ export function spawnWorker(launch: WorkerLaunch): WorkerProcess {
       return;
     }
     await launch.handler.request(method as DaemonMethod, params).then(
-      (result) => send({ jsonrpc: '2.0', id, result: parseWorkerResult(method, result) }),
+      (result) => {
+        let validated: unknown;
+        try {
+          validated = parseWorkerResult(method, result, params);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          const line = `[worker] invalid reply for ${method}: ${reason}`;
+          console.error(launch.redact ? launch.redact(line) : line);
+          if (running) child.kill('SIGKILL');
+          return;
+        }
+        send({ jsonrpc: '2.0', id, result: validated });
+      },
       // The worker receives every failure as its JSON-RPC error and ends the tool or the run with it.
       // A failure that names a JSON-RPC code (`WorkerRequestFailure`, `env.fetch`'s
       // outcomeUnknown / requestDenied) keeps it; a system error code is a string.

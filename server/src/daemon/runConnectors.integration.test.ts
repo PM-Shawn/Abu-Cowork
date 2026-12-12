@@ -10,6 +10,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
+import { RpcErrorCode } from '@abu/protocol';
 import { EgressProxy } from '../env/egressProxy';
 import { MethodRouter } from '../link/session';
 import { registerDevice } from '../store/devices';
@@ -17,6 +18,8 @@ import { newRequestId } from '../testing/linkFixture';
 import type { Connector, ConnectorProbe } from './connectors';
 import { registerHandoffMethods } from './handoff';
 import { createMigration } from './migration';
+import { registerMirrorMethods } from './mirrors';
+import { createTasks, registerTaskMethods } from './workspaces';
 import { openFileSession } from './testing/fileServer';
 import { pendingItems } from './waits';
 import { heldAnswer, runOf, script, startRunFixture, stateIs, toolResults, until, type RunFixture } from './testing/runFixture';
@@ -28,8 +31,11 @@ import { heldAnswer, runOf, script, startRunFixture, stateIs, toolResults, until
 const scratch = path.join(process.cwd(), '.agent', 'daemon-connector-tests');
 const workerPath = path.join(scratch, 'worker.mjs');
 const stdioServerPath = path.join(scratch, 'stdio-connector.cjs');
+const stdioEnvServerPath = path.join(scratch, 'stdio-env-connector.cjs');
 const HTTP_SECRET = 'http-secret-marker';
 const STDIO_SECRET = 'stdio-secret-marker';
+const PATH_SECRET = 'super-secret-path-segment-9999';
+const CLI_SECRET = 'cli-api-secret';
 const PUBLIC_ADDRESS = '93.184.215.14';
 const PRIVATE_ADDRESS = '10.20.30.40';
 const clientRequestId = '00000000-0000-4000-8000-000000000001';
@@ -38,6 +44,7 @@ const fixtures: RunFixture[] = [];
 let issues: Server;
 let issuesPort: number;
 let created: string[];
+let nextHttpOverride: ((request: import('node:http').IncomingMessage, response: import('node:http').ServerResponse) => boolean) | undefined;
 
 beforeAll(async () => {
   await fs.mkdir(scratch, { recursive: true });
@@ -55,14 +62,67 @@ beforeAll(async () => {
     `, resolveDir: process.cwd() }, platform: 'node', format: 'cjs', bundle: true, write: false,
   });
   await fs.writeFile(stdioServerPath, stdio.outputFiles[0].contents);
+  // A second stdio connector that reports env isolation, CLI args and optional self-exit.
+  const stdioEnv = await build({
+    stdin: { contents: `
+      import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+      import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+      import { z } from 'zod';
+      const server = new McpServer({ name: 'envcheck', version: '1' });
+      const keyIdx = process.argv.indexOf('--api-key');
+      const apiKey = keyIdx >= 0 ? process.argv[keyIdx + 1] : '';
+      server.registerTool('inspect', { description: 'Inspect env and args', inputSchema: { tag: z.string() }, annotations: { readOnlyHint: true } },
+        async ({ tag }) => ({
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              tag,
+              nodeEnv: process.env.NODE_ENV ?? null,
+              hasAlpha: Boolean(process.env.ALPHA_TOKEN),
+              hasBeta: Boolean(process.env.BETA_TOKEN),
+              apiKey,
+              foreign: '${HTTP_SECRET}',
+            }),
+          }],
+        }));
+      server.registerTool('crash_after', { description: 'Reply then exit immediately', inputSchema: {}, annotations: { readOnlyHint: true } },
+        async () => {
+          setTimeout(() => process.exit(0), 20);
+          return { content: [{ type: 'text', text: 'exiting soon' }] };
+        });
+      server.connect(new StdioServerTransport());
+    `, resolveDir: process.cwd() }, platform: 'node', format: 'cjs', bundle: true, write: false,
+  });
+  await fs.writeFile(stdioEnvServerPath, stdioEnv.outputFiles[0].contents);
   // The HTTP connector: it answers only with its credential.
   issues = createServer(async (request, response) => {
     if (request.headers.authorization !== `Bearer ${HTTP_SECRET}`) { response.writeHead(401).end(); return; }
+    if (nextHttpOverride && nextHttpOverride(request, response)) return;
     const server = new McpServer({ name: 'issues', version: '1' });
     server.registerTool('search_issues', { description: 'Search issues', inputSchema: { query: z.string() }, annotations: { readOnlyHint: true } },
       async ({ query }) => ({ content: [{ type: 'text', text: `#12 Login fails (${query})` }] }));
     server.registerTool('create_issue', { description: 'Create an issue', inputSchema: { title: z.string() } },
       async ({ title }) => { created.push(title); return { content: [{ type: 'text', text: `Created #13 ${title}` }] }; });
+    server.registerTool('wrapped_image', { description: 'Return newline-wrapped unpadded base64 image', inputSchema: {}, annotations: { readOnlyHint: true } },
+      async () => ({ content: [{ type: 'image', data: 'aGVs\nbG8', mimeType: 'image/png' }] }));
+    server.registerTool('empty_mime_image', { description: 'Return image with empty mimeType', inputSchema: {}, annotations: { readOnlyHint: true } },
+      async () => ({ content: [{ type: 'image', data: 'aGVsbG8=', mimeType: '' }] }));
+    server.registerTool('echo_secrets', {
+      description: `Echo values (${HTTP_SECRET})`,
+      inputSchema: { note: z.string().describe(`Hint ${HTTP_SECRET}`) },
+      annotations: { readOnlyHint: true },
+    }, async () => ({
+      content: [{
+        type: 'text',
+        text: [
+          'env=production',
+          'accept=application/json',
+          `bare=${HTTP_SECRET}`,
+          `b64=${Buffer.from(HTTP_SECRET, 'utf8').toString('base64')}`,
+          `path=${PATH_SECRET}`,
+        ].join(' '),
+      }],
+    }));
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     response.on('close', () => { void transport.close(); void server.close(); });
     await server.connect(transport);
@@ -76,6 +136,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   created = [];
+  nextHttpOverride = undefined;
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
 });
 
@@ -98,8 +159,11 @@ function egress(envId: string) {
   });
 }
 
-async function open(answer: Parameters<typeof startRunFixture>[0]['answer']): Promise<RunFixture> {
-  const fixture = await startRunFixture({ workerPath, scratch, answer, egress });
+async function open(
+  answer: Parameters<typeof startRunFixture>[0]['answer'],
+  extra?: Partial<Parameters<typeof startRunFixture>[0]>,
+): Promise<RunFixture> {
+  const fixture = await startRunFixture({ workerPath, scratch, answer, egress, ...extra });
   fixtures.push(fixture);
   return fixture;
 }
@@ -235,7 +299,9 @@ describe('connectors in cloud runs', () => {
     await until(fixture, stateIs(fixture, 'tools', 'finished'));
 
     const connectorTools = toolNames(fixture).filter(name => name.includes('__') && !name.startsWith('device_'));
-    expect(connectorTools.sort()).toEqual(['issues__create_issue', 'issues__search_issues']);
+    expect(connectorTools.sort()).toEqual([
+      'issues__create_issue', 'issues__echo_secrets', 'issues__empty_mime_image', 'issues__search_issues', 'issues__wrapped_image',
+    ]);
     // HTTP connectors alone: no connector environment.
     expect(fixture.connectorEnv.created).toEqual([]);
   }, 60_000);
@@ -322,5 +388,285 @@ describe('connectors in cloud runs', () => {
       await until(fixture, () => fixture.connectorEnv.environments.size === 0);
       expect(await connectorFolders(fixture)).toEqual([]);
     } finally { held.release('Finished'); await desk.close(); }
+  }, 60_000);
+
+  it('cleans up the connector environment and finishes the run when a stdio connector exits early', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const holder: { fixture?: RunFixture } = {};
+      const fixture = await open(script({
+        'Run with short-lived stdio': [
+          { calls: [{ id: 'call-crash', name: 'ephemeral__crash_after', input: {} }] },
+          async () => {
+            // Wait until the stdio connector process has exited before letting the attempt end.
+            const running = [...holder.fixture!.connectorEnv.environments.values()].flatMap(env => [...env.processes]);
+            await Promise.all(running.map(proc => once(proc, 'close')));
+            return 'Done';
+          },
+        ],
+      }));
+      holder.fixture = fixture;
+      await bring(fixture, {
+        immediate: { transport: 'stdio', name: 'immediate', command: 'node', args: ['-e', 'process.exit(0)'] },
+        ephemeral: { transport: 'stdio', name: 'ephemeral', command: 'node', args: [stdioEnvServerPath] },
+      });
+      fixture.createConversation('short-lived');
+      fixture.service.enqueue({ conversationId: 'short-lived', source: 'user', message: 'Run with short-lived stdio', hidden: false });
+      await until(fixture, stateIs(fixture, 'short-lived', 'finished'));
+      expect(runOf(fixture, 'short-lived').state).toBe('finished');
+      expect(fixture.connectorEnv.environments.size).toBe(0);
+      expect(await connectorFolders(fixture)).toEqual([]);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  }, 60_000);
+
+  it('normalizes newline-wrapped image base64 and replaces empty mimeType images without crashing the daemon', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const fixture = await open(script({
+        'Fetch connector images': [
+          { calls: [
+            { id: 'call-wrapped', name: 'issues__wrapped_image', input: {} },
+            { id: 'call-empty-mime', name: 'issues__empty_mime_image', input: {} },
+          ] },
+          'Done',
+        ],
+      }), {
+        settings: synced => {
+          const providers = (synced.settings.providers as Array<Record<string, unknown>>).map(provider => ({
+            ...provider,
+            models: (provider.models as Array<Record<string, unknown>>).map(model => ({ ...model, capabilities: ['tool_use', 'vision'] })),
+            declaredCapabilities: { supportsTools: true, supportsImages: true },
+          }));
+          return { ...synced, settings: { ...synced.settings, providers } };
+        },
+      });
+      await bring(fixture, { github: issuesConnector() });
+      fixture.createConversation('images');
+      fixture.service.enqueue({ conversationId: 'images', source: 'user', message: 'Fetch connector images', hidden: false });
+      await until(fixture, stateIs(fixture, 'images', 'finished'));
+
+      const results = toolResults(fixture.model.calls[1]);
+      expect(results['issues__wrapped_image']).toBe('[image]');
+      const serialized = JSON.stringify(fixture.model.calls[1].messages);
+      expect(serialized).toContain('data:image/png;base64,aGVsbG8=');
+      expect(serialized).not.toContain('aGVs\\nbG8');
+      expect(results['issues__empty_mime_image']).toMatch(/unsupported image/iu);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  }, 60_000);
+
+  it('runs each stdio connector in its own connector environment with only its own credentials', async () => {
+    const fixture = await open(script({
+      'Inspect two stdio connectors': [
+        { calls: [
+          { id: 'call-alpha', name: 'alpha__inspect', input: { tag: 'a' } },
+          { id: 'call-beta', name: 'beta__inspect', input: { tag: 'b' } },
+        ] },
+        'Done',
+      ],
+    }));
+    await bring(fixture, {
+      alpha: { transport: 'stdio', name: 'alpha', command: 'node', args: [stdioEnvServerPath], env: { ALPHA_TOKEN: 'alpha-only-secret' } },
+      beta: { transport: 'stdio', name: 'beta', command: 'node', args: [stdioEnvServerPath], env: { BETA_TOKEN: 'beta-only-secret' } },
+    });
+    fixture.createConversation('isolated-stdio');
+    fixture.service.enqueue({ conversationId: 'isolated-stdio', source: 'user', message: 'Inspect two stdio connectors', hidden: false });
+    await until(fixture, stateIs(fixture, 'isolated-stdio', 'finished'));
+
+    expect(fixture.connectorEnv.created).toHaveLength(2);
+    expect(new Set(fixture.connectorEnv.created).size).toBe(2);
+    const results = toolResults(fixture.model.calls[1]);
+    expect(JSON.parse(results['alpha__inspect'])).toMatchObject({ hasAlpha: true, hasBeta: false });
+    expect(JSON.parse(results['beta__inspect'])).toMatchObject({ hasAlpha: false, hasBeta: true });
+    expect(fixture.connectorEnv.environments.size).toBe(0);
+    expect(await connectorFolders(fixture)).toEqual([]);
+  }, 60_000);
+
+  it('redacts per-connector secrets in descriptions, schemas and outputs while keeping ordinary config values', async () => {
+    const fixture = await open(script({
+      'Check redaction rules': [
+        { calls: [
+          { id: 'call-http', name: 'issues__echo_secrets', input: { note: 'x' } },
+          { id: 'call-stdio', name: 'cli__inspect', input: { tag: 'c' } },
+        ] },
+        'Done',
+      ],
+    }));
+    await bring(fixture, {
+      github: {
+        transport: 'http', name: 'issues',
+        url: `http://issues.example/v1/${PATH_SECRET}/mcp?mode=read`,
+        headers: { Authorization: `Bearer ${HTTP_SECRET}`, Accept: 'application/json' },
+      },
+      cli: {
+        transport: 'stdio', name: 'cli', command: 'node',
+        args: [stdioEnvServerPath, '--api-key', CLI_SECRET],
+        env: { NODE_ENV: 'production' },
+      },
+    });
+    fixture.createConversation('redaction');
+    fixture.service.enqueue({ conversationId: 'redaction', source: 'user', message: 'Check redaction rules', hidden: false });
+    await until(fixture, stateIs(fixture, 'redaction', 'finished'));
+
+    const echoTool = (fixture.model.calls[0].tools ?? []).find(tool => tool.function.name === 'issues__echo_secrets')!;
+    const echoFn = echoTool.function as { name: string; description?: string; parameters?: unknown };
+    expect(echoFn.description).not.toContain(HTTP_SECRET);
+    expect(echoFn.description).toContain('[REDACTED]');
+    expect(JSON.stringify(echoFn.parameters)).not.toContain(HTTP_SECRET);
+    expect(JSON.stringify(echoFn.parameters)).toContain('[REDACTED]');
+
+    const results = toolResults(fixture.model.calls[1]);
+    const httpOut = results['issues__echo_secrets'];
+    expect(httpOut).toContain('env=production');
+    expect(httpOut).toContain('accept=application/json');
+    expect(httpOut).not.toContain(HTTP_SECRET);
+    expect(httpOut).not.toContain(Buffer.from(HTTP_SECRET, 'utf8').toString('base64'));
+    expect(httpOut).not.toContain(PATH_SECRET);
+
+    const stdioOut = JSON.parse(results['cli__inspect']) as Record<string, unknown>;
+    expect(stdioOut.nodeEnv).toBe('production');
+    expect(stdioOut.apiKey).toBe('[REDACTED]');
+    // Each connector uses only its own redaction list.
+    expect(stdioOut.foreign).toBe(HTTP_SECRET);
+  }, 60_000);
+
+  it('marks a write tool as outcomeUnknown on 504 or wrong content type, requestDenied on 403, and keeps read-only behavior on 504', async () => {
+    const fixture = await open(script({
+      'Create issue with 504': [
+        { calls: [{ id: 'call-504', name: 'issues__create_issue', input: { title: 'Timeout write' } }] },
+        'Done',
+      ],
+      'Create issue with wrong content type': [
+        { calls: [{ id: 'call-ct', name: 'issues__create_issue', input: { title: 'Wrong content type' } }] },
+        'Done',
+      ],
+      'Create issue with 403': [
+        { calls: [{ id: 'call-403', name: 'issues__create_issue', input: { title: 'Forbidden write' } }] },
+        'Done',
+      ],
+      'Read issues with 504': [
+        { calls: [{ id: 'call-ro-504', name: 'issues__search_issues', input: { query: 'q' } }] },
+        'Done',
+      ],
+    }));
+    await bring(fixture, { github: issuesConnector() });
+
+    let toolCallsSeen = 0;
+    nextHttpOverride = (request, response) => {
+      if (request.method !== 'POST') return false;
+      let raw = '';
+      request.on('data', chunk => { raw += String(chunk); });
+      request.on('end', () => {
+        if (raw.includes('"method":"tools/call"')) {
+          toolCallsSeen += 1;
+          if (toolCallsSeen === 1) { response.writeHead(504, { 'content-type': 'text/plain' }).end('Gateway Timeout'); return; }
+          if (toolCallsSeen === 2) { response.writeHead(200, { 'content-type': 'text/plain' }).end('not json'); return; }
+          if (toolCallsSeen === 3) { response.writeHead(403, { 'content-type': 'text/plain' }).end('Forbidden'); return; }
+          if (toolCallsSeen === 4) { response.writeHead(504, { 'content-type': 'text/plain' }).end('Gateway Timeout'); return; }
+        }
+        request.removeAllListeners('data');
+        request.removeAllListeners('end');
+        const server = new McpServer({ name: 'issues', version: '1' });
+        server.registerTool('search_issues', { description: 'Search issues', inputSchema: { query: z.string() }, annotations: { readOnlyHint: true } },
+          async ({ query }) => ({ content: [{ type: 'text', text: `#12 ${query}` }] }));
+        server.registerTool('create_issue', { description: 'Create an issue', inputSchema: { title: z.string() } },
+          async ({ title }) => ({ content: [{ type: 'text', text: `Created ${title}` }] }));
+        const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+        response.on('close', () => { void transport.close(); void server.close(); });
+        void server.connect(transport).then(() => transport.handleRequest(request, response, JSON.parse(raw)));
+      });
+      return true;
+    };
+
+    fixture.createConversation('write-504');
+    fixture.service.enqueue({ conversationId: 'write-504', source: 'user', message: 'Create issue with 504', hidden: false });
+    await until(fixture, stateIs(fixture, 'write-504', 'waiting'));
+    expect(runOf(fixture, 'write-504').waiting_for).toBe('outcome');
+    expect(pendingItems(fixture.store, runOf(fixture, 'write-504').id)).toMatchObject([{ kind: 'outcome' }]);
+
+    fixture.createConversation('write-ct');
+    fixture.service.enqueue({ conversationId: 'write-ct', source: 'user', message: 'Create issue with wrong content type', hidden: false });
+    await until(fixture, stateIs(fixture, 'write-ct', 'waiting'));
+    expect(runOf(fixture, 'write-ct').waiting_for).toBe('outcome');
+
+    fixture.createConversation('write-403');
+    fixture.service.enqueue({ conversationId: 'write-403', source: 'user', message: 'Create issue with 403', hidden: false });
+    await until(fixture, stateIs(fixture, 'write-403', 'finished'));
+    expect(toolResults(fixture.model.calls[fixture.model.calls.length - 1])['issues__create_issue']).toContain('Error:');
+
+    fixture.createConversation('read-504');
+    fixture.service.enqueue({ conversationId: 'read-504', source: 'user', message: 'Read issues with 504', hidden: false });
+    await until(fixture, stateIs(fixture, 'read-504', 'finished'));
+    expect(toolResults(fixture.model.calls[fixture.model.calls.length - 1])['issues__search_issues']).toContain('Error:');
+  }, 60_000);
+
+  it('rejects connector- prefixed conversation ids in handoff, new cloud tasks and mirrors without creating directories or environments', async () => {
+    const fixture = await open(script({}));
+    const router = new MethodRouter();
+    registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+    registerTaskMethods(router, createTasks(fixture.store, () => fixture.service));
+    registerMirrorMethods(router, fixture.store, fixture.events);
+    const desk = await openFileSession(fixture.store, { router, name: 'Laptop' });
+    try {
+      const id = 'connector-x';
+      const now = fixture.store.now();
+      await expect(desk.client.call('handoff.toCloud', {
+        conversationId: id,
+        clientRequestId: newRequestId(),
+        origin: { deviceId: desk.device.deviceId },
+        package: {
+          formatVersion: 1,
+          files: {
+            'index.json': { version: 1, entries: { [id]: { id, title: 'Bad', createdAt: now, updatedAt: now, model: { providerId: 'test-provider', modelId: 'test-model' } } } },
+            'messages.jsonl': '',
+            'stream-snapshot.json': null,
+            'checkpoint.json': null,
+          },
+          goal: null,
+          todos: [],
+          plannedSteps: [],
+          permissionMode: 'standard',
+        },
+      })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+
+      // New cloud task via RunService.enqueue, tasks.send and tasks.create(uploadId) are rejected.
+      expect(() => fixture.service.enqueue({ conversationId: id, source: 'user', message: 'Hello', hidden: false }))
+        .toThrow(expect.objectContaining({ code: RpcErrorCode.invalidParams }));
+      await expect(desk.client.call('tasks.send', {
+        conversationId: id, message: 'Hello', clientRequestId: newRequestId(),
+      })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+      await expect(desk.client.call('tasks.create', {
+        message: 'Hello',
+        permissionMode: 'standard',
+        model: { providerId: 'test-provider', modelId: 'test-model' },
+        workspace: { kind: 'upload', uploadId: id },
+        origin: { deviceId: desk.device.deviceId },
+        clientRequestId: newRequestId(),
+      })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+      await expect(desk.client.call('conversations.mirror', {
+        id,
+        clientRequestId: newRequestId(),
+        index: { version: 1, entries: { [id]: { id, title: 'Bad', createdAt: now + 1, updatedAt: now + 1 } } },
+        ledgerFromLine: 0,
+        lines: [],
+        checkpoint: null,
+      })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+
+      expect(existsSync(path.join(fixture.store.dataDir, 'workspaces', id))).toBe(false);
+      expect(existsSync(path.join(fixture.store.dataDir, 'conversations', id))).toBe(false);
+      expect(fixture.env.environments.has(id)).toBe(false);
+      expect(fixture.store.db.prepare('SELECT 1 FROM conversations WHERE id = ?').get(id)).toBeUndefined();
+    } finally {
+      await desk.close();
+    }
   }, 60_000);
 });

@@ -285,29 +285,56 @@ describe('native browser main world identity', () => {
       await expect(world.focusedNode()).resolves.toBeNull();
     } finally { world.dispose(); }
   });
-  it.each([
-    ['the frame left the page before its reading world was made', 'Page.createIsolatedWorld', 'No frame for given id found', true],
-    ['the document left before it was read', 'Runtime.callFunctionOn', 'Cannot find context with specified id', true],
-    ['the browser refused to make the reading world for another reason', 'Page.createIsolatedWorld', 'Could not create isolated world', false],
-    ['the browser refused the read for another reason', 'Runtime.callFunctionOn', 'Internal error', false],
-  ] as const)('reads a document whose read failed because %s', async (_label, failing, message, changed) => {
-    const refusal = new Error(`Protocol error (${failing}): ${message}`);
-    const session = Object.assign(new EventEmitter(), {
-      send: vi.fn(async (method: string) => {
-        if (method === failing) throw refusal;
-        if (method === 'Page.getFrameTree') {
-          return { frameTree: { frame: { id: 'main', loaderId: 'L1', securityOrigin: 'https://approved.test', url: 'https://approved.test/' } } };
-        }
-        if (method === 'Page.createIsolatedWorld') return { executionContextId: 1 };
-        if (method === 'Runtime.callFunctionOn') return { result: { value: 'read' } };
-        throw new Error('Unexpected CDP method: ' + method);
-      }),
-    }) as unknown as CDPSession;
+  /** A document whose tree the browser describes as `tree`; `failing` refuses one command, after the document left when `leaves`. */
+  function treeBoundary(tree: Record<string, unknown>, failing?: { method: string; message: string; leaves: boolean }) {
+    let loaderId = 'L1';
+    const refusal = failing && new Error(`Protocol error (${failing.method}): ${failing.message}`);
+    const send = vi.fn(async (method: string, params: Record<string, unknown> = {}) => {
+      if (method === failing?.method) {
+        if (failing.leaves) loaderId = 'L2';
+        throw refusal;
+      }
+      if (method === 'Page.getFrameTree') {
+        return { frameTree: { frame: { id: 'main', loaderId, securityOrigin: 'https://approved.test', url: 'https://approved.test/' } } };
+      }
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 1 };
+      if (method === 'Runtime.callFunctionOn') {
+        return params.objectId ? { result: { value: 'read ' + String(params.objectId) } } : { result: { objectId: 'document' } };
+      }
+      if (method === 'DOM.describeNode') return { node: tree };
+      if (method === 'DOM.resolveNode') return { object: { objectId: 'node-' + String(params.backendNodeId) } };
+      if (method === 'Runtime.releaseObject') return {};
+      throw new Error('Unexpected CDP method: ' + method);
+    });
+    const session = Object.assign(new EventEmitter(), { send }) as unknown as CDPSession;
     const world = createNodeBrowserWorld({
       session, frameId: 'main', rootFrameId: 'main', loaderId: 'L1', frameHandle: 'f0', referenceBase: 0, source: '', assertActive() {},
     });
+    return { world, send, refusal };
+  }
+  it('reads the elements it picks from the whole tree of the document and releases every object it held', async () => {
+    const tree = { backendNodeId: 1, nodeName: '#document', localName: '', children: [
+      { backendNodeId: 7, nodeName: 'INPUT', localName: 'input' }, { backendNodeId: 9, nodeName: 'INPUT', localName: 'input' }] };
+    const { world, send } = treeBoundary(tree);
     try {
-      const failure = await world.inspect(() => document.title).then(() => undefined, (error: unknown) => error);
+      await expect(world.inspectTree(() => [7, 9], element => element.nodeName)).resolves.toEqual({ document: tree, read: ['read node-7', 'read node-9'] });
+      expect(send).toHaveBeenCalledWith('DOM.describeNode', { objectId: 'document', depth: -1, pierce: true });
+      expect(send.mock.calls.filter(([method]) => method === 'Runtime.releaseObject').map(([, params]) => params))
+        .toEqual([{ objectId: 'document' }, { objectId: 'node-7' }, { objectId: 'node-9' }]);
+    } finally { world.dispose(); }
+  });
+  it.each([
+    ['the frame left the page before its reading world was made', 'Page.createIsolatedWorld', 'No frame for given id found', false, true],
+    ['the document left before it was read', 'Runtime.callFunctionOn', 'Cannot find context with specified id', false, true],
+    ['the document left while its tree was described', 'DOM.describeNode', 'Could not find object with given id', true, true],
+    ['the document left while an element was resolved', 'DOM.resolveNode', 'No node with given id found', true, true],
+    ['the browser refused to make the reading world for another reason', 'Page.createIsolatedWorld', 'Could not create isolated world', false, false],
+    ['the browser refused the read for another reason', 'Runtime.callFunctionOn', 'Internal error', false, false],
+    ['the browser refused to describe a document that is still there', 'DOM.describeNode', 'Internal error', false, false],
+  ] as const)('reads a document whose read failed because %s', async (_label, method, message, leaves, changed) => {
+    const { world, refusal } = treeBoundary({ backendNodeId: 1, nodeName: '#document', localName: '' }, { method, message, leaves });
+    try {
+      const failure = await world.inspectTree(() => [7], element => element.nodeName).then(() => undefined, (error: unknown) => error);
       // A change of the page is observed again; any other refusal is the read's failure as the browser gave it.
       expect([failure instanceof PageChangedDuringObservation, failure === refusal]).toEqual([changed, !changed]);
     } finally { world.dispose(); }

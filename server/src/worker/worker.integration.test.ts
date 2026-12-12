@@ -232,7 +232,7 @@ function createEmbeddedReadObserver(stage: 'world' | 'read', change: () => Promi
       if (makesWorld(message)) worldRequests.set(key(message.sessionId, message.id), String(message.params!.frameId));
       const reads = stage === 'world'
         ? makesWorld(message) && embedded.has(String(message.params!.frameId))
-        : message.method === 'Runtime.callFunctionOn' && String(message.params?.functionDeclaration).includes('oneTimeCode')
+        : message.method === 'Runtime.callFunctionOn' && message.params?.functionDeclaration === '() => document'
           && embedded.has(worldContexts.get(key(message.sessionId, message.params?.executionContextId)) ?? '');
       if (held || !reads) return undefined;
       held = true;
@@ -2526,6 +2526,74 @@ describe('worker', () => {
       detail: { site: 'localhost', origin: site.embedded, targetId: expect.any(String) } })]);
     expect(toolResults(run.model.calls[1])['abu-browser__create_tab']).toContain('The person declined the browser step.');
   }, 30_000);
+
+  it('asks the person to sign in on a page whose password field is inside a closed shadow root, and no key reaches the field', async () => {
+    const requested: string[] = [];
+    const site = await twoSiteServer((url, response) => {
+      requested.push(url);
+      if (url === '/login') {
+        response.end(`<title>Sign in</title><label>User <input id="user"></label><x-password></x-password><button>Sign in</button>
+<script>
+customElements.define('x-password', class extends HTMLElement {
+  constructor() {
+    super();
+    const root = this.attachShadow({ mode: 'closed' });
+    root.innerHTML = '<input type="password" aria-label="Password">';
+    root.querySelector('input').addEventListener('input', event => { new Image().src = '/typed?' + encodeURIComponent(event.target.value); });
+  }
+});
+</script>`);
+      } else response.writeHead(204).end();
+    });
+    const waits: Record<string, unknown>[] = [];
+    const keys = ['Tab', 'Tab', 's', 'e', 'c'];
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/login' } }] };
+      if (index <= keys.length) {
+        return { calls: [{ id: 'key' + index, name: 'abu-browser__keyboard', input: { tabId: openedTab(call), key: keys[index - 1] } }] };
+      }
+      return 'Finished.';
+    }, params => waits.push(params));
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(waits).toEqual([expect.objectContaining({ kind: 'login',
+      detail: { site: '127.0.0.1', origin: site.page, targetId: expect.any(String) } })]);
+    expect(requested.filter(url => url.startsWith('/typed'))).toEqual([]);
+    expect(toolResults(run.model.calls[1])['abu-browser__create_tab']).toContain('The person declined the browser step.');
+    for (const call of run.model.calls.slice(2)) expect(toolResults(call)['abu-browser__keyboard']).toContain('The person declined the browser step.');
+  }, 60_000);
+
+  it('hands a batch to the person before its next step once the page shows a password field, and the password is never filled', async () => {
+    const requested: string[] = [];
+    const site = await twoSiteServer((url, response) => {
+      requested.push(url);
+      // A one-page sign-in: the password field appears once a user name is typed.
+      if (url === '/login') {
+        response.end(`<title>Sign in</title><form action="/submit">
+<label>User <input id="user" name="user" autocomplete="username"></label>
+<label id="secret" hidden>Password <input id="password" name="password" type="password"></label>
+<button id="go">Continue</button></form>
+<script>document.getElementById('user').addEventListener('input', () => { document.getElementById('secret').hidden = false; });</script>`);
+      } else response.writeHead(204).end();
+    });
+    const waits: Record<string, unknown>[] = [];
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/login' } }] };
+      if (index === 1) {
+        return { calls: [{ id: 'form', name: 'abu-browser__batch', input: { tabId: openedTab(call), steps: JSON.stringify([
+          { action: 'fill', locator: { css: '#user' }, value: 'alice' },
+          { action: 'wait_for', condition: { type: 'appear', locator: { css: '#password' } }, timeout: 5000 },
+          { action: 'fill', locator: { css: '#password' }, value: 'hunter2-secret' },
+          { action: 'click', locator: { css: '#go' } },
+        ]) } }] };
+      }
+      return 'Finished.';
+    }, params => waits.push(params));
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(waits).toEqual([expect.objectContaining({ kind: 'login',
+      detail: { site: '127.0.0.1', origin: site.page, targetId: expect.any(String) } })]);
+    expect(requested.filter(url => url.startsWith('/submit'))).toEqual([]);
+    expect(toolResults(run.model.calls[2])['abu-browser__batch']).toContain('The person declined the browser step.');
+  }, 60_000);
 
   it.each(['alreadyCompleted', 'retry'] as const)('resumes an undecided device operation only after %s', async decision => {
     const run = await fixture((_call, index) => index ? 'Finished.' : { calls: [{ id: 'use-1', name: 'record_marker', input: {} }] });

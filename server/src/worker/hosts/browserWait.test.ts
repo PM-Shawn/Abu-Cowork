@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { isVerificationUrl } from '../../../../abu-browser-shared/verificationSites.mjs';
-import { browserWaitReason, inspectBrowserWait } from './browserWait';
+import { browserWaitReason, inspectBrowserWait, signalElements } from './browserWait';
 import type { NodeBrowserPage } from './nodeBrowserPage';
-import { PageChangedDuringObservation } from './nodeBrowserWorld';
+import { PageChangedDuringObservation, type DescribedNode } from './nodeBrowserWorld';
 
 it.each([
   'https://www.google.com/recaptcha/api2/anchor',
@@ -27,6 +27,42 @@ it('gives verification priority on pages with several signals', () => {
   expect(browserWaitReason({ ...signals, password: false, oneTimeCode: false })).toBeNull();
 });
 
+describe('finding the elements of a document that can show a sign-in', () => {
+  const element = (backendNodeId: number, localName: string, attributes: string[] = [], more: Partial<DescribedNode> = {}): DescribedNode =>
+    ({ backendNodeId, nodeName: localName.toUpperCase(), localName, attributes, ...more });
+  const shadow = (shadowRootType: string, children: DescribedNode[]): DescribedNode =>
+    ({ backendNodeId: 0, nodeName: '#document-fragment', localName: '', shadowRootType, children });
+
+  it('finds password and one-time code fields in open and closed shadow roots, and no other field', () => {
+    const document: DescribedNode = { backendNodeId: 1, nodeName: '#document', localName: '', baseURL: 'https://shop.test/', children: [
+      element(2, 'html', [], { children: [
+        element(3, 'input', ['type', 'PassWord']),
+        element(4, 'input', ['name', 'user']),
+        element(5, 'x-open', [], { shadowRoots: [shadow('open', [element(6, 'input', ['autocomplete', 'One-Time-Code'])])] }),
+        element(7, 'x-closed', [], { shadowRoots: [shadow('closed', [element(8, 'div', [], {
+          shadowRoots: [shadow('closed', [element(9, 'input', ['type', 'password'])])] })])] }),
+        // The browser's own parts of a control are no page content.
+        element(10, 'input', ['type', 'date'], { shadowRoots: [shadow('user-agent', [element(11, 'input', ['type', 'password'])])] }),
+        element(12, 'input', ['type', 'password'], { isSVG: true }),
+      ] }),
+    ] };
+    expect(signalElements(document).fields.sort((a, b) => a - b)).toEqual([3, 6, 9]);
+  });
+
+  it('gives the address of every frame and script, closed shadow roots included, and leaves embedded documents to their own reading', () => {
+    const embedded: DescribedNode = { backendNodeId: 30, nodeName: '#document', localName: '', children: [element(31, 'input', ['type', 'password'])] };
+    const document: DescribedNode = { backendNodeId: 1, nodeName: '#document', localName: '', baseURL: 'https://shop.test/cart/', children: [
+      element(2, 'script', ['src', '/app.js']),
+      element(3, 'iframe', ['src', 'https://www.google.com/recaptcha/api2/anchor'], { contentDocument: embedded } as Partial<DescribedNode>),
+      element(4, 'x-captcha', [], { shadowRoots: [shadow('closed', [element(5, 'script', ['src', 'https://challenges.cloudflare.com/turnstile/v0/api.js'])])] }),
+      element(6, 'script'),
+    ] };
+    expect(signalElements(document)).toEqual({ fields: [], resources: expect.arrayContaining(['https://shop.test/app.js',
+      'https://www.google.com/recaptcha/api2/anchor', 'https://challenges.cloudflare.com/turnstile/v0/api.js']) });
+    expect(signalElements(document).resources).toHaveLength(3);
+  });
+});
+
 describe('reading the documents of a page for a sign-in', () => {
   type Signals = { password: boolean; oneTimeCode: boolean; resources: string[] };
   const rows = [
@@ -35,13 +71,19 @@ describe('reading the documents of a page for a sign-in', () => {
     { frameId: 'f2', url: 'https://login.test/form', origin: 'https://login.test' },
     { frameId: 'f3', url: 'about:blank', origin: null },
   ];
+  /** The tree a document read as `signals` gives, and what its fields read. */
+  const described = (signals: Signals) => ({
+    document: { backendNodeId: 1, nodeName: '#document', localName: '', baseURL: 'https://shop.test/',
+      children: signals.resources.map((src, index) => ({ backendNodeId: 10 + index, nodeName: 'SCRIPT', localName: 'script', attributes: ['src', src] })) },
+    read: [{ password: signals.password, oneTimeCode: signals.oneTimeCode }],
+  });
   function pageFixture() {
     const reads = new Map<string, PromiseWithResolvers<Signals>>();
     const targets = new Map(rows.map(row => [row.frameId, { frameId: row.frameId, world: {
-      inspect: vi.fn(() => {
+      inspectTree: vi.fn(() => {
         const read = Promise.withResolvers<Signals>();
         reads.set(row.frameId, read);
-        return read.promise;
+        return read.promise.then(described);
       }),
     } }]));
     const frames = vi.fn(async () => rows);
@@ -49,6 +91,15 @@ describe('reading the documents of a page for a sign-in', () => {
     return { page, reads, targets, frames };
   }
   const none = (): Signals => ({ password: false, oneTimeCode: false, resources: [] });
+
+  it('asks the person for a verification whose challenge script an embedded document loads', async () => {
+    const { page, reads, targets } = pageFixture();
+    const found = inspectBrowserWait(page, rows);
+    reads.get('f0')!.resolve(none());
+    reads.get('f1')!.resolve({ ...none(), resources: ['https://challenges.cloudflare.com/turnstile/v0/api.js'] });
+    reads.get('f2')!.resolve({ ...none(), password: true });
+    await expect(found).resolves.toEqual({ kind: 'verification', target: targets.get('f1') });
+  });
 
   it('reads every web document at once and passes over an embedded document that left', async () => {
     const { page, reads, targets } = pageFixture();
@@ -70,7 +121,7 @@ describe('reading the documents of a page for a sign-in', () => {
     // Every pending promise continuation runs before the next turn of the event loop.
     await new Promise(resolve => setImmediate(resolve));
     expect(frames).toHaveBeenCalledOnce();
-    expect(targets.get('f0')!.world.inspect).toHaveBeenCalledTimes(2);
+    expect(targets.get('f0')!.world.inspectTree).toHaveBeenCalledTimes(2);
     for (const read of reads.values()) read.resolve(none());
     await expect(found).resolves.toBeNull();
   });

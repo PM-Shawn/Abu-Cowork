@@ -1,7 +1,7 @@
 import type { FieldInput, ScreenContext } from '../../daemon/screencast';
 import type { NodeBrowserPage } from './nodeBrowserPage';
 import { isVerificationUrl } from '../../../../abu-browser-shared/verificationSites.mjs';
-import { PageChangedDuringObservation } from './nodeBrowserWorld';
+import { PageChangedDuringObservation, type createNodeBrowserWorld, type DescribedNode } from './nodeBrowserWorld';
 
 /** How many times the page is read again while its top document keeps leaving. */
 const INSPECTION_ATTEMPTS = 20;
@@ -13,21 +13,46 @@ export function browserWaitReason(signals: PageSignals) {
   return signals.password ? 'login' : null;
 }
 
-function documentSignals(): PageSignals {
-  const roots: (Document | ShadowRoot)[] = [document];
-  const signals: PageSignals = { password: false, oneTimeCode: false, resources: [] };
-  for (const root of roots) {
-    for (const element of root.querySelectorAll('*')) {
-      if (element.shadowRoot) roots.push(element.shadowRoot);
-      if (element instanceof HTMLInputElement) {
-        signals.password ||= element.type === 'password' && element.checkVisibility({ checkVisibilityCSS: true }) &&
-          element.getBoundingClientRect().width > 0 && element.getBoundingClientRect().height > 0;
-        signals.oneTimeCode ||= element.matches('[autocomplete~="one-time-code" i]');
-      }
-      if (element instanceof HTMLIFrameElement || element instanceof HTMLScriptElement) signals.resources.push(element.src);
+/**
+ * The elements of a document's tree that can show a sign-in or a verification, through open and closed shadow roots
+ * (the browser's own shadow roots of its controls hold none). `fields`: the `<input>` elements whose attributes can
+ * make a password field or a one-time code field. `resources`: the addresses of its `<iframe>` and `<script>` elements.
+ */
+export function signalElements(document: DescribedNode): { fields: number[]; resources: string[] } {
+  const fields: number[] = [];
+  const resources: string[] = [];
+  const pending = [document];
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    const attributes = new Map<string, string>();
+    const list = node.attributes ?? [];
+    for (let index = 0; index + 1 < list.length; index += 2) attributes.set(list[index].toLowerCase(), list[index + 1]);
+    const html = !node.isSVG;
+    if (html && node.localName === 'input' && (attributes.get('type')?.toLowerCase() === 'password'
+      || attributes.get('autocomplete')?.toLowerCase().includes('one-time-code'))) fields.push(node.backendNodeId);
+    const source = attributes.get('src');
+    if (html && (node.localName === 'iframe' || node.localName === 'script') && source !== undefined) {
+      resources.push(document.baseURL && URL.canParse(source, document.baseURL) ? new URL(source, document.baseURL).href : source);
     }
+    pending.push(...node.children ?? [], ...(node.shadowRoots ?? []).filter(root => root.shadowRootType !== 'user-agent'));
   }
-  return signals;
+  return { fields, resources };
+}
+
+/** Runs on a field `signalElements` chose, in its own document: whether it is a visible password field or a one-time code field. */
+function fieldSignals(element: Node): Omit<PageSignals, 'resources'> {
+  if (!(element instanceof HTMLInputElement)) return { password: false, oneTimeCode: false };
+  const box = element.getBoundingClientRect();
+  return {
+    password: element.type === 'password' && element.checkVisibility({ checkVisibilityCSS: true }) && box.width > 0 && box.height > 0,
+    oneTimeCode: element.isConnected && element.matches('[autocomplete~="one-time-code" i]'),
+  };
+}
+
+/** The sign-in and verification signals of the document of `world`, read through closed shadow roots as well. */
+async function documentSignals(world: Pick<ReturnType<typeof createNodeBrowserWorld>, 'inspectTree'>): Promise<PageSignals> {
+  const { document, read } = await world.inspectTree(tree => signalElements(tree).fields, fieldSignals);
+  return { password: read.some(field => field.password), oneTimeCode: read.some(field => field.oneTimeCode),
+    resources: signalElements(document).resources };
 }
 
 /**
@@ -41,7 +66,7 @@ export async function inspectBrowserWait(page: NodeBrowserPage, observed?: reado
     let topChanged = false;
     const frames = (observed && attempt === 1 ? observed : await page.frames()).filter(frame => frame.origin);
     const targets = frames.map(frame => page.resolve(frame.frameId));
-    const results = await Promise.allSettled(targets.map(target => target.world.inspect(documentSignals)));
+    const results = await Promise.allSettled(targets.map(target => documentSignals(target.world)));
     for (const [index, inspected] of results.entries()) {
       const frame = frames[index];
       if (inspected.status === 'rejected') {

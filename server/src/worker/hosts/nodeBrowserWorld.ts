@@ -63,6 +63,19 @@ export function addressOf(url: string): string {
   return ['http:', 'https:'].includes(parsed.protocol) ? parsed.origin + parsed.pathname : parsed.protocol;
 }
 
+/** A node of a document as `DOM.describeNode` with `pierce` gives it. */
+export interface DescribedNode {
+  backendNodeId: number;
+  nodeName: string;
+  localName: string;
+  isSVG?: boolean;
+  attributes?: string[];
+  baseURL?: string;
+  children?: DescribedNode[];
+  shadowRoots?: DescribedNode[];
+  shadowRootType?: string;
+}
+
 /** The page navigated or its frames changed while they were being read; reading again later can succeed. */
 export class PageChangedDuringObservation extends RuntimeCapabilityFailure {
   constructor(message: string) {
@@ -353,28 +366,59 @@ export function createNodeBrowserWorld(options: {
       .executionContextId;
   }
   /**
-   * Reads this world's document in a world of its own. The frame leaving the page before that world is made, or the
-   * document leaving before it is read, is a change of the page the caller observes again.
+   * Reads this world's document through the browser's own view of it, open and closed shadow roots included:
+   * `DOM.describeNode` with `pierce` gives its whole tree (the documents of its frames are left to their own worlds),
+   * `pick` chooses elements of that tree, and `read` runs on each of them in a world of its own. The frame leaving the
+   * page before that world is made, or the document leaving before it is read, is a change of the page the caller
+   * observes again.
    */
-  async function inspect<T>(read: () => T): Promise<T> {
+  async function inspectTree<T>(pick: (document: DescribedNode) => number[], read: (element: Node) => T): Promise<{ document: DescribedNode; read: T[] }> {
     const before = await currentFrame();
     const [created] = await Promise.allSettled([inspectionWorld()]);
     if (created.status === 'rejected' && frameMissing(created.reason)) {
       throw new PageChangedDuringObservation('Browser frame left the page during inspection');
     }
     if (created.status === 'rejected') throw created.reason;
-    const [called] = await Promise.allSettled([options.session.send('Runtime.callFunctionOn', {
-      executionContextId: created.value, functionDeclaration: read.toString(), returnByValue: true,
-    })]);
-    if (called.status === 'rejected' && contextMissing(called.reason)) {
-      throw new PageChangedDuringObservation('Browser document changed during inspection');
+    const context = created.value;
+    const held: string[] = [];
+    const object = async (send: () => Promise<{ object: { objectId?: string } } | { result: { objectId?: string }; exceptionDetails?: unknown }>) => {
+      const answer = await send();
+      if ('exceptionDetails' in answer && answer.exceptionDetails) throw new PageChangedDuringObservation('Browser document changed during inspection');
+      const objectId = 'object' in answer ? answer.object.objectId : answer.result.objectId;
+      if (!objectId) throw new RuntimeCapabilityFailure('Browser node has no object in its document');
+      held.push(objectId);
+      return objectId;
+    };
+    const walk = async () => {
+      const documentObject = await object(() => options.session.send('Runtime.callFunctionOn', {
+        executionContextId: context, functionDeclaration: '() => document', returnByValue: false,
+      }));
+      const { node } = await options.session.send('DOM.describeNode', { objectId: documentObject, depth: -1, pierce: true });
+      const values: T[] = [];
+      for (const backendNodeId of pick(node)) {
+        const element = await object(() => options.session.send('DOM.resolveNode', { backendNodeId, executionContextId: context }));
+        const result = await options.session.send('Runtime.callFunctionOn', {
+          objectId: element, functionDeclaration: read.toString(), arguments: [{ objectId: element }], returnByValue: true,
+        });
+        if (result.exceptionDetails) throw new PageChangedDuringObservation('Browser document changed during inspection');
+        values.push(result.result.value as T);
+      }
+      if ((await currentFrame()).url !== before.url) throw new PageChangedDuringObservation('Browser document changed during inspection');
+      return { document: node, read: values };
+    };
+    const [walked] = await Promise.allSettled([walk()]);
+    const released = await Promise.allSettled(held.map(objectId => options.session.send('Runtime.releaseObject', { objectId })));
+    if (walked.status === 'rejected') {
+      // A command refused because the document left, with its world and objects, is that change of the page.
+      if (!(walked.reason instanceof PageChangedDuringObservation) && (contextMissing(walked.reason) || !await liveFrame())) {
+        throw new PageChangedDuringObservation('Browser document changed during inspection');
+      }
+      throw walked.reason;
     }
-    if (called.status === 'rejected') throw called.reason;
-    const result = called.value;
-    if (result.exceptionDetails || (await currentFrame()).url !== before.url) {
-      throw new PageChangedDuringObservation('Browser document changed during inspection');
-    }
-    return result.result.value as T;
+    const refused = released.find(result => result.status === 'rejected');
+    // Objects of a document that left the page left with it.
+    if (refused && await liveFrame()) throw refused.reason;
+    return walked.value;
   }
   /**
    * The backend identity of the element focused in this document, through open and closed shadow roots alike; null
@@ -476,7 +520,7 @@ export function createNodeBrowserWorld(options: {
     if (disposed) throw new RuntimeCapabilityFailure('Browser world is disposed');
     await options.session.send('Input.insertText', { text });
   }
-  return Object.freeze({ initialize, currentFrame, unsent, input, start, evaluateMain, inspect, focusedNode, focusTarget, callOnNode, insertText, dispose(): void {
+  return Object.freeze({ initialize, currentFrame, unsent, input, start, evaluateMain, inspectTree, focusedNode, focusTarget, callOnNode, insertText, dispose(): void {
     if (pending.size) throw new RuntimeCapabilityFailure('Browser operations must finish before releasing their world');
     disposed = true;
     options.session.off('Runtime.executionContextCreated', created);

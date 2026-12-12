@@ -66,6 +66,8 @@ function stillOpening(url: string): string {
 const DIALOG_TOOLS = ['abu-browser__get_dialog', 'abu-browser__handle_dialog'];
 /** Tools that replace or close the page without reading it. */
 const LEAVING_TOOLS = ['abu-browser__navigate', 'abu-browser__close_tab'];
+/** Actions that put input into the page; the sign-in check runs again just before each of them and before every batch step. */
+const INPUT_ACTIONS = ['fill', 'select', 'keyboard', 'click', 'upload_file'];
 const KEY_FOCUS_MOVED = 'The keyboard focus is in another frame than the one the key was checked for; the key was not pressed. '
   + 'Take a fresh snapshot before acting.';
 const PAYMENT_DIALOG_CLOSED = 'Error: The payment page opened a dialog, which was closed. The person handles the payment themselves.';
@@ -875,6 +877,14 @@ export async function createNodeBrowserHost(options: {
           if (decision.outcome === 'pauseForPayment' && action !== 'navigate') {
             throw new BrowserHandoffRequired(() => handoff(tab, 'payment', invocation.toolUseId,
               paymentTarget(tab, paymentFrames), invocation.toolName, invocation.input));
+          }
+          // A sign-in the page shows by now, as one a step before revealed, is the person's before any input reaches it.
+          if (readPage && (INPUT_ACTIONS.includes(action) || invocation.toolName === 'abu-browser__batch')) {
+            const wait = await inspectBrowserWait(tab.resource, frames);
+            if (wait) {
+              throw new BrowserHandoffRequired(() => handoff(tab, wait.kind, invocation.toolUseId, wait.target,
+                invocation.toolName, invocation.input));
+            }
           }
           invocation.operation.setTarget({ tabId: tab.id, frameId: target.frameId, nativeFrameId: target.nativeId, loaderId: target.loaderId });
           invocation.signal.throwIfAborted();

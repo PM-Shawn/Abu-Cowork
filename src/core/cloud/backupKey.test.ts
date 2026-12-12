@@ -23,8 +23,6 @@ describe('backup passwords', () => {
     const reader = new Decrypter();
     reader.addIdentity(identity);
     await expect(reader.decrypt(await writer.encrypt('saved work'), 'text')).resolves.toBe('saved work');
-    // Four scrypt runs at the product work factor in pure JS: 4.5 s alone, over 60 s
-    // inside a full verify that shares the CPU with other suites.
   }, 180000);
 
   it('rejects the wrong password before sending any restore request or file data', async () => {

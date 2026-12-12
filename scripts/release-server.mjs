@@ -331,6 +331,7 @@ export async function bundlePrograms(program, release) {
     banner: { js: "import { createRequire as __releaseRequire } from 'node:module';\nconst require = __releaseRequire(import.meta.url);" },
   });
   await buildWorker({ outfile: join(program, 'bin/abu-worker.mjs') });
+  await cp(join(root, 'node_modules/playwright-core'), join(program, 'node_modules/playwright-core'), { recursive: true });
   await build({
     entryPoints: [join(server, 'src/update/dockerMain.ts')], outfile: join(program, 'bin/abu-docker-update.mjs'),
     format: 'esm', platform: 'node', target: 'node24', bundle: true,

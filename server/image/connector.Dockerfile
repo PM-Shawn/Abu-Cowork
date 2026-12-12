@@ -5,6 +5,7 @@ COPY server/envd/ ./
 RUN cargo build --locked --release --bin envd
 
 FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
+LABEL org.abu.isolated-accounts="1"
 COPY server/image/debian.sources /etc/apt/sources.list.d/debian.sources
 COPY server/image/connector-requirements.txt /opt/connector-requirements.txt
 # The index pip downloads from during the build; every file is still checked against its hash in connector-requirements.txt.
@@ -18,10 +19,10 @@ RUN usermod -l abu -d /home/abu -m node && groupmod -n abu node && \
     printf 'Acquire::http::Proxy "http://127.0.0.1:3128";\nAcquire::https::Proxy "http://127.0.0.1:3128";\n' > /etc/apt/apt.conf.d/90abu-proxy && \
     printf '[global]\nproxy = http://127.0.0.1:3128\n' > /etc/pip.conf && \
     printf 'proxy=http://127.0.0.1:3128\nhttps-proxy=http://127.0.0.1:3128\nprefix=/home/abu/.local\n' > /etc/npmrc && \
-    git config --system http.proxy http://127.0.0.1:3128
+    git config --system http.proxy http://127.0.0.1:3128 && printf 'connector\n' > /opt/abu-env-kind
 ENV HOME=/home/abu PATH="/home/abu/.local/bin:/opt/venv/bin:${PATH}" NPM_CONFIG_GLOBALCONFIG=/etc/npmrc \
     HTTP_PROXY=http://127.0.0.1:3128 HTTPS_PROXY=http://127.0.0.1:3128 ALL_PROXY=http://127.0.0.1:3128 NO_PROXY=localhost,127.0.0.1,::1 \
     http_proxy=http://127.0.0.1:3128 https_proxy=http://127.0.0.1:3128 all_proxy=http://127.0.0.1:3128 no_proxy=localhost,127.0.0.1,::1 NODE_USE_ENV_PROXY=1
-USER abu
-WORKDIR /home/abu
+USER 0:0
+WORKDIR /
 ENTRYPOINT ["/usr/local/bin/envd"]

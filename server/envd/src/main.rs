@@ -1,5 +1,5 @@
 use envd::{agent::Agent, frames::Frame, stream::Stream};
-use std::{io::{self, BufReader, BufWriter}, net::TcpListener, os::fd::AsFd, path::Path, sync::{Arc, Mutex}};
+use std::{io::{self, BufReader, BufWriter}, net::TcpListener, os::fd::AsFd, sync::{Arc, Mutex}};
 
 #[cfg(target_os = "linux")]
 fn supervise() -> io::Result<()> {
@@ -36,6 +36,11 @@ fn main() -> io::Result<()> {
     if std::process::id() == 1 { return supervise(); }
     // Frames go through Stream, which waits out EAGAIN, so no frame is cut short or interleaved.
     let out = Arc::new(Mutex::new(BufWriter::new(Stream::new(io::stdout().as_fd().try_clone_to_owned()?))));
+    #[cfg(target_os = "linux")]
+    let mut agent = Agent::installed(out.clone())?;
+    #[cfg(not(target_os = "linux"))]
+    use std::path::Path;
+    #[cfg(not(target_os = "linux"))]
     let mut agent = Agent::with_skills(Path::new("/workspace"), Path::new("/home/abu"), Path::new("/opt/abu-skills"), out.clone())?;
     agent.listen_egress(TcpListener::bind(("127.0.0.1", 3128))?);
     let mut input = BufReader::new(Stream::new(io::stdin().as_fd().try_clone_to_owned()?));

@@ -585,7 +585,9 @@ describe('connectors in cloud runs', () => {
     fixture.service.enqueue({ conversationId: 'tools', source: 'user', message: 'List the tools', hidden: false });
     await until(fixture, stateIs(fixture, 'tools', 'finished'));
 
-    const connectorTools = toolNames(fixture).filter(name => name.includes('__') && !name.startsWith('device_'));
+    const names = toolNames(fixture);
+    expect(names).toContain('abu-browser__create_tab');
+    const connectorTools = names.filter(name => name.includes('__') && !name.startsWith('device_') && !name.startsWith('abu-browser__'));
     expect(connectorTools.sort()).toEqual([
       'issues__create_issue', 'issues__echo_secrets', 'issues__empty_mime_image', 'issues__search_issues', 'issues__wrapped_image',
     ]);

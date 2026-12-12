@@ -47,6 +47,16 @@ impl ImageKind {
     }
 }
 
+#[derive(Debug)]
+pub struct IsolatedAccounts;
+
+impl<'de> Deserialize<'de> for IsolatedAccounts {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if bool::deserialize(deserializer)? { Ok(Self) }
+        else { Err(D::Error::custom("Isolated task and browser accounts are required")) }
+    }
+}
+
 /// A request of the daemon. `server/envctl/protocol.json` numbers the requests and replies: a
 /// change the daemon relies on raises it, and a release that needs a higher number than the
 /// installed abu-envctl's is installed only by the install command.
@@ -54,7 +64,7 @@ impl ImageKind {
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum Request {
     Create { env_id: Id, workspace: Workspace, image_version: Id, image_kind: ImageKind, upper_bytes: u64, memory_bytes: u64 },
-    Start { env_id: Id }, Exec { env_id: Id }, Pause { env_id: Id }, Resume { env_id: Id },
+    Start { env_id: Id }, Exec { env_id: Id, isolated_accounts: IsolatedAccounts }, Pause { env_id: Id }, Resume { env_id: Id },
     Stop { env_id: Id }, Delete { env_id: Id }, MemoryCurrent { env_id: Id },
     /// Disk use of an environment's writable layer (`envId`) or of a task folder (`workspace`).
     Usage { env_id: Option<Id>, workspace: Option<Workspace> },
@@ -71,7 +81,7 @@ impl Request {
     /// The environment the request changes or reads, whose lock it holds.
     pub fn env_id(&self) -> Option<&Id> {
         match self {
-            Self::Create { env_id, .. } | Self::Start { env_id } | Self::Exec { env_id } | Self::Pause { env_id }
+            Self::Create { env_id, .. } | Self::Start { env_id } | Self::Exec { env_id, .. } | Self::Pause { env_id }
             | Self::Resume { env_id } | Self::Stop { env_id } | Self::Delete { env_id } | Self::MemoryCurrent { env_id }
             | Self::AddWorkspaceBytes { env_id, .. } => Some(env_id),
             Self::Usage { env_id, .. } | Self::GrantAccess { env_id, .. } => env_id.as_ref(),
@@ -665,10 +675,11 @@ pub fn oci_config(env_id: &Id, workspace: &str, skills: &str, envd: &str, image_
     }
     Ok(serde_json::json!({
         "ociVersion":"1.0.2", "root":{"path":"merged","readonly":false},
-        "process":{"terminal":false,"user":{"uid":TASK_UID,"gid":TASK_GID,"additionalGids":[unsafe { libc::getegid() }]},"args":[ENVD_PATH],
-            "cwd":"/workspace","env":env,"noNewPrivileges":true,
+        "process":{"terminal":false,"user":{"uid":0,"gid":0,"additionalGids":[unsafe { libc::getegid() }]},"args":[ENVD_PATH],
+            "cwd":"/","env":env,"noNewPrivileges":true,
             "rlimits":[{"type":"RLIMIT_NOFILE","hard":TASK_OPEN_FILES,"soft":TASK_OPEN_FILES}],
-            "capabilities":{"bounding":[],"effective":[],"permitted":[],"inheritable":[],"ambient":[]}},
+            "capabilities":{"bounding":["CAP_SETUID","CAP_SETGID","CAP_KILL"],"effective":["CAP_SETUID","CAP_SETGID","CAP_KILL"],
+                "permitted":["CAP_SETUID","CAP_SETGID","CAP_KILL"],"inheritable":[],"ambient":[]}},
         "mounts":[
             {"destination":"/proc","type":"proc","source":"proc","options":["nosuid","noexec","nodev"]},
             {"destination":"/dev","type":"tmpfs","source":"tmpfs","options":["nosuid","mode=755","size=65536k"]},

@@ -22,6 +22,7 @@ import { getActiveProvider, getActiveApiKey, getModelUnavailableReason, provider
 import { createConversationPaths } from '@/core/session/conversationPaths';
 import { sanitizeLoadedLedgerMessages } from '@/core/session/loadedMessageSanitizer';
 import type { PermissionMode } from '@/core/permissions/permissionMode';
+import type { RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
 import { getI18n } from '@/i18n';
 import type { SupportedLocale } from '@/i18n/types';
 import type { WorkerStartParams } from '@abu/protocol/worker';
@@ -34,6 +35,7 @@ import type { PortFrame } from '../../../../sidecar/src/portFrameCoalescer';
 import { loadMessages } from '../../../../sidecar/src/shims/conversationStorageRun';
 import type { DaemonChannel } from '../daemonChannel';
 import { answerQuestion } from '../waits';
+import type { BrowserTakeover } from './browserTakeover';
 import { createWorkerOrchestrationResources, orchestrateEntry } from '../orchestration';
 import { createNodeContinuation } from './nodeContinuation';
 import { createNodeConversationPersistence } from './nodeConversationPersistence';
@@ -78,6 +80,7 @@ export interface WorkerRunOptions {
   signal: AbortSignal;
   log(message: string): void;
   handoffRequested(): boolean;
+  browserTakeover: BrowserTakeover;
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -125,9 +128,14 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
   if (start.mode === 'new' && continuation.entry) throw new Error('A new run found saved progress');
 
   const env = createEnvFiles(daemon);
+  const browser = entrySettings.browserPermissionConfigV2 && await (await import('./cloudBrowserTools')).createCloudBrowserTools({
+    daemon, env, runId, conversationId, environmentId: start.envId,
+    config: () => options.settings.reader.getSnapshot().browserPermissionConfigV2,
+    mode: start.permissionMode, ceiling: start.runPermissionCeiling as RunPermissionCeiling ?? null,
+    signal, takeover: options.browserTakeover, notifyFailure: error => options.log(error.message) });
   let delegate: ToolDefinition['execute'];
   const tools = createWorkerToolInvoker({
-    ceiling: start.runPermissionCeiling,
+    ceiling: start.runPermissionCeiling, browserTools: browser?.tools,
     delegate: (input, context) => delegate(input, context),
     daemon, env, conversationId, runId, signal, permissionMode: start.permissionMode as PermissionMode, deviceTools: start.deviceTools,
     serverTools: start.serverTools,
@@ -418,5 +426,5 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     }
     await continuation.finish('terminal', result);
     return { stopReason: result.reason, roundsUsed: continuation.roundsUsed(), ...(result.error ? { error: redactor.text(result.error) } : {}) };
-  });
+  }).finally(() => browser?.close());
 }

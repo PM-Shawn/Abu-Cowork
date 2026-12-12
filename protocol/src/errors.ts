@@ -28,6 +28,8 @@ export const RpcErrorCode = {
   fileChangesUnfinished: -32010,
   /** A step of the conversation has an outcome no one has confirmed yet, so it does not move. */
   outcomeUnknown: -32011,
+  focusChanged: -32012,
+  inputFailed: -32013,
 } as const;
 export type RpcErrorCode = typeof RpcErrorCode[keyof typeof RpcErrorCode];
 

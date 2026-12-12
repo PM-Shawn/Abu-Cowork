@@ -203,6 +203,7 @@ function createLinkHost(native, options) {
 
     /** Downloads a transfer the server offered over `abu/1`. */
     async download(server, header, writeChunk) {
+      if (header?.kind === 'screencast') throw hostError('invalid', 'Screen transfers require a frame reader');
       if (!header || typeof header.transferId !== 'string' || typeof header.kind !== 'string'
         || !Number.isInteger(header.offset) || header.offset < 0) {
         throw hostError('invalid', 'Invalid transfer header');
@@ -241,6 +242,18 @@ function createLinkHost(native, options) {
         closed: () => connection.closed(),
         close: () => finish(entry),
       };
+    },
+
+    async *screencast(server, header) {
+      const { bulkHeaderSchema } = require('../../protocol/src/index.ts');
+      const offer = bulkHeaderSchema.parse(header);
+      if (offer.kind !== 'screencast' || offer.offset !== 0) throw hostError('invalid', 'Invalid screen transfer');
+      const entry = { ...await dial(server, BULK_ALPN), closed: false };
+      try {
+        const stream = await entry.connection.openBi();
+        await stream.write(Buffer.from(JSON.stringify(offer) + '\n'));
+        yield* require('./takeover.cjs').readScreenFrames(stream, READ_CHUNK, MAX_LINE_BYTES);
+      } finally { await finish(entry); }
     },
 
     async upload(server, header, openFile, expectedDigest) {

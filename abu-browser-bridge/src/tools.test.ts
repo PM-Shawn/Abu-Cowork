@@ -33,7 +33,7 @@ interface RegisteredTool {
 type ServerArg = Parameters<typeof registerTools>[0];
 
 /** Captures what registerTools() registers, without a real MCP server. */
-function collectTools(backend: 'chrome' | 'built-in' = 'chrome'): { registered: RegisteredTool[]; transport: BrowserTransport } {
+function collectTools(backend: 'chrome' | 'built-in' | 'node' = 'chrome'): { registered: RegisteredTool[]; transport: BrowserTransport } {
   const registered: RegisteredTool[] = [];
   const server = {
     tool(
@@ -199,6 +199,30 @@ describe('tool surface', () => {
     expect(js.description).toMatch(/query_js/);
     expect(js.description).toMatch(/extract_text/);
     expect(js.description).toMatch(/select/);
+  });
+
+  it('forwards frameId on execute_js for the node backend and leaves other backends unchanged', async () => {
+    const node = collectTools('node');
+    const nodeJs = node.registered.find((t) => t.name === 'execute_js')!;
+    expect(Object.keys(nodeJs.schema!)).toContain('frameId');
+    await nodeJs.handler({ tabId: 7, code: '1 + 1', frameId: 'f3' });
+    expect(node.transport.send).toHaveBeenCalledWith(
+      'execute_js',
+      { tabId: 7, code: '1 + 1', frameId: 'f3' },
+      60_000,
+      { signal: undefined },
+    );
+    await nodeJs.handler({ tabId: 7, code: '1 + 1' });
+    expect(node.transport.send).toHaveBeenLastCalledWith(
+      'execute_js',
+      { tabId: 7, code: '1 + 1' },
+      60_000,
+      { signal: undefined },
+    );
+
+    const builtIn = collectTools('built-in');
+    const builtInJs = builtIn.registered.find((t) => t.name === 'execute_js')!;
+    expect(Object.keys(builtInJs.schema!)).not.toContain('frameId');
   });
 
   it('describes query_js as a detached read-only batch-read tool', () => {

@@ -4014,6 +4014,7 @@ const zhCN: TranslationDict = {
     commandOutputBefore: '中断前已经收到的输出：',
     commandNoOutput: '中断前没有收到输出。',
     toolInterrupted: '服务器重启，这一步被中断，没有得到结果。',
+    browserPageClosed: '服务器重启，浏览器页面已关闭。',
     outcomeConfirmed: '用户确认这一步已经完成。',
     notifyDone: '任务完成了：{title}',
     notifyFailed: '任务没有完成：{title}',

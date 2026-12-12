@@ -4012,6 +4012,7 @@ const enUS: TranslationDict = {
     commandOutputBefore: 'Output received before the interruption:',
     commandNoOutput: 'No output was received before the interruption.',
     toolInterrupted: 'The server restarted and this step was interrupted before it returned a result.',
+    browserPageClosed: 'The browser page closed because the server restarted.',
     outcomeConfirmed: 'The user confirmed that this step was completed.',
     notifyDone: 'Task finished: {title}',
     notifyFailed: 'The task did not finish: {title}',

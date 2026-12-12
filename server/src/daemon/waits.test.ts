@@ -81,6 +81,16 @@ describe('waits', () => {
     expect(pendingItems(db, 'r1')).toEqual([]);
   });
 
+  it.each(['login', 'verification', 'payment'] as const)('requires the displayed browser before completing a %s wait', kind => {
+    const db = setup();
+    enterWait(db, { runId: 'r1', conversationId: 'c1', kind, toolUseId: 'step',
+      detail: { site: 'work.example', targetId: 'tab' } });
+    const [item] = pendingItems(db, 'r1');
+    expect(() => decideApproval(db, { approvalId: item.id, revision: 0, allow: true, deviceId: 'desktop' }))
+      .toThrow(expect.objectContaining({ code: RpcErrorCode.invalidRequest }));
+    expect(lookupApproval(db, 'c1', 'step')).toBeNull();
+  });
+
   it('keeps one record when the same wait is entered twice', () => {
     const db = setup();
     for (let index = 0; index < 2; index++) {

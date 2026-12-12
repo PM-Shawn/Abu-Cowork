@@ -3,7 +3,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap}, io::{self, Read, Write},
-    net::{Shutdown, TcpListener, TcpStream}, os::fd::{AsRawFd, OwnedFd},
+    net::{Shutdown, TcpListener, TcpStream}, os::fd::OwnedFd,
     os::unix::{process::{CommandExt, ExitStatusExt}, net::UnixStream},
     path::Path, process::{Child, Command, Stdio},
     sync::{Arc, Mutex, mpsc::{self, SyncSender}},
@@ -46,6 +46,18 @@ struct Tunnel { socket: TcpStream, input: SyncSender<Vec<u8>> }
 type Tunnels = Arc<Mutex<HashMap<u32, Tunnel>>>;
 type Processes = Arc<Mutex<HashMap<u32, Process>>>;
 struct Process { pid: i32, input: Option<SyncSender<Vec<u8>>>, channel: u8 }
+
+impl Process {
+    fn terminate_group(&self) -> io::Result<()> {
+        if unsafe { libc::kill(-self.pid, libc::SIGKILL) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) { return Err(error); }
+        }
+        Ok(())
+    }
+}
+
+struct Job { id: u32, cdp: bool, thread: JoinHandle<io::Result<()>> }
 
 #[derive(Default)]
 struct OutputFlow { senders: Option<HashMap<(u32, u8), SyncSender<()>>> }
@@ -97,14 +109,18 @@ fn input_stream<W: Write + Send + 'static>(mut writer: impl Write + Send + 'stat
 
 pub struct Agent<W> {
     workspace: FileRoot, home: FileRoot, skills: FileRoot, out: Output<W>,
+    #[cfg(target_os = "linux")]
+    image: Option<crate::accounts::Image>,
     writes: HashMap<u32, (Root, String)>, processes: Processes, tunnels: Tunnels,
-    jobs: Vec<(u32, JoinHandle<io::Result<()>>)>,
+    jobs: Vec<Job>,
     flow: Arc<Mutex<OutputFlow>>,
 }
 
 impl<W: Write + Send + 'static> Agent<W> {
     pub fn with_skills(workspace: &Path, home: &Path, skills: &Path, out: Output<W>) -> io::Result<Self> {
         Ok(Self { workspace: FileRoot::open(workspace)?, home: FileRoot::open(home)?, skills: FileRoot::open(skills)?, out,
+            #[cfg(target_os = "linux")]
+            image: None,
             writes: HashMap::new(), processes: Default::default(), tunnels: Default::default(), jobs: vec![], flow: Default::default() })
     }
 
@@ -112,12 +128,36 @@ impl<W: Write + Send + 'static> Agent<W> {
         match root { Root::Workspace => &self.workspace, Root::Home => &self.home, Root::Skills => &self.skills }
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn installed(out: Output<W>) -> io::Result<Self> {
+        let image = crate::accounts::Image::open()?;
+        let mut agent = Self::with_skills(Path::new("/workspace"), image.home(), Path::new("/opt/abu-skills"), out)?;
+        agent.image = Some(image);
+        Ok(agent)
+    }
+
+    fn file<T>(&self, root: Root, path: &str, operation: impl FnOnce(&FileRoot, &str) -> io::Result<T>) -> io::Result<T> {
+        #[cfg(target_os = "linux")]
+        if matches!(root, Root::Home) && let Some(image) = &self.image
+            && let Ok(relative) = Path::new(path).strip_prefix(crate::accounts::DOWNLOADS) {
+            return image.downloads(relative, operation);
+        }
+        operation(self.root(root), path)
+    }
+
+    fn writable_task_path(&self, root: &Root, path: &str) -> io::Result<()> {
+        if matches!(root, Root::Home) && Path::new(path).starts_with(".abu/browser-downloads") {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Chromium owns the download staging area"));
+        }
+        Ok(())
+    }
+
     pub fn control(&mut self, id: u32, bytes: &[u8]) -> io::Result<()> {
         let result = match serde_json::from_slice(bytes)? {
             Request::Attach => {
-                let mut tunnels = self.tunnels.lock().unwrap();
                 self.flow.lock().unwrap().senders = Some(HashMap::new());
-                for (_, tunnel) in tunnels.drain() {
+                self.stop_previous_browsers()?;
+                for (_, tunnel) in self.tunnels.lock().unwrap().drain() {
                     tunnel.socket.shutdown(Shutdown::Both)?;
                 }
                 self.writes.clear();
@@ -131,53 +171,48 @@ impl<W: Write + Send + 'static> Agent<W> {
                 }
                 return Ok(());
             }
-            Request::Read { root, path } => return emit(&self.out, 4, id, &self.root(root).read(&path)?),
-            Request::List { root, path } => json!(self.root(root).list(&path)?),
-            Request::Digest { root, path } => json!(self.root(root).digest(&path)?),
+            Request::Read { root, path } => return emit(&self.out, 4, id, &self.file(root, &path, FileRoot::read)?),
+            Request::List { root, path } => json!(self.file(root, &path, FileRoot::list)?),
+            Request::Digest { root, path } => json!(self.file(root, &path, FileRoot::digest)?),
             Request::Write { root: Root::Skills, .. } | Request::Mkdir { root: Root::Skills, .. } |
             Request::Remove { root: Root::Skills, .. } | Request::Rename { root: Root::Skills, .. } => {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Skills are read-only"));
             }
-            Request::Mkdir { root, path } => { self.root(root).mkdir(&path)?; Value::Null }
+            Request::Mkdir { root, path } => { self.file(root, &path, FileRoot::mkdir)?; Value::Null }
             Request::Write { root, path } => {
+                self.writable_task_path(&root, &path)?;
                 if self.writes.len() >= 32 || self.writes.contains_key(&id) { return Err(io::Error::other("Write already pending or limit reached")); }
                 self.writes.insert(id, (root, path));
                 return Ok(());
             }
-            Request::Remove { root, path } => { self.root(root).remove(&path)?; Value::Null }
-            Request::Rename { root, path, to } => { self.root(root).rename(&path, &to)?; Value::Null }
+            Request::Remove { root, path } => { self.file(root, &path, FileRoot::remove)?; Value::Null }
+            Request::Rename { root, path, to } => {
+                self.writable_task_path(&root, &path)?;
+                self.writable_task_path(&root, &to)?;
+                self.root(root).rename(&path, &to)?;
+                Value::Null
+            }
             Request::Exec { cmd, cwd, env, stdin } => {
                 let (exe, args) = cmd.split_first().ok_or_else(|| io::Error::other("Empty command"))?;
-                let mut command = Command::new(exe);
-                command.args(args).current_dir(cwd).env_clear().envs(command_environment(env));
+                let local = || { let mut command = Command::new(exe); command.args(args).current_dir(&cwd); command };
+                #[cfg(target_os = "linux")]
+                let mut command = self.image.as_ref().map_or_else(local, |image| image.command(exe, args, &cwd));
+                #[cfg(not(target_os = "linux"))]
+                let mut command = local();
+                command.env_clear().envs(command_environment(env));
+                #[cfg(target_os = "linux")]
+                if matches!(&self.image, Some(crate::accounts::Image::Task { .. })) { command.env("PROOT_NO_SECCOMP", "1"); }
                 self.launch(id, command, stdin, None)?;
                 return Ok(());
             }
             Request::Cdp => {
-                let (read, child_write) = UnixStream::pair()?;
-                let (write, child_read) = UnixStream::pair()?;
-                let mut command = Command::new("/usr/local/bin/abu-chromium");
-                command.args(["--headless=new", "--remote-debugging-pipe", "--proxy-server=http://127.0.0.1:3128", "--user-data-dir=/home/abu/.chromium"]);
-                if cfg!(target_arch = "aarch64") { command.arg("--disable-seccomp-filter-sandbox"); }
-                command.env_clear().envs(command_environment(BTreeMap::new()));
-                // Reserve two distinct CLOEXEC descriptors above Chromium's protocol descriptors.
-                let fd_in = rustix::io::fcntl_dupfd_cloexec(&child_read, 5)?;
-                let fd_out = rustix::io::fcntl_dupfd_cloexec(&child_write, 5)?;
-                unsafe {
-                    command.pre_exec(move || {
-                        if libc::dup2(fd_in.as_raw_fd(), 3) < 0 || libc::dup2(fd_out.as_raw_fd(), 4) < 0 {
-                            return Err(io::Error::last_os_error());
-                        }
-                        Ok(())
-                    });
-                }
-                self.launch(id, command, false, Some((read, write)))?;
+                self.launch_browser(id)?;
                 return Ok(());
             }
             Request::Terminate => {
                 let processes = self.processes.lock().unwrap();
                 let process = processes.get(&id).ok_or_else(|| io::Error::other("Unknown command"))?;
-                if unsafe { libc::kill(-process.pid, libc::SIGKILL) } < 0 { return Err(io::Error::last_os_error()); }
+                process.terminate_group()?;
                 self.flow.lock().unwrap().remove(id);
                 Value::Null
             }
@@ -192,6 +227,30 @@ impl<W: Write + Send + 'static> Agent<W> {
             }
         };
         control(&self.out, id, json!({"result":result}))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn launch_browser(&mut self, _id: u32) -> io::Result<()> {
+        Err(io::Error::other("Chromium requires the Linux task image"))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn launch_browser(&mut self, id: u32) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let mut command = self.image.as_ref().ok_or_else(|| io::Error::other("Missing task image"))?.browser()?;
+        let (read, child_write) = UnixStream::pair()?;
+        let (write, child_read) = UnixStream::pair()?;
+        let fd_in = rustix::io::fcntl_dupfd_cloexec(&child_read, 5)?;
+        let fd_out = rustix::io::fcntl_dupfd_cloexec(&child_write, 5)?;
+        unsafe {
+            command.pre_exec(move || {
+                if libc::dup2(fd_in.as_raw_fd(), 3) < 0 || libc::dup2(fd_out.as_raw_fd(), 4) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        self.launch(id, command, false, Some((read, write)))
     }
 
     pub fn receive(&mut self, frame: Frame) -> io::Result<()> {
@@ -246,7 +305,7 @@ impl<W: Write + Send + 'static> Agent<W> {
         let stderr_ack = credits.register(id, 2);
         let browser_ack = reader.as_ref().and_then(|_| credits.register(id, 5));
         drop(credits);
-        self.jobs.push((id, thread::spawn(move || {
+        self.jobs.push(Job { id, cdp: input_channel == 5, thread: thread::spawn(move || {
             let result = thread::scope(|scope| -> io::Result<()> {
                 let stdout = scope.spawn(|| pump(stdout, &out, 1, id, stdout_ack));
                 let stderr = scope.spawn(|| pump(stderr, &out, 2, id, stderr_ack));
@@ -265,20 +324,32 @@ impl<W: Write + Send + 'static> Agent<W> {
                 Err(error) => control(&out, id, json!({"error":error.to_string()})),
                 Ok(()) => Ok(()),
             }
-        })));
+        }) });
+        Ok(())
+    }
+
+    fn stop_previous_browsers(&mut self) -> io::Result<()> {
+        {
+            let mut processes = self.processes.lock().unwrap();
+            for process in processes.values_mut().filter(|process| process.channel == 5) {
+                process.input.take();
+                process.terminate_group()?;
+            }
+        }
+        for job in self.jobs.extract_if(.., |job| job.cdp) { job.thread.join().unwrap()?; }
         Ok(())
     }
 
     fn collect_jobs(&mut self) -> io::Result<()> {
-        for (id, job) in self.jobs.extract_if(.., |(_, job)| job.is_finished()) {
-            if let Err(error) = job.join().unwrap() { control(&self.out, id, json!({"error": error.to_string()}))?; }
+        for job in self.jobs.extract_if(.., |job| job.thread.is_finished()) {
+            if let Err(error) = job.thread.join().unwrap() { control(&self.out, job.id, json!({"error": error.to_string()}))?; }
         }
         Ok(())
     }
 
     pub fn join_commands(&mut self) {
-        for (id, job) in self.jobs.drain(..) {
-            if let Err(error) = job.join().unwrap() { control(&self.out, id, json!({"error":error.to_string()})).unwrap(); }
+        for job in self.jobs.drain(..) {
+            if let Err(error) = job.thread.join().unwrap() { control(&self.out, job.id, json!({"error":error.to_string()})).unwrap(); }
         }
     }
 
@@ -439,7 +510,7 @@ mod tests {
         let mut agent = Agent::with_skills(Path::new("."), Path::new("."), Path::new("."), out.clone()).unwrap();
         let failed = thread::spawn(|| Err(io::Error::other("old command failed")));
         while !failed.is_finished() { thread::yield_now(); }
-        agent.jobs.push((17, failed));
+        agent.jobs.push(Job { id: 17, cdp: false, thread: failed });
         agent.control(18, br#"{"op":"exec","cmd":["/bin/echo","ok"],"cwd":"/","env":{}}"#).unwrap();
         agent.join_commands();
         let bytes = out.lock().unwrap();
@@ -447,6 +518,37 @@ mod tests {
         let first = Frame::read(&mut input).unwrap().unwrap();
         assert_eq!(first.id, 17);
         assert_eq!(serde_json::from_slice::<Value>(&first.bytes).unwrap()["error"], "old command failed");
+    }
+
+    #[test]
+    fn reattachment_waits_for_cdp_children_and_preserves_background_commands() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let mut agent = Agent::with_skills(Path::new("."), Path::new("."), Path::new("."), out.clone()).unwrap();
+        agent.control(1, br#"{"op":"attach"}"#).unwrap();
+        let (reader, unused) = UnixStream::pair().unwrap();
+        drop(unused);
+        let (writer, unused) = UnixStream::pair().unwrap();
+        drop(unused);
+        let mut browser = Command::new("/bin/sleep");
+        browser.arg("60");
+        agent.launch(2, browser, false, Some((reader, writer))).unwrap();
+        agent.control(3, br#"{"op":"exec","cmd":["/bin/cat"],"cwd":"/","env":{},"stdin":true}"#).unwrap();
+        agent.control(4, br#"{"op":"attach"}"#).unwrap();
+        let browser_running = agent.processes.lock().unwrap().contains_key(&2);
+        if browser_running { agent.control(2, br#"{"op":"terminate"}"#).unwrap(); }
+        agent.control(3, br#"{"op":"closeStdin"}"#).unwrap();
+        agent.join_commands();
+        let bytes = out.lock().unwrap();
+        let mut input = &bytes[..];
+        let mut events = Vec::new();
+        while let Some(frame) = Frame::read(&mut input).unwrap() {
+            if frame.channel == 0 { events.push((frame.id, serde_json::from_slice::<Value>(&frame.bytes).unwrap())); }
+        }
+        assert!(!browser_running);
+        let exited = events.iter().position(|(id, message)| *id == 2 && message.get("exit").is_some()).unwrap();
+        let attached = events.iter().position(|(id, message)| *id == 4 && message.get("result").is_some()).unwrap();
+        assert!(exited < attached);
+        assert!(events.contains(&(3, json!({"exit":0}))));
     }
 
     #[test]

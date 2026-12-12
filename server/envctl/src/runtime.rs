@@ -342,7 +342,7 @@ fn assign_project(_: File, _: u32) -> io::Result<()> {
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
-struct Binding { workspace: Workspace, image: Id, image_kind: ImageKind }
+struct Binding { workspace: Workspace, image: Id, image_kind: ImageKind, isolated_accounts: bool }
 struct Live { relay: Arc<Relay> }
 
 /// The environments. A request for an environment holds that environment's lock (`EnvLocks`) for
@@ -507,8 +507,8 @@ impl Runtime {
                 return Err(io::Error::other("Request is served outside the environment lifecycle"));
             }
             Request::Create { env_id, workspace, image_version, image_kind, upper_bytes, memory_bytes } =>
-                self.create(env_id, Binding { workspace, image: image_version, image_kind }, upper_bytes, memory_bytes)?,
-            Request::Exec { env_id } => {
+                self.create(env_id, Binding { workspace, image: image_version, image_kind, isolated_accounts: true }, upper_bytes, memory_bytes)?,
+            Request::Exec { env_id, .. } => {
                 let live = self.live.lock().unwrap();
                 return Ok(Reply::Attach(live.get(&env_id).ok_or_else(|| io::Error::other("Environment has no live streams"))?.relay.clone()));
             }
@@ -580,6 +580,9 @@ impl Runtime {
         protected(&image)?;
         let lower = image.join(binding.image_kind.rootfs());
         protected(&lower)?;
+        let image_kind = fs::read_to_string(lower.join("opt/abu-env-kind"))?;
+        let expected = match binding.image_kind { ImageKind::Task => "task", ImageKind::Connector => "connector" };
+        if image_kind.trim_end() != expected { return Err(io::Error::other("Unsupported environment image")); }
         let envd = image.join("envd");
         installed_program(&envd, 0)?;
         let quota = prepare_quota(&self.projects, bundle, upper_bytes, (binding.workspace.kind != Kind::CloudFolder).then_some(&workspace))?;

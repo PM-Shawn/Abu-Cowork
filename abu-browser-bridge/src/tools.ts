@@ -565,13 +565,23 @@ function formatResult(response: BrowserTransportResponse): string {
 // --- Register all tools ---
 
 export interface BrowserToolRegistrationOptions {
-  backend: 'chrome' | 'built-in';
+  backend: 'chrome' | 'built-in' | 'node';
+  evaluateQueryJs?(html: string, code: string, signal?: AbortSignal): Promise<string>;
+  reportOutcome?(outcome: { action: string; success: boolean }): void;
 }
 
 export function registerTools(
-  server: McpServer,
+  server: Pick<McpServer, 'tool'>,
   transport: BrowserTransport = chromeWsTransport,
   options: BrowserToolRegistrationOptions = { backend: 'chrome' },
+): void {
+  registerToolsForTransport(server, transport, options);
+}
+
+export function registerToolsForTransport(
+  server: Pick<McpServer, 'tool'>,
+  transport: BrowserTransport,
+  options: BrowserToolRegistrationOptions,
 ): void {
   if (options.backend === 'built-in') {
     server.tool(
@@ -584,6 +594,8 @@ export function registerTools(
         return { content: [{ type: 'text' as const, text: formatResult(res) }] };
       },
     );
+  }
+  if (options.backend === 'built-in' || options.backend === 'node') {
     server.tool(
       'close_tab',
       'Close an unused tab owned only by this task. Pages shown to or used by the user, shared with other runs, or preventing unload are retained. On requires_user_action, leave the page open; never force-close it. On closing, do not retry.',
@@ -876,6 +888,8 @@ Any step except keyboard may add "frameId": "f3" to act inside an embedded regio
       // says nothing about a third-party region inside it, which can navigate
       // on its own without the tab's address changing.
       const result = await runBatch(deps, tabId, parsed, approvedOrigin, approvedFrameOrigins);
+      options.reportOutcome?.({ action: 'batch', success: !result.stopped
+        && !result.failedStep && result.remainingSteps === 0 });
       return { content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }] };
     }
   );
@@ -1052,20 +1066,42 @@ CHROME EXTENSION CHANNEL: a dialog cannot be held open there, so this instead AR
   );
 
   // 12. browser_execute_js
-  server.tool(
-    'execute_js',
-    'Execute arbitrary JavaScript in the live page. LAST RESORT: it holds the page\'s full authority, so every single run interrupts the user for its own approval — a task that reaches for it repeatedly is a task the user experiences as broken. For read-only batch DOM work (querySelectorAll, walking trees/tables, collecting text or attributes), use query_js: it runs on a detached inert DOM copy and shows no approval prompt. Before using execute_js, check the tool that already covers what you want: read the page with `snapshot`, `extract_text`, `extract_table`, or `query_js`; wait for something with `wait_for`, whose timeout reports what the page actually looks like; choose from a dropdown with `select`. To confirm an action worked — a toast, a validation error, a redirect — use `wait_for` then `extract_text`, not a live-page script. Read the error a tool returns before switching away from it: it usually names the next step.',
-    {
-      tabId: z.coerce.number().describe('Tab ID from get_tabs'),
-      code: z.string().describe('JavaScript code to execute. The last expression value is returned.'),
-    },
-    async ({ tabId, code }, extra) => {
-      await ensureConnected(transport);
-      const owner = ownerPayloadFromExtra(extra);
-      const res = await sendWithSignal(transport, 'execute_js', { tabId, code, ...owner }, extra, 60_000);
-      return { content: [{ type: 'text' as const, text: formatResult(res) }] };
-    }
-  );
+  const executeJsDescription = 'Execute arbitrary JavaScript in the live page. LAST RESORT: it holds the page\'s full authority, so every single run interrupts the user for its own approval — a task that reaches for it repeatedly is a task the user experiences as broken. For read-only batch DOM work (querySelectorAll, walking trees/tables, collecting text or attributes), use query_js: it runs on a detached inert DOM copy and shows no approval prompt. Before using execute_js, check the tool that already covers what you want: read the page with `snapshot`, `extract_text`, `extract_table`, or `query_js`; wait for something with `wait_for`, whose timeout reports what the page actually looks like; choose from a dropdown with `select`. To confirm an action worked — a toast, a validation error, a redirect — use `wait_for` then `extract_text`, not a live-page script. Read the error a tool returns before switching away from it: it usually names the next step.';
+  if (options.backend === 'node') {
+    server.tool(
+      'execute_js',
+      executeJsDescription,
+      {
+        tabId: z.coerce.number().describe('Tab ID from get_tabs'),
+        code: z.string().describe('JavaScript code to execute. The last expression value is returned.'),
+        frameId: z.string()
+          .regex(FRAME_HANDLE, 'frameId must be a frame handle like "f0" or "f3", from a snapshot\'s `frames` list.')
+          .optional().describe(FrameIdDescription),
+      },
+      async ({ tabId, code, frameId }, extra) => {
+        await ensureConnected(transport);
+        const owner = ownerPayloadFromExtra(extra);
+        const frame = validateFrameId(frameId);
+        const res = await sendWithSignal(transport, 'execute_js', { tabId, code, ...(frame ? { frameId: frame } : {}), ...owner }, extra, 60_000);
+        return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      }
+    );
+  } else {
+    server.tool(
+      'execute_js',
+      executeJsDescription,
+      {
+        tabId: z.coerce.number().describe('Tab ID from get_tabs'),
+        code: z.string().describe('JavaScript code to execute. The last expression value is returned.'),
+      },
+      async ({ tabId, code }, extra) => {
+        await ensureConnected(transport);
+        const owner = ownerPayloadFromExtra(extra);
+        const res = await sendWithSignal(transport, 'execute_js', { tabId, code, ...owner }, extra, 60_000);
+        return { content: [{ type: 'text' as const, text: formatResult(res) }] };
+      }
+    );
+  }
 
   // 13. browser_query_js
   server.tool(
@@ -1086,7 +1122,9 @@ CHROME EXTENSION CHANNEL: a dialog cannot be held open there, so this instead AR
       if (typeof htmlResponse.data !== 'string') {
         throw new Error('Browser transport returned invalid HTML for query_js');
       }
-      const text = await evaluateQueryJsOnHtml(htmlResponse.data, code);
+      const text = options.evaluateQueryJs
+        ? await options.evaluateQueryJs(htmlResponse.data, code, signalFromExtra(extra))
+        : await evaluateQueryJsOnHtml(htmlResponse.data, code);
       return { content: [{ type: 'text' as const, text }] };
     }
   );

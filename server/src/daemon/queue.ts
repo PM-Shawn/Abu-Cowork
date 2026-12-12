@@ -42,9 +42,12 @@ const MOVING_BACK = `EXISTS (SELECT 1 FROM settings s WHERE s.key = 'handoff:mir
 // yet the ones its records describe.
 const FILES_UNFINISHED = 'EXISTS (SELECT 1 FROM handoff_file_ops o WHERE o.conversation_id = r.conversation_id)';
 
-export function queueHead(store: Store): string | undefined {
-  const row = store.db.prepare(`SELECT q.run_id FROM run_queue q JOIN runs r ON r.id = q.run_id WHERE NOT (${MOVING_BACK}) AND NOT ${FILES_UNFINISHED}
-    ORDER BY q.enqueued_seq LIMIT 1`).get() as { run_id: string } | undefined;
+/** A resident page may resume ahead of a blocked run, subject to the same handoff and file checks. */
+export function queueHead(store: Store, candidates?: readonly string[]): string | undefined {
+  const row = store.db.prepare(`SELECT q.run_id FROM run_queue q JOIN runs r ON r.id = q.run_id
+    WHERE r.state='queued' AND NOT (${MOVING_BACK}) AND NOT ${FILES_UNFINISHED}
+      AND (?1 IS NULL OR q.run_id IN (SELECT value FROM json_each(?1)))
+    ORDER BY q.enqueued_seq LIMIT 1`).get({ 1: candidates ? JSON.stringify(candidates) : null }) as { run_id: string } | undefined;
   return row?.run_id;
 }
 

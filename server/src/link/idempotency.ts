@@ -35,9 +35,11 @@ function canonical(value: unknown): unknown {
   return value;
 }
 
-function digestOf(method: string, params: Record<string, unknown>): string {
+function digestOf(store: Store, method: string, params: Record<string, unknown>): string {
   const { clientRequestId: _omitted, ...content } = params;
-  return createHash('sha256').update(JSON.stringify([method, canonical(content)])).digest('hex');
+  const serialized = JSON.stringify([method, canonical(content)]);
+  if (method === 'browser.takeover.input') return store.secrets.browserInputDigest(serialized);
+  return createHash('sha256').update(serialized).digest('hex');
 }
 
 type Outcome = { result: unknown } | { error: { code: RpcErrorCode; message: string } };
@@ -56,7 +58,7 @@ export function restorePrepareReceipt(store: Store, deviceId: string, commitId: 
   prepare: { clientRequestId: string; size: number; originalSize?: number }): RecordResult {
   const requestId = prepare.clientRequestId;
   if (requestId === commitId || store.db.prepare('SELECT 1 FROM request_results WHERE device_id=? AND request_id=?').get(deviceId, requestId)) conflict();
-  const digest = digestOf('backup.restore', { stage: 'prepare', ...prepare });
+  const digest = digestOf(store, 'backup.restore', { stage: 'prepare', ...prepare });
   return (target, result) => saveOutcome(target, deviceId, requestId, digest, { result });
 }
 
@@ -76,6 +78,7 @@ export class IdempotencyCache {
   private readonly store: Store;
   private readonly pending = new Map<string, { digest: string; reply: Promise<unknown> }>();
   private readonly forwarding = new Map<string, { digest: string; reply: Promise<unknown> }>();
+  private readonly preparing = new Map<string, { digest: string; result: Promise<unknown> }>();
 
   constructor(store: Store) {
     this.store = store;
@@ -86,7 +89,7 @@ export class IdempotencyCache {
     work: (record: RecordResult) => Promise<void>, onDuplicate: () => void): Promise<unknown> {
     const requestId = String(params.clientRequestId);
     const key = JSON.stringify([deviceId, requestId]);
-    const digest = digestOf(method, params);
+    const digest = digestOf(this.store, method, params);
     const pending = this.pending.get(key);
     if (pending) {
       if (pending.digest !== digest) conflict();
@@ -136,7 +139,7 @@ export class IdempotencyCache {
   async forward(deviceId: string, method: string, params: Record<string, unknown>, send: () => Promise<unknown>): Promise<unknown> {
     const requestId = String(params.clientRequestId);
     const key = JSON.stringify([deviceId, requestId]);
-    const digest = digestOf(method, params);
+    const digest = digestOf(this.store, method, params);
     const conflict = () => new RpcFailure(RpcErrorCode.requestConflict, 'Request content changed');
     const inFlight = this.forwarding.get(key);
     if (inFlight) {
@@ -166,10 +169,24 @@ export class IdempotencyCache {
   }
 
   async runPrepared(deviceId: string, method: string, params: Record<string, unknown>, prepare: () => Promise<void>, work: () => unknown) {
-    if (this.pending.has(JSON.stringify([deviceId, params.clientRequestId]))) conflict();
+    const key = JSON.stringify([deviceId, params.clientRequestId]);
+    if (this.pending.has(key)) conflict();
+    const digest = digestOf(this.store, method, params);
+    const pending = this.preparing.get(key);
+    if (pending) {
+      if (pending.digest !== digest) conflict();
+      return pending.result;
+    }
+    const result = this.prepareAndCommit(deviceId, method, params, prepare, work);
+    this.preparing.set(key, { digest, result });
+    try { return await result; }
+    finally { this.preparing.delete(key); }
+  }
+
+  private async prepareAndCommit(deviceId: string, method: string, params: Record<string, unknown>, prepare: () => Promise<void>, work: () => unknown) {
     const cached = this.store.db.prepare('SELECT digest FROM request_results WHERE device_id=? AND request_id=? AND created_at>?')
       .get(deviceId, String(params.clientRequestId), this.store.now() - IDEMPOTENCY_TTL_MS);
-    if (!cached || (ASKED_AGAIN.has(method) && cached.digest === digestOf(method, params))) {
+    if (!cached || (ASKED_AGAIN.has(method) && cached.digest === digestOf(this.store, method, params))) {
       await prepare().then(undefined, error => {
         this.run(deviceId, method, params, () => { throw error; });
       });
@@ -181,7 +198,7 @@ export class IdempotencyCache {
     const clientRequestId = params.clientRequestId;
     if (typeof clientRequestId !== 'string') return work();
     if (this.pending.has(JSON.stringify([deviceId, clientRequestId]))) conflict();
-    const digest = digestOf(method, params);
+    const digest = digestOf(this.store, method, params);
     const { db, now } = this.store;
     const outcome: Outcome = this.store.transaction(() => {
       pruneRequestResults(this.store);

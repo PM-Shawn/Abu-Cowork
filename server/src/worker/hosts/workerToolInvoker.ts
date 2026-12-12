@@ -42,6 +42,7 @@ export interface WorkerToolInvokerOptions {
   delegate: ToolDefinition['execute'];
   deviceTools: readonly DeviceToolDefinition[];
   serverTools: readonly ServerToolDefinition[];
+  browserTools?: readonly ToolDefinition[];
 }
 
 /**
@@ -76,6 +77,7 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
   const fetchTool = createEnvFetchTool(options.daemon);
   catalog.set(fetchTool.name, fetchTool);
   for (const tool of createEnvJobTools(options.daemon)) catalog.set(tool.name, tool);
+  for (const tool of options.browserTools ?? []) catalog.set(tool.name, tool);
   catalog.set(askUserQuestionTool.name, { ...askUserQuestionTool, externalEffect: 'none', location: 'server' });
   for (const tool of createLocalStepTools(options.daemon, options.deviceTools)) {
     if (catalog.has(tool.name)) throw new Error(`Device tool name is already taken: ${tool.name}`);

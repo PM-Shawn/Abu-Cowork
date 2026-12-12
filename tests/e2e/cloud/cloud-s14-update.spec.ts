@@ -152,7 +152,13 @@ async function buildReleaseProgram(targetDir: string, releaseBaseUrl: string): P
   fs.mkdirSync(path.join(targetDir, 'node', 'bin'), { recursive: true });
   fs.mkdirSync(path.join(targetDir, 'resources', 'builtin-skills'), { recursive: true });
   fs.symlinkSync(process.execPath, path.join(targetDir, 'node', 'bin', 'node'));
-  fs.symlinkSync(path.join(REPO_ROOT, 'node_modules'), path.join(targetDir, 'node_modules'));
+  // bundlePrograms puts playwright-core into the program's node_modules; the packages a release
+  // fetches for the server's own platform (sharp and its natives) come from this checkout.
+  const modules = path.join(targetDir, 'node_modules');
+  fs.mkdirSync(modules, { recursive: true });
+  for (const entry of fs.readdirSync(path.join(REPO_ROOT, 'node_modules'))) {
+    if (!fs.existsSync(path.join(modules, entry))) fs.symlinkSync(path.join(REPO_ROOT, 'node_modules', entry), path.join(modules, entry));
+  }
   fs.writeFileSync(path.join(targetDir, 'image.env'), `ABU_ENV_IMAGE_VERSION=${ENV_IMAGE_VERSION}\n`);
 }
 

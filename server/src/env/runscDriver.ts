@@ -215,7 +215,7 @@ export class RunscDriver implements RuntimeEnvDriver {
     signal?.addEventListener('abort', onAbort, { once: true });
     const detach = () => { signal?.removeEventListener('abort', onAbort); };
     try {
-      await envctlRequest(wire, { op: 'exec', envId });
+      await envctlRequest(wire, { op: 'exec', envId, isolatedAccounts: true });
       const perform = async (op: string) => { await action({ op, envId }); };
       const handle = attachEnvironment(wire, {
         pause: () => perform('pause'), resume: () => perform('resume'),

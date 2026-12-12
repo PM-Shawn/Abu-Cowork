@@ -408,7 +408,8 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
  * preferences, so work held until a desktop synced its settings goes on. `imageVersion` is the
  * version of the daemon's environment images, undefined for a daemon started without task environments.
  */
-export function registerMigrationMethods(store: Store, link: LinkServices, preferencesApplied: () => void, imageVersion: string | undefined): () => void {
+export function registerMigrationMethods(store: Store, link: LinkServices, preferencesApplied: () => void, imageVersion: string | undefined,
+  syncBrowserPermissions?: () => Promise<void>): () => void {
   const library = createLibrary(store, link.transfers, link.events.publishEvent);
   const probe = serverConnectorProbe(store, imageVersion);
   const migrate = createMigration(store, probe, library, cursor => link.events.publishEvent('settings.changed', null, { cursor }));
@@ -429,6 +430,10 @@ export function registerMigrationMethods(store: Store, link: LinkServices, prefe
     const result = migrate.commit(deviceId, params, probed);
     if (result.items.some(({ category, status }) => category === 'preferences' && status === 'applied')) context.afterReply(preferencesApplied);
     return result;
+  }, async (params, result) => {
+    if (params.preferences && result.items.some(item => item.category === 'preferences' && item.status === 'applied')) {
+      await syncBrowserPermissions?.();
+    }
   });
   link.router.register('settings.pull', ({ since }, context) => {
     desktop(context);

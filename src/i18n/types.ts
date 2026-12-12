@@ -4855,6 +4855,7 @@ export interface TranslationDict {
     commandOutputBefore: string;
     commandNoOutput: string;
     toolInterrupted: string;
+    browserPageClosed: string;
     outcomeConfirmed: string;
     notifyDone: string;
     notifyFailed: string;

@@ -14,11 +14,45 @@ const MIGRATIONS: readonly string[] = [initSql, automationsSql, externalOpsRemin
 
 export type Clock = () => number;
 
-export class StorageFailure extends Error {
+export class StorageFailure extends AggregateError {
   override readonly name = 'StorageFailure';
 
-  constructor(message: string, cause: unknown) {
-    super(message, { cause });
+  constructor(message: string, cause: unknown, errors: unknown[] = [cause]) {
+    super(errors, message, { cause });
+  }
+}
+
+/** Detached daemon work has no RPC caller. Surface its failure on the main event loop. */
+export function fatal(error: unknown): void {
+  process.nextTick(() => { throw error; });
+}
+
+function synchronous<T>(work: () => T): T {
+  const value = work();
+  if (value instanceof Promise) {
+    value.then(undefined, fatal);
+    throw new TypeError('SQLite transaction work must be synchronous');
+  }
+  return value;
+}
+
+type CommitWork = (previousFailure: boolean) => void;
+
+function runCommitted(writes: CommitWork[], publications: CommitWork[]): void {
+  const errors: unknown[] = [];
+  for (const group of [writes, publications]) {
+    for (const work of group) {
+      try {
+        synchronous(() => work(errors.length > 0));
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+  }
+  if (errors.length) {
+    const cause = errors[0];
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    throw new StorageFailure(`Failed to persist files or events after SQLite commit: ${detail}`, cause, errors);
   }
 }
 
@@ -32,9 +66,10 @@ export interface Store {
   /**
    * Runs `work` once the current transaction commits, or now outside a transaction. Work
    * registered inside a savepoint that rolls back, or a transaction that rolls back, never runs.
-   * Storage work precedes all other callbacks. Its failure after commit ends the daemon.
+   * Every callback runs, storage first. Dependent work can leave its record for recovery
+   * when a prerequisite failed. All failures reach the caller together.
    */
-  afterCommit(work: () => void, phase?: 'storage'): void;
+  afterCommit(work: CommitWork, phase?: 'storage'): void;
   /**
    * Runs `work` when the savepoint or transaction around this call rolls back, inside the
    * transaction around that one, or right after a rolled back transaction. Once the
@@ -42,6 +77,22 @@ export interface Store {
    */
   afterRollback(work: () => void): void;
   close(): void;
+}
+
+/** A committed action stays in settings until its file or event has been persisted. */
+export function recordWork(store: Store, key: string, value: unknown): void {
+  store.db.prepare(`INSERT INTO settings(key,value,updated_at) VALUES(?,?,?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`)
+    .run(key, JSON.stringify(value), store.now());
+}
+
+export function pendingWork(store: Store, prefix: string): string[] {
+  return store.db.prepare('SELECT key FROM settings WHERE substr(key,1,?)=? ORDER BY rowid')
+    .all(prefix.length, prefix).map(row => String(row.key).slice(prefix.length));
+}
+
+export function finishWork(store: Store, key: string): void {
+  store.db.prepare('DELETE FROM settings WHERE key=?').run(key);
 }
 
 /** The triggers and views of a database, as `sqlite_schema` stores them. */
@@ -88,11 +139,11 @@ export function openStore(path: string, now: Clock = Date.now): Store {
   migrate(db);
 
   let depth = 0;
-  let storage: Array<() => void> = [];
-  let committed: Array<() => void> = [];
+  let storage: CommitWork[] = [];
+  let committed: CommitWork[] = [];
   let rolledBack: Array<() => void> = [];
   const transaction = <T>(fn: () => T, onRollback?: (error: unknown) => T): T => {
-    if (depth > 0 && !onRollback) return fn();
+    if (depth > 0 && !onRollback) return synchronous(fn);
     const savepoint = depth > 0 ? `nested_${depth}` : null;
     const registered = committed.length;
     const staged = storage.length;
@@ -100,24 +151,10 @@ export function openStore(path: string, now: Clock = Date.now): Store {
     db.exec(savepoint ? `SAVEPOINT ${savepoint}` : 'BEGIN IMMEDIATE');
     depth++;
     let result: T;
-    let persisted = false;
-    let publish: Array<() => void> = [];
     try {
-      result = fn();
+      result = synchronous(fn);
       db.exec(savepoint ? `RELEASE SAVEPOINT ${savepoint}` : 'COMMIT');
-      depth--;
-      if (!savepoint) {
-        persisted = true;
-        rolledBack = [];
-        publish = committed;
-        committed = [];
-        // A publication can start any queued run. All its files must already exist.
-        const writes = storage;
-        storage = [];
-        for (const write of writes) write();
-      }
     } catch (error) {
-      if (persisted) throw new StorageFailure('Failed to persist files after SQLite commit', error);
       depth--;
       if (savepoint && db.isTransaction) {
         db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
@@ -126,10 +163,19 @@ export function openStore(path: string, now: Clock = Date.now): Store {
       committed.length = savepoint ? registered : 0;
       storage.length = staged;
       for (const work of rolledBack.splice(undoable)) work();
-      if (onRollback) return onRollback(error);
+      if (error instanceof StorageFailure) throw error;
+      if (onRollback) return synchronous(() => onRollback(error));
       throw error;
     }
-    for (const item of publish) item();
+    depth--;
+    if (!savepoint) {
+      const writes = storage;
+      const publish = committed;
+      rolledBack = [];
+      committed = [];
+      storage = [];
+      runCommitted(writes, publish);
+    }
     return result;
   };
 
@@ -141,7 +187,7 @@ export function openStore(path: string, now: Clock = Date.now): Store {
     transaction,
     afterCommit: (work, phase) => {
       if (depth > 0) (phase === 'storage' ? storage : committed).push(work);
-      else work();
+      else runCommitted([], [work]);
     },
     afterRollback: (work) => {
       if (depth > 0) rolledBack.push(work);

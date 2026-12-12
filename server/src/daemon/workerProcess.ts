@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { fatal, StorageFailure } from '../store/store';
 import {
   parseDaemonNotification, parseWorkerNotification, parseWorkerParams, parseWorkerResult,
   type DaemonMethod, type DaemonNotification, type WorkerMethod,
@@ -55,12 +56,14 @@ export function spawnWorker(launch: WorkerLaunch): WorkerProcess {
   child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr = (stderr + chunk).slice(-STDERR_TAIL); });
   let running = true;
   const replies = new Map<number, { method: WorkerMethod; resolve(value: unknown): void; reject(error: Error): void }>();
-  const exited = new Promise<number>((resolve) => child.once('exit', (code) => {
+  const exit = Promise.withResolvers<number>();
+  child.once('exit', (code) => {
     running = false;
     for (const [, reply] of replies) reply.reject(new Error(`The worker exited before answering ${reply.method}`));
     replies.clear();
-    resolve(code ?? -1);
-  }));
+    exit.resolve(code ?? -1);
+  });
+  const exited = exit.promise;
   // A write that races the worker's exit fails with EPIPE: the worker is gone, and its exit ends the attempt.
   child.stdin.on('error', () => { child.kill('SIGKILL'); });
   let sequence = 0;
@@ -79,10 +82,11 @@ export function spawnWorker(launch: WorkerLaunch): WorkerProcess {
     }
     await launch.handler.request(method as DaemonMethod, params).then(
       (result) => send({ jsonrpc: '2.0', id, result: parseWorkerResult(method, result) }),
-      // The worker receives every failure as its JSON-RPC error and ends the tool or the run with it.
+      // Storage failures belong to the daemon. Other failures are reported to the worker.
       // A failure that names a JSON-RPC code (`WorkerRequestFailure`, `env.fetch`'s
       // outcomeUnknown / requestDenied) keeps it; a system error code is a string.
       (error: unknown) => {
+        if (error instanceof StorageFailure) throw error;
         const code = error instanceof Error && 'code' in error && typeof error.code === 'number' ? error.code : -32603;
         send({ jsonrpc: '2.0', id, error: { code, message: error instanceof Error ? error.message : String(error) } });
       },
@@ -96,7 +100,11 @@ export function spawnWorker(launch: WorkerLaunch): WorkerProcess {
         launch.handler.notify('run.lines', parseWorkerNotification(message.method, message.params) as Record<string, unknown>);
         return;
       }
-      void answer(String(message.id), message.method, message.params);
+      answer(String(message.id), message.method, message.params).then(undefined, error => {
+        if (!running) return fatal(error);
+        exit.reject(error);
+        child.kill('SIGKILL');
+      });
       return;
     }
     const reply = replies.get(message.id as number);

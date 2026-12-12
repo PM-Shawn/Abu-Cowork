@@ -4,7 +4,7 @@ import type { LinkConnection, LinkEndpoint } from '@abu/link-native';
 import type { z } from 'zod';
 import { deviceByPublicKey, getDevice, recordDeviceSeen, touchDevice, type Device } from '../store/devices';
 import { getSetting } from '../store/settings';
-import { StorageFailure, type Store } from '../store/store';
+import { fatal, StorageFailure, type Store } from '../store/store';
 import type { ServerIdentity } from '../store/identity';
 import type { EventLog, EventRecord } from './events';
 import { IdempotencyCache } from './idempotency';
@@ -281,7 +281,7 @@ export class Session {
     for (;;) {
       const line = await reader.next();
       if (line === null || this.closed) return;
-      void this.handleLine(line);
+      this.handleLine(line).then(undefined, fatal);
     }
   }
 
@@ -528,6 +528,7 @@ export class LinkServer {
   /** A connection's failure ends that connection; the server keeps accepting others. */
   private track(connection: LinkConnection, work: Promise<void>): void {
     const isolated = work.catch((error: unknown) => {
+      if (error instanceof StorageFailure) return fatal(error);
       if (!this.stopping) console.warn(`[link] ${connection.alpn} connection ended:`, error instanceof Error ? error.message : error);
       connection.close(CloseCode.normal, 'closed');
     });

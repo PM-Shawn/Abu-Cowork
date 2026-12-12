@@ -124,6 +124,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     primaryRelay: () => gate?.config.relayUrl,
   });
   let runs: RunService | undefined;
+  let resumeHandoffs: () => void;
   let automation: AutomationService | undefined;
   const address = () => gate && ({
     host: identity.addressLabel + '.' + gate.config.zone, addressKey: identity.addressKey,
@@ -162,7 +163,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     registerResultMethods(started.router, results);
     registerCloudFolderMethods(started.router, createCloudFolders(store, started.transfers));
     if (options.runs) {
-      registerHandoffMethods(started.router, store, () => runs!, started.events, async (id) => (await results.changes(id)).changes);
+      resumeHandoffs = registerHandoffMethods(started.router, store, () => runs!, started.events, async (id) => (await results.changes(id)).changes);
       registerRunMethods(started.router, () => runs!);
       registerTaskMethods(started.router, createTasks(store, () => runs!, started.registry));
     }
@@ -181,6 +182,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       deviceSessions: () => link.registry, egress: (envId) => new EgressProxy(envId),
       onRunEnded: (conversationId) => markWriteBackPending(store, conversationId),
     });
+    resumeHandoffs!();
     automation = new AutomationService(store, runs, () => link.events);
     registerAutomations(link, automation);
     automation.start();

@@ -62,6 +62,11 @@ function readString(input: Record<string, unknown>, key: string): string {
 
 /** Runs one `manage_goal` call of the conversation `context.conversationId`; the answer is the tool result. */
 export async function executeManageGoal(input: Record<string, unknown>, context?: ToolExecutionContext): Promise<string> {
+  return applyManageGoal(input, context);
+}
+
+/** Apply the tool's reads and writes inside the host's current transaction. */
+export function applyManageGoal(input: Record<string, unknown>, context?: ToolExecutionContext): string {
   const t = getI18n().toolResult.goal;
   const action = readString(input, 'action') as GoalToolAction;
   if (!MANAGE_GOAL_ACTIONS.includes(action)) return t.invalidAction;

@@ -5,7 +5,8 @@ import { methods, RpcErrorCode } from '@abu/protocol';
 import toCloud from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import mirrorChunk from '../../../protocol/fixtures/v1/conversations.mirror.chunk.request.json';
 import { createEventLog } from '../link/events';
-import { MethodRouter, oversizedMirrorReply } from '../link/session';
+import { MethodRouter, oversizedMirrorReply, SessionRegistry } from '../link/session';
+import { StorageFailure } from '../store/store';
 import { pruneRequestResults } from '../link/idempotency';
 import { registerDevice, removeDevices } from '../store/devices';
 import { testStore } from '../testing/fixtures';
@@ -48,7 +49,10 @@ async function open() {
   registerMirrorMethods(router, store, events);
   registerTaskMethods(router, createTasks(store, () => service));
   const sweep = registerStorageMethods(router, store, service, driver);
-  const desk = await openFileSession(store, { router, events });
+  const registry = new SessionRegistry();
+  const desk = await openFileSession(store, { router, events, registry });
+  const dispatch = (method: string, params: unknown) =>
+    registry.sessions()[0]['handleLine'](JSON.stringify({ jsonrpc: '2.0', id: 74, method, params }));
   const deviceId = desk.device.deviceId;
   const folder = join(dir, 'conversations', 'notes');
   mkdirSync(join(folder, 'runs'), { recursive: true });
@@ -74,7 +78,7 @@ async function open() {
     queueQuestion();
     return requestReady(newRequestId());
   }
-  return { desk, db, deviceId, folder, service, store, clock, events, router, input, prepareQuestion, queueQuestion, requestReady, changes, sweep,
+  return { desk, db, deviceId, folder, service, store, clock, events, router, input, prepareQuestion, queueQuestion, requestReady, changes, sweep, dispatch,
     cancel: (requestId: string) => desk.client.call('handoff.cancel', { conversationId: 'notes', requestId, clientRequestId: newRequestId() }),
     complete: (requestId: string) => desk.client.call('handoff.toDevice.complete', { conversationId: 'notes', requestId, clientRequestId: newRequestId() }),
     close: async () => { await desk.close(); await service.halt(); dispose(); } };
@@ -83,6 +87,23 @@ async function open() {
 let f: Awaited<ReturnType<typeof open>>;
 beforeEach(async () => { vi.useFakeTimers(); vi.setSystemTime(1800000000000); f = await open(); });
 afterEach(async () => { storageFault.renameTarget = ''; await f.close(); vi.useRealTimers(); });
+
+it.each(['preparing', 'staged'])('resumes a %s transfer at startup without a pending query', async state => {
+  const request = await f.prepareQuestion();
+  f.db.prepare("UPDATE settings SET value=? WHERE key='handoff:ready:notes'").run(state);
+  if (state === 'preparing') f.db.exec("DELETE FROM handoff_packages WHERE conversation_id='notes'");
+  f.changes.mockClear();
+  const resume = registerHandoffMethods(new MethodRouter(), f.store, () => f.service, f.events, f.changes);
+  const ready = Promise.withResolvers<void>();
+  const off = f.events.listen(event => { if (event.type === 'handoff.pendingChanged') ready.resolve(); });
+  try {
+    resume();
+    await ready.promise;
+    expect(f.db.prepare("SELECT value FROM settings WHERE key='handoff:ready:notes'").get()).toEqual({ value: 'ready' });
+    expect(f.changes).toHaveBeenCalledTimes(state === 'staged' ? 0 : 1);
+    expect(await f.cancel(request)).toEqual({ ok: true });
+  } finally { off(); }
+});
 
 it('settles a missing request permanently and records a rejected transfer', async () => {
   const client = f.desk.client;
@@ -300,7 +321,7 @@ it('installs the goal of a transfer to the cloud after its commit, and at the ne
   const goalFile = join(f.store.dataDir, 'conversations', id, 'goal.json');
   storageFault.renameTarget = goalFile;
   const transfer = { ...params, uploadId: undefined, clientRequestId: newRequestId(), origin: { deviceId: f.deviceId } };
-  await expect(f.desk.client.call('handoff.toCloud', transfer)).rejects.toMatchObject({ code: RpcErrorCode.internalError });
+  await expect(f.dispatch('handoff.toCloud', transfer)).rejects.toBeInstanceOf(StorageFailure);
   storageFault.renameTarget = '';
   expect(f.db.prepare('SELECT location FROM conversations WHERE id=?').get(id)).toEqual({ location: 'cloud' });
   expect(existsSync(goalFile)).toBe(false);
@@ -323,7 +344,7 @@ it('returns the error of a completion whose file change fails after its commit a
   const moved = readFileSync(join(f.folder, `handoff-${requestId}.jsonl`), 'utf8');
   const completion = { conversationId: 'notes', requestId, clientRequestId: newRequestId() };
   storageFault.renameTarget = ledger;
-  await expect(f.desk.client.call('handoff.toDevice.complete', completion)).rejects.toMatchObject({ code: RpcErrorCode.internalError });
+  await expect(f.dispatch('handoff.toDevice.complete', completion)).rejects.toBeInstanceOf(StorageFailure);
   storageFault.renameTarget = '';
   const unfinished = { code: RpcErrorCode.internalError, message: expect.stringContaining('did not finish') };
   // The same request asked again, and every other handoff request of the conversation, get the error.
@@ -353,8 +374,8 @@ it('starts no run of a transferred conversation and refuses its run requests whi
   writeFileSync(join(folder, 'messages.jsonl'), mirror);
   f.db.prepare("INSERT INTO conversations(id,title,location,device_id,status,created_at,updated_at) VALUES(?,'Notes','device',?,'idle',1,2)").run(id, f.deviceId);
   storageFault.renameTarget = join(folder, 'messages.jsonl');
-  await expect(f.desk.client.call('handoff.toCloud', { ...params, uploadId: undefined, clientRequestId: newRequestId(), origin: { deviceId: f.deviceId } }))
-    .rejects.toMatchObject({ code: RpcErrorCode.internalError });
+  await expect(f.dispatch('handoff.toCloud', { ...params, uploadId: undefined, clientRequestId: newRequestId(), origin: { deviceId: f.deviceId } }))
+    .rejects.toBeInstanceOf(StorageFailure);
   storageFault.renameTarget = '';
   await vi.advanceTimersByTimeAsync(0);
   expect(readFileSync(join(folder, 'messages.jsonl'), 'utf8')).toBe(mirror);
@@ -432,7 +453,8 @@ it('installs the moved ledger at the next start when the daemon stops between th
   const requestId = await f.prepareQuestion();
   const moved = readFileSync(join(f.folder, `handoff-${requestId}.jsonl`), 'utf8');
   storageFault.renameTarget = ledger;
-  await expect(f.complete(requestId)).rejects.toMatchObject({ code: RpcErrorCode.internalError });
+  await expect(f.dispatch('handoff.toDevice.complete', { conversationId: 'notes', requestId, clientRequestId: newRequestId() }))
+    .rejects.toBeInstanceOf(StorageFailure);
   storageFault.renameTarget = '';
   expect(f.db.prepare("SELECT location FROM conversations WHERE id='notes'").get()).toEqual({ location: 'device' });
   applyFileOps(f.store);

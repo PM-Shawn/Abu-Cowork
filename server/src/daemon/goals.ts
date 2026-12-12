@@ -8,9 +8,9 @@ import { getGoalConversationPort, installGoalConversationPort } from '@/core/goa
 import {
   countGoalToolCalls,
   handleDispatchSettled,
-  startNextRound,
+  consumeGoalRetry,
+  prepareGoalRound,
   startedBeforeArming,
-  startPendingGoalRetry,
   type GoalRoundBaseline,
 } from '@/core/goal/goalDriver';
 import { isGoalEligibleConversation } from '@/core/goal/goalAuthority';
@@ -27,12 +27,13 @@ import { installNotifier, type Notifier } from '@/core/ports/notifier';
 import { installRunLauncher, type RunLauncher } from '@/core/ports/runLauncher';
 import { projectLedger, STREAM_SNAPSHOT_FILENAME } from '@/core/session/ledgerReader';
 import type { ConversationMeta } from '@/core/session/conversationStorage';
-import { executeManageGoal } from '@/core/goal/manageGoal';
+import { applyManageGoal } from '@/core/goal/manageGoal';
 import { getI18n } from '@/i18n';
 import type { Conversation, ToolExecutionContext } from '@/types';
 import { RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
-import type { Store } from '../store/store';
+import { finishWork, pendingWork, recordWork, StorageFailure, type Store } from '../store/store';
+import { ending } from './queue';
 import { conversationDirectory, makeDirectory, syncDirectory } from './runState';
 
 // The goal driver of the desktop runs inside the daemon (tech plan §12). Its ports are
@@ -105,6 +106,7 @@ interface PendingGoalEntry {
 
 // SQLite keeps the last write through savepoints, rollback and a crash after commit.
 const goalWritePrefix = 'goal:write:';
+const goalChangePrefix = 'goal:changed:';
 
 function pendingGoal(store: Store, conversationId: string): PendingGoalEntry | undefined {
   const row = store.db.prepare('SELECT value FROM settings WHERE key=?').get(goalWritePrefix + conversationId);
@@ -142,15 +144,15 @@ function flushGoal(store: Store, conversationId: string): void {
   if (!entry) return;
   // Incoming handoff files have their own ordered journal in handoff_file_ops.
   if (entry.writeToDisk) writeGoalFile(store.dataDir, conversationId, entry.goal ?? undefined);
-  store.db.prepare('DELETE FROM settings WHERE key=?').run(goalWritePrefix + conversationId);
+  store.transaction(() => finishWork(store, goalWritePrefix + conversationId));
 }
 
 function stageGoal(store: Store, conversationId: string, goal: GoalState | undefined, writeToDisk: boolean): void {
   const entry: PendingGoalEntry = { goal: goal ?? null, writeToDisk };
-  store.db.prepare(`INSERT INTO settings(key,value,updated_at) VALUES(?,?,?)
-    ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`)
-    .run(goalWritePrefix + conversationId, JSON.stringify(entry), store.now());
-  store.afterCommit(() => flushGoal(store, conversationId), 'storage');
+  recordWork(store, goalWritePrefix + conversationId, entry);
+  store.afterCommit(failed => {
+    if (!failed) flushGoal(store, conversationId);
+  }, 'storage');
 }
 
 export class ServerGoals {
@@ -159,6 +161,7 @@ export class ServerGoals {
   private readonly pendingChanged = new Set<string>();
   private readonly held = new Set<string>();
   private readonly executing = new Set<string>();
+  private readonly exits = new Map<string, number>();
 
   constructor(host: GoalHost) {
     this.host = host;
@@ -248,7 +251,7 @@ export class ServerGoals {
 
   readonly activations: GoalActivationStore = {
     get: (conversationId) => readActivation(this.store, conversationId),
-    set: (conversationId, activation) => {
+    set: (conversationId, activation) => this.store.transaction(() => {
       const goal = readGoal(this.store, conversationId);
       this.store.db.prepare(`
         INSERT INTO goal_state (conversation_id, goal_id, armed, disarm_reason, armed_at, elapsed_ms, rounds_used, retries_used,
@@ -263,25 +266,34 @@ export class ServerGoals {
         goal?.elapsedMs ?? 0, goal?.roundsStarted ?? 0, activation.retriesUsed ?? 0, activation.retry?.at ?? null,
         activation.retryNotifiedAt ?? null, activation.armedRevision ?? null);
       this.changed(conversationId);
-    },
-    delete: (conversationId) => {
+    }),
+    delete: (conversationId) => this.store.transaction(() => {
       this.store.db.prepare('DELETE FROM goal_state WHERE conversation_id = ?').run(conversationId);
       this.changed(conversationId);
-    },
+    }),
   };
 
   private changed(conversationId: string): void {
     // The first change owns both callbacks. Later edits read back together at commit,
     // and rolling back a nested savepoint leaves the outer change registered.
     if (this.pendingChanged.has(conversationId)) return;
+    recordWork(this.store, goalChangePrefix + conversationId, true);
     this.pendingChanged.add(conversationId);
     this.store.afterRollback(() => this.pendingChanged.delete(conversationId));
-    this.store.afterCommit(() => {
+    this.store.afterCommit(failed => {
       this.pendingChanged.delete(conversationId);
+      if (failed) return;
+      this.publishChange(conversationId);
       const activation = readActivation(this.store, conversationId);
       if (!activation?.armed) this.cancelTimer(conversationId);
       else if (activation.retry) this.resumeArmedGoal(conversationId);
-      if (this.inCloud(conversationId)) this.host.goalChanged(conversationId, readConversationGoal(this.store, conversationId));
+    });
+  }
+
+  private publishChange(id: string): void {
+    this.store.transaction(() => {
+      if (this.inCloud(id)) this.host.goalChanged(id, readConversationGoal(this.store, id));
+      finishWork(this.store, goalChangePrefix + id);
     });
   }
 
@@ -291,8 +303,13 @@ export class ServerGoals {
     this.held.delete(conversationId);
   }
 
-  readonly launcher: RunLauncher = {
-    startRun: (request) => {
+  readonly launcher = {
+    scheduleGoalRound: (id: string) => this.resumeArmedGoal(id),
+    startRun: (request: Parameters<RunLauncher['startRun']>[0]) => {
+      this.launcher.enqueue(request);
+      return Promise.resolve({ reason: 'queued' as const });
+    },
+    enqueue: (request: Parameters<RunLauncher['startRun']>[0]) => {
       const goal = request.source === 'goal' ? readGoal(this.store, request.conversationId) : undefined;
       const goalRoundBaseline = goal
         ? { toolCalls: countGoalToolCalls(this.reader.getConversation(request.conversationId)?.messages ?? []) }
@@ -305,7 +322,6 @@ export class ServerGoals {
         ...(goal ? { goal: { goalId: goal.id, revision: goal.revision, round: goal.roundsStarted } } : {}),
         ...(goalRoundBaseline ? { goalRoundBaseline } : {}),
       });
-      return Promise.resolve({ reason: 'queued' });
     },
   };
 
@@ -348,12 +364,13 @@ export class ServerGoals {
   /** Complete committed files before any interrupted or queued run reads its goal. */
   recoverFiles(): void {
     this.store.transaction(() => {
-      for (const { key } of this.store.db.prepare('SELECT key FROM settings WHERE substr(key,1,?)=?').all(goalWritePrefix.length, goalWritePrefix)) {
-        this.store.afterCommit(() => flushGoal(this.store, String(key).slice(goalWritePrefix.length)), 'storage');
+      for (const id of pendingWork(this.store, goalWritePrefix)) {
+        this.store.afterCommit(() => flushGoal(this.store, id), 'storage');
       }
       this.store.db.prepare('UPDATE goal_state SET armed_at = NULL WHERE armed_at IS NOT NULL').run();
     });
     this.store.transaction(() => {
+      for (const id of pendingWork(this.store, goalChangePrefix)) this.changed(id);
       for (const row of this.store.db.prepare('SELECT conversation_id,goal_id FROM goal_state WHERE armed=1').all()) {
         const id = String(row.conversation_id);
         if (readGoal(this.store, id)?.id !== row.goal_id) {
@@ -365,13 +382,21 @@ export class ServerGoals {
 
   workerStarted(id: string): void {
     this.executing.add(id);
+    this.store.afterRollback(() => this.executing.delete(id));
     const activation = this.activations.get(id);
     if (activation?.armed) startArmedClock(id, activation.goalId, this.store.now());
   }
 
-  /** Count up to worker exit, even when pausing its environment takes time. */
-  workerEnded(id: string, exitedAt: number): void {
+  workerExited(id: string, exitedAt: number): void {
     this.executing.delete(id);
+    this.exits.set(id, exitedAt);
+  }
+
+  /** The first write after exit settles this interval, including an edit during pause. */
+  workerEnded(id: string): void {
+    const exitedAt = this.exits.get(id);
+    if (exitedAt === undefined) return;
+    this.store.afterCommit(() => this.exits.delete(id));
     const activation = this.activations.get(id);
     if (!activation?.armed || activation.armedAt === undefined) return;
     const goal = readGoal(this.store, id);
@@ -381,15 +406,35 @@ export class ServerGoals {
     if (result.ok) getGoalConversationPort().setGoal(id, result.goal);
   }
 
+  private readForChange(id: string): GoalState | undefined {
+    this.workerEnded(id);
+    return readGoal(this.store, id);
+  }
+
   restore(): void {
     const rows = this.store.db.prepare('SELECT conversation_id FROM goal_state WHERE armed = 1').all();
     for (const row of rows) this.resumeArmedGoal(String(row.conversation_id));
   }
 
+  /** A queued round may have been edited since enqueue. A new arming invalidates it. */
+  mayStart(id: string, ref: GoalRef | null, stopped: boolean): boolean {
+    if (stopped || ending(this.store, id)) return false;
+    if (!ref) return true;
+    const activation = this.activations.get(id);
+    return Boolean(activation?.armed && ref.id === activation.goalId
+      && (activation.armedRevision === undefined || ref.revision >= activation.armedRevision)
+      && readGoal(this.store, id)?.id === ref.id);
+  }
+
   /** All automatic starts, including retries, recheck the arming in the enqueue transaction. */
   resumeArmedGoal(conversationId: string): void {
-    this.store.afterCommit(() => {
+    this.store.afterCommit(failed => {
+      if (failed) return;
       this.cancelTimer(conversationId);
+      if (ending(this.store, conversationId)) {
+        this.held.add(conversationId);
+        return;
+      }
       const activation = this.activations.get(conversationId);
       if (!activation?.armed || this.host.hasActiveRun(conversationId) || this.host.isMoving(conversationId)) return;
       if (!this.host.useSyncedLanguage()) {
@@ -404,6 +449,10 @@ export class ServerGoals {
     });
   }
 
+  afterEnd(id: string, nextRound: boolean): void {
+    if (this.held.delete(id) || nextRound || this.activations.get(id)?.retry) this.resumeArmedGoal(id);
+  }
+
   private startArmedGoal(id: string, expected: GoalActivation): void {
     const current = this.activations.get(id);
     if (!current?.armed || current.goalId !== expected.goalId || current.armedRevision !== expected.armedRevision
@@ -411,17 +460,24 @@ export class ServerGoals {
       || !this.inCloud(id) || this.host.isMoving(id) || this.host.hasActiveRun(id)) return;
     const last = this.store.db.prepare(`SELECT goal_id,goal_revision,stop_at_step_boundary FROM runs
       WHERE conversation_id=? ORDER BY rowid DESC LIMIT 1`).get(id);
-    if (last?.stop_at_step_boundary && last.goal_id === current.goalId
-      && (current.armedRevision === undefined || Number(last.goal_revision) >= current.armedRevision)) {
-      this.pauseGoal(id, current.goalId);
+    const stopped = Boolean(last?.stop_at_step_boundary && last.goal_id === current.goalId
+      && (current.armedRevision === undefined || Number(last.goal_revision) >= current.armedRevision));
+    const goal = readGoal(this.store, id);
+    if (!goal || goal.id !== current.goalId) {
+      this.activations.set(id, { goalId: current.goalId, armed: false, disarmReason: 'run-error' });
+      return;
+    }
+    if (!this.mayStart(id, goalRef(goal), stopped)) {
+      if (stopped) this.pauseGoal(id, current.goalId);
       return;
     }
     if (!this.host.useSyncedLanguage()) {
       this.held.add(id);
       return;
     }
-    if (current.retry) void startPendingGoalRetry(id, current.goalId, current.retry.attempt, current.retry.at);
-    else void startNextRound(id);
+    if (current.retry && !consumeGoalRetry(id, current.goalId, current.retry.attempt, current.retry.at, this.store.now())) return;
+    const round = prepareGoalRound(id);
+    if (round) this.launcher.enqueue(round.request);
   }
 
   /**
@@ -436,6 +492,13 @@ export class ServerGoals {
     retryableLLMError = false,
     scheduleRound: (id: string) => void = id => this.resumeArmedGoal(id),
   ): void {
+    const activation = readActivation(this.store, conversationId);
+    if (activation?.armed && startedUnder && activation.goalId === startedUnder.id
+      && (activation.armedRevision === undefined || startedUnder.revision >= activation.armedRevision)
+      && readGoal(this.store, conversationId)?.id !== startedUnder.id) {
+      this.activations.set(conversationId, { goalId: startedUnder.id, armed: false, disarmReason: 'run-error' });
+      return;
+    }
     const result = (stopReason === 'error' ? { reason: 'error', messageTaken: true, retryableLLMError } : { reason: stopReason }) as AgentLoopResult;
     this.host.useSyncedLanguage();
     handleDispatchSettled(conversationId, result, {
@@ -445,7 +508,7 @@ export class ServerGoals {
 
   /** `goals.continue`: the goal gets more rounds and starts again. */
   continueGoal(conversationId: string): void {
-    const goal = readGoal(this.store, conversationId);
+    const goal = this.readForChange(conversationId);
     if (!goal) throw new RpcFailure(RpcErrorCode.notFound, 'This conversation has no goal');
     const result = resumeConversationGoal(conversationId, goalRef(goal), { by: 'person', extraRounds: GOAL_RESUME_EXTRA_ROUNDS });
     if (!result.ok) throw new RpcFailure(RpcErrorCode.invalidParams, `The goal cannot continue: ${result.error}`);
@@ -454,7 +517,7 @@ export class ServerGoals {
 
   /** The goal the person acted on, when it is still the conversation's goal. */
   private named(conversationId: string, goalId: string): GoalState | Extract<GoalTransitionResult, { ok: false }> {
-    const goal = readGoal(this.store, conversationId);
+    const goal = this.readForChange(conversationId);
     if (!goal) return { ok: false, error: 'no-goal' };
     if (goal.id !== goalId) return { ok: false, error: 'stale-revision' };
     return goal;
@@ -471,7 +534,7 @@ export class ServerGoals {
       throw new RpcFailure(RpcErrorCode.invalidParams, 'Goal mode is not available in automated conversations');
     }
     if (!normalizeObjective(input.objective)) return { ok: false, error: 'empty-objective' };
-    const current = readGoal(this.store, conversationId);
+    const current = this.readForChange(conversationId);
     if (current && current.phase !== 'complete') {
       if (input.replacesGoalId === undefined) return { ok: false, error: 'invalid-transition', phase: current.phase };
       if (current.id !== input.replacesGoalId) return { ok: false, error: 'stale-revision' };
@@ -512,12 +575,21 @@ export class ServerGoals {
    * Refuses calls from a run whose `startedUnder` (`runs.goal_id` / `goal_revision`) belongs
    * to a replaced, cleared or pre-arming goal state.
    */
-  async manageGoal(
+  manageGoal(
     conversationId: string,
     input: Record<string, unknown>,
     context: Pick<ToolExecutionContext, 'conversationId' | 'loopId' | 'initiatedBy' | 'interactionMode'>,
     stopRequested = false,
-  ): Promise<{ result: string; goal: GoalState | null }> {
+  ): { result: string; goal: GoalState | null } {
+    return this.store.transaction(() => this.applyTool(conversationId, input, context, stopRequested), error => {
+      if (error instanceof Error && 'errcode' in error) throw new StorageFailure('Cannot persist the worker goal', error);
+      throw error;
+    });
+  }
+
+  private applyTool(
+    conversationId: string, input: Record<string, unknown>, context: ToolExecutionContext, stopRequested: boolean,
+  ): { result: string; goal: GoalState | null } {
     const action = typeof input.action === 'string' ? input.action : '';
     const runRow = context.loopId
       ? this.store.db.prepare('SELECT goal_id, goal_revision, stop_at_step_boundary, state FROM runs WHERE id = ? AND conversation_id = ?')
@@ -528,7 +600,7 @@ export class ServerGoals {
     const runStartedUnder: GoalRef | null = runRow && runRow.goal_id !== null
       ? { id: runRow.goal_id, revision: runRow.goal_revision! }
       : null;
-    const current = readGoal(this.store, conversationId);
+    const current = action === 'get' ? readGoal(this.store, conversationId) : this.readForChange(conversationId);
     const activation = readActivation(this.store, conversationId);
     const stale = (() => {
       if (stopRequested || runRow?.stop_at_step_boundary || runRow?.state === 'stopped') return true;
@@ -547,7 +619,7 @@ export class ServerGoals {
     if (stale) {
       return { result: getI18n().toolResult.goal.replacedByPerson, goal: current ?? null };
     }
-    const result = await executeManageGoal(input, context);
+    const result = applyManageGoal(input, context);
     const after = readGoal(this.store, conversationId) ?? null;
     if (action === 'create' && runRow && context.loopId && after && (!current || after.id !== current.id)) {
       this.store.db.prepare('UPDATE runs SET goal_id = ?, goal_revision = ? WHERE id = ?')

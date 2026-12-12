@@ -198,6 +198,20 @@ export function startedBeforeArming(goal: GoalState, activation: GoalActivation 
   return !startedUnder || startedUnder.id !== goal.id || startedUnder.revision < armedRevision;
 }
 
+/** The daemon owns its timer and the synchronous transaction that starts a round. */
+function scheduleOnHost(conversationId: string): boolean {
+  const launcher = getRunLauncher();
+  if (!('scheduleGoalRound' in launcher) || typeof launcher.scheduleGoalRound !== 'function') return false;
+  launcher.scheduleGoalRound(conversationId);
+  return true;
+}
+
+function scheduleDesktopRound(start: () => Promise<void>, delayMs: number): void {
+  setTimeout(() => {
+    start().then(undefined, error => queueMicrotask(() => { throw error; }));
+  }, delayMs);
+}
+
 /** Start the next round after `delayMs`, unless the goal was paused, resumed or cleared meanwhile. */
 function scheduleRetry(
   conversationId: string, goalId: string, attempt: number, delayMs: number, hostManagesRetryTimer: boolean,
@@ -206,14 +220,14 @@ function scheduleRetry(
   suspendConversationGoalClock(conversationId);
   setGoalRetry(conversationId, goalId, { attempt, at });
   if (!hostManagesRetryTimer) {
-    setTimeout(() => { void startPendingGoalRetry(conversationId, goalId, attempt, at); }, delayMs);
+    scheduleDesktopRound(() => startPendingGoalRetry(conversationId, goalId, attempt, at), delayMs);
   }
 }
 
-/** Start a due retry from the saved activation, including after a host restart. */
-export async function startPendingGoalRetry(conversationId: string, goalId: string, attempt: number, at: number): Promise<void> {
+/** Consume only the retry that still matches the saved activation. */
+export function consumeGoalRetry(conversationId: string, goalId: string, attempt: number, at: number, now: number): boolean {
   const pending = getGoalActivation(conversationId, goalId)?.retry;
-  if (!pending || pending.attempt !== attempt || pending.at !== at || at > Date.now()) return;
+  if (!pending || pending.attempt !== attempt || pending.at !== at || at > now) return false;
   setGoalRetry(conversationId, goalId, undefined);
   if (attempt > GOAL_RETRY_DELAYS_MS.length && markGoalRetryNotified(conversationId, goalId, at)) {
     getNotifier().notify({
@@ -222,7 +236,12 @@ export async function startPendingGoalRetry(conversationId: string, goalId: stri
       text: getI18n().chat.goal.notifyRetrying,
     });
   }
-  await startNextRound(conversationId);
+  return true;
+}
+
+export async function startPendingGoalRetry(conversationId: string, goalId: string, attempt: number, at: number): Promise<void> {
+  if (scheduleOnHost(conversationId)) return;
+  if (consumeGoalRetry(conversationId, goalId, attempt, at, Date.now())) await startNextRound(conversationId);
 }
 
 function blockedMessage(code: GoalBlockedCode, goal: GoalState): string {
@@ -248,7 +267,8 @@ type HandoffRound = Pick<AgentLoopOptions, 'handoffMessageId' | 'loopId' | 'onHa
   roundAlreadyCounted: boolean;
 };
 
-export async function startNextRound(conversationId: string, handoff?: HandoffRound): Promise<void> {
+/** Count and construct a round synchronously so a queue can commit it with its run. */
+export function prepareGoalRound(conversationId: string, handoff?: HandoffRound) {
   const conversation = getConversationReader().getConversation(conversationId);
   const goal = conversation?.goal;
   if (!conversation || !goal || goal.phase !== 'active' || !isGoalArmed(conversationId, goal.id)) return;
@@ -258,29 +278,38 @@ export async function startNextRound(conversationId: string, handoff?: HandoffRo
   const started = handoff?.roundAlreadyCounted ? { ok: true as const, goal } : startConversationGoalRound(conversationId, goalRef(goal));
   if (!started.ok) return;
   const round = started.goal.roundsStarted;
-  inFlightRounds.set(conversationId, { goalId: started.goal.id, revision: started.goal.revision, startIndex: conversation.messages.length });
-  try {
-    await startRun({
+  return {
+    startIndex: conversation.messages.length,
+    request: {
       conversationId,
       message: buildGoalRoundPrompt(started.goal, round),
       hidden: true,
-      source: 'goal',
+      source: 'goal' as const,
       ...(conversation.permissionMode ? { permissionMode: conversation.permissionMode } : {}),
-    }, {
+    },
+    options: {
       requireNewRun: true,
       initiatedBy: handoff?.initiatedBy ?? 'user',
       ...(handoff && { handoffMessageId: handoff.handoffMessageId, loopId: handoff.loopId,
         onHandoffDispatchReady: handoff.onHandoffDispatchReady }),
       goalRound: { goalId: started.goal.id, revision: started.goal.revision, round },
-    });
+    } satisfies AgentLoopOptions,
+  };
+}
+
+export async function startNextRound(conversationId: string, handoff?: HandoffRound): Promise<void> {
+  if (scheduleOnHost(conversationId)) return;
+  const prepared = prepareGoalRound(conversationId, handoff);
+  if (!prepared) return;
+  const { goalId, revision } = prepared.options.goalRound;
+  inFlightRounds.set(conversationId, { goalId, revision, startIndex: prepared.startIndex });
+  try {
+    await startRun(prepared.request, prepared.options);
   } catch (error) {
     if (error instanceof Error && error.name === 'StorageFailure') throw error;
-    // A dispatch that threw after its run settled was already handled at the
-    // settle seam, which may have scheduled a retry. One that threw before
-    // settling never got there: stop automatic rounds; the goal stays active
-    // for the user.
-    if (inFlightRounds.get(conversationId)?.goalId === started.goal.id) inFlightRounds.delete(conversationId);
-    if (!getGoalActivation(conversationId, started.goal.id)?.retry) disarmConversationGoal(conversationId, 'run-error');
+    // A failed desktop dispatch can already have scheduled a retry through settlement.
+    if (inFlightRounds.get(conversationId)?.goalId === goalId) inFlightRounds.delete(conversationId);
+    if (!getGoalActivation(conversationId, goalId)?.retry) disarmConversationGoal(conversationId, 'run-error');
   }
 }
 
@@ -382,7 +411,7 @@ export function handleDispatchSettled(conversationId: string, result: GoalRunRes
  * model creates mid-run needs no kick: that run's settle starts round 1.)
  */
 export function kickGoalDriver(conversationId: string): void {
-  setTimeout(() => { void startNextRound(conversationId); }, 0);
+  if (!scheduleOnHost(conversationId)) scheduleDesktopRound(() => startNextRound(conversationId), 0);
 }
 
 /** Test-only reset. */

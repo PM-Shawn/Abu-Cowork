@@ -24,6 +24,34 @@ describe('store', () => {
   let dirs: TestDir[] = [];
   afterEach(() => { for (const dir of dirs) dir.remove(); dirs = []; });
 
+  it('runs every committed callback in phase order and reports all failures', () => {
+    const { store, dispose } = testStore();
+    const calls: string[] = [];
+    const first = new Error('write');
+    const second = new Error('event');
+    try {
+      expect(() => store.transaction(() => {
+        store.afterCommit(() => { calls.push('event'); throw second; });
+        store.afterCommit(() => { calls.push('write'); throw first; }, 'storage');
+        store.afterCommit(() => { calls.push('file'); }, 'storage');
+        store.afterCommit(() => { calls.push('cleanup'); });
+      })).toThrow(expect.objectContaining({ name: 'StorageFailure', errors: [first, second] }));
+      expect(calls).toEqual(['write', 'file', 'event', 'cleanup']);
+      expect(store.db.isTransaction).toBe(false);
+    } finally { dispose(); }
+  });
+
+  it('rejects a promise returned by a nested SQLite transaction before commit', () => {
+    const { store, dispose } = testStore();
+    try {
+      expect(() => store.transaction(() => {
+        setSetting(store, 'concurrency', '3');
+        store.transaction(() => Promise.resolve());
+      })).toThrow(/synchronous/);
+      expect(getSetting(store, 'concurrency')).toBeUndefined();
+    } finally { dispose(); }
+  });
+
   describe('migration', () => {
     it('coalesces activity across sessions and always records disconnect time', () => {
       const { store, clock, dispose } = testStore();

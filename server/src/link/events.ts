@@ -78,7 +78,9 @@ export function createEventLog(store: Store): EventLog {
         ...(conversationId === null ? {} : { conversationId }),
         payload: checked,
       };
-      for (const listener of listeners) listener(record);
+      store.afterCommit(() => {
+        for (const listener of listeners) listener(record);
+      });
       return record.seq;
     },
     currentSeq,

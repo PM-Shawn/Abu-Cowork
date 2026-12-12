@@ -13,6 +13,7 @@ import { buildWorker } from '../../../scripts/build-worker.mjs';
 import type { EnvDriver, EnvHandle } from '../env/driver';
 import { MethodRouter, SessionRegistry, type MethodContext } from '../link/session';
 import { registerDevice } from '../store/devices';
+import { StorageFailure } from '../store/store';
 import { createLocalStepExecutor } from '@/core/cloud/localStepExecutor';
 import { listDeviceTools, replaceDeviceTools } from './connectors';
 import { openFileSession } from './testing/fileServer';
@@ -390,7 +391,8 @@ describe('RunService', () => {
       const router = new MethodRouter();
       registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
       registerRunMethods(router, () => fixture.service);
-      const desk = await openFileSession(fixture.store, { router });
+      const registry = new SessionRegistry();
+      const desk = await openFileSession(fixture.store, { router, registry });
       const id = 'writing';
       const requestId = newRequestId();
       const ready = Promise.withResolvers<void>();
@@ -417,7 +419,10 @@ describe('RunService', () => {
           expect(runOf(fixture, id).state).toBe('stoppedForHandoff');
         } else {
           storageFault.renameTarget = fixture.runState(id);
-          await expect(cancel()).rejects.toMatchObject({ code: RpcErrorCode.internalError });
+          await expect(registry.sessions()[0]['handleLine'](JSON.stringify({
+            jsonrpc: '2.0', id: 71, method: 'handoff.cancel',
+            params: { conversationId: id, requestId, clientRequestId: newRequestId() },
+          }))).rejects.toBeInstanceOf(StorageFailure);
           storageFault.renameTarget = '';
           expect(runOf(fixture, id).state).toBe('queued');
           expect(fixture.store.db.prepare('SELECT kind FROM handoff_file_ops ORDER BY id').all().map(row => row.kind)[0]).toBe('rename');
@@ -647,7 +652,8 @@ describe('RunService', () => {
     const fixture = await open({ answer: script({ 'Collect the project notes.': ['Collected.', 'Checked.', 'Continued.'] }) });
     const router = new MethodRouter();
     registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
-    const desk = await openFileSession(fixture.store, { router });
+    const registry = new SessionRegistry();
+    const desk = await openFileSession(fixture.store, { router, registry });
     const { conversationId: id, package: packet } = cloudPackage.params;
     try {
       const folder = path.join(fixture.store.dataDir, 'conversations', id);
@@ -656,8 +662,12 @@ describe('RunService', () => {
       fixture.store.db.prepare("INSERT INTO conversations(id,title,location,device_id,status,created_at,updated_at) VALUES(?,'Notes','device',?,'idle',1,2)")
         .run(id, desk.device.deviceId);
       storageFault.renameTarget = path.join(folder, 'messages.jsonl');
-      await expect(desk.client.call('handoff.toCloud', { conversationId: id, locationRevision: 0, clientRequestId: newRequestId(),
-        origin: { deviceId: desk.device.deviceId }, package: { ...packet, goal: null } } as never)).rejects.toMatchObject({ code: RpcErrorCode.internalError });
+      await expect(registry.sessions()[0]['handleLine'](JSON.stringify({
+        jsonrpc: '2.0', id: 72, method: 'handoff.toCloud', params: {
+          conversationId: id, locationRevision: 0, clientRequestId: newRequestId(),
+          origin: { deviceId: desk.device.deviceId }, package: { ...packet, goal: null },
+        },
+      }))).rejects.toBeInstanceOf(StorageFailure);
       storageFault.renameTarget = '';
       await vi.advanceTimersByTimeAsync(0);
       expect(runOf(fixture, id)).toMatchObject({ source: 'handoff', state: 'queued' });

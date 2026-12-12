@@ -287,30 +287,30 @@ describe('notices and goal retries while no desktop has synced its settings', ()
     expect(notificationKinds(fixture, 'a')).toEqual(['action', 'action']);
   }, 60_000);
 
-  it('disarms a goal that could not start before settings synced', async () => {
+  it('keeps an automatic goal armed until settings sync and starts it once', async () => {
     const fixture = await open({ '<goal_round': ['Round two done.'] });
     const laptop = desktop(fixture, 'laptop');
     await laptop.provider('synced-key-1');
     fixture.createConversation('g', 'Goal');
-    expect(createConversationGoal('g', { objective: 'GOAL_OBJECTIVE', maxRounds: 2, by: 'person' }).ok).toBe(true);
+    expect(createConversationGoal('g', { objective: 'GOAL_OBJECTIVE', maxRounds: 1, by: 'person' }).ok).toBe(true);
 
     const unhandled = await unhandledDuring(async () => {
       kickGoalDriver('g');
-      await until(fixture, stateIs(fixture, 'g', 'failed'));
       await vi.advanceTimersByTimeAsync((1 + 5 + 15 + 15 + 15) * MINUTE);
     });
     expect(unhandled).toEqual([]);
-    expect(runStatesOf(fixture, 'g')).toEqual(['failed']);
-    expect(runOf(fixture, 'g').error).toBe('settingsNotSynced');
+    expect(runStatesOf(fixture, 'g')).toEqual([]);
+    expect(fixture.store.db.prepare("SELECT armed FROM goal_state WHERE conversation_id='g'").get()).toEqual({ armed: 1 });
     expect(notificationKinds(fixture, 'g')).toEqual([]);
 
     await laptop.preferences(preferences());
     fixture.service.settingsSynced();
+    await until(fixture, stateIs(fixture, 'g', 'finished'));
     await vi.advanceTimersByTimeAsync(MINUTE);
-    expect(runStatesOf(fixture, 'g')).toEqual(['failed']);
+    expect(runStatesOf(fixture, 'g')).toEqual(['finished']);
     expect(fixture.store.db.prepare("SELECT armed,next_retry_at FROM goal_state WHERE conversation_id='g'").get())
       .toEqual({ armed: 0, next_retry_at: null });
-    expect(fixture.model.authorizations).toEqual([]);
+    expect(fixture.model.authorizations).toEqual(['Bearer synced-key-1']);
   }, 60_000);
 
   it('ends a run that settled while the server stopped with no desktop left, and sends its notice once a desktop syncs', async () => {

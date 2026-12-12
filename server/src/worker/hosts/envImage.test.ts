@@ -58,6 +58,22 @@ describe('fitImageToWidth', () => {
   });
 
   it('refuses bytes that are no image', async () => {
-    await expect(fitImageToWidth(new TextEncoder().encode('not an image'), { width: 10 })).rejects.toThrow();
+    await expect(fitImageToWidth(new TextEncoder().encode('not an image'), { width: 10 })).rejects.toBeInstanceOf(FileOperationDenied);
+  });
+
+  it('refuses SVG and malformed XML before passing bytes to sharp', async () => {
+    const malformedSvg = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1" &broken/></svg>');
+    await expect(fitImageToWidth(malformedSvg, { width: 50 })).rejects.toBeInstanceOf(FileOperationDenied);
+
+    const billionLaughsSvg = new TextEncoder().encode(`<?xml version="1.0"?>
+<!DOCTYPE lolz [
+ <!ENTITY lol "lol">
+ <!ENTITY lol1 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">
+]>
+<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><text>&lol1;</text></svg>`);
+    await expect(fitImageToWidth(billionLaughsSvg, { width: 10 })).rejects.toBeInstanceOf(FileOperationDenied);
+
+    const normalSvg = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100"/></svg>');
+    await expect(fitImageToWidth(normalSvg, { width: 50 })).rejects.toBeInstanceOf(FileOperationDenied);
   });
 });

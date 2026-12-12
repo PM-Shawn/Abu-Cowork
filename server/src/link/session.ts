@@ -38,6 +38,8 @@ export interface MethodContext {
   session: Session;
   /** Runs once the reply to this request has been written. */
   afterReply(work: () => void): void;
+  /** Runs once a prepared mutation's transaction has finished or failed. */
+  afterTransaction?(work: () => void): void;
   /** What the method's preparation found (`MethodRouter.registerPrepared`). */
   prepared?: unknown;
 }
@@ -407,7 +409,13 @@ export class Session {
       }
       return device;
     };
-    const context: MethodContext = { device: currentDevice(), session: this, afterReply: (work) => deferred.push(work) };
+    const finishPrepared: Array<() => void> = [];
+    const context: MethodContext = {
+      device: currentDevice(),
+      session: this,
+      afterReply: (work) => deferred.push(work),
+      afterTransaction: (work) => finishPrepared.push(work),
+    };
     this.deps.router.check(method, params);
     if (forward) return this.deps.idempotency.forward(context.device.deviceId, method, params, () => forward(params as never, context));
     const invoke = () => {
@@ -416,11 +424,15 @@ export class Session {
     };
     const prepare = this.deps.router.preparation(method);
     if (!prepare) return this.deps.idempotency.run(context.device.deviceId, method, params, invoke);
-    return this.deps.idempotency.runPrepared(context.device.deviceId, method, params, async () => {
-      context.prepared = await prepare(params as never, context);
-      // The device can be removed while the preparation waits.
-      context.device = currentDevice();
-    }, invoke);
+    try {
+      return await this.deps.idempotency.runPrepared(context.device.deviceId, method, params, async () => {
+        context.prepared = await prepare(params as never, context);
+        // The device can be removed while the preparation waits.
+        context.device = currentDevice();
+      }, invoke);
+    } finally {
+      for (const work of finishPrepared) work();
+    }
   }
 
   private hello(rawParams: Record<string, unknown>): unknown {

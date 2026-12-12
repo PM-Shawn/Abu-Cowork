@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
-import { createReadStream, existsSync } from 'node:fs';
+import { createReadStream, lstatSync } from 'node:fs';
 import { chmod, copyFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -60,10 +60,10 @@ async function digest(file, algorithm) {
 async function verifiedDownload(base, file, checksum, algorithm, directory) {
   const path = join(directory, file);
   const checksums = join(directory, checksum);
-  run('curl', ['-fsSL', '--proto', '=https', '-o', checksums, `${base}/${checksum}`]);
+  run('curl', ['-fsSL', '--proto', '=https', '--proto-redir', '=https', '-o', checksums, `${base}/${checksum}`]);
   const entry = (await readFile(checksums, 'utf8')).split('\n').find(line => line.trim().split(/\s+/)[1] === file);
   if (!entry) throw new Error(`Missing official checksum for ${file}`);
-  run('curl', ['-fsSL', '--proto', '=https', '-o', path, `${base}/${file}`]);
+  run('curl', ['-fsSL', '--proto', '=https', '--proto-redir', '=https', '-o', path, `${base}/${file}`]);
   if (await digest(path, algorithm) !== entry.trim().split(/\s+/)[0]) throw new Error(`Checksum mismatch for ${file}`);
   return path;
 }
@@ -78,18 +78,18 @@ async function publishHostTools(directory, output, architectures) {
     if (!architectures.some(cpu => name === `WinSW-${cpu}.exe`)) continue;
     const destination = join(output, artifact);
     const path = join(directory, name);
-    run('curl', ['-fsSL', '--proto', '=https', '-o', path, `${base}/${name}`]);
+    run('curl', ['-fsSL', '--proto', '=https', '--proto-redir', '=https', '-o', path, `${base}/${name}`]);
     if (await digest(path, 'sha256') !== checksum) throw new Error(`Checksum mismatch for ${name}`);
     await rename(path, destination);
   }
-  const token = JSON.parse(execFileSync('curl', ['-fsSL', '--proto', '=https',
+  const token = JSON.parse(execFileSync('curl', ['-fsSL', '--proto', '=https', '--proto-redir', '=https',
     'https://ghcr.io/token?service=ghcr.io&scope=repository:homebrew/core/lima:pull'], { encoding: 'utf8' })).token;
   for (const [cpu, checksum] of Object.entries({
     x64: '2f04d37e54c94d413434f5e0ac74f52d7c2714df72f12198e86545b7aa71310d',
     arm64: '69ef12a79d1a2057073cdb7e659d6f903fc02cb816f49c856e032df853b549fa',
   })) {
     const bottle = join(directory, `ventura-${cpu}.tar.gz`);
-    run('curl', ['-fsSL', '--proto', '=https', '-H', `Authorization: Bearer ${token}`,
+    run('curl', ['-fsSL', '--proto', '=https', '--proto-redir', '=https', '-H', `Authorization: Bearer ${token}`,
       '-o', bottle, `https://ghcr.io/v2/homebrew/core/lima/blobs/sha256:${checksum}`]);
     if (await digest(bottle, 'sha256') !== checksum) throw new Error(`Invalid Ventura Lima 1.0.7 bottle for ${cpu}`);
     const tree = join(directory, cpu);
@@ -151,30 +151,71 @@ export async function checkGvisor(directory) {
   }
 }
 
-/** The JavaScript of sharp and the packages it loads, the same on every platform. */
-const SHARP_SCRIPTS = ['sharp', 'detect-libc', '@img/colour'];
 const sharpNatives = cpu => [`@img/sharp-linux-${cpu}`, `@img/sharp-libvips-linux-${cpu}`];
 
-/** Downloads the tarball package-lock.json pins for `name`, checks its integrity and unpacks it into `destination`. */
-async function fetchLocked(name, directory, destination) {
-  const entry = locked[`node_modules/${name}`];
+/** Resolves a dependency of `parentKey` in `packages` using npm's nearest-ancestor node_modules lookup. */
+function resolveLockedDependency(packages, parentKey, depName) {
+  let cursor = parentKey;
+  for (;;) {
+    const candidate = cursor ? `${cursor}/node_modules/${depName}` : `node_modules/${depName}`;
+    if (packages[candidate]) return candidate;
+    if (!cursor) throw new Error(`package-lock.json has no entry for ${depName} required by ${parentKey}`);
+    const marker = cursor.lastIndexOf('/node_modules/');
+    cursor = marker >= 0 ? cursor.slice(0, marker) : '';
+  }
+}
+
+/**
+ * Resolves `sharp` and all of its non-optional runtime dependencies from `package-lock.json` in
+ * breadth-first order (parent packages before nested packages).
+ */
+export function sharpLockedPackages(packages = locked) {
+  if (!packages['node_modules/sharp']) throw new Error('package-lock.json has no entry for node_modules/sharp');
+  const ordered = [];
+  const seen = new Set();
+  const queue = ['node_modules/sharp'];
+  while (queue.length > 0) {
+    const key = queue.shift();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    ordered.push(key);
+    const deps = Object.keys(packages[key]?.dependencies ?? {});
+    for (const depName of deps) queue.push(resolveLockedDependency(packages, key, depName));
+  }
+  return ordered;
+}
+
+function downloadHttps(url, destination) {
+  run('curl', ['-fsSL', '--proto', '=https', '--proto-redir', '=https', '-o', destination, url]);
+}
+
+/** Downloads the tarball package-lock.json pins for `lockKey`, checks its sha512 integrity and unpacks it into `destination`. */
+async function fetchLocked(lockKey, directory, destination, { packages = locked, download = downloadHttps } = {}) {
+  const key = lockKey.startsWith('node_modules/') ? lockKey : `node_modules/${lockKey}`;
+  const entry = packages[key];
   const [algorithm, expected] = entry?.integrity?.split('-') ?? [];
-  if (!entry?.resolved || algorithm !== 'sha512' || !expected) throw new Error(`package-lock.json pins no sha512 tarball for ${name}`);
-  const archive = join(directory, `${name.replace('/', '-')}-${entry.version}.tgz`);
-  run('curl', ['-fsSL', '--proto', '=https', '-o', archive, entry.resolved]);
-  if (Buffer.from(await digest(archive, 'sha512'), 'hex').toString('base64') !== expected) throw new Error(`Integrity mismatch for ${name}`);
+  if (!entry?.resolved || algorithm !== 'sha512' || !expected) throw new Error(`package-lock.json pins no sha512 tarball for ${key}`);
+  const archive = join(directory, `${key.replaceAll('/', '-')}-${entry.version}.tgz`);
+  download(entry.resolved, archive);
+  if (Buffer.from(await digest(archive, 'sha512'), 'hex').toString('base64') !== expected) throw new Error(`Integrity mismatch for ${key}`);
   await mkdir(destination, { recursive: true });
   run('tar', ['-xzf', archive, '-C', destination, '--strip-components=1']);
 }
 
 /**
- * Puts sharp beside the worker, which scales images with it (`read_file`): its JavaScript from
- * this checkout and the Linux `cpu` build of its addon and of libvips, as package-lock.json pins them.
+ * Puts sharp beside the worker, which scales images with it (`read_file`): sharp, its JS
+ * dependencies resolved from package-lock.json, and the Linux `cpu` build of its addon and
+ * libvips, all fetched with sha512 verification.
  */
-export async function bundleSharp(program, cpu, directory) {
-  const modules = join(program, 'node_modules');
-  for (const name of SHARP_SCRIPTS) await cp(join(root, 'node_modules', name), join(modules, name), { recursive: true });
-  for (const name of sharpNatives(cpu)) await fetchLocked(name, directory, join(modules, name));
+export async function bundleSharp(program, cpu, directory, options = {}) {
+  const packages = options.packages ?? locked;
+  for (const lockKey of sharpLockedPackages(packages)) {
+    await fetchLocked(lockKey, directory, join(program, lockKey), options);
+  }
+  await rm(join(program, 'node_modules/sharp/src/build/Release'), { recursive: true, force: true });
+  for (const name of sharpNatives(cpu)) {
+    await fetchLocked(`node_modules/${name}`, directory, join(program, 'node_modules', name), options);
+  }
   await checkSharp(program, cpu);
 }
 
@@ -185,19 +226,48 @@ function validateLibrary(path, cpu, name) {
   }
 }
 
+/** Ensures `relativePath` resolves inside `rootDir` with no symbolic link on any component from `rootDir` to the file. */
+function assertConfinedFile(rootDir, relativePath, label) {
+  const resolvedRoot = resolve(rootDir);
+  const resolvedTarget = resolve(resolvedRoot, relativePath);
+  const rel = relative(resolvedRoot, resolvedTarget);
+  if (rel === '' || rel.startsWith('..') || rel.startsWith('/') || /^[A-Za-z]:/u.test(rel)) {
+    throw new Error(`${label} escapes the release directory`);
+  }
+  let cursor = resolvedRoot;
+  const parts = rel.split(/[\\/]/u).filter(Boolean);
+  for (let index = 0; index < parts.length; index++) {
+    cursor = join(cursor, parts[index]);
+    const info = lstatSync(cursor, { throwIfNoEntry: false });
+    if (!info) throw new Error(`Missing ${label}`);
+    if (info.isSymbolicLink()) throw new Error(`Symbolic link in path for ${label}`);
+    const isLast = index === parts.length - 1;
+    if (!isLast && !info.isDirectory()) throw new Error(`Expected a directory in path for ${label}`);
+    if (isLast && !info.isFile()) throw new Error(`Missing ${label}`);
+  }
+  return resolvedTarget;
+}
+
 /** Requires the sharp addon and libvips of the Linux `cpu` build in `program`. */
 export async function checkSharp(program, cpu) {
-  const present = async name => {
-    if (!existsSync(join(program, name)) || !(await lstat(join(program, name))).isFile()) throw new Error(`Missing ${name}`);
-    return join(program, name);
-  };
-  await present('node_modules/sharp/package.json');
+  assertConfinedFile(program, 'node_modules/sharp/package.json', 'node_modules/sharp/package.json');
+  if (lstatSync(join(program, 'node_modules/sharp/src/build/Release'), { throwIfNoEntry: false })) {
+    throw new Error('Unexpected node_modules/sharp/src/build/Release in release');
+  }
   const addon = `node_modules/@img/sharp-linux-${cpu}/lib/sharp-linux-${cpu}-${sharpVersion}.node`;
-  validateLibrary(await present(addon), cpu, addon);
+  validateLibrary(assertConfinedFile(program, addon, addon), cpu, addon);
   const libvips = `node_modules/@img/sharp-libvips-linux-${cpu}`;
-  const binary = JSON.parse(await readFile(await present(`${libvips}/package.json`), 'utf8')).exports['./binary'];
-  const library = join(libvips, binary);
-  validateLibrary(await present(library), cpu, library);
+  const libvipsPkg = assertConfinedFile(program, `${libvips}/package.json`, `${libvips}/package.json`);
+  const binary = JSON.parse(await readFile(libvipsPkg, 'utf8')).exports?.['./binary'];
+  if (typeof binary !== 'string' || binary.length === 0) throw new Error(`Missing exports['./binary'] in ${libvips}/package.json`);
+  const resolvedProgram = resolve(program);
+  const resolvedLibrary = resolve(resolvedProgram, libvips, binary);
+  const relFromProgram = relative(resolvedProgram, resolvedLibrary);
+  const relFromLibvips = relative(resolve(resolvedProgram, libvips), resolvedLibrary);
+  if (relFromProgram === '' || relFromProgram.startsWith('..') || relFromLibvips === '' || relFromLibvips.startsWith('..')) {
+    throw new Error(`Invalid exports['./binary'] path in ${libvips}/package.json: ${binary}`);
+  }
+  validateLibrary(assertConfinedFile(program, relFromProgram, relFromProgram), cpu, relFromProgram);
 }
 
 async function prepareNative(program, stage) {
@@ -419,8 +489,8 @@ export function programEntries(cpu) {
     'supervisor/gvisor-bin/gvisor_sentry',
     'node_modules/@abu/link-native/index.cjs', 'node_modules/@abu/link-native/package.json',
     `node_modules/@abu/link-native/abu-link-native.linux-${cpu}-gnu.node`,
-    'node_modules/sharp/package.json', 'node_modules/sharp/dist/index.mjs',
-    'node_modules/detect-libc/package.json', 'node_modules/@img/colour/package.json',
+    ...sharpLockedPackages().map(lockKey => `${lockKey}/package.json`),
+    'node_modules/sharp/dist/index.mjs',
     `node_modules/@img/sharp-linux-${cpu}/package.json`, `node_modules/@img/sharp-linux-${cpu}/lib/sharp-linux-${cpu}-${sharpVersion}.node`,
     `node_modules/@img/sharp-libvips-linux-${cpu}/package.json`,
   ];

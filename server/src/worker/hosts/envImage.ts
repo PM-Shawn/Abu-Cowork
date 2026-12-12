@@ -1,3 +1,4 @@
+import { fileTypeFromBuffer } from 'file-type';
 import sharp from 'sharp';
 import { FileOperationDenied } from '@/core/tools/fileOperation';
 
@@ -7,6 +8,13 @@ const MAX_BYTES = 64 * 1024 * 1024;
 const MAX_IMAGE_WORK_BYTES = 256 * 1024 * 1024;
 /** The formats the desktop decodes, by the name sharp gives them. */
 const INPUT_FORMATS = new Set(['png', 'jpeg', 'gif', 'tiff']);
+/** Magic-byte MIME types accepted before invoking sharp, aligned with `INPUT_FORMATS`. */
+const MAGIC_MIME_FORMATS = new Map<string, string>([
+  ['image/png', 'png'],
+  ['image/jpeg', 'jpeg'],
+  ['image/gif', 'gif'],
+  ['image/tiff', 'tiff'],
+]);
 const SAMPLE_BYTES: Partial<Record<string, number>> = { uchar: 1, char: 1, ushort: 2, short: 2, uint: 4, int: 4, float: 4 };
 
 function refused(): never {
@@ -26,10 +34,13 @@ function dimension(value: unknown): number {
 export async function fitImageToWidth(bytes: Uint8Array, params: Record<string, unknown>): Promise<Uint8Array> {
   const width = dimension(params.width);
   if (bytes.byteLength > MAX_BYTES) refused();
+  const detected = await fileTypeFromBuffer(bytes);
+  const detectedFormat = detected ? MAGIC_MIME_FORMATS.get(detected.mime) : undefined;
+  if (!detectedFormat || !INPUT_FORMATS.has(detectedFormat)) refused();
   const input = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const options = { limitInputPixels: MAX_DIMENSION * MAX_DIMENSION, failOn: 'warning' } as const;
   const metadata = await sharp(input, options).metadata();
-  if (!INPUT_FORMATS.has(metadata.format)) refused();
+  if (!INPUT_FORMATS.has(metadata.format) || metadata.format !== detectedFormat) refused();
   const sourceWidth = dimension(metadata.width);
   const sourceHeight = dimension(metadata.height);
   const sampleBytes = SAMPLE_BYTES[metadata.depth ?? ''] ?? refused();

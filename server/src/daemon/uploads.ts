@@ -6,6 +6,7 @@ import { methods, portablePathKey, RpcErrorCode, UPLOAD_CHUNK_BYTES, uploadChunk
 import type { z } from 'zod';
 import { CLOUD_ATTACHMENT_DIR } from '@/core/cloud/attachments';
 import type { MethodRouter } from '../link/session';
+import { IDEMPOTENCY_TTL_MS } from '../link/idempotency';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
@@ -416,6 +417,16 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
     store.db.prepare('UPDATE uploads SET last_active_at = ? WHERE id = ?').run(store.now(), uploadId);
   }
 
+  function recordAbortedBegin(deviceId: string, beginRequestId: string): void {
+    store.db.prepare('INSERT OR IGNORE INTO aborted_uploads (device_id, request_id, aborted_at) VALUES (?, ?, ?)')
+      .run(deviceId, beginRequestId, store.now());
+  }
+
+  function isAbortedBegin(deviceId: string, beginRequestId: string): boolean {
+    return store.db.prepare('SELECT 1 FROM aborted_uploads WHERE device_id = ? AND request_id = ? AND aborted_at > ?')
+      .get(deviceId, beginRequestId, store.now() - IDEMPOTENCY_TTL_MS) !== undefined;
+  }
+
   /**
    * Removes an unfinished upload: the upload folder, a folder committed for no task and its
    * manifest, the records and what is kept in memory. Its place among the computer's unfinished
@@ -530,6 +541,9 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
      */
     begin(deviceId: string, params: BeginParams): BeginResult {
       sweep();
+      if (isAbortedBegin(deviceId, params.clientRequestId)) {
+        throw new RpcFailure(RpcErrorCode.alreadyHandled, 'This upload was already aborted');
+      }
       const existing = store.db.prepare('SELECT id, device_id, target_id, state, total_bytes FROM uploads WHERE client_request_id = ?')
         .get(params.clientRequestId) as UploadRow | undefined;
       if (existing) {
@@ -575,25 +589,34 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
      * same; one a commit of this process is assembling is answered after it.
      */
     abort(deviceId: string, uploadId: string): { ok: true } {
-      const exists = store.db.prepare('SELECT 1 FROM uploads WHERE id = ?').get(uploadId);
-      if (!exists) return { ok: true };
-      let row = upload(deviceId, uploadId);
+      let row = store.db.prepare('SELECT id, client_request_id, device_id, target_id, state, total_bytes FROM uploads WHERE id = ?')
+        .get(uploadId) as (UploadRow & { client_request_id: string }) | undefined;
+      if (!row || row.device_id !== deviceId) return { ok: true };
       if (row.state === 'committing') {
         if (committing.has(uploadId)) retryable('The upload is being committed');
         settleCommit(uploadId);
-        row = upload(deviceId, uploadId);
+        row = store.db.prepare('SELECT id, client_request_id, device_id, target_id, state, total_bytes FROM uploads WHERE id = ?')
+          .get(uploadId) as (UploadRow & { client_request_id: string }) | undefined;
+        if (!row || row.device_id !== deviceId) return { ok: true };
       }
-      if (row.state === 'open' || (row.state === 'committed' && row.target_id === null)) discardUpload(uploadId, row.target_id);
+      if (row.state === 'open' || (row.state === 'committed' && row.target_id === null)) {
+        discardUpload(uploadId, row.target_id);
+        recordAbortedBegin(deviceId, row.client_request_id);
+      }
       return { ok: true };
     },
 
     /**
      * `abort` for an upload the computer knows by the `clientRequestId` of its `uploads.begin`
-     * alone, whose answer never arrived. A request that began nothing is answered the same.
+     * alone, whose answer never arrived. Always records the aborted `beginRequestId` for this
+     * device so out-of-order or replayed `uploads.begin` calls create no upload.
      */
     abortBegun(deviceId: string, beginRequestId: string): { ok: true } {
-      const row = store.db.prepare('SELECT id FROM uploads WHERE client_request_id = ?').get(beginRequestId) as { id: string } | undefined;
-      return row ? this.abort(deviceId, row.id) : { ok: true };
+      const row = store.db.prepare('SELECT id, device_id FROM uploads WHERE client_request_id = ?')
+        .get(beginRequestId) as { id: string; device_id: string } | undefined;
+      if (row && row.device_id === deviceId) this.abort(deviceId, row.id);
+      recordAbortedBegin(deviceId, beginRequestId);
+      return { ok: true };
     },
 
     put(deviceId: string, params: PutParams): Transfer {
@@ -617,14 +640,14 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
      * into place. `commit` records it. An upload a failed or stopped commit left `committing` is
      * put in order first (`settleCommit`).
      */
-    async assemble(deviceId: string, uploadId: string): Promise<{ moved: boolean }> {
+    async assemble(deviceId: string, uploadId: string, afterTransaction?: (work: () => void) => void): Promise<{ moved: boolean; managed: boolean }> {
       let row = upload(deviceId, uploadId);
       if (row.state === 'committing') {
         if (committing.has(uploadId)) retryable('The upload is being committed');
         settleCommit(uploadId);
         row = upload(deviceId, uploadId);
       }
-      if (row.state === 'committed') return { moved: false };
+      if (row.state === 'committed') return { moved: false, managed: false };
       if (row.state !== 'open') invalid('The upload is no longer open');
       const absent = missing(uploadId);
       if (absent.length > 0) retryable(`${absent.length} chunks have not arrived`);
@@ -633,6 +656,14 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       const neededBytes = uploadSpaceNeeded(manifest(uploadId), received(uploadId));
       if (neededBytes > freeBytes()) retryable('Not enough space on the server');
       committing.add(uploadId);
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        committing.delete(uploadId);
+      };
+      const managed = afterTransaction !== undefined;
+      if (managed) afterTransaction(release);
       reservedBytes += neededBytes;
       try {
         touch(uploadId);
@@ -640,29 +671,35 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
         await assembleFolder(uploadId);
         if (conversationId !== null) {
           moveAttachments(uploadId, conversationId);
-          return { moved: true };
+          return { moved: true, managed };
         }
         const target = workspaceDirectory(store.dataDir, 'upload', uploadId);
         rmSync(target, { recursive: true, force: true });
         mkdirSync(dirname(target), { recursive: true, mode: 0o750 });
         renameSync(join(directory(uploadId), 'assembled'), target);
+      } catch (error) {
+        release();
+        throw error;
       } finally {
         reservedBytes -= neededBytes;
-        committing.delete(uploadId);
       }
-      return { moved: true };
+      return { moved: true, managed };
     },
 
     /**
      * Records the folder `assemble` moved into place, inside the request transaction. The upload
      * folder goes once the reply is written, after the record is saved.
      */
-    commit(uploadId: string, assembled: { moved: boolean }, afterReply: (work: () => void) => void) {
-      if (assembled.moved) {
-        recordCommit(uploadId);
-        afterReply(() => removeUploadDirectory(uploadId));
+    commit(uploadId: string, assembled: { moved: boolean; managed?: boolean }, afterReply: (work: () => void) => void) {
+      try {
+        if (assembled.moved) {
+          recordCommit(uploadId);
+          afterReply(() => removeUploadDirectory(uploadId));
+        }
+        return { workspaceId: uploadId };
+      } finally {
+        if (assembled.moved && !assembled.managed) committing.delete(uploadId);
       }
-      return { workspaceId: uploadId };
     },
   };
 }
@@ -679,6 +716,6 @@ export function registerUploadMethods(router: MethodRouter, uploads: Uploads): v
     ? uploads.abort(context.device.deviceId, params.uploadId)
     : uploads.abortBegun(context.device.deviceId, params.beginRequestId)));
   router.registerPrepared('uploads.commit',
-    (params, context) => uploads.assemble(context.device.deviceId, params.uploadId),
+    (params, context) => uploads.assemble(context.device.deviceId, params.uploadId, context.afterTransaction),
     (params, context, assembled) => uploads.commit(params.uploadId, assembled, context.afterReply));
 }

@@ -11,7 +11,7 @@
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { CHUNK_BYTES, linkStaysInFolder, scanFolder, uploadExclusion } = require('./scanWorker.cjs');
+const { CHUNK_BYTES, OPEN_SOURCE, linkStaysInFolder, scanFolder } = require('./scanWorker.cjs');
 const { folderIdentity, sameFolderIdentity } = require('./folderIdentity.cjs');
 const { placeCopy } = require('./writeBackCopies.cjs');
 
@@ -26,13 +26,6 @@ const MAX_ASIDE_NAMES = 1000;
 /** The longest title the window may give a folder dialog. */
 const MAX_DIALOG_TITLE = 200;
 const SHA256 = /^[0-9a-f]{64}$/u;
-/**
- * How a file sent to the cloud by itself is opened (`openSource`): never through a link as its
- * last name, and without waiting on a FIFO put in its place. Windows has neither flag.
- */
-const OPEN_SOURCE = process.platform === 'win32'
-  ? fs.constants.O_RDONLY
-  : fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
 
 function hostError(code, message) {
   const error = new Error(message);
@@ -85,15 +78,38 @@ function turnOf(request) {
   return { conversationId: conversationFolder(request.turnConversationId), loopId: conversationFolder(request.loopId) };
 }
 
-/** The sha256 of an open file, read by position so the handle stays open. */
+function exclusions() {
+  return require('../../src/core/cloud/uploadExclusions.ts');
+}
+
+/** Rejects a source file when its path, sent name, hard-link count or leading bytes are excluded. */
+function assertSourceAllowed(relative, sentAs, stat, head) {
+  const { isExcludedFromUpload } = exclusions();
+  if (stat.nlink > 1) throw hostError('excluded', 'This file is never sent to the cloud');
+  const entry = { kind: 'file', head };
+  if (isExcludedFromUpload(relative, entry) || isExcludedFromUpload(sentAs, entry)) {
+    throw hostError('excluded', 'This file is never sent to the cloud');
+  }
+}
+
+/** The sha256, byte count and leading key-check bytes of an open file, read in one pass. */
 async function digestHandle(handle) {
+  const { KEY_HEAD_BYTES } = exclusions();
   const hash = createHash('sha256');
   const buffer = Buffer.alloc(READ_CHUNK);
-  for (let position = 0; ;) {
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
-    if (bytesRead === 0) return hash.digest('hex');
+  const head = Buffer.alloc(KEY_HEAD_BYTES);
+  let headLength = 0;
+  let size = 0;
+  for (;;) {
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, size);
+    if (bytesRead === 0) return { sha256: hash.digest('hex'), size, head: head.subarray(0, headLength) };
+    if (headLength < KEY_HEAD_BYTES) {
+      const take = Math.min(KEY_HEAD_BYTES - headLength, bytesRead);
+      buffer.copy(head, headLength, 0, take);
+      headLength += take;
+    }
     hash.update(buffer.subarray(0, bytesRead));
-    position += bytesRead;
+    size += bytesRead;
   }
 }
 
@@ -480,10 +496,13 @@ function createTransferHost(options) {
   /** Reads one file the person picked; what a folder scan leaves out (§11.1) is refused. */
   async function describeFile(request) {
     const name = path.basename(absoluteFolder(request.path)).normalize('NFC');
-    const { handle, stat, real } = await openSource(request.path, name);
+    const { handle, stat, real, relative } = await openSource(request.path, name);
     try {
+      const { sha256, size, head } = await digestHandle(handle);
+      assertSourceAllowed(relative, name, stat, head);
+      if (size !== stat.size) throw hostError('sourceChanged', `${name} changed while it was read`);
       const file = {
-        name, size: stat.size, sha256: await digestHandle(handle),
+        name, size, sha256,
         mtime: Math.floor(stat.mtimeMs), executable: platform !== 'win32' && (stat.mode & 0o111) !== 0,
       };
       const token = randomUUID();
@@ -821,32 +840,58 @@ function createTransferHost(options) {
       // A folder of the path that became a link while the file was opened leads somewhere else.
       if (await fs.realpath(path.dirname(real)) !== path.dirname(real)) throw hostError('sourceChanged', `${sentAs} changed while it was read`);
       const relative = real.split(path.sep).filter(Boolean).join('/');
-      if ((await uploadExclusion(real, stat, relative, handle)) !== null || (await uploadExclusion(real, stat, sentAs, handle)) !== null) {
+      const { isExcludedFromUpload, needsKeyHead } = exclusions();
+      if (stat.nlink > 1) throw hostError('excluded', 'This file is never sent to the cloud');
+      if ((!needsKeyHead(relative) && isExcludedFromUpload(relative, { kind: 'file' }))
+        || (!needsKeyHead(sentAs) && isExcludedFromUpload(sentAs, { kind: 'file' }))) {
         throw hostError('excluded', 'This file is never sent to the cloud');
       }
-      return { handle, stat, real };
+      return { handle, stat, real, relative, sentAs };
     } catch (error) {
       await handle.close();
       throw error;
     }
   }
 
-  /** Copies an opened attachment into `target`, a new file, with its mode and modification time. */
-  async function copyAttachment({ handle, stat }, target) {
+  /** Copies an opened attachment into `target`, checking the leading bytes and exact length read. */
+  async function copyAttachment({ handle, stat, relative, sentAs }, target) {
+    const { KEY_HEAD_BYTES } = exclusions();
     const copy = await fs.open(target, 'wx', 0o600);
+    let keep = false;
     try {
       const buffer = Buffer.alloc(READ_CHUNK);
-      for (let position = 0; ;) {
+      const head = Buffer.alloc(KEY_HEAD_BYTES);
+      let headLength = 0;
+      let headChecked = false;
+      let position = 0;
+      for (;;) {
         const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
         if (bytesRead === 0) break;
+        if (headLength < KEY_HEAD_BYTES) {
+          const take = Math.min(KEY_HEAD_BYTES - headLength, bytesRead);
+          buffer.copy(head, headLength, 0, take);
+          headLength += take;
+          if (headLength === KEY_HEAD_BYTES) {
+            assertSourceAllowed(relative, sentAs, stat, head);
+            headChecked = true;
+          }
+        }
         // A write may take part of the chunk; the rest is written until none is left.
-        for (let written = 0; written < bytesRead;) written += (await copy.write(buffer, written, bytesRead - written)).bytesWritten;
+        for (let written = 0; written < bytesRead;) {
+          const { bytesWritten } = await copy.write(buffer, written, bytesRead - written);
+          if (bytesWritten <= 0) throw hostError('writeFailed', 'Attachment copy made no progress');
+          written += bytesWritten;
+        }
         position += bytesRead;
       }
-      await copy.chmod(stat.mode & 0o777);
+      if (!headChecked) assertSourceAllowed(relative, sentAs, stat, head.subarray(0, headLength));
+      if (position !== stat.size) throw hostError('sourceChanged', `${sentAs} changed while it was read`);
+      await copy.chmod(stat.mode & 0o700);
       await copy.utimes(stat.atime, stat.mtime);
+      keep = true;
     } finally {
       await copy.close();
+      if (!keep) await fs.rm(target, { force: true });
     }
   }
 
@@ -863,7 +908,8 @@ function createTransferHost(options) {
     if (group !== undefined && !isAttachmentName(group)) throw hostError('invalid', 'Invalid attachment group');
     const root = attachmentRoot(clientRequestId);
     const folder = path.join(root, attachmentFolder(group));
-    await fs.mkdir(folder, { recursive: true });
+    await fs.mkdir(path.join(dataDir, 'cloud-attachments'), { recursive: true, mode: 0o700 });
+    await fs.mkdir(folder, { recursive: true, mode: 0o700 });
     const opened = [];
     try {
       const names = new Set();

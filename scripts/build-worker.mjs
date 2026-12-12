@@ -46,6 +46,9 @@ const packages = new Set([
   'entities', 'css-select', 'css-what', 'cssom', 'boolbase', 'nth-check', 'uhyphen',
   // Read documents and archives supplied as task-environment bytes.
   'fflate', 'geometry-interfaces', 'pdfjs-dist', 'tar', 'xlsx',
+  // Detect image file headers before passing bytes to sharp.
+  'file-type', '@tokenizer/inflate', '@tokenizer/token', 'strtok3', 'token-types', 'uint8array-extras',
+  '@borewit/text-codec', 'ieee754', 'debug', 'ms', 'supports-color', 'has-flag',
   // Parse resource metadata, match paths, compare text and format command output.
   'yaml', 'semver', 'minimatch', 'balanced-match', 'brace-expansion', 'diff', 'ansi-regex', 'strip-ansi',
 ]);

@@ -8,3 +8,12 @@ CREATE TABLE attachment_messages (
   sent_at INTEGER,
   PRIMARY KEY (conversation_id, message_id)
 );
+
+-- Records each aborted `uploads.begin` clientRequestId per device so out-of-order or replayed
+-- `uploads.begin` requests are refused and create no upload. Pruned with `request_results`.
+CREATE TABLE aborted_uploads (
+  device_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  aborted_at INTEGER NOT NULL,
+  PRIMARY KEY (device_id, request_id)
+);

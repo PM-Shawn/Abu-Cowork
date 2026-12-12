@@ -6,6 +6,7 @@ import { methods, RpcErrorCode } from '@abu/protocol';
 import { TransferRegistry } from '../link/transfers';
 import { testStore } from '../testing/fixtures';
 import { bulkUpload as send, memoryBulk, openFileSession, type FileSession, type MemoryBulk } from './testing/fileServer';
+import { IDEMPOTENCY_TTL_MS, pruneRequestResults } from '../link/idempotency';
 import { MethodRouter } from '../link/session';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
 import { CHUNK_BYTES, createUploads, IDLE_SWEEP_MS, registerUploadMethods, RESERVED_BYTES, UPLOAD_IDLE_MS } from './uploads';
@@ -358,7 +359,9 @@ describe('uploads', () => {
     const open = await begin([fileEntry('a.txt', notes)]);
     const other = await openFileSession(fixture.store, { router: session.router, name: 'other' });
     try {
-      await expect(abort(open.uploadId, other.client)).rejects.toMatchObject({ code: RpcErrorCode.notFound });
+      // Unknown and other-device upload ids both answer { ok: true } and touch nothing.
+      expect(await abort(randomUUID(), other.client)).toEqual({ ok: true });
+      expect(await abort(open.uploadId, other.client)).toEqual({ ok: true });
     } finally { await other.close(); }
     expect(uploadIds()).toEqual([open.uploadId]);
   });
@@ -372,7 +375,9 @@ describe('uploads', () => {
 
     const other = await openFileSession(fixture.store, { router: session.router, name: 'other' });
     try {
-      await expect(abortBy(beginRequestId, other.client)).rejects.toMatchObject({ code: RpcErrorCode.notFound });
+      // Unknown and other-device beginRequestIds both answer { ok: true } and touch nothing.
+      expect(await abortBy(randomUUID(), other.client)).toEqual({ ok: true });
+      expect(await abortBy(beginRequestId, other.client)).toEqual({ ok: true });
     } finally { await other.close(); }
     expect(uploadIds()).toEqual([lost.uploadId]);
     expect(await abortBy(beginRequestId)).toEqual({ ok: true });
@@ -382,6 +387,110 @@ describe('uploads', () => {
     expect(await abortBy(randomUUID())).toEqual({ ok: true });
     // An upload is named one way.
     expect(methods['uploads.abort'].params.safeParse({ uploadId: lost.uploadId, beginRequestId, clientRequestId: randomUUID() }).success).toBe(false);
+  });
+
+  it('records aborted beginRequestId so out-of-order and replayed uploads.begin fail with alreadyHandled and create no upload', async () => {
+    const outOfOrderId = randomUUID();
+    const bytes = Buffer.from('payload');
+    // Out-of-order: abort arrives before uploads.begin.
+    expect(await session.client.call('uploads.abort', { beginRequestId: outOfOrderId, clientRequestId: randomUUID() })).toEqual({ ok: true });
+    await expect(session.client.call('uploads.begin', {
+      files: [fileEntry('doc.txt', bytes)], clientRequestId: outOfOrderId,
+    })).rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
+    expect(uploadIds()).toEqual([]);
+
+    // Replay: begin succeeds, abort removes it, then replayed begin with the same id is refused.
+    const replayedId = randomUUID();
+    const files = [fileEntry('doc.txt', bytes)];
+    const first = await begin(files, replayedId);
+    expect(await session.client.call('uploads.abort', { beginRequestId: replayedId, clientRequestId: randomUUID() })).toEqual({ ok: true });
+    expect(uploadIds()).toEqual([]);
+    expect(existsSync(join(fixture.store.dataDir, 'uploads', first.uploadId))).toBe(false);
+    await expect(session.client.call('uploads.begin', { files, clientRequestId: replayedId }))
+      .rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
+    expect(uploadIds()).toEqual([]);
+
+    // Another device aborting the same beginRequestId does not block this device.
+    const sharedId = randomUUID();
+    const other = await openFileSession(fixture.store, { router: session.router, name: 'other-abort' });
+    try {
+      expect(await other.client.call('uploads.abort', { beginRequestId: sharedId, clientRequestId: randomUUID() })).toEqual({ ok: true });
+    } finally { await other.close(); }
+    const begunBySelf = await begin([fileEntry('own.txt', bytes)], sharedId);
+    expect(uploadIds()).toEqual([begunBySelf.uploadId]);
+    expect(await abort(begunBySelf.uploadId)).toEqual({ ok: true });
+
+    // Aborted records are pruned by pruneRequestResults on the same TTL as request_results.
+    fixture.clock.advance(IDEMPOTENCY_TTL_MS - 1);
+    pruneRequestResults(fixture.store);
+    await expect(session.client.call('uploads.begin', { files, clientRequestId: outOfOrderId }))
+      .rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
+    fixture.clock.advance(1);
+    pruneRequestResults(fixture.store);
+    const freshAfterExpiry = await begin(files, outOfOrderId);
+    expect(uploadIds()).toEqual([freshAfterExpiry.uploadId]);
+  });
+
+  it('keeps committing locked through the commit transaction so a concurrent abort cannot break commit or remove its workspace', async () => {
+    const bytes = Buffer.from('hello');
+    const beginRequestId = randomUUID();
+    const started = await begin([fileEntry('hello.txt', bytes)], beginRequestId);
+    await uploadAll(started.uploadId, [{ bytes }], started.missing);
+
+    // Direct assemble-to-commit window for a new-task upload: abort must see committing and leave files intact.
+    const assembled = await uploads.assemble(session.device.deviceId, started.uploadId);
+    expect(assembled.moved).toBe(true);
+    expect(() => uploads.abortBegun(session.device.deviceId, beginRequestId)).toThrow(/being committed/);
+    expect(() => uploads.abort(session.device.deviceId, started.uploadId)).toThrow(/being committed/);
+    expect(existsSync(workspace(started.uploadId))).toBe(true);
+    expect(uploads.commit(started.uploadId, assembled, () => {})).toEqual({ workspaceId: started.uploadId });
+    expect(readFileSync(join(workspace(started.uploadId), 'hello.txt'), 'utf8')).toBe('hello');
+  });
+
+  it('keeps committing locked through commit for conversation attachments when abort arrives mid-commit', async () => {
+    fixture.store.db.prepare(`INSERT INTO conversations (id, title, location, origin_device_id, workspace_kind, workspace_id,
+      status, write_back_pending, created_at, updated_at) VALUES ('conv-race', 'Task', 'cloud', ?, 'empty', 'conv-race', 'finished', 0, 1, 1)`)
+      .run(session.device.deviceId);
+    mkdirSync(workspace('conv-race'), { recursive: true });
+    const bytes = Buffer.from('photo');
+    const group = randomUUID();
+    const beginRequestId = randomUUID();
+    const started = await session.client.call('uploads.begin', {
+      conversationId: 'conv-race', files: [fileEntry(`.abu-attachments/${group}/photo.png`, bytes)], clientRequestId: beginRequestId,
+    });
+    if ('noSpace' in started) throw new Error('Expected space');
+    await uploadAll(started.uploadId, [{ bytes }], started.missing);
+
+    // Direct assemble-to-commit window for a conversation attachment upload: abort must fail retryably and leave manifest intact.
+    const secondGroup = randomUUID();
+    const secondBeginId = randomUUID();
+    const secondStarted = await session.client.call('uploads.begin', {
+      conversationId: 'conv-race', files: [fileEntry(`.abu-attachments/${secondGroup}/photo.png`, bytes)], clientRequestId: secondBeginId,
+    });
+    if ('noSpace' in secondStarted) throw new Error('Expected space');
+    await uploadAll(secondStarted.uploadId, [{ bytes }], secondStarted.missing);
+    const assembled = await uploads.assemble(session.device.deviceId, secondStarted.uploadId);
+    expect(assembled.moved).toBe(true);
+    expect(() => uploads.abortBegun(session.device.deviceId, secondBeginId)).toThrow(/being committed/);
+    expect(uploads.commit(secondStarted.uploadId, assembled, () => {})).toEqual({ workspaceId: secondStarted.uploadId });
+    expect(readFileSync(join(workspace('conv-race'), '.abu-attachments', secondGroup, 'photo.png'), 'utf8')).toBe('photo');
+
+    // Concurrent RPC: fire commit and abort while commit is assembling / finishing.
+    const state = fixture.store.db.prepare('SELECT state FROM uploads WHERE id = ?');
+    const commitCall = commit(started.uploadId);
+    while ((state.get(started.uploadId) as { state: string }).state !== 'committing') {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const abortCall = session.client.call('uploads.abort', { beginRequestId, clientRequestId: randomUUID() });
+    const [commitResult, abortOutcome] = await Promise.allSettled([commitCall, abortCall]);
+    expect(commitResult).toEqual({ status: 'fulfilled', value: { workspaceId: started.uploadId } });
+    // Either abort hit the committing guard (retryable invalidParams) or arrived right after commit finished ({ ok: true }).
+    if (abortOutcome.status === 'rejected') {
+      expect(abortOutcome.reason).toMatchObject({ code: RpcErrorCode.invalidParams });
+    } else {
+      expect(abortOutcome.value).toEqual({ ok: true });
+    }
+    expect(readFileSync(join(workspace('conv-race'), '.abu-attachments', group, 'photo.png'), 'utf8')).toBe('photo');
   });
 
   it('refuses a chunk that arrives after its upload was given up, and keeps nothing of it', async () => {

@@ -3,6 +3,8 @@ import * as fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { isExcludedFromUpload } from '@/core/cloud/uploadExclusions';
+import { SENSITIVE_HOME_PATHS, WINDOWS_SENSITIVE_HOME_PATHS } from '@/core/tools/sensitivePaths';
 import { createTemporaryNames } from './temporaryNames.cjs';
 import { asideName, createTransferHost } from './transfer.cjs';
 import { createUploadRecords } from './uploadRecords.cjs';
@@ -523,6 +525,200 @@ describe('cloud transfer host checks', () => {
       await expect(host.dispatch('upload.prepare', {
         root: null, task: TASK, attachments: [{ source: photo, name: 'photo.png' }], attachmentGroup, attachmentConversationId: 'cloud-conv-1',
       }, server)).rejects.toMatchObject({ code: 'invalid' });
+    });
+
+    it('refuses a .key attachment rewritten into private key bytes after openSource and removes the staged copy', async () => {
+      const keyFile = path.join(dataDir, 'secret.key');
+      const zipHeader = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x0a, 0x0b, 0x0c, 0x0d]);
+      const sameSizePrivateKey = Buffer.from('-----KEY');
+      await fs.writeFile(keyFile, zipHeader);
+
+      const originalOpen = fsModule.open;
+      let swapped = false;
+      const openSpy = vi.spyOn(fsModule, 'open').mockImplementation(async (...args: Parameters<typeof fsModule.open>) => {
+        if (!swapped && typeof args[0] === 'string' && args[0].includes('cloud-attachments') && args[1] === 'wx') {
+          swapped = true;
+          await fs.writeFile(keyFile, sameSizePrivateKey);
+        }
+        return originalOpen(...args);
+      });
+      try {
+        await expect(host.dispatch('upload.prepare', {
+          root: null, task: TASK, attachments: [{ source: keyFile, name: 'deck.bin' }],
+        }, server)).rejects.toMatchObject({ code: 'excluded' });
+      } finally {
+        openSpy.mockRestore();
+      }
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+      expect(records.list('upload', server.serverId)).toEqual([]);
+
+      // Rewriting to a longer private key after openSource also fails and removes the staged copy.
+      await fs.writeFile(keyFile, zipHeader);
+      const longerPrivateKey = Buffer.from('-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n');
+      let swappedLong = false;
+      const openSpyLong = vi.spyOn(fsModule, 'open').mockImplementation(async (...args: Parameters<typeof fsModule.open>) => {
+        if (!swappedLong && typeof args[0] === 'string' && args[0].includes('cloud-attachments') && args[1] === 'wx') {
+          swappedLong = true;
+          await fs.writeFile(keyFile, longerPrivateKey);
+        }
+        return originalOpen(...args);
+      });
+      try {
+        await expect(host.dispatch('upload.prepare', {
+          root: null, task: TASK, attachments: [{ source: keyFile, name: 'deck.bin' }],
+        }, server)).rejects.toThrow();
+      } finally {
+        openSpyLong.mockRestore();
+      }
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+    });
+
+    it('refuses file.describe when a .key file is rewritten into private key bytes or changes size before digesting', async () => {
+      const keyFile = path.join(dataDir, 'tls.key');
+      const zipHeader = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x00, 0x00, 0x00]);
+      const sameSizePrivateKey = Buffer.from('-----KEY');
+      await fs.writeFile(keyFile, zipHeader);
+
+      const probe = await fs.open(keyFile, 'r');
+      const proto = Object.getPrototypeOf(probe) as {
+        stat: (...args: unknown[]) => Promise<Awaited<ReturnType<typeof fs.stat>>>;
+        read: (...args: unknown[]) => Promise<{ bytesRead: number }>;
+      };
+      await probe.close();
+
+      // Same-size rewrite right after handle.stat() turns the read bytes into private key bytes.
+      const originalStat = proto.stat;
+      let rewroteSameSize = false;
+      const statSpy = vi.spyOn(proto, 'stat').mockImplementation(async function (this: unknown, ...args: unknown[]) {
+        const result = await originalStat.apply(this, args);
+        if (!rewroteSameSize) {
+          rewroteSameSize = true;
+          await fs.writeFile(keyFile, sameSizePrivateKey);
+        }
+        return result;
+      });
+      try {
+        await expect(host.dispatch('file.describe', { path: keyFile }, server)).rejects.toMatchObject({ code: 'excluded' });
+      } finally {
+        statSpy.mockRestore();
+      }
+
+      // Different-size rewrite to private key bytes right after handle.stat() fails on size mismatch or key head.
+      await fs.writeFile(keyFile, zipHeader);
+      const longerPrivateKey = Buffer.from('-----BEGIN PRIVATE KEY-----\nTLS_SECRET\n-----END PRIVATE KEY-----\n');
+      let rewroteLonger = false;
+      const statSpyLong = vi.spyOn(proto, 'stat').mockImplementation(async function (this: unknown, ...args: unknown[]) {
+        const result = await originalStat.apply(this, args);
+        if (!rewroteLonger) {
+          rewroteLonger = true;
+          await fs.writeFile(keyFile, longerPrivateKey);
+        }
+        return result;
+      });
+      try {
+        await expect(host.dispatch('file.describe', { path: keyFile }, server)).rejects.toThrow();
+      } finally {
+        statSpyLong.mockRestore();
+      }
+
+      // Non-.key file whose size changes between handle.stat() and digesting fails on size mismatch.
+      const plain = path.join(dataDir, 'report.txt');
+      await fs.writeFile(plain, '12345678');
+      let grewPlain = false;
+      const plainStatSpy = vi.spyOn(proto, 'stat').mockImplementation(async function (this: unknown, ...args: unknown[]) {
+        const result = await originalStat.apply(this, args);
+        if (!grewPlain) {
+          grewPlain = true;
+          await fs.writeFile(plain, '1234567890123456');
+        }
+        return result;
+      });
+      try {
+        await expect(host.dispatch('file.describe', { path: plain }, server)).rejects.toMatchObject({ code: 'sourceChanged' });
+      } finally {
+        plainStatSpy.mockRestore();
+      }
+    });
+
+    it('throws immediately when copyAttachment receives bytesWritten <= 0 and cleans up staging', async () => {
+      const photo = path.join(dataDir, 'photo.png');
+      await fs.writeFile(photo, Buffer.alloc(1024, 0x42));
+      const probe = await fs.open(photo, 'r');
+      const prototype = Object.getPrototypeOf(probe) as { write: (...args: unknown[]) => Promise<{ bytesWritten: number }> };
+      await probe.close();
+
+      let calls = 0;
+      const writeSpy = vi.spyOn(prototype, 'write').mockImplementation(async () => {
+        calls += 1;
+        if (calls >= 50) throw Object.assign(new Error('Infinite loop guard'), { code: 'LOOP_GUARD' });
+        return { bytesWritten: 0 };
+      });
+      try {
+        await expect(host.dispatch('upload.prepare', {
+          root: null, task: TASK, attachments: [{ source: photo, name: 'photo.png' }],
+        }, server)).rejects.not.toMatchObject({ code: 'LOOP_GUARD' });
+        expect(calls).toBe(1);
+      } finally {
+        writeSpy.mockRestore();
+      }
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+      expect(records.list('upload', server.serverId)).toEqual([]);
+    });
+
+    it('throws and deletes the staged copy when the source file changes size mid-copy', async () => {
+      const doc = path.join(dataDir, 'doc.bin');
+      await fs.writeFile(doc, Buffer.concat([Buffer.alloc(256 * 1024, 0x41), Buffer.alloc(256 * 1024, 0x42)]));
+      const probe = await fs.open(doc, 'r');
+      const prototype = Object.getPrototypeOf(probe) as { write: (...args: unknown[]) => Promise<{ bytesWritten: number }> };
+      await probe.close();
+      const originalWrite = prototype.write;
+
+      let truncated = false;
+      const writeSpy = vi.spyOn(prototype, 'write').mockImplementation(async function (this: unknown, ...args: unknown[]) {
+        const res = await originalWrite.apply(this, args);
+        if (!truncated) {
+          truncated = true;
+          await fs.truncate(doc, 100);
+        }
+        return res;
+      });
+      try {
+        await expect(host.dispatch('upload.prepare', {
+          root: null, task: TASK, attachments: [{ source: doc, name: 'doc.bin' }],
+        }, server)).rejects.toMatchObject({ code: 'sourceChanged' });
+      } finally {
+        writeSpy.mockRestore();
+      }
+      expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+      expect(records.list('upload', server.serverId)).toEqual([]);
+    });
+
+    it.skipIf(process.platform === 'win32')('creates the attachment staging directory with 0o700 and strips group/other bits from staged files', async () => {
+      const photo = path.join(dataDir, 'photo.png');
+      await fs.writeFile(photo, 'sensitive-photo-bytes');
+      await fs.chmod(photo, 0o777);
+
+      const prepared = await host.dispatch('upload.prepare', {
+        root: null, task: TASK, attachments: [{ source: photo, name: 'photo.png' }],
+      }, server);
+      const stageRoot = path.join(dataDir, 'app', 'cloud-attachments', prepared.clientRequestId);
+      const stagedDir = path.join(stageRoot, '.abu-attachments');
+      const stagedFile = path.join(stagedDir, 'photo.png');
+      expect((await fs.lstat(stageRoot)).mode & 0o777).toBe(0o700);
+      expect((await fs.lstat(stagedDir)).mode & 0o777).toBe(0o700);
+      expect((await fs.lstat(stagedFile)).mode & 0o777).toBe(0o700);
+    });
+
+    it('covers every sensitive home path from pathSafety in upload.prepare exclusion rules', async () => {
+      for (const sensitivePath of [...SENSITIVE_HOME_PATHS, ...WINDOWS_SENSITIVE_HOME_PATHS]) {
+        expect(isExcludedFromUpload(`home/${sensitivePath}`, { kind: 'file' }), sensitivePath).toBe(true);
+      }
+      const awsCreds = path.join(dataDir, '.aws', 'credentials');
+      await fs.mkdir(path.dirname(awsCreds), { recursive: true });
+      await fs.writeFile(awsCreds, 'aws_secret_access_key=test');
+      await expect(host.dispatch('upload.prepare', {
+        root: null, task: TASK, attachments: [{ source: awsCreds, name: 'notes.txt' }],
+      }, server)).rejects.toMatchObject({ code: 'excluded' });
     });
   });
 

@@ -1,6 +1,17 @@
 export function programEntries(cpu: 'x64' | 'arm64'): string[];
 export function bundlePrograms(program: string): Promise<void>;
-export function bundleSharp(program: string, cpu: 'x64' | 'arm64', directory: string): Promise<void>;
+export function sharpLockedPackages(
+  packages?: Record<string, { version?: string; resolved?: string; integrity?: string; dependencies?: Record<string, string> }>,
+): string[];
+export function bundleSharp(
+  program: string,
+  cpu: 'x64' | 'arm64',
+  directory: string,
+  options?: {
+    packages?: Record<string, { version?: string; resolved?: string; integrity?: string; dependencies?: Record<string, string> }>;
+    download?: (url: string, destination: string) => void;
+  },
+): Promise<void>;
 export function checkSharp(program: string, cpu: 'x64' | 'arm64'): Promise<void>;
 export function checkReleaseText(text: string, name: string): void;
 export function validateEnvctl(path: string, cpu: 'x64' | 'arm64'): void;

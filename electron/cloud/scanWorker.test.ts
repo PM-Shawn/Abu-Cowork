@@ -170,4 +170,22 @@ describe('folder scan before a cloud task', () => {
       await handle.close();
     }
   });
+
+  it.skipIf(process.platform === 'win32')('refuses a .key file replaced with a symlink or a different inode after lstat', async () => {
+    const outsideZip = path.join(root, 'outside-zip.bin');
+    await fs.writeFile(outsideZip, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x01, 0x02]));
+    const original = path.join(root, 'original.key');
+    await fs.writeFile(original, '-----BEGIN PRIVATE KEY-----\n');
+    const originalStat = await fs.lstat(original);
+
+    // Replacing the regular file with a symlink to a zip file is refused via O_NOFOLLOW (ELOOP).
+    const symlinkKey = path.join(root, 'swapped-link.key');
+    await fs.symlink(outsideZip, symlinkKey);
+    await expect(uploadExclusion(symlinkKey, originalStat, 'swapped-link.key')).rejects.toThrow();
+
+    // Replacing the regular file with another regular file (different inode) is refused on dev/ino mismatch.
+    const replacedKey = path.join(root, 'swapped-file.key');
+    await fs.writeFile(replacedKey, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x01, 0x02]));
+    await expect(uploadExclusion(replacedKey, originalStat, 'swapped-file.key')).rejects.toThrow();
+  });
 });

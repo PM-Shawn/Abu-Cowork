@@ -16,6 +16,13 @@ const { isTemporaryName } = require('./temporaryNames.cjs');
 
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const PROGRESS_EVERY_MS = 200;
+/**
+ * How a source file is opened for content checks: never through a final symbolic link and
+ * without blocking on a FIFO. Windows provides neither flag.
+ */
+const OPEN_SOURCE = process.platform === 'win32'
+  ? fs.constants.O_RDONLY
+  : fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
 
 /** Following the link from `linkPath` never climbs above the folder. */
 function linkStaysInFolder(linkPath, target) {
@@ -66,11 +73,20 @@ async function uploadEntry(absolute, stat, relative, opened) {
   if (stat.isDirectory()) return { kind: 'directory' };
   if (!stat.isFile()) return { kind: 'other' };
   if (!needsKeyHead(relative)) return { kind: 'file' };
-  const handle = opened ?? await fs.open(absolute, 'r');
+  const handle = opened ?? await fs.open(absolute, OPEN_SOURCE);
   try {
+    const openedStat = await handle.stat();
+    if (!openedStat.isFile() || openedStat.dev !== stat.dev || openedStat.ino !== stat.ino) {
+      throw new Error('The file changed while it was read');
+    }
     const head = Buffer.alloc(KEY_HEAD_BYTES);
-    const { bytesRead } = await handle.read(head, 0, KEY_HEAD_BYTES, 0);
-    return { kind: 'file', head: head.subarray(0, bytesRead) };
+    let headLength = 0;
+    while (headLength < KEY_HEAD_BYTES) {
+      const { bytesRead } = await handle.read(head, headLength, KEY_HEAD_BYTES - headLength, headLength);
+      if (bytesRead === 0) break;
+      headLength += bytesRead;
+    }
+    return { kind: 'file', head: head.subarray(0, headLength) };
   } finally {
     if (!opened) await handle.close();
   }
@@ -196,4 +212,4 @@ if (!isMainThread && workerData?.root) {
     .then((result) => parentPort.postMessage({ type: 'done', scan: result }));
 }
 
-module.exports = { scanFolder, linkStaysInFolder, uploadExclusion, CHUNK_BYTES };
+module.exports = { scanFolder, linkStaysInFolder, uploadExclusion, CHUNK_BYTES, OPEN_SOURCE };

@@ -10,6 +10,7 @@ import { methods } from '../../../protocol/src/index.ts';
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/u);
 const requestId = z.uuidv4();
 const uint = z.int().nonnegative();
+const decimalId = z.string().regex(/^\d+$/u);
 
 /** A file of the manifest, with the name as the disk spells it (macOS may keep it NFD). */
 export const scannedFileSchema = z.strictObject({
@@ -22,6 +23,8 @@ export const scannedFileSchema = z.strictObject({
   executable: z.boolean(),
   chunks: z.array(sha256),
   linkTarget: z.string().min(1).optional(),
+  dev: decimalId.optional(),
+  ino: decimalId.optional(),
 });
 export type ScannedFile = z.infer<typeof scannedFileSchema>;
 
@@ -31,7 +34,7 @@ export const excludedFileSchema = z.strictObject({
 });
 export type ExcludedFile = z.infer<typeof excludedFileSchema>;
 
-const folderIdentitySchema = z.strictObject({ device: z.string().regex(/^\d+$/u), inode: z.string().regex(/^\d+$/u) });
+const folderIdentitySchema = z.strictObject({ device: decimalId, inode: decimalId });
 export type FolderIdentity = z.infer<typeof folderIdentitySchema>;
 
 export const folderScanSchema = z.strictObject({

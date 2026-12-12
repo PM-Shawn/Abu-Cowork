@@ -36,11 +36,31 @@ function linkStaysInFolder(linkPath, target) {
   return true;
 }
 
-async function hashFile(absolute, size) {
-  const whole = createHash('sha256');
-  const chunks = [];
-  const handle = await fs.open(absolute, 'r');
+/**
+ * Opens a regular file once with `OPEN_SOURCE`, verifies its identity and reads every byte once
+ * to decide exclusions (including `.key` header checks and hard links) and compute whole-file
+ * and 4 MiB chunk digests from the same read bytes.
+ */
+async function scanRegularFile(absolute, stat, relative, localPath, platform) {
+  const { KEY_HEAD_BYTES, isExcludedFromUpload, needsKeyHead } = require('../../src/core/cloud/uploadExclusions.ts');
+  const keyFile = needsKeyHead(relative);
+  if (!keyFile && isExcludedFromUpload(relative, { kind: 'file' })) return { excluded: 'sensitive' };
+  if (!keyFile && stat.nlink > 1n) return { excluded: 'hardLink' };
+
+  const handle = await fs.open(absolute, OPEN_SOURCE);
   try {
+    const openedStat = await handle.stat({ bigint: true });
+    if (!openedStat.isFile() || openedStat.dev !== stat.dev || openedStat.ino !== stat.ino || openedStat.size !== stat.size) {
+      throw new Error('The file changed while it was read');
+    }
+    if (!keyFile && openedStat.nlink > 1n) return { excluded: 'hardLink' };
+
+    const size = Number(openedStat.size);
+    const whole = createHash('sha256');
+    const chunks = [];
+    const head = Buffer.alloc(KEY_HEAD_BYTES);
+    let headLength = 0;
+    let headChecked = !keyFile;
     const buffer = Buffer.alloc(Math.min(CHUNK_BYTES, Math.max(size, 1)));
     let offset = 0;
     while (offset < size) {
@@ -52,15 +72,50 @@ async function hashFile(absolute, size) {
         filled += bytesRead;
       }
       const chunk = buffer.subarray(0, length);
+      if (!headChecked) {
+        const take = Math.min(KEY_HEAD_BYTES - headLength, length);
+        chunk.copy(head, headLength, 0, take);
+        headLength += take;
+        if (headLength === KEY_HEAD_BYTES || offset + length === size) {
+          if (isExcludedFromUpload(relative, { kind: 'file', head: head.subarray(0, headLength) })) {
+            return { excluded: 'sensitive' };
+          }
+          headChecked = true;
+          if (openedStat.nlink > 1n) return { excluded: 'hardLink' };
+        }
+      }
       whole.update(chunk);
       chunks.push(createHash('sha256').update(chunk).digest('hex'));
       offset += length;
     }
-    if ((await handle.stat()).size !== size) throw new Error('The file changed while it was read');
+    if (!headChecked) {
+      if (isExcludedFromUpload(relative, { kind: 'file', head: head.subarray(0, headLength) })) {
+        return { excluded: 'sensitive' };
+      }
+      if (openedStat.nlink > 1n) return { excluded: 'hardLink' };
+    }
+    const afterStat = await handle.stat({ bigint: true });
+    if (!afterStat.isFile() || afterStat.dev !== openedStat.dev || afterStat.ino !== openedStat.ino
+      || afterStat.size !== openedStat.size || afterStat.nlink > 1n) {
+      throw new Error('The file changed while it was read');
+    }
+    return {
+      file: {
+        path: relative,
+        localPath,
+        kind: 'file',
+        size,
+        sha256: whole.digest('hex'),
+        mtime: Number(openedStat.mtimeMs),
+        executable: platform !== 'win32' && (openedStat.mode & 0o111n) !== 0n,
+        chunks,
+        dev: String(openedStat.dev),
+        ino: String(openedStat.ino),
+      },
+    };
   } finally {
     await handle.close();
   }
-  return { sha256: whole.digest('hex'), chunks };
 }
 
 /**
@@ -75,8 +130,9 @@ async function uploadEntry(absolute, stat, relative, opened) {
   if (!needsKeyHead(relative)) return { kind: 'file' };
   const handle = opened ?? await fs.open(absolute, OPEN_SOURCE);
   try {
-    const openedStat = await handle.stat();
-    if (!openedStat.isFile() || openedStat.dev !== stat.dev || openedStat.ino !== stat.ino) {
+    const bigint = typeof stat.dev === 'bigint';
+    const openedStat = await handle.stat({ bigint });
+    if (!openedStat.isFile() || openedStat.dev !== stat.dev || openedStat.ino !== stat.ino || openedStat.size !== stat.size) {
       throw new Error('The file changed while it was read');
     }
     const head = Buffer.alloc(KEY_HEAD_BYTES);
@@ -140,15 +196,18 @@ async function scan(root, platform, onProgress) {
         continue;
       }
       const absolute = path.join(directory, name);
-      const stat = await fs.lstat(absolute);
-      const exclusion = await uploadExclusion(absolute, stat, relative);
-      if (exclusion !== null) {
-        excluded.push({ path: relative, reason: exclusion });
-        continue;
-      }
+      const stat = await fs.lstat(absolute, { bigint: true });
       if (stat.isDirectory()) {
+        if (isExcludedFromUpload(relative, { kind: 'directory' })) {
+          excluded.push({ path: relative, reason: 'sensitive' });
+          continue;
+        }
         await walk(absolute, localPath);
       } else if (stat.isSymbolicLink()) {
+        if (isExcludedFromUpload(relative, { kind: 'other' })) {
+          excluded.push({ path: relative, reason: 'sensitive' });
+          continue;
+        }
         const target = (await fs.readlink(absolute)).split(path.sep).join('/').normalize('NFC');
         const real = await fs.realpath(absolute).catch((error) => {
           if (error.code === 'ENOENT') return null;
@@ -161,15 +220,18 @@ async function scan(root, platform, onProgress) {
           continue;
         }
         files.push({ path: relative, localPath, kind: 'symlink', size: Buffer.byteLength(target),
-          sha256: createHash('sha256').update(target).digest('hex'), mtime: Math.floor(stat.mtimeMs),
+          sha256: createHash('sha256').update(target).digest('hex'), mtime: Number(stat.mtimeMs),
           executable: false, chunks: [], linkTarget: target });
       } else if (stat.isFile()) {
-        const digest = await hashFile(absolute, stat.size);
-        files.push({ path: relative, localPath, kind: 'file', size: stat.size, sha256: digest.sha256,
-          mtime: Math.floor(stat.mtimeMs), executable: platform !== 'win32' && (stat.mode & 0o111) !== 0, chunks: digest.chunks });
-        totalBytes += stat.size;
+        const outcome = await scanRegularFile(absolute, stat, relative, localPath, platform);
+        if (outcome.excluded) {
+          excluded.push({ path: relative, reason: outcome.excluded });
+          continue;
+        }
+        files.push(outcome.file);
+        totalBytes += outcome.file.size;
       } else {
-        excluded.push({ path: relative, reason: 'special' });
+        excluded.push({ path: relative, reason: isExcludedFromUpload(relative, { kind: 'other' }) ? 'sensitive' : 'special' });
       }
       const now = performance.now();
       if (now - lastProgress >= PROGRESS_EVERY_MS) {

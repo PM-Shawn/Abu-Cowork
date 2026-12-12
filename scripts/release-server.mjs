@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { createReadStream, lstatSync } from 'node:fs';
 import { chmod, copyFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { basename, join, relative, resolve } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { parse, stringify } from 'yaml';
@@ -260,6 +260,9 @@ export async function checkSharp(program, cpu) {
   const libvipsPkg = assertConfinedFile(program, `${libvips}/package.json`, `${libvips}/package.json`);
   const binary = JSON.parse(await readFile(libvipsPkg, 'utf8')).exports?.['./binary'];
   if (typeof binary !== 'string' || binary.length === 0) throw new Error(`Missing exports['./binary'] in ${libvips}/package.json`);
+  if (!binary.startsWith('./') || isAbsolute(binary)) {
+    throw new Error(`Invalid exports['./binary'] path in ${libvips}/package.json: ${binary}`);
+  }
   const resolvedProgram = resolve(program);
   const resolvedLibrary = resolve(resolvedProgram, libvips, binary);
   const relFromProgram = relative(resolvedProgram, resolvedLibrary);

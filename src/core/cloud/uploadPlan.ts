@@ -137,7 +137,7 @@ export async function uploadPreparedFolder(deps: CloudTaskDeps, prepared: Upload
   const totalBytes = uploadBytes(record);
   const sizes = uploadChunkSizes(files);
   const begun = await deps.call('uploads.begin', {
-    files: files.map(({ localPath: _local, ...file }) => file) as never,
+    files: files.map(({ localPath: _local, dev: _dev, ino: _ino, ...file }) => file) as never,
     ...(record.attachmentConversationId ? { conversationId: record.attachmentConversationId } : {}),
     clientRequestId: record.clientRequestId,
   });

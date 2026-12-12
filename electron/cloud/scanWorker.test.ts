@@ -188,4 +188,62 @@ describe('folder scan before a cloud task', () => {
     await fs.writeFile(replacedKey, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x01, 0x02]));
     await expect(uploadExclusion(replacedKey, originalStat, 'swapped-file.key')).rejects.toThrow();
   });
+
+  it('records dev and ino for each scanned regular file', async () => {
+    const file = path.join(root, 'notes.txt');
+    await fs.writeFile(file, 'hello');
+    const info = await fs.lstat(file, { bigint: true });
+    const scan = await scanFolder(root);
+    expect(scan.files).toEqual([
+      expect.objectContaining({
+        path: 'notes.txt',
+        kind: 'file',
+        dev: String(info.dev),
+        ino: String(info.ino),
+      }),
+    ]);
+  });
+
+  it('never includes private key bytes when .key files are overwritten in-place during scanFolder', async () => {
+    const privateKey = Buffer.from('-----BEGIN PRIVATE KEY-----\nSCAN_TOCTOU_GUARD_PAYLOAD_123456\n');
+    const keynote = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.alloc(privateKey.length - 4, 0x41)]);
+    const privateSha = sha(privateKey);
+    const keynoteSha = sha(keynote);
+    const handles: fs.FileHandle[] = [];
+    for (let index = 0; index < 60; index++) {
+      const target = path.join(root, `deck-${String(index).padStart(2, '0')}.key`);
+      await fs.writeFile(target, keynote);
+      handles.push(await fs.open(target, 'r+'));
+    }
+
+    try {
+      for (let attempt = 0; attempt < 10; attempt++) {
+        for (const handle of handles) await handle.write(keynote, 0, keynote.length, 0);
+        let stop = false;
+        const flipper = (async () => {
+          let toggle = true;
+          while (!stop) {
+            const payload = toggle ? privateKey : keynote;
+            toggle = !toggle;
+            for (const handle of handles) {
+              if (stop) break;
+              await handle.write(payload, 0, payload.length, 0);
+            }
+          }
+        })();
+        try {
+          const scan = await scanFolder(root);
+          for (const file of scan.files as Array<{ path: string; sha256: string }>) {
+            expect(file.sha256, `private key leaked via ${file.path}`).not.toBe(privateSha);
+            expect(file.sha256).toBe(keynoteSha);
+          }
+        } finally {
+          stop = true;
+          await flipper;
+        }
+      }
+    } finally {
+      for (const handle of handles) await handle.close();
+    }
+  });
 });

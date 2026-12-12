@@ -269,6 +269,22 @@ describe('server release and installer contract', () => {
     symlinkSync(join(outside, 'addon'), join(progSymlink, `node_modules/@img/sharp-linux-${cpu}`));
     symlinkSync(join(outside, 'vips'), join(progSymlink, `node_modules/@img/sharp-libvips-linux-${cpu}`));
     await expect(checkSharp(progSymlink, cpu)).rejects.toThrow();
+
+    // 3. exports['./binary'] must be a relative path starting with `./`; absolute paths (even inside libvips) and bare relative paths are refused.
+    const outerAbs = createScratchDir('sharp-abs-binary-');
+    const progAbs = join(outerAbs, 'program');
+    const libvipsDir = join(progAbs, `node_modules/@img/sharp-libvips-linux-${cpu}`);
+    mkdirSync(join(progAbs, 'node_modules/sharp'), { recursive: true });
+    mkdirSync(join(progAbs, `node_modules/@img/sharp-linux-${cpu}/lib`), { recursive: true });
+    mkdirSync(join(libvipsDir, 'lib'), { recursive: true });
+    writeFileSync(join(progAbs, 'node_modules/sharp/package.json'), '{"name":"sharp"}');
+    writeFileSync(join(progAbs, `node_modules/@img/sharp-linux-${cpu}/lib/sharp-linux-${cpu}-${sharpVersion}.node`), elf);
+    const insideLibvipsSo = join(libvipsDir, 'lib/libvips.so');
+    writeFileSync(insideLibvipsSo, elf);
+    for (const invalidBinary of [insideLibvipsSo, 'lib/libvips.so', `../sharp-linux-${cpu}/lib/sharp-linux-${cpu}-${sharpVersion}.node`]) {
+      writeFileSync(join(libvipsDir, 'package.json'), JSON.stringify({ exports: { './binary': invalidBinary } }));
+      await expect(checkSharp(progAbs, cpu)).rejects.toThrow(/Invalid exports/);
+    }
   });
 
   it('builds the offline release layout and launches bin/abu with ABU_RESOURCE_DIR', { timeout: SPAWN_TIMEOUT_MS }, () => {

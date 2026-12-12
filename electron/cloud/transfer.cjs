@@ -344,16 +344,33 @@ function createTransferHost(options) {
 
   /** The bytes of one chunk of the scanned folder or attachments, checked against the digest it had. */
   async function readChunk(record, digest) {
-    const located = schemas().uploadScans(record).flatMap((scan) => scan.files.map((file) => ({ root: scan.root, file })));
-    for (const { root, file } of located) {
+    const { KEY_HEAD_BYTES, needsKeyHead } = exclusions();
+    const located = schemas().uploadScans(record).flatMap((scan) => scan.files.map((file) => ({ scan, file })));
+    for (const { scan, file } of located) {
       const index = file.chunks.indexOf(digest);
       if (index < 0) continue;
+      if (file.kind !== 'file' || file.dev === undefined || file.ino === undefined) {
+        throw hostError('sourceChanged', `${file.path} changed after it was read`);
+      }
+      const realRoot = await fs.realpath(scan.root);
+      if (!sameFolderIdentity(folderIdentity(realRoot), scan.identity)) {
+        throw hostError('sourceChanged', `${file.path} changed after it was read`);
+      }
+      const target = path.join(realRoot, file.localPath);
       const offset = index * CHUNK_BYTES;
       const length = Math.min(CHUNK_BYTES, file.size - offset);
       const bytes = Buffer.alloc(length);
-      const handle = await fs.open(path.join(root, file.localPath), 'r');
+      const handle = await fs.open(target, OPEN_SOURCE);
+      let stat;
       try {
-        assertUploadLinkCount(await handle.stat());
+        stat = await handle.stat({ bigint: true });
+        if (!stat.isFile() || String(stat.dev) !== file.dev || String(stat.ino) !== file.ino || Number(stat.size) !== file.size) {
+          throw hostError('sourceChanged', `${file.path} changed after it was read`);
+        }
+        if (await fs.realpath(path.dirname(target)) !== path.dirname(target)) {
+          throw hostError('sourceChanged', `${file.path} changed after it was read`);
+        }
+        assertUploadLinkCount(stat);
         let filled = 0;
         while (filled < length) {
           const { bytesRead } = await handle.read(bytes, filled, length - filled, offset + filled);
@@ -363,6 +380,10 @@ function createTransferHost(options) {
         if (filled !== length) throw hostError('sourceChanged', `${file.path} changed after it was read`);
       } finally {
         await handle.close();
+      }
+      if (index === 0 && needsKeyHead(file.path)) {
+        const relative = target.split(path.sep).filter(Boolean).join('/');
+        assertSourceAllowed(relative, file.path, stat, bytes.subarray(0, Math.min(KEY_HEAD_BYTES, bytes.length)));
       }
       if (createHash('sha256').update(bytes).digest('hex') !== digest) throw hostError('sourceChanged', `${file.path} changed after it was read`);
       return bytes;
@@ -525,12 +546,38 @@ function createTransferHost(options) {
     try {
       const stat = await handle.stat();
       if (!stat.isFile() || stat.dev !== picked.dev || stat.ino !== picked.ino) throw hostError('sourceChanged', `${picked.name} changed after it was read`);
+      if (await fs.realpath(path.dirname(picked.real)) !== path.dirname(picked.real)) {
+        throw hostError('sourceChanged', `${picked.name} changed after it was read`);
+      }
       assertUploadLinkCount(stat);
       if (stat.size !== picked.size || header.offset > stat.size) throw hostError('sourceChanged', `${picked.name} changed after it was read`);
+      const relative = picked.real.split(path.sep).filter(Boolean).join('/');
+      const { KEY_HEAD_BYTES, needsKeyHead } = exclusions();
+      const keyFile = needsKeyHead(relative) || needsKeyHead(picked.name);
+      let prefix = null;
+      if (keyFile) {
+        const need = Math.min(KEY_HEAD_BYTES, picked.size);
+        const head = Buffer.alloc(need);
+        let headFilled = 0;
+        while (headFilled < need) {
+          const { bytesRead } = await handle.read(head, headFilled, need - headFilled, headFilled);
+          if (bytesRead === 0) throw hostError('sourceChanged', `${picked.name} changed after it was read`);
+          headFilled += bytesRead;
+        }
+        assertSourceAllowed(relative, picked.name, stat, head);
+        if (header.offset < headFilled) prefix = head.subarray(header.offset, headFilled);
+      } else {
+        assertSourceAllowed(relative, picked.name, stat);
+      }
       const channel = await stream(server);
       await channel.write(Buffer.from(JSON.stringify({ transferId: header.transferId, kind: 'upload', offset: header.offset }) + '\n'));
+      let position = header.offset;
+      if (prefix && prefix.length > 0) {
+        await channel.write(prefix);
+        position += prefix.length;
+      }
       const buffer = Buffer.alloc(READ_CHUNK);
-      for (let position = header.offset; position < picked.size;) {
+      while (position < picked.size) {
         const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, picked.size - position), position);
         if (bytesRead === 0) throw hostError('sourceChanged', `${picked.name} changed after it was read`);
         await channel.write(buffer.subarray(0, bytesRead));

@@ -145,13 +145,10 @@ class MacFontScan(unittest.TestCase):
 
 
 class ChartFont(unittest.TestCase):
-    """setup_matplotlib_cjk(), with stand-ins for matplotlib and fontTools so that no library is needed."""
+    """setup_matplotlib_cjk(), with a stand-in for matplotlib so that no library is needed."""
 
     def setup_with(self, module, single_face):
         class FontCannotBeLoaded(RuntimeError):      # what matplotlib raises when FreeType cannot read a font file
-            pass
-
-        class TTLibError(Exception):
             pass
 
         class FontManager:
@@ -171,13 +168,9 @@ class ChartFont(unittest.TestCase):
         matplotlib.font_manager = types.ModuleType("matplotlib.font_manager")
         matplotlib.font_manager.fontManager = FontManager()
         matplotlib.font_manager.FontProperties = FontProperties
-        font_tools = types.ModuleType("fontTools")
-        font_tools.ttLib = types.ModuleType("fontTools.ttLib")
-        font_tools.ttLib.TTLibError = TTLibError
         first, second = module.FONT_CHAINS["sans"][:2]
         files = {module._norm(first): ("/fonts/broken.ttf", 0), module._norm(second): ("/fonts/good.ttf", 0)}
-        with mock.patch.dict(sys.modules, {"matplotlib": matplotlib, "matplotlib.font_manager": matplotlib.font_manager,
-                                           "fontTools": font_tools, "fontTools.ttLib": font_tools.ttLib}), \
+        with mock.patch.dict(sys.modules, {"matplotlib": matplotlib, "matplotlib.font_manager": matplotlib.font_manager}), \
                 mock.patch.object(module, "_fonts_memo", files), \
                 mock.patch.object(module, "_single_face", single_face):
             return module.setup_matplotlib_cjk(), matplotlib.rcParams

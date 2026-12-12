@@ -1,5 +1,5 @@
 import type { IMCapabilityLevel } from '../../types/imChannel';
-import type { TriggerAction, TriggerCapability } from '../../types/trigger';
+import type { TriggerAction, TriggerCapability, TriggerSource } from '../../types/trigger';
 import { TOOL_NAMES } from '../tools/toolNames';
 import { matchesToolPattern } from '../skill/toolFilter';
 import type { CmdBoundary } from './commandBoundary';
@@ -14,6 +14,14 @@ export interface RunPermissionCeiling {
   capability: RunPermissionCeilingLevel;
   allowedTools?: readonly string[];
   allowedCommands?: readonly string[];
+  /**
+   * Set on the ceiling of every run of a trigger whose source is an IM
+   * channel: the run was started by a chat message (or, from the desktop's
+   * test button, by a sample one) and has no sender the owner marked as
+   * trusted. Like the rest of the ceiling it only removes authority (`recall`
+   * does not open past conversations in such a run).
+   */
+  eventSource?: 'im';
 }
 
 declare module '../../types' {
@@ -116,8 +124,10 @@ export function isRunPermissionCeiling(value: unknown): value is RunPermissionCe
     capability?: unknown;
     allowedTools?: unknown;
     allowedCommands?: unknown;
+    eventSource?: unknown;
   };
   if (candidate.version !== 1) return false;
+  if (candidate.eventSource !== undefined && (candidate.eventSource !== 'im' || candidate.source !== 'trigger')) return false;
   if (candidate.source !== 'trigger' && candidate.source !== 'im' && candidate.source !== 'scheduler') return false;
   if (normalizeRunCapability(candidate.capability) !== candidate.capability) return false;
   const capability = candidate.capability;
@@ -163,7 +173,10 @@ export function getSafeRunToolAllowlist(): string[] {
   return [...SAFE_TOOL_ALLOWLIST];
 }
 
-export function buildTriggerRunPermissionCeiling(action: TriggerAction): RunPermissionCeiling {
+export function buildTriggerRunPermissionCeiling(
+  action: TriggerAction,
+  sourceType?: TriggerSource['type'],
+): RunPermissionCeiling {
   const runtimeAction = action as TriggerAction & {
     capability?: unknown;
     permissions?: {
@@ -182,6 +195,7 @@ export function buildTriggerRunPermissionCeiling(action: TriggerAction): RunPerm
     version: 1,
     source: 'trigger',
     capability,
+    ...(sourceType === 'im' ? { eventSource: 'im' as const } : {}),
     ...(customAllowedTools ? { allowedTools: customAllowedTools } : {}),
     ...(customAllowedCommands !== undefined
       ? { allowedCommands: customAllowedCommands }

@@ -11,6 +11,7 @@ export { isVolcengineChatEndpoint, VOLCENGINE_IMAGE_BASE_URL } from './endpointH
 export { normalizeSeedreamSize, normalizeOpenAiSize } from './sizePolicy';
 export { classifyVolcengineError } from './vendors/volcengine';
 export type { VolcengineErrorKind } from './vendors/volcengine';
+export { volcengineMaxReferenceImages } from './vendors/volcengine';
 
 /**
  * Build the `/images/generations` request body for the given vendor

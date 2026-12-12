@@ -59,7 +59,8 @@ const SCRIPTS: Record<string, CloudStep[]> = {
     { reply: '结果写好了。' },
   ],
   慢慢做: [
-    { tool: 'run_command', input: { command: 'sleep 20' } },
+    // Long enough that the task sent after it is still waiting when its conversation shows.
+    { tool: 'run_command', input: { command: 'sleep 60' } },
     { reply: '慢慢做完了。' },
   ],
   排在后面: [
@@ -285,7 +286,16 @@ test.describe('S3 在云端开始任务', () => {
 
     await server!.start();
     await eventually(() => server!.abu('devices', 'list').includes('在线'), 'the desktop reconnects to the restarted server', TASK_TIMEOUT);
-    await status.getByRole('button', { name: '重新上传', exact: true }).click();
+    // The server lists the computer once its connection is open, a moment before the computer
+    // has finished connecting on its side. A 重新上传 in that moment fails with the same reason,
+    // and the person presses it again.
+    const created = () => server!.query<{ count: number }>(`SELECT COUNT(*) AS count FROM conversations WHERE title LIKE '写一份结果%'`)[0]!.count > 0;
+    for (let pressed = 1; !created(); pressed++) {
+      if (pressed > 3) throw new Error('重新上传 did not send the task after 3 presses');
+      await status.getByRole('button', { name: '重新上传', exact: true }).click();
+      const deadline = Date.now() + 10_000;
+      while (!created() && Date.now() < deadline) await page.waitForTimeout(250);
+    }
     await cloudTaskFinished(server!, '写一份结果');
     await expect(status.getByText(/^上传失败/)).toHaveCount(0);
     await expect(page.getByTestId('conversation-location-badge')).toHaveText('云端');
@@ -319,18 +329,28 @@ test.describe('S3 在云端开始任务', () => {
     const page = await prepare();
     await chooseRunLocation(page, '云端');
     // The server runs as many tasks at once as its processors and memory allow by default (S13);
-    // slow tasks fill those places until one waits in the queue.
+    // slow tasks fill those places until one waits in the queue. Whether a task waits is the
+    // server's to say: the conversation shows 「已交给云端」 once the upload is done, before the
+    // queue place arrives.
+    const runState = (title: string) => server!.query<{ state: string }>(
+      `SELECT r.state FROM runs r JOIN conversations c ON c.id = r.conversation_id WHERE c.title LIKE ? ORDER BY r.rowid DESC LIMIT 1`, `${title}%`,
+    )[0]?.state;
     for (let sent = 1; ; sent++) {
       if (sent > 8) throw new Error('No task waited in the queue after 8 slow tasks');
-      await sendMessage(page, `慢慢做 ${sent}`);
-      const state = cloudTaskStatus(page).getByText(new RegExp(`^(${HANDED_OFF}|排队中.*)$`));
-      await expect(state).toBeVisible({ timeout: TASK_TIMEOUT });
-      const queued = (await state.textContent())!.startsWith('排队中');
+      const title = `慢慢做 ${sent}`;
+      await sendMessage(page, title);
+      await eventually(() => runState(title) !== undefined, `the server has the run of 「${title}」`, TASK_TIMEOUT);
+      if (runState(title) === 'queued') {
+        // The first task in the queue reads 「排队中」, a later one 「排队中，前面还有 N 个任务」.
+        await expect(cloudTaskStatus(page).getByText(/^排队中/)).toBeVisible({ timeout: TASK_TIMEOUT });
+        await startNewTask(page);
+        break;
+      }
       await startNewTask(page);
-      if (queued) break;
     }
+    const ahead = server!.query<{ count: number }>(`SELECT COUNT(*) AS count FROM run_queue`)[0]!.count;
     await sendMessage(page, '排在后面');
-    await expect(cloudTaskStatus(page).getByText('排队中，前面还有 1 个任务')).toBeVisible({ timeout: TASK_TIMEOUT });
+    await expect(cloudTaskStatus(page).getByText(`排队中，前面还有 ${ahead} 个任务`)).toBeVisible({ timeout: TASK_TIMEOUT });
     await saveEvidence(page, 's3-queued');
     await cloudTaskFinished(server!, '排在后面', 240_000);
     await expect(cloudTaskStatus(page).getByText(/^排队中/)).toHaveCount(0);

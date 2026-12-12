@@ -291,7 +291,7 @@ it('keeps a new cloud task as a conversation in the cloud and moves it back to t
   useChatStore.setState({ conversationIndex: { notes: { ...env.meta, workspacePath: NOTES_FOLDER } } });
   const host = installWriteBackHost(new Set([NOTES_FOLDER]), { root: NOTES_FOLDER });
   env.call.mockImplementation(async (method: string, params: { conversationId?: string }) => {
-    if (method === 'tasks.create') return { conversationId: cloudId, queuePosition: 0 };
+    if (method === 'tasks.create') return { conversationId: cloudId };
     if (method === 'conversations.list') return { items: [{ id: cloudId, location: 'cloud', locationRevision: 1 }], deletedIds: [], deletedCursor: 0 };
     if (method === 'handoff.readCopy' && params.conversationId === cloudId) {
       return { data: Buffer.from(JSON.stringify(cloudFiles())).toString('base64'), nextOffset: null };

@@ -227,10 +227,11 @@ async function createTask(deps: CloudTaskDeps, localId: string, request: CloudSe
   }
 }
 
-function joinConversation(localId: string, cloudId: string, queuePosition: number): void {
+/** `queuePosition` is there while the task waits in the queue, 0 at its head. */
+function joinConversation(localId: string, cloudId: string, queuePosition: number | undefined): void {
   const store = useCloudTaskStore.getState();
   store.link(localId, cloudId);
-  store.applyRunState(queuePosition > 0
+  store.applyRunState(queuePosition !== undefined
     ? { conversationId: cloudId, state: 'queued', queuePosition }
     : { conversationId: cloudId, state: 'running' });
   store.setSend(localId, null);

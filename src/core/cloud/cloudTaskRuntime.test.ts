@@ -127,6 +127,21 @@ describe('cloud task runtime', () => {
       expect(state.uploadRequests['local-1']).toBeUndefined();
     });
 
+    it('shows a task at the head of the queue as queued, and one the server started at once as running', async () => {
+      let created: { conversationId: string; queuePosition?: number } = { conversationId: 'cloud-1', queuePosition: 0 };
+      const { connection } = fakeConnection(async (method) => {
+        if (method === 'tasks.create') return created;
+        throw new Error(`unexpected ${method}`);
+      });
+
+      await sendCloudTaskFromConversation(connection, 'local-1', { task: TASK, attachments: [], messageId: 'm1' });
+      expect(useCloudTaskStore.getState().conversations['cloud-1']).toMatchObject({ status: 'queued', queuePosition: 0 });
+
+      created = { conversationId: 'cloud-2' };
+      await sendCloudTaskFromConversation(connection, 'local-2', { task: TASK, attachments: [], messageId: 'm2' });
+      expect(useCloudTaskStore.getState().conversations['cloud-2']?.status).toBe('running');
+    });
+
     it('keeps a send that lost the server in its conversation, and sends it again from the kept record', async () => {
       const record = uploadRecord();
       const host = installHost({
@@ -139,7 +154,7 @@ describe('cloud task runtime', () => {
         if (!online) throw new CloudDisconnectedError();
         if (method === 'uploads.begin') return { uploadId: 'u1', missing: [], freeBytes: 1024, capacityKind: 'disk' };
         if (method === 'uploads.commit') return { workspaceId: 'w1' };
-        if (method === 'tasks.create') return { conversationId: 'cloud-1', queuePosition: 0 };
+        if (method === 'tasks.create') return { conversationId: 'cloud-1' };
         throw new Error(`unexpected ${method}`);
       });
       const request = { task: TASK, localFolderPath: '/Users/demo/reports', attachments: [], messageId: 'm1' };
@@ -183,7 +198,7 @@ describe('cloud task runtime', () => {
       const { connection } = fakeConnection(async (method, params) => {
         if (method === 'tasks.create') {
           expect(params.workspace).toEqual({ kind: 'cloudFolder', cloudFolderId: 'cf-1' });
-          return { conversationId: 'cloud-2', queuePosition: 0 };
+          return { conversationId: 'cloud-2' };
         }
         throw new Error(`unexpected ${method}`);
       });
@@ -202,7 +217,7 @@ describe('cloud task runtime', () => {
       const { connection } = fakeConnection(async (method) => {
         if (method === 'uploads.begin') return { uploadId: 'u1', missing: [], freeBytes: 1024, capacityKind: 'disk' };
         if (method === 'uploads.commit') return { workspaceId: 'w1' };
-        if (method === 'tasks.create') return { conversationId: 'cloud-1', queuePosition: 0 };
+        if (method === 'tasks.create') return { conversationId: 'cloud-1' };
         throw new Error(`unexpected ${method}`);
       });
 
@@ -252,7 +267,7 @@ describe('cloud task runtime', () => {
         if (method === 'uploads.commit') return { workspaceId: 'w1' };
         if (method === 'tasks.create') {
           created.push(params);
-          return { conversationId: 'cloud-1', queuePosition: 0 };
+          return { conversationId: 'cloud-1' };
         }
         throw new Error(`unexpected ${method}`);
       });
@@ -277,7 +292,7 @@ describe('cloud task runtime', () => {
       const { connection } = fakeConnection(async (method, params) => {
         calls.push([method, params]);
         if (method === 'cloudFolders.files.put') return { transferId: 't1', kind: 'upload', offset: 0 };
-        if (method === 'tasks.create') return { conversationId: 'cloud-2', queuePosition: 0 };
+        if (method === 'tasks.create') return { conversationId: 'cloud-2' };
         throw new Error(`unexpected ${method}`);
       });
 
@@ -530,7 +545,7 @@ describe('cloud task runtime', () => {
         if (method === 'cloudFolders.list') return { items: [] };
         if (method === 'uploads.begin') return { uploadId: 'u1', missing: [], freeBytes: 1024, capacityKind: 'disk' };
         if (method === 'uploads.commit') return { workspaceId: 'w1' };
-        if (method === 'tasks.create') return { conversationId: 'cloud-1', queuePosition: 0 };
+        if (method === 'tasks.create') return { conversationId: 'cloud-1' };
         throw new Error(`unexpected ${method}`);
       });
 

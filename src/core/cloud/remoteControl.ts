@@ -85,7 +85,7 @@ export function watchRemoteControl(client: CloudClient, deviceId: string, server
       chat.setConversationModel(id, params.model);
       chat.setConversationPermissionMode(id, params.permissionMode);
       await send(id, params.message, signal);
-      return { conversationId: id, queuePosition: 0 };
+      return { conversationId: id };
     }),
     client.onDeviceRequest('remote.task.send', async params => {
       await send(localConversationId(params.conversationId, serverId), params.message, currentConsent());

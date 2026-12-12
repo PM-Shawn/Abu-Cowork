@@ -111,8 +111,10 @@ describe('cloud tasks', () => {
       { entry: fileEntry('notes.txt', notes), bytes: notes },
       { entry: fileEntry('old.txt', old), bytes: old },
     ]);
-    const { conversationId, queuePosition } = await create({ kind: 'upload', uploadId }, 'TASK_A');
-    expect(queuePosition).toBe(0);
+    const created = await create({ kind: 'upload', uploadId }, 'TASK_A');
+    // It starts at once, so it has no place in the queue.
+    expect(created).not.toHaveProperty('queuePosition');
+    const { conversationId } = created;
     await expect(create({ kind: 'upload', uploadId }, 'TASK_A')).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
     expect(await settle(conversationId)).toBe('finished');
 
@@ -163,5 +165,17 @@ describe('cloud tasks', () => {
       { path: 'notes.txt', kind: 'created', newSha256: sha('new'), size: 3, executable: false },
     ]);
     expect(await listed(empty.conversationId)).toMatchObject({ workspaceKind: 'empty', writeBackPending: false });
+  }, 60_000);
+
+  it('gives a task that waits in the queue its place, 0 at the head, and none to a task that starts at once', async () => {
+    // The fixture's server runs one task at a time (2 processors, 4 GiB).
+    await open(script({ TASK_FIRST: ['First done.'], TASK_NEXT: ['Next done.'], TASK_LAST: ['Last done.'] }));
+    const first = await create({ kind: 'empty' }, 'TASK_FIRST');
+    const next = await create({ kind: 'empty' }, 'TASK_NEXT');
+    const last = await create({ kind: 'empty' }, 'TASK_LAST');
+    expect(first).not.toHaveProperty('queuePosition');
+    expect(next.queuePosition).toBe(0);
+    expect(last.queuePosition).toBe(1);
+    for (const { conversationId } of [first, next, last]) expect(await settle(conversationId)).toBe('finished');
   }, 60_000);
 });

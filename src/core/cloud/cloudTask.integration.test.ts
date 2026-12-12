@@ -262,7 +262,8 @@ describe('cloud tasks from this computer', () => {
       { path: 'outside.txt', reason: 'linkOutside' },
     ]);
     const sent = await sendCloudTask(app.deps, prepared);
-    expect(sent).toMatchObject({ status: 'created', queuePosition: 0 });
+    // It starts at once: no place in the queue.
+    expect(sent).toMatchObject({ status: 'created', queuePosition: undefined });
     if (sent.status !== 'created') throw new Error('not created');
     const { conversationId } = sent;
     expect(await app.records.list('upload', session.identity.serverId)).toEqual([]);

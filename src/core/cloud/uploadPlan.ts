@@ -28,7 +28,7 @@ export interface UploadProgress {
 }
 
 export type SendResult =
-  | { status: 'created'; conversationId: string; queuePosition: number }
+  | { status: 'created'; conversationId: string; queuePosition?: number }
   /** The folder is larger than the server's free space; both numbers are shown (S3). */
   | { status: 'noSpace'; neededBytes: number; freeBytes: number };
 

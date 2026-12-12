@@ -99,8 +99,8 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
         .run(conversationId, titleOf(params.message), deviceId, params.origin.path ?? null, workspace.kind, workspace.id,
           params.permissionMode, JSON.stringify(params.model), now, now);
       const runId = runs().enqueue({ conversationId, source: 'user', message: params.message, hidden: false, createdByDeviceId: deviceId });
-      const queuePosition = queuePositions(store).find((entry) => entry.runId === runId)?.position ?? 0;
-      return { conversationId, queuePosition };
+      const queued = queuePositions(store).find((entry) => entry.runId === runId);
+      return queued ? { conversationId, queuePosition: queued.position } : { conversationId };
     },
 
     send(deviceId: string, conversationId: string, message: string) {

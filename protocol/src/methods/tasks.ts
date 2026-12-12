@@ -102,7 +102,8 @@ export const taskMethods = {
       workspace,
       origin: taskOrigin,
     }),
-    result: z.strictObject({ conversationId: id, queuePosition: uint }),
+    // `queuePosition` is there while the task waits in the queue: the tasks ahead of it, 0 at its head.
+    result: z.strictObject({ conversationId: id, queuePosition: uint.optional() }),
   },
   'tasks.send': {
     params: mutation({ conversationId: id, message: z.string().min(1) }),

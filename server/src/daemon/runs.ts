@@ -4,14 +4,14 @@ import { dirname, join } from 'node:path';
 import { finished } from 'node:stream/promises';
 import { methods, RpcErrorCode, runFailureReason } from '@abu/protocol';
 import type { DiskFailureReason } from './storage';
-import { deviceTool, type DaemonMethod, type DeviceToolDefinition } from '@abu/protocol/worker';
+import { deviceTool, WORKER_ERROR_CODES, type DaemonMethod, type DeviceToolDefinition } from '@abu/protocol/worker';
 import { z } from 'zod';
 import { buildScheduledRunPermissionCeiling, isRunPermissionCeiling, type RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
 import { TOOL_NAMES as tools } from '@/core/tools/toolNames';
 import { format, getI18n, setLanguage } from '@/i18n';
 import type { LanguageSetting } from '@/i18n/types';
 import { EnvBackgroundJobs } from '../env/backgroundJobs';
-import { environmentId, environmentLimits, type EnvDriver, type EnvHandle, type ExecSession, type Workspace } from '../env/driver';
+import { environmentId, environmentLimits, throwFailures, type EnvDriver, type EnvHandle, type ExecSession, type Workspace } from '../env/driver';
 import type { EnvFetchRequest } from '../env/egressFetch';
 import type { EgressProxy } from '../env/egressProxy';
 import type { EventLog } from '../link/events';
@@ -21,6 +21,7 @@ import { NotifyRouter, type NotifyKind } from '../notify/router';
 import type { Store } from '../store/store';
 import { deleteSetting, getSetting, setSetting } from '../store/settings';
 import { CommandLog, readCommandLog } from './commandLog';
+import { connectorEnvironmentCount, reserveConnectorEnvironment } from './connectors';
 import { answerFileRequest } from './envFiles';
 import { ServerGoals, LEDGER_FILENAME } from './goals';
 import { JobRecords } from './jobRecords';
@@ -33,7 +34,9 @@ import { dequeue, enqueue, firstFreshInQueue, queueHead, queuePositions, slotCou
 import { reclaimForStart, type PausedEnvironment } from './reclaim';
 import { commandOutputDirectory, commandOutputPath, decideInterruptedTurn, type RecoveryTexts } from './recovery';
 import { Reminders } from './reminders';
+import { openRunConnectors, removeLeftoverConnectors, type MigratedConnector, type RunConnectors, type SelectConnectorDriver } from './runConnectors';
 import { conversationDirectory, makeDirectory, RUN_STATE_FILENAME, RunStateStore, syncDirectory } from './runState';
+import { rejectReservedConversationId } from './workspaces';
 import {
   answerQuestion, beginOperation, cancelPending, completeOperation, decideApproval, enterWait, lookupAnswers, lookupApproval,
   markReminded, markUncertain, operationState, pendingItems, resolveOutcome, startedOperations, waitsForPerson, type PendingItem,
@@ -70,6 +73,13 @@ export interface RunServiceOptions {
    * itself, brought to the server as definitions by `migration.apply` (W9 `listDeviceTools`).
    */
   deviceTools: () => DeviceToolDefinition[];
+  /**
+   * The connectors the desktops brought to the server (`readMigratedConnectors`): a run
+   * takes the ones present when it first starts, and each attempt connects them as they are then.
+   */
+  connectors: () => MigratedConnector[];
+  /** The driver of the connector environment an attempt's stdio connectors run in. */
+  connectorDriver: SelectConnectorDriver;
   deviceSessions?: () => SessionRegistry;
   /** The egress of an environment, for the worker's `env.fetch`. */
   egress: (envId: string) => EgressProxy;
@@ -95,6 +105,7 @@ interface EndTexts { notifyDone: string; notifyFailed: string; catchupTaskName: 
 /** `runs/<runId>.json`: what a run starts from, written before its record commits. */
 const startFile = z.strictObject({
   deviceTools: z.array(deviceTool).optional(),
+  connectors: z.array(z.string().min(1)).optional(),
   message: z.string(),
   hidden: z.boolean(),
   queuedInput: z.strictObject({ id: z.string().min(1), timestamp: z.number().int().nonnegative() }).optional(),
@@ -144,6 +155,10 @@ interface Settled {
 
 interface Attempt {
   deviceTools?: DeviceToolDefinition[];
+  /** The attempt's connector connections and environment; closed when the attempt ends. */
+  connectors?: RunConnectors;
+  opening: AbortController;
+  connecting?: Promise<RunConnectors>;
   runId: string;
   conversationId: string;
   source: RunSource;
@@ -203,6 +218,12 @@ function startFilePath(dataDir: string, conversationId: string, runId: string): 
   return join(conversationDirectory(dataDir, conversationId), 'runs', `${runId}.json`);
 }
 
+function writeStartFile(path: string, start: StartFile): void {
+  writeFileSync(`${path}.tmp`, JSON.stringify(start), { mode: 0o600, flush: true });
+  renameSync(`${path}.tmp`, path);
+  syncDirectory(dirname(path));
+}
+
 /**
  * The run's state file at the step boundary where a move back asked its worker to stop: a move
  * cancelled after the worker took the stop continues the run from it, after a restart as well.
@@ -253,6 +274,7 @@ export class RunService {
     this.store.db.prepare("UPDATE runs SET error=?, stop_at_step_boundary=1 WHERE id=?").run(reason, runId);
     attempt.diskFailure = reason;
     attempt.stopEnvironment = stopEnvironment;
+    if (!attempt.worker) attempt.opening.abort();
     if (reason === 'workspaceUnreadable') return;
     // The worker goes first, so it takes no further step with the stopped command's result.
     await Promise.all([
@@ -284,6 +306,8 @@ export class RunService {
   static async start(options: RunServiceOptions, pauseDispatch = false): Promise<RunService> {
     // File changes of handoff steps that committed before the previous daemon stopped.
     applyFileOps(options.store);
+    // Connector environments belong to attempts and probes; none survives a daemon stop.
+    await removeLeftoverConnectors(options.store.dataDir, options.connectorDriver, line => console.warn(line));
     const service = new RunService(options);
     service.dispatchPaused = pauseDispatch;
     const pending = getSetting(options.store, 'restoreEnvironmentCleanup');
@@ -590,6 +614,7 @@ export class RunService {
 
   /** Queues a new run of the conversation; it starts when a slot is free. */
   enqueue(request: EnqueueRequest, prepare?: (runId: string) => void): string {
+    rejectReservedConversationId(request.conversationId);
     if (request.source === 'schedule' || request.source === 'trigger') {
       const source = request.source === 'schedule' ? 'scheduler' : 'trigger';
       if (!isRunPermissionCeiling(request.runPermissionCeiling) || request.runPermissionCeiling.source !== source) {
@@ -610,9 +635,7 @@ export class RunService {
         deviceTools: this.toolsForConversation(request.conversationId) };
       // The run's record names this file once the transaction commits: it is on disk before that.
       makeDirectory(dirname(path));
-      writeFileSync(`${path}.tmp`, JSON.stringify(start), { mode: 0o600, flush: true });
-      renameSync(`${path}.tmp`, path);
-      syncDirectory(dirname(path));
+      writeStartFile(path, start);
       this.store.db.prepare(`INSERT INTO runs (id, conversation_id, source, state, env_state, created_by_device_id, run_permission_ceiling, catchup)
         VALUES (?, ?, ?, 'queued', 'none', ?, ?, ?)`).run(runId, request.conversationId, request.source, request.createdByDeviceId ?? null,
           request.runPermissionCeiling ? JSON.stringify(request.runPermissionCeiling) : null, Number(request.catchup === true));
@@ -661,7 +684,15 @@ export class RunService {
    */
   private track(promise: Promise<void>): void {
     this.work.add(promise);
-    void promise.finally(() => this.work.delete(promise));
+    void promise.then(
+      () => this.work.delete(promise),
+      (error: unknown) => {
+        // During shutdown halt owns every failure, including work that finishes while workers exit.
+        if (this.halted) return;
+        this.work.delete(promise);
+        throw error;
+      },
+    );
   }
 
   /**
@@ -749,6 +780,7 @@ export class RunService {
 
   /** The conversation's environment, running, and recorded on this run. */
   private async environment(conversationId: string, runId: string): Promise<EnvHandle> {
+    rejectReservedConversationId(conversationId);
     const row = this.store.db.prepare("SELECT env_state FROM runs WHERE conversation_id = ? AND env_state != 'none'").get(conversationId) as { env_state: RunRow['env_state'] } | undefined;
     let handle: EnvHandle;
     switch (row?.env_state) {
@@ -811,7 +843,10 @@ export class RunService {
   private takeSlot(runId: string): Attempt {
     const run = this.run(runId);
     const conversationId = run.conversation_id;
-    const attempt: Attempt = { runId, conversationId, source: run.source, started: false, stopRequested: false, commands: new Set() };
+    const attempt: Attempt = {
+      runId, conversationId, source: run.source, started: false, stopRequested: false,
+      commands: new Set(), opening: new AbortController(),
+    };
     let recoveryTexts: RecoveryTexts | undefined;
     if (this.options.settings()) {
       const texts = this.texts();
@@ -845,10 +880,39 @@ export class RunService {
     const settings = this.options.settings();
     if (!settings) throw new RunRefusal(SETTINGS_NOT_SYNCED);
     const start = readStartFile(this.store.dataDir, conversationId, runId);
+    // A run takes the connectors on the server when it first starts; a change synced later
+    // reaches the next run, and the run's later attempts keep its list.
+    const current = this.options.connectors();
+    if (!start.connectors) {
+      start.connectors = current.map(entry => entry.id);
+      writeStartFile(startFilePath(this.store.dataDir, conversationId, runId), start);
+    }
+    const ids = start.connectors;
+    const selectedConnectors = current.filter(entry => ids.includes(entry.id));
+    const reservations = new Map<string, ReturnType<typeof reserveConnectorEnvironment>>();
+    for (const { id, connector } of selectedConnectors) {
+      if (connector.enabled !== false && connector.transport === 'stdio') {
+        reservations.set(id, reserveConnectorEnvironment(this.store.dataDir));
+      }
+    }
+    try {
+      await this.launchAttempt(attempt, start, settings, selectedConnectors, reservations);
+    } finally {
+      for (const reservation of reservations.values()) reservation.releaseUnused();
+    }
+  }
+
+  private async launchAttempt(
+    attempt: Attempt, start: StartFile, settings: WorkerSettings, selectedConnectors: MigratedConnector[],
+    reservations: ReadonlyMap<string, ReturnType<typeof reserveConnectorEnvironment>>,
+  ): Promise<void> {
+    const { runId, conversationId } = attempt;
     // The run's own paused environment resumes for it: it is counted as running, and its
     // processes (a background command among them) stay.
     const reclaimed = await reclaimForStart({
-      running: this.attempts.size - 1, totalMemoryBytes: this.options.totalMemoryBytes,
+      running: this.attempts.size - 1,
+      connectors: connectorEnvironmentCount(this.store.dataDir),
+      totalMemoryBytes: this.options.totalMemoryBytes,
       paused: this.pausedEnvironments().filter((environment) => environment.conversationId !== conversationId),
     });
     if (this.halted) return;
@@ -862,14 +926,34 @@ export class RunService {
     const resume = this.runStates.revision(runId) > 0;
     attempt.deviceTools = start.deviceTools ?? this.toolsForConversation(conversationId);
     const persisted = this.run(runId).run_permission_ceiling;
-    const ceiling: unknown = persisted === null ? undefined : JSON.parse(persisted);
+    const stored: unknown = persisted === null ? undefined : JSON.parse(persisted);
     if (attempt.source === 'schedule' || attempt.source === 'trigger') {
-      if (!isRunPermissionCeiling(ceiling) || ceiling.source !== (attempt.source === 'schedule' ? 'scheduler' : 'trigger')) {
+      if (!isRunPermissionCeiling(stored) || stored.source !== (attempt.source === 'schedule' ? 'scheduler' : 'trigger')) {
         throw new Error('The stored automation permission ceiling is missing or invalid');
       }
     }
+    attempt.connecting = openRunConnectors({
+      connectors: selectedConnectors,
+      reservations, signal: attempt.opening.signal,
+      taken: new Set(attempt.deviceTools.map(tool => tool.name)),
+      egress: () => this.options.egress(conversationId), dataDir: this.store.dataDir, imageVersion: this.options.imageVersion,
+      select: this.options.connectorDriver, log: line => console.warn(line),
+    });
+    attempt.connectors = await attempt.connecting;
+    if (this.halted) return;
+    if (attempt.stopRequested || attempt.diskFailure) {
+      this.track(this.finishAttempt(attempt));
+      return;
+    }
+    const serverTools = attempt.connectors.tools;
+    // A scheduled run may use every tool its host offers (`buildScheduledRunPermissionCeiling`);
+    // the run's connector tools are known once its connectors answered.
+    const ceiling = isRunPermissionCeiling(stored) && stored.capability === 'scheduled'
+      ? { ...stored, allowedTools: [...stored.allowedTools ?? [], ...serverTools.map(tool => tool.name)] }
+      : stored;
     const worker = spawnWorker({
       workerPath: this.options.workerPath, dataDir: this.store.dataDir, resourceDir: this.options.resourceDir,
+      redact: text => attempt.connectors ? attempt.connectors.redact(text) : text,
       handler: {
         request: (method, params) => this.answer(attempt, method, params),
         notify: (_method, params) => {
@@ -878,7 +962,11 @@ export class RunService {
       },
     });
     attempt.worker = worker;
-    void worker.exited.then((code) => this.track(this.finishAttempt(attempt, code)));
+    // halt() waits on kill() for active workers. Only an exit that arrived can start cleanup.
+    void worker.exited.then(
+      code => this.track(this.finishAttempt(attempt, code)),
+      (error: unknown) => this.track(this.abandonAttempt(attempt, error)),
+    );
     await worker.request('worker.settings', { revision: settings.revision, settings: settings.settings });
     await worker.request('worker.start', {
       runId, conversationId,
@@ -892,6 +980,7 @@ export class RunService {
       ...(start.goal ? { goal: start.goal } : {}),
       envId: conversationId,
       deviceTools: attempt.deviceTools,
+      serverTools,
     });
     attempt.started = true;
     // A stop that came while the worker was starting.
@@ -944,7 +1033,9 @@ export class RunService {
     console.error(`[runs] run ${runId} could not start:`, error);
     clearTimeout(attempt.stopTimer);
     this.attempts.delete(runId);
-    await attempt.worker?.kill();
+    const worker = await Promise.allSettled([attempt.worker?.kill()]);
+    const connectors = await Promise.allSettled([attempt.connectors?.close()]);
+    throwFailures([...worker, ...connectors]);
     if (this.halted) return;
     await this.setAsideEnvironment(attempt);
     if (this.halted) return;
@@ -955,11 +1046,15 @@ export class RunService {
     this.pump();
   }
 
-  private async finishAttempt(attempt: Attempt, code: number): Promise<void> {
+  private async finishAttempt(attempt: Attempt, code?: number): Promise<void> {
     const { runId, conversationId } = attempt;
     clearTimeout(attempt.stopTimer);
     if (this.halted || this.attempts.get(runId) !== attempt) return;
     this.attempts.delete(runId);
+    // Whatever the worker's exit means for the run (its end, a stop, a wait, a move to a
+    // computer), the attempt's connectors and their environment go with it.
+    await attempt.connectors?.close();
+    if (this.halted) return;
     const run = this.run(runId);
     // A worker aborted before its agent loop began reports the abort as an error, and one a
     // reclaim stopped at its step boundary reports a stop for a handoff: the run was stopped,
@@ -968,7 +1063,8 @@ export class RunService {
       (attempt.escalatingStop && attempt.settled?.stopReason === 'stoppedForHandoff');
     const settled = code === 0 && attempt.settled
       ? (aborted ? { stopReason: 'aborted', roundsUsed: attempt.settled.roundsUsed } : attempt.settled)
-      : attempt.killedAfterStop ? { stopReason: 'aborted', roundsUsed: 0 } : undefined;
+      : attempt.killedAfterStop || (code === undefined && attempt.stopRequested)
+        ? { stopReason: 'aborted', roundsUsed: 0 } : undefined;
     if (run.state === 'running' && run.error === 'restoredElsewhere' && this.leftCloud(conversationId)) {
       // A computer took the conversation back: its run ends as stopped however the worker ended,
       // and waits for nobody, since the cloud no longer holds the conversation.
@@ -1237,6 +1333,9 @@ export class RunService {
             this.afterAnswer(runId);
           })
           : { deferred: true };
+      case 'connector.call':
+        if (!attempt.connectors) throw new WorkerRequestFailure(WORKER_ERROR_CODES.requestDenied, 'No connector tools were offered to the run');
+        return attempt.connectors.call(params.name as string, params.input as Record<string, unknown>);
       case 'run.settled':
         attempt.settled = params as unknown as Settled;
         return { ok: true };
@@ -1278,14 +1377,16 @@ export class RunService {
     session.stdout.on('data', collect(output.stdout));
     session.stderr.on('data', collect(output.stderr));
     let timedOut = false;
+    const termination = Promise.withResolvers<void>();
     const timer = setTimeout(() => {
       timedOut = true;
-      void session.terminate();
+      termination.resolve(session.terminate());
     }, params.timeoutMs as number);
-    const exitCode = await session.exit.finally(() => {
+    const [exitCode] = await Promise.all([session.exit.finally(() => {
       clearTimeout(timer);
       attempt.commands.delete(session);
-    });
+      if (!timedOut) termination.resolve();
+    }), termination.promise]);
     await Promise.all([finished(session.stdout), finished(session.stderr)]);
     log.flush();
     return {
@@ -1385,6 +1486,7 @@ export class RunService {
       if (!attempt) return;
       attempt.stopRequested = true;
       attempt.escalatingStop ||= escalating;
+      if (!attempt.worker) attempt.opening.abort();
       // Before `worker.start` is answered, `startAttempt` sends the stop once it is.
       if (attempt.started) this.track(this.sendStop(attempt));
       return;
@@ -1501,10 +1603,23 @@ export class RunService {
     this.stopWatchingFileOps();
     this.reminders.stop();
     this.goals.stop();
-    for (const attempt of this.attempts.values()) clearTimeout(attempt.stopTimer);
-    await Promise.all([...this.attempts.values()].map((attempt) => attempt.worker?.kill()));
-    while (this.work.size) await Promise.allSettled([...this.work]);
+    const attempts = [...this.attempts.values()];
+    for (const attempt of attempts) {
+      clearTimeout(attempt.stopTimer);
+      attempt.opening.abort();
+    }
+    const workers = await Promise.allSettled(attempts.map(attempt => attempt.worker?.kill()));
+    // Await the opening promise itself so a cleanup failure during startup reaches halt().
+    const connections = await Promise.allSettled(attempts.map(async attempt => (await attempt.connecting)?.close()));
+    const work: PromiseSettledResult<void>[] = [];
+    while (this.work.size) {
+      const pending = [...this.work];
+      work.push(...await Promise.allSettled(pending));
+      for (const task of pending) this.work.delete(task);
+    }
+    this.attempts.clear();
     this.jobRecords.close();
+    throwFailures([...workers, ...connections, ...work]);
   }
 }
 
@@ -1523,7 +1638,10 @@ export function startedRunService(get: () => RunService | undefined): () => RunS
 /** The session methods that act on runs (tech plan §8.3). */
 export function registerRunMethods(router: MethodRouter, runs: () => RunService): void {
   // A conversation whose handoff file changes wait for the next start takes no run request.
-  const finished = (conversationId: string) => requireFinishedFileOps(runs().store, conversationId);
+  const finished = (conversationId: string) => {
+    rejectReservedConversationId(conversationId);
+    requireFinishedFileOps(runs().store, conversationId);
+  };
   const finishedItem = (table: 'approvals' | 'questions' | 'external_ops', itemId: string) => {
     const row = runs().store.db.prepare(`SELECT conversation_id FROM ${table} WHERE id = ?`).get(itemId);
     if (row) finished(String(row.conversation_id));

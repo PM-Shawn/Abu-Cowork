@@ -11,7 +11,7 @@ import { EnvctlFailure } from '../env/runscDriver';
 import { setTaskFolderGrant } from '../env/taskFolders';
 import { createEventLog } from '../link/events';
 import { MethodRouter } from '../link/session';
-import { LocalEnvDriver } from './testing/localEnvDriver';
+import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
 import { RunService } from './runs';
 import { testStore } from '../testing/fixtures';
 import {
@@ -518,6 +518,7 @@ it.each(['paused', 'reclaimed'] as const)('releases a %s environment before remo
   const runs = await RunService.start({
     store, events: () => createEventLog(store), envDriver: driver, imageVersion: 'test', workerPath: '', resourceDir: store.dataDir,
     settings: () => ({ revision: 1, settings: {} }), cpus: 2, totalMemoryBytes: 4 * gib, deviceTools: () => [],
+    connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(store.dataDir, 'connector-environments')),
     egress: () => { throw new Error('Unexpected task execution'); },
   });
   try {
@@ -543,6 +544,7 @@ it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('gets access
   const runs = await RunService.start({
     store, events: () => createEventLog(store), envDriver: driver, imageVersion: 'test', workerPath: '', resourceDir: store.dataDir,
     settings: () => ({ revision: 1, settings: {} }), cpus: 2, totalMemoryBytes: 4 * gib, deviceTools: () => [],
+    connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(store.dataDir, 'connector-environments')),
     egress: () => { throw new Error('Unexpected task execution'); },
   });
   const granted: string[] = [];
@@ -576,6 +578,7 @@ it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('skips a del
   const runs = await RunService.start({
     store, events: () => createEventLog(store), envDriver: driver, imageVersion: 'test', workerPath: '', resourceDir: store.dataDir,
     settings: () => ({ revision: 1, settings: {} }), cpus: 2, totalMemoryBytes: 4 * gib, deviceTools: () => [],
+    connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(store.dataDir, 'connector-environments')),
     egress: () => { throw new Error('Unexpected task execution'); },
   });
   const locked = join(store.dataDir, 'workspaces/one/locked');
@@ -625,6 +628,7 @@ it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('tries a del
   const runs = await RunService.start({
     store, events: () => createEventLog(store), envDriver: driver, imageVersion: 'test', workerPath: '', resourceDir: store.dataDir,
     settings: () => ({ revision: 1, settings: {} }), cpus: 2, totalMemoryBytes: 4 * gib, deviceTools: () => [],
+    connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(store.dataDir, 'connector-environments')),
     egress: () => { throw new Error('Unexpected task execution'); },
   });
   const locked = join(store.dataDir, 'workspaces/one/locked');
@@ -693,6 +697,7 @@ it('finishes interrupted environment disposal before restarting tasks and keeps 
   const driver = new LocalEnvDriver(root);
   const options = { store, envDriver: driver, imageVersion: '1', cpus: 2, totalMemoryBytes: 4 * gib,
     workerPath: '', resourceDir: root, events: () => createEventLog(store), settings: () => undefined, deviceTools: () => [],
+    connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(store.dataDir, 'connector-environments')),
     egress: () => { throw new Error('Unexpected task'); } };
   const runs = await RunService.start(options);
   const insert = store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,env_state) VALUES(?,?,'user','finished',?)");
@@ -745,6 +750,7 @@ it.each(['mobile', 'web'] as const)('refuses server storage and settings methods
   const runs = await RunService.start({
     store, events: () => createEventLog(store), envDriver: driver, imageVersion: 'test', workerPath: '', resourceDir: store.dataDir,
     settings: () => ({ revision: 1, settings: {} }), cpus: 2, totalMemoryBytes: 4 * gib, deviceTools: () => [],
+    connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(store.dataDir, 'connector-environments')),
     egress: () => { throw new Error('Unexpected task execution'); },
   });
   try {

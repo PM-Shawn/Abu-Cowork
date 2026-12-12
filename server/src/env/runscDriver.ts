@@ -1,13 +1,13 @@
+import { existsSync, lstatSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import { createConnection } from 'node:net';
-import { lstatSync } from 'node:fs';
 import { totalmem } from 'node:os';
 import type { Duplex } from 'node:stream';
-import { addAbortSignal } from 'node:stream';
-import { acquireEnvironment, destroyEnvironment, environmentId, validateLimits, withProbeDirectory, type EnvDriver, type RuntimeEnvDriver } from './driver';
-import { join } from 'node:path';
+import { acquireEnvironment, destroyEnvironment, environmentId, removeProbeDirectory, validateLimits, withProbeDirectory, type EnvDriver, type RuntimeEnvDriver } from './driver';
+import { dirname, join } from 'node:path';
 import { EgressProxy } from './egressProxy';
-import { grantTaskFolder } from './taskFolders';
 import { attachEnvironment } from './frames';
+import { grantTaskFolder } from './taskFolders';
 
 export const envctlSocket = '/run/abu/envctl.sock';
 type Request = { op: string; [key: string]: unknown };
@@ -32,6 +32,10 @@ export class EnvctlVersionMismatch extends Error {
     super(`abu-envctl replied without ${missing}: it is older than this server needs; run the install command to update the server`);
     this.name = 'EnvctlVersionMismatch';
   }
+}
+
+function abortError(signal: AbortSignal): Error {
+  return Object.assign(new Error('The operation was aborted', { cause: signal.reason }), { name: 'AbortError' });
 }
 
 export async function envctlRequest(wire: Duplex, request: Request): Promise<Reply> {
@@ -70,13 +74,18 @@ export async function envctlRequest(wire: Duplex, request: Request): Promise<Rep
 async function action(request: Request, signal?: AbortSignal) {
   signal?.throwIfAborted();
   const wire = createConnection(envctlSocket);
-  if (signal) addAbortSignal(signal, wire);
-  const reply = await envctlRequest(wire, request);
-  wire.end();
-  return reply;
+  const onAbort = () => { wire.destroy(abortError(signal!)); };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    const reply = await envctlRequest(wire, request);
+    wire.end();
+    return reply;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+  }
 }
 
-type Tree ={ envId: string } | { workspace: { kind: 'upload' | 'cloudFolder'; id: string } };
+type Tree = { envId: string } | { workspace: { kind: 'upload' | 'cloudFolder'; id: string } };
 
 function checkedTree(request: Tree): Tree {
   environmentId('envId' in request ? request.envId : request.workspace.id);
@@ -148,12 +157,26 @@ export class RunscDriver implements RuntimeEnvDriver {
   withProbeDirectories<T>(dataDir: string, envId: string, run: () => Promise<T>) {
     return withProbeDirectory(join(dataDir, 'workspaces'), envId, run, () => grantTaskFolder(dataDir, 'workspaces', envId));
   }
+  removeProbeDirectory(base: string, envId: string) {
+    return removeProbeDirectory(base, envId, () => grantTaskFolder(dirname(base), 'workspaces', envId));
+  }
+  probeDirectories(dataDir: string) {
+    return [join(dataDir, 'workspaces')];
+  }
+  /** envctl keeps a bundle in the data directory's `envs` for each environment it holds, from before creation until deletion. */
+  async listEnvironments(dataDir: string, prefix: string) {
+    const bundles = join(dataDir, 'envs');
+    return existsSync(bundles) ? (await readdir(bundles)).filter(name => name.startsWith(prefix)) : [];
+  }
+  async remove(envId: string) {
+    await action({ op: 'delete', envId: environmentId(envId) });
+  }
   create(envId: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal) {
     return acquireEnvironment(envctlSocket + '/' + envId, () => this.createEnvironment(envId, opts, signal));
   }
   private async createEnvironment(envId: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal) {
     environmentId(envId);
-    validateLimits(opts.limits, this.totalMemoryBytes);
+    validateLimits(opts.limits, this.totalMemoryBytes, opts.imageKind);
     const { workspace, imageVersion, imageKind, limits: { upperBytes, memoryBytes } } = opts;
     signal?.throwIfAborted();
     // Wait for ownership of an in-flight allocation so the probe can always delete it.
@@ -188,17 +211,24 @@ export class RunscDriver implements RuntimeEnvDriver {
     environmentId(envId);
     signal?.throwIfAborted();
     const wire = createConnection(envctlSocket);
-    if (signal) addAbortSignal(signal, wire);
-    await envctlRequest(wire, { op: 'exec', envId });
-    const perform = async (op: string) => { await action({ op, envId }); };
-    const handle = attachEnvironment(wire, {
-      pause: () => perform('pause'), resume: () => perform('resume'),
-      reclaim: async () => { await perform('stop'); wire.destroy(); },
-      destroy: async () => { await perform('delete'); wire.destroy(); },
-      memoryCurrent: async () => (await cgroupState(envId)).bytes,
-    }, this.proxy(envId));
-    const ready = handle.ready();
-    void ready.then(undefined, error => wire.destroy(error));
-    return { handle, ready };
+    const onAbort = () => { wire.destroy(abortError(signal!)); };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const detach = () => { signal?.removeEventListener('abort', onAbort); };
+    try {
+      await envctlRequest(wire, { op: 'exec', envId });
+      const perform = async (op: string) => { await action({ op, envId }); };
+      const handle = attachEnvironment(wire, {
+        pause: () => perform('pause'), resume: () => perform('resume'),
+        reclaim: async () => { await perform('stop'); wire.destroy(); },
+        destroy: async () => { await perform('delete'); wire.destroy(); },
+        memoryCurrent: async () => (await cgroupState(envId)).bytes,
+      }, this.proxy(envId));
+      const ready = handle.ready().finally(detach);
+      void ready.then(undefined, error => wire.destroy(error));
+      return { handle, ready };
+    } catch (error) {
+      detach();
+      throw error;
+    }
   }
 }

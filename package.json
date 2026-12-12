@@ -171,6 +171,7 @@
     "diff": "^9.0.0",
     "docx-preview": "^0.3.7",
     "electron-updater": "^6.8.9",
+    "eventsource-parser": "3.0.6",
     "fflate": "^0.8.3",
     "file-type": "22.3.0",
     "fs-extra": "10.1.0",

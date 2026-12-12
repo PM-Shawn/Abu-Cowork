@@ -1,11 +1,11 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { testDir } from '../testing/fixtures';
 import { DockerDriver } from './dockerDriver';
 import { RunscDriver } from './runscDriver';
 import { setTaskFolderGrant } from './taskFolders';
 import { describe, expect, it } from 'vitest';
-import { environmentId, environmentLimits, proxyEnvironment, validateLimits } from './driver';
+import { connectorEnvironmentLimits, environmentId, environmentLimits, proxyEnvironment, validateLimits } from './driver';
 import { dockerCreateArgs, taskRuntime } from './dockerDriver';
 import { decodeFrames, encodeFrame } from './frames';
 import { permittedAddresses } from './egressProxy';
@@ -24,7 +24,10 @@ describe('environment limits and launch arguments', () => {
       const driver = kind === 'runsc' ? new RunscDriver() : new DockerDriver('runc', 4 * gib, false, { volume: 'data' }, 'socket');
       await driver.withProbeDirectories(dir.path, 'probe', async () => {
         expect(existsSync(workspace)).toBe(true);
+        expect(statSync(workspace).mode & 0o7777).toBe(0o2770);
         expect(existsSync(join(bundle, 'skills'))).toBe(kind === 'docker');
+        mkdirSync(join(workspace, 'cache'));
+        writeFileSync(join(workspace, 'cache', 'state'), 'x');
       });
       expect(existsSync(workspace)).toBe(false);
       expect(existsSync(bundle)).toBe(false);
@@ -33,27 +36,118 @@ describe('environment limits and launch arguments', () => {
       dir.remove();
     }
   });
-  it('gives a runsc probe folder the abu group with setgid and gets access to it from envctl before removing it', async () => {
+  it('gives a runsc probe folder setgid mode and waits for grant completion before removing it', async () => {
     const dir = testDir();
-    const granted: { path: string; present: boolean }[] = [];
+    const order: string[] = [];
+    let gate = Promise.withResolvers<void>();
+    let entered = Promise.withResolvers<void>();
     setTaskFolderGrant(async (dataDir, root, id) => {
-      granted.push({ path: root + '/' + id, present: existsSync(join(dataDir, root, id)) });
+      expect(existsSync(join(dataDir, root, id))).toBe(true);
+      order.push(`grant:start:${root}/${id}`);
+      entered.resolve();
+      await gate.promise;
+      expect(existsSync(join(dataDir, root, id))).toBe(true);
+      order.push(`grant:end:${root}/${id}`);
     });
     try {
       mkdirSync(join(dir.path, 'envs'), { mode: 0 });
-      await new RunscDriver().withProbeDirectories(dir.path, 'probe', async () => {
-        const folder = statSync(join(dir.path, 'workspaces', 'probe'));
+      const driver = new RunscDriver();
+      const probePath = join(dir.path, 'workspaces', 'probe');
+      const runDone = driver.withProbeDirectories(dir.path, 'probe', async () => {
+        const folder = statSync(probePath);
         expect(folder.mode & 0o7777).toBe(0o2770);
         if (process.platform === 'linux') expect(folder.gid).toBe(process.getegid!());
-        expect(granted).toEqual([]);
-      });
-      expect(granted).toEqual([{ path: 'workspaces/probe', present: true }]);
-      expect(existsSync(join(dir.path, 'workspaces', 'probe'))).toBe(false);
+        mkdirSync(join(probePath, 'cache'));
+        writeFileSync(join(probePath, 'cache', 'state'), 'x');
+        expect(order).toEqual([]);
+      }).then(() => { order.push('removed:probe'); });
+      await entered.promise;
+      await Promise.resolve();
+      expect(existsSync(probePath)).toBe(true);
+      gate.resolve();
+      await runDone;
+      expect(existsSync(probePath)).toBe(false);
+      expect(order).toEqual([
+        'grant:start:workspaces/probe',
+        'grant:end:workspaces/probe',
+        'removed:probe',
+      ]);
+
+      // Leftover folder removal on daemon startup uses the same grant-then-remove order.
+      order.length = 0;
+      gate = Promise.withResolvers<void>();
+      entered = Promise.withResolvers<void>();
+      const leftover = join(dir.path, 'workspaces', 'connector-left');
+      mkdirSync(join(leftover, 'cache'), { recursive: true });
+      writeFileSync(join(leftover, 'cache', 'state'), 'x');
+      const removeDone = driver.removeProbeDirectory(join(dir.path, 'workspaces'), 'connector-left')
+        .then(() => { order.push('removed:connector-left'); });
+      await entered.promise;
+      await Promise.resolve();
+      expect(existsSync(leftover)).toBe(true);
+      gate.resolve();
+      await removeDone;
+      expect(existsSync(leftover)).toBe(false);
+      expect(order).toEqual([
+        'grant:start:workspaces/connector-left',
+        'grant:end:workspaces/connector-left',
+        'removed:connector-left',
+      ]);
     } finally {
       setTaskFolderGrant(undefined);
       chmodSync(join(dir.path, 'envs'), 0o700);
       dir.remove();
     }
+  });
+  it('leaves the probe folder intact and rethrows when grant fails', async () => {
+    const dir = testDir();
+    setTaskFolderGrant(async () => { throw new Error('envctl grant denied'); });
+    try {
+      mkdirSync(join(dir.path, 'envs'), { mode: 0 });
+      const driver = new RunscDriver();
+      const probePath = join(dir.path, 'workspaces', 'probe-fail');
+      await expect(driver.withProbeDirectories(dir.path, 'probe-fail', async () => {
+        writeFileSync(join(probePath, 'note'), 'x');
+      })).rejects.toThrow('envctl grant denied');
+      expect(existsSync(probePath)).toBe(true);
+
+      const leftover = join(dir.path, 'workspaces', 'connector-fail');
+      mkdirSync(leftover, { recursive: true });
+      await expect(driver.removeProbeDirectory(join(dir.path, 'workspaces'), 'connector-fail'))
+        .rejects.toThrow('envctl grant denied');
+      expect(existsSync(leftover)).toBe(true);
+    } finally {
+      setTaskFolderGrant(undefined);
+      chmodSync(join(dir.path, 'envs'), 0o700);
+      dir.remove();
+    }
+  });
+  it('rethrows when rm fails to remove a probe directory', async () => {
+    const dir = testDir();
+    const locked = join(dir.path, 'workspaces', 'connector-locked', 'cache');
+    try {
+      const driver = new RunscDriver();
+      await expect(driver.removeProbeDirectory(join(dir.path, 'workspaces'), 'connector-missing'))
+        .rejects.toMatchObject({ code: 'ENOENT' });
+
+      if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+        mkdirSync(locked, { recursive: true });
+        writeFileSync(join(locked, 'state'), 'x');
+        chmodSync(locked, 0o555);
+        await expect(driver.removeProbeDirectory(join(dir.path, 'workspaces'), 'connector-locked'))
+          .rejects.toThrow();
+        expect(existsSync(join(dir.path, 'workspaces', 'connector-locked'))).toBe(true);
+      }
+    } finally {
+      if (existsSync(locked)) chmodSync(locked, 0o755);
+      dir.remove();
+    }
+  });
+  it('gives connector environments 1 CPU and 1 GiB memory, separate from task limits', () => {
+    expect(connectorEnvironmentLimits()).toEqual({ cpus: 1, pids: 1024, memoryBytes: gib, upperBytes: 20 * gib });
+    validateLimits(connectorEnvironmentLimits(), 4 * gib, 'connector');
+    expect(() => validateLimits(environmentLimits(4 * gib), 4 * gib, 'connector')).toThrow();
+    expect(() => validateLimits(connectorEnvironmentLimits(), 4 * gib, 'task')).toThrow();
   });
   it('reserves one GiB for the host and caps each task at four GiB', () => {
     expect(environmentLimits(3 * gib)).toEqual({ cpus: 2, memoryBytes: 2 * gib, pids: 1024, upperBytes: 20 * gib });
@@ -98,11 +192,14 @@ describe('environment limits and launch arguments', () => {
     expect(args).toContain('type=bind,src=/srv/abu/images/v1/envd,dst=/usr/local/bin/envd,readonly');
     expect(args.filter(arg => arg === '--mount')).toHaveLength(3);
   });
-  it('starts a task in the task image and a connector in the connector image of the same version', () => {
+  it('starts a task in the task image and a connector in the connector image with 1 CPU and 1 GiB memory', () => {
     const workspace = { kind: 'empty' as const, id: 'probe' };
     expect(dockerCreateArgs('probe', 'runc', 'v1', 'task', workspace, 8 * gib, false).at(-1)).toBe('abu-task:v1');
     const connector = dockerCreateArgs('probe', 'runc', 'v1', 'connector', workspace, 8 * gib, false);
     expect(connector.at(-1)).toBe('abu-connector:v1');
+    expect(connector).toContain('--cpus=1');
+    expect(connector).toContain(`--memory=${gib}`);
+    expect(connector).toContain(`--memory-swap=${gib}`);
     expect(connector).toContain('type=bind,src=/var/lib/abu/images/v1/envd,dst=/usr/local/bin/envd,readonly');
     expect(() => dockerCreateArgs('probe', 'runc', 'v1', 'other' as 'task', workspace, 8 * gib, false)).toThrow('Invalid image kind');
   });

@@ -38,7 +38,7 @@ const sidecarModules = new Set([
 ].map(name => `sidecar/src/${name}.ts`));
 const packages = new Set([
   // Model and HTTP clients, including their authentication and transport dependencies.
-  '@anthropic-ai/sdk', 'undici', 'standardwebhooks', '@stablelib/base64', 'fast-sha256',
+  '@anthropic-ai/sdk', 'undici', 'standardwebhooks', '@stablelib/base64', 'fast-sha256', 'eventsource-parser',
   // Validate device tool inputs and protocol messages, and hash canonical operation arguments.
   '@cfworker/json-schema', 'zod', 'json-canonicalize', 'unicode-case-folding',
   // Extract article text from HTML, including DOM, selector and CSS dependencies.

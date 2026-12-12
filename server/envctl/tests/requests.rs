@@ -36,12 +36,17 @@ fn starts_each_kind_of_environment_from_the_root_file_system_of_its_image() {
 
 #[test]
 fn validates_creation_limits_against_host_memory_before_creation() {
-    use abu_envctl::validate_limits;
-    for upper in [64 << 20, 20 << 30] { validate_limits(3 << 30, 2 << 30, upper).unwrap(); }
-    for upper in [0, (64 << 20) - 1, (20 << 30) + 1] {
-        assert!(validate_limits(3 << 30, 2 << 30, upper).is_err());
+    use abu_envctl::{ImageKind, validate_limits};
+    for upper in [64 << 20, 20 << 30] {
+        validate_limits(ImageKind::Task, 3 << 30, 2 << 30, upper).unwrap();
+        validate_limits(ImageKind::Connector, 8 << 30, 1 << 30, upper).unwrap();
     }
-    assert!(validate_limits(3 << 30, 4 << 30, 64 << 20).is_err());
+    for upper in [0, (64 << 20) - 1, (20 << 30) + 1] {
+        assert!(validate_limits(ImageKind::Task, 3 << 30, 2 << 30, upper).is_err());
+        assert!(validate_limits(ImageKind::Connector, 8 << 30, 1 << 30, upper).is_err());
+    }
+    assert!(validate_limits(ImageKind::Task, 3 << 30, 4 << 30, 64 << 20).is_err());
+    assert!(validate_limits(ImageKind::Connector, 8 << 30, 4 << 30, 64 << 20).is_err());
 }
 
 #[test]

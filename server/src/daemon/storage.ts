@@ -15,6 +15,7 @@ import { grantTaskFolder } from '../env/taskFolders';
 import type { RunService } from './runs';
 import { slotCount } from './queue';
 import { undoPoint } from '../backup/undo';
+import { rejectReservedConversationId } from './workspaces';
 
 /**
  * The deletion time of a conversation, later than every earlier deletion even within one
@@ -410,6 +411,7 @@ export function registerStorageMethods(router: MethodRouter, store: Store, runs:
     return storageUsage(store, meter);
   });
   router.register('conversations.delete', ({ id }) => {
+    rejectReservedConversationId(id);
     environmentId(id);
     const result = store.db.prepare(`UPDATE conversations SET deleted_at=${DELETED_AT_SQL} WHERE id=?`).run(store.now(), id);
     if (!result.changes) throw new Error('Unknown conversation');

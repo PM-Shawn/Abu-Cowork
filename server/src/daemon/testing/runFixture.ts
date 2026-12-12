@@ -13,8 +13,9 @@ import { startFakeModel, type FakeModel, type ModelAnswer, type ModelCall } from
 import { RunService, type WorkerSettings } from '../runs';
 import { markWriteBackPending } from '../workspaces';
 import { readWorkerSettings } from '../workerSettings';
-import { LocalEnvDriver } from './localEnvDriver';
+import { LocalConnectorDriver, LocalEnvDriver } from './localEnvDriver';
 import { listDeviceTools } from '../connectors';
+import { readMigratedConnectors } from '../migration';
 import type { SessionRegistry } from '../../link/session';
 
 // One server for daemon tests: a SQLite store and data directory, the real RunService
@@ -49,6 +50,8 @@ export interface RunFixtureOptions {
   synced?: true;
   /** What the desktops synced, from the fixed test settings; `undefined` when no desktop synced yet. */
   settings?: (synced: WorkerSettings) => WorkerSettings | undefined;
+  /** The task environment's egress in place of the one that reaches the page server. */
+  egress?: (envId: string) => EgressProxy;
 }
 
 /** The driver, with `onExec` run after each command starts. */
@@ -81,6 +84,8 @@ export interface RunFixture {
   published: EventRecord[];
   model: FakeModel;
   env: LocalEnvDriver;
+  /** The driver of the connector environments of runs. */
+  connectorEnv: LocalConnectorDriver;
   service: RunService;
   /** Runs `listener` after every run change, model request, web request and command start. */
   onActivity(listener: () => void): () => void;
@@ -118,6 +123,7 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
   const env = new LocalEnvDriver(path.join(root, 'env'), {
     memoryBytes: options.environmentMemory ?? 0, onExec: poke, dataDir: options.mountWorkspaces ? dataDir : undefined,
   });
+  const connectorEnv = new LocalConnectorDriver(path.join(root, 'connector-env'), 0, poke);
 
   const settings = JSON.parse(JSON.stringify(useSettingsStore.getState())) as Record<string, unknown>;
   settings.language = 'en-US';
@@ -139,9 +145,11 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
     workerPath: options.workerPath, resourceDir,
     settings: options.synced ? () => readWorkerSettings(store) : () => (options.settings ?? (synced => synced))({ revision: 1, settings }),
     deviceTools: () => listDeviceTools(store),
+    connectors: () => readMigratedConnectors(store),
+    connectorDriver: async () => connectorEnv,
     deviceSessions: options.sessions && (() => options.sessions!),
     onRunEnded: (conversationId) => markWriteBackPending(store, conversationId),
-    egress: (envId) => new EgressProxy(envId, {
+    egress: options.egress ?? ((envId) => new EgressProxy(envId, {
       subnets: [],
       resolve: async () => [PAGE_HOST_ADDRESS],
       connect: async () => {
@@ -149,7 +157,7 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
         await once(socket, 'connect');
         return socket;
       },
-    }),
+    })),
   });
 
   let unsubscribe: () => void = () => {};
@@ -159,7 +167,7 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
     return service;
   };
   const fixture: RunFixture = {
-    root, store, events, published, model, env,
+    root, store, events, published, model, env, connectorEnv,
     service: watch(await start()),
     onActivity(listener) {
       listeners.add(listener);

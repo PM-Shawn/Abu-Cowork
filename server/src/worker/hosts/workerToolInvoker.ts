@@ -19,10 +19,11 @@ import { runCommandTool } from '@/core/tools/definitions/commandTools';
 import { createEnvFetchTool } from './envFetch';
 import { commandInput, createEnvJobTools, runEnvCommand, startEnvJob } from './envJobs';
 import { askUserQuestionTool } from '@/core/tools/definitions/askUserQuestionTool';
-import type { DeviceToolDefinition } from '@abu/protocol/worker';
+import type { DeviceToolDefinition, ServerToolDefinition } from '@abu/protocol/worker';
 import type { DaemonChannel } from '../daemonChannel';
 import { decideApproval, type WaitDetail } from '../waits';
 import { createLocalStepTools } from '../localStepTools';
+import { createConnectorTools } from '../connectorTools';
 import { ENV_WORKSPACE, type EnvFiles } from './envFiles';
 import { createEnvFileAccess } from './envFileAccess';
 
@@ -40,12 +41,13 @@ export interface WorkerToolInvokerOptions {
   permissionMode: PermissionMode;
   delegate: ToolDefinition['execute'];
   deviceTools: readonly DeviceToolDefinition[];
+  serverTools: readonly ServerToolDefinition[];
 }
 
 /**
  * The tools a worker offers: files and commands in the task environment,
- * web requests, questions to the person, and the tools of the person's
- * computer. Each call is gated by the run's permission mode; a call that
+ * web requests, questions to the person, the tools of the connectors on the
+ * server, and the tools of the person's computer. Each call is gated by the run's permission mode; a call that
  * needs the person's decision waits for it.
  */
 export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
@@ -77,6 +79,10 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
   catalog.set(askUserQuestionTool.name, { ...askUserQuestionTool, externalEffect: 'none', location: 'server' });
   for (const tool of createLocalStepTools(options.daemon, options.deviceTools)) {
     if (catalog.has(tool.name)) throw new Error(`Device tool name is already taken: ${tool.name}`);
+    catalog.set(tool.name, tool);
+  }
+  for (const tool of createConnectorTools(options.daemon, options.serverTools)) {
+    if (catalog.has(tool.name)) throw new Error(`Connector tool name is already taken: ${tool.name}`);
     catalog.set(tool.name, tool);
   }
 

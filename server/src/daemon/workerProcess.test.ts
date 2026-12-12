@@ -1,0 +1,67 @@
+import * as fs from 'node:fs/promises';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawnWorker } from './workerProcess';
+
+const scratch = path.join(process.cwd(), '.agent', 'worker-process-tests');
+
+describe('spawnWorker reply validation', () => {
+  let root: string;
+  let workerPath: string;
+
+  beforeEach(async () => {
+    await fs.mkdir(scratch, { recursive: true });
+    root = await fs.mkdtemp(path.join(scratch, 'wp-'));
+    workerPath = path.join(root, 'worker.mjs');
+    // Minimal worker that sends one connector.call request and waits for exit.
+    await fs.writeFile(workerPath, `
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0', id: 'req-1', method: 'connector.call',
+        params: { toolUseId: 'tu-1', name: 'demo__shot', input: {} },
+      }) + '\\n');
+      setInterval(() => {}, 60_000);
+    `);
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('fails the worker attempt and logs one redacted line without crashing the daemon when a reply fails schema validation', async () => {
+    const unhandled: unknown[] = [];
+    const sawUnhandled = Promise.withResolvers<'unhandled'>();
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+      sawUnhandled.resolve('unhandled');
+    };
+    process.on('unhandledRejection', onUnhandled);
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const redact = vi.fn((text: string) => text.replaceAll('connector.call', '[REDACTED]'));
+      const worker = spawnWorker({
+        workerPath,
+        dataDir: root,
+        resourceDir: root,
+        redact,
+        handler: {
+          async request() {
+            // Invalid toolResult: empty media_type fails protocol schema.
+            return [{ type: 'image', source: { type: 'base64', media_type: '', data: 'not valid base64\n' } }];
+          },
+          notify() {},
+        },
+      });
+      const outcome = await Promise.race([worker.exited, sawUnhandled.promise]);
+      if (outcome === 'unhandled') await worker.kill();
+      expect(unhandled).toEqual([]);
+      expect(outcome).not.toBe('unhandled');
+      expect(outcome).not.toBe(0);
+      expect(redact).toHaveBeenCalledWith(expect.stringMatching(/\[worker\].*connector\.call/u));
+      expect(errorLog).toHaveBeenCalledWith(expect.stringContaining('[REDACTED]'));
+      expect(errorLog).not.toHaveBeenCalledWith(expect.stringContaining('connector.call'));
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+});

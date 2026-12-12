@@ -1,12 +1,14 @@
 import { PassThrough } from 'node:stream';
-import { mkdirSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createConnectorProbe, probeStdioSession, serverConnectorProbe } from './connectors';
+import { connectorEnvironment, createConnectorProbe, probeStdioSession, serverConnectorProbe } from './connectors';
 import { DockerDriver } from '../env/dockerDriver';
-import { environmentLimits, validateLimits, type EnvHandle, type Limits } from '../env/driver';
+import { connectorEnvironmentLimits, validateLimits, type EnvHandle, type Limits } from '../env/driver';
+import { RunscDriver } from '../env/runscDriver';
+import { setTaskFolderGrant } from '../env/taskFolders';
 import { testDir } from '../testing/fixtures';
 
 describe('connector placement', () => {
@@ -53,20 +55,18 @@ describe('connector placement', () => {
     expect(stdio.mock.calls[0][1].aborted).toBe(true);
   });
 
-  it('marks a connector local when its probe fails for any reason, so the rest of a migration goes on', async () => {
+  it('propagates environment failures and keeps a malformed HTTP connector local', async () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     const stdio = vi.fn(async () => { throw new RangeError('Invalid environment limits'); });
     const probe = createConnectorProbe({ resolve: vi.fn(), stdio });
-    await expect(probe({ transport: 'stdio', name: 'Bridge', command: 'npx' })).resolves.toEqual({
-      status: 'localOnly', reason: 'probeFailed',
-    });
+    await expect(probe({ transport: 'stdio', name: 'Bridge', command: 'npx' })).rejects.toThrow('Invalid environment limits');
     await expect(probe({ transport: 'http', name: 'Broken', url: 'not an address' })).resolves.toEqual({
       status: 'localOnly', reason: 'probeFailed',
     });
-    expect(error).toHaveBeenCalledTimes(2);
+    expect(error).toHaveBeenCalledTimes(1);
   });
 
-  it('sizes the probe environment against the memory the Docker runtime has, which can be less than the host has', async () => {
+  it('uses the fixed connector limits even on a Docker runtime with less memory than the host', async () => {
     const dir = testDir();
     // Docker Desktop runs containers in a virtual machine with less memory than the computer.
     const runtimeMemory = 3 * 2 ** 30 + 12_345;
@@ -76,13 +76,12 @@ describe('connector placement', () => {
       sized.resolve(opts.limits);
       throw new Error('Stop after sizing');
     });
-    vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       const probe = serverConnectorProbe({ dataDir: dir.path }, 'test-image', async () => driver);
-      await probe({ transport: 'stdio', name: 'Bridge', command: 'npx' });
+      await expect(probe({ transport: 'stdio', name: 'Bridge', command: 'npx' })).rejects.toThrow('Stop after sizing');
       const limits = await sized.promise;
-      expect(limits).toEqual(environmentLimits(runtimeMemory));
-      expect(() => validateLimits(limits, driver.totalMemoryBytes)).not.toThrow();
+      expect(limits).toEqual(connectorEnvironmentLimits());
+      expect(() => validateLimits(limits, driver.totalMemoryBytes, 'connector')).not.toThrow();
     } finally {
       dir.remove();
     }
@@ -122,6 +121,26 @@ describe('connector placement', () => {
     }
   });
 
+  it.each(['cancelled', 'failed'])('distinguishes %s driver selection at the probe deadline', async mode => {
+    vi.useFakeTimers();
+    const dir = testDir();
+    try {
+      const probe = serverConnectorProbe({ dataDir: dir.path }, 'v1', signal => new Promise((_, reject) => {
+        signal.addEventListener('abort', () => {
+          reject(mode === 'cancelled' ? new Error('aborted', { cause: signal.reason }) : new Error('selection failed'));
+        }, { once: true });
+      }));
+      const pending = probe({ transport: 'stdio', name: 'Pending selection', command: 'node' });
+      const result = Promise.allSettled([pending]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await result).toMatchObject([mode === 'cancelled'
+        ? { status: 'fulfilled', value: { status: 'localOnly', reason: 'timeout' } }
+        : { status: 'rejected', reason: { message: 'selection failed' } }]);
+    } finally {
+      dir.remove();
+    }
+  });
+
   it('runs no stdio connector on a daemon started without task environments', async () => {
     const select = vi.fn();
     const probe = serverConnectorProbe({ dataDir: '/var/lib/abu' }, undefined, select);
@@ -153,6 +172,97 @@ describe('connector placement', () => {
     } finally {
       processExit.resolve(0);
       await server.close();
+    }
+  });
+
+  it('cancels a stdio probe blocked writing notifications/initialized', async () => {
+    vi.useFakeTimers();
+    const stdin = new PassThrough({ highWaterMark: 1 });
+    const stdout = new PassThrough();
+    const exit = Promise.withResolvers<number>();
+    const abort = new AbortController();
+    const server = new McpServer({ name: 'Example', version: '1.0.0' });
+    await server.connect(new StdioServerTransport(stdin, stdout));
+    stdout.once('data', () => stdin.cork());
+    try {
+      let result: boolean | undefined;
+      const probe = probeStdioSession({
+        stdin, stdout, stderr: new PassThrough(), exit: exit.promise, terminate: async () => exit.resolve(0),
+      }, abort.signal).then(value => { result = value; });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(stdin.writableNeedDrain).toBe(true);
+      abort.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      const beforeDrain = result;
+      stdin.uncork();
+      await probe;
+      expect(beforeDrain).toBe(false);
+    } finally {
+      exit.resolve(0);
+      await server.close();
+    }
+  });
+
+  it('sizes connectorEnvironment at 1 GiB memory and 1 CPU', () => {
+    expect(connectorEnvironment('connector-x', 'v1').limits).toEqual({
+      cpus: 1, pids: 1024, memoryBytes: 2 ** 30, upperBytes: 20 * 2 ** 30,
+    });
+  });
+
+  it('grants access before removing a probe folder under RunscDriver and leaves it when grant fails', async () => {
+    const dir = testDir();
+    mkdirSync(join(dir.path, 'workspaces'));
+    const driver = new RunscDriver();
+    const order: string[] = [];
+    let createdId = '';
+    const gate = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    vi.spyOn(driver, 'create').mockImplementation(async (envId) => {
+      createdId = envId;
+      const subdir = join(dir.path, 'workspaces', envId, 'cache');
+      mkdirSync(subdir);
+      writeFileSync(join(subdir, 'state'), 'x');
+      return {
+        exec: () => {
+          const stdin = new PassThrough();
+          const stdout = new PassThrough();
+          const stderr = new PassThrough();
+          const exit = Promise.resolve(0);
+          stdout.end();
+          return { stdin, stdout, stderr, exit, terminate: async () => {} };
+        },
+        destroy: async () => {},
+      } as unknown as EnvHandle;
+    });
+    setTaskFolderGrant(async (dataDir, root, id) => {
+      expect(root).toBe('workspaces');
+      expect(existsSync(join(dataDir, root, id))).toBe(true);
+      order.push(`grant:start:${id}`);
+      entered.resolve();
+      await gate.promise;
+      expect(existsSync(join(dataDir, root, id))).toBe(true);
+      order.push(`grant:end:${id}`);
+    });
+    try {
+      const probe = serverConnectorProbe({ dataDir: dir.path }, 'v1-d0', async () => driver);
+      const pending = probe({ transport: 'stdio', name: 'Probed', command: 'node' }).then((result) => {
+        order.push(`removed:${createdId}`);
+        return result;
+      });
+      await entered.promise;
+      await Promise.resolve();
+      expect(existsSync(join(dir.path, 'workspaces', createdId))).toBe(true);
+      gate.resolve();
+      await expect(pending).resolves.toEqual({ status: 'localOnly', reason: 'startupFailed' });
+      expect(order).toEqual([`grant:start:${createdId}`, `grant:end:${createdId}`, `removed:${createdId}`]);
+      expect(readdirSync(join(dir.path, 'workspaces'))).toEqual([]);
+
+      setTaskFolderGrant(async () => { throw new Error('envctl grant failed'); });
+      await expect(probe({ transport: 'stdio', name: 'Denied', command: 'node' })).rejects.toThrow('envctl grant failed');
+      expect(existsSync(join(dir.path, 'workspaces', createdId))).toBe(true);
+    } finally {
+      setTaskFolderGrant(undefined);
+      dir.remove();
     }
   });
 });

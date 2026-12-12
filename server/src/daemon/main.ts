@@ -17,11 +17,12 @@ import { defaultVersions, startLinkServices, type LinkServices } from '../link/s
 import type { ServerVersions } from '../link/session';
 import type { RuntimeEnvDriver } from '../env/driver';
 import { EgressProxy } from '../env/egressProxy';
-import { selectEnvDriver } from '../env/select';
+import { selectEnvDriver, selectProbeDriver } from '../env/select';
 import { AdminError, prepareAdminDirectory, startAdminSocket, type AdminHandler, type AdminSocket } from './adminSocket';
 import { listDeviceTools } from './connectors';
 import { registerRunMethods, RunService, startedRunService } from './runs';
-import { registerMigrationMethods } from './migration';
+import type { SelectConnectorDriver } from './runConnectors';
+import { readMigratedConnectors, registerMigrationMethods } from './migration';
 import { libraryStagingDirectory } from './library';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
 import { holdWorkingFolder } from './heldFolder';
@@ -89,6 +90,8 @@ export interface DaemonOptions {
 
 export interface RunsConfig {
   envDriver: (dataDir: string) => RuntimeEnvDriver;
+  /** The driver of connector environments, chosen as the connector probe chooses it. */
+  connectorDriver: SelectConnectorDriver;
   imageVersion: string;
   workerPath: string;
   resourceDir: string;
@@ -165,6 +168,9 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   let freezingUpdate = false;
   let changingRelay = false;
   const driver = options.runs?.envDriver(options.dataDir);
+  // Register before startup cleanup: runsc tasks and connectors write as uid 1000.
+  setTaskFolderGrant(driver instanceof RunscDriver ? (_dataDir, root, id) =>
+    envctlGrantAccess({ workspace: { kind: root === 'cloud-folders' ? 'cloudFolder' : 'upload', id } }) : undefined);
   let stopStorage: (() => Promise<void>) | undefined;
   let automation: AutomationService | undefined;
   const address = () => gate && ({
@@ -242,6 +248,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir,
       // What the paired desktops synced, read again for each run.
       settings: () => readWorkerSettings(store), deviceTools: () => listDeviceTools(store),
+      connectors: () => readMigratedConnectors(store), connectorDriver: options.runs.connectorDriver,
       deviceSessions: () => link.registry, egress: (envId) => new EgressProxy(envId),
       onRunEnded: (conversationId) => markWriteBackPending(store, conversationId),
     }, pauseDispatch || trialPending);
@@ -254,10 +261,6 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       await once(localWebhook, 'listening');
     }
   }
-  // The server container runs Docker tasks' folders as root; runsc tasks write as uid 1000, so envctl
-  // measures them and opens them to the daemon before it reads, packs or deletes them itself.
-  setTaskFolderGrant(driver instanceof RunscDriver ? (_dataDir, root, id) =>
-    envctlGrantAccess({ workspace: { kind: root === 'cloud-folders' ? 'cloudFolder' : 'upload', id } }) : undefined);
   // A restore writes task folders as the daemon's account; tasks of both drivers run as 1000:1000.
   setRestoredFolderOwner(driver instanceof RunscDriver
     ? (_dataDir, root, id) => envctlAdoptRestored({ kind: root === 'cloud-folders' ? 'cloudFolder' : 'upload', id })
@@ -534,6 +537,7 @@ export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: stri
     versions: defaultVersions(serverVersion),
     runs: {
       envDriver: selectEnvDriver,
+      connectorDriver: selectProbeDriver,
       imageVersion: required(DAEMON_REQUIRED_ENV.envImageVersion),
       workerPath,
       resourceDir: required(DAEMON_REQUIRED_ENV.resourceDir),

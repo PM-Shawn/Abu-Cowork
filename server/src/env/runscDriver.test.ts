@@ -1,10 +1,11 @@
+import { lstatSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { duplexPair } from 'node:stream';
 import { createConnection, type Socket } from 'node:net';
 import { totalmem } from 'node:os';
-import { lstatSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { cgroupState, EnvctlFailure, EnvctlVersionMismatch, envctlAddWorkspaceBytes, envctlAdoptRestored, envctlGrantAccess, envctlRequest, envctlSocket, envctlUsage, RunscDriver } from './runscDriver';
-import { environmentLimits } from './driver';
+import { connectorEnvironmentLimits, environmentLimits } from './driver';
 import { decodeFrames, encodeFrame } from './frames';
 
 vi.mock('node:net', async original => ({ ...await original<typeof import('node:net')>(), createConnection: vi.fn() }));
@@ -66,7 +67,7 @@ it('creates through envctl with the requested quota and uses a separate connecti
     });
     return client as Socket;
   });
-  const limits = { ...environmentLimits(totalmem()), upperBytes: 64 * 2 ** 20 };
+  const limits = { ...connectorEnvironmentLimits(), upperBytes: 64 * 2 ** 20 };
   const workspace = { kind: 'empty' as const, id: 'files' };
   const env = await new RunscDriver().create('task', { workspace, limits, imageVersion: 'v2', imageKind: 'connector' });
   expect(operations[0]).toEqual({ op: 'create', envId: 'task', workspace, imageVersion: 'v2', imageKind: 'connector',
@@ -133,6 +134,78 @@ it('ends a command that still runs when its environment is deleted', async () =>
   onTestFinished(() => env.destroy());
   const holder = env.exec(['sleep', '600'], { cwd: '/workspace', env: {} });
   ended.push(holder.exit.then(code => `exit ${code}`, (error: Error) => error.message));
+});
+
+it('lists environments by their bundles and deletes one through envctl', async () => {
+  mkdirSync(resolve('.agent'), { recursive: true });
+  const dataDir = mkdtempSync(resolve('.agent/runsc-driver-'));
+  try {
+    const driver = new RunscDriver();
+    expect(await driver.listEnvironments(dataDir, 'connector-')).toEqual([]);
+    for (const name of ['connector-a', 'task-b', '.removed']) mkdirSync(join(dataDir, 'envs', name), { recursive: true });
+    expect(await driver.listEnvironments(dataDir, 'connector-')).toEqual(['connector-a']);
+    expect(driver.probeDirectories(dataDir)).toEqual([join(dataDir, 'workspaces')]);
+
+    const requests: Record<string, unknown>[] = [];
+    vi.mocked(createConnection).mockImplementation(() => {
+      const [client, peer] = duplexPair();
+      peer.once('data', bytes => {
+        requests.push(JSON.parse(bytes.toString()));
+        const response = Buffer.from('{"ok":true}');
+        const size = Buffer.alloc(4);
+        size.writeUInt32BE(response.length);
+        peer.end(Buffer.concat([size, response]));
+      });
+      return client as Socket;
+    });
+    await driver.remove('connector-a');
+    expect(requests).toEqual([{ op: 'delete', envId: 'connector-a' }]);
+    await expect(driver.remove('../task')).rejects.toThrow('Invalid environment identifier');
+  } finally {
+    rmSync(dataDir, { recursive: true });
+  }
+});
+
+it('keeps the environment wire open when the creation signal aborts after create succeeded', async () => {
+  vi.mocked(createConnection).mockImplementation(() => {
+    const [client, peer] = duplexPair();
+    peer.once('data', bytes => {
+      const req = JSON.parse(bytes.toString());
+      const response = Buffer.from('{"ok":true}');
+      const size = Buffer.alloc(4);
+      size.writeUInt32BE(response.length);
+      peer.write(Buffer.concat([size, response]));
+      if (req.op === 'exec') {
+        peer.on('data', buffer => {
+          for (const frame of decodeFrames(buffer).frames) {
+            const op = JSON.parse(frame.payload.toString()).op;
+            peer.write(encodeFrame({ channel: 0, id: frame.id, payload: Buffer.from(JSON.stringify({ result: op === 'list' ? [] : null })) }));
+          }
+        });
+      } else peer.end();
+    });
+    return client as Socket;
+  });
+  const abort = new AbortController();
+  const env = await new RunscDriver().create('connector-live', {
+    workspace: { kind: 'empty', id: 'files' },
+    imageVersion: 'v2',
+    imageKind: 'connector',
+    limits: connectorEnvironmentLimits(),
+  }, abort.signal);
+  try {
+    abort.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+    expect(await env.file.list({ root: 'home', path: '.' })).toEqual([]);
+  } finally {
+    await env.destroy();
+  }
+});
+
+it('requests grantAccess from envctl for a connector workspace', async () => {
+  const requests: Record<string, unknown>[] = [];
+  replyWith(requests, [{ ok: true }]);
+  await envctlGrantAccess({ workspace: { kind: 'upload', id: 'connector-1' } });
+  expect(requests).toEqual([{ op: 'grantAccess', workspace: { kind: 'upload', id: 'connector-1' } }]);
 });
 
 function replyWith(requests: Record<string, unknown>[], replies: Record<string, unknown>[]) {

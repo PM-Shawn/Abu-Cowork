@@ -41,6 +41,18 @@ export const deviceTool = z.strictObject({
   externalEffect: externalEffect.optional(),
 });
 
+/**
+ * A tool of a connector brought to the server. The daemon holds the connection and its
+ * credentials; the worker calls the tool through `connector.call`.
+ */
+export const serverTool = z.strictObject({
+  name: id,
+  description: z.string(),
+  inputSchema: jsonObject,
+  location: z.literal('server'),
+  externalEffect: z.enum(['none', 'always']),
+});
+
 const startParams = z.strictObject({
   runId: id,
   conversationId: id,
@@ -61,6 +73,7 @@ const startParams = z.strictObject({
   projectKey: id.optional(),
   envId: id,
   deviceTools: z.array(deviceTool),
+  serverTools: z.array(serverTool),
 }).refine(({ mode, message }) => mode === 'resume' || message !== undefined, {
   message: 'A new run carries its opening message',
 });
@@ -151,6 +164,13 @@ export const daemonMethods = {
     params: z.strictObject(localStepFields),
     result: localStepResult,
   },
+  // One call of a `serverTools` entry. A failure is `requestDenied` when the connector
+  // answered or nothing was sent, `outcomeUnknown` when a call that may change outside
+  // data was sent and no answer came.
+  'connector.call': {
+    params: z.strictObject({ toolUseId: id, name: id, input: jsonObject }),
+    result: toolResult,
+  },
   'run.settled': {
     params: z.strictObject({ stopReason, roundsUsed: uint, error: z.string().optional() }),
     result: ack,
@@ -174,6 +194,7 @@ export type WorkerMethod = keyof typeof workerMethods;
 export type DaemonMethod = keyof typeof daemonMethods;
 export type WorkerStartParams = z.output<typeof startParams>;
 export type DeviceToolDefinition = z.output<typeof deviceTool>;
+export type ServerToolDefinition = z.output<typeof serverTool>;
 export type EnvFileParams = z.output<typeof fileParams>;
 export type WaitKind = z.output<typeof waitKind>;
 

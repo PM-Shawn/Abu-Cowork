@@ -12,10 +12,10 @@ export type TaskFolderGrant = (dataDir: string, root: Root, id: string) => Promi
 export const taskFolderConflict = '任务正在修改文件夹，请稍后重试';
 
 /**
- * With the runsc driver, tasks write their folders as uid 1000 and may close them to every other
- * account, and the daemon runs as abu without capabilities. Before the daemon itself reads, packs,
- * replaces or deletes a task or cloud folder, envctl gives the abu group what the task account has
- * there. The daemon sets this once it uses the runsc driver; with Docker it runs as root and with
+ * With the runsc driver, environments write their folders as uid 1000 and may close them to every
+ * other account, while the daemon runs as abu without capabilities. Before the daemon reads, packs,
+ * replaces or deletes a task, cloud or connector folder, envctl gives the abu group what the task account has
+ * there. The daemon sets this when using the runsc driver; with Docker it runs as root and with
  * the local test driver it writes the folders itself, so nothing is set.
  */
 let grant: TaskFolderGrant | undefined;

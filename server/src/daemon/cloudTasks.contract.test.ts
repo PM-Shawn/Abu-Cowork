@@ -26,7 +26,7 @@ import { DATA_EPOCH_SQL } from '../store/settings';
 import { testStore } from '../testing/fixtures';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
 import { createResults, registerResultMethods } from './results';
-import { LocalEnvDriver } from './testing/localEnvDriver';
+import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
 import { bulkUpload, memoryBulk, openFileSession, type FileSession } from './testing/fileServer';
 import { RunService, type EnqueueRequest } from './runs';
 import { createUploads, registerUploadMethods, RESERVED_BYTES } from './uploads';
@@ -143,6 +143,7 @@ it('answers tasks.send with the shared noModelConfigured error when neither the 
   const events = createEventLog(fixture.store);
   const service = await RunService.start({
     store: fixture.store, events: () => events, deviceTools: () => [],
+    connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(fixture.store.dataDir, 'connector-environments')),
     settings: () => ({ revision: 1, settings: { language: 'en-US', permissionMode: 'standard' } }),
     cpus: 2, totalMemoryBytes: 4 * 1024 ** 3, imageVersion: 'test', resourceDir: fixture.store.dataDir,
     envDriver: new LocalEnvDriver(join(fixture.store.dataDir, 'env')), workerPath: join(fixture.store.dataDir, 'worker.mjs'),

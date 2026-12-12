@@ -20,7 +20,7 @@ import { INCOMING, removeAfterCommit, renameAfterCommit, requireFinishedFileOps 
 import { GOAL_FILENAME } from './goals';
 import { handoffCheckpoint, restoreHeldRun, stagedLedger } from './heldRuns';
 import { checkMirrorQuota, conversationEntry, conversationFileSize, mirrorFitsQuota, mirrorStorageSize, PENDING_MIRROR_PREFIX, recordMirrorCursor, writeConversationFile } from './mirrors';
-import { workspaceDirectory } from './workspaces';
+import { rejectReservedConversationId, workspaceDirectory } from './workspaces';
 
 type Bundle = z.output<typeof methods['handoff.toCloud']['params']>['package'];
 type Changes = z.output<typeof methods['results.changes']['result']>['changes'];
@@ -143,7 +143,10 @@ function portableStep(store: Store, id: string, ledger: string) {
 
 export function registerHandoffMethods(router: MethodRouter, store: Store, service: () => RunService, events: EventLog,
   changes: (id: string) => Promise<Changes>) {
-  const finished = ({ conversationId }: { conversationId: string }) => requireFinishedFileOps(store, conversationId);
+  const finished = ({ conversationId }: { conversationId: string }) => {
+    rejectReservedConversationId(conversationId);
+    requireFinishedFileOps(store, conversationId);
+  };
   for (const method of ['handoff.readCopy', 'handoff.toCloud', 'handoff.pending.read', 'handoff.toDevice.request', 'handoff.cancel',
     'handoff.reclaim', 'handoff.release', 'handoff.toDevice.complete'] as const) router.guard(method, finished);
   function bundle(id: string, preparing = false): Bundle {
@@ -175,6 +178,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
   }
 
   router.register('handoff.settle', ({ conversationId, locationRevision: base, requestId }, { device }) => store.transaction(() => {
+    rejectReservedConversationId(conversationId);
     // The computer writes the conversation again only where no other place can: when the server
     // shows it on that computer, or when the transfer certainly did not happen.
     const place = (id: string) => store.db.prepare('SELECT location,device_id FROM conversations WHERE id=? AND deleted_at IS NULL').get(id);
@@ -244,6 +248,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     const ledger = packet.files['messages.jsonl'];
     if (projectLedger({ ledgerText: ledger, snapshotText: null }).corruptCount) throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid conversation ledger');
     if (uploadId) {
+      rejectReservedConversationId(uploadId);
       const claim = store.db.prepare("UPDATE uploads SET target_id=? WHERE id=? AND device_id=? AND state='committed' AND target_id IS NULL")
         .run(id, uploadId, device.deviceId);
       if (!claim.changes) throw new RpcFailure(RpcErrorCode.invalidParams, 'Upload unavailable');

@@ -1,5 +1,6 @@
 import {
-  acquireEnvironment, destroyEnvironment, environmentId, environmentLimits, proxyEnvironment, validateLimits, withProbeDirectory,
+  acquireEnvironment, connectorEnvironmentLimits, CONNECTOR_MEMORY_BYTES, destroyEnvironment, environmentId, environmentLimits,
+  proxyEnvironment, removeProbeDirectory, validateLimits, withProbeDirectory,
   type EnvDriver, type EnvHandle, type ImageKind, type RuntimeEnvDriver, type Workspace,
 } from './driver';
 import { chmod, lstat, mkdir, readdir, rename, rm } from 'node:fs/promises';
@@ -7,10 +8,14 @@ import { posix } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { parseArgs, promisify } from 'node:util';
 import { get } from 'node:http';
-import { addAbortSignal, duplexPair } from 'node:stream';
+import { duplexPair } from 'node:stream';
 import { json } from 'node:stream/consumers';
 import { attachEnvironment } from './frames';
 import { EgressProxy } from './egressProxy';
+
+function abortError(signal: AbortSignal): Error {
+  return Object.assign(new Error('The operation was aborted', { cause: signal.reason }), { name: 'AbortError' });
+}
 
 export function taskRuntime(configured: string | undefined, installed: readonly string[]): 'runsc' | 'runc' {
   if (configured !== 'runsc' && configured !== 'runc') throw new Error('ABU_TASK_RUNTIME must specify runsc or runc');
@@ -38,7 +43,8 @@ export function dockerCreateArgs(
   id: string, runtime: 'runsc' | 'runc', version: string, imageKind: ImageKind, workspace: Workspace,
   totalBytes: number, supportsQuota: boolean, data: DataMount = { hostDirectory: '/var/lib/abu' }, upperBytes = 20 * 2 ** 30,
 ): string[] {
-  const { memoryBytes, cpus, pids } = environmentLimits(totalBytes);
+  const hostLimits = environmentLimits(totalBytes);
+  const { memoryBytes, cpus, pids } = imageKind === 'connector' ? connectorEnvironmentLimits() : hostLimits;
   if (runtime !== 'runsc' && runtime !== 'runc') throw new Error('Invalid task runtime');
   if (imageKind !== 'task' && imageKind !== 'connector') throw new Error('Invalid image kind');
   if (!['upload', 'empty', 'cloudFolder'].includes(workspace.kind)) throw new Error('Invalid workspace kind');
@@ -146,9 +152,12 @@ function verifyConfig(container: Container, runtime: string) {
   const networks = Object.keys(container.NetworkSettings.Networks ?? {});
   check('Networks', networks.every(name => name === 'none') &&
     (!['running', 'paused'].includes(container.State.Status) || networks.length === 1));
-  check('Memory', host.Memory > 0 && String(host.Memory) === values.memory);
+  const image = args.at(-1) ?? '';
+  const isConnector = image.startsWith('abu-connector:');
+  const expectedCpus = isConnector ? 1 : 2;
+  check('Memory', host.Memory > 0 && String(host.Memory) === values.memory && (!isConnector || host.Memory === CONNECTOR_MEMORY_BYTES));
   check('MemorySwap', host.MemorySwap === host.Memory && String(host.MemorySwap) === values['memory-swap']);
-  check('NanoCpus', host.NanoCpus === 2e9 && values.cpus === '2');
+  check('NanoCpus', host.NanoCpus === expectedCpus * 1e9 && values.cpus === String(expectedCpus));
   check('PidsLimit', host.PidsLimit === 1024 && values['pids-limit'] === '1024');
   const storage = Object.entries(host.StorageOpt ?? {});
   check('StorageOpt', values['storage-opt'] === undefined ? !storage.length :
@@ -229,6 +238,24 @@ export class DockerDriver implements RuntimeEnvDriver {
         return await run();
       }));
   }
+  removeProbeDirectory(base: string, id: string) {
+    return removeProbeDirectory(base, id);
+  }
+  probeDirectories(dataDir: string) {
+    return [posix.join(dataDir, 'workspaces'), posix.join(dataDir, 'envs')];
+  }
+  /** Every environment is a container labelled with its id, from creation until deletion. */
+  async listEnvironments(_dataDir: string, prefix: string) {
+    const labels = await this.docker('container', 'ls', '--all', '--filter', 'label=' + taskLabel, '--format', `{{.Label "${taskLabel}"}}`);
+    return labels.split('\n').filter(id => id.startsWith(prefix));
+  }
+  async remove(envId: string) {
+    const [container]: Container[] = JSON.parse(await this.docker('container', 'inspect', environmentId(envId)));
+    if (!container || container.Config.Labels?.[taskLabel] !== envId || !/^[0-9a-f]{64}$/u.test(container.Id)) {
+      throw new Error('Unexpected Docker container');
+    }
+    await this.docker('rm', '--force', container.Id);
+  }
 
   // Every container starts the agent from a copy in the data directory, where no task mount
   // reaches it. The copy comes out of the task image the first time a version is used.
@@ -275,7 +302,7 @@ export class DockerDriver implements RuntimeEnvDriver {
   }
 
   private async createContainer(id: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal) {
-    validateLimits(opts.limits, this.totalMemoryBytes);
+    validateLimits(opts.limits, this.totalMemoryBytes, opts.imageKind);
     const args = dockerCreateArgs(id, this.runtime, opts.imageVersion, opts.imageKind, opts.workspace, this.totalMemoryBytes, this.quota, this.mount, opts.limits.upperBytes);
     const binding = JSON.stringify(args);
     args.splice(-1, 0, '--label', taskLabel + '=' + id, '--label', bindingLabel + '=' + binding);
@@ -400,8 +427,20 @@ export class DockerDriver implements RuntimeEnvDriver {
     }, new EgressProxy(id));
     const ready = handle.ready();
     void ready.then(undefined, error => wire.destroy(error));
-    if (signal) addAbortSignal(signal, wire);
-    if (attached) { attach(); await ready; }
+    if (attached) {
+      const onAbort = () => { wire.destroy(abortError(signal!)); };
+      if (signal?.aborted) {
+        onAbort();
+        await ready;
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
+      try {
+        attach();
+        await ready;
+      } finally {
+        signal?.removeEventListener('abort', onAbort);
+      }
+    }
     return handle;
   }
 }

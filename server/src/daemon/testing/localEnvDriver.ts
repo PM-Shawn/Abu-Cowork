@@ -1,10 +1,11 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { PassThrough, type Duplex } from 'node:stream';
 import type { DirEntry, EnvDriver, EnvHandle, EnvPath, ExecSession, Limits, RuntimeEnvDriver, Workspace } from '../../env/driver';
-import { environmentId } from '../../env/driver';
+import { environmentId, removeProbeDirectory, withProbeDirectory } from '../../env/driver';
 
 // A task environment for daemon tests on a machine without envctl or Docker: three
 // directories stand in for `/workspace`, `/home/abu` and the read-only
@@ -95,7 +96,11 @@ export class LocalEnvDriver implements RuntimeEnvDriver {
 
   async destroy(envId: string): Promise<void> {
     environmentId(envId);
-    for (const child of this.environments.get(envId)?.processes ?? []) child.kill('SIGKILL');
+    await Promise.all([...(this.environments.get(envId)?.processes ?? [])].map((child) => {
+      const closed = once(child, 'close');
+      child.kill('SIGKILL');
+      return closed;
+    }));
     await fs.rm(path.join(this.root, envId), { recursive: true, force: true });
     this.environments.delete(envId);
   }
@@ -135,7 +140,9 @@ export class LocalEnvDriver implements RuntimeEnvDriver {
         });
         environment.processes.add(child);
         queueMicrotask(this.onExec);
+        let exited = false;
         const exit = new Promise<number>((resolve, reject) => child.once('close', (code, signal) => {
+          exited = true;
           environment.processes.delete(child);
           if (signal === 'SIGKILL' && environment.state === 'reclaimed') reject(new Error('Environment disconnected'));
           else resolve(code ?? 128);
@@ -146,6 +153,8 @@ export class LocalEnvDriver implements RuntimeEnvDriver {
           stderr: child.stderr!.pipe(new PassThrough()),
           exit,
           terminate: async () => {
+            if (exited || child.exitCode !== null || child.signalCode !== null) throw new Error('Unknown command');
+            usable();
             // ESRCH: every process of the group has already exited.
             try { process.kill(-child.pid!, 'SIGTERM'); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
           },
@@ -193,5 +202,44 @@ export class LocalEnvDriver implements RuntimeEnvDriver {
       memoryCurrent: async () => environment.memoryBytes,
       destroy: () => this.destroy(envId),
     };
+  }
+}
+
+/**
+ * The connector environment's driver for daemon tests: a local environment that, like
+ * envctl, gets its folder in the data directory's `workspaces` for the environment's life.
+ */
+export class LocalConnectorDriver extends LocalEnvDriver {
+  /** Every environment it created, in order. */
+  readonly created: string[] = [];
+
+  constructor(root: string, memoryBytes?: number, onExec?: () => void, dataDir?: string) {
+    super(root, { memoryBytes, onExec, dataDir });
+  }
+
+  override async create(envId: string, opts?: Parameters<EnvDriver['create']>[1]): Promise<EnvHandle> {
+    this.created.push(envId);
+    return super.create(envId, opts);
+  }
+
+  withProbeDirectories<T>(dataDir: string, envId: string, run: () => Promise<T>): Promise<T> {
+    return withProbeDirectory(path.join(dataDir, 'workspaces'), envId, run);
+  }
+
+  removeProbeDirectory(base: string, envId: string): Promise<void> {
+    return removeProbeDirectory(base, envId);
+  }
+
+  probeDirectories(dataDir: string): string[] {
+    return [path.join(dataDir, 'workspaces')];
+  }
+
+  async listEnvironments(_dataDir: string, prefix: string): Promise<string[]> {
+    return [...this.environments.keys()].filter(id => id.startsWith(prefix));
+  }
+
+  async remove(envId: string): Promise<void> {
+    await (await this.open(envId)).destroy();
+    this.log.push(`remove:${envId}`);
   }
 }

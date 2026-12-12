@@ -39,4 +39,15 @@ describe('reclaimForStart', () => {
     });
     expect(result).toEqual(['a', 'b']);
   });
+
+  it('counts running connector environments at 1 GiB each when reclaiming paused task environments', async () => {
+    const reclaimed: string[] = [];
+    // On 4 GB (budget 3.5 GiB): 1 starting task (3 GiB) + 1 connector (1 GiB) + paused (0.2 GiB) = 4.2 GiB > 3.5 GiB.
+    const result = await reclaimForStart({
+      running: 0, totalMemoryBytes: 4 * GIB, paused: [paused('a', 1, 0.2 * GIB, reclaimed)],
+      connectors: 1,
+    } as Parameters<typeof reclaimForStart>[0] & { connectors: number });
+    expect(result).toEqual(['a']);
+    expect(reclaimed).toEqual(['a']);
+  });
 });

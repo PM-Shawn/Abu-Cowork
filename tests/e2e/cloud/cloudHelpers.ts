@@ -34,6 +34,26 @@ const ENV_IMAGE_VERSION = 'e2e';
 const TASK_IMAGE_DOCKERFILE = path.join('tests', 'e2e', 'cloud', 'task-image.Dockerfile');
 const run = promisify(execFile);
 
+/** Use the daemon's own wait transactions at a boundary between two published events. */
+export async function withWaitStore<T>(server: CloudServer, work: (
+  store: import('../../../server/src/store/store').Store,
+  waits: typeof import('../../../server/src/daemon/waits'),
+) => T): Promise<T> {
+  const { runnerImport } = await import('vite');
+  const { module: { openStore } } = await runnerImport<typeof import('../../../server/src/store/store')>(
+    path.join(REPO_ROOT, 'server/src/store/store.ts'), { configFile: false },
+  );
+  const { module: waits } = await runnerImport<typeof import('../../../server/src/daemon/waits')>(
+    path.join(REPO_ROOT, 'server/src/daemon/waits.ts'), { configFile: false },
+  );
+  const store = openStore(path.join(server.dataDir, 'abu.db'));
+  try {
+    return work(store, waits);
+  } finally {
+    store.close();
+  }
+}
+
 /** Builds the server program and its task worker once per spec file. */
 export function buildCloudServer(): void {
   execFileSync(process.execPath, ['scripts/build-server.mjs'], { cwd: REPO_ROOT, stdio: 'ignore' });

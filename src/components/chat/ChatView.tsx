@@ -1998,6 +1998,7 @@ export default function ChatView({
             <CloudTaskStatus
               key={activeConv.id}
               conversationId={activeConv.id}
+              onArrivedWithoutFocus={setArrivedQuestion}
               onRunHere={(text) => { void runAgentLoopDispatched(activeConv.id, text, { initiatedBy: 'user' }); }}
             />
           )}

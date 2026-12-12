@@ -1,5 +1,12 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { JSONType } from 'zod';
+import type { CloudWaitingFor } from './cloudTaskStore';
+
+const listed = {
+  id: 'cloud', title: 'Drafts', location: 'cloud', locationCurrent: true, status: 'waiting', updatedAt: 1,
+  waitingFor: 'approval', pending: { id: 'a', revision: 0, detail: { command: 'rm a' } },
+} as const;
 
 describe('cloud tasks on this computer', () => {
   beforeEach(() => {
@@ -34,6 +41,57 @@ describe('cloud tasks on this computer', () => {
     const { localIdForCloud } = await import('./cloudTaskStore');
     expect(localIdForCloud({ 'local-1': 'cloud-1', 'local-2': 'cloud-2' }, 'cloud-2')).toBe('local-2');
     expect(localIdForCloud({ 'local-1': 'cloud-1' }, 'cloud-9')).toBeUndefined();
+  });
+
+  it.each<[CloudWaitingFor, Record<string, JSONType>]>([
+    ['approval', { command: 'rm a' }],
+    ['question', { payload: { questions: [{ question: 'Which folder?' }] } }],
+    ['outcome', { userText: 'Send report' }],
+  ])('restores a pending %s from the list alone', async (waitingFor, detail) => {
+    const { useCloudTaskStore } = await import('./cloudTaskStore');
+    useCloudTaskStore.getState().setConversations([{ ...listed, waitingFor, pending: { id: 'item', revision: 3, detail } }]);
+    const current = useCloudTaskStore.getState().conversations.cloud;
+    expect(current).toMatchObject({ waitingFor, pendingId: 'item', pendingRevision: 3, pendingDetail: detail });
+    expect(current).not.toHaveProperty('pending');
+    expect(current.pendingResponse).toBeUndefined();
+  });
+
+  it.each([
+    { id: 'b', revision: 0 },
+    { id: 'a', revision: 1 },
+  ])('clears the response when the list changes the wait to $id at revision $revision', async ({ id, revision }) => {
+    const { useCloudTaskStore } = await import('./cloudTaskStore');
+    const store = useCloudTaskStore.getState();
+    const current = () => useCloudTaskStore.getState().conversations.cloud;
+    store.applyRunState({ conversationId: 'cloud', state: 'waiting', waitingFor: 'approval', pendingId: 'a', pendingRevision: 0 });
+    const previous = current();
+    expect(store.setPendingResponse(previous, 'busy')).toBe(true);
+    store.setConversations([{ ...listed, pending: { id, revision, detail: { command: 'rm b' } } }]);
+    expect(current()).toMatchObject({ pendingId: id, pendingRevision: revision, pendingDetail: { command: 'rm b' } });
+    expect(current().pendingResponse).toBeUndefined();
+    expect(store.setPendingResponse(previous, 'handled')).toBe(false);
+  });
+
+  it('keeps a wait through list refreshes and replaces its identity and detail together', async () => {
+    const { useCloudTaskStore } = await import('./cloudTaskStore');
+    const store = useCloudTaskStore.getState();
+    const current = () => useCloudTaskStore.getState().conversations.cloud;
+    const wait = { conversationId: 'cloud', state: 'waiting', waitingFor: 'approval' } as const;
+    const first = { pendingId: 'a', pendingRevision: 0, pendingDetail: { command: 'rm a' } };
+    const second = { pendingId: 'b', pendingRevision: 3, pendingDetail: { command: 'rm b' } };
+    store.applyRunState({ ...wait, ...first });
+    expect(current()).toMatchObject(first);
+    expect(store.setPendingResponse(current(), 'busy')).toBe(true);
+    store.setConversations([listed]);
+    expect(current()).toMatchObject({ ...first, pendingResponse: 'busy' });
+    expect(store.setPendingResponse(current(), 'handled')).toBe(true);
+    store.setConversations([listed]);
+    expect(current().pendingResponse).toBe('handled');
+    store.applyRunState({ ...wait, ...second });
+    expect(current()).toMatchObject(second);
+    expect(current().pendingResponse).toBeUndefined();
+    store.applyRunState({ conversationId: 'cloud', state: 'running' });
+    expect(current()).toMatchObject({ pendingId: undefined, pendingRevision: undefined, pendingDetail: undefined });
   });
 
   it('drops the waiting reason and queue place once a task moves on', async () => {

@@ -40,7 +40,9 @@ function deps(results: Record<string, unknown>, answers: Partial<Record<CloudAct
 it('finds the v1 conversations this computer has to write back', async () => {
   const result = methods['conversations.list'].result.parse(listed.result);
   expect(result.items.find((item) => item.status === 'queued')).toMatchObject({ queuePosition: 0 });
-  expect(result.items.find((item) => item.status === 'waiting')).toMatchObject({ waitingFor: 'approval' });
+  expect(result.items.find((item) => item.status === 'waiting')).toMatchObject({
+    waitingFor: 'approval', pending: { id: 'approval-1', revision: 2, detail: { summary: 'Deletes files' } },
+  });
   const { value } = deps({ 'conversations.list': result }, { 'writeBack.folder': null });
   expect(await pendingWriteBacks(value)).toEqual([{ conversationId: 'conversation-1', root: '/Users/me/Reports' }]);
 });

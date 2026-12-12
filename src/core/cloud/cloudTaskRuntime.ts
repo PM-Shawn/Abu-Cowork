@@ -19,7 +19,8 @@ import {
 } from '@/stores/cloudTaskStore';
 import { CloudHostError, invokeCloud, type CloudAction } from './bridge';
 import { cloudConnection, type CloudConnection } from './connection';
-import { RpcErrorCode } from '@abu/protocol';
+import { RpcErrorCode, type events } from '@abu/protocol';
+import type { z } from 'zod';
 import { CloudDisconnectedError, CloudRpcError, type CloudEvent, type PairedServer } from './client';
 import { isCloudAttachmentPath, messageWithAttachments, planCloudAttachments } from './attachments';
 import { addAttachmentsToCloudFolder, listCloudFolders } from './cloudFolders';
@@ -369,19 +370,15 @@ export function startCloudTaskWatch(
 
   const handleEvent = (event: CloudEvent) => {
     if (event.type !== 'run.state') return;
-    const payload = event.payload as {
-      conversationId: string;
-      state: CloudRunState;
-      queuePosition?: number;
-      waitingFor?: CloudWaitingFor;
-      pending?: { detail?: Record<string, unknown> };
-    };
+    const payload = event.payload as z.output<typeof events['run.state']>;
     const store = useCloudTaskStore.getState();
     store.applyRunState({
       conversationId: payload.conversationId,
       state: payload.state,
       queuePosition: payload.queuePosition,
       waitingFor: payload.waitingFor,
+      pendingId: payload.pending?.id,
+      pendingRevision: payload.pending?.revision,
       pendingDetail: payload.pending?.detail,
     });
     if (payload.state !== 'finished') return;

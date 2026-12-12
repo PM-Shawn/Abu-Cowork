@@ -35,7 +35,7 @@ import { commandOutputDirectory, commandOutputPath, decideInterruptedTurn, type 
 import { Reminders } from './reminders';
 import { conversationDirectory, makeDirectory, RUN_STATE_FILENAME, RunStateStore, syncDirectory } from './runState';
 import {
-  answerQuestion, beginOperation, cancelPending, completeOperation, decideApproval, enterWait, lookupAnswers, lookupApproval,
+  answerQuestion, beginOperation, cancelPending, completeOperation, currentWait, decideApproval, enterWait, lookupAnswers, lookupApproval,
   markReminded, markUncertain, operationState, pendingItems, resolveOutcome, startedOperations, waitsForPerson, type PendingItem,
 } from './waits';
 import { spawnWorker, WorkerRequestFailure, type WorkerProcess } from './workerProcess';
@@ -553,10 +553,8 @@ export class RunService {
     const run = this.run(runId);
     const state = run.state === 'stoppedForHandoff' ? 'stopped' : run.state;
     if (state === 'waiting') {
-      const item = pendingItems(this.store, runId)[0];
       this.options.events().publishEvent('run.state', run.conversation_id, {
-        conversationId: run.conversation_id, state, waitingFor: item.kind,
-        pending: { id: item.id, revision: item.revision, detail: { ...item.detail, summary: item.summary } as never },
+        conversationId: run.conversation_id, state, ...currentWait(this.store, runId),
       });
     } else if (state === 'queued') {
       const position = queuePositions(this.store).find((entry) => entry.runId === runId)!.position;

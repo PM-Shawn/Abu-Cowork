@@ -5,12 +5,15 @@
  * Everything else is the server's state as last heard (`conversations.list`, `run.state`) and
  * the state of sends in progress, and is held in memory only.
  */
+import type { methods } from '@abu/protocol';
+import type { z } from 'zod';
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import type { FileChange, UploadRecord, CloudTaskRequest } from '@/core/cloud/uploadRecords';
 import type { WriteBackResult } from '@/core/cloud/writeBack';
 
 type WriteBackDone = Extract<WriteBackResult, { status: 'done' }>;
+type ListedConversations = z.output<typeof methods['conversations.list']['result']>['items'];
 
 export type CloudRunState =
   | 'queued'
@@ -44,7 +47,10 @@ export interface CloudConversationState {
   writeBackPending?: boolean;
   queuePosition?: number;
   waitingFor?: CloudWaitingFor;
+  pendingId?: string;
+  pendingRevision?: number;
   pendingDetail?: Record<string, unknown>;
+  pendingResponse?: 'busy' | 'handled';
 }
 
 /** What a cloud task needs to be sent again after a failed attempt. */
@@ -134,14 +140,17 @@ interface CloudTaskActions {
   /** The conversation no longer shows a cloud task: it moved back to this computer. */
   unlink: (localId: string) => void;
   setUploadRequest: (localId: string, request: CloudUploadRequest | null) => void;
-  setConversations: (items: CloudConversationState[]) => void;
+  setConversations: (items: ListedConversations) => void;
   applyRunState: (event: {
     conversationId: string;
     state: CloudRunState;
     queuePosition?: number;
     waitingFor?: CloudWaitingFor;
+    pendingId?: string;
+    pendingRevision?: number;
     pendingDetail?: Record<string, unknown>;
   }) => void;
+  setPendingResponse: (item: CloudConversationState, response: CloudConversationState['pendingResponse']) => boolean;
   setSend: (localId: string, send: CloudSendState | null) => void;
   addWriteBackTurn: (localId: string, turn: CloudWriteBackTurn) => void;
   setNeedsFolder: (localId: string, needsFolder: boolean) => void;
@@ -153,7 +162,7 @@ type CloudTaskStore = CloudTaskState & CloudTaskActions;
 
 export const useCloudTaskStore = create<CloudTaskStore>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       links: {},
       writeBackTurns: {},
       uploadRequests: {},
@@ -180,20 +189,24 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
 
       setConversations: (items) => set((state) => {
         const next: Record<string, CloudConversationState> = {};
-        for (const item of items) {
-          // The list carries the queue place and the waiting reason; what a wait is about
-          // (the site to sign in to) comes with `run.state` only, and stays while the wait lasts.
+        for (const { pending, ...item } of items) {
           const existing = state.conversations[item.id];
+          const sameWait = pending && existing?.pendingId === pending.id && existing.pendingRevision === pending.revision;
           next[item.id] = {
             ...item,
-            pendingDetail: item.status === 'waiting' && existing?.waitingFor === item.waitingFor ? existing?.pendingDetail : undefined,
+            pendingId: pending?.id,
+            pendingRevision: pending?.revision,
+            pendingDetail: pending?.detail,
+            pendingResponse: sameWait ? existing.pendingResponse : undefined,
           };
         }
         return { conversations: next };
       }),
 
-      applyRunState: ({ conversationId, state: runState, queuePosition, waitingFor, pendingDetail }) => set((state) => {
+      applyRunState: ({ conversationId, state: runState, queuePosition, waitingFor, pendingId, pendingRevision, pendingDetail }) => set((state) => {
         const existing = state.conversations[conversationId];
+        const sameWait = runState === 'waiting' && existing?.waitingFor === waitingFor
+          && existing?.pendingId === pendingId && existing?.pendingRevision === pendingRevision;
         return {
           conversations: {
             ...state.conversations,
@@ -209,11 +222,25 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
               status: runState,
               queuePosition: runState === 'queued' ? queuePosition : undefined,
               waitingFor: runState === 'waiting' ? waitingFor : undefined,
+              pendingId: runState === 'waiting' ? pendingId : undefined,
+              pendingRevision: runState === 'waiting' ? pendingRevision : undefined,
               pendingDetail: runState === 'waiting' ? pendingDetail : undefined,
+              pendingResponse: sameWait ? existing?.pendingResponse : undefined,
             },
           },
         };
       }),
+
+      // The server can publish the next wait before the reply to this one arrives.
+      setPendingResponse: (item, response) => {
+        const { conversations } = get();
+        const current = conversations[item.id];
+        if (current?.status !== 'waiting' || current.waitingFor !== item.waitingFor
+          || current.pendingId !== item.pendingId || current.pendingRevision !== item.pendingRevision
+          || (response === 'busy' ? current.pendingResponse !== undefined : current.pendingResponse !== 'busy')) return false;
+        set({ conversations: { ...conversations, [item.id]: { ...current, pendingResponse: response } } });
+        return true;
+      },
 
       setSend: (localId, send) => set((state) => {
         const next = { ...state.sends };

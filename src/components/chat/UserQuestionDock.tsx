@@ -25,6 +25,7 @@ import { Icon } from '@/components/ds/icon';
 import { AppIcons } from '@/components/ds/icons';
 import { Pressable } from '@/components/ds/pressable';
 import { Settling } from '@/components/ds/settling';
+import { BUSY } from '@/components/ds/styles';
 import { Tag } from '@/components/ds/tag';
 import { TextField } from '@/components/ds/text-field';
 import { cn } from '@/lib/utils';
@@ -68,9 +69,26 @@ function initQuestionStates(count: number): QuestionState[] {
 }
 
 function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSubmitted, onArrivedWithoutFocus }: Props) {
+  const setAnswers = useChatStore((s) => s.setToolCallUserQuestionAnswers);
+  const answer = useCallback((result: UserQuestionResult) => {
+    setAnswers(conversationId, messageId, toolCallId, result);
+    resolveUserQuestion(toolCallId, result);
+    onSubmitted?.();
+  }, [conversationId, messageId, toolCallId, setAnswers, onSubmitted]);
+
+  return <QuestionDock payload={payload} onAnswer={answer} onCancel={() => resolveUserQuestion(toolCallId, null)}
+    onArrivedWithoutFocus={onArrivedWithoutFocus} />;
+}
+
+export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocus, busy = false }: {
+  payload: UserQuestionPayload;
+  onAnswer: (result: UserQuestionResult) => void;
+  onCancel?: () => void;
+  onArrivedWithoutFocus?: Props['onArrivedWithoutFocus'];
+  busy?: boolean;
+}) {
   const { t, format } = useI18n();
   const questionId = useId();
-  const setAnswers = useChatStore((s) => s.setToolCallUserQuestionAnswers);
 
   const questions = useMemo(() => payload?.questions ?? [], [payload]);
   const total = questions.length;
@@ -209,19 +227,12 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
     }), [questions, t.userQuestion.skippedMarker]);
 
   const submitWith = useCallback((states: QuestionState[]) => {
-    const result: UserQuestionResult = { answers: buildAnswers(states) };
-    setAnswers(conversationId, messageId, toolCallId, result);
-    resolveUserQuestion(toolCallId, result);
-    onSubmitted?.();
-  }, [buildAnswers, conversationId, messageId, toolCallId, setAnswers, onSubmitted]);
+    if (!busy) onAnswer({ answers: buildAnswers(states) });
+  }, [buildAnswers, busy, onAnswer]);
 
   const handleSubmit = useCallback(() => {
     submitWith(questionStates);
   }, [submitWith, questionStates]);
-
-  const handleCancel = useCallback(() => {
-    resolveUserQuestion(toolCallId, null);
-  }, [toolCallId]);
 
   // Single-select: apply the choice, then advance — or submit if it's the
   // last page. On the last page we submit with a freshly-derived snapshot so
@@ -255,6 +266,7 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
   const rowCount = (q?.options.length ?? 0) + 2; // options + Other + Skip
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (busy) return;
     // Don't hijack typing inside the "Other" text field.
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
       if (e.key === 'Escape') {
@@ -318,7 +330,7 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
       }
       case 'Escape':
         e.preventDefault();
-        handleCancel();
+        onCancel?.();
         break;
     }
   };
@@ -357,9 +369,9 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
           <span className="mr-1 text-caption tabular-nums text-label-tertiary">
             {format(t.userQuestion.pager, { current: page + 1, total })}
           </span>
-          <IconButton size="sm" icon={AppIcons.previous} label={t.userQuestion.prevQuestion} onClick={goPrev} disabled={page === 0} />
-          <IconButton size="sm" icon={AppIcons.disclose} label={t.userQuestion.nextQuestion} onClick={goNext} disabled={isLast} />
-          <IconButton size="sm" icon={AppIcons.close} label={t.userQuestion.close} onClick={handleCancel} />
+          <IconButton size="sm" icon={AppIcons.previous} label={t.userQuestion.prevQuestion} onClick={goPrev} disabled={page === 0} busy={busy} />
+          <IconButton size="sm" icon={AppIcons.disclose} label={t.userQuestion.nextQuestion} onClick={goNext} disabled={isLast} busy={busy} />
+          {onCancel && <IconButton size="sm" icon={AppIcons.close} label={t.userQuestion.close} onClick={onCancel} />}
         </div>
       </div>
 
@@ -367,18 +379,22 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
           they settle again with every page. The pager above keeps its meaning and stays in use. */}
       <Settling settleKey={page}>
       {/* Options for the current question */}
-      <div className="space-y-1 px-3 py-2">
+      <div className="space-y-1 px-3 py-2" onClickCapture={busy ? (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      } : undefined}>
         {q.options.map((opt, oIdx) => {
           const isChecked = !state.skipped && state.selected.has(opt.label);
           return (
             <Pressable
               key={oIdx}
+              aria-disabled={busy || undefined}
               onClick={() => {
                 if (q.multiSelect) toggleOption(opt.label, true);
                 else if (confirmMode) toggleOption(opt.label, false);
                 else selectAndAdvance(opt.label);
               }}
-              onMouseEnter={() => setHighlight(oIdx)}
+              onMouseEnter={() => { if (!busy) setHighlight(oIdx); }}
               className={optionRowClass(isChecked, highlight === oIdx)}
             >
               <span className="flex h-lh w-4 shrink-0 items-center justify-center text-caption tabular-nums text-label-tertiary">
@@ -402,8 +418,9 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
         {/* "Other…" row */}
         <div>
           <Pressable
+            aria-disabled={busy || undefined}
             onClick={() => toggleOther(q.multiSelect)}
-            onMouseEnter={() => setHighlight(optionCount)}
+            onMouseEnter={() => { if (!busy) setHighlight(optionCount); }}
             className={optionRowClass(state.otherChecked, highlight === optionCount)}
           >
             <span className="flex h-lh w-4 shrink-0 items-center justify-center">
@@ -418,6 +435,7 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
           {state.otherChecked && (
             <div className="mt-1 pl-1">
               <TextField
+                readOnly={busy}
                 value={state.otherText}
                 onChange={(e) => setOtherText(e.target.value)}
                 placeholder={t.userQuestion.otherInputPlaceholder}
@@ -429,9 +447,11 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
 
         {/* "Skip" row */}
         <Pressable
+          aria-disabled={busy || undefined}
           onClick={skipAndAdvance}
-          onMouseEnter={() => setHighlight(optionCount + 1)}
+          onMouseEnter={() => { if (!busy) setHighlight(optionCount + 1); }}
           className={cn(
+            BUSY,
             'flex w-full items-center gap-2 rounded-control border px-2 py-1 text-left text-ui-sm transition-colors duration-fast',
             state.skipped
               ? 'border-control-border bg-fill-selected text-label-secondary'
@@ -454,6 +474,7 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
             variant="primary"
             size="sm"
             onClick={handleSubmit}
+            busy={busy}
             disabled={!canSubmit}
             title={!canSubmit ? t.userQuestion.submitDisabledHint : undefined}
           >
@@ -464,6 +485,7 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
             variant="secondary"
             size="sm"
             onClick={goNext}
+            busy={busy}
             disabled={!currentAnswered}
           >
             {t.userQuestion.nextQuestion}
@@ -477,6 +499,7 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
 
 function optionRowClass(checked: boolean, highlighted: boolean): string {
   return cn(
+    BUSY,
     'flex w-full items-start gap-2 rounded-control border px-2 py-1 text-left text-ui transition-colors duration-fast',
     checked
       ? 'border-control-border bg-fill-selected text-label'

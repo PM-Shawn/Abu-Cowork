@@ -430,7 +430,9 @@ describe('cloud task runtime', () => {
         conversationId: 'cloud-1',
         payload: { conversationId: 'cloud-1', state: 'waiting', waitingFor: 'approval', pending: { id: 'a1', revision: 1, detail: { summary: '写入文件' } } },
       });
-      expect(useCloudTaskStore.getState().conversations['cloud-1']).toMatchObject({ status: 'waiting', waitingFor: 'approval' });
+      expect(useCloudTaskStore.getState().conversations['cloud-1']).toMatchObject({
+        status: 'waiting', waitingFor: 'approval', pendingId: 'a1', pendingRevision: 1, pendingDetail: { summary: '写入文件' },
+      });
       stop();
     });
 
@@ -441,7 +443,8 @@ describe('cloud task runtime', () => {
           return {
             items: [
               { id: 'cloud-1', title: '周报', location: 'cloud', status: 'queued', queuePosition: 2, updatedAt: 1, workspaceKind: 'empty', origin: { deviceId: 'd1' } },
-              { id: 'cloud-2', title: '订机票', location: 'cloud', status: 'waiting', waitingFor: 'login', updatedAt: 2, workspaceKind: 'empty', origin: { deviceId: 'd1' } },
+              { id: 'cloud-2', title: '订机票', location: 'cloud', status: 'waiting', waitingFor: 'login', updatedAt: 2, workspaceKind: 'empty',
+                origin: { deviceId: 'd1' }, pending: { id: 'login-1', revision: 0, detail: { site: 'example.org' } } },
             ],
           };
         }
@@ -451,6 +454,9 @@ describe('cloud task runtime', () => {
 
       const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
       await vi.waitFor(() => expect(useCloudTaskStore.getState().conversations['cloud-2']).toMatchObject({ status: 'waiting', waitingFor: 'login' }));
+      expect(useCloudTaskStore.getState().conversations['cloud-2']).toMatchObject({
+        pendingId: 'login-1', pendingRevision: 0, pendingDetail: { site: 'example.org' },
+      });
       expect(useCloudTaskStore.getState().conversations['cloud-1']).toMatchObject({ status: 'queued', queuePosition: 2 });
       stop();
     });

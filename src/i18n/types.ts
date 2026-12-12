@@ -4811,6 +4811,12 @@ export interface TranslationDict {
     waitingVerificationSite: string;
     waitingPayment: string;
     waitingOutcome: string;
+    approve: string;
+    deny: string;
+    alreadyHandled: string;
+    confirmCompleted: string;
+    retryStep: string;
+    stopTask: string;
     needsActionSection: string;
     changeModified: string;
     changeCreated: string;

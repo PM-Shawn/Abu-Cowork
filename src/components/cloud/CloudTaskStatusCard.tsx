@@ -6,6 +6,8 @@ import { Disclosure } from '@/components/ds/disclosure';
 import { InlineMessage } from '@/components/ds/inline-message';
 import { Spinner } from '@/components/ds/spinner';
 import ChangedFilesCard from '@/components/chat/ChangedFilesCard';
+import type { ArrivedQuestion } from '@/components/chat/UserQuestionDock';
+import CloudTaskWait from './CloudTaskWait';
 import { cloudConnection } from '@/core/cloud/connection';
 import {
   abandonCloudSend,
@@ -40,7 +42,10 @@ function sendFailureReason(t: TranslationDict, send: CloudSendState): string {
  * The state of the conversation's run in the cloud: the queue and a wait in the words of the
  * sidebar, the hand-off line while it runs, and its end or failure.
  */
-function RunState({ conversation }: { conversation: CloudConversationState }) {
+function RunState({ conversation, onArrivedWithoutFocus }: {
+  conversation: CloudConversationState;
+  onArrivedWithoutFocus?: (question: ArrivedQuestion | null) => void;
+}) {
   const { t } = useI18n();
   if (conversation.status === 'queued') {
     return (
@@ -54,6 +59,21 @@ function RunState({ conversation }: { conversation: CloudConversationState }) {
     );
   }
   if (conversation.status === 'waiting') {
+    const { waitingFor, pendingId, pendingRevision, pendingDetail } = conversation;
+    if (pendingId && pendingRevision !== undefined && pendingDetail
+      && (waitingFor === 'approval' || waitingFor === 'question' || waitingFor === 'outcome')) {
+      return (
+        <CloudTaskWait
+          key={JSON.stringify([conversation.id, waitingFor, pendingId, pendingRevision])}
+          conversation={conversation}
+          kind={waitingFor}
+          id={pendingId}
+          revision={pendingRevision}
+          detail={pendingDetail}
+          onArrivedWithoutFocus={onArrivedWithoutFocus}
+        />
+      );
+    }
     const label = cloudRunStatusLabel(t.cloud, conversation.status, conversation.waitingFor, conversation.pendingDetail);
     return label ? <InlineMessage tone="warning">{label}</InlineMessage> : null;
   }
@@ -74,8 +94,9 @@ function RunState({ conversation }: { conversation: CloudConversationState }) {
  * came back — the write-back's changed files, the files kept or saved aside, the choice of a
  * folder when the original one is gone, and 「保存到电脑」 for a task without a folder.
  */
-export default function CloudTaskStatus({ conversationId, onRunHere }: {
+export default function CloudTaskStatus({ conversationId, onRunHere, onArrivedWithoutFocus }: {
   conversationId: string;
+  onArrivedWithoutFocus?: (question: ArrivedQuestion | null) => void;
   /** Runs the message on this computer instead (「改用这台电脑」). */
   onRunHere: (text: string) => void;
 }) {
@@ -158,7 +179,7 @@ export default function CloudTaskStatus({ conversationId, onRunHere }: {
         </InlineMessage>
       )}
 
-      {conversation && <RunState conversation={conversation} />}
+      {conversation && <RunState conversation={conversation} onArrivedWithoutFocus={onArrivedWithoutFocus} />}
 
       {needsFolder && (
         <InlineMessage

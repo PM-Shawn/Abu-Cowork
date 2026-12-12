@@ -86,6 +86,22 @@ describe('protocol compatibility', () => {
 });
 
 describe('RPC validation', () => {
+  it('requires waitingFor and pending together only for waiting cloud conversations', () => {
+    const item = { id: 'notes', title: 'Notes', location: 'cloud', locationCurrent: true, status: 'waiting', updatedAt: 1 };
+    const wait = { waitingFor: 'approval', pending: { id: 'a', revision: 0, detail: { command: 'rm draft.txt' } } };
+    const accepts = (entry: object) => methods['conversations.list'].result.safeParse({
+      items: [entry], deletedIds: [], deletedCursor: 0,
+    }).success;
+    expect(accepts({ ...item, ...wait })).toBe(true);
+    expect(accepts({ ...item, waitingFor: wait.waitingFor })).toBe(false);
+    expect(accepts({ ...item, pending: wait.pending })).toBe(false);
+    expect(accepts({ ...item, status: 'running', pending: wait.pending })).toBe(false);
+    expect(accepts({ ...item, ...wait, status: 'running' })).toBe(false);
+    expect(accepts({ ...item, location: 'device' })).toBe(true);
+    expect(accepts({ ...item, location: 'device', pending: wait.pending })).toBe(false);
+    expect(accepts({ ...item, ...wait, location: 'device' })).toBe(false);
+  });
+
   it('reserves space for the envelope of an eight MiB mirror chunk', () => {
     const params = { conversationId: 'notes', transferId: '00000000-0000-4000-8000-000000000001',
       clientRequestId: '00000000-0000-4000-8000-000000000002', offset: 0, last: false, data: 'A'.repeat(8 * 1024 ** 2) };

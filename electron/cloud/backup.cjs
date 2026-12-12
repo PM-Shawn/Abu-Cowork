@@ -66,8 +66,18 @@ function createBackupHost(dataDir, links, dialogs) {
   function saveRestores(entries) {
     if (!entries.length) return fs.rmSync(restoreRecord);
     const stage = restoreRecord + '.' + randomUUID();
-    fs.writeFileSync(stage, JSON.stringify(entries), { flag: 'wx', mode: 0o600, flush: true });
-    fs.renameSync(stage, restoreRecord);
+    const fd = fs.openSync(stage, 'wx', 0o600);
+    let saved = false;
+    try {
+      try {
+        fs.writeFileSync(fd, JSON.stringify(entries));
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
+      fs.renameSync(stage, restoreRecord);
+      saved = true;
+    } finally {
+      if (!saved) fs.rmSync(stage, { force: true });
+    }
   }
   function restoreRequest({ serverId, deviceId }, sha256) {
     const entries = readRestores();

@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState, useSyncExternalStore, useTransition } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, useTransition, type ReactNode, type RefObject } from 'react';
 import { events, methods } from '@abu/protocol';
 import type { z } from 'zod';
-import { Button } from '@/components/ds/button';
+import { ErrorBoundary } from '@/components/common/ErrorBoundary';
+import { Button, IconButton } from '@/components/ds/button';
 import { useConfirm } from '@/components/ds/confirm-context';
 import { Dialog } from '@/components/ds/dialog';
+import { AppIcons } from '@/components/ds/icons';
 import { InlineMessage } from '@/components/ds/inline-message';
 import { SettingGroup, SettingRow } from '@/components/ds/setting-row';
 import { Switch } from '@/components/ds/switch';
@@ -29,8 +31,38 @@ function displayBytes(bytes: number, locale: string) {
   return new Intl.NumberFormat(locale, { style: 'unit', unit: units[unit], maximumFractionDigits: 1 }).format(amount);
 }
 
-export default function CloudManagement({ connection, server, revision }: {
+interface ManagementProps {
   connection: CloudConnection; server: Pick<PairedServer, 'serverId' | 'deviceId'>; revision: number;
+  restoreFocus?: RefObject<HTMLButtonElement | null>;
+}
+
+export default function CloudManagement({ connected = true, ...props }: ManagementProps & { connected?: boolean }) {
+  const { t } = useI18n();
+  const [restore, setRestore] = useState<{ message: string }>();
+  // The file may finish closing after a reconnect and the start of another restore.
+  const beginRestore = () => {
+    const attempt = { message: '' };
+    setRestore(attempt);
+    return (message: string) => setRestore(current => current === attempt ? { message } : current);
+  };
+  const notice = restore?.message ? (
+    <InlineMessage tone="danger" action={
+      <IconButton size="sm" icon={AppIcons.close} label={t.common.close} onClick={() => {
+        props.restoreFocus?.current?.focus();
+        setRestore(undefined);
+      }} />
+    }>
+      {restore.message}
+    </InlineMessage>
+  ) : null;
+  // Connected, the notice sits in the backup group beside 「从备份恢复」; offline, that group is gone and it stands alone.
+  return connected
+    ? <ErrorBoundary><ConnectedManagement {...props} beginRestore={beginRestore} restoreNotice={notice} /></ErrorBoundary>
+    : notice;
+}
+
+function ConnectedManagement({ connection, server, revision, restoreFocus, beginRestore, restoreNotice }: ManagementProps & {
+  beginRestore: () => (message: string) => void; restoreNotice: ReactNode;
 }) {
   const { t, locale } = useI18n();
   const m = t.cloud.management;
@@ -49,8 +81,9 @@ export default function CloudManagement({ connection, server, revision }: {
   const localBackup = useSyncExternalStore(onBackupCopyChange, () => backupCopyDate(server));
   const [loading, startTransition] = useTransition();
   const busy = working || loading;
-  const request = async (action: (onIdentityCheck: (active: boolean) => void) => Promise<void>) => {
+  const request = async (action: (onIdentityCheck: (active: boolean) => void) => Promise<void>, kind?: 'restore') => {
     if (busy) return;
+    const reportFailure = kind === 'restore' ? beginRestore() : setFailure;
     setWorking(true);
     setFailure('');
     let checkingIdentity = false;
@@ -70,7 +103,7 @@ export default function CloudManagement({ connection, server, revision }: {
           ['服务器剩余空间不足', m.backupSpaceInsufficient],
           ['备份或恢复正在进行', m.backupBusy],
         ]);
-        setFailure(reasons.get(reason) ?? reason);
+        reportFailure(reasons.get(reason) ?? reason);
       });
     } finally { setWorking(false); }
   };
@@ -177,6 +210,7 @@ export default function CloudManagement({ connection, server, revision }: {
           </form>
         </SettingRow>
         {failure && <InlineMessage tone="danger">{failure}</InlineMessage>}
+        {restoreNotice}
         <div className="py-3"><Button size="sm" disabled={busy || !settings} onClick={() => request(async () => {
           if (await ensureKey()) await saveBackupToComputer(connection, server.serverId, m.createBackup);
         })}>{m.createBackup}</Button></div>
@@ -191,9 +225,9 @@ export default function CloudManagement({ connection, server, revision }: {
         {localBackup !== undefined && <p className="py-3 text-ui text-label">{format(m.localBackup, {
           date: new Intl.DateTimeFormat(locale, { month: 'long', day: 'numeric' }).format(localBackup),
         })}</p>}
-        <div className="flex gap-2 py-3"><Button size="sm" disabled={busy} onClick={() => request(async onIdentityCheck => {
+        <div className="flex gap-2 py-3"><Button ref={restoreFocus} size="sm" disabled={busy} onClick={() => request(async onIdentityCheck => {
           await restoreSelectedBackup(connection, server.serverId, () => askPassword('restore'), onIdentityCheck);
-        })}>{m.restore}</Button>{settings?.undoRestoreAt !== undefined && <Button size="sm" disabled={busy} onClick={() => request(async () => {
+        }, 'restore')}>{m.restore}</Button>{settings?.undoRestoreAt !== undefined && <Button size="sm" disabled={busy} onClick={() => request(async () => {
           const date = new Intl.DateTimeFormat(locale, { dateStyle: 'long', timeStyle: 'short' }).format(settings.undoRestoreAt);
           if (!await confirm({ title: m.undoRestoreTitle, message: format(m.undoRestoreMessage, { date }), confirmLabel: m.undoRestore })) return;
           await connection.call('backup.undoRestore', { clientRequestId: crypto.randomUUID() });

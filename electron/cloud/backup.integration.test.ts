@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import fs, { existsSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, open, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { create as createTar } from 'tar';
@@ -214,7 +214,8 @@ it('discards the unsent IDs when the connection closes during local password ver
   } finally { await session.close(); store.close(); dir.remove(); vi.useRealTimers(); }
 });
 
-it('records the restore at the first control stream write and keeps both IDs across an interrupted write and a cancelled retry', async () => {
+it.each(['marker write', 'marker rename', 'stream write'])('handles an interrupted restore at the first %s', async point => {
+  vi.useFakeTimers({ now: T0, toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   const dir = testDir();
   const path = join(dir.path, 'chosen.abubackup');
   const pending = join(dir.path, 'backup-restore.json');
@@ -237,12 +238,42 @@ it('records the restore at the first control stream write and keeps both IDs acr
     await writeFile(join(dir.path, 'identity.age'), 'encrypted identity');
     await writeFile(join(dir.path, 'payload.age'), 'encrypted payload');
     await createTar({ cwd: dir.path, file: path, portable: true }, ['format.json', 'identity.age', 'payload.age']);
-    const { clientRequestId, commitRequestId, size } = await host.dispatch('backup.open', { serverId });
+    const { token, clientRequestId, commitRequestId, size } = await host.dispatch('backup.open', { serverId });
     const line = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'backup.restore',
       params: { stage: 'prepare', clientRequestId, size, originalSize: 4096 } }) + '\n';
     await expect(host.dispatch('link.send', { linkId: 0, line })).rejects.toThrow('closed');
     expect(records()).toMatchObject([{ clientRequestId, commitRequestId, sent: false }]);
     const linkId = await host.dispatch('link.open', { serverId });
+    if (point !== 'stream write') {
+      const failure = new Error(point);
+      const before = records();
+      const other = 'backup-restore.json.00000000-0000-4000-8000-000000000001';
+      await writeFile(join(dir.path, other), 'unrelated');
+      const staged = () => fs.readdirSync(dir.path).filter(name => name.startsWith('backup-restore.json.'));
+      if (point === 'marker rename') {
+        vi.spyOn(fs, 'renameSync').mockImplementationOnce((stage, destination) => {
+          expect(destination).toBe(pending);
+          expect(JSON.parse(readFileSync(stage, 'utf8'))).toMatchObject([{ sent: true }]);
+          throw failure;
+        });
+      } else {
+        const writeFileSync = fs.writeFileSync;
+        vi.spyOn(fs, 'writeFileSync').mockImplementationOnce(file => {
+          writeFileSync(file, '[');
+          throw failure;
+        });
+      }
+      await expect(host.dispatch('link.send', { linkId, line })).rejects.toBe(failure);
+      expect(write).not.toHaveBeenCalled();
+      expect(records()).toEqual(before);
+      expect(staged()).toEqual([other]);
+      await host.dispatch('backup.close', { serverId, token, restored: false });
+      expect(existsSync(pending)).toBe(false);
+      await host.dispose();
+      host = makeHost();
+      expect(staged()).toEqual([other]);
+      return;
+    }
     await expect(host.dispatch('link.send', { linkId, line })).rejects.toThrow('Interrupted write');
     expect(write).toHaveBeenCalledOnce();
     await host.dispose();
@@ -251,7 +282,7 @@ it('records the restore at the first control stream write and keeps both IDs acr
     expect(retry).toMatchObject({ clientRequestId, commitRequestId });
     await host.dispatch('backup.close', { serverId, token: retry.token, restored: null });
     expect(records()).toMatchObject([{ clientRequestId, commitRequestId, sent: true }]);
-  } finally { await host.dispose(); dir.remove(); }
+  } finally { vi.restoreAllMocks(); await host.dispose(); dir.remove(); vi.useRealTimers(); }
 });
 
 it.each([

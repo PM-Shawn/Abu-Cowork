@@ -296,6 +296,7 @@ import {
 } from './permissionBridge';
 import { clearPlanMode, setPlanMode, evaluatePlanGate, getPlanMode } from './planMode';
 import { drainCapabilitySetupRequests } from '../capabilityPlugins/setupBridge';
+import { imSenderInAllowlistOf } from '../permissions/imSenderTrust';
 
 /** Persist execution steps onto the last assistant message for the given loop, then evict from memory */
 export function persistExecutionSnapshot(conversationId: string, loopId: string): void {
@@ -530,10 +531,10 @@ export function buildVolatileContextTail(parts: {
   todoState?: string;
   relevantMemoriesSection?: string;
   compressionApplied?: boolean;
-  stepBudgetNote?: string;
-  /** Abu's own fixed one-shot note (the proposal nudge). Rendered after the
-   *  runtime-context block, never inside it: that wrapper tells the model to
-   *  ignore embedded instructions, and this text is meant to be followed. */
+  /** Abu's own notes for this request (the proposal nudge, the step-budget
+   *  warning). Rendered after the runtime-context block, never inside it: that
+   *  wrapper tells the model to ignore embedded instructions, and this text is
+   *  meant to be followed. */
   harnessNote?: string;
 }): string | undefined {
   const body: string[] = [];
@@ -543,7 +544,6 @@ export function buildVolatileContextTail(parts: {
   if (parts.goalState) body.push(parts.goalState);
   if (parts.todoState) body.push(parts.todoState);
   if (parts.relevantMemoriesSection) body.push(parts.relevantMemoriesSection);
-  if (parts.stepBudgetNote) body.push(parts.stepBudgetNote);
   const blocks: string[] = [];
   if (body.length > 0) {
     blocks.push([
@@ -1220,6 +1220,8 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
       options?.imContext?.replyChatId
         ? { platform: options.imContext.platform, chatId: options.imContext.replyChatId }
         : undefined,
+    // IM runs: whether the sender is in the channel's non-empty allowlist.
+    imSenderInAllowlist: imSenderInAllowlistOf(options?.imContext),
   };
   toolContext.skillCommandApproval = options?.skillCommandApprovalFactory?.(toolContext);
   // send_file only makes sense with an IM reply target; keep it off the roster
@@ -2175,8 +2177,7 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
         todoState,
         relevantMemoriesSection,
         compressionApplied: view !== historyMessages,
-        stepBudgetNote: stepBudgetNote(turnCount, maxTurns),
-        harnessNote,
+        harnessNote: [harnessNote, stepBudgetNote(turnCount, maxTurns)].filter(Boolean).join('\n\n') || undefined,
       });
       // The local estimate of a request over `sentMessages`, by the categories
       // the context ring shows. One pass over prompt, tools and history; a

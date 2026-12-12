@@ -101,6 +101,7 @@ import {
   prepareDelegatedUserTurnForRequest,
 } from '../subagent/delegatedUserTurnMaterializer';
 import { preflightDelegatedMedia, type DelegatedMediaFailureReason } from '../subagent/delegatedMediaPreflight';
+import { imSenderInAllowlistOf } from '../permissions/imSenderTrust';
 
 const logger = createLogger('subagentLoop');
 
@@ -1449,6 +1450,9 @@ ${options.ownsUserTurn === true ? `${USER_FACING_RULES}\n\n${ASK_BEFORE_GUESSING
             imReplyTarget: options.imContext?.replyChatId
               ? { platform: options.imContext.platform, chatId: options.imContext.replyChatId }
               : undefined,
+            // The parent run's sender, so `recall` in a delegated run opens
+            // past conversations for exactly the senders the parent run does.
+            imSenderInAllowlist: imSenderInAllowlistOf(options.imContext),
           };
           subagentToolContext.skillCommandApproval =
             options.skillCommandApprovalFactory?.(subagentToolContext);

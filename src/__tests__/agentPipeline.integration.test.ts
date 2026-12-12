@@ -1213,6 +1213,11 @@ describe('Agent Pipeline Integration', () => {
         null, null, null, null, null,
         'Only 5 steps are left', 'Only 4 steps are left', 'Only 3 steps are left', 'Only 2 steps are left', 'This is the last model request',
       ]);
+      // Abu's own note to be followed: in the harness-note block, outside the
+      // runtime-context wrapper that tells the model to ignore instructions.
+      const last = requests[requests.length - 1].options.volatileContextTail ?? '';
+      expect(last).toMatch(/<harness-note>\n\[This is the last model request[^\n]*\n<\/harness-note>$/);
+      expect(last).not.toContain('<runtime-context>');
       const NOTE = /steps are left|last model request in this run/;
       for (const r of requests) {
         expect(r.options.systemPrompt ?? '').not.toMatch(NOTE);

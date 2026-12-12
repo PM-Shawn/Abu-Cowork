@@ -263,8 +263,9 @@ export async function checkSharp(program, cpu) {
   const libvipsPkg = assertConfinedFile(program, `${libvips}/package.json`, `${libvips}/package.json`);
   const binary = JSON.parse(await readFile(libvipsPkg, 'utf8')).exports?.['./binary'];
   if (typeof binary !== 'string' || binary.length === 0) throw new Error(`Missing exports['./binary'] in ${libvips}/package.json`);
-  if (!binary.startsWith('./') || isAbsolute(binary) || binary.includes('\\') || binary.includes('\u0000')
-    || binary.slice(2).split('/').some((part) => part === '' || part === '.' || part === '..')) {
+  // Node reads an export target as a URL (percent escapes, `#`, `?`), so each segment is a plain file name.
+  if (!binary.startsWith('./') || isAbsolute(binary)
+    || binary.slice(2).split('/').some((part) => !/^[A-Za-z0-9_+-][A-Za-z0-9._+-]*$/.test(part))) {
     throw new Error(`Invalid exports['./binary'] path in ${libvips}/package.json: ${binary}`);
   }
   const resolvedProgram = resolve(program);

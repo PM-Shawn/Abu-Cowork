@@ -317,6 +317,11 @@ describe('server release and installer contract', () => {
       './lib/../lib/libvips.so',
       './escape/../lib/libvips.so',
       `./lib/../../sharp-libvips-linux-${cpu}/lib/libvips.so`,
+      // Node reads a package export as a URL, so these name a file other than the literal path.
+      './%65scape/libvips.so',
+      './lib/libvips.so#x',
+      './lib/libvips.so?x',
+      './lib/libvips so',
     ]) {
       writeFileSync(join(libvipsDotdot, 'package.json'), JSON.stringify({ exports: { './binary': badBinary } }));
       await expect(checkSharp(progDotdot, cpu), badBinary).rejects.toThrow(/Invalid exports/);

@@ -32,7 +32,7 @@ import { getI18n } from '@/i18n';
 import type { Conversation, ToolExecutionContext } from '@/types';
 import { RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
-import { finishWork, pendingWork, recordWork, StorageFailure, type Store } from '../store/store';
+import { finishWork, isStorageError, pendingWork, recordWork, StorageFailure, type Store } from '../store/store';
 import { ending } from './queue';
 import { conversationDirectory, makeDirectory, syncDirectory } from './runState';
 
@@ -416,9 +416,9 @@ export class ServerGoals {
     for (const row of rows) this.resumeArmedGoal(String(row.conversation_id));
   }
 
-  /** A queued round may have been edited since enqueue. A new arming invalidates it. */
+  /** Only a stop or a stale arming invalidates a run. Cleanup delays scheduling. */
   mayStart(id: string, ref: GoalRef | null, stopped: boolean): boolean {
-    if (stopped || ending(this.store, id)) return false;
+    if (stopped) return false;
     if (!ref) return true;
     const activation = this.activations.get(id);
     return Boolean(activation?.armed && ref.id === activation.goalId
@@ -471,7 +471,7 @@ export class ServerGoals {
       if (stopped) this.pauseGoal(id, current.goalId);
       return;
     }
-    if (!this.host.useSyncedLanguage()) {
+    if (ending(this.store, id) || !this.host.useSyncedLanguage()) {
       this.held.add(id);
       return;
     }
@@ -582,7 +582,7 @@ export class ServerGoals {
     stopRequested = false,
   ): { result: string; goal: GoalState | null } {
     return this.store.transaction(() => this.applyTool(conversationId, input, context, stopRequested), error => {
-      if (error instanceof Error && 'errcode' in error) throw new StorageFailure('Cannot persist the worker goal', error);
+      if (isStorageError(error)) throw new StorageFailure('Cannot persist the worker goal', error);
       throw error;
     });
   }

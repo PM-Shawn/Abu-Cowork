@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Store } from '../store/store';
+import { recordWork, type Store } from '../store/store';
 import { renameAfterCommit } from './fileOps';
-import { enqueue } from './queue';
+import { enqueue, publishPrefix } from './queue';
 import { conversationDirectory, RUN_STATE_FILENAME } from './runState';
 
 // A run that stopped for a move back to a computer is held, its state recorded under
@@ -51,5 +51,7 @@ export function restoreHeldRun(store: Store, id: string): HeldRun | undefined {
   }
   db.prepare('UPDATE runs SET state=? WHERE id=?').run(state, held.runId);
   db.prepare('UPDATE conversations SET status = ?, updated_at = ? WHERE id = ?').run(state, store.now(), id);
+  // Backup restoration runs without a live service. Its next startup publishes this state.
+  recordWork(store, publishPrefix + held.runId, true);
   return held;
 }

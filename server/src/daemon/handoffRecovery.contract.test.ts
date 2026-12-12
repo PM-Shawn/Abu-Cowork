@@ -11,7 +11,7 @@ import { pruneRequestResults } from '../link/idempotency';
 import { registerDevice, removeDevices } from '../store/devices';
 import { testStore } from '../testing/fixtures';
 import { newRequestId } from '../testing/linkFixture';
-import { registerHandoffMethods } from './handoff';
+import { registerHandoffMethods, revokeAllHandoffs } from './handoff';
 import { applyFileOps, renameAfterCommit } from './fileOps';
 import { registerMirrorMethods } from './mirrors';
 import { registerStorageMethods } from './storage';
@@ -159,18 +159,32 @@ it('settles a transfer to the cloud whose receipt passed 7 days by where its con
   expect(f.db.prepare('SELECT count(*) AS n FROM handoff_receipts').get()).toEqual({ n: 2 });
 });
 
+it('publishes the restored wait when a backup cancels a held move', async () => {
+  await f.prepareQuestion();
+  await f.service.halt();
+  f.store.transaction(() => revokeAllHandoffs(f.store));
+  const resumed = await RunService.start(f.service['options']);
+  try {
+    const states = f.events.since(0).filter(event => event.type === 'run.state');
+    expect(states.map(event => event.payload)).toMatchObject([
+      { state: 'stopped', runId: 'run' }, { state: 'waiting', waitingFor: 'question', pending: { id: 'q' } },
+    ]);
+  } finally { await resumed.halt(); }
+});
+
 it('cancels the ready move back of a conversation deleted in the cloud', async () => {
   const requestId = await f.prepareQuestion();
   const changed = vi.fn();
-  const stopped = Promise.withResolvers<void>();
   const off = f.events.listen(event => {
     if (event.type === 'handoff.pendingChanged') changed(event.payload);
-    if (event.type === 'run.state' && (event.payload as { state: string }).state === 'stopped') stopped.resolve();
   });
   try {
     await f.desk.client.call('conversations.delete', { id: 'notes', clientRequestId: newRequestId() });
-    await stopped.promise;
+    await Promise.all(f.service['work']);
   } finally { off(); }
+  const states = f.events.since(0).filter(event => event.type === 'run.state');
+  expect(states.map(event => event.payload)).toMatchObject([{ state: 'stopped', runId: 'run' }]);
+  expect(f.db.prepare("SELECT key FROM settings WHERE key LIKE 'run:%'").all()).toEqual([]);
   expect(changed).toHaveBeenCalledWith({ conversationId: 'notes', requestId, deviceId: f.deviceId });
   expect(f.db.prepare("SELECT key FROM settings WHERE key LIKE 'handoff:%' AND key NOT LIKE 'handoff:refusal:%'").all()).toEqual([]);
   expect(f.db.prepare('SELECT count(*) AS n FROM handoff_packages').get()).toEqual({ n: 0 });

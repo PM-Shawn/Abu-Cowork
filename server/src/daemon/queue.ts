@@ -42,17 +42,21 @@ const MOVING_BACK = `EXISTS (SELECT 1 FROM settings s WHERE s.key = 'handoff:mir
 // yet the ones its records describe.
 const FILES_UNFINISHED = 'EXISTS (SELECT 1 FROM handoff_file_ops o WHERE o.conversation_id = r.conversation_id)';
 export const endPrefix = 'run:end:';
+export const publishPrefix = 'run:publish:';
 const END_UNFINISHED = `EXISTS (SELECT 1 FROM settings s WHERE s.key = '${endPrefix}' || r.conversation_id)`;
+const UNPUBLISHED = `EXISTS (SELECT 1 FROM settings s WHERE s.key = '${publishPrefix}' || r.id)`;
 
 export function ending(store: Store, id: string): boolean {
   return Boolean(store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(endPrefix + id));
 }
 
-export function nextRuns(store: Store, slots: number, freshOnly: boolean): string[] {
+/** Only the tasks.create position estimate projects its own publication past commit. */
+export function nextRuns(store: Store, slots: number, freshOnly: boolean, projectedRun?: string): string[] {
   return store.db.prepare(`SELECT q.run_id FROM run_queue q JOIN runs r ON r.id = q.run_id
     WHERE r.state = 'queued' AND ${freshOnly ? "r.state_revision IS NULL AND r.source != 'goal' AND" : ''}
       NOT (${MOVING_BACK}) AND NOT ${FILES_UNFINISHED} AND NOT ${END_UNFINISHED}
-    ORDER BY q.enqueued_seq LIMIT ?`).all(slots).map(row => String(row.run_id));
+      AND (r.id = ? OR NOT ${UNPUBLISHED})
+    ORDER BY q.enqueued_seq LIMIT ?`).all(projectedRun ?? null, slots).map(row => String(row.run_id));
 }
 
 export function queueHead(store: Store): string | undefined {

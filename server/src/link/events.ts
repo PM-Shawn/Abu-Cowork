@@ -70,18 +70,21 @@ export function createEventLog(store: Store): EventLog {
         for (const listener of listeners) listener({ seq, type, payload: checked });
         return seq;
       }
-      const result = store.db.prepare('INSERT INTO events (type, conversation_id, payload, created_at) VALUES (?, ?, ?, ?)')
-        .run(type, conversationId, JSON.stringify(checked), store.now());
-      const record: EventRecord = {
-        seq: Number(result.lastInsertRowid),
-        type,
-        ...(conversationId === null ? {} : { conversationId }),
-        payload: checked,
-      };
-      store.afterCommit(() => {
-        for (const listener of listeners) listener(record);
+      return store.transaction(() => {
+        const result = store.db.prepare('INSERT INTO events (type, conversation_id, payload, created_at) VALUES (?, ?, ?, ?)')
+          .run(type, conversationId, JSON.stringify(checked), store.now());
+        const record: EventRecord = {
+          seq: Number(result.lastInsertRowid),
+          type,
+          ...(conversationId === null ? {} : { conversationId }),
+          payload: checked,
+        };
+        // Register all deliveries before any listener can publish another event.
+        for (const listener of listeners) {
+          store.afterCommit(() => { if (listeners.has(listener)) listener(record); }, 'event');
+        }
+        return record.seq;
       });
-      return record.seq;
     },
     currentSeq,
     since(since) {

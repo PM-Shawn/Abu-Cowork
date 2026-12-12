@@ -22,6 +22,18 @@ export class StorageFailure extends AggregateError {
   }
 }
 
+export function isStorageError(error: unknown): boolean {
+  if (error instanceof StorageFailure) return true;
+  if (error instanceof AggregateError) return error.errors.some(isStorageError);
+  if (!(error instanceof Error)) return false;
+  const { code, syscall, path } = error as NodeJS.ErrnoException;
+  if (typeof code !== 'string') return false;
+  if (code.startsWith('ERR_SQLITE_') || code.startsWith('SQLITE_') || code.startsWith('ERR_FS_')) return true;
+  // Descriptor operations can fail without a path. Socket reads and writes also have a syscall.
+  if (['ENOSPC', 'EIO', 'EISDIR', 'EFBIG', 'EROFS', 'EDQUOT'].includes(code)) return true;
+  return syscall !== undefined && (path !== undefined || ['open', 'fsync', 'fdatasync', 'fstat', 'ftruncate'].includes(syscall));
+}
+
 /** Detached daemon work has no RPC caller. Surface its failure on the main event loop. */
 export function fatal(error: unknown): void {
   process.nextTick(() => { throw error; });
@@ -38,9 +50,9 @@ function synchronous<T>(work: () => T): T {
 
 type CommitWork = (previousFailure: boolean) => void;
 
-function runCommitted(writes: CommitWork[], publications: CommitWork[]): void {
+function runCommitted(...groups: CommitWork[][]): void {
   const errors: unknown[] = [];
-  for (const group of [writes, publications]) {
+  for (const group of groups) {
     for (const work of group) {
       try {
         synchronous(() => work(errors.length > 0));
@@ -49,11 +61,15 @@ function runCommitted(writes: CommitWork[], publications: CommitWork[]): void {
       }
     }
   }
-  if (errors.length) {
-    const cause = errors[0];
-    const detail = cause instanceof Error ? cause.message : String(cause);
-    throw new StorageFailure(`Failed to persist files or events after SQLite commit: ${detail}`, cause, errors);
+  if (!errors.length) return;
+  const storage = errors.find(isStorageError);
+  if (errors.length === 1 && errors[0] instanceof AggregateError && (!storage || storage instanceof StorageFailure)) {
+    throw errors[0];
   }
+  const cause = storage ?? errors[0];
+  const detail = cause instanceof Error ? cause.message : String(cause);
+  if (storage) throw new StorageFailure(`Failed to persist files or events after SQLite commit: ${detail}`, cause, errors);
+  throw new AggregateError(errors, `Callback failed after SQLite commit: ${detail}`, { cause });
 }
 
 export interface Store {
@@ -69,7 +85,7 @@ export interface Store {
    * Every callback runs, storage first. Dependent work can leave its record for recovery
    * when a prerequisite failed. All failures reach the caller together.
    */
-  afterCommit(work: CommitWork, phase?: 'storage'): void;
+  afterCommit(work: CommitWork, phase?: 'storage' | 'event'): void;
   /**
    * Runs `work` when the savepoint or transaction around this call rolls back, inside the
    * transaction around that one, or right after a rolled back transaction. Once the
@@ -142,11 +158,26 @@ export function openStore(path: string, now: Clock = Date.now): Store {
   let storage: CommitWork[] = [];
   let committed: CommitWork[] = [];
   let rolledBack: Array<() => void> = [];
+  // A publication or listener can commit another transaction. Its events join the
+  // same list in insert order, drained only by the outermost commit.
+  const deliveries: CommitWork[] = [];
+  let dispatching = false;
+  const dispatch = (writes: CommitWork[], publish: CommitWork[]) => {
+    if (dispatching) return runCommitted(writes, publish);
+    dispatching = true;
+    try {
+      runCommitted(writes, publish, deliveries);
+    } finally {
+      deliveries.length = 0;
+      dispatching = false;
+    }
+  };
   const transaction = <T>(fn: () => T, onRollback?: (error: unknown) => T): T => {
     if (depth > 0 && !onRollback) return synchronous(fn);
     const savepoint = depth > 0 ? `nested_${depth}` : null;
     const registered = committed.length;
     const staged = storage.length;
+    const recorded = deliveries.length;
     const undoable = rolledBack.length;
     db.exec(savepoint ? `SAVEPOINT ${savepoint}` : 'BEGIN IMMEDIATE');
     depth++;
@@ -162,6 +193,7 @@ export function openStore(path: string, now: Clock = Date.now): Store {
       } else if (db.isTransaction) db.exec('ROLLBACK');
       committed.length = savepoint ? registered : 0;
       storage.length = staged;
+      deliveries.length = recorded;
       for (const work of rolledBack.splice(undoable)) work();
       if (error instanceof StorageFailure) throw error;
       if (onRollback) return synchronous(() => onRollback(error));
@@ -174,7 +206,7 @@ export function openStore(path: string, now: Clock = Date.now): Store {
       rolledBack = [];
       committed = [];
       storage = [];
-      runCommitted(writes, publish);
+      dispatch(writes, publish);
     }
     return result;
   };
@@ -186,8 +218,11 @@ export function openStore(path: string, now: Clock = Date.now): Store {
     secrets: createSecretBox(db, dataDir, now),
     transaction,
     afterCommit: (work, phase) => {
-      if (depth > 0) (phase === 'storage' ? storage : committed).push(work);
-      else runCommitted([], [work]);
+      if (phase === 'event') {
+        deliveries.push(work);
+        if (!depth && !dispatching) dispatch([], []);
+      } else if (depth > 0) (phase === 'storage' ? storage : committed).push(work);
+      else dispatch([], [work]);
     },
     afterRollback: (work) => {
       if (depth > 0) rolledBack.push(work);

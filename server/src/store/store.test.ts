@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import initSql from '../../migrations/0001_init.sql?raw';
-import { openStore, SCHEMA_VERSION } from './store';
+import { openStore, SCHEMA_VERSION, StorageFailure } from './store';
 import { getSetting, setSetting } from './settings';
 import { enqueueRun } from './queue';
 import { createPairingCode, finishPairingCode, PAIRING_CODE_TTL_MS } from './pairingCodes';
@@ -24,7 +24,7 @@ describe('store', () => {
   let dirs: TestDir[] = [];
   afterEach(() => { for (const dir of dirs) dir.remove(); dirs = []; });
 
-  it('runs every committed callback in phase order and reports all failures', () => {
+  it('runs every committed callback in phase order and reports ordinary failures together', () => {
     const { store, dispose } = testStore();
     const calls: string[] = [];
     const first = new Error('write');
@@ -35,9 +35,36 @@ describe('store', () => {
         store.afterCommit(() => { calls.push('write'); throw first; }, 'storage');
         store.afterCommit(() => { calls.push('file'); }, 'storage');
         store.afterCommit(() => { calls.push('cleanup'); });
-      })).toThrow(expect.objectContaining({ name: 'StorageFailure', errors: [first, second] }));
+      })).toThrow(expect.objectContaining({ name: 'AggregateError', errors: [first, second] }));
       expect(calls).toEqual(['write', 'file', 'event', 'cleanup']);
       expect(store.db.isTransaction).toBe(false);
+    } finally { dispose(); }
+  });
+
+  it('keeps a disconnected listener outside storage failure handling', () => {
+    const { store, dispose } = testStore();
+    const disconnect = Object.assign(new Error('connection reset'), { code: 'ECONNRESET', syscall: 'read' });
+    try {
+      expect(() => store.afterCommit(() => { throw disconnect; })).toThrow(expect.objectContaining({
+        name: 'AggregateError', errors: [disconnect],
+      }));
+    } finally { dispose(); }
+  });
+
+  it('preserves a listener aggregate and identifies storage errors inside mixed failures', () => {
+    const { store, dispose } = testStore();
+    const observer = new AggregateError([new TypeError('observer')], 'listener failed');
+    const disk = Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+    const mixed = new AggregateError([observer, disk], 'cleanup failed');
+    try {
+      expect(() => store.afterCommit(() => { throw observer; })).toThrow(expect.objectContaining({
+        name: 'AggregateError', errors: observer.errors,
+      }));
+      expect(() => store.transaction(() => {
+        store.afterCommit(() => { throw observer; });
+        store.afterCommit(() => { throw mixed; });
+      })).toThrow(expect.objectContaining({ name: 'StorageFailure', errors: [observer, mixed] }));
+      expect(() => store.afterCommit(() => store.db.exec('SELECT * FROM missing_table'))).toThrow(StorageFailure);
     } finally { dispose(); }
   });
 

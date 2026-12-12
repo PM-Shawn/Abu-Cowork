@@ -2,6 +2,7 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, renameSync, rmS
 import { open, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { WORKER_ERROR_CODES } from '@abu/protocol/worker';
+import { z } from 'zod';
 import type { Store } from '../store/store';
 import { WorkerRequestFailure } from './workerProcess';
 
@@ -12,11 +13,14 @@ import { WorkerRequestFailure } from './workerProcess';
 
 export const RUN_STATE_FILENAME = 'run-state.json';
 
-interface RunStateFile {
-  revision: number;
-  runId: string;
-  state: Record<string, unknown>;
-}
+const runStateFile = z.object({
+  revision: z.int().positive(),
+  runId: z.string().min(1),
+  state: z.looseObject({}),
+});
+type RunStateFile = z.output<typeof runStateFile>;
+
+export class InvalidRunState extends Error {}
 
 export interface SavedRunState {
   revision: number;
@@ -73,12 +77,21 @@ export class RunStateStore {
     return row.state_revision ?? 0;
   }
 
-  private async readFile(conversationId: string): Promise<RunStateFile | undefined> {
+  private async readFile(conversationId: string): Promise<RunStateFile | InvalidRunState | undefined> {
     const text = await readFile(this.path(conversationId), 'utf8').then(undefined, (error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return undefined;
       throw error;
     });
-    return text === undefined ? undefined : JSON.parse(text) as RunStateFile;
+    if (text === undefined) return;
+    let value: unknown;
+    try {
+      value = JSON.parse(text);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      return new InvalidRunState(error.message, { cause: error });
+    }
+    const file = runStateFile.safeParse(value);
+    return file.success ? file.data : new InvalidRunState(file.error.message, { cause: file.error });
   }
 
   /**
@@ -90,15 +103,16 @@ export class RunStateStore {
     return this.serialize(conversationId, async () => {
       const expected = this.revision(runId);
       const file = await this.readFile(conversationId);
+      if (file instanceof InvalidRunState) throw file;
       const own = file && file.runId === runId ? file : undefined;
       if (!own) {
         if (expected === 0) return null;
-        throw new Error(`Run ${runId} has state revision ${expected} and no state file`);
+        throw new InvalidRunState(`Run ${runId} has state revision ${expected} and no state file`);
       }
       if (own.revision === expected + 1) {
         this.store.db.prepare('UPDATE runs SET state_revision = ? WHERE id = ?').run(own.revision, runId);
       } else if (own.revision !== expected) {
-        throw new Error(`Run ${runId} state file has revision ${own.revision}, SQLite has ${expected}`);
+        throw new InvalidRunState(`Run ${runId} state file has revision ${own.revision}, SQLite has ${expected}`);
       }
       return { revision: own.revision, state: own.state };
     });
@@ -151,7 +165,12 @@ export class RunStateStore {
   discardFile(conversationId: string, runId: string): Promise<void> {
     return this.serialize(conversationId, async () => {
       const file = await this.readFile(conversationId);
-      if (file && file.runId === runId) rmSync(this.path(conversationId));
+      // A corrupt file cannot identify its owner. Keep it if another run owns a revision.
+      if (file instanceof InvalidRunState) {
+        const owner = this.store.db.prepare('SELECT 1 FROM runs WHERE conversation_id=? AND id!=? AND state_revision IS NOT NULL')
+          .get(conversationId, runId);
+        if (!owner) rmSync(this.path(conversationId));
+      } else if (file?.runId === runId) rmSync(this.path(conversationId));
       const directory = conversationDirectory(this.store.dataDir, conversationId);
       if (!statSync(directory, { throwIfNoEntry: false })) return;
       for (const name of readdirSync(directory)) {

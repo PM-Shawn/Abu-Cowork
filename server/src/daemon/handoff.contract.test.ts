@@ -10,7 +10,7 @@ import { registerHandoffMethods } from './handoff';
 import { conversationDirectory } from './runState';
 import { openFileSession } from './testing/fileServer';
 import { startRunFixture } from './testing/runFixture';
-import { beginOperation, enterWait } from './waits';
+import { answerQuestion, beginOperation, enterWait } from './waits';
 import { getI18n } from '@/i18n';
 
 type PendingPage = z.output<typeof methods['handoff.pending']['result']>;
@@ -56,7 +56,8 @@ it.each(['ENOSPC', 'SQLITE_FULL', 'SQLite page limit'])('reports %s on the secon
   try {
     fixture.createConversation(id);
     db.exec("INSERT INTO runs(id,conversation_id,source,state,waiting_for,started_at) VALUES ('run','notes','user','waiting','question',1)");
-    db.exec("INSERT INTO questions(id,run_id,conversation_id,tool_use_id,prompt,revision,state,created_at) VALUES ('q','run','notes','ask','{}',0,'pending',1)");
+    db.prepare("INSERT INTO questions(id,run_id,conversation_id,tool_use_id,prompt,revision,state,created_at) VALUES ('q','run','notes','ask',?,0,'pending',1)")
+      .run(JSON.stringify({ payload: { questions: [{ header: 'Notes', question: 'Where should the report go?' }] } }));
     const directory = conversationDirectory(fixture.store.dataDir, id);
     await mkdir(directory, { recursive: true });
     await writeFile(join(directory, 'messages.jsonl'), JSON.stringify({ id: 'large', role: 'user', timestamp: 1, content: 'x'.repeat(10 * 1024 ** 2) }) + '\n');
@@ -76,10 +77,14 @@ it.each(['ENOSPC', 'SQLITE_FULL', 'SQLite page limit'])('reports %s on the secon
     await event.promise;
     expect(fault).toHaveBeenCalledOnce();
     expect(await office.client.call('handoff.pending', {})).toMatchObject({ items: [{ requestId, state: 'diskFull' }] });
+    await expect(office.client.call('handoff.pending.read', { conversationId: id, requestId, offset: 0 }))
+      .rejects.toMatchObject({ code: RpcErrorCode.diskFull });
     expect(db.prepare('SELECT count(*) AS n FROM handoff_packages').get()).toEqual({ n: 0 });
     expect(db.prepare("SELECT key FROM settings WHERE key LIKE 'handoff:mirror-reservation:%'").all()).toEqual([]);
     expect(fixture.service.activeRun(id)?.waiting_for).toBe('question');
     expect(db.prepare('SELECT state,revision FROM questions').get()).toEqual({ state: 'pending', revision: 0 });
+    expect(answerQuestion(fixture.store, { questionId: 'q', revision: 0, answer: 'Inbox', deviceId: office.device.deviceId }))
+      .toEqual({ runId: 'run', conversationId: id });
   } finally { off(); await office.close(); await fixture.close(); }
 });
 

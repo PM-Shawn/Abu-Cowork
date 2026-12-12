@@ -2,7 +2,7 @@ import { existsSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
-import type { Store } from '../store/store';
+import { storageOperation, type Store } from '../store/store';
 import { conversationDirectory } from './runState';
 
 // A handoff change commits its SQLite records first and changes the conversation's files
@@ -53,8 +53,8 @@ export function removeAfterCommit(store: Store, conversationId: string, names: r
 function apply(store: Store, op: FileOp): void {
   const directory = conversationDirectory(store.dataDir, op.conversationId);
   const source = join(directory, op.source);
-  if (op.kind === 'remove') rmSync(source, { force: true });
-  else if (existsSync(source)) renameSync(source, join(directory, op.target!));
+  if (op.kind === 'remove') storageOperation('Remove handoff file', () => rmSync(source, { force: true }));
+  else if (existsSync(source)) storageOperation('Replace handoff file', () => renameSync(source, join(directory, op.target!)));
   store.db.prepare('DELETE FROM handoff_file_ops WHERE id=?').run(op.id);
 }
 
@@ -72,13 +72,13 @@ export function applyFileOps(store: Store): void {
   const conversations = join(store.dataDir, 'conversations');
   if (!existsSync(conversations)) return;
   const named = store.db.prepare('SELECT 1 FROM handoff_file_ops WHERE conversation_id=? AND source=?');
-  for (const entry of readdirSync(conversations, { withFileTypes: true })) {
+  for (const entry of storageOperation('List conversations', () => readdirSync(conversations, { withFileTypes: true }))) {
     if (!entry.isDirectory()) continue;
     const conversationId = entry.name;
     const directory = conversationDirectory(store.dataDir, conversationId);
-    for (const name of readdirSync(directory)) {
+    for (const name of storageOperation('List handoff files', () => readdirSync(directory))) {
       if (!name.endsWith(INCOMING) && !name.endsWith(INCOMING + '.new')) continue;
-      if (!named.get(conversationId, name)) rmSync(join(directory, name), { force: true });
+      if (!named.get(conversationId, name)) storageOperation('Remove temporary handoff file', () => rmSync(join(directory, name), { force: true }));
     }
   }
 }

@@ -1,9 +1,9 @@
 import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { open, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { WORKER_ERROR_CODES } from '@abu/protocol/worker';
+import { daemonMethods, WORKER_ERROR_CODES } from '@abu/protocol/worker';
 import { z } from 'zod';
-import type { Store } from '../store/store';
+import { storageFailure, storageOperation, type Store } from '../store/store';
 import { WorkerRequestFailure } from './workerProcess';
 
 // The continuation state of a run (tech plan §3.2): `conversations/<id>/run-state.json`,
@@ -13,10 +13,38 @@ import { WorkerRequestFailure } from './workerProcess';
 
 export const RUN_STATE_FILENAME = 'run-state.json';
 
+// The worker owns the remaining snapshot fields. Preserve them when recovery adds results.
+const toolId = z.string().min(1).max(1024).refine(id => id !== '__proto__' && !/\p{Surrogate}/u.test(id));
+const input = z.record(z.string(), z.unknown());
+const toolCall = z.looseObject({ id: toolId, name: z.string().min(1).max(1024), input });
+const calls = z.array(toolCall).refine(items => new Set(items.map(item => item.id)).size === items.length);
+const record = z.strictObject({
+  input: input.optional(),
+  result: z.strictObject({
+    id: toolId, result: z.string(), error: z.boolean(), duration: z.number().nonnegative(),
+    resultContent: z.array(z.unknown()).optional(), metadata: input.optional(),
+  }).optional(),
+});
+const turn = z.looseObject({
+  calls, dispatchCalls: calls.optional(), records: z.record(toolId, record),
+}).refine(value => Object.entries(value.records).every(([id, entry]) => !entry.result || entry.result.id === id));
+const outcome = z.looseObject({
+  reason: daemonMethods['run.settled'].params.shape.stopReason,
+  error: z.string().optional(), retryableLLMError: z.boolean().optional(),
+});
+const loop = z.looseObject({
+  turn: turn.optional(),
+  execution: z.looseObject({ plannedSteps: z.array(z.unknown()) }).optional(),
+  result: outcome.optional(),
+  delegate: input.optional(),
+}).optional();
 const runStateFile = z.object({
   revision: z.int().positive(),
   runId: z.string().min(1),
-  state: z.looseObject({}),
+  state: z.discriminatedUnion('status', [
+    z.looseObject({ status: z.literal('terminal'), result: outcome, loop }),
+    z.looseObject({ status: z.enum(['running', 'suspended']), result: outcome.optional(), loop }),
+  ]),
 });
 type RunStateFile = z.output<typeof runStateFile>;
 
@@ -24,7 +52,19 @@ export class InvalidRunState extends Error {}
 
 export interface SavedRunState {
   revision: number;
-  state: Record<string, unknown>;
+  state: RunStateFile['state'];
+}
+
+export function parseRunState(text: string): RunStateFile | InvalidRunState {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return new InvalidRunState(error.message, { cause: error });
+  }
+  const file = runStateFile.safeParse(value);
+  return file.success ? file.data : new InvalidRunState(file.error.message, { cause: file.error });
 }
 
 export function conversationDirectory(dataDir: string, conversationId: string): string {
@@ -32,19 +72,19 @@ export function conversationDirectory(dataDir: string, conversationId: string): 
 }
 
 export function syncDirectory(directory: string): void {
-  const fd = openSync(directory, 'r');
+  const fd = storageOperation('Open directory', () => openSync(directory, 'r'));
   try {
-    fsyncSync(fd);
+    storageOperation('Sync directory', () => fsyncSync(fd));
   } finally {
-    closeSync(fd);
+    storageOperation('Close directory', () => closeSync(fd));
   }
 }
 
 export function makeDirectory(directory: string, mode?: number): void {
-  if (statSync(directory, { throwIfNoEntry: false })?.isDirectory()) return;
+  if (storageOperation('Inspect directory', () => statSync(directory, { throwIfNoEntry: false }))?.isDirectory()) return;
   const parent = dirname(directory);
-  if (!statSync(parent, { throwIfNoEntry: false })) makeDirectory(parent, mode);
-  mkdirSync(directory, { mode });
+  if (!storageOperation('Inspect parent directory', () => statSync(parent, { throwIfNoEntry: false }))) makeDirectory(parent, mode);
+  storageOperation('Create directory', () => mkdirSync(directory, { mode }));
   syncDirectory(parent);
 }
 
@@ -80,18 +120,9 @@ export class RunStateStore {
   private async readFile(conversationId: string): Promise<RunStateFile | InvalidRunState | undefined> {
     const text = await readFile(this.path(conversationId), 'utf8').then(undefined, (error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return undefined;
-      throw error;
+      throw storageFailure('Read run state', error);
     });
-    if (text === undefined) return;
-    let value: unknown;
-    try {
-      value = JSON.parse(text);
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-      return new InvalidRunState(error.message, { cause: error });
-    }
-    const file = runStateFile.safeParse(value);
-    return file.success ? file.data : new InvalidRunState(file.error.message, { cause: file.error });
+    if (text !== undefined) return parseRunState(text);
   }
 
   /**
@@ -128,19 +159,24 @@ export class RunStateStore {
       const directory = conversationDirectory(this.store.dataDir, conversationId);
       makeDirectory(directory);
       const temporary = `${this.path(conversationId)}.${revision}.tmp`;
-      const handle = await open(temporary, 'w', 0o600);
+      const content = JSON.stringify({ revision, runId, state });
       try {
-        await handle.writeFile(JSON.stringify({ revision, runId, state } satisfies RunStateFile));
-        await handle.sync();
-      } finally {
-        await handle.close();
+        const handle = await open(temporary, 'w', 0o600);
+        try {
+          await handle.writeFile(content);
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+      } catch (error) {
+        throw storageFailure('Write run state', error);
       }
       this.store.transaction(() => {
         if (!running() || this.revision(runId) !== expectedRevision) {
-          rmSync(temporary, { force: true });
+          storageOperation('Remove stale run state', () => rmSync(temporary, { force: true }));
           throw conflict();
         }
-        renameSync(temporary, this.path(conversationId));
+        storageOperation('Replace run state', () => renameSync(temporary, this.path(conversationId)));
         syncDirectory(directory);
         this.store.db.prepare('UPDATE runs SET state_revision = ? WHERE id = ?').run(revision, runId);
       });
@@ -169,12 +205,14 @@ export class RunStateStore {
       if (file instanceof InvalidRunState) {
         const owner = this.store.db.prepare('SELECT 1 FROM runs WHERE conversation_id=? AND id!=? AND state_revision IS NOT NULL')
           .get(conversationId, runId);
-        if (!owner) rmSync(this.path(conversationId));
-      } else if (file?.runId === runId) rmSync(this.path(conversationId));
+        if (!owner) storageOperation('Remove invalid run state', () => rmSync(this.path(conversationId)));
+      } else if (file?.runId === runId) storageOperation('Remove run state', () => rmSync(this.path(conversationId)));
       const directory = conversationDirectory(this.store.dataDir, conversationId);
-      if (!statSync(directory, { throwIfNoEntry: false })) return;
-      for (const name of readdirSync(directory)) {
-        if (name.startsWith(`${RUN_STATE_FILENAME}.`) && name.endsWith('.tmp')) rmSync(join(directory, name));
+      if (!storageOperation('Inspect run directory', () => statSync(directory, { throwIfNoEntry: false }))) return;
+      for (const name of storageOperation('List run files', () => readdirSync(directory))) {
+        if (name.startsWith(`${RUN_STATE_FILENAME}.`) && name.endsWith('.tmp')) {
+          storageOperation('Remove temporary run state', () => rmSync(join(directory, name)));
+        }
       }
     });
   }

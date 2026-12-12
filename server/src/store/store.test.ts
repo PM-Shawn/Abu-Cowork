@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { chmodSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -51,10 +52,21 @@ describe('store', () => {
     } finally { dispose(); }
   });
 
+  it('keeps a missing executable in an observer out of storage failures', () => {
+    const { store, dispose } = testStore();
+    try {
+      const failure = spawnSync(join(store.dataDir, 'missing-program')).error;
+      expect(failure).toMatchObject({ code: 'ENOENT' });
+      expect(() => store.afterCommit(() => { throw failure; }, 'event')).toThrow(expect.objectContaining({
+        name: 'AggregateError', errors: [failure],
+      }));
+    } finally { dispose(); }
+  });
+
   it('preserves a listener aggregate and identifies storage errors inside mixed failures', () => {
     const { store, dispose } = testStore();
     const observer = new AggregateError([new TypeError('observer')], 'listener failed');
-    const disk = Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+    const disk = new StorageFailure('write failed', new Error('disk full'));
     const mixed = new AggregateError([observer, disk], 'cleanup failed');
     try {
       expect(() => store.afterCommit(() => { throw observer; })).toThrow(expect.objectContaining({

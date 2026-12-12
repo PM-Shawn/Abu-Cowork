@@ -459,6 +459,189 @@ it.each(['success', 'failure'])('publishes a transferred run only after its star
   expect(workers).toHaveLength(mode === 'failure' ? 0 : 1);
 });
 
+it('starts the committed attempt even when onChange throws', async () => {
+  const workers = observeWorkers();
+  const off = f.service.onChange(() => {
+    if (!f.service['attempts'].size) return;
+    off();
+    throw new TypeError('running listener');
+  });
+  await expect(createGoalTask(f)).rejects.toMatchObject({ code: RpcErrorCode.internalError });
+  await advance();
+  expect(workers).toHaveLength(1);
+  const id = String(f.store.db.prepare("SELECT conversation_id FROM runs WHERE state='running'").get()!.conversation_id);
+  const next = await createGoalTask(f);
+  await stopTask(id);
+  await settle(workers[0], 'aborted');
+  await advance();
+  expect(runEvents(id)).toEqual(['queued', 'running', 'stopped']);
+  expect(f.service.activeRun(next.conversationId)?.state).toBe('running');
+  expect(workers).toHaveLength(2);
+});
+
+it('starts a recovered attempt when running delivery fails during settings sync', async () => {
+  const workers = observeWorkers();
+  const { conversationId } = await createGoalTask(f);
+  await advance();
+  await workers[0].handler.request('state.save', { expectedRevision: 0, state: { status: 'running' } });
+  f.sync.ready = false;
+  await restart(async service => {
+    const off = service['options'].events().listen(event => {
+      if (event.type !== 'run.state' || (event.payload as { state: string }).state !== 'running') return;
+      off();
+      throw new TypeError('running delivery');
+    });
+    f.sync.ready = true;
+    expect(() => service.settingsSynced()).toThrow(AggregateError);
+    await advance(0, service);
+    expect(service.activeRun(conversationId)?.state).toBe('running');
+    expect(workers).toHaveLength(2);
+  });
+});
+
+it('releases the slot on stop while environment creation is pending', async () => {
+  await f.close();
+  f = await open({ blockStart: true });
+  const first = await createGoalTask(f);
+  const next = await createGoalTask(f);
+  await stopTask(first.conversationId);
+  expect(runEvents(first.conversationId)).toEqual(['queued', 'running', 'stopped']);
+  expect(f.service.activeRun(next.conversationId)?.state).toBe('running');
+  expect(f.service['attempts'].size).toBe(1);
+});
+
+it('serializes the next environment start after stopping an unfinished creation', async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const create = LocalEnvDriver.prototype.create;
+  vi.spyOn(LocalEnvDriver.prototype, 'create').mockImplementationOnce(async function (this: LocalEnvDriver, ...args) {
+    const handle = await create.apply(this, args);
+    entered.resolve();
+    await release.promise;
+    return handle;
+  });
+  const workers = observeWorkers();
+  const { conversationId } = await createGoalTask(f);
+  await entered.promise;
+  try {
+    await stopTask(conversationId);
+    await f.desk.client.call('tasks.send', { conversationId, message: 'New', clientRequestId: newRequestId() });
+  } finally { release.resolve(); }
+  await advance();
+  expect(workers).toHaveLength(1);
+  expect(f.service.activeRun(conversationId)).toMatchObject({ state: 'running', env_state: 'running' });
+});
+
+it('reports a timer observer failure without interrupting the next goal worker', async () => {
+  const workers = observeWorkers();
+  const { conversationId } = await createGoalTask(f);
+  await advance();
+  const off = f.desk.events.listen(event => {
+    if (event.type === 'run.state' && (event.payload as { state: string }).state === 'running') {
+      off();
+      throw new TypeError('timer observer');
+    }
+  });
+  const report = vi.spyOn(console, 'error');
+  await settle(workers[0], 'completed');
+  await advance();
+  await advance();
+  expect(report).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ message: 'timer observer' }));
+  expect(workers).toHaveLength(2);
+  expect(f.service.activeRun(conversationId)?.state).toBe('running');
+});
+
+it('schedules the next task before a waiting observer fails', async () => {
+  const { workers, id } = await queuedGoal();
+  const off = f.desk.events.listen(event => {
+    if (event.type === 'run.state' && (event.payload as { state: string }).state === 'waiting') {
+      off();
+      throw new TypeError('waiting observer');
+    }
+  });
+  await workers[0].handler.request('wait.enter', { kind: 'question', toolUseId: 'q1', detail: { questions: [] } });
+  await settle(workers[0], 'suspended');
+  await advance();
+  expect(f.service.activeRun(id)?.state).toBe('running');
+  expect(workers).toHaveLength(2);
+});
+
+it('returns stopped listener failures to the RPC and completes pending scheduling', async () => {
+  const { id } = await queuedGoal();
+  const off = f.desk.events.listen(event => {
+    if (event.type !== 'run.state' || (event.payload as { state: string }).state !== 'stopped') return;
+    off();
+    throw new TypeError('stopped delivery');
+  });
+  await expect(stopTask(id)).rejects.toMatchObject({ code: RpcErrorCode.internalError });
+  await advance();
+  expect(runEvents(id)).toEqual(['queued', 'stopped']);
+  expect(f.store.db.prepare("SELECT key FROM settings WHERE key LIKE 'run:%'").all()).toEqual([]);
+  await expect(createGoalTask(f)).resolves.toHaveProperty('conversationId');
+});
+
+it('releases a slot before a pending worker.settings reply', async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const workers = observeWorkers(async () => {
+    entered.resolve();
+    await release.promise;
+  });
+  const first = await createGoalTask(f);
+  await entered.promise;
+  const next = await createGoalTask(f);
+  try {
+    await stopTask(first.conversationId);
+    expect(runEvents(first.conversationId)).toEqual(['queued', 'running', 'stopped']);
+    expect(f.service.activeRun(next.conversationId)?.state).toBe('running');
+  } finally { release.resolve(); }
+  await advance();
+  expect(workers).toHaveLength(1);
+});
+
+it('returns a second stopped listener failure only to the second request', async () => {
+  const gate = delayCleanup();
+  const first = stopTask(ID);
+  await gate.entered;
+  const next = f.service.enqueue({ conversationId: ID, source: 'user', message: 'Start over', hidden: false });
+  const off = f.desk.events.listen(event => {
+    if (event.type === 'run.state' && (event.payload as { runId?: string }).runId === next) {
+      throw new TypeError('second delivery');
+    }
+  });
+  const stops = Promise.allSettled([first, stopTask(ID)]);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.service.run(next).state).toBe('stopped');
+  } finally { gate.release(); }
+  expect(await stops).toMatchObject([
+    { status: 'fulfilled' },
+    { status: 'rejected', reason: { code: RpcErrorCode.internalError } },
+  ]);
+  off();
+});
+
+it('classifies a failed descriptor write at the start file operation', async () => {
+  const path = join(f.store.dataDir, 'abu.db');
+  const fd = fs.openSync(path, 'r');
+  const write = fs.writeFileSync;
+  const spy = vi.spyOn(fs, 'writeFileSync').mockImplementation((file, data, options) => {
+    if (String(file).includes('/runs/')) fs.writeSync(fd, 'invalid');
+    else write(file, data, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    const line = JSON.stringify({ jsonrpc: '2.0', id: 92, method: 'tasks.create', params: goalParams(f) });
+    await expect(f.registry.sessions()[0]['handleLine'](line)).rejects.toMatchObject({
+      name: 'StorageFailure', cause: { code: 'EBADF', syscall: 'write' },
+    });
+  } finally {
+    fs.closeSync(fd);
+    spy.mockRestore();
+    syncBuiltinESMExports();
+  }
+});
+
 it('propagates an ordinary observer aggregate unchanged after a goal edit', async () => {
   observeWorkers();
   const { conversationId } = await createGoalTask(f);
@@ -623,14 +806,26 @@ it.each(['completed', 'error'])('preserves the saved %s outcome when end registr
   });
 });
 
-it.each(['json', 'terminal'])('settles corrupt %s state once and lets the queue run across restarts', async kind => {
+const call = { id: 'tool', name: 'read_file', input: {} };
+const turn = { calls: [call], records: {} };
+it.each([
+  ['json', {}],
+  ['terminal', { status: 'terminal', result: { reason: 'unknown' } }],
+  ['status', { status: 'unknown' }],
+  ['calls', { status: 'running', loop: { turn: { ...turn, calls: {} } } }],
+  ['dispatchCalls', { status: 'running', loop: { turn: { ...turn, dispatchCalls: [null] } } }],
+  ['records', { status: 'running', loop: { turn: { ...turn, records: [] } } }],
+  ['input', { status: 'running', loop: { turn: { ...turn, records: { tool: { input: true } } } } }],
+  ['result', { status: 'running', loop: { turn: { ...turn, records: { tool: { result: {} } } } } }],
+  ['tool', { status: 'running', loop: { turn: { ...turn, calls: [{ ...call, name: 7 }] } } }],
+] as const)('settles corrupt %s state once and lets the queue run across restarts', async (kind, state) => {
   const workers = observeWorkers();
   const { conversationId: id } = await createGoalTask(f);
   await advance();
   const next = await createGoalTask(f);
   const runId = f.service.activeRun(id)!.id;
   await workers[0].handler.request('state.save', {
-    expectedRevision: 0, state: { status: 'terminal', result: { reason: 'unknown' } },
+    expectedRevision: 0, state,
   });
   const path = join(f.store.dataDir, 'conversations', id, 'run-state.json');
   if (kind === 'json') writeFileSync(path, '{');
@@ -1155,19 +1350,18 @@ it.each(['automatic', 'cancel', 'settings'])('publishes the completed run before
 });
 
 it('preserves both terminal events when a new user run is queued and stopped during cleanup', async () => {
-  const states = f.service['runStates'];
-  const discard = states.discardFile.bind(states);
-  const release = Promise.withResolvers<void>();
-  vi.spyOn(states, 'discardFile').mockImplementationOnce(async (...args) => {
-    await release.promise;
-    await discard(...args);
-  });
-  await stopTask(ID);
+  const gate = delayCleanup();
+  const first = stopTask(ID);
+  await gate.entered;
   let next: string;
+  let second: ReturnType<typeof stopTask>;
   try {
     next = f.service.enqueue({ conversationId: ID, source: 'user', message: 'Start over', hidden: false });
-    await stopTask(ID);
-  } finally { release.resolve(); }
+    second = stopTask(ID);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.service.run(next).state).toBe('stopped');
+  } finally { gate.release(); }
+  await Promise.all([first, second]);
   await advance();
   const events = f.published.filter(e => e.type === 'run.state' && e.conversationId === ID);
   expect(events.map(e => e.payload)).toMatchObject([{ state: 'stopped', runId: 'run' }, { state: 'stopped', runId: next }]);

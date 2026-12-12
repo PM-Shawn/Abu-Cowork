@@ -32,7 +32,7 @@ import { getI18n } from '@/i18n';
 import type { Conversation, ToolExecutionContext } from '@/types';
 import { RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
-import { finishWork, isStorageError, pendingWork, recordWork, StorageFailure, type Store } from '../store/store';
+import { finishWork, pendingWork, recordWork, storageOperation, type Store } from '../store/store';
 import { ending } from './queue';
 import { conversationDirectory, makeDirectory, syncDirectory } from './runState';
 
@@ -121,21 +121,22 @@ function readGoal(store: Store, conversationId: string): GoalState | undefined {
   const pending = pendingGoal(store, conversationId);
   if (pending) return pending.goal ?? undefined;
   const path = goalPath(store.dataDir, conversationId);
-  return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as GoalState : undefined;
+  return existsSync(path) ? JSON.parse(storageOperation('Read goal', () => readFileSync(path, 'utf8'))) as GoalState : undefined;
 }
 
 function writeGoalFile(dataDir: string, conversationId: string, goal: GoalState | undefined): void {
   const path = goalPath(dataDir, conversationId);
   if (!goal) {
-    rmSync(path, { force: true });
+    storageOperation('Remove goal', () => rmSync(path, { force: true }));
     const directory = conversationDirectory(dataDir, conversationId);
     if (existsSync(directory)) syncDirectory(directory);
     return;
   }
   const directory = conversationDirectory(dataDir, conversationId);
   makeDirectory(directory);
-  writeFileSync(`${path}.tmp`, JSON.stringify(goal), { mode: 0o600, flush: true });
-  renameSync(`${path}.tmp`, path);
+  const content = JSON.stringify(goal);
+  storageOperation('Write goal', () => writeFileSync(`${path}.tmp`, content, { mode: 0o600, flush: true }));
+  storageOperation('Replace goal', () => renameSync(`${path}.tmp`, path));
   syncDirectory(directory);
 }
 
@@ -193,8 +194,8 @@ export class ServerGoals {
       const ledgerPath = join(directory, LEDGER_FILENAME);
       const snapshotPath = join(directory, STREAM_SNAPSHOT_FILENAME);
       const messages = projectLedger({
-        ledgerText: existsSync(ledgerPath) ? readFileSync(ledgerPath, 'utf8') : '',
-        snapshotText: existsSync(snapshotPath) ? readFileSync(snapshotPath, 'utf8') : null,
+        ledgerText: existsSync(ledgerPath) ? storageOperation('Read ledger', () => readFileSync(ledgerPath, 'utf8')) : '',
+        snapshotText: existsSync(snapshotPath) ? storageOperation('Read snapshot', () => readFileSync(snapshotPath, 'utf8')) : null,
       }).messages;
       const conversation: Conversation = {
         id: meta.id,
@@ -444,7 +445,7 @@ export class ServerGoals {
       const delay = activation.retry ? Math.max(0, activation.retry.at - this.store.now()) : 0;
       this.timers.set(conversationId, setTimeout(() => {
         this.timers.delete(conversationId);
-        this.store.transaction(() => this.startArmedGoal(conversationId, activation));
+        this.store.detached(() => this.store.transaction(() => this.startArmedGoal(conversationId, activation)));
       }, delay));
     });
   }
@@ -581,10 +582,7 @@ export class ServerGoals {
     context: Pick<ToolExecutionContext, 'conversationId' | 'loopId' | 'initiatedBy' | 'interactionMode'>,
     stopRequested = false,
   ): { result: string; goal: GoalState | null } {
-    return this.store.transaction(() => this.applyTool(conversationId, input, context, stopRequested), error => {
-      if (isStorageError(error)) throw new StorageFailure('Cannot persist the worker goal', error);
-      throw error;
-    });
+    return this.store.transaction(() => this.applyTool(conversationId, input, context, stopRequested), error => { throw error; });
   }
 
   private applyTool(

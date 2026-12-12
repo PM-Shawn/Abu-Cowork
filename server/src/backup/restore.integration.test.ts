@@ -11,6 +11,7 @@ import { deviceByPublicKey, registerDevice } from '../store/devices';
 import { getSetting } from '../store/settings';
 import { openStore } from '../store/store';
 import { testDir, testStore } from '../testing/fixtures';
+import { parseNodeContinuationSnapshot } from '../worker/hosts/nodeContinuation';
 import { createPayload, removeManualBackup } from './create';
 import { checkRestoreSpace, prepareRestoreDatabase, recoverRestore, undoRestore } from './restore';
 import { unpackPayload } from './verify';
@@ -88,12 +89,24 @@ it('captures start parameters and the matching SQLite continuation revision befo
     writeFileSync(join(runsDir, 'r.json'), JSON.stringify({ message: 'original', hidden: false }));
     writeFileSync(join(runsDir, 'ended.json'), '{}');
     const state = new RunStateStore(store);
-    await state.save('c', 'r', 0, { step: 1 });
+    const identity = { runId: 'r', conversationId: 'c', workspacePath: '/workspace', model: { providerId: 'p', modelId: 'm' } };
+    const running = {
+      ...identity, version: 1, status: 'running', fileReads: [],
+      entry: {
+        userMessage: 'original', clientMessageId: 'msg-1', activeSkillInfoSnapshot: [],
+        orchestration: { route: { type: 'general', name: 'general', cleanInput: 'original' }, systemPromptSections: [] },
+        conversationSnapshot: {
+          id: 'c', title: 'original', createdAt: 1, updatedAt: 1, status: 'running', model: identity.model,
+          messages: [{ id: 'msg-1', role: 'user', content: 'original', timestamp: 1, loopId: 'r', runState: 'running' }],
+        },
+      },
+    };
+    await state.save('c', 'r', 0, running);
     const scratch = mkdtempSync(join(store.dataDir, 'snapshot-'));
     const info = { originalSize: 0, manifestSha256: '' };
     const stream = createPayload(store, scratch, true, '1', info);
-    await state.save('c', 'r', 1, { step: 2 });
-    await state.save('c', 'r', 2, { step: 3 });
+    await state.save('c', 'r', 1, { ...running, status: 'suspended' });
+    await state.save('c', 'r', 2, { ...running, status: 'terminal', result: { reason: 'aborted' } });
     state.clearRevision('r');
     await state.discardFile('c', 'r');
     rmSync(join(runsDir, 'r.json'));
@@ -104,7 +117,9 @@ it('captures start parameters and the matching SQLite continuation revision befo
     await unpackPayload(createReadStream(file), staging, info.originalSize);
     const copy = openStore(join(staging, 'abu.db'), clock);
     try {
-      expect(await new RunStateStore(copy).load('c', 'r')).toEqual({ revision: 1, state: { step: 1 } });
+      const restored = await new RunStateStore(copy).load('c', 'r');
+      expect(restored).toEqual({ revision: 1, state: running });
+      expect(parseNodeContinuationSnapshot(restored!.state, identity).status).toBe('running');
       expect(JSON.parse(readFileSync(join(staging, 'conversations/c/runs/r.json'), 'utf8')).message).toBe('original');
       expect(existsSync(join(staging, 'conversations/c/runs/ended.json'))).toBe(false);
       expect(existsSync(join(staging, 'conversations/c/run-state.json.4.tmp'))).toBe(false);

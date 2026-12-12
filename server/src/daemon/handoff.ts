@@ -11,7 +11,7 @@ import type { RuntimeLoopState } from '@/core/agent/runtimeContinuation';
 import type { EventLog } from '../link/events';
 import { RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter, Session } from '../link/session';
-import { fatal, pendingWork, StorageFailure, type Store } from '../store/store';
+import { fatal, pendingWork, SQLiteFailure, StorageFailure, type Store } from '../store/store';
 import type { RunService } from './runs';
 import { conversationDirectory, RUN_STATE_FILENAME } from './runState';
 import { INCOMING, removeAfterCommit, renameAfterCommit, requireFinishedFileOps } from './fileOps';
@@ -358,8 +358,9 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       };
       let staged: Promise<boolean> | undefined;
       const reserve = () => staged ??= stage(id, requestId).then(undefined, (error: unknown) => {
-        if (error instanceof StorageFailure) throw error;
-        if (storageFull(error)) publish('diskFull');
+        // Staging runs after the RPC reply. A rolled-back SQLite write keeps its disk error in cause.
+        if (storageFull(error instanceof SQLiteFailure ? error.cause : error)) publish('diskFull');
+        else if (error instanceof StorageFailure) throw error;
         else publish('failed', error instanceof Error ? error.message : String(error));
         return false;
       });

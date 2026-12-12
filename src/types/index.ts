@@ -949,6 +949,15 @@ export interface ToolExecutionContext {
    * desktop / scheduled / trigger runs, so `send_file` refuses outside IM.
    */
   imReplyTarget?: { platform: string; chatId: string };
+  /**
+   * IM runs: whether the sender is in the channel's non-empty allowlist
+   * (`IMContext.senderInAllowlist`). Shell-owned like `imReplyTarget`: stamped
+   * by the trusted runtime from the run's IM context, never taken from model
+   * input or a sidecar's copy of the context. In an IM run anything but `true`
+   * means "not in the allowlist" (see `core/permissions/imSenderTrust.ts`); runs that did
+   * not come from an IM channel leave it absent and are not restricted by it.
+   */
+  imSenderInAllowlist?: boolean;
 }
 
 export interface ToolDefinition {

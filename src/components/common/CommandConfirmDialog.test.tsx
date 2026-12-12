@@ -885,10 +885,17 @@ describe('command approval as an approval layer', () => {
       ['danger', 'text-danger'],
       ['block', 'text-danger'],
       ['safe', 'text-success'],
-    ] as const)('marks the %s level with a status icon above the command', (level, tone) => {
-      open(command({ level }));
+    ] as const)('marks the %s level with a status icon above the command when no reason banner does', (level, tone) => {
+      open(command({ level, reason: '' }));
       expect(levelIcon()).toHaveClass(tone);
       expect(levelIcon()).toHaveAttribute('aria-hidden', 'true');
+    });
+
+    // The banner carries its own icon; a second, larger one above it said nothing more.
+    it.each(['warn', 'danger', 'block', 'safe'] as const)('draws no second icon above the reason banner of a %s request', (level) => {
+      open(command({ level }));
+      expect(levelIcon()).toBeNull();
+      expect(screen.getByRole(level === 'danger' || level === 'block' ? 'alert' : 'status').querySelector('svg')).not.toBeNull();
     });
 
     it.each([
@@ -945,6 +952,127 @@ describe('command approval as an approval layer', () => {
       const failed = screen.getByRole('alert');
       expect(failed).toHaveTextContent('未能保存，已恢复上次确认的设置');
       expect(failed.compareDocumentPosition(screen.getByText(COMMAND)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+  });
+});
+
+// The model's purpose explains a command to a person who cannot read it. It is the model's claim,
+// so at every level the title and the description are the system's own, the purpose is one marked
+// line, and the exact command is on the page without anything to open.
+describe('command approval with a purpose', () => {
+  const COMMAND = "cd /var/tmp/case && python3 - <<'EOF'\nprint(1)\nEOF";
+  const PURPOSE = '把「合同」第 18 页转成图片';
+  const PURPOSE_LINE = `这一步要做的事（AI 自述）：${PURPOSE}`;
+
+  beforeEach(() => {
+    initLanguage('zh-CN');
+    useSettingsStore.setState({ browserPermissionConfigV2: auditConfig() });
+  });
+  afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+
+  const request = (overrides: Partial<CommandConfirmRequest> = {}): CommandConfirmRequest => (
+    { command: COMMAND, level: 'warn', reason: 'needs a look', kind: 'command', purpose: PURPOSE, ...overrides }
+  );
+  function open(req: CommandConfirmRequest) {
+    const onConfirm = vi.fn();
+    const onCancel = vi.fn();
+    const view = render(<CommandConfirmDialog request={req} onConfirm={onConfirm} onCancel={onCancel} />);
+    return { onConfirm, onCancel, view };
+  }
+  const commandText = () => screen.queryByText((_, element) => element?.tagName === 'CODE' && element.textContent === COMMAND);
+
+  it.each([
+    ['warn', '操作确认', '以下命令需要你的确认才能执行：'],
+    ['safe', '操作确认', '以下命令需要你的确认才能执行：'],
+    ['danger', '危险操作确认', '以下命令可能造成数据丢失或系统变更：'],
+  ] as const)('a %s command: the level title and description, the marked purpose line, the command in view', (level, title, description) => {
+    open(request({ level }));
+    // The title and the description are the level's own, never the purpose.
+    const dialog = screen.getByRole('alertdialog', { name: title });
+    expect(screen.getByRole('heading', { name: title })).toBeInTheDocument();
+    expect(dialog).toHaveAccessibleDescription(description);
+    expect(screen.queryByRole('heading', { name: PURPOSE })).toBeNull();
+    // The purpose is one line marked as the AI's own statement, with its brackets as written.
+    expect(screen.getByText(PURPOSE_LINE)).toBeInTheDocument();
+    // The command is on the page as it opens: nothing in the window expands or collapses.
+    expect(commandText()?.closest('pre')).toHaveClass('font-code');
+    expect(dialog.querySelector('[aria-expanded]')).toBeNull();
+    // The window's only buttons are its answers and the corner button.
+    expect(screen.getAllByRole('button').map((button) => button.textContent || button.getAttribute('aria-label')))
+      .toEqual(expect.arrayContaining(['取消', '确认执行']));
+    expect(screen.getAllByRole('button')).toHaveLength(3);
+  });
+
+  it('a blocked command: the block title, the marked purpose line, the command in view, no confirm', () => {
+    open(request({ level: 'block' }));
+    expect(screen.getByRole('alertdialog', { name: '操作已阻止' })).toBeInTheDocument();
+    expect(screen.getByText(PURPOSE_LINE)).toBeInTheDocument();
+    expect(commandText()).not.toBeNull();
+    expect(screen.queryByRole('button', { name: '确认执行' })).toBeNull();
+  });
+
+  it.each(['warn', 'safe', 'danger', 'block'] as const)('reads top to bottom for a %s command: system reason, purpose line, command', (level) => {
+    open(request({ level }));
+    const reason = screen.getByText('needs a look');
+    const purposeLine = screen.getByText(PURPOSE_LINE);
+    const command = commandText()!;
+    expect(reason.compareDocumentPosition(purposeLine) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(purposeLine.compareDocumentPosition(command) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('shows the system reason as its own message, apart from the purpose', () => {
+    open(request());
+    expect(screen.getByRole('status')).toHaveTextContent('needs a look');
+    expect(screen.getByRole('status')).not.toHaveTextContent(PURPOSE);
+  });
+
+  it('shows the purpose line and the command when the system gives no reason', () => {
+    open(request({ reason: '' }));
+    expect(screen.getByText(PURPOSE_LINE)).toBeInTheDocument();
+    expect(commandText()).not.toBeNull();
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['blank', '   '],
+    ['the command itself', COMMAND],
+    ['a path', '处理 /tmp/work/a.pdf'],
+  ])('shows no purpose line for a purpose that is %s, and the same title and command', (_name, purpose) => {
+    open(request({ purpose }));
+    expect(screen.getByRole('heading', { name: '操作确认' })).toBeInTheDocument();
+    expect(screen.getByRole('alertdialog')).not.toHaveTextContent('AI 自述');
+    expect(commandText()).not.toBeNull();
+  });
+
+  it('never explains a browser action or an extension change by a purpose', () => {
+    open(request({ kind: 'browser', browserOrigin: 'https://example.invalid', browserPermissionTargets: [], browserPermissionResource: 'browse' }));
+    expect(screen.getByRole('alertdialog')).not.toHaveTextContent('AI 自述');
+    cleanup();
+    open(request({ kind: 'self-extension' }));
+    expect(screen.getByRole('alertdialog')).not.toHaveTextContent('AI 自述');
+  });
+
+  it('reads in English for the English interface', () => {
+    initLanguage('en-US');
+    open(request({ purpose: 'Convert page 18 of the contract to an image' }));
+    expect(screen.getByRole('heading', { name: 'Confirm Action' })).toBeInTheDocument();
+    expect(screen.getByText('What this step is for (as described by the AI): Convert page 18 of the contract to an image')).toBeInTheDocument();
+    expect(commandText()).not.toBeNull();
+  });
+
+  describe('keyboard and focus', () => {
+    it('opens with the focus on 「取消」, and Enter pressed at once cancels', async () => {
+      const { onCancel, onConfirm } = open(request());
+      expect(screen.getByRole('button', { name: '取消' })).toHaveFocus();
+      await userEvent.setup().keyboard('{Enter}');
+      expect(onCancel).toHaveBeenCalledTimes(1);
+      expect(onConfirm).not.toHaveBeenCalled();
+    });
+
+    it('confirms on a press on 「确认执行」', async () => {
+      const { onConfirm } = open(request());
+      await userEvent.setup().click(screen.getByRole('button', { name: '确认执行' }));
+      expect(onConfirm).toHaveBeenCalledTimes(1);
     });
   });
 });

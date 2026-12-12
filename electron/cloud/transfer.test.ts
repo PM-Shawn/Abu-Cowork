@@ -5,7 +5,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isExcludedFromUpload } from '@/core/cloud/uploadExclusions';
 import { SENSITIVE_HOME_PATHS, WINDOWS_SENSITIVE_HOME_PATHS } from '@/core/tools/sensitivePaths';
-import { CHUNK_BYTES } from './scanWorker.cjs';
+import { CHUNK_BYTES, scan } from './scanWorker.cjs';
 import { createTemporaryNames } from './temporaryNames.cjs';
 import { asideName, createTransferHost } from './transfer.cjs';
 import { createUploadRecords } from './uploadRecords.cjs';
@@ -27,15 +27,17 @@ describe('cloud transfer host checks', () => {
   let dataDir: string;
   let records: ReturnType<typeof createUploadRecords>;
   let host: ReturnType<typeof createTransferHost>;
+  const openBulk = vi.fn(async () => { throw new Error('No connection expected'); });
 
   beforeEach(async () => {
+    openBulk.mockClear();
     await fs.mkdir(scratch, { recursive: true });
     dataDir = await fs.realpath(await fs.mkdtemp(path.join(scratch, 'host-')));
     records = createUploadRecords(path.join(dataDir, 'app'));
     host = createTransferHost({
       dataDir: path.join(dataDir, 'app'), records,
       publisher: noWrites,
-      openBulk: async () => { throw new Error('No connection expected'); },
+      openBulk,
       pairedServerId: () => server.serverId,
       chooseFolder: async () => { throw new Error('No dialog expected'); },
       copies: copiesOf(path.join(dataDir, 'app'), records),
@@ -263,6 +265,93 @@ describe('cloud transfer host checks', () => {
     await expect(host.dispatch('upload.chunk', { clientRequestId: prepared.clientRequestId, chunkSha256: prepared.scan.files[0].chunks[0],
       header: { transferId: 't', kind: 'upload', offset: 0 } }, server))
       .rejects.toMatchObject({ code: 'hardLink', message: expect.stringContaining('hard link') });
+  });
+
+  describe.each(['upload.scan', 'upload.chunk', 'file.describe', 'file.send', 'attachment staging'])('%s source identity', (action) => {
+    const task = { message: 'm', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } };
+    const header = { transferId: 't', kind: 'upload', offset: 0 };
+    let file: string;
+    let run: () => Promise<unknown>;
+
+    beforeEach(async () => {
+      const root = path.join(dataDir, 'project');
+      file = path.join(root, 'sub', 'report');
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      await fs.writeFile(file, 'outside');
+      if (action === 'upload.scan') {
+        run = () => scan(root, process.platform, () => {});
+      } else if (action === 'upload.chunk') {
+        const prepared = await host.dispatch('upload.prepare', { root, task }, server);
+        run = () => host.dispatch(action, {
+          clientRequestId: prepared.clientRequestId, chunkSha256: prepared.scan.files[0].chunks[0], header,
+        }, server);
+      } else if (action === 'file.send') {
+        const { token } = await host.dispatch('file.describe', { path: file }, server);
+        run = () => host.dispatch(action, { token, header }, server);
+      } else if (action === 'file.describe') {
+        run = () => host.dispatch(action, { path: file }, server);
+      } else {
+        run = () => host.dispatch('upload.prepare', { root: null, task, attachments: [{ source: file, name: 'report' }] }, server);
+      }
+    });
+
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    async function expectRefusal() {
+      await expect(run()).rejects.toMatchObject({ code: 'sourceChanged' });
+      expect(openBulk).not.toHaveBeenCalled();
+      if (action === 'attachment staging') {
+        expect(await fs.readdir(path.join(dataDir, 'app', 'cloud-attachments'))).toEqual([]);
+        expect(records.list('upload', server.serverId)).toEqual([]);
+      }
+    }
+
+    it('rejects a temporary parent link removed immediately after open without reading', async () => {
+      const sub = path.dirname(file);
+      const saved = path.join(dataDir, 'saved');
+      const outside = path.join(dataDir, '.ssh');
+      await fs.mkdir(outside);
+      const open = fsModule.open;
+      const redirected: fs.FileHandle[] = [];
+      vi.spyOn(fsModule, 'open').mockImplementation(async (...args) => {
+        if (args[0] !== file) return open(...args);
+        // Keep the recorded inode and digest at the other end of the temporary link.
+        await fs.rename(file, path.join(outside, 'report'));
+        await fs.writeFile(file, 'inside!');
+        await fs.rename(sub, saved);
+        await fs.symlink(outside, sub, 'junction');
+        const handle = await open(...args);
+        await fs.unlink(sub);
+        await fs.rename(saved, sub);
+        redirected.push(handle);
+        vi.spyOn(handle, 'read');
+        return handle;
+      });
+      await expectRefusal();
+      expect(redirected).toHaveLength(1);
+      expect(redirected[0].read).not.toHaveBeenCalled();
+    });
+
+    it('rejects a path replaced during the read', async () => {
+      const open = fsModule.open;
+      let replaced = false;
+      vi.spyOn(fsModule, 'open').mockImplementation(async (...args) => {
+        const handle = await open(...args);
+        if (args[0] === file) {
+          const read = handle.read.bind(handle);
+          vi.spyOn(handle, 'read').mockImplementationOnce(async (...params) => {
+            const result = await read(...params);
+            await fs.rename(file, path.join(dataDir, 'moved'));
+            await fs.writeFile(file, 'inside!');
+            replaced = true;
+            return result;
+          });
+        }
+        return handle;
+      });
+      await expectRefusal();
+      expect(replaced).toBe(true);
+    });
   });
 
   it('refuses file.send before writing any bytes when a .key file is rewritten in-place with private key bytes after file.describe', async () => {

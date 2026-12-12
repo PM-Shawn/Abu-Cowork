@@ -8,6 +8,7 @@
  */
 
 const { createHash } = require('node:crypto');
+const { lstatSync } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { isMainThread, parentPort, Worker, workerData } = require('node:worker_threads');
@@ -28,6 +29,26 @@ function sourceChangedError(message) {
   const error = new Error(message);
   error.code = 'sourceChanged';
   return error;
+}
+
+/** A parent link may have disappeared by the time realpath runs. Check the name against the open file. */
+function assertSourcePath(absolute, opened) {
+  const current = lstatSync(absolute, { bigint: true, throwIfNoEntry: false });
+  if (!current?.isFile() || current.dev !== opened.dev || current.ino !== opened.ino || current.nlink !== 1n) {
+    throw sourceChangedError('The file changed while it was read');
+  }
+}
+
+async function verifyOpenedSource(absolute, handle, expected) {
+  const opened = await handle.stat({ bigint: true });
+  if (!opened.isFile() || opened.nlink !== 1n) throw sourceChangedError('The file changed while it was read');
+  const parent = path.dirname(absolute);
+  if (await fs.realpath(parent) !== parent) throw sourceChangedError('The file changed while it was read');
+  assertSourcePath(absolute, opened);
+  if (opened.dev !== BigInt(expected.dev) || opened.ino !== BigInt(expected.ino) || opened.size !== BigInt(expected.size)) {
+    throw sourceChangedError('The file changed while it was read');
+  }
+  return opened;
 }
 
 /** Following the link from `linkPath` never climbs above the folder. */
@@ -51,18 +72,11 @@ async function scanRegularFile(absolute, stat, relative, localPath, platform) {
   const { KEY_HEAD_BYTES, isExcludedFromUpload, needsKeyHead } = require('../../src/core/cloud/uploadExclusions.ts');
   const keyFile = needsKeyHead(relative);
   if (!keyFile && isExcludedFromUpload(relative, { kind: 'file' })) return { excluded: 'sensitive' };
-  if (!keyFile && stat.nlink > 1n) return { excluded: 'hardLink' };
+  if (stat.nlink > 1n) return { excluded: 'hardLink' };
 
   const handle = await fs.open(absolute, OPEN_SOURCE);
   try {
-    const openedStat = await handle.stat({ bigint: true });
-    if (!openedStat.isFile() || openedStat.dev !== stat.dev || openedStat.ino !== stat.ino || openedStat.size !== stat.size) {
-      throw sourceChangedError('The file changed while it was read');
-    }
-    if (await fs.realpath(path.dirname(absolute)) !== path.dirname(absolute)) {
-      throw sourceChangedError('The file changed while it was read');
-    }
-    if (!keyFile && openedStat.nlink > 1n) return { excluded: 'hardLink' };
+    const openedStat = await verifyOpenedSource(absolute, handle, stat);
 
     const size = Number(openedStat.size);
     const whole = createHash('sha256');
@@ -87,26 +101,25 @@ async function scanRegularFile(absolute, stat, relative, localPath, platform) {
         headLength += take;
         if (headLength === KEY_HEAD_BYTES || offset + length === size) {
           if (isExcludedFromUpload(relative, { kind: 'file', head: head.subarray(0, headLength) })) {
+            assertSourcePath(absolute, openedStat);
             return { excluded: 'sensitive' };
           }
           headChecked = true;
-          if (openedStat.nlink > 1n) return { excluded: 'hardLink' };
         }
       }
       whole.update(chunk);
       chunks.push(createHash('sha256').update(chunk).digest('hex'));
       offset += length;
     }
-    if (!headChecked) {
-      if (isExcludedFromUpload(relative, { kind: 'file', head: head.subarray(0, headLength) })) {
-        return { excluded: 'sensitive' };
-      }
-      if (openedStat.nlink > 1n) return { excluded: 'hardLink' };
-    }
+    const sha256 = whole.digest('hex');
     const afterStat = await handle.stat({ bigint: true });
     if (!afterStat.isFile() || afterStat.dev !== openedStat.dev || afterStat.ino !== openedStat.ino
-      || afterStat.size !== openedStat.size || afterStat.nlink > 1n) {
+      || afterStat.size !== openedStat.size || afterStat.nlink !== 1n) {
       throw sourceChangedError('The file changed while it was read');
+    }
+    assertSourcePath(absolute, openedStat);
+    if (!headChecked && isExcludedFromUpload(relative, { kind: 'file', head: head.subarray(0, headLength) })) {
+      return { excluded: 'sensitive' };
     }
     return {
       file: {
@@ -114,7 +127,7 @@ async function scanRegularFile(absolute, stat, relative, localPath, platform) {
         localPath,
         kind: 'file',
         size,
-        sha256: whole.digest('hex'),
+        sha256,
         mtime: Number(openedStat.mtimeMs),
         executable: platform !== 'win32' && (openedStat.mode & 0o111n) !== 0n,
         chunks,
@@ -302,4 +315,4 @@ if (!isMainThread && workerData?.root) {
     .then((result) => parentPort.postMessage({ type: 'done', scan: result }));
 }
 
-module.exports = { scan, scanFolder, linkStaysInFolder, uploadExclusion, CHUNK_BYTES, OPEN_SOURCE };
+module.exports = { scan, scanFolder, linkStaysInFolder, uploadExclusion, verifyOpenedSource, assertSourcePath, CHUNK_BYTES, OPEN_SOURCE };

@@ -11,7 +11,7 @@
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { CHUNK_BYTES, OPEN_SOURCE, linkStaysInFolder, scanFolder } = require('./scanWorker.cjs');
+const { CHUNK_BYTES, OPEN_SOURCE, assertSourcePath, linkStaysInFolder, scanFolder, verifyOpenedSource } = require('./scanWorker.cjs');
 const { folderIdentity, sameFolderIdentity } = require('./folderIdentity.cjs');
 const { placeCopy } = require('./writeBackCopies.cjs');
 
@@ -385,17 +385,10 @@ function createTransferHost(options) {
       const offset = index * CHUNK_BYTES;
       const length = Math.min(CHUNK_BYTES, file.size - offset);
       const bytes = Buffer.alloc(length);
+      assertUploadLinkCount(await fs.lstat(target));
       const handle = await fs.open(target, OPEN_SOURCE);
-      let stat;
       try {
-        stat = await handle.stat({ bigint: true });
-        if (!stat.isFile() || String(stat.dev) !== file.dev || String(stat.ino) !== file.ino || Number(stat.size) !== file.size) {
-          throw hostError('sourceChanged', `${file.path} changed after it was read`);
-        }
-        if (await fs.realpath(path.dirname(target)) !== path.dirname(target)) {
-          throw hostError('sourceChanged', `${file.path} changed after it was read`);
-        }
-        assertUploadLinkCount(stat);
+        const stat = await verifyOpenedSource(target, handle, file);
         if (!keyFile) {
           assertSourceAllowed(relative, file.path, stat);
         } else if (index > 0) {
@@ -417,11 +410,12 @@ function createTransferHost(options) {
           filled += bytesRead;
         }
         if (filled !== length) throw hostError('sourceChanged', `${file.path} changed after it was read`);
+        assertSourcePath(target, stat);
+        if (keyFile && index === 0) {
+          assertSourceAllowed(relative, file.path, stat, bytes.subarray(0, Math.min(KEY_HEAD_BYTES, bytes.length)));
+        }
       } finally {
         await handle.close();
-      }
-      if (keyFile && index === 0) {
-        assertSourceAllowed(relative, file.path, stat, bytes.subarray(0, Math.min(KEY_HEAD_BYTES, bytes.length)));
       }
       if (createHash('sha256').update(bytes).digest('hex') !== digest) throw hostError('sourceChanged', `${file.path} changed after it was read`);
       return bytes;
@@ -558,11 +552,12 @@ function createTransferHost(options) {
     const { handle, stat, real, relative } = await openSource(request.path, name);
     try {
       const { sha256, size, head, chunks } = await digestHandle(handle);
+      assertSourcePath(real, stat);
       assertSourceAllowed(relative, name, stat, head);
-      if (size !== stat.size) throw hostError('sourceChanged', `${name} changed while it was read`);
+      if (BigInt(size) !== stat.size) throw hostError('sourceChanged', `${name} changed while it was read`);
       const file = {
         name, size, sha256,
-        mtime: Math.floor(stat.mtimeMs), executable: platform !== 'win32' && (stat.mode & 0o111) !== 0,
+        mtime: Number(stat.mtimeMs), executable: platform !== 'win32' && (stat.mode & 0o111n) !== 0n,
       };
       const token = randomUUID();
       pickedFiles.set(token, { ...file, chunks, real, dev: stat.dev, ino: stat.ino });
@@ -578,17 +573,13 @@ function createTransferHost(options) {
     if (!picked) throw hostError('invalid', 'Unknown picked file');
     const header = protocol().bulkHeaderSchema.parse(request.header);
     if (header.kind !== 'upload') throw hostError('invalid', 'Invalid upload header');
-    const checked = await fs.lstat(picked.real);
+    const checked = await fs.lstat(picked.real, { bigint: true });
     if (!checked.isFile() || checked.dev !== picked.dev || checked.ino !== picked.ino) throw hostError('sourceChanged', `${picked.name} changed after it was read`);
+    assertUploadLinkCount(checked);
     const handle = await fs.open(picked.real, OPEN_SOURCE);
     try {
-      const stat = await handle.stat();
-      if (!stat.isFile() || stat.dev !== picked.dev || stat.ino !== picked.ino) throw hostError('sourceChanged', `${picked.name} changed after it was read`);
-      if (await fs.realpath(path.dirname(picked.real)) !== path.dirname(picked.real)) {
-        throw hostError('sourceChanged', `${picked.name} changed after it was read`);
-      }
-      assertUploadLinkCount(stat);
-      if (stat.size !== picked.size || header.offset > stat.size) throw hostError('sourceChanged', `${picked.name} changed after it was read`);
+      const stat = await verifyOpenedSource(picked.real, handle, picked);
+      if (header.offset > picked.size) throw hostError('sourceChanged', `${picked.name} changed after it was read`);
       const relative = picked.real.split(path.sep).filter(Boolean).join('/');
       const { KEY_HEAD_BYTES, needsKeyHead } = exclusions();
       const keyFile = needsKeyHead(relative) || needsKeyHead(picked.name);
@@ -626,9 +617,11 @@ function createTransferHost(options) {
           firstToSend = startChunk === 0 ? chunk0 : await readVerifiedChunk(startChunk);
         }
       }
+      assertSourcePath(picked.real, stat);
       const channel = await stream(server);
       await channel.write(Buffer.from(JSON.stringify({ transferId: header.transferId, kind: 'upload', offset: header.offset }) + '\n'));
       async function writeSlice(bytes, start) {
+        assertSourcePath(picked.real, stat);
         for (let pos = start; pos < bytes.length; pos += READ_CHUNK) {
           await channel.write(bytes.subarray(pos, Math.min(pos + READ_CHUNK, bytes.length)));
         }
@@ -932,20 +925,17 @@ function createTransferHost(options) {
   async function openSource(source, sentAs) {
     const absolute = absoluteFolder(source);
     const named = path.join(await fs.realpath(path.dirname(absolute)), path.basename(absolute));
-    const checked = await fs.lstat(named);
+    const checked = await fs.lstat(named, { bigint: true });
     if (!checked.isFile()) throw hostError('invalid', 'Only a file can be sent to the cloud');
+    if (checked.nlink > 1n) throw hostError('excluded', 'This file is never sent to the cloud');
     // The disk may find the file under another spelling of its name (APFS folds ſ to s); the
     // rules judge the name the disk keeps.
     const real = await fs.realpath(named);
     const handle = await fs.open(real, OPEN_SOURCE);
     try {
-      const stat = await handle.stat();
-      if (!stat.isFile() || stat.dev !== checked.dev || stat.ino !== checked.ino) throw hostError('sourceChanged', `${sentAs} changed while it was read`);
-      // A folder of the path that became a link while the file was opened leads somewhere else.
-      if (await fs.realpath(path.dirname(real)) !== path.dirname(real)) throw hostError('sourceChanged', `${sentAs} changed while it was read`);
+      const stat = await verifyOpenedSource(real, handle, checked);
       const relative = real.split(path.sep).filter(Boolean).join('/');
       const { isExcludedFromUpload, needsKeyHead } = exclusions();
-      if (stat.nlink > 1) throw hostError('excluded', 'This file is never sent to the cloud');
       if ((!needsKeyHead(relative) && isExcludedFromUpload(relative, { kind: 'file' }))
         || (!needsKeyHead(sentAs) && isExcludedFromUpload(sentAs, { kind: 'file' }))) {
         throw hostError('excluded', 'This file is never sent to the cloud');
@@ -958,11 +948,13 @@ function createTransferHost(options) {
   }
 
   /** Copies an opened attachment into `target`, checking the leading bytes and exact length read. */
-  async function copyAttachment({ handle, stat, relative, sentAs }, target) {
+  async function copyAttachment({ handle, stat, real, relative, sentAs }, target) {
     const { KEY_HEAD_BYTES } = exclusions();
     const copy = await fs.open(target, 'wx', 0o600);
     let keep = false;
     try {
+      // Other attachments may have been opened or copied since this one was selected.
+      await verifyOpenedSource(real, handle, stat);
       const buffer = Buffer.alloc(READ_CHUNK);
       const head = Buffer.alloc(KEY_HEAD_BYTES);
       let headLength = 0;
@@ -988,9 +980,10 @@ function createTransferHost(options) {
         }
         position += bytesRead;
       }
+      assertSourcePath(real, stat);
       if (!headChecked) assertSourceAllowed(relative, sentAs, stat, head.subarray(0, headLength));
-      if (position !== stat.size) throw hostError('sourceChanged', `${sentAs} changed while it was read`);
-      await copy.chmod(stat.mode & 0o700);
+      if (BigInt(position) !== stat.size) throw hostError('sourceChanged', `${sentAs} changed while it was read`);
+      await copy.chmod(Number(stat.mode & 0o700n));
       await copy.utimes(stat.atime, stat.mtime);
       keep = true;
     } finally {

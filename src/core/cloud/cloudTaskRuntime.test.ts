@@ -397,6 +397,66 @@ describe('cloud task runtime', () => {
   });
 
   describe('startCloudTaskWatch', () => {
+    it('reads the server title for a wait created elsewhere after the initial list', async () => {
+      vi.useFakeTimers();
+      installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
+      let created = false;
+      const { connection, emit } = fakeConnection(async (method) => {
+        if (method === 'cloudFolders.list') return { items: [] };
+        if (method !== 'conversations.list') throw new Error(method);
+        return { items: created ? [{ id: 'remote', title: 'Report', location: 'cloud', status: 'running', updatedAt: 2 }] : [] };
+      });
+      const stop = startCloudTaskWatch(connection);
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        created = true;
+        emit({ type: 'run.state', seq: 1, conversationId: 'remote', payload: {
+          conversationId: 'remote', state: 'waiting', waitingFor: 'approval', pending: { id: 'a', revision: 2, detail: {} },
+        } });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(useCloudTaskStore.getState().conversations.remote).toMatchObject({ title: 'Report', pendingId: 'a' });
+      } finally {
+        stop();
+        vi.useRealTimers();
+      }
+    });
+
+    it.each(['folders', 'conversations'])('restores waits independently and replays events in order while %s are pending', async (slow) => {
+      vi.useFakeTimers();
+      installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
+      const deferred = Promise.withResolvers<void>();
+      const { connection, emit } = fakeConnection(async (method) => {
+        if (method === 'cloudFolders.list') {
+          if (slow === 'folders') await deferred.promise;
+          return { items: [{ id: 'folder', name: 'Reports', createdAt: 1 }] };
+        }
+        if (method !== 'conversations.list') throw new Error(method);
+        if (slow === 'conversations') await deferred.promise;
+        return { items: [{ id: 'c', title: 'Report', location: 'cloud', status: 'waiting', waitingFor: 'approval',
+          pending: { id: 'a', revision: 1, detail: {} }, updatedAt: 2 }] };
+      });
+      const stop = startCloudTaskWatch(connection);
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        const state = useCloudTaskStore.getState;
+        if (slow === 'folders') expect.soft(state().conversations.c?.pendingId).toBe('a');
+        else expect.soft(state().cloudFolders[0]?.id).toBe('folder');
+        for (const id of ['b', 'c']) {
+          emit({ type: 'run.state', seq: id === 'b' ? 1 : 2, conversationId: 'c', payload: {
+            conversationId: 'c', state: 'waiting', waitingFor: 'approval', pending: { id, revision: 2, detail: {} },
+          } });
+        }
+        expect(state().setPendingResponse(state().conversations.c, 'busy')).toBe(true);
+        deferred.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(state().conversations.c).toMatchObject({ title: 'Report', pendingId: 'c', pendingResponse: 'busy' });
+      } finally {
+        stop();
+        deferred.resolve();
+        vi.useRealTimers();
+      }
+    });
+
     it('reads the server on connecting, asks for a folder when the original is gone, and follows run.state in the linked conversation', async () => {
       useCloudTaskStore.getState().link('local-1', 'cloud-1');
       installHost({

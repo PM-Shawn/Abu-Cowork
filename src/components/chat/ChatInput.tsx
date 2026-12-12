@@ -172,6 +172,7 @@ export interface CloudSendOptions {
 
 interface ChatInputProps {
   variant: 'welcome' | 'chat';
+  answeringCloudQuestion?: boolean;
   /**
    * Deliver the composed message. Resolving to `false` means the send was not
    * accepted (no API key, conversation busy) and the composer restores the
@@ -751,13 +752,14 @@ const AttachmentStrip = memo(function AttachmentStrip({ images, files, reference
   );
 });
 
-export default function ChatInput({ variant, onSend, disabled, scenarioPlaceholder, onInputChange }: ChatInputProps) {
+export default function ChatInput({ variant, onSend, disabled, scenarioPlaceholder, onInputChange, answeringCloudQuestion }: ChatInputProps) {
   const isWelcome = variant === 'welcome';
   const activeConv = useActiveConversation();
   const draftScope = useEnterpriseStore((state) => getComposerDraftScopeForEnterpriseMode(state.mode));
   // An empty, already-created conversation still renders the welcome variant;
   // it must keep its own key rather than sharing the top-level welcome draft.
-  const draftKey = getComposerDraftKey(activeConv?.id, draftScope);
+  const activeConvId = useChatStore((s) => s.activeConversationId);
+  const draftKey = getComposerDraftKey(activeConvId, draftScope);
   const suggestionListboxId = useId();
   const suggestionOptionId = useCallback(
     (index: number) => `${suggestionListboxId}-option-${index}`,
@@ -765,7 +767,7 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
   );
   const [initialDraft] = useState(() => readComposerDraft(draftKey));
   // Context usage indicator shows only in chat variant once a conversation exists.
-  const activeConvIdForIndicator = useChatStore((s) => (isWelcome ? null : s.activeConversationId));
+  const activeConvIdForIndicator = isWelcome ? null : activeConvId;
 
   const [editorHistoryKey, setEditorHistoryKey] = useState(draftKey);
   const [text, setText] = useState(initialDraft.text);
@@ -946,7 +948,7 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
   );
 
   // Chat-only derived state
-  const isRunning = activeConv?.status === 'running';
+  const isRunning = !answeringCloudQuestion && activeConv?.status === 'running';
   const isAdmissionPendingForDraft = draftRuntimeState.pendingAdmissions > 0;
   const isStreaming = !isWelcome && isRunning;
   // A managed provider names its models itself; show the id as given even
@@ -1113,10 +1115,6 @@ export default function ChatInput({ variant, onSend, disabled, scenarioPlacehold
       return next;
     });
   }, [draftKey]);
-
-  // Save draft & restore on conversation switch. Rich content stays in the
-  // module-level session cache; plain text is also persisted for app reloads.
-  const activeConvId = activeConv?.id ?? null;
 
   // Team chip = the conversation's team pin (welcome: the pending pin that
   // createConversation consumes). Store-derived on purpose — it survives the

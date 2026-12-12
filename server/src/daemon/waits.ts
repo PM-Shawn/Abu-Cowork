@@ -200,10 +200,12 @@ export function decideApproval(store: Store, input: { approvalId: string; revisi
 function answersFor(prompt: Record<string, unknown>, answer: string): Array<{ header: string; question: string; selected: string[] }> {
   const questions = ((prompt.payload as { questions?: Array<{ header?: unknown; question?: unknown }> } | undefined)?.questions ?? [])
     .map((item) => ({ header: String(item.header ?? ''), question: String(item.question ?? '') }));
+  if (!answer.trim()) throw new RpcFailure(RpcErrorCode.invalidParams, 'An answer is required');
   if (questions.length === 1) return [{ ...questions[0], selected: [answer] }];
   const selected = JSON.parse(answer) as unknown;
   if (!Array.isArray(selected) || selected.length !== questions.length ||
-      !selected.every((choices) => Array.isArray(choices) && choices.every((choice) => typeof choice === 'string'))) {
+      !selected.every((choices) => Array.isArray(choices) && choices.length > 0
+        && choices.every((choice) => typeof choice === 'string' && choice.trim().length > 0))) {
     throw new RpcFailure(RpcErrorCode.invalidParams, 'Answer every question with a list of choices');
   }
   return questions.map((item, index) => ({ ...item, selected: selected[index] as string[] }));

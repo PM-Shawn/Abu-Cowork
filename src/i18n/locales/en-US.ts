@@ -3467,6 +3467,7 @@ const enUS: TranslationDict = {
     skip: 'Skip',
     skippedMarker: '(skipped)',
     navHint: '↑↓ navigate · Enter select · ←→ page · or just type below',
+    cloudNavHint: '↑↓ navigate · Enter select · ←→ page · Send text below to answer this question with “Other”.',
     qLabel: 'Q',
     aLabel: 'A',
     prevQuestion: 'Previous question',

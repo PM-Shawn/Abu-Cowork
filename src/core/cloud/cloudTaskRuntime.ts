@@ -12,13 +12,14 @@ import {
   localIdForCloud,
   showWriteBackInConversation,
   useCloudTaskStore,
+  type CloudRunEvent,
   type CloudRunState,
   type CloudSendFailure,
   type CloudSendRequest,
   type CloudWaitingFor,
 } from '@/stores/cloudTaskStore';
 import { CloudHostError, invokeCloud, type CloudAction } from './bridge';
-import { cloudConnection, type CloudConnection } from './connection';
+import { cloudConnection, type CloudConnection, type CloudSnapshot } from './connection';
 import { RpcErrorCode, type events } from '@abu/protocol';
 import type { z } from 'zod';
 import { CloudDisconnectedError, CloudRpcError, type CloudEvent, type PairedServer } from './client';
@@ -320,15 +321,49 @@ export function startCloudTaskWatch(
   connection: CloudConnection = cloudConnection,
   recorder: WriteBackRecorder = turnRecorder,
 ): () => void {
+  let stopped = false;
+  let received: CloudRunEvent[] | undefined;
+  const current = (snapshot: CloudSnapshot) => {
+    const now = connection.getSnapshot();
+    return !stopped && now.status === 'connected' && now.revision === snapshot.revision
+      && now.server?.serverId === snapshot.server?.serverId;
+  };
+
+  // run.state has no title. A task first seen after connecting may belong to another computer.
+  const readTitle = async (id: string, snapshot: CloudSnapshot) => {
+    const { items } = await connection.call('conversations.list', {});
+    const item = items.find((entry) => entry.id === id);
+    if (!item || !current(snapshot)) return;
+    const { conversations } = useCloudTaskStore.getState();
+    const entry = conversations[id];
+    if (entry && !entry.title) {
+      useCloudTaskStore.setState({ conversations: {
+        ...conversations, [id]: { ...entry, title: item.title, updatedAt: item.updatedAt, location: item.location, listRevision: snapshot.revision },
+      } });
+    }
+  };
+
   const refresh = async () => {
+    const snapshot = connection.getSnapshot();
     const deps = createCloudTaskDeps(connection);
-    if (!deps) return;
-    const [{ items }, folders] = await Promise.all([deps.call('conversations.list', {}), listCloudFolders(deps)]);
+    if (!deps || !current(snapshot)) return;
+    received = [];
+    void listCloudFolders(deps).then((folders) => {
+      if (current(snapshot)) useCloudTaskStore.getState().setCloudFolders(folders);
+    });
+    try {
+      const { items } = await deps.call('conversations.list', {});
+      if (!current(snapshot)) return;
+      useCloudTaskStore.getState().setConversations(items, snapshot, received);
+    } finally {
+      received = undefined;
+    }
     const store = useCloudTaskStore.getState();
-    store.setConversations(items);
-    store.setCloudFolders(folders);
+    for (const item of Object.values(store.conversations)) {
+      if (!item.title && item.status === 'waiting') void readTitle(item.id, snapshot);
+    }
     for (const [localId, cloudId] of Object.entries(store.links)) {
-      const item = items.find((entry) => entry.id === cloudId);
+      const item = store.conversations[cloudId];
       if (item && offersResultFiles(item) && item.status === 'finished') await loadResultFiles(deps, localId, cloudId);
     }
 
@@ -372,7 +407,8 @@ export function startCloudTaskWatch(
     if (event.type !== 'run.state') return;
     const payload = event.payload as z.output<typeof events['run.state']>;
     const store = useCloudTaskStore.getState();
-    store.applyRunState({
+    const snapshot = connection.getSnapshot();
+    const change: CloudRunEvent = {
       conversationId: payload.conversationId,
       state: payload.state,
       queuePosition: payload.queuePosition,
@@ -380,7 +416,12 @@ export function startCloudTaskWatch(
       pendingId: payload.pending?.id,
       pendingRevision: payload.pending?.revision,
       pendingDetail: payload.pending?.detail,
-    });
+    };
+    received?.push(change);
+    store.applyRunState(change, snapshot.server?.serverId);
+    if (!received && payload.state === 'waiting' && !store.conversations[payload.conversationId]?.title && current(snapshot)) {
+      void readTitle(payload.conversationId, snapshot);
+    }
     if (payload.state !== 'finished') return;
     const localId = localIdForCloud(store.links, payload.conversationId);
     const deps = createCloudTaskDeps(connection);
@@ -401,6 +442,7 @@ export function startCloudTaskWatch(
   const stopWatch = watchCloudTasks({ connection, onPowerResume: subscribePowerResume, resume: refresh });
   void connection.start();
   return () => {
+    stopped = true;
     stopWatch();
     stopEvents();
   };

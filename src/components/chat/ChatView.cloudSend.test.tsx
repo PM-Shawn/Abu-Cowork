@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render as renderBare, screen, waitFor } from '
 import type { ReactElement } from 'react';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import ChatView from './ChatView';
+import CloudNeedsActionSection from '@/components/cloud/CloudNeedsActionSection';
 import { runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { useHandoffStore } from '@/core/cloud/handoffStore';
@@ -98,6 +99,8 @@ describe('ChatView cloud sends', () => {
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
+    useCloudTaskStore.setState({ conversations: {} });
     vi.restoreAllMocks();
     clearAllComposerDrafts();
     delete (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__;
@@ -192,13 +195,84 @@ describe('ChatView cloud sends', () => {
     beforeEach(() => {
       call.mockImplementation(async (method: string) => {
         if (method === 'cloudFolders.list') return { items: [] };
-        if (method === 'tasks.send') return { ok: true };
+        if (method === 'conversations.read') return { lines: [FIRST], firstLine: 0, lastLine: 0, totalLines: 1 };
+        if (method === 'tasks.send' || method === 'questions.answer') return { ok: true };
         throw new Error(`unexpected ${method}`);
       });
     });
 
     afterEach(() => {
       useHandoffStore.setState({ conversations: {}, sent: {}, serverConversations: {} });
+    });
+
+    const question = { header: 'Format', question: 'Format?', multiSelect: false, options: [{ label: 'PDF' }, { label: 'Word' }] };
+
+    it('opens a server-only wait from the sidebar and follows its next wait', async () => {
+      vi.useFakeTimers();
+      const state = useCloudTaskStore.getState;
+      state().setConversations([{ id: 'remote', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1,
+        status: 'waiting', waitingFor: 'question', pending: { id: 'q', revision: 1, detail: { payload: { questions: [question] } } } }]);
+      render(<>
+        <CloudNeedsActionSection activeConversationId={null} onSelect={useChatStore.getState().switchConversation} />
+        <ChatView />
+      </>);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Report/ })); });
+      expect(screen.getByText('Format?')).toBeInTheDocument();
+      expect(call).toHaveBeenCalledWith('conversations.read', expect.objectContaining({ id: 'remote' }));
+      fireEvent.change(document.querySelector('[data-chat-composer]')!, { target: { value: 'HTML' } });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
+      expect(call).toHaveBeenCalledWith('questions.answer', expect.objectContaining({ questionId: 'q', answer: 'HTML' }));
+      act(() => state().applyRunState({ conversationId: 'remote', state: 'waiting', waitingFor: 'outcome',
+        pendingId: 'op', pendingRevision: 1, pendingDetail: { userText: 'Upload report' } }));
+      expect(screen.getByText('Upload report')).toBeInTheDocument();
+    });
+
+    it('keeps a multiple selection with the typed answer until explicit confirmation', async () => {
+      vi.useFakeTimers();
+      handedOffConversation('cloud-7');
+      useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-7', state: 'waiting', waitingFor: 'question',
+        pendingId: 'q', pendingRevision: 3, pendingDetail: { payload: { confirm: true, questions: [{ ...question, multiSelect: true }] } } });
+      render(<ChatView />);
+      fireEvent.click(screen.getByRole('button', { name: /PDF/ }));
+      fireEvent.change(document.querySelector('[data-chat-composer]')!, { target: { value: 'CSV' } });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
+      expect(call).not.toHaveBeenCalledWith('questions.answer', expect.anything());
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: getI18n().userQuestion.confirmButton })); });
+      expect(call).toHaveBeenCalledWith('questions.answer', expect.objectContaining({ answer: 'PDF、CSV' }));
+    });
+
+    it('answers the cloud question while the local copy still shows a running task', async () => {
+      vi.useFakeTimers();
+      const id = handedOffConversation('cloud-7');
+      useChatStore.setState((state) => { state.conversations[id].status = 'running'; });
+      useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-7', state: 'waiting', waitingFor: 'question',
+        pendingId: 'q', pendingRevision: 3, pendingDetail: { payload: { questions: [question] } } });
+      render(<ChatView />);
+      fireEvent.change(document.querySelector('[data-chat-composer]')!, { target: { value: 'CSV' } });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
+      expect(call).toHaveBeenCalledWith('questions.answer', expect.objectContaining({ answer: 'CSV' }));
+    });
+
+    it.each([1, 2])('answers a %i-page cloud question through the composer without sending a task', async (pages) => {
+      vi.useFakeTimers();
+      const id = handedOffConversation('cloud-7');
+      const questions = [question, { ...question, question: 'Second?' }].slice(0, pages);
+      useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-7', state: 'waiting', waitingFor: 'question',
+        pendingId: 'q', pendingRevision: 3, pendingDetail: { payload: { questions } } });
+      render(<ChatView />);
+      for (const text of ['CSV', 'HTML'].slice(0, pages)) {
+        fireEvent.change(document.querySelector('[data-chat-composer]')!, { target: { value: text } });
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
+        expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
+        if (pages === 2 && text === 'CSV') {
+          expect(screen.getByText('Second?')).toBeInTheDocument();
+          expect(call).not.toHaveBeenCalledWith('questions.answer', expect.anything());
+        }
+      }
+      expect(call).toHaveBeenCalledWith('questions.answer', {
+        questionId: 'q', revision: 3, answer: pages === 1 ? 'CSV' : '[["CSV"],["HTML"]]', clientRequestId: expect.any(String),
+      });
+      expect(useChatStore.getState().conversations[id]!.messages).toEqual([FIRST]);
     });
 
     it('sends a message typed into it to the server, under the id the server knows the conversation by', async () => {

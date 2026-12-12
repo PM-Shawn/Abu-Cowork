@@ -15,7 +15,7 @@
  * Settled (read-only) rendering lives in UserQuestionCard — not here.
  */
 
-import { memo, useState, useRef, useEffect, useCallback, useId, useMemo } from 'react';
+import { memo, useState, useRef, useEffect, useCallback, useId, useMemo, useImperativeHandle, type Ref } from 'react';
 import { useI18n } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
 import { resolveUserQuestion } from '@/core/agent/permissionBridge';
@@ -59,6 +59,16 @@ interface QuestionState {
   skipped: boolean;
 }
 
+export type ComposerAnswer = (text: string) => boolean;
+
+function isAnswered(state: QuestionState): boolean {
+  return state.skipped || state.selected.size > 0 || (state.otherChecked && state.otherText.trim().length > 0);
+}
+
+function canSubmitAnswers(states: QuestionState[]): boolean {
+  return states.every(isAnswered) && states.some((state) => !state.skipped);
+}
+
 function initQuestionStates(count: number): QuestionState[] {
   return Array.from({ length: count }, () => ({
     selected: new Set<string>(),
@@ -80,7 +90,8 @@ function UserQuestionDock({ conversationId, messageId, toolCallId, payload, onSu
     onArrivedWithoutFocus={onArrivedWithoutFocus} />;
 }
 
-export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocus, busy = false }: {
+export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocus, composerAnswerRef, busy = false }: {
+  composerAnswerRef?: Ref<ComposerAnswer>;
   payload: UserQuestionPayload;
   onAnswer: (result: UserQuestionResult) => void;
   onCancel?: () => void;
@@ -179,23 +190,8 @@ export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocu
 
   // ── Validity ────────────────────────────────────────────────────────────
 
-  const isAnswered = useCallback((idx: number): boolean => {
-    const st = questionStates[idx];
-    if (!st) return false;
-    if (st.skipped) return true;
-    const hasRegular = st.selected.size > 0;
-    const hasOther = st.otherChecked && st.otherText.trim().length > 0;
-    return hasRegular || hasOther;
-  }, [questionStates]);
-
-  const currentAnswered = isAnswered(page);
-  // Submit allowed unless every question is empty (all-skip is also blocked).
-  const anyRealAnswer = questions.some((_, i) => {
-    const st = questionStates[i];
-    return !st.skipped && (st.selected.size > 0 || (st.otherChecked && st.otherText.trim().length > 0));
-  });
-  const allResolved = questions.every((_, i) => isAnswered(i));
-  const canSubmit = total > 0 && allResolved && anyRealAnswer;
+  const currentAnswered = !!state && isAnswered(state);
+  const canSubmit = canSubmitAnswers(questionStates);
 
   // ── Navigation / submit ─────────────────────────────────────────────────
 
@@ -227,7 +223,7 @@ export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocu
     }), [questions, t.userQuestion.skippedMarker]);
 
   const submitWith = useCallback((states: QuestionState[]) => {
-    if (!busy) onAnswer({ answers: buildAnswers(states) });
+    if (!busy && canSubmitAnswers(states)) onAnswer({ answers: buildAnswers(states) });
   }, [buildAnswers, busy, onAnswer]);
 
   const handleSubmit = useCallback(() => {
@@ -253,13 +249,22 @@ export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocu
       i === page ? { ...s, skipped: true, selected: new Set<string>(), otherChecked: false } : s,
     );
     setQuestionStates(next);
-    if (isLast) {
-      const hasReal = next.some((st) => !st.skipped && (st.selected.size > 0 || (st.otherChecked && st.otherText.trim().length > 0)));
-      if (hasReal) submitWith(next);
-    } else {
-      goNext();
-    }
+    if (isLast) submitWith(next);
+    else goNext();
   }, [questionStates, page, isLast, submitWith, goNext]);
+
+  useImperativeHandle(composerAnswerRef, () => (text) => {
+    if (busy || !q || !text.trim()) return false;
+    const next = [...questionStates];
+    next[page] = {
+      selected: q.multiSelect ? state.selected : new Set<string>(),
+      otherChecked: true, otherText: text.trim(), skipped: false,
+    };
+    setQuestionStates(next);
+    if (!isLast) goNext();
+    else if (!confirmMode) submitWith(next);
+    return true;
+  }, [busy, q, questionStates, page, state, isLast, goNext, confirmMode, submitWith]);
 
   // ── Keyboard ────────────────────────────────────────────────────────────
 
@@ -468,7 +473,7 @@ export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocu
 
       {/* Footer: hint + next/submit */}
       <div className="flex items-center justify-between gap-2 border-t border-separator px-3 py-2">
-        <p className="truncate text-caption text-label-tertiary">{t.userQuestion.navHint}</p>
+        <p className="text-caption text-label-tertiary">{composerAnswerRef ? t.userQuestion.cloudNavHint : t.userQuestion.navHint}</p>
         {isLast ? (
           <Button
             variant="primary"

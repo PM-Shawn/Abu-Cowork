@@ -1,6 +1,6 @@
 import { useState, useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore, useMemo } from 'react';
 import { getConversationAgentState, useChatStore, useActiveConversation } from '@/stores/chatStore';
-import type { Message, ImageAttachment } from '@/types';
+import type { Conversation, Message, ImageAttachment } from '@/types';
 import {
   runAgentLoopDispatched,
   type AgentLoopDispatchResult,
@@ -49,7 +49,7 @@ import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { focusComposer, focusComposerAfterPageChange, focusComposerFromWindow } from './composerFocus';
 import { ConversationBranchOrigin } from './ConversationBranchOrigin';
 import { getComposerDraftKey, getComposerDraftScopeForEnterpriseMode, readComposerDraft } from '@/stores/composerDraftStore';
-import UserQuestionDock, { type ArrivedQuestion } from './UserQuestionDock';
+import UserQuestionDock, { type ArrivedQuestion, type ComposerAnswer } from './UserQuestionDock';
 import AgentStatusStrip from './AgentStatusStrip';
 import TeamMemberBar from './TeamMemberBar';
 import TeamConfirmationsStrip from './TeamConfirmationsStrip';
@@ -99,9 +99,8 @@ import CloudTaskStatus from '@/components/cloud/CloudTaskStatusCard';
 import { cloudConnection } from '@/core/cloud/connection';
 import { CloudDisconnectedError } from '@/core/cloud/client';
 import { sendCloudTaskFromConversation } from '@/core/cloud/cloudTaskRuntime';
-import { cloudConversationOf } from '@/core/cloud/conversationPlace';
-import { useIsCloudConversation } from '@/hooks/useConversationMove';
-import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { useCloudConversationId, useIsCloudConversation } from '@/hooks/useConversationMove';
+import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 import { appBindingShown, useAppsLabOn, useSelectedApp } from '@/stores/appStore';
 import { GENERAL_APP_ID } from '@/types/app';
 import {
@@ -237,6 +236,42 @@ function ConversationLoadError({ convId }: { convId: string }) {
   );
 }
 
+/** The selected conversation may have no file or index entry on this computer. */
+function useServerConversation(item: CloudConversationState | undefined): Conversation | null {
+  const id = item?.id;
+  const serverId = item?.serverId;
+  const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
+  const [transcript, setTranscript] = useState<{ id: string; serverId: string; messages: Message[] }>();
+  useEffect(() => {
+    const server = snapshot.server;
+    if (!id || !server || snapshot.status !== 'connected' || (serverId && serverId !== server.serverId)) return;
+    let generation = 0;
+    const read = async () => {
+      const request = ++generation;
+      const messages: Message[] = [];
+      let fromLine = 0;
+      for (;;) {
+        const page = await cloudConnection.call('conversations.read', { id, fromLine, limit: 1000 });
+        if (request !== generation) return;
+        messages.push(...page.lines as Message[]);
+        if (!page.lines.length || page.lastLine + 1 >= page.totalLines) break;
+        fromLine = page.lastLine + 1;
+      }
+      setTranscript({ id, serverId: server.serverId, messages });
+    };
+    const stop = cloudConnection.onEvent((event) => {
+      if (event.conversationId === id && (event.type === 'conversation.lines' || event.type === 'conversation.mirrorChanged')) void read();
+    });
+    void read();
+    return () => { generation++; stop(); };
+  }, [id, serverId, snapshot]);
+  return useMemo(() => item ? {
+    id: item.id, title: item.title, readOnly: true, status: 'idle',
+    createdAt: item.updatedAt, updatedAt: item.updatedAt,
+    messages: transcript?.id === item.id && transcript.serverId === snapshot.server?.serverId ? transcript.messages : [],
+  } : null, [item, transcript, snapshot.server]);
+}
+
 interface ChatViewProps {
   windowsWorkspaceHeader?: boolean;
   rightPanelToggleVisible?: boolean;
@@ -247,7 +282,13 @@ export default function ChatView({
   rightPanelToggleVisible = false,
 }: ChatViewProps) {
   const activeConvId = useChatStore((s) => s.activeConversationId);
-  const activeConv = useActiveConversation();
+  const localConv = useActiveConversation();
+  const cloudId = useCloudConversationId(activeConvId);
+  const cloudState = useCloudTaskStore((s) => cloudId ? s.conversations[cloudId] : undefined);
+  const indexed = useChatStore((s) => !!activeConvId && !!s.conversationIndex[activeConvId]);
+  const remoteConv = useServerConversation(!indexed && !localConv ? cloudState : undefined);
+  const activeConv = localConv ?? remoteConv;
+  const composerAnswerRef = useRef<ComposerAnswer>(null);
   const activeConvIsCloud = useIsCloudConversation(activeConvId);
   // Results written back on moving to this computer, or the choice of a folder for them.
   const activeConvHasCloudResults = useCloudTaskStore((s) => Boolean(activeConvId && (s.needsFolder[activeConvId] || s.writeBackTurns[activeConvId])));
@@ -899,11 +940,14 @@ export default function ChatView({
         useToastStore.getState().addToast({ type: 'info', title: t.cloud.attachmentsWithNewTaskOnly });
         return false;
       }
-      const cloudId = cloudConversationOf(activeConv.id, {
-        snapshot: cloudConnection.getSnapshot(), handoff: useHandoffStore.getState(), cloudTasks: useCloudTaskStore.getState(),
-      });
       // The task is still being sent: the message stays in the composer until the task exists.
       if (!cloudId) return false;
+      const current = useCloudTaskStore.getState().conversations[cloudId];
+      if (current?.waitingFor === 'question' || cloudState?.waitingFor === 'question') {
+        if (current !== cloudState || !composerAnswerRef.current?.(text)) return false;
+        onAccepted?.();
+        return;
+      }
       try {
         await cloudConnection.call('tasks.send', { conversationId: cloudId, message: text, clientRequestId: crypto.randomUUID() });
       } catch (error) {
@@ -911,7 +955,7 @@ export default function ChatView({
         useToastStore.getState().addToast({ type: 'error', title: t.cloud.serverOffline, message: t.cloud.serverOfflineHint });
         return false;
       }
-      useChatStore.getState().addMessage(activeConv.id, { id: crypto.randomUUID(), role: 'user', content: text, timestamp: Date.now() });
+      if (localConv) useChatStore.getState().addMessage(activeConv.id, { id: crypto.randomUUID(), role: 'user', content: text, timestamp: Date.now() });
       onAccepted?.();
       return;
     }
@@ -958,6 +1002,7 @@ export default function ChatView({
     imageEditDraft?: ImageEditDraft,
     cloudOptions?: CloudSendOptions,
   ) => {
+    if (cloudState?.waitingFor === 'question') return sendToCloud(text, images, undefined, onAccepted);
     // Goal mode: /goal is handled here, before any dispatch — never sent to the
     // model. Every form but `/goal <objective>` ends here and needs no model;
     // that one creates the goal below and sends the objective as the first
@@ -1220,7 +1265,7 @@ export default function ChatView({
   // field that was typed in leaves with it. The chat page's field takes the focus on the next
   // frame, from no control and from no layer. Only for a message sent from this page: one that
   // arrives by another way moves no focus.
-  const onNewTaskPage = !activeConv || activeConv.messages.length === 0;
+  const onNewTaskPage = !activeConv || (!activeConvIsCloud && activeConv.messages.length === 0);
   useLayoutEffect(() => {
     if (onNewTaskPage || firstMessageOfRef.current === null) return;
     const sentIn = firstMessageOfRef.current;
@@ -1536,7 +1581,7 @@ export default function ChatView({
   // want it to feel the same as top-level "+" by showing welcome until the
   // user actually types. Downstream handleSend already reuses the existing
   // activeConv.id when present, so no createConversation churn happens.
-  if (!activeConv || activeConv.messages.length === 0) {
+  if (!activeConv || onNewTaskPage) {
     return (
       <div className="flex flex-col h-full">
         {/* The welcome screen has no header row, so it gets the same 44px drag
@@ -1997,6 +2042,7 @@ export default function ChatView({
           {(activeConvIsCloud || activeConvHasCloudResults) && (
             <CloudTaskStatus
               key={activeConv.id}
+              composerAnswerRef={composerAnswerRef}
               conversationId={activeConv.id}
               onArrivedWithoutFocus={setArrivedQuestion}
               onRunHere={(text) => { void runAgentLoopDispatched(activeConv.id, text, { initiatedBy: 'user' }); }}
@@ -2005,7 +2051,7 @@ export default function ChatView({
           {/* A conversation in the cloud takes follow-ups in its read-only copy: they go to the server (`tasks.send`). */}
           {(sendingToCloud || (activeConv.readOnly && !activeConv.importedFrom && !activeConvIsCloud))
             ? <p role="status" className="text-ui text-label-secondary">{t.cloudRun.localDispatchUnavailable}</p>
-            : <ChatInput variant="chat" onSend={handleSend} />}
+            : <ChatInput variant="chat" onSend={handleSend} answeringCloudQuestion={cloudState?.waitingFor === 'question'} />}
           <div className="mt-2 flex items-center justify-center gap-3 overflow-hidden whitespace-nowrap">
             <UsageChip conversationId={activeConv.id} />
             <p className="truncate text-caption text-label-tertiary">

@@ -11,6 +11,7 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import type { FileChange, UploadRecord, CloudTaskRequest } from '@/core/cloud/uploadRecords';
 import type { WriteBackResult } from '@/core/cloud/writeBack';
+import type { CloudSnapshot } from '@/core/cloud/connection';
 
 type WriteBackDone = Extract<WriteBackResult, { status: 'done' }>;
 type ListedConversations = z.output<typeof methods['conversations.list']['result']>['items'];
@@ -50,7 +51,9 @@ export interface CloudConversationState {
   pendingId?: string;
   pendingRevision?: number;
   pendingDetail?: Record<string, unknown>;
-  pendingResponse?: 'busy' | 'handled';
+  pendingResponse?: 'busy' | 'handled' | 'offline';
+  serverId?: string;
+  listRevision?: number;
 }
 
 /** What a cloud task needs to be sent again after a failed attempt. */
@@ -135,21 +138,45 @@ interface CloudTaskState {
   cloudFolders: CloudFolderSummary[];
 }
 
+export interface CloudRunEvent {
+  conversationId: string;
+  state: CloudRunState;
+  queuePosition?: number;
+  waitingFor?: CloudWaitingFor;
+  pendingId?: string;
+  pendingRevision?: number;
+  pendingDetail?: Record<string, unknown>;
+}
+
+function sameWait(previous: CloudConversationState | undefined, item: CloudConversationState): boolean {
+  return !!previous && previous.serverId === item.serverId && item.status === 'waiting'
+    && previous.waitingFor === item.waitingFor && previous.pendingId === item.pendingId
+    && previous.pendingRevision === item.pendingRevision;
+}
+
+function applyEvent(previous: CloudConversationState | undefined, event: CloudRunEvent, serverId = previous?.serverId): CloudConversationState {
+  const waiting = event.state === 'waiting';
+  const item: CloudConversationState = {
+    id: event.conversationId, title: '', location: 'cloud', updatedAt: 0,
+    ...(previous?.serverId === serverId ? previous : undefined),
+    serverId, status: event.state,
+    queuePosition: event.state === 'queued' ? event.queuePosition : undefined,
+    waitingFor: waiting ? event.waitingFor : undefined,
+    pendingId: waiting ? event.pendingId : undefined,
+    pendingRevision: waiting ? event.pendingRevision : undefined,
+    pendingDetail: waiting ? event.pendingDetail : undefined,
+  };
+  if (!sameWait(previous, item)) item.pendingResponse = undefined;
+  return item;
+}
+
 interface CloudTaskActions {
   link: (localId: string, cloudId: string) => void;
   /** The conversation no longer shows a cloud task: it moved back to this computer. */
   unlink: (localId: string) => void;
   setUploadRequest: (localId: string, request: CloudUploadRequest | null) => void;
-  setConversations: (items: ListedConversations) => void;
-  applyRunState: (event: {
-    conversationId: string;
-    state: CloudRunState;
-    queuePosition?: number;
-    waitingFor?: CloudWaitingFor;
-    pendingId?: string;
-    pendingRevision?: number;
-    pendingDetail?: Record<string, unknown>;
-  }) => void;
+  setConversations: (items: ListedConversations, snapshot?: CloudSnapshot, events?: CloudRunEvent[]) => void;
+  applyRunState: (event: CloudRunEvent, serverId?: string) => void;
   setPendingResponse: (item: CloudConversationState, response: CloudConversationState['pendingResponse']) => boolean;
   setSend: (localId: string, send: CloudSendState | null) => void;
   addWriteBackTurn: (localId: string, turn: CloudWriteBackTurn) => void;
@@ -187,56 +214,41 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         return { uploadRequests: next };
       }),
 
-      setConversations: (items) => set((state) => {
+      setConversations: (items, snapshot, events = []) => set((state) => {
         const next: Record<string, CloudConversationState> = {};
+        const serverId = snapshot?.server?.serverId;
         for (const { pending, ...item } of items) {
-          const existing = state.conversations[item.id];
-          const sameWait = pending && existing?.pendingId === pending.id && existing.pendingRevision === pending.revision;
           next[item.id] = {
-            ...item,
+            ...item, serverId,
             pendingId: pending?.id,
             pendingRevision: pending?.revision,
             pendingDetail: pending?.detail,
-            pendingResponse: sameWait ? existing.pendingResponse : undefined,
           };
+        }
+        // Publish only the final state so an older list cannot reopen a dialog or lose an in-flight answer.
+        for (const event of events) {
+          next[event.conversationId] = applyEvent(next[event.conversationId], event, serverId);
+        }
+        for (const item of Object.values(next)) {
+          item.listRevision = snapshot?.revision;
+          const previous = state.conversations[item.id];
+          if (sameWait(previous, item) && previous.pendingResponse !== 'offline') item.pendingResponse = previous.pendingResponse;
         }
         return { conversations: next };
       }),
 
-      applyRunState: ({ conversationId, state: runState, queuePosition, waitingFor, pendingId, pendingRevision, pendingDetail }) => set((state) => {
-        const existing = state.conversations[conversationId];
-        const sameWait = runState === 'waiting' && existing?.waitingFor === waitingFor
-          && existing?.pendingId === pendingId && existing?.pendingRevision === pendingRevision;
-        return {
-          conversations: {
-            ...state.conversations,
-            [conversationId]: {
-              id: conversationId,
-              title: existing?.title ?? '',
-              location: existing?.location ?? 'cloud',
-              deviceId: existing?.deviceId,
-              updatedAt: existing?.updatedAt ?? 0,
-              workspaceKind: existing?.workspaceKind,
-              origin: existing?.origin,
-              writeBackPending: existing?.writeBackPending,
-              status: runState,
-              queuePosition: runState === 'queued' ? queuePosition : undefined,
-              waitingFor: runState === 'waiting' ? waitingFor : undefined,
-              pendingId: runState === 'waiting' ? pendingId : undefined,
-              pendingRevision: runState === 'waiting' ? pendingRevision : undefined,
-              pendingDetail: runState === 'waiting' ? pendingDetail : undefined,
-              pendingResponse: sameWait ? existing?.pendingResponse : undefined,
-            },
-          },
-        };
-      }),
+      applyRunState: (event, serverId) => set(({ conversations }) => ({
+        conversations: {
+          ...conversations,
+          [event.conversationId]: applyEvent(conversations[event.conversationId], event, serverId),
+        },
+      })),
 
       // The server can publish the next wait before the reply to this one arrives.
       setPendingResponse: (item, response) => {
         const { conversations } = get();
         const current = conversations[item.id];
-        if (current?.status !== 'waiting' || current.waitingFor !== item.waitingFor
-          || current.pendingId !== item.pendingId || current.pendingRevision !== item.pendingRevision
+        if (!sameWait(current, item)
           || (response === 'busy' ? current.pendingResponse !== undefined : current.pendingResponse !== 'busy')) return false;
         set({ conversations: { ...conversations, [item.id]: { ...current, pendingResponse: response } } });
         return true;

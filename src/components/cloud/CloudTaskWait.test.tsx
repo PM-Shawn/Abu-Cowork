@@ -5,12 +5,19 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { RpcErrorCode } from '@abu/protocol';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
-import { cloudConnection } from '@/core/cloud/connection';
+import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
+import { TextField } from '@/components/ds/text-field';
 import { getI18n, setLanguage } from '@/i18n';
 import { useCloudTaskStore, type CloudWaitingFor } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
-import { passSettleInterval } from '@/test/dsWindows';
+import { keepClosingLayersOnScreen, passSettleInterval } from '@/test/dsWindows';
 import CloudTaskStatus from './CloudTaskStatusCard';
+import CloudNeedsActionSection from './CloudNeedsActionSection';
+
+const connected: CloudSnapshot = {
+  status: 'connected', revision: 1,
+  server: { serverId: 'server', deviceId: 'desktop', serverName: 'Server', serverEndpointId: 'e' },
+};
 
 const question = {
   header: '格式', question: '使用哪种格式？', multiSelect: false,
@@ -38,7 +45,10 @@ function waitForItem(waitingFor: CloudWaitingFor, pendingDetail: Record<string, 
 }
 
 function show() {
-  render(<DesignSystemProvider><CloudTaskStatus conversationId="local" onRunHere={vi.fn()} /></DesignSystemProvider>);
+  render(<DesignSystemProvider>
+    <TextField data-chat-composer="" aria-label="Composer" />
+    <CloudTaskStatus conversationId="local" onRunHere={vi.fn()} />
+  </DesignSystemProvider>);
   passSettleInterval();
 }
 
@@ -51,6 +61,7 @@ describe('cloud conversation waits', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     setLanguage('zh-CN');
+    vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue(connected);
     useCloudTaskStore.getState().link('local', 'cloud');
     vi.spyOn(cloudConnection, 'call').mockResolvedValue({ ok: true });
   });
@@ -61,6 +72,78 @@ describe('cloud conversation waits', () => {
     useCloudTaskStore.setState({ conversations: {}, links: {} });
     useToastStore.setState({ toasts: [] });
     setLanguage('system');
+  });
+
+  it('closes on disconnect without answering and waits for the new list before reopening', async () => {
+    let notify!: () => void;
+    vi.spyOn(cloudConnection, 'subscribe').mockImplementation((listener) => {
+      notify = listener;
+      return () => {};
+    });
+    const items = [{
+      id: 'cloud', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1,
+      status: 'waiting', waitingFor: 'approval', pending: { id: 'a', revision: 1, detail: { command: 'ls' } },
+    } as const];
+    const state = useCloudTaskStore.getState;
+    state().setConversations(items, connected);
+    render(<DesignSystemProvider>
+      <CloudNeedsActionSection activeConversationId="local" onSelect={vi.fn()} />
+      <CloudTaskStatus conversationId="local" onRunHere={vi.fn()} />
+    </DesignSystemProvider>);
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    const reconnect = { ...connected, revision: 2 };
+    for (const snapshot of [{ ...connected, status: 'offline' as const }, reconnect]) {
+      vi.mocked(cloudConnection.getSnapshot).mockReturnValue(snapshot);
+      act(notify);
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(screen.getByTestId('cloud-task-status')).toHaveTextContent('等你确认');
+      expect(screen.getByTestId('cloud-needs-action-section')).toHaveTextContent('Report');
+    }
+    expect(cloudConnection.call).not.toHaveBeenCalled();
+    act(() => state().setConversations(items, reconnect));
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    fireEvent.keyDown(button('拒绝'), { key: 'Escape', code: 'Escape' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('approvals.decide', expect.objectContaining({ allow: false }));
+  });
+
+  it('releases the chat when a denial loses the connection', async () => {
+    vi.mocked(cloudConnection.call).mockRejectedValueOnce(new CloudDisconnectedError());
+    waitForItem('approval', { command: 'ls' });
+    show();
+    await press('拒绝');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(screen.getByTestId('cloud-task-status')).toHaveTextContent('等你确认');
+    expect(screen.getByRole('textbox')).toBeInTheDocument();
+    expect(useToastStore.getState().toasts.at(-1)?.title).toBe(getI18n().cloud.serverOffline);
+  });
+
+  it.each(['reply', 'event'])('keeps the busy close control and fades the approval on %s', async (completion) => {
+    keepClosingLayersOnScreen();
+    const response = pendingReply();
+    waitForItem('approval', { command: 'ls' });
+    show();
+    const close = button(getI18n().common.close);
+    const approve = button('批准');
+    close.focus();
+    await press(getI18n().common.close);
+    expect(close).toHaveFocus();
+    expect(close).toHaveAttribute('aria-disabled', 'true');
+    if (completion === 'event') act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud', state: 'running' }));
+    await act(async () => response.resolve({ ok: true }));
+    expect(document.querySelector('[role="alertdialog"][data-state="closed"]')).toHaveTextContent('ls');
+    fireEvent.click(approve);
+    fireEvent.click(close);
+    expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('approvals.decide', expect.objectContaining({ allow: false }));
+  });
+
+  it.each(['question', 'outcome'] as const)('returns focus to the composer when a %s leaves', async (kind) => {
+    waitForItem(kind, kind === 'question' ? { payload: { questions: [question] } } : outcome);
+    show();
+    const name = kind === 'question' ? /PDF/ : '停止任务';
+    button(name).focus();
+    await press(name);
+    expect(screen.getByRole('textbox')).toHaveFocus();
   });
 
   it.each([['批准', true], ['拒绝', false]] as const)('shows the action and target and sends %s', async (name, allow) => {
@@ -179,6 +262,7 @@ describe('cloud conversation waits', () => {
     await act(async () => result.reject(handled));
     expect(screen.getByText(question.question)).toBeInTheDocument();
     expect(screen.queryByText('已处理')).toBeNull();
+    expect(useToastStore.getState().toasts.at(-1)?.title).toBe('已处理');
   });
 
   it('reports a disconnect and lets the user try again', async () => {

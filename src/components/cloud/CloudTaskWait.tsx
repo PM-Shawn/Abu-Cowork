@@ -1,7 +1,8 @@
+import { useEffect, useSyncExternalStore, type Ref } from 'react';
 import { RpcErrorCode } from '@abu/protocol';
 import { z } from 'zod';
 import { focusComposerFromWindow } from '@/components/chat/composerFocus';
-import { QuestionDock, type ArrivedQuestion } from '@/components/chat/UserQuestionDock';
+import { QuestionDock, type ArrivedQuestion, type ComposerAnswer } from '@/components/chat/UserQuestionDock';
 import { Button } from '@/components/ds/button';
 import { Dialog } from '@/components/ds/dialog';
 import { InlineMessage } from '@/components/ds/inline-message';
@@ -31,7 +32,9 @@ function approvalDescription(detail: Record<string, unknown>) {
   return [...new Set(lines)].join('\n');
 }
 
-export default function CloudTaskWait({ conversation, kind, id, revision, detail, onArrivedWithoutFocus }: {
+export default function CloudTaskWait({ conversation, kind, id, revision, detail, onArrivedWithoutFocus, composerAnswerRef, active = true }: {
+  active?: boolean;
+  composerAnswerRef?: Ref<ComposerAnswer>;
   conversation: CloudConversationState;
   kind: 'approval' | 'question' | 'outcome';
   id: string;
@@ -40,7 +43,12 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
   onArrivedWithoutFocus?: (question: ArrivedQuestion | null) => void;
 }) {
   const { t } = useI18n();
+  const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
   const busy = conversation.pendingResponse === 'busy';
+  const handled = conversation.pendingResponse === 'handled';
+  useEffect(() => {
+    if (kind !== 'approval' && !handled) return () => { focusComposerFromWindow(); };
+  }, [kind, handled]);
   const respond = async (send: (clientRequestId: string) => Promise<unknown>) => {
     const { setPendingResponse } = useCloudTaskStore.getState();
     if (!setPendingResponse(conversation, 'busy')) return;
@@ -48,12 +56,15 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
       await send(crypto.randomUUID());
     } catch (error) {
       if (error instanceof CloudRpcError && error.code === RpcErrorCode.alreadyHandled) {
-        setPendingResponse(conversation, 'handled');
+        if (!setPendingResponse(conversation, 'handled')) {
+          useToastStore.getState().addToast({ type: 'info', title: t.cloud.alreadyHandled });
+        }
         return;
       }
-      setPendingResponse(conversation, undefined);
+      const disconnected = isConnectionLoss(error);
+      setPendingResponse(conversation, kind === 'approval' && disconnected ? 'offline' : undefined);
       const { addToast } = useToastStore.getState();
-      if (isConnectionLoss(error)) {
+      if (disconnected) {
         addToast({ type: 'error', title: t.cloud.serverOffline, message: t.cloud.serverOfflineHint });
       } else if (error instanceof CloudRpcError) {
         if (error.code !== RpcErrorCode.diskFull && error.code !== RpcErrorCode.noModelConfigured) {
@@ -67,22 +78,25 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
     setPendingResponse(conversation, 'handled');
   };
 
-  if (conversation.pendingResponse === 'handled') {
-    return <InlineMessage tone="info">{t.cloud.alreadyHandled}</InlineMessage>;
-  }
+  const notice = handled && <InlineMessage tone="info">{t.cloud.alreadyHandled}</InlineMessage>;
   if (kind === 'approval') {
-    const decide = (allow: boolean) => void respond((clientRequestId) =>
-      cloudConnection.call('approvals.decide', { approvalId: id, revision, allow, clientRequestId }));
-    return (
+    const open = active && !handled && conversation.pendingResponse !== 'offline'
+      && snapshot.status === 'connected' && !!snapshot.server
+      && (!conversation.serverId || (conversation.serverId === snapshot.server.serverId && conversation.listRevision === snapshot.revision));
+    const decide = (allow: boolean) => {
+      if (!open || busy || cloudConnection.getSnapshot() !== snapshot) return;
+      void respond((clientRequestId) => cloudConnection.call('approvals.decide', { approvalId: id, revision, allow, clientRequestId }));
+    };
+    return (<>
+      {active && !open && (notice || <InlineMessage tone="warning">{t.cloud.waitingApproval}</InlineMessage>)}
       <Dialog
-        open
+        open={open}
         layer="approval"
         role="alertdialog"
         title={t.cloud.waitingApproval}
         description={approvalDescription(detail)}
         outsidePress="ignore"
-        closeButton
-        dismissible={!busy}
+        closeButton={{ busy }}
         onOpenChange={(open) => { if (!open) decide(false); }}
         initialFocus={(content) => content.querySelector('[data-approval-cancel]')}
         onFocusUnplaced={focusComposerFromWindow}
@@ -93,11 +107,13 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
           </>
         )}
       />
-    );
+    </>);
   }
+  if (handled) return notice;
   if (kind === 'question') {
     return (
       <QuestionDock
+        composerAnswerRef={composerAnswerRef}
         payload={questionPayload.parse(detail.payload)}
         busy={busy}
         onArrivedWithoutFocus={onArrivedWithoutFocus}

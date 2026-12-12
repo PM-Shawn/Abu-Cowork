@@ -4302,6 +4302,7 @@ export interface TranslationDict {
     skippedMarker: string;
     /** Keyboard / interaction hint shown at the bottom of the dock */
     navHint: string;
+    cloudNavHint: string;
     /** Label prefix for the question line in the settled bubble */
     qLabel: string;
     /** Label prefix for the answer line in the settled bubble */

@@ -3469,6 +3469,7 @@ const zhCN: TranslationDict = {
     skip: '跳过',
     skippedMarker: '（已跳过）',
     navHint: '↑↓ 导航 · Enter 选择 · ←→ 翻页 · 也可直接在下方输入',
+    cloudNavHint: '↑↓ 导航 · Enter 选择 · ←→ 翻页 · 也可直接在下方输入并发送，作为本题的「其他」答案',
     qLabel: '问',
     aLabel: '答',
     prevQuestion: '上一题',

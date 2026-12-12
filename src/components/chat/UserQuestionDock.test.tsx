@@ -189,6 +189,29 @@ describe('UserQuestionDock', () => {
     expect(screen.getByText('1 / 2')).toBeInTheDocument();
   });
 
+  it.each(['click', 'Enter'])('requires an answer or skip on earlier pages before a final %s', (action) => {
+    vi.useFakeTimers();
+    try {
+      renderDock(TWO_Q_PAYLOAD);
+      fireEvent.keyDown(screen.getByRole('group'), { key: 'ArrowRight' });
+      passSettleInterval();
+      if (action === 'click') fireEvent.click(screen.getByText('C'), { detail: 1 });
+      else fireEvent.keyDown(screen.getByRole('group'), { key: 'Enter' });
+      expect(mockSetAnswers).not.toHaveBeenCalled();
+      expect(screen.getByText('提交').closest('button')).toBeDisabled();
+      fireEvent.keyDown(screen.getByRole('group'), { key: 'ArrowLeft' });
+      passSettleInterval();
+      fireEvent.click(screen.getByText('跳过'), { detail: 1 });
+      passSettleInterval();
+      fireEvent.click(screen.getByText('提交'), { detail: 1 });
+      expect(mockSetAnswers).toHaveBeenCalledExactlyOnceWith('conv-a', 'msg-1', 'tc-1', {
+        answers: [expect.objectContaining({ selected: ['（已跳过）'] }), expect.objectContaining({ selected: ['C'] })],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('single-select on the last/only question submits via setAnswers + resolveUserQuestion', async () => {
     const user = userEvent.setup();
     const resolveSpy = vi.spyOn(bridge, 'resolveUserQuestion');

@@ -51,7 +51,7 @@ afterEach(async () => {
   fixture.dispose();
 });
 
-it('lists cloud conversations with what a queued or waiting one waits for, as the shared response', async () => {
+it('lists the queue position and the oldest pending item of a waiting cloud run', async () => {
   const insert = fixture.store.db.prepare(`INSERT INTO conversations (id, title, location, location_epoch, device_id, origin_device_id, origin_path,
     workspace_kind, workspace_id, status, write_back_pending, created_at, updated_at)
     VALUES (?, ?, ?, CASE WHEN ? THEN ${DATA_EPOCH_SQL} ELSE 'before-the-restore' END, ?, ?, ?, ?, ?, ?, ?, 1, ?)`);
@@ -73,8 +73,11 @@ it('lists cloud conversations with what a queued or waiting one waits for, as th
   fixture.store.db.prepare('INSERT INTO run_queue (run_id, enqueued_at) VALUES (?, 1)').run('run-3');
   run.run('run-4', 'conversation-4', 'waiting');
   fixture.store.db.prepare(`INSERT INTO approvals (id, run_id, conversation_id, tool_use_id, summary, detail, revision, state, created_at)
-    VALUES ('approval-1', 'run-4', 'conversation-4', 'tool-1', 'Deletes files', ?, 0, 'pending', 1)`)
+    VALUES ('approval-1', 'run-4', 'conversation-4', 'tool-1', 'Deletes files', ?, 2, 'pending', 1)`)
     .run(JSON.stringify({ kind: 'approval', toolName: 'run_command' }));
+  fixture.store.db.prepare(`INSERT INTO questions (id, run_id, conversation_id, tool_use_id, prompt, revision, state, created_at)
+    VALUES ('question-1', 'run-4', 'conversation-4', 'tool-2', ?, 0, 'pending', 2)`)
+    .run(JSON.stringify({ payload: { questions: [{ question: 'Which folder?' }] } }));
 
   expect(await session.client.call('conversations.list', listRequest.params)).toEqual(listed.result);
 });

@@ -11,7 +11,7 @@ import type { Store } from '../store/store';
 import { environmentId, isConnectorEnvironmentId, type Workspace } from '../env/driver';
 import { inFolder } from './heldFolder';
 import { queuePositions } from './queue';
-import { pendingItems } from './waits';
+import { currentWait } from './waits';
 import type { RunService } from './runs';
 
 type WorkspaceKind = Workspace['kind'];
@@ -203,7 +203,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
         // The same values as the `run.state` event of the run.
         ...(row.location === 'cloud' && row.status === 'queued' ? { queuePosition: positions.get(row.id) } : {}),
         ...(row.location === 'cloud' && row.status === 'waiting'
-          ? { waitingFor: pendingItems(store, (waitingRun.get(row.id) as { id: string }).id)[0].kind } : {}),
+          ? currentWait(store, (waitingRun.get(row.id) as { id: string }).id) : {}),
         ...(row.workspace_kind ? { workspaceKind: row.workspace_kind } : {}),
         ...(row.workspace_kind === 'cloudFolder' && row.workspace_id ? { cloudFolderId: row.workspace_id } : {}),
         ...(row.origin_device_id

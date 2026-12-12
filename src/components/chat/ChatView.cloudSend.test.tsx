@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render as renderBare, screen, waitFor } from '
 import type { ReactElement } from 'react';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import ChatView from './ChatView';
+import CloudNeedsActionSection from '@/components/cloud/CloudNeedsActionSection';
 import { runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { useHandoffStore } from '@/core/cloud/handoffStore';
@@ -100,6 +101,8 @@ describe('ChatView cloud sends', () => {
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
+    useCloudTaskStore.setState({ conversations: {} });
     vi.restoreAllMocks();
     clearAllComposerDrafts();
     delete (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__;
@@ -148,7 +151,7 @@ describe('ChatView cloud sends', () => {
     useChatStore.getState().addMessage(convId, first);
     useCloudTaskStore.getState().link(convId, 'cloud-1');
     useCloudTaskStore.getState().setConversations([{
-      id: 'cloud-1', title: '整理周报', location: 'cloud', status: 'finished', updatedAt: 1,
+      id: 'cloud-1', title: '整理周报', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1,
       workspaceKind: 'upload', origin: { deviceId: SERVER.deviceId },
     }]);
 
@@ -235,7 +238,7 @@ describe('ChatView cloud sends', () => {
     useChatStore.getState().addMessage(convId, first);
     useCloudTaskStore.getState().link(convId, 'cloud-1');
     useCloudTaskStore.getState().setConversations([{
-      id: 'cloud-1', title: '整理周报', location: 'cloud', status: 'finished', updatedAt: 1,
+      id: 'cloud-1', title: '整理周报', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1,
       workspaceKind: 'upload', origin: { deviceId: SERVER.deviceId },
     }]);
 
@@ -307,7 +310,7 @@ describe('ChatView cloud sends', () => {
     useChatStore.getState().addMessage(convId, first);
     useCloudTaskStore.getState().link(convId, 'cloud-1');
     useCloudTaskStore.getState().setConversations([{
-      id: 'cloud-1', title: '整理周报', location: 'cloud', status: 'finished', updatedAt: 1,
+      id: 'cloud-1', title: '整理周报', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1,
       workspaceKind: 'upload', origin: { deviceId: SERVER.deviceId },
     }]);
 
@@ -361,16 +364,281 @@ describe('ChatView cloud sends', () => {
       });
     }
 
+    async function serveConversation(method: string) {
+      if (method === 'cloudFolders.list') return { items: [] };
+      if (method === 'conversations.read') return { lines: [FIRST], firstLine: 0, lastLine: 0, totalLines: 1 };
+      if (method === 'tasks.send' || method === 'questions.answer') return { ok: true };
+      throw new Error(`unexpected ${method}`);
+    }
+
     beforeEach(() => {
-      call.mockImplementation(async (method: string) => {
-        if (method === 'cloudFolders.list') return { items: [] };
-        if (method === 'tasks.send') return { ok: true };
-        throw new Error(`unexpected ${method}`);
-      });
+      call.mockImplementation(serveConversation);
     });
 
     afterEach(() => {
       useHandoffStore.setState({ conversations: {}, sent: {}, serverConversations: {} });
+    });
+
+    const question = { header: 'Format', question: 'Format?', multiSelect: false, options: [{ label: 'PDF' }, { label: 'Word' }] };
+
+    const remote = { id: 'remote', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1, status: 'running' } as const;
+
+    type Listed = Parameters<ReturnType<typeof useCloudTaskStore.getState>['setConversations']>[0];
+    const approval = { ...remote, status: 'waiting', waitingFor: 'approval',
+      pending: { id: 'a', revision: 1, detail: { command: 'ls' } } } as const;
+
+    async function openRemote(item: Listed[number] = remote) {
+      vi.useFakeTimers({ now: 1000 });
+      useCloudTaskStore.getState().setConversations([item], cloudConnection.getSnapshot());
+      await useChatStore.getState().switchConversation(remote.id);
+      await act(async () => { render(<ChatView />); });
+    }
+
+    function watchConnection() {
+      const listeners = new Set<() => void>();
+      vi.mocked(cloudConnection.subscribe).mockImplementation((listener) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      });
+      return async (status: 'offline' | 'connected', revision: number) => {
+        vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ status, server: SERVER, revision });
+        await act(async () => { listeners.forEach((listener) => listener()); });
+      };
+    }
+
+    async function openOfflineWait(kind: 'approval' | 'question') {
+      const change = watchConnection();
+      await openRemote(kind === 'approval' ? approval : {
+        ...remote, status: 'waiting', waitingFor: 'question',
+        pending: { id: 'q', revision: 1, detail: { payload: { questions: [question] } } },
+      });
+      if (kind === 'approval') expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+      else expect(screen.getByText(question.question)).toBeInTheDocument();
+      await change('offline', 1);
+      await act(() => vi.advanceTimersByTimeAsync(150));
+      const composer = document.querySelector<HTMLElement>('[data-chat-composer]')!;
+      composer.focus();
+      expect(composer).toHaveFocus();
+      return async (revision: number, items: Listed) => {
+        if (revision > 2) await change('offline', revision - 1);
+        await change('connected', revision);
+        await act(async () => { useCloudTaskStore.getState().setConversations(items, cloudConnection.getSnapshot()); });
+        await act(() => vi.advanceTimersByTimeAsync(150));
+      };
+    }
+
+    it.each(['approval', 'question'] as const)('focuses the new composer and notifies once when a pending %s is deleted offline', async (kind) => {
+      const reconnect = await openOfflineWait(kind);
+      const notices: string[] = [];
+      const unsubscribe = useToastStore.subscribe(({ toasts }, previous) => {
+        if (toasts !== previous.toasts) notices.push(...toasts.map(toast => toast.title));
+      });
+      try {
+        for (const revision of [2, 3]) {
+          await reconnect(revision, []);
+          expect(useChatStore.getState().activeConversationId).toBeNull();
+          expect(notices).toEqual([getI18n().cloud.conversationDeletedElsewhere]);
+          expect(document.querySelector('[data-chat-composer]')).toHaveFocus();
+        }
+      } finally {
+        unsubscribe();
+      }
+    });
+
+    it.each(['offline', 'disabled', 'allowed'] as const)('shows the mirror after an offline handoff with remote control %s', async (remoteControl) => {
+      const reconnect = await openOfflineWait('approval');
+      const device = { ...remote, location: 'device', status: 'stopped', deviceId: 'd2', deviceName: 'Office', remoteControl } as const;
+      call.mockImplementation(async (method: string) => {
+        if (method === 'conversations.read') return { lines: [], firstLine: 0, lastLine: -1, totalLines: 0 };
+        if (method === 'remote.task.send') return { ok: true };
+        return serveConversation(method);
+      });
+      for (const revision of [2, 3]) {
+        await reconnect(revision, [device]);
+        expect(useChatStore.getState().activeConversationId).toBe(remote.id);
+        expect(screen.queryByText(getI18n().common.loading)).toBeNull();
+        expect(screen.getByTestId('conversation-location-badge')).toHaveTextContent(device.deviceName);
+        fireEvent.doubleClick(screen.getByTitle(remote.title));
+        expect(screen.queryByDisplayValue(remote.title)).toBeNull();
+        expect(screen.queryByRole('alertdialog')).toBeNull();
+        expect(useToastStore.getState().toasts).toHaveLength(0);
+        expect(call.mock.calls.filter(([method]) => method === 'conversations.read')).toHaveLength(revision);
+        const composer = screen.getByRole('textbox');
+        if (remoteControl === 'allowed') {
+          expect(composer).toBeEnabled();
+        } else {
+          expect(composer).toBeDisabled();
+          expect(composer.getAttribute('placeholder')).toContain(device.deviceName);
+          expect(composer.getAttribute('placeholder')).toContain(remoteControl === 'offline'
+            ? getI18n().settings.managedStatusOffline : getI18n().cloud.allowRemoteControl);
+        }
+      }
+      if (remoteControl === 'allowed') {
+        fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Continue' } });
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
+        expect(call).toHaveBeenCalledWith('remote.task.send', {
+          conversationId: remote.id, message: 'Continue', clientRequestId: expect.any(String),
+        });
+      }
+      expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
+      expect(runAgentLoopDispatched).not.toHaveBeenCalled();
+    });
+
+    it('shows the remote control reason over a draft and restores the draft when allowed', async () => {
+      const reconnect = await openOfflineWait('approval');
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Continue' } });
+      const device = { ...remote, location: 'device', status: 'stopped', deviceId: 'd2', deviceName: 'Office' } as const;
+      await reconnect(2, [{ ...device, remoteControl: 'disabled' }]);
+      const composer = screen.getByRole('textbox');
+      expect(composer).toBeDisabled();
+      expect(composer).toHaveValue('');
+      expect(composer.getAttribute('placeholder')).toContain(getI18n().settings.capabilityStatusOff);
+      await reconnect(3, [{ ...device, remoteControl: 'allowed' }]);
+      expect(screen.getByRole('textbox')).toBeEnabled();
+      expect(screen.getByRole('textbox')).toHaveValue('Continue');
+    });
+
+    it.each([true, false])('checks the new list before reading after reconnect (deleted: %s)', async (deleted) => {
+      const change = watchConnection();
+      await openRemote();
+      const reads = () => call.mock.calls.filter(([method]) => method === 'conversations.read');
+      expect(reads()).toHaveLength(1);
+      await change('offline', 1);
+      await change('connected', 2);
+      expect(reads()).toHaveLength(1);
+      await act(async () => { useCloudTaskStore.getState().setConversations(deleted ? [] : [remote], cloudConnection.getSnapshot()); });
+      expect(reads()).toHaveLength(deleted ? 1 : 2);
+      expect(useChatStore.getState().activeConversationId).toBe(deleted ? null : remote.id);
+      if (deleted) {
+        expect(useToastStore.getState().toasts.at(-1)?.title).toBe('这个对话已在另一台设备上删除。');
+        expect(document.querySelector('[data-chat-composer]')).toBeInTheDocument();
+      }
+    });
+
+    it('shows a retryable load error when the server transcript cannot be read', async () => {
+      let failed = false;
+      call.mockImplementation(async (method: string) => {
+        if (method === 'conversations.read' && !failed) {
+          failed = true;
+          throw new Error('Unreadable transcript');
+        }
+        return serveConversation(method);
+      });
+      await openRemote();
+      expect(screen.getByRole('alert')).toHaveTextContent(getI18n().chat.recordUnreadable);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: getI18n().common.retry })); });
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(screen.getByTitle('Report')).toBeInTheDocument();
+      expect(call.mock.calls.filter(([method]) => method === 'conversations.read')).toHaveLength(2);
+    });
+
+    it('keeps the title of a server-only conversation read-only', async () => {
+      await openRemote();
+      fireEvent.doubleClick(screen.getByTitle('Report'));
+      expect(screen.queryByDisplayValue('Report')).toBeNull();
+      expect(screen.getByTitle('Report')).toBeInTheDocument();
+    });
+
+    it('opens a server-only wait from the sidebar and follows its next wait', async () => {
+      vi.useFakeTimers();
+      const state = useCloudTaskStore.getState;
+      state().setConversations([{ id: 'remote', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1,
+        status: 'waiting', waitingFor: 'question', pending: { id: 'q', revision: 1, detail: { payload: { questions: [question] } } } }]);
+      render(<>
+        <CloudNeedsActionSection activeConversationId={null} onSelect={useChatStore.getState().switchConversation} />
+        <ChatView />
+      </>);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Report/ })); });
+      expect(screen.getByText('Format?')).toBeInTheDocument();
+      expect(call).toHaveBeenCalledWith('conversations.read', expect.objectContaining({ id: 'remote' }));
+      fireEvent.change(document.querySelector('[data-chat-composer]')!, { target: { value: 'HTML' } });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
+      expect(call).toHaveBeenCalledWith('questions.answer', expect.objectContaining({ questionId: 'q', answer: 'HTML' }));
+      act(() => state().applyRunState({ conversationId: 'remote', state: 'waiting', waitingFor: 'outcome',
+        pendingId: 'op', pendingRevision: 1, pendingDetail: { userText: 'Upload report' } }));
+      expect(screen.getByText('Upload report')).toBeInTheDocument();
+    });
+
+    it('keeps a multiple selection with the typed answer until explicit confirmation', async () => {
+      vi.useFakeTimers();
+      handedOffConversation('cloud-7');
+      useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-7', state: 'waiting', waitingFor: 'question',
+        pendingId: 'q', pendingRevision: 3, pendingDetail: { payload: { confirm: true, questions: [{ ...question, multiSelect: true }] } } });
+      render(<ChatView />);
+      fireEvent.click(screen.getByRole('button', { name: /PDF/ }));
+      fireEvent.change(document.querySelector('[data-chat-composer]')!, { target: { value: 'CSV' } });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
+      expect(call).not.toHaveBeenCalledWith('questions.answer', expect.anything());
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: getI18n().userQuestion.confirmButton })); });
+      expect(call).toHaveBeenCalledWith('questions.answer', expect.objectContaining({ answer: 'PDF、CSV' }));
+    });
+
+    it('answers the cloud question while the local copy still shows a running task', async () => {
+      vi.useFakeTimers();
+      const id = handedOffConversation('cloud-7');
+      useChatStore.setState((state) => { state.conversations[id].status = 'running'; });
+      useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-7', state: 'waiting', waitingFor: 'question',
+        pendingId: 'q', pendingRevision: 3, pendingDetail: { payload: { questions: [question] } } });
+      render(<ChatView />);
+      fireEvent.change(document.querySelector('[data-chat-composer]')!, { target: { value: 'CSV' } });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
+      expect(call).toHaveBeenCalledWith('questions.answer', expect.objectContaining({ answer: 'CSV' }));
+    });
+
+    it.each([1, 2])('answers a %i-page cloud question through the composer without sending a task', async (pages) => {
+      vi.useFakeTimers();
+      const id = handedOffConversation('cloud-7');
+      const questions = [question, { ...question, question: 'Second?' }].slice(0, pages);
+      useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-7', state: 'waiting', waitingFor: 'question',
+        pendingId: 'q', pendingRevision: 3, pendingDetail: { payload: { questions } } });
+      render(<ChatView />);
+      for (const text of ['CSV', 'HTML'].slice(0, pages)) {
+        fireEvent.change(document.querySelector('[data-chat-composer]')!, { target: { value: text } });
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
+        expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
+        if (pages === 2 && text === 'CSV') {
+          expect(screen.getByText('Second?')).toBeInTheDocument();
+          expect(call).not.toHaveBeenCalledWith('questions.answer', expect.anything());
+        }
+      }
+      expect(call).toHaveBeenCalledWith('questions.answer', {
+        questionId: 'q', revision: 3, answer: pages === 1 ? 'CSV' : '[["CSV"],["HTML"]]', clientRequestId: expect.any(String),
+      });
+      expect(useChatStore.getState().conversations[id]!.messages).toEqual([FIRST]);
+    });
+
+    it('keeps an answer with an image in the composer and says an answer carries words only', async () => {
+      vi.useFakeTimers();
+      const id = handedOffConversation('cloud-7');
+      useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-7', state: 'waiting', waitingFor: 'question',
+        pendingId: 'q', pendingRevision: 3, pendingDetail: { payload: { questions: [question] } } });
+      writeComposerDraft(getComposerDraftKey(id), {
+        text: 'CSV', images: [IMAGE], files: [], references: [], selectedSkill: null, selectedAgent: null,
+      });
+      render(<ChatView />);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
+      expect(useToastStore.getState().toasts).toEqual([expect.objectContaining({ title: getI18n().cloud.wordsOnlyMessage })]);
+      expect(call).not.toHaveBeenCalledWith('questions.answer', expect.anything());
+      expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
+      expect(screen.getByRole('textbox')).toHaveProperty('value', 'CSV');
+      expect(useChatStore.getState().conversations[id]!.messages).toEqual([FIRST]);
+    });
+
+    it.each([
+      ['an image', [IMAGE], []],
+      ['a file', [], [FILE]],
+    ])('keeps a message with %s to a conversation on another computer in the composer', async (_, images, files) => {
+      const device = { ...remote, location: 'device', status: 'stopped', deviceId: 'd2', deviceName: 'Office', remoteControl: 'allowed' } as const;
+      writeComposerDraft(getComposerDraftKey(remote.id), {
+        text: 'Continue', images, files, references: [], selectedSkill: null, selectedAgent: null,
+      });
+      await openRemote(device);
+      expect(screen.getByRole('textbox')).toBeEnabled();
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
+      expect(useToastStore.getState().toasts).toEqual([expect.objectContaining({ title: getI18n().cloud.wordsOnlyMessage })]);
+      expect(call).not.toHaveBeenCalledWith('remote.task.send', expect.anything());
+      expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
+      expect(screen.getByRole('textbox')).toHaveProperty('value', 'Continue');
     });
 
     it('sends a message typed into it to the server, under the id the server knows the conversation by', async () => {

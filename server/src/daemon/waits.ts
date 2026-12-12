@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { RpcErrorCode } from '@abu/protocol';
 import { WORKER_ERROR_CODES, type WaitKind } from '@abu/protocol/worker';
+import type { JSONType } from 'zod';
 import { RpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
 import { WorkerRequestFailure } from './workerProcess';
@@ -22,7 +23,7 @@ export interface PendingItem {
   runId: string;
   conversationId: string;
   revision: number;
-  detail: Record<string, unknown>;
+  detail: Record<string, JSONType>;
   summary: string;
   createdAt: number;
   remindedAt: number | null;
@@ -116,7 +117,7 @@ export function lookupAnswers(store: Store, conversationId: string, toolUseId: s
 export function pendingItems(store: Store, runId: string): PendingItem[] {
   const approvals = (store.db.prepare("SELECT * FROM approvals WHERE run_id = ? AND state = 'pending'").all(runId) as unknown as ApprovalRow[])
     .map((row): PendingItem => {
-      const detail = JSON.parse(row.detail) as Record<string, unknown>;
+      const detail = JSON.parse(row.detail) as PendingItem['detail'];
       return {
         kind: detail.kind as WaitKind, id: row.id, runId: row.run_id, conversationId: row.conversation_id, revision: row.revision,
         detail, summary: row.summary, createdAt: row.created_at, remindedAt: row.reminded_at, rereminded: row.rereminded_at !== null,
@@ -124,7 +125,7 @@ export function pendingItems(store: Store, runId: string): PendingItem[] {
     });
   const questions = (store.db.prepare("SELECT * FROM questions WHERE run_id = ? AND state = 'pending'").all(runId) as unknown as QuestionRow[])
     .map((row): PendingItem => {
-      const detail = JSON.parse(row.prompt) as Record<string, unknown>;
+      const detail = JSON.parse(row.prompt) as PendingItem['detail'];
       return {
         kind: 'question', id: row.id, runId: row.run_id, conversationId: row.conversation_id, revision: row.revision,
         detail, summary: waitSummary('question', detail), createdAt: row.created_at, remindedAt: row.reminded_at, rereminded: row.rereminded_at !== null,
@@ -139,6 +140,15 @@ export function pendingItems(store: Store, runId: string): PendingItem[] {
       };
     });
   return [...approvals, ...questions, ...outcomes].sort((a, b) => a.createdAt - b.createdAt);
+}
+
+/** The same wait appears in the conversation list and the run.state event. */
+export function currentWait(store: Store, runId: string) {
+  const [item] = pendingItems(store, runId);
+  return {
+    waitingFor: item.kind,
+    pending: { id: item.id, revision: item.revision, detail: { ...item.detail, summary: item.summary } },
+  };
 }
 
 /** Whether the tool use has an approval, a question or another step of the person still open. */
@@ -190,10 +200,12 @@ export function decideApproval(store: Store, input: { approvalId: string; revisi
 function answersFor(prompt: Record<string, unknown>, answer: string): Array<{ header: string; question: string; selected: string[] }> {
   const questions = ((prompt.payload as { questions?: Array<{ header?: unknown; question?: unknown }> } | undefined)?.questions ?? [])
     .map((item) => ({ header: String(item.header ?? ''), question: String(item.question ?? '') }));
+  if (!answer.trim()) throw new RpcFailure(RpcErrorCode.invalidParams, 'An answer is required');
   if (questions.length === 1) return [{ ...questions[0], selected: [answer] }];
   const selected = JSON.parse(answer) as unknown;
   if (!Array.isArray(selected) || selected.length !== questions.length ||
-      !selected.every((choices) => Array.isArray(choices) && choices.every((choice) => typeof choice === 'string'))) {
+      !selected.every((choices) => Array.isArray(choices) && choices.length > 0
+        && choices.every((choice) => typeof choice === 'string' && choice.trim().length > 0))) {
     throw new RpcFailure(RpcErrorCode.invalidParams, 'Answer every question with a list of choices');
   }
   return questions.map((item, index) => ({ ...item, selected: selected[index] as string[] }));

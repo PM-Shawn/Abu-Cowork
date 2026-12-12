@@ -40,6 +40,19 @@ function execute(db: Store): string {
 }
 
 describe('waits', () => {
+  it.each(['[[],["PDF"]]', '[["  "],["PDF"]]', '  '])('keeps the wait pending for a missing answer in %s', (answer) => {
+    const db = setup();
+    const questions = answer.trim() ? [{ question: 'Folder?' }, { question: 'Format?' }] : [{ question: 'Folder?' }];
+    enterWait(db, { runId: 'r1', conversationId: 'c1', kind: 'question', toolUseId: 'ask', detail: { payload: { questions } } });
+    const pending = pendingItems(db, 'r1');
+    const input = { questionId: pending[0].id, revision: pending[0].revision, deviceId: 'laptop' };
+    expect(() => answerQuestion(db, { ...input, answer })).toThrow(expect.objectContaining({ code: RpcErrorCode.invalidParams }));
+    expect(pendingItems(db, 'r1')).toEqual(pending);
+    expect(lookupAnswers(db, 'c1', 'ask')).toBeNull();
+    answerQuestion(db, { ...input, answer: questions.length === 1 ? 'Inbox' : '[["(skipped)"],["PDF"]]' });
+    expect(pendingItems(db, 'r1')).toEqual([]);
+  });
+
   it('lets only the first of two devices deciding the same approval revision take effect; the other is told it was handled', () => {
     const db = setup();
     enterWait(db, { runId: 'r1', conversationId: 'c1', kind: 'approval', toolUseId: 'call-rm', detail: { toolName: 'run_command', command: 'rm -r build' } });

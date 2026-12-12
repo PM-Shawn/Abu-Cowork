@@ -4302,6 +4302,7 @@ export interface TranslationDict {
     skippedMarker: string;
     /** Keyboard / interaction hint shown at the bottom of the dock */
     navHint: string;
+    cloudNavHint: string;
     /** Label prefix for the question line in the settled bubble */
     qLabel: string;
     /** Label prefix for the answer line in the settled bubble */
@@ -4766,6 +4767,7 @@ export interface TranslationDict {
     deleteCloudFileMessage: string;
     cloudFolderInUse: string;
     cloudFileExcluded: string;
+    wordsOnlyMessage: string;
     savedFileNotice: string;
     scanningFolder: string;
     uploadSize: string;
@@ -4810,6 +4812,14 @@ export interface TranslationDict {
     waitingVerificationSite: string;
     waitingPayment: string;
     waitingOutcome: string;
+    approve: string;
+    deny: string;
+    alreadyHandled: string;
+    taskListFailed: string;
+    conversationDeletedElsewhere: string;
+    confirmCompleted: string;
+    retryStep: string;
+    stopTask: string;
     needsActionSection: string;
     changeModified: string;
     changeCreated: string;

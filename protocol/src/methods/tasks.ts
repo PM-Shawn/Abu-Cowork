@@ -15,6 +15,8 @@ export const MIRROR_CHUNK_BASE64_LENGTH = 4 * Math.floor((MIRROR_REQUEST_BYTES -
 
 const runState = z.enum(['queued', 'uploading', 'running', 'waiting', 'retrying', 'finished', 'failed', 'stopped']);
 const waitingFor = z.enum(['approval', 'question', 'localStep', 'login', 'verification', 'payment', 'outcome']);
+// The answering method expects this item's id and revision. The card displays its detail.
+const pendingItem = z.strictObject({ id, revision: uint, detail: jsonObject });
 const conversationItem = z.strictObject({
   id,
   title: z.string(),
@@ -33,6 +35,7 @@ const conversationItem = z.strictObject({
   // tells them; a computer that missed those events still shows them.
   queuePosition: uint.optional(),
   waitingFor: waitingFor.optional(),
+  pending: pendingItem.optional(),
   // A cloud task: the folder it works in, the computer and folder it came from, and whether
   // that computer still has results to write back (tech plan §11.2).
   workspaceKind: z.enum(['upload', 'cloudFolder', 'empty']).optional(),
@@ -40,10 +43,11 @@ const conversationItem = z.strictObject({
   cloudFolderId: id.optional(),
   origin: taskOrigin.optional(),
   writeBackPending: z.boolean().optional(),
-}).refine(({ location, status, queuePosition, waitingFor }) => location === 'cloud'
-  ? (status === 'queued') === (queuePosition !== undefined) && (status === 'waiting') === (waitingFor !== undefined)
-  : queuePosition === undefined && waitingFor === undefined, {
-  message: 'A queued cloud task carries its queue position and a waiting one what it waits for',
+}).refine(({ location, status, queuePosition, waitingFor, pending }) =>
+  (location === 'cloud' && status === 'queued') === (queuePosition !== undefined) &&
+  (location === 'cloud' && status === 'waiting') === (waitingFor !== undefined) &&
+  (waitingFor !== undefined) === (pending !== undefined), {
+  message: 'Queued cloud tasks carry a queue position and waiting cloud tasks carry a reason and a pending item',
 }).refine(({ workspaceKind, cloudFolderId }) => (workspaceKind === 'cloudFolder') === (cloudFolderId !== undefined), {
   message: 'A task in a cloud folder names that folder, and no other task does',
 });
@@ -138,9 +142,6 @@ export const taskMethods = {
   },
 };
 
-// The item a waiting run waits on: `approvalId`, `questionId` or `opId` of the answering method,
-// with the revision that method expects and what the card shows.
-const pendingItem = z.strictObject({ id, revision: uint, detail: jsonObject });
 export const notifyKind = z.enum(['done', 'action', 'failed', 'scheduleDone', 'retrying', 'goalStopped']);
 /**
  * Why a run failed or an automation occurrence did not start: the reason of a failed `run.state`

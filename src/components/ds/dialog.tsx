@@ -100,7 +100,7 @@ export function Dialog({
   placement?: keyof typeof PLACEMENT;
   role?: 'dialog' | 'alertdialog';
   // A close button in the top right corner; data attributes given here go on that button.
-  closeButton?: boolean | DataAttributes;
+  closeButton?: boolean | (DataAttributes & { busy?: boolean });
   // false: only the dialog's own buttons (and DialogClose) close it. Escape and a press outside
   // do nothing and there is no close button; the scrim still blocks the window behind it. For a
   // one-time question that a stray key or click must not skip. The layer registry can still

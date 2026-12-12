@@ -6,10 +6,10 @@ import type { TranslationDict } from '@/i18n/types';
 import { useConfirm } from '@/components/ds/confirm-context';
 import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
 import { formatCloudBytes } from '@/core/cloud/cloudTaskRuntime';
-import { cloudConnection } from '@/core/cloud/connection';
+import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { logMoveFailure, MoveNoSpaceError, MoveRefusedError, type MoveRefusal } from '@/core/cloud/moveFailure';
 import { cloudConversationOf, conversationPlace, type ConversationPlace } from '@/core/cloud/conversationPlace';
-import { useHandoffStore } from '@/core/cloud/handoffStore';
+import { useHandoffStore, type HandoffState } from '@/core/cloud/handoffStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
@@ -38,12 +38,20 @@ export function useConversationPlace(id: string | null): ConversationPlace | nul
   });
 }
 
-/** The id the server knows the conversation `id` by while it is in the cloud (`cloudConversationOf`). */
+function serverConversation(item: CloudConversationState | undefined, snapshot: CloudSnapshot, phase: HandoffState | undefined, writable: boolean) {
+  return !writable && (!phase || phase === 'cloud') && item?.location === 'cloud' && !!snapshot.server
+    && (!item.serverId || item.serverId === snapshot.server.serverId);
+}
+
+/** A conversation created elsewhere has no local link and uses the server's id directly. */
 export function useCloudConversationId(id: string | null | undefined): string | undefined {
   const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
   const link = useCloudTaskStore((s) => (id ? s.links[id] : undefined));
+  const listed = useCloudTaskStore((s) => (id ? s.conversations[id] : undefined));
+  const writable = useChatStore((s) => !!id && !!s.conversationIndex[id] && !s.conversationIndex[id].readOnly);
   const handoff = useHandoffStore(useShallow((s) => (id ? { phase: s.conversations[id], sent: s.sent[id], named: s.serverConversations[id] } : null)));
   if (!id || !handoff) return undefined;
+  if (!link && !handoff.sent && serverConversation(listed, snapshot, handoff.phase, writable)) return id;
   const only = <T>(value: T | undefined): Record<string, T> => (value === undefined ? {} : { [id]: value });
   return cloudConversationOf(id, {
     snapshot,
@@ -59,25 +67,31 @@ export function useIsCloudConversation(id: string | null | undefined): boolean {
 }
 
 /**
- * The conversations of this computer in the cloud whose run waits for the person (「等你处理」),
- * the one that waited last first: cloud tasks it sent and conversations it moved there.
+ * Show each waiting cloud conversation once, using its local id when one exists.
  */
 export function useCloudWaitingConversations(): string[] {
   const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
   const links = useCloudTaskStore((s) => s.links);
   const listed = useCloudTaskStore((s) => s.conversations);
+  const index = useChatStore((s) => s.conversationIndex);
   const handoff = useHandoffStore(useShallow((s) => ({ conversations: s.conversations, sent: s.sent, serverConversations: s.serverConversations })));
   return useMemo(() => {
-    const ids = new Set([...Object.keys(links), ...Object.keys(handoff.sent)]);
-    return [...ids]
-      .flatMap((localId) => {
-        const cloudId = cloudConversationOf(localId, { snapshot, handoff, cloudTasks: { links } });
-        const conversation = cloudId === undefined ? undefined : listed[cloudId];
-        return conversation?.status === 'waiting' ? [{ localId, updatedAt: conversation.updatedAt }] : [];
+    const localIds = new Map<string, string>();
+    for (const id of [...Object.keys(links), ...Object.keys(handoff.sent)]) {
+      const cloudId = cloudConversationOf(id, { snapshot, handoff, cloudTasks: { links } });
+      if (cloudId) localIds.set(cloudId, id);
+    }
+    return Object.values(listed)
+      .filter((item) => {
+        const { id, serverId } = item;
+        if (item.status !== 'waiting' || item.location !== 'cloud' || (serverId && serverId !== snapshot.server?.serverId)) return false;
+        if (localIds.has(id)) return true;
+        return !links[id] && !handoff.sent[id]
+          && serverConversation(item, snapshot, handoff.conversations[id], !!index[id] && !index[id].readOnly);
       })
       .sort((a, b) => b.updatedAt - a.updatedAt)
-      .map((entry) => entry.localId);
-  }, [snapshot, links, listed, handoff]);
+      .map(({ id }) => localIds.get(id) ?? id);
+  }, [snapshot, links, listed, handoff, index]);
 }
 
 /** The server's state of the conversation `id` while it is in the cloud: its run, queue place and wait. */

@@ -22,7 +22,8 @@ export function CloudRunStatusText({ conversationId }: { conversationId: string 
 }
 
 function WaitingRow({ conversationId, selected, onSelect }: { conversationId: string; selected: boolean; onSelect: (id: string) => void }) {
-  const title = useChatStore((state) => state.conversationIndex[conversationId]?.title);
+  const localTitle = useChatStore((state) => state.conversationIndex[conversationId]?.title);
+  const title = useCloudConversationState(conversationId)?.title || localTitle;
   const open = () => onSelect(conversationId);
   if (title === undefined) return null;
   return (

@@ -8,6 +8,7 @@ import {
 } from '@/core/agent/agentLoopRunner';
 import { AgentLoopDispatchError } from '@/core/agent/agentLoopDispatchError';
 import { buildUserMessageContent } from '@/core/agent/agentLoop';
+import { extractFileReferences } from '@/utils/fileReference';
 import { failureIsOwnedByTranscript, shouldRestoreComposerAfterDispatch } from './composerSendResult';
 import { getPendingCommandConfirmation, resolveCommandConfirmation, subscribeToCommandConfirmation, getPendingFilePermission, resolveFilePermission, subscribeToFilePermission, getPendingWorkspaceRequest, resolveWorkspaceRequest, resolveWorkspaceRequestById, subscribeToWorkspaceRequest, getPendingUserQuestions, subscribeUserQuestion, findQuestionOwningMessage } from '@/core/agent/permissionBridge';
 import { getDefaultImageBackend, useSettingsStore } from '@/stores/settingsStore';
@@ -20,7 +21,8 @@ import { useEnterpriseStore } from '@/stores/enterpriseStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
 import type { PermissionDuration } from '@/stores/permissionStore';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
-import { useI18n } from '@/i18n';
+import { getI18n, useI18n } from '@/i18n';
+import type { TranslationDict } from '@/i18n/types';
 import MessageGroup from './MessageGroup';
 import MessageBubble from './MessageBubble';
 import { expertIdentity, teamIdentity, isIntroductionMessage } from '@/core/team/expertContact';
@@ -49,7 +51,7 @@ import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { focusComposer, focusComposerAfterPageChange, focusComposerFromWindow } from './composerFocus';
 import { ConversationBranchOrigin } from './ConversationBranchOrigin';
 import { getComposerDraftKey, getComposerDraftScopeForEnterpriseMode, readComposerDraft } from '@/stores/composerDraftStore';
-import UserQuestionDock, { type ArrivedQuestion } from './UserQuestionDock';
+import UserQuestionDock, { type ArrivedQuestion, type ComposerAnswer } from './UserQuestionDock';
 import AgentStatusStrip from './AgentStatusStrip';
 import TeamMemberBar from './TeamMemberBar';
 import TeamConfirmationsStrip from './TeamConfirmationsStrip';
@@ -94,19 +96,20 @@ import AppHome, { AppHomeScenes } from './AppHome';
 import ConversationAppBadge from './ConversationAppBadge';
 import ConversationAppNotice from './ConversationAppNotice';
 import ConversationLocationMenu from '@/components/cloud/ConversationLocationMenu';
+import ConversationLocationBadge from '@/components/cloud/ConversationLocationBadge';
 import HandoffWaitingBar from '@/components/cloud/HandoffWaitingBar';
 import CloudTaskStatus from '@/components/cloud/CloudTaskStatusCard';
-import { cloudConnection } from '@/core/cloud/connection';
-import { CloudDisconnectedError } from '@/core/cloud/client';
+import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
+import { RpcErrorCode } from '@abu/protocol';
+import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
 import {
   cloudSendFailureReason,
   formatCloudBytes,
   sendCloudFollowUpFromConversation,
   sendCloudTaskFromConversation,
 } from '@/core/cloud/cloudTaskRuntime';
-import { cloudConversationOf } from '@/core/cloud/conversationPlace';
-import { useIsCloudConversation } from '@/hooks/useConversationMove';
-import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { useCloudConversationId, useIsCloudConversation } from '@/hooks/useConversationMove';
+import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 import { appBindingShown, useAppsLabOn, useSelectedApp } from '@/stores/appStore';
 import { GENERAL_APP_ID } from '@/types/app';
 import {
@@ -211,7 +214,7 @@ function syncElementToBottom(element: HTMLElement): number {
 // button and the message field takes the focus. The same holds when another caller's read
 // succeeds while a control of this page has the focus: the page leaves under it, so the message
 // field takes it, and only when it would otherwise be on the window.
-function ConversationLoadError({ convId }: { convId: string }) {
+function ConversationLoadError({ convId, retryServer }: { convId: string; retryServer?: () => Promise<boolean> }) {
   const { t } = useI18n();
   const [retrying, setRetrying] = useState(false);
   const pageRef = useRef<HTMLDivElement>(null);
@@ -226,11 +229,18 @@ function ConversationLoadError({ convId }: { convId: string }) {
   }, [convId]);
   const retry = useCallback(() => {
     setRetrying(true);
+    if (retryServer) {
+      void retryServer().then((loaded) => {
+        setRetrying(false);
+        if (loaded && useChatStore.getState().activeConversationId === convId) focusComposerAfterPageChange();
+      });
+      return;
+    }
     void useChatStore.getState().retryLoadConversation(convId).finally(() => {
       setRetrying(false);
       if (useChatStore.getState().conversations[convId]) focusComposerAfterPageChange();
     });
-  }, [convId]);
+  }, [convId, retryServer]);
   return (
     <div ref={pageRef} className="flex h-full flex-col">
       {/* No header row here either: the same 44px drag band as the welcome page. */}
@@ -265,6 +275,85 @@ function cloudTaskRequest(message: string, conversation: Conversation | undefine
   };
 }
 
+function leaveDeletedConversation(id: string) {
+  const chat = useChatStore.getState();
+  if (chat.activeConversationId !== id || chat.conversationIndex[id] || chat.conversations[id]) return;
+  chat.startNewConversation();
+  focusComposerAfterPageChange();
+  useToastStore.getState().addToast({ type: 'info', title: getI18n().cloud.conversationDeletedElsewhere });
+}
+
+function mirrorInputReason(mirror: CloudConversationState | undefined, snapshot: CloudSnapshot, t: TranslationDict) {
+  if (!mirror) return;
+  if (snapshot.status !== 'connected') return t.cloud.serverOffline;
+  if (mirror.listRevision !== snapshot.revision) return t.cloud.connecting;
+  if (mirror.remoteControl === 'allowed') return;
+  const computer = mirror.deviceName ? `${mirror.deviceName} · ` : '';
+  if (mirror.remoteControl === 'offline') return computer + t.settings.managedStatusOffline;
+  const status = mirror.remoteControl === 'disabled' ? t.settings.capabilityStatusOff : t.settings.capabilityPermissionMissing;
+  return `${computer}${t.cloud.allowRemoteControl} · ${status}`;
+}
+
+/** The selected conversation may have no file or index entry on this computer. */
+function useServerConversation(item: CloudConversationState | undefined, snapshot: CloudSnapshot) {
+  const id = item?.id;
+  const serverId = item?.serverId;
+  const listRevision = item?.listRevision;
+  const [transcript, setTranscript] = useState<{ id: string; serverId: string; messages: Message[] }>();
+  const [failure, setFailure] = useState<{ id: string; revision: number }>();
+  const readRef = useRef<() => Promise<boolean>>(null);
+  const retry = useCallback(async () => readRef.current ? readRef.current() : false, []);
+  useEffect(() => {
+    if (!id || !serverId) return;
+    return useCloudTaskStore.subscribe((state, previous) => {
+      const now = cloudConnection.getSnapshot();
+      if (now.status === 'connected' && now.server?.serverId === serverId
+        && previous.conversations[id] && !state.conversations[id]) leaveDeletedConversation(id);
+    });
+  }, [id, serverId]);
+  useEffect(() => {
+    const server = snapshot.server;
+    if (!id || !server || snapshot.status !== 'connected'
+      || (serverId && (serverId !== server.serverId || listRevision !== snapshot.revision))) return;
+    let generation = 0;
+    const read = async (): Promise<boolean> => {
+      const request = ++generation;
+      const current = () => request === generation && cloudConnection.getSnapshot() === snapshot;
+      const messages: Message[] = [];
+      let fromLine = 0;
+      for (;;) {
+        const page = await cloudConnection.call('conversations.read', { id, fromLine, limit: 1000 }).catch((error: unknown) => {
+          if (!current()) return;
+          if (error instanceof CloudRpcError && error.code === RpcErrorCode.notFound) {
+            leaveDeletedConversation(id);
+          } else {
+            setFailure({ id, revision: snapshot.revision });
+          }
+        });
+        if (!page || !current()) return false;
+        messages.push(...page.lines as Message[]);
+        if (!page.lines.length || page.lastLine + 1 >= page.totalLines) break;
+        fromLine = page.lastLine + 1;
+      }
+      setTranscript({ id, serverId: server.serverId, messages });
+      setFailure(undefined);
+      return true;
+    };
+    const stop = cloudConnection.onEvent((event) => {
+      if (event.conversationId === id && (event.type === 'conversation.lines' || event.type === 'conversation.mirrorChanged')) void read();
+    });
+    readRef.current = read;
+    void read();
+    return () => { generation++; readRef.current = null; stop(); };
+  }, [id, serverId, listRevision, snapshot]);
+  const conversation = useMemo<Conversation | null>(() => item ? {
+    id: item.id, title: item.title, readOnly: true, status: 'idle',
+    createdAt: item.updatedAt, updatedAt: item.updatedAt,
+    messages: transcript?.id === item.id && transcript.serverId === snapshot.server?.serverId ? transcript.messages : [],
+  } : null, [item, transcript, snapshot.server]);
+  return { conversation, retry: failure && failure.id === id && failure.revision === snapshot.revision ? retry : undefined };
+}
+
 interface ChatViewProps {
   windowsWorkspaceHeader?: boolean;
   rightPanelToggleVisible?: boolean;
@@ -275,7 +364,23 @@ export default function ChatView({
   rightPanelToggleVisible = false,
 }: ChatViewProps) {
   const activeConvId = useChatStore((s) => s.activeConversationId);
-  const activeConv = useActiveConversation();
+  const localConv = useActiveConversation();
+  const cloudId = useCloudConversationId(activeConvId);
+  const cloudState = useCloudTaskStore((s) => cloudId ? s.conversations[cloudId] : undefined);
+  const indexed = useChatStore((s) => !!activeConvId && !!s.conversationIndex[activeConvId]);
+  const serverOnly = !indexed && !localConv;
+  const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
+  const mirror = useCloudTaskStore((s) => {
+    if (!activeConvId || !serverOnly || cloudId || !snapshot.server) return undefined;
+    const item = s.conversations[activeConvId];
+    return item?.location === 'device' && item.serverId === snapshot.server.serverId
+      && item.deviceId && item.deviceId !== snapshot.server.deviceId ? item : undefined;
+  });
+  const { conversation: remoteConv, retry: retryServer } = useServerConversation(
+    serverOnly ? cloudState ?? mirror : undefined, snapshot,
+  );
+  const activeConv = localConv ?? remoteConv;
+  const composerAnswerRef = useRef<ComposerAnswer>(null);
   const activeConvIsCloud = useIsCloudConversation(activeConvId);
   // Results written back on moving to this computer, or the choice of a folder for them.
   const activeConvHasCloudResults = useCloudTaskStore((s) => Boolean(activeConvId && (s.needsFolder[activeConvId] || s.writeBackTurns[activeConvId])));
@@ -319,6 +424,7 @@ export default function ChatView({
   const messages = activeConv?.messages ?? [];
   void messageCount; // used only to trigger re-render
   const { t, format, locale } = useI18n();
+  const mirrorDisabledReason = mirrorInputReason(mirror, snapshot, t);
 
   // Pending agent: set when user enters chat from any agent surface
   // (toolbox detail "Start Chat" button, etc.). Drives the welcome banner so
@@ -922,29 +1028,41 @@ export default function ChatView({
   ): Promise<boolean | void> => {
     if (!cloudOptions || cloudOptions.followUp) {
       if (!activeConv) throw new Error('A cloud message needs its conversation');
-      const cloudId = cloudConversationOf(activeConv.id, {
-        snapshot: cloudConnection.getSnapshot(), handoff: useHandoffStore.getState(), cloudTasks: useCloudTaskStore.getState(),
-      });
       // The task is still being sent: the message stays in the composer until the task exists.
-      if (!cloudId) return false;
-      const messageId = crypto.randomUUID();
+      const conversationId = mirror?.id ?? cloudId;
+      if (!conversationId) return false;
+      const current = useCloudTaskStore.getState().conversations[conversationId];
+      if (mirror && (mirrorDisabledReason || current !== mirror || cloudConnection.getSnapshot() !== snapshot)) return false;
+      const answering = !mirror && (current?.waitingFor === 'question' || cloudState?.waitingFor === 'question');
       const attachedFiles = cloudOptions?.files ?? [];
-      const taskMessage = cloudOptions ? cloudOptions.taskMessage : text;
       const hasAttachments = (images?.length ?? 0) > 0 || attachedFiles.length > 0;
+      // An answer to the task's question and a message to a conversation on another computer
+      // (`remote.task.send`) carry words only.
+      if ((mirror || answering) && (hasAttachments || extractFileReferences(text).length > 0)) {
+        useToastStore.getState().addToast({ type: 'info', title: t.cloud.wordsOnlyMessage });
+        return false;
+      }
+      if (answering) {
+        if (current !== cloudState || !composerAnswerRef.current?.(text)) return false;
+        onAccepted?.();
+        return;
+      }
+      const messageId = crypto.randomUUID();
+      const taskMessage = cloudOptions ? cloudOptions.taskMessage : text;
       if (!hasAttachments) {
         try {
-          await cloudConnection.call('tasks.send', { conversationId: cloudId, message: taskMessage, clientRequestId: messageId });
+          await cloudConnection.call(mirror ? 'remote.task.send' : 'tasks.send', { conversationId, message: taskMessage, clientRequestId: messageId });
         } catch (error) {
           if (!(error instanceof CloudDisconnectedError)) throw error;
           useToastStore.getState().addToast({ type: 'error', title: t.cloud.serverOffline, message: t.cloud.serverOfflineHint });
           return false;
         }
-        useChatStore.getState().addMessage(activeConv.id, { id: messageId, role: 'user', content: text, timestamp: Date.now() });
+        if (localConv) useChatStore.getState().addMessage(activeConv.id, { id: messageId, role: 'user', content: text, timestamp: Date.now() });
         onAccepted?.();
         return;
       }
       const content = await buildUserMessageContent(activeConv.id, text, images);
-      const outcome = await sendCloudFollowUpFromConversation(cloudConnection, activeConv.id, cloudId, {
+      const outcome = await sendCloudFollowUpFromConversation(cloudConnection, activeConv.id, conversationId, {
         message: taskMessage,
         messageId,
         attachments: [...attachedFiles, ...savedImagePaths(content, t.chat.messageSaveFailed)],
@@ -971,7 +1089,7 @@ export default function ChatView({
         }
         return false;
       }
-      useChatStore.getState().addMessage(activeConv.id, { id: messageId, role: 'user', content, timestamp: Date.now() });
+      if (localConv) useChatStore.getState().addMessage(activeConv.id, { id: messageId, role: 'user', content, timestamp: Date.now() });
       onAccepted?.();
       return;
     }
@@ -1009,6 +1127,7 @@ export default function ChatView({
     imageEditDraft?: ImageEditDraft,
     cloudOptions?: CloudSendOptions,
   ) => {
+    if (mirror || cloudState?.waitingFor === 'question') return sendToCloud(text, images, cloudOptions?.followUp ? cloudOptions : undefined, onAccepted);
     // Goal mode: /goal is handled here, before any dispatch — never sent to the
     // model. Every form but `/goal <objective>` ends here and needs no model;
     // that one creates the goal below and sends the objective as the first
@@ -1271,7 +1390,7 @@ export default function ChatView({
   // field that was typed in leaves with it. The chat page's field takes the focus on the next
   // frame, from no control and from no layer. Only for a message sent from this page: one that
   // arrives by another way moves no focus.
-  const onNewTaskPage = !activeConv || activeConv.messages.length === 0;
+  const onNewTaskPage = !activeConv || (!remoteConv && !activeConvIsCloud && activeConv.messages.length === 0);
   useLayoutEffect(() => {
     if (onNewTaskPage || firstMessageOfRef.current === null) return;
     const sentIn = firstMessageOfRef.current;
@@ -1568,8 +1687,8 @@ export default function ChatView({
 
   // The record could not be read: say so, with a retry. Keyed, so a retry in flight for one
   // conversation shows no busy button on another.
-  if (activeConvId && !activeConv && loadFailed) {
-    return <ConversationLoadError key={activeConvId} convId={activeConvId} />;
+  if (activeConvId && (retryServer || (!activeConv && loadFailed))) {
+    return <ConversationLoadError key={activeConvId} convId={activeConvId} retryServer={retryServer} />;
   }
 
   // Conversation loading from disk (LRU cache miss) — show a loading line instead of the welcome page
@@ -1587,7 +1706,7 @@ export default function ChatView({
   // want it to feel the same as top-level "+" by showing welcome until the
   // user actually types. Downstream handleSend already reuses the existing
   // activeConv.id when present, so no createConversation churn happens.
-  if (!activeConv || activeConv.messages.length === 0) {
+  if (!activeConv || onNewTaskPage) {
     return (
       <div className="flex flex-col h-full">
         {/* The welcome screen has no header row, so it gets the same 44px drag
@@ -1741,14 +1860,17 @@ export default function ChatView({
         ) : (
           <span
             className="cursor-default truncate text-ui font-medium text-label"
-            onDoubleClick={() => { setTitleDraft(activeConv.title); setIsRenamingTitle(true); }}
+            onDoubleClick={remoteConv || (activeConvIsCloud && localConv?.readOnly) ? undefined
+              : () => { setTitleDraft(activeConv.title); setIsRenamingTitle(true); }}
             title={activeConv.title}
           >
             {activeConv.title}
           </span>
         )}
         {activeConv.appBinding && appBindingShown(activeConv.appBinding, appsLabOn) && !isRenamingTitle && <ConversationAppBadge binding={activeConv.appBinding} />}
-        {!isRenamingTitle && <ConversationLocationMenu conversationId={activeConv.id} />}
+        {!isRenamingTitle && (mirror
+          ? mirror.deviceName && <ConversationLocationBadge location="local" deviceName={mirror.deviceName} />
+          : <ConversationLocationMenu conversationId={activeConv.id} />)}
         {titleTeamLeader && !isRenamingTitle && (
           <span
             data-testid="chat-title-team-badge"
@@ -2048,14 +2170,21 @@ export default function ChatView({
           {(activeConvIsCloud || activeConvHasCloudResults) && (
             <CloudTaskStatus
               key={activeConv.id}
+              composerAnswerRef={composerAnswerRef}
               conversationId={activeConv.id}
+              onArrivedWithoutFocus={setArrivedQuestion}
               onRunHere={(text) => { void runAgentLoopDispatched(activeConv.id, text, { initiatedBy: 'user' }); }}
             />
           )}
-          {/* A conversation in the cloud takes follow-ups in its read-only copy: they go to the server (`tasks.send`). */}
-          {(sendingToCloud || (activeConv.readOnly && !activeConv.importedFrom && !activeConvIsCloud))
+          {/* Server transcripts take follow-ups at the conversation's current location. */}
+          {(sendingToCloud || (activeConv.readOnly && !activeConv.importedFrom && !activeConvIsCloud && !mirror))
             ? <p role="status" className="text-ui text-label-secondary">{t.cloudRun.localDispatchUnavailable}</p>
-            : <ChatInput variant="chat" onSend={handleSend} />}
+            : <ChatInput
+                variant="chat"
+                onSend={handleSend}
+                answeringCloudQuestion={cloudState?.waitingFor === 'question'}
+                disabledReason={mirrorDisabledReason}
+              />}
           <div className="mt-2 flex items-center justify-center gap-3 overflow-hidden whitespace-nowrap">
             <UsageChip conversationId={activeConv.id} />
             <p className="truncate text-caption text-label-tertiary">

@@ -1,5 +1,24 @@
-import { afterEach, expect, it } from 'vitest';
-import { methods, RpcErrorCode } from '@abu/protocol';
+// @vitest-environment happy-dom
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { join } from 'node:path';
+import { createElement } from 'react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import CloudNeedsActionSection from '@/components/cloud/CloudNeedsActionSection';
+import CloudTaskStatus from '@/components/cloud/CloudTaskStatusCard';
+import { DesignSystemProvider } from '@/components/ds/provider';
+import { passSettleInterval } from '@/test/dsWindows';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { cloudConnection } from './connection';
+import { openFileSession } from '../../../server/src/daemon/testing/fileServer';
+import { testStore } from '../../../server/src/testing/fixtures';
+import { createEventLog } from '../../../server/src/link/events';
+import { MethodRouter } from '../../../server/src/link/session';
+import { LocalConnectorDriver, LocalEnvDriver } from '../../../server/src/daemon/testing/localEnvDriver';
+import { RunService, registerRunMethods } from '../../../server/src/daemon/runs';
+import { createTasks, registerTaskMethods } from '../../../server/src/daemon/workspaces';
+import { DATA_EPOCH_SQL } from '../../../server/src/store/settings';
+import { enterWait } from '../../../server/src/daemon/waits';
+import { events, methods, RpcErrorCode } from '@abu/protocol';
 import { getLanguageSetting, setLanguage } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
 import listed from '../../../protocol/fixtures/v1/conversations.list.response.json';
@@ -46,7 +65,9 @@ function deps(results: Record<string, unknown>, answers: Partial<Record<CloudAct
 it('finds the v1 conversations this computer has to write back', async () => {
   const result = methods['conversations.list'].result.parse(listed.result);
   expect(result.items.find((item) => item.status === 'queued')).toMatchObject({ queuePosition: 0 });
-  expect(result.items.find((item) => item.status === 'waiting')).toMatchObject({ waitingFor: 'approval' });
+  expect(result.items.find((item) => item.status === 'waiting')).toMatchObject({
+    waitingFor: 'approval', pending: { id: 'approval-1', revision: 2, detail: { summary: 'Deletes files' } },
+  });
   const { value } = deps({ 'conversations.list': result }, { 'writeBack.folder': null });
   expect(await pendingWriteBacks(value)).toEqual([{ conversationId: 'conversation-1', root: '/Users/me/Reports' }]);
 });
@@ -110,6 +131,120 @@ it('passes the v1 speed test offer to the main process and reports the v1 free s
 });
 
 const previousLocale = getLanguageSetting();
+describe('two desktop sessions on one server', () => {
+  const task = useCloudTaskStore.getState;
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    useCloudTaskStore.setState({ links: {}, conversations: {} });
+  });
+
+  async function pair() {
+    vi.useFakeTimers({ now: 1000 });
+    setLanguage('zh-CN');
+    const { store, dir, clock, dispose } = testStore();
+    const events = createEventLog(store);
+    const router = new MethodRouter();
+    const service = await RunService.start({
+      store, events: () => events, cpus: 2, totalMemoryBytes: 4 * 1024 ** 3,
+      settings: () => ({ revision: 1, settings: { language: 'zh-CN', permissionMode: 'standard', activeModel: { providerId: 'p', modelId: 'm' } } }),
+      deviceTools: () => [], envDriver: new LocalEnvDriver(dir.path), imageVersion: 'test',
+      connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(dir.path, 'connector-environments')),
+      resourceDir: dir.path, workerPath: join(dir.path, 'worker.mjs'),
+      egress: () => { throw new Error('Unexpected worker request'); },
+    }, true);
+    registerRunMethods(router, () => service);
+    registerTaskMethods(router, createTasks(store, () => service));
+    const a = await openFileSession(store, { router, events, name: 'A' });
+    const b = await openFileSession(store, { router, events, name: 'B' });
+    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,status,permission_mode,model,origin_device_id,created_at,updated_at)
+      VALUES('c','Report','cloud',${DATA_EPOCH_SQL},'waiting','standard','{}',?,1,1)`).run(a.device.deviceId);
+    store.db.exec("INSERT INTO runs(id,conversation_id,source,state,waiting_for,started_at) VALUES('r','c','user','waiting','approval',1)");
+    enterWait(store, { kind: 'approval', runId: 'r', conversationId: 'c', toolUseId: 'a', detail: { command: 'ls' } });
+    clock.advance(1);
+    const q = { header: 'Format', question: 'Which format?', options: [{ label: 'PDF' }, { label: 'Word' }], multiSelect: false };
+    enterWait(store, { kind: 'question', runId: 'r', conversationId: 'c', toolUseId: 'q',
+      detail: { payload: { questions: [q, { ...q, question: 'Second?' }] } } });
+    return { a, b, close: async () => {
+      await a.close();
+      await b.close();
+      await service.halt();
+      dispose();
+    } };
+  }
+
+  async function connect(session: Awaited<ReturnType<typeof openFileSession>>) {
+    const { items } = await session.client.call('conversations.list', {});
+    vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({ status: 'connected', revision: 1, server: {
+      serverId: session.identity.serverId, deviceId: session.device.deviceId, serverName: 'Server', serverEndpointId: session.identity.endpointId,
+    } });
+    task().setConversations(items, cloudConnection.getSnapshot());
+    return items[0].pending!;
+  }
+
+  const show = () => render(createElement(CloudTaskStatus, { conversationId: 'c', onRunHere: vi.fn() }), { wrapper: DesignSystemProvider });
+  it('lists and opens an approval on the second computer without a local link', async () => {
+    const { b, close } = await pair();
+    try {
+      const { id: approvalId, revision } = await connect(b);
+      render(createElement(CloudNeedsActionSection, { activeConversationId: null, onSelect: vi.fn() }));
+      expect(screen.getByRole('button', { name: /Report/ })).toBeTruthy();
+      show();
+      expect(screen.getByRole('alertdialog').textContent).toContain('ls');
+      const calls = vi.spyOn(cloudConnection, 'call').mockImplementation(b.client.call.bind(b.client));
+      passSettleInterval();
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: '批准' }), { detail: 1 });
+        await calls.mock.results[0].value;
+      });
+      expect(calls).toHaveBeenCalledExactlyOnceWith('approvals.decide', expect.objectContaining({ approvalId, revision, allow: true }));
+      expect((await b.client.call('conversations.list', {})).items[0].waitingFor).toBe('question');
+    } finally {
+      await close();
+    }
+  });
+
+  it('keeps the broadcast question and notifies the losing client after simultaneous decisions', async () => {
+    const { a, b, close } = await pair();
+    try {
+      const { id: approvalId, revision } = await connect(a);
+      task().link('c', 'c');
+      const trace: Array<string | number> = [];
+      await a.client.subscribe(null, (event) => {
+        if (event.type !== 'run.state') return;
+        const p = events['run.state'].parse(event.payload);
+        trace.push(p.state);
+        task().applyRunState({ conversationId: p.conversationId, state: p.state, waitingFor: p.waitingFor,
+          pendingId: p.pending?.id, pendingRevision: p.pending?.revision, pendingDetail: p.pending?.detail });
+      });
+      const calls: Promise<unknown>[] = [];
+      vi.spyOn(cloudConnection, 'call').mockImplementation((method, params) => {
+        const response = a.client.call(method, params);
+        calls.push(response);
+        void response.then(() => trace.push('ok'), (error) => trace.push(error.code));
+        return response;
+      });
+      show();
+      passSettleInterval();
+      await act(async () => {
+        const other = b.client.call('approvals.decide', { approvalId, revision, allow: true, clientRequestId: '00000000-0000-4000-8000-000000000014' });
+        fireEvent.click(screen.getByRole('button', { name: '拒绝' }), { detail: 1 });
+        await other;
+        await Promise.allSettled(calls);
+      });
+      expect(trace).toEqual(['waiting', RpcErrorCode.alreadyHandled]);
+      expect.soft(useToastStore.getState().toasts.at(-1)?.title).toBe('已处理');
+      expect(screen.getByText('Which format?')).toBeTruthy();
+      const { pendingId, pendingRevision } = task().conversations.c;
+      await expect(b.client.call('questions.answer', { questionId: pendingId!, revision: pendingRevision!, answer: '[[],["PDF"]]',
+        clientRequestId: '00000000-0000-4000-8000-000000000015' })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+      expect((await b.client.call('conversations.list', {})).items[0].pending).toMatchObject({ id: pendingId, revision: pendingRevision });
+    } finally {
+      await close();
+    }
+  });
+});
 afterEach(() => {
   setLanguage(previousLocale);
   useToastStore.setState({ toasts: [] });

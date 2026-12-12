@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"goals.set","params":{"conversationId":"conversation-1","objective":"Turn every PDF in the contracts folder into one summary table","maxRounds":50,"replacesGoalId":"goal-0","clientRequestId":"00000000-0000-4000-8000-000000000141"}}

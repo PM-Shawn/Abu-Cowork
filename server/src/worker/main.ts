@@ -5,8 +5,12 @@ import { format } from 'node:util';
 import type { SettingsState } from '@/stores/settingsStore';
 import { cancelStopAtStepBoundary, requestStopAtStepBoundary } from '@/core/agent/agentLoop';
 import { setSkillNamePolicy } from '@/core/skill/skillNamePolicy';
+import type { GoalState } from '@/core/goal/goalTypes';
 import type { SupportedLocale } from '@/i18n/types';
-import { parseWorkerParams, parseWorkerResult, workerInboundMessage, WORKER_EXIT_CODES, type WorkerStartParams } from '@abu/protocol/worker';
+import {
+  parseDaemonNotification, parseWorkerParams, parseWorkerResult, workerInboundMessage, WORKER_EXIT_CODES,
+  type WorkerStartParams,
+} from '@abu/protocol/worker';
 import { decodeRpcLine, flushAndExit, writeLine, RpcError } from '../../../sidecar/src/protocol';
 import { createSettingsMirror } from '../../../sidecar/src/settingsMirrorInstance';
 import { createDaemonChannel } from './daemonChannel';
@@ -48,6 +52,8 @@ const directories = {
 
 const lifetime = new AbortController();
 const settings = createSettingsMirror();
+const goalListeners = new Set<(goal: GoalState | null) => void>();
+let latestGoalUpdate: { goalState: GoalState | null } | undefined;
 let current: SettingsState | undefined;
 let locale: SupportedLocale | undefined;
 let start: WorkerStartParams | undefined;
@@ -101,6 +107,11 @@ async function execute(params: WorkerStartParams): Promise<void> {
   const outcome = await runWorkerAttempt({
     start: params, settings, locale: locale!, directories, daemon, redactor, signal: lifetime.signal, log,
     handoffRequested: () => handoffRequested,
+    onGoalUpdate: (listener) => {
+      goalListeners.add(listener);
+      if (latestGoalUpdate) listener(latestGoalUpdate.goalState);
+      return () => { goalListeners.delete(listener); };
+    },
   }).then(undefined, (error: unknown): WorkerOutcome => {
     log('[worker] run failed', error);
     return { stopReason: 'error', roundsUsed: 0, error: error instanceof Error ? error.message : String(error) };
@@ -147,6 +158,13 @@ input.on('line', raw => {
     const message = workerInboundMessage.parse(decodeRpcLine(raw));
     if ('method' in message) {
       if (Buffer.byteLength(raw) > 16 * 1024 * 1024) throw new RpcError(-32600, 'Request exceeds the size limit');
+      if (!('id' in message)) {
+        const params = parseDaemonNotification(message.method, message.params) as { runId: string; goalState: GoalState | null };
+        if (!start || params.runId !== start.runId) throw new RpcError(-32602, 'Notification belongs to another run');
+        latestGoalUpdate = { goalState: params.goalState };
+        for (const listener of goalListeners) listener(params.goalState);
+        return;
+      }
       const result = parseWorkerResult(message.method, await dispatch(message.method, message.params));
       write({ jsonrpc: '2.0', id: message.id, result });
     } else daemon.receive(message);

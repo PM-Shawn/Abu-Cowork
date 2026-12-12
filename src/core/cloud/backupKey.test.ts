@@ -1,29 +1,51 @@
 import { describe, expect, it, vi } from 'vitest';
-import { Decrypter, Encrypter } from 'age-encryption';
+import { Decrypter, Encrypter, identityToRecipient, type Stanza } from 'age-encryption';
 import { createBackupKey, unlockBackupIdentity } from './backupKey';
 import { base64ToUint8Array } from '@/utils/base64';
 import { restoreBackupFromComputer } from './backupCopy';
+
+// scrypt at the shipped work factor (2^18) runs in JavaScript and takes seconds, many times more
+// under coverage. createBackupKey runs it once in this file; the other identity files are written
+// the same way at 2^10, which unlockBackupIdentity reads from the file like any other.
+async function stanzasOf(file: Uint8Array): Promise<Stanza[]> {
+  let seen: Stanza[] = [];
+  const reader = new Decrypter();
+  reader.addIdentity({ unwrapFileKey: stanzas => { seen = stanzas; return null; } });
+  await expect(reader.decrypt(file)).rejects.toThrow();
+  return seen;
+}
 
 describe('backup passwords', () => {
   it('requires at least twelve characters when setting a password', async () => {
     await expect(createBackupKey('1234567890😀')).rejects.toThrow(/12/);
   });
+
+  it('stores a fresh identity under the password alone, at scrypt work factor 2^18', async () => {
+    const key = await createBackupKey('original password');
+    expect(Object.keys(key).sort()).toEqual(['identityFile', 'recipient']);
+    const stanzas = await stanzasOf(base64ToUint8Array(key.identityFile));
+    expect(stanzas.map(stanza => [stanza.args[0], stanza.args[2]])).toEqual([['scrypt', '18']]);
+  }, 60000);
+
   it('keeps each generation readable with its own password', async () => {
     const first = await createBackupKey('original password', 10);
     const second = await createBackupKey('replacement password', 10);
     expect(Object.keys(first).sort()).toEqual(['identityFile', 'recipient']);
     expect(second.recipient).not.toBe(first.recipient);
     const encryptedIdentity = base64ToUint8Array(first.identityFile);
-    expect(new TextDecoder().decode(encryptedIdentity)).toMatch(/-> scrypt \S+ 10\n/);
-    await expect(unlockBackupIdentity(base64ToUint8Array(second.identityFile), 'replacement password')).resolves.toMatch(/^AGE-SECRET-KEY-1/);
+    expect((await stanzasOf(encryptedIdentity)).map(stanza => stanza.args[2])).toEqual(['10']);
+    const replacement = base64ToUint8Array(second.identityFile);
+    await expect(unlockBackupIdentity(replacement, 'original password')).rejects.toThrow();
+    expect(await identityToRecipient(await unlockBackupIdentity(replacement, 'replacement password'))).toBe(second.recipient);
     await expect(unlockBackupIdentity(encryptedIdentity, 'replacement password')).rejects.toThrow();
     const identity = await unlockBackupIdentity(encryptedIdentity, 'original password');
+    expect(await identityToRecipient(identity)).toBe(first.recipient);
     const writer = new Encrypter();
-    writer.addRecipient(first.recipient);
+    writer.addRecipient(await identityToRecipient(identity));
     const reader = new Decrypter();
     reader.addIdentity(identity);
     await expect(reader.decrypt(await writer.encrypt('saved work'), 'text')).resolves.toBe('saved work');
-  }, 180000);
+  });
 
   it('rejects the wrong password before sending any restore request or file data', async () => {
     const key = await createBackupKey('original backup password', 10);
@@ -38,5 +60,5 @@ describe('backup passwords', () => {
     expect(call).not.toHaveBeenCalled();
     expect(file.upload).not.toHaveBeenCalled();
     expect(file.close).toHaveBeenCalledOnce();
-  }, 60000);
+  });
 });

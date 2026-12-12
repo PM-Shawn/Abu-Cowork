@@ -2,6 +2,7 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { Conversation, Message, ToolDefinition } from '@/types';
+import type { GoalState } from '@/core/goal/goalTypes';
 import type { SettingsState } from '@/stores/settingsStore';
 import type { RuntimeDirectories, RuntimeHost } from '@/core/agent/runtimeHost';
 import { RuntimeSuspended, type RuntimeContinuationPort } from '@/core/agent/runtimeContinuation';
@@ -29,7 +30,9 @@ import type { SettingsMirror } from '../../../../sidecar/src/settingsMirrorInsta
 import { createNodeConversationFs } from '../../../../sidecar/src/conversationFsNode';
 import { createNodeConversationWriter } from '../../../../sidecar/src/conversationWriterNode';
 import { runtimeHostContext } from '../../../../sidecar/src/runtimeHostContext';
-import { handleAgentStart, handleAgentRun, buildAgentRunPayloadDigest, type AgentRunParams } from '../../../../sidecar/src/agentLoopHost';
+import {
+  handleAgentStart, handleAgentRun, handleStateConvPatch, buildAgentRunPayloadDigest, type AgentRunParams,
+} from '../../../../sidecar/src/agentLoopHost';
 import type { PortFrame } from '../../../../sidecar/src/portFrameCoalescer';
 import { loadMessages } from '../../../../sidecar/src/shims/conversationStorageRun';
 import type { DaemonChannel } from '../daemonChannel';
@@ -78,6 +81,8 @@ export interface WorkerRunOptions {
   signal: AbortSignal;
   log(message: string): void;
   handoffRequested(): boolean;
+  /** Subscribes to mid-run `worker.goal` updates pushed by the daemon; returns the unsubscribe. */
+  onGoalUpdate?: (listener: (goal: GoalState | null) => void) => () => void;
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -131,6 +136,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     delegate: (input, context) => delegate(input, context),
     daemon, env, conversationId, runId, signal, permissionMode: start.permissionMode as PermissionMode, deviceTools: start.deviceTools,
     serverTools: start.serverTools,
+    goalChanged: (goal) => handleStateConvPatch({ runId, patch: { goal } }),
   });
   const writer = createNodeConversationWriter({
     appDataDir: directories.appDataDir, appVersion: __APP_VERSION__,
@@ -344,11 +350,23 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
         messages, workspacePath: ENV_WORKSPACE, model: baseModel,
       };
     }
+    // `start.goalState` is authoritative for both fresh and resumed attempts.
+    if (start.goalState) conversation.goal = start.goalState;
+    else delete conversation.goal;
     if (conversation.model && (conversation.model.providerId !== baseModel.providerId || conversation.model.modelId !== baseModel.modelId)) {
       throw new Error('Saved conversation model differs from the run model');
     }
     persistence = createNodeConversationPersistence(conversation, writer, redactor.value);
     eventRedactor = createNodeEventRedactor(redactor, conversation);
+
+    let agentStarted = false;
+    const pendingGoalUpdate: { next?: { value: GoalState | null } } = {};
+    const stopGoalUpdates = options.onGoalUpdate?.((goal) => {
+      if (goal) conversation.goal = goal;
+      else delete conversation.goal;
+      if (agentStarted) handleStateConvPatch({ runId, patch: { goal } });
+      else pendingGoalUpdate.next = { value: goal };
+    });
 
     let result: AgentLoopResult;
     try {
@@ -389,7 +407,6 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
         toolList,
         locale: options.locale,
       };
-      params.payloadDigest = buildAgentRunPayloadDigest(params);
       if (!entry) {
         await continuation.start({
           userMessage, clientMessageId: userMessageId, orchestration,
@@ -400,7 +417,20 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
         await persistence.checkpoint();
       }
       await drain();
+      // Goal updates can arrive while the first checkpoint is being saved.
+      if (conversation.goal) params.conversationSnapshot.goal = structuredClone(conversation.goal);
+      else delete params.conversationSnapshot.goal;
+      params.payloadDigest = buildAgentRunPayloadDigest(params);
+      pendingGoalUpdate.next = undefined;
       await handleAgentStart(params);
+      agentStarted = true;
+      const takePendingGoalUpdate = (): { value: GoalState | null } | undefined => {
+        const update = pendingGoalUpdate.next;
+        pendingGoalUpdate.next = undefined;
+        return update;
+      };
+      const lateGoalUpdate = takePendingGoalUpdate();
+      if (lateGoalUpdate) handleStateConvPatch({ runId, patch: { goal: lateGoalUpdate.value } });
       result = await handleAgentRun(params) as AgentLoopResult;
     } catch (error) {
       if (!(error instanceof RuntimeSuspended)) throw error;
@@ -409,6 +439,8 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
       await writer.shutdown();
       const stopped = await continuation.finish('suspended');
       return { stopReason: stopped?.reason ?? 'suspended', roundsUsed: continuation.roundsUsed() };
+    } finally {
+      stopGoalUpdates?.();
     }
     await drain();
     await writer.shutdown();

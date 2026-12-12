@@ -36,7 +36,7 @@ const PERSISTED_STORES = [
   { key: 'abu-voice-input', minVersion: 1 },
   { key: 'abu-render-memory', minVersion: 1 },
   { key: 'abu-run-location', minVersion: 1 },
-  { key: 'abu-cloud-tasks', minVersion: 1 },
+  { key: 'abu-cloud-tasks', minVersion: 2 },
   { key: 'abu-cloud-handoff', minVersion: 7 },
 ] as const;
 

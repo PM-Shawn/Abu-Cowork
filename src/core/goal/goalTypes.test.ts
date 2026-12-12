@@ -16,6 +16,11 @@ const valid = {
 
 describe('goalTypes', () => {
   describe('sanitizeGoalState', () => {
+    it('keeps the complete last code point of a stored objective', () => {
+      const objective = 'a'.repeat(1999) + '🚀';
+      expect(sanitizeGoalState({ ...valid, objective: objective + 'more' })?.objective).toBe(objective);
+    });
+
     it('accepts a well-formed goal', () => {
       expect(sanitizeGoalState(valid)).toEqual(valid);
     });

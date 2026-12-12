@@ -13,6 +13,7 @@ const HEADROOM_BYTES = 2 ** 29;
 export interface PausedEnvironment {
   conversationId: string;
   pausedAt: number;
+  isPaused?(): boolean;
   memoryCurrent(): Promise<number>;
   reclaim(): Promise<void>;
 }
@@ -30,12 +31,14 @@ export async function reclaimForStart(input: {
   const budget = input.totalMemoryBytes - HEADROOM_BYTES;
   const paused = [...input.paused].sort((a, b) => a.pausedAt - b.pausedAt);
   const usage = await Promise.all(paused.map((environment) => environment.memoryCurrent()));
-  let total = (input.running + 1) * limit + (input.connectors ?? 0) * connectorLimit + usage.reduce((sum, bytes) => sum + bytes, 0);
+  const running = (input.running + 1) * limit + (input.connectors ?? 0) * connectorLimit;
   const reclaimed: string[] = [];
   for (const [index, environment] of paused.entries()) {
+    const total = usage.reduce((sum, bytes, i) =>
+      i < index || paused[i].isPaused?.() === false ? sum : sum + bytes, running);
     if (total <= budget) break;
+    if (environment.isPaused?.() === false) continue;
     await environment.reclaim();
-    total -= usage[index];
     reclaimed.push(environment.conversationId);
   }
   return reclaimed;

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, readdirSync } from 'node:fs';
+import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { methods, portablePathKey, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
@@ -10,9 +10,12 @@ import { DATA_EPOCH_SQL } from '../store/settings';
 import type { Store } from '../store/store';
 import { environmentId, isConnectorEnvironmentId, type Workspace } from '../env/driver';
 import { inFolder } from './heldFolder';
+import { normalizeObjective } from '@/core/goal/goalTransitions';
+import { readConversationGoal } from './goals';
 import { queuePositions } from './queue';
 import { currentWait } from './waits';
 import type { RunService } from './runs';
+import { makeDirectory } from './runState';
 
 type WorkspaceKind = Workspace['kind'];
 type CreateParams = z.output<(typeof methods)['tasks.create']['params']>;
@@ -124,24 +127,36 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       if (!folder) throw new RpcFailure(RpcErrorCode.notFound, 'Cloud folder not found');
       return { kind: 'cloudFolder', id: workspace.cloudFolderId };
     }
-    mkdirSync(workspaceDirectory(store.dataDir, 'empty', conversationId), { recursive: true, mode: 0o770 });
+    store.afterCommit(() => {
+      makeDirectory(workspaceDirectory(store.dataDir, 'empty', conversationId), 0o770);
+    }, 'storage');
     return { kind: 'empty', id: conversationId };
   }
 
   return {
     create(deviceId: string, params: CreateParams) {
       if (params.origin.deviceId !== deviceId) throw new RpcFailure(RpcErrorCode.invalidParams, 'A task starts from the computer that sends it');
-      const conversationId = randomUUID();
-      rejectReservedConversationId(conversationId);
-      const workspace = workspaceFor(deviceId, conversationId, params.workspace);
-      const now = store.now();
-      store.db.prepare(`INSERT INTO conversations (id, title, location, location_epoch, origin_device_id, origin_path, workspace_kind, workspace_id,
-        permission_mode, model, status, created_at, updated_at) VALUES (?, ?, 'cloud', ${DATA_EPOCH_SQL}, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`)
-        .run(conversationId, titleOf(params.message), deviceId, params.origin.path ?? null, workspace.kind, workspace.id,
-          params.permissionMode, JSON.stringify(params.model), now, now);
-      const runId = runs().enqueue({ conversationId, source: 'user', message: params.message, hidden: false, createdByDeviceId: deviceId });
-      const queued = queuePositions(store).find((entry) => entry.runId === runId);
-      return queued ? { conversationId, queuePosition: queued.position } : { conversationId };
+      if (params.goal && !normalizeObjective(params.goal.objective)) {
+        throw new RpcFailure(RpcErrorCode.invalidParams, 'The goal objective cannot be empty');
+      }
+      return store.transaction(() => {
+        const conversationId = randomUUID();
+        rejectReservedConversationId(conversationId);
+        const workspace = workspaceFor(deviceId, conversationId, params.workspace);
+        const now = store.now();
+        store.db.prepare(`INSERT INTO conversations (id, title, location, location_epoch, origin_device_id, origin_path, workspace_kind, workspace_id,
+          permission_mode, model, status, created_at, updated_at) VALUES (?, ?, 'cloud', ${DATA_EPOCH_SQL}, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`)
+          .run(conversationId, titleOf(params.message), deviceId, params.origin.path ?? null, workspace.kind, workspace.id,
+            params.permissionMode, JSON.stringify(params.model), now, now);
+        if (params.goal) {
+          const set = runs().goals.setGoal(conversationId, { objective: params.goal.objective });
+          if (!set.ok) throw new RpcFailure(RpcErrorCode.invalidParams, `The goal could not be set: ${set.error}`);
+        }
+        const runId = runs().enqueue({ conversationId, source: 'user', message: params.message, hidden: false, createdByDeviceId: deviceId });
+        const queuePosition = runs().queuePositionAfterCommit(runId);
+        const goal = params.goal ? readConversationGoal(store, conversationId) ?? undefined : undefined;
+        return { conversationId, ...(queuePosition === undefined ? {} : { queuePosition }), ...(goal ? { goal } : {}) };
+      });
     },
 
     send(deviceId: string, params: SendParams) {
@@ -189,27 +204,32 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       }>;
       const positions = new Map(queuePositions(store).map((entry) => [entry.conversationId, entry.position]));
       const waitingRun = store.db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND state = 'waiting'");
-      return rows.map((row) => ({
-        id: row.id,
-        title: row.title,
-        ...(row.location_revision !== null && { locationRevision: Number(row.location_revision) }),
-        location: row.location,
-        locationCurrent: row.location_current === 1,
-        ...(row.device_id && { deviceId: row.device_id, remoteControl: sessions?.controlState(row.device_id) ?? 'offline' }),
-        ...(row.device_name && { deviceName: row.device_name }),
-        ...(row.received_lines !== null && { receivedLines: row.received_lines }),
-        status: (row.status === 'stoppedForHandoff' ? 'stopped' : row.status) as ConversationItem['status'],
-        updatedAt: row.updated_at,
-        // The same values as the `run.state` event of the run.
-        ...(row.location === 'cloud' && row.status === 'queued' ? { queuePosition: positions.get(row.id) } : {}),
-        ...(row.location === 'cloud' && row.status === 'waiting'
-          ? currentWait(store, (waitingRun.get(row.id) as { id: string }).id) : {}),
-        ...(row.workspace_kind ? { workspaceKind: row.workspace_kind } : {}),
-        ...(row.workspace_kind === 'cloudFolder' && row.workspace_id ? { cloudFolderId: row.workspace_id } : {}),
-        ...(row.origin_device_id
-          ? { origin: { deviceId: row.origin_device_id, ...(row.origin_path ? { path: row.origin_path } : {}) } } : {}),
-        ...(row.location === 'cloud' ? { writeBackPending: row.write_back_pending === 1 } : {}),
-      }));
+      return rows.map((row) => {
+        const goal = row.location === 'cloud' ? readConversationGoal(store, row.id) : null;
+        return {
+          id: row.id,
+          title: row.title,
+          ...(row.location_revision !== null && { locationRevision: Number(row.location_revision) }),
+          location: row.location,
+          locationCurrent: row.location_current === 1,
+          ...(row.device_id && { deviceId: row.device_id, remoteControl: sessions?.controlState(row.device_id) ?? 'offline' }),
+          ...(row.device_name && { deviceName: row.device_name }),
+          ...(row.received_lines !== null && { receivedLines: row.received_lines }),
+          status: (row.status === 'stoppedForHandoff' ? 'stopped' : row.status) as ConversationItem['status'],
+          updatedAt: row.updated_at,
+          // The same values as the `run.state` event of the run.
+          ...(row.location === 'cloud' && row.status === 'queued' ? { queuePosition: positions.get(row.id) } : {}),
+          ...(row.location === 'cloud' && row.status === 'waiting'
+            ? currentWait(store, (waitingRun.get(row.id) as { id: string }).id) : {}),
+          ...(row.workspace_kind ? { workspaceKind: row.workspace_kind } : {}),
+          ...(row.workspace_kind === 'cloudFolder' && row.workspace_id ? { cloudFolderId: row.workspace_id } : {}),
+          ...(row.origin_device_id
+            ? { origin: { deviceId: row.origin_device_id, ...(row.origin_path ? { path: row.origin_path } : {}) } } : {}),
+          ...(row.location === 'cloud' ? { writeBackPending: row.write_back_pending === 1 } : {}),
+          // The same goal as the last `goal.changed` of the conversation.
+          ...(goal ? { goal } : {}),
+        };
+      });
     },
 
     /**

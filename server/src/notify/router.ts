@@ -51,22 +51,29 @@ export class NotifyRouter {
    * Stores a notification whose words cannot be written yet (no desktop has synced the
    * language), as `pending` rows that `deliverHeld` sends later; they survive a restart.
    */
-  hold(request: Omit<NotificationRequest, 'text'>): void {
+  hold(request: Omit<NotificationRequest, 'text'>, objective?: string): void {
     for (const target of TARGETS[request.kind]) {
+      const id = randomUUID();
       this.store.db.prepare(`INSERT INTO notifications (id, conversation_id, run_id, kind, target, state, created_at)
-        VALUES (?, ?, ?, ?, ?, 'pending', ?)`).run(randomUUID(), request.conversationId, request.runId ?? null, request.kind, target, this.store.now());
+        VALUES (?, ?, ?, ?, ?, 'pending', ?)`).run(id, request.conversationId, request.runId ?? null, request.kind, target, this.store.now());
+      // The person can clear or replace the blocked goal before the language arrives.
+      if (objective !== undefined) this.store.db.prepare('INSERT INTO settings(key,value,updated_at) VALUES(?,?,?)')
+        .run('notification:objective:' + id, objective, this.store.now());
     }
   }
 
   /** Delivers every held notification of `kinds`, worded now by `text`. */
-  deliverHeld(kinds: readonly NotifyKind[], text: (held: Omit<NotificationRequest, 'text'>) => string): void {
+  deliverHeld(kinds: readonly NotifyKind[], text: (held: Omit<NotificationRequest, 'text'>, objective?: string) => string): void {
     const rows = this.store.db.prepare(`SELECT id, conversation_id, run_id, kind, created_at FROM notifications
       WHERE state = 'pending' AND kind IN (${kinds.map(() => '?').join(', ')}) ORDER BY rowid`).all(...kinds) as Array<{
       id: string; conversation_id: string; run_id: string | null; kind: NotifyKind; created_at: number;
     }>;
     for (const row of rows) {
       const held = { kind: row.kind, conversationId: row.conversation_id, ...(row.run_id === null ? {} : { runId: row.run_id }) };
-      deliverToDesktops(this.store, this.events(), { id: row.id, createdAt: row.created_at, ...held, text: text(held) });
+      const key = 'notification:objective:' + row.id;
+      const objective = row.kind === 'goalStopped' ? this.store.db.prepare('SELECT value FROM settings WHERE key=?').get(key) : undefined;
+      deliverToDesktops(this.store, this.events(), { id: row.id, createdAt: row.created_at, ...held, text: text(held, objective && String(objective.value)) });
+      if (objective) this.store.db.prepare('DELETE FROM settings WHERE key=?').run(key);
     }
   }
 

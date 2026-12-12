@@ -162,13 +162,15 @@ export class CloudServer {
     // One listing, with the create arguments the daemon labels each environment with: other servers'
     // environments, which their own daemons or tests may remove meanwhile, are never looked up again.
     const listing = execFileSync('docker', [
-      'container', 'ls', '-a', '--no-trunc', '--filter', 'label=org.abu.environment', '--format', '{{.ID}} {{.Label "org.abu.binding"}}',
+      'container', 'ls', '-a', '--no-trunc', '--filter', 'label=org.abu.environment', '--filter', 'label=org.abu.binding',
+      '--format', '{{.ID}} {{.Label "org.abu.environment"}} {{.Label "org.abu.binding"}}',
     ], { encoding: 'utf8' });
     for (const line of listing.split('\n').filter(Boolean)) {
-      const separator = line.indexOf(' ');
-      const binding = JSON.parse(line.slice(separator + 1)) as string[];
-      if (binding.some(arg => arg.includes(`src=${this.dataDir}${path.sep}`))) {
-        execFileSync('docker', ['container', 'rm', '--force', line.slice(0, separator)], { stdio: 'ignore' });
+      const [container, environment, ...args] = line.split(' ');
+      const binding = JSON.parse(args.join(' ')) as string[];
+      const skills = `type=bind,src=${this.dataDir}/envs/${environment}/skills,dst=/opt/abu-skills,readonly`;
+      if (binding.some((arg, index) => arg === '--mount' && binding[index + 1] === skills)) {
+        execFileSync('docker', ['container', 'rm', '--force', container], { stdio: 'ignore' });
       }
     }
   }

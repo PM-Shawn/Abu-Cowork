@@ -34,19 +34,23 @@ export interface EnvHandle {
   memoryCurrent(): Promise<number>;
   destroy(): Promise<void>;
 }
+export interface EnvironmentOptions { workspace: Workspace; imageVersion: string; imageKind: ImageKind; limits: Limits }
+export type EnvironmentStatus = 'running' | 'paused' | 'reclaimed' | 'missing' | 'foreign';
+export interface EnvironmentDirectory {
+  id: string;
+  usesLegacyName(id: string): boolean;
+  releaseLegacyName(id: string): void;
+}
+export const occupiedContainerName = 'Docker container name is in use by another environment';
 export interface EnvDriver {
-  create(envId: string, opts: { workspace: Workspace; imageVersion: string; imageKind: ImageKind; limits: Limits }): Promise<EnvHandle>;
+  bindDataDirectory?(directory: EnvironmentDirectory): void;
+  create(envId: string, opts: EnvironmentOptions): Promise<EnvHandle>;
   open(envId: string): Promise<EnvHandle>;
   /** Removes a running or reclaimed environment. A repeated deletion succeeds. */
-  destroy(envId: string): Promise<void>;
-}
-/**
- * The driver of a runtime. Its environments are sized against `totalMemoryBytes`, the memory
- * that runtime has: Docker's `MemTotal`, which is a virtual machine's under Docker Desktop, or
- * the host's for envctl.
- */
-export interface RuntimeEnvDriver extends EnvDriver {
-  readonly totalMemoryBytes: number;
+  destroy(envId: string, expected?: EnvironmentOptions): Promise<void>;
+  /** Inspect an externally managed environment without opening its agent connection. */
+  status?(envId: string, expected?: EnvironmentOptions): Promise<EnvironmentStatus>;
+  remove?(envId: string, expected?: EnvironmentOptions): Promise<void>;
 }
 /**
  * The driver of a runtime. Its environments are sized against `totalMemoryBytes`, the memory
@@ -122,6 +126,11 @@ export function destroyEnvironment(key: string, remove: () => Promise<void>): Pr
     await remove();
     currentOwner.delete(key);
   });
+}
+
+/** An external stop or removal invalidates the old handle under the same lock as its operations. */
+export function inspectEnvironment<T>(key: string, inspect: (expire: () => void) => Promise<T>): Promise<T> {
+  return serialize(key, () => inspect(() => { currentOwner.delete(key); }));
 }
 
 // Recreating a reclaimed environment can reuse its runtime identifier.

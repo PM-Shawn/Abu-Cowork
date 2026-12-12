@@ -7,10 +7,13 @@ import { Button, IconButton } from '@/components/ds/button';
 import { useConfirm } from '@/components/ds/confirm-context';
 import { Icon } from '@/components/ds/icon';
 import { AppIcons } from '@/components/ds/icons';
+import { InlineMessage } from '@/components/ds/inline-message';
 import { Spinner } from '@/components/ds/spinner';
 import { TextField } from '@/components/ds/text-field';
 import { getGoalActivation, subscribeGoalActivation, type GoalDisarmReason } from '@/core/goal/goalActivation';
 import { applyGoalCommand, type GoalCommand } from '@/core/goal/goalCommand';
+import { applyCloudGoalCommand, useCloudGoalConversation } from '@/core/cloud/cloudGoals';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import type { GoalBlockedReason, GoalPhase, GoalState } from '@/core/goal/goalTypes';
 import type { TranslationDict } from '@/i18n/types';
 
@@ -97,13 +100,19 @@ function goalStatus(
 function GoalBar({ conversationId }: { conversationId: string }) {
   const { t } = useI18n();
   const confirm = useConfirm();
-  const goal = useChatStore((s) => s.conversations[conversationId]?.goal);
-  const running = useChatStore((s) => s.conversations[conversationId]?.status === 'running');
+  // In the cloud the server keeps and drives the goal; the bar shows the goal it last told.
+  const cloudId = useCloudGoalConversation(conversationId);
+  const cloudGoal = useCloudTaskStore((s) => (cloudId ? s.goals[cloudId] : undefined));
+  const cloudRunning = useCloudTaskStore((s) => (cloudId ? s.conversations[cloudId]?.status === 'running' : false));
+  const localGoal = useChatStore((s) => s.conversations[conversationId]?.goal);
+  const localRunning = useChatStore((s) => s.conversations[conversationId]?.status === 'running');
+  const goal = cloudId ? cloudGoal?.state : localGoal;
+  const running = cloudId ? cloudRunning : localRunning;
   const snapshot = useSyncExternalStore(
     subscribeGoalActivation,
     () => activationSnapshot(conversationId, goal?.id),
   );
-  const activation = readActivation(snapshot);
+  const activation: ActivationView = cloudId ? cloudGoal?.activation ?? { armed: false } : readActivation(snapshot);
   const ticking = goal?.phase === 'active' && activation.armed;
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -113,6 +122,9 @@ function GoalBar({ conversationId }: { conversationId: string }) {
   }, [ticking]);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
+  const [editError, setEditError] = useState<string | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const savingEditRef = useRef(false);
   // False once this bar has unmounted. ChatView mounts one bar per conversation (keyed by its
   // id), so that happens when the conversation leaves the view or its goal goes away; a yes to
   // the clearing question that arrives afterwards clears nothing.
@@ -131,10 +143,16 @@ function GoalBar({ conversationId }: { conversationId: string }) {
   }, [editing]);
 
   const run = useCallback((command: Exclude<GoalCommand, { kind: 'create' }>) => {
+    if (cloudId) {
+      void applyCloudGoalCommand(cloudId, command).then((outcome) => {
+        if (!outcome.ok) useToastStore.getState().addToast({ type: 'error', title: outcome.message, ...(outcome.detail ? { message: outcome.detail } : {}) });
+      });
+      return true;
+    }
     const outcome = applyGoalCommand(conversationId, command);
     if (!outcome.ok) useToastStore.getState().addToast({ type: 'error', title: outcome.message });
     return outcome.ok;
-  }, [conversationId]);
+  }, [cloudId, conversationId]);
 
   const phase = goal?.phase;
   if (!goal || !phase || phase === 'complete') return null;
@@ -146,14 +164,35 @@ function GoalBar({ conversationId }: { conversationId: string }) {
 
   const startEdit = () => {
     setDraft(goal.objective);
+    setEditError(null);
     setEditing(true);
   };
   const closeEdit = () => {
+    setEditError(null);
     returnFocusToEditRef.current = true;
     setEditing(false);
   };
-  const saveEdit = () => {
-    if (run({ kind: 'edit', objective: draft })) closeEdit();
+  const saveEdit = async () => {
+    if (!cloudId) {
+      if (run({ kind: 'edit', objective: draft })) closeEdit();
+      return;
+    }
+    if (savingEditRef.current) return;
+    savingEditRef.current = true;
+    setSavingEdit(true);
+    setEditError(null);
+    try {
+      const outcome = await applyCloudGoalCommand(cloudId, { kind: 'edit', objective: draft });
+      if (!mountedRef.current) return;
+      if (outcome.ok) {
+        closeEdit();
+        return;
+      }
+      setEditError(format(g.editSaveFailed, { reason: outcome.message }));
+    } finally {
+      savingEditRef.current = false;
+      if (mountedRef.current) setSavingEdit(false);
+    }
   };
   const askClear = async () => {
     const askedGoalId = goal.id;
@@ -165,7 +204,7 @@ function GoalBar({ conversationId }: { conversationId: string }) {
     });
     if (!confirmed || !mountedRef.current) return;
     // The question named one goal. One that was set, or finished, while it was open stays.
-    const current = useChatStore.getState().conversations[conversationId]?.goal;
+    const current = cloudId ? useCloudTaskStore.getState().goals[cloudId]?.state : useChatStore.getState().conversations[conversationId]?.goal;
     if (!current || current.id !== askedGoalId || current.phase === 'complete') return;
     run({ kind: 'clear' });
   };
@@ -188,7 +227,10 @@ function GoalBar({ conversationId }: { conversationId: string }) {
             autoFocus
             aria-label={g.actionEdit}
             placeholder={g.editPlaceholder}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              if (editError) setEditError(null);
+            }}
             onKeyDown={(e) => {
               const save = e.key === 'Enter' && !e.nativeEvent.isComposing;
               const cancel = e.key === 'Escape';
@@ -196,7 +238,7 @@ function GoalBar({ conversationId }: { conversationId: string }) {
               // The focus moves to the edit button while this key is still down: without this,
               // the rest of the same Enter press would land on that button and open the edit again.
               e.preventDefault();
-              if (save) saveEdit();
+              if (save) void saveEdit();
               else closeEdit();
             }}
             // As tall as the bar's buttons, so the bar keeps its height when the edit opens.
@@ -218,7 +260,7 @@ function GoalBar({ conversationId }: { conversationId: string }) {
         {editing ? (
           <>
             <Button size="sm" variant="plain" onClick={closeEdit}>{g.actionCancel}</Button>
-            <Button size="sm" variant="secondary" onClick={saveEdit}>{g.actionSave}</Button>
+            <Button size="sm" variant="secondary" busy={savingEdit} onClick={() => void saveEdit()}>{g.actionSave}</Button>
           </>
         ) : (
           <>
@@ -236,6 +278,11 @@ function GoalBar({ conversationId }: { conversationId: string }) {
           </>
         )}
       </div>
+      {editing && editError && (
+        <div className="mt-1.5">
+          <InlineMessage tone="danger">{editError}</InlineMessage>
+        </div>
+      )}
     </div>
   );
 }

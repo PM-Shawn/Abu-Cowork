@@ -153,6 +153,10 @@ export class IdempotencyCache {
     const clientRequestId = params.clientRequestId;
     if (typeof clientRequestId !== 'string') return work();
     if (this.pending.has(JSON.stringify([deviceId, clientRequestId]))) conflict();
+    return this.store.request(() => this.mutate(deviceId, method, params, clientRequestId, work));
+  }
+
+  private mutate(deviceId: string, method: string, params: Record<string, unknown>, clientRequestId: string, work: () => unknown): unknown {
     const digest = digestOf(method, params);
     const { db, now } = this.store;
     const outcome: Outcome = this.store.transaction(() => {

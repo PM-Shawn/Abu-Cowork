@@ -20,6 +20,8 @@ import { createEnvFetchTool } from './envFetch';
 import { commandInput, createEnvJobTools, runEnvCommand, startEnvJob } from './envJobs';
 import { askUserQuestionTool } from '@/core/tools/definitions/askUserQuestionTool';
 import type { DeviceToolDefinition, ServerToolDefinition } from '@abu/protocol/worker';
+import { manageGoalSpec } from '@/core/goal/manageGoalSpec';
+import type { GoalState } from '@/core/goal/goalTypes';
 import type { DaemonChannel } from '../daemonChannel';
 import { decideApproval, type WaitDetail } from '../waits';
 import { createLocalStepTools } from '../localStepTools';
@@ -42,6 +44,8 @@ export interface WorkerToolInvokerOptions {
   delegate: ToolDefinition['execute'];
   deviceTools: readonly DeviceToolDefinition[];
   serverTools: readonly ServerToolDefinition[];
+  /** The conversation's goal changed through `manage_goal`: the run's own view of it follows. */
+  goalChanged: (goal: GoalState | null) => void;
 }
 
 /**
@@ -77,6 +81,19 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
   catalog.set(fetchTool.name, fetchTool);
   for (const tool of createEnvJobTools(options.daemon)) catalog.set(tool.name, tool);
   catalog.set(askUserQuestionTool.name, { ...askUserQuestionTool, externalEffect: 'none', location: 'server' });
+  // The daemon owns the conversation's goal: it applies the call and words the result.
+  catalog.set(manageGoalSpec.name, {
+    ...manageGoalSpec,
+    externalEffect: 'none',
+    location: 'server',
+    execute: async (input, context) => {
+      // A delegated agent never changes the goal; the daemon cannot tell its calls apart.
+      if (context?.agentRunId) return getI18n().toolResult.goal.deniedSubagent;
+      const answer = await options.daemon.request('goal.manage', { input: input as never });
+      options.goalChanged(answer.goal);
+      return answer.result;
+    },
+  });
   for (const tool of createLocalStepTools(options.daemon, options.deviceTools)) {
     if (catalog.has(tool.name)) throw new Error(`Device tool name is already taken: ${tool.name}`);
     catalog.set(tool.name, tool);

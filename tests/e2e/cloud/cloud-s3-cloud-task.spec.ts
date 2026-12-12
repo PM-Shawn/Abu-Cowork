@@ -339,10 +339,16 @@ test.describe('S3 在云端开始任务', () => {
       if (sent > 8) throw new Error('No task waited in the queue after 8 slow tasks');
       const title = `慢慢做 ${sent}`;
       await sendMessage(page, title);
-      await eventually(() => runState(title) !== undefined, `the server has the run of 「${title}」`, TASK_TIMEOUT);
-      if (runState(title) === 'queued') {
+      // A run is written as queued and the server starts it at once when a place is free, so the
+      // row alone cannot tell; the task waits when its status reads 「排队中」 and is not running.
+      const queued = cloudTaskStatus(page).getByText(/^排队中/);
+      await expect.poll(
+        async () => runState(title) === 'running' || await queued.isVisible(),
+        { message: `「${title}」 either runs or shows 「排队中」`, timeout: TASK_TIMEOUT },
+      ).toBe(true);
+      if (runState(title) !== 'running') {
         // The first task in the queue reads 「排队中」, a later one 「排队中，前面还有 N 个任务」.
-        await expect(cloudTaskStatus(page).getByText(/^排队中/)).toBeVisible({ timeout: TASK_TIMEOUT });
+        await expect(queued).toBeVisible();
         await startNewTask(page);
         break;
       }

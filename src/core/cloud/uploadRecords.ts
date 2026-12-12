@@ -51,6 +51,7 @@ export const cloudTaskRequestSchema = z.strictObject({
   message: createParams.message,
   permissionMode: createParams.permissionMode,
   model: createParams.model,
+  goal: createParams.goal,
 });
 export type CloudTaskRequest = z.infer<typeof cloudTaskRequestSchema>;
 

@@ -4,7 +4,8 @@
  * is queued. Every step is kept in the main process's records, so an upload that stopped (the
  * computer slept, the app quit) goes on from where it was with `resumeCloudTasks`.
  */
-import { RpcErrorCode, uploadChunkSizes, uploadSpaceNeeded, type BulkUploadAck } from '@abu/protocol';
+import { methods, RpcErrorCode, uploadChunkSizes, uploadSpaceNeeded, type BulkUploadAck } from '@abu/protocol';
+import type { z } from 'zod';
 import { CloudRpcError, type CloudClient } from './client';
 import type { CloudAction } from './bridge';
 import { attachmentFolder, messageWithAttachments, planCloudAttachments, type CloudAttachment } from './attachments';
@@ -28,8 +29,10 @@ export interface UploadProgress {
   totalBytes: number;
 }
 
+type CreatedGoal = NonNullable<z.output<(typeof methods)['tasks.create']['result']>['goal']>;
+
 export type SendResult =
-  | { status: 'created'; conversationId: string; queuePosition?: number }
+  | { status: 'created'; conversationId: string; queuePosition?: number; goal?: CreatedGoal }
   /** The folder is larger than the server's free space; both numbers are shown (S3). */
   | { status: 'noSpace'; neededBytes: number; freeBytes: number };
 
@@ -194,7 +197,12 @@ export async function sendCloudTask(deps: CloudTaskDeps, record: UploadRecord, o
     clientRequestId: record.createRequestId,
   });
   await deps.host('upload.created', { serverId: deps.serverId, clientRequestId: record.clientRequestId, conversationId: created.conversationId });
-  return { status: 'created', conversationId: created.conversationId, queuePosition: created.queuePosition };
+  return {
+    status: 'created',
+    conversationId: created.conversationId,
+    ...(created.queuePosition !== undefined ? { queuePosition: created.queuePosition } : {}),
+    ...(created.goal ? { goal: created.goal } : {}),
+  };
 }
 
 /** Uploads this computer started and has not finished, for the list of tasks being sent. */

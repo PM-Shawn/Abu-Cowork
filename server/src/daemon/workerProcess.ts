@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { fatal, StorageFailure } from '../store/store';
 import {
-  parseWorkerNotification, parseWorkerParams, parseWorkerResult, type DaemonMethod, type WorkerMethod,
+  parseDaemonNotification, parseWorkerNotification, parseWorkerParams, parseWorkerResult,
+  type DaemonMethod, type DaemonNotification, type WorkerMethod,
 } from '@abu/protocol/worker';
 
 // The daemon's end of one worker process (task brief §6.4): NDJSON JSON-RPC 2.0
@@ -36,6 +38,7 @@ export interface WorkerProcess {
   /** Exit code of the process; a signal counts as -1. */
   readonly exited: Promise<number>;
   request(method: WorkerMethod, params: Record<string, unknown>): Promise<unknown>;
+  notify(method: DaemonNotification, params: Record<string, unknown>): void;
   /** The last lines the worker wrote to stderr. */
   stderr(): string;
   /** False once the process exited; its unanswered requests are then refused. */
@@ -55,12 +58,14 @@ export function spawnWorker(launch: WorkerLaunch): WorkerProcess {
   child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr = (stderr + chunk).slice(-STDERR_TAIL); });
   let running = true;
   const replies = new Map<number, { method: WorkerMethod; resolve(value: unknown): void; reject(error: Error): void }>();
-  const exited = new Promise<number>((resolve) => child.once('exit', (code) => {
+  const exit = Promise.withResolvers<number>();
+  child.once('exit', (code) => {
     running = false;
     for (const [, reply] of replies) reply.reject(new Error(`The worker exited before answering ${reply.method}`));
     replies.clear();
-    resolve(code ?? -1);
-  }));
+    exit.resolve(code ?? -1);
+  });
+  const exited = exit.promise;
   // A write that races the worker's exit fails with EPIPE: the worker is gone, and its exit ends the attempt.
   child.stdin.on('error', () => { child.kill('SIGKILL'); });
   let sequence = 0;
@@ -91,10 +96,11 @@ export function spawnWorker(launch: WorkerLaunch): WorkerProcess {
         }
         send({ jsonrpc: '2.0', id, result: validated });
       },
-      // The worker receives every failure as its JSON-RPC error and ends the tool or the run with it.
+      // Storage failures belong to the daemon. Other failures are reported to the worker.
       // A failure that names a JSON-RPC code (`WorkerRequestFailure`, `env.fetch`'s
       // outcomeUnknown / requestDenied) keeps it; a system error code is a string.
       (error: unknown) => {
+        if (error instanceof StorageFailure) throw error;
         const code = error instanceof Error && 'code' in error && typeof error.code === 'number' ? error.code : -32603;
         send({ jsonrpc: '2.0', id, error: { code, message: error instanceof Error ? error.message : String(error) } });
       },
@@ -108,7 +114,11 @@ export function spawnWorker(launch: WorkerLaunch): WorkerProcess {
         launch.handler.notify('run.lines', parseWorkerNotification(message.method, message.params) as Record<string, unknown>);
         return;
       }
-      void answer(String(message.id), message.method, message.params);
+      answer(String(message.id), message.method, message.params).then(undefined, error => {
+        if (!running) return fatal(error);
+        exit.reject(error);
+        child.kill('SIGKILL');
+      });
       return;
     }
     const reply = replies.get(message.id as number);
@@ -129,6 +139,10 @@ export function spawnWorker(launch: WorkerLaunch): WorkerProcess {
         replies.set(id, { method, resolve, reject });
         send({ jsonrpc: '2.0', id, method, params });
       });
+    },
+    notify(method, params) {
+      if (!running) return;
+      send({ jsonrpc: '2.0', method, params: parseDaemonNotification(method, params) });
     },
     kill() {
       if (running) child.kill('SIGKILL');

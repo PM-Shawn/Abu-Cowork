@@ -5,7 +5,7 @@ import {
   GOAL_DEFAULT_MAX_ROUNDS,
   GOAL_MAX_MAX_ROUNDS,
   GOAL_MIN_MAX_ROUNDS,
-  GOAL_OBJECTIVE_MAX_CHARS,
+  limitGoalObjective,
   type GoalBlockedReason,
   type GoalCompletion,
   type GoalPhase,
@@ -50,7 +50,7 @@ function next(goal: GoalState, now: number, patch: Partial<GoalState>): GoalTran
 }
 
 export function normalizeObjective(objective: string): string {
-  return objective.trim().slice(0, GOAL_OBJECTIVE_MAX_CHARS);
+  return limitGoalObjective(objective.trim());
 }
 
 export function clampMaxRounds(value: number | undefined, fallback: number): number {

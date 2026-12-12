@@ -11,6 +11,7 @@ import { deviceByPublicKey, registerDevice, removeDevices } from '../store/devic
 import { getSetting, setSetting } from '../store/settings';
 import { openStore } from '../store/store';
 import { testDir, testStore } from '../testing/fixtures';
+import { parseNodeContinuationSnapshot } from '../worker/hosts/nodeContinuation';
 import { createPayload, removeManualBackup } from './create';
 import { checkRestoreSpace, prepareRestoreDatabase, recoverRestore, undoRestore } from './restore';
 import { unpackPayload } from './verify';
@@ -87,6 +88,22 @@ it('installs a verified undo payload, removes newer workspace files, and retains
   } finally { if (store.db.isOpen) store.close(); dir.remove(); }
 });
 
+function runningSnapshot() {
+  const identity = { runId: 'r', conversationId: 'c', workspacePath: '/workspace', model: { providerId: 'p', modelId: 'm' } };
+  const running = {
+    ...identity, version: 1, status: 'running', fileReads: [],
+    entry: {
+      userMessage: 'original', clientMessageId: 'msg-1', activeSkillInfoSnapshot: [],
+      orchestration: { route: { type: 'general', name: 'general', cleanInput: 'original' }, systemPromptSections: [] },
+      conversationSnapshot: {
+        id: 'c', title: 'original', createdAt: 1, updatedAt: 1, status: 'running', model: identity.model,
+        messages: [{ id: 'msg-1', role: 'user', content: 'original', timestamp: 1, loopId: 'r', runState: 'running' }],
+      },
+    },
+  };
+  return { identity, running };
+}
+
 it('captures start parameters and the matching SQLite continuation revision before a run advances and finishes', async () => {
   const { store, dispose, clock } = testStore();
   try {
@@ -97,12 +114,13 @@ it('captures start parameters and the matching SQLite continuation revision befo
     writeFileSync(join(runsDir, 'r.json'), JSON.stringify({ message: 'original', hidden: false }));
     writeFileSync(join(runsDir, 'ended.json'), '{}');
     const state = new RunStateStore(store);
-    await state.save('c', 'r', 0, { step: 1 });
+    const { identity, running } = runningSnapshot();
+    await state.save('c', 'r', 0, running);
     const scratch = mkdtempSync(join(store.dataDir, 'snapshot-'));
     const info = { originalSize: 0, manifestSha256: '' };
     const stream = createPayload(store, scratch, true, '1', info);
-    await state.save('c', 'r', 1, { step: 2 });
-    await state.save('c', 'r', 2, { step: 3 });
+    await state.save('c', 'r', 1, { ...running, status: 'suspended' });
+    await state.save('c', 'r', 2, { ...running, status: 'terminal', result: { reason: 'aborted' } });
     state.clearRevision('r');
     await state.discardFile('c', 'r');
     rmSync(join(runsDir, 'r.json'));
@@ -113,7 +131,9 @@ it('captures start parameters and the matching SQLite continuation revision befo
     await unpackPayload(createReadStream(file), staging, info.originalSize);
     const copy = openStore(join(staging, 'abu.db'), clock);
     try {
-      expect(await new RunStateStore(copy).load('c', 'r')).toEqual({ revision: 1, state: { step: 1 } });
+      const restored = await new RunStateStore(copy).load('c', 'r');
+      expect(restored).toEqual({ revision: 1, state: running });
+      expect(parseNodeContinuationSnapshot(restored!.state, identity).status).toBe('running');
       expect(JSON.parse(readFileSync(join(staging, 'conversations/c/runs/r.json'), 'utf8')).message).toBe('original');
       expect(existsSync(join(staging, 'conversations/c/runs/ended.json'))).toBe(false);
       expect(existsSync(join(staging, 'conversations/c/run-state.json.4.tmp'))).toBe(false);
@@ -130,7 +150,8 @@ it('captures the state a running run saved at the step boundary where a move bac
     mkdirSync(runsDir, { recursive: true });
     writeFileSync(join(runsDir, 'r.json'), JSON.stringify({ message: 'original', hidden: false }));
     const state = new RunStateStore(store);
-    await state.save('c', 'r', 0, { step: 1 });
+    const { running } = runningSnapshot();
+    await state.save('c', 'r', 0, running);
     writeFileSync(join(runsDir, 'r.boundary'), readFileSync(join(store.dataDir, 'conversations/c/run-state.json')));
     const scratch = mkdtempSync(join(store.dataDir, 'snapshot-'));
     const info = { originalSize: 0, manifestSha256: '' };
@@ -141,10 +162,10 @@ it('captures the state a running run saved at the step boundary where a move bac
     await pipeline(stream, createGzip(), createWriteStream(file));
     const staging = mkdtempSync(join(store.dataDir, 'verified-'));
     await unpackPayload(createReadStream(file), staging, info.originalSize);
-    expect(JSON.parse(readFileSync(join(staging, 'conversations/c/runs/r.boundary'), 'utf8'))).toMatchObject({ revision: 1, runId: 'r', state: { step: 1 } });
+    expect(JSON.parse(readFileSync(join(staging, 'conversations/c/runs/r.boundary'), 'utf8'))).toMatchObject({ revision: 1, runId: 'r', state: running });
     const copy = openStore(join(staging, 'abu.db'), clock);
     try {
-      expect(await new RunStateStore(copy).load('c', 'r')).toEqual({ revision: 1, state: { step: 1 } });
+      expect(await new RunStateStore(copy).load('c', 'r')).toEqual({ revision: 1, state: running });
     } finally { copy.close(); }
   } finally { dispose(); }
 });
@@ -155,6 +176,9 @@ it('preserves the shared device connector while binding the verified database to
     createServerIdentity(source.store);
     const identity = createServerIdentity(target.store);
     savedEnvironments(source.store);
+    const directory = getSetting(source.store, 'dataDirectoryId');
+    expect(directory).toMatch(/^[0-9a-f]{32}$/u);
+    expect(directory).not.toBe(getSetting(target.store, 'dataDirectoryId'));
     target.store.db.exec("INSERT INTO settings(key,value,updated_at) VALUES('storageLowNotifiedAt','20',20)");
     const device = { name: 'Desktop', publicKey: 'same', type: 'desktop' as const, appVersion: '1', protocolVersion: 1 };
     const shared = registerDevice(target.store, device);
@@ -177,6 +201,8 @@ it('preserves the shared device connector while binding the verified database to
     prepareRestoreDatabase(target.store, verified, false);
     const copy = openStore(join(verified, 'abu.db'), target.clock);
     try {
+      expect(getSetting(copy, 'dataDirectoryId')).toBe(directory);
+      expect(getSetting(copy, 'dataEpoch')).not.toBe(getSetting(source.store, 'dataEpoch'));
       expect(copy.db.prepare("SELECT updated_at FROM settings WHERE key='storageLowNotifiedAt'").get()?.updated_at).toBe(20);
       expect(copy.db.prepare("SELECT env_state, COUNT(*) AS n FROM runs GROUP BY env_state").all()).toEqual([{ env_state: 'none', n: 3 }]);
       expect(getSetting(copy, 'restoreEnvironmentCleanup')).toBeUndefined();

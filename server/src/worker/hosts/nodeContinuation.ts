@@ -234,7 +234,12 @@ export async function createNodeContinuation(
       await pending;
       if (!snapshot) throw new RuntimeContinuationFailure('Execution progress is unavailable');
       if (status === 'terminal' && !result) throw new RuntimeContinuationFailure('Terminal execution requires its result');
-      await save({ status, result: result ? runResult.parse(result) : undefined, fileReads: snapshotConversationFileReads(identity.conversationId) });
+      // The sidecar terminal projects public fields only. Keep the loop's retry decision in the saved result.
+      const terminal = result ? runResult.parse(result) : undefined;
+      if (terminal?.reason === 'error' && snapshot.loop?.result?.retryableLLMError === true) {
+        terminal.retryableLLMError = true;
+      }
+      await save({ status, result: terminal, fileReads: snapshotConversationFileReads(identity.conversationId) });
       if (status === 'suspended' && stopRequested) {
         const cancelled: AgentLoopResult = { reason: 'aborted' };
         await save({ status: 'terminal', result: runResult.parse(cancelled) });

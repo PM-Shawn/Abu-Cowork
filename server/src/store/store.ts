@@ -9,17 +9,137 @@ import handoffStorageSql from '../../migrations/0005_handoff_storage.sql?raw';
 import locationEpochSql from '../../migrations/0006_location_epoch.sql?raw';
 import conversationFilesDeletedSql from '../../migrations/0007_conversation_files_deleted.sql?raw';
 import attachmentMessagesSql from '../../migrations/0008_attachment_messages.sql?raw';
+import goalArmingSql from '../../migrations/0009_goal_arming.sql?raw';
+import dockerOwnershipSql from '../../migrations/0010_docker_ownership.sql?raw';
 import { createSecretBox, type SecretBox } from './secrets';
 
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 10;
 const MIGRATIONS: readonly string[] = [
   initSql, automationsSql, externalOpsRemindedAtSql, cloudTransfersSql, handoffStorageSql,
-  locationEpochSql, conversationFilesDeletedSql, attachmentMessagesSql,
+  locationEpochSql, conversationFilesDeletedSql, attachmentMessagesSql, goalArmingSql, dockerOwnershipSql,
 ];
 /** The version whose migration adds `conversations.location_epoch`. */
 const LOCATION_EPOCH_VERSION = MIGRATIONS.indexOf(locationEpochSql) + 1;
 
 export type Clock = () => number;
+
+export class StorageFailure extends AggregateError {
+  override readonly name = 'StorageFailure';
+
+  constructor(message: string, cause: unknown, errors: unknown[] = [cause]) {
+    super(errors, message, { cause });
+  }
+}
+
+export class SQLiteFailure extends StorageFailure {}
+class CommittedStorageFailure extends StorageFailure {}
+
+export function storageFailure(operation: string, cause: unknown, Failure = StorageFailure): StorageFailure {
+  if (cause instanceof StorageFailure) return cause;
+  return new Failure(`${operation}: ${cause instanceof Error ? cause.message : String(cause)}`, cause);
+}
+
+/** Only the I/O itself belongs here. Validation, serialization and observers run outside. */
+export function storageOperation<T>(operation: string, work: () => T, Failure = StorageFailure): T {
+  try {
+    return work();
+  } catch (cause) {
+    throw storageFailure(operation, cause, Failure);
+  }
+}
+
+function sqlite<T>(operation: string, work: () => T): T {
+  return storageOperation(`SQLite ${operation}`, work, SQLiteFailure);
+}
+
+function sqliteMethod<T extends (...args: never[]) => unknown>(method: T, receiver: object): T {
+  return new Proxy(method, {
+    apply: (target, _, args) => sqlite(method.name, () => Reflect.apply(target, receiver, args)),
+  });
+}
+
+class StoreDatabase extends DatabaseSync {
+  override exec(sql: string): void {
+    sqlite('exec', () => super.exec(sql));
+  }
+
+  override prepare(...args: Parameters<DatabaseSync['prepare']>) {
+    const statement = sqlite('prepare', () => super.prepare(...args));
+    statement.run = sqliteMethod(statement.run, statement);
+    statement.get = sqliteMethod(statement.get, statement);
+    statement.all = sqliteMethod(statement.all, statement);
+    const iterate = statement.iterate;
+    statement.iterate = new Proxy(iterate, {
+      apply(target, _, params) {
+        const rows = sqlite('iterate', () => Reflect.apply(target, statement, params));
+        rows.next = sqliteMethod(rows.next, rows);
+        return rows;
+      },
+    });
+    return statement;
+  }
+}
+
+function findStorageFailure(errors: unknown[]): StorageFailure | undefined {
+  for (const error of errors) {
+    if (error instanceof StorageFailure) return error;
+    if (error instanceof AggregateError) {
+      const failure = findStorageFailure(error.errors);
+      if (failure) return failure;
+    }
+  }
+}
+
+/** Detached daemon work has no RPC caller. Surface its failure on the main event loop. */
+export function fatal(error: unknown): void {
+  process.nextTick(() => { throw error; });
+}
+
+function synchronous<T>(work: () => T): T {
+  const value = work();
+  if (value instanceof Promise) {
+    value.then(undefined, fatal);
+    throw new TypeError('SQLite transaction work must be synchronous');
+  }
+  return value;
+}
+
+type CommitWork = (previousFailure: boolean) => void;
+
+function runCommitted(writes: CommitWork[], publish: CommitWork[], deliveries: CommitWork[] = [], detached = false): void {
+  const errors: unknown[] = [];
+  for (const group of [writes, publish, deliveries]) {
+    for (const work of group) {
+      try {
+        synchronous(() => work(errors.length > 0));
+      } catch (error) {
+        if (detached && group === deliveries && !findStorageFailure([error])) {
+          console.error('[store] Detached observer failed:', error);
+        } else errors.push(error);
+      }
+    }
+  }
+  reportFailures(errors);
+}
+
+function reportFailures(errors: unknown[]): void {
+  if (!errors.length) return;
+  const storage = findStorageFailure(errors);
+  if (errors.length === 1 && errors[0] instanceof AggregateError && (!storage || errors[0] instanceof CommittedStorageFailure)) {
+    throw errors[0];
+  }
+  const cause = storage ?? errors[0];
+  const detail = cause instanceof Error ? cause.message : String(cause);
+  if (storage) throw new CommittedStorageFailure(`Failed to persist files or events after SQLite commit: ${detail}`, storage.cause, errors);
+  throw new AggregateError(errors, `Callback failed after SQLite commit: ${detail}`, { cause });
+}
+
+async function finishRequest(pending: Promise<void>[], errors: unknown[] = []): Promise<void> {
+  for (const result of await Promise.allSettled(pending)) {
+    if (result.status === 'rejected') errors.push(result.reason);
+  }
+  reportFailures(errors);
+}
 
 export interface Store {
   readonly db: DatabaseSync;
@@ -27,12 +147,19 @@ export interface Store {
   readonly dataDir: string;
   readonly now: Clock;
   readonly secrets: SecretBox;
+  /** Keep the mutation synchronous and await its committed cleanup before replying. */
+  request<T>(work: () => T): T | Promise<T>;
+  deferReply(): PromiseWithResolvers<void> | undefined;
+  /** Synchronous work with no caller to receive observer failures, e.g. a timer. */
+  detached<T>(work: () => T): T;
   transaction<T>(fn: () => T, onRollback?: (error: unknown) => T): T;
   /**
    * Runs `work` once the current transaction commits, or now outside a transaction. Work
    * registered inside a savepoint that rolls back, or a transaction that rolls back, never runs.
+   * Every callback runs, storage first. Dependent work can leave its record for recovery
+   * when a prerequisite failed. All failures reach the caller together.
    */
-  afterCommit(work: () => void): void;
+  afterCommit(work: CommitWork, phase?: 'storage' | 'event'): void;
   /**
    * Runs `work` when the savepoint or transaction around this call rolls back, inside the
    * transaction around that one, or right after a rolled back transaction. Once the
@@ -40,6 +167,22 @@ export interface Store {
    */
   afterRollback(work: () => void): void;
   close(): void;
+}
+
+/** A committed action stays in settings until its file or event has been persisted. */
+export function recordWork(store: Store, key: string, value: unknown): void {
+  store.db.prepare(`INSERT INTO settings(key,value,updated_at) VALUES(?,?,?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`)
+    .run(key, JSON.stringify(value), store.now());
+}
+
+export function pendingWork(store: Store, prefix: string): string[] {
+  return store.db.prepare('SELECT key FROM settings WHERE substr(key,1,?)=? ORDER BY rowid')
+    .all(prefix.length, prefix).map(row => String(row.key).slice(prefix.length));
+}
+
+export function finishWork(store: Store, key: string): void {
+  store.db.prepare('DELETE FROM settings WHERE key=?').run(key);
 }
 
 /** The triggers and views of a database, as `sqlite_schema` stores them. */
@@ -81,8 +224,8 @@ function migrate(db: DatabaseSync): void {
 
 export function openStore(path: string, now: Clock = Date.now): Store {
   const dataDir = dirname(path);
-  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(path);
+  storageOperation('Create database directory', () => mkdirSync(dataDir, { recursive: true, mode: 0o700 }));
+  const db = storageOperation('Open SQLite database', () => new StoreDatabase(path));
   db.exec('PRAGMA foreign_keys = ON');
   db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA synchronous = FULL');
@@ -90,18 +233,37 @@ export function openStore(path: string, now: Clock = Date.now): Store {
   migrate(db);
 
   let depth = 0;
-  let committed: Array<() => void> = [];
+  let storage: CommitWork[] = [];
+  let committed: CommitWork[] = [];
   let rolledBack: Array<() => void> = [];
+  // A publication or listener can commit another transaction. Its events join the
+  // same list in insert order, drained only by the outermost commit.
+  const deliveries: CommitWork[] = [];
+  let dispatching = false;
+  let detached = false;
+  let requestWork: Promise<void>[] | undefined;
+  const dispatch = (writes: CommitWork[], publish: CommitWork[]) => {
+    if (dispatching) return runCommitted(writes, publish);
+    dispatching = true;
+    try {
+      runCommitted(writes, publish, deliveries, detached);
+    } finally {
+      deliveries.length = 0;
+      dispatching = false;
+    }
+  };
   const transaction = <T>(fn: () => T, onRollback?: (error: unknown) => T): T => {
-    if (depth > 0 && !onRollback) return fn();
+    if (depth > 0 && !onRollback) return synchronous(fn);
     const savepoint = depth > 0 ? `nested_${depth}` : null;
     const registered = committed.length;
+    const staged = storage.length;
+    const recorded = deliveries.length;
     const undoable = rolledBack.length;
     db.exec(savepoint ? `SAVEPOINT ${savepoint}` : 'BEGIN IMMEDIATE');
     depth++;
     let result: T;
     try {
-      result = fn();
+      result = synchronous(fn);
       db.exec(savepoint ? `RELEASE SAVEPOINT ${savepoint}` : 'COMMIT');
     } catch (error) {
       depth--;
@@ -110,16 +272,23 @@ export function openStore(path: string, now: Clock = Date.now): Store {
         db.exec(`RELEASE SAVEPOINT ${savepoint}`);
       } else if (db.isTransaction) db.exec('ROLLBACK');
       committed.length = savepoint ? registered : 0;
+      storage.length = staged;
+      deliveries.length = recorded;
       for (const work of rolledBack.splice(undoable)) work();
-      if (onRollback) return onRollback(error);
-      throw error;
+      // A failed request that rolled back still uses its RPC-specific refusal handler.
+      const failure = requestWork && !dispatching && error instanceof SQLiteFailure ? error.cause : error;
+      if (failure instanceof StorageFailure) throw failure;
+      if (onRollback) return synchronous(() => onRollback(failure));
+      throw failure;
     }
     depth--;
     if (!savepoint) {
+      const writes = storage;
+      const publish = committed;
       rolledBack = [];
-      const work = committed;
       committed = [];
-      for (const item of work) item();
+      storage = [];
+      dispatch(writes, publish);
     }
     return result;
   };
@@ -130,13 +299,42 @@ export function openStore(path: string, now: Clock = Date.now): Store {
     now,
     secrets: createSecretBox(db, dataDir, now),
     transaction,
-    afterCommit: (work) => {
-      if (depth > 0) committed.push(work);
-      else work();
+    detached: work => {
+      const previous = detached;
+      detached = true;
+      try { return synchronous(work); } finally { detached = previous; }
+    },
+    request: <T>(work: () => T) => {
+      const previous = requestWork;
+      const pending: Promise<void>[] = [];
+      requestWork = pending;
+      let result: T;
+      try {
+        result = synchronous(work);
+      } catch (error) {
+        if (!pending.length) throw error;
+        return finishRequest(pending, [error]).then(() => { throw error; });
+      } finally {
+        requestWork = previous;
+      }
+      return pending.length ? finishRequest(pending).then(() => result) : result;
+    },
+    deferReply: () => {
+      if (!requestWork) return;
+      const reply = Promise.withResolvers<void>();
+      requestWork.push(reply.promise);
+      return reply;
+    },
+    afterCommit: (work, phase) => {
+      if (phase === 'event') {
+        deliveries.push(work);
+        if (!depth && !dispatching) dispatch([], []);
+      } else if (depth > 0) (phase === 'storage' ? storage : committed).push(work);
+      else dispatch([], [work]);
     },
     afterRollback: (work) => {
       if (depth > 0) rolledBack.push(work);
     },
-    close: () => db.close(),
+    close: () => storageOperation('Close SQLite database', () => db.close()),
   };
 }

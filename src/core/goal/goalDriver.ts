@@ -7,7 +7,7 @@ import { getRunLauncher, startRun } from '@/core/ports/runLauncher';
 import { TOOL_NAMES } from '@/core/tools/toolNames';
 import { getI18n, format } from '@/i18n';
 import type { Conversation, Message } from '@/types';
-import { getGoalActivation, isGoalArmed, markGoalRetryNotified, resetGoalRetries, setGoalRetry } from './goalActivation';
+import { getGoalActivation, isGoalArmed, markGoalRetryNotified, resetGoalRetries, setGoalRetry, type GoalActivation } from './goalActivation';
 import type { GoalRetryPolicy } from './goalActivationStore';
 import { isGoalEligibleConversation } from './goalAuthority';
 import { buildGoalRoundPrompt } from './goalPrompt';
@@ -25,6 +25,7 @@ import {
   GOAL_TEAM_MAX_DISPATCHES,
   goalRef,
   type GoalBlockedCode,
+  type GoalRef,
   type GoalState,
 } from './goalTypes';
 
@@ -125,6 +126,20 @@ export function decideAfterSettle(input: GoalSettleInput): GoalSettleDecision {
   return { kind: 'continue' };
 }
 
+/** Non-`manage_goal` tool calls made in `messages`. */
+export function countGoalToolCalls(messages: readonly Message[]): number {
+  let toolCalls = 0;
+  for (const message of messages) {
+    if (message.role !== 'assistant' || !message.toolCalls) continue;
+    for (const call of message.toolCalls) {
+      // manage_goal itself is bookkeeping, not progress on the objective.
+      if (call.name === TOOL_NAMES.MANAGE_GOAL) continue;
+      toolCalls += 1;
+    }
+  }
+  return toolCalls;
+}
+
 /** Tool calls and team member hand-offs made in `messages`. */
 export function summarizeRoundMessages(messages: readonly Message[]): { hadToolCalls: boolean; teamDispatches: number } {
   let toolCalls = 0;
@@ -147,8 +162,55 @@ export function summarizeRoundMessages(messages: readonly Message[]): { hadToolC
 
 // ── Effects ──────────────────────────────────────────────────────────────
 
-/** The automatic round in flight per conversation: where its messages start. */
-const inFlightRounds = new Map<string, { goalId: string; startIndex: number }>();
+/** The automatic round in flight per conversation: the goal revision it started under and where its messages start. */
+const inFlightRounds = new Map<string, { goalId: string; revision: number; startIndex: number }>();
+
+/** Persisted baseline of an automatic goal round so a host restart keeps round accounting intact. */
+export interface GoalRoundBaseline {
+  goalId: string;
+  revision: number;
+  toolCalls: number;
+}
+
+/** How the host saw the run that settled, and how it handles retries. */
+export interface DispatchSettleContext {
+  /** The conversation's goal when the run that settled started; null when it had none. */
+  startedUnder: GoalRef | null;
+  /** Persisted baseline of the automatic round that settled, when the host stores it durably. */
+  roundBaseline?: GoalRoundBaseline | null;
+  retryPolicy?: GoalRetryPolicy;
+  /** The host starts saved retries itself, from the stored activation. */
+  hostManagesRetryTimer?: boolean;
+  /** A transactional host schedules the next round once its current changes commit. */
+  scheduleRound?: (conversationId: string) => void;
+}
+
+/**
+ * Whether the run that settled started before the person last armed the goal:
+ * under no goal, under another goal, or under an earlier revision of this one.
+ * The person paused the goal and resumed it, or cleared it and set another,
+ * while that run was still ending; its end does not decide what the arming
+ * that followed it does.
+ */
+export function startedBeforeArming(goal: GoalState, activation: GoalActivation | undefined, startedUnder: GoalRef | null): boolean {
+  const armedRevision = activation?.armed ? activation.armedRevision : undefined;
+  if (armedRevision === undefined) return false;
+  return !startedUnder || startedUnder.id !== goal.id || startedUnder.revision < armedRevision;
+}
+
+/** The daemon owns its timer and the synchronous transaction that starts a round. */
+function scheduleOnHost(conversationId: string): boolean {
+  const launcher = getRunLauncher();
+  if (!('scheduleGoalRound' in launcher) || typeof launcher.scheduleGoalRound !== 'function') return false;
+  launcher.scheduleGoalRound(conversationId);
+  return true;
+}
+
+function scheduleDesktopRound(start: () => Promise<void>, delayMs: number): void {
+  setTimeout(() => {
+    start().then(undefined, error => queueMicrotask(() => { throw error; }));
+  }, delayMs);
+}
 
 /** Start the next round after `delayMs`, unless the goal was paused, resumed or cleared meanwhile. */
 function scheduleRetry(
@@ -158,14 +220,14 @@ function scheduleRetry(
   suspendConversationGoalClock(conversationId);
   setGoalRetry(conversationId, goalId, { attempt, at });
   if (!hostManagesRetryTimer) {
-    setTimeout(() => { void startPendingGoalRetry(conversationId, goalId, attempt, at); }, delayMs);
+    scheduleDesktopRound(() => startPendingGoalRetry(conversationId, goalId, attempt, at), delayMs);
   }
 }
 
-/** Start a due retry from the saved activation, including after a host restart. */
-export async function startPendingGoalRetry(conversationId: string, goalId: string, attempt: number, at: number): Promise<void> {
+/** Consume only the retry that still matches the saved activation. */
+export function consumeGoalRetry(conversationId: string, goalId: string, attempt: number, at: number, now: number): boolean {
   const pending = getGoalActivation(conversationId, goalId)?.retry;
-  if (!pending || pending.attempt !== attempt || pending.at !== at || at > Date.now()) return;
+  if (!pending || pending.attempt !== attempt || pending.at !== at || at > now) return false;
   setGoalRetry(conversationId, goalId, undefined);
   if (attempt > GOAL_RETRY_DELAYS_MS.length && markGoalRetryNotified(conversationId, goalId, at)) {
     getNotifier().notify({
@@ -174,7 +236,12 @@ export async function startPendingGoalRetry(conversationId: string, goalId: stri
       text: getI18n().chat.goal.notifyRetrying,
     });
   }
-  await startNextRound(conversationId);
+  return true;
+}
+
+export async function startPendingGoalRetry(conversationId: string, goalId: string, attempt: number, at: number): Promise<void> {
+  if (scheduleOnHost(conversationId)) return;
+  if (consumeGoalRetry(conversationId, goalId, attempt, at, Date.now())) await startNextRound(conversationId);
 }
 
 function blockedMessage(code: GoalBlockedCode, goal: GoalState): string {
@@ -200,7 +267,8 @@ type HandoffRound = Pick<AgentLoopOptions, 'handoffMessageId' | 'loopId' | 'onHa
   roundAlreadyCounted: boolean;
 };
 
-export async function startNextRound(conversationId: string, handoff?: HandoffRound): Promise<void> {
+/** Count and construct a round synchronously so a queue can commit it with its run. */
+export function prepareGoalRound(conversationId: string, handoff?: HandoffRound) {
   const conversation = getConversationReader().getConversation(conversationId);
   const goal = conversation?.goal;
   if (!conversation || !goal || goal.phase !== 'active' || !isGoalArmed(conversationId, goal.id)) return;
@@ -210,57 +278,82 @@ export async function startNextRound(conversationId: string, handoff?: HandoffRo
   const started = handoff?.roundAlreadyCounted ? { ok: true as const, goal } : startConversationGoalRound(conversationId, goalRef(goal));
   if (!started.ok) return;
   const round = started.goal.roundsStarted;
-  inFlightRounds.set(conversationId, { goalId: started.goal.id, startIndex: conversation.messages.length });
-  try {
-    await startRun({
+  return {
+    startIndex: conversation.messages.length,
+    request: {
       conversationId,
       message: buildGoalRoundPrompt(started.goal, round),
       hidden: true,
-      source: 'goal',
+      source: 'goal' as const,
       ...(conversation.permissionMode ? { permissionMode: conversation.permissionMode } : {}),
-    }, {
+    },
+    options: {
       requireNewRun: true,
       initiatedBy: handoff?.initiatedBy ?? 'user',
       ...(handoff && { handoffMessageId: handoff.handoffMessageId, loopId: handoff.loopId,
         onHandoffDispatchReady: handoff.onHandoffDispatchReady }),
       goalRound: { goalId: started.goal.id, revision: started.goal.revision, round },
-    });
-  } catch {
-    // A dispatch that threw after its run settled was already handled at the
-    // settle seam, which may have scheduled a retry. One that threw before
-    // settling never got there: stop automatic rounds; the goal stays active
-    // for the user.
-    if (inFlightRounds.get(conversationId)?.goalId === started.goal.id) inFlightRounds.delete(conversationId);
-    if (!getGoalActivation(conversationId, started.goal.id)?.retry) disarmConversationGoal(conversationId, 'run-error');
+    } satisfies AgentLoopOptions,
+  };
+}
+
+export async function startNextRound(conversationId: string, handoff?: HandoffRound): Promise<void> {
+  if (scheduleOnHost(conversationId)) return;
+  const prepared = prepareGoalRound(conversationId, handoff);
+  if (!prepared) return;
+  const { goalId, revision } = prepared.options.goalRound;
+  inFlightRounds.set(conversationId, { goalId, revision, startIndex: prepared.startIndex });
+  try {
+    await startRun(prepared.request, prepared.options);
+  } catch (error) {
+    if (error instanceof Error && error.name === 'StorageFailure') throw error;
+    // A failed desktop dispatch can already have scheduled a retry through settlement.
+    if (inFlightRounds.get(conversationId)?.goalId === goalId) inFlightRounds.delete(conversationId);
+    if (!getGoalActivation(conversationId, goalId)?.retry) disarmConversationGoal(conversationId, 'run-error');
   }
 }
 
 /** Handle one settled run. Hosts can manage retry timers using the stored activation. */
-export function handleDispatchSettled(
-  conversationId: string,
-  result: GoalRunResult,
-  retryPolicy: GoalRetryPolicy = 'stopAfter3',
-  hostManagesRetryTimer = false,
-): void {
+export function handleDispatchSettled(conversationId: string, result: GoalRunResult, context: DispatchSettleContext): void {
   if (result.reason === 'enqueued' || result.reason === 'suspended' || result.reason === 'stoppedForHandoff') return;
+  const { startedUnder, retryPolicy = 'stopAfter3', hostManagesRetryTimer = false, scheduleRound = kickGoalDriver } = context;
   const conversation = getConversationReader().getConversation(conversationId);
   const inFlight = inFlightRounds.get(conversationId);
-  inFlightRounds.delete(conversationId);
   let goal = conversation?.goal;
+  if (goal && startedBeforeArming(goal, getGoalActivation(conversationId, goal.id), startedUnder)) {
+    // Only the round this run was keeps no place; one the new arming started stays.
+    if (inFlight && inFlight.goalId === startedUnder?.id && inFlight.revision === startedUnder.revision) inFlightRounds.delete(conversationId);
+    // The kick of the resume or of the new goal found this run still going: the goal starts now.
+    if (!getGoalActivation(conversationId, goal.id)?.retry) scheduleRound(conversationId);
+    return;
+  }
+  inFlightRounds.delete(conversationId);
   if (!conversation || !goal) return;
 
   // Record what the finished goal round did before deciding on the next one.
-  if (inFlight && inFlight.goalId === goal.id && goal.phase === 'active') {
-    const summary = summarizeRoundMessages(conversation.messages.slice(inFlight.startIndex));
-    const recorded = recordConversationGoalRound(conversationId, goalRef(goal), {
-      // The loop's own no-progress guard means the round was spinning, even
-      // if it called tools; a round cut by the turn cap was clearly working.
-      hadToolCalls: result.reason === 'no_progress'
-        ? false
-        : summary.hadToolCalls || result.reason === 'max_turns',
-      teamDispatches: summary.teamDispatches,
-    });
-    if (recorded.ok) goal = recorded.goal;
+  const baseline = context.roundBaseline;
+  if (goal.phase === 'active') {
+    if (inFlight && inFlight.goalId === goal.id) {
+      const summary = summarizeRoundMessages(conversation.messages.slice(inFlight.startIndex));
+      const recorded = recordConversationGoalRound(conversationId, goalRef(goal), {
+        // The loop's own no-progress guard means the round was spinning, even
+        // if it called tools; a round cut by the turn cap was clearly working.
+        hadToolCalls: result.reason === 'no_progress'
+          ? false
+          : summary.hadToolCalls || result.reason === 'max_turns',
+        teamDispatches: summary.teamDispatches,
+      });
+      if (recorded.ok) goal = recorded.goal;
+    } else if (baseline && baseline.goalId === goal.id) {
+      const hadNewToolCalls = countGoalToolCalls(conversation.messages) > baseline.toolCalls;
+      const recorded = recordConversationGoalRound(conversationId, goalRef(goal), {
+        hadToolCalls: result.reason === 'no_progress'
+          ? false
+          : hadNewToolCalls || result.reason === 'max_turns',
+        teamDispatches: 0,
+      });
+      if (recorded.ok) goal = recorded.goal;
+    }
   }
 
   // Whatever settles here supersedes a retry that was still waiting, and any
@@ -275,7 +368,8 @@ export function handleDispatchSettled(
     reason: result.reason,
     eligible: isGoalEligibleConversation(conversation),
     isTeam: Boolean(conversation.teamId),
-    retryable: isRetryableRunError(result),
+    retryable: result.reason === 'error' && result.retryableLLMError !== undefined
+      ? result.retryableLLMError : isRetryableRunError(result),
     retriesUsed: getGoalActivation(conversationId, goal.id)?.retriesUsed ?? 0,
     retryPolicy,
   });
@@ -306,7 +400,7 @@ export function handleDispatchSettled(
     }
     case 'continue':
       // Next macrotask: let the settling dispatch finish unwinding first.
-      setTimeout(() => { void startNextRound(conversationId); }, 0);
+      scheduleRound(conversationId);
       return;
   }
 }
@@ -317,7 +411,7 @@ export function handleDispatchSettled(
  * model creates mid-run needs no kick: that run's settle starts round 1.)
  */
 export function kickGoalDriver(conversationId: string): void {
-  setTimeout(() => { void startNextRound(conversationId); }, 0);
+  if (!scheduleOnHost(conversationId)) scheduleDesktopRound(() => startNextRound(conversationId), 0);
 }
 
 /** Test-only reset. */

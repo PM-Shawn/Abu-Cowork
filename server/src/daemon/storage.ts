@@ -423,9 +423,10 @@ export function registerStorageMethods(router: MethodRouter, store: Store, runs:
   // what was last logged when.
   const failures = new Map<string, { attempts: number; next: number; logged: string; loggedAt: number }>();
   const remove = async (id: string) => {
+    await runs.detachEnvironment(id);
     const environment = store.db.prepare("SELECT 1 FROM runs WHERE conversation_id=? AND env_state!='none' LIMIT 1").get(id);
     if (environment) {
-      await driver.destroy(id);
+      await driver.destroy(id, runs.environmentOptions(id));
       store.db.prepare("UPDATE runs SET env_state='none' WHERE conversation_id=?").run(id);
     }
     const row = store.db.prepare('SELECT id, workspace_kind, workspace_id FROM conversations WHERE id=?').get(id) as Conversation;
@@ -433,7 +434,7 @@ export function registerStorageMethods(router: MethodRouter, store: Store, runs:
     deleteConversationFiles(store, id);
   };
   const clean = async () => {
-    const deleted = store.db.prepare('SELECT id FROM conversations WHERE deleted_at IS NOT NULL AND files_deleted_at IS NULL').all() as { id: string }[];
+    const deleted = store.db.prepare('SELECT id FROM conversations WHERE deleted_at IS NOT NULL AND files_deleted_at IS NULL ORDER BY rowid').all() as { id: string }[];
     for (const { id } of deleted) {
       if (runs.activeRun(id)) {
         runs.stopConversation(id);

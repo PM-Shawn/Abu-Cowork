@@ -24,6 +24,8 @@ vi.mock('node:fs', async original => {
 });
 
 const scratch = path.join(process.cwd(), '.agent');
+const first = { status: 'running', step: 1 };
+const second = { status: 'running', step: 2 };
 let store: Store | undefined;
 let directory: string | undefined;
 
@@ -51,48 +53,48 @@ describe('RunStateStore', () => {
   it('saves revisions in order and raises runs.state_revision with each', async () => {
     const { store: db, states } = setup();
     expect(await states.load('c1', 'r1')).toBeNull();
-    expect(await states.save('c1', 'r1', 0, { step: 1 })).toBe(1);
-    expect(await states.save('c1', 'r1', 1, { step: 2 })).toBe(2);
+    expect(await states.save('c1', 'r1', 0, first)).toBe(1);
+    expect(await states.save('c1', 'r1', 1, second)).toBe(2);
     expect(revisionOf(db)).toBe(2);
-    expect(await states.load('c1', 'r1')).toEqual({ revision: 2, state: { step: 2 } });
+    expect(await states.load('c1', 'r1')).toEqual({ revision: 2, state: second });
   });
 
   it('refuses a save whose expectedRevision is not the saved revision', async () => {
     const { store: db, states } = setup();
-    await states.save('c1', 'r1', 0, { step: 1 });
+    await states.save('c1', 'r1', 0, first);
     await expect(states.save('c1', 'r1', 0, { step: 'stale' })).rejects.toMatchObject({ code: WORKER_ERROR_CODES.revisionConflict });
     expect(revisionOf(db)).toBe(1);
-    expect(await states.load('c1', 'r1')).toEqual({ revision: 1, state: { step: 1 } });
+    expect(await states.load('c1', 'r1')).toEqual({ revision: 1, state: first });
   });
 
   it('refuses a save for a run that is no longer running', async () => {
     const { store: db, states } = setup();
     db.db.prepare("UPDATE runs SET state = 'stopped' WHERE id = 'r1'").run();
-    await expect(states.save('c1', 'r1', 0, { step: 1 })).rejects.toMatchObject({ code: WORKER_ERROR_CODES.revisionConflict });
+    await expect(states.save('c1', 'r1', 0, first)).rejects.toMatchObject({ code: WORKER_ERROR_CODES.revisionConflict });
   });
 
   it('reads the last complete state when power failed while the next one was being written', async () => {
     const { states, file } = setup();
-    await states.save('c1', 'r1', 0, { step: 1 });
+    await states.save('c1', 'r1', 0, first);
     // The interrupted write left a partial temporary file and never reached the rename.
     writeFileSync(`${file}.2.tmp`, '{"revision":2,"runId":"r1","state":{"st');
-    expect(await states.load('c1', 'r1')).toEqual({ revision: 1, state: { step: 1 } });
-    expect(await states.save('c1', 'r1', 1, { step: 2 })).toBe(2);
+    expect(await states.load('c1', 'r1')).toEqual({ revision: 1, state: first });
+    expect(await states.save('c1', 'r1', 1, second)).toBe(2);
     expect(existsSync(`${file}.2.tmp`)).toBe(false);
   });
 
   it('takes a file one revision ahead as the newer state when power failed between the rename and the commit', async () => {
     const { store: db, states, file } = setup();
-    await states.save('c1', 'r1', 0, { step: 1 });
-    writeFileSync(file, JSON.stringify({ revision: 2, runId: 'r1', state: { step: 2 } }));
-    expect(await states.load('c1', 'r1')).toEqual({ revision: 2, state: { step: 2 } });
+    await states.save('c1', 'r1', 0, first);
+    writeFileSync(file, JSON.stringify({ revision: 2, runId: 'r1', state: second }));
+    expect(await states.load('c1', 'r1')).toEqual({ revision: 2, state: second });
     expect(revisionOf(db)).toBe(2);
   });
 
   it('stops on any other disagreement between the file and SQLite', async () => {
     const { store: db, states, file } = setup();
-    await states.save('c1', 'r1', 0, { step: 1 });
-    writeFileSync(file, JSON.stringify({ revision: 5, runId: 'r1', state: {} }));
+    await states.save('c1', 'r1', 0, first);
+    writeFileSync(file, JSON.stringify({ revision: 5, runId: 'r1', state: second }));
     await expect(states.load('c1', 'r1')).rejects.toThrow('state file has revision 5, SQLite has 1');
     rmSync(file);
     await expect(states.load('c1', 'r1')).rejects.toThrow('has state revision 1 and no state file');
@@ -102,9 +104,9 @@ describe('RunStateStore', () => {
 
   it('reads no state for a new run of the conversation while the file of an ended run is still there', async () => {
     const { store: db, states, file } = setup();
-    writeFileSync(file, JSON.stringify({ revision: 3, runId: 'r0', state: {} }));
+    writeFileSync(file, JSON.stringify({ revision: 3, runId: 'r0', state: first }));
     expect(await states.load('c1', 'r1')).toBeNull();
-    expect(await states.save('c1', 'r1', 0, { step: 1 })).toBe(1);
+    expect(await states.save('c1', 'r1', 0, first)).toBe(1);
     expect(JSON.parse(readFileSync(file, 'utf8'))).toMatchObject({ runId: 'r1', revision: 1 });
     states.clearRevision('r1');
     await states.discardFile('c1', 'r1');

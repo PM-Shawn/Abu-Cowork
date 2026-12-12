@@ -916,6 +916,8 @@ export interface TranslationDict {
       actionSave: string;
       actionCancel: string;
       editPlaceholder: string;
+      /** Shown inline in the goal bar when saving an edited cloud goal fails. {reason} */
+      editSaveFailed: string;
       clearConfirmTitle: string;
       clearConfirmBody: string;
       /** Asked when /goal names a new objective while another goal is unfinished. */
@@ -4985,6 +4987,8 @@ export interface TranslationDict {
       /** {phase} */
       invalidTransition: string;
       staleRevision: string;
+      /** The person changed or replaced the goal after the calling run started. */
+      replacedByPerson: string;
       /** {objective} */
       created: string;
       /** {objective} */

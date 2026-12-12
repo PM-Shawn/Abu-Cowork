@@ -287,33 +287,29 @@ describe('notices and goal retries while no desktop has synced its settings', ()
     expect(notificationKinds(fixture, 'a')).toEqual(['action', 'action']);
   }, 60_000);
 
-  it('holds a goal retry with no notice while no desktop has synced its settings, and retries once a desktop syncs', async () => {
+  it('keeps an automatic goal armed until settings sync and starts it once', async () => {
     const fixture = await open({ '<goal_round': ['Round two done.'] });
     const laptop = desktop(fixture, 'laptop');
     await laptop.provider('synced-key-1');
     fixture.createConversation('g', 'Goal');
-    expect(createConversationGoal('g', { objective: 'GOAL_OBJECTIVE', maxRounds: 2 }).ok).toBe(true);
+    expect(createConversationGoal('g', { objective: 'GOAL_OBJECTIVE', maxRounds: 1, by: 'person' }).ok).toBe(true);
 
     const unhandled = await unhandledDuring(async () => {
       kickGoalDriver('g');
-      await until(fixture, stateIs(fixture, 'g', 'failed'));
-      // Past the 1, 5 and 15 minute retries and into the 15-minute ones, whose start has a notice.
       await vi.advanceTimersByTimeAsync((1 + 5 + 15 + 15 + 15) * MINUTE);
     });
     expect(unhandled).toEqual([]);
-    expect(runStatesOf(fixture, 'g')).toEqual(['failed']);
-    expect(runOf(fixture, 'g').error).toBe('settingsNotSynced');
+    expect(runStatesOf(fixture, 'g')).toEqual([]);
+    expect(fixture.store.db.prepare("SELECT armed FROM goal_state WHERE conversation_id='g'").get()).toEqual({ armed: 1 });
     expect(notificationKinds(fixture, 'g')).toEqual([]);
 
     await laptop.preferences(preferences());
     fixture.service.settingsSynced();
-    // The failed round counts from now: its first retry comes a minute later.
-    await vi.advanceTimersByTimeAsync(MINUTE - 1);
-    expect(runStatesOf(fixture, 'g')).toEqual(['failed']);
-    await vi.advanceTimersByTimeAsync(1);
-    await until(fixture, () => runStatesOf(fixture, 'g').join() === 'failed,finished');
-    await until(fixture, () => notificationKinds(fixture, 'g').length > 0);
-    expect(notificationKinds(fixture, 'g')).toEqual(['goalStopped']);
+    await until(fixture, stateIs(fixture, 'g', 'finished'));
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(runStatesOf(fixture, 'g')).toEqual(['finished']);
+    expect(fixture.store.db.prepare("SELECT armed,next_retry_at FROM goal_state WHERE conversation_id='g'").get())
+      .toEqual({ armed: 0, next_retry_at: null });
     expect(fixture.model.authorizations).toEqual(['Bearer synced-key-1']);
   }, 60_000);
 

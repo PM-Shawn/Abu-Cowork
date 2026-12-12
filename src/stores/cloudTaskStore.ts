@@ -12,6 +12,8 @@ import { persist } from 'zustand/middleware';
 import type { FileChange, UploadRecord, CloudTaskRequest } from '@/core/cloud/uploadRecords';
 import type { WriteBackResult } from '@/core/cloud/writeBack';
 import type { CloudSnapshot } from '@/core/cloud/connection';
+import type { GoalActivation } from '@/core/goal/goalActivation';
+import type { GoalState } from '@/core/goal/goalTypes';
 
 type WriteBackDone = Extract<WriteBackResult, { status: 'done' }>;
 type ListedConversations = z.output<typeof methods['conversations.list']['result']>['items'];
@@ -60,6 +62,14 @@ export interface CloudConversationState {
   listRevision?: number;
 }
 
+/** A cloud conversation's goal, kept and driven by the server: the goal and its activation. */
+export interface CloudGoal {
+  state: GoalState;
+  activation: GoalActivation | null;
+}
+
+export type CloudListEvent = CloudRunEvent | { conversationId: string; goal: CloudGoal | null };
+
 /** What a cloud task needs to be sent again after a failed attempt. */
 export interface CloudSendRequest {
   task: CloudTaskRequest;
@@ -69,6 +79,8 @@ export interface CloudSendRequest {
   attachments: string[];
   /** The id of the user message the send added to the conversation. */
   messageId: string;
+  /** The objective of `/goal <objective>` that started the task: its goal, set once the task exists. */
+  goalObjective?: string;
 }
 
 /** A send of this computer that has not created its cloud task yet, keyed by local id. */
@@ -100,6 +112,8 @@ export interface CloudUploadRequest {
   /** The upload record's `clientRequestId` in the main process. */
   clientRequestId: string;
   messageId: string;
+  /** The objective of `/goal <objective>` that started the task, set as its goal once the upload ends. */
+  goalObjective?: string;
 }
 
 /** One write-back shown in a conversation: its turn of changes and what was kept aside. */
@@ -133,6 +147,8 @@ interface CloudTaskState {
   uploadRequests: Record<string, CloudUploadRequest>;
   /** Server conversation id → its state. */
   conversations: Record<string, CloudConversationState>;
+  /** Server conversation id → its goal (`conversations.list`, `goal.changed`). */
+  goals: Record<string, CloudGoal>;
   /** Local conversation id → its send in progress. */
   sends: Record<string, CloudSendState>;
   /** Local conversation ids whose original folder is gone. */
@@ -180,9 +196,10 @@ interface CloudTaskActions {
   /** The conversation no longer shows a cloud task: it moved back to this computer. */
   unlink: (localId: string) => void;
   setUploadRequest: (localId: string, request: CloudUploadRequest | null) => void;
-  setConversations: (items: ListedConversations, snapshot?: CloudSnapshot, events?: CloudRunEvent[]) => void;
+  setConversations: (items: ListedConversations, snapshot?: CloudSnapshot, events?: CloudListEvent[]) => void;
   applyRunState: (event: CloudRunEvent, serverId?: string) => void;
   setPendingResponse: (item: CloudConversationState, response: CloudConversationState['pendingResponse']) => boolean;
+  applyGoal: (conversationId: string, goal: CloudGoal | null) => void;
   setSend: (localId: string, send: CloudSendState | null) => void;
   addWriteBackTurn: (localId: string, turn: CloudWriteBackTurn) => void;
   setNeedsFolder: (localId: string, needsFolder: boolean) => void;
@@ -199,6 +216,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       writeBackTurns: {},
       uploadRequests: {},
       conversations: {},
+      goals: {},
       sends: {},
       needsFolder: {},
       resultFiles: {},
@@ -222,16 +240,23 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       setConversations: (items, snapshot, events = []) => set((state) => {
         const next: Record<string, CloudConversationState> = {};
         const serverId = snapshot?.server?.serverId;
-        for (const { pending, ...item } of items) {
+        const goals: Record<string, CloudGoal> = {};
+        for (const { goal, pending, ...item } of items) {
           next[item.id] = {
             ...item, serverId, listRevision: snapshot?.revision,
             pendingId: pending?.id,
             pendingRevision: pending?.revision,
             pendingDetail: pending?.detail,
           };
+          if (goal) goals[item.id] = goal;
         }
         // Publish only the final state so an older list cannot reopen a dialog or lose an in-flight answer.
         for (const event of events) {
+          if ('goal' in event) {
+            if (event.goal) goals[event.conversationId] = event.goal;
+            else delete goals[event.conversationId];
+            continue;
+          }
           next[event.conversationId] = applyEvent(next[event.conversationId], event, serverId);
         }
         for (const item of Object.values(next)) {
@@ -241,7 +266,14 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
             item.pendingResponse = previous.pendingResponse;
           }
         }
-        return { conversations: next };
+        return { conversations: next, goals };
+      }),
+
+      applyGoal: (conversationId, goal) => set((state) => {
+        const goals = { ...state.goals };
+        if (goal) goals[conversationId] = goal;
+        else delete goals[conversationId];
+        return { goals };
       }),
 
       applyRunState: (event, serverId) => set(({ conversations }) => ({
@@ -287,7 +319,9 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
     }),
     {
       name: 'abu-cloud-tasks',
-      version: 1,
+      // v2: an upload request may carry `goalObjective`; a v1 blob is read as it is.
+      version: 2,
+      migrate: (persisted) => persisted as CloudTaskStore,
       partialize: (state) => ({ links: state.links, writeBackTurns: state.writeBackTurns, uploadRequests: state.uploadRequests }),
     },
   ),

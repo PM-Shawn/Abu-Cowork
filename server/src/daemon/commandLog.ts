@@ -1,5 +1,6 @@
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { storageOperation } from '../store/store';
 
 // What a command printed, kept per tool use on the daemon's disk so a restart can show
 // it (tech plan §13). As `EnvBackgroundJobs` keeps a background command's output, the log
@@ -30,8 +31,8 @@ export class CommandLog {
     this.path = path;
     this.limit = limit;
     this.writable = writable;
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, '', { mode: 0o600 });
+    storageOperation('Create command directory', () => mkdirSync(dirname(path), { recursive: true }));
+    storageOperation('Create command log', () => writeFileSync(path, '', { mode: 0o600 }));
   }
 
   append(chunk: Buffer): void {
@@ -51,22 +52,23 @@ export class CommandLog {
     this.timer = undefined;
     if (!this.writable()) return;
     const next = `${this.path}.next`;
-    writeFileSync(next, fromCharacterStart(Buffer.concat(this.chunks)), { mode: 0o600 });
-    renameSync(next, this.path);
+    const output = fromCharacterStart(Buffer.concat(this.chunks));
+    storageOperation('Write command log', () => writeFileSync(next, output, { mode: 0o600 }));
+    storageOperation('Replace command log', () => renameSync(next, this.path));
   }
 }
 
 /** The end of a command's log, at most `RECOVERED_OUTPUT_BYTES`; undefined when there is none. */
 export function readCommandLog(path: string): string | undefined {
   if (!existsSync(path)) return undefined;
-  const fd = openSync(path, 'r');
+  const fd = storageOperation('Open command log', () => openSync(path, 'r'));
   try {
-    const size = fstatSync(fd).size;
+    const size = storageOperation('Inspect command log', () => fstatSync(fd)).size;
     const length = Math.min(size, RECOVERED_OUTPUT_BYTES);
     const bytes = Buffer.alloc(length);
-    readSync(fd, bytes, 0, length, size - length);
+    storageOperation('Read command log', () => readSync(fd, bytes, 0, length, size - length));
     return fromCharacterStart(bytes).toString('utf8');
   } finally {
-    closeSync(fd);
+    storageOperation('Close command log', () => closeSync(fd));
   }
 }

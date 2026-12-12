@@ -701,7 +701,11 @@ it('finishes interrupted environment disposal before restarting tasks and keeps 
     egress: () => { throw new Error('Unexpected task'); } };
   const runs = await RunService.start(options);
   const insert = store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,env_state) VALUES(?,?,'user','finished',?)");
-  for (const state of ['paused', 'reclaimed', 'running']) insert.run(state, state, state);
+  const conversation = store.db.prepare("INSERT INTO conversations(id,title,location,workspace_kind,status,created_at,updated_at) VALUES(?,'','cloud','empty','finished',0,0)");
+  for (const state of ['paused', 'reclaimed', 'running']) {
+    conversation.run(state);
+    insert.run(state, state, state);
+  }
   await (await driver.create('paused')).pause();
   await (await driver.create('reclaimed')).reclaim();
   await driver.create('running');

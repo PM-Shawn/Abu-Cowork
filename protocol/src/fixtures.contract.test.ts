@@ -256,6 +256,38 @@ describe('RPC validation', () => {
     expect(list({ workspaceKind: 'cloudFolder' })).toBe(false);
     expect(list({ workspaceKind: 'upload', cloudFolderId: 'folder-1' })).toBe(false);
   });
+
+  it('accepts an optional goal on tasks.create params and result', () => {
+    const params = {
+      message: 'Prepare the weekly report.',
+      permissionMode: 'standard',
+      model: { providerId: 'provider-1', modelId: 'claude-sonnet-4-6' },
+      workspace: { kind: 'empty' },
+      origin: { deviceId: 'device-1' },
+      goal: { objective: 'Prepare the weekly report.' },
+      clientRequestId: '00000000-0000-4000-8000-000000000103',
+    };
+    expect(methods['tasks.create'].params.parse(params)).toEqual(params);
+    expect(methods['tasks.create'].params.safeParse({ ...params, goal: { objective: '' } }).success).toBe(false);
+    const objective = 'a'.repeat(1999) + '🚀';
+    expect(methods['tasks.create'].params.safeParse({ ...params, goal: { objective } }).success).toBe(true);
+    expect(methods['tasks.create'].params.safeParse({ ...params, goal: { objective: objective + 'a' } }).success).toBe(false);
+    const result = {
+      conversationId: 'conversation-1',
+      queuePosition: 0,
+      goal: {
+        state: {
+          id: 'goal-1', revision: 1, objective: 'Prepare the weekly report.', phase: 'active',
+          maxRounds: 256, roundsStarted: 0, consecutiveIdleRounds: 0, elapsedMs: 0,
+          createdAt: 1765324800000, updatedAt: 1765324800000,
+        },
+        activation: { goalId: 'goal-1', armed: true, armedAt: 1765324800000, armedRevision: 1 },
+      },
+    };
+    expect(methods['tasks.create'].result.parse(result)).toEqual(result);
+    const goal = { ...result.goal, state: { ...result.goal.state, objective } };
+    expect(methods['tasks.create'].result.safeParse({ ...result, goal }).success).toBe(true);
+  });
 });
 
 describe('pairing frames', () => {

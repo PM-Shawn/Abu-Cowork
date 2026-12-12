@@ -75,6 +75,16 @@ export class LocalEnvDriver implements RuntimeEnvDriver {
     return this.handle(envId, environment);
   }
 
+  async status(envId: string) {
+    const environment = this.environments.get(envId);
+    if (!environment) throw new Error('Unknown environment');
+    return environment.state;
+  }
+
+  async remove(envId: string) {
+    await this.destroy(envId);
+  }
+
   async open(envId: string): Promise<EnvHandle> {
     const environment = this.environments.get(envId);
     if (!environment || environment.state === 'reclaimed') throw new Error('Environment is stopped');

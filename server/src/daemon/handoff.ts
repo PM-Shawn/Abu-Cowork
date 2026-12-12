@@ -13,11 +13,11 @@ import { RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter, Session } from '../link/session';
 import { releaseToCloud } from '../store/devices';
 import { DATA_EPOCH_SQL, locationRevisionKey } from '../store/settings';
-import type { Store } from '../store/store';
+import { fatal, pendingWork, SQLiteFailure, StorageFailure, type Store } from '../store/store';
 import type { RunService } from './runs';
 import { conversationDirectory, makeDirectory, RUN_STATE_FILENAME } from './runState';
 import { INCOMING, removeAfterCommit, renameAfterCommit, requireFinishedFileOps } from './fileOps';
-import { GOAL_FILENAME } from './goals';
+import { GOAL_FILENAME, readConversationGoal } from './goals';
 import { handoffCheckpoint, restoreHeldRun, stagedLedger } from './heldRuns';
 import { checkMirrorQuota, conversationEntry, conversationFileSize, mirrorFitsQuota, mirrorStorageSize, PENDING_MIRROR_PREFIX, recordMirrorCursor, writeConversationFile } from './mirrors';
 import { rejectReservedConversationId, workspaceDirectory } from './workspaces';
@@ -284,10 +284,37 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       .run(id, meta.title, device.deviceId, origin.path ?? null, uploadId ? 'upload' : 'empty', uploadId ?? id, packet.permissionMode, JSON.stringify(model), meta.createdAt, store.now());
     store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
     increaseRevision(store, id, device.deviceId);
-    if (goal) service().goals.receive(id, goal, packet.goal!.armed);
+    service().goals.receive(id, goal ?? null, packet.goal?.armed === true);
     service().queueHandoffInputs(id, packet.queuedInputs ?? [], continuation);
     return { ok: true };
   });
+
+  function savePackage(id: string, data: Buffer): void {
+    store.db.prepare('DELETE FROM handoff_packages WHERE conversation_id=?').run(id);
+    const insert = store.db.prepare('INSERT INTO handoff_packages(conversation_id,offset,data) VALUES (?,?,?)');
+    for (let offset = 0; offset < data.length; offset += HANDOFF_CHUNK_BYTES) {
+      insert.run(id, offset, data.subarray(offset, offset + HANDOFF_CHUNK_BYTES));
+    }
+  }
+
+  /** Keep the boundary's ledger and inputs, and transfer the clock settled at worker exit. */
+  function refreshGoal(id: string): boolean {
+    const chunks = store.db.prepare('SELECT data FROM handoff_packages WHERE conversation_id=? ORDER BY offset').all(id);
+    const bytes = Buffer.concat(chunks.map(row => row.data as Uint8Array));
+    const payload = handoffPayload.parse(JSON.parse(bytes.toString('utf8')));
+    const current = readConversationGoal(store, id);
+    if (!payload.package.goal && !current) return true;
+    const index = payload.package.files['index.json'];
+    const entries = z.record(z.string(), z.looseObject({})).parse(index.entries);
+    if (current) entries[id].goal = current.state;
+    else delete entries[id].goal;
+    const packet = { ...payload.package, files: { ...payload.package.files, 'index.json': { ...index, entries } },
+      goal: current ? { state: current.state, armed: current.activation?.armed === true } : null };
+    const updated = Buffer.from(JSON.stringify(handoffPayload.parse({ ...payload, package: packet })));
+    if (updated.length > HANDOFF_LIMIT_BYTES) return false;
+    savePackage(id, updated);
+    return true;
+  }
 
   async function stage(id: string, requestId: string) {
     if (pendingHandoff(store, id)?.id !== requestId) return false;
@@ -314,11 +341,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     linkSync(staged, staged + '.install');
     if (service().activeRun(id)?.state === 'running') linkSync(join(directory, RUN_STATE_FILENAME), join(directory, handoffCheckpoint(requestId)));
     store.transaction(() => {
-      store.db.prepare('DELETE FROM handoff_packages WHERE conversation_id=?').run(id);
-      const insert = store.db.prepare('INSERT INTO handoff_packages(conversation_id,offset,data) VALUES (?,?,?)');
-      for (let offset = 0; offset < data.length; offset += HANDOFF_CHUNK_BYTES) {
-        insert.run(id, offset, data.subarray(offset, offset + HANDOFF_CHUNK_BYTES));
-      }
+      savePackage(id, data);
       const update = store.db.prepare('UPDATE settings SET value=? WHERE key=?');
       update.run(String(reserved), reservationKey(id));
       update.run('staged', readyKey(id));
@@ -334,18 +357,24 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
         const pending = pendingHandoff(store, id);
         if (pending?.id !== requestId) return;
         store.transaction(() => {
+          if (state === 'ready' && !refreshGoal(id)) {
+            service().restoreHandoffRun(id);
+            state = 'diskFull';
+          }
           if (state !== 'ready') {
             removeAfterCommit(store, id, stagedFiles(requestId));
             store.db.prepare('DELETE FROM handoff_packages WHERE conversation_id=?').run(id);
             store.db.prepare('DELETE FROM settings WHERE key=?').run(reservationKey(id));
           }
           store.db.prepare('UPDATE settings SET value=? WHERE key=?').run(state === 'failed' ? JSON.stringify({ message }) : state, readyKey(id));
+          events.publishEvent('handoff.pendingChanged', id, { conversationId: id, deviceId: pending.deviceId, requestId });
         });
-        events.publishEvent('handoff.pendingChanged', id, { conversationId: id, deviceId: pending.deviceId, requestId });
       };
       let staged: Promise<boolean> | undefined;
       const reserve = () => staged ??= stage(id, requestId).then(undefined, (error: unknown) => {
-        if (storageFull(error)) publish('diskFull');
+        // Staging runs after the RPC reply. A rolled-back SQLite write keeps its disk error in cause.
+        if (storageFull(error instanceof SQLiteFailure ? error.cause : error)) publish('diskFull');
+        else if (error instanceof StorageFailure) throw error;
         else publish('failed', error instanceof Error ? error.message : String(error));
         return false;
       });
@@ -364,6 +393,10 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     return { state: value === 'staged' ? 'preparing' as const : z.enum(['preparing', 'ready', 'diskFull']).parse(value) };
   }
 
+  function preparePending(id: string, requestId: string): void {
+    prepare(id, requestId).then(undefined, fatal);
+  }
+
   router.register('handoff.pending', ({ after }, { device, afterReply }) => {
     const prefix = key('');
     const rows = store.db.prepare(`SELECT key,value FROM settings WHERE key LIKE ? AND key>? AND updated_by_device_id=?
@@ -372,7 +405,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       const conversationId = String(row.key).slice(prefix.length);
       const requestId = String(row.value);
       const state = readyState(conversationId);
-      if (state.state === 'preparing') afterReply(() => { void prepare(conversationId, requestId); });
+      if (state.state === 'preparing') afterReply(() => preparePending(conversationId, requestId));
       return { conversationId, requestId, ...state };
     });
     return { items, nextAfter: rows.length > PENDING_PAGE_SIZE ? items[items.length - 1].conversationId : null };
@@ -424,7 +457,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     insert.run(reservationKey(id), String(bytes), deviceId, store.now());
     // A request whose earlier answer expired is a new request: the refusal of the earlier one goes.
     store.db.prepare('DELETE FROM settings WHERE key=?').run(refusalKey(id, clientRequestId));
-    context.afterReply(() => { void prepare(id, clientRequestId); });
+    context.afterReply(() => preparePending(id, clientRequestId));
     return { ok: true };
   });
   router.register('handoff.cancel', ({ conversationId: id, requestId }, context) => {
@@ -514,4 +547,11 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     service().goals.activations.delete(id);
     return { ok: true };
   });
+
+  // The daemon installs the routes before the run service has recovered its workers.
+  return function resumeHandoffs(): void {
+    for (const id of pendingWork(store, key(''))) {
+      if (readyState(id).state === 'preparing') preparePending(id, pendingHandoff(store, id)!.id);
+    }
+  };
 }

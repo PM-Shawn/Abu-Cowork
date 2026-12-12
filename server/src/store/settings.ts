@@ -2,7 +2,7 @@ import type { Store } from './store';
 
 /** Keys the server itself keeps in `settings` (task brief §6.6). */
 export type ServerSettingKey =
-  | 'dataEpoch' | 'addressGeneration' | 'gateEndpointId' | 'relayUrl' | 'concurrency'
+  | 'dataDirectoryId' | 'dataEpoch' | 'addressGeneration' | 'gateEndpointId' | 'relayUrl' | 'concurrency'
   | 'autoUpdate' | 'autoBackup' | 'backupRecipient' | 'backupIdentityFile' | 'eventsPrunedThrough' | 'addressRegistrationPending'
   | 'restoreEnvironmentCleanup' | 'updateIssuedAt';
 

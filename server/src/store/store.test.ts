@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { chmodSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -7,7 +8,10 @@ import automationsSql from '../../migrations/0002_automations.sql?raw';
 import remindedAtSql from '../../migrations/0003_external_ops_reminded_at.sql?raw';
 import cloudTransfersSql from '../../migrations/0004_cloud_transfers.sql?raw';
 import handoffStorageSql from '../../migrations/0005_handoff_storage.sql?raw';
-import { openStore, SCHEMA_VERSION } from './store';
+import locationEpochSql from '../../migrations/0006_location_epoch.sql?raw';
+import filesDeletedSql from '../../migrations/0007_conversation_files_deleted.sql?raw';
+import attachmentMessagesSql from '../../migrations/0008_attachment_messages.sql?raw';
+import { openStore, SCHEMA_VERSION, StorageFailure } from './store';
 import { getSetting, setSetting } from './settings';
 import { enqueueRun } from './queue';
 import { createPairingCode, finishPairingCode, PAIRING_CODE_TTL_MS } from './pairingCodes';
@@ -27,6 +31,72 @@ const TABLES = [
 describe('store', () => {
   let dirs: TestDir[] = [];
   afterEach(() => { for (const dir of dirs) dir.remove(); dirs = []; });
+
+  it('runs every committed callback in phase order and reports ordinary failures together', () => {
+    const { store, dispose } = testStore();
+    const calls: string[] = [];
+    const first = new Error('write');
+    const second = new Error('event');
+    try {
+      expect(() => store.transaction(() => {
+        store.afterCommit(() => { calls.push('event'); throw second; });
+        store.afterCommit(() => { calls.push('write'); throw first; }, 'storage');
+        store.afterCommit(() => { calls.push('file'); }, 'storage');
+        store.afterCommit(() => { calls.push('cleanup'); });
+      })).toThrow(expect.objectContaining({ name: 'AggregateError', errors: [first, second] }));
+      expect(calls).toEqual(['write', 'file', 'event', 'cleanup']);
+      expect(store.db.isTransaction).toBe(false);
+    } finally { dispose(); }
+  });
+
+  it('keeps a disconnected listener outside storage failure handling', () => {
+    const { store, dispose } = testStore();
+    const disconnect = Object.assign(new Error('connection reset'), { code: 'ECONNRESET', syscall: 'read' });
+    try {
+      expect(() => store.afterCommit(() => { throw disconnect; })).toThrow(expect.objectContaining({
+        name: 'AggregateError', errors: [disconnect],
+      }));
+    } finally { dispose(); }
+  });
+
+  it('keeps a missing executable in an observer out of storage failures', () => {
+    const { store, dispose } = testStore();
+    try {
+      const failure = spawnSync(join(store.dataDir, 'missing-program')).error;
+      expect(failure).toMatchObject({ code: 'ENOENT' });
+      expect(() => store.afterCommit(() => { throw failure; }, 'event')).toThrow(expect.objectContaining({
+        name: 'AggregateError', errors: [failure],
+      }));
+    } finally { dispose(); }
+  });
+
+  it('preserves a listener aggregate and identifies storage errors inside mixed failures', () => {
+    const { store, dispose } = testStore();
+    const observer = new AggregateError([new TypeError('observer')], 'listener failed');
+    const disk = new StorageFailure('write failed', new Error('disk full'));
+    const mixed = new AggregateError([observer, disk], 'cleanup failed');
+    try {
+      expect(() => store.afterCommit(() => { throw observer; })).toThrow(expect.objectContaining({
+        name: 'AggregateError', errors: observer.errors,
+      }));
+      expect(() => store.transaction(() => {
+        store.afterCommit(() => { throw observer; });
+        store.afterCommit(() => { throw mixed; });
+      })).toThrow(expect.objectContaining({ name: 'StorageFailure', errors: [observer, mixed] }));
+      expect(() => store.afterCommit(() => store.db.exec('SELECT * FROM missing_table'))).toThrow(StorageFailure);
+    } finally { dispose(); }
+  });
+
+  it('rejects a promise returned by a nested SQLite transaction before commit', () => {
+    const { store, dispose } = testStore();
+    try {
+      expect(() => store.transaction(() => {
+        setSetting(store, 'concurrency', '3');
+        store.transaction(() => Promise.resolve());
+      })).toThrow(/synchronous/);
+      expect(getSetting(store, 'concurrency')).toBeUndefined();
+    } finally { dispose(); }
+  });
 
   describe('migration', () => {
     it('coalesces activity across sessions and always records disconnect time', () => {
@@ -114,6 +184,8 @@ describe('store', () => {
       expect(store.db.prepare('SELECT id, files_deleted_at FROM conversations').all()).toEqual([{ id: 'c', files_deleted_at: null }]);
       expect(store.db.prepare('SELECT run_permission_ceiling FROM runs').all()).toEqual([]);
       expect(store.db.prepare('SELECT COUNT(*) AS n FROM handoff_receipts').get()).toEqual({ n: 0 });
+      expect(store.db.prepare('SELECT goal_id, goal_revision, goal_round_tool_calls FROM runs').all()).toEqual([]);
+      expect(store.db.prepare('SELECT armed_revision FROM goal_state').all()).toEqual([]);
       store.close();
     });
 
@@ -162,6 +234,37 @@ describe('store', () => {
       store.close();
     });
 
+    it('keeps version 8 cleanup records and marks only pre-upgrade environments for their original names', () => {
+      const dir = testDir();
+      dirs.push(dir);
+      const path = join(dir.path, 'abu.db');
+      const old = new DatabaseSync(path);
+      for (const sql of [initSql, automationsSql, remindedAtSql, cloudTransfersSql, handoffStorageSql,
+        locationEpochSql, filesDeletedSql, attachmentMessagesSql]) old.exec(sql);
+      old.exec(`
+        PRAGMA user_version = 8;
+        INSERT INTO conversations(id,title,location,status,created_at,updated_at)
+          VALUES ('kept','Report','cloud','idle',0,0), ('empty','Notes','cloud','idle',0,0);
+        UPDATE conversations SET deleted_at=1, files_deleted_at=2 WHERE id='empty';
+        INSERT INTO runs(id,conversation_id,source,state,env_state)
+          VALUES ('r','kept','user','finished','reclaimed'), ('s','empty','user','finished','none');
+      `);
+      old.close();
+      const first = openStore(path, manualClock());
+      const directory = getSetting(first, 'dataDirectoryId');
+      expect(first.db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 10 });
+      expect(first.db.prepare("SELECT files_deleted_at FROM conversations WHERE id='empty'").get()).toEqual({ files_deleted_at: 2 });
+      expect(first.db.prepare("SELECT goal_id, goal_revision, goal_round_tool_calls FROM runs WHERE id='r'").get())
+        .toEqual({ goal_id: null, goal_revision: null, goal_round_tool_calls: null });
+      first.close();
+      expect(directory).toMatch(/^[a-f0-9]{32}$/u);
+      const second = openStore(path, manualClock());
+      try {
+        expect(getSetting(second, 'dataDirectoryId')).toBe(directory);
+        expect(second.db.prepare('SELECT id FROM conversations WHERE docker_legacy_name=1').all()).toEqual([{ id: 'kept' }]);
+      } finally { second.close(); }
+    });
+
     it('uses WAL with full synchronous writes and reopens without migrating again', () => {
       const dir = testDir();
       dirs.push(dir);
@@ -207,7 +310,7 @@ describe('store', () => {
           return refused;
         });
         expect(value).toBe('refused');
-        expect(keys()).toEqual(['cleanup']);
+        expect(keys()).toEqual(['cleanup', 'dataDirectoryId']);
         expect(ran).toEqual(['cleanup after commit']);
         expect(() => store.transaction(() => {
           store.afterRollback(() => ran.push('top-level rollback'));

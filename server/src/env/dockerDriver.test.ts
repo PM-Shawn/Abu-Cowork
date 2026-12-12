@@ -8,12 +8,12 @@ import { DockerDriver, layerBytes } from './dockerDriver';
 import { connectorEnvironmentLimits, environmentLimits } from './driver';
 import { decodeFrames, encodeFrame } from './frames';
 
-const boundary = vi.hoisted(() => ({ cli: vi.fn(), attach: vi.fn(), stats: vi.fn() }));
+const boundary = vi.hoisted(() => ({ cli: vi.fn(), attach: vi.fn(), get: vi.fn() }));
 vi.mock('node:fs/promises', async original => {
   const fs = await original<typeof import('node:fs/promises')>();
   return { ...fs, rm: vi.fn(fs.rm) };
 });
-vi.mock('node:http', async original => ({ ...await original<typeof import('node:http')>(), get: boundary.stats }));
+vi.mock('node:http', async original => ({ ...await original<typeof import('node:http')>(), get: boundary.get }));
 vi.mock('node:child_process', async original => ({
   ...await original<typeof import('node:child_process')>(),
   execFile: Object.assign(vi.fn(), { [Symbol.for('nodejs.util.promisify.custom')]: boundary.cli }),
@@ -53,10 +53,21 @@ function fixture(rejectAttach = false, agentPlaced = true) {
     Destination: m.Target, RW: !m.ReadOnly }));
   const networks = { none: {} };
   let status = '';
+  let interruptedCommand: string | undefined;
   let ownRoot: () => void = () => {};
   const commands: string[] = [];
   // Docker commands, attachments and the requests sent over them, in the order they happen.
   const events: string[] = [];
+  boundary.get.mockImplementation((options, callback) => {
+    expect(options.socketPath).toBe('/var/run/docker.sock');
+    expect(options.path).toMatch(/^\/containers\/[^/]+\/json$/u);
+    commands.push('container');
+    events.push('container');
+    const body = { Id: container, State: { Status: status }, Config: { Labels: labels },
+      HostConfig: host, Mounts: mounts, NetworkSettings: { Networks: networks } };
+    callback(Object.assign(Readable.from([JSON.stringify(body)]), { statusCode: status ? 200 : 404 }));
+    return new EventEmitter();
+  });
   boundary.cli.mockImplementation(async (exe: string, argv: string[]) => {
     expect(exe).toBe('docker');
     const args = argv.slice(2);
@@ -68,9 +79,6 @@ function fixture(rejectAttach = false, agentPlaced = true) {
       ownRoot();
       return { stdout: '' };
     }
-    if (args[0] === 'container' && args[1] === 'ls') return { stdout: status ? container : '' };
-    if (args[0] === 'container' && args[1] === 'inspect') return { stdout: JSON.stringify([{ Id: container, State: { Status: status },
-      Config: { Labels: labels }, HostConfig: host, Mounts: mounts, NetworkSettings: { Networks: networks } }]) };
     // The container the driver copies the agent from carries no name and never starts.
     if (args[0] === 'create' && !args.includes('--name')) {
       expect(args).toEqual(['create', '--pull=never', '--network=none', 'abu-task:v1']);
@@ -100,6 +108,7 @@ function fixture(rejectAttach = false, agentPlaced = true) {
     if (args[0] === 'pause') status = 'paused';
     if (args[0] === 'kill') status = 'exited';
     if (args[0] === 'rm') status = '';
+    if (args[0] === interruptedCommand) throw new Error('Docker command interrupted');
     return { stdout: '' };
   });
   boundary.attach.mockImplementation(() => {
@@ -117,6 +126,7 @@ function fixture(rejectAttach = false, agentPlaced = true) {
   });
   let copyAgent = (target: string) => { writeFileSync(target, 'from the image', { mode: 0o755 }); };
   return { driver, opts, commands, events, labels, host, mounts, networks, dataDir, setStatus(value: string) { status = value; },
+    interrupt(command: string) { interruptedCommand = command; },
     setCopy(copy: typeof copyAgent) { copyAgent = copy; }, setOwnRoot(run: () => void) { ownRoot = run; } };
 }
 
@@ -170,9 +180,9 @@ it('preserves agent copy and both cleanup failures', async () => {
 
 it('refuses a container identifier of another form before it names a file after it', async () => {
   const f = fixture(false, false);
-  boundary.cli.mockImplementationOnce(async () => ({ stdout: '' })).mockImplementationOnce(async () => ({ stdout: '../../outside' }));
+  boundary.cli.mockImplementationOnce(async () => ({ stdout: '../../outside' }));
   await expect(f.driver.create('task', f.opts)).rejects.toThrow('Unexpected Docker container identifier');
-  expect(f.commands).toEqual([]);
+  expect(f.commands).toEqual(['container']);
   expect(readdirSync(join(f.dataDir, 'images/v1'))).toEqual([]);
 });
 
@@ -278,7 +288,7 @@ it('attaches, pauses and reuses the same writable container after reclaim', asyn
   const { driver, opts, commands } = fixture();
   const env = await driver.create('example', opts);
   expect(await driver.open('example')).toBe(env);
-  boundary.stats.mockImplementation((options, callback) => {
+  boundary.get.mockImplementationOnce((options, callback) => {
     expect(options.socketPath).toBe('/var/run/docker.sock');
     expect(options.path).toContain('/stats?');
     callback(Object.assign(Readable.from([JSON.stringify({ memory_stats: { usage: 8765 } })]), { statusCode: 200 }));
@@ -311,13 +321,184 @@ it('destroys a reclaimed, verified container by ID without starting it and accep
   expect(commands.filter(op => op === 'start')).toHaveLength(1);
 });
 
+it('restarts an externally stopped container and deletes it without attaching', async () => {
+  const f = fixture();
+  const first = await f.driver.create('external', f.opts);
+  await first.pause();
+  f.setStatus('exited');
+  const next = await f.driver.create('external', f.opts);
+  expect(next).not.toBe(first);
+  await expect(first.destroy()).rejects.toThrow('expired');
+  startsOwnRootFirst(f.events);
+  expect(f.commands.filter(command => command === 'start')).toHaveLength(2);
+  f.setStatus('exited');
+  expect(await f.driver.status('external')).toBe('reclaimed');
+  await f.driver.remove('external');
+  expect(f.events.filter(event => event === 'attach')).toHaveLength(2);
+  expect(f.commands.at(-1)).toBe('rm');
+});
+
+it('distinguishes a missing container, a foreign volume and a Docker service error', async () => {
+  const f = fixture();
+  const env = await f.driver.create('lookup', f.opts);
+  const other = new DockerDriver('runsc', 8 * 2 ** 30, true, { volume: 'data', subpath: 'other' }, '/var/run/docker.sock', f.dataDir);
+  expect(await other.status('lookup')).toBe('foreign');
+  await expect(other.remove('lookup')).rejects.toThrow('Environment binding changed');
+  expect(f.commands).not.toContain('rm');
+  expect(await f.driver.status('lookup')).toBe('running');
+  boundary.get.mockImplementationOnce((_options, callback) => {
+    callback(Object.assign(Readable.from([]), { statusCode: 500 }));
+    return new EventEmitter();
+  });
+  await expect(f.driver.status('lookup')).rejects.toThrow('500');
+  f.setStatus('');
+  expect(await f.driver.status('lookup')).toBe('missing');
+  await f.driver.remove('lookup');
+  await expect(env.destroy()).rejects.toThrow('expired');
+  expect(f.commands).not.toContain('rm');
+});
+
+it('requires the expected conversation workspace before removing an environment', async () => {
+  const f = fixture();
+  const env = await f.driver.create('binding', f.opts);
+  await env.reclaim();
+  const other = { ...f.opts, workspace: { ...f.opts.workspace, id: 'other' } };
+  await expect(f.driver.remove('binding', other)).rejects.toThrow('Environment binding changed');
+  expect(f.commands).not.toContain('rm');
+  await f.driver.remove('binding', f.opts);
+});
+
+it('finishes initialization when Docker started the container before the command failed', async () => {
+  const f = fixture();
+  f.interrupt('start');
+  const env = await f.driver.create('start-race', f.opts);
+  expect(f.events.indexOf('exec')).toBeGreaterThan(f.events.indexOf('start'));
+  expect(f.events.indexOf('attach')).toBeGreaterThan(f.events.indexOf('exec'));
+  expect(await env.file.list({ root: 'home', path: '.' })).toEqual([]);
+  await env.destroy();
+});
+
+it('attaches to a reopened paused container after a concurrent resume', async () => {
+  const f = fixture();
+  await (await f.driver.create('resume-race', f.opts)).reclaim();
+  f.setStatus('paused');
+  const env = await f.driver.open('resume-race');
+  f.interrupt('unpause');
+  await env.resume();
+  expect(f.events.filter(event => event === 'attach')).toHaveLength(2);
+  expect(await env.file.list({ root: 'home', path: '.' })).toEqual([]);
+  await env.destroy();
+});
+
+it('connects a cached paused handle when Docker has already resumed the container', async () => {
+  const f = fixture();
+  await (await f.driver.create('already-running', f.opts)).reclaim();
+  f.setStatus('paused');
+  const env = await f.driver.open('already-running');
+  f.setStatus('running');
+  expect(await f.driver.status('already-running')).toBe('running');
+  expect(f.events.filter(event => event === 'attach')).toHaveLength(1);
+  expect(await f.driver.open('already-running')).toBe(env);
+  expect(f.events.filter(event => event === 'attach')).toHaveLength(2);
+  expect(await env.file.list({ root: 'home', path: '.' })).toEqual([]);
+  await env.destroy();
+});
+
+it('accepts a failed removal only when Docker confirms absence', async () => {
+  const f = fixture();
+  await (await f.driver.create('remove-race', f.opts)).reclaim();
+  f.interrupt('rm');
+  await f.driver.remove('remove-race');
+  expect(await f.driver.status('remove-race')).toBe('missing');
+});
+
+it('refuses unknown states and checks ownership before deleting a stopped container', async () => {
+  const f = fixture();
+  const env = await f.driver.create('unknown', f.opts);
+  f.setStatus('restarting');
+  await expect(f.driver.status('unknown')).rejects.toThrow('restarting');
+  f.setStatus('exited');
+  f.labels['org.abu.environment'] = 'other';
+  await expect(f.driver.remove('unknown')).rejects.toThrow('Unexpected Docker container');
+  expect(f.commands).not.toContain('rm');
+  f.labels['org.abu.environment'] = 'unknown';
+  await env.destroy();
+});
+
+it('starts a reclaimed container with its original agent and limits after an upgrade', async () => {
+  const f = fixture();
+  await (await f.driver.create('upgrade', f.opts)).reclaim();
+  const upgraded = new DockerDriver('runsc', 3 * 2 ** 30, false, { volume: 'data' }, '/var/run/docker.sock', f.dataDir);
+  const next = { ...f.opts, imageVersion: 'v2', limits: environmentLimits(3 * 2 ** 30) };
+  expect(await upgraded.status('upgrade', next)).toBe('reclaimed');
+  const handle = await upgraded.create('upgrade', next);
+  expect(f.commands.filter(command => command === 'create')).toHaveLength(1);
+  expect(f.commands).not.toContain('cp');
+  await handle.reclaim();
+  await upgraded.remove('upgrade', next);
+  expect(f.commands.at(-1)).toBe('rm');
+});
+
+it('waits for Docker to confirm removal before expiring the handle', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture();
+    const handle = await f.driver.create('removing', f.opts);
+    f.setStatus('removing');
+    const queries = f.commands.length;
+    const result = Promise.allSettled([f.driver.status('removing', f.opts)]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.commands.length).toBe(queries + 1);
+    f.setStatus('');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await result).toEqual([{ status: 'fulfilled', value: 'missing' }]);
+    expect(f.commands.length).toBe(queries + 2);
+    await expect(handle.pause()).rejects.toThrow('expired');
+  } finally { vi.useRealTimers(); }
+});
+
+it('reports a Docker service failure when removal outlives its deadline', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture();
+    await (await f.driver.create('stuck', f.opts)).reclaim();
+    f.setStatus('removing');
+    const result = Promise.allSettled([f.driver.status('stuck', f.opts)]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await result).toMatchObject([{ status: 'rejected', reason: { message: 'Docker container removal timed out' } }]);
+    expect(f.commands).not.toContain('rm');
+  } finally { vi.useRealTimers(); }
+});
+
+it('bounds the Docker inspection request itself while waiting for removal', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture();
+    f.setStatus('removing');
+    const result = Promise.allSettled([f.driver.status('blocked', f.opts)]);
+    await vi.advanceTimersByTimeAsync(0);
+    const request = new EventEmitter();
+    let aborted = false;
+    boundary.get.mockImplementationOnce(({ signal }) => {
+      signal?.addEventListener('abort', () => {
+        aborted = true;
+        request.emit('error', signal.reason);
+      });
+      return request;
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(aborted).toBe(true);
+    expect(await result).toMatchObject([{ status: 'rejected', reason: { message: 'Docker container removal timed out' } }]);
+  } finally { vi.useRealTimers(); }
+});
+
 it('rejects live duplicates, changed bindings and containers owned by another application', async () => {
   const { driver, opts, labels } = fixture();
   const env = await driver.create('task', opts);
   await expect(driver.create('task', opts)).rejects.toThrow('already exists');
   await env.reclaim();
-  await expect(driver.create('task', { ...opts, imageVersion: 'v2' })).rejects.toThrow('binding');
   await expect(driver.create('task', { ...opts, imageKind: 'connector', limits: connectorEnvironmentLimits() })).rejects.toThrow('binding');
+  await expect(driver.create('task', { ...opts, workspace: { kind: 'cloudFolder', id: 'files' } })).rejects.toThrow('binding');
   labels['org.abu.environment'] = 'someone-else';
   await expect(driver.open('task')).rejects.toThrow('Unexpected Docker container');
 });
@@ -326,8 +507,9 @@ it('preserves inspection and container removal failures together', async () => {
   const f = fixture();
   const inspect = new Error('inspect failed');
   const remove = new Error('rm failed');
-  boundary.cli.mockResolvedValueOnce({ stdout: '' }).mockResolvedValueOnce({ stdout: 'a'.repeat(64) })
-    .mockRejectedValueOnce(inspect).mockRejectedValueOnce(remove);
+  const get = boundary.get.getMockImplementation()!;
+  boundary.get.mockImplementationOnce(get).mockImplementationOnce(() => { throw inspect; });
+  boundary.cli.mockResolvedValueOnce({ stdout: 'a'.repeat(64) }).mockRejectedValueOnce(remove);
   await expect(f.driver.create('task', f.opts)).rejects.toMatchObject({
     name: 'AggregateError', errors: [inspect, remove],
   });
@@ -368,15 +550,16 @@ it('reads an overlay2 writable layer read-only from a container without network 
 });
 
 it('lists environments by their label and removes one by its container identifier', async () => {
-  const { driver, dataDir } = fixture();
-  const container = 'c'.repeat(64);
-  let label = 'connector-a';
+  const { driver, dataDir, opts, host, labels } = fixture();
+  host.NanoCpus = 1e9;
+  host.Memory = host.MemorySwap = 2 ** 30;
+  await driver.create('connector-a', { ...opts, imageKind: 'connector', limits: connectorEnvironmentLimits() });
+  const container = 'a'.repeat(64);
   const calls: string[][] = [];
   boundary.cli.mockImplementation(async (_exe: string, argv: string[]) => {
     const args = argv.slice(2);
     calls.push(args);
     if (args[0] === 'container' && args[1] === 'ls') return { stdout: 'connector-a\ntask-b\nconnector-c\n' };
-    if (args[0] === 'container' && args[1] === 'inspect') return { stdout: JSON.stringify([{ Id: container, Config: { Labels: { 'org.abu.environment': label } } }]) };
     return { stdout: '' };
   });
   expect(await driver.listEnvironments(dataDir, 'connector-')).toEqual(['connector-a', 'connector-c']);
@@ -384,11 +567,11 @@ it('lists environments by their label and removes one by its container identifie
   expect(driver.probeDirectories(dataDir)).toEqual([join(dataDir, 'workspaces'), join(dataDir, 'envs')]);
 
   await driver.remove('connector-a');
-  expect(calls.slice(1)).toEqual([['container', 'inspect', 'connector-a'], ['rm', '--force', container]]);
+  expect(calls.slice(1)).toEqual([['rm', '--force', container]]);
   // A container of that name that is not the environment stays.
-  label = 'someone-else';
+  labels['org.abu.environment'] = 'someone-else';
   await expect(driver.remove('connector-a')).rejects.toThrow('Unexpected Docker container');
-  expect(calls.at(-1)).toEqual(['container', 'inspect', 'connector-a']);
+  expect(calls).toHaveLength(2);
 });
 
 it('keeps the environment wire open when the creation signal aborts after create succeeded', async () => {

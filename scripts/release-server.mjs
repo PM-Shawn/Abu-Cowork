@@ -537,6 +537,7 @@ export function programEntries(cpu) {
     'bin/abu', 'bin/abu-server.mjs', 'bin/abu-worker.mjs', 'bin/abu-docker-update.mjs', 'node/bin/node', 'migrations/0001_init.sql', 'migrations/0002_automations.sql',
     'migrations/0003_external_ops_reminded_at.sql', 'migrations/0004_cloud_transfers.sql', 'migrations/0005_handoff_storage.sql',
     'migrations/0006_location_epoch.sql', 'migrations/0007_conversation_files_deleted.sql', 'migrations/0008_attachment_messages.sql',
+    'migrations/0009_goal_arming.sql', 'migrations/0010_docker_ownership.sql',
     'resources/builtin-skills/init/SKILL.md',
     'supervisor/abu-envctl', 'supervisor/abu-envctl.service', 'supervisor/envctl-protocol.json', 'supervisor/runsc', 'supervisor/abu-supervisor.mjs', 'supervisor/abu-update.mjs',
     'supervisor/gvisor-bin/gvisor_sentry',

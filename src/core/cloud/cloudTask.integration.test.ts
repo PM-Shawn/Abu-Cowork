@@ -263,7 +263,8 @@ describe('cloud tasks from this computer', () => {
     ]);
     const sent = await sendCloudTask(app.deps, prepared);
     // It starts at once: no place in the queue.
-    expect(sent).toMatchObject({ status: 'created', queuePosition: undefined });
+    expect(sent).toMatchObject({ status: 'created' });
+    expect(sent).not.toHaveProperty('queuePosition');
     if (sent.status !== 'created') throw new Error('not created');
     const { conversationId } = sent;
     expect(await app.records.list('upload', session.identity.serverId)).toEqual([]);

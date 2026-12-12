@@ -172,6 +172,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   setTaskFolderGrant(driver instanceof RunscDriver ? (_dataDir, root, id) =>
     envctlGrantAccess({ workspace: { kind: root === 'cloud-folders' ? 'cloudFolder' : 'upload', id } }) : undefined);
   let stopStorage: (() => Promise<void>) | undefined;
+  let resumeHandoffs: () => void;
   let automation: AutomationService | undefined;
   const address = () => gate && ({
     host: identity.addressLabel + '.' + gate.config.zone, addressKey: identity.addressKey,
@@ -215,7 +216,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     registerCloudFolderMethods(started.router, createCloudFolders(store, started.transfers));
     if (options.runs) {
       const service = startedRunService(() => runs);
-      registerHandoffMethods(started.router, store, service, started.events, async (id) => (await results.changes(id)).changes);
+      resumeHandoffs = registerHandoffMethods(started.router, store, service, started.events, async (id) => (await results.changes(id)).changes);
       registerRunMethods(started.router, service);
       registerTaskMethods(started.router, createTasks(store, service, started.registry));
     }
@@ -253,6 +254,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       onRunEnded: (conversationId) => markWriteBackPending(store, conversationId),
     }, pauseDispatch || trialPending);
     runs.setUpdatePause(pauseDispatch || trialPending, pauseAtBoundary);
+    resumeHandoffs!();
     automation = new AutomationService(store, runs, () => link.events);
     registerAutomations(link, automation);
     if (!trialPending) automation.start();

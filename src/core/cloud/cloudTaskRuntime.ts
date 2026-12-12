@@ -176,12 +176,21 @@ function sendFailure(error: unknown): CloudSendFailure {
   return { kind: 'other', message: error instanceof Error ? error.message : String(error) };
 }
 
+const abandoning = new Set<string>();
+
+function sendInProgress(localId: string): boolean {
+  const { links, sends } = useCloudTaskStore.getState();
+  const phase = sends[localId]?.phase;
+  return Boolean(links[localId]) || abandoning.has(localId) || phase === 'preparing' || phase === 'uploading';
+}
+
 /**
  * Sends a cloud task for the local conversation `localId`: uploads the folder of this computer
  * when there is one, then creates the task and joins the conversation to it. A failed attempt
  * stays in the conversation with what it needs to be sent again (「重新上传」).
  */
 export async function sendCloudTaskFromConversation(connection: CloudConnection, localId: string, request: CloudSendRequest): Promise<void> {
+  if (sendInProgress(localId)) return;
   const deps = createCloudTaskDeps(connection);
   if (!deps) throw new Error('No cloud server is paired');
   await runSend(deps, localId, request, useCloudTaskStore.getState().sends[localId]?.record);
@@ -261,9 +270,14 @@ export async function abandonCloudSend(connection: CloudConnection, localId: str
   const store = useCloudTaskStore.getState();
   const record = store.sends[localId]?.record;
   const deps = createCloudTaskDeps(connection);
-  if (record && deps) await forgetUpload(deps, record);
-  store.setSend(localId, null);
-  store.setUploadRequest(localId, null);
+  abandoning.add(localId);
+  try {
+    if (record && deps) await forgetUpload(deps, record);
+    store.setSend(localId, null);
+    store.setUploadRequest(localId, null);
+  } finally {
+    abandoning.delete(localId);
+  }
 }
 
 /**
@@ -300,8 +314,11 @@ function offersResultFiles(item: { workspaceKind?: 'upload' | 'cloudFolder' | 'e
 }
 
 async function loadResultFiles(deps: CloudTaskDeps, localId: string, cloudId: string): Promise<void> {
+  if (useCloudTaskStore.getState().links[localId] !== cloudId) return;
   const { changes } = await deps.call('results.changes', { conversationId: cloudId });
-  useCloudTaskStore.getState().setResultFiles(localId, changes.filter((change) =>
+  const current = useCloudTaskStore.getState();
+  if (current.links[localId] !== cloudId) return;
+  current.setResultFiles(localId, changes.filter((change) =>
     change.kind !== 'deleted' && change.linkTarget === undefined && !isCloudAttachmentPath(change.path)));
 }
 
@@ -349,9 +366,33 @@ export function startCloudTaskWatch(
     };
     // Uploads that stopped (the computer slept, the app quit, the connection dropped) go on from
     // the main process's records, each in its conversation.
-    const uploadRequests = Object.entries(useCloudTaskStore.getState().uploadRequests);
+    await resumeUploads(deps);
+    for (const result of await writeBackPending(writeDeps)) showWriteBackResult(result);
+  };
+
+  const resumeUploads = async (deps: CloudTaskDeps) => {
+    // A list in flight may still contain an upload just completed or forgotten. Only
+    // uploads that never had a local request during this refresh can be sent unlinked.
+    const retired = new Set<string>();
+    const unsubscribe = useCloudTaskStore.subscribe(({ uploadRequests }, previous) => {
+      if (uploadRequests === previous.uploadRequests) return;
+      for (const [id, request] of Object.entries(previous.uploadRequests)) {
+        if (uploadRequests[id]?.clientRequestId !== request.clientRequestId) retired.add(request.clientRequestId);
+      }
+    });
+    try {
+      await resumeListedUploads(deps, retired);
+    } finally {
+      unsubscribe();
+    }
+  };
+
+  const resumeListedUploads = async (deps: CloudTaskDeps, retired: Set<string>) => {
     for (const record of await unfinishedUploads(deps)) {
-      const [localId, upload] = uploadRequests.find(([, entry]) => entry.clientRequestId === record.clientRequestId) ?? [];
+      if (retired.has(record.clientRequestId)) continue;
+      const current = useCloudTaskStore.getState();
+      const [localId, upload] = Object.entries(current.uploadRequests).find(([, entry]) => entry.clientRequestId === record.clientRequestId) ?? [];
+      if (localId && sendInProgress(localId)) continue;
       const goalObjective = record.task.goal?.objective ?? upload?.goalObjective;
       const task = goalObjective && !record.task.goal
         ? { ...record.task, goal: { objective: goalObjective } }
@@ -364,8 +405,8 @@ export function startCloudTaskWatch(
       } : undefined;
       if (record.state === 'noSpace') {
         // A folder that did not fit waits for the person in its conversation (「改用这台电脑」).
-        if (localId && request && record.space && !useCloudTaskStore.getState().sends[localId]) {
-          useCloudTaskStore.getState().setSend(localId, {
+        if (localId && request && record.space && !current.sends[localId]) {
+          current.setSend(localId, {
             phase: 'noSpace', sentBytes: 0, totalBytes: uploadBytes(record), request, record: recordWithGoal, ...record.space,
           });
         }
@@ -377,13 +418,8 @@ export function startCloudTaskWatch(
         await sendCloudTask(deps, recordWithGoal);
         continue;
       }
-      const current = useCloudTaskStore.getState();
-      if (current.links[localId]) continue;
-      const phase = current.sends[localId]?.phase;
-      if (phase === 'preparing' || phase === 'uploading') continue;
       await runSend(deps, localId, request, recordWithGoal);
     }
-    for (const result of await writeBackPending(writeDeps)) showWriteBackResult(result);
   };
 
   const handleEvent = (event: CloudEvent) => {

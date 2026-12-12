@@ -108,7 +108,7 @@ describe('store', () => {
       expect(store.db.prepare('SELECT id, reminded_at FROM external_ops').all()).toEqual([{ id: 'op', reminded_at: null }]);
       expect(store.db.prepare('SELECT run_permission_ceiling FROM runs').all()).toEqual([]);
       expect(store.db.prepare('SELECT COUNT(*) AS n FROM handoff_receipts').get()).toEqual({ n: 0 });
-      expect(store.db.prepare('SELECT goal_id, goal_revision, goal_round_started_at, goal_round_tool_calls FROM runs').all()).toEqual([]);
+      expect(store.db.prepare('SELECT goal_id, goal_revision, goal_round_tool_calls FROM runs').all()).toEqual([]);
       expect(store.db.prepare('SELECT armed_revision FROM goal_state').all()).toEqual([]);
       store.close();
     });

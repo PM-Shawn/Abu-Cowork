@@ -193,10 +193,11 @@ describe('workerRuntimeHost goal synchronization', () => {
     }
   });
 
-  it('patches the running conversation mirror when a mid-run worker.goal update arrives', async () => {
+  it.each(['resume', 'edit', 'clear'])('uses worker.goal during startup and patches the running mirror (%s)', async (change) => {
     const { store, dispose } = testStore();
     try {
       const oldGoal = makeGoal({ objective: 'INITIAL_OBJECTIVE', revision: 1 });
+      const startupGoal = change === 'clear' ? null : makeGoal({ objective: 'Edited at startup', revision: 2 });
       const liveGoal = makeGoal({ objective: 'LIVE_UPDATED_OBJECTIVE', revision: 2, updatedAt: NOW + 500 });
       const savedSnapshot = makeSavedSnapshot(oldGoal);
       const directories = {
@@ -212,7 +213,7 @@ describe('workerRuntimeHost goal synchronization', () => {
 
       const listeners = new Set<(goal: GoalState | null) => void>();
       const convPatch = vi.spyOn(agentLoopHost, 'handleStateConvPatch').mockImplementation(() => {});
-      vi.spyOn(agentLoopHost, 'handleAgentStart').mockImplementation(async (rawParams) => {
+      const startAgent = vi.spyOn(agentLoopHost, 'handleAgentStart').mockImplementation(async (rawParams) => {
         const params = rawParams as AgentRunParams;
         for (const listener of listeners) listener(liveGoal);
         return { version: 1, runId: params.runId, clientMessageId: params.clientMessageId!, acceptedAt: NOW, state: 'accepted', replay: false };
@@ -222,10 +223,15 @@ describe('workerRuntimeHost goal synchronization', () => {
         return { reason: 'completed' };
       });
 
+      let revision = change === 'resume' ? 1 : 0;
       const daemon = {
         request: async (method: string) => {
-          if (method === 'state.load') return { revision: 1, state: structuredClone(savedSnapshot) };
-          if (method === 'state.save') return { revision: 2, stopRequested: false };
+          if (method === 'state.load') return change === 'resume' ? { revision: 1, state: structuredClone(savedSnapshot) } : null;
+          if (method === 'env.file') return { entries: [] };
+          if (method === 'state.save') {
+            if (++revision === 1) for (const listener of listeners) listener(startupGoal);
+            return { revision, stopRequested: false };
+          }
           throw new Error(`unexpected ${method}`);
         },
         notify: () => {},
@@ -238,7 +244,7 @@ describe('workerRuntimeHost goal synchronization', () => {
         start: {
           runId: 'run-res',
           conversationId: 'conv-res',
-          mode: 'resume',
+          ...(change === 'resume' ? { mode: 'resume' } : { mode: 'new', message: 'Start' }),
           history: { source: 'ledger', ledgerWatermark: 0 },
           hidden: false,
           permissionMode: 'smart',
@@ -261,6 +267,9 @@ describe('workerRuntimeHost goal synchronization', () => {
         },
       } as never);
 
+      const params = startAgent.mock.calls[0][0] as AgentRunParams;
+      expect(params.conversationSnapshot.goal).toEqual(change === 'resume' ? oldGoal : startupGoal ?? undefined);
+      expect(params.payloadDigest).toBe(agentLoopHost.buildAgentRunPayloadDigest(params));
       expect(convPatch).toHaveBeenCalledWith({ runId: 'run-res', patch: { goal: liveGoal } });
       expect(convPatch).toHaveBeenCalledWith({ runId: 'run-res', patch: { goal: null } });
     } finally {

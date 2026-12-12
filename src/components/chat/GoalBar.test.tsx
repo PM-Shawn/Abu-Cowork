@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 /// <reference types="@testing-library/jest-dom" />
-import { act, cleanup, render as renderBare, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render as renderBare, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ComponentProps, ReactElement, ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -23,7 +23,9 @@ vi.mock('@/components/ds/button', async (importOriginal) => {
 });
 
 import { DesignSystemProvider } from '@/components/ds/provider';
-import { getLanguageSetting, initLanguage } from '@/i18n';
+import { format, getI18n, getLanguageSetting, initLanguage } from '@/i18n';
+import { RpcErrorCode } from '@abu/protocol';
+import { CloudRpcError } from '@/core/cloud/client';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { cloudConnection } from '@/core/cloud/connection';
@@ -323,6 +325,28 @@ describe('GoalBar', () => {
       expect(call).toHaveBeenCalledWith('goals.pause', { conversationId: 'c1', goalId: left.id, clientRequestId: expect.any(String) });
       await waitFor(() => expect(screen.getByTestId('goal-bar-status')).toHaveTextContent('Paused goal'));
       expect(getGoal('c1')).toEqual(left);
+    });
+
+    it.each([RpcErrorCode.alreadyHandled, RpcErrorCode.notFound, RpcErrorCode.internalError])('shows a cloud refusal (%s) inline and keeps the draft', async (code) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(1_796_860_800_000);
+      try {
+        const goal = createGoal('Cloud goal');
+        seed({ readOnly: true, goal });
+        useCloudTaskStore.getState().applyGoal('c1', { state: goal, activation: null });
+        vi.spyOn(cloudConnection, 'call').mockRejectedValue(new CloudRpcError(code, 'RPC detail'));
+        render(<GoalBar conversationId="c1" />);
+        fireEvent.click(screen.getByRole('button', { name: 'Edit goal' }));
+        const input = screen.getByRole('textbox', { name: 'Edit goal' });
+        fireEvent.change(input, { target: { value: 'Keep this draft' } });
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save' })); });
+        expect(input).toHaveValue('Keep this draft');
+        const t = getI18n();
+        const reason = code === RpcErrorCode.alreadyHandled ? t.cloudRun.localDispatchUnavailable
+          : code === RpcErrorCode.notFound ? t.chat.recordUnreadable : t.errorBoundary.appError;
+        expect(screen.getByRole('alert')).toHaveTextContent(format(t.chat.goal.editSaveFailed, { reason }));
+        expect(useCloudTaskStore.getState().goals.c1?.state).toEqual(goal);
+      } finally { vi.useRealTimers(); }
     });
 
     it('keeps the editor open with the typed draft and shows an InlineMessage when saving a cloud goal edit fails', async () => {

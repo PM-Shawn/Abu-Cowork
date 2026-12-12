@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { setLanguage } from '@/i18n';
+import { cloudConnection } from '@/core/cloud/connection';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudSendState } from '@/stores/cloudTaskStore';
 import { useRunLocationStore } from '@/stores/runLocationStore';
@@ -139,6 +140,40 @@ describe('CloudTaskStatus', () => {
     expect(deleteMessagesFrom).toHaveBeenCalledWith(LOCAL_ID, 'm1');
     expect(useRunLocationStore.getState().lastRunLocation).toBe('local');
     deleteMessagesFrom.mockRestore();
+  });
+
+  it('runs here once while forgetting a failed cloud upload', async () => {
+    useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const host = vi.fn(async () => {
+      await gate;
+      return { ok: true, value: null };
+    });
+    vi.stubGlobal('__ABU_SHELL__', { cloud: host });
+    const snapshot = vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({
+      status: 'connected', revision: 1, server: { serverId: 's', deviceId: 'd', serverName: 'S', serverEndpointId: 'ep' },
+    });
+    try {
+      useCloudTaskStore.getState().setSend(LOCAL_ID, send({
+        phase: 'failed', failure: { kind: 'offline' },
+        record: {
+          kind: 'upload', serverId: 's', task: TASK, scan: null, state: 'uploading', clientRequestId: 'r',
+          uploadId: null, confirmed: [], putRequestIds: {}, commitRequestId: 'commit', createRequestId: 'create',
+        },
+      }));
+      const onRunHere = renderStatus();
+      const button = screen.getByRole('button', { name: '改用这台电脑' });
+      fireEvent.click(button);
+      expect.soft(button).toHaveAttribute('aria-disabled', 'true');
+      fireEvent.click(button);
+      await act(async () => { release(); });
+      expect(host).toHaveBeenCalledTimes(1);
+      expect(onRunHere).toHaveBeenCalledTimes(1);
+    } finally {
+      snapshot.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 
   it('says why a cloud folder refused an attachment held there in another spelling', () => {

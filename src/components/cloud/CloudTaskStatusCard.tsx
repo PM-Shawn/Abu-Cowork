@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { format, useI18n } from '@/i18n';
 import type { TranslationDict } from '@/i18n/types';
 import { Button } from '@/components/ds/button';
@@ -81,17 +81,26 @@ export default function CloudTaskStatus({ conversationId, onRunHere }: {
   const resultFiles = useCloudTaskStore((state) => state.resultFiles[conversationId] ?? EMPTY_FILES);
   const [savingPath, setSavingPath] = useState<string | null>(null);
   const [choosing, setChoosing] = useState(false);
+  const [runningHere, setRunningHere] = useState(false);
+  const runningHereRef = useRef(false);
   const latestTurn = turns?.at(-1);
 
   const runHere = async () => {
-    if (!send) return;
+    if (!send || runningHereRef.current || useCloudTaskStore.getState().sends[conversationId] !== send) return;
     const { messageId, task, goalObjective } = send.request;
     const objective = task.goal?.objective ?? goalObjective;
-    await abandonCloudSend(cloudConnection, conversationId);
-    useChatStore.getState().deleteMessagesFrom(conversationId, messageId);
-    useRunLocationStore.getState().setLastRunLocation('local');
-    if (objective) onRunHere(task.message, objective);
-    else onRunHere(task.message);
+    runningHereRef.current = true;
+    setRunningHere(true);
+    try {
+      await abandonCloudSend(cloudConnection, conversationId);
+      useChatStore.getState().deleteMessagesFrom(conversationId, messageId);
+      useRunLocationStore.getState().setLastRunLocation('local');
+      if (objective) onRunHere(task.message, objective);
+      else onRunHere(task.message);
+    } finally {
+      runningHereRef.current = false;
+      setRunningHere(false);
+    }
   };
 
   const chooseFolder = async () => {
@@ -137,12 +146,13 @@ export default function CloudTaskStatus({ conversationId, onRunHere }: {
                 <Button
                   size="sm"
                   variant="secondary"
+                  busy={runningHere}
                   onClick={() => { void sendCloudTaskFromConversation(cloudConnection, conversationId, send.request); }}
                 >
                   {t.cloud.retryUpload}
                 </Button>
               )}
-              <Button size="sm" variant="secondary" onClick={() => { void runHere(); }}>
+              <Button size="sm" variant="secondary" busy={runningHere} onClick={() => { void runHere(); }}>
                 {t.cloud.useThisComputer}
               </Button>
             </div>

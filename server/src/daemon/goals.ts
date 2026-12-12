@@ -85,10 +85,11 @@ export interface GoalHost {
     hidden: boolean;
     source: 'goal' | 'schedule' | 'trigger';
     goal?: { goalId: string; revision: number; round: number };
-    goalRoundBaseline?: { startedAt: number; toolCalls: number };
+    goalRoundBaseline?: { toolCalls: number };
   }): void;
   /** Whether the conversation has a run that is queued, running or waiting. */
   hasActiveRun(conversationId: string): boolean;
+  isMoving(conversationId: string): boolean;
   stopRun(conversationId: string): void;
   notifier: Notifier;
   /** Sets the language of the synced settings, in which the goal driver words its notices; false when no desktop has synced them. */
@@ -163,8 +164,7 @@ function stageGoal(store: Store, conversationId: string, goal: GoalState | undef
 export class ServerGoals {
   private readonly host: GoalHost;
   private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private changeSeq = 0;
-  private readonly pendingChanged = new Map<string, number>();
+  private readonly pendingChanged = new Set<string>();
   /**
    * Goal driver work that waits for a desktop to sync its settings: the last piece per
    * conversation that had a goal when it came, in the order the conversations came.
@@ -204,9 +204,14 @@ export class ServerGoals {
     return this.host.store;
   }
 
+  private inCloud(conversationId: string): boolean {
+    return Boolean(this.store.db.prepare("SELECT 1 FROM conversations WHERE id=? AND location='cloud' AND deleted_at IS NULL").get(conversationId));
+  }
+
   /** The conversation as the goal driver reads it: its row, its ledger and its goal. */
   readonly reader: ConversationReader = {
     getConversation: (conversationId) => {
+      if (!this.inCloud(conversationId)) return undefined;
       const meta = this.meta(conversationId);
       if (!meta) return undefined;
       const directory = conversationDirectory(this.store.dataDir, conversationId);
@@ -222,7 +227,7 @@ export class ServerGoals {
         messages,
         createdAt: meta.createdAt,
         updatedAt: meta.updatedAt,
-        status: this.host.hasActiveRun(conversationId) ? 'running' : 'idle',
+        status: this.host.hasActiveRun(conversationId) || this.host.isMoving(conversationId) ? 'running' : 'idle',
         ...(meta.permissionMode ? { permissionMode: meta.permissionMode } : {}),
         ...(meta.model ? { model: meta.model } : {}),
         ...(meta.goal ? { goal: meta.goal } : {}),
@@ -295,23 +300,14 @@ export class ServerGoals {
   };
 
   private changed(conversationId: string): void {
-    if (!this.store.db.isTransaction) {
-      this.pendingChanged.delete(conversationId);
-      this.host.goalChanged(conversationId, readConversationGoal(this.store, conversationId));
-      return;
-    }
-    const previous = this.pendingChanged.get(conversationId);
-    const seq = ++this.changeSeq;
-    this.pendingChanged.set(conversationId, seq);
-    this.store.afterRollback(() => {
-      if (this.pendingChanged.get(conversationId) !== seq) return;
-      if (previous === undefined) this.pendingChanged.delete(conversationId);
-      else this.pendingChanged.set(conversationId, previous);
-    });
+    // The first change owns both callbacks. Later edits read back together at commit,
+    // and rolling back a nested savepoint leaves the outer change registered.
+    if (this.pendingChanged.has(conversationId)) return;
+    this.pendingChanged.add(conversationId);
+    this.store.afterRollback(() => this.pendingChanged.delete(conversationId));
     this.store.afterCommit(() => {
-      if (this.pendingChanged.get(conversationId) !== seq) return;
       this.pendingChanged.delete(conversationId);
-      this.host.goalChanged(conversationId, readConversationGoal(this.store, conversationId));
+      if (this.inCloud(conversationId)) this.host.goalChanged(conversationId, readConversationGoal(this.store, conversationId));
     });
   }
 
@@ -324,7 +320,10 @@ export class ServerGoals {
     const { goalId } = activation;
     this.retryTimers.set(conversationId, setTimeout(() => {
       this.retryTimers.delete(conversationId);
-      this.withSyncedLanguage(conversationId, () => { void startPendingGoalRetry(conversationId, goalId, retry.attempt, retry.at); });
+      this.withSyncedLanguage(conversationId, () => {
+        if (!this.inCloud(conversationId) || this.host.isMoving(conversationId)) return;
+        void startPendingGoalRetry(conversationId, goalId, retry.attempt, retry.at);
+      });
     }, Math.max(0, retry.at - this.store.now())));
   }
 
@@ -332,7 +331,7 @@ export class ServerGoals {
     startRun: (request) => {
       const goal = request.source === 'goal' ? readGoal(this.store, request.conversationId) : undefined;
       const goalRoundBaseline = goal
-        ? { startedAt: this.store.now(), toolCalls: countGoalToolCalls(this.reader.getConversation(request.conversationId)?.messages ?? []) }
+        ? { toolCalls: countGoalToolCalls(this.reader.getConversation(request.conversationId)?.messages ?? []) }
         : undefined;
       this.host.enqueueRound({
         conversationId: request.conversationId,
@@ -382,25 +381,24 @@ export class ServerGoals {
     });
   }
 
-  /**
-   * After a restart: armed goals count working time from now on, their pending retries
-   * wait for their saved time, and an armed goal with nothing queued or running starts
-   * its next round.
-   */
+  /** Recovery can settle a round immediately. Only time since this start is still unaccounted for. */
+  restartClocks(): void {
+    this.store.db.prepare('UPDATE goal_state SET armed_at = ? WHERE armed = 1 AND armed_at IS NOT NULL').run(this.store.now());
+  }
+
   restore(): void {
-    const rows = this.store.db.prepare('SELECT * FROM goal_state WHERE armed = 1').all() as unknown as GoalStateRow[];
-    for (const row of rows) {
-      if (row.armed_at !== null) {
-        this.store.db.prepare('UPDATE goal_state SET armed_at = ? WHERE conversation_id = ?').run(this.store.now(), row.conversation_id);
-      }
-      const activation = this.activations.get(row.conversation_id)!;
-      if (activation.retry) this.scheduleRetry(row.conversation_id, activation);
-      else {
-        this.withSyncedLanguage(row.conversation_id, () => {
-          if (!this.host.hasActiveRun(row.conversation_id)) kickGoalDriver(row.conversation_id);
-        });
-      }
-    }
+    const rows = this.store.db.prepare('SELECT conversation_id FROM goal_state WHERE armed = 1').all();
+    for (const row of rows) this.resumeArmedGoal(String(row.conversation_id));
+  }
+
+  /** Resume a saved retry or an idle goal after restart or cancellation of a move. */
+  resumeArmedGoal(conversationId: string): void {
+    const activation = this.activations.get(conversationId);
+    if (!activation?.armed || !this.inCloud(conversationId) || this.host.isMoving(conversationId)) return;
+    if (activation.retry) this.scheduleRetry(conversationId, activation);
+    else this.withSyncedLanguage(conversationId, () => {
+      if (!this.host.hasActiveRun(conversationId)) kickGoalDriver(conversationId);
+    });
   }
 
   /**
@@ -492,11 +490,14 @@ export class ServerGoals {
     conversationId: string,
     input: Record<string, unknown>,
     context: Pick<ToolExecutionContext, 'conversationId' | 'loopId' | 'initiatedBy' | 'interactionMode'>,
+    stopRequested = false,
   ): Promise<{ result: string; goal: GoalState | null }> {
     const action = typeof input.action === 'string' ? input.action : '';
     const runRow = context.loopId
-      ? this.store.db.prepare('SELECT goal_id, goal_revision FROM runs WHERE id = ? AND conversation_id = ?')
-        .get(context.loopId, conversationId) as { goal_id: string | null; goal_revision: number | null } | undefined
+      ? this.store.db.prepare('SELECT goal_id, goal_revision, stop_at_step_boundary, state FROM runs WHERE id = ? AND conversation_id = ?')
+        .get(context.loopId, conversationId) as {
+          goal_id: string | null; goal_revision: number | null; stop_at_step_boundary: number; state: string;
+        } | undefined
       : undefined;
     const runStartedUnder: GoalRef | null = runRow && runRow.goal_id !== null
       ? { id: runRow.goal_id, revision: runRow.goal_revision! }
@@ -504,6 +505,7 @@ export class ServerGoals {
     const current = readGoal(this.store, conversationId);
     const activation = readActivation(this.store, conversationId);
     const stale = (() => {
+      if (stopRequested || runRow?.stop_at_step_boundary || runRow?.state === 'stopped') return true;
       if (action === 'get') return false;
       if (action === 'create') {
         if (!current) return runStartedUnder !== null;

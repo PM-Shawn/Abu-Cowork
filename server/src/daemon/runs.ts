@@ -86,7 +86,7 @@ export interface EnqueueRequest {
   message: string;
   hidden: boolean;
   goal?: { goalId: string; revision: number; round: number };
-  goalRoundBaseline?: { startedAt: number; toolCalls: number };
+  goalRoundBaseline?: { toolCalls: number };
   queuedInput?: Pick<HandoffInput, 'id' | 'timestamp'>;
   createdByDeviceId?: string | null;
   runPermissionCeiling?: RunPermissionCeiling;
@@ -119,7 +119,7 @@ interface RunRow {
   /** The conversation's goal when the run was queued; null when it had none. */
   goal_id: string | null; goal_revision: number | null;
   /** Automatic goal round baseline recorded at enqueue time; null for non-goal runs. */
-  goal_round_started_at: number | null; goal_round_tool_calls: number | null;
+  goal_round_tool_calls: number | null;
 }
 
 /** The goal a run started under, for the goal driver when the run settles. */
@@ -129,15 +129,14 @@ function startedUnder(run: Pick<RunRow, 'goal_id' | 'goal_revision'>): GoalRef |
 
 /** Persisted baseline of an automatic goal round, for round accounting after a restart. */
 function roundBaseline(
-  run: Pick<RunRow, 'goal_id' | 'goal_revision' | 'goal_round_started_at' | 'goal_round_tool_calls'>,
+  run: Pick<RunRow, 'goal_id' | 'goal_revision' | 'goal_round_tool_calls'>,
 ): GoalRoundBaseline | null {
-  if (run.goal_id === null || run.goal_revision === null || run.goal_round_started_at === null || run.goal_round_tool_calls === null) {
+  if (run.goal_id === null || run.goal_revision === null || run.goal_round_tool_calls === null) {
     return null;
   }
   return {
     goalId: run.goal_id,
     revision: run.goal_revision,
-    startedAt: run.goal_round_started_at,
     toolCalls: run.goal_round_tool_calls,
   };
 }
@@ -214,6 +213,7 @@ export class RunService {
   /** Background commands per environment, for the environment instance this daemon runs. */
   private readonly envJobs = new Map<string, EnvBackgroundJobs>();
   private readonly attempts = new Map<string, Attempt>();
+  private readonly pendingStartFiles = new Set<string>();
   private readonly handoffBoundaries = new Map<string, () => Promise<boolean>>();
   private readonly handles = new Map<string, EnvHandle>();
   private readonly queuedPositions = new Map<string, number>();
@@ -235,6 +235,7 @@ export class RunService {
       useSyncedLanguage: () => this.useSyncedLanguage(),
       enqueueRound: (request) => { this.enqueue(request); },
       hasActiveRun: (conversationId) => this.activeRun(conversationId) !== undefined,
+      isMoving: (conversationId) => Boolean(pendingHandoff(this.store, conversationId)),
       stopRun: (conversationId) => this.stopConversation(conversationId),
       notifier: this.notifications.notifier((conversationId) => this.activeRun(conversationId)?.id),
       goalChanged: (conversationId, goal) => {
@@ -256,6 +257,7 @@ export class RunService {
     applyFileOps(options.store);
     const service = new RunService(options);
     service.goals.install();
+    service.goals.restartClocks();
     await service.recover();
     const pendingTransfers = service.store.db.prepare('SELECT key FROM settings WHERE substr(key,1,?)=?')
       .all(handoffQueuePrefix.length, handoffQueuePrefix);
@@ -442,6 +444,7 @@ export class RunService {
   }
 
   cancelHandoff(id: string): void {
+    this.store.afterCommit(() => this.goals.resumeArmedGoal(id));
     const run = this.activeRun(id);
     const attempt = run && this.attempts.get(run.id);
     if (attempt?.started && attempt.worker?.running()) {
@@ -554,23 +557,28 @@ export class RunService {
       }
       const start: StartFile = { message: request.message, hidden: request.hidden, queuedInput: request.queuedInput, ...(request.goal ? { goal: request.goal } : {}),
         deviceTools: this.toolsForConversation(request.conversationId) };
-      // The run's record names this file once the transaction commits: it is on disk before that.
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(`${path}.tmp`, JSON.stringify(start), { mode: 0o600, flush: true });
-      renameSync(`${path}.tmp`, path);
-      syncDirectory(dirname(path));
       const goal = readConversationGoal(this.store, request.conversationId)?.state;
       this.store.db.prepare(`INSERT INTO runs (id, conversation_id, source, state, env_state, created_by_device_id, run_permission_ceiling, catchup,
-        goal_id, goal_revision, goal_round_started_at, goal_round_tool_calls) VALUES (?, ?, ?, 'queued', 'none', ?, ?, ?, ?, ?, ?, ?)`).run(
+        goal_id, goal_revision, goal_round_tool_calls) VALUES (?, ?, ?, 'queued', 'none', ?, ?, ?, ?, ?, ?)`).run(
           runId, request.conversationId, request.source,
           request.createdByDeviceId ?? null, request.runPermissionCeiling ? JSON.stringify(request.runPermissionCeiling) : null,
           Number(request.catchup === true), goal?.id ?? null, goal?.revision ?? null,
-          request.goalRoundBaseline?.startedAt ?? null, request.goalRoundBaseline?.toolCalls ?? null);
+          request.goalRoundBaseline?.toolCalls ?? null);
       enqueue(this.store, runId);
       this.setConversationStatus(request.conversationId, 'queued');
+      // Several runs can become visible together. A preceding commit callback may pump the queue.
+      this.pendingStartFiles.add(runId);
+      this.store.afterRollback(() => this.pendingStartFiles.delete(runId));
+      this.store.afterCommit(() => {
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(`${path}.tmp`, JSON.stringify(start), { mode: 0o600, flush: true });
+        renameSync(`${path}.tmp`, path);
+        syncDirectory(dirname(path));
+        this.pendingStartFiles.delete(runId);
+        this.publishRunState(runId);
+        this.pump();
+      });
     });
-    this.publishRunState(runId);
-    this.pump();
     return runId;
   }
 
@@ -624,7 +632,7 @@ export class RunService {
       // answered meanwhile) stays queued for `settingsSynced`; a run that would start from
       // its message is refused as before.
       const runId = this.options.settings() ? queueHead(this.store) : firstFreshInQueue(this.store);
-      if (!runId) return;
+      if (!runId || this.pendingStartFiles.has(runId)) return;
       const attempt = this.takeSlot(runId);
       this.track(this.startAttempt(attempt).catch((error: unknown) => this.abandonAttempt(attempt, error)));
     }
@@ -847,11 +855,7 @@ export class RunService {
     if (this.halted || this.attempts.get(runId) !== attempt) return;
     this.attempts.delete(runId);
     const run = this.run(runId);
-    // A worker aborted before its agent loop began reports the abort as an error: the
-    // person stopped the run, so it ends as stopped.
-    const settled = code === 0 && attempt.settled
-      ? (attempt.stopRequested && attempt.settled.stopReason === 'error' ? { stopReason: 'aborted', roundsUsed: attempt.settled.roundsUsed } : attempt.settled)
-      : undefined;
+    const settled = code === 0 ? attempt.settled : undefined;
     if (run.state !== 'running') {
       await this.pauseEnvironment(runId, conversationId);
     } else if (settled?.stopReason === 'suspended') {
@@ -877,11 +881,15 @@ export class RunService {
     } else {
       await this.pauseEnvironment(runId, conversationId);
       if (this.halted) return;
-      if (settled) await this.end(runId, TERMINAL_BY_REASON[settled.stopReason] ?? 'finished', settled.error, attempt.endTexts);
+      // A stop can arrive after the worker exits, while its environment is pausing.
+      const stopped = attempt.stopRequested || this.run(runId).stop_at_step_boundary === 1;
+      const aborted = stopped && (settled?.stopReason === 'completed' || settled?.stopReason === 'error');
+      if (aborted) await this.end(runId, 'stopped', undefined, attempt.endTexts);
+      else if (settled) await this.end(runId, TERMINAL_BY_REASON[settled.stopReason] ?? 'finished', settled.error, attempt.endTexts);
       else await this.end(runId, 'failed', `The worker exited with code ${code}${this.stderrTail(attempt)}`, attempt.endTexts);
       if (this.halted) return;
       if (!pendingHandoff(this.store, conversationId) && !this.startNextHandoffInput(conversationId)) {
-        this.goals.onRunSettled(conversationId, settled ? settled.stopReason : 'error', startedUnder(run), roundBaseline(run));
+        this.goals.onRunSettled(conversationId, aborted ? 'aborted' : settled?.stopReason ?? 'error', startedUnder(run), roundBaseline(run));
       }
     }
     if (this.halted) return;
@@ -1089,7 +1097,7 @@ export class RunService {
         return this.goals.manageGoal(conversationId, params.input as Record<string, unknown>, {
           conversationId, loopId: runId,
           ...(attempt.personInitiated ? { initiatedBy: 'user' as const, interactionMode: 'foreground' as const } : { interactionMode: 'background' as const }),
-        });
+        }, attempt.stopRequested);
       case 'run.settled':
         attempt.settled = params as unknown as Settled;
         return { ok: true };

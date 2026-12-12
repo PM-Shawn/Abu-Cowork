@@ -99,6 +99,22 @@ describe('cloud task runtime', () => {
   });
 
   describe('sendCloudTaskFromConversation', () => {
+    it.each([undefined, 'folder-1'])('creates one task for overlapping sends without an upload (folder %s)', async (cloudFolderId) => {
+      const gate = Promise.withResolvers<void>();
+      const { connection } = fakeConnection(async (method) => {
+        if (method !== 'tasks.create') throw new Error(method);
+        await gate.promise;
+        return { conversationId: 'cloud-1', queuePosition: 0 };
+      });
+      const request = { task: { ...TASK, goal: { objective: TASK.message } }, localFolderPath: null, cloudFolderId, attachments: [], messageId: 'm' };
+      const first = sendCloudTaskFromConversation(connection, 'local', request);
+      const second = sendCloudTaskFromConversation(connection, 'local', request);
+      gate.resolve();
+      await Promise.all([first, second]);
+      expect(connection.call).toHaveBeenCalledTimes(1);
+      expect(useCloudTaskStore.getState().links.local).toBe('cloud-1');
+    });
+
     it('uploads the folder, then joins the local conversation to the task the server created', async () => {
       const record = uploadRecord();
       installHost({
@@ -342,6 +358,61 @@ describe('cloud task runtime', () => {
   });
 
   describe('startCloudTaskWatch', () => {
+    it.each(['abandoned', 'abandoning', 'sending', 'linked'])('rechecks an upload that became %s while listing unfinished uploads', async (phase) => {
+      const task = { ...TASK, goal: { objective: TASK.message } };
+      const record = uploadRecord({ task });
+      const request = { task, localFolderPath: SCAN.root, attachments: [], messageId: 'm' };
+      const list = Promise.withResolvers<UploadRecord[]>();
+      const listing = Promise.withResolvers<void>();
+      const finished = Promise.withResolvers<void>();
+      const sending = Promise.withResolvers<void>();
+      const begin = Promise.withResolvers<void>();
+      const forget = Promise.withResolvers<null>();
+      installHost({
+        'upload.list': () => { listing.resolve(); return list.promise; },
+        'upload.prepare': () => record,
+        'upload.update': (args) => ({ ...record, ...(args.patch as object) }),
+        'upload.created': () => null,
+        'upload.forget': () => forget.promise,
+        'writeBack.list': () => { finished.resolve(); return []; },
+      });
+      const { connection } = fakeConnection(async (method) => {
+        if (method === 'conversations.list' || method === 'cloudFolders.list') return { items: [] };
+        if (method === 'uploads.begin') {
+          sending.resolve();
+          await begin.promise;
+          return { uploadId: 'u', missing: [], freeBytes: 1024, capacityKind: 'disk' };
+        }
+        if (method === 'uploads.commit') return { workspaceId: 'w' };
+        if (method === 'tasks.create') return { conversationId: 'cloud', queuePosition: 0 };
+        throw new Error(method);
+      });
+      const abandon = phase === 'abandoned' || phase === 'abandoning';
+      if (abandon) {
+        useCloudTaskStore.getState().setUploadRequest('local', { clientRequestId: record.clientRequestId, messageId: 'm' });
+        useCloudTaskStore.getState().setSend('local', { phase: 'failed', request, record, totalBytes: 3, sentBytes: 0 });
+      }
+      const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
+      try {
+        await listing.promise;
+        const action = abandon ? abandonCloudSend(connection, 'local') : sendCloudTaskFromConversation(connection, 'local', request);
+        if (!abandon) await sending.promise;
+        if (phase === 'abandoned') forget.resolve(null);
+        if (phase === 'linked') begin.resolve();
+        if (phase === 'abandoned' || phase === 'linked') await action;
+        list.resolve([record]);
+        begin.resolve();
+        await finished.promise;
+        forget.resolve(null);
+        await action;
+        for (const method of ['uploads.begin', 'tasks.create']) {
+          expect(vi.mocked(connection.call).mock.calls.filter(([name]) => name === method)).toHaveLength(abandon ? 0 : 1);
+        }
+        expect(useCloudTaskStore.getState().links.local).toBe(abandon ? undefined : 'cloud');
+        expect(useCloudTaskStore.getState().sends.local).toBeUndefined();
+      } finally { stop(); }
+    });
+
     it('reads the server on connecting, asks for a folder when the original is gone, and follows run.state in the linked conversation', async () => {
       useCloudTaskStore.getState().link('local-1', 'cloud-1');
       installHost({
@@ -476,6 +547,34 @@ describe('cloud task runtime', () => {
         conversationId: 'cloud-1', turnConversationId: 'local-1', loopId: begun[0]!.loopId,
       });
       stop();
+    });
+
+    it('checks current links before requesting and applying result files during refresh', async () => {
+      const store = useCloudTaskStore.getState();
+      store.link('a', 'first');
+      store.link('b', 'second');
+      const done = Promise.withResolvers<void>();
+      installHost({ 'upload.list': () => [], 'writeBack.list': () => { done.resolve(); return []; } });
+      const { connection } = fakeConnection(async (method) => {
+        if (method === 'conversations.list') {
+          return { items: ['first', 'second'].map((id) => ({
+            id, title: id, location: 'cloud', status: 'finished', updatedAt: 1, workspaceKind: 'empty',
+          })) };
+        }
+        if (method === 'cloudFolders.list') return { items: [] };
+        if (method === 'results.changes') {
+          store.link('a', 'another');
+          store.link('b', 'other');
+          return { revision: 1, changes: [] };
+        }
+        throw new Error(method);
+      });
+      const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
+      try {
+        await done.promise;
+        expect.soft(vi.mocked(connection.call).mock.calls.filter(([method]) => method === 'results.changes')).toHaveLength(1);
+        expect(useCloudTaskStore.getState().resultFiles).toEqual({});
+      } finally { stop(); }
     });
 
     it('lists the result files of a finished task without a folder', async () => {

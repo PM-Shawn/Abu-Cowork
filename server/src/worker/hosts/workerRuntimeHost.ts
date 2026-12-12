@@ -406,7 +406,6 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
         toolList,
         locale: options.locale,
       };
-      params.payloadDigest = buildAgentRunPayloadDigest(params);
       if (!entry) {
         await continuation.start({
           userMessage, clientMessageId: userMessageId, orchestration,
@@ -417,6 +416,10 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
         await persistence.checkpoint();
       }
       await drain();
+      // Goal updates can arrive while the first checkpoint is being saved.
+      if (conversation.goal) params.conversationSnapshot.goal = structuredClone(conversation.goal);
+      else delete params.conversationSnapshot.goal;
+      params.payloadDigest = buildAgentRunPayloadDigest(params);
       pendingGoalUpdate.next = undefined;
       await handleAgentStart(params);
       agentStarted = true;

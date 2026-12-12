@@ -85,7 +85,9 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       if (!folder) throw new RpcFailure(RpcErrorCode.notFound, 'Cloud folder not found');
       return { kind: 'cloudFolder', id: workspace.cloudFolderId };
     }
-    mkdirSync(workspaceDirectory(store.dataDir, 'empty', conversationId), { recursive: true, mode: 0o770 });
+    store.afterCommit(() => {
+      mkdirSync(workspaceDirectory(store.dataDir, 'empty', conversationId), { recursive: true, mode: 0o770 });
+    });
     return { kind: 'empty', id: conversationId };
   }
 

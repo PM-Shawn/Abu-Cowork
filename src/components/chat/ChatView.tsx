@@ -1000,12 +1000,13 @@ export default function ChatView({
     if (!ensureConversationModelUsable(activeConv ?? undefined, t.chat)) return false;
     // `/goal <objective>` for a new cloud task: the objective is both the task's message and its goal.
     if (cloudOptions && goalCommand?.kind === 'create') {
-      const objective = normalizeObjective(goalCommand.objective);
+      const taskMessage = goalCommand.objective.trim();
+      const objective = normalizeObjective(taskMessage);
       if (!objective) {
         useToastStore.getState().addToast({ type: 'error', title: t.chat.goal.emptyObjective });
         return false;
       }
-      return sendToCloud(objective, images, { ...cloudOptions, taskMessage: objective }, onAccepted, objective);
+      return sendToCloud(taskMessage, images, { ...cloudOptions, taskMessage }, onAccepted, objective);
     }
     // A cloud task runs on the server: the text goes there as typed, and this conversation
     // shows its upload, its state and its results.

@@ -3,7 +3,8 @@ import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { describeTransitionFailure, goalStatusMessage, type GoalCommand, type GoalCommandOutcome } from '@/core/goal/goalCommand';
 import { normalizeObjective } from '@/core/goal/goalTransitions';
-import { CloudDisconnectedError, type CloudClient } from './client';
+import { RpcErrorCode } from '@abu/protocol';
+import { CloudDisconnectedError, CloudRpcError, type CloudClient } from './client';
 import { cloudConnection } from './connection';
 
 /**
@@ -85,6 +86,12 @@ export async function applyCloudGoalCommand(
   } catch (error) {
     // As a message to the cloud task: without the connection the command stays in the composer.
     if (error instanceof CloudDisconnectedError) return offline();
+    if (error instanceof CloudRpcError) {
+      const text = getI18n();
+      if (error.code === RpcErrorCode.alreadyHandled) return { ok: false, message: text.cloudRun.localDispatchUnavailable };
+      if (error.code === RpcErrorCode.notFound) return { ok: false, message: text.chat.recordUnreadable };
+      return { ok: false, message: text.errorBoundary.appError };
+    }
     throw error;
   }
 }

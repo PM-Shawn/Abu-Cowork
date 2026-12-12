@@ -169,7 +169,6 @@ const inFlightRounds = new Map<string, { goalId: string; revision: number; start
 export interface GoalRoundBaseline {
   goalId: string;
   revision: number;
-  startedAt: number;
   toolCalls: number;
 }
 

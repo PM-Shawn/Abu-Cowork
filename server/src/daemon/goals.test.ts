@@ -22,6 +22,7 @@ describe('ServerGoals while no desktop has synced its settings', () => {
       store: fixture.store,
       enqueueRound: (request) => rounds.push(request.conversationId),
       hasActiveRun: () => false,
+      isMoving: () => false,
       stopRun: () => {},
       notifier: { notify: () => {} },
       useSyncedLanguage: () => {

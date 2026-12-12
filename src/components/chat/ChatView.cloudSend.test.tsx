@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render as renderBare, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render as renderBare, screen, waitFor, within } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import ChatView from './ChatView';
@@ -136,6 +136,29 @@ describe('ChatView cloud sends', () => {
       '[Attachment: `/workspace/.abu-attachments/sales.xlsx`]',
       `[Attachment: \`/workspace/.abu-attachments/${imageName}\`]`,
     ].join('\n'));
+  });
+
+  it('keeps the full first message when the new cloud goal reaches its code point limit', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_796_860_800_000);
+    try {
+      installHost();
+      const objective = 'a'.repeat(1999) + '🚀';
+      const message = objective + ' Keep this instruction';
+      writeComposerDraft(WELCOME_COMPOSER_DRAFT_KEY, {
+        text: '/goal ' + message, images: [], files: [], references: [], selectedSkill: null, selectedAgent: null,
+      });
+      call.mockImplementation(async (method: string) => {
+        if (method === 'cloudFolders.list') return { items: [] };
+        if (method === 'tasks.create') return { conversationId: 'cloud-9', queuePosition: 0 };
+        throw new Error(method);
+      });
+      render(<ChatView />);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
+      expect(call).toHaveBeenCalledWith('tasks.create', expect.objectContaining({ message, goal: { objective } }));
+      const { conversations, activeConversationId } = useChatStore.getState();
+      expect(conversations[activeConversationId!]!.messages[0].content).toBe(message);
+    } finally { vi.useRealTimers(); }
   });
 
   it('starts a cloud task from /goal <objective> on the new-task page in one tasks.create call with goal', async () => {

@@ -23,8 +23,12 @@ describe('applyCloudGoalCommand', () => {
   });
 
   it('truncates objectives over GOAL_OBJECTIVE_MAX_CHARS like desktop normalizeObjective before protocol validation', async () => {
-    const longObjective = 'a'.repeat(GOAL_OBJECTIVE_MAX_CHARS + 50);
-    const truncated = longObjective.slice(0, GOAL_OBJECTIVE_MAX_CHARS);
+    const truncated = 'a'.repeat(GOAL_OBJECTIVE_MAX_CHARS - 1) + '🚀';
+    const longObjective = truncated + 'more';
+    const schema = methods['tasks.create'].params.shape.goal.unwrap();
+    expect(schema.safeParse({ objective: truncated }).success).toBe(true);
+    expect(schema.safeParse({ objective: '🚀'.repeat(1500) }).success).toBe(true);
+    expect(schema.safeParse({ objective: longObjective }).success).toBe(false);
     const existingGoal = {
       state: {
         id: 'goal-1', revision: 1, objective: 'Old', phase: 'active' as const, maxRounds: 256, roundsStarted: 0,

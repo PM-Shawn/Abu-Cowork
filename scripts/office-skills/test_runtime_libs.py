@@ -95,15 +95,20 @@ def load(path):
     return module
 
 
-def write_font(path, family, style="Regular"):
-    """A small TrueType font with real name records, built with fontTools."""
+def write_font(path, family, style="Regular", postscript=False):
+    """A small font with real name records, built with fontTools: TrueType outlines, or PostScript (CFF) outlines."""
     from fontTools.fontBuilder import FontBuilder
+    from fontTools.pens.t2CharStringPen import T2CharStringPen
     from fontTools.pens.ttGlyphPen import TTGlyphPen
 
-    builder = FontBuilder(1000, isTTF=True)
+    builder = FontBuilder(1000, isTTF=not postscript)
     builder.setupGlyphOrder([".notdef", "A"])
     builder.setupCharacterMap({0x41: "A"})
-    builder.setupGlyf({".notdef": TTGlyphPen(None).glyph(), "A": TTGlyphPen(None).glyph()})
+    if postscript:
+        empty = T2CharStringPen(500, None).getCharString()
+        builder.setupCFF(family.replace(" ", ""), {"FullName": family}, {".notdef": empty, "A": empty}, {})
+    else:
+        builder.setupGlyf({".notdef": TTGlyphPen(None).glyph(), "A": TTGlyphPen(None).glyph()})
     builder.setupHorizontalMetrics({".notdef": (500, 0), "A": (500, 0)})
     builder.setupHorizontalHeader(ascent=800, descent=-200)
     builder.setupNameTable({"familyName": family, "styleName": style})
@@ -145,9 +150,9 @@ class FontFilesReadByOfficeEnv(Tmp):
             "empty.otf": b"",                                                        # TTLibError
             "collection-cut-short.ttc": b"ttcf" + struct.pack(">LL", 0x00010000, 3) + b"\0" * 4,          # struct.error
             "collection-of-another-version.ttc": b"ttcf" + struct.pack(">LLL", 0x00050000, 1, 12) + data,  # AssertionError
-            "collection-with-an-impossible-count.ttc": b"ttcf" + struct.pack(">LL", 0x00010000, 0x7FFFFFFF) + data[:40],  # MemoryError
+            "collection-with-an-impossible-count.ttc": b"ttcf" + struct.pack(">LL", 0x00010000, 0x1000) + data[:40],  # struct.error
             # the file opens and its name table cannot be read
-            "name-table-past-the-end.ttf": with_name_entry(offset=len(data) + 1000),  # TTLibError
+            "name-table-past-the-end.ttf": with_name_entry(offset=len(data) + 1000),  # AssertionError
             "name-table-cut-short.ttf": with_name_entry(length=2),                   # struct.error
             "no-name-table.ttf": with_name_entry(tag=b"nbme"),                       # KeyError
         }
@@ -183,6 +188,20 @@ class FontFilesReadByOfficeEnv(Tmp):
                     self.assertEqual(module.font_file("Abu Test Sans"), (good, 0))
                     self.assertTrue(module.has_font("abutestsans"))
                     self.assertFalse(module.has_font("SimSun"))
+
+    def test_reportlab_uses_its_built_in_font_when_it_cannot_read_the_installed_one(self):
+        # reportlab reads TrueType outlines only. A Chinese font with PostScript (CFF) outlines, such as Noto Sans
+        # CJK SC on Linux, makes it raise TTFError; the PDF then uses reportlab's built-in STSong-Light.
+        if not COPIES:
+            self.skipTest("no office skill with scripts/office_env.py in this checkout")
+        write_font(self.p("NotoSansCJKsc-Regular.otf"), "Noto Sans CJK SC", postscript=True)
+        for path in COPIES:
+            with self.subTest(copy=os.path.relpath(path, ROOT)):
+                module = load(path)
+                with mock.patch.object(module, "_font_dirs", lambda: [self.dir]), \
+                        mock.patch.object(tempfile, "tempdir", tempfile.mkdtemp(dir=self.dir)):
+                    self.assertEqual(module.pick_font("sans"), "Noto Sans CJK SC")
+                    self.assertEqual(module.register_reportlab_cjk(), "STSong-Light")
 
     def test_an_error_that_is_not_about_the_font_file_is_raised(self):
         if not COPIES:
